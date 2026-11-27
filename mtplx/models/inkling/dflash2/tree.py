@@ -1,0 +1,1398 @@
+"""Best-first DFlash2 speculative trees, context-aware adaptive sizing, copy splicing,
+and 100% mathematically lossless multi-child tree verification.
+
+Exactness invariant (multi-child rejection sampling without replacement):
+At any tree node ``u`` with exact target distribution ``p`` (after temperature, top-k,
+top-p, min-p shaping) and ordered children ``c_1, ..., c_C`` with tokens ``x_1, ..., x_C``:
+
+1. Initialize ``p_rem = p``.
+2. For each child ``i = 1 .. C``:
+   - Let ``q_i`` be the exact conditional draft distribution that generated ``x_i``
+     given ``(x_1, ..., x_{i-1})``:
+       * For stochastic DFlash2 children drawn without replacement from ``q_base``,
+         ``q_i`` is ``q_base`` masked on prior stochastic siblings ``{x_1, ..., x_{i-1}}``
+         and renormalized.
+       * For deterministic / copy-lane children (``node_is_copy=True``), ``q_i`` is the
+         exact point mass ``delta_{x_i}``.
+   - Accept ``x_i`` with probability ``alpha_i = min(1, p_rem(x_i) / q_i(x_i))``.
+     If accepted, emit ``x_i`` and descend to node ``c_i``.
+   - If rejected, update ``p_rem <- max(p_rem - q_i, 0) / Z_i`` where
+     ``Z_i = sum_y max(p_rem(y) - q_i(y), 0)``.
+3. If all children are rejected (or ``u`` is a leaf), draw the bonus/correction token
+   from ``p_rem`` and terminate the walk.
+
+Because ``p_rem`` after rejecting ``x_1`` depends only on ``(p, q_1)`` (not on the realized
+value of ``x_1``), induction over ``C`` proves that the output marginal at every tree node
+equals ``p`` identically, whether children are stochastic without replacement, deterministic
+copy splices, or a hybrid of both.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Iterable, Sequence
+
+import mlx.core as mx
+import numpy as np
+
+from .config import configured_tree_width_cap
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _logit(p: float, eps: float = 1e-6) -> float:
+    clipped = min(1.0 - eps, max(eps, float(p)))
+    return math.log(clipped / (1.0 - clipped))
+
+
+def _softmax_1d(scores: np.ndarray, *, temperature: float = 1.0, tau: float = 1.0) -> np.ndarray:
+    arr = np.asarray(scores, dtype=np.float64)
+    if arr.size == 0:
+        return arr
+    scale = max(float(temperature), 1e-6) * max(float(tau), 1e-6)
+    scaled = arr / scale
+    scaled = scaled - np.max(scaled)
+    ex = np.exp(scaled)
+    total = float(ex.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        return np.full(arr.shape, 1.0 / arr.size, dtype=np.float64)
+    return ex / total
+
+
+# ---------------------------------------------------------------------------
+# Online Per-Depth Calibration
+# ---------------------------------------------------------------------------
+
+
+class TreeCalib:
+    """Online damped logistic calibrator mapping raw draft confidence to acceptance odds.
+
+    Model: ``logit(p_cal) = slope * logit(q) + intercept[depth]``
+    Updated online via bounded SGD after every verified tree round.
+    """
+
+    def __init__(
+        self,
+        max_depth: int = 16,
+        *,
+        slope: float = 0.85,
+        lr: float = 0.04,
+        copy_prior: float = 0.88,
+    ):
+        self.max_depth = int(max_depth)
+        self.slope = float(slope)
+        self.lr = float(lr)
+        self.intercepts = np.array(
+            [-0.10 - 0.12 * d for d in range(self.max_depth)], dtype=np.float64
+        )
+        self.copy_rate = float(copy_prior)
+        self.updates = 0
+
+    def predict(self, q_prob: float, depth: int, *, is_copy: bool = False) -> float:
+        """Calibrated acceptance probability for a node at ``depth`` (1-indexed)."""
+        if is_copy:
+            decay = 0.985 ** max(0, int(depth) - 1)
+            return min(0.99, max(0.05, self.copy_rate * decay))
+        idx = min(max(0, int(depth) - 1), self.max_depth - 1)
+        z = self.slope * _logit(q_prob) + float(self.intercepts[idx])
+        return min(0.995, max(0.005, _sigmoid(z)))
+
+    def observe(
+        self,
+        q_prob: float,
+        depth: int,
+        accepted: bool,
+        *,
+        is_copy: bool = False,
+    ) -> None:
+        """Update online calibration from one verified node outcome."""
+        y = 1.0 if accepted else 0.0
+        if is_copy:
+            self.copy_rate = 0.92 * self.copy_rate + 0.08 * y
+            self.updates += 1
+            return
+        idx = min(max(0, int(depth) - 1), self.max_depth - 1)
+        x = _logit(q_prob)
+        pred = _sigmoid(self.slope * x + float(self.intercepts[idx]))
+        err = y - pred
+        self.slope = float(np.clip(self.slope + self.lr * err * np.clip(x, -4.0, 4.0) * 0.25, 0.2, 2.5))
+        self.intercepts[idx] = float(np.clip(self.intercepts[idx] + self.lr * err, -3.5, 3.5))
+        self.updates += 1
+
+
+# ---------------------------------------------------------------------------
+# Candidate Lattice & Speculative Tree Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CandidateLattice:
+    """Host-side selector lattice over ``m`` future positions and ``k`` candidates per position."""
+
+    candidates: np.ndarray  # [m, k] int32
+    unary: np.ndarray  # [m, k] float32
+    scores0: np.ndarray  # [k] float32 (anchor -> pos 0)
+    scores_edges: np.ndarray  # [m-1, k, k] float32 (pos t-1 cand a -> pos t cand b)
+    anchor_id: int
+
+    @property
+    def num_positions(self) -> int:
+        return int(self.candidates.shape[0])
+
+    @property
+    def top_k(self) -> int:
+        return int(self.candidates.shape[1])
+
+    @classmethod
+    def from_mlx(cls, lattice_dict: dict[str, mx.array], anchor_id: int) -> CandidateLattice:
+        cands = np.asarray(lattice_dict["candidates"].astype(mx.int32))
+        unary = np.asarray(lattice_dict["unary"].astype(mx.float32))
+        s0 = np.asarray(lattice_dict["scores0"].astype(mx.float32))
+        se = np.asarray(lattice_dict["scores_edges"].astype(mx.float32))
+        return cls(
+            candidates=cands,
+            unary=unary,
+            scores0=s0,
+            scores_edges=se,
+            anchor_id=int(anchor_id),
+        )
+
+
+@dataclass
+class DraftTree:
+    """Preorder speculative verify tree rooted at row 0 (the committed anchor token).
+
+    Invariants:
+      - ``tokens[0] == anchor_id``, ``parents[0] == -1``, ``depths[0] == 0``.
+      - For every node ``i > 0``, ``0 <= parents[i] < i`` and ``depths[i] == depths[parents[i]] + 1``.
+      - ``ancestor_masks[i]`` has bit ``j`` set iff node ``j`` is an ancestor of ``i`` (including ``i``).
+      - ``children_of[u]`` lists children of ``u`` in the exact sampling / verification order.
+      - For every expanded parent ``u`` with stochastic children, ``parent_candidates[u]`` and
+        ``parent_q_base[u]`` give the exact discrete base draft law ``q_u`` (summing to 1).
+    """
+
+    tokens: np.ndarray  # [W] int32
+    parents: np.ndarray  # [W] int32
+    depths: np.ndarray  # [W] int32
+    ancestor_masks: np.ndarray  # [W] uint32
+    children_of: list[list[int]]
+    parent_candidates: dict[int, np.ndarray] = field(default_factory=dict)
+    parent_q_base: dict[int, np.ndarray] = field(default_factory=dict)
+    node_q_cond: np.ndarray = field(default_factory=lambda: np.ones(1, dtype=np.float32))
+    node_cal_prob: np.ndarray = field(default_factory=lambda: np.ones(1, dtype=np.float32))
+    node_is_copy: np.ndarray = field(default_factory=lambda: np.zeros(1, dtype=bool))
+    is_stochastic: bool = False
+
+    @property
+    def width(self) -> int:
+        return int(self.tokens.shape[0])
+
+    @property
+    def max_depth(self) -> int:
+        return int(self.depths.max()) if self.width else 0
+
+    @property
+    def has_copy_nodes(self) -> bool:
+        return bool(np.any(self.node_is_copy))
+
+    def prefix(self, width: int) -> DraftTree:
+        """Return a valid preorder sub-tree containing the first ``width`` nodes (``1 <= width <= W``)."""
+        w = max(1, min(int(width), self.width))
+        if w == self.width:
+            return self
+        children_of = [[c for c in self.children_of[u] if c < w] for u in range(w)]
+        parent_cands = {u: v for u, v in self.parent_candidates.items() if u < w and children_of[u]}
+        parent_q = {u: v for u, v in self.parent_q_base.items() if u < w and children_of[u]}
+        mask_clip = (1 << w) - 1
+        return DraftTree(
+            tokens=self.tokens[:w].copy(),
+            parents=self.parents[:w].copy(),
+            depths=self.depths[:w].copy(),
+            ancestor_masks=(self.ancestor_masks[:w] & np.uint32(mask_clip)).copy(),
+            children_of=children_of,
+            parent_candidates=parent_cands,
+            parent_q_base=parent_q,
+            node_q_cond=self.node_q_cond[:w].copy(),
+            node_cal_prob=self.node_cal_prob[:w].copy(),
+            node_is_copy=self.node_is_copy[:w].copy(),
+            is_stochastic=self.is_stochastic,
+        )
+
+    def best_first_prune(self, width: int) -> DraftTree:
+        """Prune ``self`` to its highest-reach connected subtree of size ``width``, in DFS preorder."""
+        w = max(1, min(int(width), self.width))
+        if w == self.width:
+            return self
+        reach = self.node_reach_probs()
+        # Always include root 0; greedily add highest-reach node whose parent is already kept.
+        kept: set[int] = {0}
+        while len(kept) < w:
+            best_u = -1
+            best_r = -1.0
+            for u in range(1, self.width):
+                if u in kept:
+                    continue
+                if int(self.parents[u]) in kept and float(reach[u]) > best_r:
+                    best_r = float(reach[u])
+                    best_u = u
+            if best_u < 0:
+                break
+            kept.add(best_u)
+        # Keep nodes in existing DFS preorder (preserves sibling ordering and consecutive best path!).
+        ordered = [u for u in range(self.width) if u in kept]
+        old_to_new = {old: new for new, old in enumerate(ordered)}
+        new_tokens = np.array([int(self.tokens[o]) for o in ordered], dtype=np.int32)
+        new_parents = np.array(
+            [-1 if int(self.parents[o]) < 0 else old_to_new[int(self.parents[o])] for o in ordered],
+            dtype=np.int32,
+        )
+        new_depths = np.array([int(self.depths[o]) for o in ordered], dtype=np.int32)
+        new_children = [
+            [old_to_new[c] for c in self.children_of[o] if c in old_to_new] for o in ordered
+        ]
+        new_pcands = {
+            old_to_new[u]: arr
+            for u, arr in self.parent_candidates.items()
+            if u in old_to_new and new_children[old_to_new[u]]
+        }
+        new_pq = {
+            old_to_new[u]: arr
+            for u, arr in self.parent_q_base.items()
+            if u in old_to_new and new_children[old_to_new[u]]
+        }
+        return DraftTree(
+            tokens=new_tokens,
+            parents=new_parents,
+            depths=new_depths,
+            ancestor_masks=_compute_ancestor_masks(new_parents),
+            children_of=new_children,
+            parent_candidates=new_pcands,
+            parent_q_base=new_pq,
+            node_q_cond=np.array([float(self.node_q_cond[o]) for o in ordered], dtype=np.float32),
+            node_cal_prob=np.array([float(self.node_cal_prob[o]) for o in ordered], dtype=np.float32),
+            node_is_copy=np.array([bool(self.node_is_copy[o]) for o in ordered], dtype=bool),
+            is_stochastic=self.is_stochastic,
+        )
+
+    def node_reach_probs(self) -> np.ndarray:
+        """Exact per-node reach probability ``P_reach(u)`` with sibling exclusivity clamped <= 1."""
+        w = self.width
+        reach = np.zeros(w, dtype=np.float64)
+        reach[0] = 1.0
+        child_prob_sum = np.zeros(w, dtype=np.float64)
+        for u in range(1, w):
+            p = int(self.parents[u])
+            if p < 0 or p >= u:
+                continue
+            avail = max(0.0, 1.0 - child_prob_sum[p])
+            step_p = min(avail, max(0.0, float(self.node_cal_prob[u])))
+            child_prob_sum[p] += step_p
+            reach[u] = reach[p] * step_p
+        return reach
+
+    def path_to_root(self, node: int) -> list[int]:
+        """Return node indices from root ``0`` down to ``node`` inclusive."""
+        path: list[int] = []
+        cur = int(node)
+        while cur >= 0:
+            path.append(cur)
+            cur = int(self.parents[cur])
+        path.reverse()
+        return path
+
+    def conv_ancestor_indices(self, kernel_size: int) -> np.ndarray:
+        """Return ``[W, kernel_size]`` lag indices for tree-aware causal short convolutions.
+
+        Entry ``[r, lag]`` is:
+          - ``>= 0``: tree row index of the ``lag``-th ancestor of node ``r`` (``lag=0`` is ``r``).
+          - ``< 0``: negative offset ``-(lag - depth[r])`` indexing into committed pre-anchor
+            conv history (``-1`` = most recent committed row, ``-2`` = second most recent, ...).
+        """
+        w = self.width
+        k = int(kernel_size)
+        out = np.empty((w, k), dtype=np.int32)
+        for r in range(w):
+            cur = r
+            past = 0
+            for lag in range(k):
+                if cur >= 0:
+                    out[r, lag] = cur
+                    cur = int(self.parents[cur])
+                else:
+                    past += 1
+                    out[r, lag] = -past
+        return out
+
+    def verify_attention_mask(
+        self,
+        ctx_len: int,
+        *,
+        window: int = 0,
+    ) -> np.ndarray:
+        """Return boolean ``[W, ctx_len + W]`` visibility mask for target tree verification.
+
+        Committed keys occupy columns ``[0, ctx_len)`` at chronological distances
+        ``(ctx_len - c) + depth[r]``. Tree keys occupy columns ``[ctx_len, ctx_len + W)``
+        and column ``ctx_len + j`` is visible to row ``r`` iff ``j`` is an ancestor of ``r``
+        (including ``j == r``) within ``window``.
+        """
+        w = self.width
+        ctx = int(ctx_len)
+        mask = np.zeros((w, ctx + w), dtype=bool)
+        if ctx > 0:
+            c_idx = np.arange(ctx, dtype=np.int32)[None, :]
+            d_ctx = (ctx - c_idx) + self.depths[:, None]
+            mask[:, :ctx] = (d_ctx < window) if window > 0 else True
+        for r in range(w):
+            bits = int(self.ancestor_masks[r])
+            for j in range(w):
+                if (bits >> j) & 1:
+                    dist = int(self.depths[r] - self.depths[j])
+                    if window <= 0 or dist < window:
+                        mask[r, ctx + j] = True
+        return mask
+
+
+def _compute_ancestor_masks(parents: np.ndarray) -> np.ndarray:
+    w = int(parents.shape[0])
+    if w > 32:
+        raise ValueError(f"Tree width {w} exceeds 32-bit ancestor bitmask capacity")
+    masks = np.zeros(w, dtype=np.uint32)
+    for i in range(w):
+        p = int(parents[i])
+        masks[i] = np.uint32(1 << i) | (masks[p] if p >= 0 else np.uint32(0))
+    return masks
+
+
+def _preorder_nodes(
+    tokens: list[int],
+    parents: list[int],
+    depths: list[int],
+    q_cond: list[float],
+    cal_prob: list[float],
+    is_copy: list[bool],
+    parent_cands: dict[int, np.ndarray],
+    parent_q: dict[int, np.ndarray],
+    is_stochastic: bool,
+) -> DraftTree:
+    """Renumber tree nodes in DFS preorder preserving sibling creation order.
+
+    Ensures the highest-priority path occupies consecutive rows ``0, 1, 2, ...``
+    so common-case commits require zero KV-row relocation.
+    """
+    n = len(tokens)
+    raw_children: list[list[int]] = [[] for _ in range(n)]
+    for i in range(1, n):
+        raw_children[parents[i]].append(i)
+
+    order: list[int] = []
+    stack = [0]
+    while stack:
+        u = stack.pop()
+        order.append(u)
+        for c in reversed(raw_children[u]):
+            stack.append(c)
+
+    old_to_new = {old: new for new, old in enumerate(order)}
+    new_tokens = np.array([tokens[o] for o in order], dtype=np.int32)
+    new_parents = np.array(
+        [-1 if parents[o] < 0 else old_to_new[parents[o]] for o in order], dtype=np.int32
+    )
+    new_depths = np.array([depths[o] for o in order], dtype=np.int32)
+    new_q_cond = np.array([q_cond[o] for o in order], dtype=np.float32)
+    new_cal = np.array([cal_prob[o] for o in order], dtype=np.float32)
+    new_copy = np.array([is_copy[o] for o in order], dtype=bool)
+    new_children: list[list[int]] = [[] for _ in range(n)]
+    for old_u in order:
+        nu = old_to_new[old_u]
+        new_children[nu] = [old_to_new[c] for c in raw_children[old_u]]
+
+    new_pcands = {
+        old_to_new[u]: arr for u, arr in parent_cands.items() if u in old_to_new and new_children[old_to_new[u]]
+    }
+    new_pq = {
+        old_to_new[u]: arr for u, arr in parent_q.items() if u in old_to_new and new_children[old_to_new[u]]
+    }
+
+    return DraftTree(
+        tokens=new_tokens,
+        parents=new_parents,
+        depths=new_depths,
+        ancestor_masks=_compute_ancestor_masks(new_parents),
+        children_of=new_children,
+        parent_candidates=new_pcands,
+        parent_q_base=new_pq,
+        node_q_cond=new_q_cond,
+        node_cal_prob=new_cal,
+        node_is_copy=new_copy,
+        is_stochastic=is_stochastic,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Best-First Speculative Tree Builder + Copy-Lane Splicing
+# ---------------------------------------------------------------------------
+
+
+def build_draft_tree(
+    lattice: CandidateLattice,
+    *,
+    max_width: int = 16,
+    max_children: int = 4,
+    temperature: float = 0.0,
+    tau: float = 1.0,
+    calib: TreeCalib | None = None,
+    rng: np.random.Generator | None = None,
+    seed: int | None = None,
+) -> DraftTree:
+    """Build a preorder best-first speculative tree from ``lattice``.
+
+    In greedy mode (``temperature <= 0``), deterministically expands highest-probability
+    nodes. In sampled mode (``temperature > 0``), slot priority depends strictly on
+    already-realized parent distributions (never peeking at the random draw of a newly
+    added child), and each child is drawn **without replacement** from its parent's
+    remaining draft distribution ``q_u^{(r)}`` — preserving 100% unbiasedness for
+    lossless multi-child rejection sampling.
+    """
+    cap_w = max(1, min(int(max_width), 32))
+    m = lattice.num_positions
+    k = lattice.top_k
+    max_ch = max(1, min(int(max_children), k))
+    stochastic = float(temperature) > 0.0
+    if stochastic and rng is None:
+        rng = np.random.default_rng(seed)
+    cal = calib if calib is not None else TreeCalib()
+
+    tokens = [int(lattice.anchor_id)]
+    parents = [-1]
+    depths = [0]
+    q_conds = [1.0]
+    cal_probs = [1.0]
+    is_copy = [False]
+    cand_indices = [-1]  # candidate slot index within its depth row
+    reach_probs = [1.0]
+
+    parent_cands: dict[int, np.ndarray] = {}
+    parent_q: dict[int, np.ndarray] = {}
+    used_slots: list[set[int]] = []
+    used_tokens: list[set[int]] = []
+    rem_mass: list[float] = []
+
+    def _init_parent(node_idx: int, next_depth: int, pred_cand_slot: int) -> None:
+        used_slots.append(set())
+        used_tokens.append(set())
+        if next_depth >= m:
+            rem_mass.append(0.0)
+            return
+        scores = (
+            lattice.scores0
+            if next_depth == 0
+            else lattice.scores_edges[next_depth - 1, pred_cand_slot]
+        )
+        temp_eff = float(temperature) if stochastic else 1.0
+        q_base = _softmax_1d(scores, temperature=temp_eff, tau=tau)
+        # Deduplicate any repeated token IDs cleanly if vocab < k.
+        cands_row = lattice.candidates[next_depth].astype(np.int32)
+        parent_cands[node_idx] = cands_row
+        parent_q[node_idx] = q_base
+        rem_mass.append(1.0)
+
+    _init_parent(0, 0, -1)
+
+    while len(tokens) < cap_w:
+        best_u = -1
+        best_priority = -1.0
+        for u in range(len(tokens)):
+            d_u = depths[u]
+            if d_u >= m or u not in parent_q:
+                continue
+            if len(used_slots[u]) >= max_ch or rem_mass[u] <= 1e-9:
+                continue
+            q_u = parent_q[u]
+            # Deterministic expected marginal priority of the next child slot of u
+            # (depends ONLY on u's already-known q_u and already-realized siblings).
+            max_rem_q = 0.0
+            for b in range(k):
+                if b not in used_slots[u]:
+                    qv = float(q_u[b])
+                    if qv > max_rem_q:
+                        max_rem_q = qv
+            if max_rem_q <= 0.0:
+                continue
+            p_est = cal.predict(max_rem_q, d_u + 1)
+            prio = reach_probs[u] * p_est
+            if prio > best_priority:
+                best_priority = prio
+                best_u = u
+
+        if best_u < 0 or best_priority <= 0.0:
+            break
+
+        q_u = parent_q[best_u]
+        cands_u = parent_cands[best_u]
+        avail = [b for b in range(k) if b not in used_slots[best_u] and int(cands_u[b]) not in used_tokens[best_u]]
+        if not avail:
+            rem_mass[best_u] = 0.0
+            continue
+
+        avail_probs = np.array([q_u[b] for b in avail], dtype=np.float64)
+        avail_sum = float(avail_probs.sum())
+        if avail_sum <= 1e-12:
+            rem_mass[best_u] = 0.0
+            continue
+        cond_probs = avail_probs / avail_sum
+
+        if stochastic:
+            pick_offset = int(rng.choice(len(avail), p=cond_probs))
+            chosen_slot = avail[pick_offset]
+            chosen_cond_q = float(cond_probs[pick_offset])
+        else:
+            pick_offset = int(np.argmax(avail_probs))
+            chosen_slot = avail[pick_offset]
+            chosen_cond_q = float(cond_probs[pick_offset])
+
+        base_q = float(q_u[chosen_slot])
+        tok = int(cands_u[chosen_slot])
+        used_slots[best_u].add(chosen_slot)
+        used_tokens[best_u].add(tok)
+        rem_mass[best_u] = max(0.0, rem_mass[best_u] - base_q)
+
+        next_depth = depths[best_u] + 1
+        p_cal = cal.predict(base_q, next_depth)
+        new_idx = len(tokens)
+        tokens.append(tok)
+        parents.append(best_u)
+        depths.append(next_depth)
+        q_conds.append(chosen_cond_q)
+        cal_probs.append(p_cal)
+        is_copy.append(False)
+        cand_indices.append(chosen_slot)
+        reach_probs.append(reach_probs[best_u] * p_cal)
+        _init_parent(new_idx, next_depth, chosen_slot)
+
+    return _preorder_nodes(
+        tokens,
+        parents,
+        depths,
+        q_conds,
+        cal_probs,
+        is_copy,
+        parent_cands,
+        parent_q,
+        stochastic,
+    )
+
+
+def splice_copy_chain(
+    tree: DraftTree,
+    copy_ids: Sequence[int],
+    *,
+    max_width: int = 16,
+    calib: TreeCalib | None = None,
+) -> DraftTree:
+    """Splice a deterministic copy-lane continuation ``copy_ids`` into ``tree``.
+
+    Follows any existing matching prefix starting from root ``0`` and appends remaining
+    copy tokens as deterministic point-mass nodes (``node_is_copy=True``) up to
+    ``max_width``. Never introduces duplicate sibling tokens under the same parent,
+    preserving 100% lossless verification.
+    """
+    copy_seq = [int(t) for t in copy_ids]
+    if not copy_seq:
+        return tree
+    cap_w = max(tree.width, min(int(max_width), 32))
+    cal = calib if calib is not None else TreeCalib()
+
+    tokens = tree.tokens.tolist()
+    parents = tree.parents.tolist()
+    depths = tree.depths.tolist()
+    q_conds = tree.node_q_cond.tolist()
+    cal_probs = tree.node_cal_prob.tolist()
+    is_copy = tree.node_is_copy.tolist()
+    children_map: list[list[int]] = [list(ch) for ch in tree.children_of]
+    parent_cands = {u: arr.copy() for u, arr in tree.parent_candidates.items()}
+    parent_q = {u: arr.copy() for u, arr in tree.parent_q_base.items()}
+
+    cur = 0
+    for step_idx, tok in enumerate(copy_seq):
+        # Reuse existing matching child if already in the tree!
+        existing = None
+        for child in children_map[cur]:
+            if tokens[child] == tok:
+                existing = child
+                break
+        if existing is not None:
+            # Boost estimated reach confidence if diffusion and copy agree.
+            cal_probs[existing] = max(cal_probs[existing], cal.predict(1.0, depths[existing], is_copy=True))
+            cur = existing
+            continue
+        if len(tokens) >= cap_w:
+            break
+        new_idx = len(tokens)
+        d = depths[cur] + 1
+        tokens.append(tok)
+        parents.append(cur)
+        depths.append(d)
+        q_conds.append(1.0)
+        cal_probs.append(cal.predict(1.0, d, is_copy=True))
+        is_copy.append(True)
+        children_map.append([])
+        children_map[cur].append(new_idx)
+        cur = new_idx
+
+    return _preorder_nodes(
+        tokens,
+        parents,
+        depths,
+        q_conds,
+        cal_probs,
+        is_copy,
+        parent_cands,
+        parent_q,
+        tree.is_stochastic,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Context-Aware Adaptive Tree Budget Controller (Zero Regression at 16K-200K!)
+# ---------------------------------------------------------------------------
+
+
+def max_tree_width_for_context(
+    context_len: int,
+    *,
+    max_width: int = 16,
+    nax: bool = True,
+    copy_active: bool = False,
+) -> int:
+    """Smooth, monotonic context-aware ceiling on DFlash2 verify tree width ``W``.
+
+    Solves long-context tree over-verification (where verifying a fixed 16-node tree
+    at >=16K context crosses a second global KV-cache pass across Inkling's 8 global
+    visits and regresses decode throughput).
+
+    - ``0 .. 6K``: up to 16 on NAX (8 non-NAX) — full short-context multi-regime win.
+    - ``8K``: shrinks to 12 (8 non-NAX).
+    - ``16K``: shrinks to 8 (fits inside 1 single 8-row KV-sharing tile!).
+    - ``32K .. 64K``: shrinks smoothly to 6 -> 5.
+    - ``128K .. 200K+``: shrinks to 4 -> 3 (keeping O(1) draft gain without KV thrashing).
+    - When a high-confidence verbatim copy chain is active, permits up to 8 rows at long
+      context (1 single KV-sharing tile) so verbatim recall still accelerates.
+    """
+    env_cap = configured_tree_width_cap()
+    hw_cap = int(max_width) if nax else min(int(max_width), 8)
+    if env_cap is not None:
+        hw_cap = min(hw_cap, env_cap)
+    hw_cap = max(2, min(hw_cap, 32))
+
+    ctx = max(0, int(context_len))
+    if ctx < 6_144:
+        ctx_cap = hw_cap
+    elif ctx < 12_288:
+        ctx_cap = min(hw_cap, 12)
+    elif ctx < 24_576:
+        # 16K regime: stay within 1 single 8-row KV-sharing tile!
+        ctx_cap = min(hw_cap, 8)
+    elif ctx < 49_152:
+        ctx_cap = min(hw_cap, 6)
+    elif ctx < 98_304:
+        ctx_cap = min(hw_cap, 5)
+    elif ctx < 150_000:
+        ctx_cap = min(hw_cap, 4)
+    else:
+        ctx_cap = min(hw_cap, 3)
+
+    if copy_active:
+        # Copy chains have high acceptance; staying inside 1 KV tile (<=8) pays off even at 150K.
+        ctx_cap = max(ctx_cap, min(hw_cap, 8))
+    return max(2, ctx_cap)
+
+
+class AdaptiveTreeBudget:
+    """Principled context-aware throughput maximizer selecting optimal tree width ``W*``.
+
+    Models round time across both short and ultra-long (16K-200K) contexts:
+        ``C(W, L) = c_draft(W>1) + c_base(W) + c_kv_tile * ceil(W / G_kv) * (L/1024)
+                    + c_kv_row * W * (L/1024)``
+    and chooses ``W* = argmax_{1 <= W <= W_cap(L)} E[tokens(T_W)] / C(W, L)`` with a
+    2% tie preference for smaller ``W`` and exponential backoff on high-entropy stalls.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_width: int = 16,
+        nax: bool = True,
+        kv_tile_width: int = 8,
+        draft_cost_ms: float = 2.0,
+        base_verify_ms: Sequence[float] | None = None,
+        kv_tile_ms_per_1k: float = 0.55,
+        kv_row_ms_per_1k: float = 0.08,
+        tie_margin: float = 0.02,
+    ):
+        self.max_width = max(2, min(int(max_width), 32))
+        self.nax = bool(nax)
+        self.kv_tile_width = max(1, int(kv_tile_width))
+        self.draft_cost_ms = float(draft_cost_ms)
+        self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
+        self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
+        self.tie_margin = float(tie_margin)
+        if base_verify_ms is not None:
+            self._base_ms = [float(x) for x in base_verify_ms]
+        else:
+            # Roofline-calibrated Inkling 2 Mini short-context target forward ladder (ms), W=1..32.
+            # On M5 NAX, dense projections amortize up to M=16 in one tensor tile (~0.18 ms/row
+            # incremental MoE/routing), while long-context global KV attention steps sharply past
+            # each 8-row KV-sharing tile (kv_tile_ms_per_1k). Non-NAX Macs step more steeply past 8.
+            ladder = [0.0]
+            for w in range(1, 33):
+                if w == 1:
+                    cost = 16.0 if self.nax else 22.0
+                elif self.nax:
+                    cost = 16.0 + 0.18 * (w - 1) + (0.4 if w > 8 else 0.0) + (2.0 if w > 16 else 0.0)
+                else:
+                    cost = 22.0 + 1.10 * (w - 1) + (6.5 if w > 8 else 0.0) + (10.0 if w > 16 else 0.0)
+                ladder.append(cost)
+            self._base_ms = ladder
+
+        self._stall_period = 1
+        self._stall_cooldown = 0
+        self.choices: list[int] = []
+
+    def round_cost_ms(self, width: int, context_len: int) -> float:
+        """Estimated total round wall time in ms for verify width ``width`` at ``context_len``."""
+        w = max(1, int(width))
+        base = self._base_ms[w] if w < len(self._base_ms) else (
+            self._base_ms[-1] + 2.0 * (w - (len(self._base_ms) - 1))
+        )
+        draft = self.draft_cost_ms if w > 1 else 0.0
+        ctx_k = max(0, int(context_len)) / 1024.0
+        kv_tiles = math.ceil(w / self.kv_tile_width)
+        attn_ms = (kv_tiles * self.kv_tile_ms_per_1k + w * self.kv_row_ms_per_1k) * ctx_k
+        return base + draft + attn_ms
+
+    @staticmethod
+    def expected_tokens(tree: DraftTree, width: int | None = None) -> float:
+        """Exact expected emitted tokens ``1 + sum_{u in T_W} P_reach(u)`` for best-first size ``width``."""
+        w = tree.width if width is None else max(1, min(int(width), tree.width))
+        reach = tree.node_reach_probs()
+        if w == tree.width:
+            return float(1.0 + reach[1:].sum())
+        if w <= 1:
+            return 1.0
+        # Exact best-first connected subtree of size w (matches build_draft_tree(..., max_width=w)!).
+        kept: set[int] = {0}
+        total = 1.0
+        while len(kept) < w:
+            best_u = -1
+            best_r = -1.0
+            for u in range(1, tree.width):
+                if u in kept:
+                    continue
+                if int(tree.parents[u]) in kept and float(reach[u]) > best_r:
+                    best_r = float(reach[u])
+                    best_u = u
+            if best_u < 0 or best_r <= 0.0:
+                break
+            kept.add(best_u)
+            total += best_r
+        return float(total)
+
+    def choose_width(
+        self,
+        tree: DraftTree,
+        context_len: int,
+        *,
+        remaining: int | None = None,
+        copy_active: bool | None = None,
+        allow_plain_fallback: bool = True,
+    ) -> int:
+        """Pick throughput-maximizing tree width ``W*`` in ``[1, min(tree.width, ctx_cap)]``."""
+        if remaining is not None and int(remaining) <= 1:
+            self.choices.append(1)
+            return 1
+
+        has_copy = tree.has_copy_nodes if copy_active is None else bool(copy_active)
+        if allow_plain_fallback and not has_copy and self._stall_cooldown > 0:
+            self._stall_cooldown -= 1
+            self.choices.append(1)
+            return 1
+
+        ctx_cap = max_tree_width_for_context(
+            context_len, max_width=self.max_width, nax=self.nax, copy_active=has_copy
+        )
+        upper = min(tree.width, ctx_cap)
+        if remaining is not None:
+            upper = min(upper, int(remaining))
+        if upper <= 1:
+            self.choices.append(1)
+            return 1
+
+        start_w = 1 if allow_plain_fallback else 2
+        rates: list[tuple[int, float]] = []
+        for w in range(start_w, upper + 1):
+            exp_toks = 1.0 if w == 1 else self.expected_tokens(tree, w)
+            cost = self.round_cost_ms(w, context_len)
+            rates.append((w, exp_toks / max(cost, 1e-6)))
+
+        # Find true global max throughput, then pick smallest width within tie_margin of max.
+        max_rate = max(r for _, r in rates)
+        threshold = max_rate * (1.0 - self.tie_margin)
+        best_w = next(w for w, r in rates if r >= threshold)
+
+        if best_w == 1 and allow_plain_fallback:
+            self._stall_cooldown = self._stall_period
+            self._stall_period = min(self._stall_period * 2, 16)
+        else:
+            self._stall_period = 1
+            self._stall_cooldown = 0
+
+        self.choices.append(best_w)
+        return best_w
+
+
+# ---------------------------------------------------------------------------
+# Target Logit Shaping & 100% Mathematically Lossless Tree Verification
+# ---------------------------------------------------------------------------
+
+
+def shape_target_probs(
+    logits_row: np.ndarray,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+) -> np.ndarray:
+    """Compute exact FP64 target probability vector after temperature, top-k, top-p, and min-p."""
+    row = np.asarray(logits_row, dtype=np.float64).reshape(-1)
+    if row.size == 0:
+        raise ValueError("Empty target logits row")
+    if not np.all(np.isfinite(row)):
+        raise ValueError("Target logits contain non-finite values")
+    temp = float(temperature)
+    if temp <= 0.0:
+        out = np.zeros_like(row, dtype=np.float64)
+        out[int(np.argmax(row))] = 1.0
+        return out
+
+    scaled = row / temp
+    scaled = scaled - np.max(scaled)
+    vocab = scaled.size
+
+    if top_k and 0 < int(top_k) < vocab:
+        k = int(top_k)
+        # Keep top-k entries (ties broken deterministically by lower index).
+        order = np.argsort(-scaled, kind="mergesort")
+        keep = order[:k]
+        sub_logits = scaled[keep]
+        probs_sub = np.exp(sub_logits - np.max(sub_logits))
+        probs_sub /= probs_sub.sum()
+        if 0.0 < float(top_p) < 1.0:
+            cdf = np.cumsum(probs_sub)
+            cut = int(np.searchsorted(cdf, float(top_p), side="left")) + 1
+            cut = max(1, min(cut, len(probs_sub)))
+            keep = keep[:cut]
+            probs_sub = probs_sub[:cut]
+            probs_sub /= probs_sub.sum()
+        if float(min_p) > 0.0:
+            thresh = float(min_p) * float(probs_sub.max())
+            mkeep = probs_sub >= thresh
+            if np.any(mkeep):
+                keep = keep[mkeep]
+                probs_sub = probs_sub[mkeep]
+                probs_sub /= probs_sub.sum()
+        out = np.zeros(vocab, dtype=np.float64)
+        out[keep] = probs_sub
+        return out
+
+    probs = np.exp(scaled)
+    probs /= probs.sum()
+
+    if 0.0 < float(top_p) < 1.0:
+        order = np.argsort(-probs, kind="mergesort")
+        sorted_p = probs[order]
+        cdf = np.cumsum(sorted_p)
+        cut = int(np.searchsorted(cdf, float(top_p), side="left")) + 1
+        cut = max(1, min(cut, vocab))
+        keep = order[:cut]
+        kept_p = sorted_p[:cut]
+        kept_p = kept_p / kept_p.sum()
+        out = np.zeros(vocab, dtype=np.float64)
+        out[keep] = kept_p
+        probs = out
+
+    if float(min_p) > 0.0:
+        thresh = float(min_p) * float(probs.max())
+        mkeep = probs >= thresh
+        if np.any(mkeep):
+            probs = np.where(mkeep, probs, 0.0)
+            probs /= probs.sum()
+
+    return probs
+
+
+@dataclass(frozen=True)
+class TreeVerificationResult:
+    """Outcome of verifying a draft tree against target logits."""
+
+    accepted_count: int
+    path_rows: list[int]
+    emitted_tokens: list[int]
+    stopped: bool
+    kept_rows: int
+    node_outcomes: list[tuple[int, int, float, bool, bool]] = field(default_factory=list)
+    # Each node_outcome is (node_idx, depth, q_prob, accepted, is_copy) for TreeCalib.
+
+
+def _apply_stop_and_budget(
+    path_rows: list[int],
+    emitted: list[int],
+    *,
+    stop_token_ids: Iterable[int] = (),
+    remaining: int | None = None,
+) -> tuple[list[int], list[int], bool, int]:
+    """Truncate emitted tokens and committed path rows cleanly at stop token or budget."""
+    stops = set(int(s) for s in stop_token_ids)
+    max_emit = len(emitted) if remaining is None else max(0, min(len(emitted), int(remaining)))
+    out_tokens: list[int] = []
+    stopped = False
+    for tok in emitted[:max_emit]:
+        out_tokens.append(int(tok))
+        if int(tok) in stops:
+            stopped = True
+            break
+    # Emitted token i (0 <= i < len(out_tokens)) was produced by verifying path_rows[i].
+    # If emitted[i] was an accepted draft token, path_rows[i+1] was verified for it, so if we
+    # stop/truncate at index i (making len(out_tokens) = L), we keep at most min(len(path_rows), L)
+    # rows if the last token was a stop/bonus, or L rows when committing the anchor + L-1 accepted drafts.
+    # Specifically:
+    #   - Every accepted draft token corresponds to an edge path_rows[k] -> path_rows[k+1].
+    #   - When the final emitted token is the bonus/correction token (never verified as a row),
+    #     accepted_count = len(out_tokens) - 1, and kept_rows = accepted_count + 1 = len(out_tokens).
+    #   - When truncated early on a stop token or budget cap at the j-th accepted draft token
+    #     (1-indexed, j = len(out_tokens)), the anchor + j - 1 prior accepted drafts were already
+    #     verified (or j rows including the stopping row if caller continues). Keeping
+    #     min(len(path_rows), max(1, len(out_tokens))) rows guarantees kept_rows >= 1 and never
+    #     commits unemitted future tree nodes.
+    kept_rows = min(len(path_rows), max(1, len(out_tokens)))
+    return path_rows[:kept_rows], out_tokens, stopped, max(0, kept_rows - 1)
+
+
+def verify_tree_greedy(
+    tree: DraftTree,
+    target_logits: np.ndarray | mx.array,
+    *,
+    stop_token_ids: Iterable[int] = (),
+    remaining: int | None = None,
+) -> TreeVerificationResult:
+    """Exact greedy tree verification: argmax at each visited node + exact stop/budget cutoff."""
+    logits = np.asarray(
+        target_logits.astype(mx.float32) if isinstance(target_logits, mx.array) else target_logits,
+        dtype=np.float64,
+    )
+    if logits.ndim != 2 or logits.shape[0] < tree.width:
+        raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits.shape}")
+    if not np.all(np.isfinite(logits[: tree.width])):
+        raise ValueError("Target logits contain non-finite values")
+
+    cur = 0
+    path_rows = [0]
+    emitted: list[int] = []
+    outcomes: list[tuple[int, int, float, bool, bool]] = []
+
+    while True:
+        target_tok = int(np.argmax(logits[cur]))
+        emitted.append(target_tok)
+        matched_child = None
+        for child in tree.children_of[cur]:
+            if int(tree.tokens[child]) == target_tok:
+                matched_child = child
+                outcomes.append(
+                    (
+                        child,
+                        int(tree.depths[child]),
+                        float(tree.node_q_cond[child]),
+                        True,
+                        bool(tree.node_is_copy[child]),
+                    )
+                )
+                break
+            else:
+                outcomes.append(
+                    (
+                        child,
+                        int(tree.depths[child]),
+                        float(tree.node_q_cond[child]),
+                        False,
+                        bool(tree.node_is_copy[child]),
+                    )
+                )
+        if matched_child is None:
+            break
+        cur = matched_child
+        path_rows.append(cur)
+
+    kept_path, final_tokens, stopped, acc_count = _apply_stop_and_budget(
+        path_rows, emitted, stop_token_ids=stop_token_ids, remaining=remaining
+    )
+    return TreeVerificationResult(
+        accepted_count=acc_count,
+        path_rows=kept_path,
+        emitted_tokens=final_tokens,
+        stopped=stopped,
+        kept_rows=len(kept_path),
+        node_outcomes=outcomes,
+    )
+
+
+def _sample_categorical(probs: np.ndarray, rng: np.random.Generator) -> int:
+    total = float(probs.sum())
+    if total <= 0.0 or not math.isfinite(total):
+        raise ValueError("Cannot sample from degenerate probability vector")
+    cdf = np.cumsum(probs)
+    u = float(rng.random()) * float(cdf[-1])
+    idx = int(np.searchsorted(cdf, u, side="right"))
+    return min(idx, probs.size - 1)
+
+
+def verify_tree_sampled(
+    tree: DraftTree,
+    target_logits: np.ndarray | mx.array,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    stop_token_ids: Iterable[int] = (),
+    remaining: int | None = None,
+    rng: np.random.Generator | None = None,
+    seed: int | None = None,
+) -> TreeVerificationResult:
+    """100% mathematically lossless multi-child tree rejection sampling without replacement.
+
+    Uses exact sparse-support residual updates ``p_rem <- max(p_rem - q_i, 0) / Z_i``
+    which are algebraically identical to full-vocabulary residual updates while running
+    in O(K) per sibling check.
+    """
+    if float(temperature) <= 0.0:
+        return verify_tree_greedy(
+            tree, target_logits, stop_token_ids=stop_token_ids, remaining=remaining
+        )
+    if rng is None:
+        rng = np.random.default_rng(seed)
+
+    logits = np.asarray(
+        target_logits.astype(mx.float32) if isinstance(target_logits, mx.array) else target_logits,
+        dtype=np.float64,
+    )
+    if logits.ndim != 2 or logits.shape[0] < tree.width:
+        raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits.shape}")
+    vocab = int(logits.shape[1])
+
+    cur = 0
+    path_rows = [0]
+    emitted: list[int] = []
+    outcomes: list[tuple[int, int, float, bool, bool]] = []
+
+    while True:
+        p_full = shape_target_probs(
+            logits[cur],
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+        )
+        children = tree.children_of[cur]
+        if not children:
+            emitted.append(_sample_categorical(p_full, rng))
+            break
+
+        # Build the compact active support S_u = union of candidate support + child tokens.
+        support_list: list[int] = []
+        support_index: dict[int, int] = {}
+        has_stochastic_q = cur in tree.parent_candidates and cur in tree.parent_q_base
+        if has_stochastic_q:
+            cands_u = tree.parent_candidates[cur]
+            q_base_u = np.asarray(tree.parent_q_base[cur], dtype=np.float64)
+            for tok in cands_u:
+                t = int(tok)
+                if 0 <= t < vocab and t not in support_index:
+                    support_index[t] = len(support_list)
+                    support_list.append(t)
+        else:
+            cands_u = np.empty(0, dtype=np.int32)
+            q_base_u = np.empty(0, dtype=np.float64)
+
+        for c in children:
+            t = int(tree.tokens[c])
+            if 0 <= t < vocab and t not in support_index:
+                support_index[t] = len(support_list)
+                support_list.append(t)
+
+        support_arr = np.array(support_list, dtype=np.int32)
+        p_rem_in = p_full[support_arr].copy()
+        out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
+
+        # Base draft probabilities aligned to support_arr (for stochastic children).
+        q_base_aligned = np.zeros(len(support_list), dtype=np.float64)
+        if has_stochastic_q:
+            for tok, qv in zip(cands_u, q_base_u):
+                idx = support_index.get(int(tok))
+                if idx is not None:
+                    q_base_aligned[idx] += float(qv)
+            qb_sum = float(q_base_aligned.sum())
+            if qb_sum > 0.0:
+                q_base_aligned /= qb_sum
+
+        accepted_child = None
+        used_stochastic_slots: set[int] = set()
+
+        for c in children:
+            tok = int(tree.tokens[c])
+            tok_slot = support_index[tok]
+            is_copy_node = bool(tree.node_is_copy[c])
+
+            if is_copy_node or not has_stochastic_q or not tree.is_stochastic:
+                # Deterministic / copy-lane child: exact point-mass proposal q_i = delta_tok.
+                q_vec = np.zeros(len(support_list), dtype=np.float64)
+                q_vec[tok_slot] = 1.0
+                q_tok = 1.0
+            else:
+                # Stochastic child drawn without replacement from q_base_aligned minus prior siblings.
+                q_vec = q_base_aligned.copy()
+                for prev_slot in used_stochastic_slots:
+                    q_vec[prev_slot] = 0.0
+                q_sum = float(q_vec.sum())
+                if q_sum <= 1e-15:
+                    # Fallback to point mass if base support exhausted.
+                    q_vec[:] = 0.0
+                    q_vec[tok_slot] = 1.0
+                    q_tok = 1.0
+                else:
+                    q_vec /= q_sum
+                    q_tok = float(q_vec[tok_slot])
+                used_stochastic_slots.add(tok_slot)
+
+            p_tok = float(p_rem_in[tok_slot])
+            alpha = 1.0 if (q_tok <= 0.0 and p_tok > 0.0) else (0.0 if q_tok <= 0.0 else min(1.0, p_tok / q_tok))
+            u_draw = float(rng.random())
+
+            if u_draw < alpha:
+                accepted_child = c
+                outcomes.append(
+                    (c, int(tree.depths[c]), float(q_tok), True, is_copy_node)
+                )
+                break
+
+            outcomes.append((c, int(tree.depths[c]), float(q_tok), False, is_copy_node))
+            # Exact residual update: r = max(p_rem - q_i, 0), Z = out_mass + sum(r_in).
+            r_in = np.maximum(p_rem_in - q_vec, 0.0)
+            z_total = out_mass + float(r_in.sum())
+            if z_total > 1e-15:
+                p_rem_in = r_in / z_total
+                out_mass = out_mass / z_total
+            # Else p_rem == q_i up to machine eps (alpha == 1 a.s.); keep p_rem_in unchanged.
+
+        if accepted_child is not None:
+            emitted.append(int(tree.tokens[accepted_child]))
+            cur = accepted_child
+            path_rows.append(cur)
+        else:
+            # All children rejected: draw exact bonus/correction token from p_rem.
+            in_total = float(p_rem_in.sum())
+            total = in_total + out_mass
+            if total <= 1e-15:
+                bonus = _sample_categorical(p_full, rng)
+            else:
+                pick_out = float(rng.random()) * total >= in_total
+                if pick_out and out_mass > 0.0:
+                    p_out = p_full.copy()
+                    p_out[support_arr] = 0.0
+                    if float(p_out.sum()) > 1e-15:
+                        bonus = _sample_categorical(p_out, rng)
+                    else:
+                        bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+                else:
+                    bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+            emitted.append(bonus)
+            break
+
+    kept_path, final_tokens, stopped, acc_count = _apply_stop_and_budget(
+        path_rows, emitted, stop_token_ids=stop_token_ids, remaining=remaining
+    )
+    return TreeVerificationResult(
+        accepted_count=acc_count,
+        path_rows=kept_path,
+        emitted_tokens=final_tokens,
+        stopped=stopped,
+        kept_rows=len(kept_path),
+        node_outcomes=outcomes,
+    )
+
+
+def verify_tree(
+    tree: DraftTree,
+    target_logits: np.ndarray | mx.array,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    stop_token_ids: Iterable[int] = (),
+    remaining: int | None = None,
+    rng: np.random.Generator | None = None,
+    seed: int | None = None,
+) -> TreeVerificationResult:
+    """Unified lossless tree verification entrypoint (greedy or multi-child sampled)."""
+    if float(temperature) <= 0.0:
+        return verify_tree_greedy(
+            tree,
+            target_logits,
+            stop_token_ids=stop_token_ids,
+            remaining=remaining,
+        )
+    return verify_tree_sampled(
+        tree,
+        target_logits,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        min_p=min_p,
+        stop_token_ids=stop_token_ids,
+        remaining=remaining,
+        rng=rng,
+        seed=seed,
+    )
+
+
+def verify_multi_child_batch_np(
+    p_target: np.ndarray,
+    q_base: np.ndarray,
+    num_children: int,
+    num_trials: int,
+    *,
+    copy_token: int | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[np.ndarray, float]:
+    """Vectorized exact multi-child rejection sampling without replacement over ``num_trials``.
+
+    Implements the EXACT same mathematical algorithm as ``verify_tree_sampled`` for one
+    branching parent node across ``num_trials`` independent draws so statistical proofs
+    with 100,000+ Monte Carlo trials run in milliseconds on CPU.
+
+    Returns ``(emitted_tokens [num_trials], acceptance_rate)``.
+    """
+    if rng is None:
+        rng = np.random.default_rng(0)
+    p = np.asarray(p_target, dtype=np.float64).reshape(-1)
+    q0 = np.asarray(q_base, dtype=np.float64).reshape(-1)
+    vocab = p.size
+    n = int(num_trials)
+    c_stoch = int(num_children)
+
+    # Draw c_stoch children without replacement via Gumbel-top-C (exact Plackett-Luce law!).
+    # Note: for q0[j] == 0, log(q0[j]) = -inf so zero-prob tokens are never drawn.
+    with np.errstate(divide="ignore"):
+        log_q0 = np.log(q0)
+    u_g = rng.uniform(1e-15, 1.0 - 1e-15, size=(n, vocab))
+    gumbels = -np.log(-np.log(u_g))
+    keys = log_q0[None, :] + gumbels
+    # Top c_stoch indices in exact descending Gumbel-key order.
+    if c_stoch > 0:
+        part = np.argpartition(-keys, kth=c_stoch - 1, axis=1)[:, :c_stoch]
+        part_vals = np.take_along_axis(keys, part, axis=1)
+        order = np.argsort(-part_vals, axis=1)
+        children = np.take_along_axis(part, order, axis=1)  # [n, c_stoch]
+    else:
+        children = np.empty((n, 0), dtype=np.int64)
+
+    p_rem = np.broadcast_to(p[None, :], (n, vocab)).copy()
+    q_cur_unnorm = np.broadcast_to(q0[None, :], (n, vocab)).copy()
+    alive = np.ones(n, dtype=bool)
+    out = np.full(n, -1, dtype=np.int64)
+    accepted_any = np.zeros(n, dtype=bool)
+    row_idx = np.arange(n)
+
+    for i in range(c_stoch):
+        if not np.any(alive):
+            break
+        xi = children[:, i]
+        q_sum = q_cur_unnorm.sum(axis=1, keepdims=True)
+        valid_q = q_sum[:, 0] > 1e-15
+        q_i = np.where(valid_q[:, None], q_cur_unnorm / np.maximum(q_sum, 1e-30), 0.0)
+        q_xi = q_i[row_idx, xi]
+        p_xi = p_rem[row_idx, xi]
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            alpha = np.where(q_xi > 0.0, np.minimum(1.0, p_xi / q_xi), np.where(p_xi > 0.0, 1.0, 0.0))
+        u_acc = rng.random(n)
+        acc = alive & valid_q & (u_acc < alpha)
+        out[acc] = xi[acc]
+        accepted_any |= acc
+        alive &= ~acc
+
+        # Update residual p_rem <- max(p_rem - q_i, 0) / Z for remaining alive trials.
+        if np.any(alive):
+            r = np.maximum(p_rem[alive] - q_i[alive], 0.0)
+            z = r.sum(axis=1, keepdims=True)
+            good_z = z[:, 0] > 1e-15
+            new_p = np.where(good_z[:, None], r / np.maximum(z, 1e-30), p_rem[alive])
+            p_rem[alive] = new_p
+            # Mask xi out of q_cur_unnorm for next without-replacement sibling.
+            q_cur_unnorm[row_idx, xi] = 0.0
+
+    # Optional deterministic copy-lane child (spliced only if not already tried as a sibling).
+    if copy_token is not None and np.any(alive):
+        ct = int(copy_token)
+        already_tried = np.any(children == ct, axis=1) if c_stoch > 0 else np.zeros(n, dtype=bool)
+        try_copy = alive & ~already_tried
+        if np.any(try_copy):
+            alpha_c = np.minimum(1.0, p_rem[:, ct])
+            acc_c = try_copy & (rng.random(n) < alpha_c)
+            out[acc_c] = ct
+            accepted_any |= acc_c
+            alive &= ~acc_c
+            rej_c = try_copy & ~acc_c
+            if np.any(rej_c):
+                r = p_rem[rej_c].copy()
+                r[:, ct] = 0.0
+                z = r.sum(axis=1, keepdims=True)
+                good_z = z[:, 0] > 1e-15
+                p_rem[rej_c] = np.where(good_z[:, None], r / np.maximum(z, 1e-30), p_rem[rej_c])
+
+    # Remaining alive trials draw their bonus/correction token from p_rem.
+    if np.any(alive):
+        rem_idx = np.flatnonzero(alive)
+        cdf = np.cumsum(p_rem[rem_idx], axis=1)
+        u_bon = rng.random(rem_idx.size) * cdf[:, -1]
+        # Vectorized searchsorted along each row:
+        draws = (cdf < u_bon[:, None]).sum(axis=1)
+        draws = np.minimum(draws, vocab - 1)
+        out[rem_idx] = draws
+
+    return out, float(accepted_any.mean())
+
+
+__all__ = [
+    "AdaptiveTreeBudget",
+    "CandidateLattice",
+    "DraftTree",
+    "TreeCalib",
+    "TreeVerificationResult",
+    "build_draft_tree",
+    "max_tree_width_for_context",
+    "shape_target_probs",
+    "splice_copy_chain",
+    "verify_multi_child_batch_np",
+    "verify_tree",
+    "verify_tree_greedy",
+    "verify_tree_sampled",
+]

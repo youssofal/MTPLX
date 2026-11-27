@@ -1,0 +1,982 @@
+"""DFlash2 draft model, Q8 g64 draft-only quantization, and O(1) 2048-window ContextKv ring."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from ..draft import draft_head_group_size, quantize_draft_head
+from ..precision import AffineWeight
+from .config import DFlash2Config, dflash2_quant_bits
+from .kernels import grouped_dynamic_conv, selector_edge_scores, topk_logits_sharded
+
+
+class DraftLinear(nn.Module):
+    """Linear projection for draft layers only (dense or load-time affine Q8 g64).
+
+    Never mutates target weights; only sidecar draft projections are quantized.
+    """
+
+    def __init__(self, weight: mx.array | AffineWeight):
+        super().__init__()
+        self.affine = weight if isinstance(weight, AffineWeight) else None
+        self.weight = None if self.affine is not None else weight
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.affine is not None
+
+    @property
+    def bits(self) -> int | None:
+        return None if self.affine is None else int(self.affine.bits)
+
+    @property
+    def group_size(self) -> int | None:
+        return None if self.affine is None else int(self.affine.group_size)
+
+    @property
+    def nbytes(self) -> int:
+        if self.affine is not None:
+            return int(
+                self.affine.codes.nbytes
+                + self.affine.scales.nbytes
+                + self.affine.biases.nbytes
+            )
+        return int(self.weight.nbytes)
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: mx.array | AffineWeight,
+        *,
+        bits: int | None = 8,
+        group_size: int = 64,
+    ) -> DraftLinear:
+        if isinstance(weight, AffineWeight):
+            return cls(weight)
+        if (
+            bits is not None
+            and int(bits) > 0
+            and isinstance(weight, mx.array)
+            and weight.ndim == 2
+            and weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            in_features = int(weight.shape[1])
+            gs = draft_head_group_size(in_features, preferred=group_size)
+            if gs is not None:
+                src = weight if weight.dtype in (mx.bfloat16, mx.float16) else weight.astype(mx.bfloat16)
+                codes, scales, biases = mx.quantize(src, group_size=gs, bits=int(bits))
+                packed = AffineWeight(codes, scales, biases, bits=int(bits), group_size=gs)
+                return cls(packed)
+        return cls(weight)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if self.affine is not None:
+            return self.affine.product(x)
+        return x @ self.weight.T
+
+
+@dataclass
+class _RingUndoRecord:
+    """Bounded rollback record capturing overwritten slots from one append."""
+
+    prev_logical_len: int
+    prev_stored: int
+    prev_write_idx: int
+    appended: int
+    # Per layer: list of (start_slot, saved_k, saved_v) covering overwritten physical slices.
+    overwritten: list[list[tuple[int, mx.array, mx.array]]]
+
+
+class ContextKv:
+    """Fixed-window sliding KV ring across all DFlash2 draft layers.
+
+    Guarantees strict **O(1) bounded memory** at arbitrary logical positions (e.g., 200K+
+    tokens): physical buffers never exceed ``capacity = window`` rows per layer, while
+    maintaining exact logical positions and exact bounded rollback across wrap boundaries.
+    """
+
+    def __init__(
+        self,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        window: int = 2048,
+        *,
+        dtype: mx.Dtype = mx.bfloat16,
+        max_undo_records: int = 8,
+    ):
+        if window < 2:
+            raise ValueError(f"ContextKv window must be >= 2, got {window}")
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.window = int(window)
+        self.capacity = int(window)
+        self.dtype = dtype
+
+        self._keys: list[mx.array | None] = [None] * self.num_layers
+        self._values: list[mx.array | None] = [None] * self.num_layers
+        self.logical_len: int = 0
+        self.stored: int = 0
+        self.write_idx: int = 0
+        self._undo: deque[_RingUndoRecord] = deque(maxlen=max(1, int(max_undo_records)))
+
+    @property
+    def base_pos(self) -> int:
+        """Absolute logical position of the oldest token currently held in the ring."""
+        return self.logical_len - self.stored
+
+    @property
+    def nbytes(self) -> int:
+        """Total live KV buffer bytes (excluding tiny bounded undo snapshots)."""
+        total = 0
+        for k, v in zip(self._keys, self._values):
+            if k is not None:
+                total += int(k.nbytes)
+            if v is not None:
+                total += int(v.nbytes)
+        return total
+
+    @property
+    def undo_nbytes(self) -> int:
+        total = 0
+        for rec in self._undo:
+            for layer_slices in rec.overwritten:
+                for _, sk, sv in layer_slices:
+                    total += int(sk.nbytes + sv.nbytes)
+        return total
+
+    def _ensure_layer_buffers(self, layer_idx: int, dtype: mx.Dtype) -> None:
+        if self._keys[layer_idx] is None:
+            shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
+            self._keys[layer_idx] = mx.zeros(shape, dtype=dtype)
+            self._values[layer_idx] = mx.zeros(shape, dtype=dtype)
+            self.dtype = dtype
+
+    def append(
+        self,
+        layer_kvs: list[tuple[mx.array, mx.array]],
+        *,
+        record_undo: bool = True,
+        skipped_prefix: int = 0,
+    ) -> None:
+        """Append ``n`` committed tokens' ``(k, v)`` across all layers in O(n) space/time."""
+        if len(layer_kvs) != self.num_layers:
+            raise ValueError(
+                f"Expected {self.num_layers} layer KV pairs, got {len(layer_kvs)}"
+            )
+        n = int(layer_kvs[0][0].shape[2])
+        skip = max(0, int(skipped_prefix))
+        if n <= 0 and skip <= 0:
+            return
+        for li, (k, v) in enumerate(layer_kvs):
+            if k.shape != v.shape or k.ndim != 4 or int(k.shape[2]) != n:
+                raise ValueError(f"Mismatched KV shapes at layer {li}: {k.shape} vs {v.shape}")
+
+        cap = self.capacity
+        prev_logical = self.logical_len
+        prev_stored = self.stored
+        prev_write = self.write_idx
+        overwritten: list[list[tuple[int, mx.array, mx.array]]] = []
+
+        if n >= cap or skip > 0:
+            # Only the newest ``cap`` tokens survive inside the window.
+            take = min(n, cap)
+            for li, (k, v) in enumerate(layer_kvs):
+                self._ensure_layer_buffers(li, k.dtype)
+                if record_undo and prev_stored > 0:
+                    overwritten.append(
+                        [(0, mx.array(self._keys[li]), mx.array(self._values[li]))]
+                    )
+                else:
+                    overwritten.append([])
+                if take == cap:
+                    self._keys[li] = mx.contiguous(k[:, :, -cap:, :])
+                    self._values[li] = mx.contiguous(v[:, :, -cap:, :])
+                else:
+                    kb = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=k.dtype)
+                    vb = mx.zeros((1, self.num_kv_heads, cap, self.head_dim), dtype=v.dtype)
+                    kb[:, :, :take, :] = k[:, :, -take:, :]
+                    vb[:, :, :take, :] = v[:, :, -take:, :]
+                    self._keys[li] = kb
+                    self._values[li] = vb
+            self.logical_len = prev_logical + skip + n
+            self.stored = take
+            self.write_idx = take % cap
+        else:
+            first_len = min(n, cap - prev_write)
+            second_len = n - first_len
+            for li, (k, v) in enumerate(layer_kvs):
+                self._ensure_layer_buffers(li, k.dtype)
+                kb = self._keys[li]
+                vb = self._values[li]
+                saved: list[tuple[int, mx.array, mx.array]] = []
+                if record_undo and prev_stored > 0:
+                    s1_end = prev_write + first_len
+                    saved.append(
+                        (
+                            prev_write,
+                            mx.array(kb[:, :, prev_write:s1_end, :]),
+                            mx.array(vb[:, :, prev_write:s1_end, :]),
+                        )
+                    )
+                    if second_len > 0:
+                        saved.append(
+                            (
+                                0,
+                                mx.array(kb[:, :, :second_len, :]),
+                                mx.array(vb[:, :, :second_len, :]),
+                            )
+                        )
+                overwritten.append(saved)
+
+                kb[:, :, prev_write : prev_write + first_len, :] = k[:, :, :first_len, :]
+                vb[:, :, prev_write : prev_write + first_len, :] = v[:, :, :first_len, :]
+                if second_len > 0:
+                    kb[:, :, :second_len, :] = k[:, :, first_len:, :]
+                    vb[:, :, :second_len, :] = v[:, :, first_len:, :]
+                self._keys[li] = kb
+                self._values[li] = vb
+
+            self.logical_len = prev_logical + n
+            self.stored = min(cap, prev_stored + n)
+            self.write_idx = (prev_write + n) % cap
+
+        if record_undo:
+            self._undo.append(
+                _RingUndoRecord(
+                    prev_logical_len=prev_logical,
+                    prev_stored=prev_stored,
+                    prev_write_idx=prev_write,
+                    appended=skip + n,
+                    overwritten=overwritten,
+                )
+            )
+
+    def rollback(self, target_logical_len: int) -> None:
+        """Roll back the ring to ``target_logical_len``, restoring overwritten slots bit-for-bit."""
+        target = int(target_logical_len)
+        if target < 0 or target > self.logical_len:
+            raise ValueError(
+                f"Cannot roll back ContextKv from {self.logical_len} to {target}"
+            )
+        if target == self.logical_len:
+            return
+        if target == 0:
+            self.reset()
+            return
+
+        # Rewind exact undo records where available (handles wrap-around past 200K exactly).
+        while self.logical_len > target:
+            if not self._undo:
+                delta = self.logical_len - target
+                if self.logical_len <= self.capacity and delta <= self.stored:
+                    # Ring has never wrapped: simple cursor rewind is exact.
+                    self.logical_len = target
+                    self.stored = target
+                    self.write_idx = target % self.capacity
+                    return
+                raise ValueError(
+                    f"Rollback from {self.logical_len} to {target} exceeds bounded undo history"
+                )
+            rec = self._undo.pop()
+            if rec.prev_logical_len < target:
+                # Partial rollback inside the most recent append: restore all slots overwritten
+                # by rec, write back only the kept prefix [0 .. keep_from_rec), and push a
+                # trimmed undo record for that kept prefix so any further rollback stays bit-exact!
+                keep_from_rec = target - rec.prev_logical_len
+                cap = self.capacity
+                p0 = rec.prev_write_idx
+                f1 = min(keep_from_rec, cap - p0)
+                f2 = keep_from_rec - f1
+                trimmed_overwritten: list[list[tuple[int, mx.array, mx.array]]] = []
+                for li in range(self.num_layers):
+                    kb = self._keys[li]
+                    vb = self._values[li]
+                    k_keep: list[tuple[int, mx.array, mx.array]] = [
+                        (p0, mx.array(kb[:, :, p0 : p0 + f1, :]), mx.array(vb[:, :, p0 : p0 + f1, :]))
+                    ]
+                    if f2 > 0:
+                        k_keep.append((0, mx.array(kb[:, :, :f2, :]), mx.array(vb[:, :, :f2, :])))
+                    # Restore pre-rec slots completely.
+                    for start, sk, sv in rec.overwritten[li]:
+                        end = start + int(sk.shape[2])
+                        kb[:, :, start:end, :] = sk
+                        vb[:, :, start:end, :] = sv
+                    # Record exact pre-rec contents for ONLY the kept prefix before re-writing it.
+                    saved_trimmed: list[tuple[int, mx.array, mx.array]] = []
+                    if rec.prev_stored > 0:
+                        saved_trimmed.append(
+                            (p0, mx.array(kb[:, :, p0 : p0 + f1, :]), mx.array(vb[:, :, p0 : p0 + f1, :]))
+                        )
+                        if f2 > 0:
+                            saved_trimmed.append(
+                                (0, mx.array(kb[:, :, :f2, :]), mx.array(vb[:, :, :f2, :]))
+                            )
+                    trimmed_overwritten.append(saved_trimmed)
+                    # Write back only the kept prefix.
+                    for start, sk, sv in k_keep:
+                        end = start + int(sk.shape[2])
+                        kb[:, :, start:end, :] = sk
+                        vb[:, :, start:end, :] = sv
+                    self._keys[li] = kb
+                    self._values[li] = vb
+                self.logical_len = target
+                self.stored = min(cap, rec.prev_stored + keep_from_rec)
+                self.write_idx = (rec.prev_write_idx + keep_from_rec) % cap
+                self._undo.append(
+                    _RingUndoRecord(
+                        prev_logical_len=rec.prev_logical_len,
+                        prev_stored=rec.prev_stored,
+                        prev_write_idx=rec.prev_write_idx,
+                        appended=keep_from_rec,
+                        overwritten=trimmed_overwritten,
+                    )
+                )
+                return
+
+            for li in range(self.num_layers):
+                kb = self._keys[li]
+                vb = self._values[li]
+                if kb is None:
+                    continue
+                for start, sk, sv in rec.overwritten[li]:
+                    end = start + int(sk.shape[2])
+                    kb[:, :, start:end, :] = sk
+                    vb[:, :, start:end, :] = sv
+                self._keys[li] = kb
+                self._values[li] = vb
+            self.logical_len = rec.prev_logical_len
+            self.stored = rec.prev_stored
+            self.write_idx = rec.prev_write_idx
+
+    def ordered_kv(
+        self,
+        layer_idx: int,
+        *,
+        max_tokens: int | None = None,
+    ) -> tuple[mx.array, mx.array, int]:
+        """Return chronological ``(k, v, base_pos)`` for ``layer_idx`` with at most ``max_tokens`` rows."""
+        if self.stored == 0 or self._keys[layer_idx] is None:
+            empty = mx.zeros((1, self.num_kv_heads, 0, self.head_dim), dtype=self.dtype)
+            return empty, empty, self.logical_len
+
+        kb = self._keys[layer_idx]
+        vb = self._values[layer_idx]
+        cap = self.capacity
+        if self.stored < cap:
+            k_ord = kb[:, :, : self.stored, :]
+            v_ord = vb[:, :, : self.stored, :]
+        elif self.write_idx == 0:
+            k_ord = kb
+            v_ord = vb
+        else:
+            k_ord = mx.concatenate([kb[:, :, self.write_idx :, :], kb[:, :, : self.write_idx, :]], axis=2)
+            v_ord = mx.concatenate([vb[:, :, self.write_idx :, :], vb[:, :, : self.write_idx, :]], axis=2)
+
+        base = self.base_pos
+        if max_tokens is not None and int(max_tokens) < self.stored:
+            take = max(0, int(max_tokens))
+            skip = self.stored - take
+            k_ord = k_ord[:, :, skip:, :]
+            v_ord = v_ord[:, :, skip:, :]
+            base += skip
+        return k_ord, v_ord, base
+
+    def reset(self) -> None:
+        self._keys = [None] * self.num_layers
+        self._values = [None] * self.num_layers
+        self.logical_len = 0
+        self.stored = 0
+        self.write_idx = 0
+        self._undo.clear()
+
+    def eval_state(self) -> None:
+        arrays = [arr for pair in zip(self._keys, self._values) for arr in pair if arr is not None]
+        if arrays:
+            mx.eval(*arrays)
+
+
+class GroupedDynamicCausalConv(nn.Module):
+    """DFlash2 two-half grouped dynamic causal convolution (prepare + finish)."""
+
+    def __init__(
+        self,
+        base_kernel: mx.array,
+        kernel_projection: DraftLinear,
+        *,
+        kernel_size: int,
+        group_size: int,
+    ):
+        super().__init__()
+        self.base_kernel = base_kernel  # [2, ksize, H]
+        self.kernel_projection = kernel_projection  # [2 * ksize * groups, H]
+        self.kernel_size = int(kernel_size)
+        self.group_size = int(group_size)
+
+    def prepare(
+        self,
+        normed: mx.array,
+        *,
+        use_metal: bool = True,
+    ) -> tuple[mx.array, mx.array]:
+        bsz, seq_len, hidden = normed.shape
+        groups = hidden // self.group_size
+        dyn_all = self.kernel_projection(normed).reshape(
+            bsz, seq_len, 2, self.kernel_size, groups
+        )
+        prep_dyn = dyn_all[:, :, 0, :, :]
+        finish_dyn = dyn_all[:, :, 1, :, :]
+        out = grouped_dynamic_conv(
+            normed, prep_dyn, self.base_kernel[0], self.group_size, use_metal=use_metal
+        )
+        return out, finish_dyn
+
+    def finish(
+        self,
+        sublayer_out: mx.array,
+        finish_dyn: mx.array,
+        *,
+        use_metal: bool = True,
+    ) -> mx.array:
+        return grouped_dynamic_conv(
+            sublayer_out, finish_dyn, self.base_kernel[1], self.group_size, use_metal=use_metal
+        )
+
+
+def _build_block_mask(
+    layer_type: str,
+    ctx_base_pos: int,
+    ctx_len: int,
+    anchor_pos: int,
+    q_len: int,
+    window: int,
+    dtype: mx.Dtype,
+) -> mx.array | None:
+    """Bidirectional sliding-window mask over ``[ctx_keys, block_keys]``, or ``None`` if unmasked."""
+    if layer_type != "sliding_attention" or window <= 0 or ctx_len == 0:
+        return None
+    if anchor_pos + q_len - 1 - ctx_base_pos < window:
+        return None
+    ctx_pos = mx.arange(ctx_base_pos, ctx_base_pos + ctx_len, dtype=mx.int32)
+    blk_pos = mx.arange(anchor_pos, anchor_pos + q_len, dtype=mx.int32)
+    k_pos = mx.concatenate([ctx_pos, blk_pos], axis=0)[None, :]  # [1, kv_len]
+    q_pos = blk_pos[:, None]  # [q_len, 1]
+    allowed = mx.abs(q_pos - k_pos) < window
+    zero = mx.array(0.0, dtype=dtype)
+    ninf = mx.array(-float("inf"), dtype=dtype)
+    return mx.where(allowed, zero, ninf)[None, None, :, :]
+
+
+class DFlash2Layer(nn.Module):
+    """One sliding-attention transformer block with grouped dynamic convs."""
+
+    def __init__(
+        self,
+        weights: dict[str, mx.array],
+        cfg: DFlash2Config,
+        layer_idx: int,
+        *,
+        quant_bits: int | None = 8,
+        quant_group_size: int = 64,
+    ):
+        super().__init__()
+        self.cfg = cfg
+        self.layer_idx = int(layer_idx)
+        self.layer_type = cfg.layer_types[layer_idx]
+        self.n_heads = cfg.num_attention_heads
+        self.n_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.eps = cfg.rms_norm_eps
+        self.rope_theta = cfg.rope_theta
+        self.window = cfg.sliding_window if self.layer_type == "sliding_attention" else 0
+
+        self.input_norm = weights.pop("input_layernorm.weight")
+        self.post_attn_norm = weights.pop("post_attention_layernorm.weight")
+        self.q_norm = weights.pop("self_attn.q_norm.weight")
+        self.k_norm = weights.pop("self_attn.k_norm.weight")
+
+        self.q_proj = DraftLinear.from_weight(
+            weights.pop("self_attn.q_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.k_proj = DraftLinear.from_weight(
+            weights.pop("self_attn.k_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.v_proj = DraftLinear.from_weight(
+            weights.pop("self_attn.v_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.o_proj = DraftLinear.from_weight(
+            weights.pop("self_attn.o_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.gate_proj = DraftLinear.from_weight(
+            weights.pop("mlp.gate_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.up_proj = DraftLinear.from_weight(
+            weights.pop("mlp.up_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+        self.down_proj = DraftLinear.from_weight(
+            weights.pop("mlp.down_proj.weight"), bits=quant_bits, group_size=quant_group_size
+        )
+
+        self.attention_conv: GroupedDynamicCausalConv | None = None
+        self.mlp_conv: GroupedDynamicCausalConv | None = None
+        if cfg.has_dynamic_conv:
+            self.attention_conv = GroupedDynamicCausalConv(
+                weights.pop("attention_conv.base_kernel"),
+                DraftLinear.from_weight(
+                    weights.pop("attention_conv.kernel_projection.weight"),
+                    bits=quant_bits,
+                    group_size=quant_group_size,
+                ),
+                kernel_size=cfg.conv_kernel_size,
+                group_size=cfg.conv_group_size,
+            )
+            self.mlp_conv = GroupedDynamicCausalConv(
+                weights.pop("mlp_conv.base_kernel"),
+                DraftLinear.from_weight(
+                    weights.pop("mlp_conv.kernel_projection.weight"),
+                    bits=quant_bits,
+                    group_size=quant_group_size,
+                ),
+                kernel_size=cfg.conv_kernel_size,
+                group_size=cfg.conv_group_size,
+            )
+
+        if weights:
+            raise ValueError(f"Unknown DFlash2 layer {layer_idx} weights: {sorted(weights)}")
+
+    def _project_q(self, x: mx.array, offset: int) -> mx.array:
+        bsz, seq_len, _ = x.shape
+        q = self.q_proj(x).reshape(bsz, seq_len, self.n_heads, self.head_dim)
+        q = mx.fast.rms_norm(q, self.q_norm, self.eps).transpose(0, 2, 1, 3)
+        return mx.fast.rope(
+            q,
+            self.head_dim,
+            traditional=False,
+            base=self.rope_theta,
+            scale=1.0,
+            offset=offset,
+        )
+
+    def _project_k(self, x: mx.array, offset: int) -> mx.array:
+        bsz, seq_len, _ = x.shape
+        k = self.k_proj(x).reshape(bsz, seq_len, self.n_kv_heads, self.head_dim)
+        k = mx.fast.rms_norm(k, self.k_norm, self.eps).transpose(0, 2, 1, 3)
+        return mx.fast.rope(
+            k,
+            self.head_dim,
+            traditional=False,
+            base=self.rope_theta,
+            scale=1.0,
+            offset=offset,
+        )
+
+    def _project_v(self, x: mx.array) -> mx.array:
+        bsz, seq_len, _ = x.shape
+        return self.v_proj(x).reshape(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(
+            0, 2, 1, 3
+        )
+
+    def project_context(self, enc: mx.array, first_pos: int) -> tuple[mx.array, mx.array]:
+        return self._project_k(enc, first_pos), self._project_v(enc)
+
+    def forward_block(
+        self,
+        x: mx.array,
+        ctx: ContextKv,
+        anchor_pos: int,
+        *,
+        use_metal: bool = True,
+    ) -> mx.array:
+        bsz, q_len, _ = x.shape
+        normed = mx.fast.rms_norm(x, self.input_norm, self.eps)
+        attn_finish_dyn = None
+        if self.attention_conv is not None:
+            attn_in, attn_finish_dyn = self.attention_conv.prepare(normed, use_metal=use_metal)
+        else:
+            attn_in = normed
+
+        q = self._project_q(attn_in, anchor_pos)
+        bk = self._project_k(attn_in, anchor_pos)
+        bv = self._project_v(attn_in)
+
+        max_ctx = (self.window - 1) if self.window > 0 else None
+        ctx_k, ctx_v, ctx_base = ctx.ordered_kv(self.layer_idx, max_tokens=max_ctx)
+        ctx_len = int(ctx_k.shape[2])
+        kv_k = mx.concatenate([ctx_k, bk], axis=2) if ctx_len > 0 else bk
+        kv_v = mx.concatenate([ctx_v, bv], axis=2) if ctx_len > 0 else bv
+
+        mask = _build_block_mask(
+            self.layer_type, ctx_base, ctx_len, anchor_pos, q_len, self.window, x.dtype
+        )
+        attn = mx.fast.scaled_dot_product_attention(
+            q, kv_k, kv_v, scale=self.head_dim ** -0.5, mask=mask
+        )
+        attn_flat = attn.transpose(0, 2, 1, 3).reshape(bsz, q_len, self.n_heads * self.head_dim)
+        o_out = self.o_proj(attn_flat)
+        if self.attention_conv is not None and attn_finish_dyn is not None:
+            o_out = self.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
+        x = x + o_out
+
+        ff_normed = mx.fast.rms_norm(x, self.post_attn_norm, self.eps)
+        mlp_finish_dyn = None
+        if self.mlp_conv is not None:
+            mlp_in, mlp_finish_dyn = self.mlp_conv.prepare(ff_normed, use_metal=use_metal)
+        else:
+            mlp_in = ff_normed
+
+        gate = self.gate_proj(mlp_in)
+        up = self.up_proj(mlp_in)
+        mlp_out = self.down_proj(nn.silu(gate) * up)
+        if self.mlp_conv is not None and mlp_finish_dyn is not None:
+            mlp_out = self.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
+        return x + mlp_out
+
+
+class CandidateSelector(nn.Module):
+    """DFlash2 low-rank pairwise candidate selector with dense gather codebooks."""
+
+    def __init__(
+        self,
+        pred_codebook: mx.array,
+        succ_codebook: mx.array,
+        hidden_projection: DraftLinear,
+        *,
+        top_k: int = 16,
+        softcap: float = 30.0,
+        softcap_mode: str = "after_correction",
+    ):
+        super().__init__()
+        self.pred_codebook = pred_codebook  # [vocab, rank] dense BF16/FP16
+        self.succ_codebook = succ_codebook  # [vocab, rank] dense BF16/FP16
+        self.hidden_projection = hidden_projection  # [rank, hidden]
+        self.top_k = int(top_k)
+        self.softcap = float(softcap)
+        self.softcap_mode = str(softcap_mode)
+
+    def score_lattice(
+        self,
+        draft_hidden: mx.array,
+        draft_logits: mx.array,
+        anchor_id: int,
+        *,
+        edge_weight: float = 1.0,
+        use_metal: bool = True,
+    ) -> dict[str, mx.array]:
+        """Extract top-K unary candidates and compute pairwise selector edge scores."""
+        cands, unary = topk_logits_sharded(draft_logits, self.top_k, use_metal=use_metal)
+        h_proj = self.hidden_projection(draft_hidden)
+        scores0, scores_edges = selector_edge_scores(
+            cands,
+            unary,
+            h_proj,
+            self.pred_codebook,
+            self.succ_codebook,
+            int(anchor_id),
+            softcap=self.softcap,
+            softcap_mode=self.softcap_mode,
+            edge_weight=edge_weight,
+            use_metal=use_metal,
+        )
+        return {
+            "candidates": cands[0] if cands.ndim == 3 else cands,
+            "unary": unary[0] if unary.ndim == 3 else unary,
+            "scores0": scores0,
+            "scores_edges": scores_edges,
+        }
+
+
+class DFlash2Drafter(nn.Module):
+    """Complete 5-layer Inkling DFlash2 sidecar drafter with Q8 g64 draft projections."""
+
+    def __init__(
+        self,
+        config: DFlash2Config,
+        weights: dict[str, mx.array],
+        *,
+        quant_bits: int | None = 8,
+        quant_group_size: int = 64,
+        target_unembed: mx.array | AffineWeight | None = None,
+        draft_head_bits: int | None = None,
+    ):
+        super().__init__()
+        self.cfg = config
+        self.quant_bits = quant_bits
+        self.quant_group_size = int(quant_group_size)
+        remaining = dict(weights)
+
+        fc_key = "fc.weight" if "fc.weight" in remaining else "encoder.fc.weight"
+        enc_norm_key = (
+            "hidden_norm.weight"
+            if "hidden_norm.weight" in remaining
+            else "encoder.output_norm_enc.weight"
+        )
+        self.fc = DraftLinear.from_weight(
+            remaining.pop(fc_key), bits=quant_bits, group_size=quant_group_size
+        )
+        self.hidden_norm = remaining.pop(enc_norm_key)
+        self.norm = remaining.pop("norm.weight")
+
+        self.layers: list[DFlash2Layer] = []
+        for idx in range(config.num_hidden_layers):
+            stem = f"layers.{idx}."
+            local = {
+                key[len(stem) :]: remaining.pop(key)
+                for key in tuple(remaining)
+                if key.startswith(stem)
+            }
+            self.layers.append(
+                DFlash2Layer(
+                    local,
+                    config,
+                    idx,
+                    quant_bits=quant_bits,
+                    quant_group_size=quant_group_size,
+                )
+            )
+
+        self.selector: CandidateSelector | None = None
+        if config.has_selector:
+            pred_key = (
+                "candidate_selector.predecessor_codebook"
+                if "candidate_selector.predecessor_codebook" in remaining
+                else "candidate_selector.predecessor_codebook.weight"
+            )
+            succ_key = (
+                "candidate_selector.successor_codebook"
+                if "candidate_selector.successor_codebook" in remaining
+                else "candidate_selector.successor_codebook.weight"
+            )
+            pred_cb = remaining.pop(pred_key)
+            succ_cb = remaining.pop(succ_key)
+            if pred_cb.ndim != 2 or int(pred_cb.shape[1]) != config.selector_rank:
+                raise ValueError(
+                    f"predecessor_codebook shape {pred_cb.shape} incompatible with rank {config.selector_rank}"
+                )
+            if succ_cb.ndim != 2 or int(succ_cb.shape[1]) != config.selector_rank:
+                raise ValueError(
+                    f"successor_codebook shape {succ_cb.shape} incompatible with rank {config.selector_rank}"
+                )
+            hproj = DraftLinear.from_weight(
+                remaining.pop("candidate_selector.hidden_projection.weight"),
+                bits=quant_bits,
+                group_size=quant_group_size,
+            )
+            self.selector = CandidateSelector(
+                pred_cb,
+                succ_cb,
+                hproj,
+                top_k=config.selector_top_k,
+                softcap=config.final_logit_softcapping,
+                softcap_mode=config.selector_softcap_mode,
+            )
+
+        if remaining:
+            raise ValueError(f"Unrecognized DFlash2 weights: {sorted(remaining)}")
+
+        self.width = config.block_size
+        self.mask_token_id = config.mask_token_id
+        self.target_layer_ids = config.target_layer_ids
+        self.draft_unembed = (
+            quantize_draft_head(target_unembed, bits=draft_head_bits)
+            if target_unembed is not None and draft_head_bits is not None
+            else None
+        )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        directory: str | Path,
+        *,
+        target_text_config: dict[str, Any] | None = None,
+        quant_bits: int | None = None,
+        quant_group_size: int = 64,
+        target_unembed: mx.array | AffineWeight | None = None,
+        draft_head_bits: int | None = None,
+    ) -> DFlash2Drafter:
+        root = Path(directory)
+        target_vocab = (
+            int(target_text_config.get("unpadded_vocab_size") or target_text_config["vocab_size"])
+            if target_text_config is not None
+            else None
+        )
+        cfg = DFlash2Config.from_dir(root, target_vocab_size=target_vocab)
+        if target_text_config is not None:
+            cfg.validate_against_target(target_text_config)
+
+        weight_files = sorted(root.glob("*.safetensors"))
+        if not weight_files:
+            raise FileNotFoundError(f"No .safetensors files found in DFlash2 directory {root}")
+        weights: dict[str, mx.array] = {}
+        for wf in weight_files:
+            loaded = mx.load(str(wf))
+            for k, v in loaded.items():
+                if k in weights:
+                    raise ValueError(f"Duplicate DFlash2 weight tensor {k!r}")
+                weights[k] = v
+
+        eff_bits = dflash2_quant_bits() if quant_bits is None else quant_bits
+        drafter = cls(
+            cfg,
+            weights,
+            quant_bits=eff_bits,
+            quant_group_size=quant_group_size,
+            target_unembed=target_unembed,
+            draft_head_bits=draft_head_bits,
+        )
+        mx.eval(drafter.parameters())
+        return drafter
+
+    def make_cache(self, *, dtype: mx.Dtype | None = None) -> ContextKv:
+        dt = self.hidden_norm.dtype if dtype is None else dtype
+        return ContextKv(
+            num_layers=self.cfg.num_hidden_layers,
+            num_kv_heads=self.cfg.num_key_value_heads,
+            head_dim=self.cfg.head_dim,
+            window=self.cfg.sliding_window or 2048,
+            dtype=dt,
+        )
+
+    def encode_context(self, captures: list[mx.array] | tuple[mx.array, ...]) -> mx.array:
+        """Fuse target trunk taps ``[5, 23, 41, final_norm]`` -> ``fc`` -> ``hidden_norm``."""
+        if len(captures) != len(self.cfg.target_layer_ids):
+            raise ValueError(
+                f"Expected {len(self.cfg.target_layer_ids)} target taps, got {len(captures)}"
+            )
+        cat = mx.concatenate(list(captures), axis=-1).astype(self.hidden_norm.dtype)
+        projected = self.fc(cat)
+        return mx.fast.rms_norm(projected, self.hidden_norm, self.cfg.rms_norm_eps)
+
+    def observe(
+        self,
+        captures: list[mx.array] | tuple[mx.array, ...],
+        ctx: ContextKv,
+        *,
+        first_pos: int | None = None,
+        record_undo: bool = True,
+    ) -> None:
+        """Project newly committed target taps and append into the 2048-window ``ContextKv``."""
+        pos = ctx.logical_len if first_pos is None else int(first_pos)
+        if pos != ctx.logical_len:
+            raise ValueError(
+                f"Non-contiguous ContextKv append: first_pos={pos} != logical_len={ctx.logical_len}"
+            )
+        enc = self.encode_context(captures)
+        # Skip oldest rows if a large prompt chunk exceeds the sliding window; keep absolute RoPE pos!
+        n = int(enc.shape[1])
+        skip = 0
+        if n > ctx.capacity:
+            skip = n - ctx.capacity
+            enc = enc[:, skip:, :]
+            pos += skip
+        layer_kvs = [layer.project_context(enc, pos) for layer in self.layers]
+        ctx.append(layer_kvs, record_undo=record_undo, skipped_prefix=skip)
+
+    def forward_block(
+        self,
+        noise_embeds: mx.array,
+        ctx: ContextKv,
+        anchor_pos: int | None = None,
+        *,
+        use_metal: bool = True,
+    ) -> mx.array:
+        """Run 5 parallel sliding-attention layers over ``[anchor, mask_1 .. mask_{B-1}]``.
+
+        Never mutates ``ctx`` (block KV stay ephemeral).
+        """
+        pos = ctx.logical_len if anchor_pos is None else int(anchor_pos)
+        x = noise_embeds.astype(self.hidden_norm.dtype)
+        for layer in self.layers:
+            x = layer.forward_block(x, ctx, pos, use_metal=use_metal)
+        return mx.fast.rms_norm(x, self.norm, self.cfg.rms_norm_eps)
+
+    def draft_logits(
+        self,
+        draft_hidden: mx.array,
+        target_unembed: mx.array | AffineWeight,
+    ) -> mx.array:
+        """Project draft hidden rows ``[1, m, H]`` through target/draft head, cropped to valid vocab.
+
+        When a candidate selector is active, raw unary logits (after ``output_multiplier``) are
+        returned without softcapping so ``CandidateSelector`` applies ``final_logit_softcapping``
+        exactly once according to ``selector_softcap_mode``.
+        """
+        head = self.draft_unembed if self.draft_unembed is not None else target_unembed
+        if isinstance(head, AffineWeight):
+            logits = head.product(draft_hidden)
+        else:
+            logits = draft_hidden.astype(head.dtype) @ head.T
+        valid_v = self.cfg.effective_vocab_size
+        if int(logits.shape[-1]) > valid_v:
+            logits = logits[..., :valid_v]
+        if self.cfg.output_multiplier != 1.0:
+            logits = logits * mx.array(self.cfg.output_multiplier, dtype=logits.dtype)
+        if self.cfg.final_logit_softcapping > 0.0 and not self.cfg.has_selector:
+            cap = mx.array(self.cfg.final_logit_softcapping, dtype=logits.dtype)
+            logits = mx.tanh(logits / cap) * cap
+        return logits
+
+    def draft_lattice(
+        self,
+        embed_fn: Callable[[mx.array], mx.array],
+        target_unembed: mx.array | AffineWeight,
+        anchor_id: int,
+        ctx: ContextKv,
+        *,
+        anchor_pos: int | None = None,
+        block_size: int | None = None,
+        edge_weight: float = 1.0,
+        use_metal: bool = True,
+    ) -> dict[str, mx.array]:
+        """Run one parallel block forward + selector lattice scoring for ``anchor_id``."""
+        bs = self.cfg.block_size if block_size is None else int(block_size)
+        if bs < 2 or bs > self.cfg.block_size:
+            raise ValueError(f"block_size must be in [2, {self.cfg.block_size}], got {bs}")
+        block_ids = mx.array([[int(anchor_id)] + [self.mask_token_id] * (bs - 1)], dtype=mx.int32)
+        noise_embeds = embed_fn(block_ids)
+        blk_hidden = self.forward_block(
+            noise_embeds, ctx, anchor_pos=anchor_pos, use_metal=use_metal
+        )
+        draft_hidden = blk_hidden[:, 1:, :]
+        logits = self.draft_logits(draft_hidden, target_unembed)
+        if self.selector is not None:
+            return self.selector.score_lattice(
+                draft_hidden,
+                logits,
+                int(anchor_id),
+                edge_weight=edge_weight,
+                use_metal=use_metal,
+            )
+        # Fallback if a config disables the selector: unary top-K with zero edge scores.
+        cands, unary = topk_logits_sharded(logits, k=min(16, int(logits.shape[-1])), use_metal=use_metal)
+        c2 = cands[0]
+        u2 = unary[0]
+        m, k = int(c2.shape[0]), int(c2.shape[1])
+        scores0 = u2[0]
+        scores_edges = (
+            mx.broadcast_to(u2[1:, None, :], (m - 1, k, k))
+            if m > 1
+            else mx.zeros((0, k, k), dtype=mx.float32)
+        )
+        return {
+            "candidates": c2,
+            "unary": u2,
+            "scores0": scores0,
+            "scores_edges": scores_edges,
+        }
+
+
+__all__ = [
+    "CandidateSelector",
+    "ContextKv",
+    "DFlash2Drafter",
+    "DFlash2Layer",
+    "DraftLinear",
+    "GroupedDynamicCausalConv",
+]
