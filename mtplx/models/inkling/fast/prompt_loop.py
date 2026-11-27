@@ -542,6 +542,12 @@ def controller(ctrl, x, source, message, index, eps):
         and ctrl.forget.dtype == ctrl.gain.dtype
         and ctrl.forget.dtype in (*_STREAMS, mx.float32)
     ):
+        from . import prompt_loop_nax
+
+        if prompt_loop_nax.eligible(state, ctrl.forget, ctrl.gain, x, message)[0]:
+            return prompt_loop_nax.controller_fg_mix_nax(
+                state, ctrl.forget, ctrl.gain, x, source, message, index, ctrl.forget.dtype
+            )
         return controller_fg_mix(state, ctrl.forget, ctrl.gain, x, source, message, index)
     forget_w = ctrl.forget if ctrl.forget.dtype == mx.float32 else ctrl.forget.astype(mx.float32)
     gain_w = ctrl.gain if ctrl.gain.dtype == mx.float32 else ctrl.gain.astype(mx.float32)
@@ -621,6 +627,15 @@ def _controllers_batched(ctrls, x, message, eps):
     states = [shared_linear(mixed3[i], [ctrls[i].down], "controller_down")[0] for i in range(3)]
     if any(s.shape[-1] != 64 or s.dtype != states[0].dtype for s in states):
         return None
+    from . import prompt_loop_nax
+
+    if prompt_loop_nax.eligible(states[0], ctrls[0].forget, ctrls[0].gain, x, message)[0]:
+        return [
+            prompt_loop_nax.controller_fg_mix_nax(
+                states[i], ctrls[i].forget, ctrls[i].gain, x, i, message, i, ctrls[i].forget.dtype
+            )
+            for i in range(3)
+        ]
     return controller_fg_mix_3(states, [c.forget for c in ctrls], [c.gain for c in ctrls], x, message)
 
 

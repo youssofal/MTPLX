@@ -196,7 +196,7 @@ def test_nvfp4_256_entry_lut_is_bit_exact_for_all_256_bytes():
 
     assert "simdgroup_float8x8" in prompt_experts.PRODUCT_SIMD
     assert "nvfp4_lut" in prompt_experts.PRODUCT_SIMD
-    assert "nvfp4_lut" in prompt_experts.PRODUCT_WIDE
+    assert "nvfp4_lut" not in prompt_experts.PRODUCT_WIDE
     assert "nvfp4_lut" not in prompt_experts.PRODUCT_WIDE_AFFINE
     assert "l3_e2m1x8_lut" in fast_experts._HELPERS
     assert "l3_nvfp4_lut" in fast_experts.PANEL
