@@ -285,3 +285,38 @@ def test_the_swift_fixture_is_current():
     assert FIXTURE.read_text(encoding="utf-8") == module.render(), (
         "stale fixture: run `python scripts/write_client_opening_cases.py`"
     )
+
+
+def test_malformed_codex_plist_and_non_list_document_types_do_not_crash(tmp_path):
+    """Issue #718 hardening: malformed XML Info.plist in Codex.app or quirky
+    non-list CFBundleDocumentTypes/LSItemContentTypes must never crash."""
+    from mtplx import agent_clients as ac
+
+    # Non-list CFBundleDocumentTypes / LSItemContentTypes in Info.plist.
+    assert co.terminal_from_info(
+        {"CFBundleIdentifier": "com.example.weird", "CFBundleDocumentTypes": "not-a-list"},
+        "/Applications/Weird.app",
+    ) is None
+    assert co.terminal_from_info(
+        {
+            "CFBundleIdentifier": "com.example.weird2",
+            "CFBundleDocumentTypes": [
+                {"CFBundleTypeRole": "Shell", "LSItemContentTypes": "public.unix-executable"}
+            ],
+        },
+        "/Applications/Weird2.app",
+    ) is None
+
+    # Malformed XML plist in Codex.app raises ExpatError inside plistlib.load;
+    # find_codex_desktop_app must skip it cleanly instead of crashing.
+    bad_codex = tmp_path / "Codex.app" / "Contents"
+    bad_codex.mkdir(parents=True)
+    (bad_codex / "Info.plist").write_bytes(b"<plist><dict><key>broken")
+    assert ac.find_codex_desktop_app(search_dirs=(tmp_path,)) is None
+
+    # Valid XML plist whose root is a list instead of a dict must also skip cleanly.
+    (bad_codex / "Info.plist").write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<plist version="1.0"><array><string>not-a-dict</string></array></plist>'
+    )
+    assert ac.find_codex_desktop_app(search_dirs=(tmp_path,)) is None

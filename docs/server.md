@@ -441,3 +441,17 @@ and OpenCode never receive it, so no flag is needed for them.
 `--no-stats-footer` still turns it off everywhere, and
 `MTPLX_STATS_FOOTER_SCOPE=all` restores the pre-2.5.3 behavior. Metrics
 remain available at `/metrics`.
+
+## Constrained decoding (`response_format`)
+
+Requests with `response_format` (`json_schema` or `json_object`) use
+`llguidance` grammar masking, including native thinking preludes on Qwen and
+Inkling models. MTPLX raises `llguidance`'s lazy lexer-state limit to
+`2,000,000` by default so long reasoning preludes before structured JSON do
+not hit the upstream `250,000` cap. Override it with a positive integer via
+`MTPLX_MAX_LEXER_STATES` if a very large schema or extra-long prelude requires
+more states:
+
+```bash
+MTPLX_MAX_LEXER_STATES=4000000 mtplx serve
+```

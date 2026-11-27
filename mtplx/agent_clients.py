@@ -455,6 +455,7 @@ def find_codex_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[
     open it as an isolated instance (``supported``)."""
 
     import plistlib
+    import xml.parsers.expat
 
     roots = search_dirs or (Path("/Applications"), Path.home() / "Applications")
     for root in roots:
@@ -463,7 +464,14 @@ def find_codex_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[
             try:
                 with (bundle / "Contents" / "Info.plist").open("rb") as handle:
                     info = plistlib.load(handle)
-            except (OSError, ValueError, plistlib.InvalidFileException):
+            except (
+                OSError,
+                ValueError,
+                plistlib.InvalidFileException,
+                xml.parsers.expat.ExpatError,
+            ):
+                continue
+            if not isinstance(info, dict):
                 continue
             if info.get("CFBundleIdentifier") != CODEX_DESKTOP_BUNDLE_ID:
                 continue

@@ -98,14 +98,18 @@ def terminal_from_info(info: Mapping[str, Any], path: str) -> TerminalApp | None
     bundle_id = str(info.get("CFBundleIdentifier") or "")
     if not bundle_id:
         return None
+    doc_types = info.get("CFBundleDocumentTypes")
+    if not isinstance(doc_types, (list, tuple)):
+        return None
     runs_scripts = any(
         isinstance(kind, dict)
         and kind.get("CFBundleTypeRole") == "Shell"
+        and isinstance(kind.get("LSItemContentTypes"), (list, tuple))
         and any(
-            content_type in (kind.get("LSItemContentTypes") or ())
+            content_type in kind.get("LSItemContentTypes", ())
             for content_type in TERMINAL_CONTENT_TYPES
         )
-        for kind in info.get("CFBundleDocumentTypes") or ()
+        for kind in doc_types
     )
     if not runs_scripts:
         return None
@@ -120,6 +124,7 @@ def terminal_from_bundle(bundle: Path) -> TerminalApp | None:
     except (
         OSError,
         ValueError,
+        UnicodeDecodeError,
         plistlib.InvalidFileException,
         xml.parsers.expat.ExpatError,
     ):
