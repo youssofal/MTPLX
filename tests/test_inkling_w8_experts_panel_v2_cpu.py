@@ -961,7 +961,10 @@ def test_max_tiles_sizing_proof_exact_and_no_overflow():
     can ever overflow panel_v2_max_tiles(W, BM), and that the bound is tight (achievable)."""
     for w in range(2, fx.MAX_ROWS + 1):
         bm = fx.panel_v2_bm(w)
-        assert bm == (4 if w <= 4 else 8)
+        assert bm == 4
+        for bm_check in (4, 8):
+            mt_c = fx.panel_v2_max_tiles(w, bm_check)
+            assert mt_c <= min(w * fx.TOP_K, fx.EXPERTS + (w * fx.TOP_K) // bm_check)
         mt = fx.panel_v2_max_tiles(w, bm)
         pairs = w * fx.TOP_K
         # Bound is strictly <= naive formula min(P, 128 + P // BM)

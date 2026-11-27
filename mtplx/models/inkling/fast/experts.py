@@ -2961,8 +2961,17 @@ def panel_v2_enabled() -> bool:
 
 
 def panel_v2_bm(rows: int) -> int:
-    """Tile member cap BM for PANEL_V2: 4 for W <= 4, 8 for W = 5..32."""
-    return 4 if int(rows) <= 4 else 8
+    """Tile member cap BM for PANEL_V2: 4 across W = 2..32 on Apple GPUs.
+
+    Measured cold across all 48 real model visits on M5 Max (W = 6, 8, 12, 16, 20):
+    BM = 4 keeps all accumulators and decoded weights inside the high-occupancy
+    register tier (~535 GB/s), beating BM = 8 by -0.18 to -2.60 ms/round even at W = 20.
+    """
+    _ = rows
+    raw = os.environ.get("MTPLX_INKLING_EXPERT_PANEL_V2_BM", "").strip()
+    if raw in ("4", "8"):
+        return int(raw)
+    return 4
 
 
 def panel_v2_max_tiles(rows: int, bm: int | None = None) -> int:
