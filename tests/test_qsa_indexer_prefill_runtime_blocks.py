@@ -30,12 +30,6 @@ needs_metal = pytest.mark.skipif(
     not mx.metal.is_available() or mx.default_device() != mx.gpu,
     reason="the selectors are Metal kernels",
 )
-needs_tensor_units = pytest.mark.skipif(
-    not mx.metal.is_available()
-    or mx.default_device() != mx.gpu
-    or not qsa_indexer_select_nax_available(),
-    reason="the simd selector is gated on the tensor-unit route",
-)
 
 
 def _scores(rows: int, blocks: int, kind: str, seed: int = 0) -> mx.array:
@@ -92,7 +86,7 @@ def test_network_selector_runtime_blocks_equal_the_compile_time_variant(monkeypa
     _assert_equal(static, runtime, kind)
 
 
-@needs_tensor_units
+@needs_metal
 @pytest.mark.parametrize("kind", ["normal", "relu", "ties", "constant", "specials"])
 def test_simd_selector_runtime_blocks_equal_the_compile_time_variant(monkeypatch, kind):
     total = 12_001
@@ -106,8 +100,6 @@ def test_simd_selector_runtime_blocks_equal_the_compile_time_variant(monkeypatch
 @pytest.mark.parametrize("variant", ["network", "simd"])
 @pytest.mark.parametrize("rows,total", [(7, 2060), (64, 2049), (300, 3000), (33, 40_001)])
 def test_every_block_count_gives_the_compile_time_answer(monkeypatch, variant, rows, total):
-    if variant == "simd" and not qsa_indexer_select_nax_available():
-        pytest.skip("the simd selector is gated on the tensor-unit route")
     scores = _scores(rows, total // RATIO, "relu", seed=rows)
     static = _select(monkeypatch, scores, total, variant=variant, static=True)
     runtime = _select(monkeypatch, scores, total, variant=variant, static=False)
@@ -117,8 +109,6 @@ def test_every_block_count_gives_the_compile_time_answer(monkeypatch, variant, r
 @needs_metal
 @pytest.mark.parametrize("variant", ["network", "simd"])
 def test_a_logical_count_below_the_backing_width(monkeypatch, variant):
-    if variant == "simd" and not qsa_indexer_select_nax_available():
-        pytest.skip("the simd selector is gated on the tensor-unit route")
     total, backing = 8_000, 4_096
     scores = _scores(40, backing, "normal", seed=9)
     kw = {"logical_blocks": total // RATIO}

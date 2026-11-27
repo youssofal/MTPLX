@@ -150,52 +150,79 @@ def _quant_partials_kernel():
 
         #define MTPLX_QDOT(SRC, D1, D2) \
             { \
-                const device uchar4* p4 = \
-                    reinterpret_cast<const device uchar4*>(SRC); \
-                if (KBITS == 8) { \
-                    uchar4 a = p4[0]; \
-                    char4 c = as_type<char4>(a); \
-                    D1 = fma(qbank[0], (U)c.x, D1); \
-                    D1 = fma(qbank[1], (U)c.y, D1); \
-                    D1 = fma(qbank[2], (U)c.z, D1); \
-                    D1 = fma(qbank[3], (U)c.w, D1); \
-                    if (QH > 0) { \
-                        D2 = fma(qbank2[0], (U)c.x, D2); \
-                        D2 = fma(qbank2[1], (U)c.y, D2); \
-                        D2 = fma(qbank2[2], (U)c.z, D2); \
-                        D2 = fma(qbank2[3], (U)c.w, D2); \
-                    } \
-                    a = p4[1]; \
-                    c = as_type<char4>(a); \
-                    D1 = fma(qbank[4], (U)c.x, D1); \
-                    D1 = fma(qbank[5], (U)c.y, D1); \
-                    D1 = fma(qbank[6], (U)c.z, D1); \
-                    D1 = fma(qbank[7], (U)c.w, D1); \
-                    if (QH > 0) { \
-                        D2 = fma(qbank2[4], (U)c.x, D2); \
-                        D2 = fma(qbank2[5], (U)c.y, D2); \
-                        D2 = fma(qbank2[6], (U)c.z, D2); \
-                        D2 = fma(qbank2[7], (U)c.w, D2); \
+                if constexpr (KBITS == 8) { \
+                    if constexpr (qk_per_thread >= 4) { \
+                        const device uchar4* p4 = \
+                            reinterpret_cast<const device uchar4*>(SRC); \
+                        _Pragma("clang loop unroll(full)") \
+                        for (int w = 0; w < qk_per_thread / 4; ++w) { \
+                            const char4 c = as_type<char4>(p4[w]); \
+                            const int b0 = w * 4; \
+                            D1 = fma(qbank[b0 + 0], (U)c.x, D1); \
+                            D1 = fma(qbank[b0 + 1], (U)c.y, D1); \
+                            D1 = fma(qbank[b0 + 2], (U)c.z, D1); \
+                            D1 = fma(qbank[b0 + 3], (U)c.w, D1); \
+                            if (QH > 0) { \
+                                D2 = fma(qbank2[b0 + 0], (U)c.x, D2); \
+                                D2 = fma(qbank2[b0 + 1], (U)c.y, D2); \
+                                D2 = fma(qbank2[b0 + 2], (U)c.z, D2); \
+                                D2 = fma(qbank2[b0 + 3], (U)c.w, D2); \
+                            } \
+                        } \
+                    } else { \
+                        const device uchar2* p2 = \
+                            reinterpret_cast<const device uchar2*>(SRC); \
+                        const char2 c = as_type<char2>(p2[0]); \
+                        D1 = fma(qbank[0], (U)c.x, D1); \
+                        D1 = fma(qbank[1], (U)c.y, D1); \
+                        if (QH > 0) { \
+                            D2 = fma(qbank2[0], (U)c.x, D2); \
+                            D2 = fma(qbank2[1], (U)c.y, D2); \
+                        } \
                     } \
                 } else { \
-                    const uchar4 a = p4[0]; \
-                    D1 = fma(qbank[0], (U)((int)(a.x & 0x0F) - 8), D1); \
-                    D1 = fma(qbank[1], (U)((int)(a.x >> 4) - 8), D1); \
-                    D1 = fma(qbank[2], (U)((int)(a.y & 0x0F) - 8), D1); \
-                    D1 = fma(qbank[3], (U)((int)(a.y >> 4) - 8), D1); \
-                    D1 = fma(qbank[4], (U)((int)(a.z & 0x0F) - 8), D1); \
-                    D1 = fma(qbank[5], (U)((int)(a.z >> 4) - 8), D1); \
-                    D1 = fma(qbank[6], (U)((int)(a.w & 0x0F) - 8), D1); \
-                    D1 = fma(qbank[7], (U)((int)(a.w >> 4) - 8), D1); \
-                    if (QH > 0) { \
-                        D2 = fma(qbank2[0], (U)((int)(a.x & 0x0F) - 8), D2); \
-                        D2 = fma(qbank2[1], (U)((int)(a.x >> 4) - 8), D2); \
-                        D2 = fma(qbank2[2], (U)((int)(a.y & 0x0F) - 8), D2); \
-                        D2 = fma(qbank2[3], (U)((int)(a.y >> 4) - 8), D2); \
-                        D2 = fma(qbank2[4], (U)((int)(a.z & 0x0F) - 8), D2); \
-                        D2 = fma(qbank2[5], (U)((int)(a.z >> 4) - 8), D2); \
-                        D2 = fma(qbank2[6], (U)((int)(a.w & 0x0F) - 8), D2); \
-                        D2 = fma(qbank2[7], (U)((int)(a.w >> 4) - 8), D2); \
+                    if constexpr (k_bytes_per_thread == 4) { \
+                        const uchar4 a = \
+                            reinterpret_cast<const device uchar4*>(SRC)[0]; \
+                        D1 = fma(qbank[0], (U)((int)(a.x & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[1], (U)((int)(a.x >> 4) - 8), D1); \
+                        D1 = fma(qbank[2], (U)((int)(a.y & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[3], (U)((int)(a.y >> 4) - 8), D1); \
+                        D1 = fma(qbank[4], (U)((int)(a.z & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[5], (U)((int)(a.z >> 4) - 8), D1); \
+                        D1 = fma(qbank[6], (U)((int)(a.w & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[7], (U)((int)(a.w >> 4) - 8), D1); \
+                        if (QH > 0) { \
+                            D2 = fma(qbank2[0], (U)((int)(a.x & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[1], (U)((int)(a.x >> 4) - 8), D2); \
+                            D2 = fma(qbank2[2], (U)((int)(a.y & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[3], (U)((int)(a.y >> 4) - 8), D2); \
+                            D2 = fma(qbank2[4], (U)((int)(a.z & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[5], (U)((int)(a.z >> 4) - 8), D2); \
+                            D2 = fma(qbank2[6], (U)((int)(a.w & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[7], (U)((int)(a.w >> 4) - 8), D2); \
+                        } \
+                    } else if constexpr (k_bytes_per_thread == 2) { \
+                        const uchar2 a = \
+                            reinterpret_cast<const device uchar2*>(SRC)[0]; \
+                        D1 = fma(qbank[0], (U)((int)(a.x & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[1], (U)((int)(a.x >> 4) - 8), D1); \
+                        D1 = fma(qbank[2], (U)((int)(a.y & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[3], (U)((int)(a.y >> 4) - 8), D1); \
+                        if (QH > 0) { \
+                            D2 = fma(qbank2[0], (U)((int)(a.x & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[1], (U)((int)(a.x >> 4) - 8), D2); \
+                            D2 = fma(qbank2[2], (U)((int)(a.y & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[3], (U)((int)(a.y >> 4) - 8), D2); \
+                        } \
+                    } else { \
+                        const uchar a = (SRC)[0]; \
+                        D1 = fma(qbank[0], (U)((int)(a & 0x0F) - 8), D1); \
+                        D1 = fma(qbank[1], (U)((int)(a >> 4) - 8), D1); \
+                        if (QH > 0) { \
+                            D2 = fma(qbank2[0], (U)((int)(a & 0x0F) - 8), D2); \
+                            D2 = fma(qbank2[1], (U)((int)(a >> 4) - 8), D2); \
+                        } \
                     } \
                 } \
             }
@@ -206,52 +233,79 @@ def _quant_partials_kernel():
                     obank[d] = obank[d] * F1; \
                     if (QH > 0) obank2[d] = obank2[d] * F2; \
                 } \
-                const device uchar4* p4 = \
-                    reinterpret_cast<const device uchar4*>(SRC); \
-                if (KBITS == 8) { \
-                    uchar4 a = p4[0]; \
-                    char4 c = as_type<char4>(a); \
-                    obank[0] = fma(ES1, (U)c.x, obank[0]); \
-                    obank[1] = fma(ES1, (U)c.y, obank[1]); \
-                    obank[2] = fma(ES1, (U)c.z, obank[2]); \
-                    obank[3] = fma(ES1, (U)c.w, obank[3]); \
-                    if (QH > 0) { \
-                        obank2[0] = fma(ES2, (U)c.x, obank2[0]); \
-                        obank2[1] = fma(ES2, (U)c.y, obank2[1]); \
-                        obank2[2] = fma(ES2, (U)c.z, obank2[2]); \
-                        obank2[3] = fma(ES2, (U)c.w, obank2[3]); \
-                    } \
-                    a = p4[1]; \
-                    c = as_type<char4>(a); \
-                    obank[4] = fma(ES1, (U)c.x, obank[4]); \
-                    obank[5] = fma(ES1, (U)c.y, obank[5]); \
-                    obank[6] = fma(ES1, (U)c.z, obank[6]); \
-                    obank[7] = fma(ES1, (U)c.w, obank[7]); \
-                    if (QH > 0) { \
-                        obank2[4] = fma(ES2, (U)c.x, obank2[4]); \
-                        obank2[5] = fma(ES2, (U)c.y, obank2[5]); \
-                        obank2[6] = fma(ES2, (U)c.z, obank2[6]); \
-                        obank2[7] = fma(ES2, (U)c.w, obank2[7]); \
+                if constexpr (KBITS == 8) { \
+                    if constexpr (v_per_thread >= 4) { \
+                        const device uchar4* p4 = \
+                            reinterpret_cast<const device uchar4*>(SRC); \
+                        _Pragma("clang loop unroll(full)") \
+                        for (int w = 0; w < v_per_thread / 4; ++w) { \
+                            const char4 c = as_type<char4>(p4[w]); \
+                            const int b0 = w * 4; \
+                            obank[b0 + 0] = fma(ES1, (U)c.x, obank[b0 + 0]); \
+                            obank[b0 + 1] = fma(ES1, (U)c.y, obank[b0 + 1]); \
+                            obank[b0 + 2] = fma(ES1, (U)c.z, obank[b0 + 2]); \
+                            obank[b0 + 3] = fma(ES1, (U)c.w, obank[b0 + 3]); \
+                            if (QH > 0) { \
+                                obank2[b0 + 0] = fma(ES2, (U)c.x, obank2[b0 + 0]); \
+                                obank2[b0 + 1] = fma(ES2, (U)c.y, obank2[b0 + 1]); \
+                                obank2[b0 + 2] = fma(ES2, (U)c.z, obank2[b0 + 2]); \
+                                obank2[b0 + 3] = fma(ES2, (U)c.w, obank2[b0 + 3]); \
+                            } \
+                        } \
+                    } else { \
+                        const device uchar2* p2 = \
+                            reinterpret_cast<const device uchar2*>(SRC); \
+                        const char2 c = as_type<char2>(p2[0]); \
+                        obank[0] = fma(ES1, (U)c.x, obank[0]); \
+                        obank[1] = fma(ES1, (U)c.y, obank[1]); \
+                        if (QH > 0) { \
+                            obank2[0] = fma(ES2, (U)c.x, obank2[0]); \
+                            obank2[1] = fma(ES2, (U)c.y, obank2[1]); \
+                        } \
                     } \
                 } else { \
-                    const uchar4 a = p4[0]; \
-                    obank[0] = fma(ES1, (U)((int)(a.x & 0x0F) - 8), obank[0]); \
-                    obank[1] = fma(ES1, (U)((int)(a.x >> 4) - 8), obank[1]); \
-                    obank[2] = fma(ES1, (U)((int)(a.y & 0x0F) - 8), obank[2]); \
-                    obank[3] = fma(ES1, (U)((int)(a.y >> 4) - 8), obank[3]); \
-                    obank[4] = fma(ES1, (U)((int)(a.z & 0x0F) - 8), obank[4]); \
-                    obank[5] = fma(ES1, (U)((int)(a.z >> 4) - 8), obank[5]); \
-                    obank[6] = fma(ES1, (U)((int)(a.w & 0x0F) - 8), obank[6]); \
-                    obank[7] = fma(ES1, (U)((int)(a.w >> 4) - 8), obank[7]); \
-                    if (QH > 0) { \
-                        obank2[0] = fma(ES2, (U)((int)(a.x & 0x0F) - 8), obank2[0]); \
-                        obank2[1] = fma(ES2, (U)((int)(a.x >> 4) - 8), obank2[1]); \
-                        obank2[2] = fma(ES2, (U)((int)(a.y & 0x0F) - 8), obank2[2]); \
-                        obank2[3] = fma(ES2, (U)((int)(a.y >> 4) - 8), obank2[3]); \
-                        obank2[4] = fma(ES2, (U)((int)(a.z & 0x0F) - 8), obank2[4]); \
-                        obank2[5] = fma(ES2, (U)((int)(a.z >> 4) - 8), obank2[5]); \
-                        obank2[6] = fma(ES2, (U)((int)(a.w & 0x0F) - 8), obank2[6]); \
-                        obank2[7] = fma(ES2, (U)((int)(a.w >> 4) - 8), obank2[7]); \
+                    if constexpr (k_bytes_per_thread == 4) { \
+                        const uchar4 a = \
+                            reinterpret_cast<const device uchar4*>(SRC)[0]; \
+                        obank[0] = fma(ES1, (U)((int)(a.x & 0x0F) - 8), obank[0]); \
+                        obank[1] = fma(ES1, (U)((int)(a.x >> 4) - 8), obank[1]); \
+                        obank[2] = fma(ES1, (U)((int)(a.y & 0x0F) - 8), obank[2]); \
+                        obank[3] = fma(ES1, (U)((int)(a.y >> 4) - 8), obank[3]); \
+                        obank[4] = fma(ES1, (U)((int)(a.z & 0x0F) - 8), obank[4]); \
+                        obank[5] = fma(ES1, (U)((int)(a.z >> 4) - 8), obank[5]); \
+                        obank[6] = fma(ES1, (U)((int)(a.w & 0x0F) - 8), obank[6]); \
+                        obank[7] = fma(ES1, (U)((int)(a.w >> 4) - 8), obank[7]); \
+                        if (QH > 0) { \
+                            obank2[0] = fma(ES2, (U)((int)(a.x & 0x0F) - 8), obank2[0]); \
+                            obank2[1] = fma(ES2, (U)((int)(a.x >> 4) - 8), obank2[1]); \
+                            obank2[2] = fma(ES2, (U)((int)(a.y & 0x0F) - 8), obank2[2]); \
+                            obank2[3] = fma(ES2, (U)((int)(a.y >> 4) - 8), obank2[3]); \
+                            obank2[4] = fma(ES2, (U)((int)(a.z & 0x0F) - 8), obank2[4]); \
+                            obank2[5] = fma(ES2, (U)((int)(a.z >> 4) - 8), obank2[5]); \
+                            obank2[6] = fma(ES2, (U)((int)(a.w & 0x0F) - 8), obank2[6]); \
+                            obank2[7] = fma(ES2, (U)((int)(a.w >> 4) - 8), obank2[7]); \
+                        } \
+                    } else if constexpr (k_bytes_per_thread == 2) { \
+                        const uchar2 a = \
+                            reinterpret_cast<const device uchar2*>(SRC)[0]; \
+                        obank[0] = fma(ES1, (U)((int)(a.x & 0x0F) - 8), obank[0]); \
+                        obank[1] = fma(ES1, (U)((int)(a.x >> 4) - 8), obank[1]); \
+                        obank[2] = fma(ES1, (U)((int)(a.y & 0x0F) - 8), obank[2]); \
+                        obank[3] = fma(ES1, (U)((int)(a.y >> 4) - 8), obank[3]); \
+                        if (QH > 0) { \
+                            obank2[0] = fma(ES2, (U)((int)(a.x & 0x0F) - 8), obank2[0]); \
+                            obank2[1] = fma(ES2, (U)((int)(a.x >> 4) - 8), obank2[1]); \
+                            obank2[2] = fma(ES2, (U)((int)(a.y & 0x0F) - 8), obank2[2]); \
+                            obank2[3] = fma(ES2, (U)((int)(a.y >> 4) - 8), obank2[3]); \
+                        } \
+                    } else { \
+                        const uchar a = (SRC)[0]; \
+                        obank[0] = fma(ES1, (U)((int)(a & 0x0F) - 8), obank[0]); \
+                        obank[1] = fma(ES1, (U)((int)(a >> 4) - 8), obank[1]); \
+                        if (QH > 0) { \
+                            obank2[0] = fma(ES2, (U)((int)(a & 0x0F) - 8), obank2[0]); \
+                            obank2[1] = fma(ES2, (U)((int)(a >> 4) - 8), obank2[1]); \
+                        } \
                     } \
                 } \
             }
@@ -445,12 +499,6 @@ def sdpa_gqa_packed_tail_quant(
             return _bail("scale_dtype")
     if d not in (64, 128, 256):
         return _bail("head_dim_unsupported")
-    if bits == 4 and d != 256:
-        # 2026-08-26 forensics: the q4 nibble path deviates from its own
-        # dequant math at D=128 (0.006-0.026 abs vs <2e-4 at D=256) —
-        # geometry-scoped defect, receipts in MEASUREMENTS.md. Fail closed
-        # outside the verified envelope until the D<256 path is fixed.
-        return _bail("q4_head_dim_envelope")
     if hk <= 0 or hq % hk:
         return _bail("gqa_heads")
     gqa_factor = hq // hk

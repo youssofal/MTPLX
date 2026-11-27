@@ -91,6 +91,43 @@ def test_quant_matches_dequantized_fp32_reference(bits, q_len, offset):
 
 
 @pytest.mark.skipif(not METAL, reason="requires Metal")
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("q_len", [1, 4, 5])
+def test_quant_matches_dequantized_fp32_reference_d64_d128(head_dim, bits, q_len):
+    offset = 515
+    mx.random.seed(head_dim * 100 + q_len * 10 + bits)
+    capacity = offset + 173
+    scale = head_dim**-0.5
+    q = mx.random.normal((1, HQ, q_len, head_dim)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, HK, capacity, head_dim)).astype(mx.bfloat16)
+    values = mx.random.normal((1, HK, capacity, head_dim)).astype(mx.bfloat16)
+    mx.eval(q, keys, values)
+
+    k_q, k_scale = quantize_symmetric(keys, bits=bits)
+    v_q, v_scale = quantize_symmetric(values, bits=bits)
+    mx.eval(k_q, k_scale, v_q, v_scale)
+
+    k_deq = dequantize_symmetric(k_q, k_scale, bits=bits, head_dim=head_dim)
+    v_deq = dequantize_symmetric(v_q, v_scale, bits=bits, head_dim=head_dim)
+    ref = _ref_tail_causal(q, k_deq[..., :offset, :], v_deq[..., :offset, :], scale)
+
+    out = sdpa_gqa_packed_tail_quant(
+        queries=q,
+        k_q=k_q,
+        k_scale=k_scale,
+        v_q=v_q,
+        v_scale=v_scale,
+        offset=offset,
+        scale=scale,
+        bits=bits,
+    )
+    assert out is not None, f"quant kernel bailed at D={head_dim} bits={bits}"
+    my_diff = float(mx.max(mx.abs(out.astype(mx.float32) - ref)).item())
+    assert my_diff < 2e-2, (head_dim, bits, q_len, my_diff)
+
+
+@pytest.mark.skipif(not METAL, reason="requires Metal")
 def test_quant_contract_bails():
     q = mx.random.normal((1, HQ, 4, D)).astype(mx.bfloat16)
     keys = mx.random.normal((1, HK, 600, D)).astype(mx.bfloat16)

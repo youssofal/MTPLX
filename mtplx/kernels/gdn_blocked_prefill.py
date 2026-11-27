@@ -147,8 +147,301 @@ _KERNEL_S_SRC = """
     }
 """
 
+# Software-pipelined unrolled 12-token block GDN prefill kernel (M1-M5 SIMD).
+# 128 threads = 4 simdgroups x 4 dv-rows x 8 lanes (16 Dk elements/lane as
+# float2 st[8] for dual-issue FMA). Next-block device loads prefetch into
+# registers while computing the current 12-token block; outputs reduce in
+# 4-token float4 batches via simd_shuffle_xor into y_buf and flush as coalesced
+# vec<InT, 4> stores. Accepts g and beta directly in their native dtype,
+# eliminating two per-layer float32 cast dispatches.
+_KERNEL_PIPELINED_SRC = """
+    constexpr int TB = 12;                             // time block
+    constexpr int DB = 16;                             // dv rows per threadgroup
+    constexpr int NT = 128;                            // threads per threadgroup
+    const int tid = thread_position_in_threadgroup.x;  // 0..127
+    const int blk = threadgroup_position_in_grid.x;    // Dv/DB block
+    const int hv  = threadgroup_position_in_grid.y;
+    const int b   = threadgroup_position_in_grid.z;
+    const int hk  = hv / (Hv / Hk);
+    const int dv0 = blk * DB;
+
+    // 8 threads per dv-row inside one simdgroup (4 dv-rows per simdgroup).
+    const int dv_local = tid >> 3;                     // 0..15
+    const int seg      = tid & 7;                      // 0..7
+    const int d0       = seg * 16;
+
+    // Coalesced vec4 loader coordinates for 12 x 128 k/q blocks (32 lanes/row x 4 rows).
+    const int row_grp = tid >> 5;                      // 0..3
+    const int col4    = (tid & 31) * 4;                // 0, 4, ..., 124
+
+    // Threadgroup staging buffers (7.8 KB bf16/fp16, 13.9 KB fp32).
+    alignas(16) threadgroup InT   k_buf[TB * Dk];
+    alignas(16) threadgroup InT   q_buf[TB * Dk];
+    threadgroup float v_buf[TB * DB];
+    threadgroup float g_buf[TB];
+    threadgroup float b_buf[TB];
+    threadgroup float y_buf[TB * DB];
+
+    const size_t krow = (size_t)Hk * Dk;
+    const size_t vrow = (size_t)Hv * Dv;
+    const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+    const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+    const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+    device InT*       y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+    // Recurrent state fragment in registers: 16 fp32 elements as 8 float2 pairs.
+    float2 st[8];
+    {
+        const device float2* S_in = (const device float2*)(
+            state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv_local) * Dk + d0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) st[i] = S_in[i];
+    }
+
+    const int n_full = T / TB;
+    const int t_rem  = n_full * TB;
+    const int rem    = T - t_rem;
+
+    if (n_full > 0) {
+        // Prologue: stage block 0 into threadgroup memory.
+        #pragma clang loop unroll(full)
+        for (int p = 0; p < 3; ++p) {
+            const int r = p * 4 + row_grp;
+            *(threadgroup vec<InT, 4>*)(k_buf + r * Dk + col4) =
+                *(const device vec<InT, 4>*)(k_base + (size_t)r * krow + col4);
+            *(threadgroup vec<InT, 4>*)(q_buf + r * Dk + col4) =
+                *(const device vec<InT, 4>*)(q_base + (size_t)r * krow + col4);
+        }
+        v_buf[tid] = float(v_base[(size_t)(tid >> 4) * vrow + (tid & 15)]);
+        if (tid < 64) {
+            v_buf[128 + tid] = float(v_base[(size_t)(8 + (tid >> 4)) * vrow + (tid & 15)]);
+        }
+        if (tid < TB) {
+            const size_t g_idx = ((size_t)b * T + tid) * Hv + hv;
+            g_buf[tid] = float(g[g_idx]);
+            b_buf[tid] = float(beta[g_idx]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int blk_i = 0; blk_i < n_full; ++blk_i) {
+            const int t0 = blk_i * TB;
+            const bool has_next = (blk_i + 1) < n_full;
+
+            // Software prefetch next full block into thread-private registers
+            // so device latency overlaps the 12 unrolled FMA steps below.
+            vec<InT, 4> pk[3];
+            vec<InT, 4> pq[3];
+            float pv0 = 0.0f;
+            float pv1 = 0.0f;
+            float pg  = 0.0f;
+            float pb  = 0.0f;
+            if (has_next) {
+                const int tn = t0 + TB;
+                #pragma clang loop unroll(full)
+                for (int p = 0; p < 3; ++p) {
+                    const int r = p * 4 + row_grp;
+                    pk[p] = *(const device vec<InT, 4>*)(k_base + (size_t)(tn + r) * krow + col4);
+                    pq[p] = *(const device vec<InT, 4>*)(q_base + (size_t)(tn + r) * krow + col4);
+                }
+                pv0 = float(v_base[(size_t)(tn + (tid >> 4)) * vrow + (tid & 15)]);
+                if (tid < 64) {
+                    pv1 = float(v_base[(size_t)(tn + 8 + (tid >> 4)) * vrow + (tid & 15)]);
+                }
+                if (tid < TB) {
+                    const size_t g_idx = ((size_t)b * T + tn + tid) * Hv + hv;
+                    pg = float(g[g_idx]);
+                    pb = float(beta[g_idx]);
+                }
+            }
+
+            // 3 groups x 4 tokens = 12 unrolled recurrence steps.
+            #pragma clang loop unroll(full)
+            for (int grp = 0; grp < 3; ++grp) {
+                float4 o_part = float4(0.0f);
+                #pragma clang loop unroll(full)
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int t = grp * 4 + sub;
+                    const float gt = g_buf[t];
+                    const float bt = b_buf[t];
+                    const threadgroup vec<InT, 2>* k2 =
+                        (const threadgroup vec<InT, 2>*)(k_buf + t * Dk + d0);
+                    const threadgroup vec<InT, 2>* q2 =
+                        (const threadgroup vec<InT, 2>*)(q_buf + t * Dk + d0);
+
+                    float2 kf[8];
+                    float2 kv_acc = float2(0.0f);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 8; ++i) {
+                        kf[i] = float2(k2[i]);
+                        st[i] *= gt;
+                        kv_acc = fma(st[i], kf[i], kv_acc);
+                    }
+                    float kv_mem = kv_acc.x + kv_acc.y;
+                    kv_mem += simd_shuffle_xor(kv_mem, ushort(4));
+                    kv_mem += simd_shuffle_xor(kv_mem, ushort(2));
+                    kv_mem += simd_shuffle_xor(kv_mem, ushort(1));
+
+                    const float delta = (v_buf[t * DB + dv_local] - kv_mem) * bt;
+
+                    float2 o_acc = float2(0.0f);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 8; ++i) {
+                        st[i] = fma(kf[i], delta, st[i]);
+                        o_acc = fma(st[i], float2(q2[i]), o_acc);
+                    }
+                    o_part[sub] = o_acc.x + o_acc.y;
+                }
+                o_part += simd_shuffle_xor(o_part, ushort(4));
+                o_part += simd_shuffle_xor(o_part, ushort(2));
+                o_part += simd_shuffle_xor(o_part, ushort(1));
+                if (seg == 0) {
+                    const int t_base = grp * 4;
+                    y_buf[(t_base + 0) * DB + dv_local] = o_part.x;
+                    y_buf[(t_base + 1) * DB + dv_local] = o_part.y;
+                    y_buf[(t_base + 2) * DB + dv_local] = o_part.z;
+                    y_buf[(t_base + 3) * DB + dv_local] = o_part.w;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Coalesced vec4 writeback of the 12 x 16 output tile (48 vec4s).
+            if (tid < 48) {
+                const int yr = tid >> 2;
+                const int yd = (tid & 3) * 4;
+                const int yb = yr * DB + yd;
+                *(device vec<InT, 4>*)(y_base + (size_t)(t0 + yr) * vrow + yd) =
+                    vec<InT, 4>(
+                        (InT)y_buf[yb + 0],
+                        (InT)y_buf[yb + 1],
+                        (InT)y_buf[yb + 2],
+                        (InT)y_buf[yb + 3]);
+            }
+
+            if (has_next) {
+                #pragma clang loop unroll(full)
+                for (int p = 0; p < 3; ++p) {
+                    const int r = p * 4 + row_grp;
+                    *(threadgroup vec<InT, 4>*)(k_buf + r * Dk + col4) = pk[p];
+                    *(threadgroup vec<InT, 4>*)(q_buf + r * Dk + col4) = pq[p];
+                }
+                v_buf[tid] = pv0;
+                if (tid < 64) {
+                    v_buf[128 + tid] = pv1;
+                }
+                if (tid < TB) {
+                    g_buf[tid] = pg;
+                    b_buf[tid] = pb;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    // Remainder tail (0 < rem < 12).
+    if (rem > 0) {
+        for (int p = tid; p < rem * (Dk / 4); p += NT) {
+            const int r = p / (Dk / 4);
+            const int c4 = (p % (Dk / 4)) * 4;
+            *(threadgroup vec<InT, 4>*)(k_buf + r * Dk + c4) =
+                *(const device vec<InT, 4>*)(k_base + (size_t)(t_rem + r) * krow + c4);
+            *(threadgroup vec<InT, 4>*)(q_buf + r * Dk + c4) =
+                *(const device vec<InT, 4>*)(q_base + (size_t)(t_rem + r) * krow + c4);
+        }
+        for (int p = tid; p < rem * DB; p += NT) {
+            const int r = p / DB;
+            const int d = p % DB;
+            v_buf[r * DB + d] = float(v_base[(size_t)(t_rem + r) * vrow + d]);
+        }
+        if (tid < rem) {
+            const size_t g_idx = ((size_t)b * T + t_rem + tid) * Hv + hv;
+            g_buf[tid] = float(g[g_idx]);
+            b_buf[tid] = float(beta[g_idx]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int t = 0; t < rem; ++t) {
+            const float gt = g_buf[t];
+            const float bt = b_buf[t];
+            const threadgroup vec<InT, 2>* k2 =
+                (const threadgroup vec<InT, 2>*)(k_buf + t * Dk + d0);
+            const threadgroup vec<InT, 2>* q2 =
+                (const threadgroup vec<InT, 2>*)(q_buf + t * Dk + d0);
+
+            float2 kf[8];
+            float2 kv_acc = float2(0.0f);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                kf[i] = float2(k2[i]);
+                st[i] *= gt;
+                kv_acc = fma(st[i], kf[i], kv_acc);
+            }
+            float kv_mem = kv_acc.x + kv_acc.y;
+            kv_mem += simd_shuffle_xor(kv_mem, ushort(4));
+            kv_mem += simd_shuffle_xor(kv_mem, ushort(2));
+            kv_mem += simd_shuffle_xor(kv_mem, ushort(1));
+
+            const float delta = (v_buf[t * DB + dv_local] - kv_mem) * bt;
+
+            float2 o_acc = float2(0.0f);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 8; ++i) {
+                st[i] = fma(kf[i], delta, st[i]);
+                o_acc = fma(st[i], float2(q2[i]), o_acc);
+            }
+            float out = o_acc.x + o_acc.y;
+            out += simd_shuffle_xor(out, ushort(4));
+            out += simd_shuffle_xor(out, ushort(2));
+            out += simd_shuffle_xor(out, ushort(1));
+            if (seg == 0) {
+                y_base[(size_t)(t_rem + t) * vrow + dv_local] = (InT)out;
+            }
+        }
+    }
+
+    {
+        device float2* S_out = (device float2*)(
+            state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv_local) * Dk + d0);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) S_out[i] = st[i];
+    }
+"""
+
 _SUPPORTED_BLOCK_T = (16, 32, 48)
+_SUPPORTED_IMPLS = ("pipelined", "blocked")
 _kernel_by_tb: dict = {}
+_pipelined_kernel = None
+
+
+def _selected_impl(block_t=None) -> str:
+    """Select the prefill kernel implementation.
+
+    Defaults to ``pipelined`` (unrolled 12-token software-pipelined SIMD kernel)
+    unless ``block_t`` or ``MTPLX_GDN_BLOCKED_PREFILL_TB`` explicitly pins the
+    blocked TB variant, or ``MTPLX_GDN_BLOCKED_PREFILL_IMPL=blocked`` selects
+    the legacy rollback path.
+    """
+    if block_t is not None or os.environ.get("MTPLX_GDN_BLOCKED_PREFILL_TB") is not None:
+        return "blocked"
+    raw = (os.environ.get("MTPLX_GDN_BLOCKED_PREFILL_IMPL") or "pipelined").strip().lower()
+    if raw not in _SUPPORTED_IMPLS:
+        raise ValueError(
+            f"MTPLX_GDN_BLOCKED_PREFILL_IMPL must be one of {_SUPPORTED_IMPLS}, got {raw!r}"
+        )
+    return raw
+
+
+def _get_pipelined_kernel():
+    global _pipelined_kernel
+    if _pipelined_kernel is None:
+        _pipelined_kernel = mx.fast.metal_kernel(
+            name="mtplx_gdn_pipelined_prefill_tb12_db16",
+            input_names=["q", "k", "v", "g", "beta", "state_in", "T"],
+            output_names=["y", "state_out"],
+            source=_KERNEL_PIPELINED_SRC,
+            header=_HEADER,
+        )
+    return _pipelined_kernel
 
 
 def _normalize_block_t(block_t, input_dtype=None) -> int:
@@ -159,7 +452,7 @@ def _normalize_block_t(block_t, input_dtype=None) -> int:
         else:
             # fp32 inputs at TB=32 need 40,192 bytes of threadgroup memory on
             # the 128/128 layout, over Metal's 32 KiB limit; TB=16 fits
-            # (20,096 bytes). bf16/fp16 fit at TB=32. (omlx measurement.)
+            # (20,096 bytes). bf16/fp16 fit at TB=32.
             block_t = 16 if input_dtype == mx.float32 else 32
     block_t = int(block_t)
     if block_t not in _SUPPORTED_BLOCK_T:
@@ -201,9 +494,12 @@ def blocked_prefill_eligible(
         return False
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[2:]
-    if Dk != 128 or Dv % 32 != 0 or Hk <= 0 or Hv % Hk != 0:
+    dv_align = 16 if _selected_impl() == "pipelined" else 32
+    if Dk != 128 or Dv <= 0 or Dv % dv_align != 0 or Hk <= 0 or Hv % Hk != 0:
         return False
     if q.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return False
+    if g.dtype not in (mx.bfloat16, mx.float16, mx.float32):
         return False
     if state is not None and state.dtype != mx.float32:
         return False
@@ -224,8 +520,21 @@ def gated_delta_blocked_prefill(
     in_dtype = q.dtype
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
-    g = g.astype(mx.float32)
-    beta = beta.astype(mx.float32)
+    if _selected_impl(block_t) == "pipelined" and Dv % 16 == 0:
+        kernel = _get_pipelined_kernel()
+        y, state_out = kernel(
+            inputs=[q, k, v, g, beta, state, T],
+            template=[("InT", in_dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
+            grid=(128 * (Dv // 16), Hv, B),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(B, T, Hv, Dv), state.shape],
+            output_dtypes=[in_dtype, mx.float32],
+        )
+        return y, state_out
+    if g.dtype != mx.float32:
+        g = g.astype(mx.float32)
+    if beta.dtype != mx.float32:
+        beta = beta.astype(mx.float32)
     kernel = _get_kernel(block_t, in_dtype)
     y, state_out = kernel(
         inputs=[q, k, v, g, beta, state, T],
@@ -439,7 +748,11 @@ def install_gdn_blocked_prefill_patch() -> dict:
     # first so they exist to be swept even before the model loads.
     import sys as _sys
 
-    for _name in ("mlx_lm.models.qwen3_5", "mlx_lm.models.qwen3_next"):
+    for _name in (
+        "mlx_lm.models.qwen3_5",
+        "mlx_lm.models.qwen3_5_moe",
+        "mlx_lm.models.qwen3_next",
+    ):
         try:
             __import__(_name)
         except Exception:

@@ -33,19 +33,23 @@ from ..kernel_selfcheck import lane_disabled
 ENV = "MTPLX_QWEN4_GDN_GATED_NORM"
 LANE = "qwen4_gdn_gated_norm"
 
+_GATE_DTYPES = (mx.bfloat16, mx.float16)
+
 _SOURCE = """
     const uint i = thread_position_in_grid.x;
     const float g = sigmoid_table[as_type<ushort>(gate[i])];
-    out[i] = bfloat(g * float(x[i]));
+    out[i] = OutT(g * float(x[i]));
 """
 
 
-@lru_cache(maxsize=1)
-def sigmoid_table() -> mx.array:
-    """``sigmoid(float32(b))`` for every bf16 bit pattern ``b``, by the installed MLX."""
+@lru_cache(maxsize=2)
+def sigmoid_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
+    """``sigmoid(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
 
+    if dtype not in _GATE_DTYPES:
+        raise ValueError(f"sigmoid_table supports bf16 and fp16, got {dtype}")
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
-    table = mx.sigmoid(bits.view(mx.bfloat16).astype(mx.float32))
+    table = mx.sigmoid(bits.view(dtype).astype(mx.float32))
     mx.eval(table)
     return table
 
@@ -74,7 +78,7 @@ def enabled() -> bool:
 
 
 def gated_eligible(x: mx.array, gate: mx.array) -> bool:
-    if gate.dtype != mx.bfloat16 or x.dtype not in (mx.bfloat16, mx.float32):
+    if gate.dtype not in _GATE_DTYPES or x.dtype not in (gate.dtype, mx.float32):
         return False
     if tuple(x.shape) != tuple(gate.shape) or x.size == 0:
         return False
@@ -87,14 +91,15 @@ def gated_eligible(x: mx.array, gate: mx.array) -> bool:
 
 
 def sigmoid_gate(x: mx.array, gate: mx.array) -> mx.array:
-    """``(sigmoid(gate.astype(f32)) * x.astype(f32)).astype(bf16)`` in one pass."""
+    """``(sigmoid(gate.astype(f32)) * x.astype(f32)).astype(gate.dtype)`` in one pass."""
 
+    out_dtype = gate.dtype
     (out,) = _kernel()(
-        inputs=[x, gate, sigmoid_table()],
-        template=[("T", x.dtype)],
+        inputs=[x, gate, sigmoid_table(out_dtype)],
+        template=[("T", x.dtype), ("OutT", out_dtype)],
         grid=(x.size, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[x.shape],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[out_dtype],
     )
     return out

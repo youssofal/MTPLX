@@ -382,7 +382,7 @@ def sdpa_nax_flash(
     if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4:
         return _bail("ndim")
     bsz, hq, q_len, d = (int(x) for x in queries.shape)
-    if bsz != 1 or d != 256:
+    if bsz != 1 or d not in (128, 256):
         return _bail("shape_gate")
     hk = int(keys.shape[1])
     capacity = int(keys.shape[2])

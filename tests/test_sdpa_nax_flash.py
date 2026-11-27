@@ -172,3 +172,22 @@ def test_nax_flash_dsplit_matches_reference(ctx, q_len, blocks):
         perr = mx.abs(packed.astype(mx.float32) - ref).max().item()
         assert err <= max(2.5 * perr, 0.02), (err, perr)
     assert err < 0.05, err
+
+
+@pytest.mark.parametrize("d_head", [128, 256])
+def test_nax_flash_and_dsplit_support_d128_and_d256(d_head):
+    mx.random.seed(19 + d_head)
+    ctx, q_len = 1024, 4
+    cap = ctx + 128
+    q = (mx.random.normal((1, HQ, q_len, d_head)) * 0.5).astype(mx.bfloat16)
+    k = (mx.random.normal((1, HKV, cap, d_head)) * 0.5).astype(mx.bfloat16)
+    v = (mx.random.normal((1, HKV, cap, d_head)) * 0.5).astype(mx.bfloat16)
+    mx.eval(q, k, v)
+    scale = 1.0 / math.sqrt(d_head)
+    ref = _ref_tail_causal(q, k, v, ctx, scale, q_len)
+    out_a = sdpa_nax_flash(queries=q, keys=k, values=v, offset=ctx, scale=scale)
+    out_b = sdpa_nax_flash_dsplit(queries=q, keys=k, values=v, offset=ctx, scale=scale)
+    assert out_a is not None and out_b is not None
+    mx.eval(out_a, out_b)
+    assert mx.abs(out_a.astype(mx.float32) - ref).max().item() < 0.05
+    assert mx.abs(out_b.astype(mx.float32) - ref).max().item() < 0.05

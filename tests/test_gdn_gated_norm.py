@@ -21,14 +21,16 @@ def _bits(a):
     return np.array(a.view(mx.uint16))
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("rows,weight_dtype", [(4096, mx.bfloat16), (300, mx.float32), (64, mx.bfloat16)])
-def test_bit_identical_to_the_stock_gate(rows, weight_dtype):
+def test_bit_identical_to_the_stock_gate(dtype, rows, weight_dtype):
     mx.random.seed(rows)
-    out = (mx.random.normal((1, rows, 48, 128)) * 2).astype(mx.bfloat16)
-    weight = (1 + 0.1 * mx.random.normal((128,))).astype(weight_dtype)
-    z = (mx.random.normal((1, rows, 16480)) * 3).astype(mx.bfloat16)[..., 10240:16384].reshape(1, rows, 48, 128)
+    w_dtype = dtype if weight_dtype != mx.float32 else mx.float32
+    out = (mx.random.normal((1, rows, 48, 128)) * 2).astype(dtype)
+    weight = (1 + 0.1 * mx.random.normal((128,))).astype(w_dtype)
+    z = (mx.random.normal((1, rows, 16480)) * 3).astype(dtype)[..., 10240:16384].reshape(1, rows, 48, 128)
     x = mx.fast.rms_norm(out, weight, 1e-6)
-    want = (mx.sigmoid(z.astype(mx.float32)) * x.astype(mx.float32)).astype(mx.bfloat16)
+    want = (mx.sigmoid(z.astype(mx.float32)) * x.astype(mx.float32)).astype(dtype)
     assert gated_eligible(x, z)
     assert np.array_equal(_bits(sigmoid_gate(x, z)), _bits(want))
 

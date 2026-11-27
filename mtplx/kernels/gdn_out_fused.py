@@ -29,10 +29,14 @@ _HEADER = """
 using namespace metal;
 """
 
-# One threadgroup = 1024 threads = 32 simdgroups. Phase 1 (cooperative):
-# per-head sum of squares -> rms[48]; gated-normed bf16 values v[6144] in
-# threadgroup memory. Phase 2: simdgroup sg dots out_proj rows
-# (tg * 32 + sg), lane-strided over quant groups.
+# One threadgroup = 512 threads = 16 simdgroups (stays well below the G14
+# M2/M3 896-thread register ceiling while filling all GPU cores with 160 TGs).
+# Phase 1 (cooperative): per-head sum of squares -> rms[48] (3 heads per SG);
+# gated-normed values v[6144] in threadgroup memory. Phase 2: simdgroup sg dots
+# out_proj row (tg * 16 + sg), lane-strided over quant groups.
+TG_SIMDGROUPS = 16
+TG_THREADS = TG_SIMDGROUPS * 32
+
 _SRC = """
     constexpr int NH = 48;                    // value heads
     constexpr int HD = 128;                   // head dim
@@ -41,6 +45,8 @@ _SRC = """
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // u32 words per group
     constexpr int DMODEL = 2560;
+    constexpr int NSG = 16;                   // simdgroups per threadgroup
+    constexpr int TG = NSG * 32;              // 512 threads
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -48,11 +54,9 @@ _SRC = """
 
     threadgroup float tg_rms[NH];
     threadgroup T tg_v[K];
-    threadgroup float tg_part[32];
 
-    // Phase 1a: per-head sum of squares. Head h owned by simdgroup h%32
-    // (simdgroups 0..15 own two heads).
-    for (uint h = sg; h < (uint)NH; h += 32) {
+    // Phase 1a: per-head sum of squares (48 heads / 16 simdgroups = 3 heads/SG).
+    for (uint h = sg; h < (uint)NH; h += NSG) {
         float part = 0.0f;
         for (uint d = lane; d < (uint)HD; d += 32) {
             const float xv = (float)x[h * HD + d];
@@ -65,8 +69,8 @@ _SRC = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 1b: gated-normed values, bf16-cast through T.
-    for (uint i = tid; i < (uint)K; i += 1024) {
+    // Phase 1b: gated-normed values, cast through T.
+    for (uint i = tid; i < (uint)K; i += TG) {
         const uint h = i / HD;
         const uint d = i % HD;
         const float normed = (float)x[i] * tg_rms[h] * (float)wn[d];
@@ -76,10 +80,10 @@ _SRC = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Phase 2: one simdgroup per output row.
-    const uint row = threadgroup_position_in_grid.x * 32 + sg;
+    const uint row = threadgroup_position_in_grid.x * NSG + sg;
     if (row >= (uint)DMODEL) return;
     const device uint32_t* wrow = qw + (size_t)row * (K / 8);
-    // scale/bias buffers keep their own dtype (bf16 in shipped packs) —
+    // scale/bias buffers keep their own dtype (bf16/fp16 in shipped packs) —
     // never retype them through T (T follows x, which is fp32 when the
     // delta kernel hands over float state rows)
     const device auto* srow = qs + (size_t)row * NGROUPS;
@@ -122,18 +126,18 @@ def _kernel():
 
 
 def fused_gdn_out(x_row, z_row, norm_w, qw, qs, qb, *, group_size=64):
-    """x_row, z_row: [6144] (48 heads x 128) in bf16; norm_w [128];
+    """x_row, z_row: [6144] (48 heads x 128) in bf16/fp16; norm_w [128];
     out_proj 4-bit affine pack qw [2560, 768] u32, qs/qb [2560, 6144/gs].
     Returns y [2560] in x dtype."""
     if 6144 % group_size:
         raise ValueError(f"group size {group_size} must divide 6144")
     k = _kernel()
-    tgs = (2560 + 31) // 32
+    tgs = (2560 + TG_SIMDGROUPS - 1) // TG_SIMDGROUPS
     (y,) = k(
         inputs=[x_row, z_row, norm_w, qw, qs, qb],
         template=[("T", x_row.dtype), ("GS_C", int(group_size))],
-        grid=(tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tgs * TG_THREADS, 1, 1),
+        threadgroup=(TG_THREADS, 1, 1),
         output_shapes=[(2560,)],
         output_dtypes=[x_row.dtype],
     )

@@ -1081,15 +1081,13 @@ def _simd_topk_applies(mode: QSAPrefillMode, blocks: int) -> bool:
 
     ``blocks`` mode only (the other two outputs keep the network selector:
     ``row_tokens`` is ordered by score, and the dense mask is off the fast
-    lane). Tensor-unit GPUs only: that is the one GPU class the 32-lane
-    simdgroup layout was run on, and the same gate the flash consumer these
-    selections feed already needs.
+    lane). The 32-lane simdgroup kernel uses pure Metal SIMD ops (no tensor
+    units, no threadgroup memory, no barriers, no atomics), so it serves every
+    Apple Silicon generation (M1 through M5).
     """
 
     variant = _prefill_topk_variant()
     if mode != "blocks" or variant == "network":
-        return False
-    if not qsa_indexer_select_nax_available():
         return False
     return variant == "simd" or int(blocks) <= _SIMD_TOPK_MAX_BLOCKS
 

@@ -126,14 +126,19 @@ def _kernel():
     )
 
 
-@lru_cache(maxsize=1)
-def silu_table() -> mx.array:
-    """``nn.silu`` of every bf16 bit pattern, computed by the installed MLX."""
+_DTYPES = (mx.bfloat16, mx.float16)
 
+
+@lru_cache(maxsize=2)
+def silu_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
+    """``nn.silu`` of every 16-bit bit pattern (bf16 or fp16), computed by the installed MLX."""
+
+    if dtype not in _DTYPES:
+        raise ValueError(f"silu_table supports bf16 and fp16, got {dtype}")
     import mlx.nn as nn
 
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
-    table = nn.silu(bits.view(mx.bfloat16))
+    table = nn.silu(bits.view(dtype))
     mx.eval(table)
     return table
 
@@ -143,11 +148,11 @@ def prework_eligible(qkv, conv_state, conv_w) -> bool:
 
     if qkv.ndim != 3 or qkv.shape[0] != 1 or qkv.shape[-1] != _CONV_DIM:
         return False
-    if qkv.dtype != mx.bfloat16 or conv_state.dtype != mx.bfloat16:
+    if qkv.dtype not in _DTYPES or conv_state.dtype != qkv.dtype:
         return False
     if tuple(int(d) for d in conv_state.shape) != (1, _KERNEL - 1, _CONV_DIM):
         return False
-    if conv_w.dtype != mx.bfloat16 or conv_w.size != _CONV_DIM * _KERNEL:
+    if conv_w.dtype != qkv.dtype or conv_w.size != _CONV_DIM * _KERNEL:
         return False
     if not mx.metal.is_available():
         return False
@@ -158,7 +163,8 @@ def prework_eligible(qkv, conv_state, conv_w) -> bool:
 
 
 def gdn_prefill_prework(qkv, conv_state, conv_w, inv_scale: float):
-    """``(q, k, v)`` as ``[1, S, heads, 128]`` bf16, exactly the eager chain's.
+    """``(q, k, v)`` as ``[1, S, heads, 128]`` in ``qkv.dtype`` (bf16/fp16),
+    bit-identical to the eager chain.
 
     ``qkv`` is the ``[1, S, 10240]`` q|k|v slice of the in_proj output (a view
     with any row stride), ``conv_state`` the ``[1, 3, 10240]`` tail before
@@ -167,19 +173,20 @@ def gdn_prefill_prework(qkv, conv_state, conv_w, inv_scale: float):
     """
 
     S = int(qkv.shape[1])
+    dtype = qkv.dtype
     q, k, v = _kernel()(
         inputs=[
             qkv[0],
             mx.contiguous(conv_state),
             mx.contiguous(conv_w.reshape(-1)),
-            silu_table(),
+            silu_table(dtype),
             float(inv_scale),
         ],
-        template=[("T", mx.bfloat16), ("QK_HEADS", _QK_HEADS)],
+        template=[("T", dtype), ("QK_HEADS", _QK_HEADS)],
         grid=(_HEADS * 32, S, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(S, _KEY_DIM), (S, _KEY_DIM), (S, _CONV_DIM - 2 * _KEY_DIM)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+        output_dtypes=[dtype, dtype, dtype],
     )
     return (
         q.reshape(1, S, _KEY_DIM // _HEAD, _HEAD),

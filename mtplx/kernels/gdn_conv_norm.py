@@ -13,13 +13,18 @@ Math contract (mirrors GatedDeltaNet.__call__ exactly):
   k_head =             x * rsqrt(sum(x^2) + 1e-6)
   v      = conv_out (silu only)
   state' = window[1:4]
-One threadgroup owns 1024 consecutive channels (8 heads of 128) so the
-per-head reductions never leave threadgroup scope.
+One threadgroup owns 256 consecutive channels (2 aligned heads of 128, 8
+simdgroups) so the per-head reductions stay in threadgroup scope, all 40
+threadgroups spread across GPU cores, and the pipeline stays well below the
+G14-family (M2/M3) 896-thread per-pipeline register ceiling.
 """
 
 from functools import lru_cache
 
 import mlx.core as mx
+
+TG_THREADS = 256
+NUM_THREADGROUPS = 10240 // TG_THREADS  # 40 threadgroups (16 q/k + 24 v)
 
 _HEADER = """
 #include <metal_stdlib>
@@ -30,16 +35,17 @@ _SRC = """
     constexpr int C = 10240;                  // conv channels
     constexpr int QK = 2048;                  // q width == k width
     constexpr int HD = 128;                   // head dim
+    constexpr int TG = 256;                   // 2 aligned heads of 128 (8 simdgroups)
     constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint c = threadgroup_position_in_grid.x * 1024 + tid;
+    const uint c = threadgroup_position_in_grid.x * TG + tid;
     if (c >= (uint)C) return;
 
-    threadgroup float tg_vals[1024];
-    threadgroup float tg_partial[32];
+    threadgroup float tg_vals[TG];
+    threadgroup float tg_partial[TG / 32];
 
     // depthwise conv over [state0, state1, state2, new] + silu
     const float acc =
@@ -59,7 +65,7 @@ _SRC = """
         return;
     }
 
-    // q/k: per-head l2norm. This TG holds 8 aligned heads of 128 channels;
+    // q/k: per-head l2norm. This TG holds 2 aligned heads of 128 channels;
     // 4 consecutive simdgroups own one head.
     tg_vals[tid] = sv;
     float part = simd_sum(sv * sv);
@@ -96,22 +102,23 @@ def _kernel():
 # replaces the eager concat/conv1d/silu/split/l2norm chain that verify rows
 # otherwise run per GDN layer per round. The recurrence itself stays in the
 # library gated_delta_update kernel (already a single dispatch at S>1).
-# Barrier uniformity: v-channel threadgroups (TGs 4..9) contain only v
+# Barrier uniformity: v-channel threadgroups (TGs 16..39) contain only v
 # channels and take the barrier-free path every iteration; q/k threadgroups
-# (0..3) keep all 1024 threads in the barrier path.
+# (0..15) keep all 256 threads in the barrier path.
 _SRC_ROWS = """
     constexpr int C = 10240;                  // conv channels
     constexpr int QK = 2048;                  // q width == k width
+    constexpr int TG = 256;                   // 2 aligned heads of 128 (8 simdgroups)
     constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint c = threadgroup_position_in_grid.x * 1024 + tid;
+    const uint c = threadgroup_position_in_grid.x * TG + tid;
     if (c >= (uint)C) return;
 
-    threadgroup float tg_vals[1024];
-    threadgroup float tg_partial[32];
+    threadgroup float tg_vals[TG];
+    threadgroup float tg_partial[TG / 32];
 
     const float w0 = (float)cw[c * 4 + 0];
     const float w1 = (float)cw[c * 4 + 1];
@@ -178,8 +185,8 @@ def fused_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
     q, kk, v, ns = k(
         inputs=[qkv_rows.reshape(-1), conv_state.reshape(-1), cw.reshape(-1)],
         template=[("T", qkv_rows.dtype), ("S", s_rows)],
-        grid=(10 * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(NUM_THREADGROUPS * TG_THREADS, 1, 1),
+        threadgroup=(TG_THREADS, 1, 1),
         output_shapes=[(s_rows, 2048), (s_rows, 2048), (s_rows, 6144), (3, 10240)],
         output_dtypes=[qkv_rows.dtype] * 4,
     )
@@ -195,25 +202,18 @@ def fused_gdn_conv_norm(qkv_row, conv_state, conv_w):
     q, kk, v, ns = k(
         inputs=[qkv_row, conv_state.reshape(-1), cw.reshape(-1)],
         template=[("T", qkv_row.dtype)],
-        grid=(10 * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(NUM_THREADGROUPS * TG_THREADS, 1, 1),
+        threadgroup=(TG_THREADS, 1, 1),
         output_shapes=[(2048,), (2048,), (6144,), (3, 10240)],
         output_dtypes=[qkv_row.dtype] * 4,
     )
     return q, kk, v, ns
 
 
-# Device-capability probes (issue #400): MLX validates the requested
-# threadgroup size against the COMPILED pipeline's own
-# maxTotalThreadsPerThreadgroup at encode time, and on G14-family GPUs
-# (M2/M3 class) register pressure caps these 1024-thread pipelines at 896
-# — the dispatch raises ValueError and serve cannot boot with the family
-# env set armed. The channel math is structurally 1024-wide, so on such
-# devices the honest route is the eager chain the env kill-switches reach
-# — automatically. Only the real pipeline proves anything (the limit is
-# per-pipeline register pressure, not a device constant), so each probe
-# dispatches the real kernel once on dummy family-shaped inputs and
-# caches the verdict for the process lifetime.
+# Device-capability probes (issue #400): the 256-thread (2-head) layout stays
+# far below the G14-family (M2/M3) 896-thread register ceiling, so M1-M5 GPUs
+# all keep the fused pipeline active. Keep the one-shot probe as a fail-closed
+# safety guard in case a future toolchain rejects a dispatch.
 
 
 @lru_cache(maxsize=1)
@@ -227,7 +227,7 @@ def device_supports_gdn_conv_norm() -> bool:
     except Exception as exc:
         print(
             "[mtplx] fused GDN conv+norm disabled: this GPU cannot dispatch "
-            f"its 1024-thread pipeline; using the eager chain ({exc})",
+            f"its {TG_THREADS}-thread pipeline; using the eager chain ({exc})",
             flush=True,
         )
         return False
@@ -244,7 +244,7 @@ def device_supports_gdn_conv_norm_rows() -> bool:
     except Exception as exc:
         print(
             "[mtplx] fused verify-width conv+norm disabled: this GPU cannot "
-            f"dispatch its 1024-thread pipeline; using the eager chain ({exc})",
+            f"dispatch its {TG_THREADS}-thread pipeline; using the eager chain ({exc})",
             flush=True,
         )
         return False

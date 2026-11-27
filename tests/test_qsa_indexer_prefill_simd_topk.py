@@ -15,11 +15,10 @@ import mtplx.kernels.qsa_indexer_prefill as backend
 from mtplx.kernels.qsa_indexer_select import qsa_indexer_select_nax_available
 
 RATIO, TOPK = 4, 512
-needs_tensor_units = pytest.mark.skipif(
+needs_metal = pytest.mark.skipif(
     not mx.metal.is_available()
-    or mx.default_device() != mx.gpu
-    or not qsa_indexer_select_nax_available(),
-    reason="the simd selector is gated on the tensor-unit route",
+    or mx.default_device() != mx.gpu,
+    reason="the simd selector runs on Metal GPUs (M1-M5)",
 )
 
 
@@ -53,7 +52,7 @@ def _both(monkeypatch, scores, total, **kw):
     return network, simd
 
 
-@needs_tensor_units
+@needs_metal
 @pytest.mark.parametrize("kind", ["normal", "relu", "ties", "constant", "specials"])
 def test_simd_selector_equals_the_network_selector(monkeypatch, kind):
     total = 12_001
@@ -67,7 +66,7 @@ def test_simd_selector_equals_the_network_selector(monkeypatch, kind):
     assert (np.diff(ids, axis=1) > 0).all()
 
 
-@needs_tensor_units
+@needs_metal
 @pytest.mark.parametrize("rows,total", [(7, 2060), (64, 2049), (300, 3000), (33, 40_001)])
 def test_rows_at_and_below_the_sparse_boundary(monkeypatch, rows, total):
     # Rows that see fewer than 512 complete blocks select all of them and pad.
@@ -76,7 +75,7 @@ def test_rows_at_and_below_the_sparse_boundary(monkeypatch, rows, total):
         assert np.array_equal(np.array(a), np.array(b))
 
 
-@needs_tensor_units
+@needs_metal
 def test_logical_blocks_smaller_than_the_backing_plane(monkeypatch):
     total, backing = 8_000, 4_096
     scores = _scores(40, backing, "normal", seed=9)
@@ -87,7 +86,6 @@ def test_logical_blocks_smaller_than_the_backing_plane(monkeypatch):
 
 
 def test_routing_rules(monkeypatch):
-    monkeypatch.setattr(backend, "qsa_indexer_select_nax_available", lambda: True)
     monkeypatch.delenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", raising=False)
     limit = backend._SIMD_TOPK_MAX_BLOCKS
     assert backend._simd_topk_applies("blocks", 4_096)
@@ -104,9 +102,13 @@ def test_routing_rules(monkeypatch):
     assert not backend._simd_topk_applies("row_tokens", 4_096)
     monkeypatch.setenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", "junk")
     assert backend._prefill_topk_variant() == "auto"
-    # No tensor-unit route (an M1 to M4, or the rehearsal switch): network.
+    # Pure Metal SIMD kernel: stays enabled on non-NAX Apple Silicon (M1-M4).
     monkeypatch.setattr(backend, "qsa_indexer_select_nax_available", lambda: False)
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", raising=False)
+    assert backend._simd_topk_applies("blocks", 4_096)
     monkeypatch.setenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", "simd")
+    assert backend._simd_topk_applies("blocks", 4_096)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_TOPK_KERNEL", "network")
     assert not backend._simd_topk_applies("blocks", 4_096)
 
 

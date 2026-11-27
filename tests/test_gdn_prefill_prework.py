@@ -21,7 +21,7 @@ from mtplx.models.qwen4_exp import GatedDeltaNet, TextArgs
 
 def _bits(a: mx.array) -> np.ndarray:
     mx.eval(a)
-    return np.array(a.view(mx.uint16)) if a.dtype == mx.bfloat16 else np.array(a)
+    return np.array(a.view(mx.uint16)) if a.dtype in (mx.bfloat16, mx.float16) else np.array(a)
 
 
 def _eager(qkv, conv_state, conv):
@@ -39,20 +39,21 @@ def _eager(qkv, conv_state, conv):
     return (128 ** -0.5) * l2(q), l2(k), v
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize(
     "S,scale,zero_state",
     [(4096, 1.0, False), (300, 3.0, False), (64, 1.0, True), (37, 0.05, False)],
 )
-def test_the_kernel_is_bit_identical_to_the_eager_chain(S, scale, zero_state):
+def test_the_kernel_is_bit_identical_to_the_eager_chain(dtype, S, scale, zero_state):
     mx.random.seed(S)
     conv = nn.Conv1d(10240, 10240, kernel_size=4, groups=10240, bias=False)
-    conv.set_dtype(mx.bfloat16)
-    in_proj_out = (mx.random.normal((1, S, 16480)) * scale).astype(mx.bfloat16)
+    conv.set_dtype(dtype)
+    in_proj_out = (mx.random.normal((1, S, 16480)) * scale).astype(dtype)
     qkv = in_proj_out[..., :10240]  # the strided view the model passes
     conv_state = (
-        mx.zeros((1, 3, 10240), mx.bfloat16)
+        mx.zeros((1, 3, 10240), dtype)
         if zero_state
-        else (mx.random.normal((1, 3, 10240)) * scale).astype(mx.bfloat16)
+        else (mx.random.normal((1, 3, 10240)) * scale).astype(dtype)
     )
     assert prework_eligible(qkv, conv_state, conv.weight)
     got = gdn_prefill_prework(qkv, conv_state, conv.weight, 128 ** -0.5)

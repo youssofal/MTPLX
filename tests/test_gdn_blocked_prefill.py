@@ -42,9 +42,11 @@ def _max_abs(a, b):
     return float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))))
 
 
+@pytest.mark.parametrize("impl", ["pipelined", "blocked"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
-@pytest.mark.parametrize("T", [16, 33, 128])
-def test_blocked_prefill_matches_stock_kernel(dtype, T):
+@pytest.mark.parametrize("T", [11, 12, 16, 33, 128])
+def test_blocked_prefill_matches_stock_kernel(monkeypatch, impl, dtype, T):
+    monkeypatch.setenv("MTPLX_GDN_BLOCKED_PREFILL_IMPL", impl)
     q, k, v, g, beta, state = _fixture(T, dtype)
     y_ref, s_ref = gd.gated_delta_kernel(q, k, v, g, beta, state)
     y_new, s_new = gated_delta_blocked_prefill(q, k, v, g, beta, state)
