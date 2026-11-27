@@ -26230,6 +26230,48 @@ def _run_prefill_admission(
             receipt["vision_tower_release_error"] = repr(exc)
             step_errors.append(exc)
 
+    # 11. Still refused: protecting a restore source (e.g. a multi-GiB banked
+    # session sharing only a short system-prompt prefix) may be what pushes
+    # this prompt past the limit (#721). Drop non-in-flight restore sources as
+    # a last resort before returning 507 — ONLY when releasing them frees
+    # strictly more RAM than falling back to a cold prefill adds, so a huge
+    # zero-copy lease that cannot fit cold either is left intact.
+    held_bytes_fn = getattr(own_bank, "entries_held_bytes", None)
+    release_by_keys_fn = getattr(own_bank, "release_entries_by_keys", None)
+    if (
+        chosen is _ADMISSION_NO_FIT
+        and own_bank is not None
+        and restore["keys"]
+        and callable(held_bytes_fn)
+        and callable(release_by_keys_fn)
+        and refusal_deficit(now, current) > 0
+    ):
+        try:
+            cold_models = {w: growth(0, True, None, w) for w in widths}
+            cold_growth = int(cold_models[cheapest(cold_models)]["growth_bytes"])
+            extra_cold_growth = max(0, cold_growth - int(current["growth_bytes"]))
+            # Never drop entries belonging to another in-flight request.
+            other_in_flight = in_flight_ids - ({str(session_id)} if session_id else set())
+            evictable_restore_bytes = int(
+                held_bytes_fn(restore["keys"], keep_session_ids=other_in_flight) or 0
+            )
+            if evictable_restore_bytes > extra_cold_growth:
+                released_src = release_by_keys_fn(
+                    restore["keys"],
+                    keep_session_ids=other_in_flight,
+                    reason="prefill_admission_restore_source",
+                    write_out_before_release=True,
+                )
+                receipt["restore_source_released"] = released_src
+                if int((released_src or {}).get("entries") or 0) > 0:
+                    clear_pool()
+                    now = measure()
+                    steps.append("restore_source_before_refusal")
+                    replan("restore_source_before_refusal", released_src.get("entries"))
+        except Exception as exc:
+            receipt["restore_source_release_error"] = repr(exc)
+            step_errors.append(exc)
+
     if chosen is _ADMISSION_NO_FIT:
         # Re-priced on what reclamation left: the widest chunk that now fits
         # clear of both shed lines, else the narrowest one if it stays above

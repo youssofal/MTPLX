@@ -2464,3 +2464,106 @@ def test_the_early_move_to_ssd_needs_an_ssd_cache_that_reads_back(tmp_path, monk
         assert entry.token_ids in bank._entries
     finally:
         tier.close()
+
+
+class TestIssue721RestoreSourceEviction:
+    """Issue #721: expired restore sources are ignored by restore_plan, and an
+    unexpired restore source holding far more RAM than cold prefill costs is
+    released as Step 11 before returning HTTP 507."""
+
+    def test_large_unexpired_near_prefix_restore_source_dropped_before_507(self, monkeypatch):
+        manager = _manager()
+        bank = manager.bank
+        # Old idle session holds a huge 114K entry (~3.5 GiB) sharing only a
+        # 1,024-token system prompt with a new 74K prompt on another session.
+        shared = tuple(range(1_024))
+        old_entry = _put(
+            bank,
+            shared + tuple(range(100_000, 213_000)),
+            session_id="old-session",
+            row_bytes=FN_ROW,
+            live_cache=True,
+        )
+        new_prompt = list(shared) + list(range(500_000, 572_000))
+        incoming = manager.get_or_create("new-session")
+        assert incoming.try_begin_generation()
+        # Base 87.5 GiB + 3.5 GiB old entry = 91.0 GiB; new prompt needs ~5.5 GiB
+        # -> 96.5 GiB > 96 GiB limit if old_entry stays, but ~93.0 GiB <= 96 GiB
+        # if old_entry is released and the new prompt prefills cold!
+        machine = _Machine(bank, base_gib=87.5, cache_gib=0.0, host_gib=2.0)
+        _install(monkeypatch, machine)
+        state = _flash_next_state(manager)
+        try:
+            receipt = srv._prefill_admission_shed(
+                state,
+                prompt_ids=new_prompt,
+                session_bank=bank,
+                session_id="new-session",
+            )
+        finally:
+            incoming.end_generation()
+        assert receipt is not None
+        assert receipt.get("refused") is not True
+        assert "restore_source_before_refusal" in receipt["reclamation_steps"]
+        assert receipt["restore_source_released"]["entries"] == 1
+        assert old_entry.token_ids not in bank._entries
+        assert receipt["projected_bytes_after"] <= 96 * GIB
+
+    def test_in_flight_restore_source_is_never_dropped_before_507(self, monkeypatch):
+        manager = _manager()
+        bank = manager.bank
+        shared = tuple(range(1_024))
+        busy_entry = _put(
+            bank,
+            shared + tuple(range(100_000, 213_000)),
+            session_id="busy-session",
+            row_bytes=FN_ROW,
+            live_cache=True,
+        )
+        busy = manager.get_or_create("busy-session")
+        assert busy.try_begin_generation()
+        incoming = manager.get_or_create("new-session")
+        assert incoming.try_begin_generation()
+        new_prompt = list(shared) + list(range(500_000, 572_000))
+        machine = _Machine(bank, base_gib=87.5, cache_gib=0.0, host_gib=2.0)
+        _install(monkeypatch, machine)
+        state = _flash_next_state(manager)
+        try:
+            receipt = srv._prefill_admission_shed(
+                state,
+                prompt_ids=new_prompt,
+                session_bank=bank,
+                session_id="new-session",
+            )
+        finally:
+            incoming.end_generation()
+            busy.end_generation()
+        assert receipt["refused"] is True
+        assert "restore_source_before_refusal" not in receipt["reclamation_steps"]
+        assert busy_entry.token_ids in bank._entries
+
+    def test_restore_source_not_dropped_when_cold_growth_exceeds_held_bytes(self, monkeypatch):
+        """A huge zero-copy exact lease whose cold prefill adds more growth
+        than the entry holds must NOT be pointlessly destroyed before 507."""
+        manager = _manager()
+        bank = manager.bank
+        shared = tuple(range(100_000))
+        # Exact lease holding 1 GiB (less than cold prefill's ~3.1 GiB KV + scratch).
+        entry = _put(bank, shared, session_id="conv", row_bytes=10_000, live_cache=True)
+        incoming = manager.get_or_create("conv")
+        assert incoming.try_begin_generation()
+        machine = _Machine(bank, base_gib=95.5, cache_gib=0.0, host_gib=2.0)
+        _install(monkeypatch, machine)
+        state = _flash_next_state(manager)
+        try:
+            receipt = srv._prefill_admission_shed(
+                state,
+                prompt_ids=list(shared) + [999_001],
+                session_bank=bank,
+                session_id="conv",
+            )
+        finally:
+            incoming.end_generation()
+        assert receipt["refused"] is True
+        assert "restore_source_before_refusal" not in receipt["reclamation_steps"]
+        assert entry.token_ids in bank._entries

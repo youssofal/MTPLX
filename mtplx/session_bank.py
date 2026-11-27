@@ -4684,12 +4684,17 @@ class SessionBank:
             extra_state=_clone_tree(entry.extra_state),
         )
 
+    def _expired(self, entry: SessionBankEntry, now: float) -> bool:
+        """Idle past ``idle_ttl_s``: the next lookup or restore drops it."""
+
+        if self.idle_ttl_s <= 0:
+            return False
+        return now - float(entry.last_access_s) > self.idle_ttl_s
+
     def _purge_expired(self) -> None:
         now = time.time()
         expired = [
-            entry
-            for entry in self._entries.values()
-            if now - float(entry.last_access_s) > self.idle_ttl_s
+            entry for entry in self._entries.values() if self._expired(entry, now)
         ]
         for entry in expired:
             self._evict_entry(entry, reason=CacheMissReason.EVICTED.value)
@@ -5247,6 +5252,10 @@ class SessionBank:
         longest block-rounded common prefix: a longer recurrent entry with
         no usable boundary displaced the valid shorter exact prefix, which
         the release then evicted (the 2026-09-27 review's reproduction).
+
+        An entry idle past ``idle_ttl_s`` is never a source: ``restore`` and
+        the near-prefix lookup purge expired entries before matching, so the
+        restore cannot read it.
         """
 
         keys: set[tuple[int, ...]] = set()
@@ -5276,7 +5285,19 @@ class SessionBank:
                 plan["source"] = entry
                 plan["mode"] = mode
 
-        exact = self.longest_prefix(tokens)
+        now = time.time()
+        live = [
+            entry
+            for entry in list(self._entries.values())
+            if not self._expired(entry, now)
+        ]
+        exact: SessionBankEntry | None = None
+        for entry in live:
+            prefix = entry.token_ids
+            if len(prefix) > len(tokens) or tokens[: len(prefix)] != prefix:
+                continue
+            if exact is None or len(prefix) > len(exact.token_ids):
+                exact = entry
         exact_len = int(exact.prefix_len) if exact is not None else 0
         exact_serves = (
             exact is not None
@@ -5289,7 +5310,7 @@ class SessionBank:
             return plan
         knobs = _near_prefix_knobs()
         matches: list[tuple[SessionBankEntry, int]] = []
-        for entry in list(self._entries.values()):
+        for entry in live:
             candidate = _near_prefix_candidate_len(
                 entry, tokens, allow_block_prefix=True, **knobs
             )
@@ -5634,6 +5655,83 @@ class SessionBank:
             self._evict_entry(entry, reason=reason, cancel_queued_persistence=False)
             released += 1
         return {"entries": released, "held_bytes": held, "longest_prefix_tokens": longest}
+
+    def entries_held_bytes(
+        self,
+        keys: Any,
+        *,
+        keep_session_ids: Any = (),
+    ) -> int:
+        """Total RAM bytes held by ``keys`` excluding entries owned by ``keep_session_ids``."""
+
+        kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        total = 0
+        seen: set[int] = set()
+        for key in keys or ():
+            entry = self._entries.get(tuple(key))
+            if entry is None or id(entry) in seen:
+                continue
+            if entry.session_id and str(entry.session_id) in kept:
+                continue
+            seen.add(id(entry))
+            total += int(entry.held_nbytes)
+        return total
+
+    def release_entries_by_keys(
+        self,
+        keys: Any,
+        *,
+        keep_session_ids: Any = (),
+        reason: str = "prefill_admission_restore_source",
+        write_out_before_release: bool = False,
+    ) -> dict[str, Any]:
+        """Last-resort RAM release of specific keys before returning HTTP 507.
+
+        Used when every unprotected idle entry has already been reclaimed and
+        a protected restore source is holding more RAM than cold prefill adds
+        (e.g. a multi-GiB banked conversation matching only a tiny shared
+        system prefix). Never evicts entries owned by ``keep_session_ids``
+        (in-flight sessions). Optionally writes unwritten entries out to the
+        SSD tier within ``RELEASE_WRITE_OUT_MAX_S`` before freeing RAM.
+        """
+
+        kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        targets: list[SessionBankEntry] = []
+        seen: set[int] = set()
+        for key in keys or ():
+            entry = self._entries.get(tuple(key))
+            if entry is None or id(entry) in seen:
+                continue
+            if entry.session_id and str(entry.session_id) in kept:
+                continue
+            seen.add(id(entry))
+            targets.append(entry)
+
+        released = 0
+        held = 0
+        written_out = 0
+        longest = 0
+        write_out_deadline: float | None = None
+        for entry in targets:
+            if write_out_before_release and self._awaits_queued_write(entry):
+                if write_out_deadline is None:
+                    write_out_deadline = time.monotonic() + RELEASE_WRITE_OUT_MAX_S
+                if self._write_out_before_release(
+                    entry, give_up_at_s=float(write_out_deadline), reason=reason
+                ):
+                    written_out += 1
+            if self._entries.get(entry.token_ids) is not entry:
+                continue
+            held += int(entry.held_nbytes)
+            longest = max(longest, len(entry.token_ids))
+            self._evict_entry(entry, reason=reason, cancel_queued_persistence=True)
+            released += 1
+        return {
+            "entries": released,
+            "held_bytes": held,
+            "written_out": written_out,
+            "longest_prefix_tokens": longest,
+        }
 
     def held_by_session(self) -> list[dict[str, Any]]:
         """What each session's RAM entries hold, largest first (the 507's
