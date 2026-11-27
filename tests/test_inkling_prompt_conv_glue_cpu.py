@@ -1083,7 +1083,10 @@ def test_convolution_slot2_slot3_and_input_norm_dispatch_geometry(monkeypatch):
         )[1],
     )
 
-    # Slots 2 & 3 at D=2304, rows=2048
+    # Slots 2 & 3 at D=2304, rows=2048 (opt-in via MTPLX_INKLING_PROMPT_SHORT_CONV=1 after M5 Max A/B)
+    assert G.short_conv_enabled() is False
+    monkeypatch.setenv(G.SHORT_CONV_ENV, "1")
+    assert G.short_conv_enabled() is True
     conv = M.Convolution({"c.weight": mx.zeros((2304, 1, 4), dtype=mx.float32)}, "c")
     cache = [None]
     x = mx.zeros((1, 2048, 2304), dtype=mx.bfloat16)

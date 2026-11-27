@@ -76,8 +76,10 @@ def conv_heads_enabled() -> bool:
 
 
 def short_conv_enabled() -> bool:
-    """Whether the vectorized ``vec4``/``float4`` static prompt ``short_conv`` kernel is enabled (default ON)."""
-    return os.environ.get(SHORT_CONV_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+    """Whether the vectorized ``vec4``/``float4`` static prompt ``short_conv`` kernel is enabled.
+    Default OFF on M5 Max (measured +1.2..2.7 ms/chunk median vs existing ``short_conv.convolve``);
+    set ``MTPLX_INKLING_PROMPT_SHORT_CONV=1`` to enable."""
+    return os.environ.get(SHORT_CONV_ENV, "0").strip().lower() not in ("0", "off", "false", "no", "")
 
 
 def input_norm_fast_enabled() -> bool:
