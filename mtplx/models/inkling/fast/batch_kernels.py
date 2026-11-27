@@ -50,6 +50,7 @@ from functools import lru_cache
 import math
 import os
 import struct
+import time
 from typing import Any
 
 import mlx.core as mx
@@ -66,6 +67,9 @@ from ..precision import AffineWeight
 from ..projection import stock_messages
 
 BATCH_FAST_VERIFY_ENV = "MTPLX_INKLING_BATCH_FAST_VERIFY"
+BATCH_NATIVE_REPLAY_ENV = "MTPLX_INKLING_BATCH_NATIVE_REPLAY"
+BATCH_VERIFY_SITE_NAME = "inkling.batch_verify"
+_BATCH_VERIFY_SITE_ATTR = "_mtplx_inkling_batch_verify_site"
 MAX_FAST_BATCH_ROWS = 64
 _STREAM_DTYPES = (mx.bfloat16, mx.float16)
 
@@ -81,8 +85,36 @@ def batch_fast_verify_forced() -> bool:
     return os.environ.get(BATCH_FAST_VERIFY_ENV, "").strip().lower() == "force"
 
 
+def batch_native_replay_enabled() -> bool:
+    """Whether native ``ReplaySite`` 1-CB replay is enabled for ``batch_verify_step`` (default ON)."""
+    raw = os.environ.get(BATCH_NATIVE_REPLAY_ENV, "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def _batch_commit_async_enabled() -> bool:
+    raw = os.environ.get("MTPLX_INKLING_COMMIT_ASYNC", "1").strip().lower()
+    return raw not in ("0", "off", "false", "no", "")
+
+
 def _metal_gpu_active() -> bool:
-    return mx.default_device() == mx.gpu and mx.metal.is_available()
+    return (
+        os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() != "cpu"
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    )
+
+
+# Load the compiled native replay engine before any batch Metal kernel compiles on GPU
+# so every custom kernel is known to the recorder. Never touch Metal on CPU-only runs.
+if _metal_gpu_active():
+    from mtplx.engine.site import load_early as _engine_load_early
+
+    _engine_load_early()
+
+
+@lru_cache(maxsize=1)
+def _dummy_f32_3d() -> mx.array:
+    return mx.zeros((1, 1, 1), dtype=mx.float32)
 
 
 def _f32_bits(value: float) -> int:
@@ -248,7 +280,7 @@ def batch_short_conv(
         and W >= 1
         and (prev is None or (prev.dtype == mx.float32 and prev.shape == (B, keep, C)))
     ):
-        prev_in = prev if prev is not None else mx.zeros((1, 1, 1), dtype=mx.float32)
+        prev_in = prev if prev is not None else _dummy_f32_3d()
         change_in = change if dynamic else x
         inputs = [x, prev_in, weight, change_in]
         template: list[tuple[str, Any]] = [
@@ -485,11 +517,14 @@ def batch_heads(
         slots = q_heads + 2 * kv_heads
         per_group = 8
         groups = -(-(B * W * slots) // per_group)
-        offsets_i32 = (
-            offsets_b.astype(mx.int32).reshape(B)
-            if isinstance(offsets_b, mx.array)
-            else mx.array([int(x) for x in offsets_b], dtype=mx.int32)
-        )
+        if isinstance(offsets_b, mx.array):
+            offsets_i32 = (
+                offsets_b
+                if offsets_b.dtype == mx.int32 and offsets_b.shape == (B,)
+                else offsets_b.astype(mx.int32).reshape(B)
+            )
+        else:
+            offsets_i32 = mx.array([int(x) for x in offsets_b], dtype=mx.int32)
         return tuple(
             _batch_heads_kernel()(
                 inputs=[q_lin, r_lin, k_conv, v_conv, layer.q_scale, layer.r_scale, offsets_i32],
@@ -576,22 +611,27 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
     constexpr uint NT = uint(RG) * 32u;
 
     const float scale = as_type<float>(uint(SCALE));
-    const int h_start = hist_start[size_t(b) * hist_start_strides[0]];
-    const int h_count = hist_count[size_t(b) * hist_count_strides[0]];
     const int cap = int(kc_shape[2]);
+    const int raw_h_start = hist_start[size_t(b) * hist_start_strides[0]];
+    const int h_start = (WINDOW > 0 && cap > 0) ? (raw_h_start % cap) : raw_h_start;
+    const int h_count = hist_count[size_t(b) * hist_count_strides[0]];
 
     float qs[GROUP][DPL];
     float peak[GROUP];
     float mass[GROUP];
     float acc[GROUP][DPL];
+    size_t prof_base[GROUP];
+    const size_t ps3 = size_t(prof_strides[3]);
+    const size_t prof_bw = size_t(b) * prof_strides[0] + size_t(w) * prof_strides[1];
     for (uint g = 0u; g < uint(GROUP); ++g) {
         peak[g] = -FLT_MAX;
         mass[g] = 0.0f;
         const uint qh = kh * uint(GROUP) + g;
+        prof_base[g] = prof_bw + size_t(qh) * prof_strides[2];
         for (uint j = 0u; j < DPL; ++j) {
             acc[g][j] = 0.0f;
             const uint d = lane * DPL + j;
-            if (active_row && (HD % 32 == 0 || d < uint(HD))) {
+            if (HD % 32 == 0 || d < uint(HD)) {
                 const size_t q_off = size_t(b) * q_strides[0] + size_t(w) * q_strides[1]
                                      + size_t(qh) * q_strides[2] + size_t(d) * q_strides[3];
                 qs[g][j] = scale * static_cast<float>(q[q_off]);
@@ -608,8 +648,8 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
     const int s_begin = tg_c0 + int(split) * chunk;
     const int s_end = min(h_count, s_begin + chunk);
 
-    threadgroup T k_smem[TILE_K * HD];
-    threadgroup T v_smem[TILE_K * HD];
+    alignas(16) threadgroup T k_smem[TILE_K * HD];
+    alignas(16) threadgroup T v_smem[TILE_K * HD];
 
     const size_t k_base = size_t(b) * kc_strides[0] + size_t(kh) * kc_strides[1];
     const size_t v_base = size_t(b) * vc_strides[0] + size_t(kh) * vc_strides[1];
@@ -618,16 +658,43 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
     const size_t vs2 = size_t(vc_strides[2]);
     const size_t vs3 = size_t(vc_strides[3]);
 
+    // Vectorized 16-byte uint4 staging (8 bf16/fp16 or 4 fp32 elements per load) when
+    // contiguous along HD and 16-byte aligned, keeping TG memory at 8 KB (TILE_K=16).
+    constexpr uint EPV = 16u / uint(sizeof(T));
+    constexpr uint VECS_PER_K = (uint(HD) >= EPV) ? (uint(HD) / EPV) : 1u;
+    const bool vec16_ok = (uint(HD) >= EPV) && ((uint(HD) % EPV) == 0u)
+                          && (ks3 == 1u) && (vs3 == 1u)
+                          && ((ks2 & size_t(EPV - 1u)) == 0u)
+                          && ((vs2 & size_t(EPV - 1u)) == 0u)
+                          && (((reinterpret_cast<uintptr_t>(kc + k_base)
+                                | reinterpret_cast<uintptr_t>(vc + v_base)) & 15u) == 0u);
+
     for (int tile_c = s_begin; tile_c < s_end; tile_c += int(TILE_K)) {
         const uint tile_len = uint(min(int(TILE_K), s_end - tile_c));
-        const uint total_elems = tile_len * uint(HD);
-        for (uint idx = tid; idx < total_elems; idx += NT) {
-            const uint tk = idx / uint(HD);
-            const uint dd = idx % uint(HD);
-            const int c = tile_c + int(tk);
-            const int phys = (WINDOW > 0) ? ((h_start + c) % cap) : (h_start + c);
-            k_smem[idx] = kc[k_base + size_t(phys) * ks2 + size_t(dd) * ks3];
-            v_smem[idx] = vc[v_base + size_t(phys) * vs2 + size_t(dd) * vs3];
+        if (vec16_ok) {
+            const uint total_vecs = tile_len * VECS_PER_K;
+            threadgroup uint4* k_smem_v = reinterpret_cast<threadgroup uint4*>(k_smem);
+            threadgroup uint4* v_smem_v = reinterpret_cast<threadgroup uint4*>(v_smem);
+            for (uint vidx = tid; vidx < total_vecs; vidx += NT) {
+                const uint tk = vidx / VECS_PER_K;
+                const uint dv = vidx % VECS_PER_K;
+                const int raw_p = h_start + tile_c + int(tk);
+                const int phys = (WINDOW > 0) ? (raw_p >= cap ? (raw_p - cap) : raw_p) : raw_p;
+                const device uint4* k_row = reinterpret_cast<const device uint4*>(kc + k_base + size_t(phys) * ks2);
+                const device uint4* v_row = reinterpret_cast<const device uint4*>(vc + v_base + size_t(phys) * vs2);
+                k_smem_v[vidx] = k_row[dv];
+                v_smem_v[vidx] = v_row[dv];
+            }
+        } else {
+            const uint total_elems = tile_len * uint(HD);
+            for (uint idx = tid; idx < total_elems; idx += NT) {
+                const uint tk = idx / uint(HD);
+                const uint dd = idx % uint(HD);
+                const int raw_p = h_start + tile_c + int(tk);
+                const int phys = (WINDOW > 0) ? (raw_p >= cap ? (raw_p - cap) : raw_p) : raw_p;
+                k_smem[idx] = kc[k_base + size_t(phys) * ks2 + size_t(dd) * ks3];
+                v_smem[idx] = vc[v_base + size_t(phys) * vs2 + size_t(dd) * vs3];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -651,7 +718,6 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                     }
                 }
                 for (uint g = 0u; g < uint(GROUP); ++g) {
-                    const uint qh = kh * uint(GROUP) + g;
                     float dot_p = 0.0f;
                     for (uint j = 0u; j < DPL; ++j) {
                         if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
@@ -660,16 +726,14 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                     }
                     float bias = 0.0f;
                     if (dist < EXTENT) {
-                        const size_t p_off = size_t(b) * prof_strides[0] + size_t(w) * prof_strides[1]
-                                             + size_t(qh) * prof_strides[2] + size_t(dist) * prof_strides[3];
-                        bias = static_cast<float>(prof[p_off]);
+                        bias = static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3]);
                     }
                     const float logit = simd_sum(dot_p) + bias;
                     const float new_peak = max(peak[g], logit);
                     const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - new_peak) : 0.0f;
                     const float wt = metal::fast::exp(logit - new_peak);
                     for (uint j = 0u; j < DPL; ++j) {
-                        acc[g][j] = acc[g][j] * keep + wt * vv[j];
+                        acc[g][j] = metal::fma(wt, vv[j], acc[g][j] * keep);
                     }
                     mass[g] = mass[g] * keep + wt;
                     peak[g] = new_peak;
@@ -701,7 +765,6 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                 }
             }
             for (uint g = 0u; g < uint(GROUP); ++g) {
-                const uint qh = kh * uint(GROUP) + g;
                 float dot_p = 0.0f;
                 for (uint j = 0u; j < DPL; ++j) {
                     if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
@@ -710,16 +773,14 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                 }
                 float bias = 0.0f;
                 if (dist < EXTENT) {
-                    const size_t p_off = size_t(b) * prof_strides[0] + size_t(w) * prof_strides[1]
-                                         + size_t(qh) * prof_strides[2] + size_t(dist) * prof_strides[3];
-                    bias = static_cast<float>(prof[p_off]);
+                    bias = static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3]);
                 }
                 const float logit = simd_sum(dot_p) + bias;
                 const float new_peak = max(peak[g], logit);
                 const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - new_peak) : 0.0f;
                 const float wt = metal::fast::exp(logit - new_peak);
                 for (uint j = 0u; j < DPL; ++j) {
-                    acc[g][j] = acc[g][j] * keep + wt * vv[j];
+                    acc[g][j] = metal::fma(wt, vv[j], acc[g][j] * keep);
                 }
                 mass[g] = mass[g] * keep + wt;
                 peak[g] = new_peak;
@@ -924,12 +985,20 @@ def batch_rel_attend(
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
 
     if isinstance(hist_start, mx.array):
-        hs_arr = hist_start.astype(mx.int32).reshape(B)
+        hs_arr = (
+            hist_start
+            if hist_start.dtype == mx.int32 and hist_start.shape == (B,)
+            else hist_start.astype(mx.int32).reshape(B)
+        )
     else:
         hs_arr = mx.array([int(x) for x in hist_start], dtype=mx.int32)
     if isinstance(hist_count, mx.array):
-        hc_arr = hist_count.astype(mx.int32).reshape(B)
-        if max_hist is None:
+        hc_arr = (
+            hist_count
+            if hist_count.dtype == mx.int32 and hist_count.shape == (B,)
+            else hist_count.astype(mx.int32).reshape(B)
+        )
+        if gpu and nsplits is None and max_hist is None:
             max_hist = int(mx.max(hc_arr).item()) if B > 0 else 0
     else:
         hc_list = [int(x) for x in hist_count]
@@ -1148,7 +1217,7 @@ def batch_expert_combine_conv(
     """Fused batched expert combine + ``mlp_sconv`` + residual add -> ``(out [B,W,H], taps [B,W,H])``."""
     B, W, H = int(partial.shape[0]), int(partial.shape[1]), int(partial.shape[2])
     has_prev = tail is not None
-    tail_in = tail if has_prev else mx.zeros((1, 1, 1), dtype=mx.float32)
+    tail_in = tail if has_prev else _dummy_f32_3d()
     inputs = [
         raw,
         *([mid_outer, expert_outer] if fp4 else []),
@@ -1223,6 +1292,79 @@ _BATCH_ROLLBACK_CONV_BODY = """
 """
 
 
+_BATCH_ROLLBACK_CONV_PAIR_BODY = """
+    // Single-dispatch ragged rollback of two visits' 4 convolution tails (8 outputs total,
+    // 30 Metal buffers <= 31). Prior tails ap0..3/bp0..3 and ax2/ax3/bx2/bx3 are row-contiguous;
+    // ax0/ax1/bx0/bx1 and kept support strided views directly via *_strides.
+    const uint gid = thread_position_in_grid.x;
+    const uint b = thread_position_in_grid.y;
+    const uint a_cols = uint(AW0 + AW1 + AW2 + AW3);
+    const uint b_cols = uint(BW0 + BW1 + BW2 + BW3);
+    const uint total_cols = a_cols + b_cols;
+    if (b >= uint(B) || gid >= uint(KEEP) * total_cols) return;
+
+    const uint r = gid / total_cols;
+    const uint col_all = gid % total_cols;
+    const uint k = uint(kept[size_t(b) * kept_strides[0]]);
+    const uint pos = k + r;
+
+    if (col_all < a_cols) {
+        if (col_all < uint(AW0)) {
+            const uint c = col_all;
+            const float val = (pos < uint(KEEP))
+                ? ap0[(size_t(b) * uint(KEEP) + pos) * uint(AW0) + c]
+                : static_cast<float>(ax0[size_t(b) * ax0_strides[0] + size_t(pos - uint(KEEP)) * ax0_strides[1] + size_t(c) * ax0_strides[2]]);
+            ao0[(size_t(b) * uint(KEEP) + r) * uint(AW0) + c] = val;
+        } else if (col_all < uint(AW0 + AW1)) {
+            const uint c = col_all - uint(AW0);
+            const float val = (pos < uint(KEEP))
+                ? ap1[(size_t(b) * uint(KEEP) + pos) * uint(AW1) + c]
+                : static_cast<float>(ax1[size_t(b) * ax1_strides[0] + size_t(pos - uint(KEEP)) * ax1_strides[1] + size_t(c) * ax1_strides[2]]);
+            ao1[(size_t(b) * uint(KEEP) + r) * uint(AW1) + c] = val;
+        } else if (col_all < uint(AW0 + AW1 + AW2)) {
+            const uint c = col_all - uint(AW0 + AW1);
+            const float val = (pos < uint(KEEP))
+                ? ap2[(size_t(b) * uint(KEEP) + pos) * uint(AW2) + c]
+                : static_cast<float>(ax2[(size_t(b) * uint(W) + (pos - uint(KEEP))) * uint(AW2) + c]);
+            ao2[(size_t(b) * uint(KEEP) + r) * uint(AW2) + c] = val;
+        } else {
+            const uint c = col_all - uint(AW0 + AW1 + AW2);
+            const float val = (pos < uint(KEEP))
+                ? ap3[(size_t(b) * uint(KEEP) + pos) * uint(AW3) + c]
+                : static_cast<float>(ax3[(size_t(b) * uint(W) + (pos - uint(KEEP))) * uint(AW3) + c]);
+            ao3[(size_t(b) * uint(KEEP) + r) * uint(AW3) + c] = val;
+        }
+    } else {
+        const uint bcol = col_all - a_cols;
+        if (bcol < uint(BW0)) {
+            const uint c = bcol;
+            const float val = (pos < uint(KEEP))
+                ? bp0[(size_t(b) * uint(KEEP) + pos) * uint(BW0) + c]
+                : static_cast<float>(bx0[size_t(b) * bx0_strides[0] + size_t(pos - uint(KEEP)) * bx0_strides[1] + size_t(c) * bx0_strides[2]]);
+            bo0[(size_t(b) * uint(KEEP) + r) * uint(BW0) + c] = val;
+        } else if (bcol < uint(BW0 + BW1)) {
+            const uint c = bcol - uint(BW0);
+            const float val = (pos < uint(KEEP))
+                ? bp1[(size_t(b) * uint(KEEP) + pos) * uint(BW1) + c]
+                : static_cast<float>(bx1[size_t(b) * bx1_strides[0] + size_t(pos - uint(KEEP)) * bx1_strides[1] + size_t(c) * bx1_strides[2]]);
+            bo1[(size_t(b) * uint(KEEP) + r) * uint(BW1) + c] = val;
+        } else if (bcol < uint(BW0 + BW1 + BW2)) {
+            const uint c = bcol - uint(BW0 + BW1);
+            const float val = (pos < uint(KEEP))
+                ? bp2[(size_t(b) * uint(KEEP) + pos) * uint(BW2) + c]
+                : static_cast<float>(bx2[(size_t(b) * uint(W) + (pos - uint(KEEP))) * uint(BW2) + c]);
+            bo2[(size_t(b) * uint(KEEP) + r) * uint(BW2) + c] = val;
+        } else {
+            const uint c = bcol - uint(BW0 + BW1 + BW2);
+            const float val = (pos < uint(KEEP))
+                ? bp3[(size_t(b) * uint(KEEP) + pos) * uint(BW3) + c]
+                : static_cast<float>(bx3[(size_t(b) * uint(W) + (pos - uint(KEEP))) * uint(BW3) + c]);
+            bo3[(size_t(b) * uint(KEEP) + r) * uint(BW3) + c] = val;
+        }
+    }
+"""
+
+
 @lru_cache(maxsize=1)
 def _batch_rollback_conv_kernel():
     return launch_limits.kernel(
@@ -1230,6 +1372,21 @@ def _batch_rollback_conv_kernel():
         input_names=["p0", "p1", "p2", "p3", "x0", "x1", "x2", "x3", "kept"],
         output_names=["o0", "o1", "o2", "o3"],
         source=_BATCH_ROLLBACK_CONV_BODY,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _batch_rollback_conv_pair_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_batch_rollback_conv_pair",
+        input_names=[
+            "ap0", "ap1", "ap2", "ap3", "ax0", "ax1", "ax2", "ax3",
+            "bp0", "bp1", "bp2", "bp3", "bx0", "bx1", "bx2", "bx3",
+            "kept",
+        ],
+        output_names=["ao0", "ao1", "ao2", "ao3", "bo0", "bo1", "bo2", "bo3"],
+        source=_BATCH_ROLLBACK_CONV_PAIR_BODY,
         ensure_row_contiguous=False,
     )
 
@@ -1247,8 +1404,7 @@ def batch_rollback_conv(
     widths = [int(t.shape[2]) for t in taps]
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
     if gpu and len(prevs) == 4 and len(taps) == 4:
-        dummy = mx.zeros((1, 1, 1), dtype=mx.float32)
-        p_in = [p if p is not None else dummy for p in prevs]
+        p_in = [p if p is not None else _dummy_f32_3d() for p in prevs]
         total_work = keep * sum(widths)
         tpg = min(256, total_work)
         outs = _batch_rollback_conv_kernel()(
@@ -1286,6 +1442,65 @@ def batch_rollback_conv(
             idx = kept_arr[:, None] + mx.arange(keep, dtype=mx.int32)[None, :]
             result.append(mx.take_along_axis(hist, idx[:, :, None], axis=1))
     return result
+
+
+def batch_rollback_conv_pair(
+    prevs_a: list[mx.array],
+    taps_a: tuple[mx.array, mx.array, mx.array, mx.array],
+    prevs_b: list[mx.array],
+    taps_b: tuple[mx.array, mx.array, mx.array, mx.array],
+    kept_arr: mx.array,
+    keep: int,
+    *,
+    use_metal: bool | None = None,
+) -> tuple[list[mx.array], list[mx.array]]:
+    """Commit/roll back 2 visits' 4 short-conv tails in 1 Metal dispatch (29 buffers <= 31).
+
+    Requires contiguous ``prevs_a``, ``prevs_b``, ``taps_a[2:4]``, ``taps_b[2:4]``, and
+    ``kept_arr``; ``taps_*[0:2]`` may be strided views (e.g. from joined QKV projections).
+    """
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    if (
+        gpu
+        and len(prevs_a) == 4
+        and len(taps_a) == 4
+        and len(prevs_b) == 4
+        and len(taps_b) == 4
+        and all(p is not None for p in prevs_a)
+        and all(p is not None for p in prevs_b)
+    ):
+        B = int(taps_a[0].shape[0])
+        W = int(taps_a[0].shape[1])
+        aw = [int(t.shape[2]) for t in taps_a]
+        bw = [int(t.shape[2]) for t in taps_b]
+        total_work = int(keep) * (sum(aw) + sum(bw))
+        tpg = min(256, total_work)
+        outs = _batch_rollback_conv_pair_kernel()(
+            inputs=[*prevs_a, *taps_a, *prevs_b, *taps_b, kept_arr],
+            template=[
+                ("B", B),
+                ("W", W),
+                ("KEEP", int(keep)),
+                ("AW0", aw[0]),
+                ("AW1", aw[1]),
+                ("AW2", aw[2]),
+                ("AW3", aw[3]),
+                ("BW0", bw[0]),
+                ("BW1", bw[1]),
+                ("BW2", bw[2]),
+                ("BW3", bw[3]),
+            ],
+            grid=(total_work, B, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[*[(B, keep, w) for w in aw], *[(B, keep, w) for w in bw]],
+            output_dtypes=[mx.float32] * 8,
+        )
+        return list(outs[:4]), list(outs[4:])
+
+    return (
+        batch_rollback_conv(prevs_a, taps_a, kept_arr, keep, use_metal=gpu),
+        batch_rollback_conv(prevs_b, taps_b, kept_arr, keep, use_metal=gpu),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1567,6 +1782,24 @@ class BatchVerifyPending:
     total_width: int
     batch_size: int
     conv_keep: int = 3
+    taps_23_contiguous: bool = False
+
+
+@dataclass
+class BatchVerifyPrepared:
+    """Host-prepared pure-array inputs and static replay key for ``batch_verify_step``."""
+
+    flat_inputs: list[mx.array]
+    geometry: tuple[Any, ...]
+    family: tuple[Any, ...]
+    kin: tuple[Any, ...]
+    kv_caps: tuple[int, ...]
+    nsplits_per_visit: tuple[int, ...]
+    capture_tuple: tuple[int, ...]
+    batch_size: int
+    total_width: int
+    n_visits: int
+    conv_keep: int
 
 
 def _can_use_fast_read(x_flat: mx.array, closed_flat: list[mx.array], gain: mx.array, *, gpu: bool) -> bool:
@@ -1649,6 +1882,30 @@ def _batch_attn_inputs(
                     keys = fast_read.depth_keys(x2, c2, layer.attn_query, layer.eps)
                     exact = fast_read.depth_read(layer.attn_query, keys).reshape(M, 3, D)
                 ctrls = layer.controllers[:3]
+                gains = [layer.qkv_norm[0]] * 3 if layer.sliding else list(layer.qkv_norm)
+                if not isinstance(layer.q, AffineWeight):
+                    fused_ctrl = fast_read.read_ctrl_mix(
+                        x2,
+                        c2,
+                        layer.attn_query,
+                        layer.eps,
+                        messages=msg_flat,
+                        downs=[c.down for c in ctrls],
+                        forgets=[c.forget for c in ctrls],
+                        gains_fg=[c.gain for c in ctrls],
+                        msg_base=0,
+                        controllers=3,
+                        read_in=exact,
+                        norm_gains=gains,
+                        norm_out=True,
+                        f32_stand_in=layer.mlp_query,
+                    )
+                    if fused_ctrl is not None:
+                        return (
+                            fused_ctrl[:, 0, :].reshape(1, M, D),
+                            fused_ctrl[:, 1, :].reshape(1, M, D),
+                            fused_ctrl[:, 2, :].reshape(1, M, D),
+                        )
                 state, xs, ms = fast_read.read(
                     x2,
                     c2,
@@ -1669,7 +1926,6 @@ def _batch_attn_inputs(
                     [c.gain for c in ctrls],
                     parts=False,
                 )
-                gains = [layer.qkv_norm[0]] * 3 if layer.sliding else list(layer.qkv_norm)
                 outs = prompt_loop.input_norms(h, gains, layer.eps, stream)
                 return tuple(o.reshape(1, M, D) for o in outs)
         except (launch_limits.GroupRefused, RuntimeError):
@@ -1799,6 +2055,21 @@ def _batch_ffn_source(
                 return out.reshape(1, M, D)
             ctrl = layer.controllers[3]
             if _controllers_fast_eligible([ctrl], stream_dtype, D):
+                fused_mlp = fast_read.read_ctrl_mix(
+                    r2,
+                    c2,
+                    layer.mlp_query,
+                    layer.eps,
+                    messages=msg_flat,
+                    downs=[ctrl.down],
+                    forgets=[ctrl.forget],
+                    gains_fg=[ctrl.gain],
+                    msg_base=3,
+                    controllers=1,
+                    norm_out=False,
+                )
+                if fused_mlp is not None:
+                    return fused_mlp.reshape(1, M, D)
                 state, xs, ms = fast_read.read(
                     r2,
                     c2,
@@ -1944,32 +2215,150 @@ def _batch_head_logits(model, hidden_bxw: mx.array, *, gpu: bool) -> mx.array:
     return model.head(hidden_bxw)
 
 
-def batch_verify_step(
+def _batch_verify_weights(model: Any) -> list[mx.array]:
+    """All model parameters plus non-parameter joined projection arrays to pin for replay."""
+    if model is None:
+        return []
+    from mtplx.engine import sites
+
+    arrays = sites.module_weights(model)
+    seen = {id(a) for a in arrays}
+    for layer in getattr(model, "layers", ()):
+        for attr in ("_joined_all", "_joined_qgrs"):
+            arr = getattr(layer, attr, None)
+            if isinstance(arr, mx.array) and id(arr) not in seen:
+                seen.add(id(arr))
+                arrays.append(arr)
+        for attr in ("_joined_affine_all", "_joined_affine_qgr"):
+            aff = getattr(layer, attr, None)
+            if isinstance(aff, AffineWeight):
+                for arr in (aff.codes, aff.scales, aff.biases):
+                    if isinstance(arr, mx.array) and id(arr) not in seen:
+                        seen.add(id(arr))
+                        arrays.append(arr)
+    return arrays
+
+
+def _batch_verify_named_weights(model: Any) -> list[tuple[str, Any]]:
+    if model is None or not hasattr(model, "parameters"):
+        return []
+    from mlx.utils import tree_flatten
+
+    return [
+        (name, value)
+        for name, value in tree_flatten(model.parameters())
+        if hasattr(value, "nbytes")
+    ]
+
+
+def _batch_verify_extra_tables() -> list[mx.array]:
+    """Process-lifetime tables created outside ``model.parameters()`` (``_joined_sb`` and
+    ``_joined_proj_tables``), matching ``engine_site.weight_tables()`` without triggering
+    ``engine_site.load_early()`` during CPU-only runs."""
+    from ..model import _joined_proj_tables
+    from .attn_input import _joined_sb
+
+    tables: list[mx.array] = []
+    seen: set[int] = set()
+    for _ref, (table, _offsets) in list(_joined_sb.values()):
+        if table is not None and id(table) not in seen:
+            seen.add(id(table))
+            tables.append(table)
+    for _ref, arrays in list(_joined_proj_tables.values()):
+        for array in arrays:
+            if array is not None and id(array) not in seen:
+                seen.add(id(array))
+                tables.append(array)
+    return tables
+
+
+def _make_batch_output_namer(n_captures: int):
+    def _output_name(index: int) -> str:
+        if index == 0:
+            return "logits"
+        if index <= n_captures:
+            return f"capture[{index - 1}]"
+        visit, part = divmod(index - 1 - n_captures, 6)
+        return f"visit[{visit}].{('k_rows', 'v_rows', 'k_taps', 'v_taps', 'attn_taps', 'mlp_taps')[part]}"
+
+    return _output_name
+
+
+def batch_verify_site(model: Any):
+    """The process's native ``ReplaySite`` for ``batch_verify_step`` attached to ``model``.
+
+    Uses ``fence_strided=False`` (all inputs are read-only) and ``split=0`` so every
+    replayed batch verify step executes across all 48 visits in 1 Metal command buffer.
+    """
+    replay = getattr(model, _BATCH_VERIFY_SITE_ATTR, None)
+    if replay is None:
+        from mtplx.engine import sites
+
+        n_captures = len(getattr(model, "capture_ids", ()))
+        replay = sites.site_for(
+            model,
+            _BATCH_VERIFY_SITE_ATTR,
+            BATCH_VERIFY_SITE_NAME,
+            weights=_batch_verify_weights,
+            pin_operands=True,
+            names=_batch_verify_named_weights,
+            output_names=_make_batch_output_namer(n_captures),
+            fence_strided=False,
+            split=0,
+        )
+        replay.pin_before_each_recording(_batch_verify_extra_tables)
+    return replay
+
+
+def batch_verify_program_key(
+    batch_size: int,
+    total_width: int,
+    stream_dtype,
+    kv_caps: tuple[int, ...],
+    nsplits_per_visit: tuple[int, ...],
+    capture_ids: tuple[int, ...] = (),
+) -> tuple[Any, ...]:
+    """Stable ``ReplaySite`` geometry key for ``batch_verify_step``.
+
+    Buckets attention splits strictly into the 5 fixed tiers ``(1, 4, 8, 16, 32)`` across
+    0..200K context so program cache cardinality stays bounded.
+    """
+    return (
+        int(batch_size),
+        int(total_width),
+        str(stream_dtype),
+        tuple(int(c) for c in kv_caps),
+        tuple(int(s) for s in nsplits_per_visit),
+        tuple(int(c) for c in capture_ids),
+    )
+
+
+def prepare_batch_verify_inputs(
     model,
     ids_bxw,
     batch_cache: list[Any],
     *,
     capture_ids=(),
-    use_metal: bool | None = None,
-) -> tuple[mx.array, list[mx.array], BatchVerifyPending]:
-    """Compiled-Metal batched speculative verify forward across all 48 Inkling visits.
+) -> BatchVerifyPrepared:
+    """Prepare pure-array flat inputs and static ``ReplaySite`` keys OUTSIDE the recorded graph.
 
-    Reads committed KV caches and short-convolution tails **in-place without mutating
-    them**; call ``batch_commit_step`` afterwards to commit each row's accepted prefix.
+    Flat input order (``4 + 6 * n_visits`` arrays, zero buffer aliasing across visits):
+      ``[ids, off_all, hs_all, hc_all, kv0.k, kv0.v, c0_0..c0_3, ...]``
+
+    where ``off_all``, ``hs_all``, and ``hc_all`` are compact ``[n_visits, B]`` int32 arrays
+    built from host cursor lists (zero GPU syncs on steady-state rounds), and every ``nsplits``
+    tier is bucketed outside the recorded closure into ``(1, 4, 8, 16, 32)``.
     """
-    ids = (
-        ids_bxw.astype(mx.int32)
-        if isinstance(ids_bxw, mx.array)
-        else mx.array(ids_bxw, dtype=mx.int32)
-    )
+    if isinstance(ids_bxw, mx.array):
+        ids = ids_bxw if ids_bxw.dtype == mx.int32 else ids_bxw.astype(mx.int32)
+    else:
+        ids = mx.array(ids_bxw, dtype=mx.int32)
     if ids.ndim != 2:
         raise ValueError(f"batch_verify_step expects [B, W] token ids; got {tuple(ids.shape)}")
     B, W = int(ids.shape[0]), int(ids.shape[1])
-    M = B * W
     n_visits = len(model.visit_order)
     if len(batch_cache) < 2 * n_visits:
         raise ValueError("Inkling batch_verify_step requires attention and conv state per visit")
-    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
 
     cfg = model.config
     first_layer = model.layers[0]
@@ -1979,6 +2368,143 @@ def batch_verify_step(
         or (int(first_layer.convs[0].weight.shape[1]) // head_dim)
     )
     window_size = int(cfg["sliding_window_size"])
+    stream_dtype = model.embed_tokens.weight.dtype
+    conv_keep = int(first_layer.convs[0].size) - 1 if model.layers else 3
+    capture_tuple = tuple(int(c) for c in capture_ids)
+
+    hs_rows: list[list[int]] = []
+    hc_rows: list[list[int]] = []
+    off_rows: list[list[int]] = []
+    kv_caps: list[int] = []
+    nsplits_list: list[int] = []
+    visit_arrays: list[mx.array] = []
+
+    for visit, index in enumerate(model.visit_order):
+        layer = model.layers[index]
+        kv = batch_cache[2 * visit]
+        conv = batch_cache[2 * visit + 1]
+
+        hs_list, hc_list, off_list = ensure_fast_batch_kv(
+            kv, B, kv_heads, head_dim, stream_dtype
+        )
+        hs_rows.append(hs_list)
+        hc_rows.append(hc_list)
+        off_rows.append(off_list)
+        kv_caps.append(int(kv.keys.shape[2]))
+        max_hist = max(hc_list) if hc_list else 0
+        win = window_size if layer.sliding else 0
+        nsplits_list.append(_choose_attention_splits(max_hist, win))
+
+        visit_arrays.append(kv.keys)
+        visit_arrays.append(kv.values)
+        for s in range(4):
+            tail = conv[s]
+            if tail is None:
+                width = int(layer.convs[s].weight.shape[1])
+                tail = mx.zeros((B, conv_keep, width), dtype=mx.float32)
+            visit_arrays.append(tail)
+
+    off_all = mx.array(off_rows, dtype=mx.int32)
+    hs_all = mx.array(hs_rows, dtype=mx.int32)
+    hc_all = mx.array(hc_rows, dtype=mx.int32)
+    flat_inputs = [ids, off_all, hs_all, hc_all, *visit_arrays]
+
+    kv_caps_tuple = tuple(kv_caps)
+    nsplits_tuple = tuple(nsplits_list)
+    geometry = batch_verify_program_key(
+        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple
+    )
+    family = (B, W, str(stream_dtype), capture_tuple)
+    kin = (B, W, str(stream_dtype), nsplits_tuple, capture_tuple)
+    return BatchVerifyPrepared(
+        flat_inputs=flat_inputs,
+        geometry=geometry,
+        family=family,
+        kin=kin,
+        kv_caps=kv_caps_tuple,
+        nsplits_per_visit=nsplits_tuple,
+        capture_tuple=capture_tuple,
+        batch_size=B,
+        total_width=W,
+        n_visits=n_visits,
+        conv_keep=conv_keep,
+    )
+
+
+def flatten_batch_verify_outputs(
+    logits: mx.array,
+    features: list[mx.array],
+    pending: BatchVerifyPending,
+) -> list[mx.array]:
+    """Pack ``(logits, features, pending)`` into the flat output list for ``ReplaySite``."""
+    out: list[mx.array] = [logits, *features]
+    for k_row, v_row, taps in zip(pending.k_rows, pending.v_rows, pending.conv_taps):
+        out.extend((k_row, v_row, taps[0], taps[1], taps[2], taps[3]))
+    return out
+
+
+def unflatten_batch_verify_outputs(
+    flat_outputs: list[mx.array],
+    n_captures: int,
+    n_visits: int,
+    batch_size: int,
+    total_width: int,
+    conv_keep: int,
+) -> tuple[mx.array, list[mx.array], BatchVerifyPending]:
+    """Unpack ``ReplaySite`` flat outputs back into ``(logits, features, BatchVerifyPending)``."""
+    logits = flat_outputs[0]
+    features = list(flat_outputs[1 : 1 + n_captures])
+    rest = flat_outputs[1 + n_captures :]
+    expected = 6 * n_visits
+    if len(rest) != expected:
+        raise ValueError(
+            f"batch_verify_step flat outputs length mismatch: got {len(rest)}, expected {expected}"
+        )
+    pending_k: list[mx.array] = []
+    pending_v: list[mx.array] = []
+    pending_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+    for base in range(0, expected, 6):
+        k_row, v_row, k_tap, v_tap, attn_tap, mlp_tap = rest[base : base + 6]
+        pending_k.append(k_row)
+        pending_v.append(v_row)
+        pending_taps.append((k_tap, v_tap, attn_tap, mlp_tap))
+    pending = BatchVerifyPending(
+        k_rows=pending_k,
+        v_rows=pending_v,
+        conv_taps=pending_taps,
+        total_width=total_width,
+        batch_size=batch_size,
+        conv_keep=conv_keep,
+        taps_23_contiguous=True,
+    )
+    return logits, features, pending
+
+
+def _batch_verify_flat_forward(
+    model,
+    flat_inputs: list[mx.array],
+    *,
+    B: int,
+    W: int,
+    capture_tuple: tuple[int, ...],
+    nsplits_per_visit: tuple[int, ...],
+    gpu: bool,
+) -> list[mx.array]:
+    """Pure-array forward body recorded & replayed by ``ReplaySite`` (``inkling.batch_verify``).
+
+    On the GPU path this closure executes ZERO Python scalar reads, ZERO ``.item()``,
+    ZERO ``.tolist()``, and ZERO mid-forward ``mx.eval()`` calls so every Metal launch
+    shape and count is 100% static for single-command-buffer native replay.
+    """
+    M = B * W
+    n_visits = len(model.visit_order)
+    cfg = model.config
+    window_size = int(cfg["sliding_window_size"])
+
+    ids = flat_inputs[0]
+    off_all = flat_inputs[1]
+    hs_all = flat_inputs[2]
+    hc_all = flat_inputs[3]
 
     x_bxw = model.embed_tokens(ids)
     stream_dtype = x_bxw.dtype
@@ -1987,22 +2513,11 @@ def batch_verify_step(
 
     closed_flat: list[mx.array] = []
     captured: dict[int, mx.array] = {}
-    capture_set = set(capture_ids)
+    capture_set = set(capture_tuple)
 
     entry = None
     entry_blocks: list[mx.array] = []
     pass_msgs: list[mx.array] | None = None
-
-    # Cache GPU int32 cursor arrays across visits that share identical cursors (usually all 40
-    # sliding visits share one tuple and all 8 global visits share one tuple).
-    cursor_cache: dict[tuple[int, ...], mx.array] = {}
-
-    def _i32_vec(vals: list[int]) -> mx.array:
-        key = tuple(vals)
-        arr = cursor_cache.get(key)
-        if arr is None:
-            arr = cursor_cache[key] = mx.array(vals, dtype=mx.int32)
-        return arr
 
     pending_k: list[mx.array] = []
     pending_v: list[mx.array] = []
@@ -2064,17 +2579,18 @@ def batch_verify_step(
         )
 
         layer = model.layers[index]
-        kv = batch_cache[2 * visit]
-        conv = batch_cache[2 * visit + 1]
+        base = 4 + 6 * visit
+        kv_keys = flat_inputs[base]
+        kv_values = flat_inputs[base + 1]
+        conv0 = flat_inputs[base + 2]
+        conv1 = flat_inputs[base + 3]
+        conv2 = flat_inputs[base + 4]
+        conv3 = flat_inputs[base + 5]
 
-        # Ensure fast per-row KV cursors (0-copy steady state, 0 host syncs!).
-        hs_list, hc_list, off_list = ensure_fast_batch_kv(
-            kv, B, kv_heads, head_dim, stream_dtype
-        )
-        hs_arr = _i32_vec(hs_list)
-        hc_arr = _i32_vec(hc_list)
-        off_arr = _i32_vec(off_list)
-        max_hist = max(hc_list) if hc_list else 0
+        # Zero-copy slice views into compact [n_visits, B] cursor buffers (no Gather launches).
+        off_arr = off_all[visit : visit + 1].reshape(B)
+        hs_arr = hs_all[visit : visit + 1].reshape(B)
+        hc_arr = hc_all[visit : visit + 1].reshape(B)
 
         # Stage A: Pre-attention depth read + controllers + input norms (flattened [1, M, D]).
         q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)
@@ -2087,12 +2603,12 @@ def batch_verify_step(
         change_k = None if layer.convs[0].dynamic is None else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
         change_v = None if layer.convs[1].dynamic is None else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
 
-        # Stage A3: Batched short convolutions for K and V (in-place read of conv[0], conv[1]).
+        # Stage A3: Batched short convolutions for K and V (in-place read of conv0, conv1).
         k_conv = batch_short_conv(
-            k_lin_bxw, conv[0], layer.convs[0].weight, change_k, use_metal=gpu
+            k_lin_bxw, conv0, layer.convs[0].weight, change_k, use_metal=gpu
         )
         v_conv = batch_short_conv(
-            v_lin_bxw, conv[1], layer.convs[1].weight, change_v, use_metal=gpu
+            v_lin_bxw, conv1, layer.convs[1].weight, change_v, use_metal=gpu
         )
 
         # Stage A4: Fused head clips + value norm + per-batch global tau -> direct KV layout.
@@ -2121,8 +2637,8 @@ def batch_verify_step(
         # Stage B2: Zero-copy in-place relative attention + sink + inline sigmoid(gate).
         hg_bxw = batch_rel_attend(
             q_heads_bxw,
-            kv.keys,
-            kv.values,
+            kv_keys,
+            kv_values,
             k_rows,
             v_rows,
             prof_bxw,
@@ -2131,7 +2647,7 @@ def batch_verify_step(
             hs_arr,
             hc_arr,
             window=window_size if layer.sliding else 0,
-            max_hist=max_hist,
+            nsplits=nsplits_per_visit[visit],
             use_metal=gpu,
         )
 
@@ -2139,7 +2655,7 @@ def batch_verify_step(
         attn_bxw = stock_linear(hg_bxw.reshape(1, M, -1), layer.out).reshape(B, W, D)
         residual_bxw = batch_short_conv(
             attn_bxw,
-            conv[2],
+            conv2,
             layer.convs[2].weight,
             None,
             add=None if layer.boundary else x_bxw,
@@ -2156,7 +2672,7 @@ def batch_verify_step(
 
         # Stage E: Routed MoE block + batched MLP short conv + residual.
         x_bxw, mlp_taps = _batch_experts_and_conv(
-            layer, ffn_source_flat, residual_bxw, conv[3], stream_dtype, gpu=gpu
+            layer, ffn_source_flat, residual_bxw, conv3, stream_dtype, gpu=gpu
         )
         x_flat = x_bxw.reshape(1, M, D)
 
@@ -2200,17 +2716,184 @@ def batch_verify_step(
         captured[n_visits] = hidden_bxw
 
     logits = _batch_head_logits(model, hidden_bxw, gpu=gpu)
-    features = [captured[i] for i in capture_ids]
-    conv_keep = int(model.layers[0].convs[0].size) - 1 if model.layers else 3
-    pending = BatchVerifyPending(
-        k_rows=pending_k,
-        v_rows=pending_v,
-        conv_taps=pending_taps,
-        total_width=W,
-        batch_size=B,
-        conv_keep=conv_keep,
+    features = [captured[i] for i in capture_tuple]
+    out: list[mx.array] = [logits, *features]
+    for k_row, v_row, taps in zip(pending_k, pending_v, pending_taps):
+        out.extend((k_row, v_row, taps[0], taps[1], taps[2], taps[3]))
+    return out
+
+
+def batch_verify_step(
+    model,
+    ids_bxw,
+    batch_cache: list[Any],
+    *,
+    capture_ids=(),
+    use_metal: bool | None = None,
+    _replay_site=None,
+) -> tuple[mx.array, list[mx.array], BatchVerifyPending]:
+    """Compiled-Metal batched speculative verify forward across all 48 Inkling visits.
+
+    Reads committed KV caches and short-convolution tails **in-place without mutating
+    them**; call ``batch_commit_step`` afterwards to commit each row's accepted prefix.
+
+    When running on Metal GPU with the native replay engine enabled (default ON;
+    ``MTPLX_INKLING_BATCH_NATIVE_REPLAY=0`` rolls back to eager Metal MLX), routes
+    through ``ReplaySite("inkling.batch_verify", fence_strided=False, split=0)`` so
+    every steady-state verify step executes all 48 visits in 1 Metal command buffer.
+    """
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    prepared = prepare_batch_verify_inputs(
+        model, ids_bxw, batch_cache, capture_ids=capture_ids
     )
-    return logits, features, pending
+    B = prepared.batch_size
+    W = prepared.total_width
+    n_visits = prepared.n_visits
+    n_captures = len(prepared.capture_tuple)
+    conv_keep = prepared.conv_keep
+
+    replay = _replay_site
+    if replay is None and gpu and batch_native_replay_enabled():
+        from mtplx.engine import runtime as engine_runtime
+
+        if engine_runtime.enabled():
+            replay = batch_verify_site(model)
+
+    if replay is not None and not replay.declined():
+        started = time.perf_counter()
+        if replay.plan(prepared.geometry, family=prepared.family):
+            flat_inputs = prepared.flat_inputs
+            ticket = replay.begin(
+                prepared.geometry,
+                flat_inputs,
+                planned=True,
+                started=started,
+                kin=prepared.kin,
+            )
+            if ticket.native:
+                outputs = ticket.outputs
+                ticket.finish(outputs)
+                del flat_inputs
+                return unflatten_batch_verify_outputs(
+                    outputs, n_captures, n_visits, B, W, conv_keep
+                )
+            # Keep compact cursor buffers alive across ticket.finish(mx.eval) so MLX never
+            # recycles them as temporary working buffers (keeping clobbered == ()).
+            cursor_keep = flat_inputs[:4]
+            try:
+                flat_outputs = _batch_verify_flat_forward(
+                    model,
+                    flat_inputs,
+                    B=B,
+                    W=W,
+                    capture_tuple=prepared.capture_tuple,
+                    nsplits_per_visit=prepared.nsplits_per_visit,
+                    gpu=gpu,
+                )
+                del flat_inputs
+                ticket.finish(flat_outputs)
+            except BaseException as exc:
+                ticket.abandon("forward_error", repr(exc))
+                raise
+            finally:
+                del cursor_keep
+            return unflatten_batch_verify_outputs(
+                flat_outputs, n_captures, n_visits, B, W, conv_keep
+            )
+
+    flat_outputs = _batch_verify_flat_forward(
+        model,
+        prepared.flat_inputs,
+        B=B,
+        W=W,
+        capture_tuple=prepared.capture_tuple,
+        nsplits_per_visit=prepared.nsplits_per_visit,
+        gpu=gpu,
+    )
+    return unflatten_batch_verify_outputs(
+        flat_outputs, n_captures, n_visits, B, W, conv_keep
+    )
+
+
+def _commit_fast_batch_kv_step(
+    kv,
+    k_rows: mx.array,
+    v_rows: mx.array,
+    kept: list[int],
+    *,
+    scatter_cache: dict,
+    offset_cache: dict,
+    bank_step: int = 512,
+) -> None:
+    """Zero-sync per-visit KV commit with a 2-launch contiguous slice fast path when all
+    batch rows share the same cursor and keep count without ring wrap."""
+    B = len(kept)
+    uniform_kept = len(set(kept)) == 1
+    if uniform_kept:
+        k0 = kept[0]
+        if isinstance(kv, BatchRotatingKVCache) and hasattr(kv, "_mtplx_ring_write"):
+            max_size = int(kv.max_size)
+            rw = kv._mtplx_ring_write
+            rc = kv._mtplx_ring_count
+            offs = kv._mtplx_offset_list
+            if len(set(rw)) == 1 and k0 <= max_size and rw[0] + k0 <= max_size:
+                w0 = rw[0]
+                kv.keys[:, :, w0 : w0 + k0, :] = k_rows[:, :, :k0, :]
+                kv.values[:, :, w0 : w0 + k0, :] = v_rows[:, :, :k0, :]
+                new_w = (w0 + k0) % max_size
+                for b in range(B):
+                    rw[b] = new_w
+                    rc[b] = min(max_size, rc[b] + k0)
+                    offs[b] += k0
+                off_key = (tuple(offs), kv.offset.dtype)
+                off_arr = offset_cache.get(off_key)
+                if off_arr is None:
+                    off_arr = offset_cache[off_key] = mx.array(offs, dtype=kv.offset.dtype)
+                kv.offset = off_arr
+                return
+        elif isinstance(kv, BatchKVCache) and hasattr(kv, "_mtplx_bank_start"):
+            be = kv._mtplx_bank_end
+            offs = kv._mtplx_offset_list
+            if len(set(be)) == 1:
+                e0 = be[0]
+                need = e0 + k0
+                cap = int(kv.keys.shape[2])
+                if need > cap:
+                    new_cap = -(-need // bank_step) * bank_step
+                    pad_shape = (B, int(k_rows.shape[1]), new_cap - cap, int(kv.keys.shape[3]))
+                    kv.keys = mx.concatenate([kv.keys, mx.zeros(pad_shape, kv.keys.dtype)], axis=2)
+                    kv.values = mx.concatenate([kv.values, mx.zeros(pad_shape, kv.values.dtype)], axis=2)
+                kv.keys[:, :, e0 : e0 + k0, :] = k_rows[:, :, :k0, :]
+                kv.values[:, :, e0 : e0 + k0, :] = v_rows[:, :, :k0, :]
+                for b in range(B):
+                    be[b] = need
+                    offs[b] += k0
+                off_key = (tuple(offs), kv.offset.dtype)
+                off_arr = offset_cache.get(off_key)
+                if off_arr is None:
+                    off_arr = offset_cache[off_key] = mx.array(offs, dtype=kv.offset.dtype)
+                kv.offset = off_arr
+                kv._idx = need
+                return
+
+    commit_fast_batch_kv(
+        kv,
+        k_rows,
+        v_rows,
+        kept,
+        scatter_cache=scatter_cache,
+        bank_step=bank_step,
+    )
+
+
+def _collect_nested_arrays(tree, out: list[mx.array]) -> None:
+    stack = [tree]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, mx.array):
+            out.append(item)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
 
 
 def batch_commit_step(
@@ -2225,9 +2908,11 @@ def batch_commit_step(
 ) -> None:
     """Commit per-row ragged verified prefixes from ``batch_verify_step``.
 
-    Updates every visit's KV cache via O(sum(kept)) scatter (sharing scatter index arrays
-    across visits with identical cursors), updates all 4 short-conv tails per visit via
-    1-dispatch ``mtplx_inkling_batch_rollback_conv``, and advances the drafter.
+    Updates every visit's KV cache with zero host syncs (contiguous 2-launch slice fast
+    path when uniform & aligned, else shared-index O(sum(kept)) scatter), batches paired
+    visits' short-conv rollbacks into 1 dispatch per 2 visits (24 Metal launches instead of
+    48 when prior tails are known contiguous), advances the drafter, and kicks off
+    asynchronous GPU evaluation (``mx.async_eval``) so commit work overlaps host bookkeeping.
     """
     kept = [int(k) for k in kept_by_row]
     total = int(pending.total_width)
@@ -2238,28 +2923,89 @@ def batch_commit_step(
     gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
     kept_arr = mx.array(kept, dtype=mx.int32)
     scatter_cache: dict = {}
+    offset_cache: dict = {}
     n_visits = len(pending.k_rows)
+    async_arrays: list[mx.array] = []
+    want_async = gpu and _batch_commit_async_enabled()
 
     for visit in range(n_visits):
         kv = batch_cache[2 * visit]
-        conv = batch_cache[2 * visit + 1]
-        commit_fast_batch_kv(
+        _commit_fast_batch_kv_step(
             kv,
             pending.k_rows[visit],
             pending.v_rows[visit],
             kept,
             scatter_cache=scatter_cache,
+            offset_cache=offset_cache,
         )
-        taps = pending.conv_taps[visit]
-        prevs = [conv[s] for s in range(4)]
-        keep = int(prevs[0].shape[1]) if prevs[0] is not None else int(pending.conv_keep)
-        new_tails = batch_rollback_conv(prevs, taps, kept_arr, keep, use_metal=gpu)
+        if want_async and kv.keys is not None and kv.values is not None:
+            async_arrays.append(kv.keys)
+            async_arrays.append(kv.values)
+
+    can_pair = gpu and bool(pending.taps_23_contiguous)
+    visit = 0
+    while visit < n_visits:
+        conv_a = batch_cache[2 * visit + 1]
+        prevs_a = [conv_a[s] for s in range(4)]
+        keep_a = int(prevs_a[0].shape[1]) if prevs_a[0] is not None else int(pending.conv_keep)
+        a_contig = (
+            can_pair
+            and keep_a >= 1
+            and all(p is not None for p in prevs_a)
+            and getattr(conv_a, "_mtplx_contiguous_tails", None) == tuple(prevs_a)
+        )
+        if a_contig and visit + 1 < n_visits:
+            conv_b = batch_cache[2 * (visit + 1) + 1]
+            prevs_b = [conv_b[s] for s in range(4)]
+            keep_b = int(prevs_b[0].shape[1]) if prevs_b[0] is not None else int(pending.conv_keep)
+            b_contig = (
+                keep_b == keep_a
+                and all(p is not None for p in prevs_b)
+                and getattr(conv_b, "_mtplx_contiguous_tails", None) == tuple(prevs_b)
+            )
+            if b_contig:
+                new_a, new_b = batch_rollback_conv_pair(
+                    prevs_a,
+                    pending.conv_taps[visit],
+                    prevs_b,
+                    pending.conv_taps[visit + 1],
+                    kept_arr,
+                    keep_a,
+                    use_metal=True,
+                )
+                for s in range(4):
+                    conv_a[s] = new_a[s]
+                    conv_b[s] = new_b[s]
+                object.__setattr__(conv_a, "_mtplx_contiguous_tails", tuple(new_a))
+                object.__setattr__(conv_b, "_mtplx_contiguous_tails", tuple(new_b))
+                if want_async:
+                    async_arrays.extend(new_a)
+                    async_arrays.extend(new_b)
+                visit += 2
+                continue
+
+        new_tails = batch_rollback_conv(
+            prevs_a, pending.conv_taps[visit], kept_arr, keep_a, use_metal=gpu
+        )
         for s in range(4):
-            conv[s] = new_tails[s]
+            conv_a[s] = new_tails[s]
+        if gpu:
+            object.__setattr__(conv_a, "_mtplx_contiguous_tails", tuple(new_tails))
+        if want_async:
+            async_arrays.extend(new_tails)
+        visit += 1
 
     if drafter is not None:
         offset = 2 * n_visits if trunk_entries is None else int(trunk_entries)
-        drafter.observe_batch(features, batch_cache[offset:], kept, total)
+        drafter_caches = batch_cache[offset:]
+        drafter.observe_batch(features, drafter_caches, kept, total)
+        if want_async:
+            for c in drafter_caches:
+                if hasattr(c, "state"):
+                    _collect_nested_arrays(c.state, async_arrays)
+
+    if want_async and async_arrays:
+        mx.async_eval(*async_arrays)
 
 
 # ---------------------------------------------------------------------------
@@ -2422,6 +3168,18 @@ template [[host_name("brel_single_win")]] kernel void mtplx_inkling_batch_rel_at
     const device int*, const constant int*, const constant int64_t*,
     const device int*, const constant int*, const constant int64_t*,
     device bfloat16_t*, uint3, uint3, uint, uint);
+template [[host_name("brel_single_f32")]] kernel void mtplx_inkling_batch_rel_attend_single_impl<float, 4, 4, 4, 2, 2, 16, 16, 6, 1, 4, 0x3e800000u>(
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device float*, const constant int*, const constant int64_t*,
+    const device int*, const constant int*, const constant int64_t*,
+    const device int*, const constant int*, const constant int64_t*,
+    device float*, uint3, uint3, uint, uint);
 """,
     ))
 
@@ -2565,6 +3323,51 @@ template [[host_name("brollback_conv")]] kernel void mtplx_inkling_batch_rollbac
 """,
     ))
 
+    # 5b. mtplx_inkling_batch_rollback_conv_pair
+    shaders.append((
+        "mtplx_inkling_batch_rollback_conv_pair",
+        preamble + f"""
+template <int B, int W, int KEEP, int AW0, int AW1, int AW2, int AW3,
+          int BW0, int BW1, int BW2, int BW3>
+kernel void mtplx_inkling_batch_rollback_conv_pair_impl(
+    const device float* ap0 [[buffer(0)]],
+    const device float* ap1 [[buffer(1)]],
+    const device float* ap2 [[buffer(2)]],
+    const device float* ap3 [[buffer(3)]],
+    const device bfloat16_t* ax0 [[buffer(4)]], const constant int64_t* ax0_strides [[buffer(5)]],
+    const device bfloat16_t* ax1 [[buffer(6)]], const constant int64_t* ax1_strides [[buffer(7)]],
+    const device bfloat16_t* ax2 [[buffer(8)]],
+    const device float* ax3 [[buffer(9)]],
+    const device float* bp0 [[buffer(10)]],
+    const device float* bp1 [[buffer(11)]],
+    const device float* bp2 [[buffer(12)]],
+    const device float* bp3 [[buffer(13)]],
+    const device bfloat16_t* bx0 [[buffer(14)]], const constant int64_t* bx0_strides [[buffer(15)]],
+    const device bfloat16_t* bx1 [[buffer(16)]], const constant int64_t* bx1_strides [[buffer(17)]],
+    const device bfloat16_t* bx2 [[buffer(18)]],
+    const device float* bx3 [[buffer(19)]],
+    const device int* kept [[buffer(20)]], const constant int64_t* kept_strides [[buffer(21)]],
+    device float* ao0 [[buffer(22)]], device float* ao1 [[buffer(23)]],
+    device float* ao2 [[buffer(24)]], device float* ao3 [[buffer(25)]],
+    device float* bo0 [[buffer(26)]], device float* bo1 [[buffer(27)]],
+    device float* bo2 [[buffer(28)]], device float* bo3 [[buffer(29)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]])
+{{
+{_BATCH_ROLLBACK_CONV_PAIR_BODY}
+}}
+template [[host_name("brollback_conv_pair")]] kernel void mtplx_inkling_batch_rollback_conv_pair_impl<4, 4, 3, 1024, 1024, 2304, 2304, 1024, 1024, 2304, 2304>(
+    const device float*, const device float*, const device float*, const device float*,
+    const device bfloat16_t*, const constant int64_t*, const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const device float*,
+    const device float*, const device float*, const device float*, const device float*,
+    const device bfloat16_t*, const constant int64_t*, const device bfloat16_t*, const constant int64_t*,
+    const device bfloat16_t*, const device float*,
+    const device int*, const constant int64_t*,
+    device float*, device float*, device float*, device float*,
+    device float*, device float*, device float*, device float*, uint3);
+""",
+    ))
+
     # 6. mtplx_inkling_batch_markov_rnn_step + mtplx_inkling_batch_markov_fold_q8_add
     shaders.append((
         "mtplx_inkling_batch_markov",
@@ -2617,7 +3420,10 @@ template [[host_name("bmarkov_fold_q8_bf16")]] kernel void mtplx_inkling_batch_m
 
 __all__ = [
     "BATCH_FAST_VERIFY_ENV",
+    "BATCH_NATIVE_REPLAY_ENV",
+    "BATCH_VERIFY_SITE_NAME",
     "BatchVerifyPending",
+    "BatchVerifyPrepared",
     "MAX_FAST_BATCH_ROWS",
     "all_metal_shaders",
     "batch_commit_step",
@@ -2627,8 +3433,15 @@ __all__ = [
     "batch_heads",
     "batch_markov_fold_q8_add",
     "batch_markov_rnn_step",
+    "batch_native_replay_enabled",
     "batch_rel_attend",
     "batch_rollback_conv",
+    "batch_rollback_conv_pair",
     "batch_short_conv",
+    "batch_verify_program_key",
+    "batch_verify_site",
     "batch_verify_step",
+    "flatten_batch_verify_outputs",
+    "prepare_batch_verify_inputs",
+    "unflatten_batch_verify_outputs",
 ]

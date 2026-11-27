@@ -22,6 +22,8 @@ Covers:
 
 from __future__ import annotations
 
+import ast
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +40,7 @@ from mlx_lm.models.cache import (
     KVCache,
 )
 
+from mtplx.engine.site import ReplaySite
 from mtplx.models.inkling import batch_generation as bg
 from mtplx.models.inkling.batch_generation import (
     InklingBatchRequest,
@@ -57,18 +60,28 @@ from mtplx.models.inkling.cache import (
     rollback_batch_conv_tape,
 )
 from mtplx.models.inkling.draft import Drafter
+from mtplx.models.inkling.fast import batch_kernels as bk
 from mtplx.models.inkling.fast.batch_kernels import (
     BATCH_FAST_VERIFY_ENV,
+    BATCH_NATIVE_REPLAY_ENV,
+    BATCH_VERIFY_SITE_NAME,
     all_metal_shaders,
     batch_commit_step,
     batch_fast_verify_enabled,
     batch_heads,
     batch_markov_fold_q8_add,
     batch_markov_rnn_step,
+    batch_native_replay_enabled,
     batch_rel_attend,
     batch_rollback_conv,
+    batch_rollback_conv_pair,
     batch_short_conv,
+    batch_verify_program_key,
+    batch_verify_site,
     batch_verify_step,
+    flatten_batch_verify_outputs,
+    prepare_batch_verify_inputs,
+    unflatten_batch_verify_outputs,
 )
 from mtplx.models.inkling.model import (
     Model,
@@ -79,6 +92,7 @@ from mtplx.models.inkling.model import (
 )
 from mtplx.models.inkling.precision import AffineWeight
 from mtplx.sampling import SamplerConfig
+from tests.engine.site_fakes import FakeEngine
 from tests.test_inkling_ar_batch import _tiny_inkling_model
 from tests.test_inkling_mtp_batch import _serial_greedy_tokens, _tiny_drafter, _tiny_runtime
 
@@ -100,23 +114,25 @@ def _cpu_device_guard():
 
 def test_all_batch_metal_shaders_compile_offline_metal31():
     """Every Metal shader in ``batch_kernels.py`` must compile cleanly under
-    ``xcrun -sdk macosx metal -std=metal3.1 -fsyntax-only`` with zero errors or warnings."""
+    ``xcrun -sdk macosx metal -std=metal3.1`` (syntax check AND offline AIR codegen)
+    with zero errors or warnings."""
     if shutil.which("xcrun") is None:
         pytest.skip("xcrun not available on this host")
     shaders = all_metal_shaders()
-    assert len(shaders) >= 7
+    assert len(shaders) >= 10
     with tempfile.TemporaryDirectory() as td:
         for name, source in shaders:
             path = Path(td) / f"{name}.metal"
+            air_path = Path(td) / f"{name}.air"
             path.write_text(source)
-            proc = subprocess.run(
+            for cmd in (
                 ["xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-fsyntax-only", str(path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode == 0, f"Metal compile failed for {name}:\n{proc.stderr}"
-            assert proc.stderr.strip() == "", f"Metal compile warnings for {name}:\n{proc.stderr}"
+                ["xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-c", str(path), "-o", str(air_path)],
+            ):
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                assert proc.returncode == 0, f"Metal compile failed for {name}:\n{proc.stderr}"
+                assert proc.stderr.strip() == "", f"Metal compile warnings for {name}:\n{proc.stderr}"
+            assert air_path.is_file() and air_path.stat().st_size > 0
 
 
 # ---------------------------------------------------------------------------
@@ -656,6 +672,390 @@ def test_mtp_batch_service_concurrent_and_ar_forced_fast_verify_cpu(tmp_path, mo
         mx.set_default_device(prev_dev)
 
 
+def test_batch_verify_flat_marshaling_and_key_bucketing_cpu():
+    """Flat input/output marshaling is pure-array & invertible, and ``nsplits`` buckets
+    strictly into the 5 fixed tiers ``(1, 4, 8, 16, 32)`` across 0..200K context."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # 1. Verify exact 5-tier nsplits bucketing across 0..200K.
+        expected_global = [
+            (0, 1), (1, 1), (128, 1),
+            (129, 4), (512, 4), (1024, 4),
+            (1025, 8), (2335, 8), (4096, 8),
+            (4097, 16), (16384, 16),
+            (16385, 32), (65536, 32), (200000, 32),
+        ]
+        seen_tiers = set()
+        for hist, want in expected_global:
+            got = bk._choose_attention_splits(hist, 0)
+            assert got == want, f"global hist={hist}: got {got}, want {want}"
+            seen_tiers.add(got)
+        assert seen_tiers == {1, 4, 8, 16, 32}
+
+        # Sliding window=1024 caps effective history at 1024 -> tier <= 4.
+        assert bk._choose_attention_splits(64, 1024) == 1
+        assert bk._choose_attention_splits(128, 1024) == 1
+        assert bk._choose_attention_splits(129, 1024) == 4
+        assert bk._choose_attention_splits(200000, 1024) == 4
+
+        # 2. Prepare inputs on a cold cache (None conv tails -> materialized zero arrays).
+        model = _tiny_inkling_model(sliding_window_size=6, dtype=mx.float32, seed=41)
+        B, W = 4, 4
+        n_visits = len(model.visit_order)
+        cold_cache = merge_inkling_caches([model.make_cache() for _ in range(B)])
+        ids = mx.array([[1, 2, 3, 4], [5, 6, 7, 8], [2, 3, 4, 5], [6, 7, 8, 9]], dtype=mx.int32)
+        prep = prepare_batch_verify_inputs(model, ids, cold_cache, capture_ids=model.capture_ids)
+
+        assert len(prep.flat_inputs) == 4 + 6 * n_visits
+        assert all(isinstance(arr, mx.array) for arr in prep.flat_inputs)
+        assert prep.flat_inputs[0].shape == (B, W)
+        assert prep.flat_inputs[1].shape == (n_visits, B)  # off_all
+        assert prep.flat_inputs[2].shape == (n_visits, B)  # hs_all
+        assert prep.flat_inputs[3].shape == (n_visits, B)  # hc_all
+        assert set(prep.nsplits_per_visit) <= {1, 4, 8, 16, 32}
+        assert prep.geometry == batch_verify_program_key(
+            B, W, model.embed_tokens.weight.dtype, prep.kv_caps, prep.nsplits_per_visit, tuple(model.capture_ids)
+        )
+
+        # 3. Advancing cursors within the same bucket & capacity preserves geometry key identically.
+        lf1, ff1, pf1 = batch_verify_step(
+            model, ids, cold_cache, capture_ids=model.capture_ids, use_metal=False
+        )
+        batch_commit_step(cold_cache, ff1, pf1, [1, 4, 2, 3], use_metal=False)
+        prep2 = prepare_batch_verify_inputs(model, ids, cold_cache, capture_ids=model.capture_ids)
+        assert prep2.geometry == prep.geometry
+        assert prep2.family == prep.family
+        assert prep2.kin == prep.kin
+        # Cursor values DID update in flat_inputs without changing geometry!
+        assert not mx.array_equal(prep2.flat_inputs[1], prep.flat_inputs[1]).item()
+
+        # 4. Flat output flatten/unflatten round-trip is bit-identical.
+        flat_out = flatten_batch_verify_outputs(lf1, ff1, pf1)
+        assert len(flat_out) == 1 + len(model.capture_ids) + 6 * n_visits
+        u_logits, u_feats, u_pend = unflatten_batch_verify_outputs(
+            flat_out, len(model.capture_ids), n_visits, B, W, pf1.conv_keep
+        )
+        assert mx.array_equal(u_logits, lf1).item()
+        for a, b in zip(u_feats, ff1):
+            assert mx.array_equal(a, b).item()
+        assert len(u_pend.k_rows) == n_visits and u_pend.taps_23_contiguous is True
+        for v in range(n_visits):
+            assert mx.array_equal(u_pend.k_rows[v], pf1.k_rows[v]).item()
+            assert mx.array_equal(u_pend.v_rows[v], pf1.v_rows[v]).item()
+            for s in range(4):
+                assert mx.array_equal(u_pend.conv_taps[v][s], pf1.conv_taps[v][s]).item()
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_batch_verify_replay_site_lifecycle_pinning_and_rollback_cpu(tmp_path, monkeypatch):
+    """Full ``ReplaySite("inkling.batch_verify", fence_strided=False, split=0)`` lifecycle
+    (warming -> record -> record -> seal -> verify -> live native replay) works bit-identically
+    across multi-round ragged commits, pins model weights & extra tables, and respects
+    ``MTPLX_INKLING_BATCH_NATIVE_REPLAY=0``."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # Rollback switch check
+        monkeypatch.delenv(BATCH_NATIVE_REPLAY_ENV, raising=False)
+        assert batch_native_replay_enabled() is True
+        monkeypatch.setenv(BATCH_NATIVE_REPLAY_ENV, "0")
+        assert batch_native_replay_enabled() is False
+        monkeypatch.setenv(BATCH_NATIVE_REPLAY_ENV, "1")
+        assert batch_native_replay_enabled() is True
+
+        rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=43)
+        model = rt.model
+        # Verify site construction options and weight pinning (no native module loaded on CPU).
+        attached = batch_verify_site(model)
+        assert attached.name == BATCH_VERIFY_SITE_NAME
+        assert attached._fence_strided is False
+        assert attached._split == 0
+        assert bk._batch_verify_extra_tables in attached._pin_live
+        pinned_weights = bk._batch_verify_weights(model)
+        assert len(pinned_weights) > 0
+        assert any(a is model.embed_tokens.weight for a in pinned_weights)
+
+        # Build two identical batched caches (one driven through ReplaySite + FakeEngine,
+        # one driven eagerly) and run 8 multi-round speculative steps with ragged keeps.
+        B, W = 4, 4
+        prompts = [
+            [3, 7, 11],
+            [5, 9, 13, 17, 21, 25, 29],
+            [2, 4, 6, 8, 10],
+            [1, 12, 23, 34, 45, 56, 7, 18, 29],
+        ]
+        replay_src, eager_src = [], []
+        for p in prompts:
+            c1 = model.make_cache()
+            mx.eval(model(mx.array([p], mx.int32), cache=c1))
+            replay_src.append(c1)
+            c2 = model.make_cache()
+            mx.eval(model(mx.array([p], mx.int32), cache=c2))
+            eager_src.append(c2)
+        replay_cache = merge_inkling_caches(replay_src)
+        eager_cache = merge_inkling_caches(eager_src)
+
+        capture_tuple = tuple(int(c) for c in model.capture_ids)
+        nsplits_state = {"val": None}
+
+        def fake_replay_fn(flat_inputs):
+            return bk._batch_verify_flat_forward(
+                model,
+                flat_inputs,
+                B=B,
+                W=W,
+                capture_tuple=capture_tuple,
+                nsplits_per_visit=nsplits_state["val"],
+                gpu=False,
+            )
+
+        class _FakeProgram(dict):
+            split = None
+            dispatch = None
+            barriers_form = None
+
+        class _SplitAwareFakeEngine(FakeEngine):
+            def seal(self, ir):
+                return _FakeProgram(ir=ir)
+
+        fake_engine = _SplitAwareFakeEngine(fake_replay_fn)
+        test_site = ReplaySite(
+            BATCH_VERIFY_SITE_NAME,
+            engine=fake_engine,
+            output_names=bk._make_batch_output_namer(len(capture_tuple)),
+            fence_strided=False,
+            split=0,
+        )
+        test_site.pin_from(lambda: bk._batch_verify_weights(model))
+        test_site.pin_before_each_recording(bk._batch_verify_extra_tables)
+
+        schedules = [
+            [1, 4, 2, 3],  # Round 0: prefill global kv_cap=9; commit grows global cap to bank_step=512
+            [4, 1, 3, 2],  # Round 1: warm 1 at cap=512
+            [2, 3, 4, 1],  # Round 2: warm 2 at cap=512
+            [3, 3, 3, 3],  # Round 3: record 1 at cap=512 (uniform keep -> aligned slice fast-path)
+            [1, 2, 3, 4],  # Round 4: record 2 -> seal (split=0)
+            [4, 4, 4, 4],  # Round 5: verify bit-for-bit -> live! (uniform keep)
+            [2, 1, 4, 3],  # Round 6: native replay 1
+            [3, 2, 1, 4],  # Round 7: native replay 2
+            [1, 3, 2, 4],  # Round 8: native replay 3
+        ]
+        seen_geometries = []
+        for r_idx, kept in enumerate(schedules):
+            blocks = mx.array(
+                [[(b * 11 + r_idx * 7 + t) % 64 for t in range(W)] for b in range(B)],
+                dtype=mx.int32,
+            )
+            prep_check = prepare_batch_verify_inputs(
+                model, blocks, replay_cache, capture_ids=capture_tuple
+            )
+            nsplits_state["val"] = prep_check.nsplits_per_visit
+            seen_geometries.append(prep_check.geometry)
+
+            lr, fr, pr = batch_verify_step(
+                model,
+                blocks,
+                replay_cache,
+                capture_ids=capture_tuple,
+                use_metal=False,
+                _replay_site=test_site,
+            )
+            le, fe, pe = batch_verify_step(
+                model,
+                blocks,
+                eager_cache,
+                capture_ids=capture_tuple,
+                use_metal=False,
+            )
+            mx.eval(lr, le, *fr, *fe)
+            assert mx.array_equal(lr, le).item(), f"round {r_idx} logits diverged under ReplaySite"
+            for a, b_arr in zip(fr, fe):
+                assert mx.array_equal(a, b_arr).item(), f"round {r_idx} capture diverged"
+
+            batch_commit_step(replay_cache, fr, pr, kept, use_metal=False)
+            batch_commit_step(eager_cache, fe, pe, kept, use_metal=False)
+
+        # Round 0 ran at prefill cap=9; rounds 1..8 all shared the steady bank_step=512 geometry.
+        assert seen_geometries[0] != seen_geometries[1]
+        assert len(set(seen_geometries[1:])) == 1
+        # 1 warm at cap=9 + (2 warm + 2 record + 1 verify + 3 native) at cap=512 = 9 calls.
+        assert test_site.counters["calls"] == 9
+        assert test_site.counters["programs_built"] == 1
+        assert test_site.counters["programs_live"] == 1
+        assert test_site.counters["native"] == 3
+        assert test_site.counters["programs_refused"] == {}
+        assert len(fake_engine.pinned) >= len(pinned_weights)
+        # Verify sealed program kept split=0 (single Metal command buffer) and 0 clobbered inputs.
+        live_entries = [e for e in test_site._entries.values() if e.state == "live"]
+        assert len(live_entries) == 1
+        assert live_entries[0].program is not None
+        assert live_entries[0].program.split == 0
+        assert live_entries[0].clobbered == ()
+
+        # Verify rollback switch MTPLX_INKLING_BATCH_NATIVE_REPLAY=0 bypasses batch_verify_site.
+        site_lookups = []
+        monkeypatch.setattr(bk, "batch_verify_site", lambda m: (site_lookups.append(m) or test_site))
+        monkeypatch.setenv(BATCH_NATIVE_REPLAY_ENV, "0")
+        blocks_rb = mx.array([[1, 2, 3, 4]] * B, dtype=mx.int32)
+        l_rb, _, _ = batch_verify_step(
+            model, blocks_rb, replay_cache, capture_ids=capture_tuple, use_metal=False
+        )
+        mx.eval(l_rb)
+        assert site_lookups == []
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_recorded_closure_zero_host_syncs_and_clean_moe_and_commit_cpu(monkeypatch):
+    """Verify:
+    1. ``_batch_verify_flat_forward`` + GPU helpers contain ZERO ``.item()``/``.tolist()``/``mx.eval()``
+       calls on the GPU path and do NOT route through regressed ``PANEL_GU_SWIGLU``/``PANEL_DN_QUANT``.
+    2. ``batch_rel_attend(..., nsplits=4)`` never calls ``mx.max``/``.item()`` when ``nsplits`` is supplied.
+    3. Steady-state ``batch_commit_step`` executes ZERO synchronous ``mx.eval``/``.tolist()``/``.item()``
+       calls on GPU (both uniform aligned slice path and ragged scatter path) and matches CPU parity.
+    """
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # 1. Static AST audit of recorded closure & GPU helpers in batch_kernels.py.
+        for fn in (
+            bk._batch_verify_flat_forward,
+            bk._batch_attn_inputs,
+            bk._batch_project_qkv,
+            bk._batch_ffn_source,
+            bk._batch_experts_and_conv,
+            bk._batch_head_logits,
+            bk.batch_heads,
+            bk.batch_short_conv,
+            bk._commit_fast_batch_kv_step,
+            bk.batch_commit_step,
+        ):
+            src = inspect.getsource(fn)
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr in ("item", "tolist"):
+                    raise AssertionError(f"Forbidden .{node.attr}() inside {fn.__name__}")
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == "eval"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "mx"
+                ):
+                    raise AssertionError(f"Forbidden mx.eval() inside {fn.__name__}")
+
+        # Verify _batch_experts_and_conv never hits regressed fused SwiGLU / indirect MoE paths.
+        moe_src = inspect.getsource(bk._batch_experts_and_conv)
+        for forbidden in (
+            "moe_fused_swiglu_enabled",
+            "moe_indirect_enabled",
+            "PANEL_GU_SWIGLU",
+            "PANEL_DN_QUANT",
+            "_collapsed_panel_visit",
+        ):
+            assert forbidden not in moe_src
+
+        # 2. Runtime guard: batch_rel_attend with explicit nsplits does NOT call mx.max() on hc_arr.
+        called_kernels = []
+
+        def fake_rel_kernel(single_pass):
+            def _run(inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+                called_kernels.append((single_pass, dict(template)))
+                return [mx.zeros(sh, dtype=dt) for sh, dt in zip(output_shapes, output_dtypes)]
+            return _run
+
+        def fake_merge_kernel():
+            def _run(inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+                called_kernels.append(("merge", dict(template)))
+                return [mx.zeros(sh, dtype=dt) for sh, dt in zip(output_shapes, output_dtypes)]
+            return _run
+
+        monkeypatch.setattr(bk, "_batch_rel_attend_kernel", fake_rel_kernel)
+        monkeypatch.setattr(bk, "_batch_rel_attend_merge_kernel", fake_merge_kernel)
+        orig_max = mx.max
+
+        def forbid_max(*args, **kwargs):
+            raise AssertionError("batch_rel_attend must not call mx.max when nsplits is provided!")
+
+        monkeypatch.setattr(mx, "max", forbid_max)
+        try:
+            B, W, QH, KH, HD, EXT, CAP = 4, 4, 24, 8, 128, 1024, 1024
+            out_hg = batch_rel_attend(
+                mx.zeros((B, W, QH, HD), dtype=mx.bfloat16),
+                mx.zeros((B, KH, CAP, HD), dtype=mx.bfloat16),
+                mx.zeros((B, KH, CAP, HD), dtype=mx.bfloat16),
+                mx.zeros((B, KH, W, HD), dtype=mx.bfloat16),
+                mx.zeros((B, KH, W, HD), dtype=mx.bfloat16),
+                mx.zeros((B, W, QH, EXT), dtype=mx.bfloat16),
+                mx.zeros((B, W, QH), dtype=mx.bfloat16),
+                mx.zeros((B, W, QH * HD), dtype=mx.bfloat16),
+                mx.zeros((B,), dtype=mx.int32),
+                mx.array([100, 500, 900, 1024], dtype=mx.int32),
+                window=1024,
+                nsplits=4,
+                use_metal=True,
+            )
+            assert out_hg.shape == (B, W, QH * HD)
+            assert len(called_kernels) == 2
+            assert called_kernels[0][0] is False and called_kernels[0][1]["NSPLITS"] == 4
+            assert called_kernels[1][0] == "merge" and called_kernels[1][1]["NSPLITS"] == 4
+        finally:
+            monkeypatch.setattr(mx, "max", orig_max)
+
+        # 3. Runtime guard on batch_commit_step: aligned uniform fast-path + paired conv rollback
+        #    parity and zero synchronous mx.eval on GPU path.
+        model = _tiny_inkling_model(sliding_window_size=6, dtype=mx.float32, seed=59)
+        B, W = 4, 4
+        # Same prompt length so initial cursors are aligned -> triggers uniform slice fast-path!
+        p_same = [2, 5, 8, 11]
+        c_fast_list, c_ref_list = [], []
+        for _ in range(B):
+            c1 = model.make_cache()
+            mx.eval(model(mx.array([p_same], mx.int32), cache=c1))
+            c_fast_list.append(c1)
+            c2 = model.make_cache()
+            mx.eval(model(mx.array([p_same], mx.int32), cache=c2))
+            c_ref_list.append(c2)
+        c_fast = merge_inkling_caches(c_fast_list)
+        c_ref = merge_inkling_caches(c_ref_list)
+
+        blocks = mx.array([[1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6], [4, 5, 6, 7]], dtype=mx.int32)
+        for kept in ([2, 2, 2, 2], [1, 4, 2, 3], [3, 3, 3, 3]):
+            lf, ff, pf = batch_verify_step(model, blocks, c_fast, capture_ids=model.capture_ids, use_metal=False)
+            tapes = [{} for _ in model.visit_order]
+            hs, _ = model.forward(blocks, c_ref, capture_ids=model.capture_ids, tapes=tapes)
+            ls = model.head(hs)
+            mx.eval(lf, ls)
+            assert float(mx.max(mx.abs(lf - ls)).item()) < 1e-4
+
+            batch_commit_step(c_fast, ff, pf, kept, use_metal=False)
+            from mtplx.models.inkling.cache import rollback_batch_kv_cache
+
+            for visit, tape in enumerate(tapes):
+                kv, conv = c_ref[2 * visit : 2 * visit + 2]
+                rollback_batch_kv_cache(kv, kept, W)
+                if any(k < W for k in kept):
+                    rollback_batch_conv_tape(conv, tape, kept, W)
+
+        # Verify paired rollback CPU wrapper matches single rollback bit-for-bit.
+        ks = iter(mx.random.split(mx.random.key(909), 20))
+        widths = [32, 32, 64, 64]
+        pa = [mx.random.normal((B, 3, w), key=next(ks)) for w in widths]
+        pb = [mx.random.normal((B, 3, w), key=next(ks)) for w in widths]
+        ta = tuple(mx.random.normal((B, W, w), key=next(ks)) for w in widths)
+        tb = tuple(mx.random.normal((B, W, w), key=next(ks)) for w in widths)
+        ka = mx.array([1, 4, 2, 3], dtype=mx.int32)
+        got_a, got_b = batch_rollback_conv_pair(pa, ta, pb, tb, ka, 3, use_metal=False)
+        ref_a = batch_rollback_conv(pa, ta, ka, 3, use_metal=False)
+        ref_b = batch_rollback_conv(pb, tb, ka, 3, use_metal=False)
+        for s in range(4):
+            assert mx.array_equal(got_a[s], ref_a[s]).item()
+            assert mx.array_equal(got_b[s], ref_b[s]).item()
+    finally:
+        mx.set_default_device(prev_dev)
+
+
 # ---------------------------------------------------------------------------
 # 3. Metal GPU Parity Tests (Skipped Under MLX_DEFAULT_DEVICE=cpu)
 # ---------------------------------------------------------------------------
@@ -784,6 +1184,18 @@ def test_gpu_batch_rollback_conv_and_markov_parity():
     ref = batch_rollback_conv(prevs, taps, kept, keep, use_metal=False)
     mx.eval(*got, *ref)
     for g, r in zip(got, ref):
+        assert mx.array_equal(g, r).item()
+
+    # Paired 2-visit rollback parity (including strided taps[0:2] from joined projections)
+    prevs_b = [mx.random.normal((B, keep, w), key=next(ks)).astype(mx.float32) for w in widths]
+    proj_a = mx.random.normal((B, W, 3072), key=next(ks)).astype(mx.bfloat16)
+    proj_b = mx.random.normal((B, W, 3072), key=next(ks)).astype(mx.bfloat16)
+    taps_a_strided = (proj_a[..., :1024], proj_a[..., 1024:2048], taps[2], taps[3])
+    taps_b_strided = (proj_b[..., :1024], proj_b[..., 1024:2048], taps[2], taps[3])
+    gp_a, gp_b = batch_rollback_conv_pair(prevs, taps_a_strided, prevs_b, taps_b_strided, kept, keep, use_metal=True)
+    rp_a, rp_b = batch_rollback_conv_pair(prevs, taps_a_strided, prevs_b, taps_b_strided, kept, keep, use_metal=False)
+    mx.eval(*gp_a, *gp_b, *rp_a, *rp_b)
+    for g, r in zip([*gp_a, *gp_b], [*rp_a, *rp_b]):
         assert mx.array_equal(g, r).item()
 
     # Batched Markov RNN + Q8 g64 fold+add parity
