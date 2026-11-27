@@ -144,7 +144,7 @@ def test_an_m5s_selection_and_bits_do_not_move_with_the_plain_forms_default(monk
         else:
             monkeypatch.setenv(F.SIMD_ENV, value)
         assert F.form() == "tensor" and F.selected() == "selected" and F.runs_here()
-        assert (F.SHORT_PROMPT, F.SHORT_PROMPT_WIDE) == (8192, 4096)
+        assert (F.SHORT_PROMPT, F.SHORT_PROMPT_WIDE) == (256, 256)
         outs.append(F.flash_attention(*ops, 1024))
     mx.eval(outs)
     assert all(_same_bits(outs[0], o) for o in outs[1:])
@@ -415,13 +415,15 @@ def _limit():
 def test_512_row_tensor_crossover_follows_width_on_every_mac(monkeypatch, ram_gib):
     monkeypatch.setattr(F, "form", lambda: "tensor")
     monkeypatch.setattr(mx, "device_info", lambda *args: {"memory_size": ram_gib * 1024**3})
-    for length in (1024, 2048, 4095, 4096, 6144):
+    for length in (64, 128, 255, 256, 512):
         monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", str(length))
-        assert F.short_prompt(512, width=512) == (length < 4096)
+        assert F.short_prompt(512, width=512) == (length < F.SHORT_PROMPT_512)
 
-    monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "2048")
+    monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "128")
     assert F.short_prompt(512, width=1024)
     assert F.short_prompt(512, width=2048)
+    monkeypatch.setenv("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "384")
+    assert not F.short_prompt(512, width=512)
     monkeypatch.setattr(F, "form", lambda: "simd")
     assert F.short_prompt(512, width=512)
 

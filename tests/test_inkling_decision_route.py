@@ -439,7 +439,7 @@ def test_the_committing_round_switch_is_one_for_the_loop_and_the_warm_up(monkeyp
     from mtplx.models.inkling.fast.decoder import round_commit_enabled
 
     monkeypatch.delenv("MTPLX_INKLING_ROUND_COMMIT", raising=False)
-    assert not round_commit_enabled()  # off by default: the deciding round and the stock commit
+    assert round_commit_enabled()  # on by default: zero-undo in-program committing round
     for off in ("0", "off", "false", "no", " OFF "):
         monkeypatch.setenv("MTPLX_INKLING_ROUND_COMMIT", off)
         assert not round_commit_enabled()
