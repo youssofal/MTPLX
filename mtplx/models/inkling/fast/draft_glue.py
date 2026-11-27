@@ -53,6 +53,43 @@ def enabled() -> bool:
     return os.environ.get("MTPLX_INKLING_DRAFT_GLUE", "1").strip().lower() not in ("0", "off", "false", "no", "")
 
 
+def markov_fused_enabled() -> bool:
+    """Fused 1-launch Markov RNN step + 1-launch Q8/dense Markov fold+base score kernel.
+    ``MTPLX_INKLING_MARKOV_FUSED=0`` rolls back to separate input/matvec/update/add launches."""
+    return os.environ.get("MTPLX_INKLING_MARKOV_FUSED", "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def _close(a, b, tol: float = 2e-2) -> bool:
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    af, bf = a.astype(mx.float32), b.astype(mx.float32)
+    diff = mx.abs(af - bf)
+    finite = bool(mx.all(mx.isfinite(af)).item())
+    return finite and float(mx.max(diff).item()) <= tol
+
+
+def _decided_close(key, ours, stock, tol: float = 2e-2):
+    """First-use admission for Class B drafter kernels whose reduction order differs by ULP."""
+    verdict = _VERDICT.get(key)
+    if verdict is None:
+        try:
+            got, want = ours(), stock()
+            got_t = got if isinstance(got, tuple) else (got,)
+            want_t = want if isinstance(want, tuple) else (want,)
+            mx.eval(*got_t, *want_t)
+            verdict = len(got_t) == len(want_t) and all(_close(a, b, tol=tol) for a, b in zip(got_t, want_t))
+        except (RuntimeError, ValueError):
+            verdict = False
+        _VERDICT[key] = verdict
+        from .attn_input import count_route
+
+        count_route(("proved:" if verdict else "refused:") + "draft_glue_" + "_".join(map(str, key)))
+    if not verdict:
+        count(f"fallback.draft_glue.{key[0]}")
+        return stock()
+    return ours()
+
+
 def _f32_bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(value)))[0]
 
@@ -319,6 +356,281 @@ def markov_update(mv, cond, state, one):
     return _decided(("markov_update", rank, str(state.dtype)), ours, stock)
 
 
+# ------------------------------------------------------------------ fused Markov RNN + fold+add
+_MARKOV_RNN_STEP = """
+    // 1-launch fused Markov RNN step: gathers table[prev], multiplies stored WT rnn_w[:, :2*R]
+    // directly with FP32 accumulation (no FP32 weight cast), adds cond[i], and runs gate/cand/out
+    // updates. 8 simdgroups (256 threads) per threadgroup; each simdgroup owns one output index j.
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint j = threadgroup_position_in_grid.x * 8u + sg;
+    threadgroup float xbuf[2 * R];
+    const size_t tok = size_t(prev[0]);
+    for (uint c = tid; c < uint(2 * R); c += 256u) {
+        xbuf[c] = c < uint(R) ? static_cast<float>(state[c])
+                              : static_cast<float>(table[tok * R + (c - uint(R))]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (j >= uint(R)) return;
+    const device WT* wg = rnn_w + size_t(j) * W_STRIDE;
+    const device WT* wc = rnn_w + size_t(R + j) * W_STRIDE;
+    const device WT* wo = rnn_w + size_t(2 * R + j) * W_STRIDE;
+    float dg = 0.0f, dc = 0.0f, do_ = 0.0f;
+    for (uint c = lane; c < uint(2 * R); c += 32u) {
+        const float xv = xbuf[c];
+        dg = metal::fma(static_cast<float>(wg[c]), xv, dg);
+        dc = metal::fma(static_cast<float>(wc[c]), xv, dc);
+        do_ = metal::fma(static_cast<float>(wo[c]), xv, do_);
+    }
+    dg = simd_sum(dg);
+    dc = simd_sum(dc);
+    do_ = simd_sum(do_);
+    if (lane == 0u) {
+        const T ug = static_cast<T>(Add{}(dg, cond[j]));
+        const T uc = static_cast<T>(Add{}(dc, cond[R + j]));
+        const T uo = static_cast<T>(Add{}(do_, cond[2 * R + j]));
+        const T gate = static_cast<T>(Sigmoid{}(static_cast<float>(ug)));
+        const T cand = static_cast<T>(Tanh{}(static_cast<float>(uc)));
+        const T st = state[j];
+        const T one = static_cast<T>(1.0f);
+        const T keep = Multiply{}(gate, st);
+        const T rest = Multiply{}(Subtract{}(one, gate), cand);
+        state_out[j] = Add{}(keep, rest);
+        signal[j] = static_cast<T>(Tanh{}(static_cast<float>(uo)));
+    }
+"""
+
+_MARKOV_FOLD_Q8_ADD = """
+    // 1-launch fused Q8 (g64) Markov fold + bias + base score add:
+    //   scores[v] = base_row[v] + fbias[v] + dot(signal, dequant_q8_g64(codes[v], scales[v], biases[v]))
+    // 4 simdgroups (128 threads) per threadgroup; each simdgroup computes NR=4 vocab rows.
+    // Lane l owns 8 consecutive signal values per 256-dim block, all inside one 64-weight group.
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint v0 = (threadgroup_position_in_grid.x * 4u + sg) * 4u;
+    constexpr uint BLKS = R / 256u;
+    constexpr uint WORDS_ROW = R / 4u;
+    constexpr uint GROUPS_ROW = R / 64u;
+    float x[BLKS][8];
+    float xsum[BLKS];
+    for (uint b = 0u; b < BLKS; ++b) {
+        float s = 0.0f;
+        const uint base_c = b * 256u + lane * 8u;
+        for (uint e = 0u; e < 8u; ++e) {
+            const float v = static_cast<float>(signal[base_c + e]);
+            x[b][e] = v;
+            s += v;
+        }
+        xsum[b] = s;
+    }
+    const uint g_off = lane >> 3;
+    for (uint rr = 0u; rr < 4u; ++rr) {
+        const uint v = v0 + rr;
+        if (v >= uint(V)) break;
+        const device uint* wrow = codes + size_t(v) * WORDS_ROW;
+        const device ST* srow = scales + size_t(v) * GROUPS_ROW;
+        const device ST* brow = biases + size_t(v) * GROUPS_ROW;
+        float acc = 0.0f;
+        for (uint b = 0u; b < BLKS; ++b) {
+            const uint2 w = *reinterpret_cast<const device uint2*>(wrow + b * 64u + lane * 2u);
+            const uint gi = b * 4u + g_off;
+            const float sc = static_cast<float>(srow[gi]);
+            const float bi = static_cast<float>(brow[gi]);
+            float qdot = x[b][0] * float(w.x & 0xFFu);
+            qdot = metal::fma(x[b][1], float((w.x >> 8) & 0xFFu), qdot);
+            qdot = metal::fma(x[b][2], float((w.x >> 16) & 0xFFu), qdot);
+            qdot = metal::fma(x[b][3], float(w.x >> 24), qdot);
+            qdot = metal::fma(x[b][4], float(w.y & 0xFFu), qdot);
+            qdot = metal::fma(x[b][5], float((w.y >> 8) & 0xFFu), qdot);
+            qdot = metal::fma(x[b][6], float((w.y >> 16) & 0xFFu), qdot);
+            qdot = metal::fma(x[b][7], float(w.y >> 24), qdot);
+            acc += metal::fma(sc, qdot, bi * xsum[b]);
+        }
+        const float total = simd_sum(acc);
+        if (lane == 0u) {
+            const float bval = static_cast<float>(fbias[v]) + total;
+            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + bval);
+        }
+    }
+"""
+
+_MARKOV_FOLD_DENSE_ADD = """
+    // 1-launch fused dense 16-bit Markov fold + bias + base score add (rollback when Q8 is off).
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint v0 = (threadgroup_position_in_grid.x * 4u + sg) * 4u;
+    constexpr uint BLKS = R / 256u;
+    constexpr uint ROW_STRIDE = R + 1u;
+    float x[BLKS][8];
+    for (uint b = 0u; b < BLKS; ++b) {
+        const uint base_c = b * 256u + lane * 8u;
+        for (uint e = 0u; e < 8u; ++e)
+            x[b][e] = static_cast<float>(signal[base_c + e]);
+    }
+    for (uint rr = 0u; rr < 4u; ++rr) {
+        const uint v = v0 + rr;
+        if (v >= uint(V)) break;
+        const device FT* frow = folded + size_t(v) * ROW_STRIDE;
+        float acc = 0.0f;
+        for (uint b = 0u; b < BLKS; ++b) {
+            const uint base_c = b * 256u + lane * 8u;
+            for (uint e = 0u; e < 8u; ++e)
+                acc = metal::fma(static_cast<float>(frow[base_c + e]), x[b][e], acc);
+        }
+        const float total = simd_sum(acc);
+        if (lane == 0u) {
+            const float bval = static_cast<float>(frow[R]) + total;
+            out[v] = static_cast<OT>(static_cast<float>(base_row[v]) + bval);
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=None)
+def _markov_fused_kernels():
+    text, _why = _library()
+    rnn = launch_limits.kernel(
+        name="mtplx_inkling_f1_markov_rnn_step",
+        input_names=["state", "table", "prev", "rnn_w", "cond"],
+        output_names=["state_out", "signal"],
+        source=_MARKOV_RNN_STEP,
+        header=text,
+    )
+    fold_q8 = launch_limits.kernel(
+        name="mtplx_inkling_f1_markov_fold_q8_add",
+        input_names=["signal", "base_row", "codes", "scales", "biases", "fbias"],
+        output_names=["out"],
+        source=_MARKOV_FOLD_Q8_ADD,
+    )
+    fold_dense = launch_limits.kernel(
+        name="mtplx_inkling_f1_markov_fold_dense_add",
+        input_names=["signal", "base_row", "folded"],
+        output_names=["out"],
+        source=_MARKOV_FOLD_DENSE_ADD,
+    )
+    return rnn, fold_q8, fold_dense
+
+
+def markov_rnn_step(state, table, prev, rnn_w, cond, one):
+    """1-launch fused Markov RNN step replacing ``markov_input`` + ``matvec`` + ``markov_update``,
+    reading stored 16-bit (or FP32) ``rnn_w`` directly without widening it to FP32."""
+    from . import round as fast_round
+    from .matvec import matvec
+
+    rank = int(state.shape[-1])
+
+    def stock():
+        step_in = markov_input(state, table, prev)
+        wf = rnn_w if rnn_w.dtype == mx.float32 else rnn_w.astype(mx.float32)
+        update = matvec(step_in, wf, cols=2 * rank)
+        return markov_update(update, cond, state, one)
+
+    if (
+        not markov_fused_enabled()
+        or state.dtype not in _TYPES
+        or table.dtype != state.dtype
+        or state.shape != (1, rank)
+        or table.ndim != 2
+        or table.shape[1] != rank
+        or prev.dtype != mx.int32
+        or prev.size != 1
+        or rnn_w.ndim != 2
+        or rnn_w.shape[0] != 3 * rank
+        or rnn_w.shape[1] < 2 * rank
+        or rnn_w.dtype not in (*_TYPES, mx.float32)
+        or cond.dtype != mx.float32
+        or cond.size != 3 * rank
+        or rank % 8
+        or rank > 1024
+        or one is not fast_round._const(1.0, state.dtype)
+        or _library()[0] is None
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return stock()
+
+    w_stride = int(rnn_w.shape[1])
+    tgs = -(-rank // 8)
+
+    def ours():
+        return _markov_fused_kernels()[0](
+            inputs=[state, table, prev.reshape(1), rnn_w, cond.reshape(1, 3 * rank)],
+            template=[("T", state.dtype), ("WT", rnn_w.dtype), ("R", rank), ("W_STRIDE", w_stride)],
+            grid=(tgs * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, rank), (1, rank)],
+            output_dtypes=[state.dtype, state.dtype],
+        )
+
+    return _decided_close(("markov_rnn_step", rank, w_stride, str(state.dtype), str(rnn_w.dtype)), ours, stock)
+
+
+def markov_fold_scores(signal, base_row, *, folded=None, packed_fold=None):
+    """1-launch fused Markov fold projection + bias + ``base_row`` add (supports both SLC-resident
+    Q8 g64 ``packed_fold=(AffineWeight, bias)`` and dense 16-bit ``folded``)."""
+    from .matvec import matvec
+
+    rank = int(signal.shape[-1])
+    vocab = int(base_row.shape[-1])
+    out_dtype = base_row.dtype
+
+    def stock():
+        if packed_fold is not None:
+            fq, fb = packed_fold
+            bias = fq.product(signal) + fb
+        else:
+            bias = matvec(signal, folded, cols=folded.shape[1] - 1, bias_col=folded.shape[1] - 1)
+        return base_row + bias
+
+    if (
+        not markov_fused_enabled()
+        or rank % 256
+        or signal.dtype not in _TYPES
+        or out_dtype not in (*_TYPES, mx.float32)
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return stock()
+
+    tgs = -(-vocab // 16)
+    if packed_fold is not None:
+        fq, fb = packed_fold
+        if fq.bits != 8 or fq.group_size != 64 or fq.codes.shape[0] != vocab or fb.shape[0] != vocab:
+            return stock()
+
+        def ours_q8():
+            return _markov_fused_kernels()[1](
+                inputs=[signal.reshape(rank), base_row.reshape(vocab), fq.codes, fq.scales, fq.biases, fb],
+                template=[("ST", fq.scales.dtype), ("OT", out_dtype), ("R", rank), ("V", vocab)],
+                grid=(tgs * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, vocab)],
+                output_dtypes=[out_dtype],
+            )[0]
+
+        return _decided_close(
+            ("markov_fold_q8", vocab, rank, str(signal.dtype), str(out_dtype)), ours_q8, stock
+        )
+
+    if folded is None or folded.dtype not in _TYPES or folded.shape != (vocab, rank + 1):
+        return stock()
+
+    def ours_dense():
+        return _markov_fused_kernels()[2](
+            inputs=[signal.reshape(rank), base_row.reshape(vocab), folded],
+            template=[("FT", folded.dtype), ("OT", out_dtype), ("R", rank), ("V", vocab)],
+            grid=(tgs * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, vocab)],
+            output_dtypes=[out_dtype],
+        )[0]
+
+    return _decided_close(
+        ("markov_fold_dense", vocab, rank, str(signal.dtype), str(out_dtype)), ours_dense, stock
+    )
+
+
 # ------------------------------------------------------------------------------ the attention
 _REWRITES = {
     "attend": (
@@ -420,7 +732,6 @@ def block(blk, hidden, residual, view, index: int):
     """``round_program._block`` with the glue above: the same values in fewer launches."""
     from ..model import linear
 
-    dim = blk.cfg["head_dim"]
     eps = blk.cfg["rms_norm_eps"]
     if residual is None:
         x = blk.normalize(hidden, "input_layernorm").astype(hidden.dtype)
@@ -428,19 +739,17 @@ def block(blk, hidden, residual, view, index: int):
     else:
         x, carried = add_norm(hidden, residual, blk.w["input_layernorm.weight"], eps)
 
-    def rows_of(name):  # the heads in the projection's own layout (1, R, H, D)
-        return linear(x, blk.w["self_attn." + name + "_proj.weight"]).reshape(*x.shape[:2], -1, dim)
-
-    # Normed before the transpose (the same rows; MLX's rotation takes the strided view).
-    q = blk.rotate(blk.normalize(rows_of("q"), "self_attn.q_norm").transpose(0, 2, 1, 3), view.offset)
-    k = blk.rotate(blk.normalize(rows_of("k"), "self_attn.k_norm").transpose(0, 2, 1, 3), view.offset)
+    # Single joined QKV projection (1 launch instead of 3); Q/K normed before transpose.
+    q_rows, k_rows, v_rows = blk.project_qkv(x)
+    q = blk.rotate(blk.normalize(q_rows, "self_attn.q_norm").transpose(0, 2, 1, 3), view.offset)
+    k = blk.rotate(blk.normalize(k_rows, "self_attn.k_norm").transpose(0, 2, 1, 3), view.offset)
     window = view.windows[index]
-    out = attention(q, view.keys[index], view.values[index], k, rows_of("v"),
+    out = attention(q, view.keys[index], view.values[index], k, v_rows,
                     view.count if window else view.length, view.newest, ring=bool(window))
     attn = linear(out, blk.w["self_attn.o_proj.weight"])
     y, carried = add_norm(carried, attn, blk.w["post_attention_layernorm.weight"], eps)
-    gate = linear(y, blk.w["mlp.gate_proj.weight"])
-    up = linear(y, blk.w["mlp.up_proj.weight"])
+    # Single joined gate+up projection (1 launch instead of 2).
+    gate, up = blk.project_gate_up(y)
     return linear(gate_act(gate, up), blk.w["mlp.down_proj.weight"]), carried
 
 
@@ -483,12 +792,13 @@ def propose(drafter, target, anchor, view, count_: int, *, position, seed, tempe
     if base is None:
         base = linear(h, head)[..., : drafter.vocab]
     rank = drafter.cfg["markov_rank"]
-    weights = drafter.markov["rnn_proj.weight"].astype(mx.float32)
+    rnn_w = drafter.markov["rnn_proj.weight"]
     inputs = mx.concatenate([h, mx.broadcast_to(view.last, h.shape)], axis=-1)
-    conditioned = linear(inputs.astype(mx.float32), weights[:, 2 * rank :]) + drafter.markov[
-        "rnn_proj.bias"
-    ].astype(mx.float32)
-    folded = drafter.fold(target.unembed)
+    conditioned = linear(
+        inputs.astype(mx.float32), rnn_w[:, 2 * rank :].astype(mx.float32)
+    ) + drafter.markov["rnn_proj.bias"].astype(mx.float32)
+    packed_fold = drafter.fold_packed(target.unembed) if hasattr(drafter, "fold_packed") else None
+    folded = None if packed_fold is not None else drafter.fold(target.unembed)
 
     start = position.astype(mx.uint32).reshape(())
     state = fast_round._const([[0.0] * rank], dtype)
@@ -497,11 +807,8 @@ def propose(drafter, target, anchor, view, count_: int, *, position, seed, tempe
     table = drafter.markov["markov_w1.weight"]
     picks, laws, stats, confidence = [], [], [], []
     for i in range(count_):
-        step_in = markov_input(state, table, prev)
-        update = matvec(step_in, weights, cols=2 * rank)
-        state, signal = markov_update(update, conditioned[:, i], state, one)
-        bias = matvec(signal, folded, cols=folded.shape[1] - 1, bias_col=folded.shape[1] - 1)
-        scores = base[:, i] + bias
+        state, signal = markov_rnn_step(state, table, prev, rnn_w, conditioned[:, i], one)
+        scores = markov_fold_scores(signal, base[:, i], folded=folded, packed_fold=packed_fold)
         if greedy:
             law, st = fast_round.law_rows(scores, temperature=None, cap=0.0, write=True)
         else:
@@ -521,4 +828,6 @@ def propose(drafter, target, anchor, view, count_: int, *, position, seed, tempe
     return ids, law
 
 
-__all__ = ["add_norm", "attend_texts", "attention", "block", "enabled", "gate_act", "markov_input", "markov_update", "propose"]
+__all__ = ["add_norm", "attend_texts", "attention", "block", "enabled", "gate_act",
+           "markov_fold_scores", "markov_fused_enabled", "markov_input", "markov_rnn_step",
+           "markov_update", "propose"]

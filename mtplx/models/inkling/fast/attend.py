@@ -939,10 +939,10 @@ ATTEND_C_FROM = 32768
 
 
 def attend_c_enabled():
-    """The class C long-history order for global visits (``attend_c``), off unless
-    ``MTPLX_INKLING_ATTEND_C=1``: a decision for the lead (it changes RC6's bits within a measured
-    bound). Read per process, like the other stage switches."""
-    return os.environ.get("MTPLX_INKLING_ATTEND_C", "").strip().lower() in {"1", "on", "true", "yes"}
+    """The class C long-history order for global visits (``attend_c``) at bank capacities
+    >= ``ATTEND_C_FROM`` (32K–200K+): on by default for both BF16 and FP16 streams.
+    ``MTPLX_INKLING_ATTEND_C=0`` restores the class A exact order."""
+    return os.environ.get("MTPLX_INKLING_ATTEND_C", "1").strip().lower() not in {"0", "off", "false", "no"}
 
 
 def profiles(rel, rel_basis):
@@ -978,7 +978,7 @@ def attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newes
     more takes ``attend_c`` (class C: matrix-unit products in a fixed order, bounded rounding
     against RC6; every width, so the one-token step and the verify rows share one law).
     """
-    if not window and attend_c_enabled() and q.dtype == mx.bfloat16 and keys.shape[2] >= ATTEND_C_FROM:
+    if not window and attend_c_enabled() and q.dtype in (mx.bfloat16, mx.float16) and keys.shape[2] >= ATTEND_C_FROM:
         return attend_c(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newest, pos,
                         rel_basis, window=False)
     plan = plan or reduction_plan()
@@ -1084,6 +1084,21 @@ CHUNK = 1024
 # assumed: per-element work (bias, mask, softmax) goes through a small threadgroup tile, and
 # the per-row rescale is loaded as a matrix with constant rows, so it lands in the
 # accumulator's own lane layout.
+_HEADER_C = """#include <metal_simdgroup_matrix>
+inline void unpack_8(const device bfloat16_t* /*tag*/, uint4 w, threadgroup float* dst) {
+    dst[0] = as_type<float>(w.x << 16); dst[1] = as_type<float>(w.x & 0xffff0000u);
+    dst[2] = as_type<float>(w.y << 16); dst[3] = as_type<float>(w.y & 0xffff0000u);
+    dst[4] = as_type<float>(w.z << 16); dst[5] = as_type<float>(w.z & 0xffff0000u);
+    dst[6] = as_type<float>(w.w << 16); dst[7] = as_type<float>(w.w & 0xffff0000u);
+}
+inline void unpack_8(const device half* /*tag*/, uint4 w, threadgroup float* dst) {
+    const float2 h0 = float2(as_type<half2>(w.x)), h1 = float2(as_type<half2>(w.y));
+    const float2 h2 = float2(as_type<half2>(w.z)), h3 = float2(as_type<half2>(w.w));
+    dst[0] = h0.x; dst[1] = h0.y; dst[2] = h1.x; dst[3] = h1.y;
+    dst[4] = h2.x; dst[5] = h2.y; dst[6] = h3.x; dst[7] = h3.y;
+}
+"""
+
 _PARTIALS_C = """
     const int c = int(threadgroup_position_in_grid.x);     // chunk of CHUNK positions
     const int g = int(threadgroup_position_in_grid.y);     // key/value head
@@ -1193,10 +1208,7 @@ _PARTIALS_C = """
                 const int is_v = piece >> 7, key = (piece >> 4) & 7, part = piece & 15;
                 threadgroup float* dst = (is_v ? vs : ks) + key * 128 + 8 * part;
                 const uint4 w = pre[u];
-                dst[0] = as_type<float>(w.x << 16); dst[1] = as_type<float>(w.x & 0xffff0000u);
-                dst[2] = as_type<float>(w.y << 16); dst[3] = as_type<float>(w.y & 0xffff0000u);
-                dst[4] = as_type<float>(w.z << 16); dst[5] = as_type<float>(w.z & 0xffff0000u);
-                dst[6] = as_type<float>(w.w << 16); dst[7] = as_type<float>(w.w & 0xffff0000u);
+                unpack_8((const device T*)nullptr, w, dst);
             }
         }
         if (t0 + 8 <= hi_pos) {
@@ -1333,8 +1345,8 @@ def attend_c(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, new
     if not 1 <= rows <= MAX_ROWS:
         raise ValueError(f"A panel holds 1 to {MAX_ROWS} rows, got {rows}")
     dtype = q.dtype
-    if dtype != mx.bfloat16:
-        raise ValueError("attend_c reads bf16 keys and values")
+    if dtype not in (mx.bfloat16, mx.float16):
+        raise ValueError("attend_c reads bf16 or fp16 keys and values")
     prof = profiles(rel, rel_basis)
     pos_a, count_a, newest_a = _u32(pos), _u32(count), _u32(newest)
     nch = -(-(keys.shape[2] + 32) // CHUNK)     # every position the bank can hold
@@ -1342,7 +1354,7 @@ def attend_c(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, new
     per_group = min(qblocks, 3)                 # simdgroups a threadgroup (threadgroup memory)
     groups = -(-qblocks // per_group)
     chains = nch * KV_HEADS * 8 * qblocks       # [chunk][kv head][query of the head, padded]
-    po, pm, pl = _kernel("mtplx_inkling_fast_attend_partials_c", _PARTIALS_C, "#include <metal_simdgroup_matrix>\n")(
+    po, pm, pl = _kernel("mtplx_inkling_fast_attend_partials_c", _PARTIALS_C, _HEADER_C)(
         inputs=[q, keys, values, k_rows, v_rows, prof, pos_a, count_a, newest_a],
         template=[("T", dtype), ("WINDOW", False), ("CHUNK", CHUNK), ("SCALE", SCALE_BITS), ("QB", per_group)],
         grid=(32 * per_group * nch, KV_HEADS, groups),

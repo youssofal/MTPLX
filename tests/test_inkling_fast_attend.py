@@ -264,8 +264,8 @@ def test_class_c_serves_copy_panels_row_stable(history, rows):
 
 
 def test_class_c_switch_takes_long_global_banks_only(monkeypatch):
-    """MTPLX_INKLING_ATTEND_C=1: a global visit whose bank holds ATTEND_C_FROM rows or more takes
-    attend_c; a shorter bank and every window visit keep the class A path; off by default."""
+    """Default-on MTPLX_INKLING_ATTEND_C: a global visit whose bank holds ATTEND_C_FROM rows or
+    more takes attend_c; a shorter bank and every window visit keep the class A path; =0 rolls back."""
     from mtplx.models.inkling.fast import attend as fast_attend
 
     history, rows = 600, 4
@@ -277,12 +277,12 @@ def test_class_c_switch_takes_long_global_banks_only(monkeypatch):
     long_k[:, :, :kc.shape[2]] = kc
     long_v[:, :, :kc.shape[2]] = vc
     panel = (q, rel, sink, gate, k[:, :, history:history + rows], v[:, :, history:history + rows])
-    monkeypatch.delenv("MTPLX_INKLING_ATTEND_C", raising=False)
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_C", "0")
     assert not fast_attend.attend_c_enabled()
     exact_long = attend(*panel, long_k, long_v, count, newest, history, weights[0], window=False)
     exact_short = attend(*panel, kc, vc, count, newest, history, weights[0], window=False)
     class_c = attend_c(*panel, long_k, long_v, count, newest, history, weights[0], window=False)
-    monkeypatch.setenv("MTPLX_INKLING_ATTEND_C", "1")
+    monkeypatch.delenv("MTPLX_INKLING_ATTEND_C", raising=False)
     assert fast_attend.attend_c_enabled()
     switched_long = attend(*panel, long_k, long_v, count, newest, history, weights[0], window=False)
     switched_short = attend(*panel, kc, vc, count, newest, history, weights[0], window=False)
@@ -291,7 +291,7 @@ def test_class_c_switch_takes_long_global_banks_only(monkeypatch):
     mx.eval(exact_long, exact_short, class_c, switched_long, switched_short, window_off)
     assert _same(switched_long, class_c) and not _same(switched_long, exact_long)
     assert _same(switched_short, exact_short) and _same(exact_long, exact_short)
-    monkeypatch.delenv("MTPLX_INKLING_ATTEND_C")
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_C", "0")
     window_ref = attend(*panel, wk, wv, wcount, wnewest, history, weights[0], window=True)
     assert _same(window_off, window_ref)
 

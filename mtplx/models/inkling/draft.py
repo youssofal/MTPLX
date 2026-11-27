@@ -16,9 +16,88 @@ from .model import linear, temporal_order_kv
 from .precision import AffineWeight
 
 DRAFT_HEAD_BITS_ENV = "MTPLX_INKLING_DRAFT_HEAD_BITS"
+DRAFT_QUANT_ENV = "MTPLX_INKLING_DRAFT_QUANT"
 _DRAFT_HEAD_VALID_BITS = (4, 6, 8)
 _DRAFT_HEAD_GROUP_SIZES = (64, 32)
 _DRAFT_HEAD_OFF_VALUES = ("", "0", "off", "false", "no", "none")
+
+
+def draft_quant_bits() -> int | None:
+    """Bit-width for the bundled drafter backbone & SLC-resident folded Markov table.
+
+    Controlled by ``MTPLX_INKLING_DRAFT_QUANT`` (default ``8`` for Q8 g64: ~290 MB RAM saved,
+    54.4 MB SLC-resident folded Markov table, target weights 100% untouched, exact target output
+    law via ratio acceptance). ``0`` / ``off`` disables for A/B gating.
+    """
+    raw = os.environ.get(DRAFT_QUANT_ENV, "8").strip().lower()
+    if raw in _DRAFT_HEAD_OFF_VALUES:
+        return None
+    try:
+        bits = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{DRAFT_QUANT_ENV} must be off or one of {_DRAFT_HEAD_VALID_BITS}; got {raw!r}"
+        ) from exc
+    if bits not in _DRAFT_HEAD_VALID_BITS:
+        raise ValueError(
+            f"{DRAFT_QUANT_ENV} must be off or one of {_DRAFT_HEAD_VALID_BITS}; got {bits}"
+        )
+    return bits
+
+
+def _quantize_draft_matrix(matrix, bits: int | None):
+    """Quantize a 2D BF16/FP16 drafter matrix to AffineWeight(bits, g64/g32) if eligible."""
+    if (
+        bits is None
+        or not isinstance(matrix, mx.array)
+        or matrix.ndim != 2
+        or matrix.dtype not in (mx.bfloat16, mx.float16)
+    ):
+        return matrix
+    gs = draft_head_group_size(int(matrix.shape[1]), preferred=64)
+    if gs is None:
+        return matrix
+    codes, scales, biases = mx.quantize(matrix, group_size=gs, bits=bits)
+    packed = AffineWeight(codes, scales, biases, bits=bits, group_size=gs)
+    mx.eval(packed.codes, packed.scales, packed.biases)
+    return packed
+
+
+def _slice_draft_weight(weight, start: int, end: int):
+    if isinstance(weight, AffineWeight):
+        return AffineWeight(
+            weight.codes[start:end],
+            weight.scales[start:end],
+            weight.biases[start:end],
+            weight.bits,
+            weight.group_size,
+        )
+    return weight[start:end]
+
+
+def _join_draft_weights(matrices, bits: int | None):
+    """Concatenate dense 2D matrices sharing (dtype, cols), optionally quantize to Q8, and
+    return ``(joined, zero_copy_row_slices)``."""
+    first = matrices[0]
+    if not (
+        isinstance(first, mx.array)
+        and first.ndim == 2
+        and all(
+            isinstance(m, mx.array) and m.ndim == 2 and m.dtype == first.dtype and m.shape[1] == first.shape[1]
+            for m in matrices[1:]
+        )
+    ):
+        return None, [_quantize_draft_matrix(m, bits) for m in matrices]
+    joined = mx.concatenate(matrices, axis=0)
+    mx.eval(joined)
+    packed = _quantize_draft_matrix(joined, bits)
+    slices = []
+    at = 0
+    for m in matrices:
+        n = int(m.shape[0])
+        slices.append(_slice_draft_weight(packed, at, at + n))
+        at += n
+    return packed, slices
 
 
 def draft_head_bits() -> int | None:
@@ -124,7 +203,7 @@ def _context_heads(x, weight, name):
 
 
 class DraftBlock(nn.Module):
-    def __init__(self, weights, config, index):
+    def __init__(self, weights, config, index, *, quant_bits: int | None = None):
         super().__init__()
         self.w = weights
         self.cfg = config
@@ -133,6 +212,57 @@ class DraftBlock(nn.Module):
             if index in config["local_layer_ids"]
             else None
         )
+        object.__setattr__(self, "_qkv_weight", None)
+        object.__setattr__(self, "_qkv_splits", None)
+        object.__setattr__(self, "_kv_ctx_weight", None)
+        object.__setattr__(self, "_kv_ctx_split", None)
+        object.__setattr__(self, "_gate_up_weight", None)
+        object.__setattr__(self, "_gate_up_split", None)
+        self._pack_projections(quant_bits)
+
+    def _pack_projections(self, quant_bits: int | None):
+        w = self.w
+        q_k = "self_attn.q_proj.weight"
+        k_k = "self_attn.k_proj.weight"
+        v_k = "self_attn.v_proj.weight"
+        if q_k in w and k_k in w and v_k in w:
+            nq, nk = int(w[q_k].shape[0]), int(w[k_k].shape[0])
+            joined, (qw, kw, vw) = _join_draft_weights([w[q_k], w[k_k], w[v_k]], quant_bits)
+            w[q_k], w[k_k], w[v_k] = qw, kw, vw
+            if joined is not None:
+                object.__setattr__(self, "_qkv_weight", joined)
+                object.__setattr__(self, "_qkv_splits", (nq, nq + nk))
+        kc_k = "self_attn.k_ctx_proj.weight"
+        vc_k = "self_attn.v_ctx_proj.weight"
+        if kc_k in w and vc_k in w:
+            nkc = int(w[kc_k].shape[0])
+            joined, (kcw, vcw) = _join_draft_weights([w[kc_k], w[vc_k]], quant_bits)
+            w[kc_k], w[vc_k] = kcw, vcw
+            if joined is not None:
+                object.__setattr__(self, "_kv_ctx_weight", joined)
+                object.__setattr__(self, "_kv_ctx_split", nkc)
+        g_k = "mlp.gate_proj.weight"
+        u_k = "mlp.up_proj.weight"
+        if g_k in w and u_k in w:
+            ng = int(w[g_k].shape[0])
+            joined, (gw, uw) = _join_draft_weights([w[g_k], w[u_k]], quant_bits)
+            w[g_k], w[u_k] = gw, uw
+            if joined is not None:
+                object.__setattr__(self, "_gate_up_weight", joined)
+                object.__setattr__(self, "_gate_up_split", ng)
+        for single in ("self_attn.o_proj.weight", "mlp.down_proj.weight"):
+            if single in w:
+                w[single] = _quantize_draft_matrix(w[single], quant_bits)
+
+    def joined_weight_arrays(self) -> list:
+        """Underlying arrays of joined projections for native-engine pinning."""
+        out = []
+        for weight in (self._qkv_weight, self._kv_ctx_weight, self._gate_up_weight):
+            if isinstance(weight, AffineWeight):
+                out.extend((weight.codes, weight.scales, weight.biases))
+            elif isinstance(weight, mx.array):
+                out.append(weight)
+        return out
 
     def normalize(self, x, name):
         return mx.fast.rms_norm(x, self.w[name + ".weight"], self.cfg["rms_norm_eps"])
@@ -146,6 +276,50 @@ class DraftBlock(nn.Module):
         )
         return projected.reshape(*x.shape[:2], -1, self.cfg["head_dim"]).transpose(
             0, 2, 1, 3
+        )
+
+    def project_qkv(self, x):
+        """Return ``(q_rows, k_rows, v_rows)`` shaped ``(B, R, H, D)`` in one joined matmul."""
+        dim = self.cfg["head_dim"]
+        if self._qkv_weight is not None:
+            qkv = linear(x, self._qkv_weight)
+            s1, s2 = self._qkv_splits
+            return (
+                qkv[..., :s1].reshape(*x.shape[:2], -1, dim),
+                qkv[..., s1:s2].reshape(*x.shape[:2], -1, dim),
+                qkv[..., s2:].reshape(*x.shape[:2], -1, dim),
+            )
+        return (
+            linear(x, self.w["self_attn.q_proj.weight"]).reshape(*x.shape[:2], -1, dim),
+            linear(x, self.w["self_attn.k_proj.weight"]).reshape(*x.shape[:2], -1, dim),
+            linear(x, self.w["self_attn.v_proj.weight"]).reshape(*x.shape[:2], -1, dim),
+        )
+
+    def project_kv_ctx(self, x):
+        """Return ``(k_ctx_heads, v_ctx_heads)`` shaped ``(B, H, R, D)`` in one joined matmul."""
+        from .fast.prompt_route import invariant_sums
+
+        dim = self.cfg["head_dim"]
+        if self._kv_ctx_weight is not None and not (
+            invariant_sums() and isinstance(self._kv_ctx_weight, mx.array)
+        ):
+            kv = linear(x, self._kv_ctx_weight)
+            s1 = self._kv_ctx_split
+            return (
+                kv[..., :s1].reshape(*x.shape[:2], -1, dim).transpose(0, 2, 1, 3),
+                kv[..., s1:].reshape(*x.shape[:2], -1, dim).transpose(0, 2, 1, 3),
+            )
+        return self.heads(x, "k_ctx"), self.heads(x, "v_ctx")
+
+    def project_gate_up(self, x):
+        """Return ``(gate, up)`` in one joined matmul."""
+        if self._gate_up_weight is not None:
+            gu = linear(x, self._gate_up_weight)
+            s1 = self._gate_up_split
+            return gu[..., :s1], gu[..., s1:]
+        return (
+            linear(x, self.w["mlp.gate_proj.weight"]),
+            linear(x, self.w["mlp.up_proj.weight"]),
         )
 
     def rotate(self, x, pos):
@@ -169,8 +343,8 @@ class DraftBlock(nn.Module):
             pos = pos + skip
             entry.offset = entry.offset + skip
             features = features[:, -self.window :]
-        keys = self.normalize(self.heads(features, "k_ctx"), "self_attn.k_norm_ctx")
-        keys, values = self.rotate(keys, pos), self.heads(features, "v_ctx")
+        k_heads, values = self.project_kv_ctx(features)
+        keys = self.rotate(self.normalize(k_heads, "self_attn.k_norm_ctx"), pos)
         if not is_batched and self.window and features.shape[1] > 1:
             # Lane F1: several rows straight into the ring the next round rebuilds (the same
             # arrays and counters, no host wait there); the generic path where it declines.
@@ -224,16 +398,17 @@ class DraftBlock(nn.Module):
         if self.window:
             key = entry._temporal_order(entry.keys)[:, :, -self.window :]
             value = entry._temporal_order(entry.values)[:, :, -self.window :]
+        q_rows, k_rows, v_rows = self.project_qkv(x)
         q = self.rotate(
-            self.normalize(self.heads(x, "q"), "self_attn.q_norm"), entry.offset
+            self.normalize(q_rows.transpose(0, 2, 1, 3), "self_attn.q_norm"), entry.offset
         )
         k = self.rotate(
-            self.normalize(self.heads(x, "k"), "self_attn.k_norm"), entry.offset
+            self.normalize(k_rows.transpose(0, 2, 1, 3), "self_attn.k_norm"), entry.offset
         )
         out = mx.fast.scaled_dot_product_attention(
             q,
             mx.concatenate([key, k], axis=2),
-            mx.concatenate([value, self.heads(x, "v")], axis=2),
+            mx.concatenate([value, v_rows.transpose(0, 2, 1, 3)], axis=2),
             scale=self.cfg["head_dim"] ** -0.5,
         )
         return linear(
@@ -254,10 +429,10 @@ class DraftBlock(nn.Module):
             mx.float32
         )
         x = self.normalize(summed, "post_attention_layernorm").astype(hidden.dtype)
-        gate = linear(x, self.w["mlp.gate_proj.weight"]).astype(mx.float32)
-        up = linear(x, self.w["mlp.up_proj.weight"]).astype(mx.float32)
+        gate, up = self.project_gate_up(x)
         return linear(
-            (nn.silu(gate) * up).astype(x.dtype), self.w["mlp.down_proj.weight"]
+            (nn.silu(gate.astype(mx.float32)) * up.astype(mx.float32)).astype(x.dtype),
+            self.w["mlp.down_proj.weight"],
         ), summed.astype(hidden.dtype)
 
 
@@ -265,6 +440,7 @@ class Drafter(nn.Module):
     def __init__(self, path, config, target):
         super().__init__()
         self.cfg = config
+        self.draft_quant = draft_quant_bits()
         weights = mx.load(str(path / "mtp.safetensors"))
         fuse_weight = weights.pop("fuse_weight")
         self.blend = mx.softmax(fuse_weight.astype(mx.float32), axis=-1).astype(
@@ -285,7 +461,7 @@ class Drafter(nn.Module):
                 local[f"self_attn.{name}_ctx_proj.weight"] = local.pop(
                     f"self_attn.{name}_proj_ctx.weight"
                 )
-            self.blocks.append(DraftBlock(local, config, i))
+            self.blocks.append(DraftBlock(local, config, i, quant_bits=self.draft_quant))
         self.markov = {
             k.removeprefix("markov_head."): weights.pop(k)
             for k in tuple(weights)
@@ -296,6 +472,8 @@ class Drafter(nn.Module):
         self.width = config["block_size"]
         self.vocab = target.config["unpadded_vocab_size"]
         self.folded = None
+        object.__setattr__(self, "_folded_q", None)
+        object.__setattr__(self, "_folded_bias", None)
         self.draft_unembed = quantize_draft_head(target.unembed)
 
     def draft_head(self, target):
@@ -353,6 +531,49 @@ class Drafter(nn.Module):
             last_captures, -1, self.markov["dflare_norm.weight"]
         )
 
+    def fold_packed(self, head):
+        """SLC-resident Q8 (g64) folded Markov projection ``(AffineWeight, bias)`` built tile by
+        tile (54.4 MB vs 102.4 MB dense BF16; never materializes the 102.4 MB dense table), or
+        ``None`` when ``MTPLX_INKLING_DRAFT_QUANT=0`` or ``markov_rank`` has no affine group size."""
+        bits = getattr(self, "draft_quant", None)
+        if bits is None:
+            return None
+        w = self.markov["hidden_out.weight"]
+        b = self.markov["hidden_out.bias"]
+        if w.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        gs = draft_head_group_size(int(w.shape[1]), preferred=64)
+        if gs is None:
+            return None
+        if self._folded_q is None:
+            wf = w.astype(mx.float32)
+            bf = b.astype(mx.float32)
+            c_tiles, s_tiles, z_tiles, b_tiles = [], [], [], []
+            for first in range(0, self.vocab, 4096):
+                end = min(first + 4096, self.vocab)
+                rows = (
+                    head.rows(first, end)
+                    if isinstance(head, AffineWeight)
+                    else head[first:end]
+                )
+                rf = rows.astype(mx.float32)
+                tile_w = (rf @ wf).astype(w.dtype)
+                tile_b = (rf @ bf).astype(w.dtype)
+                c, s, z = mx.quantize(tile_w, group_size=gs, bits=bits)
+                mx.eval(c, s, z, tile_b)
+                c_tiles.append(c)
+                s_tiles.append(s)
+                z_tiles.append(z)
+                b_tiles.append(tile_b)
+            codes = mx.concatenate(c_tiles, axis=0)
+            scales = mx.concatenate(s_tiles, axis=0)
+            biases = mx.concatenate(z_tiles, axis=0)
+            bias = mx.concatenate(b_tiles, axis=0)
+            mx.eval(codes, scales, biases, bias)
+            object.__setattr__(self, "_folded_q", AffineWeight(codes, scales, biases, bits=bits, group_size=gs))
+            object.__setattr__(self, "_folded_bias", bias)
+        return self._folded_q, self._folded_bias
+
     def fold(self, head):
         if self.folded is None:
             w, b = self.markov["hidden_out.weight"], self.markov["hidden_out.bias"]
@@ -394,7 +615,8 @@ class Drafter(nn.Module):
         conditioned = linear(
             inputs.astype(mx.float32), weights[:, 2 * rank :]
         ) + self.markov["rnn_proj.bias"].astype(mx.float32)
-        folded = self.fold(target.unembed)
+        packed_fold = self.fold_packed(target.unembed) if hasattr(self, "fold_packed") else None
+        folded = None if packed_fold is not None else self.fold(target.unembed)
         state, prev = mx.zeros((1, rank), dtype), mx.array([anchor])
         guesses = []
         for i in range(count):
@@ -411,7 +633,11 @@ class Drafter(nn.Module):
                 candidate.astype(mx.float32)
             ).astype(dtype)
             signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
-            bias = mx.addmm(folded[:, -1], signal, folded[:, :-1].T)
+            if packed_fold is not None:
+                fq, fb = packed_fold
+                bias = fq.product(signal) + fb
+            else:
+                bias = mx.addmm(folded[:, -1], signal, folded[:, :-1].T)
             scores = base[:, i] + bias
             prev = (
                 mx.argmax(scores, axis=-1)

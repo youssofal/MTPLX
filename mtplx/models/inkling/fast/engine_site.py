@@ -74,18 +74,20 @@ def _output_name(index: int) -> str:
 def weight_tables() -> list:
     """Arrays made once from the weights and kept for the process, which a recorded launch reads
     as it reads a weight: lane L1's joined scales and biases (one bf16 buffer a layer of a 4-bit
-    pack, 1.2 MB each, ``attn_input.joined_scales``). They are not module parameters, so the sites
-    pin them before every recording. Unpinned, every program held all 24 as constants, snapshot
-    and kept twice (about 60 MB a program on the 4-bit packs against 2 MB on the native pack):
-    the 256 MB budget then held four programs a site, and the other widths were evicted and
-    recorded again on use (21 November: Bare Speed's round site 16 programs built, 12 evicted
-    in one served pair; the load's timing passes found their widths evicted)."""
+    pack, 1.2 MB each, ``attn_input.joined_scales``) and the 64-row aligned joined projection
+    buffers (``model._joined_proj_tables``). They are not module parameters, so the sites pin them
+    before every recording."""
+    from ..model import _joined_proj_tables
     from .attn_input import _joined_sb
 
     tables = []
     for _ref, (table, _offsets) in list(_joined_sb.values()):
         if table is not None:
             tables.append(table)
+    for _ref, arrays in list(_joined_proj_tables.values()):
+        for array in arrays:
+            if array is not None:
+                tables.append(array)
     return tables
 
 

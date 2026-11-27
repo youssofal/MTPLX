@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import math
 import os
+import weakref
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -491,6 +492,56 @@ class Convolution(nn.Module):
         return joined.astype(out_dtype)
 
 
+_joined_proj_tables: dict = {}
+
+
+def join_projections_enabled() -> bool:
+    """Pack per-layer attention projections into single 64-row NAX-aligned buffers at load
+    (``6552 -> 6592`` on global layers, ``8600 -> 8640`` on sliding layers) with zero-copy
+    row views for individual weights. ``MTPLX_INKLING_JOIN_PROJECTIONS=0`` disables."""
+    return os.environ.get("MTPLX_INKLING_JOIN_PROJECTIONS", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+    )
+
+
+def _same_dense_proj(*weights) -> bool:
+    first = weights[0]
+    if not (isinstance(first, mx.array) and first.ndim == 2 and first.dtype in (mx.bfloat16, mx.float16)):
+        return False
+    return all(
+        isinstance(w, mx.array) and w.ndim == 2 and w.dtype == first.dtype and w.shape[1] == first.shape[1]
+        for w in weights[1:]
+    )
+
+
+def _same_affine_proj(*weights) -> bool:
+    first = weights[0]
+    if not isinstance(first, AffineWeight):
+        return False
+    return all(
+        isinstance(w, AffineWeight)
+        and w.bits == first.bits
+        and w.group_size == first.group_size
+        and w.codes.shape[1] == first.codes.shape[1]
+        and w.scales.dtype == first.scales.dtype
+        and w.biases.dtype == first.biases.dtype
+        for w in weights[1:]
+    )
+
+
+def _slice_affine_rows(weight: AffineWeight, start: int, end: int) -> AffineWeight:
+    return AffineWeight(
+        weight.codes[start:end],
+        weight.scales[start:end],
+        weight.biases[start:end],
+        weight.bits,
+        weight.group_size,
+    )
+
+
 class Layer(nn.Module):
     def __init__(self, weights, cfg, index, attn_query, mlp_query, mode):
         super().__init__()
@@ -518,6 +569,12 @@ class Layer(nn.Module):
                 "wo_ud",
             )
         )
+        object.__setattr__(self, "_joined_all", None)
+        object.__setattr__(self, "_joined_qgrs", None)
+        object.__setattr__(self, "_joined_affine_all", None)
+        object.__setattr__(self, "_joined_affine_qgr", None)
+        object.__setattr__(self, "_joined_splits", None)
+        self._build_joined_projections()
         self.q_scale = weights.pop(stem + "q_l2_clip.scale")
         self.r_scale = weights.pop(stem + "rel_l2_clip.scale")
         self.rel_basis = weights.pop(stem + "rel_logits_proj.proj")
@@ -540,18 +597,169 @@ class Layer(nn.Module):
                 f"Unrecognized Inkling layer {index} tensors: {sorted(weights)}"
             )
 
+    def _build_joined_projections(self):
+        if not join_projections_enabled():
+            return
+        key = id(self)
+        if _same_dense_proj(self.q, self.gate, self.r, self.sink):
+            nq, ngate, nr, nsink = self.q.shape[0], self.gate.shape[0], self.r.shape[0], self.sink.shape[0]
+            q_group = nq + ngate + nr + nsink
+            pad = (-q_group) % 64
+            cols = self.q.shape[1]
+            dtype = self.q.dtype
+            q_parts = [self.q, self.gate, self.r, self.sink]
+            if pad:
+                q_parts.append(mx.zeros((pad, cols), dtype=dtype))
+            if self.sliding and _same_dense_proj(self.q, self.k, self.v):
+                nk, nv = self.k.shape[0], self.v.shape[0]
+                joined = mx.concatenate([*q_parts, self.k, self.v], axis=0)
+                mx.eval(joined)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                o4 = o3 + nsink
+                o5 = o4 + pad
+                o6 = o5 + nk
+                self.q = joined[:o1]
+                self.gate = joined[o1:o2]
+                self.r = joined[o2:o3]
+                self.sink = joined[o3:o4]
+                self.k = joined[o5:o6]
+                self.v = joined[o6 : o6 + nv]
+                object.__setattr__(self, "_joined_all", joined)
+                object.__setattr__(self, "_joined_qgrs", joined[:o5])
+                object.__setattr__(self, "_joined_splits", (nq, ngate, nr, nsink, pad, nk, nv))
+                _joined_proj_tables[key] = (
+                    weakref.ref(self, lambda _ref, k=key: _joined_proj_tables.pop(k, None)),
+                    [joined],
+                )
+            else:
+                joined = mx.concatenate(q_parts, axis=0)
+                mx.eval(joined)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                o4 = o3 + nsink
+                self.q = joined[:o1]
+                self.gate = joined[o1:o2]
+                self.r = joined[o2:o3]
+                self.sink = joined[o3:o4]
+                object.__setattr__(self, "_joined_qgrs", joined)
+                object.__setattr__(self, "_joined_splits", (nq, ngate, nr, nsink, pad, 0, 0))
+                _joined_proj_tables[key] = (
+                    weakref.ref(self, lambda _ref, k=key: _joined_proj_tables.pop(k, None)),
+                    [joined],
+                )
+        elif _same_affine_proj(self.q, self.gate, self.r):
+            nq, ngate, nr = self.q.codes.shape[0], self.gate.codes.shape[0], self.r.codes.shape[0]
+            if self.sliding and _same_affine_proj(self.q, self.k, self.v):
+                nk, nv = self.k.codes.shape[0], self.v.codes.shape[0]
+                ws = (self.q, self.gate, self.r, self.k, self.v)
+                codes = mx.concatenate([w.codes for w in ws], axis=0)
+                scales = mx.concatenate([w.scales for w in ws], axis=0)
+                biases = mx.concatenate([w.biases for w in ws], axis=0)
+                mx.eval(codes, scales, biases)
+                joined = AffineWeight(codes, scales, biases, self.q.bits, self.q.group_size)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                o4 = o3 + nk
+                self.q = _slice_affine_rows(joined, 0, o1)
+                self.gate = _slice_affine_rows(joined, o1, o2)
+                self.r = _slice_affine_rows(joined, o2, o3)
+                self.k = _slice_affine_rows(joined, o3, o4)
+                self.v = _slice_affine_rows(joined, o4, o4 + nv)
+                object.__setattr__(self, "_joined_affine_all", joined)
+                object.__setattr__(self, "_joined_affine_qgr", _slice_affine_rows(joined, 0, o3))
+                object.__setattr__(self, "_joined_splits", (nq, ngate, nr, 0, 0, nk, nv))
+                _joined_proj_tables[key] = (
+                    weakref.ref(self, lambda _ref, k=key: _joined_proj_tables.pop(k, None)),
+                    [codes, scales, biases],
+                )
+            else:
+                ws = (self.q, self.gate, self.r)
+                codes = mx.concatenate([w.codes for w in ws], axis=0)
+                scales = mx.concatenate([w.scales for w in ws], axis=0)
+                biases = mx.concatenate([w.biases for w in ws], axis=0)
+                mx.eval(codes, scales, biases)
+                joined = AffineWeight(codes, scales, biases, self.q.bits, self.q.group_size)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                self.q = _slice_affine_rows(joined, 0, o1)
+                self.gate = _slice_affine_rows(joined, o1, o2)
+                self.r = _slice_affine_rows(joined, o2, o3)
+                object.__setattr__(self, "_joined_affine_qgr", joined)
+                object.__setattr__(self, "_joined_splits", (nq, ngate, nr, 0, 0, 0, 0))
+                _joined_proj_tables[key] = (
+                    weakref.ref(self, lambda _ref, k=key: _joined_proj_tables.pop(k, None)),
+                    [codes, scales, biases],
+                )
+
     def attention(self, q_input, k_input, v_input, kv, conv, tape):
         cfg = self.cfg
         shape = (*q_input.shape[:2], self.q_scale.shape[0])
         width = self.q_scale.shape[-1]
+        use_joined = tape is None and q_input.shape[1] > 32
         if q_input is k_input and k_input is v_input:
-            q_lin, r_lin, sink, gate_lin, k_lin, v_lin = shared_linear(
-                q_input, [self.q, self.r, self.sink, self.gate, self.k, self.v], "visit_projections", tape
-            )
+            if use_joined and self._joined_all is not None:
+                nq, ngate, nr, nsink, pad, nk, nv = self._joined_splits
+                (proj,) = shared_linear(q_input, [self._joined_all], "visit_projections", tape)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                o4 = o3 + nsink
+                o5 = o4 + pad
+                o6 = o5 + nk
+                q_lin = proj[..., :o1]
+                gate_lin = proj[..., o1:o2]
+                r_lin = proj[..., o2:o3]
+                sink = proj[..., o3:o4]
+                k_lin = proj[..., o5:o6]
+                v_lin = proj[..., o6 : o6 + nv]
+            elif use_joined and self._joined_affine_all is not None:
+                nq, ngate, nr, _nsink, _pad, nk, nv = self._joined_splits
+                proj, sink = shared_linear(
+                    q_input, [self._joined_affine_all, self.sink], "visit_projections", tape
+                )
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                o4 = o3 + nk
+                q_lin = proj[..., :o1]
+                gate_lin = proj[..., o1:o2]
+                r_lin = proj[..., o2:o3]
+                k_lin = proj[..., o3:o4]
+                v_lin = proj[..., o4 : o4 + nv]
+            else:
+                q_lin, r_lin, sink, gate_lin, k_lin, v_lin = shared_linear(
+                    q_input, [self.q, self.r, self.sink, self.gate, self.k, self.v], "visit_projections", tape
+                )
         else:
-            q_lin, r_lin, sink, gate_lin = shared_linear(
-                q_input, [self.q, self.r, self.sink, self.gate], "query_projections", tape
-            )
+            if use_joined and self._joined_qgrs is not None:
+                nq, ngate, nr, nsink, _pad, _nk, _nv = self._joined_splits
+                (proj,) = shared_linear(q_input, [self._joined_qgrs], "query_projections", tape)
+                o1 = nq
+                o2 = o1 + ngate
+                o3 = o2 + nr
+                q_lin = proj[..., :o1]
+                gate_lin = proj[..., o1:o2]
+                r_lin = proj[..., o2:o3]
+                sink = proj[..., o3 : o3 + nsink]
+            elif use_joined and self._joined_affine_qgr is not None:
+                nq, ngate, nr, _nsink, _pad, _nk, _nv = self._joined_splits
+                proj, sink = shared_linear(
+                    q_input, [self._joined_affine_qgr, self.sink], "query_projections", tape
+                )
+                o1 = nq
+                o2 = o1 + ngate
+                q_lin = proj[..., :o1]
+                gate_lin = proj[..., o1:o2]
+                r_lin = proj[..., o2 : o2 + nr]
+            else:
+                q_lin, r_lin, sink, gate_lin = shared_linear(
+                    q_input, [self.q, self.r, self.sink, self.gate], "query_projections", tape
+                )
             (k_lin,) = shared_linear(k_input, [self.k], "key_projection", tape)
             (v_lin,) = shared_linear(v_input, [self.v], "value_projection", tape)
         k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)

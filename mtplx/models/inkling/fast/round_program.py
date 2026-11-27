@@ -172,8 +172,16 @@ def _weights(rt: Any) -> list:
     drafter = getattr(rt, "drafter", None)
     if drafter is not None:
         arrays += sites.module_weights(drafter)
-        # The folded Markov table is built once per process; the program reads it in place.
-        arrays.append(drafter.fold(rt.model.unembed))
+        for blk in getattr(drafter, "blocks", ()):
+            if hasattr(blk, "joined_weight_arrays"):
+                arrays += blk.joined_weight_arrays()
+        # Pin the folded Markov table (Q8 packed when active, else dense); built once per process.
+        packed = drafter.fold_packed(rt.model.unembed) if hasattr(drafter, "fold_packed") else None
+        if packed is not None:
+            fq, fb = packed
+            arrays += [fq.codes, fq.scales, fq.biases, fb]
+        else:
+            arrays.append(drafter.fold(rt.model.unembed))
     return arrays
 
 
@@ -521,9 +529,10 @@ def _block(block, hidden, residual, view: DraftView, index: int):
     """``DraftBlock.__call__`` with its attention read in place (see the module docstring)."""
     summed = hidden if residual is None else hidden.astype(mx.float32) + residual.astype(mx.float32)
     x = block.normalize(summed, "input_layernorm").astype(hidden.dtype)
-    q = block.rotate(block.normalize(block.heads(x, "q"), "self_attn.q_norm"), view.offset)
-    k = block.rotate(block.normalize(block.heads(x, "k"), "self_attn.k_norm"), view.offset)
-    v = block.heads(x, "v")
+    q_rows, k_rows, v_rows = block.project_qkv(x)
+    q = block.rotate(block.normalize(q_rows.transpose(0, 2, 1, 3), "self_attn.q_norm"), view.offset)
+    k = block.rotate(block.normalize(k_rows.transpose(0, 2, 1, 3), "self_attn.k_norm"), view.offset)
+    v = v_rows.transpose(0, 2, 1, 3)
     window = view.windows[index]
     if draft_kernel_on():
         out = draft_attention(q, view.keys[index], view.values[index], k, v,
@@ -541,9 +550,9 @@ def _block(block, hidden, residual, view: DraftView, index: int):
     attn = linear(out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1), block.w["self_attn.o_proj.weight"])
     summed = summed.astype(hidden.dtype).astype(mx.float32) + attn.astype(mx.float32)
     y = block.normalize(summed, "post_attention_layernorm").astype(hidden.dtype)
-    gate = linear(y, block.w["mlp.gate_proj.weight"]).astype(mx.float32)
-    up = linear(y, block.w["mlp.up_proj.weight"]).astype(mx.float32)
-    return linear((nn.silu(gate) * up).astype(y.dtype), block.w["mlp.down_proj.weight"]), summed.astype(hidden.dtype)
+    gate, up = block.project_gate_up(y)
+    return linear((nn.silu(gate.astype(mx.float32)) * up.astype(mx.float32)).astype(y.dtype),
+                  block.w["mlp.down_proj.weight"]), summed.astype(hidden.dtype)
 
 
 def propose(drafter, target, anchor, view: DraftView, count_: int, *, position, seed, temperature=1.0,
@@ -602,7 +611,12 @@ def propose(drafter, target, anchor, view: DraftView, count_: int, *, position, 
     conditioned = linear(inputs.astype(mx.float32), weights[:, 2 * rank :]) + drafter.markov[
         "rnn_proj.bias"
     ].astype(mx.float32)
-    folded = drafter.fold(target.unembed) if table is None else table.folded
+    packed_fold = (
+        drafter.fold_packed(target.unembed)
+        if table is None and hasattr(drafter, "fold_packed")
+        else None
+    )
+    folded = None if packed_fold is not None else (drafter.fold(target.unembed) if table is None else table.folded)
     from .matvec import matvec
 
     start = position.astype(mx.uint32).reshape(())
@@ -620,7 +634,11 @@ def propose(drafter, target, anchor, view: DraftView, count_: int, *, position, 
         gate = mx.sigmoid(gate.astype(mx.float32)).astype(dtype)
         state = gate * state + (one - gate) * mx.tanh(candidate.astype(mx.float32)).astype(dtype)
         signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
-        bias = matvec(signal, folded, cols=folded.shape[1] - 1, bias_col=folded.shape[1] - 1)
+        if packed_fold is not None:
+            fq, fb = packed_fold
+            bias = fq.product(signal) + fb
+        else:
+            bias = matvec(signal, folded, cols=folded.shape[1] - 1, bias_col=folded.shape[1] - 1)
         scores = base[:, i] + bias
         if table is not None:
             scores = draft_table.expand(table, scores)
@@ -826,9 +844,8 @@ def _observe_draft(drafter, view, captures, kept, rows: int):
     new, undo = [], []
     for index, block in enumerate(drafter.blocks):
         features = _mix(drafter, captures, index, block.w["dflare_norm.weight"])
-        keys = block.normalize(block.heads(features, "k_ctx"), "self_attn.k_norm_ctx")
-        keys = block.rotate(keys, view.offset)
-        values = block.heads(features, "v_ctx")
+        k_heads, values = block.project_kv_ctx(features)
+        keys = block.rotate(block.normalize(k_heads, "self_attn.k_norm_ctx"), view.offset)
         ring_k, ring_v = view.keys[index], view.values[index]
         if block.window:
             ring_k, ring_v, old_k, old_v = _write_ring(ring_k, ring_v, keys.astype(ring_k.dtype),
@@ -1039,6 +1056,9 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     draft_unembed = getattr(drafter, "draft_unembed", None)
     if draft_unembed is not None:
         geometry += (("draft_head", int(draft_unembed.bits), int(draft_unembed.group_size)),)
+    draft_quant = getattr(drafter, "draft_quant", None)
+    if draft_quant is not None:
+        geometry += (("draft_quant", int(draft_quant)),)
     n_cap = len(model.capture_ids)
     visits = len(state.local)
     windows = None
