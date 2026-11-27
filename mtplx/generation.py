@@ -184,6 +184,10 @@ _PREFILL_CHUNK_SIZE_OVERRIDE: ContextVar[int | None] = ContextVar(
     "mtplx_prefill_chunk_size_override",
     default=None,
 )
+_PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT: ContextVar[bool] = ContextVar(
+    "mtplx_prefill_chunk_size_override_explicit",
+    default=True,
+)
 
 
 def reject_non_k1_a3b_whole_moe_request(rt: MTPLXRuntime, *, entrypoint: str) -> None:
@@ -2047,8 +2051,13 @@ def _with_inkling_attention_receipt(fn):
             rows = getattr(rt, "prompt_chunk_rows", None)
             prompt = args[0] if args else kwargs.get("prompt_ids")
             prompt_tokens = len(prompt) if hasattr(prompt, "__len__") else None
-            width = rows(prompt_tokens) if callable(rows) else current_prefill_chunk_override()
-            with prefill_chunk_size_override(width), observe_projection_routes() as projections:
+            prior_override = current_prefill_chunk_override()
+            width = rows(prompt_tokens) if callable(rows) else prior_override
+            explicit_width = prior_override is not None and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get()
+            with (
+                prefill_chunk_size_override(width, explicit=explicit_width),
+                observe_projection_routes() as projections,
+            ):
                 output = observe_expert_request(attended, rt, *args, **kwargs)
                 output.stats.inkling_projections = dict(projections)
                 return output
@@ -2523,7 +2532,7 @@ def _tail_coalesce_headroom_ok(extra_rows: int) -> bool:
 def _explicit_prefill_chunk_cap() -> int | None:
     """Explicit chunk-width cap from request-local override or pinned env, else None."""
     override = _PREFILL_CHUNK_SIZE_OVERRIDE.get()
-    if override is not None:
+    if override is not None and _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.get():
         return max(1, int(override))
     if _prefill_chunk_env_is_pinned():
         return _prefill_chunk_size()
@@ -2635,20 +2644,24 @@ def current_prefill_chunk_override() -> int | None:
 
 
 @contextmanager
-def prefill_chunk_size_override(chunk_size: int | None):
+def prefill_chunk_size_override(chunk_size: int | None, *, explicit: bool = True):
     """Apply a request-local prefill chunk override.
 
     The legacy env knob remains supported for profiles and CLI diagnostics, but
     the native app needs a live next-request setting. A ContextVar keeps that
-    override off process-global environment state.
+    override off process-global environment state. Pass ``explicit=False`` when
+    installing an automatic runtime-selected default width (such as Inkling's
+    ``prompt_chunk_rows``) so small trailing prefill tails can still coalesce.
     """
 
     token = _PREFILL_CHUNK_SIZE_OVERRIDE.set(
         None if chunk_size is None else max(1, int(chunk_size))
     )
+    exp_token = _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.set(bool(explicit))
     try:
         yield
     finally:
+        _PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT.reset(exp_token)
         _PREFILL_CHUNK_SIZE_OVERRIDE.reset(token)
 
 

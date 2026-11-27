@@ -1858,6 +1858,7 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
     if engine_runtime.mode() == "0" or not engine_runtime.available() or rt.drafter is None:
         report["skipped"] = engine_runtime.unavailable() or ("no_drafter" if rt.drafter is None else "disabled")
         return report
+    proposals_explicit = proposals is not None
     proposals = tuple(range(1, MAX_PROPOSALS + 1)) if proposals is None else tuple(proposals)
     draft_temperature = temperature if draft_temperature is None else draft_temperature
     started = time.perf_counter()
@@ -1928,9 +1929,58 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
     calibrated = _calibrate_stage_shares(
         rt, live, round_ms, cache, length=length, seed=seed, temperature=temperature, commit=commit,
     )
-    for k, entry in calibrated.items():
+    for k in calibrated:
         if k in report["counts"]:
-            report["counts"][k]["verify_forward_ms"] = entry["verify_forward_ms"]
+            report["counts"][k]["verify_forward_ms"] = calibrated[k]["verify_forward_ms"]
+
+    # Also pre-warm the two production geometries that almost every real request hits:
+    #   1. Filtered sampled (top_p/top_k nucleus words: data-driven, one program serves every
+    #      filtered sampled request regardless of temperature/top_p/top_k/min_p values),
+    #   2. Greedy (temperature=0.0).
+    # Without this, the very first greedy and very first filtered-sampled request each pay
+    # ~15-21 cold MLX record/verify rounds (~650-1100 ms) before switching to 1-CB native replay.
+    if proposals_explicit is False and live:
+        from . import nucleus as fast_nucleus
+
+        extra_widths = tuple(k for k in (1, 2, 3, 4, 5) if k in live)
+        default_filters = mx.array(
+            fast_nucleus.words(top_p=0.95, top_k=20, temperature=1.0, min_p=0.0),
+            mx.uint32,
+        )
+        extra_modes = [
+            ("filtered", 1.0, 1.0, default_filters, default_filters),
+            ("greedy", 0.0, 0.0, None, None),
+        ]
+        extra_report: dict[str, dict[int, bool]] = {}
+        for mode_name, t_tgt, t_dft, flt, dflt in extra_modes:
+            mode_live: dict[int, bool] = {}
+            for k in extra_widths:
+                m_native = m_tries = 0
+                while m_tries < _WARM_TRIES and m_native < 1:
+                    m_tries += 1
+                    served = serve(
+                        rt,
+                        (seed + m_tries * 7919 + k * 13 + (101 if mode_name == "greedy" else 211)) % vocab,
+                        cache,
+                        k,
+                        position=length + 1 + 5 * m_tries,
+                        seed=seed + k + 1009 * m_tries,
+                        temperature=t_tgt,
+                        draft_temperature=t_dft,
+                        filters=flt,
+                        draft_filters=dflt,
+                        state=None if commit else state,
+                        **extra,
+                    )
+                    if served is None:
+                        break
+                    mx.eval(served.packet, served.rows, served.features, [d.arrays() for d in served.pending.deltas])
+                    m_native += int(served.native)
+                    del served
+                mode_live[k] = m_native > 0
+            extra_report[mode_name] = mode_live
+        report["extra_modes"] = extra_report
+
     del state, cache, target, draft
     report["round_ms"] = round_ms
     if calibrated:

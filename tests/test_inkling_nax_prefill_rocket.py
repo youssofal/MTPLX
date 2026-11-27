@@ -1246,3 +1246,14 @@ def test_gpu_parity_prompt_loop_inputs3_and_fg_mix_nax3(ns: int, rows: int):
         max_abs = float(mx.max(mx.abs(got3[i] - want3[i])).item())
         mean_abs = float(mx.mean(mx.abs(got3[i] - want3[i])).item())
         assert max_abs <= 1e-4 and mean_abs <= 1e-6, (ns, rows, i, max_abs, mean_abs)
+
+
+def test_auto_runtime_prefill_chunk_override_preserves_tail_coalescing():
+    from mtplx import generation as G
+
+    with G.prefill_chunk_size_override(2048, explicit=False):
+        assert G._build_prefill_chunk_spans(2335, 2048, check_headroom=False) == [(0, 2335)]
+        assert G._build_prefill_chunk_spans(18542, 2048, check_headroom=False)[-1] == (16384, 18542)
+    with G.prefill_chunk_size_override(2048, explicit=True):
+        assert G._build_prefill_chunk_spans(2335, 2048, check_headroom=False) == [(0, 2048), (2048, 2335)]
+
