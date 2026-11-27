@@ -208,7 +208,7 @@ def _unserved(x, matrices, invariant=False):
         return "launch_error"
     if not 1 <= len(matrices) <= MAX_MATRICES:
         return "matrices"
-    if x.dtype not in (mx.bfloat16, mx.float32) or x.shape[-1] % 32:
+    if x.dtype not in (mx.bfloat16, mx.float16, mx.float32) or x.shape[-1] % 32:
         return "operand"
     for w in matrices:
         if not isinstance(w, mx.array) or w.ndim != 2 or w.dtype != x.dtype or w.shape[1] != x.shape[-1]:

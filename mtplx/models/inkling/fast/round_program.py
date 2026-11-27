@@ -50,6 +50,7 @@ import mlx.core as mx
 from .. import launch_limits
 import mlx.nn as nn
 
+from mtplx.engine import buffer_limits as _buffer_limits
 from mtplx.engine import runtime as engine_runtime
 from mtplx.engine import sites
 from mtplx.engine.site import KEY_NEW, WARMING, room_for_check_copies
@@ -980,6 +981,7 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     replay = site(rt)
     if replay.declined():
         return _decline("unavailable", k)
+    _buffer_limits.decode_enter()
     if state is None:
         state = DecodeState(rt.model, cache[: rt.trunk_entries])
         state.prepare()

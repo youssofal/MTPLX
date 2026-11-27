@@ -583,7 +583,7 @@ _RESULT_GATED = """
     {                                                                                    \\
         const T hv = T(V_);                                                              \\
         const float gx = float(gp[DIM_]);                                                \\
-        const float tail = 1.0f / (1.0f + metal::exp(metal::abs(gx)));                   \\
+        const float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gx)));          \\
         Y_ = T(float(hv) * (gx < 0.0f ? tail : 1.0f - tail));                            \\
     }
 """
@@ -1468,7 +1468,10 @@ def short_prompt(keys, width=None):
     """Whether the prompt a call belongs to is shorter than the crossover for its read's width (the
     request's rows a forward unless given): its length as the prompt read set it, never less than the
     ``keys`` the call sees."""
+    override = _positive_env_int("MTPLX_INKLING_FLASH_MIN_PROMPT")
     total = _prompt_tokens()
+    if override is not None:
+        return max(total if total <= MAX_PROMPT else 0, keys) < override
     width = _read_width() if width is None else width
     wide = width >= WIDE_READ_ROWS
     launch = form()
@@ -1533,14 +1536,15 @@ def select_call(keys, *, rows=None, window=0, heads=24):
     return None
 
 
-def stage(layer, query, k_rows, v_rows, profiles, sink, kv):
+def stage(layer, query, k_rows, v_rows, profiles, sink, kv, *, gate=None):
     """A prompt chunk's cache write and attention (more than 32 rows, not a verify panel) on our
     launches: the window visit's new window in one launch (:func:`window_update`) or the global
     visit's bank sized once for the prompt (:func:`reserve_bank`), then the attention in one launch
-    (:func:`flash_attention`). Everything around it is the layer's own: the projections, the clips,
-    value norm and position scale, the profile product, the output gate. Returns the attention
-    ``(1, heads, rows, 128)`` as ``attention.attend`` does, or ``None`` (counted) without touching the
-    cache where the switch is off or the stage declines (a short prompt, no room, the checks below)."""
+    (:func:`flash_attention`, with optional inline output ``gate``). Everything around it is the
+    layer's own: the projections, the clips, value norm and position scale, the profile product.
+    Returns the attention ``(1, heads, rows, 128)`` (or gated ``(1, rows, heads * 128)`` when
+    ``gate`` is passed), or ``None`` (counted) without touching the cache where the switch is off
+    or the stage declines."""
     from .. import attention as A
 
     if not A.flash_switch_on():
@@ -1574,7 +1578,7 @@ def stage(layer, query, k_rows, v_rows, profiles, sink, kv):
         reserve_bank(kv, k_rows)
         keys, values = kv.update_and_fetch(k_rows, v_rows)
     window = layer.cfg["sliding_window_size"] if layer.sliding else 0
-    return flash_attention(query, keys, values, profiles, sink, window)
+    return flash_attention(query, keys, values, profiles, sink, window, gate=gate)
 
 
 def _exact_pieces(x, n):

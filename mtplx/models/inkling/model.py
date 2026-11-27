@@ -239,8 +239,11 @@ class Controller(nn.Module):
     def __init__(self, weights, stem):
         super().__init__()
         self.down = weights.pop(stem + ".down_weight")
-        self.forget = weights.pop(stem + ".forget_weight").astype(mx.float32)
-        self.gain = weights.pop(stem + ".gain_weight").astype(mx.float32)
+        # Keep stored 16-bit (BF16/FP16) weights without widening to FP32 at load; fused
+        # Metal kernels accumulate directly in FP32 (Class A bit-identical, halving memory
+        # footprint and DRAM bandwidth across passes 2 and 3).
+        self.forget = weights.pop(stem + ".forget_weight")
+        self.gain = weights.pop(stem + ".gain_weight")
 
     def __call__(self, x, message, eps):
         x = x.astype(mx.float32)
@@ -248,7 +251,9 @@ class Controller(nn.Module):
         mixed = mx.concatenate([norm(x, None, eps), norm(message, None, eps)], axis=-1)
         (state,) = shared_linear(mixed.astype(self.down.dtype), [self.down], "controller_down")
         state = state.astype(mx.float32)
-        forget, gain = shared_linear(state, [self.forget, self.gain], "controller_mix")
+        forget_w = self.forget if self.forget.dtype == mx.float32 else self.forget.astype(mx.float32)
+        gain_w = self.gain if self.gain.dtype == mx.float32 else self.gain.astype(mx.float32)
+        forget, gain = shared_linear(state, [forget_w, gain_w], "controller_mix")
         return (1 - mx.tanh(forget)) * x + mx.tanh(gain) * message
 
 
@@ -589,41 +594,49 @@ class Layer(nn.Module):
         query, k_rows, v_rows = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
         profiles = rel @ self.rel_basis.astype(rel.dtype)
         heads_first = None
+        gated = None
         if (
             tape is None
             and q_input.shape[1] > 32
             and q_input.shape[0] == 1
             and not is_batched_cache
         ):
-            # A prompt chunk's cache write and attention on our launches where they read faster
-            # (fast.prompt_flash.stage: chosen per prompt, counted); the inputs and the gate stay the layer's.
+            # A prompt chunk's cache write, attention and output gate in one launch where
+            # prompt_flash serves (saves 48 output_gate launches and DRAM round-trips per chunk).
             from .fast.prompt_flash import stage
 
-            heads_first = stage(self, query, k_rows, v_rows, profiles, sink, kv)
-        if heads_first is None:
-            k, v = kv.update_and_fetch(k_rows, v_rows)
-            if self.sliding:
-                k, v = temporal_order_kv(kv, k, v)
-            if is_batched_cache:
-                heads_first = _batched_attention(
-                    query, k, v, profiles, sink, window, kv.left_padding
-                )
-            else:
-                heads_first = attend(
-                    query,
-                    k,
-                    v,
-                    profiles,
-                    sink,
-                    window,
-                    **({"verify": True} if tape is not None else {}),
-                )
-        # A prompt chunk's output gate runs as one launch of ours reading attend's output in place, same bits.
-        gated = prompt_glue.output_gate(heads_first, gate_lin) if tape is None else None
+            inline_gate = gate_lin if gate_lin.dtype == query.dtype else None
+            staged = stage(self, query, k_rows, v_rows, profiles, sink, kv, gate=inline_gate)
+            if staged is not None:
+                if inline_gate is not None:
+                    gated = staged
+                else:
+                    heads_first = staged
         if gated is None:
-            h = heads_first.transpose(0, 2, 1, 3).reshape(*q_input.shape[:2], -1)
-            gate = mx.sigmoid(gate_lin.astype(mx.float32))
-            gated = (h.astype(mx.float32) * gate).astype(h.dtype)
+            if heads_first is None:
+                k, v = kv.update_and_fetch(k_rows, v_rows)
+                if self.sliding:
+                    k, v = temporal_order_kv(kv, k, v)
+                if is_batched_cache:
+                    heads_first = _batched_attention(
+                        query, k, v, profiles, sink, window, kv.left_padding
+                    )
+                else:
+                    heads_first = attend(
+                        query,
+                        k,
+                        v,
+                        profiles,
+                        sink,
+                        window,
+                        **({"verify": True} if tape is not None else {}),
+                    )
+            # A prompt chunk's output gate runs as one launch of ours reading attend's output in place, same bits.
+            gated = prompt_glue.output_gate(heads_first, gate_lin) if tape is None else None
+            if gated is None:
+                h = heads_first.transpose(0, 2, 1, 3).reshape(*q_input.shape[:2], -1)
+                gate = mx.sigmoid(gate_lin.astype(mx.float32))
+                gated = (h.astype(mx.float32) * gate).astype(h.dtype)
         (out,) = shared_linear(gated, [self.out], "output_projection", tape)
         return out
 
@@ -802,55 +815,65 @@ class Model(nn.Module):
             raise ValueError(
                 "Inkling requires separate attention and convolution state for every layer visit"
             )
-        closed, captured = [], {}
-        x = self.embed_tokens(ids) if embeddings is None else embeddings
-        # A prompt chunk hands its work to the GPU every few visits, so the GPU starts while Python builds the rest
-        # (fast/prompt_route: same graph and kernels; M1/M2 flushes synchronously every 1-2 visits for #422).
-        every, sync_handover = visit_handover_policy(x.shape[1]) if tapes is None else (0, False)
-        for visit, index in enumerate(self.visit_order):
-            if index == self.start:
-                if visit == self.start:
-                    entry, entry_blocks = x, list(closed)
-                    messages = None
-                else:
-                    prior = [*closed[len(entry_blocks) + 1 :], x]
-                    stacked = mx.stack(prior, axis=-2).astype(mx.float32)
-                    messages = mx.fast.rms_norm(stacked, None, self.eps)
-                    x, closed = entry, list(entry_blocks)
-            if visit in capture_ids:
-                captured[visit] = x
-            message = None
-            if self.start <= index < self.end and messages is not None:
-                read_message = cross_pass_message if tapes is not None else stock_messages
-                message = read_message(
-                    self.message_queries[index - self.start], messages, x.shape[-1] ** -0.5
+        rows = ids.shape[1] if embeddings is None else embeddings.shape[1]
+        is_prefill_chunk = tapes is None and rows > 32
+        if is_prefill_chunk:
+            from mtplx.engine import buffer_limits as _buffer_limits
+
+            _buffer_limits.prefill_enter()
+        try:
+            closed, captured = [], {}
+            x = self.embed_tokens(ids) if embeddings is None else embeddings
+            # A prompt chunk hands its work to the GPU every few visits, so the GPU starts while Python builds the rest
+            # (fast/prompt_route: same graph and kernels; M1/M2 flushes synchronously every 1-2 visits for #422).
+            every, sync_handover = visit_handover_policy(x.shape[1]) if tapes is None else (0, False)
+            for visit, index in enumerate(self.visit_order):
+                if index == self.start:
+                    if visit == self.start:
+                        entry, entry_blocks = x, list(closed)
+                        messages = None
+                    else:
+                        prior = [*closed[len(entry_blocks) + 1 :], x]
+                        stacked = mx.stack(prior, axis=-2).astype(mx.float32)
+                        messages = mx.fast.rms_norm(stacked, None, self.eps)
+                        x, closed = entry, list(entry_blocks)
+                if visit in capture_ids:
+                    captured[visit] = x
+                message = None
+                if self.start <= index < self.end and messages is not None:
+                    read_message = cross_pass_message if tapes is not None else stock_messages
+                    message = read_message(
+                        self.message_queries[index - self.start], messages, x.shape[-1] ** -0.5
+                    )
+                tape = None if tapes is None else tapes[visit]
+                x = self.layers[index](
+                    x, closed, cache[2 * visit], cache[2 * visit + 1], message, tape
                 )
-            tape = None if tapes is None else tapes[visit]
-            x = self.layers[index](
-                x, closed, cache[2 * visit], cache[2 * visit + 1], message, tape
+                if every and (visit + 1) % every == 0 and visit + 1 < len(self.visit_order):
+                    if sync_handover:
+                        mx.eval(x)
+                    else:
+                        mx.async_eval(x)
+            hidden = (
+                prompt_glue.input_norm(x, closed, self.final_query, self.final_norm, self.eps, "final_norm")
+                if tapes is None and x.shape[0] == 1 and self.config["attn_res_normalize_values"]
+                else None
             )
-            if every and (visit + 1) % every == 0 and visit + 1 < len(self.visit_order):
-                if sync_handover:
-                    mx.eval(x)
-                else:
-                    mx.async_eval(x)
-        hidden = (
-            prompt_glue.input_norm(x, closed, self.final_query, self.final_norm, self.eps, "final_norm")
-            if tapes is None and x.shape[0] == 1 and self.config["attn_res_normalize_values"]
-            else None
-        )
-        if hidden is None:
-            last = depth_reader(tapes, x.shape[1])(
-                closed,
-                x,
-                self.final_query,
-                self.eps,
-                self.config["attn_res_normalize_values"],
-            )[..., 0, :]
-            hidden = norm(last, self.final_norm, self.eps).astype(x.dtype)
-        if len(self.visit_order) in capture_ids:
-            captured[len(self.visit_order)] = hidden
-        return hidden, [captured[i] for i in capture_ids]
+            if hidden is None:
+                last = depth_reader(tapes, x.shape[1])(
+                    closed,
+                    x,
+                    self.final_query,
+                    self.eps,
+                    self.config["attn_res_normalize_values"],
+                )[..., 0, :]
+                hidden = norm(last, self.final_norm, self.eps).astype(x.dtype)
+            if len(self.visit_order) in capture_ids:
+                captured[len(self.visit_order)] = hidden
+            return hidden, [captured[i] for i in capture_ids]
+        finally:
+            if is_prefill_chunk:
+                _buffer_limits.prefill_exit()
 
     def __call__(
         self,

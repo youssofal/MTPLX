@@ -22,6 +22,7 @@ from mtplx.generation import (
     first_token_logprobs,
     restore_or_prefill_prompt_state,
 )
+from mtplx.engine import buffer_limits as _buffer_limits
 from mtplx.one_copy import one_copy_store
 from mtplx.route_tape import RouteTape, counter_deltas
 from mtplx.sampling import client_controls
@@ -131,24 +132,30 @@ def generate(
     if depth is not None and not 1 <= depth < rt.drafter.width:
         raise ValueError(f"DSpark depth must be between 1 and {rt.drafter.width - 1}")
     start = perf_counter()
-    # The read's global banks are allocated once, at the prompt's rows (cache.size_global_banks).
-    with prompt_rows(len(prompt_ids)):
-        prompt = restore_or_prefill_prompt_state(
-            rt,
-            prompt_ids,
-            mtp_history_policy="cycle",
-            session_bank=session_bank,
-            session_id=session_id,
-            restore_mode=session_restore_mode,
-            template_hash=session_template_hash,
-            draft_head_identity=session_draft_head_identity,
-            policy_fingerprint=session_policy_fingerprint,
-            prefill_callback=prefill_callback,
-            capture_hidden=session_bank is not None,
-            store_prefix_snapshot=store_prefix_snapshot,
-            vision_splice=vision_splice,
-            abort_check=abort_check,
-        )
+    # Keep MLX's own command-buffer size limit throughout prefill (and chunk evals) so long-prompt
+    # peak RAM never grows; decode_enter() lifts it only once decode actually starts below.
+    _buffer_limits.prefill_enter()
+    try:
+        # The read's global banks are allocated once, at the prompt's rows (cache.size_global_banks).
+        with prompt_rows(len(prompt_ids)):
+            prompt = restore_or_prefill_prompt_state(
+                rt,
+                prompt_ids,
+                mtp_history_policy="cycle",
+                session_bank=session_bank,
+                session_id=session_id,
+                restore_mode=session_restore_mode,
+                template_hash=session_template_hash,
+                draft_head_identity=session_draft_head_identity,
+                policy_fingerprint=session_policy_fingerprint,
+                prefill_callback=prefill_callback,
+                capture_hidden=session_bank is not None,
+                store_prefix_snapshot=store_prefix_snapshot,
+                vision_splice=vision_splice,
+                abort_check=abort_check,
+            )
+    finally:
+        _buffer_limits.prefill_exit()
     prompt_commit = {}
     if (
         commit_prompt_state_to_bank
@@ -393,6 +400,7 @@ def generate(
         return token
 
     decode_start = perf_counter()
+    _buffer_limits.decode_enter()
     if max_tokens and not (abort_check and abort_check()):
         row = logits.reshape(-1, logits.shape[-1])[-1]
         use_device = device_ok and (guard is None or not guard.steering_active)

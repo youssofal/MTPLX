@@ -28,6 +28,7 @@ import os
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from mtplx.engine import buffer_limits as _buffer_limits
 from ..cache import WindowCache
 # First: the engine's compiled module loads before the weights and before any Metal kernel.
 from . import engine_site
@@ -148,6 +149,7 @@ class FastDecoder:
         if reason is not None:
             count(f"fallback.verify.{reason}")
             return None
+        _buffer_limits.decode_enter()
         state = self._state(cache)
         logits, captures, deltas = self.step(ids.reshape(-1).astype(mx.int32), state)
         count(f"verify.w{rows}")
@@ -156,6 +158,7 @@ class FastDecoder:
     def commit(self, cache, features, pending, kept, total):
         if not 1 <= kept <= total or total != pending.rows:
             raise ValueError("Inkling commits the anchor and a prefix of the verified block")
+        _buffer_limits.decode_enter()
         # The rows were evaluated with the logits; nothing reads the old arrays any more,
         # so the slice updates below stay in place.
         pending.state.commit(pending.deltas, kept)
@@ -177,6 +180,7 @@ class FastDecoder:
         if reason is not None:
             count(f"fallback.decode.{reason}")
             return DECLINED
+        _buffer_limits.decode_enter()
         state = self._state(cache)
         logits, captures, deltas = self.step(input_ids.reshape(-1).astype(mx.int32), state)
         # Evaluate before the commit so the commit's writes find the arrays unshared.

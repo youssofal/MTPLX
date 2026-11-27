@@ -118,7 +118,7 @@ _MIX_NORM = """
     if (in_row)
         for (uint i = 0; i < 4; ++i) {
             const float w = static_cast<float>(gain[c4 + i]);
-            out[size_t(r) * D + c4 + i] = static_cast<bfloat16_t>(w * (x[i] * iv));
+            out[size_t(r) * D + c4 + i] = static_cast<T>(w * (x[i] * iv));
         }
 """
 
@@ -135,13 +135,16 @@ def _mix_norm_kernel():
 
 def mix_norm(features, blend, row: int, norm_weight, eps: float):
     """``Drafter.mix`` whole, one launch: ``rms_norm(sum_i(h_i.astype(f32) * blend[row, i]),
-    norm_weight, eps).astype(bfloat16)`` for four bf16 taps ``(1, R, D)`` (D a multiple of 128 up to
-    4,096), a bf16 ``blend`` ``(B, 4)`` and a bf16 gain; None where it does not apply."""
+    norm_weight, eps).astype(T)`` for four 16-bit taps ``(1, R, D)`` (bf16 or float16, D a
+    multiple of 128 up to 4,096), a matching ``blend`` ``(B, 4)`` and gain; None where it does
+    not apply."""
     import struct
 
-    if (len(features) != 4 or any(h.dtype != mx.bfloat16 or h.shape != features[0].shape for h in features)
-            or blend.dtype != mx.bfloat16 or blend.ndim != 2 or blend.shape[1] != 4
-            or norm_weight.dtype != mx.bfloat16):
+    stream = features[0].dtype if len(features) == 4 else None
+    if (stream not in (mx.bfloat16, mx.float16)
+            or any(h.dtype != stream or h.shape != features[0].shape for h in features)
+            or blend.dtype != stream or blend.ndim != 2 or blend.shape[1] != 4
+            or norm_weight.dtype != stream):
         return None
     width = int(features[0].shape[-1])
     if width % 128 or width > 4096 or norm_weight.size != width:
@@ -152,12 +155,12 @@ def mix_norm(features, blend, row: int, norm_weight, eps: float):
     try:
         return _mix_norm_kernel()(
             inputs=[*features, blend, norm_weight],
-            template=[("D", width), ("TPG", tpg), ("ROW", row),
+            template=[("T", stream), ("D", width), ("TPG", tpg), ("ROW", row),
                       ("EPS", struct.unpack("<I", struct.pack("<f", eps))[0])],
             grid=(rows * tpg, 1, 1),
             threadgroup=(tpg, 1, 1),
             output_shapes=[features[0].shape],
-            output_dtypes=[mx.bfloat16],
+            output_dtypes=[stream],
         )[0]
     except launch_limits.GroupRefused:  # issue #706: the caller's four-tap mix and norm serve instead
         return None

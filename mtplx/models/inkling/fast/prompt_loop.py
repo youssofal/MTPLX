@@ -132,6 +132,111 @@ CONTROLLER_MIX = """
     h[at] = b + m;
 """
 
+# Fused 16-bit/32-bit loop-controller forget/gain matmul + tanh mix for prompt chunks:
+# reads stored BF16/FP16/FP32 forget_w and gain_w (D, 64) directly into FP32 simdgroup_float8x8
+# accumulators over 32x64 output tiles (4 simdgroups = 128 threads, M1-M5 safe), avoiding both
+# FP32 weight widening and intermediate (rows, D) forget/gain DRAM buffers.
+CONTROLLER_FG_MIX = """
+    constexpr uint BM = 32;
+    constexpr uint BN = 64;
+    constexpr uint BK = 32;
+    constexpr uint RANK = 64;
+    const uint rows = uint(state_shape[0]);
+    const uint row0 = threadgroup_position_in_grid.y * BM;
+    const uint col0 = threadgroup_position_in_grid.x * BN;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint sg_r = (sg >> 1) * 16;
+    const uint sg_c = (sg & 1) * 32;
+
+    threadgroup float st_tile[BM * RANK];    // 8 KB: [32, 64]
+    threadgroup float w_tile[BK * BN];       // 8 KB: [32, 64] transposed weights, later gain tile [32, 64]
+    threadgroup float f_out[BM * BN];        // 8 KB: [32, 64] forget tile
+
+    // Stage state[row0..row0+31, 0..63] once for both forget and gain products.
+    for (uint i = tid; i < BM * RANK; i += 128) {
+        const uint lr = i / RANK;
+        const uint lk = i % RANK;
+        const uint gr = row0 + lr;
+        st_tile[i] = gr < rows ? static_cast<float>(state[size_t(gr) * RANK + lk]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 f_acc[2][4];
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            f_acc[r][c] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < RANK; k0 += BK) {
+        for (uint i = tid; i < BK * BN; i += 128) {
+            const uint lc = i / BK;
+            const uint lk = i % BK;
+            w_tile[lk * BN + lc] = static_cast<float>(fw[size_t(col0 + lc) * RANK + k0 + lk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_load(a0, st_tile + sg_r * RANK + k0 + kk, RANK);
+            simdgroup_load(a1, st_tile + (sg_r + 8) * RANK + k0 + kk, RANK);
+            for (uint c = 0; c < 4; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, w_tile + kk * BN + sg_c + c * 8, BN);
+                simdgroup_multiply_accumulate(f_acc[0][c], a0, b, f_acc[0][c]);
+                simdgroup_multiply_accumulate(f_acc[1][c], a1, b, f_acc[1][c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            simdgroup_store(f_acc[r][c], f_out + (sg_r + r * 8) * BN + sg_c + c * 8, BN);
+
+    simdgroup_float8x8 g_acc[2][4];
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            g_acc[r][c] = simdgroup_float8x8(0.0f);
+
+    for (uint k0 = 0; k0 < RANK; k0 += BK) {
+        for (uint i = tid; i < BK * BN; i += 128) {
+            const uint lc = i / BK;
+            const uint lk = i % BK;
+            w_tile[lk * BN + lc] = static_cast<float>(gw[size_t(col0 + lc) * RANK + k0 + lk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_load(a0, st_tile + sg_r * RANK + k0 + kk, RANK);
+            simdgroup_load(a1, st_tile + (sg_r + 8) * RANK + k0 + kk, RANK);
+            for (uint c = 0; c < 4; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, w_tile + kk * BN + sg_c + c * 8, BN);
+                simdgroup_multiply_accumulate(g_acc[0][c], a0, b, g_acc[0][c]);
+                simdgroup_multiply_accumulate(g_acc[1][c], a1, b, g_acc[1][c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 2; ++r)
+        for (uint c = 0; c < 4; ++c)
+            simdgroup_store(g_acc[r][c], w_tile + (sg_r + r * 8) * BN + sg_c + c * 8, BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < BM * BN; i += 128) {
+        const uint lr = i / BN;
+        const uint lc = i % BN;
+        const uint gr = row0 + lr;
+        if (gr < rows) {
+            const uint gc = col0 + lc;
+            const float t1 = metal::precise::tanh(f_out[i]);
+            const float a = 1.0f - t1;
+            const float b = a * x[(size_t(gr) * NS + SRC) * D + gc];
+            const float t2 = metal::precise::tanh(w_tile[i]);
+            const float m = t2 * msg[(size_t(gr) * NM + MSG) * D + gc];
+            h[size_t(gr) * D + gc] = b + m;
+        }
+    }
+"""
+
 INPUT_NORMS = """
     // One threadgroup a row and source: source s normed with its gain gs into outs (the stream's type T). The
     // sources are h0, h1, h2 ((rows, D) float32 each) or, PACKED, the NS rows of h0 ((rows, NS, D)).
@@ -164,6 +269,7 @@ def _kernel(which):
     spec = {
         "inputs": (["x", "msg"], ["mixed"], CONTROLLER_INPUTS, _RMS),
         "mix": (["forget", "gain", "x", "msg"], ["h"], CONTROLLER_MIX, ""),
+        "fg_mix": (["state", "fw", "gw", "x", "msg"], ["h"], CONTROLLER_FG_MIX, "#include <metal_simdgroup_matrix>\n"),
         "norms": (["h0", "h1", "h2", "g0", "g1", "g2"], ["out0", "out1", "out2"], INPUT_NORMS, _RMS),
     }[which]
     return launch_limits.kernel(name=f"mtplx_inkling_prompt_loop_{which}", input_names=spec[0], output_names=spec[1],
@@ -252,14 +358,47 @@ def _operand(weight):
     return dtype if dtype in _STREAMS else None
 
 
+def _fused_fg_enabled():
+    import os
+
+    return os.environ.get("MTPLX_INKLING_PROMPT_LOOP_FUSED", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def controller_fg_mix(state, forget_w, gain_w, x, source, message, index):
+    """Fused 16-bit/32-bit forget/gain matmul + tanh mix into float32 ``(rows, D)`` in one launch."""
+    rows, ns, width = x.shape
+    (h,) = _kernel("fg_mix")(
+        inputs=[state, forget_w, gain_w, x, message],
+        template=[("D", width), ("NS", ns), ("SRC", source), ("NM", message.shape[1]), ("MSG", index)],
+        grid=((width // 64) * 128, -(-rows // 32), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, width)],
+        output_dtypes=[mx.float32],
+    )
+    return h
+
+
 def controller(ctrl, x, source, message, index, eps):
-    """``model.Controller.__call__(x[:, source], message[:, index], eps)`` as four launches (float32
-    ``(rows, D)``), the products through ``model.shared_linear`` (our launch where admitted, else MLX's)."""
+    """``model.Controller.__call__(x[:, source], message[:, index], eps)`` as three launches (float32
+    ``(rows, D)``): ``controller_inputs``, ``controller_down``, and fused ``controller_fg_mix`` reading
+    stored 16-bit forget/gain weights directly into FP32 accumulators (or four launches when
+    ``MTPLX_INKLING_PROMPT_LOOP_FUSED=0``)."""
     from ..model import shared_linear
 
     mixed = controller_inputs(x, source, message, index, eps, _operand(ctrl.down))
     (state,) = shared_linear(mixed, [ctrl.down], "controller_down")
-    forget, gain = shared_linear(state.astype(mx.float32), [ctrl.forget, ctrl.gain], "controller_mix")
+    width = x.shape[-1]
+    if (
+        _fused_fg_enabled()
+        and state.shape[-1] == 64
+        and width % 64 == 0
+        and ctrl.forget.dtype == ctrl.gain.dtype
+        and ctrl.forget.dtype in (*_STREAMS, mx.float32)
+    ):
+        return controller_fg_mix(state, ctrl.forget, ctrl.gain, x, source, message, index)
+    forget_w = ctrl.forget if ctrl.forget.dtype == mx.float32 else ctrl.forget.astype(mx.float32)
+    gain_w = ctrl.gain if ctrl.gain.dtype == mx.float32 else ctrl.gain.astype(mx.float32)
+    forget, gain = shared_linear(state.astype(mx.float32), [forget_w, gain_w], "controller_mix")
     return controller_mix(forget, gain, x, source, message, index)
 
 

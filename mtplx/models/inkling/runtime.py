@@ -6,6 +6,7 @@ from pathlib import Path
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
+from mtplx.engine import buffer_limits as _buffer_limits
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime, _load_tokenizer_resilient
 
@@ -112,6 +113,10 @@ class InklingRuntime(MTPLXRuntime):
         make_weights_resident(model, self.drafter)
         # Verify panels, commits and one-token forwards go through the fast step first.
         self.fast = FastDecoder(self)
+        # Enable phase-scoped command-buffer size limit lifting for Inkling decode/verify/commit
+        # while strictly keeping MLX's default limit during prefill (buffer_limits restores before
+        # prefill chunk eval and does not lift on prefill exit).
+        _buffer_limits.enable("inkling")
         # Before the server reports ready: build the round's kernels, then record and check
         # the step's program for widths 1 to 8 on a synthetic state (no request touched), so
         # the first request neither compiles nor records.

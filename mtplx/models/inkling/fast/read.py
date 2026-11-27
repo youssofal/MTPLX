@@ -411,13 +411,15 @@ _MIX = """
     const uint lane_row = lane / 4, lane_col = lane % 4;
     const bool gain_rows = sg >= 4;
     const uint row0 = col0 + (sg % 4) * 32 + lane_row * 4;
-    const device float* fw32 = ctrl == 0 ? f0 : (ctrl == 1 ? f1 : f2);
-    const device float* gw32 = ctrl == 0 ? h0 : (ctrl == 1 ? h1 : h2);
-    const device float* mat = gain_rows ? gw32 : fw32;
+    const device WT* fw = ctrl == 0 ? f0 : (ctrl == 1 ? f1 : f2);
+    const device WT* gw = ctrl == 0 ? h0 : (ctrl == 1 ? h1 : h2);
+    const device WT* mat = gain_rows ? gw : fw;
 
     for (uint rc = 0; rc < W; rc += RC) {
         // MLX gemv sm8 sn4 (K = 64): a simdgroup covers 32 rows, lane (lane_row, lane_col) rows 4 lane_row..+3,
         // columns 16 i + 4 lane_col + co; then shuffles by 2 and 1 across lane_col.
+        // WT is the stored weight dtype (bfloat16, float16, or float32), widened directly on load
+        // into float32 registers (exact IEEE-754 widening: bit-identical to pre-widened float32).
         float acc[4][RC];
         for (uint ro = 0; ro < 4; ++ro)
             for (uint rr = 0; rr < RC; ++rr) acc[ro][rr] = 0.0f;
@@ -425,7 +427,8 @@ _MIX = """
             const uint c = 16 * i + 4 * lane_col;
             float wt[4][4];
             for (uint ro = 0; ro < 4; ++ro)
-                for (uint co = 0; co < 4; ++co) wt[ro][co] = mat[size_t(row0 + ro) * 64 + c + co];
+                for (uint co = 0; co < 4; ++co)
+                    wt[ro][co] = static_cast<float>(mat[size_t(row0 + ro) * 64 + c + co]);
             for (uint rr = 0; rr < RC; ++rr) {
                 if (rc + rr < W) {
                     float sv[4];
@@ -1036,11 +1039,16 @@ def mix(state, xs, ms, forgets, gains, *, parts):
     rows, controllers, width = xs.shape
     f = list(forgets) + [forgets[-1]] * (3 - len(forgets))
     h = list(gains) + [gains[-1]] * (3 - len(gains))
+    w_dtype = f[0].dtype
+    if any(a.dtype != w_dtype for a in (*f, *h)):
+        w_dtype = mx.float32
+        f = [a if a.dtype == mx.float32 else a.astype(mx.float32) for a in f]
+        h = [a if a.dtype == mx.float32 else a.astype(mx.float32) for a in h]
     shapes = [(rows, controllers, width), (rows, controllers, width // 128) if parts else (1,)]
     dtypes = [mx.float32, mx.float32]
     outs = _mix_kernel()(
         inputs=[state, xs, ms, *f, *h],
-        template=[("W", rows), ("NC", controllers), ("D", width), ("PARTS_OUT", bool(parts))],
+        template=[("WT", w_dtype), ("W", rows), ("NC", controllers), ("D", width), ("PARTS_OUT", bool(parts))],
         grid=(controllers * (width // _MIX_COLS) * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=shapes,
