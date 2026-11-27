@@ -72,6 +72,7 @@ from .fast.batch_kernels import (
     batch_fast_verify_enabled,
     batch_fast_verify_forced,
     batch_verify_step,
+    pregrow_fast_batch_kv,
 )
 from .protocol import completion_text
 
@@ -1992,6 +1993,62 @@ def _check_decode_round_memory(
         )
 
 
+def _prepare_decode_round_memory(
+    batch_cache: list[Any] | None,
+    next_step_tokens: int,
+    *,
+    max_remaining_tokens: int = 0,
+    pressure_abort_check: Callable[[], bool] | None = None,
+    decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
+    state: Any = None,
+) -> int:
+    """Enforce sustained-pressure abort + KV growth guard and pre-grow global KV banks
+    BEFORE ``_step_batch_round`` whenever a bank is about to grow.
+
+    Zero overhead on steady-state rounds (returns ``0`` with zero callbacks or
+    allocations whenever ``estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens) == 0``).
+    When a global ``BatchKVCache`` MUST grow (e.g. right after ``merge_inkling_caches``
+    where ``cap == max_prompt_len``), prices headroom up to ``min(max_remaining + next_step, 512)``
+    tokens, degrades gracefully to ``next_step_tokens`` on tight-RAM hosts if larger headroom
+    is refused, and grows the global banks BEFORE the verify step so ``ReplaySite`` warms
+    and compiles a single steady-state program instead of recompiling mid-generation.
+    """
+    if pressure_abort_check is not None and pressure_abort_check():
+        raise MemoryError(
+            "insufficient memory: sustained critical memory pressure during batched decode; "
+            "aborted before exceeding memory budget"
+        )
+    step_toks = max(1, int(next_step_tokens))
+    min_growth = estimate_batch_kv_growth_bytes(batch_cache, step_toks)
+    if min_growth <= 0:
+        return 0
+    rem = max(0, int(max_remaining_tokens))
+    desired_toks = max(step_toks, min(rem + step_toks, 512)) if rem > 0 else step_toks
+    desired_growth = estimate_batch_kv_growth_bytes(batch_cache, desired_toks)
+    approved_toks = desired_toks
+    try:
+        _check_decode_round_memory(
+            batch_cache,
+            desired_toks,
+            pressure_abort_check=None,
+            decode_growth_check=decode_growth_check,
+            state=state,
+        )
+    except MemoryError as exc:
+        if desired_growth > min_growth and "pressure_abort" not in str(exc):
+            _check_decode_round_memory(
+                batch_cache,
+                step_toks,
+                pressure_abort_check=None,
+                decode_growth_check=decode_growth_check,
+                state=state,
+            )
+            approved_toks = step_toks
+        else:
+            raise
+    return pregrow_fast_batch_kv(batch_cache, approved_toks)
+
+
 def generate_batch(
     rt: Any,
     requests: Sequence[InklingBatchRequest],
@@ -2064,9 +2121,10 @@ def generate_batch(
                 else 1
             )
             while active:
-                _check_decode_round_memory(
+                _prepare_decode_round_memory(
                     batch_cache,
                     next_step,
+                    max_remaining_tokens=max(slot.remaining for slot in active),
                     pressure_abort_check=pressure_abort_check,
                     decode_growth_check=decode_growth_check,
                 )
@@ -2555,12 +2613,16 @@ class InklingMTPBatchService:
                         _pair_job = None
                         pair_slot = None
 
-                # Honor sustained-pressure abort and reprice global KV bank growth
-                # BEFORE dispatching the next decode round.
+                # Honor sustained-pressure abort, reprice global KV bank growth, and
+                # pre-grow global banks BEFORE dispatching the next decode round.
                 try:
-                    _check_decode_round_memory(
+                    _prepare_decode_round_memory(
                         batch_cache,
                         next_step,
+                        max_remaining_tokens=max(
+                            (slot.remaining for _, slot in active_pairs),
+                            default=0,
+                        ),
                         pressure_abort_check=self._pressure_abort_check,
                         decode_growth_check=self._decode_growth_check,
                         state=self.state,

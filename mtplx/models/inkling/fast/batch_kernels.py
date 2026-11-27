@@ -69,11 +69,14 @@ from ..projection import stock_messages
 BATCH_FAST_VERIFY_ENV = "MTPLX_INKLING_BATCH_FAST_VERIFY"
 BATCH_NATIVE_REPLAY_ENV = "MTPLX_INKLING_BATCH_NATIVE_REPLAY"
 BATCH_SKINNY_LINEAR_ENV = "MTPLX_INKLING_BATCH_SKINNY_LINEAR"
+BATCH_FUSED_STAGE_A_ENV = "MTPLX_INKLING_BATCH_FUSED_STAGE_A"
+BATCH_FUSED_STAGE_C_ENV = "MTPLX_INKLING_BATCH_FUSED_STAGE_C"
 BATCH_VERIFY_SITE_NAME = "inkling.batch_verify"
 _BATCH_VERIFY_SITE_ATTR = "_mtplx_inkling_batch_verify_site"
 MAX_FAST_BATCH_ROWS = 64
 _SKINNY_LINEAR_MIN_M = 13
 _SKINNY_LINEAR_MAX_M = 32
+_FUSED_STAGE_A_MAX_M = 32
 _STREAM_DTYPES = (mx.bfloat16, mx.float16)
 
 
@@ -97,6 +100,18 @@ def batch_native_replay_enabled() -> bool:
 def batch_skinny_linear_enabled() -> bool:
     """Whether the compiled-Metal skinny BF16/FP16 linear kernel is enabled for ``13 <= M <= 32``."""
     raw = os.environ.get(BATCH_SKINNY_LINEAR_ENV, "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def batch_fused_stage_a_enabled() -> bool:
+    """Whether single-dispatch fused Stage A (``mtplx_inkling_batch_project``) is enabled (default ON)."""
+    raw = os.environ.get(BATCH_FUSED_STAGE_A_ENV, "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def batch_fused_stage_c_enabled() -> bool:
+    """Whether single-dispatch fused Stage C (``mtplx_inkling_batch_attn_output``) is enabled (default ON)."""
+    raw = os.environ.get(BATCH_FUSED_STAGE_C_ENV, "1").strip().lower()
     return raw not in ("0", "off", "false", "no")
 
 
@@ -596,6 +611,70 @@ inline float batch_fast_sigmoid(float z) {
     const float y = (az > 88.0f) ? 0.0f : (1.0f / (1.0f + metal::fast::exp(az)));
     return (z < 0.0f) ? y : (1.0f - y);
 }
+
+template <uint DPL_N, bool FAST4, typename TT>
+struct BrelSmemLoad {
+    static inline void load(const threadgroup TT* row_ptr, uint lane, uint hd, thread float* out) {
+        for (uint j = 0u; j < DPL_N; ++j) {
+            const uint d = lane * DPL_N + j;
+            out[j] = (d < hd) ? static_cast<float>(row_ptr[d]) : 0.0f;
+        }
+    }
+};
+
+template <>
+struct BrelSmemLoad<4u, true, half> {
+    static inline void load(const threadgroup half* row_ptr, uint lane, uint, thread float* out) {
+        const half4 h_ = *reinterpret_cast<const threadgroup half4*>(row_ptr + lane * 4u);
+        out[0] = static_cast<float>(h_.x);
+        out[1] = static_cast<float>(h_.y);
+        out[2] = static_cast<float>(h_.z);
+        out[3] = static_cast<float>(h_.w);
+    }
+};
+
+template <>
+struct BrelSmemLoad<4u, true, bfloat16_t> {
+    static inline void load(const threadgroup bfloat16_t* row_ptr, uint lane, uint, thread float* out) {
+        const ushort4 v_ = *reinterpret_cast<const threadgroup ushort4*>(row_ptr + lane * 4u);
+        out[0] = as_type<float>(uint(v_.x) << 16);
+        out[1] = as_type<float>(uint(v_.y) << 16);
+        out[2] = as_type<float>(uint(v_.z) << 16);
+        out[3] = as_type<float>(uint(v_.w) << 16);
+    }
+};
+
+template <>
+struct BrelSmemLoad<4u, true, float> {
+    static inline void load(const threadgroup float* row_ptr, uint lane, uint, thread float* out) {
+        const float4 f_ = *reinterpret_cast<const threadgroup float4*>(row_ptr + lane * 4u);
+        out[0] = f_.x;
+        out[1] = f_.y;
+        out[2] = f_.z;
+        out[3] = f_.w;
+    }
+};
+
+template <uint DPL_N, bool FAST4>
+struct BrelPoLoad {
+    static inline void load(const device float* row_ptr, uint lane, uint hd, thread float* out) {
+        for (uint j = 0u; j < DPL_N; ++j) {
+            const uint d = lane * DPL_N + j;
+            out[j] = (d < hd) ? row_ptr[d] : 0.0f;
+        }
+    }
+};
+
+template <>
+struct BrelPoLoad<4u, true> {
+    static inline void load(const device float* row_ptr, uint lane, uint, thread float* out) {
+        const float4 f_ = *reinterpret_cast<const device float4*>(row_ptr + lane * 4u);
+        out[0] = f_.x;
+        out[1] = f_.y;
+        out[2] = f_.z;
+        out[3] = f_.w;
+    }
+};
 """
 
 _BATCH_REL_ATTEND_PARTIALS_BODY = """
@@ -617,6 +696,7 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
     const bool active_row = (w < uint(W));
 
     constexpr uint DPL = (uint(HD) + 31u) / 32u;
+    constexpr bool FAST_SMEM4 = (DPL == 4u) && ((uint(HD) % 32u) == 0u);
     constexpr uint TILE_K = 16u;
     constexpr uint NT = uint(RG) * 32u;
 
@@ -709,44 +789,46 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_row) {
-            for (uint tk = 0u; tk < tile_len; ++tk) {
-                const int c = tile_c + int(tk);
-                const int dist = (h_count - c) + int(w);
-                if (WINDOW > 0 && dist >= WINDOW) {
-                    continue;
-                }
-                float kv[DPL];
-                float vv[DPL];
-                for (uint j = 0u; j < DPL; ++j) {
-                    const uint d = lane * DPL + j;
-                    if (HD % 32 == 0 || d < uint(HD)) {
-                        kv[j] = static_cast<float>(k_smem[tk * uint(HD) + d]);
-                        vv[j] = static_cast<float>(v_smem[tk * uint(HD) + d]);
-                    } else {
-                        kv[j] = 0.0f;
-                        vv[j] = 0.0f;
+            const int min_dist_tile = (h_count - (tile_c + int(tile_len) - 1)) + int(w);
+            const bool tile_skip = (WINDOW > 0 && min_dist_tile >= WINDOW);
+            const bool tile_has_bias = (min_dist_tile < EXTENT);
+            if (!tile_skip) {
+                for (uint tk = 0u; tk < tile_len; ++tk) {
+                    const int c = tile_c + int(tk);
+                    const int dist = (h_count - c) + int(w);
+                    if (WINDOW > 0 && dist >= WINDOW) {
+                        continue;
                     }
-                }
-                for (uint g = 0u; g < uint(GROUP); ++g) {
-                    float dot_p = 0.0f;
-                    for (uint j = 0u; j < DPL; ++j) {
-                        if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
-                            dot_p = metal::fma(qs[g][j], kv[j], dot_p);
+                    float kv[DPL];
+                    float vv[DPL];
+                    BrelSmemLoad<DPL, FAST_SMEM4, T>::load(k_smem + tk * uint(HD), lane, uint(HD), kv);
+                    BrelSmemLoad<DPL, FAST_SMEM4, T>::load(v_smem + tk * uint(HD), lane, uint(HD), vv);
+                    for (uint g = 0u; g < uint(GROUP); ++g) {
+                        float dot_p = 0.0f;
+                        for (uint j = 0u; j < DPL; ++j) {
+                            if (HD % 32 == 0 || lane * DPL + j < uint(HD)) {
+                                dot_p = metal::fma(qs[g][j], kv[j], dot_p);
+                            }
+                        }
+                        const float bias = (tile_has_bias && dist < EXTENT)
+                            ? static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3])
+                            : 0.0f;
+                        const float logit = simd_sum(dot_p) + bias;
+                        if (mass[g] > 0.0f && logit <= peak[g]) {
+                            const float wt = metal::fast::exp(logit - peak[g]);
+                            for (uint j = 0u; j < DPL; ++j) {
+                                acc[g][j] = metal::fma(wt, vv[j], acc[g][j]);
+                            }
+                            mass[g] += wt;
+                        } else {
+                            const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - logit) : 0.0f;
+                            for (uint j = 0u; j < DPL; ++j) {
+                                acc[g][j] = metal::fma(acc[g][j], keep, vv[j]);
+                            }
+                            mass[g] = mass[g] * keep + 1.0f;
+                            peak[g] = logit;
                         }
                     }
-                    float bias = 0.0f;
-                    if (dist < EXTENT) {
-                        bias = static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3]);
-                    }
-                    const float logit = simd_sum(dot_p) + bias;
-                    const float new_peak = max(peak[g], logit);
-                    const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - new_peak) : 0.0f;
-                    const float wt = metal::fast::exp(logit - new_peak);
-                    for (uint j = 0u; j < DPL; ++j) {
-                        acc[g][j] = metal::fma(wt, vv[j], acc[g][j] * keep);
-                    }
-                    mass[g] = mass[g] * keep + wt;
-                    peak[g] = new_peak;
                 }
             }
         }
@@ -781,19 +863,24 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                         dot_p = metal::fma(qs[g][j], kv[j], dot_p);
                     }
                 }
-                float bias = 0.0f;
-                if (dist < EXTENT) {
-                    bias = static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3]);
-                }
+                const float bias = (dist < EXTENT)
+                    ? static_cast<float>(prof[prof_base[g] + size_t(dist) * ps3])
+                    : 0.0f;
                 const float logit = simd_sum(dot_p) + bias;
-                const float new_peak = max(peak[g], logit);
-                const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - new_peak) : 0.0f;
-                const float wt = metal::fast::exp(logit - new_peak);
-                for (uint j = 0u; j < DPL; ++j) {
-                    acc[g][j] = metal::fma(wt, vv[j], acc[g][j] * keep);
+                if (mass[g] > 0.0f && logit <= peak[g]) {
+                    const float wt = metal::fast::exp(logit - peak[g]);
+                    for (uint j = 0u; j < DPL; ++j) {
+                        acc[g][j] = metal::fma(wt, vv[j], acc[g][j]);
+                    }
+                    mass[g] += wt;
+                } else {
+                    const float keep = (mass[g] > 0.0f) ? metal::fast::exp(peak[g] - logit) : 0.0f;
+                    for (uint j = 0u; j < DPL; ++j) {
+                        acc[g][j] = metal::fma(acc[g][j], keep, vv[j]);
+                    }
+                    mass[g] = mass[g] * keep + 1.0f;
+                    peak[g] = logit;
                 }
-                mass[g] = mass[g] * keep + wt;
-                peak[g] = new_peak;
             }
         }
     }
@@ -857,6 +944,7 @@ _BATCH_REL_ATTEND_MERGE_BODY = """
     const uint w = bw % uint(W);
 
     constexpr uint DPL = (uint(HD) + 31u) / 32u;
+    constexpr bool FAST_PO4 = (DPL == 4u) && ((uint(HD) % 32u) == 0u);
 
     const size_t sk_off = size_t(b) * sink_strides[0] + size_t(w) * sink_strides[1]
                           + size_t(qh) * sink_strides[2];
@@ -881,11 +969,10 @@ _BATCH_REL_ATTEND_MERGE_BODY = """
             const float rescale = metal::fast::exp(pm[base_meta + s] - global_peak);
             total_mass += l_s * rescale;
             const size_t vec_base = (base_meta + s) * uint(HD);
+            float pv[DPL];
+            BrelPoLoad<DPL, FAST_PO4>::load(po + vec_base, lane, uint(HD), pv);
             for (uint j = 0u; j < DPL; ++j) {
-                const uint d = lane * DPL + j;
-                if (HD % 32 == 0 || d < uint(HD)) {
-                    acc[j] += po[vec_base + d] * rescale;
-                }
+                acc[j] = metal::fma(pv[j], rescale, acc[j]);
             }
         }
     }
@@ -1211,6 +1298,77 @@ _BATCH_EXPERT_COMBINE_CONV_BODY = """
 """
 
 
+_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY = """
+    // Row-parallel fused 8-way NVFP4/MXFP8 expert combine + 4-tap mlp_sconv + residual add.
+    // Threadgroup handles 32 contiguous channels x W rows (32*W <= 256 threads; 288 TGs at
+    // H=2304, B=4, W=4 -> 8x TG concurrency and 4x parallel expert combine):
+    // Phase 1 computes all W rows' expert combine in parallel and stages x3 into 512 B TG mem;
+    // Phase 2 computes all W rows' 4-tap static conv + residual add in parallel.
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint c_local = tid & 31u;
+    const uint ww = tid >> 5;
+    const uint c = threadgroup_position_in_grid.x * 32u + c_local;
+    const uint b = threadgroup_position_in_grid.y;
+
+    threadgroup float xs[W][32];
+
+    const bool valid = (c < uint(H)) && (b < uint(B)) && (ww < uint(W));
+    float x3 = 0.0f;
+    if (valid) {
+        const uint r = b * uint(W) + ww;
+        float acc = 0.0f;
+        for (uint k = 0u; k < uint(K); ++k) {
+            const uint p = r * uint(K) + k;
+            const float v = raw[size_t(p) * uint(H) + c];
+            T qv;
+#if FP4
+            const float scale = mid_outer[p] * expert_outer[experts[p]];
+            qv = static_cast<T>(v * scale);
+#else
+            qv = static_cast<T>(v);
+#endif
+            const float term = static_cast<float>(qv) * prob[p];
+            const float u = term + 0.0f;
+            acc = u + acc;
+        }
+        const T routed = static_cast<T>(acc);
+        x3 = static_cast<float>(routed);
+        taps[size_t(r) * uint(H) + c] = x3;
+        xs[ww][c_local] = x3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!valid) return;
+
+    float h[3];
+    for (uint t = 0u; t < 3u; ++t) {
+        const uint idx = ww + t;
+        if (idx < 3u) {
+            h[t] = HAS_PREV
+                ? tail[size_t(b) * tail_strides[0] + size_t(idx) * tail_strides[1] + size_t(c) * tail_strides[2]]
+                : 0.0f;
+        } else {
+            h[t] = xs[idx - 3u][c_local];
+        }
+    }
+    const float w0 = conv_w[size_t(0) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w1 = conv_w[size_t(1) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w2 = conv_w[size_t(2) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float w3 = conv_w[size_t(3) * conv_w_strides[0] + size_t(c) * conv_w_strides[1]];
+    const float divisor = as_type<float>(uint(DIVISOR));
+
+    float cacc = 0.0f;
+    cacc += h[0] * w0;
+    cacc += h[1] * w1;
+    cacc += h[2] * w2;
+    cacc += x3 * w3;
+    const T conv = static_cast<T>((x3 + cacc) / divisor);
+    const float pval = partial[size_t(b) * partial_strides[0] + size_t(ww) * partial_strides[1]
+                               + size_t(c) * partial_strides[2]];
+    const size_t out_idx = size_t(b * uint(W) + ww) * uint(H) + c;
+    out[out_idx] = static_cast<T>(pval + static_cast<float>(conv));
+"""
+
+
 @lru_cache(maxsize=4)
 def _batch_expert_combine_conv_kernel(fp4: bool):
     inputs = [
@@ -1232,6 +1390,27 @@ def _batch_expert_combine_conv_kernel(fp4: bool):
     )
 
 
+@lru_cache(maxsize=4)
+def _batch_expert_combine_conv_rows_kernel(fp4: bool):
+    inputs = [
+        "raw",
+        *(["mid_outer", "expert_outer"] if fp4 else []),
+        "experts",
+        "prob",
+        "conv_w",
+        "tail",
+        "partial",
+    ]
+    return launch_limits.kernel(
+        name=f"mtplx_inkling_batch_expert_combine_conv_rows_{'nvfp4' if fp4 else 'mxfp8'}",
+        input_names=inputs,
+        output_names=["out", "taps"],
+        header=f"#define FP4 {int(fp4)}\n",
+        source=_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY,
+        ensure_row_contiguous=False,
+    )
+
+
 def batch_expert_combine_conv(
     raw: mx.array,
     mid_outer: mx.array | None,
@@ -1245,23 +1424,24 @@ def batch_expert_combine_conv(
     fp4: bool,
     top_k: int,
     dtype,
+    use_metal: bool | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Fused batched expert combine + ``mlp_sconv`` + residual add -> ``(out [B,W,H], taps [B,W,H])``."""
     B, W, H = int(partial.shape[0]), int(partial.shape[1]), int(partial.shape[2])
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
     has_prev = tail is not None
-    tail_in = tail if has_prev else _dummy_f32_3d()
-    inputs = [
-        raw,
-        *([mid_outer, expert_outer] if fp4 else []),
-        experts,
-        prob,
-        conv_w,
-        tail_in,
-        partial,
-    ]
-    out, taps = _batch_expert_combine_conv_kernel(bool(fp4))(
-        inputs=inputs,
-        template=[
+    if gpu:
+        tail_in = tail if has_prev else _dummy_f32_3d()
+        inputs = [
+            raw,
+            *([mid_outer, expert_outer] if fp4 else []),
+            experts,
+            prob,
+            conv_w,
+            tail_in,
+            partial,
+        ]
+        template = [
             ("T", dtype),
             ("B", B),
             ("W", W),
@@ -1269,11 +1449,48 @@ def batch_expert_combine_conv(
             ("K", int(top_k)),
             ("HAS_PREV", has_prev),
             ("DIVISOR", _conv_divisor_bits(int(conv_w.shape[0]), False)),
-        ],
-        grid=(H, B, 1),
-        threadgroup=(min(256, H), 1, 1),
-        output_shapes=[(B, W, H), (B, W, H)],
-        output_dtypes=[dtype, mx.float32],
+        ]
+        if 1 <= W <= 8:
+            cols = 32
+            col_groups = -(-H // cols)
+            tpg = cols * W
+            out, taps = _batch_expert_combine_conv_rows_kernel(bool(fp4))(
+                inputs=inputs,
+                template=template,
+                grid=(col_groups * tpg, B, 1),
+                threadgroup=(tpg, 1, 1),
+                output_shapes=[(B, W, H), (B, W, H)],
+                output_dtypes=[dtype, mx.float32],
+            )
+            return out, taps
+        out, taps = _batch_expert_combine_conv_kernel(bool(fp4))(
+            inputs=inputs,
+            template=template,
+            grid=(H, B, 1),
+            threadgroup=(min(64, H), 1, 1),
+            output_shapes=[(B, W, H), (B, W, H)],
+            output_dtypes=[dtype, mx.float32],
+        )
+        return out, taps
+
+    # Exact CPU / reference path matching the compiled Metal kernels bit-tightly.
+    M = B * W
+    raw_k = raw.reshape(M, int(top_k), H)
+    if fp4:
+        scales = (mid_outer.reshape(M, int(top_k)) * expert_outer[experts.reshape(M, int(top_k))])[:, :, None]
+        qv = (raw_k * scales).astype(dtype).astype(mx.float32)
+    else:
+        qv = raw_k.astype(dtype).astype(mx.float32)
+    routed = mx.sum(qv * prob.reshape(M, int(top_k), 1), axis=1).astype(dtype).reshape(B, W, H)
+    taps = routed.astype(mx.float32)
+    out = batch_short_conv(
+        routed,
+        tail,
+        conv_w,
+        None,
+        add=partial,
+        out_dtype=dtype,
+        use_metal=False,
     )
     return out, taps
 
@@ -1937,6 +2154,908 @@ def batch_skinny_linear(
 
 
 # ---------------------------------------------------------------------------
+# 6c. Compiled Metal Single-Dispatch Fused Stage A (Project + K/V Conv + Heads)
+# ---------------------------------------------------------------------------
+
+_BATCH_PROJECT_BASE_HEADER = """
+inline void bp_load4(const device half* ptr, thread float* out) {
+    const half4 h_ = *reinterpret_cast<const device half4*>(ptr);
+    out[0] = static_cast<float>(h_.x);
+    out[1] = static_cast<float>(h_.y);
+    out[2] = static_cast<float>(h_.z);
+    out[3] = static_cast<float>(h_.w);
+}
+inline void bp_load4(const device bfloat16_t* ptr, thread float* out) {
+    const ushort4 v_ = *reinterpret_cast<const device ushort4*>(ptr);
+    out[0] = as_type<float>(uint(v_.x) << 16);
+    out[1] = as_type<float>(uint(v_.y) << 16);
+    out[2] = as_type<float>(uint(v_.z) << 16);
+    out[3] = as_type<float>(uint(v_.w) << 16);
+}
+"""
+
+_BATCH_PROJECT_AFFINE_HELPERS = """
+template <typename H>
+inline float bp_lane_take(const thread float* xv, thread float* xt, uint bits) {
+    H v[8];
+    for (uint t = 0u; t < 8u; ++t) v[t] = static_cast<H>(xv[t]);
+    return (bits == 4u) ? affine_lane::take<8, 4>(v, xt) : affine_lane::take<8, 8>(v, xt);
+}
+inline void bp_lane_unpack(const device uint32_t* words, thread float* wf, uint bits) {
+    if (bits == 4u) {
+        affine_lane::unpack<8, 4>(words, wf);
+    } else {
+        affine_lane::unpack<8, 8>(words, wf);
+    }
+}
+inline float bp_lane_term(const thread float* xt, const thread float* wf, float scale, float bias,
+                          float tot, uint bits) {
+    return (bits == 4u) ? affine_lane::term<8, 4>(xt, wf, scale, bias, tot)
+                        : affine_lane::term<8, 8>(xt, wf, scale, bias, tot);
+}
+"""
+
+_BATCH_PROJECT_BODY = """
+    // Single-dispatch fused batched Stage A2+A3+A4 across B*W = M rows (1 <= M <= 32):
+    // Projects Q/Rel/sink (QH units), K/+taps (KH units), V/+taps (KH units), and Gate
+    // (GN/GROWS units) using 2 output rows/simdgroup and RCH = M (for M <= 16, 1x weight
+    // read, 32 acc regs/thread, 0 spills), then runs per-batch isolated K/V 4-tap short
+    // conv, Q/Rel/K L2 clips, per-batch global tau, V RMS norm, and direct [B,KH,W,HD] KV write.
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint NSG = 8u;
+    constexpr uint OQ = uint(HD + RD + 1);
+    constexpr uint OK = uint(HD + TAPS);
+    constexpr uint OUTS = (OQ > OK ? OQ : OK) * uint(M);
+    constexpr uint DPL = uint(HD) / 32u;
+
+    threadgroup float outs[OUTS];
+
+    uint kind, h;
+    if (tg < uint(QH)) { kind = 0u; h = tg; }
+    else if (tg < uint(QH + KH)) { kind = 1u; h = tg - uint(QH); }
+    else if (tg < uint(QH + 2 * KH)) { kind = 2u; h = tg - uint(QH + KH); }
+    else { kind = 3u; h = tg - uint(QH + 2 * KH); }
+
+    const device T16* xsrc = (kind == 1u) ? xk : ((kind == 2u) ? xv : xq);
+    const uint nblocks = (kind == 0u) ? (uint(HD + RD) / 2u)
+                       : ((kind == 3u) ? (uint(GROWS) / 2u) : (uint(HD) / 2u));
+
+    for (uint blk = sg; blk < nblocks; blk += NSG) {
+        uint m0 = 0u, slot = 0u;
+#if AFFINE
+        const device uchar* mat = reinterpret_cast<const device uchar*>(wq);
+        uint bits = 16u, gsize = 64u;
+        const device T16* scl = sb;
+        const device T16* bia = sb;
+        if (kind == 0u) {
+            if (blk < uint(HD) / 2u) {
+                mat = reinterpret_cast<const device uchar*>(wq);
+                bits = uint(QB); gsize = uint(QG);
+                scl = sb + size_t(QSO);
+                bia = scl + size_t(QH * HD) * (uint(D) / uint(QG));
+                m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+            } else {
+                const uint rblk = blk - uint(HD) / 2u;
+                mat = reinterpret_cast<const device uchar*>(wr);
+                bits = uint(RB); gsize = uint(RG);
+                scl = sb + size_t(RSO);
+                bia = scl + size_t(QH * RD) * (uint(D) / uint(RG));
+                m0 = h * uint(RD) + 2u * rblk; slot = uint(HD) + 2u * rblk;
+            }
+        } else if (kind == 1u) {
+            mat = reinterpret_cast<const device uchar*>(wk);
+            bits = uint(KB); gsize = uint(KG);
+            scl = sb + size_t(KSO);
+            bia = scl + size_t(KN) * (uint(D) / uint(KG));
+            m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+        } else if (kind == 2u) {
+            mat = reinterpret_cast<const device uchar*>(wv);
+            bits = uint(VB); gsize = uint(VG);
+            scl = sb + size_t(VSO);
+            bia = scl + size_t(KN) * (uint(D) / uint(VG));
+            m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+        } else {
+            mat = reinterpret_cast<const device uchar*>(wg);
+            bits = uint(GB); gsize = uint(GG);
+            scl = sb + size_t(GSO);
+            bia = scl + size_t(GN) * (uint(D) / uint(GG));
+            m0 = h * uint(GROWS) + 2u * blk; slot = 0u;
+        }
+        if (bits != 16u) {
+            const device uint32_t* cw = reinterpret_cast<const device uint32_t*>(mat);
+            const uint wpr = uint(D) * bits / 32u;
+            const uint gpr = uint(D) / gsize;
+            for (uint rc = 0u; rc < uint(M); rc += uint(RCH)) {
+                float acc0[RCH];
+                float acc1[RCH];
+                for (uint r = 0u; r < uint(RCH); ++r) {
+                    acc0[r] = 0.0f;
+                    acc1[r] = 0.0f;
+                }
+                for (uint blk256 = 0u; blk256 < uint(D) / 256u; ++blk256) {
+                    const uint col = blk256 * 256u + lane * 8u;
+                    const uint gidx = col / gsize;
+                    const float sc0 = static_cast<float>(scl[size_t(m0) * gpr + gidx]);
+                    const float bi0 = static_cast<float>(bia[size_t(m0) * gpr + gidx]);
+                    const float sc1 = static_cast<float>(scl[size_t(m0 + 1u) * gpr + gidx]);
+                    const float bi1 = static_cast<float>(bia[size_t(m0 + 1u) * gpr + gidx]);
+                    float wf0[8], wf1[8];
+                    bp_lane_unpack(cw + size_t(m0) * wpr + col * bits / 32u, wf0, bits);
+                    bp_lane_unpack(cw + size_t(m0 + 1u) * wpr + col * bits / 32u, wf1, bits);
+                    for (uint r = 0u; r < uint(RCH); ++r) {
+                        const uint row = FULL_CHUNK ? (rc + r) : ((rc + r < uint(M)) ? (rc + r) : (uint(M) - 1u));
+                        float xv8[8];
+                        bp_load4(xsrc + size_t(row) * uint(D) + col, xv8);
+                        bp_load4(xsrc + size_t(row) * uint(D) + col + 4u, xv8 + 4u);
+                        float xt[8];
+                        const float tot = bp_lane_take<T16>(xv8, xt, bits);
+                        acc0[r] += bp_lane_term(xt, wf0, sc0, bi0, tot, bits);
+                        acc1[r] += bp_lane_term(xt, wf1, sc1, bi1, tot, bits);
+                    }
+                }
+                for (uint r = 0u; r < uint(RCH); ++r) {
+                    const float t0 = simd_sum(acc0[r]);
+                    const float t1 = simd_sum(acc1[r]);
+                    if (lane == 0u && (FULL_CHUNK || (rc + r) < uint(M))) {
+                        const uint row = rc + r;
+                        const T16 y0 = static_cast<T16>(t0);
+                        const T16 y1 = static_cast<T16>(t1);
+                        if (kind == 3u) {
+                            const size_t gbase = size_t(row) * uint(GN) + m0;
+                            gate_out[gbase] = y0;
+                            gate_out[gbase + 1u] = y1;
+                        } else {
+                            const uint stride = (kind == 0u) ? OQ : OK;
+                            outs[row * stride + slot] = static_cast<float>(y0);
+                            outs[row * stride + slot + 1u] = static_cast<float>(y1);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        const device T16* w0 = reinterpret_cast<const device T16*>(mat) + size_t(m0) * uint(D);
+        const device T16* w1 = w0 + uint(D);
+#else
+        const device T16* mat;
+        if (kind == 0u) {
+            if (blk < uint(HD) / 2u) {
+                mat = wq; m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+            } else {
+                const uint rblk = blk - uint(HD) / 2u;
+                mat = wr; m0 = h * uint(RD) + 2u * rblk; slot = uint(HD) + 2u * rblk;
+            }
+        } else if (kind == 1u) {
+            mat = wk; m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+        } else if (kind == 2u) {
+            mat = wv; m0 = h * uint(HD) + 2u * blk; slot = 2u * blk;
+        } else {
+            mat = wg; m0 = h * uint(GROWS) + 2u * blk; slot = 0u;
+        }
+        const device T16* w0 = mat + size_t(m0) * uint(D);
+        const device T16* w1 = w0 + uint(D);
+#endif
+        for (uint rc = 0u; rc < uint(M); rc += uint(RCH)) {
+            float acc0[RCH];
+            float acc1[RCH];
+            for (uint r = 0u; r < uint(RCH); ++r) {
+                acc0[r] = 0.0f;
+                acc1[r] = 0.0f;
+            }
+            for (uint col = 4u * lane; col < uint(D); col += 128u) {
+                float wt0[4], wt1[4];
+                bp_load4(w0 + col, wt0);
+                bp_load4(w1 + col, wt1);
+                for (uint r = 0u; r < uint(RCH); ++r) {
+                    const uint row = FULL_CHUNK ? (rc + r) : ((rc + r < uint(M)) ? (rc + r) : (uint(M) - 1u));
+                    float xv4[4];
+                    bp_load4(xsrc + size_t(row) * uint(D) + col, xv4);
+                    acc0[r] = metal::fma(wt0[0], xv4[0], acc0[r]);
+                    acc0[r] = metal::fma(wt0[1], xv4[1], acc0[r]);
+                    acc0[r] = metal::fma(wt0[2], xv4[2], acc0[r]);
+                    acc0[r] = metal::fma(wt0[3], xv4[3], acc0[r]);
+                    acc1[r] = metal::fma(wt1[0], xv4[0], acc1[r]);
+                    acc1[r] = metal::fma(wt1[1], xv4[1], acc1[r]);
+                    acc1[r] = metal::fma(wt1[2], xv4[2], acc1[r]);
+                    acc1[r] = metal::fma(wt1[3], xv4[3], acc1[r]);
+                }
+            }
+            for (uint r = 0u; r < uint(RCH); ++r) {
+                const float t0 = simd_sum(acc0[r]);
+                const float t1 = simd_sum(acc1[r]);
+                if (lane == 0u && (FULL_CHUNK || (rc + r) < uint(M))) {
+                    const uint row = rc + r;
+                    const T16 y0 = static_cast<T16>(t0);
+                    const T16 y1 = static_cast<T16>(t1);
+                    if (kind == 3u) {
+                        const size_t gbase = size_t(row) * uint(GN) + m0;
+                        gate_out[gbase] = y0;
+                        gate_out[gbase + 1u] = y1;
+                    } else {
+                        const uint stride = (kind == 0u) ? OQ : OK;
+                        outs[row * stride + slot] = static_cast<float>(y0);
+                        outs[row * stride + slot + 1u] = static_cast<float>(y1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Sink row (query units, sg == NSG - 1) and dynamic conv taps (global K/V units, sg < TAPS).
+    const bool do_sink = (kind == 0u && sg == NSG - 1u);
+    const bool do_tap = ((kind == 1u || kind == 2u) && TAPS > 0 && sg < uint(TAPS));
+    if (do_sink || do_tap) {
+        const device T16* bm = do_sink
+            ? (wsink + size_t(h) * uint(D))
+            : ((kind == 1u ? wkt : wvt) + size_t(h * uint(TAPS) + sg) * uint(D));
+        for (uint rc = 0u; rc < uint(M); rc += uint(RCH)) {
+            float sacc[RCH];
+            for (uint r = 0u; r < uint(RCH); ++r) sacc[r] = 0.0f;
+            for (uint col = 4u * lane; col < uint(D); col += 128u) {
+                float wt[4];
+                bp_load4(bm + col, wt);
+                for (uint r = 0u; r < uint(RCH); ++r) {
+                    const uint row = FULL_CHUNK ? (rc + r) : ((rc + r < uint(M)) ? (rc + r) : (uint(M) - 1u));
+                    float xv4[4];
+                    bp_load4(xsrc + size_t(row) * uint(D) + col, xv4);
+                    sacc[r] = metal::fma(wt[0], xv4[0], sacc[r]);
+                    sacc[r] = metal::fma(wt[1], xv4[1], sacc[r]);
+                    sacc[r] = metal::fma(wt[2], xv4[2], sacc[r]);
+                    sacc[r] = metal::fma(wt[3], xv4[3], sacc[r]);
+                }
+            }
+            for (uint r = 0u; r < uint(RCH); ++r) {
+                const float tot = simd_sum(sacc[r]);
+                if (lane == 0u && (FULL_CHUNK || (rc + r) < uint(M))) {
+                    const float y = static_cast<float>(static_cast<T16>(tot));
+                    if (do_sink) {
+                        outs[(rc + r) * OQ + uint(HD + RD)] = y;
+                    } else {
+                        outs[(rc + r) * OK + uint(HD) + sg] = y;
+                    }
+                }
+            }
+        }
+    }
+
+    if (kind == 3u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Per-batch epilogues: Q/Rel L2 clips + global tau, or K/V isolated 4-tap conv + clip/norm.
+    for (uint r = sg; r < uint(M); r += NSG) {
+        const uint b = r / uint(W);
+        const uint w = r % uint(W);
+        float tau = 1.0f;
+        if (GLOBAL) {
+            const float place = static_cast<float>(offsets[b] + int(w) + 1);
+            const float over = place / as_type<float>(uint(LOG_FLOOR));
+            const float kept = metal::isnan(over) ? over : (over > 1.0f ? over : 1.0f);
+            tau = 1.0f + as_type<float>(uint(LOG_ALPHA)) * metal::precise::log(kept);
+        }
+        if (kind == 0u) {
+            float val[DPL];
+            float part = 0.0f;
+            for (uint j = 0u; j < DPL; ++j) {
+                const uint d = lane * DPL + j;
+                val[j] = outs[r * OQ + d] * static_cast<float>(q_scale[size_t(h) * uint(HD) + d]);
+                const float sq = val[j] * val[j];
+                part = sq + part;
+            }
+            const float length = metal::precise::sqrt(simd_sum(part));
+            const float ratio = as_type<float>(uint(QK_CLIP)) / (length + as_type<float>(uint(CLIP_EPS)));
+            const float factor = (1.0f < ratio) ? 1.0f : ratio;
+            for (uint j = 0u; j < DPL; ++j) {
+                const uint d = lane * DPL + j;
+                T16 y = static_cast<T16>(val[j] * factor);
+                if (GLOBAL) y = static_cast<T16>(static_cast<float>(y) * tau);
+                q_out[(size_t(r) * uint(QH) + h) * uint(HD) + d] = y;
+            }
+            if (lane == 0u) {
+                float rv[RD];
+                float total = 0.0f;
+                for (uint j = 0u; j < uint(RD); ++j) {
+                    rv[j] = outs[r * OQ + uint(HD) + j] * static_cast<float>(r_scale[size_t(h) * uint(RD) + j]);
+                    const float sq = rv[j] * rv[j];
+                    total = sq + total;
+                }
+                const float rlen = metal::precise::sqrt(total);
+                const float rratio = as_type<float>(uint(REL_CLIP)) / (rlen + as_type<float>(uint(CLIP_EPS)));
+                const float rfactor = (1.0f < rratio) ? 1.0f : rratio;
+                for (uint j = 0u; j < uint(RD); ++j) {
+                    T16 y = static_cast<T16>(rv[j] * rfactor);
+                    if (GLOBAL) y = static_cast<T16>(static_cast<float>(y) * tau);
+                    rel_out[(size_t(r) * uint(QH) + h) * uint(RD) + j] = y;
+                }
+                sink_out[size_t(r) * uint(QH) + h] = static_cast<T16>(outs[r * OQ + uint(HD + RD)]);
+            }
+        } else {
+            const bool is_k = (kind == 1u);
+            const device float* tail = is_k ? k_tail : v_tail;
+            const device float* cw = is_k ? k_conv : v_conv;
+            const uint cw0 = CONV_CM ? 1u : uint(KN);
+            const uint cw1 = CONV_CM ? 4u : 1u;
+            device T16* conv_in = is_k ? k_conv_in : v_conv_in;
+            device T16* rows_out = is_k ? k_rows : v_rows;
+            const float divisor = as_type<float>(uint(DIVISOR));
+            float y[DPL];
+            for (uint j = 0u; j < DPL; ++j) {
+                const uint c = lane * DPL + j;
+                const uint ch = h * uint(HD) + c;
+                const float xval = outs[r * OK + c];
+                conv_in[size_t(r) * uint(KN) + ch] = static_cast<T16>(xval);
+                float hh[4];
+                for (uint t = 0u; t < 4u; ++t) {
+                    const uint idx = w + t;
+                    if (idx < 3u) {
+                        hh[t] = HAS_TAIL ? tail[(size_t(b) * 3u + idx) * uint(KN) + ch] : 0.0f;
+                    } else {
+                        hh[t] = outs[(b * uint(W) + (idx - 3u)) * OK + c];
+                    }
+                }
+                float acc = 0.0f;
+                if (TAPS > 0) {
+                    for (uint lag = 0u; lag < 4u; ++lag) {
+                        const float offset = outs[r * OK + uint(HD) + lag];
+                        const float coeff = cw[size_t(lag) * cw0 + size_t(ch) * cw1] + offset;
+                        const float prod = hh[3u - lag] * coeff;
+                        acc = acc + prod;
+                    }
+                } else {
+                    for (uint t = 0u; t < 4u; ++t) {
+                        acc += hh[t] * cw[size_t(t) * cw0 + size_t(ch) * cw1];
+                    }
+                }
+                y[j] = static_cast<float>(static_cast<T16>((xval + acc) / divisor));
+            }
+            if (is_k) {
+                float part = 0.0f;
+                for (uint j = 0u; j < DPL; ++j) {
+                    const float sq = y[j] * y[j];
+                    part = sq + part;
+                }
+                const float length = metal::precise::sqrt(simd_sum(part));
+                const float ratio = as_type<float>(uint(QK_CLIP)) / (length + as_type<float>(uint(CLIP_EPS)));
+                const float factor = (1.0f < ratio) ? 1.0f : ratio;
+                for (uint j = 0u; j < DPL; ++j) {
+                    const uint c = lane * DPL + j;
+                    rows_out[((size_t(b) * uint(KH) + h) * uint(W) + w) * uint(HD) + c] =
+                        static_cast<T16>(y[j] * factor);
+                }
+            } else if (VNORM) {
+                float acc = 0.0f;
+                for (uint j = 0u; j < DPL; ++j) acc += y[j] * y[j];
+                const float inv = metal::precise::rsqrt(
+                    simd_sum(acc) / float(HD) + as_type<float>(uint(NORM_EPS))
+                );
+                for (uint j = 0u; j < DPL; ++j) {
+                    const uint c = lane * DPL + j;
+                    rows_out[((size_t(b) * uint(KH) + h) * uint(W) + w) * uint(HD) + c] =
+                        static_cast<T16>(y[j] * inv);
+                }
+            } else {
+                for (uint j = 0u; j < DPL; ++j) {
+                    const uint c = lane * DPL + j;
+                    rows_out[((size_t(b) * uint(KH) + h) * uint(W) + w) * uint(HD) + c] =
+                        static_cast<T16>(y[j]);
+                }
+            }
+        }
+    }
+"""
+
+
+def _batch_project_header(affine: bool) -> str:
+    if affine:
+        from .affine_lane import AFFINE_LANE
+
+        return (
+            "#define AFFINE 1\n"
+            + AFFINE_LANE
+            + _BATCH_PROJECT_BASE_HEADER
+            + _BATCH_PROJECT_AFFINE_HELPERS
+        )
+    return "#define AFFINE 0\n" + _BATCH_PROJECT_BASE_HEADER
+
+
+@lru_cache(maxsize=4)
+def _batch_project_kernel(affine: bool):
+    in_names = [
+        "xq", "xk", "xv",
+        "wq", "wr", "wsink", "wg", "wk", "wv", "wkt", "wvt",
+        *(["sb"] if affine else []),
+        "q_scale", "r_scale", "k_conv", "v_conv", "k_tail", "v_tail", "offsets",
+    ]
+    return launch_limits.kernel(
+        name=f"mtplx_inkling_batch_project_{'affine' if affine else 'dense'}",
+        input_names=in_names,
+        output_names=[
+            "q_out", "rel_out", "sink_out", "gate_out",
+            "k_rows", "v_rows", "k_conv_in", "v_conv_in",
+        ],
+        header=_batch_project_header(affine),
+        source=_BATCH_PROJECT_BODY,
+        ensure_row_contiguous=True,
+    )
+
+
+def _bp_affine_eligible(m, dtype) -> bool:
+    if m.bits == 16:
+        return m.data.dtype == dtype
+    return (
+        m.bits in (4, 8)
+        and m.group in (32, 64, 128)
+        and (m.cols % m.group) == 0
+        and (m.cols % 256) == 0
+        and m.scales is not None
+        and m.biases is not None
+        and m.scales.dtype == dtype
+        and m.biases.dtype == dtype
+    )
+
+
+def batch_project(
+    layer,
+    q_in: mx.array,
+    k_in: mx.array,
+    v_in: mx.array,
+    k_tail: mx.array | None,
+    v_tail: mx.array | None,
+    offsets_b: mx.array,
+    *,
+    B: int,
+    W: int,
+    use_metal: bool | None = None,
+    allow_cpu_fallback: bool = False,
+):
+    """Single-dispatch fused Stage A2+A3+A4 for ``[B, W, D]``.
+
+    Returns ``(q_heads [B,W,QH,HD], rel [B,W,QH,RD], sink [B,W,QH], gate [B,W,GN],
+    k_rows [B,KH,W,HD], v_rows [B,KH,W,HD], k_conv_in [B,W,KN], v_conv_in [B,W,KN])``,
+    or ``None`` when unserved (CPU unless ``allow_cpu_fallback=True``, disabled env switch,
+    or non-standard dimensions).
+    """
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    if not gpu:
+        if not allow_cpu_fallback:
+            return None
+        q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
+            layer, q_in, k_in, v_in, gpu=False
+        )
+        k_lin_bxw = k_lin.reshape(B, W, -1)
+        v_lin_bxw = v_lin.reshape(B, W, -1)
+        change_k = (
+            None
+            if layer.convs[0].dynamic is None
+            else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
+        )
+        change_v = (
+            None
+            if layer.convs[1].dynamic is None
+            else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
+        )
+        k_conv = batch_short_conv(
+            k_lin_bxw, k_tail, layer.convs[0].weight, change_k, use_metal=False
+        )
+        v_conv = batch_short_conv(
+            v_lin_bxw, v_tail, layer.convs[1].weight, change_v, use_metal=False
+        )
+        q_heads, rel, k_rows, v_rows = batch_heads(
+            layer,
+            q_lin.reshape(B, W, -1),
+            r_lin.reshape(B, W, -1),
+            k_conv,
+            v_conv,
+            offsets_b,
+            use_metal=False,
+        )
+        return (
+            q_heads,
+            rel,
+            sink_lin.reshape(B, W, -1),
+            gate_lin.reshape(B, W, -1),
+            k_rows,
+            v_rows,
+            k_lin_bxw,
+            v_lin_bxw,
+        )
+
+    if not batch_fused_stage_a_enabled():
+        return None
+    dtype = q_in.dtype
+    if dtype not in _STREAM_DTYPES or k_in.dtype != dtype or v_in.dtype != dtype:
+        return None
+    M = int(B) * int(W)
+    if B < 1 or W < 1 or M > _FUSED_STAGE_A_MAX_M:
+        return None
+    if int(layer.convs[0].size) != 4 or int(layer.convs[1].size) != 4:
+        return None
+    if layer.q_scale.dtype != dtype or layer.r_scale.dtype != dtype:
+        return None
+    if layer.convs[0].weight.dtype != mx.float32 or layer.convs[1].weight.dtype != mx.float32:
+        return None
+
+    from .attn_input import joined_scales, matrix
+
+    mq, mr, mg, mk, mv = (
+        matrix(w) for w in (layer.q, layer.r, layer.gate, layer.k, layer.v)
+    )
+    D = int(mq.cols)
+    if D < 128 or (D % 128) != 0 or int(q_in.shape[-1]) != D:
+        return None
+    q_heads, head_dim = int(layer.q_scale.shape[0]), int(layer.q_scale.shape[1])
+    rel_dim = int(layer.r_scale.shape[1])
+    kv_width = int(mk.rows)
+    if head_dim > 128 or (head_dim % 32) != 0 or (kv_width % head_dim) != 0:
+        return None
+    kv_heads = kv_width // head_dim
+    if rel_dim < 2 or rel_dim > 64 or (rel_dim % 2) != 0:
+        return None
+    gate_rows = int(mg.rows)
+    grows = 0
+    for cand in (64, 32, 16):
+        if gate_rows % cand == 0:
+            grows = cand
+            break
+    if grows == 0:
+        return None
+
+    if any(
+        isinstance(w, AffineWeight) or not isinstance(w, mx.array) or w.dtype != dtype
+        for w in (layer.sink, layer.convs[0].dynamic, layer.convs[1].dynamic)
+        if w is not None
+    ):
+        return None
+    if not all(_bp_affine_eligible(m, dtype) for m in (mq, mr, mg, mk, mv)):
+        return None
+
+    global_visit = not layer.sliding
+    taps = 0
+    if layer.convs[0].dynamic is not None:
+        if layer.convs[1].dynamic is None:
+            return None
+        taps = int(layer.convs[0].dynamic.shape[0]) // kv_heads
+        if taps != 4 or int(layer.convs[1].dynamic.shape[0]) != kv_heads * taps:
+            return None
+    elif layer.convs[1].dynamic is not None:
+        return None
+
+    out_bytes = max(head_dim + rel_dim + 1, head_dim + taps) * M * 4
+    if out_bytes > 30 * 1024:
+        return None
+
+    has_tail = k_tail is not None and v_tail is not None
+    if (k_tail is None) != (v_tail is None):
+        return None
+    if has_tail and (
+        k_tail.dtype != mx.float32
+        or v_tail.dtype != mx.float32
+        or k_tail.shape != (B, 3, kv_width)
+        or v_tail.shape != (B, 3, kv_width)
+    ):
+        return None
+
+    affine = any(m.bits != 16 for m in (mq, mr, mg, mk, mv))
+    if affine:
+        rch = min(M, 8)
+        sb, (qso, rso, gso, kso, vso) = joined_scales(layer, (mq, mr, mg, mk, mv))
+        if sb is None:
+            sb = layer.sink
+    else:
+        rch = M if M <= 16 else ((M + 1) // 2)
+        sb = None
+        qso = rso = gso = kso = vso = 0
+
+    conv_cm = layer.convs[0].dynamic is None
+    k_conv = layer.convs[0].weight.T if conv_cm else layer.convs[0].weight
+    v_conv = layer.convs[1].weight.T if conv_cm else layer.convs[1].weight
+    wkt = layer.convs[0].dynamic if taps else layer.sink
+    wvt = layer.convs[1].dynamic if taps else layer.sink
+    k_tail_in = k_tail if has_tail else k_conv
+    v_tail_in = v_tail if has_tail else v_conv
+    if isinstance(offsets_b, mx.array):
+        offsets_i32 = (
+            offsets_b
+            if offsets_b.dtype == mx.int32 and offsets_b.shape == (B,)
+            else offsets_b.astype(mx.int32).reshape(B)
+        )
+    else:
+        offsets_i32 = mx.array([int(x) for x in offsets_b], dtype=mx.int32)
+
+    xq = q_in.reshape(M, D)
+    xk = xq if k_in is q_in else k_in.reshape(M, D)
+    xv = xq if v_in is q_in else (xk if v_in is k_in else v_in.reshape(M, D))
+    cfg = layer.cfg
+    groups = q_heads + 2 * kv_heads + gate_rows // grows
+    inputs = [
+        xq, xk, xv,
+        mq.data, mr.data, layer.sink, mg.data, mk.data, mv.data, wkt, wvt,
+        *([sb] if affine else []),
+        layer.q_scale, layer.r_scale, k_conv, v_conv, k_tail_in, v_tail_in, offsets_i32,
+    ]
+    template: list[tuple[str, Any]] = [
+        ("T16", dtype),
+        ("B", B),
+        ("W", W),
+        ("M", M),
+        ("RCH", rch),
+        ("FULL_CHUNK", (M % rch) == 0),
+        ("GLOBAL", global_visit),
+        ("D", D),
+        ("QH", q_heads),
+        ("HD", head_dim),
+        ("RD", rel_dim),
+        ("KH", kv_heads),
+        ("KN", kv_width),
+        ("GN", gate_rows),
+        ("GROWS", grows),
+        ("TAPS", taps),
+        ("HAS_TAIL", has_tail),
+        ("CONV_CM", conv_cm),
+        ("VNORM", bool(cfg["use_value_norm_no_gamma"])),
+        ("QK_CLIP", _f32_bits(cfg["qk_l2_clip_threshold"])),
+        ("REL_CLIP", _f32_bits(cfg["rel_l2_clip_threshold"])),
+        ("CLIP_EPS", _f32_bits(1e-6)),
+        ("NORM_EPS", _f32_bits(layer.eps)),
+        ("DIVISOR", _conv_divisor_bits(4, taps > 0)),
+        ("LOG_FLOOR", _f32_bits(float(cfg["log_scaling_n_floor"]))),
+        ("LOG_ALPHA", _f32_bits(cfg["log_scaling_alpha"])),
+    ]
+    if affine:
+        template.extend([
+            ("QB", mq.bits), ("QG", mq.group),
+            ("RB", mr.bits), ("RG", mr.group),
+            ("GB", mg.bits), ("GG", mg.group),
+            ("KB", mk.bits), ("KG", mk.group),
+            ("VB", mv.bits), ("VG", mv.group),
+            ("QSO", qso), ("RSO", rso), ("GSO", gso), ("KSO", kso), ("VSO", vso),
+        ])
+    return tuple(
+        _batch_project_kernel(affine)(
+            inputs=inputs,
+            template=template,
+            grid=(groups * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[
+                (B, W, q_heads, head_dim),
+                (B, W, q_heads, rel_dim),
+                (B, W, q_heads),
+                (B, W, gate_rows),
+                (B, kv_heads, W, head_dim),
+                (B, kv_heads, W, head_dim),
+                (B, W, kv_width),
+                (B, W, kv_width),
+            ],
+            output_dtypes=[dtype] * 8,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6d. Compiled Metal Single-Dispatch Fused Stage C (Out Proj + Attn Conv + Add)
+# ---------------------------------------------------------------------------
+
+_BATCH_ATTN_OUTPUT_BODY = """
+    // Single-dispatch fused Stage C across [B, W, K] -> (partial [B, W, N] f32, taps [B, W, N] T):
+    // 4 simdgroups (128 threads) per TG, 2 output rows per simdgroup (288 TGs for N=2304),
+    // whole-batch chunking B_CHUNK with RCH = B_CHUNK * W <= 16 (single pass over wo for
+    // B=1..4, W=4), 0 TG mem, 0 barriers, and per-batch isolated 4-tap attn_sconv + residual add.
+    const uint group = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint first = group * 8u + sg * 2u;
+    if (first >= uint(N)) return;
+    const bool has_second = (first + 1u) < uint(N);
+
+    const device T* w0_ptr = wo + size_t(first) * uint(K);
+    const device T* w1_ptr = has_second ? (w0_ptr + uint(K)) : w0_ptr;
+
+    constexpr uint RCH = uint(B_CHUNK * W);
+    constexpr uint M = uint(B * W);
+    const float divisor = as_type<float>(uint(DIVISOR));
+    const uint cw0 = CONV_CM ? 1u : uint(N);
+    const uint cw1 = CONV_CM ? 4u : 1u;
+
+    float cw_a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float cw_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (lane == 0u) {
+        for (uint t = 0u; t < 4u; ++t) {
+            cw_a[t] = cw[size_t(t) * cw0 + size_t(first) * cw1];
+            cw_b[t] = has_second ? cw[size_t(t) * cw0 + size_t(first + 1u) * cw1] : 0.0f;
+        }
+    }
+
+    for (uint b0 = 0u; b0 < uint(B); b0 += uint(B_CHUNK)) {
+        const uint r0 = b0 * uint(W);
+        float sum0[RCH];
+        float sum1[RCH];
+        for (uint r = 0u; r < RCH; ++r) {
+            sum0[r] = 0.0f;
+            sum1[r] = 0.0f;
+        }
+        for (uint col = 4u * lane; col < uint(K); col += 128u) {
+            float wt0[4];
+            float wt1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            bsl_load4(w0_ptr + col, wt0);
+            if (has_second) {
+                bsl_load4(w1_ptr + col, wt1);
+            }
+            for (uint r = 0u; r < RCH; ++r) {
+                const uint row = FULL_B ? (r0 + r) : ((r0 + r < M) ? (r0 + r) : (M - 1u));
+                float xv[4];
+                bsl_load4(hg + size_t(row) * uint(K) + col, xv);
+                sum0[r] = metal::fma(wt0[0], xv[0], sum0[r]);
+                sum0[r] = metal::fma(wt0[1], xv[1], sum0[r]);
+                sum0[r] = metal::fma(wt0[2], xv[2], sum0[r]);
+                sum0[r] = metal::fma(wt0[3], xv[3], sum0[r]);
+                if (has_second) {
+                    sum1[r] = metal::fma(wt1[0], xv[0], sum1[r]);
+                    sum1[r] = metal::fma(wt1[1], xv[1], sum1[r]);
+                    sum1[r] = metal::fma(wt1[2], xv[2], sum1[r]);
+                    sum1[r] = metal::fma(wt1[3], xv[3], sum1[r]);
+                }
+            }
+        }
+        for (uint r = 0u; r < RCH; ++r) {
+            sum0[r] = simd_sum(sum0[r]);
+            sum1[r] = has_second ? simd_sum(sum1[r]) : 0.0f;
+        }
+        if (lane == 0u) {
+            for (uint bo = 0u; bo < uint(B_CHUNK); ++bo) {
+                const uint b = b0 + bo;
+                if (!FULL_B && b >= uint(B)) break;
+                float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+                if (HAS_TAIL) {
+                    const size_t tb = size_t(b) * 3u * uint(N) + first;
+                    h0 = tail[tb];
+                    h1 = tail[tb + uint(N)];
+                    h2 = tail[tb + 2u * uint(N)];
+                }
+                for (uint w = 0u; w < uint(W); ++w) {
+                    const uint r = bo * uint(W) + w;
+                    const T attn_t = static_cast<T>(sum0[r]);
+                    const float xval = static_cast<float>(attn_t);
+                    const size_t idx = (size_t(b) * uint(W) + w) * uint(N) + first;
+                    taps[idx] = attn_t;
+                    float cacc = 0.0f;
+                    cacc += h0 * cw_a[0];
+                    cacc += h1 * cw_a[1];
+                    cacc += h2 * cw_a[2];
+                    cacc += xval * cw_a[3];
+                    const float conv = static_cast<float>(static_cast<T>((xval + cacc) / divisor));
+                    partial[idx] = BOUNDARY ? conv : (conv + static_cast<float>(x[idx]));
+                    h0 = h1; h1 = h2; h2 = xval;
+                }
+                if (has_second) {
+                    const uint c1 = first + 1u;
+                    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+                    if (HAS_TAIL) {
+                        const size_t tb = size_t(b) * 3u * uint(N) + c1;
+                        g0 = tail[tb];
+                        g1 = tail[tb + uint(N)];
+                        g2 = tail[tb + 2u * uint(N)];
+                    }
+                    for (uint w = 0u; w < uint(W); ++w) {
+                        const uint r = bo * uint(W) + w;
+                        const T attn_t = static_cast<T>(sum1[r]);
+                        const float xval = static_cast<float>(attn_t);
+                        const size_t idx = (size_t(b) * uint(W) + w) * uint(N) + c1;
+                        taps[idx] = attn_t;
+                        float cacc = 0.0f;
+                        cacc += g0 * cw_b[0];
+                        cacc += g1 * cw_b[1];
+                        cacc += g2 * cw_b[2];
+                        cacc += xval * cw_b[3];
+                        const float conv = static_cast<float>(static_cast<T>((xval + cacc) / divisor));
+                        partial[idx] = BOUNDARY ? conv : (conv + static_cast<float>(x[idx]));
+                        g0 = g1; g1 = g2; g2 = xval;
+                    }
+                }
+            }
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _batch_attn_output_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_batch_attn_output",
+        input_names=["hg", "wo", "cw", "tail", "x"],
+        output_names=["partial", "taps"],
+        header=_BATCH_SKINNY_LINEAR_HEADER,
+        source=_BATCH_ATTN_OUTPUT_BODY,
+        ensure_row_contiguous=True,
+    )
+
+
+def batch_attn_output(
+    hg: mx.array,
+    out_weight,
+    conv_weight: mx.array,
+    tail: mx.array | None,
+    x: mx.array,
+    *,
+    boundary: bool,
+    use_metal: bool | None = None,
+    allow_cpu_fallback: bool = False,
+) -> tuple[mx.array, mx.array] | None:
+    """Single-dispatch fused Stage C: ``hg @ wo.T`` + per-batch ``attn_sconv`` + residual add.
+
+    Returns ``(partial [B, W, N] float32, attn_taps [B, W, N] T)`` or ``None`` if unserved.
+    """
+    B, W, K = int(hg.shape[0]), int(hg.shape[1]), int(hg.shape[2])
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    if not gpu:
+        if not allow_cpu_fallback:
+            return None
+        attn_taps = stock_linear(hg, out_weight)
+        partial = batch_short_conv(
+            attn_taps,
+            tail,
+            conv_weight,
+            None,
+            add=None if boundary else x,
+            out_dtype=mx.float32,
+            use_metal=False,
+        )
+        return partial, attn_taps
+
+    if not batch_fused_stage_c_enabled():
+        return None
+    if isinstance(out_weight, AffineWeight) or not isinstance(out_weight, mx.array) or out_weight.ndim != 2:
+        return None
+    dtype = hg.dtype
+    if dtype not in _STREAM_DTYPES or out_weight.dtype != dtype or x.dtype != dtype:
+        return None
+    N = int(out_weight.shape[0])
+    if (
+        int(out_weight.shape[1]) != K
+        or K < 128
+        or (K % 128) != 0
+        or N < 8
+        or B < 1
+        or not (1 <= W <= 16)
+        or conv_weight.dtype != mx.float32
+        or conv_weight.shape != (4, N)
+        or x.shape != (B, W, N)
+    ):
+        return None
+    has_tail = tail is not None
+    if has_tail and (tail.dtype != mx.float32 or tail.shape != (B, 3, N)):
+        return None
+
+    max_bc = max(1, 16 // W)
+    n_passes = -(-B // max_bc)
+    b_chunk = -(-B // n_passes)
+    groups = -(-N // 8)
+    cw_cm = conv_weight.T
+    tail_in = tail if has_tail else _dummy_f32_3d()
+    partial, taps = _batch_attn_output_kernel()(
+        inputs=[hg.reshape(B * W, K), out_weight, cw_cm, tail_in, x.reshape(B * W, N)],
+        template=[
+            ("T", dtype),
+            ("B", B),
+            ("W", W),
+            ("N", N),
+            ("K", K),
+            ("B_CHUNK", b_chunk),
+            ("FULL_B", (B % b_chunk) == 0),
+            ("HAS_TAIL", has_tail),
+            ("BOUNDARY", bool(boundary)),
+            ("CONV_CM", True),
+            ("DIVISOR", _conv_divisor_bits(4, False)),
+        ],
+        grid=(groups * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(B, W, N), (B, W, N)],
+        output_dtypes=[mx.float32, dtype],
+    )
+    return partial, taps
+
+
+# ---------------------------------------------------------------------------
 # 7. Batched Fast-Verify Forward & Deferred Commit Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2329,6 +3448,7 @@ def _batch_experts_and_conv(
                     fp4=fp4,
                     top_k=block.count,
                     dtype=stream_dtype,
+                    use_metal=gpu,
                 )
             except (launch_limits.GroupRefused, RuntimeError):
                 pass
@@ -2770,34 +3890,49 @@ def _batch_verify_flat_forward(
         # Stage A: Pre-attention depth read + controllers + input norms (flattened [1, M, D]).
         q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)
 
-        # Stage A2: Joined 64-row NAX attention projections (flattened [1, M, D]).
-        q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
-            layer, q_in, k_in, v_in, gpu=gpu
+        # Stage A2+A3+A4: Single-dispatch fused Q/Rel/sink/gate/K/V + K/V short conv + heads
+        # (cuts 216 launches/step across 48 visits vs unfused projections + 2x sconv + heads).
+        proj_fused = batch_project(
+            layer, q_in, k_in, v_in, conv0, conv1, off_arr, B=B, W=W, use_metal=gpu
         )
+        if proj_fused is not None:
+            (
+                q_heads_bxw,
+                rel_bxw,
+                sink_bxw,
+                gate_bxw,
+                k_rows,
+                v_rows,
+                k_lin_bxw,
+                v_lin_bxw,
+            ) = proj_fused
+        else:
+            q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
+                layer, q_in, k_in, v_in, gpu=gpu
+            )
+            k_lin_bxw = k_lin.reshape(B, W, -1)
+            v_lin_bxw = v_lin.reshape(B, W, -1)
+            change_k = None if layer.convs[0].dynamic is None else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
+            change_v = None if layer.convs[1].dynamic is None else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
 
-        k_lin_bxw = k_lin.reshape(B, W, -1)
-        v_lin_bxw = v_lin.reshape(B, W, -1)
-        change_k = None if layer.convs[0].dynamic is None else stock_linear(k_in, layer.convs[0].dynamic).reshape(B, W, -1)
-        change_v = None if layer.convs[1].dynamic is None else stock_linear(v_in, layer.convs[1].dynamic).reshape(B, W, -1)
+            k_conv = batch_short_conv(
+                k_lin_bxw, conv0, layer.convs[0].weight, change_k, use_metal=gpu
+            )
+            v_conv = batch_short_conv(
+                v_lin_bxw, conv1, layer.convs[1].weight, change_v, use_metal=gpu
+            )
 
-        # Stage A3: Batched short convolutions for K and V (in-place read of conv0, conv1).
-        k_conv = batch_short_conv(
-            k_lin_bxw, conv0, layer.convs[0].weight, change_k, use_metal=gpu
-        )
-        v_conv = batch_short_conv(
-            v_lin_bxw, conv1, layer.convs[1].weight, change_v, use_metal=gpu
-        )
-
-        # Stage A4: Fused head clips + value norm + per-batch global tau -> direct KV layout.
-        q_heads_bxw, rel_bxw, k_rows, v_rows = batch_heads(
-            layer,
-            q_lin.reshape(B, W, -1),
-            r_lin.reshape(B, W, -1),
-            k_conv,
-            v_conv,
-            off_arr,
-            use_metal=gpu,
-        )
+            q_heads_bxw, rel_bxw, k_rows, v_rows = batch_heads(
+                layer,
+                q_lin.reshape(B, W, -1),
+                r_lin.reshape(B, W, -1),
+                k_conv,
+                v_conv,
+                off_arr,
+                use_metal=gpu,
+            )
+            sink_bxw = sink_lin.reshape(B, W, -1)
+            gate_bxw = gate_lin.reshape(B, W, -1)
 
         # Stage B1: Relative profile projection (reuses NAX profile kernel on M5 when eligible).
         if gpu and rel_bxw.dtype == mx.bfloat16:
@@ -2819,8 +3954,8 @@ def _batch_verify_flat_forward(
             k_rows,
             v_rows,
             prof_bxw,
-            sink_lin.reshape(B, W, -1),
-            gate_lin.reshape(B, W, -1),
+            sink_bxw,
+            gate_bxw,
             hs_arr,
             hc_arr,
             window=window_size if layer.sliding else 0,
@@ -2828,19 +3963,32 @@ def _batch_verify_flat_forward(
             use_metal=gpu,
         )
 
-        # Stage C: Output projection + attention short conv + residual.
-        attn_bxw = batch_skinny_linear(
-            hg_bxw.reshape(1, M, -1), layer.out, use_metal=gpu
-        ).reshape(B, W, D)
-        residual_bxw = batch_short_conv(
-            attn_bxw,
-            conv2,
+        # Stage C: Single-dispatch fused output projection + attention short conv + residual
+        # (cuts 48 launches/step across 48 visits and eliminates [B, W, D] intermediate DRAM round-trip).
+        stage_c = batch_attn_output(
+            hg_bxw,
+            layer.out,
             layer.convs[2].weight,
-            None,
-            add=None if layer.boundary else x_bxw,
-            out_dtype=mx.float32,
+            conv2,
+            x_bxw,
+            boundary=bool(layer.boundary),
             use_metal=gpu,
         )
+        if stage_c is not None:
+            residual_bxw, attn_bxw = stage_c
+        else:
+            attn_bxw = batch_skinny_linear(
+                hg_bxw.reshape(1, M, -1), layer.out, use_metal=gpu
+            ).reshape(B, W, D)
+            residual_bxw = batch_short_conv(
+                attn_bxw,
+                conv2,
+                layer.convs[2].weight,
+                None,
+                add=None if layer.boundary else x_bxw,
+                out_dtype=mx.float32,
+                use_metal=gpu,
+            )
         if layer.boundary:
             closed_flat.append(x_flat)
 
@@ -2992,6 +4140,56 @@ def batch_verify_step(
     return unflatten_batch_verify_outputs(
         flat_outputs, n_captures, n_visits, B, W, conv_keep
     )
+
+
+def pregrow_fast_batch_kv(
+    batch_cache: list[Any] | None,
+    grow_tokens: int,
+    *,
+    bank_step: int = 512,
+) -> int:
+    """Pre-grow any global ``BatchKVCache`` banks that lack room for ``grow_tokens``.
+
+    Called AFTER memory headroom is approved by ``_prepare_decode_round_memory`` and BEFORE
+    ``batch_verify_step`` so ``ReplaySite("inkling.batch_verify")`` warms and compiles a
+    single steady-state program instead of recompiling when global KV banks grow mid-decode.
+    Uses the exact rounding step priced by ``estimate_batch_kv_growth_bytes`` and kicks off
+    an asynchronous GPU evaluation (``mx.async_eval``) with zero host syncs.
+    """
+    if not batch_cache:
+        return 0
+    step_tokens = max(1, int(grow_tokens))
+    default_step = max(1, int(bank_step))
+    grown_count = 0
+    grown_arrays: list[mx.array] = []
+    for entry in batch_cache:
+        if not isinstance(entry, BatchKVCache):
+            continue
+        keys = getattr(entry, "keys", None)
+        values = getattr(entry, "values", None)
+        if keys is None or values is None:
+            continue
+        cap = int(keys.shape[2])
+        if hasattr(entry, "_mtplx_bank_end"):
+            be = entry._mtplx_bank_end
+            cur_end = max(be) if be else 0
+            step = default_step
+        else:
+            cur_end = int(getattr(entry, "_idx", 0) or 0)
+            step = max(1, int(getattr(entry, "step", 256) or 256))
+        need = cur_end + step_tokens
+        if need <= cap:
+            continue
+        new_cap = -(-need // step) * step
+        pad_shape = (int(keys.shape[0]), int(keys.shape[1]), new_cap - cap, int(keys.shape[3]))
+        entry.keys = mx.concatenate([keys, mx.zeros(pad_shape, keys.dtype)], axis=2)
+        entry.values = mx.concatenate([values, mx.zeros(pad_shape, values.dtype)], axis=2)
+        grown_arrays.append(entry.keys)
+        grown_arrays.append(entry.values)
+        grown_count += 1
+    if grown_arrays and _metal_gpu_active() and _batch_commit_async_enabled():
+        mx.async_eval(*grown_arrays)
+    return grown_count
 
 
 def _commit_fast_batch_kv_step(
@@ -3638,11 +4836,242 @@ template [[host_name("bskinny_linear_bf16_m19")]] kernel void mtplx_inkling_batc
 """,
     ))
 
+    # 4c. mtplx_inkling_batch_expert_combine_conv_rows (NVFP4 & MXFP8)
+    shaders.append((
+        "mtplx_inkling_batch_expert_combine_conv_rows_nvfp4",
+        preamble + "#define FP4 1\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_expert_combine_conv_rows_nvfp4_impl(
+    const device float* raw [[buffer(0)]],
+    const device float* mid_outer [[buffer(1)]],
+    const device float* expert_outer [[buffer(2)]],
+    const device uint* experts [[buffer(3)]],
+    const device float* prob [[buffer(4)]],
+    const device float* conv_w [[buffer(5)]], const constant int64_t* conv_w_strides [[buffer(6)]],
+    const device float* tail [[buffer(7)]], const constant int64_t* tail_strides [[buffer(8)]],
+    const device float* partial [[buffer(9)]], const constant int64_t* partial_strides [[buffer(10)]],
+    device T* out [[buffer(11)]],
+    device float* taps [[buffer(12)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY}
+}}
+template [[host_name("bexp_combine_rows_nvfp4")]] kernel void mtplx_inkling_batch_expert_combine_conv_rows_nvfp4_impl<bfloat16_t, 4, 4, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device float*, const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, device bfloat16_t*, device float*, uint3, uint3);
+""",
+    ))
+
+    shaders.append((
+        "mtplx_inkling_batch_expert_combine_conv_rows_mxfp8",
+        preamble + "#define FP4 0\n" + f"""
+template <typename T, int B, int W, int H, int K, bool HAS_PREV, uint DIVISOR>
+kernel void mtplx_inkling_batch_expert_combine_conv_rows_mxfp8_impl(
+    const device float* raw [[buffer(0)]],
+    const device uint* experts [[buffer(1)]],
+    const device float* prob [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]], const constant int64_t* conv_w_strides [[buffer(4)]],
+    const device float* tail [[buffer(5)]], const constant int64_t* tail_strides [[buffer(6)]],
+    const device float* partial [[buffer(7)]], const constant int64_t* partial_strides [[buffer(8)]],
+    device T* out [[buffer(9)]],
+    device float* taps [[buffer(10)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]])
+{{
+{_BATCH_EXPERT_COMBINE_CONV_ROWS_BODY}
+}}
+template [[host_name("bexp_combine_rows_mxfp8")]] kernel void mtplx_inkling_batch_expert_combine_conv_rows_mxfp8_impl<half, 4, 4, 2304, 8, true, 0x400f34d6u>(
+    const device float*, const device uint*, const device float*,
+    const device float*, const constant int64_t*, const device float*, const constant int64_t*,
+    const device float*, const constant int64_t*, device half*, device float*, uint3, uint3);
+""",
+    ))
+
+    # 8. mtplx_inkling_batch_project_dense
+    shaders.append((
+        "mtplx_inkling_batch_project_dense",
+        preamble + _batch_project_header(False) + f"""
+template <typename T16, int B, int W, int M, int RCH, bool FULL_CHUNK, bool GLOBAL,
+          int D, int QH, int HD, int RD, int KH, int KN, int GN, int GROWS, int TAPS,
+          bool HAS_TAIL, bool CONV_CM, bool VNORM,
+          uint QK_CLIP, uint REL_CLIP, uint CLIP_EPS, uint NORM_EPS, uint DIVISOR,
+          uint LOG_FLOOR, uint LOG_ALPHA>
+kernel void mtplx_inkling_batch_project_dense_impl(
+    const device T16* xq [[buffer(0)]],
+    const device T16* xk [[buffer(1)]],
+    const device T16* xv [[buffer(2)]],
+    const device T16* wq [[buffer(3)]],
+    const device T16* wr [[buffer(4)]],
+    const device T16* wsink [[buffer(5)]],
+    const device T16* wg [[buffer(6)]],
+    const device T16* wk [[buffer(7)]],
+    const device T16* wv [[buffer(8)]],
+    const device T16* wkt [[buffer(9)]],
+    const device T16* wvt [[buffer(10)]],
+    const device T16* q_scale [[buffer(11)]],
+    const device T16* r_scale [[buffer(12)]],
+    const device float* k_conv [[buffer(13)]],
+    const device float* v_conv [[buffer(14)]],
+    const device float* k_tail [[buffer(15)]],
+    const device float* v_tail [[buffer(16)]],
+    const device int* offsets [[buffer(17)]],
+    device T16* q_out [[buffer(18)]],
+    device T16* rel_out [[buffer(19)]],
+    device T16* sink_out [[buffer(20)]],
+    device T16* gate_out [[buffer(21)]],
+    device T16* k_rows [[buffer(22)]],
+    device T16* v_rows [[buffer(23)]],
+    device T16* k_conv_in [[buffer(24)]],
+    device T16* v_conv_in [[buffer(25)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_PROJECT_BODY}
+}}
+template [[host_name("bproj_dense_bf16_global_m16")]] kernel void mtplx_inkling_batch_project_dense_impl<
+    bfloat16_t, 4, 4, 16, 16, true, true, 2304, 24, 128, 16, 8, 1024, 3072, 64, 4, true, false, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x40400000u, 0x44800000u, 0x3e19999au>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    uint3, uint, uint);
+template [[host_name("bproj_dense_fp16_slide_m18_nonfull")]] kernel void mtplx_inkling_batch_project_dense_impl<
+    half, 3, 6, 18, 10, false, false, 2304, 24, 128, 16, 8, 1024, 3072, 64, 0, true, true, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x400f34d6u, 0x44800000u, 0x3e19999au>(
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*, const device half*,
+    const device half*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    device half*, device half*, device half*, device half*,
+    device half*, device half*, device half*, device half*,
+    uint3, uint, uint);
+""",
+    ))
+
+    # 9. mtplx_inkling_batch_project_affine
+    shaders.append((
+        "mtplx_inkling_batch_project_affine",
+        preamble + _batch_project_header(True) + f"""
+template <typename T16, int B, int W, int M, int RCH, bool FULL_CHUNK, bool GLOBAL,
+          int D, int QH, int HD, int RD, int KH, int KN, int GN, int GROWS, int TAPS,
+          bool HAS_TAIL, bool CONV_CM, bool VNORM,
+          uint QK_CLIP, uint REL_CLIP, uint CLIP_EPS, uint NORM_EPS, uint DIVISOR,
+          uint LOG_FLOOR, uint LOG_ALPHA,
+          int QB, int QG, int RB, int RG, int GB, int GG, int KB, int KG, int VB, int VG,
+          int QSO, int RSO, int GSO, int KSO, int VSO>
+kernel void mtplx_inkling_batch_project_affine_impl(
+    const device T16* xq [[buffer(0)]],
+    const device T16* xk [[buffer(1)]],
+    const device T16* xv [[buffer(2)]],
+    const device uint32_t* wq [[buffer(3)]],
+    const device uint32_t* wr [[buffer(4)]],
+    const device T16* wsink [[buffer(5)]],
+    const device uint32_t* wg [[buffer(6)]],
+    const device uint32_t* wk [[buffer(7)]],
+    const device uint32_t* wv [[buffer(8)]],
+    const device T16* wkt [[buffer(9)]],
+    const device T16* wvt [[buffer(10)]],
+    const device T16* sb [[buffer(11)]],
+    const device T16* q_scale [[buffer(12)]],
+    const device T16* r_scale [[buffer(13)]],
+    const device float* k_conv [[buffer(14)]],
+    const device float* v_conv [[buffer(15)]],
+    const device float* k_tail [[buffer(16)]],
+    const device float* v_tail [[buffer(17)]],
+    const device int* offsets [[buffer(18)]],
+    device T16* q_out [[buffer(19)]],
+    device T16* rel_out [[buffer(20)]],
+    device T16* sink_out [[buffer(21)]],
+    device T16* gate_out [[buffer(22)]],
+    device T16* k_rows [[buffer(23)]],
+    device T16* v_rows [[buffer(24)]],
+    device T16* k_conv_in [[buffer(25)]],
+    device T16* v_conv_in [[buffer(26)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_PROJECT_BODY}
+}}
+template [[host_name("bproj_affine4_bf16_global_m16")]] kernel void mtplx_inkling_batch_project_affine_impl<
+    bfloat16_t, 4, 4, 16, 8, true, true, 2304, 24, 128, 16, 8, 1024, 3072, 64, 4, true, false, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x40400000u, 0x44800000u, 0x3e19999au,
+    4, 64, 4, 64, 4, 64, 4, 64, 4, 64, 0, 221184, 248832, 470016, 543744>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device uint32_t*, const device uint32_t*, const device bfloat16_t*,
+    const device uint32_t*, const device uint32_t*, const device uint32_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device bfloat16_t*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    device bfloat16_t*, device bfloat16_t*, device bfloat16_t*, device bfloat16_t*,
+    uint3, uint, uint);
+template [[host_name("bproj_affine8_fp16_slide_m16")]] kernel void mtplx_inkling_batch_project_affine_impl<
+    half, 4, 4, 16, 8, true, false, 2304, 24, 128, 16, 8, 1024, 3072, 64, 0, true, true, true,
+    0x41a00000u, 0x41000000u, 0x358637bdu, 0x358637bdu, 0x400f34d6u, 0x44800000u, 0x3e19999au,
+    8, 64, 8, 64, 8, 64, 8, 64, 8, 64, 0, 221184, 248832, 470016, 543744>(
+    const device half*, const device half*, const device half*,
+    const device uint32_t*, const device uint32_t*, const device half*,
+    const device uint32_t*, const device uint32_t*, const device uint32_t*,
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*, const device float*, const device float*,
+    const device float*, const device float*, const device int*,
+    device half*, device half*, device half*, device half*,
+    device half*, device half*, device half*, device half*,
+    uint3, uint, uint);
+""",
+    ))
+
+    # 10. mtplx_inkling_batch_attn_output
+    shaders.append((
+        "mtplx_inkling_batch_attn_output",
+        preamble + _BATCH_SKINNY_LINEAR_HEADER + f"""
+template <typename T, int B, int W, int N, int K, int B_CHUNK, bool FULL_B,
+          bool HAS_TAIL, bool BOUNDARY, bool CONV_CM, uint DIVISOR>
+kernel void mtplx_inkling_batch_attn_output_impl(
+    const device T* hg [[buffer(0)]],
+    const device T* wo [[buffer(1)]],
+    const device float* cw [[buffer(2)]],
+    const device float* tail [[buffer(3)]],
+    const device T* x [[buffer(4)]],
+    device float* partial [[buffer(5)]],
+    device T* taps [[buffer(6)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_ATTN_OUTPUT_BODY}
+}}
+template [[host_name("battn_out_bf16_b4w4")]] kernel void mtplx_inkling_batch_attn_output_impl<
+    bfloat16_t, 4, 4, 2304, 3072, 4, true, true, false, true, 0x400f34d6u>(
+    const device bfloat16_t*, const device bfloat16_t*, const device float*,
+    const device float*, const device bfloat16_t*, device float*, device bfloat16_t*,
+    uint3, uint, uint);
+template [[host_name("battn_out_fp16_b5w4_bnd")]] kernel void mtplx_inkling_batch_attn_output_impl<
+    half, 5, 4, 2304, 3072, 3, false, false, true, true, 0x400f34d6u>(
+    const device half*, const device half*, const device float*,
+    const device float*, const device half*, device float*, device half*,
+    uint3, uint, uint);
+""",
+    ))
+
     return shaders
 
 
 __all__ = [
     "BATCH_FAST_VERIFY_ENV",
+    "BATCH_FUSED_STAGE_A_ENV",
+    "BATCH_FUSED_STAGE_C_ENV",
     "BATCH_NATIVE_REPLAY_ENV",
     "BATCH_SKINNY_LINEAR_ENV",
     "BATCH_VERIFY_SITE_NAME",
@@ -3650,14 +5079,18 @@ __all__ = [
     "BatchVerifyPrepared",
     "MAX_FAST_BATCH_ROWS",
     "all_metal_shaders",
+    "batch_attn_output",
     "batch_commit_step",
     "batch_expert_combine_conv",
     "batch_fast_verify_enabled",
     "batch_fast_verify_forced",
+    "batch_fused_stage_a_enabled",
+    "batch_fused_stage_c_enabled",
     "batch_heads",
     "batch_markov_fold_q8_add",
     "batch_markov_rnn_step",
     "batch_native_replay_enabled",
+    "batch_project",
     "batch_rel_attend",
     "batch_rollback_conv",
     "batch_rollback_conv_pair",
@@ -3668,6 +5101,7 @@ __all__ = [
     "batch_verify_site",
     "batch_verify_step",
     "flatten_batch_verify_outputs",
+    "pregrow_fast_batch_kv",
     "prepare_batch_verify_inputs",
     "unflatten_batch_verify_outputs",
 ]
