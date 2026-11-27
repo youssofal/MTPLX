@@ -205,6 +205,102 @@ CONTROLLER_FG_MIX_NAX = """
 """
 
 
+CONTROLLER_FG_MIX_NAX_3 = """
+    // Batched 1-launch M5 NAX forget/gain matmul + precise::tanh mix for all 3 attention controllers.
+    // Interleaves controller index along grid.x (ctrl = block_x % 3, col_tile = block_x / 3) so
+    // all 3 controllers at (row0, col0) run concurrently and share x hot in L2/SLC on window visits (NS == 1).
+    enum : int { BM_NAX = 64, BN_NAX = 64, RANK_NAX = 64, STEP_K = 16 };
+    const int rows = int(s0_shape[0]);
+    const int row0 = int(threadgroup_position_in_grid.y) * BM_NAX;
+    const uint block_x = threadgroup_position_in_grid.x;
+    const uint ctrl = block_x % 3u;
+    const int col0 = int(block_x / 3u) * BN_NAX;
+    const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    const int own_row = row0 + 32 * int(sg >> 1);
+    const int own_col = col0 + 32 * int(sg & 1);
+    const int live_rows = min(32, rows - own_row);
+    if (live_rows <= 0)
+        return;
+
+    const auto st_ptr = ctrl == 0u ? s0 : (ctrl == 1u ? s1 : s2);
+    const auto fw_ptr = ctrl == 0u ? fw0 : (ctrl == 1u ? fw1 : fw2);
+    const auto gw_ptr = ctrl == 0u ? gw0 : (ctrl == 1u ? gw1 : gw2);
+    device float* h_ptr = ctrl == 0u ? h0 : (ctrl == 1u ? h1 : h2);
+    const uint src = NS == 1 ? 0u : ctrl;
+
+    using AccTile = NAXTile<float, 2, 2>;
+    using InTile = NAXTile<MT, 2, 1>;
+    constexpr metal::bool_constant<false> as_stored{};
+    constexpr metal::bool_constant<true> transposed{};
+
+    AccTile f_acc;
+    AccTile g_acc;
+    f_acc.clear();
+    g_acc.clear();
+
+    const auto st_base = st_ptr + size_t(own_row) * RANK_NAX;
+    const auto fw_base = fw_ptr + size_t(own_col) * RANK_NAX;
+    const auto gw_base = gw_ptr + size_t(own_col) * RANK_NAX;
+
+    if (live_rows == 32) {
+        STEEL_PRAGMA_UNROLL
+        for (int k0 = 0; k0 < RANK_NAX; k0 += STEP_K) {
+            InTile st;
+            st.load(st_base + k0, RANK_NAX);
+            InTile wt;
+            wt.load(fw_base + k0, RANK_NAX);
+            tile_matmad_nax(f_acc, st, as_stored, wt, transposed);
+            wt.load(gw_base + k0, RANK_NAX);
+            tile_matmad_nax(g_acc, st, as_stored, wt, transposed);
+        }
+    } else {
+        STEEL_PRAGMA_UNROLL
+        for (int k0 = 0; k0 < RANK_NAX; k0 += STEP_K) {
+            InTile st;
+            st.load_rows(st_base + k0, RANK_NAX, short(live_rows));
+            InTile wt;
+            wt.load(fw_base + k0, RANK_NAX);
+            tile_matmad_nax(f_acc, st, as_stored, wt, transposed);
+            wt.load(gw_base + k0, RANK_NAX);
+            tile_matmad_nax(g_acc, st, as_stored, wt, transposed);
+        }
+    }
+
+    const short2 place = BaseNAXFrag::get_coord();
+    STEEL_PRAGMA_UNROLL
+    for (short fr = 0; fr < 2; ++fr) {
+        STEEL_PRAGMA_UNROLL
+        for (short pair_row = 0; pair_row < 2; ++pair_row) {
+            const int gr = own_row + int(fr) * 16 + int(pair_row) * 8 + int(place.y);
+            if (gr >= rows)
+                continue;
+            const device float* x_row = x + (size_t(gr) * NS + src) * D;
+            const device float* m_row = msg + (size_t(gr) * NM + ctrl) * D;
+            device float* h_row = h_ptr + size_t(gr) * D;
+            STEEL_PRAGMA_UNROLL
+            for (short fc = 0; fc < 2; ++fc) {
+                const thread auto& ff = f_acc.frag_at(fr, fc);
+                const thread auto& gf = g_acc.frag_at(fr, fc);
+                const int gc0 = own_col + int(fc) * 16 + int(place.x);
+                const float4 xv = *(const device float4*)(x_row + gc0);
+                const float4 mv = *(const device float4*)(m_row + gc0);
+                float4 hv;
+                STEEL_PRAGMA_UNROLL
+                for (short e = 0; e < 4; ++e) {
+                    const float t1 = metal::precise::tanh(ff[pair_row * 4 + e]);
+                    const float a = 1.0f - t1;
+                    const float b = a * xv[e];
+                    const float t2 = metal::precise::tanh(gf[pair_row * 4 + e]);
+                    const float m = t2 * mv[e];
+                    hv[e] = b + m;
+                }
+                *(device float4*)(h_row + gc0) = hv;
+            }
+        }
+    }
+"""
+
+
 @lru_cache(maxsize=1)
 def _fg_mix_nax_kernel():
     header, why = _installed_tile_header()
@@ -215,6 +311,20 @@ def _fg_mix_nax_kernel():
         input_names=["state", "fw", "gw", "x", "msg"],
         output_names=["h"],
         source=CONTROLLER_FG_MIX_NAX,
+        header=header,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fg_mix_nax3_kernel():
+    header, why = _installed_tile_header()
+    if header is None:
+        raise RuntimeError(f"tensor_tiles header unavailable: {why}")
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_loop_fg_mix_nax3",
+        input_names=["s0", "s1", "s2", "fw0", "fw1", "fw2", "gw0", "gw1", "gw2", "x", "msg"],
+        output_names=["h0", "h1", "h2"],
+        source=CONTROLLER_FG_MIX_NAX_3,
         header=header,
     )
 
@@ -257,6 +367,12 @@ def controller_fg_mix_nax(state, forget_w, gain_w, x, src, message, msg_idx, dty
     if dtype is not None and dtype not in _SUPPORTED_DTYPES:
         raise ValueError(f"controller_fg_mix_nax unsupported dtype hint: {dtype}")
     rows, ns, width = x.shape
+    src_i = int(src)
+    msg_i = int(msg_idx)
+    if not 0 <= src_i < ns:
+        raise ValueError(f"controller_fg_mix_nax src={src_i} out of range for NS={ns}")
+    if not 0 <= msg_i < message.shape[1]:
+        raise ValueError(f"controller_fg_mix_nax msg_idx={msg_i} out of range for NM={message.shape[1]}")
     mt = _resolve_matmul_dtype(state.dtype, forget_w.dtype, dtype)
     _count(f"fg_mix_nax.{str(mt).split('.')[-1]}")
     (h,) = _fg_mix_nax_kernel()(
@@ -265,9 +381,9 @@ def controller_fg_mix_nax(state, forget_w, gain_w, x, src, message, msg_idx, dty
             ("MT", mt),
             ("D", width),
             ("NS", ns),
-            ("SRC", int(src)),
+            ("SRC", src_i),
             ("NM", message.shape[1]),
-            ("MSG", int(msg_idx)),
+            ("MSG", msg_i),
         ],
         grid=((width // BN) * THREADS, -(-rows // BM), 1),
         threadgroup=(THREADS, 1, 1),
@@ -277,15 +393,55 @@ def controller_fg_mix_nax(state, forget_w, gain_w, x, src, message, msg_idx, dty
     return h
 
 
+def controller_fg_mix_nax_3(states, forgets, gains, x, message, dtype=None):
+    """Batched 1-launch M5 NAX forget/gain matmul + ``precise::tanh`` mix for all 3 attention controllers."""
+    if len(states) != 3 or len(forgets) != 3 or len(gains) != 3:
+        raise ValueError("controller_fg_mix_nax_3 expects 3 states, 3 forgets, and 3 gains")
+    for i in range(3):
+        ok, why = eligible(states[i], forgets[i], gains[i], x, message)
+        if not ok:
+            raise ValueError(f"controller_fg_mix_nax_3 ineligible[{i}]: {why}")
+    if any(s.dtype != states[0].dtype for s in states[1:]) or any(
+        w.dtype != forgets[0].dtype for w in (*forgets[1:], *gains)
+    ):
+        raise ValueError("controller_fg_mix_nax_3 requires homogeneous state and weight dtypes")
+    if dtype is not None and dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"controller_fg_mix_nax_3 unsupported dtype hint: {dtype}")
+    rows, ns, width = x.shape
+    if ns not in (1, 3):
+        raise ValueError(f"controller_fg_mix_nax_3 requires NS in (1, 3), got {ns}")
+    if message.shape[1] < 3:
+        raise ValueError(f"controller_fg_mix_nax_3 requires NM >= 3, got {message.shape[1]}")
+    mt = _resolve_matmul_dtype(states[0].dtype, forgets[0].dtype, dtype)
+    _count(f"fg_mix_nax3.{str(mt).split('.')[-1]}")
+    return list(
+        _fg_mix_nax3_kernel()(
+            inputs=[*states, *forgets, *gains, x, message],
+            template=[
+                ("MT", mt),
+                ("D", width),
+                ("NS", ns),
+                ("NM", message.shape[1]),
+            ],
+            grid=((width // BN) * 3 * THREADS, -(-rows // BM), 1),
+            threadgroup=(THREADS, 1, 1),
+            output_shapes=[(rows, width)] * 3,
+            output_dtypes=[mx.float32] * 3,
+        )
+    )
+
+
 __all__ = [
     "BM",
     "BN",
     "CONTROLLER_FG_MIX_NAX",
+    "CONTROLLER_FG_MIX_NAX_3",
     "ENV_SWITCH",
     "RANK",
     "THREADS",
     "available",
     "controller_fg_mix_nax",
+    "controller_fg_mix_nax_3",
     "counts",
     "eligible",
     "enabled",

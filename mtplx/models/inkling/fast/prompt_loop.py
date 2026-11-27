@@ -60,58 +60,115 @@ def _f32_bits(value):
 
 
 def _threads(width):
-    return -(-(width // 4) // 32) * 32
+    """Threadgroup size for single-row RMS norms: <= 256 threads (high occupancy, 1-barrier
+    reduction) while preserving MLX's exact 32-lane x 4-element simdgroup reduction order."""
+    ng = max(1, (int(width) + 127) // 128)
+    if ng <= 6:
+        nsg = ng
+    elif ng % 6 == 0:
+        nsg = 6
+    elif ng % 4 == 0:
+        nsg = 8 if ng >= 16 else 4
+    else:
+        nsg = min(ng, 8)
+    return nsg * 32
 
 
-# The single-row RMS of one row's D values held four a thread: this thread's partial, the simdgroup's, the
-# threadgroup's (simdgroup totals zero-padded to 32 and summed by the first simdgroup); `slot` picks a row of
-# `totals` so several norms can share the scratch.
+# Single-row RMS helpers matching MLX's rms_single_row bit for bit:
+# Every 128-element group g (32 lanes x 4 consecutive values) computes the exact sequential
+# sum-of-squares from 0.0f and simd_sum(acc) into totals[slot][g]. After ONE threadgroup_barrier
+# for all slots at once, every simdgroup independently reduces totals[slot][0..NG-1] (zero-padded
+# to 32 lanes) via simd_sum and metal::precise::rsqrt — eliminating the second barrier and keeping
+# threadgroup sizes <= 256 (up to 5-8 resident TGs/core) with coalesced float4 loads and vec4 stores.
 _RMS = """
-inline float mtplx_rms_inverse(const thread float (&v)[4], threadgroup float (*totals)[32], uint slot,
-                               threadgroup float* inverse, uint sg, uint lane, uint groups, uint width, float eps) {
-    float acc = 0;
-    for (uint i = 0; i < 4; ++i)
-        acc += v[i] * v[i];
-    acc = simd_sum(acc);
-    if (lane == 0)
-        totals[slot][sg] = acc;
-    if (sg == 0 && lane >= groups)
-        totals[slot][lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        const float total = simd_sum(totals[slot][lane]);
-        if (lane == 0)
-            inverse[slot] = metal::precise::rsqrt(total / float(width) + eps);
+inline float mtplx_sq4(float4 v) {
+    float acc = 0.0f;
+    acc += v.x * v.x;
+    acc += v.y * v.y;
+    acc += v.z * v.z;
+    acc += v.w * v.w;
+    return acc;
+}
+
+inline float mtplx_rms_finish(const threadgroup float (*totals)[32], uint slot, uint lane,
+                              uint ng, uint width, float eps) {
+    const float total = simd_sum(lane < ng ? totals[slot][lane] : 0.0f);
+    return metal::precise::rsqrt(total / float(width) + eps);
+}
+
+template <typename E>
+inline float4 mtplx_load4_f32(const device E* row, uint col, uint width) {
+    if (col + 4u <= width) {
+        const vec<E, 4> v = *reinterpret_cast<const device vec<E, 4>*>(row + col);
+        return float4(float(v.x), float(v.y), float(v.z), float(v.w));
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return inverse[slot];
+    float4 out = float4(0.0f);
+    for (uint i = 0u; i < 4u; ++i) {
+        if (col + i < width)
+            out[i] = float(row[col + i]);
+    }
+    return out;
+}
+
+template <typename O>
+inline void mtplx_store4_norm(device O* dst, uint col, uint width, float4 v, float inv) {
+    if (col + 4u <= width) {
+        const vec<O, 4> out(
+            static_cast<O>(1.0f * (v.x * inv)),
+            static_cast<O>(1.0f * (v.y * inv)),
+            static_cast<O>(1.0f * (v.z * inv)),
+            static_cast<O>(1.0f * (v.w * inv)));
+        *reinterpret_cast<device vec<O, 4>*>(dst + col) = out;
+    } else {
+        for (uint i = 0u; i < 4u; ++i) {
+            if (col + i < width)
+                dst[col + i] = static_cast<O>(1.0f * (v[i] * inv));
+        }
+    }
 }
 """
 
 CONTROLLER_INPUTS = """
-    // One threadgroup a row: source SRC of x (rows, NS, D) and message MSG of msg (rows, NM, D), both float32,
-    // into mixed (rows, 2D) in the down product's type M.
+    // One threadgroup (TPG <= 256 threads) a row: source SRC of x (rows, NS, D) and message MSG
+    // of msg (rows, NM, D), both float32, into mixed (rows, 2D) in the down product's type M.
+    // Coalesced float4 loads, coalesced vec<M,4> stores, 1 barrier total, bit-identical to MLX rms_norm.
+    constexpr uint NG = (uint(D) + 127u) / 128u;
+    constexpr uint NSG = uint(TPG) / 32u;
+    constexpr uint CHUNKS = (NG + NSG - 1u) / NSG;
     const uint r = threadgroup_position_in_grid.x;
-    const uint t = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint groups = threads_per_threadgroup.x / 32;
     threadgroup float totals[2][32];
-    threadgroup float inverse[2];
-    const bool held = t * 4 < uint(D);
-    float xv[4];
-    float mv[4];
-    for (uint i = 0; i < 4; ++i) {
-        xv[i] = held ? x[(size_t(r) * NS + SRC) * D + t * 4 + i] : 0.0f;
-        mv[i] = held ? msg[(size_t(r) * NM + MSG) * D + t * 4 + i] : 0.0f;
+    const device float* x_row = x + (size_t(r) * NS + SRC) * D;
+    const device float* m_row = msg + (size_t(r) * NM + MSG) * D;
+    float4 xv[CHUNKS];
+    float4 mv[CHUNKS];
+    for (uint k = 0u; k < CHUNKS; ++k) {
+        const uint g = sg + k * NSG;
+        if (g < NG) {
+            const uint col = g * 128u + lane * 4u;
+            xv[k] = mtplx_load4_f32(x_row, col, uint(D));
+            mv[k] = mtplx_load4_f32(m_row, col, uint(D));
+            const float sx = simd_sum(mtplx_sq4(xv[k]));
+            const float sm = simd_sum(mtplx_sq4(mv[k]));
+            if (lane == 0u) {
+                totals[0][g] = sx;
+                totals[1][g] = sm;
+            }
+        }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float eps = as_type<float>(uint(EPS));
-    const float inv_x = mtplx_rms_inverse(xv, totals, 0, inverse, sg, lane, groups, uint(D), eps);
-    const float inv_m = mtplx_rms_inverse(mv, totals, 1, inverse, sg, lane, groups, uint(D), eps);
-    if (held) {
-        for (uint i = 0; i < 4; ++i) {
-            mixed[size_t(r) * (2 * D) + t * 4 + i] = static_cast<M>(1.0f * (xv[i] * inv_x));
-            mixed[size_t(r) * (2 * D) + D + t * 4 + i] = static_cast<M>(1.0f * (mv[i] * inv_m));
+    const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+    const float inv_m = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+    device M* dst_x = mixed + size_t(r) * (2u * uint(D));
+    device M* dst_m = dst_x + uint(D);
+    for (uint k = 0u; k < CHUNKS; ++k) {
+        const uint g = sg + k * NSG;
+        if (g < NG) {
+            const uint col = g * 128u + lane * 4u;
+            mtplx_store4_norm(dst_x, col, uint(D), xv[k], inv_x);
+            mtplx_store4_norm(dst_m, col, uint(D), mv[k], inv_m);
         }
     }
 """
@@ -238,59 +295,187 @@ CONTROLLER_FG_MIX = """
 """
 
 INPUT_NORMS = """
-    // One threadgroup a row and source: source s normed with its gain gs into outs (the stream's type T). The
-    // sources are h0, h1, h2 ((rows, D) float32 each) or, PACKED, the NS rows of h0 ((rows, NS, D)).
+    // One threadgroup (TPG <= 256 threads) a row and source: source s normed with its gain gs into
+    // outs (the stream's type T). The sources are h0, h1, h2 ((rows, D) float32 each) or, PACKED,
+    // the NS rows of h0 ((rows, NS, D)). Coalesced float4/vec4 loads & stores, 1 barrier, bit-exact.
+    constexpr uint NG = (uint(D) + 127u) / 128u;
+    constexpr uint NSG = uint(TPG) / 32u;
+    constexpr uint CHUNKS = (NG + NSG - 1u) / NSG;
     const uint r = threadgroup_position_in_grid.x / uint(NS);
     const uint s = threadgroup_position_in_grid.x % uint(NS);
-    const uint t = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint groups = threads_per_threadgroup.x / 32;
     threadgroup float totals[1][32];
-    threadgroup float inverse[1];
-    const bool held = t * 4 < uint(D);
-    const auto src = PACKED ? h0 + size_t(s) * D : (s == 0 ? h0 : s == 1 ? h1 : h2);
+    const auto src = PACKED ? h0 + size_t(s) * D : (s == 0u ? h0 : s == 1u ? h1 : h2);
     const size_t stride = PACKED ? size_t(NS) * D : size_t(D);
-    float v[4];
-    for (uint i = 0; i < 4; ++i)
-        v[i] = held ? src[size_t(r) * stride + t * 4 + i] : 0.0f;
-    const float inv = mtplx_rms_inverse(v, totals, 0, inverse, sg, lane, groups, uint(D), as_type<float>(uint(EPS)));
-    const auto gain = s == 0 ? g0 : s == 1 ? g1 : g2;
-    const auto to = s == 0 ? out0 : s == 1 ? out1 : out2;
-    if (held) {
-        for (uint i = 0; i < 4; ++i)
-            to[size_t(r) * D + t * 4 + i] = static_cast<T>(static_cast<float>(gain[t * 4 + i]) * (v[i] * inv));
+    const auto src_row = src + size_t(r) * stride;
+    float4 v[CHUNKS];
+    for (uint k = 0u; k < CHUNKS; ++k) {
+        const uint g = sg + k * NSG;
+        if (g < NG) {
+            const uint col = g * 128u + lane * 4u;
+            v[k] = mtplx_load4_f32(src_row, col, uint(D));
+            const float acc = simd_sum(mtplx_sq4(v[k]));
+            if (lane == 0u)
+                totals[0][g] = acc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), as_type<float>(uint(EPS)));
+    const auto gain = s == 0u ? g0 : s == 1u ? g1 : g2;
+    device T* dst_row = (s == 0u ? out0 : s == 1u ? out1 : out2) + size_t(r) * uint(D);
+    for (uint k = 0u; k < CHUNKS; ++k) {
+        const uint g = sg + k * NSG;
+        if (g < NG) {
+            const uint col = g * 128u + lane * 4u;
+            if (col + 4u <= uint(D)) {
+                const float4 gv = mtplx_load4_f32(gain, col, uint(D));
+                const vec<T, 4> out(
+                    static_cast<T>(gv.x * (v[k].x * inv)),
+                    static_cast<T>(gv.y * (v[k].y * inv)),
+                    static_cast<T>(gv.z * (v[k].z * inv)),
+                    static_cast<T>(gv.w * (v[k].w * inv)));
+                *reinterpret_cast<device vec<T, 4>*>(dst_row + col) = out;
+            } else {
+                for (uint i = 0u; i < 4u; ++i) {
+                    if (col + i < uint(D))
+                        dst_row[col + i] = static_cast<T>(static_cast<float>(gain[col + i]) * (v[k][i] * inv));
+                }
+            }
+        }
     }
 """
 
 
-# Batched 3-controller input norms for attention sources in one launch (grid = rows * 3 TGs).
+# Batched 3-controller input norms for attention sources in one launch.
+# - Window visits (NS == 1, grid = rows TGs): reads shared x[r, 0, :] and computes its norm ONCE,
+#   writing the normalized x half to m0/m1/m2 simultaneously (3x less x DRAM bandwidth + 3x less
+#   norm/cast work, only 2 barriers total across 4 disjoint totals slots with zero WAR races).
+# - Global visits (NS == 3, grid = rows * 3 TGs): 1 TG per (row, c), 1 barrier, coalesced float4/vec4.
 CONTROLLER_INPUTS_3 = """
-    const uint g = threadgroup_position_in_grid.x;
-    const uint r = g / 3u;
-    const uint c = g % 3u;
-    const uint t = thread_position_in_threadgroup.x;
+    constexpr uint NG = (uint(D) + 127u) / 128u;
+    constexpr uint NSG = uint(TPG) / 32u;
+    constexpr uint CHUNKS = (NG + NSG - 1u) / NSG;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint groups = threads_per_threadgroup.x / 32;
-    threadgroup float totals[2][32];
-    threadgroup float inverse[2];
-    const bool held = t * 4 < uint(D);
-    const uint src = NS == 1 ? 0u : c;
-    float xv[4];
-    float mv[4];
-    for (uint i = 0; i < 4; ++i) {
-        xv[i] = held ? x[(size_t(r) * NS + src) * D + t * 4 + i] : 0.0f;
-        mv[i] = held ? msg[(size_t(r) * NM + c) * D + t * 4 + i] : 0.0f;
-    }
     const float eps = as_type<float>(uint(EPS));
-    const float inv_x = mtplx_rms_inverse(xv, totals, 0, inverse, sg, lane, groups, uint(D), eps);
-    const float inv_m = mtplx_rms_inverse(mv, totals, 1, inverse, sg, lane, groups, uint(D), eps);
-    device M* dst = c == 0u ? m0 : (c == 1u ? m1 : m2);
-    if (held) {
-        for (uint i = 0; i < 4; ++i) {
-            dst[size_t(r) * (2 * D) + t * 4 + i] = static_cast<M>(1.0f * (xv[i] * inv_x));
-            dst[size_t(r) * (2 * D) + D + t * 4 + i] = static_cast<M>(1.0f * (mv[i] * inv_m));
+    threadgroup float totals[4][32];
+    if (NS == 1) {
+        const uint r = threadgroup_position_in_grid.x;
+        const device float* x_row = x + size_t(r) * uint(D);
+        const device float* msg_base = msg + size_t(r) * uint(NM) * uint(D);
+        const device float* msg0 = msg_base;
+        const device float* msg1 = msg_base + uint(D);
+        const device float* msg2 = msg_base + 2u * uint(D);
+        device M* dst0 = m0 + size_t(r) * (2u * uint(D));
+        device M* dst1 = m1 + size_t(r) * (2u * uint(D));
+        device M* dst2 = m2 + size_t(r) * (2u * uint(D));
+        float4 av[CHUNKS];
+        float4 bv[CHUNKS];
+        // Phase 1: shared x + msg[0] -> totals[0..1], 1 barrier -> store x to m0/m1/m2 & msg[0] to m0.
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                av[k] = mtplx_load4_f32(x_row, col, uint(D));
+                bv[k] = mtplx_load4_f32(msg0, col, uint(D));
+                const float sx = simd_sum(mtplx_sq4(av[k]));
+                const float sm0 = simd_sum(mtplx_sq4(bv[k]));
+                if (lane == 0u) {
+                    totals[0][g] = sx;
+                    totals[1][g] = sm0;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+        const float inv_m0 = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                if (col + 4u <= uint(D)) {
+                    const vec<M, 4> ox(
+                        static_cast<M>(1.0f * (av[k].x * inv_x)),
+                        static_cast<M>(1.0f * (av[k].y * inv_x)),
+                        static_cast<M>(1.0f * (av[k].z * inv_x)),
+                        static_cast<M>(1.0f * (av[k].w * inv_x)));
+                    *reinterpret_cast<device vec<M, 4>*>(dst0 + col) = ox;
+                    *reinterpret_cast<device vec<M, 4>*>(dst1 + col) = ox;
+                    *reinterpret_cast<device vec<M, 4>*>(dst2 + col) = ox;
+                } else {
+                    for (uint i = 0u; i < 4u; ++i) {
+                        if (col + i < uint(D)) {
+                            const M ox = static_cast<M>(1.0f * (av[k][i] * inv_x));
+                            dst0[col + i] = ox;
+                            dst1[col + i] = ox;
+                            dst2[col + i] = ox;
+                        }
+                    }
+                }
+                mtplx_store4_norm(dst0 + uint(D), col, uint(D), bv[k], inv_m0);
+            }
+        }
+        // Phase 2: msg[1] + msg[2] -> disjoint totals[2..3] (no WAR barrier needed!), 1 barrier -> store.
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                av[k] = mtplx_load4_f32(msg1, col, uint(D));
+                bv[k] = mtplx_load4_f32(msg2, col, uint(D));
+                const float sm1 = simd_sum(mtplx_sq4(av[k]));
+                const float sm2 = simd_sum(mtplx_sq4(bv[k]));
+                if (lane == 0u) {
+                    totals[2][g] = sm1;
+                    totals[3][g] = sm2;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_m1 = mtplx_rms_finish(totals, 2u, lane, NG, uint(D), eps);
+        const float inv_m2 = mtplx_rms_finish(totals, 3u, lane, NG, uint(D), eps);
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                mtplx_store4_norm(dst1 + uint(D), col, uint(D), av[k], inv_m1);
+                mtplx_store4_norm(dst2 + uint(D), col, uint(D), bv[k], inv_m2);
+            }
+        }
+    } else {
+        const uint g_id = threadgroup_position_in_grid.x;
+        const uint r = g_id / 3u;
+        const uint c = g_id % 3u;
+        const device float* x_row = x + (size_t(r) * NS + c) * D;
+        const device float* m_row = msg + (size_t(r) * NM + c) * D;
+        float4 xv[CHUNKS];
+        float4 mv[CHUNKS];
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                xv[k] = mtplx_load4_f32(x_row, col, uint(D));
+                mv[k] = mtplx_load4_f32(m_row, col, uint(D));
+                const float sx = simd_sum(mtplx_sq4(xv[k]));
+                const float sm = simd_sum(mtplx_sq4(mv[k]));
+                if (lane == 0u) {
+                    totals[0][g] = sx;
+                    totals[1][g] = sm;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+        const float inv_m = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+        device M* dst = (c == 0u ? m0 : (c == 1u ? m1 : m2)) + size_t(r) * (2u * uint(D));
+        device M* dst_m = dst + uint(D);
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                mtplx_store4_norm(dst, col, uint(D), xv[k], inv_x);
+                mtplx_store4_norm(dst_m, col, uint(D), mv[k], inv_m);
+            }
         }
     }
 """
@@ -428,12 +613,13 @@ def controller_inputs(x, source, message, index, eps, dtype=mx.bfloat16):
     ``message[:, index]`` (``x`` ``(rows, NS, D)``, ``message`` ``(rows, NM, D)``, float32), cast as the
     down product's operand is."""
     rows, ns, width = x.shape
+    tpg = _threads(width)
     (mixed,) = _kernel("inputs")(
         inputs=[x, message],
         template=[("M", dtype), ("D", width), ("NS", ns), ("SRC", source), ("NM", message.shape[1]),
-                  ("MSG", index), ("EPS", _f32_bits(eps))],
-        grid=(rows * _threads(width), 1, 1),
-        threadgroup=(_threads(width), 1, 1),
+                  ("MSG", index), ("EPS", _f32_bits(eps)), ("TPG", tpg)],
+        grid=(rows * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
         output_shapes=[(rows, 2 * width)],
         output_dtypes=[dtype],
     )
@@ -466,11 +652,12 @@ def input_norms(sources, gains, eps, dtype):
         ns = len(sources)
         hs = list(sources) + [sources[0]] * (3 - ns)
     gs = list(gains) + [gains[0]] * (3 - len(gains))
+    tpg = _threads(width)
     outs = _kernel("norms")(
         inputs=[*hs, *gs],
-        template=[("T", dtype), ("D", width), ("NS", ns), ("PACKED", packed), ("EPS", _f32_bits(eps))],
-        grid=(rows * ns * _threads(width), 1, 1),
-        threadgroup=(_threads(width), 1, 1),
+        template=[("T", dtype), ("D", width), ("NS", ns), ("PACKED", packed), ("EPS", _f32_bits(eps)), ("TPG", tpg)],
+        grid=(rows * ns * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
         output_shapes=[(rows, width)] * ns + [(1,)] * (3 - ns),
         output_dtypes=[dtype] * 3,
     )
@@ -582,12 +769,21 @@ def _one_query_read(partial, closed, query, gain, eps, where):
 def controller_inputs_3(x, message, eps, dtype=mx.bfloat16):
     """Batched 1-launch ``controller_inputs`` for all 3 attention controllers."""
     rows, ns, width = x.shape
+    tpg = _threads(width)
+    tgs = rows if ns == 1 else rows * 3
     return list(
         _kernel("inputs3")(
             inputs=[x, message],
-            template=[("M", dtype), ("D", width), ("NS", ns), ("NM", message.shape[1]), ("EPS", _f32_bits(eps))],
-            grid=(rows * 3 * _threads(width), 1, 1),
-            threadgroup=(_threads(width), 1, 1),
+            template=[
+                ("M", dtype),
+                ("D", width),
+                ("NS", ns),
+                ("NM", message.shape[1]),
+                ("EPS", _f32_bits(eps)),
+                ("TPG", tpg),
+            ],
+            grid=(tgs * tpg, 1, 1),
+            threadgroup=(tpg, 1, 1),
             output_shapes=[(rows, 2 * width)] * 3,
             output_dtypes=[dtype] * 3,
         )
@@ -610,7 +806,7 @@ def controller_fg_mix_3(states, forgets, gains, x, message):
 
 
 def _controllers_batched(ctrls, x, message, eps):
-    """Run 3 attention controllers in 5 launches instead of 9 (1 inputs3 + 3 down + 1 fg_mix3)."""
+    """Run 3 attention controllers in 5 launches instead of 9 (1 inputs3 + 3 down + 1 fg_mix3/nax3)."""
     from ..model import shared_linear
 
     op = _operand(ctrls[0].down)
@@ -630,9 +826,20 @@ def _controllers_batched(ctrls, x, message, eps):
     from . import prompt_loop_nax
 
     if prompt_loop_nax.eligible(states[0], ctrls[0].forget, ctrls[0].gain, x, message)[0]:
+        if x.shape[1] in (1, 3) and message.shape[1] >= 3:
+            return prompt_loop_nax.controller_fg_mix_nax_3(
+                states, [c.forget for c in ctrls], [c.gain for c in ctrls], x, message, ctrls[0].forget.dtype
+            )
         return [
             prompt_loop_nax.controller_fg_mix_nax(
-                states[i], ctrls[i].forget, ctrls[i].gain, x, i, message, i, ctrls[i].forget.dtype
+                states[i],
+                ctrls[i].forget,
+                ctrls[i].gain,
+                x,
+                0 if x.shape[1] == 1 else i,
+                message,
+                i,
+                ctrls[i].forget.dtype,
             )
             for i in range(3)
         ]

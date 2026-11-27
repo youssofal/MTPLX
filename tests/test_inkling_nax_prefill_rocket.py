@@ -117,9 +117,9 @@ def test_metal4_offline_compile_prompt_experts_and_quantize_mid():
     assert hdr is not None, f"tensor_tiles header missing: {why}"
     mlx_inc = Path(mx.__file__).resolve().parent / "include"
 
-    # PRODUCT_WIDE rounded & fused SwiGLU (NVFP4 & MXFP8, 2x2 & 2x4, bf16 & half)
+    # PRODUCT_WIDE rounded & fused SwiGLU (NVFP4 & MXFP8, 2x2, 4x2 & 2x4, bf16 & half)
     for fp4 in (True, False):
-        for sgm, sgn in ((2, 2), (2, 4)):
+        for sgm, sgn in ((2, 2), (4, 2), (2, 4)):
             for ot in ("bfloat16_t", "half"):
                 src_rounded = f"""
 #include <metal_stdlib>
@@ -194,6 +194,89 @@ template [[host_name("k_wide_swiglu_inst")]] kernel void k_wide_swiglu<bfloat16_
     uint3, uint3, uint, uint);
 """
                 _compile_metal4(src_swiglu, include_dir=mlx_inc)
+
+    # PRODUCT (narrow, unrounded + rounded)
+    src_narrow = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+using namespace mlx::steel;
+{PE.DECODE}
+#define PROMPT_ROWMAP 1
+#define ROUNDED_SCALED 0
+template <typename T, typename W, bool FP4, int K, int N, int E, typename O>
+kernel void k_narrow_rounded(
+    const device T* x [[buffer(0)]],
+    const device uint* rowmap [[buffer(1)]],
+    const device uint8_t* w [[buffer(2)]],
+    const device uint8_t* s [[buffer(3)]],
+    const device int* tiles [[buffer(4)]],
+    const device int* starts [[buffer(5)]],
+    device O* y [[buffer(6)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PE.PRODUCT.replace(PE._STORE, PE._STORE_ROUNDED)}
+}}
+template [[host_name("k_narrow_rounded_inst")]] kernel void k_narrow_rounded<bfloat16_t, bfloat16_t, false, 2304, 2304, 128, bfloat16_t>(
+    const device bfloat16_t*, const device uint*, const device uint8_t*, const device uint8_t*,
+    const device int*, const device int*, device bfloat16_t*, uint3, uint3, uint);
+"""
+    _compile_metal4(src_narrow, include_dir=mlx_inc)
+
+    # Parallel 3-stage counting sort kernels (SORT_HIST, SORT_SCAN, SORT_SCATTER) + single-TG SORT
+    src_sort = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+template <int E>
+kernel void k_sort_hist(
+    const device uint* experts [[buffer(0)]],
+    device int* block_counts [[buffer(1)]],
+    constant const int* experts_shape [[buffer(2)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+{PE.SORT_HIST}
+}}
+template <int E, int BM>
+kernel void k_sort_scan(
+    const device int* block_counts [[buffer(0)]],
+    device int* block_offsets [[buffer(1)]],
+    device int* tiles [[buffer(2)]],
+    device int* starts [[buffer(3)]],
+    constant const int* block_counts_shape [[buffer(4)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]]
+) {{
+{PE.SORT_SCAN}
+}}
+template <int E, int TOP>
+kernel void k_sort_scatter(
+    const device uint* experts [[buffer(0)]],
+    const device int* starts [[buffer(1)]],
+    const device int* block_offsets [[buffer(2)]],
+    device uint* order [[buffer(3)]],
+    device uint* rows [[buffer(4)]],
+    device uint* sorted_experts [[buffer(5)]],
+    device uint* inverse [[buffer(6)]],
+    constant const int* experts_shape [[buffer(7)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+{PE.SORT_SCATTER}
+}}
+template [[host_name("k_sort_hist_inst")]] kernel void k_sort_hist<128>(
+    const device uint*, device int*, constant const int*, uint3, uint3);
+template [[host_name("k_sort_scan_inst")]] kernel void k_sort_scan<128, 128>(
+    const device int*, device int*, device int*, device int*, constant const int*, uint3, uint, uint, uint3);
+template [[host_name("k_sort_scatter_inst")]] kernel void k_sort_scatter<128, 8>(
+    const device uint*, const device int*, const device int*, device uint*, device uint*, device uint*, device uint*,
+    constant const int*, uint3, uint3);
+"""
+    _compile_metal4(src_sort, include_dir=mlx_inc)
 
     # PRODUCT_WIDE_AFFINE
     src_affine = f"""
@@ -329,8 +412,202 @@ kernel void k_fg_nax(
 template [[host_name("k_fg_nax_inst")]] kernel void k_fg_nax<{mt}, 2304, 3, 1, 4, 2>(
     const device {st}*, const device {wt}*, const device {wt}*, const device float*, const device float*,
     device float*, constant const int*, uint3, uint);
+template <typename MT, int D, int NS, int NM>
+kernel void k_fg_nax3(
+    const device {st}* s0 [[buffer(0)]],
+    const device {st}* s1 [[buffer(1)]],
+    const device {st}* s2 [[buffer(2)]],
+    const device {wt}* fw0 [[buffer(3)]],
+    const device {wt}* fw1 [[buffer(4)]],
+    const device {wt}* fw2 [[buffer(5)]],
+    const device {wt}* gw0 [[buffer(6)]],
+    const device {wt}* gw1 [[buffer(7)]],
+    const device {wt}* gw2 [[buffer(8)]],
+    const device float* x [[buffer(9)]],
+    const device float* msg [[buffer(10)]],
+    device float* h0 [[buffer(11)]],
+    device float* h1 [[buffer(12)]],
+    device float* h2 [[buffer(13)]],
+    constant const int* s0_shape [[buffer(14)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PLN.CONTROLLER_FG_MIX_NAX_3}
+}}
+template [[host_name("k_fg_nax3_ns1")]] kernel void k_fg_nax3<{mt}, 2304, 1, 4>(
+    const device {st}*, const device {st}*, const device {st}*,
+    const device {wt}*, const device {wt}*, const device {wt}*,
+    const device {wt}*, const device {wt}*, const device {wt}*,
+    const device float*, const device float*,
+    device float*, device float*, device float*,
+    constant const int*, uint3, uint);
+template [[host_name("k_fg_nax3_ns3")]] kernel void k_fg_nax3<{mt}, 2304, 3, 4>(
+    const device {st}*, const device {st}*, const device {st}*,
+    const device {wt}*, const device {wt}*, const device {wt}*,
+    const device {wt}*, const device {wt}*, const device {wt}*,
+    const device float*, const device float*,
+    device float*, device float*, device float*,
+    constant const int*, uint3, uint);
 """
     _compile_metal4(src, include_dir=mlx_inc)
+
+
+@pytest.mark.skipif(not _xcrun_metal_available(), reason="macOS xcrun metal toolchain unavailable")
+def test_metal4_offline_compile_prompt_loop_norms_and_prompt_flash():
+    from mtplx.kernels.library_headers import text
+    from mtplx.models.inkling.fast import prompt_flash as PF
+    from mtplx.models.inkling.fast import prompt_loop as PL
+
+    mlx_inc = Path(mx.__file__).resolve().parent / "include"
+    tpg = PL._threads(2304)
+    eps_bits = PL._f32_bits(1e-6)
+
+    # prompt_loop: CONTROLLER_INPUTS, CONTROLLER_INPUTS_3 (NS=1 & NS=3), INPUT_NORMS (PACKED=0 & 1)
+    for ot in ("bfloat16_t", "half"):
+        src_loop = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{PL._RMS}
+template <typename M, int D, int NS, int SRC, int NM, int MSG, uint EPS, int TPG>
+kernel void k_inputs(
+    const device float* x [[buffer(0)]],
+    const device float* msg [[buffer(1)]],
+    device M* mixed [[buffer(2)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{PL.CONTROLLER_INPUTS}
+}}
+template <typename M, int D, int NS, int NM, uint EPS, int TPG>
+kernel void k_inputs3(
+    const device float* x [[buffer(0)]],
+    const device float* msg [[buffer(1)]],
+    device M* m0 [[buffer(2)]],
+    device M* m1 [[buffer(3)]],
+    device M* m2 [[buffer(4)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{PL.CONTROLLER_INPUTS_3}
+}}
+template <typename T, int D, int NS, bool PACKED, uint EPS, int TPG>
+kernel void k_norms(
+    const device float* h0 [[buffer(0)]],
+    const device float* h1 [[buffer(1)]],
+    const device float* h2 [[buffer(2)]],
+    const device T* g0 [[buffer(3)]],
+    const device T* g1 [[buffer(4)]],
+    const device T* g2 [[buffer(5)]],
+    device T* out0 [[buffer(6)]],
+    device T* out1 [[buffer(7)]],
+    device T* out2 [[buffer(8)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{PL.INPUT_NORMS}
+}}
+template [[host_name("k_inputs_inst")]] kernel void k_inputs<{ot}, 2304, 1, 0, 4, 3, {eps_bits}u, {tpg}>(
+    const device float*, const device float*, device {ot}*, uint3, uint, uint);
+template [[host_name("k_inputs3_ns1")]] kernel void k_inputs3<{ot}, 2304, 1, 4, {eps_bits}u, {tpg}>(
+    const device float*, const device float*, device {ot}*, device {ot}*, device {ot}*, uint3, uint, uint);
+template [[host_name("k_inputs3_ns3")]] kernel void k_inputs3<{ot}, 2304, 3, 4, {eps_bits}u, {tpg}>(
+    const device float*, const device float*, device {ot}*, device {ot}*, device {ot}*, uint3, uint, uint);
+template [[host_name("k_norms_p0")]] kernel void k_norms<{ot}, 2304, 3, false, {eps_bits}u, {tpg}>(
+    const device float*, const device float*, const device float*,
+    const device {ot}*, const device {ot}*, const device {ot}*,
+    device {ot}*, device {ot}*, device {ot}*, uint3, uint, uint);
+template [[host_name("k_norms_p1")]] kernel void k_norms<{ot}, 2304, 3, true, {eps_bits}u, {tpg}>(
+    const device float*, const device float*, const device float*,
+    const device {ot}*, const device {ot}*, const device {ot}*,
+    device {ot}*, device {ot}*, device {ot}*, uint3, uint, uint);
+"""
+        _compile_metal4(src_loop, include_dir=mlx_inc)
+
+    # prompt_flash: _SOURCE and _SOURCE_PASS (sliding WINDOW=1024 & global WINDOW=0, TG_M=3 & 6, gated & plain)
+    hdr, why = text("tensor_tiles")
+    assert hdr is not None, f"tensor_tiles header missing: {why}"
+    for gated in (False, True):
+        gate_row = (
+            "#define INK_GATE_ROW const device T* gp = gate + (size_t(qrow[rp]) * size_t(HQ) + "
+            "size_t(head)) * size_t(D) + size_t(fc);\n"
+            if gated
+            else "#define INK_GATE_ROW\n"
+        )
+        gate_arg = ", const device T* gate [[buffer(11)]]" if gated else ""
+        gate_pass_arg = ", const device T* gate [[buffer(17)]]" if gated else ""
+        gate_sig = ", const device bfloat16_t*" if gated else ""
+        src_flash = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+{PF._HEADER}
+{PF._RESULT_GATED if gated else PF._RESULT}
+{gate_row}
+template <typename T, int G, int TG_M, int HQ, int WINDOW, int EXTENT, uint SCALE, bool TGBAR>
+kernel void k_flash(
+    const device T* q [[buffer(0)]],
+    const device T* k [[buffer(1)]],
+    const device T* v [[buffer(2)]],
+    const device T* prof [[buffer(3)]],
+    const device T* sink [[buffer(4)]],
+    const device int* params [[buffer(5)]],
+    device T* out [[buffer(6)]],
+    constant const int64_t* q_strides [[buffer(7)]],
+    constant const int64_t* k_strides [[buffer(8)]],
+    constant const int64_t* v_strides [[buffer(9)]],
+    constant const int64_t* prof_strides [[buffer(10)]],
+    constant const int64_t* sink_strides [[buffer(12)]]{gate_arg},
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+{PF._SOURCE}
+}}
+template <typename T, int G, int TG_M, int HQ, int WINDOW, int EXTENT, uint SCALE, bool TGBAR, int PASS_MODE>
+kernel void k_flash_pass(
+    const device T* q [[buffer(0)]],
+    const device T* k [[buffer(1)]],
+    const device T* v [[buffer(2)]],
+    const device T* prof [[buffer(3)]],
+    const device T* sink [[buffer(4)]],
+    const device int* params [[buffer(5)]],
+    const device float* in_acc [[buffer(6)]],
+    const device float* in_max [[buffer(7)]],
+    const device float* in_sum [[buffer(8)]],
+    device T* out [[buffer(9)]],
+    device float* out_acc [[buffer(10)]],
+    device float* out_max [[buffer(11)]],
+    device float* out_sum [[buffer(12)]],
+    constant const int64_t* q_strides [[buffer(13)]],
+    constant const int64_t* k_strides [[buffer(14)]],
+    constant const int64_t* v_strides [[buffer(15)]],
+    constant const int64_t* prof_strides [[buffer(16)]],
+    constant const int64_t* sink_strides [[buffer(18)]]{gate_pass_arg},
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]
+) {{
+{PF._SOURCE_PASS}
+}}
+template [[host_name("k_flash_win_tg6")]] kernel void k_flash<bfloat16_t, 3, 6, 24, 1024, 1024, {PF.SCALE_BITS}u, true>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device int*, device bfloat16_t*,
+    constant const int64_t*, constant const int64_t*, constant const int64_t*, constant const int64_t*,
+    constant const int64_t*{gate_sig}, uint3, uint3);
+template [[host_name("k_flash_glob_tg3")]] kernel void k_flash<bfloat16_t, 3, 3, 24, 0, 1024, {PF.SCALE_BITS}u, true>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device int*, device bfloat16_t*,
+    constant const int64_t*, constant const int64_t*, constant const int64_t*, constant const int64_t*,
+    constant const int64_t*{gate_sig}, uint3, uint3);
+template [[host_name("k_flash_pass2")]] kernel void k_flash_pass<bfloat16_t, 3, 6, 24, 0, 1024, {PF.SCALE_BITS}u, true, 2>(
+    const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device bfloat16_t*, const device int*, const device float*, const device float*, const device float*,
+    device bfloat16_t*, device float*, device float*, device float*,
+    constant const int64_t*, constant const int64_t*, constant const int64_t*, constant const int64_t*,
+    constant const int64_t*{gate_sig}, uint3, uint3);
+"""
+        _compile_metal4(src_flash, include_dir=mlx_inc)
 
 
 # ---------------------------------------------------------------------------
@@ -377,26 +654,168 @@ def test_product_wide_removes_tg_lut_and_half2_decode_is_bit_exact():
             assert struct.pack("<f", float(ref)) == struct.pack("<f", float(got)), (sc, nib)
 
 
-def test_prompt_experts_tiling_selects_wider_2x4_and_respects_overrides(monkeypatch):
+    # Also verify branchless half2 MXFP8 E4M3 unpack is bit-exact across ALL 65,536 (e8m0, e4m3) pairs!
+    def e8m0(code: int) -> np.float32:
+        bits = 0x00400000 if code == 0 else (code << 23)
+        return np.frombuffer(struct.pack("<I", bits), dtype=np.float32)[0]
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        for sc in range(256):
+            s_val = e8m0(sc)
+            s_256 = np.float32(s_val * np.float32(256.0)) if sc < 247 else np.float32(0.0)
+            for code in range(256):
+                ref = np.float32(s_val * np.float32(e4m3(code)))
+                hbits = ((code & 0x7F) << 7) | ((code & 0x80) << 8)
+                hval = np.float32(np.frombuffer(struct.pack("<H", hbits), dtype=np.float16)[0])
+                if sc < 247:
+                    got = np.float32(s_256 * hval)
+                else:
+                    got = np.float32(s_val * np.float32(hval * np.float32(256.0)))
+                if np.isnan(ref) and np.isnan(got):
+                    continue
+                assert struct.pack("<f", float(ref)) == struct.pack("<f", float(got)), (sc, code, ref, got)
+
+
+def test_prompt_experts_tiling_selects_4x2_for_weight_reuse_and_respects_overrides(monkeypatch):
     from mtplx.models.inkling.fast import prompt_experts as PE
 
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", raising=False)
-    # 512 rows x 8 = 4096 pairs across 128 experts (32 pairs/expert < 128) -> 2x2
+    # 512 rows x 8 = 4096 pairs across 128 experts (32 pairs/expert < 80) -> 2x2
     assert PE.tiling(512 * 8, 128, n_out=2304) == (64, (2, 2))
-    # 2048 rows x 8 = 16384 pairs across 128 experts (128 pairs/expert) -> 2x4 (64x128)
-    assert PE.tiling(2048 * 8, 128, n_out=2304) == (64, (2, 4))
-    # 4096 rows x 8 = 32768 pairs across 128 experts (256 pairs/expert) -> 2x4 (64x128)
-    assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 4))
-    # Non-multiple of 128 falls back to 2x2 (64-col block) cleanly
-    assert PE.tiling(2048 * 8, 128, n_out=192) == (64, (2, 2))
+    # 2048 rows x 8 = 16384 pairs across 128 experts (128 pairs/expert >= 80) -> 4x2 (128x64, 10.2 KB TG mem)
+    assert PE.tiling(2048 * 8, 128, n_out=2304) == (128, (4, 2))
+    # 2335 rows x 8 = 18680 pairs across 128 experts (145.9 pairs/expert) -> 4x2 (128x64)
+    assert PE.tiling(2335 * 8, 128, n_out=2304) == (128, (4, 2))
+    # 4096 rows x 8 = 32768 pairs across 128 experts (256 pairs/expert) -> 4x2 (128x64)
+    assert PE.tiling(4096 * 8, 128, n_out=2304) == (128, (4, 2))
+    # Even n_out=192 (multiple of 64, not 128) is served by 4x2!
+    assert PE.tiling(2048 * 8, 128, n_out=192) == (128, (4, 2))
     # Backward-compatible 2-argument call works identically with WIDE_PLAN
-    assert PE.tiling(16384, 128) == (64, (2, 4))
+    assert PE.tiling(16384, 128) == (128, (4, 2))
     assert PE.tiling(4096, 128) == (64, (2, 2))
-    # Explicit env overrides always win
+    # Explicit env overrides always win (including 2x4, 2x2, narrow)
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x4")
+    assert PE.tiling(2335 * 8, 128, n_out=2304) == (64, (2, 4))
     monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x2")
     assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 2))
     monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "narrow")
     assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, None)
+
+
+def test_prompt_experts_parallel_sort_plan_and_algorithm_contract():
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    # Tiny pair counts or >256 experts fall back to single-TG; prompt chunks take parallel 3-stage scatter
+    assert PE.sort_pairs_plan(320, 128) == ("single", 1, 0)
+    assert PE.sort_pairs_plan(18680, 512) == ("single", 1, 0)
+    assert PE.sort_pairs_plan(4096, 128) == ("parallel", 16, 128)
+    assert PE.sort_pairs_plan(18680, 128) == ("parallel", 73, 128)
+    assert PE.sort_pairs_plan(32768, 128) == ("parallel", 128, 128)
+    assert PE.sort_pairs_plan(2048, 40) == ("parallel", 8, 64)
+
+    # Exact CPU reference simulation of the 3-stage parallel counting sort on skewed/empty/partial-block data
+    rng = np.random.default_rng(42)
+    for pairs, n_experts, bm in ((18680, 128, 128), (4099, 128, 64), (1025, 40, 128)):
+        # Skewed routing with empty experts (only ~75% of experts receive tokens)
+        active = rng.choice(n_experts, size=max(1, (n_experts * 3) // 4), replace=False)
+        probs = rng.dirichlet(np.full(len(active), 0.7))
+        experts = rng.choice(active, size=pairs, p=probs).astype(np.uint32)
+        mode, n_blocks, scan_threads = PE.sort_pairs_plan(pairs, n_experts)
+        assert mode == "parallel" and scan_threads <= 256
+
+        # Stage 1 (SORT_HIST)
+        block_counts = np.zeros((n_blocks, n_experts), dtype=np.int32)
+        for b in range(n_blocks):
+            lo = b * PE.SORT_BLOCK_PAIRS
+            hi = min(pairs, lo + PE.SORT_BLOCK_PAIRS)
+            np.add.at(block_counts[b], experts[lo:hi], 1)
+
+        # Stage 2 (SORT_SCAN)
+        block_offsets = np.zeros_like(block_counts)
+        totals = np.zeros(n_experts, dtype=np.int32)
+        for e in range(n_experts):
+            running = 0
+            for b in range(n_blocks):
+                block_offsets[b, e] = running
+                running += int(block_counts[b, e])
+            totals[e] = running
+        starts = np.zeros(n_experts + 1, dtype=np.int32)
+        starts[1:] = np.cumsum(totals)
+        tiles = np.zeros(n_experts + 1, dtype=np.int32)
+        tiles[1:] = np.cumsum((totals + bm - 1) // bm)
+
+        # Stage 3 (SORT_SCATTER)
+        order = np.empty(pairs, dtype=np.uint32)
+        rows = np.empty(pairs, dtype=np.uint32)
+        sorted_experts = np.empty(pairs, dtype=np.uint32)
+        inverse = np.empty(pairs, dtype=np.uint32)
+        for b in range(n_blocks):
+            cursor = (starts[:n_experts] + block_offsets[b]).astype(np.uint32).copy()
+            lo = b * PE.SORT_BLOCK_PAIRS
+            hi = min(pairs, lo + PE.SORT_BLOCK_PAIRS)
+            for p in range(lo, hi):
+                e = int(experts[p])
+                at = int(cursor[e])
+                cursor[e] += 1
+                order[at] = p
+                rows[at] = p // 8
+                sorted_experts[at] = e
+                inverse[p] = at
+
+        assert np.array_equal(np.sort(order), np.arange(pairs, dtype=np.uint32))
+        assert np.all(sorted_experts[1:] >= sorted_experts[:-1])
+        assert np.array_equal(sorted_experts, experts[order])
+        assert np.array_equal(rows, order // 8)
+        assert np.array_equal(inverse[order], np.arange(pairs, dtype=np.uint32))
+        assert starts[0] == 0 and starts[n_experts] == pairs
+        assert np.array_equal(starts[1:] - starts[:-1], totals)
+        assert np.array_equal(tiles[1:] - tiles[:-1], (totals + bm - 1) // bm)
+
+
+def test_prompt_loop_threads_occupancy_and_flash_default_tgm(monkeypatch):
+    from mtplx.models.inkling.fast import prompt_flash as PF
+    from mtplx.models.inkling.fast import prompt_loop as PL
+    from mtplx.models.inkling.fast import prompt_loop_nax as PLN
+
+    # All norm threadgroup sizes stay <= 256 (high occupancy, 1-barrier reduction, zero launch_limits probe)
+    assert PL._threads(2304) == 192  # 6 simdgroups x 3 exact 128-elem chunks = 2304
+    for width in (128, 256, 512, 768, 1024, 1536, 2048, 2304, 3072, 4096):
+        tpg = PL._threads(width)
+        assert 32 <= tpg <= 256 and tpg % 32 == 0
+    assert "float4" in PL.CONTROLLER_INPUTS and "float4" in PL.CONTROLLER_INPUTS_3
+    assert "if (NS == 1)" in PL.CONTROLLER_INPUTS_3
+
+    # Verify prompt_loop_nax src/msg_idx bounds guard prevents NS=1 OOB regressions
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.delenv(PLN.ENV_SWITCH, raising=False)
+        monkeypatch.setattr(PLN, "available", lambda: (True, None))
+        st = mx.zeros((40, 64), dtype=mx.bfloat16)
+        w = mx.zeros((2304, 64), dtype=mx.bfloat16)
+        x_ns1 = mx.zeros((40, 1, 2304), dtype=mx.float32)
+        msg = mx.zeros((40, 4, 2304), dtype=mx.float32)
+        with pytest.raises(ValueError, match="out of range for NS=1"):
+            PLN.controller_fg_mix_nax(st, w, w, x_ns1, 1, msg, 1)
+        with pytest.raises(ValueError, match="out of range for NM=4"):
+            PLN.controller_fg_mix_nax(st, w, w, x_ns1, 0, msg, 4)
+        assert "threadgroup " not in PLN.CONTROLLER_FG_MIX_NAX_3
+        assert "threadgroup_barrier" not in PLN.CONTROLLER_FG_MIX_NAX_3
+    finally:
+        mx.set_default_device(prev)
+
+    # prompt_flash default_tg_m promotes 3 -> 6 on tensor units at >= 1024 rows and honors env override
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_FLASH_TGM", raising=False)
+    assert PF.default_tg_m(512, 3, launch_form="tensor") == 3
+    assert PF.default_tg_m(1024, 3, launch_form="tensor") == 6
+    assert PF.default_tg_m(2335, 3, launch_form="tensor") == 6
+    assert PF.default_tg_m(4096, 3, launch_form="tensor") == 6
+    assert PF.default_tg_m(2335, 3, launch_form="simd") == 3
+    assert PF.default_tg_m(2335, 4, launch_form="tensor") == 3  # 6 % 4 != 0
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_FLASH_TGM", "3")
+    assert PF.default_tg_m(2335, 3, launch_form="tensor") == 3
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_FLASH_TGM", "12")
+    assert PF.default_tg_m(512, 3, launch_form="tensor") == 12
 
 
 def test_prompt_experts_fused_swiglu_eligibility_and_rollback(monkeypatch):
@@ -741,7 +1160,10 @@ def _synthetic_expert_block(mode: str, seed: int = 19):
 @pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("stream_dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("rows", [64, 520, 2048, 2342])
-def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mode: str, stream_dtype, rows: int):
+@pytest.mark.parametrize("tiles", ["4x2", "2x4"])
+def test_gpu_parity_prompt_experts_wide_and_fused_swiglu_vs_stock(
+    monkeypatch, mode: str, stream_dtype, rows: int, tiles: str
+):
     from mtplx.models.inkling import expert_fusion as EF
     from mtplx.models.inkling import model as M
     from mtplx.models.inkling.fast import prompt_experts as PE
@@ -749,7 +1171,7 @@ def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mo
     if not PE.available()[0]:
         pytest.skip("prompt_experts NAX unavailable on this GPU")
 
-    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x4")
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", tiles)
     monkeypatch.setenv(PE.FUSED_SWIGLU_ENV, "1")
     block = _synthetic_expert_block(mode, seed=19 + rows)
     x = (mx.random.normal((1, rows, 2304), key=mx.random.key(rows + 3)) * 1.5).astype(stream_dtype)
@@ -763,13 +1185,13 @@ def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mo
 
     # Fused SwiGLU epilogue must be BIT-IDENTICAL to unfused PRODUCT_WIDE + SWIGLU_ROUNDED!
     assert bool(mx.array_equal(got_fused.view(mx.uint16), got_unfused.view(mx.uint16)).item()), (
-        f"Fused SwiGLU diverged from unfused PRODUCT_WIDE ({mode}, {stream_dtype}, rows={rows})"
+        f"Fused SwiGLU diverged from unfused PRODUCT_WIDE ({mode}, {stream_dtype}, rows={rows}, tiles={tiles})"
     )
     if mode == "nvfp4":
         # NVFP4 NAX matches stock within tight Class-C BF16/FP16 rounding (< 1e-3 rel RMS).
         gf, wf = got_fused.astype(mx.float32), want.astype(mx.float32)
         rel = float((mx.sqrt(mx.mean((gf - wf) ** 2)) / mx.maximum(mx.sqrt(mx.mean(wf ** 2)), 1e-6)).item())
-        assert rel < 1e-3, f"NVFP4 2x4 + fused SwiGLU diverged from stock ({stream_dtype}, rows={rows}): rel={rel}"
+        assert rel < 1e-3, f"NVFP4 {tiles} + fused SwiGLU diverged from stock ({stream_dtype}, rows={rows}): rel={rel}"
     else:
         # MXFP8 fast sorted path is held to the Class-C relative L1 bound vs stock one-row panel
         a32 = got_fused.astype(mx.float32)
@@ -778,4 +1200,51 @@ def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mo
         a32 = mx.where(finite, a32, 0.0)
         b32 = mx.where(finite, b32, 0.0)
         rel_l1 = float((mx.sum(mx.abs(a32 - b32)) / mx.maximum(mx.sum(mx.abs(b32)), 1e-6)).item())
-        assert rel_l1 < 4e-3, f"MXFP8 2x4 + fused SwiGLU drift vs stock ({stream_dtype}, rows={rows}): {rel_l1}"
+        assert rel_l1 < 4e-3, f"MXFP8 {tiles} + fused SwiGLU drift vs stock ({stream_dtype}, rows={rows}): {rel_l1}"
+
+
+@pytest.mark.skipif(not _gpu_available_for_parity(), reason="GPU parity test requires Metal GPU")
+@pytest.mark.parametrize("ns", [1, 3])
+@pytest.mark.parametrize("rows", [40, 2048, 2335])
+def test_gpu_parity_prompt_loop_inputs3_and_fg_mix_nax3(ns: int, rows: int):
+    from mtplx.models.inkling import model as M
+    from mtplx.models.inkling.fast import prompt_loop as PL
+    from mtplx.models.inkling.fast import prompt_loop_nax as PLN
+
+    ok, why = PLN.available()
+    if not ok:
+        pytest.skip(f"prompt_loop_nax unavailable: {why}")
+
+    ks = mx.random.split(mx.random.key(rows * 13 + ns), 12)
+    ctrls = []
+    for i in range(3):
+        w = {
+            "c.down_weight": (mx.random.normal((64, 4608), key=ks[i]) * 0.02).astype(mx.bfloat16),
+            "c.forget_weight": (mx.random.normal((2304, 64), key=ks[3 + i]) * 0.2).astype(mx.bfloat16),
+            "c.gain_weight": (mx.random.normal((2304, 64), key=ks[6 + i]) * 0.2).astype(mx.bfloat16),
+        }
+        ctrls.append(M.Controller(w, "c"))
+    x = mx.random.normal((rows, ns, 2304), key=ks[9]) * 2.0
+    msg = mx.random.normal((rows, 4, 2304), key=ks[10]) * 0.7
+
+    mixed3 = PL.controller_inputs_3(x, msg, 1e-6, mx.bfloat16)
+    for i in range(3):
+        src = 0 if ns == 1 else i
+        ref_mix = mx.concatenate([M.norm(x[:, src], None, 1e-6), M.norm(msg[:, i], None, 1e-6)], axis=-1).astype(
+            mx.bfloat16
+        )
+        single = PL.controller_inputs(x, src, msg, i, 1e-6, mx.bfloat16)
+        mx.eval(mixed3[i], ref_mix, single)
+        assert bool(mx.array_equal(mixed3[i].view(mx.uint16), ref_mix.view(mx.uint16)).item()), (ns, rows, i)
+        assert bool(mx.array_equal(single.view(mx.uint16), ref_mix.view(mx.uint16)).item()), (ns, rows, i)
+
+    states = [M.shared_linear(mixed3[i], [ctrls[i].down], "controller_down")[0] for i in range(3)]
+    got3 = PLN.controller_fg_mix_nax_3(
+        states, [c.forget for c in ctrls], [c.gain for c in ctrls], x, msg, mx.bfloat16
+    )
+    want3 = [ctrls[i](x[:, 0 if ns == 1 else i], msg[:, i], 1e-6) for i in range(3)]
+    mx.eval(got3, want3)
+    for i in range(3):
+        max_abs = float(mx.max(mx.abs(got3[i] - want3[i])).item())
+        mean_abs = float(mx.mean(mx.abs(got3[i] - want3[i])).item())
+        assert max_abs <= 1e-4 and mean_abs <= 1e-6, (ns, rows, i, max_abs, mean_abs)

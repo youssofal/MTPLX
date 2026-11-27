@@ -54,15 +54,19 @@ from mtplx.kernels import library_headers
 
 HEAD_DIM = 128
 #: Simdgroups a threadgroup: the heads of one key/value head times row blocks of 16 (3 for
-#: Inkling: one block of each head). Measured fastest at 512-row chunks and level at 2,048
-#: (lanes/p2/fsweep-2).
+#: Inkling: one block of each head). At >= 1,024 prompt rows on tensor units, ``TG_M_WIDE = 6``
+#: (32 Q-rows x 3 Q-heads = 96 queries per TG, 192 threads) doubles K/V L1/L2 reuse while
+#: keeping full GPU saturation across 8 KV heads.
 TG_M = 3
+TG_M_WIDE = 6
+TG_M_WIDE_MIN_ROWS = 1024
 
 # Ours, after the library's text: four consecutive elements of one row of a piece. ``step`` 0:
 # one 8-byte load (unit stride along the head and every other stride a multiple of four elements,
 # so every address formed is a multiple of four elements from the view's first element, which the
 # prompt read's views keep at the start of their array); otherwise element by element at ``step``.
-# And the store of four into the launch's own output.
+# And the store of four into the launch's own output, plus aligned 8-byte relative-bias profile
+# loads for interior tiles.
 _HEADER = """
 // Every loop over pieces, rows or columns is unrolled whole (none runs more than 8 times): the
 // pieces are 8-wide register vectors and are only indexed with constants; a loop left rolled
@@ -76,6 +80,26 @@ inline vec<E, 4> ink_four(const device E* p, uint step) {
         return *reinterpret_cast<const device vec<E, 4>*>(p);
     }
     return vec<E, 4>(p[0], p[step], p[2u * step], p[3u * step]);
+}
+
+// Four consecutive profile entries pr[d_lo .. d_lo + 3] from an 8-byte-aligned row base `pr`,
+// guaranteed in-bounds when d_lo + 3 < EXTENT and EXTENT % 4 == 0 (when rem != 0, a + 7 < EXTENT).
+template <typename E>
+inline vec<E, 4> ink_prof_four_aligned(const device E* pr, uint d_lo) {
+    const uint a = d_lo & ~3u;
+    const uint rem = d_lo & 3u;
+    const vec<E, 4> w0 = *reinterpret_cast<const device vec<E, 4>*>(pr + a);
+    if (rem == 0u) {
+        return w0;
+    }
+    const vec<E, 4> w1 = *reinterpret_cast<const device vec<E, 4>*>(pr + a + 4u);
+    if (rem == 1u) {
+        return vec<E, 4>(w0[1], w0[2], w0[3], w1[0]);
+    }
+    if (rem == 2u) {
+        return vec<E, 4>(w0[2], w0[3], w1[0], w1[1]);
+    }
+    return vec<E, 4>(w0[3], w1[0], w1[1], w1[2]);
 }
 
 template <typename E>
@@ -164,6 +188,8 @@ _SOURCE = """
         prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));
     }
     const uint prof_step = uint(prof_strides[3]);
+    const bool prof_packed = (prof_step == 1u) && (prof_strides[2] % 4 == 0)
+                          && (prof_strides[1] % 4 == 0) && ((EXTENT % 4) == 0);
 
     // Key and value rows of this lane in a tile: base + 16 j + fr + 8 rp. One 64-bit base a
     // lane, 32-bit element offsets from it.
@@ -186,59 +212,126 @@ _SOURCE = """
         t_near = clear > 0 ? min(clear / 32, t_end) : 0;
     }
 
+    // Per-simdgroup causal/window bounds so extra row blocks (TG_M > G) skip tiles outside their
+    // own 16-row span cleanly after the tile barrier (zero deadlock, identical bits).
+    const bool blk_has_live = blk_row0 < rows;
+    const int blk_pos_lo = hist + blk_row0;
+    const int blk_pos_hi = hist + min(blk_row0 + 16, rows) - 1;
+    constexpr int PROF_LIM = (WINDOW > 0 && WINDOW < EXTENT) ? WINDOW : EXTENT;
+
     for (int t = t_begin; t < t_end; ++t) {
         if (TGBAR) {
             threadgroup_barrier(mem_flags::mem_none);      // keep the blocks on one tile: shared in L1
         }
         const int base = t * 32;
-        const bool near = t >= t_near;
-        uint koff[2][2];
-        uint voff[2][2];
-        INK_EVERY for (short j = 0; j < 2; ++j) {
-            INK_EVERY for (short rp = 0; rp < 2; ++rp) {
-                int key = base + 16 * j + int(fr) + 8 * rp;
-                key = key < total ? key : 0;               // past the bank: masked below
-                koff[j][rp] = uint(key) * k_row;
-                voff[j][rp] = uint(key) * v_row;
-            }
+        if (!blk_has_live || base > blk_pos_hi || (WINDOW > 0 && (base + 31) <= (blk_pos_lo - WINDOW))) {
+            continue;
         }
+        const bool near = t >= t_near;
 
         // Scores of the tile: keys base .. base + 15 in s[0], base + 16 .. base + 31 in s[1].
         fpiece s[2];
         s[0] = fpiece(0.0f);
         s[1] = fpiece(0.0f);
-        INK_EVERY for (short p = 0; p < DP; ++p) {
-            tpiece kp[2];
+        {
+            uint koff[2][2];
             INK_EVERY for (short j = 0; j < 2; ++j) {
                 INK_EVERY for (short rp = 0; rp < 2; ++rp) {
-                    const vec<T, 4> x = ink_four(k_lane + (koff[j][rp] + uint(16 * p) * k_dim), k_step);
-                    INK_EVERY for (short col = 0; col < 4; ++col) {
-                        kp[j][rp * 4 + col] = x[col];
-                    }
+                    int key = base + 16 * j + int(fr) + 8 * rp;
+                    key = key < total ? key : 0;               // past the bank: masked below
+                    koff[j][rp] = uint(key) * k_row;
                 }
             }
-            Piece::mma(s[0], s[1], qp[p], metal::false_type{}, kp[0], kp[1], metal::true_type{});
-            if (p == DP / 2 - 1) {
-                simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+            if (k_step == 0u) {
+                INK_EVERY for (short p = 0; p < DP; ++p) {
+                    tpiece kp[2];
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                            const vec<T, 4> x = *reinterpret_cast<const device vec<T, 4>*>(
+                                k_lane + (koff[j][rp] + uint(16 * p)));
+                            INK_EVERY for (short col = 0; col < 4; ++col) {
+                                kp[j][rp * 4 + col] = x[col];
+                            }
+                        }
+                    }
+                    Piece::mma(s[0], s[1], qp[p], metal::false_type{}, kp[0], kp[1], metal::true_type{});
+                    if (p == DP / 2 - 1) {
+                        simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+                    }
+                }
+            } else {
+                INK_EVERY for (short p = 0; p < DP; ++p) {
+                    tpiece kp[2];
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                            const vec<T, 4> x = ink_four(k_lane + (koff[j][rp] + uint(16 * p) * k_dim), k_step);
+                            INK_EVERY for (short col = 0; col < 4; ++col) {
+                                kp[j][rp * 4 + col] = x[col];
+                            }
+                        }
+                    }
+                    Piece::mma(s[0], s[1], qp[p], metal::false_type{}, kp[0], kp[1], metal::true_type{});
+                    if (p == DP / 2 - 1) {
+                        simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+                    }
+                }
             }
         }
 
         // Logits in base-2 units, masked and biased where a row is near.
-        INK_EVERY for (short j = 0; j < 2; ++j) {
-            INK_EVERY for (short e = 0; e < 8; ++e) {
-                const short rp = e >> 2;
-                float x = s[j][e] * scale_log2;
-                if (near) {
-                    const int key = base + 16 * j + int(fc) + (e & 3);
-                    const int d = pos[rp] - key;
-                    const bool seen = live[rp] && d >= 0 && (WINDOW == 0 || d < WINDOW);
-                    if (!seen) {
-                        x = -INFINITY;
-                    } else if (d < EXTENT) {
-                        x = fma(float(prof_row[rp][uint(d) * prof_step]), LOG2E, x);
+        if (!near) {
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short e = 0; e < 8; ++e) {
+                    s[j][e] *= scale_log2;
+                }
+            }
+        } else {
+            INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                const int d_min = pos[rp] - (base + 31);
+                const int d_max = pos[rp] - base;
+                if (live[rp] && d_min >= 0 && d_max < PROF_LIM) {
+                    if (prof_packed) {
+                        INK_EVERY for (short j = 0; j < 2; ++j) {
+                            const uint d_lo = uint(pos[rp] - (base + 16 * j + int(fc) + 3));
+                            const vec<T, 4> bv = ink_prof_four_aligned(prof_row[rp], d_lo);
+                            INK_EVERY for (short col = 0; col < 4; ++col) {
+                                const short idx = rp * 4 + col;
+                                s[j][idx] = fma(float(bv[3 - col]), LOG2E, s[j][idx] * scale_log2);
+                            }
+                        }
+                    } else {
+                        INK_EVERY for (short j = 0; j < 2; ++j) {
+                            const int d0 = pos[rp] - (base + 16 * j + int(fc));
+                            INK_EVERY for (short col = 0; col < 4; ++col) {
+                                const short idx = rp * 4 + col;
+                                s[j][idx] = fma(float(prof_row[rp][uint(d0 - int(col)) * prof_step]), LOG2E,
+                                                s[j][idx] * scale_log2);
+                            }
+                        }
+                    }
+                } else if (WINDOW == 0 && live[rp] && d_min >= EXTENT) {
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        INK_EVERY for (short col = 0; col < 4; ++col) {
+                            s[j][rp * 4 + col] *= scale_log2;
+                        }
+                    }
+                } else {
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        INK_EVERY for (short col = 0; col < 4; ++col) {
+                            const short idx = rp * 4 + col;
+                            float x = s[j][idx] * scale_log2;
+                            const int key = base + 16 * j + int(fc) + int(col);
+                            const int d = pos[rp] - key;
+                            const bool seen = live[rp] && d >= 0 && (WINDOW == 0 || d < WINDOW);
+                            if (!seen) {
+                                x = -INFINITY;
+                            } else if (d < EXTENT) {
+                                x = fma(float(prof_row[rp][uint(d) * prof_step]), LOG2E, x);
+                            }
+                            s[j][idx] = x;
+                        }
                     }
                 }
-                s[j][e] = x;
             }
         }
 
@@ -276,23 +369,55 @@ _SOURCE = """
             }
         }
 
-        // Value sums: each 16-key half of the tile against the values of those keys, 32
-        // output dimensions a multiply.
-        INK_EVERY for (short j = 0; j < 2; ++j) {
-            INK_EVERY for (short g = 0; g < DP / 2; ++g) {
-                if (g == DP / 4) {
-                    simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+        // Value sums: g-outer, j-inner keeps acc[2*g..2*g+1] hot across both 16-key halves
+        // (same ascending j=0, j=1 summation order, halves simdgroup fences).
+        {
+            uint voff[2][2];
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                    int key = base + 16 * j + int(fr) + 8 * rp;
+                    key = key < total ? key : 0;
+                    voff[j][rp] = uint(key) * v_row;
                 }
-                tpiece vp[2];
-                INK_EVERY for (short h = 0; h < 2; ++h) {
-                    INK_EVERY for (short rp = 0; rp < 2; ++rp) {
-                        const vec<T, 4> x = ink_four(v_lane + (voff[j][rp] + uint(32 * g + 16 * h) * v_dim), v_step);
-                        INK_EVERY for (short col = 0; col < 4; ++col) {
-                            vp[h][rp * 4 + col] = x[col];
+            }
+            if (v_step == 0u) {
+                INK_EVERY for (short g = 0; g < DP / 2; ++g) {
+                    if (g == DP / 4) {
+                        simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+                    }
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        tpiece vp[2];
+                        INK_EVERY for (short h = 0; h < 2; ++h) {
+                            INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                                const vec<T, 4> x = *reinterpret_cast<const device vec<T, 4>*>(
+                                    v_lane + (voff[j][rp] + uint(32 * g + 16 * h)));
+                                INK_EVERY for (short col = 0; col < 4; ++col) {
+                                    vp[h][rp * 4 + col] = x[col];
+                                }
+                            }
                         }
+                        Piece::mma(acc[2 * g], acc[2 * g + 1], s[j], metal::false_type{}, vp[0], vp[1], metal::false_type{});
                     }
                 }
-                Piece::mma(acc[2 * g], acc[2 * g + 1], s[j], metal::false_type{}, vp[0], vp[1], metal::false_type{});
+            } else {
+                INK_EVERY for (short g = 0; g < DP / 2; ++g) {
+                    if (g == DP / 4) {
+                        simdgroup_barrier(mem_flags::mem_none);     // see INK_FENCE_NOTE
+                    }
+                    INK_EVERY for (short j = 0; j < 2; ++j) {
+                        tpiece vp[2];
+                        INK_EVERY for (short h = 0; h < 2; ++h) {
+                            INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+                                const vec<T, 4> x = ink_four(
+                                    v_lane + (voff[j][rp] + uint(32 * g + 16 * h) * v_dim), v_step);
+                                INK_EVERY for (short col = 0; col < 4; ++col) {
+                                    vp[h][rp * 4 + col] = x[col];
+                                }
+                            }
+                        }
+                        Piece::mma(acc[2 * g], acc[2 * g + 1], s[j], metal::false_type{}, vp[0], vp[1], metal::false_type{});
+                    }
+                }
             }
         }
     }
@@ -1231,6 +1356,19 @@ def tensor_units():
     return bool(nax_available())
 
 
+def default_tg_m(rows: int, group: int, launch_form: str | None = None) -> int:
+    """Default ``TG_M`` (simdgroups per threadgroup): honors ``MTPLX_INKLING_PROMPT_FLASH_TGM`` when
+    set; otherwise uses ``TG_M_WIDE = 6`` (32 Q-rows x 3 Q-heads = 96 queries/TG, 2x K/V reuse)
+    on tensor-unit GPUs at ``rows >= TG_M_WIDE_MIN_ROWS`` (1024) when ``TG_M_WIDE % group == 0``."""
+    raw = os.environ.get("MTPLX_INKLING_PROMPT_FLASH_TGM", "").strip()
+    if raw:
+        return int(raw)
+    effective_form = form() if launch_form is None else launch_form
+    if effective_form == "tensor" and int(rows) >= TG_M_WIDE_MIN_ROWS and group > 0 and TG_M_WIDE % group == 0:
+        return TG_M_WIDE
+    return TG_M
+
+
 def settings():
     """The launch's measured choices, each overridable for measurement: ``(tg_m, tgbar)``."""
     env = os.environ.get
@@ -1681,17 +1819,18 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     gated result ``(1, rows, heads * 128)`` the output projection reads. Call only where
     :func:`decline` returned None."""
     d = settings()
-    tg_m = d[0] if tg_m is None else tg_m
     tgbar = d[1] if tgbar is None else tgbar
     if gate is not None:
         gate = mx.contiguous(gate)
     _, heads, rows, _ = query.shape
     kv_heads, keys = key.shape[1], key.shape[2]
     group = heads // kv_heads
+    launch_form = form()
+    if tg_m is None:
+        tg_m = default_tg_m(rows, group, launch_form=launch_form)
     if tg_m % group:
         raise ValueError("a threadgroup holds whole sets of the heads a key/value head serves")
     tg_rows = (tg_m // group) * 16
-    launch_form = form()
     if key_splits is None:
         splits = key_split_plan(rows, keys, window, launch_form=launch_form)
     else:
