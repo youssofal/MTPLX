@@ -46,6 +46,7 @@ import os
 import re
 import struct
 from functools import lru_cache
+from threading import Lock
 
 import mlx.core as mx
 from .. import launch_limits
@@ -53,6 +54,12 @@ from .. import launch_limits
 from mtplx.kernels import library_headers
 
 HEAD_DIM = 128
+BM_MPP = 64
+BK_MPP = 32
+MPP_THREADS = 128
+MPP_ENV = "MTPLX_INKLING_PROMPT_FLASH_MPP"
+_mpp_lock = Lock()
+_mpp_checks: dict[tuple[str, bool], str | None] = {}
 #: Simdgroups a threadgroup: the heads of one key/value head times row blocks of 16 (3 for
 #: Inkling: one block of each head). At >= 1,024 prompt rows on tensor units, ``TG_M_WIDE = 6``
 #: (32 Q-rows x 3 Q-heads = 96 queries per TG, 192 threads) doubles K/V L1/L2 reuse while
@@ -2207,3 +2214,1046 @@ def reference(query, key, value, profiles, sink, window):
     w = mx.exp(logits - top)
     denom = w.sum(axis=-1, keepdims=True) + mx.exp(s - top)
     return _exact_product(w, v, 3, n_in) / denom
+
+
+# ----------------------------------------------------------------------------------------
+# Metal 4.0 MPP direct-tensor flash attention with on-the-fly relative bias (M5 NAX).
+#
+# Replaces manual BaseNAXFrag element gathers, threadgroup_barrier synchronization, and
+# the materialized [1, L, HQ, 1024] relative-bias profile tensor (~9.6 GB DRAM/chunk) with:
+#   * mpp::tensor_ops::matmul2d(16, 32, 128) for QK and matmul2d(16, 128, 32) for PV
+#     reading device K/V directly via metal::tensor<device T, dextents<int, 2>, tensor_inline>
+#     slices (ZERO threadgroup K/V staging, ZERO threadgroup_barrier);
+#   * Phase 1 (WINDOW == 0, k0 <= d0 - R - BK + 1): dedicated far plain loop with zero mask,
+#     zero rel_h registers, zero rel_basis_t reads, and zero branches (~99.3% of 150K context);
+#   * Phase 2 (k0 <= d_last): loads rel_h[ra] and rel_h[rb] once into 16-bit vec4 registers
+#     and computes dot(rel_h, rel_basis_t[dist]) on-the-fly from the 32 KB L1-resident table;
+#   * Optional fused sigmoid(gate) store directly on cooperative tensors (GATED == 1).
+# ----------------------------------------------------------------------------------------
+
+_HEADER_MPP = """
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+template <
+    typename T,
+    int HQ,
+    int WINDOW,
+    int R,
+    int DREL,
+    bool GATED,
+    int PASS_MODE,
+    typename QSlice,
+    typename OSlice,
+    typename GSlice>
+inline void mtplx_flash_mpp_sg(
+    QSlice q_tile,
+    metal::tensor<device T, metal::dextents<int, 2>, metal::tensor_inline> tK,
+    metal::tensor<device T, metal::dextents<int, 2>, metal::tensor_inline> tV,
+    OSlice o_tile,
+    GSlice g_tile,
+    threadgroup float* sg_row_scratch,
+    const device float* in_acc,
+    device float* out_acc,
+    const device T* rel_h,
+    size_t rel_h_s1,
+    size_t rel_h_s2,
+    const device T* rel_basis_t,
+    const device T* sink,
+    size_t sink_s1,
+    size_t sink_s2,
+    const device float* in_max,
+    const device float* in_sum,
+    device float* out_max,
+    device float* out_sum,
+    int L,
+    int S,
+    int hist,
+    int q0,
+    int head,
+    uint scale_bits,
+    int k_lo,
+    int k_hi_end
+) {
+    constexpr int D = 128;
+    constexpr int BK = 32;
+    constexpr int DREL4 = DREL / 4;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2 = as_type<float>(scale_bits) * LOG2E;
+    using ftensor = metal::tensor<device float, metal::dextents<int, 2>, metal::tensor_inline>;
+    using f1tensor = metal::tensor<device float, metal::dextents<int, 1>, metal::tensor_inline>;
+    using tg1tensor = metal::tensor<threadgroup float, metal::extents<int, 16>, metal::tensor_inline>;
+    const bool q_full = (q0 + 16) <= L;
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, BK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroup> qk;
+
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroup> pv;
+
+    using QS = metal::remove_addrspace_t<QSlice>;
+    using KFull = metal::tensor<device T, metal::extents<int, D, BK>, metal::tensor_inline>;
+    using VFull = metal::tensor<device T, metal::extents<int, D, BK>, metal::tensor_inline>;
+
+    auto Sc = qk.template get_destination_cooperative_tensor<QS, KFull, float>();
+    auto Sc_t = qk.template get_destination_cooperative_tensor<QS, KFull, T>();
+    auto Pc_proto = pv.template get_left_input_cooperative_tensor<T, T, float>(Sc_t);
+    using PS = metal::remove_addrspace_t<decltype(Pc_proto)>;
+    auto Oc = pv.template get_destination_cooperative_tensor<PS, VFull, float>();
+
+    // Layout-agnostic Metal 4.0 MPP row-reduction cooperative tensors (M=16 rows, zero hardcoded shuffles).
+    auto r_max = qk.template get_row_reduction_destination_cooperative_tensor<QS, KFull, float>();
+    auto r_sum = qk.template get_row_reduction_destination_cooperative_tensor<QS, KFull, float>();
+    auto r_corr = qk.template get_row_reduction_destination_cooperative_tensor<QS, KFull, float>();
+    auto t_max = qk.template get_row_reduction_destination_cooperative_tensor<QS, KFull, float>();
+    auto t_sum = qk.template get_row_reduction_destination_cooperative_tensor<QS, KFull, float>();
+    tg1tensor tRowScratch(sg_row_scratch, metal::extents<int, 16>());
+
+    if constexpr (PASS_MODE <= 0) {
+        (void)in_acc;
+        (void)in_max;
+        (void)in_sum;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+            if (Oc.is_valid_element(i)) {
+                Oc[i] = 0.0f;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+            if (r_max.is_valid_element(i)) {
+                const int qr = q0 + r_max.get_multidimensional_index(i)[0];
+                r_max[i] = (qr < L)
+                    ? float(sink[size_t(qr) * sink_s1 + size_t(head) * sink_s2]) * LOG2E
+                    : 0.0f;
+                r_sum[i] = 1.0f;
+            }
+        }
+    } else {
+        (void)sink;
+        (void)sink_s1;
+        (void)sink_s2;
+        ftensor tInAcc(
+            const_cast<device float*>(in_acc + size_t(head) * size_t(D)),
+            metal::dextents<int, 2>(D, L),
+            metal::array<int, 2>{1, HQ * D});
+        if (q_full) {
+            Oc.load(tInAcc.template slice<D, 16>(0, q0));
+        } else {
+            Oc.load(tInAcc.slice(0, q0));
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+            if (r_max.is_valid_element(i)) {
+                const int qr = q0 + r_max.get_multidimensional_index(i)[0];
+                if (qr < L) {
+                    const size_t stat_at = size_t(qr) * size_t(HQ) + size_t(head);
+                    r_max[i] = in_max[stat_at];
+                    r_sum[i] = in_sum[stat_at];
+                } else {
+                    r_max[i] = 0.0f;
+                    r_sum[i] = 1.0f;
+                }
+            }
+        }
+    }
+
+    const int d0 = hist + q0;
+    const int q_live = metal::min(16, L - q0);
+    const int d_last_all = hist + q0 + q_live - 1;
+    int k_start = 0;
+    if constexpr (WINDOW > 0) {
+        k_start = (metal::max(0, d0 - (WINDOW - 1)) / BK) * BK;
+    }
+    int d_last = d_last_all;
+    if constexpr (PASS_MODE >= 0) {
+        k_start = metal::max(k_start, k_lo);
+        d_last = metal::min(d_last_all, k_hi_end - 1);
+    } else {
+        (void)k_lo;
+        (void)k_hi_end;
+    }
+
+    int k0 = k_start;
+
+    // Phase 1: Far plain loop (WINDOW == 0, k0 <= d0 - R - BK + 1).
+    // Every key in [k0, k0 + BK - 1] is strictly visible, strictly in-bounds, and past distance R:
+    // ZERO mask, ZERO rel_h registers, ZERO rel_basis_t reads, ZERO branches.
+    if constexpr (WINDOW == 0) {
+        const int far_limit = metal::min(d0 - R - BK + 1, d_last - BK + 1);
+        for (; k0 <= far_limit; k0 += BK) {
+            auto k_tile = tK.template slice<D, BK>(0, k0);
+            qk.run(q_tile, k_tile, Sc);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                if (Sc.is_valid_element(i)) {
+                    Sc[i] *= scale_log2;
+                }
+            }
+            reduce_rows(Sc, t_max, reduction_operation::max, -INFINITY);
+
+            bool need_scale = false;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+                if (r_max.is_valid_element(i)) {
+                    const float nm = metal::max(r_max[i], t_max[i]);
+                    const float c = fast::exp2(r_max[i] - nm);
+                    r_corr[i] = c;
+                    r_max[i] = nm;
+                    need_scale = need_scale || (c != 1.0f);
+                }
+            }
+            if (is_iterator_compatible(Sc, r_max)) {
+                for (auto it = Sc.begin(); it != Sc.end(); ++it) {
+                    *it = fast::exp2(*it - *r_max.map_iterator(it));
+                }
+            } else {
+                r_max.store(tRowScratch);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                    if (Sc.is_valid_element(i)) {
+                        const int r_loc = Sc.get_multidimensional_index(i)[1];
+                        Sc[i] = fast::exp2(Sc[i] - sg_row_scratch[r_loc]);
+                    }
+                }
+            }
+            reduce_rows(Sc, t_sum, reduction_operation::sum, 0.0f);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < r_sum.get_capacity(); ++i) {
+                if (r_sum.is_valid_element(i)) {
+                    r_sum[i] = r_sum[i] * r_corr[i] + t_sum[i];
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                if (Sc.is_valid_element(i)) {
+                    Sc_t[i] = T(Sc[i]);
+                }
+            }
+            if (simd_any(need_scale)) {
+                if (is_iterator_compatible(Oc, r_corr)) {
+                    for (auto it = Oc.begin(); it != Oc.end(); ++it) {
+                        *it *= *r_corr.map_iterator(it);
+                    }
+                } else {
+                    r_corr.store(tRowScratch);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+                        if (Oc.is_valid_element(i)) {
+                            const int r_loc = Oc.get_multidimensional_index(i)[1];
+                            Oc[i] *= sg_row_scratch[r_loc];
+                        }
+                    }
+                }
+            }
+            auto Pc = pv.template get_left_input_cooperative_tensor<T, T, float>(Sc_t);
+            auto v_tile = tV.template slice<D, BK>(0, k0);
+            pv.run(Pc, v_tile, Oc);
+        }
+    }
+
+    // Phase 2: Near / Causal / Window loop (k0 <= d_last).
+    // Caches up to 2 lane-owned rows of rel_h in registers (with automatic direct-load fallback for
+    // any layout with >2 rows/lane) and evaluates dot(rel_h, rel_basis_t[dist]) on-the-fly from the
+    // 32 KB L1-resident rel_basis_t table (ZERO materialized profiles buffer).
+    if (k0 <= d_last) {
+        int r_loc0 = -1;
+        int r_loc1 = -1;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+            if (r_max.is_valid_element(i)) {
+                const int r = r_max.get_multidimensional_index(i)[0];
+                if (r_loc0 < 0) {
+                    r_loc0 = r;
+                } else if (r != r_loc0 && r_loc1 < 0) {
+                    r_loc1 = r;
+                }
+            }
+        }
+        vec<T, 4> ra4[DREL4];
+        vec<T, 4> rb4[DREL4];
+        const int qr0 = (r_loc0 >= 0 && (q0 + r_loc0) < L) ? (q0 + r_loc0) : 0;
+        const int qr1 = (r_loc1 >= 0 && (q0 + r_loc1) < L) ? (q0 + r_loc1) : 0;
+        const device T* rh0 = rel_h + size_t(qr0) * rel_h_s1 + size_t(head) * rel_h_s2;
+        const device T* rh1 = rel_h + size_t(qr1) * rel_h_s1 + size_t(head) * rel_h_s2;
+        #pragma clang loop unroll(full)
+        for (short u = 0; u < DREL4; ++u) {
+            ra4[u] = *reinterpret_cast<const device vec<T, 4>*>(rh0 + u * 4);
+            rb4[u] = *reinterpret_cast<const device vec<T, 4>*>(rh1 + u * 4);
+        }
+
+        for (; k0 <= d_last; k0 += BK) {
+            const bool k_full = (k0 + BK) <= S;
+            if (k_full) {
+                auto k_tile = tK.template slice<D, BK>(0, k0);
+                qk.run(q_tile, k_tile, Sc);
+            } else {
+                auto k_tile = tK.slice(0, k0);
+                qk.run(q_tile, k_tile, Sc);
+            }
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                if (Sc.is_valid_element(i)) {
+                    const auto coord = Sc.get_multidimensional_index(i);
+                    const int key = k0 + coord[0];
+                    const int r_loc = coord[1];
+                    const int qr = q0 + r_loc;
+                    const int dist = (hist + qr) - key;
+                    const bool seen = (qr < L) && (dist >= 0) && (WINDOW == 0 || dist < WINDOW);
+                    float x = Sc[i] * scale_log2;
+                    if (!seen) {
+                        x = -INFINITY;
+                    } else if (dist < R) {
+                        const device vec<T, 4>* rp4 = reinterpret_cast<const device vec<T, 4>*>(
+                            rel_basis_t + size_t(dist) * size_t(DREL));
+                        float b = 0.0f;
+                        if (r_loc == r_loc0) {
+                            #pragma clang loop unroll(full)
+                            for (short u = 0; u < DREL4; ++u) {
+                                b += metal::dot(float4(ra4[u]), float4(rp4[u]));
+                            }
+                        } else if (r_loc == r_loc1) {
+                            #pragma clang loop unroll(full)
+                            for (short u = 0; u < DREL4; ++u) {
+                                b += metal::dot(float4(rb4[u]), float4(rp4[u]));
+                            }
+                        } else {
+                            const device vec<T, 4>* rh4 = reinterpret_cast<const device vec<T, 4>*>(
+                                rel_h + size_t(qr) * rel_h_s1 + size_t(head) * rel_h_s2);
+                            #pragma clang loop unroll(full)
+                            for (short u = 0; u < DREL4; ++u) {
+                                b += metal::dot(float4(rh4[u]), float4(rp4[u]));
+                            }
+                        }
+                        x = metal::fma(b, LOG2E, x);
+                    }
+                    Sc[i] = x;
+                }
+            }
+            reduce_rows(Sc, t_max, reduction_operation::max, -INFINITY);
+
+            bool need_scale = false;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < r_max.get_capacity(); ++i) {
+                if (r_max.is_valid_element(i)) {
+                    const float nm = metal::max(r_max[i], t_max[i]);
+                    const float c = fast::exp2(r_max[i] - nm);
+                    r_corr[i] = c;
+                    r_max[i] = nm;
+                    need_scale = need_scale || (c != 1.0f);
+                }
+            }
+            if (is_iterator_compatible(Sc, r_max)) {
+                for (auto it = Sc.begin(); it != Sc.end(); ++it) {
+                    *it = fast::exp2(*it - *r_max.map_iterator(it));
+                }
+            } else {
+                r_max.store(tRowScratch);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                    if (Sc.is_valid_element(i)) {
+                        const int r_loc = Sc.get_multidimensional_index(i)[1];
+                        Sc[i] = fast::exp2(Sc[i] - sg_row_scratch[r_loc]);
+                    }
+                }
+            }
+            reduce_rows(Sc, t_sum, reduction_operation::sum, 0.0f);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < r_sum.get_capacity(); ++i) {
+                if (r_sum.is_valid_element(i)) {
+                    r_sum[i] = r_sum[i] * r_corr[i] + t_sum[i];
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Sc.get_capacity(); ++i) {
+                if (Sc.is_valid_element(i)) {
+                    Sc_t[i] = T(Sc[i]);
+                }
+            }
+            if (simd_any(need_scale)) {
+                if (is_iterator_compatible(Oc, r_corr)) {
+                    for (auto it = Oc.begin(); it != Oc.end(); ++it) {
+                        *it *= *r_corr.map_iterator(it);
+                    }
+                } else {
+                    r_corr.store(tRowScratch);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+                        if (Oc.is_valid_element(i)) {
+                            const int r_loc = Oc.get_multidimensional_index(i)[1];
+                            Oc[i] *= sg_row_scratch[r_loc];
+                        }
+                    }
+                }
+            }
+            auto Pc = pv.template get_left_input_cooperative_tensor<T, T, float>(Sc_t);
+            if (k_full) {
+                auto v_tile = tV.template slice<D, BK>(0, k0);
+                pv.run(Pc, v_tile, Oc);
+            } else {
+                auto v_tile = tV.slice(0, k0);
+                pv.run(Pc, v_tile, Oc);
+            }
+        }
+    }
+
+    if constexpr (PASS_MODE == 0 || PASS_MODE == 1) {
+        (void)o_tile;
+        (void)g_tile;
+        ftensor tOutAcc(
+            out_acc + size_t(head) * size_t(D),
+            metal::dextents<int, 2>(D, L),
+            metal::array<int, 2>{1, HQ * D});
+        f1tensor tOutMax(
+            out_max + size_t(head),
+            metal::dextents<int, 1>(L),
+            metal::array<int, 1>{HQ});
+        f1tensor tOutSum(
+            out_sum + size_t(head),
+            metal::dextents<int, 1>(L),
+            metal::array<int, 1>{HQ});
+        if (q_full) {
+            Oc.store(tOutAcc.template slice<D, 16>(0, q0));
+            r_max.store(tOutMax.template slice<16>(q0));
+            r_sum.store(tOutSum.template slice<16>(q0));
+        } else {
+            Oc.store(tOutAcc.slice(0, q0));
+            r_max.store(tOutMax.slice(q0));
+            r_sum.store(tOutSum.slice(q0));
+        }
+    } else {
+        (void)q_full;
+        (void)out_acc;
+        (void)out_max;
+        (void)out_sum;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < r_corr.get_capacity(); ++i) {
+            if (r_corr.is_valid_element(i)) {
+                r_corr[i] = 1.0f / r_sum[i];
+            }
+        }
+        if (is_iterator_compatible(Oc, r_corr)) {
+            for (auto it = Oc.begin(); it != Oc.end(); ++it) {
+                *it *= *r_corr.map_iterator(it);
+            }
+        } else {
+            r_corr.store(tRowScratch);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+                if (Oc.is_valid_element(i)) {
+                    const int r_loc = Oc.get_multidimensional_index(i)[1];
+                    Oc[i] *= sg_row_scratch[r_loc];
+                }
+            }
+        }
+        auto Oh = pv.template get_destination_cooperative_tensor<PS, VFull, T>();
+        if constexpr (GATED) {
+            auto Gc = pv.template get_destination_cooperative_tensor<PS, VFull, T>();
+            Gc.load(g_tile);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Oh.get_capacity(); ++i) {
+                if (Oh.is_valid_element(i)) {
+                    const T hv = T(Oc[i]);
+                    const float gx = float(Gc[i]);
+                    const float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gx)));
+                    Oh[i] = T(float(hv) * (gx < 0.0f ? tail : 1.0f - tail));
+                }
+            }
+        } else {
+            (void)g_tile;
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < Oh.get_capacity(); ++i) {
+                if (Oh.is_valid_element(i)) {
+                    Oh[i] = T(Oc[i]);
+                }
+            }
+        }
+        Oh.store(o_tile);
+    }
+}
+"""
+
+_SOURCE_MPP = """
+    constexpr int D = 128;
+    const int L = int(sizes[0]);
+    const int S = int(sizes[1]);
+    const int hist = S - L;
+    const int n_qtiles = (L + 63) / 64;
+    const int qtile = (n_qtiles - 1) - int(threadgroup_position_in_grid.x);
+    const int head = int(threadgroup_position_in_grid.y);
+    const int kvh = head / G;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int q0 = qtile * 64 + sg * 16;
+    threadgroup float row_scratch[4][16];
+    if (q0 >= L) {
+        return;
+    }
+
+    using dtensor = metal::tensor<device T, metal::dextents<int, 2>, metal::tensor_inline>;
+    const int q_rs = L > 1 ? int(q_strides[2]) : D;
+    const int k_rs = S > 1 ? int(k_strides[2]) : D;
+    const int v_rs = S > 1 ? int(v_strides[2]) : D;
+    const int o_rs = HQ * D;
+
+    dtensor tQ(
+        const_cast<device T*>(q + size_t(head) * size_t(q_strides[1])),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, q_rs});
+    dtensor tK(
+        const_cast<device T*>(k + size_t(kvh) * size_t(k_strides[1])),
+        metal::dextents<int, 2>(D, S),
+        metal::array<int, 2>{1, k_rs});
+    dtensor tV(
+        const_cast<device T*>(v + size_t(kvh) * size_t(v_strides[1])),
+        metal::dextents<int, 2>(D, S),
+        metal::array<int, 2>{1, v_rs});
+    dtensor tO(
+        out + size_t(head) * size_t(D),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, o_rs});
+#if INK_MPP_GATED
+    const int g_rs = L > 1 ? int(gate_strides[1]) : o_rs;
+    dtensor tG(
+        const_cast<device T*>(gate + size_t(head) * size_t(D)),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, g_rs});
+#else
+    dtensor tG = tO;
+#endif
+
+    if (q0 + 16 <= L) {
+        mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), -1>(
+            tQ.template slice<D, 16>(0, q0),
+            tK,
+            tV,
+            tO.template slice<D, 16>(0, q0),
+            tG.template slice<D, 16>(0, q0),
+            row_scratch[sg],
+            nullptr,
+            nullptr,
+            rel_h,
+            size_t(rel_h_strides[1]),
+            size_t(rel_h_strides[2]),
+            rel_basis_t,
+            sink,
+            size_t(sink_strides[1]),
+            size_t(sink_strides[2]),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            L,
+            S,
+            hist,
+            q0,
+            head,
+            uint(SCALE),
+            0,
+            S);
+    } else {
+        mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), -1>(
+            tQ.slice(0, q0),
+            tK,
+            tV,
+            tO.slice(0, q0),
+            tG.slice(0, q0),
+            row_scratch[sg],
+            nullptr,
+            nullptr,
+            rel_h,
+            size_t(rel_h_strides[1]),
+            size_t(rel_h_strides[2]),
+            rel_basis_t,
+            sink,
+            size_t(sink_strides[1]),
+            size_t(sink_strides[2]),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            L,
+            S,
+            hist,
+            q0,
+            head,
+            uint(SCALE),
+            0,
+            S);
+    }
+"""
+
+_SOURCE_MPP_PASS = """
+    constexpr int D = 128;
+    const int L = int(sizes[0]);
+    const int S = int(sizes[1]);
+    const int k_lo = int(sizes[2]) * 32;
+    const int k_hi_end = int(sizes[3]) * 32;
+    const int hist = S - L;
+    const int n_qtiles = (L + 63) / 64;
+    const int qtile = (n_qtiles - 1) - int(threadgroup_position_in_grid.x);
+    const int head = int(threadgroup_position_in_grid.y);
+    const int kvh = head / G;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int q0 = qtile * 64 + sg * 16;
+    threadgroup float row_scratch[4][16];
+    if (q0 >= L) {
+        return;
+    }
+
+    using dtensor = metal::tensor<device T, metal::dextents<int, 2>, metal::tensor_inline>;
+    const int q_rs = L > 1 ? int(q_strides[2]) : D;
+    const int k_rs = S > 1 ? int(k_strides[2]) : D;
+    const int v_rs = S > 1 ? int(v_strides[2]) : D;
+    const int o_rs = HQ * D;
+
+    dtensor tQ(
+        const_cast<device T*>(q + size_t(head) * size_t(q_strides[1])),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, q_rs});
+    dtensor tK(
+        const_cast<device T*>(k + size_t(kvh) * size_t(k_strides[1])),
+        metal::dextents<int, 2>(D, S),
+        metal::array<int, 2>{1, k_rs});
+    dtensor tV(
+        const_cast<device T*>(v + size_t(kvh) * size_t(v_strides[1])),
+        metal::dextents<int, 2>(D, S),
+        metal::array<int, 2>{1, v_rs});
+    dtensor tO(
+        out + size_t(head) * size_t(D),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, o_rs});
+#if INK_MPP_GATED
+    const int g_rs = L > 1 ? int(gate_strides[1]) : o_rs;
+    dtensor tG(
+        const_cast<device T*>(gate + size_t(head) * size_t(D)),
+        metal::dextents<int, 2>(D, L),
+        metal::array<int, 2>{1, g_rs});
+#else
+    dtensor tG = tO;
+#endif
+
+    if (q0 + 16 <= L) {
+        mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), PASS_MODE>(
+            tQ.template slice<D, 16>(0, q0),
+            tK,
+            tV,
+            tO.template slice<D, 16>(0, q0),
+            tG.template slice<D, 16>(0, q0),
+            row_scratch[sg],
+            in_acc,
+            out_acc,
+            rel_h,
+            size_t(rel_h_strides[1]),
+            size_t(rel_h_strides[2]),
+            rel_basis_t,
+            sink,
+            size_t(sink_strides[1]),
+            size_t(sink_strides[2]),
+            in_max,
+            in_sum,
+            out_max,
+            out_sum,
+            L,
+            S,
+            hist,
+            q0,
+            head,
+            uint(SCALE),
+            k_lo,
+            k_hi_end);
+    } else {
+        mtplx_flash_mpp_sg<T, HQ, WINDOW, R, DREL, bool(INK_MPP_GATED), PASS_MODE>(
+            tQ.slice(0, q0),
+            tK,
+            tV,
+            tO.slice(0, q0),
+            tG.slice(0, q0),
+            row_scratch[sg],
+            in_acc,
+            out_acc,
+            rel_h,
+            size_t(rel_h_strides[1]),
+            size_t(rel_h_strides[2]),
+            rel_basis_t,
+            sink,
+            size_t(sink_strides[1]),
+            size_t(sink_strides[2]),
+            in_max,
+            in_sum,
+            out_max,
+            out_sum,
+            L,
+            S,
+            hist,
+            q0,
+            head,
+            uint(SCALE),
+            k_lo,
+            k_hi_end);
+    }
+"""
+
+
+def mpp_enabled() -> bool:
+    """Whether Metal 4.0 ``matmul2d`` on-the-fly relative-bias flash attention is enabled.
+
+    Default ON on NAX GPUs; set ``MTPLX_INKLING_PROMPT_FLASH_MPP=0`` to roll back to the
+    materialized-profile ``BaseNAXFrag`` flash kernel for A/B bisecting.
+    """
+    return os.environ.get(MPP_ENV, "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def _mpp_proof_failed() -> bool:
+    with _mpp_lock:
+        return any(reason is not None for reason in _mpp_checks.values())
+
+
+def mpp_available() -> bool:
+    """True when the Metal 4.0 ``matmul2d`` on-the-fly relative flash kernel can serve here."""
+    if not mpp_enabled():
+        return False
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return False
+    if not tensor_units():
+        return False
+    return not _mpp_proof_failed()
+
+
+def mpp_outer_pass_keys() -> int:
+    """Outer pass size in keys for ``flash_attention_mpp``.
+
+    Defaults to ``0`` (single-pass: direct device ``matmul2d`` slices with zero threadgroup
+    barriers avoid carry-state traffic). Explicitly setting ``MTPLX_INKLING_FLASH_PASS_KEYS``
+    still overrides for A/B benchmarking.
+    """
+    raw = os.environ.get(PASS_KEYS_ENV, "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "no"):
+        return 0
+    try:
+        val = int(raw)
+        return max(TILE_KEYS, (val // TILE_KEYS) * TILE_KEYS) if val > 0 else 0
+    except ValueError:
+        return 0
+
+
+def outer_pass_plan_mpp(keys: int, window: int) -> list[tuple[int, int]]:
+    """Contiguous 32-key tile ranges for ``flash_attention_mpp`` (single-pass by default)."""
+    n_keys = max(1, int(keys))
+    total_tiles = max(1, (n_keys + TILE_KEYS - 1) // TILE_KEYS)
+    cap_keys = mpp_outer_pass_keys()
+    if int(window) > 0 or cap_keys <= 0 or n_keys <= cap_keys:
+        return [(0, total_tiles)]
+    pass_tiles = max(1, cap_keys // TILE_KEYS)
+    return [(t0, min(total_tiles, t0 + pass_tiles)) for t0 in range(0, total_tiles, pass_tiles)]
+
+
+def _decline_mpp_geometry(query, key, value, rel_h, rel_basis_t, sink, window, *, gate=None, require_rows_le_keys=True) -> str | None:
+    if query.dtype not in (mx.bfloat16, mx.float16) or any(
+        x.dtype != query.dtype for x in (key, value, rel_h, rel_basis_t, sink)
+    ):
+        return "dtype"
+    if gate is not None and gate.dtype != query.dtype:
+        return "dtype"
+    if (
+        query.ndim != 4
+        or key.ndim != 4
+        or value.ndim != 4
+        or rel_h.ndim != 4
+        or rel_basis_t.ndim != 2
+        or sink.ndim != 3
+    ):
+        return "geometry"
+    batch, heads, rows, width = query.shape
+    kv_heads, keys = key.shape[1], key.shape[2]
+    extent, d_rel = rel_basis_t.shape
+    if (
+        batch != 1
+        or width != HEAD_DIM
+        or key.shape[0] != 1
+        or key.shape[3] != HEAD_DIM
+        or tuple(value.shape) != tuple(key.shape)
+        or kv_heads <= 0
+        or heads <= 0
+        or heads % kv_heads != 0
+        or rows <= 0
+        or (require_rows_le_keys and rows > keys)
+        or window < 0
+        or extent < 1
+        or d_rel <= 0
+        or d_rel % 4 != 0
+        or d_rel > 32
+        or tuple(rel_h.shape) != (1, rows, heads, d_rel)
+        or tuple(sink.shape) != (1, rows, heads)
+    ):
+        return "geometry"
+    if gate is not None and (gate.ndim != 3 or tuple(gate.shape) != (1, rows, heads * HEAD_DIM)):
+        return "geometry"
+    if keys * HEAD_DIM >= (1 << 31) or rows * heads * HEAD_DIM >= (1 << 31):
+        return "int32_extent"
+    return None
+
+
+def decline_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, gate=None) -> str | None:
+    """None when ``flash_attention_mpp`` can serve this call, else a short decline reason."""
+    if not mpp_enabled():
+        return "disabled"
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return "device"
+    if not tensor_units():
+        return "no_tensor_units"
+    return _decline_mpp_geometry(
+        query, key, value, rel_h, rel_basis_t, sink, window, gate=gate, require_rows_le_keys=True
+    )
+
+
+def decline_mpp_stage(query, k_rows, v_rows, rel_h, rel_basis_t, sink, window, *, gate=None) -> str | None:
+    """Pre-cache-update eligibility check for ``stage_mpp`` (accepts chunk ``k_rows, v_rows``)."""
+    if not mpp_enabled():
+        return "disabled"
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return "device"
+    if not tensor_units():
+        return "no_tensor_units"
+    if tuple(k_rows.shape) != tuple(v_rows.shape) or k_rows.shape[2] != query.shape[2]:
+        return "geometry"
+    return _decline_mpp_geometry(
+        query, k_rows, v_rows, rel_h, rel_basis_t, sink, window, gate=gate, require_rows_le_keys=False
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_mpp(gated: bool = False):
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_mpp" + ("_gated" if gated else ""),
+        input_names=["q", "k", "v", "rel_h", "rel_basis_t", "sink", "sizes"] + (["gate"] if gated else []),
+        output_names=["out"],
+        header=f"#define INK_MPP_GATED {int(gated)}\n" + _HEADER_MPP,
+        source=_SOURCE_MPP,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_mpp_pass(gated: bool = False):
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_mpp_pass" + ("_gated" if gated else ""),
+        input_names=[
+            "q", "k", "v", "rel_h", "rel_basis_t", "sink", "sizes", "in_acc", "in_max", "in_sum"
+        ] + (["gate"] if gated else []),
+        output_names=["out", "out_acc", "out_max", "out_sum"],
+        header=f"#define INK_MPP_GATED {int(gated)}\n" + _HEADER_MPP,
+        source=_SOURCE_MPP_PASS,
+        ensure_row_contiguous=False,
+    )
+
+
+def flash_attention_mpp(query, key, value, rel_h, rel_basis_t, sink, window, *, gate=None):
+    """Metal 4.0 ``matmul2d`` flash attention with on-the-fly relative bias (zero ``profiles`` buffer).
+
+    Inputs: ``query (1, HQ, L, 128)``, ``key/value (1, HKV, S, 128)``, ``rel_h (1, L, HQ, DREL)``,
+    ``rel_basis_t (R, DREL)``, ``sink (1, L, HQ)``, optional ``gate (1, L, HQ * 128)``.
+    Returns ``(1, L, HQ * 128)`` when ``gate`` is provided, else ``(1, HQ, L, 128)``.
+    """
+    _, heads, rows, _ = query.shape
+    kv_heads, keys = key.shape[1], key.shape[2]
+    extent, d_rel = rel_basis_t.shape
+    group = heads // kv_heads
+    rel_h = mx.contiguous(rel_h)
+    rel_basis_t = mx.contiguous(rel_basis_t)
+    gated = gate is not None
+    if gated:
+        gate = mx.contiguous(gate)
+
+    n_qtiles = -(-rows // BM_MPP)
+    grid = (n_qtiles * MPP_THREADS, heads, 1)
+    threadgroup = (MPP_THREADS, 1, 1)
+
+    passes = outer_pass_plan_mpp(keys, window)
+    if len(passes) > 1:
+        kern = _kernel_mpp_pass(gated)
+        dummy_acc = mx.zeros((1,), mx.float32)
+        dummy_stat = mx.zeros((1,), mx.float32)
+        acc, rmax, rsum = dummy_acc, dummy_stat, dummy_stat
+        out = None
+        last_idx = len(passes) - 1
+        for idx, (t_lo, t_hi) in enumerate(passes):
+            pass_mode = 0 if idx == 0 else (2 if idx == last_idx else 1)
+            is_final = pass_mode == 2
+            out_shapes = [
+                (1, rows, heads, HEAD_DIM) if is_final else (1,),
+                (1,) if is_final else (1, rows, heads, HEAD_DIM),
+                (1,) if is_final else (1, rows, heads),
+                (1,) if is_final else (1, rows, heads),
+            ]
+            res = kern(
+                inputs=[
+                    query, key, value, rel_h, rel_basis_t, sink,
+                    mx.array([rows, keys, int(t_lo), int(t_hi)], mx.int32),
+                    acc, rmax, rsum,
+                    *([gate] if gated else []),
+                ],
+                template=[
+                    ("T", query.dtype),
+                    ("G", group),
+                    ("HQ", heads),
+                    ("WINDOW", int(window)),
+                    ("R", int(extent)),
+                    ("DREL", int(d_rel)),
+                    ("SCALE", SCALE_BITS),
+                    ("PASS_MODE", pass_mode),
+                ],
+                grid=grid,
+                threadgroup=threadgroup,
+                output_shapes=out_shapes,
+                output_dtypes=[query.dtype, mx.float32, mx.float32, mx.float32],
+            )
+            if is_final:
+                out = res[0]
+            else:
+                acc, rmax, rsum = res[1], res[2], res[3]
+    else:
+        (out,) = _kernel_mpp(gated)(
+            inputs=[
+                query, key, value, rel_h, rel_basis_t, sink,
+                mx.array([rows, keys], mx.int32),
+                *([gate] if gated else []),
+            ],
+            template=[
+                ("T", query.dtype),
+                ("G", group),
+                ("HQ", heads),
+                ("WINDOW", int(window)),
+                ("R", int(extent)),
+                ("DREL", int(d_rel)),
+                ("SCALE", SCALE_BITS),
+            ],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(1, rows, heads, HEAD_DIM)],
+            output_dtypes=[query.dtype],
+        )
+    if gated:
+        return out.reshape(1, rows, heads * HEAD_DIM)
+    return out.transpose(0, 2, 1, 3)
+
+
+def reference_mpp(query, key, value, rel_h, rel_basis_t, sink, window):
+    """Exact float32 reference for ``flash_attention_mpp`` (evaluates ``rel_h @ rel_basis_t.T`` in float32)."""
+    batch, heads, rows, width = query.shape
+    kv_heads, keys = key.shape[1], key.shape[2]
+    group = heads // kv_heads
+    extent = rel_basis_t.shape[0]
+    n_in = 1 if query.dtype == mx.bfloat16 else 2
+    q = query.astype(mx.float32)
+    k = mx.repeat(key.astype(mx.float32), group, axis=1)
+    v = mx.repeat(value.astype(mx.float32), group, axis=1)
+    scores = _exact_product(q, k.transpose(0, 1, 3, 2), n_in, n_in) * (width ** -0.5)
+    p = (keys - rows) + mx.arange(rows)[:, None]
+    d = p - mx.arange(keys)[None, :]
+    prof = (rel_h.astype(mx.float32) @ rel_basis_t.astype(mx.float32).T).transpose(0, 2, 1, 3)
+    bias = mx.take_along_axis(
+        prof,
+        mx.broadcast_to(mx.clip(d, 0, extent - 1)[None, None], (batch, heads, rows, keys)),
+        axis=-1,
+    )
+    bias = mx.where(d >= extent, 0.0, bias)
+    seen = (d >= 0) if not window else ((d >= 0) & (d < window))
+    logits = mx.where(seen, scores + bias, -mx.inf)
+    s = sink.astype(mx.float32).transpose(0, 2, 1)[..., None]
+    top = mx.maximum(mx.max(logits, axis=-1, keepdims=True), s)
+    w = mx.exp(logits - top)
+    denom = w.sum(axis=-1, keepdims=True) + mx.exp(s - top)
+    return _exact_product(w, v, 3, n_in) / denom
+
+
+def _mpp_first_use(dtype, window: bool) -> str | None:
+    """One-time synthetic proof for ``flash_attention_mpp`` per ``(dtype, window)``."""
+    spec = (str(dtype), bool(window))
+    with _mpp_lock:
+        if spec in _mpp_checks:
+            return _mpp_checks[spec]
+    rows, keys = 200, 2248
+    ks = mx.random.split(mx.random.key(20261127), 6)
+
+    def clipped(shape, limit, key):
+        v = mx.random.normal(shape, key=key) * 2.2
+        return (v * mx.minimum(1.0, limit / (mx.linalg.norm(v, axis=-1, keepdims=True) + 1e-6))).astype(dtype)
+
+    q = clipped((1, rows, 24, 128), 22.6, ks[0]).transpose(0, 2, 1, 3)
+    k = clipped((1, 8, keys, 128), 22.6, ks[1])
+    v = mx.fast.rms_norm(mx.random.normal((1, 8, keys, 128), key=ks[2]), None, 1e-6).astype(dtype)
+    rel_h = clipped((1, rows, 24, 16), 8.0, ks[3])
+    rel_basis_t = mx.contiguous((mx.random.normal((1024, 16), key=ks[4]) * 0.3).astype(dtype))
+    sink = (mx.random.normal((1, rows, 24), key=ks[5]) * 3.0).astype(dtype)
+    w = 1024 if window else 0
+    bound = 3.5e-3 if dtype == mx.bfloat16 else 5e-4
+    try:
+        got = flash_attention_mpp(q, k, v, rel_h, rel_basis_t, sink, w).astype(mx.float32)
+        ref = reference_mpp(q, k, v, rel_h, rel_basis_t, sink, w)
+        diff = got - ref
+        rms = mx.sqrt(mx.mean(diff * diff)) / mx.sqrt(mx.mean(ref * ref))
+        ok = mx.all(mx.isfinite(got)) & (rms <= bound)
+        mx.eval(ok, rms)
+        reason = None if bool(ok.item()) else "first_use_numbers"
+    except (RuntimeError, ValueError, TypeError):
+        reason = "first_use_error"
+    with _mpp_lock:
+        _mpp_checks[spec] = reason
+    return reason
+
+
+def stage_mpp(layer, query, k_rows, v_rows, rel_h, rel_basis_t, sink, kv, *, gate=None):
+    """Prompt chunk cache write + Metal 4.0 ``matmul2d`` on-the-fly relative flash attention + optional gate.
+
+    Skips materializing ``[1, L, HQ, 1024]`` ``profiles`` completely. If the MPP kernel's one-time
+    first-use check fails, falls back cleanly to legacy :func:`stage` without touching ``kv`` twice.
+    """
+    from .. import attention as A
+
+    if not A.flash_switch_on():
+        return None
+    visit = "window" if layer.sliding else "full"
+    dtype = query.dtype
+    reason = None
+    if os.environ.get("MTPLX_INKLING_ATTENTION", "stock") != "stock":
+        reason = "attention_mode"
+    elif os.environ.get("MTPLX_INKLING_PROMPT_ATTENTION", "fused") == "stock":
+        reason = "forced_stock"
+    elif not mpp_available():
+        reason = "mpp_unavailable"
+    elif dtype not in (mx.bfloat16, mx.float16):
+        reason = "dtype"
+    elif query.ndim != 4 or query.shape[0] != 1 or query.shape[3] != HEAD_DIM or k_rows.shape[3] != HEAD_DIM:
+        reason = "geometry"
+    if reason is None:
+        reason = _select(layer, kv, query.shape[2], dtype, heads=query.shape[1])
+    if reason is not None:
+        A._note_route(f"prompt_stage.{visit}.stock.{reason}")
+        return None
+    mpp_reason = _mpp_first_use(dtype, layer.sliding)
+    if mpp_reason is not None:
+        profiles = rel_h @ rel_basis_t.T
+        return stage(layer, query, k_rows, v_rows, profiles, sink, kv, gate=gate)
+    A._note_route(f"prompt_stage.{visit}." + selected())
+    if layer.sliding:
+        from ..model import temporal_order_kv
+
+        keys, values = window_update(kv, k_rows, v_rows)
+        keys, values = temporal_order_kv(kv, keys, values)
+    else:
+        reserve_bank(kv, k_rows)
+        keys, values = kv.update_and_fetch(k_rows, v_rows)
+    window = layer.cfg["sliding_window_size"] if layer.sliding else 0
+    return flash_attention_mpp(query, keys, values, rel_h, rel_basis_t, sink, window, gate=gate)

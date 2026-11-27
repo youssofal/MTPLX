@@ -51,6 +51,13 @@ _counts: Counter = Counter()
 BM = 64  # rows of one expert's run a threadgroup owns
 BN = 64  # output columns a threadgroup owns
 BK = 64  # reduction depth decoded into threadgroup memory at a time
+BM_DB96 = 96  # rows a software-pipelined M5 NAX DB96 threadgroup owns (SGM=3)
+BN_DB96 = 64  # output columns a DB96 threadgroup owns (SGN=2)
+BK_DB96 = 64  # reduction depth a DB96 threadgroup prefetches & decodes per step
+GX_DB96 = 32  # grid swizzle group width along expert tiles for L2 reuse
+DB96_SGM = 3
+DB96_SGN = 2
+DB96_THREADS = 192  # 6 simdgroups (3 x 2)
 BM_SIMD = 32  # rows a non-NAX simdgroup_float8x8 threadgroup owns
 BN_SIMD = 64  # output columns a non-NAX simdgroup_float8x8 threadgroup owns
 BK_SIMD = 32  # reduction depth a non-NAX simdgroup_float8x8 threadgroup stages
@@ -1165,6 +1172,353 @@ PRODUCT_WIDE_SWIGLU_NVFP4 = PRODUCT_WIDE.replace(_WIDE_EPILOGUE, _WIDE_EPILOGUE_
 PRODUCT_WIDE_SWIGLU_MXFP8 = PRODUCT_WIDE.replace(_WIDE_EPILOGUE, _WIDE_EPILOGUE_SWIGLU_MXFP8)
 
 
+#: Software-pipelined M5 NAX sorted MoE kernel (``PRODUCT_DB96``):
+#: - Geometry: ``BM = 96, BN = 64, BK = 64`` (``SGM = 3, SGN = 2`` -> 6 simdgroups = 192 threads/TG).
+#: - 128 loader threads (``me < 128``): thread ``me`` owns column ``me >> 1`` (0..63) and half-K
+#:   ``me & 1`` (32 consecutive weights per loader thread).
+#: - Double-buffered TG weight tile: ``decoded[2][64 * (64 + 8)]`` = 18.0 KiB (zero bank conflicts).
+#: - Software-pipelined K-loop: prefetches ``kb + 1`` codes & scales from device DRAM BEFORE NAX
+#:   ``BaseNAXFrag::mma`` and unpacks ``kb + 1`` into ``decoded[(kb + 1) & 1]`` AFTER ``mma``,
+#:   requiring 1 single ``threadgroup_barrier`` per 64 K-steps (36 barriers for K=2304, 18 for K=1152).
+#: - ``GX = 32`` grid swizzle along expert tiles + empty 16-row fragment skip + direct ``rowmap``
+#:   reads (zero sorted activation copy) + fused capped SwiGLU epilogues (NVFP4 & MXFP8).
+DB96_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_DB96"
+
+
+def db96_enabled():
+    """Whether M5 NAX sorted MoE uses the software-pipelined ``PRODUCT_DB96`` (``BM=96, BN=64, BK=64``)
+    kernel by default. Set ``MTPLX_INKLING_PROMPT_EXPERTS_DB96=0`` to roll back to ``PRODUCT_WIDE``."""
+    return os.environ.get(DB96_ENV, "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+DECODE_RUN32 = """
+// Thirty-two consecutive weights of one output column, split into a non-blocking vectorized
+// device load (mtplx_load_run32) issued BEFORE NAX MMA and branchless half2 unpack + vec4 TG
+// stores (mtplx_unpack_run32) issued AFTER MMA so DRAM weight latency overlaps tensor compute.
+template <bool NV>
+struct MtplxPackedRun32;
+
+template <>
+struct MtplxPackedRun32<true> {
+    uint4 codes;
+    uint8_t s0;
+    uint8_t s1;
+};
+
+template <>
+struct MtplxPackedRun32<false> {
+    uint4 codes0;
+    uint4 codes1;
+    uint8_t s0;
+};
+
+template <bool NV>
+inline MtplxPackedRun32<NV> mtplx_load_run32(const device uint8_t* codes, const device uint8_t* scales) {
+    MtplxPackedRun32<NV> p;
+    if constexpr (NV) {
+        p.codes = *reinterpret_cast<const device uint4*>(codes);
+        p.s0 = scales[0];
+        p.s1 = scales[1];
+    } else {
+        const device uint4* ptr = reinterpret_cast<const device uint4*>(codes);
+        p.codes0 = ptr[0];
+        p.codes1 = ptr[1];
+        p.s0 = scales[0];
+    }
+    return p;
+}
+
+template <typename W, bool NV>
+inline void mtplx_unpack_run32(const thread MtplxPackedRun32<NV>& part, threadgroup W* to) {
+    if constexpr (NV) {
+        const float scale0 = mtplx_e4m3(part.s0) * 16384.0f;
+        const float scale1 = mtplx_e4m3(part.s1) * 16384.0f;
+        const uint words[4] = {part.codes.x, part.codes.y, part.codes.z, part.codes.w};
+        for (short b = 0; b < 4; ++b) {
+            const float sc = (b < 2) ? scale0 : scale1;
+            const uint word = words[b];
+            const float2 f04 = float2(as_type<half2>(((word & 0x00070007u) << 9) | ((word & 0x00080008u) << 12))) * sc;
+            const float2 f15 = float2(as_type<half2>(((word & 0x00700070u) << 5) | ((word & 0x00800080u) << 8))) * sc;
+            const float2 f26 = float2(as_type<half2>(((word & 0x07000700u) << 1) | ((word & 0x08000800u) << 4))) * sc;
+            const float2 f37 = float2(as_type<half2>(((word & 0x70007000u) >> 3) | (word & 0x80008000u))) * sc;
+            *reinterpret_cast<threadgroup vec<W, 4>*>(to + b * 8 + 0) = vec<W, 4>(W(f04.x), W(f15.x), W(f26.x), W(f37.x));
+            *reinterpret_cast<threadgroup vec<W, 4>*>(to + b * 8 + 4) = vec<W, 4>(W(f04.y), W(f15.y), W(f26.y), W(f37.y));
+        }
+    } else {
+        const uint words[8] = {
+            part.codes0.x, part.codes0.y, part.codes0.z, part.codes0.w,
+            part.codes1.x, part.codes1.y, part.codes1.z, part.codes1.w,
+        };
+        if (part.s0 < 247u) {
+            const float scale_256 = mtplx_e8m0(part.s0) * 256.0f;
+            for (short b = 0; b < 8; ++b) {
+                const uint word = words[b];
+                const float2 f02 = float2(as_type<half2>(((word & 0x007F007Fu) << 7) | ((word & 0x00800080u) << 8))) * scale_256;
+                const float2 f13 = float2(as_type<half2>(((word & 0x7F007F00u) >> 1) | (word & 0x80008000u))) * scale_256;
+                *reinterpret_cast<threadgroup vec<W, 4>*>(to + b * 4) = vec<W, 4>(W(f02.x), W(f13.x), W(f02.y), W(f13.y));
+            }
+        } else {
+            const float scale = mtplx_e8m0(part.s0);
+            for (short b = 0; b < 8; ++b) {
+                const uint word = words[b];
+                const float2 f02 = float2(as_type<half2>(((word & 0x007F007Fu) << 7) | ((word & 0x00800080u) << 8))) * 256.0f;
+                const float2 f13 = float2(as_type<half2>(((word & 0x7F007F00u) >> 1) | (word & 0x80008000u))) * 256.0f;
+                *reinterpret_cast<threadgroup vec<W, 4>*>(to + b * 4) = vec<W, 4>(W(scale * f02.x), W(scale * f13.x), W(scale * f02.y), W(scale * f13.y));
+            }
+        }
+    }
+}
+"""
+
+PRODUCT_DB96 = """
+    // Software-pipelined BM=96, BN=64, BK=64 NAX sorted MoE product (SGM=3, SGN=2 -> 192 threads).
+    // 18.0 KiB double-buffered TG weight tile (2 * 64 * 72 * 2B), 128 loader threads, GX=32 grid
+    // swizzle, direct rowmap activation reads, empty 16-row fragment skip, 1 barrier per 64 K-steps.
+    enum : short {
+        BM96 = 96,
+        BN64 = 64,
+        BK64 = 64,
+        STRIDE64 = BK64 + 16 / short(sizeof(W)),
+    };
+    threadgroup W decoded[2][BN64 * STRIDE64];
+
+    constexpr int GX = 32;
+    constexpr int n_col_tiles = N / BN64;
+    const int tg_x = int(threadgroup_position_in_grid.x);
+    const int tg_y = int(threadgroup_position_in_grid.y);
+    const int tile = (tg_y / n_col_tiles) * GX + tg_x;
+    const int col_tile = tg_y % n_col_tiles;
+    if (tile >= tiles[E])
+        return;
+
+    int lo = 0;
+    int hi = E - 1;
+    while (lo < hi) {
+        const int probe = (lo + hi + 1) >> 1;
+        if (tiles[probe] <= tile)
+            lo = probe;
+        else
+            hi = probe - 1;
+    }
+    const int expert = lo;
+    const int first_row = starts[expert] + (tile - tiles[expert]) * BM96;
+    const int live = min(int(BM96), starts[expert + 1] - first_row);
+    const int first_col = col_tile * BN64;
+
+    const uint me = thread_position_in_threadgroup.x;
+    const ushort group_id = ushort(simdgroup_index_in_threadgroup);
+    const short own_row = 32 * short(group_id >> 1);
+    const short own_col = 32 * short(group_id & 1);
+    const int sg_live = live - int(own_row);
+    const bool busy = sg_live > 0;
+
+    // Direct rowmap activation pointers (4 rows/lane, clamped past-end to valid row, never stored).
+    const short2 place = BaseNAXFrag::get_coord();
+    const device T* feed[4];
+    bool real[4];
+    for (short q = 0; q < 4; ++q) {
+        const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + place.y;
+        real[q] = r < live;
+#if PROMPT_ROWMAP
+        const uint input_row = rowmap[first_row + (real[q] ? int(r) : 0)];
+#else
+        const uint input_row = uint(first_row + (real[q] ? int(r) : 0));
+#endif
+        feed[q] = x + size_t(input_row) * K + place.x;
+    }
+
+    // 128 loader threads (me < 128): weight column my_col = me >> 1, half-K my_half = me & 1 (32 weights).
+    const bool is_loader = me < 128u;
+    const uint my_col = is_loader ? (me >> 1) : 0u;
+    const uint my_half = me & 1u;
+    constexpr int run_codes = FP4 ? 16 : 32;
+    constexpr int run_scales = FP4 ? 2 : 1;
+    const size_t weight_row = size_t(expert) * N + size_t(first_col) + my_col;
+    const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (FP4 ? K / 2 : K)
+                                     + my_half * run_codes;
+    const device uint8_t* my_scales = s + weight_row * (K / (FP4 ? 16 : 32))
+                                      + my_half * run_scales;
+    threadgroup W* my_run0 = decoded[0] + my_col * STRIDE64 + my_half * 32;
+    threadgroup W* my_run1 = decoded[1] + my_col * STRIDE64 + my_half * 32;
+
+    using SumTile = NAXTile<float, 2, 2>;
+    using WeightTile = NAXTile<W, 2, 2>;
+    using AFrag = BaseNAXFrag::dtype_frag_t<T>;
+    constexpr metal::bool_constant<false> as_stored{};
+    constexpr metal::bool_constant<true> transposed{};
+    SumTile total;
+    total.clear();
+    typedef vec<T, 4> four_t;
+
+    constexpr int k_steps = K / BK64;
+    if (is_loader) {
+        const MtplxPackedRun32<bool(FP4)> p0 = mtplx_load_run32<bool(FP4)>(my_codes, my_scales);
+        mtplx_unpack_run32<W, bool(FP4)>(p0, my_run0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kb = 0; kb < k_steps; ++kb) {
+        const bool has_next = (kb + 1) < k_steps;
+        MtplxPackedRun32<bool(FP4)> next_p = {};
+        if (has_next && is_loader) {
+            next_p = mtplx_load_run32<bool(FP4)>(
+                my_codes + (kb + 1) * (2 * run_codes),
+                my_scales + (kb + 1) * (2 * run_scales));
+        }
+
+        if (busy) {
+            const threadgroup W* w_buf = decoded[kb & 1] + own_col * STRIDE64;
+            for (short kk1 = 0; kk1 < BK64; kk1 += 32) {
+                WeightTile b_tile;
+                b_tile.template load<W, STRIDE64, 1>(w_buf + kk1);
+                const int col_base = kb * BK64 + int(kk1);
+                for (short m_frag = 0; m_frag < 2; ++m_frag) {
+                    if (int(m_frag) * 16 >= sg_live)
+                        break;
+                    for (short kk = 0; kk < 2; ++kk) {
+                        AFrag a_frag;
+                        const int column = col_base + int(kk) * 16;
+                        for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                            const short q = m_frag * 2 + pair_row;
+                            const four_t v = real[q]
+                                ? reinterpret_cast<const device four_t*>(feed[q] + column)[0]
+                                : four_t(0);
+                            a_frag[pair_row * 4 + 0] = v[0];
+                            a_frag[pair_row * 4 + 1] = v[1];
+                            a_frag[pair_row * 4 + 2] = v[2];
+                            a_frag[pair_row * 4 + 3] = v[3];
+                        }
+                        BaseNAXFrag::mma(
+                            total.frag_at(m_frag, 0),
+                            total.frag_at(m_frag, 1),
+                            a_frag,
+                            as_stored,
+                            b_tile.frag_at(0, kk),
+                            b_tile.frag_at(1, kk),
+                            transposed);
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            if (is_loader) {
+                mtplx_unpack_run32<W, bool(FP4)>(next_p, ((kb + 1) & 1) ? my_run1 : my_run0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (busy) {
+        for (short f = 0; f < 4; ++f) {
+            if ((f >> 1) * 16 >= sg_live)
+                break;
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const int col = first_col + own_col + (f & 1) * 16 + int(place.x);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
+                    const size_t at = size_t(first_row + r) * N + size_t(col);
+                    *(device float4*)(y + at) = float4(
+                        frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
+                        frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
+                }
+            }
+        }
+    }
+"""
+
+_DB96_EPILOGUE = """    if (busy) {
+        for (short f = 0; f < 4; ++f) {
+            if ((f >> 1) * 16 >= sg_live)
+                break;
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const int col = first_col + own_col + (f & 1) * 16 + int(place.x);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
+                    const size_t at = size_t(first_row + r) * N + size_t(col);
+                    *(device float4*)(y + at) = float4(
+                        frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
+                        frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
+                }
+            }
+        }
+    }"""
+
+_DB96_EPILOGUE_SWIGLU_NVFP4 = """    if (busy) {
+        const float exp_scale = expert_outer[expert];
+        float row_scale[4];
+        for (short q = 0; q < 4; ++q) {
+            const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + place.y;
+            if (r < live) {
+#if PROMPT_ROWMAP
+                const uint input_row = rowmap[first_row + int(r)];
+#else
+                const uint input_row = uint(first_row + int(r));
+#endif
+                row_scale[q] = outer[input_row] * exp_scale;
+            } else {
+                row_scale[q] = 0.0f;
+            }
+        }
+        const size_t half_n = size_t(N / 2);
+        for (short f = 0; f < 4; ++f) {
+            if ((f >> 1) * 16 >= sg_live)
+                break;
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const size_t col_j = size_t((first_col + own_col + (f & 1) * 16 + int(place.x)) >> 1);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r >= live)
+                    continue;
+                const short q = (f >> 1) * 2 + pair_row;
+                const float sc = row_scale[q];
+                const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0] * sc, frag[pair_row * 4 + 1] * sc);
+                const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2] * sc, frag[pair_row * 4 + 3] * sc);
+                const size_t at = size_t(first_row + r) * half_n + col_j;
+                *(device vec<O, 2>*)(y + at) = vec<O, 2>(m0, m1);
+            }
+        }
+    }"""
+
+_DB96_EPILOGUE_SWIGLU_MXFP8 = """    static_assert(sizeof(O) * BM96 * (BN64 / 2) <= sizeof(decoded),
+                  "MXFP8 fused SwiGLU staging exceeds decoded threadgroup scratch");
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup O* h_stage = reinterpret_cast<threadgroup O*>(&decoded[0][0]);
+    if (busy) {
+        for (short f = 0; f < 4; ++f) {
+            if ((f >> 1) * 16 >= sg_live)
+                break;
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const uint local_j = uint((own_col + (f & 1) * 16 + int(place.x)) >> 1);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short r_s = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r_s >= live)
+                    continue;
+                const uint r = uint(r_s);
+                const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0], frag[pair_row * 4 + 1]);
+                const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
+                *reinterpret_cast<threadgroup vec<O, 2>*>(h_stage + r * 32u + local_j) = vec<O, 2>(m0, m1);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const size_t half_n = size_t(N / 2);
+    const size_t base_col = size_t(first_col / 2);
+    for (uint r = uint(group_id); r < uint(live); r += 6u) {
+        const float hv = float(h_stage[r * 32u + lane]);
+        const float top = simd_max(abs(hv));
+        const float scale = top > 0.0f ? exp2(ceil(log2(top / 448.0f))) : 1.0f;
+        const float qv = mtplx_fused_e4m3(hv / scale) * scale;
+        y[size_t(first_row + int(r)) * half_n + base_col + size_t(lane)] = static_cast<M_OUT>(qv);
+    }"""
+
+assert PRODUCT_DB96.count(_STORE) == 1 and PRODUCT_DB96.count(_DB96_EPILOGUE) == 1
+PRODUCT_DB96_SWIGLU_NVFP4 = PRODUCT_DB96.replace(_DB96_EPILOGUE, _DB96_EPILOGUE_SWIGLU_NVFP4)
+PRODUCT_DB96_SWIGLU_MXFP8 = PRODUCT_DB96.replace(_DB96_EPILOGUE, _DB96_EPILOGUE_SWIGLU_MXFP8)
+
+
 def fused_swiglu_enabled():
     """Whether M5 NAX ``PRODUCT_WIDE`` fuses capped SwiGLU (and MXFP8 down-input quantization)
     directly into the ``gate_up`` epilogue. Default ON; ``MTPLX_INKLING_PROMPT_EXPERTS_FUSED_SWIGLU=0`` disables."""
@@ -1184,10 +1538,26 @@ def fused_swiglu_eligible(n_out, fp4, wide):
 
 
 #: (SGM, SGN) of the wide tiling by average pairs an expert (highest floor first); None keeps the narrow
-#: kernel (64 x 64 a threadgroup, 64 deep a step). At >= 80 pairs/expert (e.g. >= 1,280 prompt rows across
-#: 128 experts; 2K/2335/4K chunks), 2 x 4 (64 x 128) beat 4 x 2 by +170 ms at 2K (+20.4%) and +167 ms at
-#: 16K on M5 Max (MXFP8 OQ).
-WIDE_PLAN = ((80, (2, 4)), (0, (2, 2)))
+#: kernel (64 x 64 a threadgroup, 64 deep a step). Default on M5 NAX is ``PRODUCT_DB96``
+#: (``(3, 2)`` = ``BM=96, BN=64, BK=64``, 192 threads, 18.0 KiB double-buffered TG, software-pipelined
+#: prefetch-before-MMA, 36 barriers, ``GX=32`` grid swizzle); ``MTPLX_INKLING_PROMPT_EXPERTS_DB96=0``
+#: falls back to ``LEGACY_WIDE_PLAN`` (``PRODUCT_WIDE`` ``(2, 4)`` / ``(2, 2)``) for A/B bisecting.
+DB96_PLAN = ((0, (DB96_SGM, DB96_SGN)),)
+LEGACY_WIDE_PLAN = ((80, (2, 4)), (0, (2, 2)))
+WIDE_PLAN = DB96_PLAN
+
+
+def db96_grid(pairs, n_experts, n_out):
+    """Swizzled ``(GX * 192, ceil(tiles_bound / GX) * (N / 64), 1)`` Metal launch grid for ``PRODUCT_DB96``."""
+    tiles_bound = -(-pairs // BM_DB96) + n_experts
+    n_col_tiles = n_out // BN_DB96
+    n_tile_groups = -(-tiles_bound // GX_DB96)
+    return (GX_DB96 * DB96_THREADS, n_tile_groups * n_col_tiles, 1)
+
+
+def is_db96_wide(wide):
+    """Whether ``wide`` selects the software-pipelined ``PRODUCT_DB96`` (``3 x 2``) kernel."""
+    return wide is not None and tuple(wide) == (DB96_SGM, DB96_SGN)
 
 
 def tiling(pairs, n_experts, n_out=None):
@@ -1198,16 +1568,73 @@ def tiling(pairs, n_experts, n_out=None):
     forced = os.environ.get("MTPLX_INKLING_PROMPT_EXPERT_TILES", "").strip().lower()
     if forced in ("narrow", "64"):
         return BM, None
+    if forced == "db96":
+        return BM_DB96, (DB96_SGM, DB96_SGN)
     if forced.count("x") == 1:
         sgm, sgn = (int(v) for v in forced.split("x"))
         return 32 * sgm, (sgm, sgn)
     per_expert = pairs / max(1, n_experts)
-    for floor, shape in WIDE_PLAN:
+    plan = WIDE_PLAN if db96_enabled() else LEGACY_WIDE_PLAN
+    for floor, shape in plan:
         if per_expert >= floor:
             if shape is not None and n_out is not None and int(n_out) % (32 * shape[1]) != 0:
                 continue
             return (BM, None) if shape is None else (32 * shape[0], shape)
     return BM, None
+
+
+@lru_cache(maxsize=None)
+def _product_db96_kernel(mapped, rounded=None):
+    """Software-pipelined ``BM=96, BN=64, BK=64`` M5 NAX expert product kernel."""
+    header, _ = _installed_tile_header()
+    source = PRODUCT_DB96
+    inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
+    if rounded is not None:
+        source = source.replace(_STORE, _STORE_ROUNDED)
+        if rounded == "scaled":
+            inputs += ["outer", "expert_outer"]
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_expert_db96" + ("_mapped" if mapped else "") + (f"_{rounded}" if rounded else ""),
+        input_names=inputs,
+        output_names=["y"],
+        source=source,
+        header=(
+            header
+            + DECODE
+            + DECODE_RUN32
+            + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+            + (f"#define ROUNDED_SCALED {int(rounded == 'scaled')}\n" if rounded else "")
+        ),
+    )
+
+
+@lru_cache(maxsize=None)
+def _product_db96_swiglu_kernel(mapped, fp4, gate_cap_lit, up_cap_lit):
+    """Software-pipelined ``BM=96, BN=64, BK=64`` M5 NAX gate-up + fused capped SwiGLU kernel."""
+    header, _ = _installed_tile_header()
+    source = PRODUCT_DB96_SWIGLU_NVFP4 if fp4 else PRODUCT_DB96_SWIGLU_MXFP8
+    inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
+    if fp4:
+        inputs += ["outer", "expert_outer"]
+    safe_g = re.sub(r"[^0-9A-Za-z]", "x", str(gate_cap_lit))
+    safe_u = re.sub(r"[^0-9A-Za-z]", "x", str(up_cap_lit))
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_expert_db96_swiglu"
+        + ("_mapped" if mapped else "")
+        + f"_{'nvfp4' if fp4 else 'mxfp8'}_g{safe_g}_u{safe_u}",
+        input_names=inputs,
+        output_names=["y"],
+        source=source,
+        header=(
+            header
+            + DECODE
+            + DECODE_RUN32
+            + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+            + f"#define GATE_CAP {gate_cap_lit}\n"
+            + f"#define UP_CAP {up_cap_lit}\n"
+            + SWIGLU_EPILOGUE_HEADER
+        ),
+    )
 
 
 @lru_cache(maxsize=None)
@@ -1353,6 +1780,27 @@ def product(x, packed, tiles, starts, pairs, rowmap=None, weights=mx.bfloat16, w
     cols = 32 * wide[1] if wide else BN
     if depth % BK or n_out % cols or x.shape[-1] != depth:
         raise ValueError(f"prompt expert product: shape {x.shape} against {packed.codes.shape}")
+    use_db96 = is_db96_wide(wide)
+    if use_db96:
+        _count(f"{packed.mode}.db96.{'mapped' if rowmap is not None else 'sorted'}.{str(x.dtype).split('.')[-1]}")
+        inputs = [x.reshape(-1, depth)] + ([rowmap] if rowmap is not None else [])
+        template = [("T", x.dtype), ("W", weights), ("FP4", fp4), ("K", depth), ("N", n_out), ("E", n_experts)]
+        extra, form, out_dtype = [], None, mx.float32
+        if rounded is not None:
+            out_dtype, outer, expert_outer = rounded
+            form = "cast" if outer is None else "scaled"
+            template += [("O", out_dtype)]
+            if outer is not None:
+                extra = [outer.reshape(-1), expert_outer.reshape(-1)]
+        (y,) = _product_db96_kernel(rowmap is not None, form)(
+            inputs=inputs + [packed.codes.view(mx.uint8), packed.scales, tiles, starts] + extra,
+            template=template,
+            grid=db96_grid(pairs, n_experts, n_out),
+            threadgroup=(DB96_THREADS, 1, 1),
+            output_shapes=[(pairs, n_out)],
+            output_dtypes=[out_dtype],
+        )
+        return y
     _count(f"{packed.mode}.{'mapped' if rowmap is not None else 'sorted'}.{str(x.dtype).split('.')[-1]}"
            + (f".w{wide[0]}x{wide[1]}" if wide else ""))
     rows_a_tile = 32 * wide[0] if wide else BM
@@ -1449,6 +1897,40 @@ def product_swiglu(
         raise ValueError(f"prompt expert product_swiglu: shape {x.shape} against {packed.codes.shape}")
     if fp4 and (outer is None or expert_outer is None):
         raise ValueError("prompt expert product_swiglu (nvfp4) requires outer and expert_outer")
+    use_db96 = is_db96_wide(wide)
+    if use_db96:
+        _count(
+            f"{packed.mode}.db96.swiglu.{'mapped' if rowmap is not None else 'sorted'}"
+            f".{str(x.dtype).split('.')[-1]}"
+        )
+        inputs = [x.reshape(-1, depth)] + ([rowmap] if rowmap is not None else [])
+        inputs += [packed.codes.view(mx.uint8), packed.scales, tiles, starts]
+        template = [
+            ("T", x.dtype),
+            ("W", weights),
+            ("FP4", fp4),
+            ("K", depth),
+            ("N", n_out),
+            ("E", n_experts),
+            ("O", stream_dtype),
+        ]
+        if fp4:
+            inputs += [outer.reshape(-1), expert_outer.reshape(-1)]
+            out_shape = (pairs, n_out // 2)
+            resolved_out_dtype = stream_dtype
+        else:
+            resolved_out_dtype = out_dtype or stream_dtype
+            template.append(("M_OUT", resolved_out_dtype))
+            out_shape = (pairs, 1, n_out // 2)
+        (y,) = _product_db96_swiglu_kernel(rowmap is not None, fp4, gate_cap_lit, up_cap_lit)(
+            inputs=inputs,
+            template=template,
+            grid=db96_grid(pairs, n_experts, n_out),
+            threadgroup=(DB96_THREADS, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[resolved_out_dtype],
+        )
+        return y
     _count(
         f"{packed.mode}.swiglu.{'mapped' if rowmap is not None else 'sorted'}"
         f".{str(x.dtype).split('.')[-1]}.w{wide[0]}x{wide[1]}"

@@ -588,6 +588,8 @@ class Layer(nn.Module):
         self.q_scale = weights.pop(stem + "q_l2_clip.scale")
         self.r_scale = weights.pop(stem + "rel_l2_clip.scale")
         self.rel_basis = weights.pop(stem + "rel_logits_proj.proj")
+        object.__setattr__(self, "_rel_basis_t", None)
+        object.__setattr__(self, "_rel_basis_src", None)
         self.convs = [
             Convolution(weights, stem + k, not self.sliding)
             for k in ("k_sconv", "v_sconv")
@@ -860,7 +862,7 @@ class Layer(nn.Module):
                     rel = (rel.astype(mx.float32) * tau[:, None, None]).astype(rel.dtype)
         window = cfg["sliding_window_size"] if self.sliding else 0
         query, k_rows, v_rows = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
-        profiles = rel @ self.rel_basis.astype(rel.dtype)
+        profiles = None
         heads_first = None
         gated = None
         if (
@@ -872,17 +874,46 @@ class Layer(nn.Module):
         ):
             # A prompt chunk's cache write, attention and output gate in one launch where
             # prompt_flash serves (saves 48 output_gate launches and DRAM round-trips per chunk).
-            from .fast.prompt_flash import stage
+            # On M5 NAX GPUs, prompt_flash_mpp computes relative bias on-the-fly from rel and
+            # cached transposed rel_basis_t, skipping the materialized [1, L, HQ, 1024] profiles.
+            from .fast import prompt_flash as _pf
 
             inline_gate = gate_lin if gate_lin.dtype == query.dtype else None
-            staged = stage(self, query, k_rows, v_rows, profiles, sink, kv, gate=inline_gate)
-            if staged is not None:
-                if inline_gate is not None:
-                    gated = staged
-                else:
-                    heads_first = staged
+            used_mpp = False
+            if _pf.mpp_available():
+                cached_rbt = getattr(self, "_rel_basis_t", None)
+                cached_src = getattr(self, "_rel_basis_src", None)
+                if cached_rbt is None or cached_src is not self.rel_basis or cached_rbt.dtype != rel.dtype:
+                    cached_rbt = mx.contiguous(self.rel_basis.astype(rel.dtype).T)
+                    object.__setattr__(self, "_rel_basis_t", cached_rbt)
+                    object.__setattr__(self, "_rel_basis_src", self.rel_basis)
+                if (
+                    _pf.decline_mpp_stage(
+                        query, k_rows, v_rows, rel, cached_rbt, sink, window, gate=inline_gate
+                    )
+                    is None
+                ):
+                    used_mpp = True
+                    staged = _pf.stage_mpp(
+                        self, query, k_rows, v_rows, rel, cached_rbt, sink, kv, gate=inline_gate
+                    )
+                    if staged is not None:
+                        if inline_gate is not None:
+                            gated = staged
+                        else:
+                            heads_first = staged
+            if not used_mpp:
+                profiles = rel @ self.rel_basis.astype(rel.dtype)
+                staged = _pf.stage(self, query, k_rows, v_rows, profiles, sink, kv, gate=inline_gate)
+                if staged is not None:
+                    if inline_gate is not None:
+                        gated = staged
+                    else:
+                        heads_first = staged
         if gated is None:
             if heads_first is None:
+                if profiles is None:
+                    profiles = rel @ self.rel_basis.astype(rel.dtype)
                 k, v = kv.update_and_fetch(k_rows, v_rows)
                 if self.sliding:
                     k, v = temporal_order_kv(kv, k, v)
