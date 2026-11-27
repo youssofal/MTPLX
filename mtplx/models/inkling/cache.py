@@ -146,6 +146,309 @@ def _shift_rows_right(tensor: mx.array, shifts: list[int], width: int) -> mx.arr
     return mx.take_along_axis(tensor, idx[:, None, :, None], axis=2)
 
 
+def is_fast_batch_kv(kv) -> bool:
+    """True when ``kv`` holds per-row ring/bank cursors for zero-copy batched verify."""
+    return hasattr(kv, "_mtplx_ring_write") or hasattr(kv, "_mtplx_bank_start")
+
+
+def _clear_fast_batch_kv_attrs(kv) -> None:
+    for attr in (
+        "_mtplx_ring_write",
+        "_mtplx_ring_count",
+        "_mtplx_bank_start",
+        "_mtplx_bank_end",
+        "_mtplx_offset_list",
+    ):
+        if hasattr(kv, attr):
+            delattr(kv, attr)
+
+
+def ensure_fast_batch_kv(
+    kv,
+    batch_size: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype,
+    *,
+    bank_step: int = 512,
+) -> tuple[list[int], list[int], list[int]]:
+    """Prepare ``kv`` (``BatchRotatingKVCache`` or ``BatchKVCache``) for zero-copy
+    per-row batched attention and O(kept) commit scatter.
+
+    Returns host-side ``(hist_start, hist_count, offsets)`` lists of length ``B``.
+    On steady-state rounds this performs zero copies and zero GPU syncs.
+    """
+    B = int(batch_size)
+    if isinstance(kv, BatchRotatingKVCache):
+        max_size = int(kv.max_size)
+        if hasattr(kv, "_mtplx_ring_write"):
+            rw = kv._mtplx_ring_write
+            rc = kv._mtplx_ring_count
+            offs = kv._mtplx_offset_list
+            if (
+                len(rw) == B
+                and kv.keys is not None
+                and int(kv.keys.shape[0]) == B
+                and int(kv.keys.shape[2]) == max_size
+            ):
+                hs = [(w - c) % max_size for w, c in zip(rw, rc)]
+                return hs, list(rc), list(offs)
+            materialize_batch_kv_cache(kv)
+
+        raw_lp = [int(x) for x in kv.left_padding.tolist()]
+        raw_off = [int(x) for x in kv.offset.tolist()]
+        if kv.keys is None:
+            kv.keys = mx.zeros((B, kv_heads, max_size, head_dim), dtype=dtype)
+            kv.values = mx.zeros((B, kv_heads, max_size, head_dim), dtype=dtype)
+            rw = [0] * B
+            rc = [0] * B
+            kv._idx = 0
+            kv._offset = 0
+            kv.rotated = False
+        else:
+            cap = int(kv.keys.shape[2])
+            if cap == max_size:
+                if kv.rotated:
+                    lp = [max(0, min(p, max_size)) for p in raw_lp]
+                    rw = [int(kv._idx) % max_size] * B
+                    rc = [max(0, max_size - p) for p in lp]
+                else:
+                    valid_len = min(int(kv._idx), cap)
+                    lp = [max(0, min(p, valid_len)) for p in raw_lp]
+                    rw = [valid_len % max_size] * B
+                    rc = [max(0, valid_len - p) for p in lp]
+            else:
+                k_chr, v_chr, valid_len = _chronological_batch_rotating(kv)
+                lp = [max(0, p) for p in raw_lp]
+                if valid_len > max_size:
+                    drop = valid_len - max_size
+                    k_chr = k_chr[..., drop:, :]
+                    v_chr = v_chr[..., drop:, :]
+                    lp = [max(0, p - drop) for p in lp]
+                    valid_len = max_size
+                if valid_len < max_size:
+                    pad_spec = [(0, 0), (0, 0), (0, max_size - valid_len), (0, 0)]
+                    kv.keys = mx.pad(k_chr, pad_spec)
+                    kv.values = mx.pad(v_chr, pad_spec)
+                else:
+                    kv.keys = mx.contiguous(k_chr)
+                    kv.values = mx.contiguous(v_chr)
+                lp = [min(p, valid_len) for p in lp]
+                rw = [valid_len % max_size] * B
+                rc = [max(0, valid_len - p) for p in lp]
+                kv._idx = valid_len
+                kv._offset = valid_len
+                kv.rotated = False
+        kv._mtplx_ring_write = rw
+        kv._mtplx_ring_count = rc
+        kv._mtplx_offset_list = list(raw_off)
+        hs = [(w - c) % max_size for w, c in zip(rw, rc)]
+        return hs, list(rc), list(raw_off)
+
+    if isinstance(kv, BatchKVCache):
+        if hasattr(kv, "_mtplx_bank_start"):
+            bs = kv._mtplx_bank_start
+            be = kv._mtplx_bank_end
+            offs = kv._mtplx_offset_list
+            if len(bs) == B and kv.keys is not None and int(kv.keys.shape[0]) == B:
+                return list(bs), [e - s for s, e in zip(bs, be)], list(offs)
+            materialize_batch_kv_cache(kv)
+
+        raw_lp = [int(x) for x in kv.left_padding.tolist()]
+        raw_off = [int(x) for x in kv.offset.tolist()]
+        if kv.keys is None:
+            kv.keys = mx.zeros((B, kv_heads, bank_step, head_dim), dtype=dtype)
+            kv.values = mx.zeros((B, kv_heads, bank_step, head_dim), dtype=dtype)
+            bs = [0] * B
+            be = [0] * B
+            kv._idx = 0
+        else:
+            valid_end = int(kv._idx)
+            bs = [max(0, min(p, valid_end)) for p in raw_lp]
+            be = [valid_end] * B
+        kv._mtplx_bank_start = bs
+        kv._mtplx_bank_end = be
+        kv._mtplx_offset_list = list(raw_off)
+        return list(bs), [e - s for s, e in zip(bs, be)], list(raw_off)
+
+    raise TypeError(
+        f"Unsupported batched KV cache type for fast batched verify: {type(kv).__name__}"
+    )
+
+
+def _build_scatter_indices(
+    batch_slots: list[tuple[int, int, int]],
+    kv_heads: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Build 3D scatter index arrays ``(b_idx, h_idx, pos_idx, src_t_idx)`` for ``(B, H, CAP, D)``."""
+    n = len(batch_slots)
+    b_arr = mx.array([x[0] for x in batch_slots], dtype=mx.int32)
+    p_arr = mx.array([x[1] for x in batch_slots], dtype=mx.int32)
+    t_arr = mx.array([x[2] for x in batch_slots], dtype=mx.int32)
+    b_e = mx.repeat(b_arr, kv_heads)
+    h_e = mx.tile(mx.arange(kv_heads, dtype=mx.int32), (n,))
+    p_e = mx.repeat(p_arr, kv_heads)
+    t_e = mx.repeat(t_arr, kv_heads)
+    return b_e, h_e, p_e, t_e
+
+
+def commit_fast_batch_kv(
+    kv,
+    k_rows: mx.array,
+    v_rows: mx.array,
+    kept_by_row,
+    *,
+    scatter_cache: dict | None = None,
+    bank_step: int = 512,
+) -> None:
+    """Commit ``kept_by_row[b]`` new K/V tokens per batch row in O(sum(kept)) time
+    without shifting global history or copying untouched sliding-ring slots."""
+    kept = [int(k) for k in kept_by_row]
+    B = len(kept)
+    kv_heads = int(k_rows.shape[1])
+
+    if isinstance(kv, BatchRotatingKVCache) and hasattr(kv, "_mtplx_ring_write"):
+        max_size = int(kv.max_size)
+        rw = kv._mtplx_ring_write
+        rc = kv._mtplx_ring_count
+        offs = kv._mtplx_offset_list
+        key = ("rot", max_size, kv_heads, tuple(rw), tuple(kept))
+        indices = scatter_cache.get(key) if scatter_cache is not None else None
+        if indices is None:
+            slots: list[tuple[int, int, int]] = []
+            for b, k in enumerate(kept):
+                t0 = max(0, k - max_size)
+                w0 = rw[b]
+                for t in range(t0, k):
+                    slots.append((b, (w0 + t) % max_size, t))
+            indices = _build_scatter_indices(slots, kv_heads)
+            if scatter_cache is not None:
+                scatter_cache[key] = indices
+        b_e, h_e, p_e, t_e = indices
+        kv.keys[b_e, h_e, p_e] = k_rows[b_e, h_e, t_e]
+        kv.values[b_e, h_e, p_e] = v_rows[b_e, h_e, t_e]
+        for b, k in enumerate(kept):
+            rw[b] = (rw[b] + k) % max_size
+            rc[b] = min(max_size, rc[b] + k)
+            offs[b] += k
+        kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+        return
+
+    if isinstance(kv, BatchKVCache) and hasattr(kv, "_mtplx_bank_start"):
+        be = kv._mtplx_bank_end
+        offs = kv._mtplx_offset_list
+        need = max(e + k for e, k in zip(be, kept))
+        cap = int(kv.keys.shape[2])
+        if need > cap:
+            new_cap = _round_up(need, bank_step)
+            pad_len = new_cap - cap
+            pad_shape = (B, kv_heads, pad_len, int(kv.keys.shape[3]))
+            kv.keys = mx.concatenate([kv.keys, mx.zeros(pad_shape, kv.keys.dtype)], axis=2)
+            kv.values = mx.concatenate([kv.values, mx.zeros(pad_shape, kv.values.dtype)], axis=2)
+        key = ("bank", kv_heads, tuple(be), tuple(kept))
+        indices = scatter_cache.get(key) if scatter_cache is not None else None
+        if indices is None:
+            slots = []
+            for b, k in enumerate(kept):
+                e0 = be[b]
+                for t in range(k):
+                    slots.append((b, e0 + t, t))
+            indices = _build_scatter_indices(slots, kv_heads)
+            if scatter_cache is not None:
+                scatter_cache[key] = indices
+        b_e, h_e, p_e, t_e = indices
+        kv.keys[b_e, h_e, p_e] = k_rows[b_e, h_e, t_e]
+        kv.values[b_e, h_e, p_e] = v_rows[b_e, h_e, t_e]
+        for b, k in enumerate(kept):
+            be[b] += k
+            offs[b] += k
+        kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+        kv._idx = max(be)
+        return
+
+    # Standard fallback if cache was not in fast cursor mode.
+    kv.update_and_fetch(k_rows, v_rows)
+    rollback_batch_kv_cache(kv, kept, int(k_rows.shape[2]))
+
+
+def materialize_batch_kv_cache(kv) -> None:
+    """Convert a fast-cursor batched KV cache back to standard right-aligned
+    ``BatchRotatingKVCache`` / ``BatchKVCache`` layout (no-op if already standard)."""
+    if isinstance(kv, BatchRotatingKVCache) and hasattr(kv, "_mtplx_ring_write"):
+        max_size = int(kv.max_size)
+        rw = kv._mtplx_ring_write
+        rc = kv._mtplx_ring_count
+        offs = kv._mtplx_offset_list
+        B = len(rw)
+        new_len = max(rc) if rc else 0
+        if new_len == 0 or kv.keys is None:
+            kv.keys = None
+            kv.values = None
+            kv.left_padding = mx.zeros((B,), dtype=kv.left_padding.dtype)
+            kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+            kv._idx = 0
+            kv._offset = 0
+            kv.rotated = False
+            _clear_fast_batch_kv_attrs(kv)
+            return
+        pos = mx.arange(new_len, dtype=mx.int32)[None, :]
+        lp_list = [new_len - c for c in rc]
+        start_arr = mx.array([(w - c) % max_size for w, c in zip(rw, rc)], dtype=mx.int32)[:, None]
+        lp_arr = mx.array(lp_list, dtype=mx.int32)[:, None]
+        rel = mx.maximum(pos - lp_arr, 0)
+        phys = (start_arr + rel) % max_size
+        kv.keys = mx.take_along_axis(kv.keys, phys[:, None, :, None], axis=2)
+        kv.values = mx.take_along_axis(kv.values, phys[:, None, :, None], axis=2)
+        kv.left_padding = mx.array(lp_list, dtype=kv.left_padding.dtype)
+        kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+        kv._idx = new_len
+        kv._offset = new_len
+        kv.rotated = False
+        _clear_fast_batch_kv_attrs(kv)
+        return
+
+    if isinstance(kv, BatchKVCache) and hasattr(kv, "_mtplx_bank_start"):
+        bs = kv._mtplx_bank_start
+        be = kv._mtplx_bank_end
+        offs = kv._mtplx_offset_list
+        B = len(bs)
+        lengths = [max(0, e - s) for s, e in zip(bs, be)]
+        max_len = max(lengths) if lengths else 0
+        if max_len == 0 or kv.keys is None:
+            kv.keys = None
+            kv.values = None
+            kv.left_padding = mx.zeros((B,), dtype=kv.left_padding.dtype)
+            kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+            kv._idx = 0
+            _clear_fast_batch_kv_attrs(kv)
+            return
+        if len(set(be)) == 1:
+            kv._idx = int(be[0])
+            kv.left_padding = mx.array(bs, dtype=kv.left_padding.dtype)
+            kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+            _clear_fast_batch_kv_attrs(kv)
+            return
+        cap = int(kv.keys.shape[2])
+        lp_list = [max_len - l for l in lengths]
+        pos = mx.arange(max_len, dtype=mx.int32)[None, :]
+        bs_arr = mx.array(bs, dtype=mx.int32)[:, None]
+        lp_arr = mx.array(lp_list, dtype=mx.int32)[:, None]
+        phys = mx.clip(bs_arr + mx.maximum(pos - lp_arr, 0), 0, max(0, cap - 1))
+        kv.keys = mx.take_along_axis(kv.keys, phys[:, None, :, None], axis=2)
+        kv.values = mx.take_along_axis(kv.values, phys[:, None, :, None], axis=2)
+        kv.left_padding = mx.array(lp_list, dtype=kv.left_padding.dtype)
+        kv.offset = mx.array(offs, dtype=kv.offset.dtype)
+        kv._idx = max_len
+        _clear_fast_batch_kv_attrs(kv)
+
+
+def materialize_inkling_batch_cache(cache) -> None:
+    """Materialize every fast-cursor KV entry in ``cache`` to standard layout."""
+    for entry in cache:
+        if is_fast_batch_kv(entry):
+            materialize_batch_kv_cache(entry)
+
+
 def rollback_batch_kv_cache(kv, kept_by_row, total: int) -> None:
     """Roll back a batched KV cache per row after verifying ``total`` tokens.
 
@@ -162,6 +465,8 @@ def rollback_batch_kv_cache(kv, kept_by_row, total: int) -> None:
       wraps is clamped to ``>= 0`` before shifting so wrapped slots can never
       leak into attention, and the retained ring is bounded to ``kv.max_size``.
     """
+    if is_fast_batch_kv(kv):
+        materialize_batch_kv_cache(kv)
     total = int(total)
     kept = [int(k) for k in kept_by_row]
     if not kept or any(not 1 <= k <= total for k in kept):
@@ -292,18 +597,101 @@ def extend_inkling_batch_cache(dst, src) -> None:
             f"Inkling batch cache length mismatch: {len(dst)} vs {len(src)}"
         )
     for d, s in zip(dst, src):
+        if isinstance(d, BatchRotatingKVCache) and hasattr(d, "_mtplx_ring_write"):
+            if isinstance(s, BatchRotatingKVCache):
+                s_b = int(s.offset.shape[0])
+                ensure_fast_batch_kv(
+                    s,
+                    s_b,
+                    int(d.keys.shape[1]),
+                    int(d.keys.shape[3]),
+                    d.keys.dtype,
+                )
+                d.keys = mx.concatenate([d.keys, s.keys], axis=0)
+                d.values = mx.concatenate([d.values, s.values], axis=0)
+                d._mtplx_ring_write.extend(s._mtplx_ring_write)
+                d._mtplx_ring_count.extend(s._mtplx_ring_count)
+                d._mtplx_offset_list.extend(s._mtplx_offset_list)
+                d.offset = mx.array(d._mtplx_offset_list, dtype=d.offset.dtype)
+                d.left_padding = mx.zeros((len(d._mtplx_ring_write),), dtype=d.left_padding.dtype)
+                continue
+        if isinstance(d, BatchKVCache) and hasattr(d, "_mtplx_bank_start"):
+            if isinstance(s, BatchKVCache):
+                s_b = int(s.offset.shape[0])
+                ensure_fast_batch_kv(
+                    s,
+                    s_b,
+                    int(d.keys.shape[1]),
+                    int(d.keys.shape[3]),
+                    d.keys.dtype,
+                )
+                cap_d = int(d.keys.shape[2])
+                cap_s = int(s.keys.shape[2])
+                max_cap = max(cap_d, cap_s)
+                dk, dv = d.keys, d.values
+                sk, sv = s.keys, s.values
+                if cap_d < max_cap:
+                    pad_d = [(0, 0), (0, 0), (0, max_cap - cap_d), (0, 0)]
+                    dk, dv = mx.pad(dk, pad_d), mx.pad(dv, pad_d)
+                if cap_s < max_cap:
+                    pad_s = [(0, 0), (0, 0), (0, max_cap - cap_s), (0, 0)]
+                    sk, sv = mx.pad(sk, pad_s), mx.pad(sv, pad_s)
+                d.keys = mx.concatenate([dk, sk], axis=0)
+                d.values = mx.concatenate([dv, sv], axis=0)
+                d._mtplx_bank_start.extend(s._mtplx_bank_start)
+                d._mtplx_bank_end.extend(s._mtplx_bank_end)
+                d._mtplx_offset_list.extend(s._mtplx_offset_list)
+                d.offset = mx.array(d._mtplx_offset_list, dtype=d.offset.dtype)
+                d.left_padding = mx.array(d._mtplx_bank_start, dtype=d.left_padding.dtype)
+                d._idx = max(d._mtplx_bank_end) if d._mtplx_bank_end else 0
+                continue
+        if is_fast_batch_kv(d):
+            materialize_batch_kv_cache(d)
+        if is_fast_batch_kv(s):
+            materialize_batch_kv_cache(s)
         d.extend(s)
 
 
 def filter_inkling_batch_cache(cache, keep_indices) -> None:
     """In-place keep only ``keep_indices`` rows in every entry of ``cache``."""
+    keep_list = (
+        [int(i) for i in keep_indices.tolist()]
+        if isinstance(keep_indices, mx.array)
+        else [int(i) for i in keep_indices]
+    )
     idx = (
         keep_indices
         if isinstance(keep_indices, mx.array)
-        else mx.array([int(i) for i in keep_indices], dtype=mx.int32)
+        else mx.array(keep_list, dtype=mx.int32)
     )
     for entry in cache:
-        entry.filter(idx)
+        if isinstance(entry, BatchRotatingKVCache) and hasattr(entry, "_mtplx_ring_write"):
+            if entry.keys is not None:
+                entry.keys = entry.keys[idx]
+                entry.values = entry.values[idx]
+            entry._mtplx_ring_write = [entry._mtplx_ring_write[i] for i in keep_list]
+            entry._mtplx_ring_count = [entry._mtplx_ring_count[i] for i in keep_list]
+            entry._mtplx_offset_list = [entry._mtplx_offset_list[i] for i in keep_list]
+            entry.offset = mx.array(entry._mtplx_offset_list, dtype=entry.offset.dtype)
+            entry.left_padding = mx.zeros((len(keep_list),), dtype=entry.left_padding.dtype)
+        elif isinstance(entry, BatchKVCache) and hasattr(entry, "_mtplx_bank_start"):
+            if entry.keys is not None:
+                entry.keys = entry.keys[idx]
+                entry.values = entry.values[idx]
+            entry._mtplx_bank_start = [entry._mtplx_bank_start[i] for i in keep_list]
+            entry._mtplx_bank_end = [entry._mtplx_bank_end[i] for i in keep_list]
+            entry._mtplx_offset_list = [entry._mtplx_offset_list[i] for i in keep_list]
+            min_s = min(entry._mtplx_bank_start) if entry._mtplx_bank_start else 0
+            if min_s > 0 and entry.keys is not None:
+                entry.keys = entry.keys[..., min_s:, :]
+                entry.values = entry.values[..., min_s:, :]
+                entry._mtplx_bank_start = [s - min_s for s in entry._mtplx_bank_start]
+                entry._mtplx_bank_end = [e - min_s for e in entry._mtplx_bank_end]
+            entry.offset = mx.array(entry._mtplx_offset_list, dtype=entry.offset.dtype)
+            entry.left_padding = mx.array(entry._mtplx_bank_start, dtype=entry.left_padding.dtype)
+            entry._idx = max(entry._mtplx_bank_end) if entry._mtplx_bank_end else 0
+        else:
+            entry.filter(idx)
 
 
 def extract_inkling_batch_cache(cache, idx: int):
@@ -315,7 +703,31 @@ def extract_inkling_batch_cache(cache, idx: int):
     idx = int(idx)
     solo = []
     for entry in cache:
-        if isinstance(entry, BatchRotatingKVCache):
+        if isinstance(entry, BatchRotatingKVCache) and hasattr(entry, "_mtplx_ring_write"):
+            max_size = int(entry.max_size)
+            rw = int(entry._mtplx_ring_write[idx])
+            rc = int(entry._mtplx_ring_count[idx])
+            off = int(entry._mtplx_offset_list[idx])
+            win = WindowCache(max_size=max_size)
+            if rc > 0 and entry.keys is not None:
+                start = (rw - rc) % max_size
+                slots = (mx.arange(rc, dtype=mx.int32) + start) % max_size
+                win.keys = mx.contiguous(mx.take(entry.keys[idx : idx + 1], slots, axis=2))
+                win.values = mx.contiguous(mx.take(entry.values[idx : idx + 1], slots, axis=2))
+            win.offset = off
+            win._idx = rc
+            solo.append(win)
+        elif isinstance(entry, BatchKVCache) and hasattr(entry, "_mtplx_bank_start"):
+            bs = int(entry._mtplx_bank_start[idx])
+            be = int(entry._mtplx_bank_end[idx])
+            off = int(entry._mtplx_offset_list[idx])
+            kv = KVCache()
+            if be > bs and entry.keys is not None:
+                kv.keys = mx.contiguous(entry.keys[idx : idx + 1, :, bs:be, :])
+                kv.values = mx.contiguous(entry.values[idx : idx + 1, :, bs:be, :])
+            kv.offset = off
+            solo.append(kv)
+        elif isinstance(entry, BatchRotatingKVCache):
             extracted = entry.extract(idx)
             win = WindowCache(max_size=int(extracted.max_size))
             win.keys = extracted.keys

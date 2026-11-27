@@ -182,7 +182,7 @@ def _one_launch_mix(features):
     if len(features) != 4 or mx.default_device() != mx.gpu or not mx.metal.is_available():
         return False
     shape = features[0].shape
-    if shape[0] != 1:
+    if len(shape) != 3 or shape[0] < 1:
         return False
     return all(h.shape == shape for h in features)
 
@@ -372,12 +372,16 @@ class DraftBlock(nn.Module):
                 key = entry.keys[..., : entry._idx, :]
                 value = entry.values[..., : entry._idx, :]
                 lp = entry.left_padding
+            q_rows, k_rows, v_rows = self.project_qkv(x)
             q = self.rotate(
-                self.normalize(self.heads(x, "q"), "self_attn.q_norm"), entry.offset
+                self.normalize(q_rows.transpose(0, 2, 1, 3), "self_attn.q_norm"),
+                entry.offset,
             )
             k = self.rotate(
-                self.normalize(self.heads(x, "k"), "self_attn.k_norm"), entry.offset
+                self.normalize(k_rows.transpose(0, 2, 1, 3), "self_attn.k_norm"),
+                entry.offset,
             )
+            v = v_rows.transpose(0, 2, 1, 3)
             ctx_len = int(key.shape[2])
             blk_len = int(k.shape[2])
             valid_ctx = mx.arange(ctx_len, dtype=mx.int32)[None, :] >= lp[:, None]
@@ -386,7 +390,7 @@ class DraftBlock(nn.Module):
             out = mx.fast.scaled_dot_product_attention(
                 q,
                 mx.concatenate([key, k], axis=2),
-                mx.concatenate([value, self.heads(x, "v")], axis=2),
+                mx.concatenate([value, v], axis=2),
                 scale=self.cfg["head_dim"] ** -0.5,
                 mask=mask,
             )
@@ -417,6 +421,32 @@ class DraftBlock(nn.Module):
         )
 
     def __call__(self, hidden, residual, entry):
+        use_glue = (
+            hidden.shape[0] >= 2
+            and hidden.dtype in (mx.bfloat16, mx.float16)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        )
+        if use_glue:
+            from .fast import draft_glue
+
+            if draft_glue.enabled():
+                eps = self.cfg["rms_norm_eps"]
+                if residual is None:
+                    x_in = self.normalize(hidden, "input_layernorm").astype(hidden.dtype)
+                    carried = hidden
+                else:
+                    x_in, carried = draft_glue.add_norm(
+                        hidden, residual, self.w["input_layernorm.weight"], eps
+                    )
+                attn = self.attend(x_in, entry)
+                x_mlp, carried = draft_glue.add_norm(
+                    carried, attn, self.w["post_attention_layernorm.weight"], eps
+                )
+                gate, up = self.project_gate_up(x_mlp)
+                return linear(
+                    draft_glue.gate_act(gate, up), self.w["mlp.down_proj.weight"]
+                ), carried
         summed = (
             hidden
             if residual is None
@@ -517,16 +547,20 @@ class Drafter(nn.Module):
         """Observe verified target captures for ``B`` concurrent rows with ragged
         committed counts ``kept_by_row`` (each in ``1..total``)."""
         kept = [int(k) for k in kept_by_row]
+        max_kept = max(kept)
+        obs_captures = (
+            [h[:, :max_kept] for h in captures] if max_kept < int(total) else captures
+        )
         for row, block in enumerate(self.blocks):
-            features = self.mix(captures, row, block.w["dflare_norm.weight"])
+            features = self.mix(obs_captures, row, block.w["dflare_norm.weight"])
             block.observe(features, cache[row])
-            rollback_batch_kv_cache(cache[row], kept, total)
+            rollback_batch_kv_cache(cache[row], kept, max_kept)
         if len(set(kept)) == 1:
             last_idx = kept[0] - 1
-            last_captures = [h[:, last_idx : last_idx + 1, :] for h in captures]
+            last_captures = [h[:, last_idx : last_idx + 1, :] for h in obs_captures]
         else:
             idx = mx.array([k - 1 for k in kept], dtype=mx.int32)[:, None, None]
-            last_captures = [mx.take_along_axis(h, idx, axis=1) for h in captures]
+            last_captures = [mx.take_along_axis(h, idx, axis=1) for h in obs_captures]
         cache[-1][0] = self.mix(
             last_captures, -1, self.markov["dflare_norm.weight"]
         )
@@ -678,30 +712,71 @@ class Drafter(nn.Module):
         ).astype(dtype)[:, 1 : count + 1]
         base = linear(h, self.draft_head(target))[..., : self.vocab]
         rank = self.cfg["markov_rank"]
-        weights = self.markov["rnn_proj.weight"].astype(mx.float32)
+        rnn_w_raw = self.markov["rnn_proj.weight"]
+        rnn_w_cond = rnn_w_raw[:, 2 * rank :]
+        if rnn_w_cond.dtype != mx.float32:
+            rnn_w_cond = rnn_w_cond.astype(mx.float32)
         inputs = mx.concatenate([h, mx.broadcast_to(cache[-1][0], h.shape)], axis=-1)
         conditioned = linear(
-            inputs.astype(mx.float32), weights[:, 2 * rank :]
+            inputs.astype(mx.float32), rnn_w_cond
         ) + self.markov["rnn_proj.bias"].astype(mx.float32)
-        folded = self.fold(target.unembed)
+        packed_fold = self.fold_packed(target.unembed) if hasattr(self, "fold_packed") else None
+        folded = None if packed_fold is not None else self.fold(target.unembed)
+        use_fused_markov = (
+            mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and os.environ.get("MTPLX_INKLING_MARKOV_FUSED", "1").strip().lower()
+            not in ("0", "off", "false", "no", "")
+        )
+        batch_rnn_fn = None
+        batch_fold_q8_fn = None
+        if use_fused_markov:
+            from .fast.batch_kernels import (
+                batch_markov_fold_q8_add,
+                batch_markov_rnn_step,
+            )
+
+            batch_rnn_fn = batch_markov_rnn_step
+            batch_fold_q8_fn = batch_markov_fold_q8_add
+        rnn_w_step = None
+        table = self.markov["markov_w1.weight"]
         state, prev = mx.zeros((batch, rank), dtype), anchor_arr
         guesses = []
         for i in range(count):
-            step_in = mx.concatenate(
-                [state, self.markov["markov_w1.weight"][prev]], axis=-1
+            fused_step = (
+                batch_rnn_fn(state, table, prev, rnn_w_raw, conditioned[:, i])
+                if batch_rnn_fn is not None
+                else None
             )
-            update = (
-                linear(step_in.astype(mx.float32), weights[:, : 2 * rank])
-                + conditioned[:, i]
-            ).astype(dtype)
-            gate, candidate, output = mx.split(update, 3, axis=-1)
-            gate = mx.sigmoid(gate.astype(mx.float32)).astype(dtype)
-            state = gate * state + (1 - gate) * mx.tanh(
-                candidate.astype(mx.float32)
-            ).astype(dtype)
-            signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
-            bias = mx.addmm(folded[:, -1], signal, folded[:, :-1].T)
-            scores = base[:, i] + bias
+            if fused_step is not None:
+                state, signal = fused_step
+            else:
+                if rnn_w_step is None:
+                    rnn_w_step = (
+                        rnn_w_raw[:, : 2 * rank]
+                        if rnn_w_raw.dtype == mx.float32
+                        else rnn_w_raw[:, : 2 * rank].astype(mx.float32)
+                    )
+                step_in = mx.concatenate([state, table[prev]], axis=-1)
+                update = (
+                    linear(step_in.astype(mx.float32), rnn_w_step) + conditioned[:, i]
+                ).astype(dtype)
+                gate, candidate, output = mx.split(update, 3, axis=-1)
+                gate = mx.sigmoid(gate.astype(mx.float32)).astype(dtype)
+                state = gate * state + (1 - gate) * mx.tanh(
+                    candidate.astype(mx.float32)
+                ).astype(dtype)
+                signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
+            scores = None
+            if packed_fold is not None:
+                fq, fb = packed_fold
+                if batch_fold_q8_fn is not None:
+                    scores = batch_fold_q8_fn(signal, base[:, i], fq, fb)
+                if scores is None:
+                    scores = base[:, i] + (fq.product(signal) + fb)
+            else:
+                bias = mx.addmm(folded[:, -1], signal, folded[:, :-1].T)
+                scores = base[:, i] + bias
             if select_tokens is None:
                 prev = mx.argmax(scores, axis=-1).astype(mx.int32)
             else:

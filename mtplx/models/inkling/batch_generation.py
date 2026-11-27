@@ -44,11 +44,19 @@ from . import default_draft_depth
 from .cache import (
     extend_inkling_batch_cache,
     filter_inkling_batch_cache,
+    materialize_inkling_batch_cache,
     merge_inkling_caches,
     prompt_rows,
 )
 from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import RepetitionOutput
+from .fast.batch_kernels import (
+    MAX_FAST_BATCH_ROWS,
+    batch_commit_step,
+    batch_fast_verify_enabled,
+    batch_fast_verify_forced,
+    batch_verify_step,
+)
 from .protocol import completion_text
 
 
@@ -434,8 +442,12 @@ def _prefill_slot(rt: Any, slot: _BatchSlot) -> None:
     slot.decode_started_s = time.perf_counter()
     if req.max_tokens > 0 and not req.cancel_requested():
         row = logits.reshape(-1, logits.shape[-1])[-1]
-        settle_owner_work(row)
-        tok0 = slot.draw_from_logits(row, working=slot.tokens)
+        if slot.is_greedy and slot.overlay_for(slot.tokens) is None:
+            tok0 = int(mx.argmax(row).item())
+            slot.observe_emitted(tok0)
+        else:
+            settle_owner_work(row)
+            tok0 = slot.draw_from_logits(row, working=slot.tokens)
         slot.tokens.append(tok0)
         if slot.guard is not None:
             slot.guard.observe(slot.tokens)
@@ -460,6 +472,30 @@ def _resolve_batch_depth(rt: Any, depth: int | None) -> int:
     return depth
 
 
+def _use_fast_batch_verify(rt: Any, batch_size: int, width: int) -> bool:
+    """Whether this batched verify round should run on the compiled-Metal fast-verify engine.
+
+    Default ON on Metal GPU (``MTPLX_INKLING_BATCH_FAST_VERIFY=0`` rolls back cleanly to
+    ``rt.verify_batch`` / ``rt.commit_batch``). On CPU, falls back to ``rt.verify_batch``
+    unless ``MTPLX_INKLING_BATCH_FAST_VERIFY=force`` is set for orchestration tests.
+    """
+    if not batch_fast_verify_enabled():
+        return False
+    if batch_size * width > MAX_FAST_BATCH_ROWS:
+        return False
+    model = getattr(rt, "model", None)
+    if (
+        model is None
+        or not hasattr(model, "visit_order")
+        or not hasattr(model, "layers")
+        or not hasattr(model, "embed_tokens")
+    ):
+        return False
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        return True
+    return batch_fast_verify_forced()
+
+
 def _step_batch_round(
     rt: Any,
     active: list[_BatchSlot],
@@ -481,11 +517,35 @@ def _step_batch_round(
     # AR-only fallback (e.g. runtime loaded with --no-mtp): batched 1-row step.
     if rt.drafter is None or effective_depth <= 0:
         blocks = mx.array([[a] for a in anchors], dtype=mx.int32)
+        use_fast = _use_fast_batch_verify(rt, B, 1)
+        all_plain_greedy = all(slot.is_greedy and not slot.steer_active for slot in active)
         vf_start = time.perf_counter()
-        logits, features, tapes = rt.verify_batch(blocks, batch_cache)
-        settle_owner_work(logits)
+        if use_fast:
+            logits, features, pending = batch_verify_step(
+                rt.model, blocks, batch_cache, capture_ids=()
+            )
+        else:
+            materialize_inkling_batch_cache(batch_cache)
+            logits, features, tapes = rt.verify_batch(blocks, batch_cache)
+        if all_plain_greedy:
+            argmax_ar = mx.argmax(logits[:, 0], axis=-1)
+            settle_owner_work(argmax_ar)
+            greedy_toks = [int(t) for t in argmax_ar.tolist()]
+        else:
+            settle_owner_work(logits)
+            greedy_toks = None
         vf_s = time.perf_counter() - vf_start
-        rt.commit_batch(batch_cache, features, tapes, [1] * B, 1)
+        if use_fast:
+            batch_commit_step(
+                batch_cache,
+                features,
+                pending,
+                [1] * B,
+                drafter=None,
+                trunk_entries=rt.trunk_entries,
+            )
+        else:
+            rt.commit_batch(batch_cache, features, tapes, [1] * B, 1)
         still_active: list[_BatchSlot] = []
         finished: list[_BatchSlot] = []
         keep_indices: list[int] = []
@@ -497,7 +557,11 @@ def _step_batch_round(
                 slot.finished = True
                 finished.append(slot)
                 continue
-            tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
+            if greedy_toks is not None:
+                tok = greedy_toks[idx]
+                slot.observe_emitted(tok)
+            else:
+                tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
             slot.tokens.append(tok)
             if slot.guard is not None:
                 slot.guard.observe(slot.tokens)
@@ -530,6 +594,8 @@ def _step_batch_round(
         [] for _ in range(B)
     ]
 
+    anchor_arr = mx.array(anchors, dtype=mx.int32)
+    proposals_list: list[list[int]] | None = None
     if all_copied:
         proposal_k = min(len(c) for c in copied_by_row if c is not None)
         proposal_k = max(1, min(proposal_k, max_rem))
@@ -537,6 +603,10 @@ def _step_batch_round(
             [int(t) for t in (copied_by_row[b] or [])[:proposal_k]] for b in range(B)
         ]
         draft_modes = ["copy"] * B
+        blocks = mx.array(
+            [[anchors[b], *proposals_list[b]] for b in range(B)],
+            dtype=mx.int32,
+        )
     else:
         proposal_k = draft_k
         all_greedy_drafts = all(
@@ -561,28 +631,71 @@ def _step_batch_round(
 
         proposed_arr = rt.drafter.propose_batch(
             rt.model,
-            anchors,
+            anchor_arr,
             batch_cache[rt.trunk_entries :],
             proposal_k,
             select_tokens=select_fn,
         )
-        settle_owner_work(proposed_arr)
-        proposals_list = [[int(t) for t in row] for row in proposed_arr.tolist()]
-        for b, copied in enumerate(copied_by_row):
-            if copied is not None and len(copied) >= proposal_k:
-                proposals_list[b] = [int(t) for t in copied[:proposal_k]]
+        # Splice any per-row copy-lane overrides lazily without breaking the GPU stream!
+        copy_override_rows = [
+            (b, [int(t) for t in copied[:proposal_k]])
+            for b, copied in enumerate(copied_by_row)
+            if copied is not None and len(copied) >= proposal_k
+        ]
+        if copy_override_rows:
+            rows_cat = [proposed_arr[b : b + 1] for b in range(B)]
+            for b, c_toks in copy_override_rows:
+                rows_cat[b] = mx.array([c_toks], dtype=mx.int32)
                 draft_modes[b] = "copy"
+            proposed_arr = mx.concatenate(rows_cat, axis=0)
+        blocks = mx.concatenate([anchor_arr[:, None], proposed_arr], axis=1)
 
     proposal_s = max(0.0, time.perf_counter() - round_started)
     total_width = 1 + proposal_k
-    blocks = mx.array(
-        [[anchors[b], *proposals_list[b]] for b in range(B)],
-        dtype=mx.int32,
-    )
+    use_fast = _use_fast_batch_verify(rt, B, total_width)
+    all_plain_greedy = all(slot.is_greedy and not slot.steer_active for slot in active)
 
     verify_started = time.perf_counter()
-    logits, features, tapes = rt.verify_batch(blocks, batch_cache)
-    settle_owner_work(logits)
+    if use_fast:
+        logits, features, pending = batch_verify_step(
+            rt.model,
+            blocks,
+            batch_cache,
+            capture_ids=rt.model.capture_ids if rt.drafter is not None else (),
+        )
+    else:
+        materialize_inkling_batch_cache(batch_cache)
+        logits, features, tapes = rt.verify_batch(blocks, batch_cache)
+
+    # Single GPU sync point per round:
+    # - When all active slots are plain greedy, reduce logits -> argmax [B, W] on GPU
+    #   and read back only (argmax_ids, blocks) (tens of bytes) in ONE sync!
+    # - Otherwise compute argmax_ids for greedy rows while settling logits + blocks once.
+    any_plain_greedy = any(slot.is_greedy and not slot.steer_active for slot in active)
+    argmax_grid: list[list[int]] | None = None
+    if all_plain_greedy:
+        argmax_arr = mx.argmax(logits, axis=-1)
+        if proposals_list is None:
+            settle_owner_work(argmax_arr, blocks)
+            proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+        else:
+            settle_owner_work(argmax_arr)
+        argmax_grid = [[int(t) for t in row] for row in argmax_arr.tolist()]
+    else:
+        if any_plain_greedy:
+            argmax_arr = mx.argmax(logits, axis=-1)
+            if proposals_list is None:
+                settle_owner_work(logits, argmax_arr, blocks)
+                proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+            else:
+                settle_owner_work(logits, argmax_arr)
+            argmax_grid = [[int(t) for t in row] for row in argmax_arr.tolist()]
+        else:
+            if proposals_list is None:
+                settle_owner_work(logits, blocks)
+                proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+            else:
+                settle_owner_work(logits)
     verify_forward_s = max(0.0, time.perf_counter() - verify_started)
 
     emitted_by_row: list[list[int]] = [[] for _ in range(B)]
@@ -600,6 +713,7 @@ def _step_batch_round(
         kept_b = 1
         stopped_b = False
         row_logits = logits[b]
+        row_argmax = argmax_grid[b] if argmax_grid is not None else None
         guesses = proposals_list[b]
 
         for pos in range(proposal_k):
@@ -614,7 +728,11 @@ def _step_batch_round(
             d_tok = guesses[pos]
             overlay = slot.overlay_for(working)
             if slot.is_greedy and overlay is None:
-                t_tok = int(mx.argmax(row_logits[pos]).item())
+                t_tok = (
+                    row_argmax[pos]
+                    if row_argmax is not None
+                    else int(mx.argmax(row_logits[pos]).item())
+                )
                 if t_tok == d_tok:
                     token = d_tok
                     was_accepted = True
@@ -676,7 +794,12 @@ def _step_batch_round(
             and len(slot.tokens) + len(emitted) < slot.request.max_tokens
         ):
             working = [*slot.tokens, *emitted]
-            bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
+            overlay = slot.overlay_for(working)
+            if slot.is_greedy and overlay is None and row_argmax is not None:
+                bonus = row_argmax[proposal_k]
+                slot.observe_emitted(bonus)
+            else:
+                bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
             emitted.append(bonus)
             if slot.repetition is not None:
                 slot.repetition.observe(slot.tokens, emitted)
@@ -688,8 +811,19 @@ def _step_batch_round(
         accepted_by_row[b] = accepted_b
         rejected_by_row[b] = rejected_b
 
-    # Per-row ragged rollback of KV, rotating windows, conv tails, and drafter state.
-    rt.commit_batch(batch_cache, features, tapes, kept_by_row, total_width)
+    # Per-row ragged rollback of KV, rotating windows, conv tails, and drafter state
+    # (submitted lazily so commit + drafter observe chain straight into the next round!).
+    if use_fast:
+        batch_commit_step(
+            batch_cache,
+            features,
+            pending,
+            kept_by_row,
+            drafter=rt.drafter,
+            trunk_entries=rt.trunk_entries,
+        )
+    else:
+        rt.commit_batch(batch_cache, features, tapes, kept_by_row, total_width)
 
     round_s = max(0.0, time.perf_counter() - round_started)
     verify_s = max(0.0, time.perf_counter() - verify_started)
