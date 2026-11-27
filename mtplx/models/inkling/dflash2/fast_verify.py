@@ -70,6 +70,9 @@ from .tree import DraftTree
 
 FAST_VERIFY_ENV = "MTPLX_INKLING_DFLASH2_FAST_VERIFY"
 NATIVE_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_NATIVE_REPLAY"
+LONG_GLOBAL_TILED_ENV = "MTPLX_INKLING_DFLASH2_LONG_GLOBAL_TILED"
+LONG_GLOBAL_TILED_FROM = fast_attend.ATTEND_C_FROM
+LONG_GLOBAL_CHUNK = fast_attend.CHUNK
 NAME = "inkling.dflash2_verify"
 _ATTRIBUTE = "_mtplx_inkling_dflash2_verify_site"
 _REPLAY_BUCKETS = (4, 8, 12, 16, 32)
@@ -88,6 +91,11 @@ def fast_tree_verify_enabled() -> bool:
 def native_replay_enabled() -> bool:
     """Whether native ReplaySite acceleration for DFlash2 tree verify is enabled (default True)."""
     return os.environ.get(NATIVE_REPLAY_ENV, "1").strip().lower() not in _OFF_VALUES
+
+
+def long_global_tiled_enabled() -> bool:
+    """Whether Class C tiled matrix-unit global tree attention is enabled at bank >= 32K (default True)."""
+    return os.environ.get(LONG_GLOBAL_TILED_ENV, "1").strip().lower() not in _OFF_VALUES
 
 
 def _gpu_ready(use_metal: bool) -> bool:
@@ -729,6 +737,30 @@ inline void tree_load_x4(const device float* ptr, thread float* out) {
     out[2] = f_.z;
     out[3] = f_.w;
 }
+
+inline void tree_load_x4_tg(const threadgroup bfloat16_t* ptr, thread float* out) {
+    const uint2 b_ = *reinterpret_cast<const threadgroup uint2*>(ptr);
+    out[0] = as_type<float>(b_.x << 16);
+    out[1] = as_type<float>(b_.x & 0xffff0000u);
+    out[2] = as_type<float>(b_.y << 16);
+    out[3] = as_type<float>(b_.y & 0xffff0000u);
+}
+
+inline void tree_load_x4_tg(const threadgroup half* ptr, thread float* out) {
+    const half4 h_ = *reinterpret_cast<const threadgroup half4*>(ptr);
+    out[0] = static_cast<float>(h_.x);
+    out[1] = static_cast<float>(h_.y);
+    out[2] = static_cast<float>(h_.z);
+    out[3] = static_cast<float>(h_.w);
+}
+
+inline void tree_load_x4_tg(const threadgroup float* ptr, thread float* out) {
+    const float4 f_ = *reinterpret_cast<const threadgroup float4*>(ptr);
+    out[0] = f_.x;
+    out[1] = f_.y;
+    out[2] = f_.z;
+    out[3] = f_.w;
+}
 """
 
 _TREE_PROJECT_HEADER = (
@@ -780,7 +812,7 @@ inline float tp_lane_term(const thread float* xt, const thread float* wf, float 
 
 #define TP_FETCH4(r, col, xv)                                                                     \
     if (STAGE) {                                                                                  \
-        for (uint t_ = 0u; t_ < 4u; ++t_) xv[t_] = static_cast<float>(stage_in[(r) * uint(D) + (col) + t_]); \
+        tree_load_x4_tg(&stage_in[(r) * uint(D) + (col)], xv);                                    \
     } else {                                                                                      \
         tree_load_x4(xin + (size_t(r) * uint(NS) + src) * uint(D) + (col), xv);                   \
     }
@@ -874,6 +906,10 @@ _TREE_PROJECT_SOURCE = r"""
     else if (kind == 3u) nblocks = uint(GROWS) / 4u;
     else nblocks = uint(HD) / 4u;
 
+    constexpr bool FULL_CHUNK = (W % RCH) == 0;
+    const device T16* xsrc = xin + size_t(src) * uint(D);
+    constexpr size_t X_ROW_STRIDE = size_t(NS) * size_t(D);
+
     for (uint blk = sg; blk < nblocks; blk += NSG) {
         uint m0 = 0u;
         uint slot = 0u;
@@ -895,7 +931,7 @@ _TREE_PROJECT_SOURCE = r"""
                         tp_lane_unpack(cw + size_t(m0 + ro) * wpr + col * bits / 32u, wf[ro], bits);
                     }
                     for (uint r = 0u; r < uint(RCH); ++r) {
-                        if (rc + r < uint(W)) {
+                        if (FULL_CHUNK || rc + r < uint(W)) {
                             float xv[8], xh[4];
                             TP_FETCH4(rc + r, col, xv);
                             TP_FETCH4(rc + r, col + 4u, xh);
@@ -916,7 +952,7 @@ _TREE_PROJECT_SOURCE = r"""
                 for (uint ro = 0u; ro < 4u; ++ro)
                     for (uint r = 0u; r < uint(RCH); ++r) acc[ro][r] = simd_sum(acc[ro][r]);
                 if (lane == 0u) {
-                    for (uint r = 0u; r < uint(RCH) && rc + r < uint(W); ++r) {
+                    for (uint r = 0u; r < uint(RCH) && (FULL_CHUNK || rc + r < uint(W)); ++r) {
                         for (uint ro = 0u; ro < 4u; ++ro) {
                             const T16 y = static_cast<T16>(acc[ro][r]);
                             if (kind == 3u) {
@@ -932,22 +968,30 @@ _TREE_PROJECT_SOURCE = r"""
             continue;
         }
         const device T16* wrow = TP_AS_T16(mat) + size_t(m0) * uint(D) + lane * 4u;
-        constexpr bool FULL_CHUNK = (W % RCH) == 0;
         for (uint rc = 0u; rc < uint(W); rc += uint(RCH)) {
             float acc[4][RCH];
             for (uint ro = 0u; ro < 4u; ++ro)
                 for (uint r = 0u; r < uint(RCH); ++r) acc[ro][r] = 0.0f;
             for (uint i = 0u; i < STEPS; ++i) {
                 const uint col = i * 128u + lane * 4u;
-                float wt[4][4];
-                for (uint ro = 0u; ro < 4u; ++ro) tree_load_x4(wrow + size_t(ro) * uint(D) + i * 128u, wt[ro]);
+                vec<T16, 4> wt[4];
+                for (uint ro = 0u; ro < 4u; ++ro) {
+                    wt[ro] = *reinterpret_cast<const device vec<T16, 4>*>(wrow + size_t(ro) * uint(D) + i * 128u);
+                }
                 for (uint r = 0u; r < uint(RCH); ++r) {
                     if (FULL_CHUNK || rc + r < uint(W)) {
                         float xv[4];
-                        TP_FETCH4(rc + r, col, xv);
-                        for (uint ro = 0u; ro < 4u; ++ro)
-                            for (uint co = 0u; co < 4u; ++co)
-                                acc[ro][r] += wt[ro][co] * xv[co];
+                        if (STAGE) {
+                            tree_load_x4_tg(&stage_in[(rc + r) * uint(D) + col], xv);
+                        } else {
+                            tree_load_x4(xsrc + size_t(rc + r) * X_ROW_STRIDE + col, xv);
+                        }
+                        for (uint ro = 0u; ro < 4u; ++ro) {
+                            acc[ro][r] += static_cast<float>(wt[ro][0]) * xv[0];
+                            acc[ro][r] += static_cast<float>(wt[ro][1]) * xv[1];
+                            acc[ro][r] += static_cast<float>(wt[ro][2]) * xv[2];
+                            acc[ro][r] += static_cast<float>(wt[ro][3]) * xv[3];
+                        }
                     }
                 }
             }
@@ -956,7 +1000,7 @@ _TREE_PROJECT_SOURCE = r"""
                     for (ushort hop = 16u; hop != 0u; hop /= 2u)
                         acc[ro][r] += simd_shuffle_down(acc[ro][r], hop);
             if (lane == 0u) {
-                for (uint r = 0u; r < uint(RCH) && rc + r < uint(W); ++r) {
+                for (uint r = 0u; r < uint(RCH) && (FULL_CHUNK || rc + r < uint(W)); ++r) {
                     for (uint ro = 0u; ro < 4u; ++ro) {
                         const T16 y = static_cast<T16>(acc[ro][r]);
                         if (kind == 3u) {
@@ -972,52 +1016,49 @@ _TREE_PROJECT_SOURCE = r"""
     }
 
     // bn8 rows: sink row on query unit, dynamic conv taps on global K/V units (spread across sg 0..TAPS-1).
+    // Looping ro outside rc cuts bn8 register footprint from 64 floats ([4][RCH] x 2) to 16 floats ([RCH] x 2)!
     const bool bn8_sink = (kind == 0u) && (sg == NSG - 1u);
     const bool bn8_taps = (kind == 1u || kind == 2u) && (TAPS > 0) && (TSPREAD ? (sg < uint(TAPS)) : (sg == 0u));
     const uint tap0 = TSPREAD ? sg : 0u;
     if (bn8_sink || bn8_taps) {
         const device T16* bm = bn8_sink ? wsink : (kind == 1u ? wkt : wvt);
-        const uint nr = bn8_sink ? 1u : (TSPREAD ? 1u : uint(TAPS));
+        constexpr uint BN8_NR = (TSPREAD || TAPS == 0) ? 1u : uint(TAPS);
+        const uint nr = bn8_sink ? 1u : BN8_NR;
         const uint b0 = bn8_sink ? h : (h * uint(TAPS) + tap0);
-        for (uint rc = 0u; rc < uint(W); rc += uint(RCH)) {
-            float total[4][RCH];
-            for (uint ro = 0u; ro < 4u; ++ro)
-                for (uint r = 0u; r < uint(RCH); ++r) total[ro][r] = 0.0f;
-            for (uint v = 0u; v < 8u; ++v) {
-                float p[4][RCH];
-                for (uint ro = 0u; ro < 4u; ++ro)
-                    for (uint r = 0u; r < uint(RCH); ++r) p[ro][r] = 0.0f;
-                for (uint b = 0u; b <= FULL; ++b) {
-                    const uint col = b * 1024u + v * 128u + lane * 4u;
-                    if (b == FULL && uint(D) == FULL * 1024u) break;
-                    for (uint ro = 0u; ro < 4u; ++ro) {
-                        if (ro >= nr) break;
-                        float wt[4];
-                        for (uint co = 0u; co < 4u; ++co)
-                            wt[co] = (col + co < uint(D)) ? static_cast<float>(bm[size_t(b0 + ro) * uint(D) + col + co]) : 0.0f;
-                        for (uint r = 0u; r < uint(RCH); ++r) {
-                            if (rc + r < uint(W)) {
-                                float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                if (col + 4u <= uint(D)) {
+        for (uint ro = 0u; ro < BN8_NR; ++ro) {
+            if (ro >= nr) break;
+            const device T16* bmrow = bm + size_t(b0 + ro) * uint(D);
+            for (uint rc = 0u; rc < uint(W); rc += uint(RCH)) {
+                float total[RCH];
+                for (uint r = 0u; r < uint(RCH); ++r) total[r] = 0.0f;
+                for (uint v = 0u; v < 8u; ++v) {
+                    float p[RCH];
+                    for (uint r = 0u; r < uint(RCH); ++r) p[r] = 0.0f;
+                    for (uint b = 0u; b <= FULL; ++b) {
+                        const uint col = b * 1024u + v * 128u + lane * 4u;
+                        if (b == FULL && uint(D) == FULL * 1024u) break;
+                        if (col + 4u <= uint(D)) {
+                            float wt[4];
+                            tree_load_x4(bmrow + col, wt);
+                            for (uint r = 0u; r < uint(RCH); ++r) {
+                                if (FULL_CHUNK || rc + r < uint(W)) {
+                                    float xv[4];
                                     TP_FETCH4(rc + r, col, xv);
+                                    for (uint co = 0u; co < 4u; ++co) p[r] += wt[co] * xv[co];
                                 }
-                                for (uint co = 0u; co < 4u; ++co) p[ro][r] += wt[co] * xv[co];
                             }
                         }
                     }
+                    for (uint r = 0u; r < uint(RCH); ++r) {
+                        for (ushort hop = 16u; hop != 0u; hop /= 2u) {
+                            p[r] += simd_shuffle_down(p[r], hop);
+                        }
+                        total[r] = (v == 0u) ? p[r] : (total[r] + p[r]);
+                    }
                 }
-                for (uint ro = 0u; ro < 4u; ++ro)
-                    for (uint r = 0u; r < uint(RCH); ++r)
-                        for (ushort hop = 16u; hop != 0u; hop /= 2u)
-                            p[ro][r] += simd_shuffle_down(p[ro][r], hop);
-                for (uint ro = 0u; ro < 4u; ++ro)
-                    for (uint r = 0u; r < uint(RCH); ++r)
-                        total[ro][r] = (v == 0u) ? p[ro][r] : (total[ro][r] + p[ro][r]);
-            }
-            if (lane == 0u) {
-                for (uint r = 0u; r < uint(RCH) && rc + r < uint(W); ++r) {
-                    for (uint ro = 0u; ro < nr; ++ro) {
-                        const float y = static_cast<float>(static_cast<T16>(total[ro][r]));
+                if (lane == 0u) {
+                    for (uint r = 0u; r < uint(RCH) && (FULL_CHUNK || rc + r < uint(W)); ++r) {
+                        const float y = static_cast<float>(static_cast<T16>(total[r]));
                         if (bn8_sink) outs[(rc + r) * OQ + uint(HD + RD)] = y;
                         else outs[(rc + r) * OK + uint(HD) + tap0 + ro] = y;
                     }
@@ -1947,6 +1988,439 @@ _TREE_REL_ATTEND_SPLIT_MERGE_SOURCE = r"""
 """
 
 
+_TREE_REL_ATTEND_HEADER_C = r"""#include <metal_simdgroup_matrix>
+inline void tree_unpack_8(const device bfloat16_t* /*tag*/, uint4 w, threadgroup float* dst) {
+    dst[0] = as_type<float>(w.x << 16); dst[1] = as_type<float>(w.x & 0xffff0000u);
+    dst[2] = as_type<float>(w.y << 16); dst[3] = as_type<float>(w.y & 0xffff0000u);
+    dst[4] = as_type<float>(w.z << 16); dst[5] = as_type<float>(w.z & 0xffff0000u);
+    dst[6] = as_type<float>(w.w << 16); dst[7] = as_type<float>(w.w & 0xffff0000u);
+}
+inline void tree_unpack_8(const device half* /*tag*/, uint4 w, threadgroup float* dst) {
+    const float2 h0 = float2(as_type<half2>(w.x)), h1 = float2(as_type<half2>(w.y));
+    const float2 h2 = float2(as_type<half2>(w.z)), h3 = float2(as_type<half2>(w.w));
+    dst[0] = h0.x; dst[1] = h0.y; dst[2] = h1.x; dst[3] = h1.y;
+    dst[4] = h2.x; dst[5] = h2.y; dst[6] = h3.x; dst[7] = h3.y;
+}
+"""
+
+_TREE_REL_ATTEND_PARTIALS_C_SOURCE = r"""
+    // Class C tiled matrix-unit global tree attention partials (modeled on fast/attend.py:_PARTIALS_C).
+    // All committed global keys 0 .. ctx_len-1 are 100% visible to every tree row (no ancestor mask
+    // needed until the <=W tree tail in merge_c!). Uses simdgroup_float8x8 8-key tiled scores,
+    // 1-per-8-key online softmax, O += P @ V, and double-buffered 16-byte uint4 KV prefetch shared
+    // across all GROUP * W queries of each KV head. Grid depends ONLY on kc.shape[2] (never ctx_len).
+    // Grid: (32 * QB * nch, KH, groups); Threadgroup: (32 * QB, 1, 1).
+    const int c = int(threadgroup_position_in_grid.x);
+    const int g = int(threadgroup_position_in_grid.y);
+    const int sgi = int(simdgroup_index_in_threadgroup);
+    const int qb = QB * int(threadgroup_position_in_grid.z) + sgi;
+    const int lane = int(thread_index_in_simdgroup);
+    const int tid = int(thread_index_in_threadgroup);
+    const int nthreads = 32 * QB;
+    const int rows = int(q_shape[1]);
+    const int nq = GROUP * rows;
+    const int ctx_len = int(params[0]);
+    const int lo_pos = c * CHUNK;
+    if (lo_pos >= ctx_len) {
+        return;                                // whole threadgroup leaves together; never read by merge_c
+    }
+    const int hi_pos = min(lo_pos + CHUNK - 1, ctx_len - 1);
+    const float scale = as_type<float>(uint(SCALE));
+    const bool block_live = (8 * qb) < nq;     // padding simdgroups still join threadgroup barriers
+
+    threadgroup float ks[8 * 128];
+    threadgroup float vs[8 * 128];
+    threadgroup float tile_all[QB][64];
+    threadgroup float prob_all[QB][64];
+    threadgroup float fac_all[QB][64];
+    threadgroup float* tl = tile_all[sgi];
+    threadgroup float* pt = prob_all[sgi];
+    threadgroup float* fc = fac_all[sgi];
+
+    // Softmax lanes: query (lane / 4) of the block, keys 2 * (lane % 4) and the next.
+    const int qi = lane / 4;
+    const int kp2 = 2 * (lane % 4);
+    const int qq = 8 * qb + qi;
+    const bool live = block_live && (qq < nq);
+    const int qrow = live ? (qq / GROUP) : 0;
+    const int qhead = GROUP * g + (live ? (qq % GROUP) : 0);
+    const int depth_q = live ? depths[qrow] : 0;
+    const device T* pr = prof + int64_t(qrow) * prof_strides[1] + int64_t(qhead) * prof_strides[2];
+    const int64_t prof_s3 = prof_strides[3];
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    // Q^T blocks (128 dims x 8 queries), scaled by 1/sqrt(128), staged through ks.
+    simdgroup_float8x8 qt[16];
+    for (int s2 = 0; s2 < QB; ++s2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < 8 * 128; i += nthreads) {
+            const int qi2 = i / 128;
+            const int d = i % 128;
+            const int q2 = 8 * (QB * int(threadgroup_position_in_grid.z) + s2) + qi2;
+            ks[i] = (q2 < nq) ? (scale * static_cast<float>(
+                q[int64_t(q2 / GROUP) * q_strides[1] + int64_t(GROUP * g + (q2 % GROUP)) * q_strides[2] + int64_t(d) * q_strides[3]]
+            )) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s2 == sgi) {
+            for (int b = 0; b < 16; ++b) {
+                simdgroup_load(qt[b], ks + 8 * b, 128, ulong2(0, 0), true);
+            }
+        }
+    }
+    simdgroup_float8x8 acc_o[16];
+    for (int b = 0; b < 16; ++b) {
+        acc_o[b] = simdgroup_float8x8(0.0f);
+    }
+
+    const device T* kg = kc + int64_t(g) * kc_strides[1];
+    const device T* vg = vc + int64_t(g) * vc_strides[1];
+    const int64_t kc_s2 = kc_strides[2];
+    const int64_t vc_s2 = vc_strides[2];
+    // Because depth_q >= 0 for every tree node, dist = (ctx_len - p) + depth_q >= ctx_len - hi_pos
+    // across the whole chunk: skip profile loads completely on 99%+ of chunks at long context!
+    const bool chunk_far = (ctx_len - hi_pos) >= EXTENT;
+
+    constexpr int PIECES = 256;
+    constexpr int PER = (PIECES + 32 * QB - 1) / (32 * QB);
+    uint4 pre[PER];
+    #define TREE_C_FETCH(T0)                                                                      \
+    for (int u = 0; u < PER; ++u) {                                                               \
+        const int piece = tid + u * nthreads;                                                     \
+        pre[u] = uint4(0);                                                                        \
+        if (piece < PIECES) {                                                                     \
+            const int is_v = piece >> 7, key = (piece >> 4) & 7, part = piece & 15;               \
+            const int p = (T0) + key;                                                             \
+            if (p <= hi_pos) {                                                                    \
+                const device T* src = (is_v ? vg : kg) + int64_t(p) * (is_v ? vc_s2 : kc_s2);     \
+                pre[u] = *(const device uint4*)(src + 8 * part);                                  \
+            }                                                                                     \
+        }                                                                                         \
+    }
+
+    TREE_C_FETCH(lo_pos)
+    for (int t0 = lo_pos; t0 <= hi_pos; t0 += 8) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int u = 0; u < PER; ++u) {
+            const int piece = tid + u * nthreads;
+            if (piece < PIECES) {
+                const int is_v = piece >> 7, key = (piece >> 4) & 7, part = piece & 15;
+                threadgroup float* dst = (is_v ? vs : ks) + key * 128 + 8 * part;
+                const uint4 w = pre[u];
+                tree_unpack_8((const device T*)nullptr, w, dst);
+            }
+        }
+        if (t0 + 8 <= hi_pos) {
+            TREE_C_FETCH(t0 + 8)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!block_live) {
+            continue;
+        }
+
+        // Scores S^T (8 keys x 8 queries) on matrix units, 16 blocks of 8 dims in order.
+        simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+        for (int b = 0; b < 16; ++b) {
+            simdgroup_float8x8 kb;
+            simdgroup_load(kb, ks + 8 * b, 128);
+            simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+        }
+        simdgroup_store(s_t, tl, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Tile softmax: 4 lanes a query, 2 keys a lane, combined pairwise (xor 1, 2).
+        float e0 = -INFINITY;
+        float e1 = -INFINITY;
+        {
+            const int p0 = t0 + kp2;
+            const int p1 = p0 + 1;
+            if (live && p0 <= hi_pos) {
+                float b0 = 0.0f;
+                if (!chunk_far) {
+                    const int dist0 = (ctx_len - p0) + depth_q;
+                    if (dist0 < EXTENT) b0 = static_cast<float>(pr[int64_t(dist0) * prof_s3]);
+                }
+                e0 = tl[kp2 * 8 + qi] + b0;
+            }
+            if (live && p1 <= hi_pos) {
+                float b1 = 0.0f;
+                if (!chunk_far) {
+                    const int dist1 = (ctx_len - p1) + depth_q;
+                    if (dist1 < EXTENT) b1 = static_cast<float>(pr[int64_t(dist1) * prof_s3]);
+                }
+                e1 = tl[(kp2 + 1) * 8 + qi] + b1;
+            }
+        }
+        float tile_max = metal::max(e0, e1);
+        tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+        tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+        const float m_new = metal::max(m_run, tile_max);
+        const float alpha = (m_run == -INFINITY)
+            ? 0.0f
+            : ((m_new == -INFINITY) ? 1.0f : metal::fast::exp(m_run - m_new));
+        e0 = (e0 == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+        e1 = (e1 == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+        float part_sum = e0 + e1;
+        part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(1));
+        part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(2));
+        l_run = l_run * alpha + part_sum;
+        m_run = m_new;
+        pt[qi * 8 + kp2] = e0;
+        pt[qi * 8 + kp2 + 1] = e1;
+        fc[qi * 8 + kp2] = alpha;
+        fc[qi * 8 + kp2 + 1] = alpha;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 p8, f8;
+        simdgroup_load(p8, pt, 8);
+        simdgroup_load(f8, fc, 8);
+        for (int b = 0; b < 16; ++b) {
+            simdgroup_float8x8 vb;
+            simdgroup_load(vb, vs + 8 * b, 128);
+            acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+            acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+            simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+        }
+    }
+    #undef TREE_C_FETCH
+    if (!block_live) {
+        return;
+    }
+    const int nqpad = 8 * ((nq + 7) / 8);
+    const size_t row0 = (size_t(c) * size_t(KH) + size_t(g)) * size_t(nqpad) + size_t(8 * qb);
+    for (int b = 0; b < 16; ++b) {
+        simdgroup_store(acc_o[b], po + row0 * 128u + 8 * b, 128);
+    }
+    if (live && (lane % 4) == 0) {
+        pm[row0 + size_t(qi)] = m_run;
+        pl[row0 + size_t(qi)] = l_run;
+    }
+"""
+
+_TREE_REL_ATTEND_MERGE_C_SOURCE = r"""
+    // Merge Class C committed global chunks 0 .. (ctx_len - 1) / CHUNK (skipping cleanly when
+    // ctx_len == 0 so uninitialized chunks are NEVER read!), fold visible tree ancestor rows
+    // kr/vr in exact preorder anc_masks[r] bit order via 4-simdgroup TG dot-product reduction,
+    // fold sink[r, h], and apply optional exact inline sigmoid(gate).
+    // Grid: (128 * QH, W, 1); Threadgroup: (128, 1, 1).
+    const int h = int(threadgroup_position_in_grid.x);
+    const int r = int(threadgroup_position_in_grid.y);
+    const int d = int(thread_position_in_threadgroup.x);
+    const int sg = d >> 5;
+    const int lane = d & 31;
+    const int rows = int(q_shape[1]);
+    const int nqpad = 8 * ((GROUP * rows + 7) / 8);
+    const int g = h / GROUP;
+    const int q2 = GROUP * r + (h % GROUP);
+    const int ctx_len = int(params[0]);
+    const int n_chunks = (ctx_len > 0) ? ((ctx_len - 1) / CHUNK + 1) : 0;
+
+    float big = -INFINITY;
+    float denom = 0.0f;
+    float acc = 0.0f;
+
+    // 1. Reduce committed global chunks 0 .. n_chunks - 1 (exact same order as attend.py:_MERGE_C).
+    if (n_chunks > 0) {
+        for (int c = 0; c < n_chunks; ++c) {
+            const size_t at = (size_t(c) * size_t(KH) + size_t(g)) * size_t(nqpad) + size_t(q2);
+            big = metal::max(big, pm[at]);
+        }
+        for (int c = 0; c < n_chunks; ++c) {
+            const size_t at = (size_t(c) * size_t(KH) + size_t(g)) * size_t(nqpad) + size_t(q2);
+            const float mc = pm[at];
+            const float w = (mc == -INFINITY) ? 0.0f : metal::fast::exp(mc - big);
+            denom = metal::fma(pl[at], w, denom);
+            acc = metal::fma(po[at * 128u + size_t(d)], w, acc);
+        }
+    }
+
+    // 2. Fold visible tree ancestor keys kr/vr in exact preorder anc_masks[r] bit order.
+    const float scale = as_type<float>(uint(SCALE));
+    const float q_d = scale * static_cast<float>(
+        q[int64_t(r) * q_strides[1] + int64_t(h) * q_strides[2] + int64_t(d) * q_strides[3]]
+    );
+    const device T* kr_g = kr + int64_t(g) * kr_strides[1];
+    const device T* vr_g = vr + int64_t(g) * vr_strides[1];
+    const int64_t kr_s2 = kr_strides[2];
+    const int64_t vr_s2 = vr_strides[2];
+    const int64_t kr_s3 = kr_strides[3];
+    const int64_t vr_s3 = vr_strides[3];
+    const device T* prof_rh = prof + int64_t(r) * prof_strides[1] + int64_t(h) * prof_strides[2];
+    const int64_t prof_s3 = prof_strides[3];
+    const int depth_r = depths[r];
+
+    threadgroup float tg_dot[4];
+    uint rem_mask = anc_masks[r];
+    while (rem_mask != 0u) {
+        const int j = int(metal::ctz(rem_mask));
+        rem_mask &= (rem_mask - 1u);
+        if (j >= rows) break;
+
+        const float k_d = static_cast<float>(kr_g[int64_t(j) * kr_s2 + int64_t(d) * kr_s3]);
+        const float v_d = static_cast<float>(vr_g[int64_t(j) * vr_s2 + int64_t(d) * vr_s3]);
+
+        const float sg_sum = simd_sum(q_d * k_d);
+        if (lane == 0) {
+            tg_dot[sg] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float qk = (tg_dot[0] + tg_dot[1]) + (tg_dot[2] + tg_dot[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int dist = depth_r - depths[j];
+        const float bias = (dist >= 0 && dist < EXTENT)
+            ? static_cast<float>(prof_rh[int64_t(dist) * prof_s3])
+            : 0.0f;
+        const float logit = qk + bias;
+
+        if (logit <= big) {
+            if (big != -INFINITY) {
+                const float w = metal::fast::exp(logit - big);
+                acc = metal::fma(w, v_d, acc);
+                denom += w;
+            }
+        } else {
+            const float keep = (big == -INFINITY) ? 0.0f : metal::fast::exp(big - logit);
+            acc = metal::fma(acc, keep, v_d);
+            denom = metal::fma(denom, keep, 1.0f);
+            big = logit;
+        }
+    }
+
+    // 3. Fold per-(row, head) attention sink logit (value = 0) + optional exact inline sigmoid(gate).
+    const float sink_logit = static_cast<float>(
+        sink[int64_t(r) * sink_strides[1] + int64_t(h) * sink_strides[2]]
+    );
+    if (sink_logit <= big) {
+        if (big != -INFINITY) {
+            denom += metal::fast::exp(sink_logit - big);
+        }
+    } else {
+        const float keep = (big == -INFINITY) ? 0.0f : metal::fast::exp(big - sink_logit);
+        acc = acc * keep;
+        denom = metal::fma(denom, keep, 1.0f);
+        big = sink_logit;
+    }
+
+    const float raw_o = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    const size_t at = (size_t(r) * size_t(QH) + size_t(h)) * 128u + size_t(d);
+    if (HAS_GATE) {
+        const float hv = static_cast<float>(static_cast<T>(raw_o));
+        const float gx = static_cast<float>(
+            gate[int64_t(r) * gate_strides[1] + int64_t(h * 128 + d) * gate_strides[2]]
+        );
+        out[at] = static_cast<T>(hv * tree_precise_sigmoid(gx));
+    } else {
+        out[at] = static_cast<T>(raw_o);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _tree_rel_attend_partials_c_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_tree_rel_attend_partials_c",
+        input_names=["q", "kc", "vc", "prof", "depths", "params"],
+        output_names=["po", "pm", "pl"],
+        header=_TREE_REL_ATTEND_HEADER_C,
+        source=_TREE_REL_ATTEND_PARTIALS_C_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _tree_rel_attend_merge_c_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_tree_rel_attend_merge_c",
+        input_names=["po", "pm", "pl", "q", "kr", "vr", "prof", "sink", "gate", "anc_masks", "depths", "params"],
+        output_names=["out"],
+        header=_TREE_REL_ATTEND_HEADER,
+        source=_TREE_REL_ATTEND_MERGE_C_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def tree_rel_attend_long_global(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    profiles: mx.array,
+    sink: mx.array,
+    *,
+    ctx_len: int,
+    gate_logits: mx.array | None = None,
+    anc_masks_mx: mx.array,
+    depths_mx: mx.array,
+    params_mx: mx.array | None = None,
+) -> mx.array:
+    """Class C tiled matrix-unit long-context global tree attention (bank >= 32K).
+
+    Grid shapes depend strictly on ``kc.shape[2]`` (bank capacity), ``rows``, and ``QH/KH`` —
+    never on runtime ``ctx_len`` — so ``ReplaySite`` records and replays cleanly in 1 CB!
+    """
+    rows = int(q.shape[1])
+    qh, hd = int(q.shape[2]), int(q.shape[3])
+    kh = int(kr.shape[1])
+    extent = int(profiles.shape[3])
+    dtype = q.dtype
+    group = qh // kh
+    if hd != 128 or dtype not in (mx.bfloat16, mx.float16) or qh != kh * group:
+        raise ValueError("tree_rel_attend_long_global requires hd=128 and bf16/fp16 stream")
+
+    has_gate = gate_logits is not None
+    gate_in = q.reshape(1, rows, qh * hd) if gate_logits is None else gate_logits
+    scale_bits = _f32_bits(hd ** -0.5)
+    params = (
+        params_mx
+        if params_mx is not None
+        else mx.array([int(ctx_len), int(ctx_len), 0, 0, 0], dtype=mx.uint32)
+    )
+
+    nch = max(1, (int(kc.shape[2]) + LONG_GLOBAL_CHUNK - 1) // LONG_GLOBAL_CHUNK)
+    qblocks = (group * rows + 7) // 8
+    per_group = min(qblocks, 3)
+    groups = (qblocks + per_group - 1) // per_group
+    chains = nch * kh * 8 * qblocks
+
+    po, pm, pl = _tree_rel_attend_partials_c_kernel()(
+        inputs=[q, kc, vc, profiles, depths_mx, params],
+        template=[
+            ("T", dtype),
+            ("KH", kh),
+            ("GROUP", group),
+            ("EXTENT", extent),
+            ("CHUNK", LONG_GLOBAL_CHUNK),
+            ("SCALE", scale_bits),
+            ("QB", per_group),
+        ],
+        grid=(32 * per_group * nch, kh, groups),
+        threadgroup=(32 * per_group, 1, 1),
+        output_shapes=[(chains * hd,), (chains,), (chains,)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    (out,) = _tree_rel_attend_merge_c_kernel()(
+        inputs=[po, pm, pl, q, kr, vr, profiles, sink, gate_in, anc_masks_mx, depths_mx, params],
+        template=[
+            ("T", dtype),
+            ("QH", qh),
+            ("KH", kh),
+            ("GROUP", group),
+            ("EXTENT", extent),
+            ("CHUNK", LONG_GLOBAL_CHUNK),
+            ("HAS_GATE", has_gate),
+            ("SCALE", scale_bits),
+        ],
+        grid=(128 * qh, rows, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, qh * hd)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
 @lru_cache(maxsize=1)
 def _tree_rel_attend_single_kernel():
     return launch_limits.kernel(
@@ -2057,8 +2531,37 @@ def tree_rel_attend_fast(
         scale_bits = _f32_bits(hd ** -0.5)
         rg, ng = _row_group_layout(rows)
 
-        if n_splits_override is not None:
-            n_splits = max(1, int(n_splits_override))
+        # Class C tiled matrix-unit global tree attention for long-context KV banks (>= 32K):
+        # shares 16-byte uint4 KV fetches across all GROUP * W queries via simdgroup_float8x8
+        # (matching attend_c bandwidth) and folds <=W tree ancestors + sink + gate in merge_c.
+        if (
+            not is_window
+            and long_global_tiled_enabled()
+            and (n_splits_override is None or int(n_splits_override) == 0)
+            and dtype in (mx.bfloat16, mx.float16)
+            and hd == 128
+            and int(kc.shape[2]) >= LONG_GLOBAL_TILED_FROM
+        ):
+            try:
+                return tree_rel_attend_long_global(
+                    q,
+                    kc,
+                    vc,
+                    kr,
+                    vr,
+                    profiles,
+                    sink,
+                    ctx_len=ctx_len,
+                    gate_logits=gate_logits,
+                    anc_masks_mx=masks_a,
+                    depths_mx=depths_a,
+                    params_mx=params_mx,
+                )
+            except launch_limits.GroupRefused:
+                refused_group = True
+
+        if n_splits_override is not None and int(n_splits_override) > 0:
+            n_splits = int(n_splits_override)
         elif is_window:
             n_splits = _window_n_splits(valid_count, split_threshold=split_threshold)
         else:
@@ -2186,8 +2689,10 @@ def tree_rel_attend_fast(
 _TREE_ATTN_OUTPUT_SOURCE = r"""
     // Fused Stage C for DFlash2 tree verify (modeled on fast/attn_output.py):
     // Chunked exact-divisor RCH (4 for W=4/12, 8 for W=8/16/32) projection hg @ wo.T
-    // with zero inner-loop branches and T wt[4] (matching fast/attn_output.py register budget),
-    // fused with tree-aware 4-tap static attn_sconv indexed by hist_idx[W, 4] + residual add.
+    // with compile-time UNIT_STRIDE dead-branch elimination (zero register bloat/spills!),
+    // vectorized 8-byte loads for hg (tree_load_x4) & wo (vec<T, 4> = 2x32-bit regs matching
+    // fast/attn_output.py lines 76-95), fused with tree-aware 4-tap static attn_sconv
+    // indexed by hist_idx[W, 4] + optional residual add.
     // Grid: ((OUT_DIM / 16) * 128, 1, 1); Threadgroup: (128, 1, 1).
     const int group = int(threadgroup_position_in_grid.x);
     const int sg = int(simdgroup_index_in_threadgroup);
@@ -2195,12 +2700,10 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     const int hidden = int(wo_shape[1]);
     const int width = int(wo_shape[0]);
     const int first = group * 16 + sg * 4;
-    const int64_t wo_s0 = wo_strides[0];
-    const int64_t wo_s1 = wo_strides[1];
-    const int64_t hg_s1 = hg_strides[1];
-    const int64_t hg_s2 = hg_strides[2];
-    const bool unit_stride = (hg_s2 == 1) && (wo_s1 == 1);
-    const device T* weights = wo + int64_t(first) * wo_s0;
+    const size_t wo_s0 = size_t(wo_strides[0]);
+    const size_t hg_s1 = size_t(hg_strides[1]);
+    constexpr bool unit_stride = UNIT_STRIDE;
+    const device T* weights = wo + size_t(first) * wo_s0;
 
     threadgroup float tg_hist[16][W + 3];
     if (lane == 0) {
@@ -2225,15 +2728,14 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
             }
         }
         if (unit_stride) {
+            const device T* hg_base = hg + size_t(r0) * hg_s1 + size_t(4 * lane);
+            const device T* wo_base = weights + size_t(4 * lane);
             for (int span = 0; span < n_spans; ++span) {
-                const int col = span * 128 + 4 * lane;
+                const size_t soff = size_t(span) * 128u;
                 float gated[RCH][4];
                 for (int w = 0; w < RCH; ++w) {
                     if (FULL_CHUNK || (r0 + w) < W) {
-                        const device T* hp = hg + int64_t(r0 + w) * hg_s1 + int64_t(col);
-                        for (int k = 0; k < 4; ++k) {
-                            gated[w][k] = static_cast<float>(hp[k]);
-                        }
+                        tree_load_x4(hg_base + size_t(w) * hg_s1 + soff, gated[w]);
                     } else {
                         for (int k = 0; k < 4; ++k) {
                             gated[w][k] = 0.0f;
@@ -2241,11 +2743,9 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                     }
                 }
                 for (int o = 0; o < 4; ++o) {
-                    const device T* wp = weights + int64_t(o) * wo_s0 + int64_t(col);
-                    T wt[4];
-                    for (int k = 0; k < 4; ++k) {
-                        wt[k] = wp[k];
-                    }
+                    const vec<T, 4> wt = *reinterpret_cast<const device vec<T, 4>*>(
+                        wo_base + size_t(o) * wo_s0 + soff
+                    );
                     for (int w = 0; w < RCH; ++w) {
                         for (int k = 0; k < 4; ++k) {
                             sum[w][o] += static_cast<float>(wt[k]) * gated[w][k];
@@ -2254,12 +2754,14 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                 }
             }
         } else {
+            const int64_t wo_s1 = wo_strides[1];
+            const int64_t hg_s2 = hg_strides[2];
             for (int span = 0; span < n_spans; ++span) {
                 const int col = span * 128 + 4 * lane;
                 float gated[RCH][4];
                 for (int w = 0; w < RCH; ++w) {
                     if (FULL_CHUNK || (r0 + w) < W) {
-                        const device T* hp = hg + int64_t(r0 + w) * hg_s1;
+                        const device T* hp = hg + int64_t(r0 + w) * int64_t(hg_s1);
                         for (int k = 0; k < 4; ++k) {
                             gated[w][k] = static_cast<float>(hp[int64_t(col + k) * hg_s2]);
                         }
@@ -2270,7 +2772,7 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                     }
                 }
                 for (int o = 0; o < 4; ++o) {
-                    const device T* wp = weights + int64_t(o) * wo_s0;
+                    const device T* wp = weights + int64_t(o) * int64_t(wo_s0);
                     T wt[4];
                     for (int k = 0; k < 4; ++k) {
                         wt[k] = wp[int64_t(col + k) * wo_s1];
@@ -2368,6 +2870,7 @@ def tree_attn_output_fast(
     hist_idx: mx.array | None = None,
     boundary: bool,
     form: int = 0,
+    unit_stride: bool = True,
     use_metal: bool = True,
     non_recordable: list[str] | None = None,
 ) -> tuple[mx.array, mx.array]:
@@ -2375,7 +2878,8 @@ def tree_attn_output_fast(
 
     Uses ``mtplx_inkling_tree_attn_output`` on GPU whenever ``out_weight`` is a plain 16-bit
     (or float32) ``mx.array`` (zero ``steel_gemm_bm64`` cliff at W=16!), keeping exact fallback
-    for ``AffineWeight`` (``packed_linear`` + ``tree_short_conv_fast``) and CPU.
+    for ``AffineWeight`` (``packed_linear`` + ``tree_short_conv_fast``) and CPU. Pass
+    ``unit_stride=False`` if ``hg`` or ``out_weight`` has non-unit inner stride.
     """
     rows = int(hg.shape[1])
     dtype = hg.dtype
@@ -2433,6 +2937,7 @@ def tree_attn_output_fast(
                     ("HAS_TAIL", has_tail),
                     ("FORM", int(form)),
                     ("DIVISOR", _divisor_bits(4, False)),
+                    ("UNIT_STRIDE", bool(unit_stride)),
                 ],
                 grid=((out_size // 16) * 128, 1, 1),
                 threadgroup=(128, 1, 1),
@@ -3536,7 +4041,17 @@ class FastTreeVerifier:
                 else 0
             )
             n_splits_win = _window_n_splits(valid_cnt_win)
-            n_splits_glob = _global_n_splits(ctx_len)
+            first_global = next((v for v, loc in enumerate(state.local) if not loc), None)
+            glob_kv = state.cache[2 * first_global] if first_global is not None else None
+            use_long_global_tiled = (
+                glob_kv is not None
+                and glob_kv.keys is not None
+                and long_global_tiled_enabled()
+                and int(glob_kv.keys.shape[2]) >= LONG_GLOBAL_TILED_FROM
+                and glob_kv.keys.dtype in (mx.bfloat16, mx.float16)
+                and int(glob_kv.keys.shape[3]) == 128
+            )
+            n_splits_glob = 0 if use_long_global_tiled else _global_n_splits(ctx_len)
             params_win = mx.array(
                 [ctx_len, valid_cnt_win, newest_win, state.window, n_splits_win], dtype=mx.uint32
             )
@@ -3923,6 +4438,10 @@ def warm(
 
 def fast_verify_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
     """Return ``{name: (header, body)}`` for offline Metal compiler syntax validation."""
+    attn_out_hdr = (
+        _TREE_LOAD_X4_HEADER
+        + "\n#ifndef UNIT_STRIDE\nconstant constexpr bool UNIT_STRIDE = true;\n#endif\n"
+    )
     return {
         "tree_short_conv": ("", _TREE_SHORT_CONV_SOURCE),
         "tree_heads_prep": ("", _TREE_HEADS_PREP_SOURCE),
@@ -3930,14 +4449,25 @@ def fast_verify_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
         "tree_rel_attend_single": (_TREE_REL_ATTEND_HEADER, _TREE_REL_ATTEND_SINGLE_SOURCE),
         "tree_rel_attend_split_partials": (_TREE_REL_ATTEND_HEADER, _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE),
         "tree_rel_attend_split_merge": (_TREE_REL_ATTEND_HEADER, _TREE_REL_ATTEND_SPLIT_MERGE_SOURCE),
-        "tree_attn_output": (_TREE_LOAD_X4_HEADER, _TREE_ATTN_OUTPUT_SOURCE),
+        "tree_attn_output": (attn_out_hdr, _TREE_ATTN_OUTPUT_SOURCE),
         "tree_moe_combine_conv": ("", _TREE_MOE_COMBINE_CONV_SOURCE),
         "tree_compact_kv_conv": ("", _TREE_COMPACT_KV_CONV_SOURCE),
     }
 
 
+def fast_verify_long_global_metal_sources() -> dict[str, tuple[str, str]]:
+    """Return ``{name: (header, body)}`` for Class C long-context global tree attention shaders."""
+    return {
+        "tree_rel_attend_partials_c": (_TREE_REL_ATTEND_HEADER_C, _TREE_REL_ATTEND_PARTIALS_C_SOURCE),
+        "tree_rel_attend_merge_c": (_TREE_REL_ATTEND_HEADER, _TREE_REL_ATTEND_MERGE_C_SOURCE),
+    }
+
+
 __all__ = [
     "FAST_VERIFY_ENV",
+    "LONG_GLOBAL_CHUNK",
+    "LONG_GLOBAL_TILED_ENV",
+    "LONG_GLOBAL_TILED_FROM",
     "NAME",
     "NATIVE_REPLAY_ENV",
     "FastTreeVerifier",
@@ -3945,7 +4475,9 @@ __all__ = [
     "compact_tree_kv_conv_fast",
     "compact_tree_kv_conv_into_state",
     "fast_tree_verify_enabled",
+    "fast_verify_long_global_metal_sources",
     "fast_verify_metal_sources_for_syntax_check",
+    "long_global_tiled_enabled",
     "native_replay_enabled",
     "site",
     "tree_attn_output_fast",
@@ -3954,6 +4486,7 @@ __all__ = [
     "tree_moe_combine_conv_fast",
     "tree_project_fast",
     "tree_rel_attend_fast",
+    "tree_rel_attend_long_global",
     "tree_short_conv_fast",
     "warm",
 ]

@@ -1320,10 +1320,42 @@ PANEL_LAYOUT = {
 }
 
 
-def _nvfp4_lut_enabled():
+@lru_cache(maxsize=1)
+def _nvfp4_lut_default() -> bool:
+    """Auto-detect NVFP4 TG byte LUT default by Apple GPU generation (cached once).
+
+    The 256-entry threadgroup LUT (1 KB TG + barrier) wins +10-15% on M1/M2
+    (``applegpu_g13*`` / ``g14*``), and hurts occupancy on M3/M4/M5 (``g15+``)
+    where live M5 Max profiles proved LUT=0 beats LUT=1 across every panel width.
+    Unknown/CPU defaults OFF.
+    """
+    try:
+        from .prompt_flash import gpu_generation
+
+        gen = int(gpu_generation())
+    except Exception:
+        gen = 0
+    return 1 <= gen <= 14
+
+
+def _nvfp4_lut_enabled() -> bool:
     """Exact 256-entry threadgroup NVFP4 byte LUT (1 KB TG mem, bit-identical to l3_e2m1x8).
-    On by default for all NVFP4 panel kernels; ``MTPLX_INKLING_EXPERT_NVFP4_LUT=0`` rolls back."""
-    return os.environ.get("MTPLX_INKLING_EXPERT_NVFP4_LUT", "1").strip().lower() not in ("0", "off", "false", "no")
+
+    Auto-enabled on M1/M2 (``1 <= gen <= 14``) and disabled on M3+ (``gen >= 15``) and
+    unknown/CPU when ``MTPLX_INKLING_EXPERT_NVFP4_LUT`` is unset; explicit ``1``/``0``
+    overrides for testing.
+    """
+    raw = os.environ.get("MTPLX_INKLING_EXPERT_NVFP4_LUT")
+    if raw is not None and raw.strip() != "":
+        val = raw.strip().lower()
+        if val in ("0", "off", "false", "no"):
+            return False
+        if val in ("1", "on", "true", "yes"):
+            return True
+    return _nvfp4_lut_default()
+
+
+_nvfp4_lut_enabled.cache_clear = _nvfp4_lut_default.cache_clear  # type: ignore[attr-defined]
 
 
 def moe_indirect_enabled():
