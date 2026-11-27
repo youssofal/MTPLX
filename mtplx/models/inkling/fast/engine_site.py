@@ -159,12 +159,7 @@ def fast_step_enabled() -> bool:
 
 
 def _native_module():
-    try:
-        import mtplx._engine as native
-
-        return native
-    except ImportError:
-        return None
+    return engine_runtime.native_module()
 
 
 def state_inputs(state, *, scalar_cache: dict | None = None):

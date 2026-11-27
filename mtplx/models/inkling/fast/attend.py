@@ -957,12 +957,10 @@ def attend_atomic_enabled():
 
 
 def _native_launch_atomic():
-    try:
-        import mtplx._engine as native
+    from mtplx.engine.runtime import native_module
 
-        return getattr(native, "launch_atomic", None)
-    except ImportError:
-        return None
+    native = native_module()
+    return getattr(native, "launch_atomic", None) if native is not None else None
 
 
 @lru_cache(maxsize=None)

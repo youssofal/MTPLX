@@ -445,7 +445,12 @@ class AtomicMetalLaunch final : public mx::Primitive {
     const uint32_t n_cnt = std::max<uint32_t>(1u, counter_uints_);
     mx::array counter({int32_t(n_cnt)}, mx::uint32, nullptr, {});
     counter.set_data(mx::allocator::malloc(size_t(n_cnt) * sizeof(uint32_t)));
-    std::memset(counter.buffer().raw_ptr(), 0, size_t(n_cnt) * sizeof(uint32_t));
+    // Zero the entire underlying MTL::Buffer (MLX's allocator rounds allocations up to
+    // slab/page sizes, and the recorder snapshots MTLBuffer.length bytes into the seed).
+    const size_t counter_bytes = std::max<size_t>(
+        size_t(n_cnt) * sizeof(uint32_t),
+        static_cast<size_t>(static_cast<const MTL::Buffer*>(counter.buffer().ptr())->length()));
+    std::memset(counter.buffer().raw_ptr(), 0, counter_bytes);
     encoder.set_input_array(counter, slot++);
     encoder.set_output_array(counter, slot++);
     encoder.add_temporary(std::move(counter));
