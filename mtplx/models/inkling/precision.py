@@ -11,6 +11,21 @@ class AffineWeight(nn.Module):
         self.bits, self.group_size = bits, group_size
 
     def product(self, x):
+        if x.ndim >= 2 and x.shape[-1]:
+            flat_rows = x.size // int(x.shape[-1])
+            if 9 <= flat_rows <= 48:
+                from mtplx.kernels.skinny_nax_qmm import skinny_nax_qmm
+
+                y = skinny_nax_qmm(
+                    x,
+                    self.codes,
+                    self.scales,
+                    self.biases,
+                    bits=self.bits,
+                    group_size=self.group_size,
+                )
+                if y is not None:
+                    return y
         return mx.quantized_matmul(
             x,
             self.codes,
