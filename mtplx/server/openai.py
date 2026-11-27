@@ -4511,14 +4511,12 @@ class ServerState:
             from mtplx.models.inkling.batch_generation import InklingMTPBatchService
 
             sched_dict = scheduler_config.to_dict()
-            inkling_batch_max = max(
-                2,
-                int(
-                    sched_dict.get("decode_batch_max")
-                    or sched_dict.get("max_active_requests")
-                    or 8
-                ),
+            explicit_batch_max = max(
+                int(getattr(args, "decode_batch_max", None) or 0),
+                int(sched_dict.get("decode_batch_max") or 0),
+                int(sched_dict.get("max_active_requests") or 0),
             )
+            inkling_batch_max = explicit_batch_max if explicit_batch_max >= 2 else 8
             self.inkling_mtp_batch_service = InklingMTPBatchService(
                 self,
                 decode_batch_max=inkling_batch_max,
