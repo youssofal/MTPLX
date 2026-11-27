@@ -32557,12 +32557,17 @@ def _use_live_inkling_mtp_batch(
     if config.mode == SchedulerMode.MTP_BATCH:
         return True, True
     if config.mode not in {
+        SchedulerMode.SERIAL,
         SchedulerMode.AR_BATCH,
         SchedulerMode.COOPERATIVE,
         SchedulerMode.MTP_COHORT_EXPERIMENTAL,
     }:
         return False, False
-    wait_s = max(0.0, float(config.to_dict()["batch_wait_ms"]) / 1000.0)
+    wait_s = (
+        0.003
+        if config.mode == SchedulerMode.SERIAL
+        else max(0.0, float(config.to_dict()["batch_wait_ms"]) / 1000.0)
+    )
     deadline = time.perf_counter() + wait_s
     while True:
         snap: dict[str, Any] = {}
