@@ -427,10 +427,10 @@ class TestCacheLimitAndSwapFloors:
         assert shed24 == (18 * GIB) // 8
         assert abort24 < 1 * GIB
 
-        # 32 GB with 24 GB wired: sheds at 3.0 GiB while abort stays at 1.25 GiB.
+        # 32 GB with 24 GB wired: sheds proactively at 3.0 GiB while eased abort stays below 1.25 GiB.
         shed32, abort32 = sm.system_memory_floors(32 * GIB, wired_bytes=24 * GIB)
         assert shed32 == 3 * GIB
-        assert abort32 == int(1.25 * GIB)
+        assert int(1.0 * GIB) <= abort32 < int(1.25 * GIB)
 
         # 36 GB with 27 GB wired: sheds at 3.375 GiB while abort stays < 1.5 GiB.
         shed36, abort36 = sm.system_memory_floors(36 * GIB, wired_bytes=27 * GIB)
