@@ -38,6 +38,7 @@ from collections import Counter
 from functools import lru_cache
 import logging
 import os
+import re
 from threading import Lock
 
 import mlx.core as mx
@@ -180,11 +181,13 @@ def sort_pairs(experts, top, n_experts, rows_a_tile=BM, threads=SORT_THREADS):
 # --- the products ---------------------------------------------------------------------------------
 
 DECODE = """
-constant float mtplx_e2m1_magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-// A 4-bit E2M1 code (sign, two exponent bits, one mantissa bit).
+constant float mtplx_e2m1_table[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+// A 4-bit E2M1 code (sign, two exponent bits, one mantissa bit), branchless table lookup.
 inline float mtplx_e2m1(uint code) {
-    const float v = mtplx_e2m1_magnitude[code & 7u];
-    return (code & 8u) ? -v : v;
+    return mtplx_e2m1_table[code & 0xFu];
 }
 // An 8-bit E4M3 code (sign, four exponent bits biased by 7, three mantissa bits), decoded as MLX decodes it:
 // no infinity and no NaN (0x7F is 480). A subnormal code is its mantissa times 2^-9, computed from an integer
@@ -360,6 +363,7 @@ PRODUCT_WIDE = """
 
     const short2 place = BaseNAXFrag::get_coord();
     const device T* feed[4];
+    uint input_rows[4];
     bool real[4];
     for (short q = 0; q < 4; ++q) {
         const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + place.y;
@@ -369,6 +373,7 @@ PRODUCT_WIDE = """
 #else
         const uint input_row = uint(first_row + (real[q] ? int(r) : 0));
 #endif
+        input_rows[q] = input_row;
         feed[q] = x + size_t(input_row) * K + place.x;
     }
 
@@ -392,21 +397,14 @@ PRODUCT_WIDE = """
     SumTile total;
     total.clear();
     constexpr int steps = K / DEEPW;
-    threadgroup float2 nvfp4_lut[FP4 ? 256 : 1];
-    if (FP4) {
-        for (uint b_ = me; b_ < 256u; b_ += uint(32 * SGM * SGN))
-            nvfp4_lut[b_] = float2(mtplx_e2m1(b_ & 0xFu), mtplx_e2m1(b_ >> 4));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], nvfp4_lut, my_run[0]);
+    mtplx_decode_part<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], my_run[0]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < steps; ++step) {
         if (step + 1 < steps) {
             const int next = (step + 1) * DEEPW;
-            mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),
-                                                     my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],
-                                                     nvfp4_lut,
-                                                     my_run[(step + 1) & 1]);
+            mtplx_decode_part<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),
+                                                 my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],
+                                                 my_run[(step + 1) & 1]);
         }
         if (busy) {
             WeightTile weights_in;
@@ -442,46 +440,26 @@ PRODUCT_WIDE = """
 DECODE_PART = """
 // PER consecutive weights of one output column, inside one scale group, decoded from 32-bit words of codes
 // (two E2M1 nibbles a byte, the low one first; or one E4M3 code a byte) times the group's scale.
+// On M5 NAX, NVFP4 uses register-direct branchless half2 nibble unpack (zero threadgroup LUT or barrier).
 template <typename W, bool NV, short PER>
 inline void mtplx_decode_part(const device uint8_t* codes, uint8_t scale_code, threadgroup W* to) {
     const device uint* words = (const device uint*)codes;
     if (NV) {
-        const float scale = mtplx_e4m3(scale_code);
+        const float scale_16k = mtplx_e4m3(scale_code) * 16384.0f;
         for (short b = 0; b < PER / 8; ++b) {
             const uint word = words[b];
-            for (short e = 0; e < 8; ++e)
-                to[b * 8 + e] = W(scale * mtplx_e2m1((word >> (4 * e)) & 0xFu));
-        }
-    } else {
-        const float scale = mtplx_e8m0(scale_code);
-        for (short b = 0; b < PER / 4; ++b) {
-            const uint word = words[b];
-            for (short e = 0; e < 4; ++e)
-                to[b * 4 + e] = W(scale * mtplx_e4m3((word >> (8 * e)) & 0xFFu));
-        }
-    }
-}
-
-template <typename W, bool NV, short PER>
-inline void mtplx_decode_part_lut(const device uint8_t* codes, uint8_t scale_code,
-                                  threadgroup const float2* lut, threadgroup W* to) {
-    const device uint* words = (const device uint*)codes;
-    if (NV) {
-        const float scale = mtplx_e4m3(scale_code);
-        for (short b = 0; b < PER / 8; ++b) {
-            const uint word = words[b];
-            const float2 p0 = lut[word & 0xFFu];
-            const float2 p1 = lut[(word >> 8) & 0xFFu];
-            const float2 p2 = lut[(word >> 16) & 0xFFu];
-            const float2 p3 = lut[word >> 24];
-            to[b * 8 + 0] = W(scale * p0.x);
-            to[b * 8 + 1] = W(scale * p0.y);
-            to[b * 8 + 2] = W(scale * p1.x);
-            to[b * 8 + 3] = W(scale * p1.y);
-            to[b * 8 + 4] = W(scale * p2.x);
-            to[b * 8 + 5] = W(scale * p2.y);
-            to[b * 8 + 6] = W(scale * p3.x);
-            to[b * 8 + 7] = W(scale * p3.y);
+            const float2 f04 = float2(as_type<half2>(((word & 0x00070007u) << 9) | ((word & 0x00080008u) << 12)));
+            const float2 f15 = float2(as_type<half2>(((word & 0x00700070u) << 5) | ((word & 0x00800080u) << 8)));
+            const float2 f26 = float2(as_type<half2>(((word & 0x07000700u) << 1) | ((word & 0x08000800u) << 4)));
+            const float2 f37 = float2(as_type<half2>(((word & 0x70007000u) >> 3) | (word & 0x80008000u)));
+            to[b * 8 + 0] = W(scale_16k * f04.x);
+            to[b * 8 + 1] = W(scale_16k * f15.x);
+            to[b * 8 + 2] = W(scale_16k * f26.x);
+            to[b * 8 + 3] = W(scale_16k * f37.x);
+            to[b * 8 + 4] = W(scale_16k * f04.y);
+            to[b * 8 + 5] = W(scale_16k * f15.y);
+            to[b * 8 + 6] = W(scale_16k * f26.y);
+            to[b * 8 + 7] = W(scale_16k * f37.y);
         }
     } else {
         const float scale = mtplx_e8m0(scale_code);
@@ -676,31 +654,162 @@ PRODUCT_WIDE_AFFINE = (
         _AFFINE_SETUP,
     )
     .replace(
-        '    threadgroup float2 nvfp4_lut[FP4 ? 256 : 1];\n    if (FP4) {\n        for (uint b_ = me; b_ < 256u; b_ += uint(32 * SGM * SGN))\n            nvfp4_lut[b_] = float2(mtplx_e2m1(b_ & 0xFu), mtplx_e2m1(b_ >> 4));\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], nvfp4_lut, my_run[0]);',
+        '    mtplx_decode_part<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], my_run[0]);',
         _AFFINE_FIRST,
     )
     .replace(
-        '            mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),\n                                                     my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],\n                                                     nvfp4_lut,\n                                                     my_run[(step + 1) & 1]);',
+        '            mtplx_decode_part<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),\n                                                 my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],\n                                                 my_run[(step + 1) & 1]);',
         _AFFINE_LOOP,
     )
 )
 assert "mtplx_decode_affine" in PRODUCT_WIDE_AFFINE and "nvfp4_lut" not in PRODUCT_WIDE_AFFINE
 
 
-#: (SGM, SGN) of the wide tiling by average pairs an expert; None keeps the narrow kernel (64 x 64 a
-#: threadgroup, 64 deep a step). Measured on one layer's real weights, gate-up and down together
-#: (`lanes/p1/pe-wide-2.json`, provisional): the 2 x 2 tiling (the narrow kernel's 64 x 64 block with the
-#: double-buffered 32-deep decode and four-value row loads) is the fastest or within 1.5% at every width, both
-#: formats: NVFP4 2.51 -> 2.14 ms at 512 rows, 4.38 -> 3.64 at 1,024, 11.60 -> 9.15 at 2,048, 44.0 -> 34.0 at
-#: 4,096; MXFP8 2.78 -> 2.56, 5.51 -> 4.81, 17.13 -> 14.26, 47.9 -> 38.3. Larger blocks (4 x 2, 2 x 4, 4 x 4)
-#: are slower.
-WIDE_PLAN = ((0, (2, 2)),)
+#: Fused capped SwiGLU + down-input quantization epilogues for ``PRODUCT_WIDE`` on M5 NAX:
+#: - MXFP8 (``FP4 == false``): fuses capped SwiGLU AND exact 32-element MXFP8 quantization directly
+#:   into ``PRODUCT_WIDE`` using ``decoded`` as zero-overhead threadgroup staging (1 launch total,
+#:   eliminating ``raw13`` and the separate ``SWIGLU`` launch completely).
+#: - NVFP4 (``FP4 == true``): fuses outer-scale multiplication, stream cast, and capped SwiGLU
+#:   directly into ``PRODUCT_WIDE`` from accumulator registers (halving DRAM write/read traffic from
+#:   ``[pairs, 2*W]`` to ``[pairs, W]`` and stripping all transcendentals from down-input quantization).
+FUSED_SWIGLU_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_FUSED_SWIGLU"
+
+SWIGLU_EPILOGUE_HEADER = """
+inline float mtplx_fused_e4m3(float x) {
+    float a = min(abs(x), 448.0f);
+    float unit = ldexp(1.0f, max(-9, ilogb(max(a, 0.015625f)) - 3));
+    return copysign(rint(a / unit) * unit, x);
+}
+template <typename O>
+inline O mtplx_capped_swiglu(float gate_raw, float up_raw) {
+    O gq = static_cast<O>(gate_raw);
+    O uq = static_cast<O>(up_raw);
+    float gate = float(gq);
+    float up = float(uq);
+    float gcap = static_cast<float>(GATE_CAP);
+    float ucap = static_cast<float>(UP_CAP);
+    float t1 = gate / gcap;
+    float t2 = metal::precise::tanh(t1);
+    float t3 = gcap * t2;
+    float sig_y = 1.0f / (1.0f + metal::exp(metal::abs(gate)));
+    float t4 = (gate < 0.0f) ? sig_y : 1.0f - sig_y;
+    float t5 = t3 * t4;
+    float t6 = up / ucap;
+    float t7 = metal::precise::tanh(t6);
+    float t8 = ucap * t7;
+    float t9 = t5 * t8;
+    return static_cast<O>(t9);
+}
+"""
+
+_WIDE_EPILOGUE = """    if (busy) {
+        for (short f = 0; f < 4; ++f) {
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            for (short e = 0; e < 8; ++e) {
+                const short r = own_row + (f >> 1) * 16 + (e >> 2) * 8 + place.y;
+                if (r < live)
+                    y[size_t(first_row + r) * N + first_col + own_col + (f & 1) * 16 + place.x + (e & 3)] = frag[e];
+            }
+        }
+    }"""
+
+_WIDE_EPILOGUE_SWIGLU_NVFP4 = """    if (busy) {
+        const float exp_scale = expert_outer[expert];
+        float row_scale[4];
+        for (short q = 0; q < 4; ++q)
+            row_scale[q] = real[q] ? (outer[input_rows[q]] * exp_scale) : 0.0f;
+        const size_t half_n = size_t(N / 2);
+        for (short f = 0; f < 4; ++f) {
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const size_t col_j = size_t((first_col + own_col + (f & 1) * 16 + place.x) >> 1);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short q = (f >> 1) * 2 + pair_row;
+                if (!real[q])
+                    continue;
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                const float sc = row_scale[q];
+                const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0] * sc, frag[pair_row * 4 + 1] * sc);
+                const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2] * sc, frag[pair_row * 4 + 3] * sc);
+                const size_t at = size_t(first_row + r) * half_n + col_j;
+                *(device vec<O, 2>*)(y + at) = vec<O, 2>(m0, m1);
+            }
+        }
+    }"""
+
+_WIDE_EPILOGUE_SWIGLU_MXFP8 = """    static_assert((BNW % 64) == 0, "MXFP8 fused SwiGLU requires even SGN (BNW multiple of 64)");
+    static_assert(sizeof(O) * BMW * (BNW / 2) <= sizeof(decoded),
+                  "MXFP8 fused SwiGLU staging exceeds decoded threadgroup scratch");
+    threadgroup O* h_stage = reinterpret_cast<threadgroup O*>(&decoded[0][0]);
+    constexpr uint half_bnw = uint(BNW / 2);
+    if (busy) {
+        for (short f = 0; f < 4; ++f) {
+            const thread auto& frag = total.frag_at(f >> 1, f & 1);
+            const uint local_j = uint((own_col + (f & 1) * 16 + place.x) >> 1);
+            for (short pair_row = 0; pair_row < 2; ++pair_row) {
+                const short q = (f >> 1) * 2 + pair_row;
+                if (!real[q])
+                    continue;
+                const uint r = uint(own_row + (f >> 1) * 16 + pair_row * 8 + place.y);
+                const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0], frag[pair_row * 4 + 1]);
+                const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
+                h_stage[r * half_bnw + local_j + 0u] = m0;
+                h_stage[r * half_bnw + local_j + 1u] = m1;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const uint blocks_per_row = uint(BNW / 64);
+    const uint total_blocks = uint(live) * blocks_per_row;
+    const uint total_sgs = uint(SGM * SGN);
+    const size_t half_n = size_t(N / 2);
+    const size_t base_col = size_t(first_col / 2);
+    for (uint blk = uint(group_id); blk < total_blocks; blk += total_sgs) {
+        const uint r = blk / blocks_per_row;
+        const uint b = blk % blocks_per_row;
+        const uint local_c = b * 32u + lane;
+        const float hv = float(h_stage[r * half_bnw + local_c]);
+        const float top = simd_max(abs(hv));
+        const float scale = top > 0.0f ? exp2(ceil(log2(top / 448.0f))) : 1.0f;
+        const float qv = mtplx_fused_e4m3(hv / scale) * scale;
+        y[size_t(first_row + int(r)) * half_n + base_col + size_t(local_c)] = static_cast<M_OUT>(qv);
+    }"""
+
+assert PRODUCT_WIDE.count(_WIDE_EPILOGUE) == 1
+PRODUCT_WIDE_SWIGLU_NVFP4 = PRODUCT_WIDE.replace(_WIDE_EPILOGUE, _WIDE_EPILOGUE_SWIGLU_NVFP4)
+PRODUCT_WIDE_SWIGLU_MXFP8 = PRODUCT_WIDE.replace(_WIDE_EPILOGUE, _WIDE_EPILOGUE_SWIGLU_MXFP8)
 
 
-def tiling(pairs, n_experts):
-    """``(rows a tile, (SGM, SGN) or None)`` for a prompt chunk of ``pairs`` routed pairs."""
-    import os
+def fused_swiglu_enabled():
+    """Whether M5 NAX ``PRODUCT_WIDE`` fuses capped SwiGLU (and MXFP8 down-input quantization)
+    directly into the ``gate_up`` epilogue. Default ON; ``MTPLX_INKLING_PROMPT_EXPERTS_FUSED_SWIGLU=0`` disables."""
+    return os.environ.get(FUSED_SWIGLU_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
 
+
+def fused_swiglu_eligible(n_out, fp4, wide):
+    """Whether ``product_swiglu`` can serve a ``gate_up`` matrix of ``n_out`` columns with tiling ``wide``."""
+    if not fused_swiglu_enabled() or wide is None:
+        return False
+    sgm, sgn = wide
+    if n_out <= 0 or n_out % 2 != 0 or n_out % (32 * sgn) != 0:
+        return False
+    if not fp4 and (sgn % 2 != 0 or sgm > 4):
+        return False
+    return True
+
+
+#: (SGM, SGN) of the wide tiling by average pairs an expert (highest floor first); None keeps the narrow
+#: kernel (64 x 64 a threadgroup, 64 deep a step). At >= 128 pairs/expert (e.g. >= 2,048 prompt rows across
+#: 128 experts -> >= 16,384 pairs), 2 x 4 (64 x 128, 256 threads) halves activation rowmap gather traffic
+#: while staying at 20 KB threadgroup memory (with nvfp4_lut removed from M5 NAX).
+WIDE_PLAN = ((128, (2, 4)), (0, (2, 2)))
+
+
+def tiling(pairs, n_experts, n_out=None):
+    """``(rows a tile, (SGM, SGN) or None)`` for a prompt chunk of ``pairs`` routed pairs.
+
+    When ``n_out`` is given, skips any wide tile whose column block ``32 * SGN`` does not divide ``n_out``.
+    """
     forced = os.environ.get("MTPLX_INKLING_PROMPT_EXPERT_TILES", "").strip().lower()
     if forced in ("narrow", "64"):
         return BM, None
@@ -710,6 +819,8 @@ def tiling(pairs, n_experts):
     per_expert = pairs / max(1, n_experts)
     for floor, shape in WIDE_PLAN:
         if per_expert >= floor:
+            if shape is not None and n_out is not None and int(n_out) % (32 * shape[1]) != 0:
+                continue
             return (BM, None) if shape is None else (32 * shape[0], shape)
     return BM, None
 
@@ -875,5 +986,110 @@ def product(x, packed, tiles, starts, pairs, rowmap=None, weights=mx.bfloat16, w
         threadgroup=(threads, 1, 1),
         output_shapes=[(pairs, n_out)],
         output_dtypes=[out_dtype],
+    )
+    return y
+
+
+@lru_cache(maxsize=None)
+def _product_swiglu_kernel(mapped, wide, fp4, gate_cap_lit, up_cap_lit):
+    header, _ = _installed_tile_header()
+    source = PRODUCT_WIDE_SWIGLU_NVFP4 if fp4 else PRODUCT_WIDE_SWIGLU_MXFP8
+    inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
+    if fp4:
+        inputs += ["outer", "expert_outer"]
+    safe_g = re.sub(r"[^0-9A-Za-z]", "x", str(gate_cap_lit))
+    safe_u = re.sub(r"[^0-9A-Za-z]", "x", str(up_cap_lit))
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_expert_swiglu"
+        + ("_mapped" if mapped else "")
+        + f"_w{wide[0]}x{wide[1]}_{'nvfp4' if fp4 else 'mxfp8'}_g{safe_g}_u{safe_u}",
+        input_names=inputs,
+        output_names=["y"],
+        source=source,
+        header=(
+            header
+            + DECODE
+            + DECODE_PART
+            + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+            + f"#define GATE_CAP {gate_cap_lit}\n"
+            + f"#define UP_CAP {up_cap_lit}\n"
+            + SWIGLU_EPILOGUE_HEADER
+        ),
+    )
+
+
+def product_swiglu(
+    x,
+    packed,
+    tiles,
+    starts,
+    pairs,
+    *,
+    gate_cap_lit,
+    up_cap_lit,
+    stream_dtype,
+    out_dtype=None,
+    rowmap=None,
+    weights=mx.bfloat16,
+    wide=(2, 2),
+    outer=None,
+    expert_outer=None,
+):
+    """M5 NAX ``gate_up`` product with fused capped SwiGLU epilogue (``PRODUCT_WIDE``).
+
+    * For **NVFP4** (``packed.mode == "nvfp4"``): applies outer scale, rounds to ``stream_dtype``,
+      computes exact capped SwiGLU, and writes ``(pairs, N // 2)`` in ``stream_dtype`` — halving
+      intermediate traffic vs writing ``raw13`` and removing transcendentals from down quantization.
+    * For **MXFP8** (``packed.mode == "mxfp8"``): fuses capped SwiGLU AND exact 32-element MXFP8
+      down-input quantization directly into ``PRODUCT_WIDE``, emitting ``(pairs, 1, N // 2)`` in
+      ``out_dtype`` (default ``stream_dtype``) in one single launch.
+    """
+    fp4 = packed.mode == "nvfp4"
+    if not fused_swiglu_eligible(packed.codes.shape[1], fp4, wide):
+        raise ValueError(
+            f"prompt expert product_swiglu ineligible: mode={packed.mode} shape={packed.codes.shape} wide={wide}"
+        )
+    n_experts, n_out, words = packed.codes.shape
+    depth = words * (8 if fp4 else 4)
+    cols = 32 * wide[1]
+    if depth % BK or n_out % cols or x.shape[-1] != depth:
+        raise ValueError(f"prompt expert product_swiglu: shape {x.shape} against {packed.codes.shape}")
+    if fp4 and (outer is None or expert_outer is None):
+        raise ValueError("prompt expert product_swiglu (nvfp4) requires outer and expert_outer")
+    _count(
+        f"{packed.mode}.swiglu.{'mapped' if rowmap is not None else 'sorted'}"
+        f".{str(x.dtype).split('.')[-1]}.w{wide[0]}x{wide[1]}"
+    )
+    rows_a_tile = 32 * wide[0]
+    threads = 32 * wide[0] * wide[1]
+    tiles_bound = -(-pairs // rows_a_tile) + n_experts
+    inputs = [x.reshape(-1, depth)] + ([rowmap] if rowmap is not None else [])
+    inputs += [packed.codes.view(mx.uint8), packed.scales, tiles, starts]
+    template = [
+        ("T", x.dtype),
+        ("W", weights),
+        ("FP4", fp4),
+        ("K", depth),
+        ("N", n_out),
+        ("E", n_experts),
+        ("SGM", wide[0]),
+        ("SGN", wide[1]),
+        ("O", stream_dtype),
+    ]
+    if fp4:
+        inputs += [outer.reshape(-1), expert_outer.reshape(-1)]
+        out_shape = (pairs, n_out // 2)
+        resolved_out_dtype = stream_dtype
+    else:
+        resolved_out_dtype = out_dtype or stream_dtype
+        template.append(("M_OUT", resolved_out_dtype))
+        out_shape = (pairs, 1, n_out // 2)
+    (y,) = _product_swiglu_kernel(rowmap is not None, wide, fp4, gate_cap_lit, up_cap_lit)(
+        inputs=inputs,
+        template=template,
+        grid=((n_out // cols) * threads, tiles_bound, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[resolved_out_dtype],
     )
     return y

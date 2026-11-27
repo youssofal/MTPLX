@@ -2441,17 +2441,125 @@ def _forward_ar_optional_hidden(
     )
 
 
+_DEFAULT_PREFILL_CHUNK_ROWS = 2048
+_WIDE_AUTO_PREFILL_CHUNK_ROWS = 4096
+_WIDE_AUTO_PREFILL_MIN_RAM_BYTES = 48 * 1024**3
+_WIDE_AUTO_PREFILL_MIN_HEADROOM_BYTES = 12 * 1024**3
+_TAIL_COALESCE_MIN_CHUNK_ROWS = 2048
+_TAIL_COALESCE_MAX_RATIO = 1.25
+_TAIL_COALESCE_MAX_ROWS = 4096
+_TAIL_COALESCE_MIN_HEADROOM_BYTES = 1 * 1024**3
+
+
+def _effective_prefill_ram_bytes() -> int | None:
+    """Host total RAM clamped by ``MTPLX_MEMORY_BUDGET`` (``--memory-budget``), or None if unknown."""
+    from .memory_plan import detect_total_ram_bytes
+
+    total_ram = detect_total_ram_bytes()
+    if total_ram is None or int(total_ram) <= 0:
+        return None
+    effective = int(total_ram)
+    budget = _memory_budget_env_bytes()
+    if budget > 0:
+        effective = min(effective, budget)
+    return effective
+
+
+def _auto_prefill_available_headroom_bytes(effective_ram_bytes: int) -> int:
+    """Estimated free engine memory above currently active MLX allocations."""
+    from .memory_plan import usable_engine_bytes
+
+    usable = min(int(usable_engine_bytes(effective_ram_bytes)), int(effective_ram_bytes))
+    try:
+        active = int(mx.get_active_memory())
+    except Exception:
+        active = 0
+    return max(0, usable - active)
+
+
+def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
+    """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
+
+    48 GiB+ Macs with comfortable headroom (>= 12 GiB above active allocations and estimated KV)
+    and no tight ``--memory-budget`` use 4,096 rows to halve MoE weight passes on long prompts;
+    <= 36 GiB Macs strictly keep 2,048 rows to protect KV headroom and avoid swap.
+    """
+    effective_ram = _effective_prefill_ram_bytes()
+    if effective_ram is None or effective_ram < _WIDE_AUTO_PREFILL_MIN_RAM_BYTES:
+        return _DEFAULT_PREFILL_CHUNK_ROWS
+    headroom = _auto_prefill_available_headroom_bytes(effective_ram)
+    ctx = context_tokens
+    if ctx is None:
+        ctx = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+    if ctx is not None and int(ctx) > 0:
+        kv_per_tok = (
+            _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN", 0)
+            or _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED", 0)
+            or 40960
+        )
+        headroom -= int(ctx) * int(kv_per_tok)
+    if headroom < _WIDE_AUTO_PREFILL_MIN_HEADROOM_BYTES:
+        return _DEFAULT_PREFILL_CHUNK_ROWS
+    return _WIDE_AUTO_PREFILL_CHUNK_ROWS
+
+
+def _prefill_tail_coalesce_enabled() -> bool:
+    """Whether tiny prefill tails (<= 25% of chunk size and <= 4,096 total) coalesce into the last chunk."""
+    return not _env_falsey("MTPLX_PREFILL_TAIL_COALESCE")
+
+
+def _tail_coalesce_headroom_ok(extra_rows: int) -> bool:
+    """Whether merging ``extra_rows`` into the final chunk fits comfortably in available memory."""
+    if extra_rows <= 0:
+        return True
+    effective_ram = _effective_prefill_ram_bytes()
+    if effective_ram is None:
+        return True
+    headroom = _auto_prefill_available_headroom_bytes(effective_ram)
+    needed = max(_TAIL_COALESCE_MIN_HEADROOM_BYTES, int(extra_rows) * 1024 * 1024)
+    return headroom >= needed
+
+
+def _build_prefill_chunk_spans(token_count: int, chunk_size: int) -> list[tuple[int, int]]:
+    """Partition ``token_count`` tokens into contiguous ``(start, end)`` spans of ``chunk_size``,
+    coalescing a small trailing remainder (``chunk < rem <= min(4096, int(chunk * 1.25))``) into
+    the final chunk when ``chunk >= 2048`` and memory headroom allows."""
+    if token_count <= 0:
+        return []
+    chunk = max(1, int(chunk_size))
+    coalesce = _prefill_tail_coalesce_enabled() and chunk >= _TAIL_COALESCE_MIN_CHUNK_ROWS
+    max_coalesced = min(_TAIL_COALESCE_MAX_ROWS, int(chunk * _TAIL_COALESCE_MAX_RATIO))
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < token_count:
+        rem = token_count - start
+        if (
+            coalesce
+            and chunk < rem <= max_coalesced
+            and _tail_coalesce_headroom_ok(rem - chunk)
+        ):
+            spans.append((start, token_count))
+            break
+        end = min(token_count, start + chunk)
+        spans.append((start, end))
+        start = end
+    return spans
+
+
 def _prefill_chunk_size(context_tokens: int | None = None) -> int:
     """Rows per prefill forward.
 
-    ``context_tokens`` resolves the ``auto`` width for a prompt of that length
+    ``context_tokens`` resolves the ``auto`` / unset width for a prompt of that length
     instead of the one being prefilled now (the admission guard prices a
     request before its prefill sets ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS``).
     """
     override = _PREFILL_CHUNK_SIZE_OVERRIDE.get()
     if override is not None:
         return max(1, int(override))
-    raw = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "2048").strip().lower()
+    raw_env = os.environ.get("MTPLX_PREFILL_CHUNK_SIZE")
+    raw = (raw_env or "").strip().lower()
+    if not raw:
+        return _auto_default_prefill_chunk_size(context_tokens)
     if raw == "auto":
         layout = (
             _sustained_prefill_layout()
@@ -2459,12 +2567,12 @@ def _prefill_chunk_size(context_tokens: int | None = None) -> int:
             else _sustained_prefill_layout(context_tokens)
         )
         if layout == "contiguous_dense_decode":
-            return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_DENSE", 2048))
-        return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", 2048))
+            return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_DENSE", _DEFAULT_PREFILL_CHUNK_ROWS))
+        return max(1, _env_int("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", _DEFAULT_PREFILL_CHUNK_ROWS))
     try:
         return max(1, int(raw))
     except ValueError:
-        return 2048
+        return _DEFAULT_PREFILL_CHUNK_ROWS
 
 
 def current_prefill_chunk_override() -> int | None:
@@ -2499,8 +2607,8 @@ def _iter_prefill_chunks(token_ids: list[int]) -> list[list[int]]:
         return [token_ids]
     chunk_size = _prefill_chunk_size()
     return [
-        token_ids[start : start + chunk_size]
-        for start in range(0, len(token_ids), chunk_size)
+        token_ids[start:end]
+        for start, end in _build_prefill_chunk_spans(len(token_ids), chunk_size)
     ]
 
 
@@ -2545,10 +2653,7 @@ def _iter_prefill_chunk_spans(
         _prefill_chunk_size() if chunk_size is None else max(1, int(chunk_size))
     )
     return _split_spans_at(
-        [
-            (start, min(token_count, start + resolved_chunk_size))
-            for start in range(0, token_count, resolved_chunk_size)
-        ],
+        _build_prefill_chunk_spans(token_count, resolved_chunk_size),
         mandatory_edges,
     )
 

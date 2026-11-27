@@ -52,6 +52,7 @@ from collections import Counter
 from contextvars import ContextVar
 from functools import lru_cache
 import logging
+import math
 import os
 import re
 from threading import RLock
@@ -336,6 +337,40 @@ _SWIGLU_ROUNDED = """        T gq = raw[p * (2 * W) + 2 * j];
 assert SWIGLU.count(_SWIGLU_SCALE) == 1
 SWIGLU_ROUNDED = SWIGLU.replace(_SWIGLU_SCALE, _SWIGLU_ROUNDED).replace(
     "    float scale = row_outer[rows[p]] * expert_outer[experts[p]];\n", "")
+
+# Down-input quantization for pairs whose capped SwiGLU output `h` ((pairs, W) in stream type T)
+# was already fused into the M5 NAX gate_up epilogue: coalesced read of half the bytes, zero tanh/exp,
+# exact fused_row_peak + fused_quantize<bool(FP4)>.
+QUANTIZE_MID = """
+    uint p = threadgroup_position_in_grid.x;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint simd = simdgroup_index_in_threadgroup;
+    threadgroup float scratch[32];
+    float h[E];
+    float local = 0;
+    bool nan_seen = false;
+    for (int c = 0; c < E; ++c) {
+        uint j = c * THREADS + t;
+        T m = raw[p * W + j];
+        h[c] = float(m);
+        float a = abs(h[c]);
+        nan_seen = nan_seen || isnan(a);
+        local = max(local, a);
+    }
+#if FP4
+    float peak = fused_row_peak(local, nan_seen, scratch, simd, lane, THREADS / 32);
+    if (t == 0) mid_outer[p] = peak / 1536.0f;
+#else
+    float peak = 0.0f;
+#endif
+    for (int c = 0; c < E; ++c)
+#ifdef OPERAND
+        values[p * W + c * THREADS + t] = static_cast<OPERAND>(fused_quantize<bool(FP4)>(h[c], peak, lane));
+#else
+        values[p * W + c * THREADS + t] = fused_quantize<bool(FP4)>(h[c], peak, lane);
+#endif
+"""
 _COMBINE_SCALE = """        float v = raw[s * H + c];
 #if FP4
         float scale = mid_outer[s] * expert_outer[experts[p]];
@@ -381,6 +416,7 @@ def kernel_spec(stage, fp4, options=()):
             COMBINE_SORTED,
         ),
         "swiglu_rounded": (["raw", "experts", "rows"], ["values", *fp4_only("mid_outer")], SWIGLU_ROUNDED),
+        "quantize_mid": (["raw"], ["values", *fp4_only("mid_outer")], QUANTIZE_MID),
         "combine_sorted_rounded": (["raw", "experts", "prob", "inv"], ["out"], COMBINE_SORTED_ROUNDED),
     }[stage]
     header = HEADER + f"constexpr constant int THREADS = {THREADS};\n#define FP4 {int(fp4)}\n"
@@ -689,7 +725,9 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         raise TypeError("Inkling router logits must be float32 for the fused route")
     experts, _, prob = route(logits, block.bias, count, block.scale, variant)
     if ours:
-        rows_a_tile, wide = prompt_experts.tiling(pairs, block.router.shape[0])
+        rows_a_tile, wide = prompt_experts.tiling(
+            pairs, block.router.shape[0], n_out=math.gcd(2 * middle, width)
+        )
         order, sorted_rows, sorted_experts, inverse, tiles, starts = prompt_experts.sort_pairs(
             experts, count, block.router.shape[0], rows_a_tile)
     elif ours_simd:
@@ -707,45 +745,77 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     # bytes, the same values); a traced call keeps the float32 sums it records.
     rounded = (ours or ours_simd) and trace is None
     rounded13 = False
-    if fp4 or fast:
-        if ours:
-            raw13 = prompt_experts.product(
-                values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows, wide=wide,
-                rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
-                if rounded else None)
-            rounded13 = rounded
-        elif ours_simd:
-            raw13 = prompt_experts.simd_product(
-                values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows,
-                rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
-                if rounded else None)
-            rounded13 = rounded
-        else:
-            # The stock body's grouped form (its rows gathered in sorted order, one sorted matrix
-            # product), which its measured route proves equal to the indexed form before using it
-            # (NVFP4); the fast route takes it for MXFP8 too.
-            raw13 = moe_sorted_gather.gather_qmm(
-                values[sorted_rows], block.gate_up.codes, scales=block.gate_up.scales,
-                rhs_indices=sorted_experts, group_size=group, bits=bits, mode=block.gate_up.mode,
-                sorted_indices=True,
-            )
-    else:
-        # The stock body's indexed form computes each pair as MLX's one-row gathered product and
-        # re-reads its expert for every pair; the panel product gives each pair the same bits and
-        # reads each expert once for all of its pairs.
-        from .fast.experts import prompt_gate_up
-
-        raw13 = prompt_gate_up(block, values, sorted_experts, sorted_rows)
-    caps = (("GATE_CAP", mlx_literal(block.gate_cap)), ("UP_CAP", mlx_literal(block.up_cap)))
-    mid, *mid_outer = _kernel("swiglu_rounded" if rounded13 else "swiglu", fp4, caps + narrow)(
-        inputs=[raw13.reshape(pairs, 2 * middle),
-                *([outer[0], block.gate_up.outer] if fp4 and not rounded13 else []), sorted_experts, sorted_rows],
-        template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
-        grid=(pairs * THREADS, 1, 1),
-        threadgroup=(THREADS, 1, 1),
-        output_shapes=[(pairs, 1, middle), *([(pairs,)] if fp4 else [])],
-        output_dtypes=[operand] + ([mx.float32] if fp4 else []),
+    raw13 = None
+    fused_swiglu = (
+        ours
+        and trace is None
+        and (fp4 or fast)
+        and prompt_experts.fused_swiglu_eligible(2 * middle, fp4, wide)
     )
+    caps = (("GATE_CAP", mlx_literal(block.gate_cap)), ("UP_CAP", mlx_literal(block.up_cap)))
+    if fused_swiglu:
+        if fp4:
+            h_swiglu = prompt_experts.product_swiglu(
+                values, block.gate_up, tiles, starts, pairs,
+                gate_cap_lit=caps[0][1], up_cap_lit=caps[1][1],
+                stream_dtype=flat.dtype, rowmap=sorted_rows, wide=wide,
+                outer=outer[0], expert_outer=block.gate_up.outer,
+            )
+            mid, *mid_outer = _kernel("quantize_mid", True, narrow)(
+                inputs=[h_swiglu],
+                template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
+                grid=(pairs * THREADS, 1, 1),
+                threadgroup=(THREADS, 1, 1),
+                output_shapes=[(pairs, 1, middle), (pairs,)],
+                output_dtypes=[operand, mx.float32],
+            )
+        else:
+            # MXFP8: capped SwiGLU + 32-element down-input quantization fused directly into gate_up (1 launch!).
+            mid = prompt_experts.product_swiglu(
+                values, block.gate_up, tiles, starts, pairs,
+                gate_cap_lit=caps[0][1], up_cap_lit=caps[1][1],
+                stream_dtype=flat.dtype, out_dtype=operand, rowmap=sorted_rows, wide=wide,
+            )
+            mid_outer = []
+    else:
+        if fp4 or fast:
+            if ours:
+                raw13 = prompt_experts.product(
+                    values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows, wide=wide,
+                    rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
+                    if rounded else None)
+                rounded13 = rounded
+            elif ours_simd:
+                raw13 = prompt_experts.simd_product(
+                    values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows,
+                    rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
+                    if rounded else None)
+                rounded13 = rounded
+            else:
+                # The stock body's grouped form (its rows gathered in sorted order, one sorted matrix
+                # product), which its measured route proves equal to the indexed form before using it
+                # (NVFP4); the fast route takes it for MXFP8 too.
+                raw13 = moe_sorted_gather.gather_qmm(
+                    values[sorted_rows], block.gate_up.codes, scales=block.gate_up.scales,
+                    rhs_indices=sorted_experts, group_size=group, bits=bits, mode=block.gate_up.mode,
+                    sorted_indices=True,
+                )
+        else:
+            # The stock body's indexed form computes each pair as MLX's one-row gathered product and
+            # re-reads its expert for every pair; the panel product gives each pair the same bits and
+            # reads each expert once for all of its pairs.
+            from .fast.experts import prompt_gate_up
+
+            raw13 = prompt_gate_up(block, values, sorted_experts, sorted_rows)
+        mid, *mid_outer = _kernel("swiglu_rounded" if rounded13 else "swiglu", fp4, caps + narrow)(
+            inputs=[raw13.reshape(pairs, 2 * middle),
+                    *([outer[0], block.gate_up.outer] if fp4 and not rounded13 else []), sorted_experts, sorted_rows],
+            template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
+            grid=(pairs * THREADS, 1, 1),
+            threadgroup=(THREADS, 1, 1),
+            output_shapes=[(pairs, 1, middle), *([(pairs,)] if fp4 else [])],
+            output_dtypes=[operand] + ([mx.float32] if fp4 else []),
+        )
     rounded2 = False
     if ours and tiled:
         raw2 = prompt_experts.product(

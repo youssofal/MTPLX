@@ -1,0 +1,714 @@
+"""CPU verification, offline Metal 4.0 compilation, and GPU parity tests for Inkling 2 Mini NAX prefill upgrades.
+
+Covers:
+1. Offline Metal 4.0 (`xcrun -sdk macosx metal -std=metal4.0 -fsyntax-only` and `-c`) compilation of:
+   - `prompt_experts.PRODUCT_WIDE` (NVFP4 & MXFP8, 2x2 & 2x4, BF16 & FP16, rounded & fused SwiGLU / SwiGLU+quant)
+   - `prompt_experts.PRODUCT_WIDE_AFFINE` & `prompt_experts.PRODUCT_SIMD`
+   - `expert_fusion.QUANTIZE_MID` (NVFP4, BF16 & FP16)
+   - `prompt_loop_nax.CONTROLLER_FG_MIX_NAX` (BF16, FP16, FP32 weights x state)
+2. Pure-CPU (`MLX_DEFAULT_DEVICE=cpu`) unit & contract checks:
+   - Occupancy fix: `nvfp4_lut` absent from M5 NAX `PRODUCT_WIDE` & `PRODUCT_WIDE_AFFINE`, preserved on M1/M2 `PRODUCT_SIMD`,
+     and register-direct branchless `half2` NVFP4 nibble decode bit-exact across all 4,096 `(scale, nibble)` pairs.
+   - Wider NAX tiling `SGM=2, SGN=4` (`64x128`) selection in `prompt_experts.tiling()` and fused SwiGLU eligibility/rollback.
+   - `prompt_loop_nax` eligibility, rollback switch (`MTPLX_INKLING_PROMPT_LOOP_NAX=0`), and hardware/geometry gates.
+   - RAM-aware `_prefill_chunk_size` (24/32/36 GiB -> 2048, 48/64/128 GiB -> 4096, tight budget/headroom -> 2048,
+     explicit env & request-local override respected 100%) and tail-coalescing (`2342` -> 1 chunk, `4096` -> 1 chunk,
+     `18515` -> balanced chunks with zero tiny tail).
+3. GPU parity tests (skipped when running under `MLX_DEFAULT_DEVICE=cpu` or without Metal):
+   - `CONTROLLER_FG_MIX_NAX` vs `model.Controller` (`max_abs <= 1e-4`, BF16/FP16/FP32, rows = 40, 700, 2048, 2342, 4096).
+   - `PRODUCT_WIDE` `SGM=2, SGN=4` (`64x128`) and fused-SwiGLU `gate_up` vs `Experts.stock` (NVFP4 & MXFP8, BF16 & FP16).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+
+GIB = 1024**3
+
+
+def _gpu_available_for_parity() -> bool:
+    if os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() == "cpu":
+        return False
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+def _xcrun_metal_available() -> bool:
+    if shutil.which("xcrun") is None:
+        return False
+    res = subprocess.run(
+        ["xcrun", "-sdk", "macosx", "-find", "metal"],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def _compile_metal4(source: str, *, include_dir: Path) -> None:
+    """Compile Metal 4.0 shader offline with zero errors and zero warnings (both -fsyntax-only and -c AIR)."""
+    with tempfile.NamedTemporaryFile(suffix=".metal", mode="w", delete=False) as handle:
+        handle.write(source)
+        src_path = Path(handle.name)
+    air_path = src_path.with_suffix(".air")
+    try:
+        syntax = subprocess.run(
+            [
+                "xcrun",
+                "-sdk",
+                "macosx",
+                "metal",
+                "-std=metal4.0",
+                "-I",
+                str(include_dir),
+                "-fsyntax-only",
+                str(src_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert syntax.returncode == 0, f"Metal 4.0 syntax failed:\n{syntax.stderr}"
+        assert syntax.stderr.strip() == "", f"Metal 4.0 syntax warnings:\n{syntax.stderr}"
+
+        codegen = subprocess.run(
+            [
+                "xcrun",
+                "-sdk",
+                "macosx",
+                "metal",
+                "-std=metal4.0",
+                "-I",
+                str(include_dir),
+                "-c",
+                str(src_path),
+                "-o",
+                str(air_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert codegen.returncode == 0, f"Metal 4.0 AIR codegen failed:\n{codegen.stderr}"
+        assert codegen.stderr.strip() == "", f"Metal 4.0 AIR codegen warnings:\n{codegen.stderr}"
+    finally:
+        src_path.unlink(missing_ok=True)
+        air_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# 1. Offline Metal 4.0 compilation checks (no GPU execution)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _xcrun_metal_available(), reason="macOS xcrun metal toolchain unavailable")
+def test_metal4_offline_compile_prompt_experts_and_quantize_mid():
+    from mtplx.kernels.library_headers import text
+    from mtplx.models.inkling import expert_fusion as EF
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    hdr, why = text("tensor_tiles")
+    assert hdr is not None, f"tensor_tiles header missing: {why}"
+    mlx_inc = Path(mx.__file__).resolve().parent / "include"
+
+    # PRODUCT_WIDE rounded & fused SwiGLU (NVFP4 & MXFP8, 2x2 & 2x4, bf16 & half)
+    for fp4 in (True, False):
+        for sgm, sgn in ((2, 2), (2, 4)):
+            for ot in ("bfloat16_t", "half"):
+                src_rounded = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+using namespace mlx::steel;
+{PE.DECODE}
+{PE.DECODE_PART}
+#define PROMPT_ROWMAP 1
+#define ROUNDED_SCALED {int(fp4)}
+template <typename T, typename W, bool FP4, int K, int N, int E, int SGM, int SGN, typename O>
+kernel void k_wide_rounded(
+    const device T* x [[buffer(0)]],
+    const device uint* rowmap [[buffer(1)]],
+    const device uint8_t* w [[buffer(2)]],
+    const device uint8_t* s [[buffer(3)]],
+    const device int* tiles [[buffer(4)]],
+    const device int* starts [[buffer(5)]],
+    const device float* outer [[buffer(6)]],
+    const device float* expert_outer [[buffer(7)]],
+    device O* y [[buffer(8)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PE.PRODUCT_WIDE.replace(PE._STORE, PE._STORE_ROUNDED)}
+}}
+template [[host_name("k_wide_rounded_inst")]] kernel void k_wide_rounded<bfloat16_t, bfloat16_t, {"true" if fp4 else "false"}, 2304, 2304, 128, {sgm}, {sgn}, {ot}>(
+    const device bfloat16_t*, const device uint*, const device uint8_t*, const device uint8_t*,
+    const device int*, const device int*, const device float*, const device float*, device {ot}*,
+    uint3, uint3, uint);
+"""
+                _compile_metal4(src_rounded, include_dir=mlx_inc)
+
+                body = PE.PRODUCT_WIDE_SWIGLU_NVFP4 if fp4 else PE.PRODUCT_WIDE_SWIGLU_MXFP8
+                m_out_t = "bfloat16_t" if ot == "bfloat16_t" else "float"
+                out_ptr_t = ot if fp4 else m_out_t
+                extra_tmpl = "" if fp4 else ", typename M_OUT"
+                extra_inst = "" if fp4 else f", {m_out_t}"
+                src_swiglu = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+using namespace mlx::steel;
+{PE.DECODE}
+{PE.DECODE_PART}
+#define PROMPT_ROWMAP 1
+#define GATE_CAP 4.0f
+#define UP_CAP 25.0f
+{PE.SWIGLU_EPILOGUE_HEADER}
+template <typename T, typename W, bool FP4, int K, int N, int E, int SGM, int SGN, typename O{extra_tmpl}>
+kernel void k_wide_swiglu(
+    const device T* x [[buffer(0)]],
+    const device uint* rowmap [[buffer(1)]],
+    const device uint8_t* w [[buffer(2)]],
+    const device uint8_t* s [[buffer(3)]],
+    const device int* tiles [[buffer(4)]],
+    const device int* starts [[buffer(5)]],
+    const device float* outer [[buffer(6)]],
+    const device float* expert_outer [[buffer(7)]],
+    device {out_ptr_t}* y [[buffer(8)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{body}
+}}
+template [[host_name("k_wide_swiglu_inst")]] kernel void k_wide_swiglu<bfloat16_t, bfloat16_t, {"true" if fp4 else "false"}, 2304, 2304, 128, {sgm}, {sgn}, {ot}{extra_inst}>(
+    const device bfloat16_t*, const device uint*, const device uint8_t*, const device uint8_t*,
+    const device int*, const device int*, const device float*, const device float*, device {out_ptr_t}*,
+    uint3, uint3, uint, uint);
+"""
+                _compile_metal4(src_swiglu, include_dir=mlx_inc)
+
+    # PRODUCT_WIDE_AFFINE
+    src_affine = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+using namespace mlx::steel;
+{PE.DECODE}
+{PE.DECODE_PART}
+{PE.DECODE_AFFINE}
+#define PROMPT_ROWMAP 0
+#define ROUNDED_SCALED 0
+template <typename T, typename W, bool FP4, int K, int N, int E, int SGM, int SGN, typename O>
+kernel void k_wide_affine(
+    const device T* x [[buffer(0)]],
+    const device uint8_t* w [[buffer(1)]],
+    const device T* s [[buffer(2)]],
+    const device T* b [[buffer(3)]],
+    const device int* tiles [[buffer(4)]],
+    const device int* starts [[buffer(5)]],
+    device O* y [[buffer(6)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PE.PRODUCT_WIDE_AFFINE.replace(PE._STORE, PE._STORE_ROUNDED)}
+}}
+template [[host_name("k_wide_affine_inst")]] kernel void k_wide_affine<bfloat16_t, bfloat16_t, true, 2304, 2304, 1, 2, 2, bfloat16_t>(
+    const device bfloat16_t*, const device uint8_t*, const device bfloat16_t*, const device bfloat16_t*,
+    const device int*, const device int*, device bfloat16_t*, uint3, uint3, uint);
+"""
+    _compile_metal4(src_affine, include_dir=mlx_inc)
+
+    # PRODUCT_SIMD (M1-M4 path still compiles cleanly with nvfp4_lut)
+    src_simd = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#include "mlx/backend/metal/kernels/utils.h"
+{PE.DECODE}
+#define PROMPT_ROWMAP 1
+#define SIMD_ROUNDED 1
+#define ROUNDED_SCALED 1
+template <typename T, bool FP4, int K, int N, int E, typename O>
+kernel void k_simd(
+    const device T* x [[buffer(0)]],
+    const device uint* rowmap [[buffer(1)]],
+    const device uint8_t* w [[buffer(2)]],
+    const device uint8_t* s [[buffer(3)]],
+    const device int* tiles [[buffer(4)]],
+    const device int* starts [[buffer(5)]],
+    const device float* outer [[buffer(6)]],
+    const device float* expert_outer [[buffer(7)]],
+    device O* y [[buffer(8)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PE.PRODUCT_SIMD}
+}}
+template [[host_name("k_simd_inst")]] kernel void k_simd<bfloat16_t, true, 2304, 2304, 128, bfloat16_t>(
+    const device bfloat16_t*, const device uint*, const device uint8_t*, const device uint8_t*,
+    const device int*, const device int*, const device float*, const device float*, device bfloat16_t*,
+    uint3, uint3, uint);
+"""
+    _compile_metal4(src_simd, include_dir=mlx_inc)
+
+    # QUANTIZE_MID (NVFP4 bf16 & half)
+    for ot in ("bfloat16_t", "half"):
+        src_qm = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{EF.HEADER}
+constexpr constant int THREADS = {EF.THREADS};
+#define FP4 1
+#define OPERAND bfloat16_t
+template <typename T, int W, int E>
+kernel void k_qmid(
+    const device T* raw [[buffer(0)]],
+    device bfloat16_t* values [[buffer(1)]],
+    device float* mid_outer [[buffer(2)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{EF.QUANTIZE_MID}
+}}
+template [[host_name("k_qmid_inst")]] kernel void k_qmid<{ot}, 1152, 3>(
+    const device {ot}*, device bfloat16_t*, device float*, uint3, uint3, uint, uint);
+"""
+        _compile_metal4(src_qm, include_dir=mlx_inc)
+
+
+@pytest.mark.skipif(not _xcrun_metal_available(), reason="macOS xcrun metal toolchain unavailable")
+@pytest.mark.parametrize(
+    "st,wt,mt",
+    [
+        ("bfloat16_t", "bfloat16_t", "bfloat16_t"),
+        ("half", "half", "half"),
+        ("float", "float", "float"),
+        ("bfloat16_t", "float", "float"),
+        ("float", "bfloat16_t", "float"),
+        ("half", "float", "float"),
+    ],
+)
+def test_metal4_offline_compile_prompt_loop_nax(st: str, wt: str, mt: str):
+    from mtplx.kernels.library_headers import text
+    from mtplx.models.inkling.fast import prompt_loop_nax as PLN
+
+    hdr, why = text("tensor_tiles")
+    assert hdr is not None, f"tensor_tiles header missing: {why}"
+    mlx_inc = Path(mx.__file__).resolve().parent / "include"
+
+    src = f"""
+#include <metal_stdlib>
+#include "mlx/backend/metal/kernels/utils.h"
+{hdr}
+using namespace mlx::steel;
+template <typename MT, int D, int NS, int SRC, int NM, int MSG>
+kernel void k_fg_nax(
+    const device {st}* state [[buffer(0)]],
+    const device {wt}* fw [[buffer(1)]],
+    const device {wt}* gw [[buffer(2)]],
+    const device float* x [[buffer(3)]],
+    const device float* msg [[buffer(4)]],
+    device float* h [[buffer(5)]],
+    constant const int* state_shape [[buffer(6)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]
+) {{
+{PLN.CONTROLLER_FG_MIX_NAX}
+}}
+template [[host_name("k_fg_nax_inst")]] kernel void k_fg_nax<{mt}, 2304, 3, 1, 4, 2>(
+    const device {st}*, const device {wt}*, const device {wt}*, const device float*, const device float*,
+    device float*, constant const int*, uint3, uint);
+"""
+    _compile_metal4(src, include_dir=mlx_inc)
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure-CPU tests (occupancy fix, tiling, SwiGLU gates, loop_nax gates, chunking)
+# ---------------------------------------------------------------------------
+
+
+def test_product_wide_removes_tg_lut_and_half2_decode_is_bit_exact():
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    # M5 NAX PRODUCT_WIDE must NOT allocate 2 KB threadgroup nvfp4_lut (occupancy regression);
+    # M1/M2 PRODUCT_SIMD keeps nvfp4_lut strictly for non-NAX GPUs.
+    assert "nvfp4_lut" not in PE.PRODUCT_WIDE
+    assert "nvfp4_lut" not in PE.PRODUCT_WIDE_AFFINE
+    assert "nvfp4_lut" not in PE.PRODUCT_WIDE_SWIGLU_NVFP4
+    assert "nvfp4_lut" not in PE.PRODUCT_WIDE_SWIGLU_MXFP8
+    assert "nvfp4_lut" in PE.PRODUCT_SIMD
+    assert "as_type<half2>" in PE.DECODE_PART
+    assert "mtplx_e2m1_table" in PE.DECODE
+
+    mag = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+    def e2m1(code: int) -> float:
+        v = mag[code & 7]
+        return -v if (code & 8) else v
+
+    def e4m3(code: int) -> float:
+        m = code & 0x7F
+        if m < 8:
+            v = float(m) * 0.001953125
+        else:
+            bits = (((m >> 3) + 120) << 23) | ((m & 7) << 20)
+            v = struct.unpack("<f", struct.pack("<I", bits))[0]
+        return -v if (code & 0x80) else v
+
+    for sc in range(256):
+        s = np.float32(e4m3(sc))
+        s16k = np.float32(s * np.float32(16384.0))
+        for nib in range(16):
+            ref = np.float32(s * np.float32(e2m1(nib)))
+            hbits = ((nib & 7) << 9) | ((nib & 8) << 12)
+            hval = np.frombuffer(struct.pack("<H", hbits), dtype=np.float16)[0]
+            got = np.float32(s16k * np.float32(hval))
+            assert struct.pack("<f", float(ref)) == struct.pack("<f", float(got)), (sc, nib)
+
+
+def test_prompt_experts_tiling_selects_wider_2x4_and_respects_overrides(monkeypatch):
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", raising=False)
+    # 512 rows x 8 = 4096 pairs across 128 experts (32 pairs/expert < 128) -> 2x2
+    assert PE.tiling(512 * 8, 128, n_out=2304) == (64, (2, 2))
+    # 2048 rows x 8 = 16384 pairs across 128 experts (128 pairs/expert) -> 2x4 (64x128)
+    assert PE.tiling(2048 * 8, 128, n_out=2304) == (64, (2, 4))
+    # 4096 rows x 8 = 32768 pairs across 128 experts (256 pairs/expert) -> 2x4 (64x128)
+    assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 4))
+    # Non-multiple of 128 falls back to 2x2 (64-col block) cleanly
+    assert PE.tiling(2048 * 8, 128, n_out=192) == (64, (2, 2))
+    # Backward-compatible 2-argument call works identically with WIDE_PLAN
+    assert PE.tiling(16384, 128) == (64, (2, 4))
+    assert PE.tiling(4096, 128) == (64, (2, 2))
+    # Explicit env overrides always win
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x2")
+    assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 2))
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "narrow")
+    assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, None)
+
+
+def test_prompt_experts_fused_swiglu_eligibility_and_rollback(monkeypatch):
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    monkeypatch.delenv(PE.FUSED_SWIGLU_ENV, raising=False)
+    assert PE.fused_swiglu_enabled() is True
+    assert PE.fused_swiglu_eligible(2304, True, (2, 2)) is True
+    assert PE.fused_swiglu_eligible(2304, True, (2, 4)) is True
+    assert PE.fused_swiglu_eligible(2304, False, (2, 2)) is True
+    assert PE.fused_swiglu_eligible(2304, False, (2, 4)) is True
+    # Narrow tiling (wide=None) declined cleanly
+    assert PE.fused_swiglu_eligible(2304, True, None) is False
+    # Odd SGN declined for MXFP8 (requires 32-element block = 64 gate_up columns)
+    assert PE.fused_swiglu_eligible(2304, False, (2, 3)) is False
+    # Odd SGN still valid for NVFP4 (writes [pairs, N/2] without cross-simdgroup quant)
+    assert PE.fused_swiglu_eligible(96 * 3, True, (2, 3)) is True
+    # Non-divisible n_out declined
+    assert PE.fused_swiglu_eligible(2300, True, (2, 4)) is False
+    # Rollback switch disables both formats
+    for off in ("0", "off", "false", "no"):
+        monkeypatch.setenv(PE.FUSED_SWIGLU_ENV, off)
+        assert PE.fused_swiglu_enabled() is False
+        assert PE.fused_swiglu_eligible(2304, True, (2, 4)) is False
+        assert PE.fused_swiglu_eligible(2304, False, (2, 4)) is False
+
+
+def test_prompt_loop_nax_eligibility_and_rollback(monkeypatch):
+    from mtplx.models.inkling.fast import prompt_loop_nax as PLN
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.delenv(PLN.ENV_SWITCH, raising=False)
+        assert PLN.enabled() is True
+        # CPU device cleanly reports unavailable ("cpu")
+        assert PLN.available() == (False, "cpu")
+        # Rollback switch disables immediately
+        monkeypatch.setenv(PLN.ENV_SWITCH, "0")
+        assert PLN.enabled() is False
+        assert PLN.available() == (False, "disabled")
+
+        # Simulate NAX availability to verify all shape/dtype eligibility gates on CPU
+        monkeypatch.delenv(PLN.ENV_SWITCH, raising=False)
+        monkeypatch.setattr(PLN, "available", lambda: (True, None))
+        for wt_dt in (mx.bfloat16, mx.float16, mx.float32):
+            state = mx.zeros((40, 64), dtype=wt_dt)
+            fw = mx.zeros((2304, 64), dtype=wt_dt)
+            gw = mx.zeros((2304, 64), dtype=wt_dt)
+            x = mx.zeros((40, 3, 2304), dtype=mx.float32)
+            msg = mx.zeros((40, 4, 2304), dtype=mx.float32)
+            assert PLN.eligible(state, fw, gw, x, msg) == (True, None)
+
+        # Geometry & dtype refusals
+        ok_state = mx.zeros((40, 64), dtype=mx.bfloat16)
+        ok_w = mx.zeros((2304, 64), dtype=mx.bfloat16)
+        ok_x = mx.zeros((40, 1, 2304), dtype=mx.float32)
+        ok_m = mx.zeros((40, 4, 2304), dtype=mx.float32)
+        assert PLN.eligible(mx.zeros((40, 32), dtype=mx.bfloat16), ok_w, ok_w, ok_x, ok_m) == (False, "rank")
+        assert PLN.eligible(
+            ok_state,
+            mx.zeros((100, 64), dtype=mx.bfloat16),
+            mx.zeros((100, 64), dtype=mx.bfloat16),
+            mx.zeros((40, 1, 100), dtype=mx.float32),
+            mx.zeros((40, 4, 100), dtype=mx.float32),
+        ) == (False, "width")
+        assert PLN.eligible(
+            ok_state, ok_w, mx.zeros((2304, 64), dtype=mx.float32), ok_x, ok_m
+        ) == (False, "weight_dtype")
+        assert PLN.eligible(
+            ok_state, ok_w, ok_w, mx.zeros((40, 1, 2304), dtype=mx.bfloat16), ok_m
+        ) == (False, "stream_dtype")
+
+        # Verify precision resolution never truncates FP32
+        assert PLN._resolve_matmul_dtype(mx.bfloat16, mx.bfloat16, None) == mx.bfloat16
+        assert PLN._resolve_matmul_dtype(mx.float16, mx.float16, None) == mx.float16
+        assert PLN._resolve_matmul_dtype(mx.bfloat16, mx.float32, None) == mx.float32
+        assert PLN._resolve_matmul_dtype(mx.float32, mx.bfloat16, None) == mx.float32
+        assert PLN._resolve_matmul_dtype(mx.bfloat16, mx.bfloat16, mx.float32) == mx.float32
+        assert "threadgroup " not in PLN.CONTROLLER_FG_MIX_NAX
+        assert "threadgroup_barrier" not in PLN.CONTROLLER_FG_MIX_NAX
+    finally:
+        mx.set_default_device(prev)
+
+
+@pytest.mark.parametrize(
+    "ram_gib,expected",
+    [
+        (24, 2048),
+        (32, 2048),
+        (36, 2048),
+        (48, 4096),
+        (64, 4096),
+        (128, 4096),
+    ],
+)
+def test_ram_aware_prefill_chunk_size_tiers(monkeypatch, ram_gib: int, expected: int):
+    import mtplx.generation as gen
+    import mtplx.memory_plan as mp
+
+    for key in (
+        "MTPLX_PREFILL_CHUNK_SIZE",
+        "MTPLX_PREFILL_CHUNK_SIZE_DENSE",
+        "MTPLX_PREFILL_CHUNK_SIZE_REPAGE",
+        "MTPLX_MEMORY_BUDGET",
+        "MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: ram_gib * GIB)
+    # Simulate an ~18 GiB loaded model so 48 GiB has ~18 GiB headroom (>= 12 GiB).
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 18 * GIB)
+    assert gen._prefill_chunk_size() == expected
+
+
+def test_ram_aware_prefill_chunk_size_respects_budget_headroom_env_and_override(monkeypatch):
+    import mtplx.generation as gen
+    import mtplx.memory_plan as mp
+
+    for key in (
+        "MTPLX_PREFILL_CHUNK_SIZE",
+        "MTPLX_PREFILL_CHUNK_SIZE_DENSE",
+        "MTPLX_PREFILL_CHUNK_SIZE_REPAGE",
+        "MTPLX_MEMORY_BUDGET",
+        "MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 128 * GIB)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 20 * GIB)
+    assert gen._prefill_chunk_size() == 4096
+
+    # Tight --memory-budget (e.g. 32G simulated on 128G Mac) strictly stays at 2048.
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
+    assert gen._prefill_chunk_size() == 2048
+    monkeypatch.delenv("MTPLX_MEMORY_BUDGET")
+
+    # Tight active headroom (< 12 GiB remaining on a 48 GiB Mac) drops safely to 2048.
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 48 * GIB)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 35 * GIB)  # <= 7 GiB remaining < 12 GiB
+    assert gen._prefill_chunk_size() == 2048
+
+    # Restored to 128 GiB with comfortable headroom -> explicit env override wins 100%.
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 128 * GIB)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 20 * GIB)
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "1536")
+    assert gen._prefill_chunk_size() == 1536
+
+    # Request-local admission override wins over everything.
+    with gen.prefill_chunk_size_override(512):
+        assert gen._prefill_chunk_size() == 512
+    assert gen._prefill_chunk_size() == 1536
+
+
+def test_prefill_tail_coalescing_eliminates_tiny_tails(monkeypatch):
+    import mtplx.generation as gen
+    import mtplx.memory_plan as mp
+
+    monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.delenv("MTPLX_PREFILL_TAIL_COALESCE", raising=False)
+    monkeypatch.delenv("MTPLX_MEMORY_BUDGET", raising=False)
+    monkeypatch.setattr(mp, "detect_total_ram_bytes", lambda: 24 * GIB)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 14 * GIB)  # 4 GiB headroom on 24 GiB Mac
+
+    # 2,342 tokens at chunk_size=2048 -> 1 single chunk (never 2048 + 294!)
+    spans_2342 = gen._iter_prefill_chunk_spans(2342, chunk_size=2048)
+    assert spans_2342 == [(0, 2342)]
+
+    # 4,096 tokens at chunk_size=4096 -> 1 single chunk
+    spans_4096 = gen._iter_prefill_chunk_spans(4096, chunk_size=4096)
+    assert spans_4096 == [(0, 4096)]
+
+    # 18,515 tokens at chunk_size=2048 -> 8 * 2048 + 2131 = 9 chunks (zero 83-token tiny tail!)
+    spans_18515_2k = gen._iter_prefill_chunk_spans(18515, chunk_size=2048)
+    lengths_2k = [end - start for start, end in spans_18515_2k]
+    assert len(spans_18515_2k) == 9
+    assert lengths_2k == [2048] * 8 + [2131]
+    assert sum(lengths_2k) == 18515
+    assert min(lengths_2k) >= 2048
+
+    # 18,515 tokens at chunk_size=4096 -> 4 * 4096 + 2131 = 5 balanced chunks (zero tiny tail!)
+    spans_18515_4k = gen._iter_prefill_chunk_spans(18515, chunk_size=4096)
+    lengths_4k = [end - start for start, end in spans_18515_4k]
+    assert len(spans_18515_4k) == 5
+    assert lengths_4k == [4096] * 4 + [2131]
+    assert sum(lengths_4k) == 18515
+
+    # _iter_prefill_chunks mirrors the exact same tail-coalescing
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "2048")
+    chunks_2342 = gen._iter_prefill_chunks(list(range(2342)))
+    assert [len(c) for c in chunks_2342] == [2342]
+
+    # Never exceeds 4,096 even if chunk_size is 3,584 (int(3584 * 1.25) = 4480 > 4096)
+    assert gen._iter_prefill_chunk_spans(4200, chunk_size=3584) == [(0, 3584), (3584, 4200)]
+
+    # Ultra-low headroom refuses coalescing safely
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 23 * GIB)  # < 1 GiB remaining under any wired cap
+    assert gen._iter_prefill_chunk_spans(2342, chunk_size=2048) == [(0, 2048), (2048, 2342)]
+
+    # Rollback switch MTPLX_PREFILL_TAIL_COALESCE=0 restores strict slicing
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 14 * GIB)
+    monkeypatch.setenv("MTPLX_PREFILL_TAIL_COALESCE", "0")
+    assert gen._iter_prefill_chunk_spans(2342, chunk_size=2048) == [(0, 2048), (2048, 2342)]
+
+
+# ---------------------------------------------------------------------------
+# 3. GPU parity tests (skipped on CPU; run by Coordinator on M5 Max GPU)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _gpu_available_for_parity(), reason="GPU parity test requires Metal GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32], ids=["bf16", "fp16", "fp32"])
+@pytest.mark.parametrize("rows", [40, 700, 2048, 2342, 4096])
+def test_gpu_parity_controller_fg_mix_nax_vs_model_controller(dtype, rows: int):
+    from mtplx.models.inkling import model as M
+    from mtplx.models.inkling.fast import prompt_loop as PL
+    from mtplx.models.inkling.fast import prompt_loop_nax as PLN
+
+    ok, why = PLN.available()
+    if not ok:
+        pytest.skip(f"prompt_loop_nax unavailable: {why}")
+
+    ks = mx.random.split(mx.random.key(rows * 7 + (0 if dtype == mx.bfloat16 else 1 if dtype == mx.float16 else 2)), 6)
+    down_dt = mx.bfloat16 if dtype == mx.float32 else dtype
+    weights = {
+        "c.down_weight": (mx.random.normal((64, 4608), key=ks[0]) * 0.02).astype(down_dt),
+        "c.forget_weight": (mx.random.normal((2304, 64), key=ks[1]) * 0.2).astype(dtype),
+        "c.gain_weight": (mx.random.normal((2304, 64), key=ks[2]) * 0.2).astype(dtype),
+    }
+    ctrl = M.Controller(weights, "c")
+    x = mx.random.normal((rows, 3, 2304), key=ks[3]) * 2.0
+    message = mx.random.normal((rows, 4, 2304), key=ks[4]) * 0.7
+
+    src_idx, msg_idx = 1, 2
+    want = ctrl(x[:, src_idx], message[:, msg_idx], 1e-6)
+    mixed = PL.controller_inputs(x, src_idx, message, msg_idx, 1e-6, down_dt)
+    (state,) = M.shared_linear(mixed, [ctrl.down], "controller_down")
+    got = PLN.controller_fg_mix_nax(state, ctrl.forget, ctrl.gain, x, src_idx, message, msg_idx, dtype)
+    mx.eval(want, got)
+
+    assert got.shape == want.shape and got.dtype == mx.float32
+    max_abs = float(mx.max(mx.abs(got - want)).item())
+    mean_abs = float(mx.mean(mx.abs(got - want)).item())
+    assert max_abs <= 1e-4, f"CONTROLLER_FG_MIX_NAX drift ({dtype}, rows={rows}): max_abs={max_abs}, mean_abs={mean_abs}"
+    assert mean_abs <= 1e-6, f"CONTROLLER_FG_MIX_NAX mean drift ({dtype}, rows={rows}): mean_abs={mean_abs}"
+
+
+def _synthetic_expert_block(mode: str, seed: int = 19):
+    from mtplx.models.inkling import model as M
+
+    fp4 = mode == "nvfp4"
+    experts = 16
+    keys = iter(mx.random.split(mx.random.key(seed), 16))
+    rnd = lambda shape, lo, hi: mx.random.randint(lo, hi, shape, key=next(keys)).astype(mx.uint8)
+    router = (mx.random.normal((128, 2304), key=next(keys)) * 0.02).astype(mx.bfloat16)
+    bias = mx.concatenate(
+        [mx.random.normal((experts,), key=next(keys)) * 0.01, mx.full((128 - experts,), -100.0)]
+    ).astype(mx.float32)
+    w = {"mlp.gate.weight": router, "mlp.gate.bias": bias}
+    for stem, (out, k) in (("w13", (2304, 2304)), ("w2", (2304, 1152))):
+        name = f"mlp.experts.{stem}_weight"
+        if fp4:
+            w[name] = rnd((experts, out, k // 2), 0, 256)
+            w[name + "_scale"] = (
+                rnd((experts, out, k // 16), 3, 9) * 8 + rnd((experts, out, k // 16), 0, 8)
+            ).astype(mx.uint8)
+            w[name + "_amax"] = mx.random.uniform(1, 10, (experts,), key=next(keys))
+            w[name + "_outer_scale_denominator"] = mx.array([2688.0])
+        else:
+            w[name] = rnd((experts, out, k), 0, 256)
+            w[name + "_scale"] = rnd((experts, out, k // 32), 118, 126)
+    cfg = {"num_experts_per_tok": 8, "route_scale": 8.0, "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0}
+    return M.Experts(w, cfg, mode)
+
+
+@pytest.mark.skipif(not _gpu_available_for_parity(), reason="GPU parity test requires Metal GPU")
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("stream_dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows", [64, 520, 2048, 2342])
+def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mode: str, stream_dtype, rows: int):
+    from mtplx.models.inkling import expert_fusion as EF
+    from mtplx.models.inkling import model as M
+    from mtplx.models.inkling.fast import prompt_experts as PE
+
+    if not PE.available()[0]:
+        pytest.skip("prompt_experts NAX unavailable on this GPU")
+
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x4")
+    monkeypatch.setenv(PE.FUSED_SWIGLU_ENV, "1")
+    block = _synthetic_expert_block(mode, seed=19 + rows)
+    x = (mx.random.normal((1, rows, 2304), key=mx.random.key(rows + 3)) * 1.5).astype(stream_dtype)
+    flat = x.reshape(-1, 2304)
+
+    want = block.stock(x).reshape(rows, 2304)
+    got_fused = EF.routed_sorted(block, flat, M.linear, fast=(mode == "mxfp8"))
+    monkeypatch.setenv(PE.FUSED_SWIGLU_ENV, "0")
+    got_unfused = EF.routed_sorted(block, flat, M.linear, fast=(mode == "mxfp8"))
+    mx.eval(want, got_fused, got_unfused)
+
+    # Fused SwiGLU epilogue must be BIT-IDENTICAL to unfused PRODUCT_WIDE + SWIGLU_ROUNDED!
+    assert bool(mx.array_equal(got_fused.view(mx.uint16), got_unfused.view(mx.uint16)).item()), (
+        f"Fused SwiGLU diverged from unfused PRODUCT_WIDE ({mode}, {stream_dtype}, rows={rows})"
+    )
+    if mode == "nvfp4":
+        # NVFP4 is strictly bit-identical to stock!
+        assert bool(mx.array_equal(got_fused.view(mx.uint16), want.view(mx.uint16)).item()), (
+            f"NVFP4 2x4 + fused SwiGLU diverged from stock ({stream_dtype}, rows={rows})"
+        )
+    else:
+        # MXFP8 fast sorted path is held to the Class-C relative L1 bound vs stock one-row panel
+        a32 = got_fused.astype(mx.float32)
+        b32 = want.astype(mx.float32)
+        finite = mx.isfinite(a32) & mx.isfinite(b32)
+        a32 = mx.where(finite, a32, 0.0)
+        b32 = mx.where(finite, b32, 0.0)
+        rel_l1 = float((mx.sum(mx.abs(a32 - b32)) / mx.maximum(mx.sum(mx.abs(b32)), 1e-6)).item())
+        assert rel_l1 < 4e-3, f"MXFP8 2x4 + fused SwiGLU drift vs stock ({stream_dtype}, rows={rows}): {rel_l1}"
