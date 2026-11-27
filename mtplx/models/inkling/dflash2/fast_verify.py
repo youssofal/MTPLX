@@ -55,6 +55,7 @@ from .. import launch_limits
 from .. import model as ref
 from ..cache import WindowCache
 from ..fast import attend as fast_attend
+from ..fast import attend_nax as fast_attend_nax
 from ..fast import attn_input as fast_attn_input
 from ..fast import engine_site
 from ..fast import experts as fast_experts
@@ -72,10 +73,11 @@ FAST_VERIFY_ENV = "MTPLX_INKLING_DFLASH2_FAST_VERIFY"
 NATIVE_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_NATIVE_REPLAY"
 LONG_GLOBAL_TILED_ENV = "MTPLX_INKLING_DFLASH2_LONG_GLOBAL_TILED"
 LONG_GLOBAL_TILED_FROM = fast_attend.ATTEND_C_FROM
+ATTEND_NAX_TILED_FROM = 0
 LONG_GLOBAL_CHUNK = fast_attend.CHUNK
 NAME = "inkling.dflash2_verify"
 _ATTRIBUTE = "_mtplx_inkling_dflash2_verify_site"
-_REPLAY_BUCKETS = (4, 8, 12, 16, 32)
+_REPLAY_BUCKETS = (4, 5, 6, 8, 10, 12, 16, 32)
 _WARM_TRIES = 10
 _OFF_VALUES = ("0", "off", "false", "no")
 _METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
@@ -94,8 +96,34 @@ def native_replay_enabled() -> bool:
 
 
 def long_global_tiled_enabled() -> bool:
-    """Whether Class C tiled matrix-unit global tree attention is enabled at bank >= 32K (default True)."""
-    return os.environ.get(LONG_GLOBAL_TILED_ENV, "1").strip().lower() not in _OFF_VALUES
+    """Whether tiled matrix-unit global tree attention (Metal 4.0 NAX across 0..200K+
+    on M5+ or Class C ``simdgroup_float8x8`` at bank >= 32K) is enabled (default True)."""
+    if os.environ.get(LONG_GLOBAL_TILED_ENV, "1").strip().lower() in _OFF_VALUES:
+        return False
+    return True
+
+
+def long_global_tiled_from() -> int:
+    """Minimum bank/context length from which tiled matrix-unit global tree attention runs
+    (``0`` when Metal 4.0 NAX attention is active across all contexts, else ``LONG_GLOBAL_TILED_FROM``)."""
+    return ATTEND_NAX_TILED_FROM if fast_attend_nax.available() else LONG_GLOBAL_TILED_FROM
+
+
+def _row_chunk(rows: int) -> int:
+    """Choose minimal-pass row chunk ``RCH <= 8`` for Stage A & Stage C.
+
+    All ``rows <= 8`` (including ``W = 5, 6, 7``) use ``RCH = rows`` (1 single weight-read pass,
+    ``FULL_CHUNK = True``), eliminating the 2x weight-read cliff at ``W = 5, 6, 7``.
+    For ``rows > 8``, picks the exact divisor achieving the minimal pass count ``ceil(rows / 8)``
+    (``10 -> 5``, ``12 -> 6``, ``14 -> 7``, ``16 -> 8``, ``24 -> 8``, ``32 -> 8``), else ``8``.
+    """
+    r = max(1, int(rows))
+    if r <= 8:
+        return r
+    passes = (r + 7) // 8
+    if r % passes == 0:
+        return r // passes
+    return 8
 
 
 def _gpu_ready(use_metal: bool) -> bool:
@@ -1346,16 +1374,9 @@ def tree_project_fast(
         affsum = False
     used_bytes = out_bytes + (asum_bytes if affsum else 0)
     stage = bool(rows * width * 2 + used_bytes <= 31 * 1024)
-    # Choose an exact divisor chunk <= 8 when possible so W % RCH == 0 (e.g. W=12 -> RCH=4)
-    # and the Metal compiler keeps acc[4][RCH] in registers instead of spilling to stack.
-    if rows <= 8:
-        chunk = rows if (rows <= 4 or rows == 8) else 4
-    elif rows % 8 == 0:
-        chunk = 8
-    elif rows % 4 == 0:
-        chunk = 4
-    else:
-        chunk = 8
+    # Single-pass RCH=rows for all rows <= 8 (including W=5, 6, 7), and exact minimal-pass
+    # divisors for rows > 8 (W=10 -> 5, W=12 -> 6, W=16 -> 8, W=32 -> 8) so FULL_CHUNK=True!
+    chunk = _row_chunk(rows)
 
     for threads in (512, 256):
         gate_rows_unit = max(32, threads // 4)
@@ -2463,7 +2484,7 @@ def tree_rel_attend_fast(
     vc: mx.array,
     kr: mx.array,
     vr: mx.array,
-    profiles: mx.array,
+    profiles: mx.array | None,
     sink: mx.array,
     tree: DraftTree,
     *,
@@ -2472,6 +2493,8 @@ def tree_rel_attend_fast(
     newest: int,
     window: int,
     gate_logits: mx.array | None = None,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
     anc_masks_mx: mx.array | None = None,
     depths_mx: mx.array | None = None,
     params_mx: mx.array | None = None,
@@ -2486,9 +2509,11 @@ def tree_rel_attend_fast(
         q: ``(1, W, QH, HD)``
         kc, vc: committed KV cache in-place ``(1, KH, CAP, HD)`` (sliding ring or global bank)
         kr, vr: tree KV rows ``(1, KH, W, HD)``
-        profiles: ``(1, W, QH, EXTENT)``
+        profiles: optional ``(1, W, QH, EXTENT)`` (may be ``None`` when ``rel`` & ``rel_basis`` are supplied)
         sink: ``(1, W, QH)``
         gate_logits: optional ``(1, W, QH * HD)`` for inline ``sigmoid(gate)`` fusion.
+        rel, rel_basis: optional ``(1, W, QH, RD)`` and ``(RD, EXTENT)`` (or ``(EXTENT, RD)``) for
+            on-the-fly relative bias inside Metal 4.0 NAX attention (skipping ``rel @ rel_basis``!).
         params_mx: optional prebuilt ``uint32[5]`` ``[ctx_len, valid_count, newest, window, n_splits]``
             input array so traced native replay graphs bake zero host scalars.
         n_splits_override: optional fixed split-K count (``1`` forces single-dispatch row-shared;
@@ -2499,7 +2524,6 @@ def tree_rel_attend_fast(
     rows = int(q.shape[1])
     qh, hd = int(q.shape[2]), int(q.shape[3])
     kh = int(kr.shape[1])
-    extent = int(profiles.shape[3])
     dtype = q.dtype
     group = qh // kh if kh > 0 else 0
     has_gate = gate_logits is not None
@@ -2527,6 +2551,53 @@ def tree_rel_attend_fast(
             if depths_mx is None
             else depths_mx
         )
+
+        # Metal 4.0 NAX unified multi-row / tree attention (W = 2..16, sliding + global, 0..200K+):
+        # 16x32x128 matmul2d over contiguous ring/bank segments with plain far-tile fast path
+        # and optional on-the-fly relative bias (rel + rel_basis, zero profile matmul!).
+        if fast_attend_nax.eligible(
+            q, kc, vc, kr, vr,
+            rel=rel, rel_basis=rel_basis, profiles=profiles,
+            min_rows=2, max_rows=16, max_slots=1,
+        ):
+            if n_splits_override is not None and int(n_splits_override) > 0:
+                nax_splits = int(n_splits_override)
+            elif is_window:
+                nax_splits = fast_attend_nax.window_n_splits(valid_count)
+            else:
+                nax_splits = fast_attend_nax.global_n_splits(ctx_len)
+            try:
+                return fast_attend_nax.attend_nax_single(
+                    q,
+                    kc,
+                    vc,
+                    kr,
+                    vr,
+                    sink,
+                    rel=rel,
+                    rel_basis=rel_basis,
+                    profiles=profiles,
+                    gate_logits=gate_logits,
+                    tree=True,
+                    global_visit=not is_window,
+                    apply_tau=False,
+                    ctx_len=ctx_len,
+                    valid_count=valid_count,
+                    newest=newest,
+                    window=window,
+                    anc_masks_mx=masks_a,
+                    depths_mx=depths_a,
+                    params_mx=params_mx,
+                    n_splits=nax_splits,
+                )
+            except launch_limits.GroupRefused:
+                refused_group = True
+
+        if profiles is None:
+            if rel is None or rel_basis is None:
+                raise ValueError("tree_rel_attend_fast requires profiles or (rel, rel_basis)")
+            profiles = fast_attend.profiles(rel, rel_basis)
+        extent = int(profiles.shape[3])
         gate_in = q.reshape(1, rows, qh * hd) if gate_logits is None else gate_logits
         scale_bits = _f32_bits(hd ** -0.5)
         rg, ng = _row_group_layout(rows)
@@ -2653,6 +2724,10 @@ def tree_rel_attend_fast(
 
     # Exact reference fallback (CPU or refused GPU pipeline):
     # Reconstruct chronological committed KV view -> tree_relative_bias -> SDPA -> optional gate.
+    if profiles is None:
+        if rel is None or rel_basis is None:
+            raise ValueError("tree_rel_attend_fast requires profiles or (rel, rel_basis)")
+        profiles = rel @ rel_basis.astype(rel.dtype)
     if is_window:
         cnt = min(int(valid_count), int(window) - 1) if int(window) > 1 else 0
         cap = int(kc.shape[2])
@@ -2918,14 +2993,7 @@ def tree_attn_output_fast(
             if not has_tail
             else (tail if tail.dtype == mx.float32 else tail.astype(mx.float32))
         )
-        if rows <= 8:
-            rch = rows if (rows <= 4 or rows == 8) else 4
-        elif rows % 8 == 0:
-            rch = 8
-        elif rows % 4 == 0:
-            rch = 4
-        else:
-            rch = 8
+        rch = _row_chunk(rows)
         try:
             partial, attn_taps = _tree_attn_output_kernel()(
                 inputs=[hg, out_weight, conv_weight, tail_in, x, h_idx_c],
@@ -3828,13 +3896,27 @@ def _run_verify_body(
             )
 
         # Stage B: Mask-free compiled Metal tree relative attention + sink + inline gate.
-        profs = (
-            fast_attend.profiles(rel_h, layer.rel_basis)
-            if metal_on
-            else (rel_h @ layer.rel_basis.astype(rel_h.dtype))
-        )
+        # On NAX GPUs (M5+) for W=2..16, attend_nax computes relative bias on the fly from
+        # rel_h + layer.rel_basis, eliminating all 48 profile matmuls per round!
         kv = state.cache[2 * visit]
         kc, vc = kv.keys, kv.values
+        use_nax_visit = (
+            metal_on
+            and fast_attend_nax.eligible(
+                q_h, kc, vc, k_rows, v_rows,
+                rel=rel_h, rel_basis=layer.rel_basis,
+                min_rows=2, max_rows=16, max_slots=1,
+            )
+        )
+        profs = (
+            None
+            if use_nax_visit
+            else (
+                fast_attend.profiles(rel_h, layer.rel_basis)
+                if metal_on
+                else (rel_h @ layer.rel_basis.astype(rel_h.dtype))
+            )
+        )
         if layer.sliding:
             valid_cnt = min(ctx_len, state.window)
             newest = (kv._idx - 1) % state.window if valid_cnt > 0 else 0
@@ -3862,6 +3944,8 @@ def _run_verify_body(
             newest=newest,
             window=win_sz,
             gate_logits=gate_lin,
+            rel=rel_h,
+            rel_basis=layer.rel_basis,
             anc_masks_mx=anc_masks_mx,
             depths_mx=depths_mx,
             params_mx=p_mx,
@@ -4040,18 +4124,33 @@ class FastTreeVerifier:
                 if (first_local is not None and valid_cnt_win > 0)
                 else 0
             )
-            n_splits_win = _window_n_splits(valid_cnt_win)
+            win_kv = state.cache[2 * first_local] if first_local is not None else None
             first_global = next((v for v, loc in enumerate(state.local) if not loc), None)
             glob_kv = state.cache[2 * first_global] if first_global is not None else None
-            use_long_global_tiled = (
-                glob_kv is not None
-                and glob_kv.keys is not None
-                and long_global_tiled_enabled()
-                and int(glob_kv.keys.shape[2]) >= LONG_GLOBAL_TILED_FROM
-                and glob_kv.keys.dtype in (mx.bfloat16, mx.float16)
-                and int(glob_kv.keys.shape[3]) == 128
+            sample_kv = glob_kv if (glob_kv is not None and glob_kv.keys is not None) else win_kv
+            use_nax_replay = (
+                metal_on
+                and 2 <= w_pad <= 16
+                and fast_attend_nax.available()
+                and sample_kv is not None
+                and sample_kv.keys is not None
+                and sample_kv.keys.dtype in (mx.bfloat16, mx.float16)
+                and int(sample_kv.keys.shape[3]) == 128
             )
-            n_splits_glob = 0 if use_long_global_tiled else _global_n_splits(ctx_len)
+            if use_nax_replay:
+                n_splits_win = fast_attend_nax.window_n_splits(valid_cnt_win)
+                n_splits_glob = fast_attend_nax.global_n_splits(ctx_len)
+            else:
+                n_splits_win = _window_n_splits(valid_cnt_win)
+                use_long_global_tiled = (
+                    glob_kv is not None
+                    and glob_kv.keys is not None
+                    and long_global_tiled_enabled()
+                    and int(glob_kv.keys.shape[2]) >= LONG_GLOBAL_TILED_FROM
+                    and glob_kv.keys.dtype in (mx.bfloat16, mx.float16)
+                    and int(glob_kv.keys.shape[3]) == 128
+                )
+                n_splits_glob = 0 if use_long_global_tiled else _global_n_splits(ctx_len)
             params_win = mx.array(
                 [ctx_len, valid_cnt_win, newest_win, state.window, n_splits_win], dtype=mx.uint32
             )
@@ -4070,7 +4169,11 @@ class FastTreeVerifier:
                 inputs.append(state_in[0])
             inputs.extend(state_in[3:])
             del state_in
-            geometry = (w_pad, n_splits_win, n_splits_glob, cap_ids, engine_site.identity(self.rt))
+            geometry = (
+                (w_pad, n_splits_win, n_splits_glob, cap_ids, engine_site.identity(self.rt), "nax")
+                if use_nax_replay
+                else (w_pad, n_splits_win, n_splits_glob, cap_ids, engine_site.identity(self.rt))
+            )
             non_rec_geoms = getattr(replay, "_mtplx_non_recordable_geometries", None)
             if non_rec_geoms is None:
                 non_rec_geoms = {}
@@ -4326,7 +4429,7 @@ def _warm_calibration_tokens(
 
 def warm(
     rt: Any,
-    widths: Sequence[int] = (4, 8, 12, 16),
+    widths: Sequence[int] = (4, 5, 6, 8, 10, 12, 16),
     *,
     length: int = 1100,
     seed: int = 20261121,
@@ -4464,6 +4567,7 @@ def fast_verify_long_global_metal_sources() -> dict[str, tuple[str, str]]:
 
 
 __all__ = [
+    "ATTEND_NAX_TILED_FROM",
     "FAST_VERIFY_ENV",
     "LONG_GLOBAL_CHUNK",
     "LONG_GLOBAL_TILED_ENV",
@@ -4478,6 +4582,7 @@ __all__ = [
     "fast_verify_long_global_metal_sources",
     "fast_verify_metal_sources_for_syntax_check",
     "long_global_tiled_enabled",
+    "long_global_tiled_from",
     "native_replay_enabled",
     "site",
     "tree_attn_output_fast",

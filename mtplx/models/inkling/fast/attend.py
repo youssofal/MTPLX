@@ -1213,10 +1213,60 @@ def attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newes
     this route does not serve, or bits that differ from MLX's on this Mac): call
     ``decline_reason`` at warm-up and run RC6's stage, counted, instead.
 
+    With ``MTPLX_INKLING_ATTEND_NAX=1`` (default on NAX GPUs, M5+), panels of ``W = 2..16``
+    rows across both sliding-window rings and global banks (all context lengths ``0..200K+``)
+    route through ``attend_nax.attend_nax_single`` (Metal 4.0 ``matmul2d`` with on-the-fly
+    relative bias); ``W = 1``, ``W > 16``, M1-M4, CPU, and explicit legacy flags keep the
+    existing ``attend_c`` / scalar routes untouched.
+
     With ``MTPLX_INKLING_ATTEND_C=1`` a global visit whose bank holds ``ATTEND_C_FROM`` rows or
     more takes ``attend_c`` (class C: matrix-unit products in a fixed order, bounded rounding
     against RC6; every width, so the one-token step and the verify rows share one law).
     """
+    rows = int(q.shape[1])
+    if (
+        2 <= rows <= 16
+        and plan is None
+        and not one_launch_window
+        and long is None
+        and grouped is None
+    ):
+        from . import attend_nax
+
+        if attend_nax.eligible(
+            q, keys, values, k_rows, v_rows,
+            rel=rel, rel_basis=rel_basis,
+            min_rows=2, max_rows=16, max_slots=1,
+        ):
+            if isinstance(count, mx.array):
+                # ReplaySite-safe: derive split band solely from static capacity, never count.item().
+                cap_n = int(keys.shape[2])
+                ns = attend_nax.window_n_splits(cap_n) if window else attend_nax.global_n_splits(cap_n)
+            else:
+                cnt_n = int(count)
+                ns = attend_nax.window_n_splits(cnt_n) if window else attend_nax.global_n_splits(cnt_n)
+            try:
+                return attend_nax.attend_nax_single(
+                    q,
+                    keys,
+                    values,
+                    k_rows,
+                    v_rows,
+                    sink,
+                    rel=rel,
+                    rel_basis=rel_basis,
+                    gate_logits=gate_logits,
+                    tree=False,
+                    global_visit=not window,
+                    apply_tau=False,
+                    window=WINDOW if window else 0,
+                    pos_mx=_u32(pos),
+                    count_mx=_u32(count),
+                    newest_mx=_u32(newest),
+                    n_splits=ns,
+                )
+            except launch_limits.GroupRefused:
+                pass
     if not window and attend_c_enabled() and q.dtype in (mx.bfloat16, mx.float16) and keys.shape[2] >= ATTEND_C_FROM:
         return attend_c(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newest, pos,
                         rel_basis, window=False)
