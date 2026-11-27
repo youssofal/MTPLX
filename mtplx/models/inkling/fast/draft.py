@@ -85,7 +85,8 @@ def propose(drafter, target, anchor, cache, count, *, position, seed, temperatur
     conditioned = linear(inputs.astype(mx.float32), weights[:, 2 * rank :]) + drafter.markov[
         "rnn_proj.bias"
     ].astype(mx.float32)
-    folded = drafter.fold(target.unembed)
+    packed_fold = drafter.fold_packed(target.unembed) if hasattr(drafter, "fold_packed") else None
+    folded = None if packed_fold is not None else drafter.fold(target.unembed)
     start = position if isinstance(position, mx.array) else mx.array(int(position), mx.uint32)
     start = start.astype(mx.uint32).reshape(())
     seed_words = seed if isinstance(seed, mx.array) else rnd._seed_words(seed)
@@ -101,7 +102,12 @@ def propose(drafter, target, anchor, cache, count, *, position, seed, temperatur
         gate = mx.sigmoid(gate.astype(mx.float32)).astype(dtype)
         state = gate * state + (1 - gate) * mx.tanh(candidate.astype(mx.float32)).astype(dtype)
         signal = mx.tanh(output.astype(mx.float32)).astype(dtype)
-        if precision == "f32":
+        if packed_fold is not None:
+            fq, fb = packed_fold
+            bias = fq.product(signal).astype(mx.float32 if precision == "f32" else dtype) + fb.astype(
+                mx.float32 if precision == "f32" else dtype
+            )
+        elif precision == "f32":
             ext = mx.concatenate([signal, mx.ones((1, 1), dtype)], axis=-1)[None]
             bias = vocabulary_logits(ext, folded, drafter.vocab)[0]
         else:
@@ -176,6 +182,44 @@ RC6_COST_MS_2K = (34.3, 46.2, 54.6, 63.0, 70.4, 77.7, 85.1, 92.5)
 CHANNELS = {200008: "reasoning", 200004: "text", 200049: "tool", 200057: "tool", 200024: "tool"}
 
 
+#: Reference context length (tokens) at which ``measure_round_costs`` / ``round_program.warm``
+#: measures the base round-cost table.
+REF_CONTEXT_TOKENS = 1100
+#: Additional fixed KV-scan cost per 1,000 tokens above ``REF_CONTEXT_TOKENS`` as a share of
+#: ``cost_ms[0]`` (8 global target visits + 1 global draft block read ~36 MB / 1K tokens once per
+#: panel, amortized across all ``k + 1`` verify rows; ~0.45% of a ~8 GB active 1-row step per 1K).
+KV_FIXED_RATIO_PER_1K = 0.0045
+#: Small per-proposal attention compute increment per 1,000 extra tokens as a share of ``cost_ms[0]``.
+KV_ROW_RATIO_PER_1K = 0.00015
+
+
+def context_adjusted_costs(
+    cost_ms,
+    context_tokens: int | None,
+    *,
+    ref_context_tokens: int = REF_CONTEXT_TOKENS,
+    kv_fixed_ratio_per_1k: float = KV_FIXED_RATIO_PER_1K,
+    kv_row_ratio_per_1k: float = KV_ROW_RATIO_PER_1K,
+) -> tuple[float, ...]:
+    """Deterministically scale ``cost_ms`` for long-context KV scans (32K–200K+).
+
+    Global attention reads O(context_tokens) of KV cache once per panel regardless of verify width,
+    raising the fixed round cost relative to the marginal per-proposal cost and smoothly favoring
+    deeper draft panels at long contexts. Depends only on ``cost_ms`` and ``context_tokens``
+    (zero wall-clock state), preserving seeded determinism.
+    """
+    base = tuple(float(c) for c in cost_ms)
+    if not base or context_tokens is None:
+        return base
+    extra_1k = max(0.0, (float(context_tokens) - float(ref_context_tokens)) / 1000.0)
+    if extra_1k <= 0.0 or base[0] <= 0.0:
+        return base
+    one_row = base[0]
+    fixed_add = one_row * kv_fixed_ratio_per_1k * extra_1k
+    row_add = one_row * kv_row_ratio_per_1k * extra_1k
+    return tuple(c + fixed_add + row_add * k for k, c in enumerate(base))
+
+
 @dataclass
 class DepthByYield:
     """Per-round proposal count from the yield recent rounds actually had, per text channel.
@@ -186,8 +230,9 @@ class DepthByYield:
     channel keeps one decayed acceptance rate ``a`` over every proposal it verified, and a
     round with k proposals is expected to yield 1 + a + ... + a^k tokens. The choice
     maximises expected tokens per ms; ties go to the shallower depth (fewer wasted rows).
-    The state starts from ``prior`` worth ``prior_weight`` proposals. Every input is a
-    function of the token history, so a seeded request makes the same choices every time.
+    When ``context_tokens`` is supplied, ``cost_ms`` is adjusted deterministically for the
+    amortized long-context global KV scan. Every input is a function of the token history,
+    so a seeded request makes the same choices every time.
     """
 
     cost_ms: tuple
@@ -199,6 +244,7 @@ class DepthByYield:
     channel_prior: dict = field(default_factory=lambda: {"reasoning": 0.64, "tool": 0.84, "text": 0.70})
     prior_weight: float = 6.0
     decay: float = 0.85
+    ref_context_tokens: int = REF_CONTEXT_TOKENS
     channel: str = "text"
     _hits: dict = field(default_factory=dict)
     _tries: dict = field(default_factory=dict)
@@ -221,16 +267,19 @@ class DepthByYield:
             total += chain
         return total
 
-    def choose(self, remaining=None):
+    def choose(self, remaining=None, context_tokens=None):
         """The proposal count for the next round."""
         a = self.rate()
-        limit = min(self.max_depth, len(self.cost_ms) - 1)
+        costs = context_adjusted_costs(
+            self.cost_ms, context_tokens, ref_context_tokens=self.ref_context_tokens
+        )
+        limit = min(self.max_depth, len(costs) - 1)
         if remaining is not None:
             limit = min(limit, max(0, int(remaining) - 1))
         low = min(self.min_depth, limit)
         best, best_rate = low, -1.0
         for k in range(low, limit + 1):
-            value = self.expected_tokens(k, a) / self.cost_ms[k]
+            value = self.expected_tokens(k, a) / costs[k]
             if value > best_rate * (1.0 + 1e-6):
                 best, best_rate = k, value
         self.choices.append(best)

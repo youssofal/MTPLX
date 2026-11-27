@@ -446,15 +446,24 @@ class DepthTableCheck:
     ROUNDS served rounds the controller chose, the mean ms a round at each proposal count; a
     count with at least MIN_ROUNDS rounds more than OFF_BY off its table entry is said once
     (logged, counted ``depth_table.off_by`` in the process and the request that saw it, kept for
-    /health), so a wrong table shows in the first session, not in a review of receipts."""
+    /health), and when >= 2 proposal counts have been observed and fit a plausible curve,
+    ``refined_table`` is updated for subsequent requests (never mutating an in-flight request's
+    cost table, so seeded determinism stays intact)."""
 
     ROUNDS = 300
     MIN_ROUNDS = 20
     OFF_BY = 0.25
+    REFINE_THRESHOLD = 0.10
 
     def __init__(self, table):
         self.table = tuple(table) if table else None
+        self.refined_table = None
+        self.recalibrations = 0
         self.ms, self.rounds, self.seen, self.verdict = {}, {}, 0, None
+
+    def effective_table(self):
+        """Cost table for newly started requests: refined live table when plausible, else load table."""
+        return self.refined_table if self.refined_table is not None else self.table
 
     def observe(self, proposals, seconds):
         if self.table is None or self.verdict is not None or not 0 <= proposals < len(self.table):
@@ -465,12 +474,36 @@ class DepthTableCheck:
         if self.seen >= self.ROUNDS:
             self.judge()
 
+    def _fit_refined(self, by_count):
+        if not self.table or len(by_count) < 2:
+            return None
+        points = [(k, row["served_ms"]) for k, row in sorted(by_count.items())]
+        fit = fit_round_points(points, len(self.table))
+        if 0 in by_count:
+            one_ms = _half_ms(by_count[0]["served_ms"])
+        else:
+            ratios = sorted(row["ratio"] for row in by_count.values())
+            median_ratio = ratios[len(ratios) // 2]
+            one_ms = _half_ms(self.table[0] * median_ratio)
+        cand = tuple(one_ms if k == 0 else _half_ms(fit["table"][k]) for k in range(len(self.table)))
+        if implausible(cand) is not None:
+            return None
+        max_shift = max(abs(a - b) / max(b, 1e-6) for a, b in zip(cand, self.table))
+        if max_shift < self.REFINE_THRESHOLD:
+            return None
+        return cand
+
     def judge(self):
         by_count = {k: {"served_ms": round(self.ms[k] / n, 2), "table_ms": self.table[k], "rounds": n,
                         "ratio": round(self.ms[k] / n / self.table[k], 3)}
                     for k, n in sorted(self.rounds.items()) if n >= self.MIN_ROUNDS and self.table[k] > 0}
         off = {k: row for k, row in by_count.items() if abs(row["ratio"] - 1) > self.OFF_BY}
-        self.verdict = {"rounds": self.seen, "by_count": by_count, "off": off}
+        refined = self._fit_refined(by_count)
+        if refined is not None:
+            self.refined_table = refined
+            self.recalibrations += 1
+            count("depth_table.refined")
+        self.verdict = {"rounds": self.seen, "by_count": by_count, "off": off, "refined_table": refined}
         if off:
             count("depth_table.off_by")
             print(f"[mtplx] inkling: served rounds are more than {int(self.OFF_BY * 100)}% off the depth "
@@ -478,7 +511,13 @@ class DepthTableCheck:
         return self.verdict
 
     def report(self):
-        return {"rounds": self.seen, "verdict": self.verdict, "table": self.table}
+        return {
+            "rounds": self.seen,
+            "verdict": self.verdict,
+            "table": self.table,
+            "refined_table": self.refined_table,
+            "recalibrations": self.recalibrations,
+        }
 
 
 def observe_fast_request(fn, rt, *args, **kwargs):

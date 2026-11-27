@@ -4,9 +4,17 @@ import os
 
 
 def default_draft_depth() -> int | None:
-    """An omitted depth uses the family default unless per-round choice was selected."""
+    """Default to principled cost-calibrated per-round draft depth (``None`` / ``auto``) unless
+    pinned via ``MTPLX_INKLING_DEPTH`` (``fixed``/``off`` -> family default 3, or explicit ``1..7``)."""
     from mtplx.backends.descriptors import INKLING_DESCRIPTOR
 
-    if os.environ.get("MTPLX_INKLING_DEPTH", "").strip().lower() == "auto":
+    raw = os.environ.get("MTPLX_INKLING_DEPTH", "").strip().lower()
+    if raw in ("", "auto"):
         return None
-    return INKLING_DESCRIPTOR.draft_semantics.default
+    if raw in ("fixed", "off", "default"):
+        return INKLING_DESCRIPTOR.draft_semantics.default
+    try:
+        value = int(raw)
+    except ValueError:
+        return INKLING_DESCRIPTOR.draft_semantics.default
+    return max(1, min(7, value))

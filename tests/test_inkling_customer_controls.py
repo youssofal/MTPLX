@@ -97,11 +97,15 @@ class InklingCustomerControls(TestCase):
         self.assertEqual((stats.repetition_stop_raw_tokens, stats.repetition_stop_trimmed_tokens,
                           stats.repetition_stop_block_tokens, stats.repetition_stop_repeats), (10, 9, 1, 9))
 
-    def test_unset_draft_depth_runs_the_same_rounds_as_explicit_three(self):
+    def test_unset_draft_depth_uses_auto_and_fixed_pins_three(self):
         with patch.dict(os.environ, {"MTPLX_INKLING_DEPTH": ""}):
+            auto = self.decode(depth=None, limit=8)
+        with patch.dict(os.environ, {"MTPLX_INKLING_DEPTH": "fixed"}):
             default = self.decode(depth=None, limit=8)
             fixed = self.decode(depth=3, limit=8)
             two = self.decode(depth=2, limit=8)
+        self.assertEqual(auto.stats.speculative_depth, 0)
+        self.assertIsNotNone(auto.stats.inkling_draft_sampling["depth_choices"])
         self.assertEqual(default.stats.speculative_depth, 3)
         self.assertIsNone(default.stats.inkling_draft_sampling["depth_choices"])
         self.assertEqual((default.tokens, default.stats.drafted_tokens), (fixed.tokens, fixed.stats.drafted_tokens))

@@ -223,11 +223,22 @@ def generate(
     program_decline = "client_controls" if controls is not None and not inline_floor else None
     device_rounds = device_fallback_rounds = host_rounds = 0
     # With per-round depth selected, the proposal count is chosen before its draws from
-    # the yield of earlier rounds and this Mac's round costs (timed at load; RC6's table when
-    # the fast path is off), so every round stays exact.
-    depth_control = (fast_draft.DepthByYield(cost_ms=getattr(rt, "round_cost_ms", None) or fast_draft.RC6_COST_MS_2K,
-                                             max_depth=rt.drafter.width - 1)
-                     if depth is None else None)
+    # the yield of earlier rounds, context length, and this Mac's round costs (refined between
+    # requests by DepthTableCheck, or timed at load; RC6's table when the fast path is off),
+    # frozen for the lifetime of this request so every seeded round stays deterministic.
+    table_check = getattr(rt, "depth_table_check", None)
+    effective_costs = (
+        (table_check.effective_table() if table_check is not None and hasattr(table_check, "effective_table") else None)
+        or getattr(rt, "round_cost_ms", None)
+        or fast_draft.RC6_COST_MS_2K
+    )
+    depth_control = (
+        fast_draft.DepthByYield(cost_ms=effective_costs, max_depth=rt.drafter.width - 1)
+        if depth is None
+        else None
+    )
+    if depth_control is not None:
+        depth_control.follow(prompt_ids)
     stop = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
@@ -407,6 +418,8 @@ def generate(
         tokens.append(device_draw(row, len(prompt_ids)) if use_device else draw(row, tokens))
         if guard is not None:
             guard.observe(tokens)
+        if depth_control is not None:
+            depth_control.follow(tokens)
         if first_token_logprobs_top_k is not None:
             first_logprobs = first_token_logprobs(
                 row, token_id=tokens[0], top_k=first_token_logprobs_top_k
@@ -431,7 +444,11 @@ def generate(
         steer_active = guard is not None and guard.steering_active
         use_device = device_ok and not steer_active
         copied = None if steer_active else copy.propose(tokens, remaining, constraint)
-        selected_depth = depth_control.choose(remaining) if depth_control is not None else depth
+        selected_depth = (
+            depth_control.choose(remaining, context_tokens=len(prompt_ids) + len(tokens))
+            if depth_control is not None
+            else depth
+        )
         if copied is None and selected_depth == 0:
             result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
                                    return_hidden=capture_final_state)
@@ -681,6 +698,8 @@ def generate(
         repetition.stream(tokens, flush=True)
         if guard is not None:
             guard.observe(tokens)
+        if depth_control is not None:
+            depth_control.follow(tokens)
     control_stats = repetition.stats() if repetition is not None else {}
     repeated = bool(control_stats)
     if constraint is not None and constraint.stopped and tokens and tokens[-1] not in stop:
