@@ -146,6 +146,21 @@ struct StepTime {
   uint64_t wall_ns = 0;
 };
 
+// Direct C++ round-step result: avoids Python NumPy/buffer-protocol overhead on packet
+// and commit-count extraction after a single-CB native round replay.
+struct RoundStepResult {
+  std::string reason;
+  std::vector<mx::array> outputs;
+  bool has_packet = false;
+  int32_t accepted = 0;
+  int32_t status = 0;
+  std::vector<int32_t> tokens;
+  std::vector<float> probs;
+  bool has_commit = false;
+  uint32_t kept = 0;
+  uint32_t emitted = 0;
+};
+
 class Engine;
 
 class Program : public std::enable_shared_from_this<Program> {
@@ -307,6 +322,17 @@ class Engine {
       std::vector<mx::array>* outputs,
       const RunOptions& options);
 
+  // Single C++ crossing for a round replay: executes `program` and directly decodes
+  // the int32 decision packet and optional uint32 [kept, emitted] pair from unified
+  // memory before returning to Python.
+  RoundStepResult step_round(
+      Program& program,
+      const std::vector<const mx::array*>& inputs,
+      const RunOptions& options,
+      int packet_output,
+      int rows,
+      int commit_output = -1);
+
   // The same replay in two calls, so the caller can work while the GPU does.
   // `submit` returns once the launches are committed: "" (in flight), or a
   // reason exactly as `run` gives one.  `collect` waits at most `timeout_ns`:
@@ -397,6 +423,9 @@ class Engine {
   // to about 2 N microseconds of one core per replay.
   void set_spin_lead_us(uint64_t us) {
     spin_lead_ns_ = us * 1'000ull;
+  }
+  uint64_t spin_lead_us() const {
+    return spin_lead_ns_ / 1'000ull;
   }
   // True while the GPU still holds an abandoned replay (asks the command
   // buffer each time, so it turns false by itself).
@@ -543,6 +572,10 @@ class Engine {
   uint64_t grown_now_bytes_ = 0;
   std::unordered_map<std::string, uint64_t> refusals_;
   std::string last_short_detail_;
+  // Pre-allocated per-engine scratch avoiding heap allocations on hot replays.
+  std::vector<const void*> seen_scratch_;
+  std::vector<int> first_on_scratch_;
+  std::vector<int> fresh_of_scratch_;
 };
 
 // Dtype names as Python spells them.

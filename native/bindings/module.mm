@@ -18,6 +18,7 @@
 #include <stdexcept>
 
 #include "mlx/memory.h"
+#include "mlx/ops.h"
 #include "mlx/transforms.h"
 
 namespace nb = nanobind;
@@ -483,6 +484,9 @@ NB_MODULE(_engine, m) {
   m.attr("SUPPORTS_INDIRECT_DISPATCH") = true;
   // An output buffer given bytes in the program spec starts every run with them.
   m.attr("SUPPORTS_OUTPUT_SEEDS") = true;
+  m.attr("SUPPORTS_COMMIT_KV_PAIR") = true;
+  m.attr("SUPPORTS_LAUNCH_ATOMIC") = true;
+  m.attr("SUPPORTS_STEP_ROUND") = true;
   m.attr("__version__") = MTPLX_ENGINE_VERSION;
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;
@@ -531,6 +535,224 @@ NB_MODULE(_engine, m) {
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
+  m.def(
+      "commit_kv_pair",
+      [](const mx::array& keys,
+         const mx::array& values,
+         const mx::array& new_k,
+         const mx::array& new_v,
+         const mx::array& base_idx,
+         const mx::array& kept,
+         const mx::array& max_keep,
+         bool is_ring) {
+        auto pair = commit_kv_pair(keys, values, new_k, new_v, base_idx, kept, max_keep, is_ring);
+        return nb::make_tuple(nb::cast(std::move(pair.first)), nb::cast(std::move(pair.second)));
+      },
+      "keys"_a,
+      "values"_a,
+      "new_k"_a,
+      "new_v"_a,
+      "base_idx"_a,
+      "kept"_a,
+      "max_keep"_a,
+      "is_ring"_a);
+  m.def(
+      "launch_atomic",
+      [](const std::string& kernel_name,
+         const std::string& source,
+         nb::list inputs,
+         nb::list output_shapes,
+         nb::list output_dtypes,
+         nb::list scratch_bytes,
+         uint32_t counter_uints,
+         nb::tuple grid_t,
+         nb::tuple group_t,
+         bool dispatch_threads,
+         bool pass_meta) {
+        std::vector<mx::array> in_vec;
+        in_vec.reserve(nb::len(inputs));
+        for (nb::handle item : inputs) {
+          in_vec.push_back(*as_array(item));
+        }
+        std::vector<mx::Shape> shapes;
+        shapes.reserve(nb::len(output_shapes));
+        for (nb::handle sh : output_shapes) {
+          mx::Shape s;
+          for (nb::handle d : nb::cast<nb::tuple>(sh)) {
+            s.push_back(nb::cast<int32_t>(d));
+          }
+          shapes.push_back(std::move(s));
+        }
+        std::vector<mx::Dtype> dtypes;
+        dtypes.reserve(nb::len(output_dtypes));
+        for (nb::handle dt : output_dtypes) {
+          mx::Dtype parsed = mx::float32;
+          std::string name;
+          if (nb::isinstance<nb::str>(dt)) {
+            name = nb::cast<std::string>(dt);
+          } else {
+            name = nb::cast<std::string>(nb::str(dt));
+            const size_t dot = name.rfind('.');
+            if (dot != std::string::npos) {
+              name = name.substr(dot + 1);
+            }
+          }
+          if (!dtype_from_name(name, &parsed)) {
+            throw nb::value_error(("launch_atomic: unknown dtype " + name).c_str());
+          }
+          dtypes.push_back(parsed);
+        }
+        std::vector<uint64_t> scratch;
+        scratch.reserve(nb::len(scratch_bytes));
+        for (nb::handle sb : scratch_bytes) {
+          scratch.push_back(nb::cast<uint64_t>(sb));
+        }
+        if (nb::len(grid_t) != 3 || nb::len(group_t) != 3) {
+          throw nb::value_error("launch_atomic: grid and group must be 3-tuples");
+        }
+        uint64_t grid[3] = {
+            nb::cast<uint64_t>(grid_t[0]),
+            nb::cast<uint64_t>(grid_t[1]),
+            nb::cast<uint64_t>(grid_t[2]),
+        };
+        uint64_t group[3] = {
+            nb::cast<uint64_t>(group_t[0]),
+            nb::cast<uint64_t>(group_t[1]),
+            nb::cast<uint64_t>(group_t[2]),
+        };
+        auto outs = launch_atomic(
+            kernel_name, source, in_vec, shapes, dtypes, scratch, counter_uints, grid, group,
+            dispatch_threads, pass_meta);
+        nb::list result;
+        for (mx::array& out : outs) {
+          result.append(nb::cast(std::move(out)));
+        }
+        return result;
+      },
+      "kernel_name"_a,
+      "source"_a,
+      "inputs"_a,
+      "output_shapes"_a,
+      "output_dtypes"_a,
+      "scratch_bytes"_a,
+      "counter_uints"_a,
+      "grid"_a,
+      "group"_a,
+      "dispatch_threads"_a = false,
+      "pass_meta"_a = false);
+  // Zero-NumPy unified-memory packet decoder: works on both CPU and Metal buffers.
+  m.def(
+      "read_packet_fast",
+      [](nb::handle packet_h, int rows) {
+        if (rows < 1) {
+          throw nb::value_error("read_packet_fast: rows must be >= 1");
+        }
+        mx::array arr = *as_array(packet_h);
+        if (arr.dtype().val() != mx::int32.val()) {
+          throw nb::value_error("read_packet_fast: packet must be int32");
+        }
+        if (!arr.is_available()) {
+          nb::gil_scoped_release release;
+          mx::eval(arr);
+        }
+        if (!arr.flags().row_contiguous) {
+          arr = mx::contiguous(arr);
+          nb::gil_scoped_release release;
+          mx::eval(arr);
+        }
+        const size_t need = (size_t)(2 + rows + (rows - 1));
+        if (arr.data_size() < need) {
+          throw nb::value_error("read_packet_fast: packet shorter than expected");
+        }
+        const auto* raw = static_cast<const uint8_t*>(
+                              mx::allocator::Buffer(const_cast<void*>(arr.buffer().ptr())).raw_ptr()) +
+            arr.offset();
+        const auto* vals = reinterpret_cast<const int32_t*>(raw);
+        const int32_t n = vals[0];
+        const int32_t status = vals[1];
+        const int32_t tok_count = std::min<int32_t>(std::max<int32_t>(n + 1, 0), rows);
+        nb::list tokens;
+        for (int32_t i = 0; i < tok_count; ++i) {
+          tokens.append(vals[2 + i]);
+        }
+        nb::list probs;
+        const int32_t k = rows - 1;
+        for (int32_t i = 0; i < k; ++i) {
+          float p = 0.0f;
+          std::memcpy(&p, vals + 2 + rows + i, sizeof(float));
+          probs.append((double)p);
+        }
+        return nb::make_tuple(n, status, tokens, probs);
+      },
+      "packet"_a,
+      "rows"_a);
+  m.def(
+      "read_u32_pair",
+      [](nb::handle arr_h) {
+        mx::array arr = *as_array(arr_h);
+        if (arr.dtype().val() != mx::uint32.val() && arr.dtype().val() != mx::int32.val()) {
+          throw nb::value_error("read_u32_pair: expected uint32 or int32 array");
+        }
+        if (!arr.is_available()) {
+          nb::gil_scoped_release release;
+          mx::eval(arr);
+        }
+        if (!arr.flags().row_contiguous) {
+          arr = mx::contiguous(arr);
+          nb::gil_scoped_release release;
+          mx::eval(arr);
+        }
+        if (arr.data_size() < 2) {
+          throw nb::value_error("read_u32_pair: array shorter than 2 elements");
+        }
+        const auto* raw = static_cast<const uint8_t*>(
+                              mx::allocator::Buffer(const_cast<void*>(arr.buffer().ptr())).raw_ptr()) +
+            arr.offset();
+        uint32_t pair[2] = {0, 0};
+        std::memcpy(pair, raw, sizeof(pair));
+        return nb::make_tuple(pair[0], pair[1]);
+      },
+      "array"_a);
+  // In-place update of a sole-owned evaluated 32-bit scalar/vector buffer (avoids
+  // allocating fresh mx.array + mx.eval for round metadata between native replays).
+  m.def(
+      "write_scalar_inplace",
+      [](nb::handle target_h, nb::sequence values) {
+        const mx::array* arr = as_array(target_h);
+        if (arr->status() != mx::array::Status::available || !arr->is_donatable() ||
+            !arr->flags().row_contiguous || arr->buffer().ptr() == nullptr) {
+          return false;
+        }
+        const bool is_u32 = arr->dtype().val() == mx::uint32.val();
+        const bool is_i32 = arr->dtype().val() == mx::int32.val();
+        if (!is_u32 && !is_i32) {
+          return false;
+        }
+        const size_t n = nb::len(values);
+        if (n != arr->data_size()) {
+          return false;
+        }
+        if (!wait_for_mlx(0)) {
+          return false;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(
+            mx::allocator::Buffer(const_cast<void*>(arr->buffer().ptr())).raw_ptr()) +
+            arr->offset();
+        if (is_u32) {
+          auto* out = reinterpret_cast<uint32_t*>(dst);
+          for (size_t i = 0; i < n; ++i) {
+            out[i] = nb::cast<uint32_t>(values[i]);
+          }
+        } else {
+          auto* out = reinterpret_cast<int32_t*>(dst);
+          for (size_t i = 0; i < n; ++i) {
+            out[i] = nb::cast<int32_t>(values[i]);
+          }
+        }
+        return true;
+      },
+      "target"_a,
+      "values"_a);
   // Makes `target` (an existing array object) be `source`, in place.
   m.def(
       "overwrite_descriptor",
@@ -993,9 +1215,82 @@ NB_MODULE(_engine, m) {
           },
           "timeout_ms"_a)
       .def(
+          "step_round",
+          [](PyEngine& self,
+             PyProgram& program,
+             nb::list inputs,
+             int packet_output,
+             int rows,
+             int commit_output,
+             int split,
+             int extra_refs,
+             int dispatch,
+             int barriers,
+             int min_run,
+             bool encode_early) {
+            nb::tuple kept = nb::tuple(inputs);
+            std::vector<const mx::array*> arrays;
+            arrays.reserve(nb::len(kept));
+            for (nb::handle item : kept) {
+              arrays.push_back(as_array(item));
+            }
+            if (arrays.size() == program.program->inputs.size() &&
+                python_holders_exceed(program, kept, 2 + extra_refs)) {
+              self.engine->count_refusal("state_shared");
+              return nb::make_tuple(std::string("state_shared"), nb::list(), nb::none(), nb::none());
+            }
+            RunOptions options;
+            options.dispatch = dispatch;
+            options.barriers = barriers;
+            options.min_run = min_run;
+            options.split = split;
+            options.encode_early = encode_early;
+            RoundStepResult step;
+            {
+              nb::gil_scoped_release release;
+              step = self.engine->step_round(
+                  *program.program, arrays, options, packet_output, rows, commit_output);
+            }
+            nb::list result;
+            nb::object pkt_obj = nb::none();
+            nb::object com_obj = nb::none();
+            if (step.reason.empty()) {
+              for (mx::array& out : step.outputs) {
+                result.append(nb::cast(std::move(out)));
+              }
+              if (step.has_packet) {
+                nb::list toks;
+                for (int32_t tok : step.tokens) {
+                  toks.append(tok);
+                }
+                nb::list probs;
+                for (float p : step.probs) {
+                  probs.append((double)p);
+                }
+                pkt_obj = nb::make_tuple(step.accepted, step.status, toks, probs);
+              }
+              if (step.has_commit) {
+                com_obj = nb::make_tuple(step.kept, step.emitted);
+              }
+            }
+            return nb::make_tuple(step.reason, result, pkt_obj, com_obj);
+          },
+          "program"_a,
+          "inputs"_a,
+          "packet_output"_a = 0,
+          "rows"_a = 1,
+          "commit_output"_a = -1,
+          "split"_a = 0,
+          "extra_refs"_a = 1,
+          "dispatch"_a = 0,
+          "barriers"_a = 0,
+          "min_run"_a = 4,
+          "encode_early"_a = false)
+      .def(
           "set_spin_lead_us",
           [](PyEngine& self, uint64_t us) { self.engine->set_spin_lead_us(us); },
           "us"_a)
+      .def("spin_lead_us", [](PyEngine& self) { return self.engine->spin_lead_us(); })
       .def("give_up", [](PyEngine& self) {
         nb::gil_scoped_release release;
         self.engine->give_up();

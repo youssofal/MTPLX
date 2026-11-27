@@ -1,9 +1,11 @@
 #include "history_rows.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include "mlx/allocator.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/ops.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -48,6 +50,120 @@ constexpr auto kSource = R"(
         }
     })";
 
+constexpr auto kCommitKvName = "custom_kernel_mtplx_commit_kv_pair";
+constexpr auto kCommitKvSource = R"(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void custom_kernel_mtplx_commit_kv_pair(
+        device const ushort* in_k [[buffer(0)]],
+        device const ushort* in_v [[buffer(1)]],
+        device const ushort* patch_k [[buffer(2)]],
+        device const ushort* patch_v [[buffer(3)]],
+        device const uint* base_idx [[buffer(4)]],
+        device const uint* kept_buf [[buffer(5)]],
+        device const uint* max_keep_buf [[buffer(6)]],
+        device ushort* out_k [[buffer(7)]],
+        device ushort* out_v [[buffer(8)]],
+        constant uint4& shape [[buffer(9)]],
+        constant uint2& ctrl [[buffer(10)]],
+        constant ulong* pk_stride [[buffer(11)]],
+        constant ulong* pv_stride [[buffer(12)]],
+        constant ulong* ik_stride [[buffer(13)]],
+        constant ulong* iv_stride [[buffer(14)]],
+        uint3 index [[thread_position_in_grid]]) {
+        const uint head = index.z % shape.x;
+        const uint batch = index.z / shape.x;
+        const uint feature = index.x * 4u;
+        const ulong bank_base = ulong(index.z) * shape.y * shape.w + feature;
+        const uint is_ring = ctrl.y & 1u;
+        const uint aligned_k = (ctrl.y >> 1u) & 1u;
+        const uint aligned_v = (ctrl.y >> 2u) & 1u;
+        const int signed_kept = int(kept_buf[0]);
+        const int signed_max = int(max_keep_buf[0]);
+        const uint raw_kept = signed_kept > 0 ? uint(signed_kept) : 0u;
+        const uint raw_max = signed_max > 0 ? uint(signed_max) : 0u;
+        const uint eff_keep = min(min(raw_kept, raw_max), shape.z);
+        const int signed_base = int(base_idx[0]);
+        const uint base = base_idx[0];
+        const bool valid_global = is_ring != 0u ||
+            (signed_base >= 0 && ulong(base) + ulong(eff_keep) <= ulong(shape.y));
+        if (index.y < eff_keep && valid_global) {
+            const uint dst_row = is_ring != 0u
+                ? ((base + 1u + index.y) % shape.y)
+                : (base + index.y);
+            const ulong src_k = batch * pk_stride[0] + head * pk_stride[1] +
+                                index.y * pk_stride[2] + feature * pk_stride[3];
+            const ulong src_v = batch * pv_stride[0] + head * pv_stride[1] +
+                                index.y * pv_stride[2] + feature * pv_stride[3];
+            const ushort4 kv_k(
+                patch_k[src_k],
+                patch_k[src_k + pk_stride[3]],
+                patch_k[src_k + 2u * pk_stride[3]],
+                patch_k[src_k + 3u * pk_stride[3]]);
+            const ushort4 kv_v(
+                patch_v[src_v],
+                patch_v[src_v + pv_stride[3]],
+                patch_v[src_v + 2u * pv_stride[3]],
+                patch_v[src_v + 3u * pv_stride[3]]);
+            const ulong dst = bank_base + ulong(dst_row) * shape.w;
+            *reinterpret_cast<device ushort4*>(out_k + dst) = kv_k;
+            *reinterpret_cast<device ushort4*>(out_v + dst) = kv_v;
+        }
+        // Sole-owned donated buffers skip all unchanged rows with an identical grid.
+        if (in_k == out_k && in_v == out_v) return;
+        const uint workers = ctrl.x;
+        const uint ring_first = is_ring != 0u ? ((base + 1u) % shape.y) : 0u;
+        for (ulong row = index.y; row < shape.y; row += workers) {
+            bool written = false;
+            if (eff_keep > 0u && valid_global) {
+                if (is_ring != 0u) {
+                    const uint dist = (uint(row) + shape.y - ring_first) % shape.y;
+                    written = dist < eff_keep;
+                } else {
+                    written = row >= ulong(base) && row < ulong(base) + ulong(eff_keep);
+                }
+            }
+            if (written) continue;
+            if (in_k != out_k) {
+                const ulong sk = batch * ik_stride[0] + head * ik_stride[1] +
+                                 row * ik_stride[2] + feature * ik_stride[3];
+                const ushort4 old_k = aligned_k
+                    ? *reinterpret_cast<const device ushort4*>(in_k + sk)
+                    : ushort4(in_k[sk], in_k[sk + ik_stride[3]],
+                              in_k[sk + 2u * ik_stride[3]], in_k[sk + 3u * ik_stride[3]]);
+                *reinterpret_cast<device ushort4*>(out_k + bank_base + row * shape.w) = old_k;
+            }
+            if (in_v != out_v) {
+                const ulong sv = batch * iv_stride[0] + head * iv_stride[1] +
+                                 row * iv_stride[2] + feature * iv_stride[3];
+                const ushort4 old_v = aligned_v
+                    ? *reinterpret_cast<const device ushort4*>(in_v + sv)
+                    : ushort4(in_v[sv], in_v[sv + iv_stride[3]],
+                              in_v[sv + 2u * iv_stride[3]], in_v[sv + 3u * iv_stride[3]]);
+                *reinterpret_cast<device ushort4*>(out_v + bank_base + row * shape.w) = old_v;
+            }
+        }
+    })";
+
+inline const uint8_t* raw_bytes(const mx::array& a) {
+  return static_cast<const uint8_t*>(
+             mx::allocator::Buffer(const_cast<void*>(a.buffer().ptr())).raw_ptr()) +
+      a.offset();
+}
+
+inline uint8_t* raw_bytes_mut(mx::array& a) {
+  return static_cast<uint8_t*>(
+             mx::allocator::Buffer(const_cast<void*>(a.buffer().ptr())).raw_ptr()) +
+      a.offset();
+}
+
+inline uint32_t read_u32_scalar_cpu(const mx::array& a) {
+  const uint8_t* ptr = raw_bytes(a);
+  uint32_t bits = 0;
+  std::memcpy(&bits, ptr, sizeof(uint32_t));
+  return bits;
+}
+
 class WriteHistoryRows final : public mx::UnaryPrimitive {
  public:
   using UnaryPrimitive::UnaryPrimitive;
@@ -89,6 +205,293 @@ class WriteHistoryRows final : public mx::UnaryPrimitive {
     encoder.dispatch_threads(grid, MTL::Size(std::min(grid.width, kernel->maxTotalThreadsPerThreadgroup()), 1, 1));
   }
 };
+
+class CommitKvPair final : public mx::Primitive {
+ public:
+  CommitKvPair(mx::Stream stream, bool is_ring) : mx::Primitive(stream), is_ring_(is_ring) {}
+  const char* name() const override { return kCommitKvName; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const CommitKvPair*>(&other);
+    return rhs != nullptr && rhs->is_ring_ == is_ring_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+  void eval_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    const auto& in_k = inputs[0];
+    const auto& in_v = inputs[1];
+    const auto& new_k = inputs[2];
+    const auto& new_v = inputs[3];
+    auto& out_k = outputs[0];
+    auto& out_v = outputs[1];
+
+    const uint32_t B = uint32_t(in_k.shape(0));
+    const uint32_t H = uint32_t(in_k.shape(1));
+    const uint32_t S = uint32_t(in_k.shape(2));
+    const uint32_t R = uint32_t(new_k.shape(2));
+    const uint32_t D = uint32_t(in_k.shape(3));
+
+    auto prepare = [&](const mx::array& src, mx::array& dst) {
+      if (src.flags().row_contiguous && src.is_donatable()) {
+        dst.copy_shared_buffer(src);
+        return;
+      }
+      dst.set_data(mx::allocator::malloc(dst.nbytes()));
+      const auto* sptr = reinterpret_cast<const uint16_t*>(raw_bytes(src));
+      auto* dptr = reinterpret_cast<uint16_t*>(raw_bytes_mut(dst));
+      if (src.flags().row_contiguous) {
+        std::memcpy(dptr, sptr, dst.nbytes());
+        return;
+      }
+      const auto& st = src.strides();
+      for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < H; ++h) {
+          for (uint32_t r = 0; r < S; ++r) {
+            const size_t dst_row = ((size_t(b) * H + h) * S + r) * D;
+            const int64_t src_row = b * st[0] + h * st[1] + r * st[2];
+            for (uint32_t d = 0; d < D; ++d) {
+              dptr[dst_row + d] = sptr[src_row + d * st[3]];
+            }
+          }
+        }
+      }
+    };
+
+    prepare(in_k, out_k);
+    prepare(in_v, out_v);
+
+    const uint32_t base_bits = read_u32_scalar_cpu(inputs[4]);
+    const int32_t kept_signed = static_cast<int32_t>(read_u32_scalar_cpu(inputs[5]));
+    const int32_t max_signed = static_cast<int32_t>(read_u32_scalar_cpu(inputs[6]));
+    const uint32_t raw_kept = kept_signed > 0 ? uint32_t(kept_signed) : 0u;
+    const uint32_t raw_max = max_signed > 0 ? uint32_t(max_signed) : 0u;
+    const uint32_t eff_keep = std::min({raw_kept, raw_max, R});
+    const bool valid_global = is_ring_ ||
+        (static_cast<int32_t>(base_bits) >= 0 && uint64_t(base_bits) + eff_keep <= uint64_t(S));
+    if (eff_keep == 0u || !valid_global) {
+      return;
+    }
+
+    auto patch_one = [&](const mx::array& patch, mx::array& dst) {
+      const auto* pptr = reinterpret_cast<const uint16_t*>(raw_bytes(patch));
+      auto* dptr = reinterpret_cast<uint16_t*>(raw_bytes_mut(dst));
+      const auto& pst = patch.strides();
+      for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t h = 0; h < H; ++h) {
+          for (uint32_t r = 0; r < eff_keep; ++r) {
+            const uint32_t dst_row_idx = is_ring_ ? ((base_bits + 1u + r) % S) : (base_bits + r);
+            const size_t dst_off = ((size_t(b) * H + h) * S + dst_row_idx) * D;
+            const int64_t src_off = b * pst[0] + h * pst[1] + r * pst[2];
+            if (pst[3] == 1) {
+              std::memcpy(dptr + dst_off, pptr + src_off, size_t(D) * sizeof(uint16_t));
+            } else {
+              for (uint32_t d = 0; d < D; ++d) {
+                dptr[dst_off + d] = pptr[src_off + d * pst[3]];
+              }
+            }
+          }
+        }
+      }
+    };
+
+    patch_one(new_k, out_k);
+    patch_one(new_v, out_v);
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    const auto& in_k = inputs[0];
+    const auto& in_v = inputs[1];
+    const auto& new_k = inputs[2];
+    const auto& new_v = inputs[3];
+    auto& out_k = outputs[0];
+    auto& out_v = outputs[1];
+
+    const uint32_t aligned_k = (in_k.flags().row_contiguous && in_k.offset() % 8 == 0) ? 1u : 0u;
+    const uint32_t aligned_v = (in_v.flags().row_contiguous && in_v.offset() % 8 == 0) ? 1u : 0u;
+    if (aligned_k && in_k.is_donatable()) {
+      out_k.copy_shared_buffer(in_k);
+    } else {
+      out_k.set_data(mx::allocator::malloc(out_k.nbytes()));
+    }
+    if (aligned_v && in_v.is_donatable()) {
+      out_v.copy_shared_buffer(in_v);
+    } else {
+      out_v.set_data(mx::allocator::malloc(out_v.nbytes()));
+    }
+
+    auto& device = mx::metal::device(stream().device);
+    auto* library = device.get_library(kCommitKvName, [] { return std::string(kCommitKvSource); });
+    auto* kernel = device.get_kernel(kCommitKvName, library);
+    auto& encoder = mx::metal::get_command_encoder(stream());
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_input_array(in_k, 0);
+    encoder.set_input_array(in_v, 1);
+    encoder.set_input_array(new_k, 2);
+    encoder.set_input_array(new_v, 3);
+    encoder.set_input_array(inputs[4], 4);
+    encoder.set_input_array(inputs[5], 5);
+    encoder.set_input_array(inputs[6], 6);
+    encoder.set_output_array(out_k, 7);
+    encoder.set_output_array(out_v, 8);
+    const uint32_t shape[] = {
+        uint32_t(in_k.shape(1)),
+        uint32_t(in_k.shape(2)),
+        uint32_t(new_k.shape(2)),
+        uint32_t(in_k.shape(3)),
+    };
+    const uint32_t workers = std::min(shape[1], std::max(shape[2], 64u));
+    const uint32_t flags = (is_ring_ ? 1u : 0u) | (aligned_k << 1u) | (aligned_v << 2u);
+    const uint32_t ctrl[] = {workers, flags};
+    encoder.set_bytes(shape, 4, 9);
+    encoder.set_bytes(ctrl, 2, 10);
+    encoder.set_vector_bytes(new_k.strides(), 11);
+    encoder.set_vector_bytes(new_v.strides(), 12);
+    encoder.set_vector_bytes(in_k.strides(), 13);
+    encoder.set_vector_bytes(in_v.strides(), 14);
+    MTL::Size grid(shape[3] / 4, workers, size_t(in_k.shape(0)) * shape[0]);
+    const uint32_t max_tpg = uint32_t(kernel->maxTotalThreadsPerThreadgroup());
+    const uint32_t tg_x = std::min<uint32_t>(uint32_t(grid.width), max_tpg);
+    const uint32_t tg_y = std::min<uint32_t>(workers, std::max<uint32_t>(1u, std::min<uint32_t>(8u, max_tpg / tg_x)));
+    encoder.dispatch_threads(grid, MTL::Size(tg_x, tg_y, 1));
+  }
+
+ private:
+  bool is_ring_;
+};
+
+// Packed per-input strides (4 x int64) and shapes (4 x uint32) for strided atomic kernels.
+struct PackedInputMeta {
+  int64_t strides[4];
+  uint32_t shapes[4];
+};
+
+class AtomicMetalLaunch final : public mx::Primitive {
+ public:
+  AtomicMetalLaunch(
+      mx::Stream stream,
+      std::string kernel_name,
+      std::string source,
+      std::vector<mx::Shape> output_shapes,
+      std::vector<uint64_t> scratch_bytes,
+      uint32_t counter_uints,
+      const uint64_t grid[3],
+      const uint64_t group[3],
+      bool dispatch_threads,
+      bool pass_meta)
+      : mx::Primitive(stream),
+        kernel_name_(std::move(kernel_name)),
+        source_(std::move(source)),
+        output_shapes_(std::move(output_shapes)),
+        scratch_bytes_(std::move(scratch_bytes)),
+        counter_uints_(counter_uints),
+        dispatch_threads_(dispatch_threads),
+        pass_meta_(pass_meta) {
+    for (int i = 0; i < 3; ++i) {
+      grid_[i] = grid[i];
+      group_[i] = group[i];
+    }
+  }
+
+  const char* name() const override { return kernel_name_.c_str(); }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const AtomicMetalLaunch*>(&other);
+    if (rhs == nullptr) return false;
+    return kernel_name_ == rhs->kernel_name_ &&
+        output_shapes_ == rhs->output_shapes_ &&
+        scratch_bytes_ == rhs->scratch_bytes_ &&
+        counter_uints_ == rhs->counter_uints_ &&
+        dispatch_threads_ == rhs->dispatch_threads_ &&
+        pass_meta_ == rhs->pass_meta_ &&
+        grid_[0] == rhs->grid_[0] && grid_[1] == rhs->grid_[1] && grid_[2] == rhs->grid_[2] &&
+        group_[0] == rhs->group_[0] && group_[1] == rhs->group_[1] && group_[2] == rhs->group_[2];
+  }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>&) override {
+    return output_shapes_;
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::invalid_argument("launch_atomic requires a Metal stream");
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& device = mx::metal::device(stream().device);
+    const std::string src_copy = source_;
+    auto* library = device.get_library(kernel_name_, [&src_copy] { return src_copy; });
+    auto* kernel = device.get_kernel(kernel_name_, library);
+    auto& encoder = mx::metal::get_command_encoder(stream());
+    encoder.set_compute_pipeline_state(kernel);
+
+    int slot = 0;
+    for (const auto& inp : inputs) {
+      encoder.set_input_array(inp, slot++);
+    }
+    for (auto& out : outputs) {
+      out.set_data(mx::allocator::malloc(out.nbytes()));
+      encoder.set_output_array(out, slot++);
+    }
+    // Device-only temporary scratch buffers (classified Role::Temp by builder.py and pooled).
+    for (uint64_t bytes : scratch_bytes_) {
+      const uint64_t n_u32 = std::max<uint64_t>(1u, (bytes + 3u) / 4u);
+      mx::array tmp({int32_t(n_u32)}, mx::uint32, nullptr, {});
+      tmp.set_data(mx::allocator::malloc(n_u32 * 4u));
+      encoder.set_output_array(tmp, slot++);
+      encoder.add_temporary(std::move(tmp));
+    }
+    // Host-zeroed atomic counter buffer bound at two slots (const read + atomic rw) so
+    // builder.py classifies it as Role::Seed (zero GPU fill launches in MLX and native replay).
+    const uint32_t n_cnt = std::max<uint32_t>(1u, counter_uints_);
+    mx::array counter({int32_t(n_cnt)}, mx::uint32, nullptr, {});
+    counter.set_data(mx::allocator::malloc(size_t(n_cnt) * sizeof(uint32_t)));
+    std::memset(counter.buffer().raw_ptr(), 0, size_t(n_cnt) * sizeof(uint32_t));
+    encoder.set_input_array(counter, slot++);
+    encoder.set_output_array(counter, slot++);
+    encoder.add_temporary(std::move(counter));
+
+    if (pass_meta_) {
+      std::vector<PackedInputMeta> meta(inputs.size());
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        PackedInputMeta& m = meta[i];
+        for (int d = 0; d < 4; ++d) {
+          m.strides[d] = 0;
+          m.shapes[d] = 1;
+        }
+        const int nd = std::min<int>(4, int(inputs[i].ndim()));
+        for (int d = 0; d < nd; ++d) {
+          m.strides[d] = inputs[i].strides(d);
+          m.shapes[d] = uint32_t(inputs[i].shape(d));
+        }
+      }
+      encoder.set_bytes(meta.data(), meta.size(), slot++);
+    }
+
+    MTL::Size mtl_grid(grid_[0], grid_[1], grid_[2]);
+    MTL::Size mtl_group(group_[0], group_[1], group_[2]);
+    if (dispatch_threads_) {
+      encoder.dispatch_threads(mtl_grid, mtl_group);
+    } else {
+      encoder.dispatch_threadgroups(mtl_grid, mtl_group);
+    }
+  }
+
+ private:
+  std::string kernel_name_;
+  std::string source_;
+  std::vector<mx::Shape> output_shapes_;
+  std::vector<uint64_t> scratch_bytes_;
+  uint32_t counter_uints_;
+  uint64_t grid_[3];
+  uint64_t group_[3];
+  bool dispatch_threads_;
+  bool pass_meta_;
+};
+
+bool valid_scalar_index(const mx::array& a) {
+  return (a.dtype() == mx::uint32 || a.dtype() == mx::int32) && a.size() == 1 && a.ndim() <= 1;
+}
+
 } // namespace
 
 mx::array write_history_rows(const mx::array& history, const mx::array& rows, const mx::array& offset) {
@@ -102,4 +505,79 @@ mx::array write_history_rows(const mx::array& history, const mx::array& rows, co
   return mx::array(history.shape(), history.dtype(), std::make_shared<WriteHistoryRows>(mx::to_stream({})),
                    {history, rows, offset});
 }
+
+std::pair<mx::array, mx::array> commit_kv_pair(
+    const mx::array& keys,
+    const mx::array& values,
+    const mx::array& new_k,
+    const mx::array& new_v,
+    const mx::array& base_idx,
+    const mx::array& kept,
+    const mx::array& max_keep,
+    bool is_ring) {
+  if (keys.ndim() != 4 || values.ndim() != 4 || new_k.ndim() != 4 || new_v.ndim() != 4 ||
+      keys.shape() != values.shape() || new_k.shape() != new_v.shape() ||
+      keys.shape(0) != new_k.shape(0) || keys.shape(1) != new_k.shape(1) ||
+      keys.shape(3) != new_k.shape(3) || keys.shape(3) % 4 != 0 ||
+      !new_k.size() || keys.shape(2) < new_k.shape(2) ||
+      keys.dtype() != values.dtype() || keys.dtype() != new_k.dtype() ||
+      keys.dtype() != new_v.dtype() ||
+      (keys.dtype() != mx::float16 && keys.dtype() != mx::bfloat16) ||
+      !valid_scalar_index(base_idx) || !valid_scalar_index(kept) || !valid_scalar_index(max_keep)) {
+    throw std::invalid_argument("commit_kv_pair: incompatible KV cache, rows or bounds");
+  }
+  auto outs = mx::array::make_arrays(
+      {keys.shape(), values.shape()},
+      {keys.dtype(), values.dtype()},
+      std::make_shared<CommitKvPair>(mx::to_stream({}), is_ring),
+      {keys, values, new_k, new_v, base_idx, kept, max_keep});
+  return {std::move(outs[0]), std::move(outs[1])};
+}
+
+std::vector<mx::array> launch_atomic(
+    const std::string& kernel_name,
+    const std::string& source,
+    const std::vector<mx::array>& inputs,
+    const std::vector<mx::Shape>& output_shapes,
+    const std::vector<mx::Dtype>& output_dtypes,
+    const std::vector<uint64_t>& scratch_bytes,
+    uint32_t counter_uints,
+    const uint64_t grid[3],
+    const uint64_t group[3],
+    bool dispatch_threads,
+    bool pass_meta) {
+  if (output_shapes.size() != output_dtypes.size() || output_shapes.empty()) {
+    throw std::invalid_argument("launch_atomic: output_shapes and output_dtypes must be non-empty and match");
+  }
+  const size_t total_slots = inputs.size() + output_shapes.size() + scratch_bytes.size() + 2 + (pass_meta ? 1 : 0);
+  if (total_slots > 31) {
+    throw std::invalid_argument("launch_atomic: buffer slots exceed Metal limit (31)");
+  }
+  if (counter_uints == 0 || uint64_t(counter_uints) * 4u > 64 * 1024) {
+    throw std::invalid_argument("launch_atomic: counter_uints must be in [1, 16384]");
+  }
+  // Ensure contiguous inputs when pass_meta is false (caller expects packed arrays).
+  std::vector<mx::array> prepared;
+  prepared.reserve(inputs.size());
+  for (const auto& inp : inputs) {
+    if (!pass_meta && !inp.flags().row_contiguous) {
+      prepared.push_back(mx::contiguous(inp));
+    } else {
+      prepared.push_back(inp);
+    }
+  }
+  auto prim = std::make_shared<AtomicMetalLaunch>(
+      mx::to_stream({}),
+      kernel_name,
+      source,
+      output_shapes,
+      scratch_bytes,
+      counter_uints,
+      grid,
+      group,
+      dispatch_threads,
+      pass_meta);
+  return mx::array::make_arrays(output_shapes, output_dtypes, std::move(prim), prepared);
+}
+
 } // namespace mtplx_engine

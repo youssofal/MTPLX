@@ -706,6 +706,15 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   if (fresh_.capacity() < program->output_buffers.size()) {
     fresh_.reserve(program->output_buffers.size());
   }
+  if (seen_scratch_.capacity() < program->input_buffers.size()) {
+    seen_scratch_.reserve(program->input_buffers.size());
+  }
+  if (first_on_scratch_.capacity() < program->buffers.size()) {
+    first_on_scratch_.reserve(program->buffers.size());
+  }
+  if (fresh_of_scratch_.capacity() < program->buffers.size()) {
+    fresh_of_scratch_.reserve(program->buffers.size());
+  }
   return program;
 }
 
@@ -858,14 +867,13 @@ std::string Engine::can_run(
   // distinct. Recorded aliases must preserve their relative offsets above.
   const size_t n = program.input_buffers.size();
   if (n > 1 && !program.clobbered_inputs.empty()) {
-    static thread_local std::vector<const void*> seen;
-    seen.clear();
+    seen_scratch_.clear();
     for (int b : program.input_buffers) {
-      seen.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
+      seen_scratch_.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
     }
-    std::sort(seen.begin(), seen.end());
-    for (size_t k = 1; k < seen.size(); ++k) {
-      if (seen[k] == seen[k - 1]) {
+    std::sort(seen_scratch_.begin(), seen_scratch_.end());
+    for (size_t k = 1; k < seen_scratch_.size(); ++k) {
+      if (seen_scratch_[k] == seen_scratch_[k - 1]) {
         return "input_alias";
       }
     }
@@ -1419,12 +1427,10 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
   try {
     const size_t base = outputs->size();
     size_t next_fresh = 0;
-    static thread_local std::vector<int> first_on;
-    static thread_local std::vector<int> fresh_of;
-    first_on.assign(program.buffers.size(), -1);
-    fresh_of.assign(program.buffers.size(), -1);
+    first_on_scratch_.assign(program.buffers.size(), -1);
+    fresh_of_scratch_.assign(program.buffers.size(), -1);
     for (int b : program.output_buffers) {
-      fresh_of[(size_t)b] = (int)next_fresh++;
+      fresh_of_scratch_[(size_t)b] = (int)next_fresh++;
     }
     for (size_t j = 0; j < program.outputs.size(); ++j) {
       const ArraySpec& spec = program.outputs[j];
@@ -1438,8 +1444,8 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
             in, spec.strides, unpack_flags(spec.flags), spec.data_size, relative / itemsize);
       } else if (spec.buffer < 0) {
         out.set_data(mx::allocator::malloc(0));
-      } else if (first_on[(size_t)spec.buffer] < 0) {
-        const int which = fresh_of[(size_t)spec.buffer];
+      } else if (first_on_scratch_[(size_t)spec.buffer] < 0) {
+        const int which = fresh_of_scratch_[(size_t)spec.buffer];
         out.set_data(
             fresh_[(size_t)which],
             spec.data_size,
@@ -1448,9 +1454,9 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
             spec.offset,
             mx::allocator::free);
         fresh_[(size_t)which] = mx::allocator::Buffer{nullptr};
-        first_on[(size_t)spec.buffer] = (int)j;
+        first_on_scratch_[(size_t)spec.buffer] = (int)j;
       } else {
-        const mx::array& owner = (*outputs)[base + (size_t)first_on[(size_t)spec.buffer]];
+        const mx::array& owner = (*outputs)[base + (size_t)first_on_scratch_[(size_t)spec.buffer]];
         out.copy_shared_buffer(
             owner,
             spec.strides,
@@ -1641,6 +1647,55 @@ std::string Engine::run(
     return "";
   }
   return failure;
+}
+
+RoundStepResult Engine::step_round(
+    Program& program,
+    const std::vector<const mx::array*>& inputs,
+    const RunOptions& options,
+    int packet_output,
+    int rows,
+    int commit_output) {
+  RoundStepResult res;
+  res.outputs.reserve(program.outputs.size());
+  res.reason = run(program, inputs, &res.outputs, options);
+  if (!res.reason.empty()) {
+    return res;
+  }
+  if (packet_output >= 0 && (size_t)packet_output < res.outputs.size() && rows >= 1) {
+    const mx::array& pkt = res.outputs[(size_t)packet_output];
+    const size_t need = (size_t)(2 + rows + (rows - 1));
+    if (pkt.dtype().val() == mx::int32.val() && pkt.flags().row_contiguous &&
+        pkt.buffer().ptr() != nullptr && pkt.data_size() >= need) {
+      const uint8_t* raw = host_bytes(pkt.buffer()) + pkt.offset();
+      const auto* vals = reinterpret_cast<const int32_t*>(raw);
+      const int32_t n = vals[0];
+      const int32_t status = vals[1];
+      const int32_t tok_count = std::min<int32_t>(std::max<int32_t>(n + 1, 0), rows);
+      res.accepted = n;
+      res.status = status;
+      res.tokens.assign(vals + 2, vals + 2 + tok_count);
+      const int32_t k = rows - 1;
+      res.probs.resize((size_t)k);
+      if (k > 0) {
+        std::memcpy(res.probs.data(), vals + 2 + rows, (size_t)k * sizeof(float));
+      }
+      res.has_packet = true;
+    }
+  }
+  if (commit_output >= 0 && (size_t)commit_output < res.outputs.size()) {
+    const mx::array& com = res.outputs[(size_t)commit_output];
+    if ((com.dtype().val() == mx::uint32.val() || com.dtype().val() == mx::int32.val()) &&
+        com.flags().row_contiguous && com.buffer().ptr() != nullptr && com.data_size() >= 2) {
+      const uint8_t* raw = host_bytes(com.buffer()) + com.offset();
+      uint32_t pair[2] = {0, 0};
+      std::memcpy(pair, raw, sizeof(pair));
+      res.kept = pair[0];
+      res.emitted = pair[1];
+      res.has_commit = true;
+    }
+  }
+  return res;
 }
 
 std::string Engine::submit(
