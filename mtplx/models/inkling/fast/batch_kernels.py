@@ -2753,7 +2753,7 @@ def batch_verify_step(
     conv_keep = prepared.conv_keep
 
     replay = _replay_site
-    if replay is None and gpu and batch_native_replay_enabled():
+    if replay is None and gpu and B >= 2 and batch_native_replay_enabled():
         from mtplx.engine import runtime as engine_runtime
 
         if engine_runtime.enabled():

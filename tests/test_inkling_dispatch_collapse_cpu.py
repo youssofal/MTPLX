@@ -111,7 +111,7 @@ def test_round_commit_and_zero_undo_defaults_and_rollbacks(monkeypatch):
 
     monkeypatch.delenv("MTPLX_INKLING_ROUND_COMMIT", raising=False)
     monkeypatch.delenv("MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO", raising=False)
-    assert decoder.round_commit_enabled() is True
+    assert decoder.round_commit_enabled() is False
 
     native = _load_native_module()
     if native is not None and getattr(native, "SUPPORTS_COMMIT_KV_PAIR", False):

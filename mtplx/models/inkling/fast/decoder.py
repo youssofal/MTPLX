@@ -77,13 +77,14 @@ def _arrays(tree):
 
 
 def round_commit_enabled():
-    """The committing round (zero-undo in-place KV/tail commit inside the single round
-    program): ON by default so verify + decision + KV/tail/draft commit execute in one
-    command buffer with zero undo copies. ``MTPLX_INKLING_ROUND_COMMIT=0`` cleanly restores
-    the deciding-only round with host-side commit. The served loop and load warm-up read
-    the same switch."""
-    return os.environ.get("MTPLX_INKLING_ROUND_COMMIT", "1").strip().lower() not in (
-        "0", "off", "false", "no", ""
+    """The committing round (in-place KV/tail commit inside the single round program): OFF by
+    default. On served Inkling 2 Mini requests, in-place commit adds ~430 launches and triggers
+    ``vn_copybfloat16bfloat16`` recording length disagreements across capacities that drop
+    served requests to 64 eager MLX rounds (~75 vs ~93 tok/s); the deciding-only 787-launch
+    round program with async host commit stays live at 1 CB/round with zero in-place inputs.
+    ``MTPLX_INKLING_ROUND_COMMIT=1`` opts into the committing round for A/B."""
+    return os.environ.get("MTPLX_INKLING_ROUND_COMMIT", "0").strip().lower() in (
+        "1", "on", "true", "yes"
     )
 
 

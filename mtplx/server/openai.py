@@ -4520,7 +4520,7 @@ class ServerState:
             self.inkling_mtp_batch_service = InklingMTPBatchService(
                 self,
                 decode_batch_max=inkling_batch_max,
-                batch_wait_s=max(0.005, float(sched_dict.get("batch_wait_ms") or 10.0) / 1000.0),
+                batch_wait_s=max(0.020, float(sched_dict.get("batch_wait_ms") or 20.0) / 1000.0),
                 depth=getattr(args, "depth", None),
                 admission_check=lambda **kw: _inkling_batch_can_admit_memory(self, **kw),
                 pressure_abort_check=lambda: _pressure_abort_requested(self),
@@ -32788,7 +32788,7 @@ def _use_live_inkling_mtp_batch(
     }:
         return False, False
     wait_s = (
-        0.003
+        0.015
         if config.mode == SchedulerMode.SERIAL
         else max(0.0, float(config.to_dict()["batch_wait_ms"]) / 1000.0)
     )
