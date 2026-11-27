@@ -27,22 +27,28 @@ reference path for bit/Class-C parity auditing.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 import os
 import struct
+import time
 from typing import Any, Callable, Sequence
 
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, KVCache
 import numpy as np
 
+from mtplx.engine import runtime as engine_runtime
+from mtplx.engine import sites
+
 from .. import launch_limits
 from .. import model as ref
 from ..cache import WindowCache
 from ..fast import attend as fast_attend
 from ..fast import attn_input as fast_attn_input
+from ..fast import engine_site
 from ..fast import experts as fast_experts
 from ..fast import read as fast_read
 from ..fast import step as fast_step
@@ -55,6 +61,11 @@ from .bridge import compact_tree_kv_and_conv, tree_relative_bias, tree_short_con
 from .tree import DraftTree
 
 FAST_VERIFY_ENV = "MTPLX_INKLING_DFLASH2_FAST_VERIFY"
+NATIVE_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_NATIVE_REPLAY"
+NAME = "inkling.dflash2_verify"
+_ATTRIBUTE = "_mtplx_inkling_dflash2_verify_site"
+_REPLAY_BUCKETS = (8, 16, 32)
+_WARM_TRIES = 10
 _OFF_VALUES = ("0", "off", "false", "no")
 _METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 _LONG_GLOBAL_SPLIT_FROM = 2048
@@ -65,8 +76,150 @@ def fast_tree_verify_enabled() -> bool:
     return os.environ.get(FAST_VERIFY_ENV, "1").strip().lower() not in _OFF_VALUES
 
 
+def native_replay_enabled() -> bool:
+    """Whether native ReplaySite acceleration for DFlash2 tree verify is enabled (default True)."""
+    return os.environ.get(NATIVE_REPLAY_ENV, "1").strip().lower() not in _OFF_VALUES
+
+
 def _gpu_ready(use_metal: bool) -> bool:
     return bool(use_metal and mx.default_device() == mx.gpu and mx.metal.is_available())
+
+
+def _replay_ready(use_metal: bool) -> bool:
+    return _gpu_ready(use_metal)
+
+
+def _replay_bucket(rows: int) -> int:
+    """Return the smallest fixed native-replay width bucket ``>= rows``."""
+    r = int(rows)
+    for bucket in _REPLAY_BUCKETS:
+        if r <= bucket:
+            return bucket
+    return int(_REPLAY_BUCKETS[-1])
+
+
+def _global_n_splits(ctx_len: int, split_threshold: int = _LONG_GLOBAL_SPLIT_FROM) -> int:
+    """Bucket global split-K count so native replay grids stay constant across wide context bands."""
+    n = int(ctx_len)
+    if n <= int(split_threshold):
+        return 1
+    if n <= 16384:
+        return 16
+    if n <= 65536:
+        return 32
+    return 64
+
+
+def _weights(rt: Any) -> list:
+    return sites.module_weights(getattr(rt, "model", None))
+
+
+def _named_weights(rt: Any) -> list:
+    return sites.named_model_arrays(rt)
+
+
+def _output_name(index: int, n_captures: int = 4) -> str:
+    if index == 0:
+        return "logits"
+    if index <= n_captures:
+        return f"capture[{index - 1}]"
+    visit, part = divmod(index - 1 - n_captures, 6)
+    return f"visit[{visit}].{('keys', 'values', 'k_taps', 'v_taps', 'attn_taps', 'mlp_taps')[part]}"
+
+
+def site(rt: Any):
+    """The process-lifetime ReplaySite for DFlash2 tree verify stored on ``rt`` (created lazily)."""
+    replay = getattr(rt, _ATTRIBUTE, None)
+    if replay is None:
+        n_cap = len(getattr(getattr(rt, "model", None), "capture_ids", (5, 23, 41, 48)))
+        replay = sites.site_for(
+            rt,
+            _ATTRIBUTE,
+            NAME,
+            weights=_weights,
+            pin_operands=True,
+            names=_named_weights,
+            output_names=lambda idx, nc=n_cap: _output_name(idx, nc),
+            # Tree verify only reads its inputs (state commits happen after verify), so strided
+            # views (conv tails cut from a longer buffer, prefill windows) replay directly.
+            fence_strided=False,
+            split=0,
+        )
+        replay.pin_before_each_recording(engine_site.weight_tables)
+    return replay
+
+
+def _pad_tree_inputs(
+    tree: DraftTree,
+    target_width: int,
+    conv_size: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, DraftTree]:
+    """Pad per-round tree inputs from ``tree.width`` to fixed bucket ``target_width``.
+
+    Dummy rows ``[rows .. target_width - 1]`` mirror root node 0 (token ``tree.tokens[0]``,
+    depth ``0``, ancestor mask ``1u``, and root conv taps ``[keep, keep - 1, ..., 0]`` — all
+    strictly in ``0 .. size - 1 < keep + rows``). Real rows ``0 .. rows - 1`` have zero
+    dependence on dummy rows in any kernel, and mirroring root 0 ensures dummy rows route to
+    the exact same 8 MoE experts as row 0 (zero extra distinct expert weight loads).
+    """
+    rows = int(tree.width)
+    w_pad = int(target_width)
+    if w_pad < rows:
+        raise ValueError(f"target_width ({w_pad}) < tree.width ({rows})")
+    size = int(conv_size)
+    keep = size - 1
+    anc_real = tree.conv_ancestor_indices(size)
+    hist_real = np.clip(keep + anc_real, 0, keep + rows - 1).astype(np.int32)
+
+    if w_pad == rows:
+        return (
+            mx.array(tree.tokens, dtype=mx.int32),
+            mx.array(hist_real, dtype=mx.int32),
+            mx.array(tree.ancestor_masks, dtype=mx.uint32),
+            mx.array(tree.depths, dtype=mx.int32),
+            tree,
+        )
+
+    pad = w_pad - rows
+    tokens_np = np.empty(w_pad, dtype=np.int32)
+    tokens_np[:rows] = tree.tokens
+    tokens_np[rows:] = int(tree.tokens[0])
+
+    hist_np = np.empty((w_pad, size), dtype=np.int32)
+    hist_np[:rows] = hist_real
+    # Root conv lag indices [keep, keep - 1, ..., 0]: every entry is in 0..size-1 (< keep + rows)
+    # and reproduces row 0's exact convolution taps for dummy rows.
+    hist_np[rows:] = np.arange(size - 1, -1, -1, dtype=np.int32)[None, :]
+
+    anc_masks_np = np.ones(w_pad, dtype=np.uint32)
+    anc_masks_np[:rows] = tree.ancestor_masks
+
+    depths_np = np.zeros(w_pad, dtype=np.int32)
+    depths_np[:rows] = tree.depths
+
+    parents_np = np.full(w_pad, -1, dtype=np.int32)
+    parents_np[:rows] = tree.parents
+    children_of = [list(ch) for ch in tree.children_of] + [[] for _ in range(pad)]
+    padded_tree = DraftTree(
+        tokens=tokens_np,
+        parents=parents_np,
+        depths=depths_np,
+        ancestor_masks=anc_masks_np,
+        children_of=children_of,
+        parent_candidates=tree.parent_candidates,
+        parent_q_base=tree.parent_q_base,
+        node_q_cond=np.pad(tree.node_q_cond, (0, pad), constant_values=0.0),
+        node_cal_prob=np.pad(tree.node_cal_prob, (0, pad), constant_values=0.0),
+        node_is_copy=np.pad(tree.node_is_copy, (0, pad), constant_values=False),
+        is_stochastic=tree.is_stochastic,
+    )
+    return (
+        mx.array(tokens_np, dtype=mx.int32),
+        mx.array(hist_np, dtype=mx.int32),
+        mx.array(anc_masks_np, dtype=mx.uint32),
+        mx.array(depths_np, dtype=mx.int32),
+        padded_tree,
+    )
 
 
 def _f32_bits(value: float) -> int:
@@ -244,13 +397,13 @@ def tree_short_conv_fast(
         heads = int(change.shape[-1]) // size if dynamic else 1
         if not dynamic or (heads > 0 and int(change.shape[-1]) == heads * size and channels % heads == 0):
             h_idx = tree_conv_hist_indices(tree, size) if hist_idx is None else hist_idx
-            h_idx_c = mx.contiguous(h_idx.astype(mx.int32))
+            h_idx_c = mx.contiguous(h_idx if h_idx.dtype == mx.int32 else h_idx.astype(mx.int32))
             prev_in = (
                 mx.zeros((1, 1, 1), dtype=mx.float32)
                 if prev_tail is None
-                else prev_tail.astype(mx.float32)
+                else (prev_tail if prev_tail.dtype == mx.float32 else prev_tail.astype(mx.float32))
             )
-            change_in = mx.zeros((1, 1, 1), dtype=x.dtype) if not dynamic else change
+            change_in = x if not dynamic else change
             add_in = x if add is None else add
             res_dtype = x.dtype if out_dtype is None else out_dtype
             hist_rows = (keep + width) if write_history else width
@@ -437,14 +590,14 @@ def tree_heads_prep_fast(
         try:
             q_out, rel_out, k_out, v_out = _tree_heads_prep_kernel()(
                 inputs=[
-                    mx.contiguous(q_lin.reshape(1, rows, qh, hd)),
-                    mx.contiguous(r_lin.reshape(1, rows, qh, rd)),
-                    mx.contiguous(k_conv.reshape(1, rows, kh, hd)),
-                    mx.contiguous(v_conv.reshape(1, rows, kh, hd)),
-                    mx.contiguous(layer.q_scale.astype(mx.float32)),
-                    mx.contiguous(layer.r_scale.astype(mx.float32)),
-                    mx.contiguous(depths_mx.astype(mx.int32)),
-                    pos_u32.astype(mx.uint32).reshape(1),
+                    q_lin.reshape(1, rows, qh, hd),
+                    r_lin.reshape(1, rows, qh, rd),
+                    k_conv.reshape(1, rows, kh, hd),
+                    v_conv.reshape(1, rows, kh, hd),
+                    layer.q_scale if layer.q_scale.dtype == mx.float32 else layer.q_scale.astype(mx.float32),
+                    layer.r_scale if layer.r_scale.dtype == mx.float32 else layer.r_scale.astype(mx.float32),
+                    depths_mx if depths_mx.dtype == mx.int32 else depths_mx.astype(mx.int32),
+                    (pos_u32 if pos_u32.dtype == mx.uint32 else pos_u32.astype(mx.uint32)).reshape(1),
                 ],
                 template=[
                     ("T", dtype),
@@ -889,6 +1042,8 @@ def tree_rel_attend_fast(
     gate_logits: mx.array | None = None,
     anc_masks_mx: mx.array | None = None,
     depths_mx: mx.array | None = None,
+    params_mx: mx.array | None = None,
+    n_splits_override: int | None = None,
     use_metal: bool = True,
     split_threshold: int = _LONG_GLOBAL_SPLIT_FROM,
 ) -> mx.array:
@@ -901,6 +1056,10 @@ def tree_rel_attend_fast(
         profiles: ``(1, W, QH, EXTENT)``
         sink: ``(1, W, QH)``
         gate_logits: optional ``(1, W, QH * HD)`` for inline ``sigmoid(gate)`` fusion.
+        params_mx: optional prebuilt ``uint32[5]`` ``[ctx_len, valid_count, newest, window, n_splits]``
+            input array so traced native replay graphs bake zero host scalars.
+        n_splits_override: optional fixed split-K count (``1`` forces single-dispatch; ``> 1``
+            forces split-K with fixed grid).
     Returns:
         ``(1, W, QH * HD)`` in ``q.dtype``.
     """
@@ -937,11 +1096,21 @@ def tree_rel_attend_fast(
         gate_in = q.reshape(1, rows, qh * hd) if gate_logits is None else gate_logits
         scale_bits = _f32_bits(hd ** -0.5)
 
-        if not is_window and int(ctx_len) > int(split_threshold):
-            n_splits = max(4, min(64, (int(ctx_len) + 511) // 512))
+        if n_splits_override is not None:
+            use_split = (not is_window) and int(n_splits_override) > 1
+            n_splits = int(n_splits_override)
+        else:
+            use_split = (not is_window) and int(ctx_len) > int(split_threshold)
+            n_splits = max(4, min(64, (int(ctx_len) + 511) // 512)) if use_split else 1
+
+        if use_split:
             rg = min(rows, 8)
             ng = (rows + rg - 1) // rg
-            params = mx.array([int(ctx_len), int(valid_count), int(newest), 0, n_splits], dtype=mx.uint32)
+            params = (
+                params_mx
+                if params_mx is not None
+                else mx.array([int(ctx_len), int(valid_count), int(newest), 0, n_splits], dtype=mx.uint32)
+            )
             chains = rows * qh * n_splits
             try:
                 po, pm, pl = _tree_rel_attend_split_partials_kernel()(
@@ -978,8 +1147,12 @@ def tree_rel_attend_fast(
             except launch_limits.GroupRefused:
                 pass
         else:
-            params = mx.array(
-                [int(ctx_len), int(valid_count), int(newest), int(window), 1], dtype=mx.uint32
+            params = (
+                params_mx
+                if params_mx is not None
+                else mx.array(
+                    [int(ctx_len), int(valid_count), int(newest), int(window), 1], dtype=mx.uint32
+                )
             )
             try:
                 (out,) = _tree_rel_attend_single_kernel()(
@@ -1135,15 +1308,15 @@ def tree_moe_combine_conv_fast(
     dummy_f32 = prob
     out, taps = _tree_moe_combine_conv_kernel()(
         inputs=[
-            mx.contiguous(raw.reshape(rows * top_k, hidden)),
-            dummy_f32 if mid_outer is None else mx.contiguous(mid_outer.reshape(-1)),
-            mx.contiguous(experts.reshape(-1)),
-            mx.contiguous(prob.reshape(-1)),
-            dummy_f32 if expert_outer is None else mx.contiguous(expert_outer.reshape(-1)),
+            raw.reshape(rows * top_k, hidden),
+            dummy_f32 if mid_outer is None else mid_outer.reshape(-1),
+            experts.reshape(-1),
+            prob.reshape(-1),
+            dummy_f32 if expert_outer is None else expert_outer.reshape(-1),
             conv_w,
             tail.reshape(3, hidden),
             partial.reshape(rows, hidden),
-            mx.contiguous(hist_idx.astype(mx.int32)),
+            mx.contiguous(hist_idx if hist_idx.dtype == mx.int32 else hist_idx.astype(mx.int32)),
         ],
         template=[
             ("T", dtype),
@@ -1345,6 +1518,34 @@ class TreeVisitDelta:
     keys: mx.array  # (1, KH, W, HD)
     values: mx.array  # (1, KH, W, HD)
     taps: tuple[mx.array, mx.array, mx.array, mx.array]  # 4 x (1, W, C_s) float32
+
+    def arrays(self) -> list[mx.array]:
+        return [self.keys, self.values, *self.taps]
+
+
+def _flatten_outputs(
+    logits: mx.array,
+    captures: Sequence[mx.array],
+    deltas: Sequence[TreeVisitDelta],
+) -> list[mx.array]:
+    out: list[mx.array] = [logits, *captures]
+    for delta in deltas:
+        out.extend(delta.arrays())
+    return out
+
+
+def _unflatten_outputs(
+    outputs: Sequence[mx.array],
+    n_captures: int,
+) -> tuple[mx.array, list[mx.array], list[TreeVisitDelta]]:
+    logits = outputs[0]
+    captures = list(outputs[1 : 1 + n_captures])
+    deltas: list[TreeVisitDelta] = []
+    rest = outputs[1 + n_captures :]
+    for start in range(0, len(rest), 6):
+        k, v, kt, vt, at, mt = rest[start : start + 6]
+        deltas.append(TreeVisitDelta(k, v, (kt, vt, at, mt)))
+    return logits, captures, deltas
 
 
 def compact_tree_kv_conv_into_state(
@@ -1729,12 +1930,188 @@ def _stage_e_tree_experts(
     return out, taps
 
 
+def _run_verify_body(
+    model: Any,
+    ids: mx.array,
+    hist_idx: mx.array,
+    anc_masks_mx: mx.array,
+    depths_mx: mx.array,
+    params_win: mx.array | None,
+    params_glob: mx.array | None,
+    state: Any,
+    tree: DraftTree,
+    cap_ids: tuple[int, ...],
+    *,
+    ctx_len: int,
+    n_splits: int | None,
+    metal_on: bool,
+) -> tuple[mx.array, list[mx.array], list[TreeVisitDelta]]:
+    """Pure read-only 48-visit tree verify body (suitable for native ReplaySite recording)."""
+    rows = int(ids.shape[0])
+    pos_u32 = state.pos
+    panel = fast_step.Panel(rows, pos_u32, True if rows > 1 else None)
+
+    x = fast_step.embed(model, ids.reshape(1, rows)) if metal_on else model.embed_tokens(ids.reshape(1, rows))
+    dtype = x.dtype
+
+    closed: list[mx.array] = []
+    captured: dict[int, mx.array] = {}
+    deltas: list[TreeVisitDelta] = []
+    stack = entry = entry_blocks = pass_reads = None
+
+    for visit, index in enumerate(model.visit_order):
+        if index == model.start:
+            if visit == model.start:
+                entry, entry_blocks = x, list(closed)
+                stack = None
+            else:
+                prior = [*closed[len(entry_blocks) + 1 :], x]
+                stack = (
+                    pass_stack(prior, model.eps, model.message_queries)
+                    if metal_on
+                    else mx.fast.rms_norm(mx.stack(prior, axis=-2).astype(mx.float32), None, model.eps)
+                )
+                x, closed = entry, list(entry_blocks)
+                pass_reads = pass_rows(stack, model.message_queries, rows > 1) if metal_on else None
+        if visit in cap_ids:
+            captured[visit] = x
+
+        message = None
+        if model.start <= index < model.end and stack is not None:
+            message = fast_step.Message(stack, model.message_queries[index - model.start], rows > 1)
+            if pass_reads is not None:
+                attach_message(message, pass_reads[index - model.start])
+
+        layer = model.layers[index]
+
+        # Stage A: Depth read + controllers + input norms + 64-row NAX joined projections.
+        q_in, k_in, v_in = _stage_a_normed_inputs(layer, x, closed, message, use_metal=metal_on)
+        q_lin, gate_lin, r_lin, sink, k_lin, v_lin = _project_qkv_joined(layer, q_in, k_in, v_in)
+
+        k_change = None if layer.convs[0].dynamic is None else ref.stock_linear(k_in, layer.convs[0].dynamic)
+        v_change = None if layer.convs[1].dynamic is None else ref.stock_linear(v_in, layer.convs[1].dynamic)
+        k_conv, k_taps = tree_short_conv_fast(
+            k_lin,
+            state.tail(visit, 0),
+            layer.convs[0].weight,
+            tree,
+            hist_idx=hist_idx,
+            dynamic_weight=layer.convs[0].dynamic,
+            dynamic_change=k_change,
+            drive=k_in,
+            write_history=False,
+            use_metal=metal_on,
+        )
+        v_conv, v_taps = tree_short_conv_fast(
+            v_lin,
+            state.tail(visit, 1),
+            layer.convs[1].weight,
+            tree,
+            hist_idx=hist_idx,
+            dynamic_weight=layer.convs[1].dynamic,
+            dynamic_change=v_change,
+            drive=v_in,
+            write_history=False,
+            use_metal=metal_on,
+        )
+        q_h, rel_h, k_rows, v_rows = tree_heads_prep_fast(
+            layer, q_lin, r_lin, k_conv, v_conv, depths_mx, pos_u32, use_metal=metal_on
+        )
+
+        # Stage B: Mask-free compiled Metal tree relative attention + sink + inline gate.
+        profs = (
+            fast_attend.profiles(rel_h, layer.rel_basis)
+            if metal_on
+            else (rel_h @ layer.rel_basis.astype(rel_h.dtype))
+        )
+        kv = state.cache[2 * visit]
+        kc, vc = kv.keys, kv.values
+        if layer.sliding:
+            valid_cnt = min(ctx_len, state.window)
+            newest = (kv._idx - 1) % state.window if valid_cnt > 0 else 0
+            win_sz = state.window
+            p_mx = params_win
+            ns_ov = None
+        else:
+            valid_cnt = ctx_len
+            newest = 0
+            win_sz = 0
+            p_mx = params_glob
+            ns_ov = n_splits
+
+        hg = tree_rel_attend_fast(
+            q_h,
+            kc,
+            vc,
+            k_rows,
+            v_rows,
+            profs,
+            sink,
+            tree,
+            ctx_len=ctx_len,
+            valid_count=valid_cnt,
+            newest=newest,
+            window=win_sz,
+            gate_logits=gate_lin,
+            anc_masks_mx=anc_masks_mx,
+            depths_mx=depths_mx,
+            params_mx=p_mx,
+            n_splits_override=ns_ov,
+            use_metal=metal_on,
+        )
+
+        # Stage C: Output projection + tree-aware attn_sconv + residual.
+        if metal_on and isinstance(layer.out, AffineWeight):
+            attn_out = fast_step.packed_linear(hg, layer.out)
+        else:
+            attn_out = ref.stock_linear(hg, layer.out)
+        partial, attn_taps = tree_short_conv_fast(
+            attn_out,
+            state.tail(visit, 2),
+            layer.convs[2].weight,
+            tree,
+            hist_idx=hist_idx,
+            add=None if layer.boundary else x,
+            out_dtype=mx.float32,
+            write_history=False,
+            use_metal=metal_on,
+        )
+        if layer.boundary:
+            closed.append(x)
+
+        # Stage D: MLP depth read + controller.
+        source = _stage_d_expert_input(layer, partial, closed, message, dtype, use_metal=metal_on)
+
+        # Stage E: MoE experts (PANEL on GPU) + tree-aware mlp_sconv + residual.
+        x, mlp_taps = _stage_e_tree_experts(
+            layer, source, partial, state.tail(visit, 3), tree, hist_idx, dtype, use_metal=metal_on
+        )
+        deltas.append(TreeVisitDelta(k_rows, v_rows, (k_taps, v_taps, attn_taps, mlp_taps)))
+
+    def _ref_final_hidden() -> mx.array:
+        last = ref.read_blocks(
+            closed, x, model.final_query, model.eps, model.config["attn_res_normalize_values"]
+        )[..., 0, :]
+        return ref.norm(last, model.final_norm, model.eps).astype(dtype)
+
+    hidden = final_hidden(model, panel, closed, x, _ref_final_hidden) if metal_on else _ref_final_hidden()
+    if len(model.visit_order) in cap_ids:
+        captured[len(model.visit_order)] = hidden
+
+    logits = fast_step.row_stable_head(model, hidden) if metal_on else model.head(hidden)
+    captures = [captured[i] for i in cap_ids]
+    return logits, captures, deltas
+
+
 class FastTreeVerifier:
     """Fast compiled-Metal target tree-verify engine for Inkling 2 Mini.
 
     Runs all 48 visits over ``tree`` (``W = 1..32``) reading committed KV rings/banks
     and conv tails in place, returning ``(target_logits [W, V], captures, commit_fn)``.
-    Supports ``MTPLX_INKLING_DFLASH2_FAST_VERIFY=0`` rollback to ``bridge.py`` reference.
+    Supports native ``ReplaySite`` acceleration (``inkling.dflash2_verify``, ``split=0``)
+    over fixed width buckets ``(8, 16, 32)``, with ``MTPLX_INKLING_DFLASH2_NATIVE_REPLAY=0``
+    rollback to eager ``fast_metal`` and ``MTPLX_INKLING_DFLASH2_FAST_VERIFY=0`` rollback to
+    ``bridge.py`` reference.
     """
 
     def __init__(self, runtime_or_model: Any):
@@ -1746,11 +2123,14 @@ class FastTreeVerifier:
             self.rt = None
             self.model = runtime_or_model
             self.trunk_entries = 2 * len(self.model.visit_order)
+        self.native_rounds = 0
+        self.mlx_replay_rounds = 0
         self.fast_rounds = 0
         self.reference_rounds = 0
         self.w1_native_rounds = 0
         self.last_route = "uninitialized"
         self.last_decline: str | None = None
+        self.replay_buckets: Counter[int] = Counter()
 
     def decline_reason(self, tree: DraftTree, cache: Sequence[Any]) -> str | None:
         if not fast_tree_verify_enabled():
@@ -1776,11 +2156,10 @@ class FastTreeVerifier:
         capture_ids: Sequence[int] | None = None,
         use_metal: bool = True,
     ) -> tuple[mx.array, list[mx.array], Callable[[Sequence[int]], None]]:
-        """Run all visits over ``DecodeState`` in-place (compiled Metal on GPU, exact on CPU)."""
+        """Run all visits over ``DecodeState`` in-place (native ReplaySite / Metal on GPU, exact on CPU)."""
         model = self.model
         cap_ids = tuple(model.capture_ids if capture_ids is None else capture_ids)
         rows = tree.width
-        ids = mx.array(tree.tokens, dtype=mx.int32)
 
         state = DecodeState(model, cache[: self.trunk_entries])
         state.prepare()
@@ -1794,6 +2173,7 @@ class FastTreeVerifier:
             and fast_enabled()
             and self.rt.fast.decline(1, cache) is None
         ):
+            ids = mx.array(tree.tokens, dtype=mx.int32)
             logits, captures, deltas = self.rt.fast.step(ids, state)
             self.w1_native_rounds += 1
             self.last_route = "fast_w1_native"
@@ -1807,162 +2187,144 @@ class FastTreeVerifier:
             return logits[0], captures, _commit_w1
 
         metal_on = _gpu_ready(use_metal)
-        hist_idx = tree_conv_hist_indices(tree, int(model.config["sconv_kernel_size"]))
+        conv_size = int(model.config["sconv_kernel_size"])
+        ctx_len = int(state.length)
+
+        # Native ReplaySite path (fixed width buckets 8/16/32, split=0, zero host scalars in trace).
+        native_decline: str | None = None
+        replay = None
+        round_state = None
+        state_in: Any = None
+        if _replay_ready(use_metal) and 2 <= rows <= MAX_PANEL and self.rt is not None:
+            if not native_replay_enabled():
+                native_decline = "native_disabled_by_env"
+            elif engine_runtime.mode() == "0":
+                native_decline = "engine_disabled"
+            else:
+                replay = site(self.rt)
+                if replay.declined():
+                    native_decline = "engine_unavailable"
+                    replay = None
+                else:
+                    round_state, state_in = engine_site.state_inputs(state)
+                    if round_state is None:
+                        native_decline = str(state_in)
+                        replay.refuse(native_decline)
+                        replay = None
+
+        if replay is not None and round_state is not None:
+            w_pad = _replay_bucket(rows)
+            self.replay_buckets[w_pad] += 1
+            ids_pad, hist_idx_pad, anc_masks_pad, depths_pad, padded_tree = _pad_tree_inputs(
+                tree, w_pad, conv_size
+            )
+            valid_cnt_win = min(ctx_len, state.window)
+            first_local = next((v for v, loc in enumerate(state.local) if loc), None)
+            newest_win = (
+                (state.cache[2 * first_local]._idx - 1) % state.window
+                if (first_local is not None and valid_cnt_win > 0)
+                else 0
+            )
+            n_splits = _global_n_splits(ctx_len)
+            params_win = mx.array([ctx_len, valid_cnt_win, newest_win, state.window, 1], dtype=mx.uint32)
+            params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits], dtype=mx.uint32)
+
+            inputs = [
+                ids_pad,
+                hist_idx_pad,
+                anc_masks_pad,
+                depths_pad,
+                params_win,
+                params_glob,
+                *state_in,
+            ]
+            del state_in
+            geometry = (w_pad, n_splits, cap_ids, engine_site.identity(self.rt))
+            started = time.perf_counter()
+            if not replay.plan(geometry, family=geometry):
+                reason = replay.last_decline or "declined"
+                del inputs
+                logits, captures, deltas = _run_verify_body(
+                    model,
+                    ids_pad,
+                    hist_idx_pad,
+                    anc_masks_pad,
+                    depths_pad,
+                    params_win,
+                    params_glob,
+                    round_state,
+                    padded_tree,
+                    cap_ids,
+                    ctx_len=ctx_len,
+                    n_splits=n_splits,
+                    metal_on=metal_on,
+                )
+                self.mlx_replay_rounds += 1
+                self.last_route = f"fast_replay_mlx:{reason}"
+                self.last_decline = reason
+            else:
+                ticket = replay.begin(geometry, inputs, planned=True, started=started)
+                del inputs
+                if ticket.native:
+                    outputs = ticket.outputs
+                    ticket.finish(outputs)
+                    logits, captures, deltas = _unflatten_outputs(outputs, len(cap_ids))
+                    self.native_rounds += 1
+                    self.last_route = f"fast_native_w{w_pad}"
+                    self.last_decline = None
+                else:
+                    logits, captures, deltas = _run_verify_body(
+                        model,
+                        ids_pad,
+                        hist_idx_pad,
+                        anc_masks_pad,
+                        depths_pad,
+                        params_win,
+                        params_glob,
+                        round_state,
+                        padded_tree,
+                        cap_ids,
+                        ctx_len=ctx_len,
+                        n_splits=n_splits,
+                        metal_on=metal_on,
+                    )
+                    ticket.finish(_flatten_outputs(logits, captures, deltas))
+                    reason = ticket.reason or ticket.kind
+                    self.mlx_replay_rounds += 1
+                    self.last_route = f"fast_replay_{ticket.kind}"
+                    self.last_decline = reason if ticket.kind == "fallback" else None
+
+            logits_out = logits[0, :rows, :] if w_pad != rows else logits[0]
+            captures_out = [c[:, :rows, :] if w_pad != rows else c for c in captures]
+
+            def _commit_padded(path_rows: Sequence[int]) -> None:
+                compact_tree_kv_conv_into_state(state, deltas, path_rows, use_metal=metal_on)
+
+            return logits_out, captures_out, _commit_padded
+
+        ids = mx.array(tree.tokens, dtype=mx.int32)
+        hist_idx = tree_conv_hist_indices(tree, conv_size)
         anc_masks_mx = mx.array(tree.ancestor_masks, dtype=mx.uint32)
         depths_mx = mx.array(tree.depths, dtype=mx.int32)
-        pos_u32 = state.pos
-        ctx_len = int(state.length)
-        panel = fast_step.Panel(rows, pos_u32, True if rows > 1 else None)
-
-        x = fast_step.embed(model, ids.reshape(1, rows)) if metal_on else model.embed_tokens(ids.reshape(1, rows))
-        dtype = x.dtype
-
-        closed: list[mx.array] = []
-        captured: dict[int, mx.array] = {}
-        deltas: list[TreeVisitDelta] = []
-        stack = entry = entry_blocks = pass_reads = None
-
-        for visit, index in enumerate(model.visit_order):
-            if index == model.start:
-                if visit == model.start:
-                    entry, entry_blocks = x, list(closed)
-                    stack = None
-                else:
-                    prior = [*closed[len(entry_blocks) + 1 :], x]
-                    stack = (
-                        pass_stack(prior, model.eps, model.message_queries)
-                        if metal_on
-                        else mx.fast.rms_norm(mx.stack(prior, axis=-2).astype(mx.float32), None, model.eps)
-                    )
-                    x, closed = entry, list(entry_blocks)
-                    pass_reads = pass_rows(stack, model.message_queries, rows > 1) if metal_on else None
-            if visit in cap_ids:
-                captured[visit] = x
-
-            message = None
-            if model.start <= index < model.end and stack is not None:
-                message = fast_step.Message(stack, model.message_queries[index - model.start], rows > 1)
-                if pass_reads is not None:
-                    attach_message(message, pass_reads[index - model.start])
-
-            layer = model.layers[index]
-
-            # Stage A: Depth read + controllers + input norms + 64-row NAX joined projections.
-            q_in, k_in, v_in = _stage_a_normed_inputs(layer, x, closed, message, use_metal=metal_on)
-            q_lin, gate_lin, r_lin, sink, k_lin, v_lin = _project_qkv_joined(layer, q_in, k_in, v_in)
-
-            k_change = None if layer.convs[0].dynamic is None else ref.stock_linear(k_in, layer.convs[0].dynamic)
-            v_change = None if layer.convs[1].dynamic is None else ref.stock_linear(v_in, layer.convs[1].dynamic)
-            k_conv, k_taps = tree_short_conv_fast(
-                k_lin,
-                state.tail(visit, 0),
-                layer.convs[0].weight,
-                tree,
-                hist_idx=hist_idx,
-                dynamic_weight=layer.convs[0].dynamic,
-                dynamic_change=k_change,
-                drive=k_in,
-                write_history=False,
-                use_metal=metal_on,
-            )
-            v_conv, v_taps = tree_short_conv_fast(
-                v_lin,
-                state.tail(visit, 1),
-                layer.convs[1].weight,
-                tree,
-                hist_idx=hist_idx,
-                dynamic_weight=layer.convs[1].dynamic,
-                dynamic_change=v_change,
-                drive=v_in,
-                write_history=False,
-                use_metal=metal_on,
-            )
-            q_h, rel_h, k_rows, v_rows = tree_heads_prep_fast(
-                layer, q_lin, r_lin, k_conv, v_conv, depths_mx, pos_u32, use_metal=metal_on
-            )
-
-            # Stage B: Mask-free compiled Metal tree relative attention + sink + inline gate.
-            profs = (
-                fast_attend.profiles(rel_h, layer.rel_basis)
-                if metal_on
-                else (rel_h @ layer.rel_basis.astype(rel_h.dtype))
-            )
-            if layer.sliding:
-                kv = state.cache[2 * visit]
-                valid_cnt = min(ctx_len, state.window)
-                newest = (kv._idx - 1) % state.window if valid_cnt > 0 else 0
-                kc, vc = kv.keys, kv.values
-                win_sz = state.window
-            else:
-                kv = state.cache[2 * visit]
-                valid_cnt = ctx_len
-                newest = 0
-                kc, vc = kv.keys, kv.values
-                win_sz = 0
-
-            hg = tree_rel_attend_fast(
-                q_h,
-                kc,
-                vc,
-                k_rows,
-                v_rows,
-                profs,
-                sink,
-                tree,
-                ctx_len=ctx_len,
-                valid_count=valid_cnt,
-                newest=newest,
-                window=win_sz,
-                gate_logits=gate_lin,
-                anc_masks_mx=anc_masks_mx,
-                depths_mx=depths_mx,
-                use_metal=metal_on,
-            )
-
-            # Stage C: Output projection + tree-aware attn_sconv + residual.
-            if metal_on and isinstance(layer.out, AffineWeight):
-                attn_out = fast_step.packed_linear(hg, layer.out)
-            else:
-                attn_out = ref.stock_linear(hg, layer.out)
-            partial, attn_taps = tree_short_conv_fast(
-                attn_out,
-                state.tail(visit, 2),
-                layer.convs[2].weight,
-                tree,
-                hist_idx=hist_idx,
-                add=None if layer.boundary else x,
-                out_dtype=mx.float32,
-                write_history=False,
-                use_metal=metal_on,
-            )
-            if layer.boundary:
-                closed.append(x)
-
-            # Stage D: MLP depth read + controller.
-            source = _stage_d_expert_input(layer, partial, closed, message, dtype, use_metal=metal_on)
-
-            # Stage E: MoE experts (PANEL on GPU) + tree-aware mlp_sconv + residual.
-            x, mlp_taps = _stage_e_tree_experts(
-                layer, source, partial, state.tail(visit, 3), tree, hist_idx, dtype, use_metal=metal_on
-            )
-            deltas.append(TreeVisitDelta(k_rows, v_rows, (k_taps, v_taps, attn_taps, mlp_taps)))
-
-        def _ref_final_hidden() -> mx.array:
-            last = ref.read_blocks(
-                closed, x, model.final_query, model.eps, model.config["attn_res_normalize_values"]
-            )[..., 0, :]
-            return ref.norm(last, model.final_norm, model.eps).astype(dtype)
-
-        hidden = final_hidden(model, panel, closed, x, _ref_final_hidden) if metal_on else _ref_final_hidden()
-        if len(model.visit_order) in cap_ids:
-            captured[len(model.visit_order)] = hidden
-
-        logits = fast_step.row_stable_head(model, hidden) if metal_on else model.head(hidden)
-        captures = [captured[i] for i in cap_ids]
+        logits, captures, deltas = _run_verify_body(
+            model,
+            ids,
+            hist_idx,
+            anc_masks_mx,
+            depths_mx,
+            None,
+            None,
+            state,
+            tree,
+            cap_ids,
+            ctx_len=ctx_len,
+            n_splits=None,
+            metal_on=metal_on,
+        )
 
         self.fast_rounds += 1
         self.last_route = "fast_metal" if metal_on else "fast_decode_state_cpu"
-        self.last_decline = None
+        self.last_decline = native_decline
 
         def _commit(path_rows: Sequence[int]) -> None:
             compact_tree_kv_conv_into_state(state, deltas, path_rows, use_metal=metal_on)
@@ -2026,12 +2388,99 @@ class FastTreeVerifier:
     def stats(self) -> dict[str, Any]:
         return {
             "enabled": fast_tree_verify_enabled(),
+            "native_replay_enabled": native_replay_enabled(),
+            "native_rounds": self.native_rounds,
+            "mlx_replay_rounds": self.mlx_replay_rounds,
             "fast_rounds": self.fast_rounds,
             "w1_native_rounds": self.w1_native_rounds,
             "reference_rounds": self.reference_rounds,
             "last_route": self.last_route,
             "last_decline": self.last_decline,
+            "replay_buckets": dict(self.replay_buckets),
         }
+
+
+def warm(
+    rt: Any,
+    widths: Sequence[int] = (8, 16),
+    *,
+    length: int = 1100,
+    seed: int = 20261121,
+) -> dict[str, Any]:
+    """Record and bit-check native ReplaySite programs for DFlash2 verify buckets before first request.
+
+    Runs on a synthetic state (random contents, ``length`` committed tokens: past the window,
+    inside the first capacity step). Nothing of any request is touched.
+    """
+    from ..fast.step import set_activation_dtype
+
+    set_activation_dtype(rt.model.embed_tokens.weight.dtype)
+    report: dict[str, Any] = {"widths": {}, "mode": engine_runtime.mode()}
+    if not fast_tree_verify_enabled() or not native_replay_enabled() or engine_runtime.mode() == "0":
+        report["skipped"] = "disabled"
+        return report
+    if not _replay_ready(True):
+        report["skipped"] = "no_gpu"
+        return report
+    if not engine_runtime.available():
+        report["skipped"] = engine_runtime.unavailable() or "unavailable"
+        return report
+
+    started = time.perf_counter()
+    cache = engine_site._synthetic_cache(rt, length, seed)
+    verifier = FastTreeVerifier(rt)
+    replay = site(rt)
+    vocab = int(rt.model.embed_tokens.weight.shape[0])
+    dflash2 = getattr(rt, "dflash2", None)
+    cap_ids = tuple(dflash2.capture_ids) if dflash2 is not None else None
+    rng = np.random.default_rng(seed + 1)
+
+    for raw_width in widths:
+        width = _replay_bucket(int(raw_width))
+        entry_started = time.perf_counter()
+        native = 0
+        tries = 0
+        while tries < _WARM_TRIES and native < 1:
+            tries += 1
+            toks = rng.integers(0, vocab, size=width, dtype=np.int32)
+            parents = np.full(width, -1, dtype=np.int32)
+            depths = np.zeros(width, dtype=np.int32)
+            masks = np.zeros(width, dtype=np.uint32)
+            masks[0] = np.uint32(1)
+            children_of: list[list[int]] = [[] for _ in range(width)]
+            for i in range(1, width):
+                p = 0 if i <= 3 else (i - 1)
+                parents[i] = p
+                depths[i] = depths[p] + 1
+                masks[i] = masks[p] | np.uint32(1 << i)
+                children_of[p].append(i)
+            tree = DraftTree(
+                tokens=toks,
+                parents=parents,
+                depths=depths,
+                ancestor_masks=masks,
+                children_of=children_of,
+                node_q_cond=np.full(width, 0.5, dtype=np.float32),
+                node_cal_prob=np.full(width, 0.5, dtype=np.float32),
+                node_is_copy=np.zeros(width, dtype=bool),
+            )
+            before = replay.counters["native"]
+            logits, captures, _commit = verifier.verify_decode_state(
+                tree, cache, capture_ids=cap_ids, use_metal=True
+            )
+            mx.eval(logits, *captures)
+            native += replay.counters["native"] - before
+            del logits, captures, _commit
+        report["widths"][width] = {
+            "calls": tries,
+            "live": native > 0,
+            "seconds": round(time.perf_counter() - entry_started, 3),
+        }
+    del cache, verifier
+    report["context_tokens"] = length
+    report["seconds"] = round(time.perf_counter() - started, 3)
+    report["site"] = replay.report()
+    return report
 
 
 def fast_verify_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
@@ -2049,15 +2498,20 @@ def fast_verify_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
 
 __all__ = [
     "FAST_VERIFY_ENV",
+    "NAME",
+    "NATIVE_REPLAY_ENV",
     "FastTreeVerifier",
     "TreeVisitDelta",
     "compact_tree_kv_conv_fast",
     "compact_tree_kv_conv_into_state",
     "fast_tree_verify_enabled",
     "fast_verify_metal_sources_for_syntax_check",
+    "native_replay_enabled",
+    "site",
     "tree_conv_hist_indices",
     "tree_heads_prep_fast",
     "tree_moe_combine_conv_fast",
     "tree_rel_attend_fast",
     "tree_short_conv_fast",
+    "warm",
 ]

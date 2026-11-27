@@ -1213,6 +1213,595 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
 
 
 # ---------------------------------------------------------------------------
+# 4b. Native ReplaySite Acceleration (Bucketing, Padding Parity, Split-K, Mock Site)
+# ---------------------------------------------------------------------------
+
+
+def test_dflash2_native_replay_bucket_selection_and_padding():
+    """Verify _replay_bucket(1..32), _pad_tree_inputs safety invariants, and ReplaySite config."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+    from mtplx.models.inkling.fast import engine_site
+
+    # 1. Fixed bucket selection for every width 1..32.
+    assert fv._REPLAY_BUCKETS == (8, 16, 32)
+    for r in range(1, 33):
+        got = fv._replay_bucket(r)
+        if r <= 8:
+            assert got == 8
+        elif r <= 16:
+            assert got == 16
+        else:
+            assert got == 32
+
+    # 2. Padded tree array builder safety invariants across non-power-of-two and exact widths.
+    conv_size = 4
+    keep = conv_size - 1
+    cases = [
+        (3, [-1, 0, 0]),
+        (6, [-1, 0, 0, 1, 1, 2]),
+        (8, [-1, 0, 0, 1, 1, 2, 3, 5]),
+        (11, [-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 7]),
+        (15, [-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 9, 10]),
+        (16, [-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 9, 10, 12]),
+        (20, [-1] + [i // 2 for i in range(19)]),
+    ]
+    for rows, parents in cases:
+        tokens = [10 + i for i in range(rows)]
+        tree = _make_branching_tree(tokens, parents)
+        w_pad = fv._replay_bucket(rows)
+        ids_pad, hist_pad, anc_pad, depths_pad, padded_tree = fv._pad_tree_inputs(tree, w_pad, conv_size)
+        mx.eval(ids_pad, hist_pad, anc_pad, depths_pad)
+
+        assert tuple(ids_pad.shape) == (w_pad,) and ids_pad.dtype == mx.int32
+        assert tuple(hist_pad.shape) == (w_pad, conv_size) and hist_pad.dtype == mx.int32
+        assert tuple(anc_pad.shape) == (w_pad,) and anc_pad.dtype == mx.uint32
+        assert tuple(depths_pad.shape) == (w_pad,) and depths_pad.dtype == mx.int32
+        assert padded_tree.width == w_pad
+
+        # Real prefix [0..rows-1] is preserved identically.
+        np.testing.assert_array_equal(np.asarray(ids_pad[:rows]), tree.tokens)
+        np.testing.assert_array_equal(np.asarray(anc_pad[:rows]), tree.ancestor_masks)
+        np.testing.assert_array_equal(np.asarray(depths_pad[:rows]), tree.depths)
+        expected_hist = np.asarray(tree_conv_hist_indices(tree, conv_size))
+        np.testing.assert_array_equal(np.asarray(hist_pad[:rows]), expected_hist)
+
+        # Dummy rows [rows..w_pad-1] mirror root 0 safely with all indices < keep + rows.
+        if w_pad > rows:
+            assert np.all(np.asarray(ids_pad[rows:]) == int(tree.tokens[0]))
+            assert np.all(np.asarray(anc_pad[rows:]) == np.uint32(1))
+            assert np.all(np.asarray(depths_pad[rows:]) == 0)
+            dummy_hist = np.asarray(hist_pad[rows:])
+            assert np.all((dummy_hist >= 0) & (dummy_hist < keep + rows))
+            assert np.all((dummy_hist >= 0) & (dummy_hist < conv_size))
+            np.testing.assert_array_equal(dummy_hist[0], expected_hist[0])
+            assert np.all(padded_tree.parents[rows:] == -1)
+
+    # 3. ReplaySite factory attaches persistent site on rt with split=0, fence_strided=False, weight_tables.
+    model, _ = _make_tiny_inkling_model(seed=141)
+    rt = _TinyInklingRuntime(model, dflash2=None, drafter=None)
+    replay = fv.site(rt)
+    assert replay.name == fv.NAME == "inkling.dflash2_verify"
+    assert replay._split == 0
+    assert replay._fence_strided is False
+    assert engine_site.weight_tables in replay._pin_live
+    assert fv.site(rt) is replay
+
+
+@pytest.mark.parametrize("rows", [3, 5, 6, 7, 11, 13, 15])
+def test_dflash2_padded_verify_exact_parity_vs_unpadded_and_reference_cpu(rows: int):
+    """Padded verify_decode_state (W_pad = 8 or 16) matches unpadded verify_decode_state AND
+    verify_reference on CPU for logits, captures, and committed KV/conv state across ring wrap."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+    from mtplx.models.inkling.fast.state import DecodeState
+
+    model, _ = _make_tiny_inkling_model(seed=151 + rows)
+    # Prompt length 7 -> window=8 wraps during verify/commit!
+    prompt = [3 + (i * 5) % 80 for i in range(7)]
+
+    cache_pad = model.make_cache()
+    cache_unpad = model.make_cache()
+    cache_ref = model.make_cache()
+    for cache in (cache_pad, cache_unpad, cache_ref):
+        h, _ = model.forward(mx.array([prompt], dtype=mx.int32), cache, capture_ids=())
+        mx.eval(h)
+
+    # Build a branching preorder tree of exact width `rows` with depth >= 2.
+    parents = [-1]
+    for i in range(1, rows):
+        if i <= 3:
+            parents.append(0)
+        elif i % 2 == 0:
+            parents.append(i - 2)
+        else:
+            parents.append(1)
+    tokens = [10 + ((i * 7) % 80) for i in range(rows)]
+    tree = _make_branching_tree(tokens, parents)
+    # Pick a non-contiguous winning path ending at the deepest node >= 2.
+    deep_node = int(np.argmax(tree.depths))
+    win_path = tree.path_to_root(deep_node)
+    assert len(win_path) >= 2
+
+    w_pad = fv._replay_bucket(rows)
+    assert w_pad in (8, 16) and w_pad > rows
+
+    # 1. Padded run through _run_verify_body + full-W_pad delta commit.
+    state_pad = DecodeState(model, cache_pad[: 2 * len(model.visit_order)])
+    state_pad.prepare()
+    conv_size = int(model.config["sconv_kernel_size"])
+    ids_pad, hist_pad, anc_pad, depths_pad, padded_tree = fv._pad_tree_inputs(tree, w_pad, conv_size)
+    ctx_len = int(state_pad.length)
+    n_splits = fv._global_n_splits(ctx_len)
+    valid_win = min(ctx_len, state_pad.window)
+    first_local = next(v for v, loc in enumerate(state_pad.local) if loc)
+    newest_win = (state_pad.cache[2 * first_local]._idx - 1) % state_pad.window if valid_win > 0 else 0
+    params_win = mx.array([ctx_len, valid_win, newest_win, state_pad.window, 1], dtype=mx.uint32)
+    params_glob = mx.array([ctx_len, ctx_len, 0, 0, n_splits], dtype=mx.uint32)
+
+    logits_full, caps_full, deltas_pad = fv._run_verify_body(
+        model,
+        ids_pad,
+        hist_pad,
+        anc_pad,
+        depths_pad,
+        params_win,
+        params_glob,
+        state_pad,
+        padded_tree,
+        tuple(model.capture_ids),
+        ctx_len=ctx_len,
+        n_splits=n_splits,
+        metal_on=False,
+    )
+    logits_pad = logits_full[0, :rows, :]
+    caps_pad = [c[:, :rows, :] for c in caps_full]
+
+    # 2. Unpadded verify_decode_state and verify_reference.
+    verifier = FastTreeVerifier(model)
+    logits_unpad, caps_unpad, commit_unpad = verifier.verify_decode_state(tree, cache_unpad, use_metal=False)
+    logits_ref, caps_ref, commit_ref = verifier.verify_reference(tree, cache_ref)
+
+    mx.eval(
+        logits_full, logits_pad, logits_unpad, logits_ref,
+        *caps_full, *caps_pad, *caps_unpad, *caps_ref,
+        *[a for d in deltas_pad for a in d.arrays()],
+    )
+
+    # 1. Dummy rows [rows..w_pad-1] MUST be bit-identical to root row 0 (zero extra MoE experts!).
+    for r_dummy in range(rows, w_pad):
+        np.testing.assert_array_equal(
+            np.asarray(logits_full[0, r_dummy]).view(np.uint32),
+            np.asarray(logits_full[0, 0]).view(np.uint32),
+        )
+
+    # 2. Padded (W_pad) vs unpadded (rows) vs verify_reference (rows):
+    #    On CPU, Apple Accelerate sgemm chooses M-dependent microkernel tiling (~1e-6 FP32 rounding
+    #    between M=rows and M=W_pad), so check tight FP32 parity + exact argmax on every row, AND
+    #    verify bit-exactness of tree primitives (tree_short_conv, tree_relative_bias, compaction).
+    diff_pu = float(mx.max(mx.abs(logits_pad - logits_unpad)).item())
+    diff_pr = float(mx.max(mx.abs(logits_pad - logits_ref)).item())
+    assert diff_pu < 1e-4, f"rows={rows} (W_pad={w_pad}): pad vs unpad logits max_diff={diff_pu}"
+    assert diff_pr < 1e-4, f"rows={rows} (W_pad={w_pad}): pad vs ref logits max_diff={diff_pr}"
+    for r in range(rows):
+        assert int(mx.argmax(logits_pad[r]).item()) == int(mx.argmax(logits_unpad[r]).item())
+        assert int(mx.argmax(logits_pad[r]).item()) == int(mx.argmax(logits_ref[r]).item())
+
+    for ci, (cp, cu, cr) in enumerate(zip(caps_pad, caps_unpad, caps_ref)):
+        assert float(mx.max(mx.abs(cp - cu)).item()) < 1e-4, f"rows={rows} cap {ci}: pad vs unpad diff"
+        assert float(mx.max(mx.abs(cp - cr)).item()) < 1e-4, f"rows={rows} cap {ci}: pad vs ref diff"
+
+    # 3. Bit-exact (0 ULP) verification of tree primitives under W_pad padding!
+    rng = np.random.default_rng(700 + rows)
+    x_real = mx.array(rng.standard_normal((1, rows, 32)).astype(np.float32))
+    x_pad = mx.concatenate([x_real, mx.repeat(x_real[:, :1, :], w_pad - rows, axis=1)], axis=1)
+    prev_tail = mx.array(rng.standard_normal((1, 3, 32)).astype(np.float32))
+    conv_w = mx.array(rng.standard_normal((4, 32)).astype(np.float32))
+    co_real, _ = tree_short_conv(x_real, prev_tail, conv_w, tree)
+    co_pad, _ = tree_short_conv(x_pad, prev_tail, conv_w, padded_tree)
+    mx.eval(co_real, co_pad)
+    np.testing.assert_array_equal(
+        np.asarray(co_pad[:, :rows, :]).view(np.uint32), np.asarray(co_real).view(np.uint32)
+    )
+    profs_real = mx.array(rng.standard_normal((1, rows, 4, 16)).astype(np.float32))
+    profs_pad = mx.concatenate([profs_real, mx.repeat(profs_real[:, :1, :, :], w_pad - rows, axis=1)], axis=1)
+    sink_real = mx.array(rng.standard_normal((1, rows, 4)).astype(np.float32))
+    sink_pad = mx.concatenate([sink_real, mx.repeat(sink_real[:, :1, :], w_pad - rows, axis=1)], axis=1)
+    b_real = tree_relative_bias(profs_real, sink_real, ctx_len, tree, window=8)
+    b_pad = tree_relative_bias(profs_pad, sink_pad, ctx_len, padded_tree, window=8)
+    mx.eval(b_real, b_pad)
+    np.testing.assert_array_equal(
+        np.asarray(b_pad[:, :, :rows, : ctx_len + rows]).view(np.uint32),
+        np.asarray(b_real[:, :, :, : ctx_len + rows]).view(np.uint32),
+    )
+    assert np.all(np.isneginf(np.asarray(b_pad[:, :, :rows, ctx_len + rows : ctx_len + w_pad])))
+    np.testing.assert_array_equal(
+        np.asarray(b_pad[:, :, :rows, -1:]).view(np.uint32),
+        np.asarray(b_real[:, :, :, -1:]).view(np.uint32),
+    )
+    # Bit-exact compaction of padded W_pad deltas vs unpadded deltas!
+    d0 = deltas_pad[0]
+    sk_p, sv_p, ot_p = compact_tree_kv_conv_fast(
+        d0.keys, d0.values, [cache_pad[1][s] for s in range(4)], d0.taps, win_path, use_metal=False
+    )
+    sk_s, sv_s, ot_s = compact_tree_kv_conv_fast(
+        d0.keys[:, :, :rows, :],
+        d0.values[:, :, :rows, :],
+        [cache_pad[1][s] for s in range(4)],
+        [t[:, :rows, :] for t in d0.taps],
+        win_path,
+        use_metal=False,
+    )
+    mx.eval(sk_p, sv_p, *ot_p, sk_s, sv_s, *ot_s)
+    np.testing.assert_array_equal(np.asarray(sk_p).view(np.uint32), np.asarray(sk_s).view(np.uint32))
+    np.testing.assert_array_equal(np.asarray(sv_p).view(np.uint32), np.asarray(sv_s).view(np.uint32))
+    for tp, ts in zip(ot_p, ot_s):
+        np.testing.assert_array_equal(np.asarray(tp).view(np.uint32), np.asarray(ts).view(np.uint32))
+
+    # 4. Commit winning path using FULL W_pad deltas (zero pre-slicing!) and compare cache state.
+    fv.compact_tree_kv_conv_into_state(state_pad, deltas_pad, win_path, use_metal=False)
+    commit_unpad(win_path)
+    commit_ref(win_path)
+
+    for visit, layer_idx in enumerate(model.visit_order):
+        kv_p, conv_p = cache_pad[2 * visit], cache_pad[2 * visit + 1]
+        kv_u, conv_u = cache_unpad[2 * visit], cache_unpad[2 * visit + 1]
+        kv_r, conv_r = cache_ref[2 * visit], cache_ref[2 * visit + 1]
+        assert int(kv_p.offset) == int(kv_u.offset) == int(kv_r.offset) == len(prompt) + len(win_path)
+        mx.eval(kv_p.keys, kv_p.values, kv_u.keys, kv_u.values, kv_r.keys, kv_r.values)
+        if model.layers[layer_idx].sliding:
+            kp_t, vp_t = inkling_model.temporal_order_kv(kv_p, kv_p.keys, kv_p.values)
+            ku_t, vu_t = inkling_model.temporal_order_kv(kv_u, kv_u.keys, kv_u.values)
+            kr_t, vr_t = inkling_model.temporal_order_kv(kv_r, kv_r.keys, kv_r.values)
+            mx.eval(kp_t, vp_t, ku_t, vu_t, kr_t, vr_t)
+            assert float(mx.max(mx.abs(kp_t - ku_t)).item()) < 1e-4
+            assert float(mx.max(mx.abs(vp_t - vu_t)).item()) < 1e-4
+            assert float(mx.max(mx.abs(kp_t - kr_t)).item()) < 1e-4
+            assert float(mx.max(mx.abs(vp_t - vr_t)).item()) < 1e-4
+        else:
+            n = int(kv_p.offset)
+            assert float(mx.max(mx.abs(kv_p.keys[:, :, :n, :] - kv_u.keys[:, :, :n, :])).item()) < 1e-4
+            assert float(mx.max(mx.abs(kv_p.values[:, :, :n, :] - kv_u.values[:, :, :n, :])).item()) < 1e-4
+            assert float(mx.max(mx.abs(kv_p.keys[:, :, :n, :] - kv_r.keys[:, :, :n, :])).item()) < 1e-4
+            assert float(mx.max(mx.abs(kv_p.values[:, :, :n, :] - kv_r.values[:, :, :n, :])).item()) < 1e-4
+        for slot in range(4):
+            mx.eval(conv_p[slot], conv_u[slot], conv_r[slot])
+            assert float(mx.max(mx.abs(conv_p[slot] - conv_u[slot])).item()) < 1e-4
+            assert float(mx.max(mx.abs(conv_p[slot] - conv_r[slot])).item()) < 1e-4
+
+
+def test_dflash2_global_n_splits_bucketing_and_params_mx_passthrough(monkeypatch):
+    """Verify _global_n_splits context bands and direct params_mx pass-through in tree_rel_attend_fast."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+
+    # 1. Context band bucketing
+    assert fv._global_n_splits(0) == 1
+    assert fv._global_n_splits(1) == 1
+    assert fv._global_n_splits(1024) == 1
+    assert fv._global_n_splits(2048) == 1
+    assert fv._global_n_splits(2049) == 16
+    assert fv._global_n_splits(8192) == 16
+    assert fv._global_n_splits(16384) == 16
+    assert fv._global_n_splits(16385) == 32
+    assert fv._global_n_splits(32768) == 32
+    assert fv._global_n_splits(65536) == 32
+    assert fv._global_n_splits(65537) == 64
+    assert fv._global_n_splits(200000) == 64
+
+    # 2. Pure-CPU mock dispatch verifying params_mx object identity & fixed grids (zero GPU ops!).
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_kernel(tag: str):
+        def _run(**kw):
+            calls.append((tag, kw))
+            return [mx.zeros(shape, dtype=dt) for shape, dt in zip(kw["output_shapes"], kw["output_dtypes"])]
+        return _run
+
+    monkeypatch.setattr(fv, "_gpu_ready", lambda _um: True)
+    monkeypatch.setattr(fv, "_tree_rel_attend_single_kernel", lambda: _fake_kernel("single"))
+    monkeypatch.setattr(fv, "_tree_rel_attend_split_partials_kernel", lambda: _fake_kernel("partials"))
+    monkeypatch.setattr(fv, "_tree_rel_attend_split_merge_kernel", lambda: _fake_kernel("merge"))
+
+    w, qh, kh, hd, ext = 16, 8, 4, 32, 16
+    tree = _make_branching_tree(list(range(w)), [-1] + [0] * (w - 1))
+    q = mx.zeros((1, w, qh, hd), dtype=mx.float32)
+    kc = mx.zeros((1, kh, 64, hd), dtype=mx.float32)
+    vc = mx.zeros((1, kh, 64, hd), dtype=mx.float32)
+    kr = mx.zeros((1, kh, w, hd), dtype=mx.float32)
+    vr = mx.zeros((1, kh, w, hd), dtype=mx.float32)
+    prof = mx.zeros((1, w, qh, ext), dtype=mx.float32)
+    sink = mx.zeros((1, w, qh), dtype=mx.float32)
+    gate = mx.zeros((1, w, qh * hd), dtype=mx.float32)
+    anc = mx.array(tree.ancestor_masks, dtype=mx.uint32)
+    deps = mx.array(tree.depths, dtype=mx.int32)
+
+    # Case A: Sliding window with prebuilt params_win -> single kernel, exact params object identity.
+    params_win = mx.array([3000, 64, 17, 64, 1], dtype=mx.uint32)
+    out_w = tree_rel_attend_fast(
+        q, kc, vc, kr, vr, prof, sink, tree,
+        ctx_len=3000, valid_count=64, newest=17, window=64,
+        gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
+        params_mx=params_win, use_metal=True,
+    )
+    assert tuple(out_w.shape) == (1, w, qh * hd)
+    assert len(calls) == 1 and calls[0][0] == "single"
+    assert calls[0][1]["inputs"][-1] is params_win
+    assert calls[0][1]["grid"] == (kh * 256, w, 1)
+
+    # Case B: Global with n_splits_override=1 -> single kernel even when ctx_len > split_threshold!
+    calls.clear()
+    params_g1 = mx.array([5000, 5000, 0, 0, 1], dtype=mx.uint32)
+    tree_rel_attend_fast(
+        q, kc, vc, kr, vr, prof, sink, tree,
+        ctx_len=5000, valid_count=5000, newest=0, window=0,
+        gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
+        params_mx=params_g1, n_splits_override=1, use_metal=True,
+    )
+    assert len(calls) == 1 and calls[0][0] == "single"
+    assert calls[0][1]["inputs"][-1] is params_g1
+
+    # Case C: Global with n_splits_override in (16, 32, 64) -> split-K partials + merge with exact grids.
+    for ns in (16, 32, 64):
+        calls.clear()
+        params_gs = mx.array([2500, 2500, 0, 0, ns], dtype=mx.uint32)
+        out_s = tree_rel_attend_fast(
+            q, kc, vc, kr, vr, prof, sink, tree,
+            ctx_len=2500, valid_count=2500, newest=0, window=0,
+            gate_logits=gate, anc_masks_mx=anc, depths_mx=deps,
+            params_mx=params_gs, n_splits_override=ns, use_metal=True,
+        )
+        assert tuple(out_s.shape) == (1, w, qh * hd)
+        assert [c[0] for c in calls] == ["partials", "merge"]
+        assert calls[0][1]["inputs"][-1] is params_gs
+        assert calls[1][1]["inputs"][-1] is params_gs
+        # w=16 -> rg=8, ng=2
+        assert calls[0][1]["grid"] == (ns * 2 * (32 * 8), kh, 1)
+        assert calls[1][1]["grid"] == (hd * qh, w, 1)
+
+
+def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
+    """Verify FastTreeVerifier ReplaySite lifecycle (plan/begin/finish/native), env rollback,
+    declined site fallback, ring_skew refusal, and exact commit on padded W_pad deltas."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+    from mtplx.models.inkling.fast import engine_site
+
+    model, _ = _make_tiny_inkling_model(seed=163)
+    prompt = [4, 8, 12, 16, 20, 24]
+    num_visits = len(model.visit_order)
+    n_cap = len(model.capture_ids)
+
+    class _MockTicket:
+        def __init__(self, kind: str, *, native: bool = False, outputs=None, reason: str = ""):
+            self.kind = kind
+            self.native = native
+            self.outputs = outputs
+            self.reason = reason
+            self.finished_outputs = None
+
+        def finish(self, outputs) -> None:
+            self.finished_outputs = list(outputs)
+
+    class _MockReplaySite:
+        def __init__(self):
+            self.name = fv.NAME
+            self._declined = False
+            self.plan_mode = "warming"  # warming | record | native
+            self.last_decline = ""
+            self.plan_calls: list[tuple] = []
+            self.begin_calls: list[tuple] = []
+            self.refusals: list[str] = []
+            self.tickets: list[_MockTicket] = []
+            self.recorded_outputs: dict[tuple, list[mx.array]] = {}
+
+        def declined(self) -> bool:
+            return self._declined
+
+        def refuse(self, reason: str) -> None:
+            self.last_decline = reason
+            self.refusals.append(reason)
+
+        def plan(self, geometry, *, family=None, **_kw) -> bool:
+            self.plan_calls.append((geometry, family))
+            if self.plan_mode == "warming":
+                self.last_decline = "warming"
+                return False
+            self.last_decline = ""
+            return True
+
+        def begin(self, geometry, inputs, *, planned=False, started=None, **_kw) -> _MockTicket:
+            self.begin_calls.append((geometry, list(inputs), planned))
+            if self.plan_mode == "native":
+                t = _MockTicket("native", native=True, outputs=self.recorded_outputs[geometry])
+            else:
+                t = _MockTicket("record", native=False, reason="recording")
+            self.tickets.append(t)
+            return t
+
+    def _prefilled_cache():
+        c = model.make_cache()
+        h, _ = model.forward(mx.array([prompt], dtype=mx.int32), c, capture_ids=())
+        mx.eval(h)
+        return c
+
+    rt = _TinyInklingRuntime(model, dflash2=None, drafter=None)
+    mock_site = _MockReplaySite()
+    object.__setattr__(rt, fv._ATTRIBUTE, mock_site)
+    verifier = FastTreeVerifier(rt)
+
+    # Enable native replay gate on CPU while keeping _gpu_ready=False (ZERO GPU dispatches!).
+    monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "1")
+    monkeypatch.setattr(fv, "_replay_ready", lambda _um: True)
+    monkeypatch.setattr(fv.engine_runtime, "mode", lambda: "1")
+
+    tree6 = _make_branching_tree([28, 32, 36, 40, 44, 48], [-1, 0, 0, 1, 1, 2])
+    win_path = [0, 2, 5]
+
+    # Reference ground truth on tree6
+    cache_ref = _prefilled_cache()
+    ref_logits, ref_caps, ref_commit = verifier.verify_reference(tree6, cache_ref)
+    mx.eval(ref_logits, *ref_caps)
+
+    # 1. Warming round: plan() returns False -> runs _run_verify_body at W_pad=8!
+    cache_w = _prefilled_cache()
+    w_logits, w_caps, w_commit = verifier.verify_decode_state(tree6, cache_w, use_metal=True)
+    mx.eval(w_logits, *w_caps)
+    assert tuple(w_logits.shape) == (6, model.config["vocab_size"])
+    assert len(mock_site.plan_calls) == 1
+    assert len(mock_site.begin_calls) == 0
+    geom6 = (8, 1, tuple(model.capture_ids), engine_site.identity(rt))
+    assert mock_site.plan_calls[0] == (geom6, geom6)
+    assert verifier.mlx_replay_rounds == 1
+    assert verifier.native_rounds == 0
+    assert verifier.last_route == "fast_replay_mlx:warming"
+    assert verifier.replay_buckets[8] == 1
+    assert float(mx.max(mx.abs(w_logits - ref_logits)).item()) < 1e-4
+
+    # 2. Recording round: plan() True, begin() returns record ticket, finish() captures W_pad=8 outputs.
+    mock_site.plan_mode = "record"
+    cache_rec = _prefilled_cache()
+    rec_logits, rec_caps, _ = verifier.verify_decode_state(tree6, cache_rec, use_metal=True)
+    mx.eval(rec_logits, *rec_caps)
+    assert len(mock_site.begin_calls) == 1
+    b_geom, b_inputs, b_planned = mock_site.begin_calls[0]
+    assert b_geom == geom6 and b_planned is True
+    # Inputs layout: [ids_pad, hist_idx_pad, anc_masks_pad, depths_pad, params_win, params_glob, *state_in]
+    assert len(b_inputs) == 6 + 3 + 6 * num_visits
+    assert tuple(b_inputs[0].shape) == (8,) and b_inputs[0].dtype == mx.int32
+    assert tuple(b_inputs[1].shape) == (8, 4) and b_inputs[1].dtype == mx.int32
+    assert tuple(b_inputs[2].shape) == (8,) and b_inputs[2].dtype == mx.uint32
+    assert tuple(b_inputs[3].shape) == (8,) and b_inputs[3].dtype == mx.int32
+    assert tuple(b_inputs[4].shape) == (5,) and b_inputs[4].dtype == mx.uint32
+    assert tuple(b_inputs[5].shape) == (5,) and b_inputs[5].dtype == mx.uint32
+    rec_ticket = mock_site.tickets[-1]
+    assert rec_ticket.finished_outputs is not None
+    assert len(rec_ticket.finished_outputs) == 1 + n_cap + 6 * num_visits
+    mock_site.recorded_outputs[geom6] = rec_ticket.finished_outputs
+    assert verifier.mlx_replay_rounds == 2
+    assert verifier.last_route == "fast_replay_record"
+    np.testing.assert_array_equal(np.asarray(rec_logits).view(np.uint32), np.asarray(w_logits).view(np.uint32))
+
+    # 3. Native round: ticket.native=True serves outputs WITHOUT calling _run_verify_body!
+    body_calls = {"n": 0}
+    orig_body = fv._run_verify_body
+
+    def _spy_body(*args, **kwargs):
+        body_calls["n"] += 1
+        return orig_body(*args, **kwargs)
+
+    monkeypatch.setattr(fv, "_run_verify_body", _spy_body)
+    mock_site.plan_mode = "native"
+    cache_nat = _prefilled_cache()
+    nat_logits, nat_caps, nat_commit = verifier.verify_decode_state(tree6, cache_nat, use_metal=True)
+    mx.eval(nat_logits, *nat_caps)
+    assert body_calls["n"] == 0  # Native replay never built an MLX graph!
+    assert verifier.native_rounds == 1
+    assert verifier.last_route == "fast_native_w8"
+    assert verifier.last_decline is None
+    assert mock_site.tickets[-1].finished_outputs is not None
+    assert tuple(nat_logits.shape) == (6, model.config["vocab_size"])
+    # Bit-identical to the recorded W_pad=8 forward, and FP32-exact vs unpadded reference!
+    np.testing.assert_array_equal(np.asarray(nat_logits).view(np.uint32), np.asarray(rec_logits).view(np.uint32))
+    assert float(mx.max(mx.abs(nat_logits - ref_logits)).item()) < 1e-4
+    for nc, rc_rec, rc_ref in zip(nat_caps, rec_caps, ref_caps):
+        assert tuple(nc.shape) == (1, 6, model.config["hidden_size"])
+        np.testing.assert_array_equal(np.asarray(nc).view(np.uint32), np.asarray(rc_rec).view(np.uint32))
+        assert float(mx.max(mx.abs(nc - rc_ref)).item()) < 1e-4
+
+    # Commit on padded W_pad=8 native deltas matches warming W_pad=8 bit-for-bit AND matches reference!
+    nat_commit(win_path)
+    w_commit(win_path)
+    ref_commit(win_path)
+    for visit, layer_idx in enumerate(model.visit_order):
+        kv_n, conv_n = cache_nat[2 * visit], cache_nat[2 * visit + 1]
+        kv_w, conv_w = cache_w[2 * visit], cache_w[2 * visit + 1]
+        kv_r, conv_r = cache_ref[2 * visit], cache_ref[2 * visit + 1]
+        assert int(kv_n.offset) == int(kv_w.offset) == int(kv_r.offset) == len(prompt) + len(win_path)
+        if model.layers[layer_idx].sliding:
+            kn_t, vn_t = inkling_model.temporal_order_kv(kv_n, kv_n.keys, kv_n.values)
+            kw_t, vw_t = inkling_model.temporal_order_kv(kv_w, kv_w.keys, kv_w.values)
+            kr_t, vr_t = inkling_model.temporal_order_kv(kv_r, kv_r.keys, kv_r.values)
+            mx.eval(kn_t, vn_t, kw_t, vw_t, kr_t, vr_t)
+            np.testing.assert_array_equal(np.asarray(kn_t).view(np.uint32), np.asarray(kw_t).view(np.uint32))
+            np.testing.assert_array_equal(np.asarray(vn_t).view(np.uint32), np.asarray(vw_t).view(np.uint32))
+            assert float(mx.max(mx.abs(kn_t - kr_t)).item()) < 1e-4
+            assert float(mx.max(mx.abs(vn_t - vr_t)).item()) < 1e-4
+        else:
+            n = int(kv_n.offset)
+            mx.eval(kv_n.keys, kv_n.values, kv_w.keys, kv_w.values, kv_r.keys, kv_r.values)
+            np.testing.assert_array_equal(
+                np.asarray(kv_n.keys[:, :, :n, :]).view(np.uint32),
+                np.asarray(kv_w.keys[:, :, :n, :]).view(np.uint32),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(kv_n.values[:, :, :n, :]).view(np.uint32),
+                np.asarray(kv_w.values[:, :, :n, :]).view(np.uint32),
+            )
+            assert float(mx.max(mx.abs(kv_n.keys[:, :, :n, :] - kv_r.keys[:, :, :n, :])).item()) < 1e-4
+            assert float(mx.max(mx.abs(kv_n.values[:, :, :n, :] - kv_r.values[:, :, :n, :])).item()) < 1e-4
+        for slot in range(4):
+            mx.eval(conv_n[slot], conv_w[slot], conv_r[slot])
+            np.testing.assert_array_equal(
+                np.asarray(conv_n[slot]).view(np.uint32), np.asarray(conv_w[slot]).view(np.uint32)
+            )
+            assert float(mx.max(mx.abs(conv_n[slot] - conv_r[slot])).item()) < 1e-4
+
+    # 4. Rollback via MTPLX_INKLING_DFLASH2_NATIVE_REPLAY=0 -> eager fallback.
+    monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "0")
+    assert fv.native_replay_enabled() is False
+    cache_off = _prefilled_cache()
+    off_logits, _, _ = verifier.verify_decode_state(tree6, cache_off, use_metal=True)
+    mx.eval(off_logits)
+    assert body_calls["n"] == 1
+    assert verifier.fast_rounds == 1
+    assert verifier.last_decline == "native_disabled_by_env"
+    assert float(mx.max(mx.abs(off_logits - ref_logits)).item()) < 1e-4
+
+    # 5. Fallback when replay.declined() is True -> eager fallback.
+    monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "1")
+    mock_site._declined = True
+    cache_dec = _prefilled_cache()
+    dec_logits, _, _ = verifier.verify_decode_state(tree6, cache_dec, use_metal=True)
+    mx.eval(dec_logits)
+    assert body_calls["n"] == 2
+    assert verifier.fast_rounds == 2
+    assert verifier.last_decline == "engine_unavailable"
+
+    # 6. Fallback on ring_skew -> calls replay.refuse("ring_skew") and falls back cleanly.
+    mock_site._declined = False
+    cache_skew = _prefilled_cache()
+    from mtplx.models.inkling.fast.state import DecodeState
+    DecodeState(model, cache_skew[: 2 * num_visits]).prepare()
+    local_visits = [v for v, idx in enumerate(model.visit_order) if model.layers[idx].sliding]
+    assert len(local_visits) >= 2
+    # Skew the second local visit's _idx so state_inputs detects ring_skew!
+    cache_skew[2 * local_visits[1]]._idx = (cache_skew[2 * local_visits[1]]._idx + 1) % model.config["sliding_window_size"] or 1
+    # Note: DecodeState.prepare() re-checks _is_ring; make offset >= window so skewed _idx in [1..window] stays ring-valid!
+    for v in range(num_visits):
+        cache_skew[2 * v].offset = model.config["sliding_window_size"]
+    cache_skew[2 * local_visits[0]]._idx = 2
+    cache_skew[2 * local_visits[1]]._idx = 3
+    verifier.verify_decode_state(tree6, cache_skew, use_metal=True)
+    assert "ring_skew" in mock_site.refusals
+    assert verifier.last_decline == "ring_skew"
+    assert verifier.fast_rounds == 3
+
+    # 7. Stats report all native replay counters & buckets cleanly.
+    st = verifier.stats()
+    assert st["native_rounds"] == 1
+    assert st["mlx_replay_rounds"] == 2
+    assert st["fast_rounds"] == 3
+    assert st["reference_rounds"] == 1
+    assert st["replay_buckets"] == {8: 3}
+
+    # 8. warm() skips cleanly when disabled or on CPU.
+    monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "0")
+    w_rep = fv.warm(rt)
+    assert w_rep["skipped"] == "disabled"
+    monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "1")
+    monkeypatch.setattr(fv, "_replay_ready", lambda _um: False)
+    w_rep_cpu = fv.warm(rt)
+    assert w_rep_cpu["skipped"] == "no_gpu"
+
+
+# ---------------------------------------------------------------------------
 # 5. GPU Metal Parity Suite (Skipped on CPU; Run by Coordinator on GPU)
 # ---------------------------------------------------------------------------
 
