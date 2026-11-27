@@ -1,6 +1,7 @@
 """Target-sampled prefix verification. Only committed tokens advance either model's history."""
 
 from collections import Counter
+from contextlib import nullcontext
 import hashlib
 import os
 import secrets
@@ -40,6 +41,7 @@ from .fast.routes import count
 from .fast import round as fast_round
 from .fast import round_program
 from .protocol import completion_text
+from .runtime import observe_dflash2_prefill
 from .sampling import NativeDrawsAhead, draw_native, is_native_sampler
 from mtplx.token_ids import token_id_bytes
 from . import default_draft_depth
@@ -126,19 +128,36 @@ def generate(
     verify_strategy=None,
     thinking_guard=None,
 ):
-    if rt.drafter is None:
+    dflash2 = getattr(rt, "dflash2", None)
+    if rt.drafter is None and dflash2 is None:
         raise RuntimeError("DSpark requires the Inkling draft weights")
-    if depth is None:
-        depth = default_draft_depth()
-    if depth is not None and not 1 <= depth < rt.drafter.width:
-        raise ValueError(f"DSpark depth must be between 1 and {rt.drafter.width - 1}")
+    if rt.drafter is not None:
+        if depth is None:
+            depth = default_draft_depth()
+        if depth is not None and not 1 <= depth < rt.drafter.width:
+            raise ValueError(f"DSpark depth must be between 1 and {rt.drafter.width - 1}")
+    # logit_bias / repetition_penalty / min_p on every row the request draws from: the device
+    # round's rows before its decision (ClientControlledDraw.rows) and the host draw's alike;
+    # every emitted token is observed for the repetition penalty, whichever route drew it.
+    controls = ClientControlledDraw(sampler, prompt_ids) if client_controls(sampler) else None
+    dflash2_eligible = bool(
+        dflash2 is not None
+        and constraint is None
+        and verify_strategy != "target_prefix"
+        and draft_sampler is None
+        and (controls is None or controls.names == ("min_p",))
+    )
+    if rt.drafter is None and not dflash2_eligible:
+        raise RuntimeError("Requested decoding options require bundled Inkling draft weights")
+    dflash_ctx = dflash2.make_context() if dflash2_eligible else None
     start = perf_counter()
     # Keep MLX's own command-buffer size limit throughout prefill (and chunk evals) so long-prompt
     # peak RAM never grows; decode_enter() lifts it only once decode actually starts below.
     _buffer_limits.prefill_enter()
     try:
         # The read's global banks are allocated once, at the prompt's rows (cache.size_global_banks).
-        with prompt_rows(len(prompt_ids)):
+        prefill_obs = observe_dflash2_prefill(dflash_ctx) if dflash_ctx is not None else nullcontext()
+        with prompt_rows(len(prompt_ids)), prefill_obs:
             prompt = restore_or_prefill_prompt_state(
                 rt,
                 prompt_ids,
@@ -150,7 +169,7 @@ def generate(
                 draft_head_identity=session_draft_head_identity,
                 policy_fingerprint=session_policy_fingerprint,
                 prefill_callback=prefill_callback,
-                capture_hidden=session_bank is not None,
+                capture_hidden=(session_bank is not None or dflash2_eligible),
                 store_prefix_snapshot=store_prefix_snapshot,
                 vision_splice=vision_splice,
                 abort_check=abort_check,
@@ -183,11 +202,37 @@ def generate(
             vision_splice=vision_splice,
         )
     cache, logits, hidden = prompt.trunk_cache, prompt.logits, prompt.hidden
+    if dflash_ctx is not None and dflash_ctx.stored == 0:
+        seeded = False
+        if hidden is not None and hidden.ndim >= 2:
+            n_taps = len(dflash2.capture_ids)
+            h_dim = int(rt.model.config["hidden_size"])
+            if int(hidden.shape[-1]) == n_taps * h_dim:
+                h3 = hidden.reshape(1, -1, n_taps * h_dim)
+                taps = [h3[..., i * h_dim : (i + 1) * h_dim] for i in range(n_taps)]
+                t_rows = int(h3.shape[1])
+                start_pos = max(0, len(prompt_ids) - t_rows)
+                if start_pos > dflash_ctx.logical_len:
+                    dflash_ctx.advance_empty(start_pos)
+                dflash2.observe_committed(
+                    taps, dflash_ctx, first_pos=dflash_ctx.logical_len, record_undo=False
+                )
+                seeded = True
+        if not seeded:
+            if rt.drafter is not None:
+                # Full warm prefix restore without cached taps: fall back cleanly to bundled DSpark.
+                dflash_ctx = None
+            else:
+                dflash_ctx.advance_empty(len(prompt_ids))
+    use_dflash2 = dflash_ctx is not None
+    dflash2_verifier = None
+    if use_dflash2:
+        dflash2_verifier = getattr(rt, "dflash2_verifier", None)
+        if dflash2_verifier is None:
+            from .dflash2.fast_verify import FastTreeVerifier
+
+            dflash2_verifier = FastTreeVerifier(rt)
     rng = np.random.default_rng(seed)
-    # logit_bias / repetition_penalty / min_p on every row the request draws from: the device
-    # round's rows before its decision (ClientControlledDraw.rows) and the host draw's alike;
-    # every emitted token is observed for the repetition penalty, whichever route drew it.
-    controls = ClientControlledDraw(sampler, prompt_ids) if client_controls(sampler) else None
     native_draw = (os.environ.get("MTPLX_INKLING_NATIVE_DRAW", "candidate") == "candidate"
                    and is_native_sampler(sampler) and controls is None)
     # The round is decided on the GPU by the product's ratio law (class B) unless the request
@@ -235,7 +280,7 @@ def generate(
     )
     depth_control = (
         fast_draft.DepthByYield(cost_ms=effective_costs, max_depth=rt.drafter.width - 1)
-        if depth is None
+        if depth is None and rt.drafter is not None and not use_dflash2
         else None
     )
     if depth_control is not None:
@@ -261,19 +306,32 @@ def generate(
     repetition = (
         RepetitionOutput(token_callback, stop) if repetition_stop and constraint is None else None
     )
+    copy_verify_rows = (
+        dflash2.max_tree_width
+        if use_dflash2
+        else (
+            MAX_PANEL
+            if fast_enabled()
+            and getattr(rt, "fast", None) is not None
+            and wide_rows_exact(rt.model, stage_spec())
+            else rt.drafter.width
+        )
+    )
     copy = PromptCopy(
         # The fast step verifies up to 32 rows, every row equal to the one-row step, so a long
         # copied run is verified in one round; RC6's path, and a pack whose stage A or MLP read
         # still takes the reference product on some visit, keep the drafter's 8-row block.
         prompt_ids, session_id=session_id,
-        verify_rows=(MAX_PANEL if fast_enabled() and getattr(rt, "fast", None) is not None
-                     and wide_rows_exact(rt.model, stage_spec()) else rt.drafter.width),
+        verify_rows=copy_verify_rows,
         image_pad=getattr(vision_splice, "image_pad_token_id", None),
         indexes=SessionPromptIndexes.for_runtime(rt) if session_id else None,
     )
     accepted = drafted = rounds = rejects = 0
     device_proposal_rounds = fused_rounds = 0
     draft_s = verify_s = verify_forward_s = 0.0
+    tree_widths = []
+    copy_spliced_rounds = 0
+    dflash2_metal = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
     first_logprobs = None
 
     tape = RouteTape()
@@ -428,8 +486,115 @@ def generate(
         stream(tokens)
     pending = bool(tokens)
     with attention_phase("decode_verify"):
+        if use_dflash2:
+            while (
+                pending
+                and (repetition is None or repetition.result is None)
+                and len(tokens) < max_tokens
+                and tokens[-1] not in stop
+            ):
+                if abort_check and abort_check():
+                    break
+                anchor = tokens[-1]
+                round_started = perf_counter()
+                remaining = max_tokens - len(tokens)
+                steer_active = guard is not None and guard.steering_active
+                if steer_active:
+                    with observe_dflash2_prefill(dflash_ctx):
+                        result = rt.forward_ar(
+                            mx.array([[anchor]]),
+                            cache=cache,
+                            logits_keep=1,
+                            return_hidden=capture_final_state,
+                        )
+                    if capture_final_state:
+                        logits, hidden = result
+                    else:
+                        logits = result
+                    pending = False
+                    if abort_check and abort_check():
+                        break
+                    last_row = logits.reshape(-1, logits.shape[-1])[-1]
+                    token = draw(last_row, tokens)
+                    tokens.append(token)
+                    guard.observe(tokens)
+                    pending = True
+                    stream([token])
+                    copy.observe(0, 0, len(tokens), perf_counter() - round_started)
+                    continue
+
+                copied = copy.propose(tokens, remaining, None)
+                out = dflash2.step(
+                    target_verify_fn=lambda tree: dflash2_verifier.verify(
+                        tree, cache, capture_ids=dflash2.capture_ids
+                    ),
+                    embed_fn=rt.model.embed_tokens,
+                    target_unembed=rt.model.unembed,
+                    anchor_id=anchor,
+                    ctx=dflash_ctx,
+                    context_len=len(prompt_ids) + len(tokens),
+                    temperature=target_temperature,
+                    top_p=float(sampler.top_p),
+                    top_k=int(sampler.top_k or 0),
+                    min_p=float(sampler.min_p or 0.0),
+                    copy_ids=copied,
+                    stop_token_ids=stop,
+                    remaining=remaining,
+                    rng=rng,
+                    use_metal=dflash2_metal,
+                )
+                if capture_final_state and rt.drafter is not None and out.kept_captures:
+                    rt.drafter.observe(out.kept_captures, cache[rt.trunk_entries :])
+                emitted = out.emitted_tokens
+                for token in emitted:
+                    counts[token] += 1
+                    if controls is not None:
+                        controls.observe(token)
+                if repetition is not None:
+                    repetition.observe(tokens, emitted)
+                tokens.extend(emitted)
+                if guard is not None:
+                    guard.observe(tokens)
+                rounds += 1
+                drafted += int(out.proposed_nodes)
+                accepted += int(out.accepted_drafts)
+                rejects += max(0, min(int(out.proposed_nodes), len(emitted)) - int(out.accepted_drafts))
+                tree_widths.append(int(out.tree_width))
+                if out.copy_spliced:
+                    copy_spliced_rounds += 1
+                draft_s += float(out.draft_s)
+                verify_forward_s += float(out.verify_forward_s)
+                verify_s += float(out.verify_s)
+                if out.last_logits is not None:
+                    logits = out.last_logits
+                pending = True
+                round_s = perf_counter() - round_started
+                copy_offered = len(copied) if copied is not None else 0
+                copy_acc = min(copy_offered, int(out.accepted_drafts)) if out.copy_spliced else 0
+                copy.observe(copy_offered, copy_acc, len(tokens), round_s)
+                stream(emitted)
+                if tape.enabled:
+                    tape.emit("route", "round", rounds - 1, {
+                        "complete": True,
+                        "verify_route": "inkling_dflash2_tree_verify",
+                        "verify_core": f"FastTreeVerifier.{dflash2_verifier.last_route}",
+                        "commit_core": "compact_tree_kv_conv_into_state",
+                        "proposal_source": "dflash2_copy" if out.copy_spliced else "dflash2",
+                        "draft_core": "DFlash2Bridge.step",
+                        "verify_width": int(out.tree_width),
+                        "accepted_depths": int(out.accepted_drafts),
+                        "committed_rows": int(out.kept_rows),
+                        "target_draws": len(emitted),
+                        "copy_spliced": bool(out.copy_spliced),
+                        "timing_s": {
+                            "proposal": float(out.draft_s),
+                            "verify_forward": float(out.verify_forward_s),
+                            "verify_total": float(out.verify_s),
+                        },
+                    })
         while (
-            pending
+            not use_dflash2
+            and pending
             and (repetition is None or repetition.result is None)
             and len(tokens) < max_tokens
             and tokens[-1] not in stop
@@ -768,29 +933,53 @@ def generate(
         session_prompt_prefix_bank_commit=prompt_commit,
         session_prefill_store=prompt.prefill_store_snapshot,
         session_restore_served=prompt.restore_served,
-        inkling_target_draw=("device_ratio" if device_ok else ("native_full_vocabulary" if native_draw else "stock")),
+        inkling_target_draw=(
+            "dflash2_tree_verify"
+            if use_dflash2
+            else ("device_ratio" if device_ok else ("native_full_vocabulary" if native_draw else "stock"))
+        ),
         inkling_output_ids_sha256=(
             hashlib.sha256(token_id_bytes(tokens)).hexdigest()
             if os.environ.get("MTPLX_INKLING_RECEIPT_TOKEN_HASH") == "1" else None
         ),
-        inkling_draft_sampling={
-            **proposals.stats(drafted - copy.drafted),
-            # What served the drafter's proposals: on the GPU at the draft temperature when the
-            # device round decides, else the host proposal sampler (argmax unless one is set).
-            **served_proposals(device_ok, draft_temperature, proposals, drafted - copy.drafted, draft_config=draft_config),
-            "device_proposal_rounds": device_proposal_rounds,
-            "host_copy_rounds": rounds - device_proposal_rounds,
-            "depth_choices": dict(Counter(depth_control.choices)) if depth_control is not None else None,
-            # Who decided each round: the GPU (one small read) or the host, and why.
-            "device_round": {"rounds": device_rounds, "host_rounds": host_rounds,
-                             "host_fallback_rounds": device_fallback_rounds,
-                             "decline": device_decline, "rule": "ratio" if device_ok else "seed_match",
-                             "client_controls": list(controls.names) if controls is not None else [],
-                             "proposals": "sampled" if device_ok and draft_temperature > 0 else "argmax",
-                             "draft_temperature": draft_temperature if device_ok else None},
-            "draft_clock": "calibrated_fused_split" if fused_rounds else "host_submission",
-            "verify_clock": "calibrated_fused_split" if fused_rounds else "includes_pending_draft",
-        },
+        inkling_draft_sampling=(
+            {
+                "drafter": "dflash2",
+                "proposal_route": "dflash2_tree",
+                "method": "sampled" if target_temperature > 0.0 else "argmax",
+                "temperature": target_temperature,
+                "draft_n": drafted,
+                "draft_n_accepted": accepted,
+                "accepted_per_round": (accepted / rounds) if rounds else 0.0,
+                "emitted_per_round": (max(0, len(tokens) - 1) / rounds) if rounds else 0.0,
+                "tree_width": (sum(tree_widths) / len(tree_widths)) if tree_widths else 0.0,
+                "max_tree_width": max(tree_widths) if tree_widths else 0,
+                "tree_widths": dict(Counter(tree_widths)),
+                "copy_spliced_rounds": copy_spliced_rounds,
+                "fast_verify": dflash2_verifier.stats() if dflash2_verifier is not None else {},
+                "draft_clock": "dflash2_round_split",
+                "verify_clock": "dflash2_round_split",
+            }
+            if use_dflash2
+            else {
+                **proposals.stats(drafted - copy.drafted),
+                # What served the drafter's proposals: on the GPU at the draft temperature when the
+                # device round decides, else the host proposal sampler (argmax unless one is set).
+                **served_proposals(device_ok, draft_temperature, proposals, drafted - copy.drafted, draft_config=draft_config),
+                "device_proposal_rounds": device_proposal_rounds,
+                "host_copy_rounds": rounds - device_proposal_rounds,
+                "depth_choices": dict(Counter(depth_control.choices)) if depth_control is not None else None,
+                # Who decided each round: the GPU (one small read) or the host, and why.
+                "device_round": {"rounds": device_rounds, "host_rounds": host_rounds,
+                                 "host_fallback_rounds": device_fallback_rounds,
+                                 "decline": device_decline, "rule": "ratio" if device_ok else "seed_match",
+                                 "client_controls": list(controls.names) if controls is not None else [],
+                                 "proposals": "sampled" if device_ok and draft_temperature > 0 else "argmax",
+                                 "draft_temperature": draft_temperature if device_ok else None},
+                "draft_clock": "calibrated_fused_split" if fused_rounds else "host_submission",
+                "verify_clock": "calibrated_fused_split" if fused_rounds else "includes_pending_draft",
+            }
+        ),
         constraint_active=constraint is not None,
         constraint_completed=getattr(constraint, "completed", None),
         constraint_masked_steps=getattr(constraint, "masked_steps", 0),

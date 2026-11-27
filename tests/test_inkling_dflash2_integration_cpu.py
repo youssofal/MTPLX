@@ -1,0 +1,1087 @@
+"""CPU integration, offline Metal compilation, and GPU-ready parity tests for Inkling DFlash2."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+
+from mtplx.mtp_patch import MTPContract
+from mtplx.models.inkling import generation as inkling_generation
+from mtplx.models.inkling import model as inkling_model
+from mtplx.models.inkling import runtime as inkling_runtime
+from mtplx.models.inkling.cache import WindowCache
+from mtplx.models.inkling.copy_draft import PromptCopy
+from mtplx.models.inkling.dflash2 import (
+    DFLASH2_MODE_ENV,
+    DFLASH2_PATH_ENV,
+    FAST_VERIFY_ENV,
+    DFlash2Bridge,
+    DFlash2Config,
+    DFlash2Drafter,
+    DraftTree,
+    FastTreeVerifier,
+    compact_tree_kv_conv_fast,
+    fast_verify_metal_sources_for_syntax_check,
+    metal_sources_for_syntax_check,
+    tree_conv_hist_indices,
+    tree_heads_prep_fast,
+    tree_moe_combine_conv_fast,
+    tree_rel_attend_fast,
+    tree_relative_bias,
+    tree_short_conv,
+    tree_short_conv_fast,
+)
+from mtplx.models.inkling.fast.decoder import DECLINED
+from mtplx.sampling import SamplerConfig
+
+_FORCE_CPU_ENV = os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() == "cpu"
+if _FORCE_CPU_ENV:
+    mx.set_default_device(mx.cpu)
+
+
+@pytest.fixture(autouse=True)
+def _pin_cpu_when_requested(request):
+    """Pin MLX default device to CPU for all non-GPU tests so zero Metal dispatches occur on CPU runs."""
+    if request.node.name == "test_gpu_metal_fast_verify_kernels_parity" and not _FORCE_CPU_ENV:
+        yield
+        return
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
+
+
+# ---------------------------------------------------------------------------
+# Helpers: Tiny Synthetic Inkling 2 Mini Model + Matching DFlash2 Sidecar
+# ---------------------------------------------------------------------------
+
+
+def _rand_mx(rng: np.random.Generator, shape: tuple[int, ...], *, scale: float = 0.08, dtype=mx.float32) -> mx.array:
+    arr = (rng.standard_normal(shape) * scale).astype(np.float32)
+    return mx.array(arr, dtype=dtype)
+
+
+def _make_tiny_inkling_config(
+    *,
+    vocab: int = 96,
+    hidden: int = 64,
+    qh: int = 4,
+    kh: int = 2,
+    hd: int = 16,
+    rel_dim: int = 4,
+    rel_extent: int = 16,
+    window: int = 8,
+    num_experts: int = 4,
+    top_k: int = 2,
+    inter: int = 32,
+) -> dict:
+    # 4 unique layers with looped core [1, 3) x 2 passes -> 6 visits total:
+    # visit 0: layer 0 (sliding, boundary)
+    # visit 1: layer 1 (global, core pass 1)
+    # visit 2: layer 2 (sliding, boundary, core pass 1)
+    # visit 3: layer 1 (global, core pass 2, cross-pass controller)
+    # visit 4: layer 2 (sliding, boundary, core pass 2, cross-pass controller)
+    # visit 5: layer 3 (global)
+    return {
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "vocab_size": vocab,
+            "unpadded_vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": 4,
+            "num_attention_heads": qh,
+            "num_key_value_heads": kh,
+            "head_dim": hd,
+            "sliding_window_size": window,
+            "local_layer_ids": [0, 2],
+            "n_layers_per_attn_res_block": 2,
+            "attn_res_normalize_values": True,
+            "rms_norm_eps": 1e-6,
+            "qk_l2_clip_threshold": 10.0,
+            "rel_l2_clip_threshold": 10.0,
+            "use_value_norm_no_gamma": True,
+            "log_scaling_alpha": 0.1,
+            "log_scaling_n_floor": 4,
+            "sconv_kernel_size": 4,
+            "num_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "route_scale": 1.0,
+            "mlp_gate_softcap": 10.0,
+            "mlp_up_softcap": 10.0,
+            "final_logit_softcapping": 30.0,
+            "loop_config": {"core_start": 1, "core_end": 3, "num_passes": 2},
+            "rel_dim": rel_dim,
+            "rel_extent": rel_extent,
+            "inter": inter,
+        },
+        "mtp_config": {
+            "target_layer_ids": [1, 3, 5, 6],
+            "num_hidden_layers": 1,
+            "local_layer_ids": [0],
+            "hidden_size": hidden,
+            "num_attention_heads": qh,
+            "num_key_value_heads": kh,
+            "head_dim": hd,
+            "sliding_window_size": window,
+            "sconv_kernel_size": 4,
+            "num_nextn_predict_layers": 3,
+        },
+        "vision_config": {},
+    }
+
+
+def _make_tiny_inkling_model(seed: int = 17, *, dtype=mx.float32) -> tuple[inkling_model.Model, dict]:
+    rng = np.random.default_rng(seed)
+    full_cfg = _make_tiny_inkling_config()
+    cfg = full_cfg["text_config"]
+    h = cfg["hidden_size"]
+    qh, kh, hd = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
+    q_dim, kv_dim = qh * hd, kh * hd
+    r_dim = qh * cfg["rel_dim"]
+    rel_ext = cfg["rel_extent"]
+    vocab = cfg["vocab_size"]
+    sconv = cfg["sconv_kernel_size"]
+    ne, inter = cfg["num_experts"], cfg["inter"]
+    ctrl_rank = 16
+
+    weights: dict[str, mx.array] = {
+        "embed.weight": _rand_mx(rng, (vocab, h), scale=0.25, dtype=dtype),
+        "embed_norm.weight": mx.ones((h,), dtype=dtype),
+        "norm.weight": mx.ones((h,), dtype=dtype),
+        "unembed.weight": _rand_mx(rng, (vocab, h), scale=0.25, dtype=dtype),
+        "attn_res.output_query": _rand_mx(rng, (1, h), scale=0.1, dtype=mx.float32),
+        "middle_cycle_cross_pass_queries": _rand_mx(rng, (2, 2, h), scale=0.1, dtype=mx.float32),
+        "middle_cycle_cross_pass_kv_queries": _rand_mx(rng, (2, 2, h), scale=0.1, dtype=mx.float32),
+    }
+
+    for idx in range(cfg["num_hidden_layers"]):
+        sliding = idx in cfg["local_layer_ids"]
+        stem = f"layers.{idx}."
+        if idx > 0:
+            weights[f"attn_res.attn_queries.{idx - 1}"] = _rand_mx(
+                rng, (1 if sliding else 3, h), scale=0.1, dtype=mx.float32
+            )
+        weights[f"attn_res.mlp_queries.{idx}"] = _rand_mx(rng, (1, h), scale=0.1, dtype=mx.float32)
+        if sliding:
+            weights[stem + "attn_norm.weight"] = mx.ones((h,), dtype=dtype)
+        else:
+            for tag in ("q", "k", "v"):
+                weights[stem + f"{tag}_input_norm.weight"] = mx.ones((h,), dtype=dtype)
+        weights[stem + "mlp_norm.weight"] = mx.ones((h,), dtype=dtype)
+
+        astem = stem + "attn."
+        weights[astem + "wq_du.weight"] = _rand_mx(rng, (q_dim, h), scale=0.12, dtype=dtype)
+        weights[astem + "wk_dv.weight"] = _rand_mx(rng, (kv_dim, h), scale=0.12, dtype=dtype)
+        weights[astem + "wv_dv.weight"] = _rand_mx(rng, (kv_dim, h), scale=0.12, dtype=dtype)
+        weights[astem + "wr_du.weight"] = _rand_mx(rng, (r_dim, h), scale=0.12, dtype=dtype)
+        weights[astem + "attn_sink_proj.weight"] = _rand_mx(rng, (qh, h), scale=0.1, dtype=dtype)
+        weights[astem + "gate_attn.weight"] = _rand_mx(rng, (q_dim, h), scale=0.12, dtype=dtype)
+        weights[astem + "wo_ud.weight"] = _rand_mx(rng, (h, q_dim), scale=0.12, dtype=dtype)
+        weights[astem + "q_l2_clip.scale"] = mx.ones((qh, hd), dtype=mx.float32)
+        weights[astem + "rel_l2_clip.scale"] = mx.ones((qh, cfg["rel_dim"]), dtype=mx.float32)
+        weights[astem + "rel_logits_proj.proj"] = _rand_mx(rng, (cfg["rel_dim"], rel_ext), scale=0.1, dtype=dtype)
+
+        for cname in ("k_sconv", "v_sconv"):
+            if sliding:
+                weights[astem + f"{cname}.weight"] = _rand_mx(rng, (kv_dim, 1, sconv), scale=0.1, dtype=mx.float32)
+            else:
+                weights[astem + f"{cname}.static_w"] = _rand_mx(rng, (sconv, kv_dim), scale=0.1, dtype=mx.float32)
+                weights[astem + f"{cname}.weight_proj"] = _rand_mx(rng, (kh * sconv, h), scale=0.1, dtype=dtype)
+
+        weights[stem + "attn_sconv.weight"] = _rand_mx(rng, (h, 1, sconv), scale=0.1, dtype=mx.float32)
+        weights[stem + "mlp_sconv.weight"] = _rand_mx(rng, (h, 1, sconv), scale=0.1, dtype=mx.float32)
+
+        # Quantized affine experts (supported identically on CPU and GPU via gather_qmm)
+        weights[stem + "mlp.gate.weight"] = _rand_mx(rng, (ne, h), scale=0.1, dtype=mx.float32)
+        weights[stem + "mlp.gate.bias"] = mx.zeros((ne,), dtype=mx.float32)
+        w13_dense = _rand_mx(rng, (ne, 2 * inter, h), scale=0.12, dtype=mx.float32)
+        w2_dense = _rand_mx(rng, (ne, h, inter), scale=0.12, dtype=mx.float32)
+        c13, s13, b13 = mx.quantize(w13_dense, group_size=32, bits=8)
+        c2, s2, b2 = mx.quantize(w2_dense, group_size=32, bits=8)
+        weights[stem + "mlp.experts.w13_weight"] = inkling_model.AffineWeight(c13, s13, b13, bits=8, group_size=32)
+        weights[stem + "mlp.experts.w2_weight"] = inkling_model.AffineWeight(c2, s2, b2, bits=8, group_size=32)
+
+        if 1 <= idx < 3:
+            for ctag in ("attn", "k", "v", "mlp"):
+                weights[stem + f"controllers.{ctag}.down_weight"] = _rand_mx(
+                    rng, (ctrl_rank, 2 * h), scale=0.1, dtype=dtype
+                )
+                weights[stem + f"controllers.{ctag}.forget_weight"] = _rand_mx(
+                    rng, (h, ctrl_rank), scale=0.1, dtype=dtype
+                )
+                weights[stem + f"controllers.{ctag}.gain_weight"] = _rand_mx(
+                    rng, (h, ctrl_rank), scale=0.1, dtype=dtype
+                )
+
+    modes = ["mxfp8"] * cfg["num_hidden_layers"]
+    model = inkling_model.Model(full_cfg, weights, modes)
+    mx.eval(model.parameters())
+    return model, full_cfg
+
+
+def _make_tiny_dflash2_drafter(
+    target_cfg: dict,
+    *,
+    seed: int = 29,
+    block_size: int = 5,
+    sliding_window: int = 12,
+    quant_bits: int | None = 8,
+    dtype=mx.float32,
+) -> tuple[DFlash2Drafter, dict, dict[str, mx.array]]:
+    rng = np.random.default_rng(seed)
+    h = int(target_cfg["hidden_size"])
+    qh = int(target_cfg["num_attention_heads"])
+    kh = int(target_cfg["num_key_value_heads"])
+    hd = int(target_cfg["head_dim"])
+    vocab = int(target_cfg["vocab_size"])
+    inter = 96
+    sel_rank = 16
+    conv_gs = 16
+    conv_ks = 2
+    raw_cfg = {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "dflash2",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": 2,
+        "num_attention_heads": qh,
+        "num_key_value_heads": kh,
+        "head_dim": hd,
+        "vocab_size": vocab,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "sliding_window": sliding_window,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "is_causal": False,
+        "num_target_layers": 6,
+        "dflash_config": {
+            "block_size": block_size,
+            "mask_token_id": vocab - 1,
+            "target_layer_ids": [1, 3, 5, 6],
+            "conv_group_size": conv_gs,
+            "conv_kernel_size": conv_ks,
+            "selector_rank": sel_rank,
+            "selector_top_k": 8,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+        },
+    }
+    cfg = DFlash2Config.from_dict(raw_cfg)
+    groups = cfg.conv_groups
+    weights: dict[str, mx.array] = {
+        "fc.weight": _rand_mx(rng, (h, 4 * h), scale=0.08, dtype=dtype),
+        "hidden_norm.weight": mx.ones((h,), dtype=dtype),
+        "norm.weight": mx.ones((h,), dtype=dtype),
+        "candidate_selector.hidden_projection.weight": _rand_mx(rng, (sel_rank, h), scale=0.1, dtype=dtype),
+        "candidate_selector.predecessor_codebook": _rand_mx(rng, (vocab, sel_rank), scale=0.1, dtype=dtype),
+        "candidate_selector.successor_codebook": _rand_mx(rng, (vocab, sel_rank), scale=0.1, dtype=dtype),
+    }
+    for li in range(cfg.num_hidden_layers):
+        p = f"layers.{li}."
+        weights[p + "input_layernorm.weight"] = mx.ones((h,), dtype=dtype)
+        weights[p + "post_attention_layernorm.weight"] = mx.ones((h,), dtype=dtype)
+        weights[p + "self_attn.q_proj.weight"] = _rand_mx(rng, (qh * hd, h), scale=0.1, dtype=dtype)
+        weights[p + "self_attn.k_proj.weight"] = _rand_mx(rng, (kh * hd, h), scale=0.1, dtype=dtype)
+        weights[p + "self_attn.v_proj.weight"] = _rand_mx(rng, (kh * hd, h), scale=0.1, dtype=dtype)
+        weights[p + "self_attn.o_proj.weight"] = _rand_mx(rng, (h, qh * hd), scale=0.1, dtype=dtype)
+        weights[p + "self_attn.q_norm.weight"] = mx.ones((hd,), dtype=dtype)
+        weights[p + "self_attn.k_norm.weight"] = mx.ones((hd,), dtype=dtype)
+        weights[p + "mlp.gate_proj.weight"] = _rand_mx(rng, (inter, h), scale=0.1, dtype=dtype)
+        weights[p + "mlp.up_proj.weight"] = _rand_mx(rng, (inter, h), scale=0.1, dtype=dtype)
+        weights[p + "mlp.down_proj.weight"] = _rand_mx(rng, (h, inter), scale=0.1, dtype=dtype)
+        weights[p + "attention_conv.base_kernel"] = _rand_mx(rng, (2, conv_ks, h), scale=0.15, dtype=dtype)
+        weights[p + "attention_conv.kernel_projection.weight"] = _rand_mx(
+            rng, (2 * conv_ks * groups, h), scale=0.08, dtype=dtype
+        )
+        weights[p + "mlp_conv.base_kernel"] = _rand_mx(rng, (2, conv_ks, h), scale=0.15, dtype=dtype)
+        weights[p + "mlp_conv.kernel_projection.weight"] = _rand_mx(
+            rng, (2 * conv_ks * groups, h), scale=0.08, dtype=dtype
+        )
+
+    drafter = DFlash2Drafter(cfg, dict(weights), quant_bits=quant_bits)
+    mx.eval(drafter.parameters())
+    return drafter, raw_cfg, weights
+
+
+class _StubTokenizer:
+    eos_token_id = 0
+    eos_token_ids = {0}
+    inkling_protocol = True
+    _special = {
+        "<|message_model|>": 9001,
+        "<|content_text|>": 9002,
+        "<|content_thinking|>": 9003,
+        "<|content_invoke_tool_json|>": 9004,
+        "<|content_invoke_tool_text|>": 9005,
+        "<|end_message|>": 9006,
+        "<|content_model_end_sampling|>": 9007,
+    }
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return self._special.get(tok, -1)
+
+    def decode(self, ids, skip_special_tokens=False):
+        return " ".join(str(int(t)) for t in ids)
+
+
+class _StubBundledDrafter:
+    """Minimal bundled-DSpark stub to verify zero-regression & fallback sync."""
+
+    def __init__(self, width: int = 4, vocab: int = 96):
+        self.width = width
+        self.vocab = vocab
+        self.blocks: list = []
+        self.observed_rows = 0
+        self.propose_calls = 0
+
+    def make_cache(self):
+        return []
+
+    def observe(self, features, cache):
+        if features:
+            self.observed_rows += int(features[0].shape[1])
+
+    def propose(self, model, anchor, cache, depth, **_kwargs):
+        self.propose_calls += 1
+        return mx.array([(int(anchor) + i + 1) % self.vocab for i in range(int(depth))], dtype=mx.int32)
+
+
+class _StubFastDecoder:
+    def forward_one(self, *args, **kwargs):
+        return DECLINED
+
+    def verify(self, *args, **kwargs):
+        return None
+
+
+class _TinyInklingRuntime:
+    """Lightweight CPU InklingRuntime harness exercising real runtime.forward_ar + generation.generate."""
+
+    def __init__(self, model: inkling_model.Model, *, dflash2: DFlash2Bridge | None, drafter=None):
+        self.model = model
+        self.tokenizer = _StubTokenizer()
+        self.contract = MTPContract()
+        self.mtp_enabled = True
+        self.model_path = Path("/tmp/tiny_inkling")
+        self.drafter = drafter
+        self.dflash2 = dflash2
+        self.dflash2_bytes = int(dflash2.drafter.nbytes) if dflash2 is not None else 0
+        self.dflash2_verifier = FastTreeVerifier(self) if dflash2 is not None else None
+        self.trunk_entries = len(model.visit_order) * 2
+        self.fast = _StubFastDecoder()
+        self._counts: dict[str, int] = {}
+
+    def _count(self, key: str, delta: int = 1) -> None:
+        self._counts[key] = self._counts.get(key, 0) + delta
+
+    def make_cache(self):
+        return self.model.make_cache() + (self.drafter.make_cache() if self.drafter else [])
+
+    def embed_tokens(self, input_ids):
+        return self.model.embed_tokens(input_ids)
+
+    def forward_ar(self, *args, **kwargs):
+        return inkling_runtime.InklingRuntime.forward_ar(self, *args, **kwargs)
+
+    def verify(self, block, cache):
+        return inkling_runtime.InklingRuntime.verify(self, block, cache)
+
+    def commit(self, cache, features, tapes, kept, total):
+        return inkling_runtime.InklingRuntime.commit(self, cache, features, tapes, kept, total)
+
+
+def _serial_ar_greedy(model: inkling_model.Model, prompt_ids: list[int], max_tokens: int, stop: set[int] = frozenset()) -> list[int]:
+    cache = model.make_cache()
+    h, _ = model.forward(mx.array([prompt_ids], dtype=mx.int32), cache, capture_ids=())
+    logits = model.head(h[:, -1:])
+    out: list[int] = []
+    if max_tokens <= 0:
+        return out
+    tok = int(mx.argmax(logits[0, -1]).item())
+    out.append(tok)
+    while len(out) < max_tokens and out[-1] not in stop:
+        h, _ = model.forward(mx.array([[out[-1]]], dtype=mx.int32), cache, capture_ids=())
+        logits = model.head(h)
+        tok = int(mx.argmax(logits[0, -1]).item())
+        out.append(tok)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Offline Metal 3.1 Compiler Verification (ALL 7 fast_verify + kernels.py)
+# ---------------------------------------------------------------------------
+
+
+def test_fast_verify_metal_shaders_compile_offline():
+    """Verify every Metal kernel in fast_verify.py (and kernels.py) compiles cleanly under Metal 3.1 -Wall -Werror."""
+    if shutil.which("xcrun") is None:
+        pytest.skip("xcrun not available")
+
+    sources = fast_verify_metal_sources_for_syntax_check()
+    assert set(sources.keys()) == {
+        "tree_short_conv",
+        "tree_heads_prep",
+        "tree_rel_attend_single",
+        "tree_rel_attend_split_partials",
+        "tree_rel_attend_split_merge",
+        "tree_moe_combine_conv",
+        "tree_compact_kv_conv",
+    }
+
+    preamble = "#include <metal_stdlib>\nusing namespace metal;\nusing bfloat16_t = bfloat;\n"
+
+    specs = {
+        "tree_short_conv": [
+            ("bf16_static", "using T = bfloat16_t; using U = bfloat16_t; constant constexpr int SIZE = 4; constant constexpr int HEADS = 1; constant constexpr bool DYNAMIC = false; constant constexpr bool HAS_PREV = true; constant constexpr bool OUT_RESIDUAL = true; constant constexpr bool HAS_ADD = true; constant constexpr bool WRITE_HIST = false; constant constexpr int FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),
+            ("bf16_dynamic", "using T = bfloat16_t; using U = bfloat16_t; constant constexpr int SIZE = 4; constant constexpr int HEADS = 8; constant constexpr bool DYNAMIC = true; constant constexpr bool HAS_PREV = true; constant constexpr bool OUT_RESIDUAL = false; constant constexpr bool HAS_ADD = false; constant constexpr bool WRITE_HIST = true; constant constexpr int FORM = 1; constant constexpr uint DIVISOR = 0x40400000u;"),
+            ("fp16_noprev", "using T = half; using U = float; constant constexpr int SIZE = 4; constant constexpr int HEADS = 1; constant constexpr bool DYNAMIC = false; constant constexpr bool HAS_PREV = false; constant constexpr bool OUT_RESIDUAL = true; constant constexpr bool HAS_ADD = false; constant constexpr bool WRITE_HIST = true; constant constexpr int FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),
+            ("f32_static", "using T = float; using U = float; constant constexpr int SIZE = 4; constant constexpr int HEADS = 1; constant constexpr bool DYNAMIC = false; constant constexpr bool HAS_PREV = true; constant constexpr bool OUT_RESIDUAL = false; constant constexpr bool HAS_ADD = false; constant constexpr bool WRITE_HIST = false; constant constexpr int FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),
+        ],
+        "tree_heads_prep": [
+            ("bf16_global", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = true; constant constexpr bool VNORM = true; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
+            ("fp16_sliding", "using T = half; constant constexpr int QH = 24; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int RD = 16; constant constexpr bool GLOBAL = false; constant constexpr bool VNORM = false; constant constexpr uint QK_CLIP = 0x41200000u; constant constexpr uint REL_CLIP = 0x41200000u; constant constexpr uint CLIP_EPS = 0x358637bdu; constant constexpr uint NORM_EPS = 0x358637bdu; constant constexpr uint LOG_FLOOR = 0x44000000u; constant constexpr uint LOG_ALPHA = 0x3dcccccd;"),
+        ],
+        "tree_rel_attend_single": [
+            ("bf16_window_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = true; constant constexpr bool HAS_GATE = true; constant constexpr uint SCALE = 0x3db504f3u;"),
+            ("fp16_global_nogate", "using T = half; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr bool WINDOW = false; constant constexpr bool HAS_GATE = false; constant constexpr uint SCALE = 0x3db504f3u;"),
+        ],
+        "tree_rel_attend_split_partials": [
+            ("bf16_split", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int GROUP = 3; constant constexpr int HD = 128; constant constexpr int EXTENT = 1024; constant constexpr int RG = 8; constant constexpr int NG = 2; constant constexpr uint SCALE = 0x3db504f3u;"),
+        ],
+        "tree_rel_attend_split_merge": [
+            ("bf16_gated", "using T = bfloat16_t; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr bool HAS_GATE = true;"),
+            ("fp16_nogate", "using T = half; constant constexpr int QH = 24; constant constexpr int HD = 128; constant constexpr bool HAS_GATE = false;"),
+        ],
+        "tree_moe_combine_conv": [
+            ("bf16_fp4", "using T = bfloat16_t; constant constexpr int MAX_W = 32; constant constexpr int HIDDEN = 2304; constant constexpr int TOP_K = 8; constant constexpr bool FP4 = true; constant constexpr int CONV_FORM = 0; constant constexpr uint DIVISOR = 0x400f5c29u;"),
+            ("fp16_fp8", "using T = half; constant constexpr int MAX_W = 32; constant constexpr int HIDDEN = 2304; constant constexpr int TOP_K = 8; constant constexpr bool FP4 = false; constant constexpr int CONV_FORM = 1; constant constexpr uint DIVISOR = 0x400f5c29u;"),
+        ],
+        "tree_compact_kv_conv": [
+            ("bf16_compact", "using T = bfloat16_t; constant constexpr int KH = 8; constant constexpr int HD = 128; constant constexpr int KEEP = 3; constant constexpr int W0 = 1024; constant constexpr int W1 = 1024; constant constexpr int W2 = 2304; constant constexpr int W3 = 2304;"),
+        ],
+    }
+
+    sigs = {
+        "tree_short_conv": """kernel void k_main(
+            const device T* x [[buffer(0)]], const device float* prev [[buffer(1)]],
+            const device float* weight [[buffer(2)]], const device T* change [[buffer(3)]],
+            const device int* hist_idx [[buffer(4)]], const device T* add [[buffer(5)]],
+            device U* out [[buffer(6)]], device float* hist [[buffer(7)]],
+            constant const int* x_shape [[buffer(8)]], constant const int64_t* x_strides [[buffer(9)]],
+            constant const int64_t* prev_strides [[buffer(10)]], constant const int64_t* weight_strides [[buffer(11)]],
+            constant const int64_t* change_strides [[buffer(12)]], constant const int64_t* add_strides [[buffer(13)]],
+            uint3 thread_position_in_grid [[thread_position_in_grid]]) {""",
+        "tree_heads_prep": """kernel void k_main(
+            const device T* q_in [[buffer(0)]], const device T* r_in [[buffer(1)]],
+            const device T* k_in [[buffer(2)]], const device T* v_in [[buffer(3)]],
+            const device float* q_scale [[buffer(4)]], const device float* r_scale [[buffer(5)]],
+            const device int* depths [[buffer(6)]], const device uint* pos [[buffer(7)]],
+            device T* q_out [[buffer(8)]], device T* rel_out [[buffer(9)]],
+            device T* k_out [[buffer(10)]], device T* v_out [[buffer(11)]],
+            constant const int* q_in_shape [[buffer(12)]],
+            uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+            uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {""",
+        "tree_rel_attend_single": """kernel void k_main(
+            const device T* q [[buffer(0)]], const device T* kc [[buffer(1)]],
+            const device T* vc [[buffer(2)]], const device T* kr [[buffer(3)]],
+            const device T* vr [[buffer(4)]], const device T* prof [[buffer(5)]],
+            const device T* sink [[buffer(6)]], const device T* gate [[buffer(7)]],
+            const device uint* anc_masks [[buffer(8)]], const device int* depths [[buffer(9)]],
+            const device uint* params [[buffer(10)]], device T* out [[buffer(11)]],
+            constant const int* q_shape [[buffer(12)]], constant const int64_t* q_strides [[buffer(13)]],
+            constant const int* kc_shape [[buffer(14)]], constant const int64_t* kc_strides [[buffer(15)]],
+            constant const int64_t* vc_strides [[buffer(16)]], constant const int64_t* kr_strides [[buffer(17)]],
+            constant const int64_t* vr_strides [[buffer(18)]], constant const int64_t* prof_strides [[buffer(19)]],
+            constant const int64_t* sink_strides [[buffer(20)]], constant const int64_t* gate_strides [[buffer(21)]],
+            uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+            uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+            uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {""",
+        "tree_rel_attend_split_partials": """kernel void k_main(
+            const device T* q [[buffer(0)]], const device T* kc [[buffer(1)]],
+            const device T* vc [[buffer(2)]], const device T* kr [[buffer(3)]],
+            const device T* vr [[buffer(4)]], const device T* prof [[buffer(5)]],
+            const device uint* anc_masks [[buffer(6)]], const device int* depths [[buffer(7)]],
+            const device uint* params [[buffer(8)]], device float* po [[buffer(9)]],
+            device float* pm [[buffer(10)]], device float* pl [[buffer(11)]],
+            constant const int* q_shape [[buffer(12)]], constant const int64_t* q_strides [[buffer(13)]],
+            constant const int64_t* kc_strides [[buffer(14)]], constant const int64_t* vc_strides [[buffer(15)]],
+            constant const int64_t* kr_strides [[buffer(16)]], constant const int64_t* vr_strides [[buffer(17)]],
+            constant const int64_t* prof_strides [[buffer(18)]],
+            uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+            uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+            uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {""",
+        "tree_rel_attend_split_merge": """kernel void k_main(
+            const device float* po [[buffer(0)]], const device float* pm [[buffer(1)]],
+            const device float* pl [[buffer(2)]], const device T* sink [[buffer(3)]],
+            const device T* gate [[buffer(4)]], const device uint* params [[buffer(5)]],
+            device T* out [[buffer(6)]], constant const int64_t* sink_strides [[buffer(7)]],
+            constant const int64_t* gate_strides [[buffer(8)]],
+            uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+            uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]) {""",
+        "tree_moe_combine_conv": """kernel void k_main(
+            const device float* raw [[buffer(0)]], const device float* mid_outer [[buffer(1)]],
+            const device uint* experts [[buffer(2)]], const device float* prob [[buffer(3)]],
+            const device float* expert_outer [[buffer(4)]], const device float* conv_w [[buffer(5)]],
+            const device float* tail [[buffer(6)]], const device float* partial [[buffer(7)]],
+            const device int* hist_idx [[buffer(8)]], device T* out [[buffer(9)]],
+            device float* taps [[buffer(10)]], constant const int* partial_shape [[buffer(11)]],
+            constant const int64_t* partial_strides [[buffer(12)]], constant const int64_t* tail_strides [[buffer(13)]],
+            constant const int64_t* conv_w_strides [[buffer(14)]],
+            uint3 thread_position_in_grid [[thread_position_in_grid]]) {""",
+        "tree_compact_kv_conv": """kernel void k_main(
+            const device T* k_rows [[buffer(0)]], const device T* v_rows [[buffer(1)]],
+            const device float* t0 [[buffer(2)]], const device float* t1 [[buffer(3)]],
+            const device float* t2 [[buffer(4)]], const device float* t3 [[buffer(5)]],
+            const device float* p0 [[buffer(6)]], const device float* p1 [[buffer(7)]],
+            const device float* p2 [[buffer(8)]], const device float* p3 [[buffer(9)]],
+            const device int* path_rows [[buffer(10)]], const device uint* dims [[buffer(11)]],
+            device T* sel_k [[buffer(12)]], device T* sel_v [[buffer(13)]],
+            device float* o0 [[buffer(14)]], device float* o1 [[buffer(15)]],
+            device float* o2 [[buffer(16)]], device float* o3 [[buffer(17)]],
+            uint3 thread_position_in_grid [[thread_position_in_grid]]) {""",
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        for name, (hdr, body) in sources.items():
+            for variant, tmpl in specs[name]:
+                code = f"{preamble}\n{tmpl}\n{hdr}\n{sigs[name]}\n{body}\n}}\n"
+                src_path = Path(td) / f"{name}_{variant}.metal"
+                air_path = Path(td) / f"{name}_{variant}.air"
+                src_path.write_text(code)
+                res = subprocess.run(
+                    [
+                        "xcrun", "-sdk", "macosx", "metal",
+                        "-std=metal3.1", "-Wall", "-Werror",
+                        "-c", str(src_path), "-o", str(air_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                assert res.returncode == 0, f"Metal compile failed for {name}:{variant}:\n{res.stderr}"
+                assert air_path.exists() and air_path.stat().st_size > 0
+
+    assert len(metal_sources_for_syntax_check()) >= 3
+
+
+# ---------------------------------------------------------------------------
+# 2. FastTreeVerifier vs Model(..., tree=...) vs Serial 1-Token AR Exactness
+# ---------------------------------------------------------------------------
+
+
+def _make_branching_tree(tokens: list[int], parents: list[int]) -> DraftTree:
+    w = len(tokens)
+    depths = [0] * w
+    masks = [0] * w
+    children: list[list[int]] = [[] for _ in range(w)]
+    for i in range(w):
+        p = parents[i]
+        if i == 0:
+            depths[i] = 0
+            masks[i] = 1
+        else:
+            depths[i] = depths[p] + 1
+            masks[i] = masks[p] | (1 << i)
+            children[p].append(i)
+    return DraftTree(
+        tokens=np.array(tokens, dtype=np.int32),
+        parents=np.array(parents, dtype=np.int32),
+        depths=np.array(depths, dtype=np.int32),
+        ancestor_masks=np.array(masks, dtype=np.uint32),
+        children_of=children,
+        node_q_cond=np.full(w, 0.5, dtype=np.float32),
+        node_cal_prob=np.full(w, 0.5, dtype=np.float32),
+        node_is_copy=np.zeros(w, dtype=bool),
+    )
+
+
+def test_fast_tree_verifier_and_reference_match_serial_ar_across_ring_wrap():
+    """FastTreeVerifier (DecodeState) and verify_reference (Model tree=) match serial 1-token AR bit/float-exact across non-contiguous paths & sliding-window ring wrap."""
+    model, _ = _make_tiny_inkling_model(seed=41)
+    prompt = [3, 7, 11, 15, 19, 23]  # window=8 -> wraps after 2 more tokens!
+
+    cache_fast = model.make_cache()
+    cache_ref = model.make_cache()
+    cache_ser = model.make_cache()
+
+    for cache in (cache_fast, cache_ref, cache_ser):
+        h, _ = model.forward(mx.array([prompt], dtype=mx.int32), cache, capture_ids=())
+        mx.eval(h)
+
+    verifier = FastTreeVerifier(model)
+
+    # 3 rounds with branching trees & non-contiguous winning paths crossing window=8 wrap boundary!
+    rounds_spec = [
+        # Tree 1 (W=6): 0->1->4, 0->2->5, 0->3 ; pick non-contiguous path [0, 2, 5] (3 tokens -> offset 9 > window 8!)
+        (_make_branching_tree([27, 31, 35, 39, 43, 47], [-1, 0, 0, 0, 1, 2]), [0, 2, 5]),
+        # Tree 2 (W=5): 0->1->2, 0->3->4 ; pick [0, 3, 4] (offset 12, wrapped ring!)
+        (_make_branching_tree([51, 55, 59, 63, 67], [-1, 0, 1, 0, 3]), [0, 3, 4]),
+        # Tree 3 (W=4): 0->1->2->3 ; pick [0] only (reject all drafts!)
+        (_make_branching_tree([71, 75, 79, 83], [-1, 0, 1, 2]), [0]),
+        # Tree 4 (W=3): 0->1, 0->2 ; pick [0, 2]
+        (_make_branching_tree([12, 14, 16], [-1, 0, 0]), [0, 2]),
+    ]
+
+    for r_idx, (tree, win_path) in enumerate(rounds_spec):
+        logits_fast, caps_fast, commit_fast = verifier.verify(tree, cache_fast)
+        logits_ref, caps_ref, commit_ref = verifier.verify(tree, cache_ref, force_reference=True)
+        mx.eval(logits_fast, logits_ref, *caps_fast, *caps_ref)
+
+        # Verify FastTreeVerifier and Model(..., tree=tree) agree on ALL W nodes!
+        diff_fr = float(mx.max(mx.abs(logits_fast - logits_ref)).item())
+        assert diff_fr < 1e-4, f"round {r_idx}: fast vs ref logits max diff = {diff_fr}"
+        for ci, (cf, cr) in enumerate(zip(caps_fast, caps_ref)):
+            cdiff = float(mx.max(mx.abs(cf - cr)).item())
+            assert cdiff < 1e-4, f"round {r_idx} cap {ci}: max diff = {cdiff}"
+
+        # Compare every node along the winning path against serial 1-token AR!
+        ser_logits = []
+        ser_caps = [[] for _ in model.capture_ids]
+        for node in win_path:
+            tok = int(tree.tokens[node])
+            hs, cs = model.forward(mx.array([[tok]], dtype=mx.int32), cache_ser, capture_ids=model.capture_ids)
+            ls = model.head(hs)[0, 0]
+            mx.eval(ls, *cs)
+            ser_logits.append(ls)
+            for ci, c in enumerate(cs):
+                ser_caps[ci].append(c[0, 0])
+
+        for step_i, node in enumerate(win_path):
+            diff_fs = float(mx.max(mx.abs(logits_fast[node] - ser_logits[step_i])).item())
+            diff_rs = float(mx.max(mx.abs(logits_ref[node] - ser_logits[step_i])).item())
+            assert diff_fs < 1e-4, f"round {r_idx} step {step_i}: fast vs serial diff = {diff_fs}"
+            assert diff_rs < 1e-4, f"round {r_idx} step {step_i}: ref vs serial diff = {diff_rs}"
+            assert int(mx.argmax(logits_fast[node]).item()) == int(mx.argmax(ser_logits[step_i]).item())
+            for ci in range(len(model.capture_ids)):
+                cd = float(mx.max(mx.abs(caps_fast[ci][0, node] - ser_caps[ci][step_i])).item())
+                assert cd < 1e-4, f"round {r_idx} step {step_i} cap {ci}: fast vs serial diff = {cd}"
+
+        commit_fast(win_path)
+        commit_ref(win_path)
+
+        # Verify cache offsets stay identical across all 3 caches!
+        for v in range(len(model.visit_order)):
+            assert int(cache_fast[2 * v].offset) == int(cache_ser[2 * v].offset)
+            assert int(cache_ref[2 * v].offset) == int(cache_ser[2 * v].offset)
+
+
+# ---------------------------------------------------------------------------
+# 3. Runtime Auto-Detect & Zero-Regression Attachment Tests
+# ---------------------------------------------------------------------------
+
+
+def test_inkling_runtime_dflash2_autodetect_and_env_switches(tmp_path: Path, monkeypatch):
+    """InklingRuntime attaches self.dflash2 when <model_dir>/drafter/config.json exists, leaves None when absent, and honors MTPLX_INKLING_DFLASH2=off / PATH."""
+    model, full_cfg = _make_tiny_inkling_model(seed=53)
+    drafter, raw_dcfg, raw_dweights = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=59, quant_bits=8)
+
+    model_dir = tmp_path / "inkling_pack"
+    model_dir.mkdir()
+
+    # Patch heavy I/O loaders so InklingRuntime.__init__ runs purely in memory on CPU.
+    monkeypatch.setattr(inkling_runtime, "load_target", lambda _p: (model, {}, full_cfg))
+    monkeypatch.setattr(inkling_runtime, "VisionTower", lambda _cfg, _vis: SimpleNamespace(cfg={}, resident=False, nbytes=0))
+    monkeypatch.setattr(inkling_runtime, "Drafter", lambda _p, _cfg, _m: _StubBundledDrafter())
+    monkeypatch.setattr(inkling_runtime, "_load_tokenizer_resilient", lambda _p, _cfg: _StubTokenizer())
+    monkeypatch.setattr(inkling_runtime.prompt_flash, "prove_at_load", lambda: {})
+    monkeypatch.setattr(inkling_runtime.expert_fusion, "bind", lambda _m, _p: None)
+    monkeypatch.setattr(inkling_runtime, "make_weights_resident", lambda *_a, **_k: None)
+    monkeypatch.setattr(inkling_runtime, "FastDecoder", lambda _rt: _StubFastDecoder())
+    monkeypatch.setattr(inkling_runtime._buffer_limits, "enable", lambda _n: None)
+    monkeypatch.setattr(inkling_runtime.InklingRuntime, "measure_load_extra_bytes", lambda _self: 0)
+    model.proof_pack = lambda _dev: ({}, None)
+
+    monkeypatch.delenv(DFLASH2_PATH_ENV, raising=False)
+    monkeypatch.delenv(DFLASH2_MODE_ENV, raising=False)
+
+    # Case A: No sidecar -> self.dflash2 is None, zero byte overhead!
+    rt_absent = inkling_runtime.InklingRuntime(model_dir, mtp=True)
+    assert rt_absent.dflash2 is None
+    assert rt_absent.dflash2_bytes == 0
+    assert rt_absent.dflash2_verifier is None
+    ring_without = rt_absent.ring_bytes()
+
+    # Case B: Sidecar present at <model_dir>/drafter/ -> auto-attached!
+    sidecar_dir = model_dir / "drafter"
+    sidecar_dir.mkdir()
+    (sidecar_dir / "config.json").write_text(json.dumps(raw_dcfg))
+    mx.save_safetensors(str(sidecar_dir / "model.safetensors"), raw_dweights)
+
+    rt_present = inkling_runtime.InklingRuntime(model_dir, mtp=True)
+    assert isinstance(rt_present.dflash2, DFlash2Bridge)
+    assert rt_present.dflash2_bytes > 0
+    assert isinstance(rt_present.dflash2_verifier, FastTreeVerifier)
+    assert rt_present.ring_bytes() > ring_without
+
+    # Case C: MTPLX_INKLING_DFLASH2=off disables auto-attach even when sidecar exists.
+    monkeypatch.setenv(DFLASH2_MODE_ENV, "off")
+    rt_off = inkling_runtime.InklingRuntime(model_dir, mtp=True)
+    assert rt_off.dflash2 is None
+    assert rt_off.dflash2_bytes == 0
+    assert rt_off.dflash2_verifier is None
+
+    # Case D: Explicit MTPLX_INKLING_DFLASH2_PATH attaches from arbitrary directory.
+    monkeypatch.setenv(DFLASH2_MODE_ENV, "auto")
+    other_dir = tmp_path / "external_dflash2"
+    shutil.copytree(sidecar_dir, other_dir)
+    empty_model_dir = tmp_path / "inkling_no_local_drafter"
+    empty_model_dir.mkdir()
+    monkeypatch.setenv(DFLASH2_PATH_ENV, str(other_dir))
+
+    rt_explicit = inkling_runtime.InklingRuntime(empty_model_dir, mtp=True)
+    assert isinstance(rt_explicit.dflash2, DFlash2Bridge)
+    assert rt_explicit.dflash2_bytes > 0
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-End generation.py DFlash2 Integration (Greedy, Sampled, Copy,
+#    Stop/MaxTokens, Rollback Switch, Session Restore, & Zero Regression)
+# ---------------------------------------------------------------------------
+
+
+def _call_generate(
+    rt,
+    prompt_ids: list[int],
+    *,
+    max_tokens: int = 18,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    stop_token_ids=None,
+    seed: int = 123,
+    capture_final_state: bool = False,
+    session_bank=None,
+    session_id=None,
+):
+    sampler = SamplerConfig(temperature=temperature, top_p=top_p, top_k=top_k)
+    return inkling_generation.generate(
+        rt,
+        prompt_ids,
+        max_tokens=max_tokens,
+        sampler=sampler,
+        depth=None,
+        seed=seed,
+        stop_token_ids=stop_token_ids if stop_token_ids is not None else set(),
+        token_callback=None,
+        prefill_callback=None,
+        session_bank=session_bank,
+        session_id=session_id,
+        session_restore_mode="auto",
+        session_template_hash=None,
+        session_draft_head_identity=None,
+        session_policy_fingerprint=None,
+        capture_final_state=capture_final_state,
+        commit_prompt_state_to_bank=False,
+        vision_splice=None,
+        constraint=None,
+        abort_check=None,
+        first_token_logprobs_top_k=None,
+        store_prefix_snapshot=False,
+    )
+
+
+def test_generation_dflash2_greedy_exact_with_copy_splicing_and_rollback(monkeypatch):
+    """End-to-end generation.py with DFlash2 + intra-turn copy splicing matches serial 1-token AR token-for-token, for both fast and reference verifier modes."""
+    model, full_cfg = _make_tiny_inkling_model(seed=67)
+    drafter, _, _ = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=71, block_size=5, sliding_window=12)
+
+    # Repeating pattern in prompt triggers W1-6 PromptCopy splicing during decode!
+    prompt = [5, 8, 13, 21, 5, 8, 13, 21, 34, 55]
+    max_tokens = 18
+    expected = _serial_ar_greedy(model, prompt, max_tokens=max_tokens)
+
+    # 1. FastTreeVerifier enabled (default)
+    monkeypatch.setenv(FAST_VERIFY_ENV, "1")
+    bridge_fast = DFlash2Bridge(drafter, max_tree_width=12, max_children=4, nax=True)
+    stub_dspark = _StubBundledDrafter(width=4, vocab=full_cfg["text_config"]["vocab_size"])
+    rt_fast = _TinyInklingRuntime(model, dflash2=bridge_fast, drafter=stub_dspark)
+
+    out_fast = _call_generate(rt_fast, prompt, max_tokens=max_tokens, temperature=0.0, capture_final_state=True)
+    assert out_fast.tokens == expected
+    assert len(out_fast.tokens) == max_tokens
+    assert out_fast.finish_reason == "length"
+    assert out_fast.stats.inkling_target_draw == "dflash2_tree_verify"
+    assert out_fast.stats.verify_calls >= 1
+    assert out_fast.stats.drafted_tokens > 0
+    ds = out_fast.stats.inkling_draft_sampling
+    assert ds["drafter"] == "dflash2"
+    assert ds["draft_n"] == out_fast.stats.drafted_tokens
+    assert ds["draft_n_accepted"] == out_fast.stats.accepted_drafts
+    assert ds["tree_width"] >= 1.0
+    assert ds["fast_verify"]["fast_rounds"] == out_fast.stats.verify_calls
+    assert ds["fast_verify"]["reference_rounds"] == 0
+    assert stub_dspark.propose_calls == 0  # Bundled DSpark never proposed when DFlash2 active!
+    # Final state committed tokens[-1] so cache offset == len(prompt) + len(tokens)
+    assert out_fast.final_state is not None
+    assert int(out_fast.final_state.final_trunk_cache[0].offset) == len(prompt) + len(expected)
+    assert stub_dspark.observed_rows == len(prompt) + len(expected)
+
+    # 2. MTPLX_INKLING_DFLASH2_FAST_VERIFY=0 rollback switch -> reference path, IDENTICAL tokens!
+    monkeypatch.setenv(FAST_VERIFY_ENV, "0")
+    bridge_ref = DFlash2Bridge(drafter, max_tree_width=12, max_children=4, nax=True)
+    rt_ref = _TinyInklingRuntime(model, dflash2=bridge_ref, drafter=None)
+    out_ref = _call_generate(rt_ref, prompt, max_tokens=max_tokens, temperature=0.0, capture_final_state=True)
+    assert out_ref.tokens == expected
+    assert out_ref.stats.inkling_draft_sampling["fast_verify"]["reference_rounds"] == out_ref.stats.verify_calls
+    assert out_ref.stats.inkling_draft_sampling["fast_verify"]["fast_rounds"] == 0
+
+
+def test_generation_dflash2_stop_token_and_sampled_decode(monkeypatch):
+    """DFlash2 generation respects stop_token_ids, max_tokens, and lossless sampled decode (temp=1.0, top_p=0.95, top_k=20)."""
+    monkeypatch.setenv(FAST_VERIFY_ENV, "1")
+    model, full_cfg = _make_tiny_inkling_model(seed=83)
+    drafter, _, _ = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=89, block_size=5, sliding_window=12)
+    prompt = [2, 4, 6, 8, 10, 12]
+
+    # Stop token test: stop at the 6th greedy token!
+    full_greedy = _serial_ar_greedy(model, prompt, max_tokens=15)
+    stop_tok = full_greedy[5]
+    expected_until_stop = _serial_ar_greedy(model, prompt, max_tokens=15, stop={stop_tok})
+
+    rt_stop = _TinyInklingRuntime(model, dflash2=DFlash2Bridge(drafter, max_tree_width=10), drafter=None)
+    out_stop = _call_generate(rt_stop, prompt, max_tokens=15, temperature=0.0, stop_token_ids={stop_tok})
+    assert out_stop.tokens == expected_until_stop
+    assert out_stop.tokens[-1] == stop_tok
+    assert out_stop.finish_reason == "stop"
+
+    # Sampled decode test (temperature=1.0, top_p=0.95, top_k=20)
+    rt_samp = _TinyInklingRuntime(model, dflash2=DFlash2Bridge(drafter, max_tree_width=10), drafter=None)
+    out_samp = _call_generate(
+        rt_samp, prompt, max_tokens=14, temperature=1.0, top_p=0.95, top_k=20, seed=42
+    )
+    assert len(out_samp.tokens) == 14
+    assert all(0 <= t < full_cfg["text_config"]["vocab_size"] for t in out_samp.tokens)
+    assert out_samp.stats.inkling_draft_sampling["drafter"] == "dflash2"
+    assert out_samp.stats.inkling_draft_sampling["method"] == "sampled"
+
+
+def test_generation_dflash2_warm_restore_with_and_without_hidden(monkeypatch):
+    """Warm prefix hit with cached hidden seeds DFlash2 cleanly; warm hit without hidden falls back cleanly to bundled DSpark."""
+    monkeypatch.setenv(FAST_VERIFY_ENV, "1")
+    model, full_cfg = _make_tiny_inkling_model(seed=97)
+    drafter, _, _ = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=101, block_size=5, sliding_window=12)
+    prompt = [4, 9, 14, 19, 24]
+    expected = _serial_ar_greedy(model, prompt, max_tokens=10)
+
+    def _prefill_state(include_hidden: bool):
+        cache = model.make_cache()
+        h, caps = model.forward(mx.array([prompt], dtype=mx.int32), cache, capture_ids=model.capture_ids)
+        logits = model.head(h[:, -1:])
+        hid = mx.concatenate([c[:, -1:, :] for c in caps], axis=-1) if include_hidden else None
+        mx.eval(logits, *([hid] if hid is not None else []))
+        return SimpleNamespace(
+            trunk_cache=cache,
+            logits=logits,
+            hidden=hid,
+            cached_tokens=len(prompt),
+            suffix_tokens=0,
+            prompt_eval_time_s=0.001,
+            cache_hit=True,
+            cache_source="session_bank",
+            ssd_cache_hit=False,
+            ssd_cached_tokens=0,
+            ssd_restore_s=0.0,
+            cache_restore_time_s=0.001,
+            cache_miss_reason="",
+            restore_mode="exact",
+            prefill_store_snapshot={},
+            restore_served={},
+            gdn_boundaries=(),
+        )
+
+    # 1. Warm hit WITH cached hidden -> seeds DFlash2 and matches exact greedy AR!
+    monkeypatch.setattr(inkling_generation, "restore_or_prefill_prompt_state", lambda *a, **k: _prefill_state(True))
+    rt_warm = _TinyInklingRuntime(model, dflash2=DFlash2Bridge(drafter, max_tree_width=8), drafter=_StubBundledDrafter())
+    out_warm = _call_generate(rt_warm, prompt, max_tokens=10, temperature=0.0)
+    assert out_warm.tokens == expected
+    assert out_warm.stats.inkling_draft_sampling["drafter"] == "dflash2"
+
+    # 2. Warm hit WITHOUT cached hidden -> falls back cleanly to bundled DSpark and STILL matches exact greedy AR!
+    monkeypatch.setattr(inkling_generation, "restore_or_prefill_prompt_state", lambda *a, **k: _prefill_state(False))
+    stub_dspark = _StubBundledDrafter(width=4, vocab=full_cfg["text_config"]["vocab_size"])
+    rt_fb = _TinyInklingRuntime(model, dflash2=DFlash2Bridge(drafter, max_tree_width=8), drafter=stub_dspark)
+    out_fb = _call_generate(rt_fb, prompt, max_tokens=10, temperature=0.0)
+    assert out_fb.tokens == expected
+    assert "drafter" not in out_fb.stats.inkling_draft_sampling
+    assert stub_dspark.propose_calls > 0
+
+
+def test_dflash2_bridge_multi_turn_and_intra_turn_copy_splicing_exact(monkeypatch):
+    """Multi-turn decode + explicit intra-turn copy chain splicing via FastTreeVerifier matches serial AR token-for-token."""
+    monkeypatch.setenv(FAST_VERIFY_ENV, "1")
+    model, full_cfg = _make_tiny_inkling_model(seed=113)
+    drafter, _, _ = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=117, block_size=5, sliding_window=10)
+    bridge = DFlash2Bridge(drafter, max_tree_width=12, max_children=4, nax=True)
+    verifier = FastTreeVerifier(model)
+
+    turn1_prompt = [3, 6, 9, 12, 15, 18]
+    turn2_user = [21, 24, 27, 30]
+
+    # Run turn 1 + turn 2 with serial 1-token AR ground truth
+    ser_turn1 = _serial_ar_greedy(model, turn1_prompt, max_tokens=10)
+    ser_turn2 = _serial_ar_greedy(model, turn1_prompt + ser_turn1 + turn2_user, max_tokens=12)
+
+    # Run turn 1 + turn 2 incrementally on ONE persistent cache + ContextKv with copy_ids splicing!
+    cache = model.make_cache()
+    ctx = bridge.make_context()
+
+    def _prefill_chunk(ids: list[int]) -> mx.array:
+        h, caps = model.forward(mx.array([ids], dtype=mx.int32), cache, capture_ids=bridge.capture_ids)
+        bridge.observe_committed(caps, ctx, first_pos=ctx.logical_len, record_undo=False)
+        logits = model.head(h[:, -1:])
+        mx.eval(logits)
+        return logits[0, -1]
+
+    def _decode_turn(first_logits: mx.array, total_tokens: int, full_prompt: list[int]) -> tuple[list[int], int]:
+        toks = [int(mx.argmax(first_logits).item())]
+        spliced_rounds = 0
+        while len(toks) < total_tokens:
+            rem = total_tokens - len(toks)
+            # Supply a synthetic copy chain (including matching ground-truth suffix on half the rounds)
+            copy_ids = [toks[-1], (toks[-1] + 1) % 96, (toks[-1] + 2) % 96][:rem]
+            out = bridge.step(
+                target_verify_fn=lambda tree: verifier.verify(tree, cache, capture_ids=bridge.capture_ids),
+                embed_fn=model.embed_tokens,
+                target_unembed=model.unembed,
+                anchor_id=toks[-1],
+                ctx=ctx,
+                context_len=len(full_prompt) + len(toks),
+                temperature=0.0,
+                copy_ids=copy_ids,
+                remaining=rem,
+                use_metal=False,
+            )
+            if out.copy_spliced:
+                spliced_rounds += 1
+            toks.extend(out.emitted_tokens)
+        # Commit final pending token of the turn (same as generation.py capture_final_state)
+        _prefill_chunk([toks[-1]])
+        return toks, spliced_rounds
+
+    l1 = _prefill_chunk(turn1_prompt)
+    got_turn1, s1 = _decode_turn(l1, 10, turn1_prompt)
+    assert got_turn1 == ser_turn1
+    assert s1 >= 1
+
+    l2 = _prefill_chunk(turn2_user)
+    got_turn2, s2 = _decode_turn(l2, 12, turn1_prompt + got_turn1 + turn2_user)
+    assert got_turn2 == ser_turn2
+    assert s2 >= 1
+    assert ctx.logical_len == len(turn1_prompt) + len(got_turn1) + len(turn2_user) + len(got_turn2)
+
+
+def test_generation_zero_regression_when_dflash2_absent():
+    """When rt.dflash2 is None, Inkling generation takes the untouched bundled-DSpark path."""
+    model, full_cfg = _make_tiny_inkling_model(seed=107)
+    prompt = [1, 3, 5, 7, 9, 11]
+    expected = _serial_ar_greedy(model, prompt, max_tokens=12)
+
+    stub_dspark = _StubBundledDrafter(width=4, vocab=full_cfg["text_config"]["vocab_size"])
+    rt = _TinyInklingRuntime(model, dflash2=None, drafter=stub_dspark)
+    out = _call_generate(rt, prompt, max_tokens=12, temperature=0.0)
+    assert out.tokens == expected
+    assert stub_dspark.propose_calls > 0
+    assert out.stats.inkling_target_draw != "dflash2_tree_verify"
+    assert "drafter" not in out.stats.inkling_draft_sampling
+
+
+# ---------------------------------------------------------------------------
+# 5. GPU Metal Parity Suite (Skipped on CPU; Run by Coordinator on GPU)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    _FORCE_CPU_ENV or not (mx.metal.is_available() and mx.default_device() == mx.gpu),
+    reason="GPU Metal parity check requires Metal GPU device (unset MLX_DEFAULT_DEVICE=cpu)",
+)
+def test_gpu_metal_fast_verify_kernels_parity():
+    """Verify compiled Metal tree kernels match bridge.py/CPU references within BF16/FP32 Class-C tolerance."""
+    rng = np.random.default_rng(2026)
+    tree = _make_branching_tree([10, 11, 12, 13, 14, 15, 16, 17], [-1, 0, 0, 1, 1, 2, 3, 5])
+    w = tree.width
+    hist_idx = tree_conv_hist_indices(tree, 4)
+
+    # 1. Static + Dynamic tree_short_conv_fast
+    x = mx.array(rng.standard_normal((1, w, 256)).astype(np.float32), dtype=mx.bfloat16)
+    prev = mx.array(rng.standard_normal((1, 3, 256)).astype(np.float32), dtype=mx.float32)
+    weight = mx.array(rng.standard_normal((4, 256)).astype(np.float32), dtype=mx.float32)
+    add = mx.array(rng.standard_normal((1, w, 256)).astype(np.float32), dtype=mx.bfloat16)
+
+    out_m, hist_m = tree_short_conv_fast(x, prev, weight, tree, hist_idx=hist_idx, add=add, out_dtype=mx.bfloat16, use_metal=True)
+    out_r, hist_r = tree_short_conv(x, prev, weight, tree, add=add, out_dtype=mx.bfloat16)
+    mx.eval(out_m, hist_m, out_r, hist_r)
+    assert float(mx.max(mx.abs(out_m.astype(mx.float32) - out_r.astype(mx.float32))).item()) < 2e-2
+    assert float(mx.max(mx.abs(hist_m - hist_r)).item()) < 1e-5
+
+    dyn_w = mx.array(rng.standard_normal((8 * 4, 64)).astype(np.float32), dtype=mx.bfloat16)
+    drive = mx.array(rng.standard_normal((1, w, 64)).astype(np.float32), dtype=mx.bfloat16)
+    out_dm, _ = tree_short_conv_fast(x, prev, weight, tree, hist_idx=hist_idx, dynamic_weight=dyn_w, drive=drive, use_metal=True)
+    out_dr, _ = tree_short_conv(x, prev, weight, tree, dynamic_weight=dyn_w, drive=drive)
+    mx.eval(out_dm, out_dr)
+    assert float(mx.max(mx.abs(out_dm.astype(mx.float32) - out_dr.astype(mx.float32))).item()) < 2e-2
+
+    # 2. tree_rel_attend_fast (sliding window + global single + global split-K)
+    qh, kh, hd, ext = 24, 8, 128, 32
+    q = mx.array(rng.standard_normal((1, w, qh, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    kr = mx.array(rng.standard_normal((1, kh, w, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    vr = mx.array(rng.standard_normal((1, kh, w, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    prof = mx.array(rng.standard_normal((1, w, qh, ext)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+    sink = mx.array(rng.standard_normal((1, w, qh)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+    gate = mx.array(rng.standard_normal((1, w, qh * hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+
+    # 2a. Sliding window ring (wrapped!)
+    win = 16
+    kc_w = mx.array(rng.standard_normal((1, kh, win, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    vc_w = mx.array(rng.standard_normal((1, kh, win, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    att_wm = tree_rel_attend_fast(
+        q, kc_w, vc_w, kr, vr, prof, sink, tree,
+        ctx_len=25, valid_count=win, newest=8, window=win, gate_logits=gate, use_metal=True,
+    )
+    att_wr = tree_rel_attend_fast(
+        q, kc_w, vc_w, kr, vr, prof, sink, tree,
+        ctx_len=25, valid_count=win, newest=8, window=win, gate_logits=gate, use_metal=False,
+    )
+    mx.eval(att_wm, att_wr)
+    assert float(mx.max(mx.abs(att_wm.astype(mx.float32) - att_wr.astype(mx.float32))).item()) < 3e-2
+
+    # 2b. Global split-K (forced via split_threshold=16)
+    ctx_g = 64
+    kc_g = mx.array(rng.standard_normal((1, kh, 128, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    vc_g = mx.array(rng.standard_normal((1, kh, 128, hd)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    att_gm = tree_rel_attend_fast(
+        q, kc_g, vc_g, kr, vr, prof, sink, tree,
+        ctx_len=ctx_g, valid_count=ctx_g, newest=0, window=0, gate_logits=gate,
+        use_metal=True, split_threshold=16,
+    )
+    att_gr = tree_rel_attend_fast(
+        q, kc_g, vc_g, kr, vr, prof, sink, tree,
+        ctx_len=ctx_g, valid_count=ctx_g, newest=0, window=0, gate_logits=gate,
+        use_metal=False,
+    )
+    mx.eval(att_gm, att_gr)
+    assert float(mx.max(mx.abs(att_gm.astype(mx.float32) - att_gr.astype(mx.float32))).item()) < 3e-2
+
+    # 3. compact_tree_kv_conv_fast
+    tails = [mx.array(rng.standard_normal((1, 3, c)).astype(np.float32)) for c in (128, 128, 256, 256)]
+    taps = [mx.array(rng.standard_normal((1, w, c)).astype(np.float32)) for c in (128, 128, 256, 256)]
+    path_rows = [0, 2, 5, 7]
+    sk_m, sv_m, ot_m = compact_tree_kv_conv_fast(kr, vr, tails, taps, path_rows, use_metal=True)
+    sk_r, sv_r, ot_r = compact_tree_kv_conv_fast(kr, vr, tails, taps, path_rows, use_metal=False)
+    mx.eval(sk_m, sv_m, *ot_m, sk_r, sv_r, *ot_r)
+    assert bool(mx.array_equal(sk_m, sk_r).item())
+    assert bool(mx.array_equal(sv_m, sv_r).item())
+    for tm, tr in zip(ot_m, ot_r):
+        assert bool(mx.array_equal(tm, tr).item())

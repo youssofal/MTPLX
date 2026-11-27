@@ -1,5 +1,7 @@
 """Target and speculative state share the conversation cache and live on the generation stream."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import chain
 from pathlib import Path
 
@@ -33,6 +35,30 @@ from .cache import (
 from .layout import cache_footprint
 from .model import load_target, load_vision_weights
 from .vision import VisionTower
+
+
+_dflash2_prefill_observer: ContextVar = ContextVar(
+    "inkling_dflash2_prefill_observer", default=None
+)
+
+
+@contextmanager
+def observe_dflash2_prefill(ctx):
+    """Stream chunked prefill target taps into a DFlash2 ``ContextKv`` in O(1) memory."""
+    token = _dflash2_prefill_observer.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _dflash2_prefill_observer.reset(token)
+
+
+def _feed_dflash2_observer(dflash2, obs, features, pre_offset: int) -> None:
+    if obs is None or dflash2 is None or not features:
+        return
+    if obs.stored == 0 and pre_offset > obs.logical_len:
+        obs.advance_empty(pre_offset)
+    if obs.logical_len == pre_offset:
+        dflash2.observe_committed(features, obs, first_pos=pre_offset, record_undo=False)
 
 
 def make_weights_resident(model, drafter):
@@ -108,12 +134,33 @@ class InklingRuntime(MTPLXRuntime):
         super().__init__(model, tokenizer, path, mtp, contract or MTPContract())
         self.vision_tower = VisionTower(config["vision_config"], vision)
         self.drafter = Drafter(path, config["mtp_config"], model) if mtp else None
+        self.dflash2 = None
+        self.dflash2_bytes = 0
+        self.dflash2_verifier = None
+        if mtp:
+            from .dflash2 import DFlash2Bridge, FastTreeVerifier, dflash2_mode
+
+            mode = dflash2_mode()
+            if mode != "off":
+                nax = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+                self.dflash2 = DFlash2Bridge.attach_from_dir(
+                    config["text_config"],
+                    path,
+                    allow_hf_cache=(mode == "on"),
+                    target_unembed=model.unembed,
+                    nax=nax,
+                )
+                if self.dflash2 is not None:
+                    self.dflash2_bytes = int(self.dflash2.drafter.nbytes)
+                    self.dflash2_verifier = FastTreeVerifier(self)
         self.trunk_entries = len(model.visit_order) * 2
         self.target_footprint = cache_footprint(config["text_config"])
         self.draft_footprint = (
             cache_footprint(config["mtp_config"], draft=True) if mtp else None
         )
         make_weights_resident(model, self.drafter)
+        if self.dflash2 is not None:
+            mx.eval(self.dflash2.drafter.parameters())
         # Verify panels, commits and one-token forwards go through the fast step first.
         self.fast = FastDecoder(self)
         # Enable phase-scoped command-buffer size limit lifting for Inkling decode/verify/commit
@@ -241,7 +288,13 @@ class InklingRuntime(MTPLXRuntime):
 
         gc.collect()
         seen, weights = set(), 0
-        for module in (self.model, self.drafter):
+        dflash2 = getattr(self, "dflash2", None)
+        modules = (
+            self.model,
+            self.drafter,
+            dflash2.drafter if dflash2 is not None else None,
+        )
+        for module in modules:
             if module is None:
                 continue
             for _name, value in tree_flatten(module.parameters()):
@@ -308,11 +361,25 @@ class InklingRuntime(MTPLXRuntime):
     def ring_bytes(self, width=None):
         """The sliding rings and convolution tails at ``width`` rows a forward."""
         rows = max(1, width or 1)
-        return sum(
+        total = sum(
             part.bounded_bytes(part.window + rows - 1, rows)
             for part in (self.target_footprint, self.draft_footprint)
             if part is not None
         )
+        dflash2 = getattr(self, "dflash2", None)
+        if dflash2 is not None:
+            cfg = dflash2.drafter.cfg
+            dtype_size = int(dflash2.drafter.hidden_norm.dtype.size)
+            window = int(cfg.sliding_window or 2048)
+            total += (
+                2
+                * int(cfg.num_hidden_layers)
+                * int(cfg.num_key_value_heads)
+                * window
+                * int(cfg.head_dim)
+                * dtype_size
+            )
+        return total
 
     def bank_rounding_bytes(self):
         """The global banks' rounding up to a whole capacity step: one step a global visit."""
@@ -676,19 +743,38 @@ class InklingRuntime(MTPLXRuntime):
         self._count(
             "forward_ar_hidden_calls" if return_hidden else "forward_ar_plain_calls"
         )
+        dflash2_obs = _dflash2_prefill_observer.get()
+        dflash2 = getattr(self, "dflash2", None)
+        observe_dflash2 = dflash2_obs is not None and dflash2 is not None
+        pre_offset = int(cache[0].offset) if (observe_dflash2 and cache) else 0
         served = self.fast.forward_one(
-            input_ids, cache, return_hidden, emit_logits, input_embeddings
+            input_ids, cache, return_hidden or observe_dflash2, emit_logits, input_embeddings
         )
         if served is not DECLINED:
+            if observe_dflash2:
+                logits_s, hidden_cat = served
+                n_taps = len(dflash2.capture_ids)
+                h_dim = int(self.model.config["hidden_size"])
+                if hidden_cat is not None and int(hidden_cat.shape[-1]) == n_taps * h_dim:
+                    taps = [
+                        hidden_cat[..., i * h_dim : (i + 1) * h_dim]
+                        for i in range(n_taps)
+                    ]
+                    _feed_dflash2_observer(dflash2, dflash2_obs, taps, pre_offset)
+                return (logits_s, hidden_cat) if return_hidden else logits_s
             return served
         captures = (
-            self.model.capture_ids if return_hidden or self.drafter is not None else ()
+            self.model.capture_ids
+            if return_hidden or self.drafter is not None or observe_dflash2
+            else ()
         )
         # The global visits' banks at the rows the read reaches, allocated once (cache.prompt_rows).
         size_global_banks(cache, int(input_ids.shape[-1]))
         h, features = self.model.forward(
             input_ids, cache[: self.trunk_entries], input_embeddings, captures
         )
+        if observe_dflash2:
+            _feed_dflash2_observer(dflash2, dflash2_obs, features, pre_offset)
         if self.drafter:
             self.drafter.observe(features, cache[self.trunk_entries :])
         settle_bank_steps(cache)

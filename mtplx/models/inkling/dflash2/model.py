@@ -389,6 +389,20 @@ class ContextKv:
             base += skip
         return k_ord, v_ord, base
 
+    def advance_empty(self, target_logical_len: int) -> None:
+        """Advance logical cursor when resuming after a prefix restore without prior ContextKv.
+
+        Keeps stored rows at 0 and sets ``logical_len = target_logical_len`` so newly
+        observed suffix taps receive exact absolute RoPE positions.
+        """
+        target = int(target_logical_len)
+        if target < 0:
+            raise ValueError(f"target_logical_len must be >= 0, got {target}")
+        if self.stored > 0:
+            raise ValueError("advance_empty is only valid on an empty ContextKv")
+        self.logical_len = target
+        self.write_idx = 0
+
     def reset(self) -> None:
         self._keys = [None] * self.num_layers
         self._values = [None] * self.num_layers
@@ -842,6 +856,19 @@ class DFlash2Drafter(nn.Module):
             window=self.cfg.sliding_window or 2048,
             dtype=dt,
         )
+
+    @property
+    def nbytes(self) -> int:
+        """Total resident parameter bytes owned by this DFlash2 sidecar drafter."""
+        from mlx.utils import tree_flatten
+
+        seen: set[int] = set()
+        total = 0
+        for _name, value in tree_flatten(self.parameters()):
+            if isinstance(value, mx.array) and id(value) not in seen:
+                seen.add(id(value))
+                total += int(value.nbytes)
+        return total
 
     def encode_context(self, captures: list[mx.array] | tuple[mx.array, ...]) -> mx.array:
         """Fuse target trunk taps ``[5, 23, 41, final_norm]`` -> ``fc`` -> ``hidden_norm``."""

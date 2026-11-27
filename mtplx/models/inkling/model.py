@@ -696,11 +696,11 @@ class Layer(nn.Module):
                     [codes, scales, biases],
                 )
 
-    def attention(self, q_input, k_input, v_input, kv, conv, tape):
+    def attention(self, q_input, k_input, v_input, kv, conv, tape, tree=None):
         cfg = self.cfg
         shape = (*q_input.shape[:2], self.q_scale.shape[0])
         width = self.q_scale.shape[-1]
-        use_joined = tape is None and q_input.shape[1] > 32
+        use_joined = tape is None and tree is None and q_input.shape[1] > 32
         joined_all = getattr(self, "_joined_all", None) if use_joined else None
         joined_affine_all = getattr(self, "_joined_affine_all", None) if use_joined else None
         joined_qgrs = getattr(self, "_joined_qgrs", None) if use_joined else None
@@ -766,8 +766,31 @@ class Layer(nn.Module):
                 )
             (k_lin,) = shared_linear(k_input, [self.k], "key_projection", tape)
             (v_lin,) = shared_linear(v_input, [self.v], "value_projection", tape)
-        k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)
-        v_conv = self.convs[1](v_lin, conv, 1, v_input, tape)
+        if tree is not None:
+            from .dflash2.bridge import tree_relative_bias, tree_short_conv
+
+            k_conv, k_hist = tree_short_conv(
+                k_lin,
+                conv[0],
+                self.convs[0].weight,
+                tree,
+                dynamic_weight=self.convs[0].dynamic,
+                drive=k_input,
+            )
+            v_conv, v_hist = tree_short_conv(
+                v_lin,
+                conv[1],
+                self.convs[1].weight,
+                tree,
+                dynamic_weight=self.convs[1].dynamic,
+                drive=v_input,
+            )
+            if tape is not None:
+                tape[0] = k_hist
+                tape[1] = v_hist
+        else:
+            k_conv = self.convs[0](k_lin, conv, 0, k_input, tape)
+            v_conv = self.convs[1](v_lin, conv, 1, v_input, tape)
         is_batched_cache = (
             isinstance(kv, (BatchKVCache, BatchRotatingKVCache))
             or getattr(kv, "left_padding", None) is not None
@@ -775,7 +798,7 @@ class Layer(nn.Module):
         # A prompt chunk's clips, value norm and position scale run as one launch of ours, same bits.
         joined = (
             prompt_glue.heads(self, q_lin, r_lin, k_conv, v_conv, kv.offset)
-            if tape is None and q_input.shape[0] == 1 and not is_batched_cache
+            if tape is None and tree is None and q_input.shape[0] == 1 and not is_batched_cache
             else None
         )
         if joined is not None:
@@ -788,7 +811,14 @@ class Layer(nn.Module):
             if cfg["use_value_norm_no_gamma"]:
                 v = norm(v, None, self.eps).astype(v_input.dtype)
             if not self.sliding:
-                if isinstance(kv.offset, mx.array) and kv.offset.ndim > 0:
+                if tree is not None:
+                    pos = mx.array(tree.depths, dtype=mx.int32) + int(kv.offset) + 1
+                    tau = 1 + cfg["log_scaling_alpha"] * mx.log(
+                        mx.maximum(pos / cfg["log_scaling_n_floor"], 1)
+                    )
+                    q = (q.astype(mx.float32) * tau[:, None, None]).astype(q.dtype)
+                    rel = (rel.astype(mx.float32) * tau[:, None, None]).astype(rel.dtype)
+                elif isinstance(kv.offset, mx.array) and kv.offset.ndim > 0:
                     pos = mx.arange(q_input.shape[1])[None, :] + kv.offset[:, None] + 1
                     tau = 1 + cfg["log_scaling_alpha"] * mx.log(
                         mx.maximum(pos / cfg["log_scaling_n_floor"], 1)
@@ -809,6 +839,7 @@ class Layer(nn.Module):
         gated = None
         if (
             tape is None
+            and tree is None
             and q_input.shape[1] > 32
             and q_input.shape[0] == 1
             and not is_batched_cache
@@ -829,7 +860,18 @@ class Layer(nn.Module):
                 k, v = kv.update_and_fetch(k_rows, v_rows)
                 if self.sliding:
                     k, v = temporal_order_kv(kv, k, v)
-                if is_batched_cache:
+                if tree is not None:
+                    ctx_len = int(k.shape[2]) - tree.width
+                    zero_kv = mx.zeros((k.shape[0], k.shape[1], 1, width), k.dtype)
+                    bias = tree_relative_bias(profiles, sink, ctx_len, tree, window)
+                    heads_first = mx.fast.scaled_dot_product_attention(
+                        query,
+                        mx.concatenate([k, zero_kv], axis=2),
+                        mx.concatenate([v, zero_kv], axis=2),
+                        scale=width**-0.5,
+                        mask=bias,
+                    )
+                elif is_batched_cache:
                     heads_first = _batched_attention(
                         query, k, v, profiles, sink, window, kv.left_padding
                     )
@@ -844,7 +886,7 @@ class Layer(nn.Module):
                         **({"verify": True} if tape is not None else {}),
                     )
             # A prompt chunk's output gate runs as one launch of ours reading attend's output in place, same bits.
-            gated = prompt_glue.output_gate(heads_first, gate_lin) if tape is None else None
+            gated = prompt_glue.output_gate(heads_first, gate_lin) if (tape is None and tree is None) else None
             if gated is None:
                 h = heads_first.transpose(0, 2, 1, 3).reshape(*q_input.shape[:2], -1)
                 gate = mx.sigmoid(gate_lin.astype(mx.float32))
@@ -852,20 +894,20 @@ class Layer(nn.Module):
         (out,) = shared_linear(gated, [self.out], "output_projection", tape)
         return out
 
-    def __call__(self, x, closed, kv, conv, messages=None, tape=None):
+    def __call__(self, x, closed, kv, conv, messages=None, tape=None, tree=None):
         read_depth = depth_reader(tape, x.shape[1])
         single_batch = x.shape[0] == 1
         # A prompt chunk's one-query read and its norm run as one launch of ours, same bits.
         fused_in = (
             prompt_glue.input_norm(x, closed, self.attn_query, self.qkv_norm[0], self.eps,
                                    "attention_input", stand_in=self.experts.router)
-            if tape is None and single_batch and self.sliding and messages is None and self.cfg["attn_res_normalize_values"]
+            if tape is None and tree is None and single_batch and self.sliding and messages is None and self.cfg["attn_res_normalize_values"]
             else None
         )
         # Passes two and three: the read, the three controllers and the norms as our launches, same bits.
         looped = (
             prompt_loop.visit_inputs(self, x, closed, messages)
-            if tape is None and single_batch and fused_in is None and messages is not None
+            if tape is None and tree is None and single_batch and fused_in is None and messages is not None
             else None
         )
         read = (
@@ -883,7 +925,7 @@ class Layer(nn.Module):
         )
         normed = (
             prompt_loop.global_norms(self, read, x.dtype)
-            if tape is None and single_batch and read is not None and not self.sliding and messages is None
+            if tape is None and tree is None and single_batch and read is not None and not self.sliding and messages is None
             else None
         )
         if fused_in is not None:
@@ -909,18 +951,32 @@ class Layer(nn.Module):
                 )
                 for i, h in enumerate(sources)
             ]
-        attn = self.attention(q, k, v, kv, conv, tape)
+        attn = self.attention(q, k, v, kv, conv, tape, tree=tree)
         # The attention convolution and the residual join in one launch where the convolution is ours.
-        residual = self.convs[2](
-            attn, conv, 2, tape=tape, add=None if self.boundary else x, out_dtype=mx.float32
-        )
+        if tree is not None:
+            from .dflash2.bridge import tree_short_conv
+
+            residual, attn_hist = tree_short_conv(
+                attn,
+                conv[2],
+                self.convs[2].weight,
+                tree,
+                add=None if self.boundary else x,
+                out_dtype=mx.float32,
+            )
+            if tape is not None:
+                tape[2] = attn_hist
+        else:
+            residual = self.convs[2](
+                attn, conv, 2, tape=tape, add=None if self.boundary else x, out_dtype=mx.float32
+            )
         if self.boundary:
             closed.append(x)
         ffn_in = (
             prompt_glue.input_norm(residual, closed, self.mlp_query, self.ffn_norm, self.eps, "expert_input")
-            if tape is None and single_batch and messages is None and self.cfg["attn_res_normalize_values"]
+            if tape is None and tree is None and single_batch and messages is None and self.cfg["attn_res_normalize_values"]
             else prompt_loop.expert_input(self, residual, closed, messages, x.dtype)
-            if tape is None and single_batch and messages is not None
+            if tape is None and tree is None and single_batch and messages is not None
             else None
         )
         if ffn_in is None:
@@ -934,8 +990,20 @@ class Layer(nn.Module):
             if messages is not None:
                 ffn = self.controllers[3](ffn, messages[..., 3, :], self.eps)
             ffn_in = norm(ffn, self.ffn_norm, self.eps).astype(x.dtype)
-        routed = self.experts(ffn_in, prompt=tape is None)
-        out = self.convs[3](routed, conv, 3, tape=tape, add=residual, out_dtype=x.dtype)
+        routed = self.experts(ffn_in, prompt=(tape is None and tree is None))
+        if tree is not None:
+            out, mlp_hist = tree_short_conv(
+                routed,
+                conv[3],
+                self.convs[3].weight,
+                tree,
+                add=residual,
+                out_dtype=x.dtype,
+            )
+            if tape is not None:
+                tape[3] = mlp_hist
+        else:
+            out = self.convs[3](routed, conv, 3, tape=tape, add=residual, out_dtype=x.dtype)
         if getattr(conv, "lengths", None) is not None:
             conv.advance(x.shape[1])
         return out
@@ -1022,13 +1090,13 @@ class Model(nn.Module):
         )
         return mx.tanh(logits / cap) * cap if cap else logits
 
-    def forward(self, ids, cache, embeddings=None, capture_ids=(), tapes=None):
+    def forward(self, ids, cache, embeddings=None, capture_ids=(), tapes=None, tree=None):
         if len(cache) != 2 * len(self.visit_order):
             raise ValueError(
                 "Inkling requires separate attention and convolution state for every layer visit"
             )
         rows = ids.shape[1] if embeddings is None else embeddings.shape[1]
-        is_prefill_chunk = tapes is None and rows > 32
+        is_prefill_chunk = tapes is None and tree is None and rows > 32
         if is_prefill_chunk:
             from mtplx.engine import buffer_limits as _buffer_limits
 
@@ -1038,7 +1106,7 @@ class Model(nn.Module):
             x = self.embed_tokens(ids) if embeddings is None else embeddings
             # A prompt chunk hands its work to the GPU every few visits, so the GPU starts while Python builds the rest
             # (fast/prompt_route: same graph and kernels; M1/M2 flushes synchronously every 1-2 visits for #422).
-            every, sync_handover = visit_handover_policy(x.shape[1]) if tapes is None else (0, False)
+            every, sync_handover = visit_handover_policy(x.shape[1]) if (tapes is None and tree is None) else (0, False)
             for visit, index in enumerate(self.visit_order):
                 if index == self.start:
                     if visit == self.start:
@@ -1059,7 +1127,7 @@ class Model(nn.Module):
                     )
                 tape = None if tapes is None else tapes[visit]
                 x = self.layers[index](
-                    x, closed, cache[2 * visit], cache[2 * visit + 1], message, tape
+                    x, closed, cache[2 * visit], cache[2 * visit + 1], message, tape, tree=tree
                 )
                 if every and (visit + 1) % every == 0 and visit + 1 < len(self.visit_order):
                     if sync_handover:
@@ -1068,7 +1136,7 @@ class Model(nn.Module):
                         mx.async_eval(x)
             hidden = (
                 prompt_glue.input_norm(x, closed, self.final_query, self.final_norm, self.eps, "final_norm")
-                if tapes is None and x.shape[0] == 1 and self.config["attn_res_normalize_values"]
+                if tapes is None and tree is None and x.shape[0] == 1 and self.config["attn_res_normalize_values"]
                 else None
             )
             if hidden is None:

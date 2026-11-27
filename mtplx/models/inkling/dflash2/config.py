@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 from typing import Any
 
+DFLASH2_MODE_ENV = "MTPLX_INKLING_DFLASH2"
 DFLASH2_PATH_ENV = "MTPLX_INKLING_DFLASH2_PATH"
 DFLASH2_QUANT_BITS_ENV = "MTPLX_INKLING_DFLASH2_BITS"
 DFLASH2_TREE_WIDTH_ENV = "MTPLX_INKLING_DFLASH2_TREE_WIDTH"
 DEFAULT_HF_REPO_ID = "incoai/Inkling-2-Mini-DFlash2"
 
 _OFF_VALUES = ("", "0", "off", "false", "no", "none")
+_ON_VALUES = ("1", "on", "true", "yes")
 _VALID_QUANT_BITS = (4, 6, 8)
 _VALID_SOFTCAP_MODES = ("before_correction", "after_correction")
 _VALID_LAYER_TYPES = ("sliding_attention", "full_attention")
@@ -84,6 +86,29 @@ def is_dflash2_config(data: Any) -> bool:
         isinstance(contract.get("conv_kernel_size"), int) and contract["conv_kernel_size"] > 0
     )
     return bool(has_arch or has_dflash2_modules)
+
+
+def dflash2_mode(default: str = "auto") -> str:
+    """Resolve ``MTPLX_INKLING_DFLASH2`` into ``"auto"``, ``"on"``, or ``"off"``.
+
+    - ``"auto"`` (default): attach DFlash2 whenever ``<model_dir>/drafter/config.json`` or
+      ``MTPLX_INKLING_DFLASH2_PATH`` is present; zero impact when absent.
+    - ``"on"``: also allow local HF cache discovery for ``incoai/Inkling-2-Mini-DFlash2``.
+    - ``"off"``: disable DFlash2 even if a sidecar exists.
+    """
+    raw = os.environ.get(DFLASH2_MODE_ENV)
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm == "auto":
+        return "auto"
+    if norm in _ON_VALUES:
+        return "on"
+    if norm in _OFF_VALUES:
+        return "off"
+    raise ValueError(
+        f"{DFLASH2_MODE_ENV} must be auto, on, or off; got {raw!r}"
+    )
 
 
 def dflash2_quant_bits(default: int | None = 8) -> int | None:

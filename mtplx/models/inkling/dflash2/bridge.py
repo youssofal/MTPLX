@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Iterable, Sequence
 
 import mlx.core as mx
@@ -257,6 +258,11 @@ class DFlash2RoundOutput:
     stopped: bool
     copy_spliced: bool
     path_rows: list[int]
+    draft_s: float = 0.0
+    verify_forward_s: float = 0.0
+    verify_s: float = 0.0
+    last_logits: mx.array | None = None
+    kept_captures: list[mx.array] | None = None
 
 
 class DFlash2Bridge:
@@ -363,6 +369,7 @@ class DFlash2Bridge:
         if remaining is not None and int(remaining) <= 0:
             return DFlash2RoundOutput([], 0, 0, 0, 0, False, False, [])
 
+        t_draft_start = perf_counter()
         # 1. Parallel 5-layer draft forward + selector candidate lattice.
         raw_lat = self.drafter.draft_lattice(
             embed_fn,
@@ -387,8 +394,11 @@ class DFlash2Bridge:
         )
         copy_spliced = False
         if copy_ids:
+            # Allow temporary room above max_tree_width so best_first_prune(chosen_w)
+            # competes the high-confidence copy chain directly against DFlash2 branches!
+            splice_cap = min(32, preview_tree.width + len(copy_ids))
             preview_tree = splice_copy_chain(
-                preview_tree, copy_ids, max_width=self.max_tree_width, calib=self.calib
+                preview_tree, copy_ids, max_width=splice_cap, calib=self.calib
             )
             copy_spliced = preview_tree.has_copy_nodes
 
@@ -403,10 +413,16 @@ class DFlash2Bridge:
         #    sampled draws unbiased without-replacement children within chosen_w).
         if float(temperature) <= 0.0 or chosen_w <= 1:
             active_tree = preview_tree.best_first_prune(chosen_w)
+            copy_spliced = active_tree.has_copy_nodes
         else:
+            copy_reserve = (
+                min(len(copy_ids), max(1, chosen_w // 2))
+                if (copy_ids and chosen_w > 1)
+                else 0
+            )
             active_tree = build_draft_tree(
                 lattice,
-                max_width=chosen_w,
+                max_width=max(1, chosen_w - copy_reserve),
                 max_children=self.max_children,
                 temperature=temperature,
                 calib=self.calib,
@@ -418,9 +434,11 @@ class DFlash2Bridge:
                     active_tree, copy_ids, max_width=chosen_w, calib=self.calib
                 )
             copy_spliced = active_tree.has_copy_nodes
+        t_verify_start = perf_counter()
 
         # 4. Target verifies all W* tree rows in one parallel forward.
         target_logits, captures, commit_target_fn = target_verify_fn(active_tree)
+        t_verify_fwd_done = perf_counter()
 
         # 5. 100% mathematically lossless greedy or multi-child without-replacement verification.
         ver: TreeVerificationResult = verify_tree(
@@ -441,10 +459,12 @@ class DFlash2Bridge:
         kept_idx = mx.array(ver.path_rows, dtype=mx.int32)
         kept_captures = [cap[:, kept_idx, :] for cap in captures]
         self.observe_committed(kept_captures, ctx, first_pos=ctx.logical_len)
+        last_logits = target_logits[ver.path_rows[-1]][None, None] if ver.path_rows else None
 
         # 7. Update online TreeCalib from verified node outcomes.
         for _node_idx, depth, q_prob, accepted, is_copy in ver.node_outcomes:
             self.calib.observe(q_prob, depth, accepted, is_copy=is_copy)
+        t_verify_end = perf_counter()
 
         return DFlash2RoundOutput(
             emitted_tokens=ver.emitted_tokens,
@@ -455,6 +475,11 @@ class DFlash2Bridge:
             stopped=ver.stopped,
             copy_spliced=copy_spliced,
             path_rows=ver.path_rows,
+            draft_s=max(0.0, t_verify_start - t_draft_start),
+            verify_forward_s=max(0.0, t_verify_fwd_done - t_verify_start),
+            verify_s=max(0.0, t_verify_end - t_verify_start),
+            last_logits=last_logits,
+            kept_captures=kept_captures,
         )
 
 

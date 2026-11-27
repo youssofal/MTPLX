@@ -994,14 +994,25 @@ def verify_tree_greedy(
     remaining: int | None = None,
 ) -> TreeVerificationResult:
     """Exact greedy tree verification: argmax at each visited node + exact stop/budget cutoff."""
-    logits = np.asarray(
-        target_logits.astype(mx.float32) if isinstance(target_logits, mx.array) else target_logits,
-        dtype=np.float64,
-    )
-    if logits.ndim != 2 or logits.shape[0] < tree.width:
-        raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits.shape}")
-    if not np.all(np.isfinite(logits[: tree.width])):
-        raise ValueError("Target logits contain non-finite values")
+    if isinstance(target_logits, mx.array):
+        if target_logits.ndim != 2 or int(target_logits.shape[0]) < tree.width:
+            raise ValueError(f"Expected target_logits [>={tree.width}, V], got {target_logits.shape}")
+        sub = target_logits[: tree.width]
+        # Avoid transferring [W, 200K] float64 logits to host on greedy rounds: check finiteness
+        # and argmax directly on device (only W int32 IDs + 1 bool synced).
+        finite = mx.all(mx.isfinite(sub))
+        argm = mx.argmax(sub, axis=-1)
+        mx.eval(finite, argm)
+        if not bool(finite.item()):
+            raise ValueError("Target logits contain non-finite values")
+        row_argmax = [int(v) for v in argm.tolist()]
+    else:
+        logits = np.asarray(target_logits, dtype=np.float64)
+        if logits.ndim != 2 or logits.shape[0] < tree.width:
+            raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits.shape}")
+        if not np.all(np.isfinite(logits[: tree.width])):
+            raise ValueError("Target logits contain non-finite values")
+        row_argmax = [int(np.argmax(logits[r])) for r in range(tree.width)]
 
     cur = 0
     path_rows = [0]
@@ -1009,7 +1020,7 @@ def verify_tree_greedy(
     outcomes: list[tuple[int, int, float, bool, bool]] = []
 
     while True:
-        target_tok = int(np.argmax(logits[cur]))
+        target_tok = row_argmax[cur]
         emitted.append(target_tok)
         matched_child = None
         for child in tree.children_of[cur]:
@@ -1089,13 +1100,19 @@ def verify_tree_sampled(
     if rng is None:
         rng = np.random.default_rng(seed)
 
-    logits = np.asarray(
-        target_logits.astype(mx.float32) if isinstance(target_logits, mx.array) else target_logits,
-        dtype=np.float64,
-    )
-    if logits.ndim != 2 or logits.shape[0] < tree.width:
-        raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits.shape}")
-    vocab = int(logits.shape[1])
+    is_mx = isinstance(target_logits, mx.array)
+    if is_mx:
+        if target_logits.ndim != 2 or int(target_logits.shape[0]) < tree.width:
+            raise ValueError(f"Expected target_logits [>={tree.width}, V], got {target_logits.shape}")
+        vocab = int(target_logits.shape[1])
+        logits_mx = target_logits
+        logits_np = None
+    else:
+        logits_np = np.asarray(target_logits, dtype=np.float64)
+        if logits_np.ndim != 2 or logits_np.shape[0] < tree.width:
+            raise ValueError(f"Expected target_logits [>={tree.width}, V], got {logits_np.shape}")
+        vocab = int(logits_np.shape[1])
+        logits_mx = None
 
     cur = 0
     path_rows = [0]
@@ -1103,8 +1120,13 @@ def verify_tree_sampled(
     outcomes: list[tuple[int, int, float, bool, bool]] = []
 
     while True:
+        row_vec = (
+            np.asarray(logits_mx[cur].astype(mx.float32), dtype=np.float64)
+            if is_mx
+            else logits_np[cur]
+        )
         p_full = shape_target_probs(
-            logits[cur],
+            row_vec,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
