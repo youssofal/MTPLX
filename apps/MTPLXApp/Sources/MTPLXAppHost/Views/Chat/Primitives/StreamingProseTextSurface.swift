@@ -822,6 +822,10 @@ final class StreamingProseNSView: NSView {
     private var measuredWidth: CGFloat = 0
     private var layoutHeightDirty: Bool = true
     private var needsFullBandSync: Bool = true
+    /// Top Y of the tail visual line after the most recent layout pass so a
+    /// subsequent edit that word-wraps across a 256 pt band boundary still
+    /// invalidates the previous line's band and clears its stale glyphs.
+    private var lastTailLineTopY: CGFloat?
 
     private(set) var measuredHeight: CGFloat = 1
     /// Test-visible counter of `invalidateIntrinsicContentSize()` calls so
@@ -922,7 +926,24 @@ final class StreamingProseNSView: NSView {
         return max(1, measuredHeight)
     }
 
-    func textDidChange(editedCharacterLocation: Int) {
+    /// Captures the pre-edit visual top Y for an impending edit at
+    /// `editedCharacterLocation` while TextKit still holds the pre-edit layout,
+    /// so a word wrapping across a 256 pt band boundary still invalidates its
+    /// previous line's band.
+    func capturePreEditTopY(forEditAt editedCharacterLocation: Int) -> CGFloat? {
+        guard !needsFullBandSync,
+              textStorage.length > 0,
+              effectiveContainerWidth > 1,
+              abs(textContainer.containerSize.width - effectiveContainerWidth) < 0.5
+        else {
+            return nil
+        }
+        guard editedCharacterLocation > 0 else { return 0 }
+        let probeLoc = min(editedCharacterLocation - 1, textStorage.length - 1)
+        return dirtyTopYForCharacterLocation(probeLoc)
+    }
+
+    func textDidChange(editedCharacterLocation: Int, previousLineTopY: CGFloat? = nil) {
         layoutHeightDirty = true
         let activeWidth = effectiveContainerWidth
         guard activeWidth > 1 else {
@@ -940,6 +961,7 @@ final class StreamingProseNSView: NSView {
             needsFullBandSync = true
         }
 
+        let oldLineTopY = previousLineTopY ?? lastTailLineTopY
         let previousHeight = measuredHeight
         let nextHeight = computeLaidOutHeight()
         measuredWidth = activeWidth
@@ -950,7 +972,12 @@ final class StreamingProseNSView: NSView {
         if forceAll {
             dirtyTopY = 0
         } else {
-            dirtyTopY = dirtyTopYForCharacterLocation(editedCharacterLocation)
+            let newLineTopY = dirtyTopYForCharacterLocation(editedCharacterLocation)
+            if let oldLineTopY {
+                dirtyTopY = min(oldLineTopY, newLineTopY)
+            } else {
+                dirtyTopY = newLineTopY
+            }
         }
         needsFullBandSync = false
 
@@ -1232,7 +1259,10 @@ final class StreamingProseNSView: NSView {
 
     private func computeLaidOutHeight() -> CGFloat {
         layoutMeasurementCount += 1
-        guard textStorage.length > 0 else { return 1 }
+        guard textStorage.length > 0 else {
+            lastTailLineTopY = nil
+            return 1
+        }
         let lastRange = NSRange(location: textStorage.length - 1, length: 1)
         layoutManager.ensureLayout(forCharacterRange: lastRange)
         let glyphRange = layoutManager.glyphRange(forCharacterRange: lastRange, actualCharacterRange: nil)
@@ -1243,6 +1273,9 @@ final class StreamingProseNSView: NSView {
                 effectiveRange: nil
             )
             height = usedRect.maxY
+            lastTailLineTopY = max(0, floor(usedRect.minY) - 4)
+        } else {
+            lastTailLineTopY = nil
         }
         if layoutManager.extraLineFragmentTextContainer === textContainer {
             height = max(height, layoutManager.extraLineFragmentRect.maxY)
@@ -1429,6 +1462,7 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                     attributes: StreamingProseMarkdownFormatter.bodyBaseAttributes
                 )
                 let editLocation = storage.length
+                let oldLineTopY = surface.capturePreEditTopY(forEditAt: editLocation)
                 storage.beginEditing()
                 storage.replaceCharacters(
                     in: NSRange(location: editLocation, length: 0),
@@ -1443,7 +1477,10 @@ struct StreamingProseTextSurface: NSViewRepresentable {
                     endUTF16: oldTail.endUTF16 + attrDelta.length
                 )
                 coordinator.tailDeltaAppendCount += 1
-                surface.textDidChange(editedCharacterLocation: editLocation)
+                surface.textDidChange(
+                    editedCharacterLocation: editLocation,
+                    previousLineTopY: oldLineTopY
+                )
                 return
             }
         }
@@ -1481,6 +1518,7 @@ struct StreamingProseTextSurface: NSViewRepresentable {
 
         let replaceLocation = min(unchangedUTF16, storage.length)
         let replaceLength = max(0, storage.length - replaceLocation)
+        let oldLineTopY = surface.capturePreEditTopY(forEditAt: replaceLocation)
         storage.beginEditing()
         storage.replaceCharacters(
             in: NSRange(location: replaceLocation, length: replaceLength),
@@ -1488,7 +1526,10 @@ struct StreamingProseTextSurface: NSViewRepresentable {
         )
         storage.endEditing()
         coordinator.applied = nextApplied
-        surface.textDidChange(editedCharacterLocation: replaceLocation)
+        surface.textDidChange(
+            editedCharacterLocation: replaceLocation,
+            previousLineTopY: oldLineTopY
+        )
     }
 
     /// Collapses coordinator metadata when `StreamingDocumentStore` folds a

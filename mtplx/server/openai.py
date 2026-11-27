@@ -4524,6 +4524,8 @@ class ServerState:
                 decode_batch_max=inkling_batch_max,
                 batch_wait_s=max(0.005, float(sched_dict.get("batch_wait_ms") or 10.0) / 1000.0),
                 depth=getattr(args, "depth", None),
+                admission_check=lambda **kw: _inkling_batch_can_admit_memory(self, **kw),
+                pressure_abort_check=lambda: _pressure_abort_requested(self),
             )
             if scheduler_config.mode == SchedulerMode.MTP_BATCH:
                 _startup_line(
@@ -23251,6 +23253,7 @@ def _prefill_forward_bill(
     width: int | None,
     prompt_tokens: int,
     geometry: "_AdmissionGeometry",
+    explicit_cap: bool = False,
 ) -> dict[str, Any]:
     """The costliest forward of a prefill of ``new_tokens`` at ``width`` rows.
 
@@ -23260,7 +23263,10 @@ def _prefill_forward_bill(
     2,048 rows: its 1,536-row last chunk took the peak 0.95 GB past the full
     chunks' while the reservation was a full chunk's). Both are priced and
     the larger stands; a family whose bill grows with the rows always gets
-    the full chunk's."""
+    the full chunk's. When tail coalescing merges a small remainder into the
+    last chunk (without an explicit chunk cap), that wider coalesced span is
+    priced too."""
+    from mtplx.generation import prefill_max_coalesced_chunk_rows
 
     def priced(rows: int) -> dict[str, Any]:
         scratch, source = _admission_scratch_bytes(
@@ -23279,13 +23285,18 @@ def _prefill_forward_bill(
         return {"rows": rows, "scratch": scratch, "source": source, "chunk_bytes": chunk}
 
     full = max(1, int(new_tokens) if width is None else min(int(new_tokens), int(width)))
-    bill = priced(full)
-    last = _prefill_last_chunk_rows(new_tokens, width)
-    if last:
-        narrower = priced(last)
-        if narrower["chunk_bytes"] > bill["chunk_bytes"]:
-            bill = narrower
-    bill["full_rows"] = full
+    coalesced = prefill_max_coalesced_chunk_rows(
+        new_tokens, width, explicit_cap=explicit_cap
+    )
+    effective_full = max(full, coalesced)
+    bill = priced(effective_full)
+    if coalesced <= full:
+        last = _prefill_last_chunk_rows(new_tokens, width)
+        if last:
+            narrower = priced(last)
+            if narrower["chunk_bytes"] > bill["chunk_bytes"]:
+                bill = narrower
+    bill["full_rows"] = effective_full
     return bill
 
 
@@ -23317,6 +23328,7 @@ def _prefill_chunk_reserve_bytes(
             width=width,
             prompt_tokens=prompt_tokens,
             geometry=_admission_geometry(state, prefill_width=width),
+            explicit_cap=(chunk_tokens is not None),
         )["chunk_bytes"]
     )
 
@@ -25541,7 +25553,7 @@ def _run_prefill_admission(
     store_on_prefill = _store_on_prefill_env_enabled()
     store_min_suffix = _store_on_prefill_min_suffix()
     per_session_cap = getattr(session_bank, "per_session_max_bytes", None)
-    flags = {"skip_publish": False}
+    flags = {"skip_publish": False, "cap_chunk": False}
 
     own_snapshot = bool(getattr(runtime, "keeps_prompt_snapshot_with_bank", False))
     # The one-copy store publishes a prompt as a lease plus one recurrent
@@ -25609,8 +25621,19 @@ def _run_prefill_admission(
             return prompt_scoring_growth(state, prompt_tokens=prompt_tokens, width=width)
         miss = max(0, prompt_tokens - min(prompt_tokens, max(0, int(reused))))
         at_width = geometry_at(width)
+        explicit_width_cap = bool(
+            flags["cap_chunk"]
+            or prefill_chunk_tokens is not None
+            or wide_prefill_rungs
+            or (widths and width != widths[0])
+        )
         forward = _prefill_forward_bill(
-            state, new_tokens=miss, width=width, prompt_tokens=prompt_tokens, geometry=at_width
+            state,
+            new_tokens=miss,
+            width=width,
+            prompt_tokens=prompt_tokens,
+            geometry=at_width,
+            explicit_cap=explicit_width_cap,
         )
         rows = int(forward["rows"])
         scratch, scratch_source = int(forward["scratch"]), str(forward["source"])
@@ -26109,6 +26132,22 @@ def _run_prefill_admission(
         # chunk of an 18K turn needed 6.8 GB, the 2,048-row one about 4 GB).
         steps.append("narrower_prefill_chunk")
     else:
+        # Entering reclamation under memory pressure: cap the chunk width at
+        # the admitted rung (no tail-coalescing expansion past the admitted
+        # width) so runtime spans stay strictly inside the reclaimed budget.
+        if not flags["cap_chunk"] and prefill_chunk_tokens is None and not wide_prefill_rungs:
+            flags["cap_chunk"] = True
+            models = price()
+            narrow = cheapest(models)
+            current = models[narrow]
+            receipt["prefill_chunk_capped"] = True
+            receipt["growth_by_chunk"] = {
+                str(w): int(m["growth_bytes"]) for w, m in models.items()
+            }
+            receipt["growth"] = dict(models[widths[0]])
+            receipt["projected_bytes"] = int(
+                now["engine"] + models[widths[0]]["growth_bytes"]
+            )
         # 1. The allocator pool, when the Mac's line needs its pages (the
         # engine line already leaves the pool out) and it was not cleared
         # above.
@@ -26459,14 +26498,34 @@ def _run_prefill_admission(
     ):
         try:
             cold_models = {w: growth(0, True, None, w) for w in widths}
-            cold_growth = int(cold_models[cheapest(cold_models)]["growth_bytes"])
+            cold_model = cold_models[cheapest(cold_models)]
+            cold_growth = int(cold_model["growth_bytes"])
             extra_cold_growth = max(0, cold_growth - int(current["growth_bytes"]))
             # Never drop entries belonging to another in-flight request.
             other_in_flight = in_flight_ids - ({str(session_id)} if session_id else set())
             evictable_restore_bytes = int(
                 held_bytes_fn(restore["keys"], keep_session_ids=other_in_flight) or 0
             )
-            if evictable_restore_bytes > extra_cold_growth:
+            projected_system = now["system"]
+            if projected_system is not None and evictable_restore_bytes > 0:
+                projected_wired = (
+                    max(0, int(projected_system.wired_bytes) - evictable_restore_bytes)
+                    if projected_system.wired_bytes is not None
+                    else None
+                )
+                projected_system = replace(
+                    projected_system,
+                    available_bytes=int(projected_system.available_bytes)
+                    + evictable_restore_bytes,
+                    wired_bytes=projected_wired,
+                )
+            projected_now = {
+                **now,
+                "engine": max(0, int(now["engine"]) - evictable_restore_bytes),
+                "system": projected_system,
+            }
+            cold_clears_refusal = refusal_deficit(projected_now, cold_model) <= 0
+            if evictable_restore_bytes > extra_cold_growth and cold_clears_refusal:
                 released_src = release_by_keys_fn(
                     restore["keys"],
                     keep_session_ids=other_in_flight,
@@ -32864,6 +32923,82 @@ def _finalize_inkling_mtp_batch_generation(
     return generated
 
 
+def _inkling_batch_can_admit_memory(
+    state: ServerState,
+    *,
+    new_prompt_lengths: Sequence[int],
+    existing_batch_size: int = 0,
+    existing_max_len: int = 0,
+    max_new_tokens: int = 0,
+) -> tuple[bool, dict[str, Any]]:
+    """Price padded Inkling batch KV growth against the memory budget and pressure guard.
+
+    Returns ``(admit, receipt)``. When concurrent merging would push the engine
+    past its safe headroom or drop system memory below the shed floor, returns
+    ``False`` so the arrival stays queued to run serially instead of blowing
+    past the wired limit.
+    """
+    from mtplx.models.inkling.cache import estimate_inkling_batch_kv_bytes
+
+    if not _prefill_admission_shed_enabled():
+        return True, {"reason": "admission_disabled"}
+    if bool(getattr(state, "allow_swap", False)):
+        return True, {"reason": "allow_swap"}
+    caps = getattr(state, "metal_memory_caps", None)
+    limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
+    if limit <= 0:
+        return True, {"reason": "no_limit"}
+    if _pressure_abort_requested(state):
+        return False, {"reason": "pressure_abort"}
+    stats = _mlx_memory_stats_live()
+    if _allocator_reading_failure(stats) is not None:
+        return True, {"reason": "allocator_reading_unavailable"}
+    active = int(stats.get("active_memory_bytes") or 0)
+    cache = int(stats.get("cache_memory_bytes") or 0)
+    if active <= 0:
+        return True, {"reason": "no_active_memory"}
+    live, _fields = _footprint_floor(state, limit=limit, allocator_bytes=active + cache)
+    engine = int(live) - cache
+    est = estimate_inkling_batch_kv_bytes(
+        getattr(state, "runtime", None),
+        new_prompt_lengths,
+        existing_batch_size=existing_batch_size,
+        existing_max_len=existing_max_len,
+        decode_headroom_tokens=min(max(0, int(max_new_tokens)), 512),
+    )
+    needed = int(est["total_peak_delta_bytes"])
+    threshold = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
+    if engine + needed > threshold:
+        return False, {
+            "reason": "engine_limit",
+            "engine_bytes": engine,
+            "needed_bytes": needed,
+            "threshold_bytes": threshold,
+            "limit_bytes": limit,
+            **est,
+        }
+    reading = _read_system_memory()
+    if reading is not None:
+        short = _system_admission_shortfall_bytes(
+            reading, growth_bytes=needed, floor="shed"
+        )
+        if short > 0:
+            return False, {
+                "reason": "system_memory_short",
+                "shortfall_bytes": int(short),
+                "needed_bytes": needed,
+                **est,
+            }
+    return True, {
+        "reason": "ok",
+        "engine_bytes": engine,
+        "needed_bytes": needed,
+        "threshold_bytes": threshold,
+        "limit_bytes": limit,
+        **est,
+    }
+
+
 def _run_inkling_mtp_batch_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -32893,6 +33028,13 @@ def _run_inkling_mtp_batch_generation_dispatched(
     generation_seed, _seed_is_explicit = _resolve_seed(state, kwargs.get("seed"))
     request_observability = dict(kwargs.get("request_observability") or {})
     request_observability.setdefault("request_started_s", time.perf_counter())
+    thinking_guard_config = kwargs.get("thinking_guard")
+    if thinking_guard_config is None:
+        thinking_guard_config = _thinking_guard_config_for_request(
+            state,
+            prompt_ids=prompt_ids,
+            request_observability=request_observability,
+        )
     solo_kwargs = dict(kwargs)
     solo_kwargs.pop("mtp_batch_finalize_ownership", None)
     solo_kwargs["seed"] = generation_seed
@@ -32906,6 +33048,13 @@ def _run_inkling_mtp_batch_generation_dispatched(
     )
     cancel_event = kwargs.get("cancel_event") or Event()
     req_id = response_id or f"inklingbatch-{uuid.uuid4().hex}"
+    session_bank = kwargs.get("session_bank")
+    raw_restore_mode = kwargs.get("session_restore_mode")
+    restore_mode = (
+        _session_bank_restore_mode(raw_restore_mode)
+        if session_bank is not None
+        else str(raw_restore_mode or "cold")
+    )
     req = InklingBatchRequest(
         request_id=req_id,
         prompt_ids=tuple(int(t) for t in prompt_ids),
@@ -32918,13 +33067,16 @@ def _run_inkling_mtp_batch_generation_dispatched(
         token_callback=kwargs.get("token_callback"),
         prefill_callback=kwargs.get("prefill_callback"),
         cancel_event=cancel_event,
-        session_bank=kwargs.get("session_bank"),
+        session_bank=session_bank,
         session_id=kwargs.get("session_id"),
-        session_restore_mode=str(kwargs.get("session_restore_mode") or "cold"),
+        session_restore_mode=restore_mode,
         session_template_hash=kwargs.get("session_template_hash"),
         session_draft_head_identity=kwargs.get("session_draft_head_identity"),
         session_policy_fingerprint=kwargs.get("session_policy_fingerprint"),
-        thinking_guard=kwargs.get("thinking_guard"),
+        commit_prompt_state_to_bank=bool(
+            kwargs.get("commit_prompt_prefix_to_bank", True)
+        ),
+        thinking_guard=thinking_guard_config,
         repetition_stop=bool(generation_limits["uncapped_repetition_stop_enabled"]),
         request_observability=dict(request_observability),
         generation_limits=dict(generation_limits),
@@ -32948,7 +33100,9 @@ def _run_inkling_mtp_batch_generation_dispatched(
             and scheduler.is_owner_thread()
             and hasattr(service, "pump_once")
         ):
-            service.pump_once()
+            while not future.done():
+                if not service.pump_once():
+                    break
         generated = future.result()
     finally:
         state.end_foreground()
@@ -35342,12 +35496,16 @@ def _run_generation(
                 )
                 if _wide_chunk_receipt and request_observability is not None:
                     request_observability["prefill_wide_chunk"] = _wide_chunk_receipt
-            elif admission_shed is not None and admission_shed.get(
-                "prefill_chunk_tokens"
-            ) != admission_shed.get("prefill_chunk_requested"):
-                # The admission narrowed the chunk to fit this request (a
-                # smaller forward instead of evicting state or refusing).
-                prefill_chunk_tokens = int(admission_shed["prefill_chunk_tokens"])
+            elif admission_shed is not None and (
+                admission_shed.get("prefill_chunk_tokens")
+                != admission_shed.get("prefill_chunk_requested")
+                or admission_shed.get("prefill_chunk_capped")
+            ):
+                # The admission narrowed or capped the chunk to fit this request
+                # (a smaller or non-coalescing forward instead of evicting state
+                # or overshooting the reclaimed budget).
+                if admission_shed.get("prefill_chunk_tokens") is not None:
+                    prefill_chunk_tokens = int(admission_shed["prefill_chunk_tokens"])
             # The admission may have dropped this request's banked copy of
             # its prompt (the copy decode's first write makes is what crossed
             # the line): no store-on-prefill snapshot, no prompt-prefix

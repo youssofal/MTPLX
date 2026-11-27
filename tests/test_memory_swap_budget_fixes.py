@@ -749,3 +749,205 @@ class TestBufferLimitsPhaseWiring:
         rep = buffer_limits.enable("test")
         assert rep["lifted_outside_prefill"] is False
         assert "rollback" in rep["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Round 1B P0-4 & P1-9 regression tests
+# ---------------------------------------------------------------------------
+
+
+class TestInFlightPersistenceProtectionAndGuaranteed507:
+    def test_p0_4_memory_pressure_eviction_defers_payload_release_during_active_ssd_write(self):
+        """P0-4: While an SSD persistence worker is actively encoding an entry,
+        concurrent memory-pressure eviction (dynamic_ceiling / shrink_to_bytes)
+        must NOT clear cache_snapshot / logits / gdn_boundaries until the writer
+        finishes — and MUST release them immediately once the writer exits."""
+        import threading
+
+        entered_encode = threading.Event()
+        allow_encode_finish = threading.Event()
+        observed_during_write: dict[str, object] = {}
+
+        class _SlowColdTier:
+            def __init__(self):
+                self.written = 0
+
+            def put_entry(self, entry, *, capabilities=None, raise_on_yield=False):
+                entered_encode.set()
+                assert allow_encode_finish.wait(timeout=5.0)
+                # Read the entry payload AFTER concurrent eviction ran!
+                observed_during_write["has_snapshot"] = bool(entry.cache_snapshot.states)
+                observed_during_write["has_logits"] = entry.logits is not None
+                observed_during_write["has_boundaries"] = len(entry.gdn_boundaries) > 0
+                self.written += 1
+                return True
+
+        worker_threads: list[threading.Thread] = []
+
+        def _threaded_dispatch(fn):
+            from concurrent.futures import Future
+
+            fut: Future = Future()
+
+            def _run():
+                try:
+                    fut.set_result(fn())
+                except BaseException as exc:
+                    fut.set_exception(exc)
+
+            t = threading.Thread(target=_run, daemon=True)
+            worker_threads.append(t)
+            t.start()
+            return fut
+
+        cold = _SlowColdTier()
+        bank = SessionBank(
+            max_entries=8,
+            max_bytes=2 * GIB,
+            per_session_max_bytes=2 * GIB,
+            idle_ttl_s=3600,
+            cold_tier=cold,
+        )
+        bank.cold_enqueue_dispatch = _threaded_dispatch
+        bank.cold_enqueue_cancel = lambda _key: 0
+
+        rt = SimpleNamespace(model_path="/tmp/test-p04", mtp_enabled=False, one_copy_store=False)
+        wc = _make_window_cache(max_size=16, tokens=24)
+        boundaries = [(24, snapshot_untrimmable_cache([wc]), None)]
+        entry = bank.put(
+            runtime=rt,
+            token_ids=list(range(24)),
+            cache=[wc],
+            logits=mx.zeros((1, 16)),
+            hidden=mx.ones((1, 1, 8)),
+            keep_live_ref=False,
+            session_id="ssd-race",
+            gdn_boundaries=boundaries,
+            snapshot_epoch=24,
+        )
+        assert entry is not None
+        # Wait until the worker has transitioned queued -> actively writing.
+        assert entered_encode.wait(timeout=5.0)
+        assert bank._persistence_active_for(entry) is True
+        assert bank._persistence_pending_for(entry) is True
+
+        # Concurrently trigger memory-pressure eviction (same call as openai.py:26960).
+        evicted = bank.shrink_to_bytes(0, reason="dynamic_ceiling", protect_active=False)
+        assert evicted == 1
+        assert entry.token_ids not in bank._entries
+        # Payload MUST still be intact while writer is mid-encode!
+        assert bool(entry.cache_snapshot.states)
+        assert entry.logits is not None
+        assert len(entry.gdn_boundaries) == 1
+
+        # Let the SSD encoder finish reading and writing.
+        allow_encode_finish.set()
+        assert bank.flush_persistence(timeout_s=5.0) is True
+        for t in worker_threads:
+            t.join(timeout=5.0)
+
+        # Encoder saw 100% intact payload, AND deferred release cleared it right after!
+        assert cold.written == 1
+        assert observed_during_write == {
+            "has_snapshot": True,
+            "has_logits": True,
+            "has_boundaries": True,
+        }
+        assert entry.cache_snapshot.states == ()
+        assert entry.logits is None
+        assert entry.hidden is None
+        assert entry.gdn_boundaries == []
+        assert bank._persistence_active_for(entry) is False
+
+    def test_p1_9_guaranteed_507_does_not_evict_warm_restore_source(self, monkeypatch):
+        """P1-9: With SSD caching off, Step 11 must verify that releasing the warm
+        restore source actually lets the cold-prefill request clear the refusal floor;
+        if 507 is still guaranteed, keep the warm restore source intact."""
+        from pathlib import Path
+
+        from mtplx.engine_session import EngineSessionManager
+        from mtplx.session_bank import SessionBankEntry
+
+        monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+        monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL_LAYOUT", "auto")
+        monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+        monkeypatch.setattr(srv, "_record_guard_event", lambda _s, _p: None)
+
+        bank = SessionBank(max_entries=16, max_bytes=32 * GIB, per_session_max_bytes=16 * GIB)
+        manager = EngineSessionManager(bank=bank)
+        shared = tuple(range(1_024))
+        old_tokens = shared + tuple(range(100_000, 213_000))
+        old_entry = SessionBankEntry(
+            token_ids=old_tokens,
+            token_hash="p19-old",
+            cache_snapshot=CacheSnapshot(states=(), meta_states=()),
+            logits=None,
+            hidden=None,
+            model_path="/tmp/test-p19",
+            mtp_enabled=True,
+            hidden_variant="post_norm",
+            nbytes=3 * GIB,
+            session_id="warm-session",
+            live_ref_only=True,
+            cache_ref=object(),
+            oversized_nbytes=3 * GIB,
+            lease_pinned_nbytes=3 * GIB,
+        )
+        bank._entries[old_tokens] = old_entry
+        bank._touch_session("warm-session")
+
+        # Bank reports 3 GiB held by warm-session; even after freeing all 3 GiB,
+        # base 94 GiB + cold growth (~5.5 GiB) = 99.5 GiB > 96 GiB limit -> guaranteed 507!
+        monkeypatch.setattr(
+            bank,
+            "restore_plan",
+            lambda probe_ids, **_kw: {
+                "reuse_tokens": len(shared),
+                "mode": "near_prefix",
+                "source": old_entry,
+                "keys": {old_tokens},
+            },
+        )
+        base_bytes = 94 * GIB
+
+        def _live_stats():
+            return {
+                "ok": True,
+                "active_memory_bytes": base_bytes + int(bank.total_nbytes),
+                "cache_memory_bytes": 0,
+            }
+
+        monkeypatch.setattr(srv, "_mlx_memory_stats_live", _live_stats)
+        monkeypatch.setattr(srv, "_release_allocator_pool", lambda: {"pool_bytes": 0})
+        monkeypatch.setattr(srv, "phys_footprint_bytes", lambda *a, **k: 0)
+        monkeypatch.setattr(srv, "_read_system_memory", lambda: None)
+
+        plan = mp.plan_memory(
+            total_ram_bytes=128 * GIB,
+            model_weights_bytes=77 * GIB,
+            kv_bytes_per_token=32_768,
+            model_max_context=262_144,
+        )
+        state = SimpleNamespace(
+            runtime=SimpleNamespace(model_path=Path("models/example"), mtp_enabled=True),
+            metal_memory_caps={"memory_limit_bytes": 96 * GIB},
+            memory_plan=plan,
+            allow_swap=False,
+            sessions=manager,
+            dashboard=SimpleNamespace(),
+            lock=None,
+        )
+
+        # Prompt has 74K tokens -> extra_cold_growth (~32 MiB) << 3 GiB evictable,
+        # YET cold growth (~5.5 GiB) + base (94 GiB) = 99.5 GiB > 96 GiB (guaranteed 507!).
+        receipt = srv._prefill_admission_shed(
+            state,
+            prompt_ids=list(shared) + list(range(500_000, 573_000)),
+            session_bank=bank,
+            session_id="new-session",
+        )
+        assert receipt is not None
+        assert receipt["refused"] is True
+        assert "restore_source_before_refusal" not in receipt["reclamation_steps"]
+        assert old_tokens in bank._entries, "guaranteed 507 must NOT evict the warm restore source!"
+

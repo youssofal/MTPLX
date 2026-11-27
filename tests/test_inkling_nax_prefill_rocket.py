@@ -582,10 +582,26 @@ def test_prefill_tail_coalescing_eliminates_tiny_tails(monkeypatch):
     assert lengths_4k == [4096] * 4 + [2131]
     assert sum(lengths_4k) == 18515
 
-    # _iter_prefill_chunks mirrors the exact same tail-coalescing
-    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "2048")
+    # _iter_prefill_chunks mirrors the exact same tail-coalescing on auto 2048
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
     chunks_2342 = gen._iter_prefill_chunks(list(range(2342)))
     assert [len(c) for c in chunks_2342] == [2342]
+
+    # Explicit chunk caps MUST NOT be expanded by tail coalescing (P1-8):
+    # 1. Request-local admission/caller override
+    with gen.prefill_chunk_size_override(2048):
+        assert gen._iter_prefill_chunk_spans(2342) == [(0, 2048), (2048, 2342)]
+        assert [len(c) for c in gen._iter_prefill_chunks(list(range(2342)))] == [2048, 294]
+    # 2. Explicit max_chunk_size parameter
+    assert gen._iter_prefill_chunk_spans(2342, chunk_size=2048, max_chunk_size=2048) == [
+        (0, 2048),
+        (2048, 2342),
+    ]
+    # 3. Explicit numeric MTPLX_PREFILL_CHUNK_SIZE env pin
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "2048")
+    assert gen._iter_prefill_chunk_spans(2342) == [(0, 2048), (2048, 2342)]
+    assert [len(c) for c in gen._iter_prefill_chunks(list(range(2342)))] == [2048, 294]
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
 
     # Never exceeds 4,096 even if chunk_size is 3,584 (int(3584 * 1.25) = 4480 > 4096)
     assert gen._iter_prefill_chunk_spans(4200, chunk_size=3584) == [(0, 3584), (3584, 4200)]
@@ -598,6 +614,57 @@ def test_prefill_tail_coalescing_eliminates_tiny_tails(monkeypatch):
     monkeypatch.setattr(mx, "get_active_memory", lambda: 14 * GIB)
     monkeypatch.setenv("MTPLX_PREFILL_TAIL_COALESCE", "0")
     assert gen._iter_prefill_chunk_spans(2342, chunk_size=2048) == [(0, 2048), (2048, 2342)]
+
+
+def test_admission_prices_coalesced_chunk_width_and_honors_explicit_cap(monkeypatch):
+    """P1-8: admission prices the actual coalesced span width when tail coalescing
+    applies, and prices the exact capped width when an explicit cap forbids expanding."""
+    from types import SimpleNamespace
+
+    import mtplx.generation as gen
+    import mtplx.server.openai as srv
+
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
+    monkeypatch.delenv("MTPLX_PREFILL_TAIL_COALESCE", raising=False)
+
+    # 2,342 tokens at auto 2,048 coalesces body=2,341 into one 2,341-row span.
+    assert gen.prefill_max_coalesced_chunk_rows(2342, 2048, explicit_cap=False) == 2341
+    assert gen.prefill_max_coalesced_chunk_rows(2342, 2048, explicit_cap=True) == 2048
+
+    state = SimpleNamespace(
+        runtime=SimpleNamespace(
+            prefill_working_bytes=lambda rows, **_kw: int(rows) * 1024 * 1024
+        ),
+        memory_plan=None,
+    )
+    geom = srv._AdmissionGeometry(
+        live_bytes_per_token=32768,
+        paged_bytes_per_token=32768,
+        context_transient_bytes_per_token=0,
+        flat_transient_bytes=0,
+        weights_bytes=16 * GIB,
+    )
+    coalesced_bill = srv._prefill_forward_bill(
+        state,
+        new_tokens=2342,
+        width=2048,
+        prompt_tokens=2342,
+        geometry=geom,
+        explicit_cap=False,
+    )
+    capped_bill = srv._prefill_forward_bill(
+        state,
+        new_tokens=2342,
+        width=2048,
+        prompt_tokens=2342,
+        geometry=geom,
+        explicit_cap=True,
+    )
+    assert coalesced_bill["rows"] == 2341
+    assert coalesced_bill["full_rows"] == 2341
+    assert capped_bill["rows"] == 2048
+    assert capped_bill["full_rows"] == 2048
+    assert coalesced_bill["chunk_bytes"] > capped_bill["chunk_bytes"]
 
 
 # ---------------------------------------------------------------------------

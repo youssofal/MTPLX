@@ -590,6 +590,121 @@ def merge_inkling_caches(caches):
     return merged
 
 
+def _inkling_global_kv_bytes_per_token(rt) -> int:
+    """Global KV bytes per token across trunk and drafter for one Inkling slot."""
+    total = 0
+    target_fp = getattr(rt, "target_footprint", None)
+    if target_fp is not None:
+        total += int(getattr(target_fp, "full_bytes_per_token", 0) or 0)
+        draft_fp = getattr(rt, "draft_footprint", None)
+        if draft_fp is not None:
+            total += int(getattr(draft_fp, "full_bytes_per_token", 0) or 0)
+        return max(0, total)
+    resident_fn = getattr(rt, "resident_kv_bytes_per_token", None)
+    if callable(resident_fn):
+        try:
+            total = int(resident_fn() or 0)
+        except Exception:
+            total = 0
+        if total > 0:
+            return total
+    model = getattr(rt, "model", None)
+    cfg = getattr(model, "config", None) if model is not None else None
+    if isinstance(cfg, dict) and "loop_config" in cfg:
+        try:
+            from .layout import cache_footprint
+
+            fp = cache_footprint(cfg)
+            total = int(fp.full_bytes_per_token)
+            drafter = getattr(rt, "drafter", None)
+            d_cfg = getattr(drafter, "cfg", None) if drafter is not None else None
+            if isinstance(d_cfg, dict) and "num_hidden_layers" in d_cfg:
+                total += int(cache_footprint(d_cfg, draft=True).full_bytes_per_token)
+            return max(0, total)
+        except Exception:
+            pass
+    return 0
+
+
+def _inkling_slot_fixed_bytes(rt) -> int:
+    """Bounded per-slot sliding-window ring + short-conv state bytes."""
+    target_fp = getattr(rt, "target_footprint", None)
+    if target_fp is not None:
+        total = int(target_fp.bounded_bytes(int(target_fp.window)))
+        draft_fp = getattr(rt, "draft_footprint", None)
+        if draft_fp is not None:
+            total += int(draft_fp.bounded_bytes(int(draft_fp.window)))
+        return max(0, total)
+    ring_fn = getattr(rt, "ring_bytes", None)
+    if callable(ring_fn):
+        try:
+            return max(0, int(ring_fn() or 0))
+        except Exception:
+            return 0
+    return 0
+
+
+def estimate_inkling_batch_kv_bytes(
+    rt,
+    new_prompt_lengths,
+    *,
+    existing_batch_size: int = 0,
+    existing_max_len: int = 0,
+    decode_headroom_tokens: int = 0,
+) -> dict[str, int]:
+    """Price the padded KV and transient merge allocation for admitting Inkling batch slots.
+
+    ``merge_inkling_caches`` and ``extend_inkling_batch_cache`` pad every global
+    ``BatchKVCache`` row to ``max(prompt_len)`` across the batch, and hold the
+    solo/previous buffers alongside the newly allocated padded batch tensor until
+    concatenation finishes.
+    """
+    global_kv_bpt = _inkling_global_kv_bytes_per_token(rt)
+    slot_fixed = _inkling_slot_fixed_bytes(rt)
+    existing_b = max(0, int(existing_batch_size))
+    existing_max = max(0, int(existing_max_len))
+    new_lens = [max(0, int(n)) for n in new_prompt_lengths]
+    new_b = len(new_lens)
+    total_b = existing_b + new_b
+    max_prompt = max([existing_max, *new_lens]) if (existing_b or new_b) else 0
+    padded_len = max_prompt + max(0, int(decode_headroom_tokens))
+
+    solo_new_kv = sum(new_lens) * global_kv_bpt + new_b * slot_fixed
+    existing_kv = existing_b * existing_max * global_kv_bpt + existing_b * slot_fixed
+    merged_kv = total_b * padded_len * global_kv_bpt + total_b * slot_fixed
+    steady_delta = max(0, merged_kv - existing_kv)
+    # Peak additional allocation above currently resident buffers:
+    # solo prefill of new slots + newly allocated padded merged/extended batch cache.
+    peak_delta = solo_new_kv + merged_kv
+
+    prefill_scratch = 0
+    if new_lens:
+        working_fn = getattr(rt, "prefill_working_bytes", None)
+        if callable(working_fn):
+            try:
+                chunk_fn = getattr(rt, "prompt_chunk_rows", None)
+                widest_new = max(new_lens)
+                chunk = int(chunk_fn(widest_new)) if callable(chunk_fn) else 512
+                prefill_scratch = max(0, int(working_fn(min(widest_new, max(1, chunk))) or 0))
+            except Exception:
+                prefill_scratch = 0
+
+    return {
+        "global_kv_bytes_per_token": int(global_kv_bpt),
+        "slot_fixed_bytes": int(slot_fixed),
+        "existing_batch_size": int(existing_b),
+        "new_batch_size": int(new_b),
+        "total_batch_size": int(total_b),
+        "padded_len": int(padded_len),
+        "solo_new_kv_bytes": int(solo_new_kv),
+        "merged_kv_bytes": int(merged_kv),
+        "steady_delta_bytes": int(steady_delta),
+        "peak_delta_bytes": int(peak_delta),
+        "prefill_scratch_bytes": int(prefill_scratch),
+        "total_peak_delta_bytes": int(peak_delta + prefill_scratch),
+    }
+
+
 def extend_inkling_batch_cache(dst, src) -> None:
     """In-place append rows of ``src`` batched cache onto ``dst``."""
     if len(dst) != len(src):

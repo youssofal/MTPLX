@@ -23,6 +23,8 @@ import numpy as np
 from mtplx.generation import (
     ClientControlledDraw,
     GenerationStats,
+    PostcommitAbort,
+    _commit_ar_prompt_state,
     _default_stop_tokens,
     _eval as settle_owner_work,
     _finish_reason_from_tokens,
@@ -30,6 +32,7 @@ from mtplx.generation import (
     _sample_from_logits,
     restore_or_prefill_prompt_state,
 )
+from mtplx.one_copy import one_copy_store
 from mtplx.sampling import (
     SamplerConfig,
     SparseDistribution,
@@ -42,6 +45,7 @@ from mtplx.thinking_guard import ThinkingGuard
 
 from . import default_draft_depth
 from .cache import (
+    estimate_inkling_batch_kv_bytes,
     extend_inkling_batch_cache,
     filter_inkling_batch_cache,
     materialize_inkling_batch_cache,
@@ -81,6 +85,7 @@ class InklingBatchRequest:
     session_template_hash: str | None = None
     session_draft_head_identity: str | None = None
     session_policy_fingerprint: str | None = None
+    commit_prompt_state_to_bank: bool = True
     vision_splice: Any = None
     constraint: Any = None
     thinking_guard: Any = None
@@ -188,6 +193,7 @@ class _BatchSlot:
         self.cache_restore_time_s = 0.0
         self.cache_miss_reason: str | None = None
         self.restore_mode = "cold"
+        self.prompt_commit: dict[str, Any] = {}
         self.drafted = 0
         self.accepted = 0
         self.rejects = 0
@@ -360,6 +366,7 @@ class _BatchSlot:
             cache_restore_time_s=self.cache_restore_time_s,
             cache_miss_reason=self.cache_miss_reason,
             session_restore_mode=self.restore_mode,
+            session_prompt_prefix_bank_commit=dict(self.prompt_commit),
             constraint_active=self.request.constraint is not None,
             constraint_completed=getattr(self.request.constraint, "completed", None),
             constraint_masked_steps=getattr(self.request.constraint, "masked_steps", 0),
@@ -389,7 +396,12 @@ class _BatchSlot:
         )
 
 
-def _prefill_slot(rt: Any, slot: _BatchSlot) -> None:
+def _prefill_slot(
+    rt: Any,
+    slot: _BatchSlot,
+    *,
+    abort_check: Callable[[], bool] | None = None,
+) -> None:
     """Prefill (or session-bank restore) one slot on its solo cache and emit token 0."""
     req = slot.request
     slot.prefill_started_s = time.perf_counter()
@@ -397,23 +409,64 @@ def _prefill_slot(rt: Any, slot: _BatchSlot) -> None:
         slot.cancelled = True
         slot.finished = True
         return
+
+    def _slot_abort_check() -> bool:
+        if req.cancel_requested():
+            return True
+        return bool(abort_check is not None and abort_check())
+
     if getattr(rt, "tokenizer", None) is not None and hasattr(rt, "forward_ar"):
-        with prompt_rows(len(slot.prompt_ids)):
-            prompt = restore_or_prefill_prompt_state(
+        try:
+            with prompt_rows(len(slot.prompt_ids)):
+                prompt = restore_or_prefill_prompt_state(
+                    rt,
+                    slot.prompt_ids,
+                    mtp_history_policy="cycle",
+                    session_bank=req.session_bank,
+                    session_id=req.session_id,
+                    restore_mode=req.session_restore_mode,
+                    template_hash=req.session_template_hash,
+                    draft_head_identity=req.session_draft_head_identity,
+                    policy_fingerprint=req.session_policy_fingerprint,
+                    prefill_callback=req.prefill_callback,
+                    capture_hidden=(req.session_bank is not None),
+                    store_prefix_snapshot=False,
+                    vision_splice=req.vision_splice,
+                    abort_check=_slot_abort_check,
+                )
+        except PostcommitAbort:
+            if req.cancel_requested():
+                slot.cancelled = True
+                slot.finished = True
+                slot.cache = None
+                return
+            raise
+        if (
+            req.commit_prompt_state_to_bank
+            and req.session_bank is not None
+            and (
+                (req.session_id and prompt.suffix_tokens)
+                or (
+                    one_copy_store(rt)
+                    and str(prompt.restore_mode).endswith("reference_lease")
+                )
+            )
+            and not prompt.prefill_store_snapshot.get("stored")
+        ):
+            # Re-bank the restored/prefilled prompt boundary BEFORE merging into
+            # a batched cache: ``merge_inkling_caches`` copies into new batch
+            # buffers without mutating ``prompt.trunk_cache``, so the next turn
+            # keeps its warm lease instead of falling back to cold re-prefill.
+            slot.prompt_commit = _commit_ar_prompt_state(
                 rt,
                 slot.prompt_ids,
-                mtp_history_policy="cycle",
+                prompt,
                 session_bank=req.session_bank,
                 session_id=req.session_id,
-                restore_mode=req.session_restore_mode,
                 template_hash=req.session_template_hash,
                 draft_head_identity=req.session_draft_head_identity,
                 policy_fingerprint=req.session_policy_fingerprint,
-                prefill_callback=req.prefill_callback,
-                capture_hidden=False,
-                store_prefix_snapshot=False,
                 vision_splice=req.vision_splice,
-                abort_check=req.cancel_requested,
             )
         slot.cache = prompt.trunk_cache
         logits = prompt.logits
@@ -770,20 +823,26 @@ def _step_batch_round(
             if slot.guard is not None:
                 slot.guard.observe([*slot.tokens, *emitted])
                 engaged_now = slot.guard.steering_active
+            stopping = (
+                repeated
+                or token in slot.stop
+                or (slot.request.constraint is not None and slot.request.constraint.stopped)
+                or len(slot.tokens) + len(emitted) >= slot.request.max_tokens
+            )
             if was_accepted:
+                if engaged_now and not stopping:
+                    # Thinking-budget steering engaged: leave this final emitted
+                    # token pending (uncommitted in kept_b) so the next round
+                    # feeds it once as anchor with steering active.
+                    stopped_b = True
+                    break
                 accepted_b += 1
                 kept_b += 1
             else:
                 rejected_b += 1
                 stopped_b = True
                 break
-            if (
-                repeated
-                or token in slot.stop
-                or (slot.request.constraint is not None and slot.request.constraint.stopped)
-                or len(slot.tokens) + len(emitted) >= slot.request.max_tokens
-                or engaged_now
-            ):
+            if stopping:
                 stopped_b = True
                 break
 
@@ -891,14 +950,14 @@ def generate_batch(
             )
         )
 
-    results: dict[str, InklingBatchResult] = {}
+    results: list[InklingBatchResult | None] = [None] * len(reqs)
+    slot_index: dict[int, int] = {id(slot): idx for idx, slot in enumerate(slots)}
     active: list[_BatchSlot] = []
-    for slot in slots:
+    for idx, slot in enumerate(slots):
         _prefill_slot(rt, slot)
         if slot.finished:
-            results[slot.request.request_id] = slot.finalize(
-                rt, effective_depth=effective_depth
-            )
+            slot.cache = None
+            results[idx] = slot.finalize(rt, effective_depth=effective_depth)
         else:
             active.append(slot)
 
@@ -911,11 +970,11 @@ def generate_batch(
                 rt, active, batch_cache, effective_depth=effective_depth
             )
             for done_slot in newly_finished:
-                results[done_slot.request.request_id] = done_slot.finalize(
+                results[slot_index[id(done_slot)]] = done_slot.finalize(
                     rt, effective_depth=effective_depth
                 )
 
-    return [results[req.request_id] for req in reqs]
+    return [res for res in results if res is not None]
 
 
 @dataclass
@@ -946,12 +1005,16 @@ class InklingMTPBatchService:
         batch_wait_s: float = 0.01,
         depth: int | None = None,
         auto_schedule: bool = True,
+        admission_check: Callable[..., bool | tuple[bool, Any]] | None = None,
+        pressure_abort_check: Callable[[], bool] | None = None,
     ) -> None:
         self.state = state
         self.decode_batch_max = max(2, int(decode_batch_max))
         self.batch_wait_s = max(0.0, float(batch_wait_s))
         self.depth = depth
         self.auto_schedule = bool(auto_schedule)
+        self._admission_check = admission_check
+        self._pressure_abort_check = pressure_abort_check
         self._condition = Condition()
         self._pending: list[_ServiceJob] = []
         self._active_count = 0
@@ -965,6 +1028,7 @@ class InklingMTPBatchService:
         self._verify_rounds = 0
         self._accepted_drafts = 0
         self._rejected_drafts = 0
+        self._admission_deferred = 0
 
     def snapshot(self) -> dict[str, Any]:
         with self._condition:
@@ -980,6 +1044,7 @@ class InklingMTPBatchService:
                 "verify_rounds": int(self._verify_rounds),
                 "accepted_draft_tokens": int(self._accepted_drafts),
                 "rejected_draft_tokens": int(self._rejected_drafts),
+                "admission_deferred": int(self._admission_deferred),
                 "batch_histogram": {
                     str(k): int(v) for k, v in sorted(self._batch_histogram.items())
                 },
@@ -1121,65 +1186,199 @@ class InklingMTPBatchService:
             with self._condition:
                 self._active_count = 0
 
-    def _run_continuous(self, initial_jobs: list[_ServiceJob]) -> None:
-        rt = self.state.runtime
-        effective_depth = _resolve_batch_depth(rt, self.depth)
-        tokenizer = getattr(rt, "tokenizer", None)
-        default_stops = (
-            frozenset(_default_stop_tokens(tokenizer))
-            if tokenizer is not None
-            else frozenset()
-        )
-        verify_rows = rt.drafter.width if rt.drafter is not None else 1
-        prompt_indexes = SessionPromptIndexes.for_runtime(rt)
-
-        def build_slots(jobs: list[_ServiceJob]) -> list[tuple[_ServiceJob, _BatchSlot]]:
-            built: list[tuple[_ServiceJob, _BatchSlot]] = []
-            for job in jobs:
-                stops = (
-                    default_stops
-                    if job.request.stop_token_ids is None
-                    else job.request.stop_token_ids
-                )
-                slot = _BatchSlot(
-                    job.request,
-                    stop_tokens=stops,
-                    verify_rows=verify_rows,
-                    prompt_indexes=prompt_indexes,
-                )
-                _prefill_slot(rt, slot)
-                if slot.finished:
-                    res = slot.finalize(rt, effective_depth=effective_depth)
-                    self._publish_result(job, res)
-                else:
-                    built.append((job, slot))
-            return built
-
-        active_pairs = build_slots(initial_jobs)
-        if not active_pairs:
+    def _requeue_front(self, jobs: list[_ServiceJob]) -> None:
+        if not jobs:
             return
         with self._condition:
-            self._batched_runs += 1
-        batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
-        for _, slot in active_pairs:
-            slot.cache = None
+            if self._shutdown:
+                to_cancel = list(jobs)
+            else:
+                self._pending = list(jobs) + self._pending
+                self._admission_deferred += len(jobs)
+                self._condition.notify_all()
+                return
+        for job in to_cancel:
+            if not job.future.done():
+                job.future.set_exception(self._cancel_exc(job.request))
+
+    @staticmethod
+    def _batch_cache_max_len(
+        batch_cache: list[Any] | None,
+        active_pairs: list[tuple[_ServiceJob, _BatchSlot]],
+    ) -> int:
+        max_len = max(
+            (len(slot.prompt_ids) + len(slot.tokens) for _, slot in active_pairs),
+            default=0,
+        )
+        if batch_cache:
+            for entry in batch_cache:
+                keys = getattr(entry, "keys", None)
+                if keys is not None and not hasattr(entry, "max_size"):
+                    try:
+                        max_len = max(max_len, int(keys.shape[2]))
+                    except Exception:
+                        pass
+        return max_len
+
+    def _can_admit_concurrent(
+        self,
+        new_jobs: list[_ServiceJob],
+        *,
+        existing_batch_size: int = 0,
+        existing_max_len: int = 0,
+    ) -> bool:
+        if not new_jobs:
+            return True
+        new_lens = [len(job.request.prompt_ids) for job in new_jobs]
+        max_new = max((int(job.request.max_tokens) for job in new_jobs), default=0)
+        if self._admission_check is not None:
+            verdict = self._admission_check(
+                new_prompt_lengths=new_lens,
+                existing_batch_size=existing_batch_size,
+                existing_max_len=existing_max_len,
+                max_new_tokens=max_new,
+            )
+            if isinstance(verdict, tuple):
+                return bool(verdict[0])
+            return bool(verdict)
+        if bool(getattr(self.state, "allow_swap", False)):
+            return True
+        caps = getattr(self.state, "metal_memory_caps", None)
+        limit = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, dict) else 0
+        if limit <= 0:
+            return True
+        if self._pressure_abort_check is not None and self._pressure_abort_check():
+            return False
+        try:
+            active = int(mx.get_active_memory())
+        except Exception:
+            active = 0
+        if active <= 0:
+            return True
+        est = estimate_inkling_batch_kv_bytes(
+            self.state.runtime,
+            new_lens,
+            existing_batch_size=existing_batch_size,
+            existing_max_len=existing_max_len,
+            decode_headroom_tokens=min(max(0, max_new), 512),
+        )
+        threshold = int(limit * 0.97)
+        return (active + int(est["total_peak_delta_bytes"])) <= threshold
+
+    def _run_continuous(self, initial_jobs: list[_ServiceJob]) -> None:
+        owned_jobs: list[_ServiceJob] = list(initial_jobs)
+        active_pairs: list[tuple[_ServiceJob, _BatchSlot]] = []
+        batch_cache: list[Any] | None = None
 
         try:
+            rt = self.state.runtime
+            effective_depth = _resolve_batch_depth(rt, self.depth)
+            tokenizer = getattr(rt, "tokenizer", None)
+            default_stops = (
+                frozenset(_default_stop_tokens(tokenizer))
+                if tokenizer is not None
+                else frozenset()
+            )
+            verify_rows = rt.drafter.width if rt.drafter is not None else 1
+            prompt_indexes = SessionPromptIndexes.for_runtime(rt)
+
+            def build_slots(jobs: list[_ServiceJob]) -> list[tuple[_ServiceJob, _BatchSlot]]:
+                built: list[tuple[_ServiceJob, _BatchSlot]] = []
+                for job in jobs:
+                    if job.request.cancel_requested() or job.future.cancelled():
+                        if not job.future.done():
+                            job.future.set_exception(self._cancel_exc(job.request))
+                        continue
+                    stops = (
+                        default_stops
+                        if job.request.stop_token_ids is None
+                        else job.request.stop_token_ids
+                    )
+                    slot = _BatchSlot(
+                        job.request,
+                        stop_tokens=stops,
+                        verify_rows=verify_rows,
+                        prompt_indexes=prompt_indexes,
+                    )
+                    try:
+                        _prefill_slot(
+                            rt,
+                            slot,
+                            abort_check=self._pressure_abort_check,
+                        )
+                    except BaseException as slot_exc:
+                        slot.cache = None
+                        if job.request.cancel_requested() or isinstance(
+                            slot_exc, PostcommitAbort
+                        ):
+                            if not job.future.done():
+                                exc_out = (
+                                    self._cancel_exc(job.request)
+                                    if job.request.cancel_requested()
+                                    else slot_exc
+                                )
+                                job.future.set_exception(exc_out)
+                            continue
+                        raise
+                    if slot.finished or slot.cancelled or job.request.cancel_requested():
+                        slot.cache = None
+                        if slot.callback_error is not None:
+                            if not job.future.done():
+                                job.future.set_exception(slot.callback_error)
+                        elif slot.cancelled or job.request.cancel_requested():
+                            if not job.future.done():
+                                job.future.set_exception(self._cancel_exc(job.request))
+                        else:
+                            res = slot.finalize(rt, effective_depth=effective_depth)
+                            self._publish_result(job, res)
+                    else:
+                        built.append((job, slot))
+                return built
+
+            active_pairs = build_slots(initial_jobs)
+            if not active_pairs:
+                return
+            with self._condition:
+                self._batched_runs += 1
+            batch_cache = merge_inkling_caches([slot.cache for _, slot in active_pairs])
+            for _, slot in active_pairs:
+                slot.cache = None
+
             while active_pairs:
-                # Dynamically admit newly arriving requests up to decode_batch_max.
+                # Dynamically admit newly arriving requests up to decode_batch_max,
+                # pricing the padded batch merge delta before admitting each arrival.
                 room = self.decode_batch_max - len(active_pairs)
                 if room > 0:
-                    arrivals = self._pop_pending(room, wait=False)
-                    if arrivals:
-                        new_pairs = build_slots(arrivals)
-                        if new_pairs:
-                            new_cache = merge_inkling_caches(
-                                [slot.cache for _, slot in new_pairs]
-                            )
-                            for _, slot in new_pairs:
-                                slot.cache = None
-                            extend_inkling_batch_cache(batch_cache, new_cache)
-                            active_pairs.extend(new_pairs)
+                    candidates = self._pop_pending(room, wait=False)
+                    if candidates:
+                        cur_max_len = self._batch_cache_max_len(batch_cache, active_pairs)
+                        admitted_arrivals: list[_ServiceJob] = []
+                        deferred_arrivals: list[_ServiceJob] = []
+                        for cand in candidates:
+                            if self._can_admit_concurrent(
+                                admitted_arrivals + [cand],
+                                existing_batch_size=len(active_pairs),
+                                existing_max_len=cur_max_len,
+                            ):
+                                admitted_arrivals.append(cand)
+                            else:
+                                deferred_arrivals.append(cand)
+                        if deferred_arrivals:
+                            self._requeue_front(deferred_arrivals)
+                        if admitted_arrivals:
+                            owned_jobs.extend(admitted_arrivals)
+                            new_pairs = build_slots(admitted_arrivals)
+                            if new_pairs:
+                                new_cache = merge_inkling_caches(
+                                    [slot.cache for _, slot in new_pairs]
+                                )
+                                try:
+                                    for _, slot in new_pairs:
+                                        slot.cache = None
+                                    extend_inkling_batch_cache(batch_cache, new_cache)
+                                finally:
+                                    new_cache = None
+                                active_pairs.extend(new_pairs)
 
                 B = len(active_pairs)
                 with self._condition:
@@ -1209,11 +1408,24 @@ class InklingMTPBatchService:
         except BaseException as exc:
             with self._condition:
                 self._last_error = f"{type(exc).__name__}: {exc}"
-            for job, _ in active_pairs:
+            for job in owned_jobs:
                 if not job.future.done():
                     job.future.set_exception(exc)
             raise
         finally:
+            batch_cache = None
+            for _, slot in active_pairs:
+                slot.cache = None
+            for job in owned_jobs:
+                if not job.future.done():
+                    if job.request.cancel_requested():
+                        job.future.set_exception(self._cancel_exc(job.request))
+                    else:
+                        job.future.set_exception(
+                            RuntimeError(
+                                f"Inkling batch job {job.request.request_id} ended without result"
+                            )
+                        )
             with self._condition:
                 self._active_count = 0
 
@@ -1223,8 +1435,27 @@ class InklingMTPBatchService:
             return False
         if len(jobs) == 1:
             self._run_solo(jobs[0])
+            return True
+        # Price the padded batch merge before admitting concurrent slots; any
+        # candidate that would exceed safe memory headroom stays queued to run
+        # serially after the current batch/solo turn finishes.
+        admitted: list[_ServiceJob] = [jobs[0]]
+        deferred: list[_ServiceJob] = []
+        for cand in jobs[1:]:
+            if self._can_admit_concurrent(
+                admitted + [cand],
+                existing_batch_size=0,
+                existing_max_len=0,
+            ):
+                admitted.append(cand)
+            else:
+                deferred.append(cand)
+        if deferred:
+            self._requeue_front(deferred)
+        if len(admitted) == 1:
+            self._run_solo(admitted[0])
         else:
-            self._run_continuous(jobs)
+            self._run_continuous(admitted)
         return True
 
     def _pump(self) -> None:

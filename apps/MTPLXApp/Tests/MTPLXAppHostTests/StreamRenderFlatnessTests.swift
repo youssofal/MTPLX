@@ -1137,4 +1137,143 @@ final class StreamRenderFlatnessTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testWrappedWordAcross256PtBandBoundaryInvalidatesPreviousBandAndLeavesZeroGhostGlyphs() {
+        // P1-10: When an appended character wraps an existing word from the
+        // bottom visual line of Band 0 (y < 256) onto the first visual line of
+        // Band 1 (y >= 256), Band 0 MUST be invalidated too so the old word's
+        // glyphs are cleared instead of staying ghosted at the bottom of Band 0.
+        let width: CGFloat = 260
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 512))
+        container.wantsLayer = true
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: width, height: 512))
+        container.addSubview(surface)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: 512),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = container
+        window.layoutIfNeeded()
+
+        let coordinator = StreamingProseTextSurface.Coordinator()
+
+        // Fill Band 0 down to its bottom-most visual line while keeping height <= 256 pt.
+        var blocks: [StreamingDocumentBlock] = []
+        var lineIdx = 0
+        while true {
+            let candidate = blocks + [
+                StreamingDocumentBlock(
+                    id: lineIdx,
+                    text: "Filler line \(lineIdx)",
+                    kind: .plain,
+                    finalized: true
+                )
+            ]
+            StreamingProseTextSurface.apply(blocks: candidate, to: surface, coordinator: coordinator)
+            if surface.measuredHeight > StreamingProseNSView.bandHeight {
+                // Rewind one line so the active line sits on the very last row of Band 0.
+                StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+                break
+            }
+            blocks = candidate
+            lineIdx += 1
+        }
+        XCTAssertEqual(surface.bandCount, 1, "prefix must fit cleanly inside Band 0")
+
+        // Now append a tail block on Band 0's bottom line and grow a trailing
+        // word ("WWWW...") one character at a time until it wraps into Band 1.
+        // First add a short prefix + space so the word wraps as a whole onto Band 1.
+        let prefixOnLastBand0Line = "aa bb cc dd ee ff gg "
+        var tailText = prefixOnLastBand0Line + "W"
+        let tailID = lineIdx
+        blocks.append(StreamingDocumentBlock(id: tailID, text: tailText, kind: .unfinished, finalized: false))
+        StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+        // If even the prefix exceeded Band 0, drop one filler line so the tail starts inside Band 0.
+        while surface.bandCount > 1 && blocks.count > 1 {
+            blocks.remove(at: blocks.count - 2)
+            StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+        }
+        XCTAssertEqual(surface.bandCount, 1, "initial tail line must start inside Band 0")
+
+        // Flush Band 0's backing store so the pre-wrap glyphs are painted into Band 0.
+        CATransaction.flush()
+        surface.displayAllBandsForTesting()
+
+        var wrappedBand0Before: Int?
+        var wrappedBand0After: Int?
+        for _ in 0..<80 {
+            let band0Before = surface.bandInvalidationCounts[0] ?? 0
+            let bandsBefore = surface.bandCount
+            tailText.append("W")
+            blocks[blocks.count - 1] = StreamingDocumentBlock(
+                id: tailID,
+                text: tailText,
+                kind: .unfinished,
+                finalized: false
+            )
+            StreamingProseTextSurface.apply(blocks: blocks, to: surface, coordinator: coordinator)
+            if bandsBefore == 1 && surface.bandCount == 2 {
+                wrappedBand0Before = band0Before
+                wrappedBand0After = surface.bandInvalidationCounts[0] ?? 0
+                break
+            }
+            // Keep Band 0 freshly rasterized before the wrapping character arrives.
+            CATransaction.flush()
+            surface.displayAllBandsForTesting()
+        }
+
+        guard let before = wrappedBand0Before, let after = wrappedBand0After else {
+            return XCTFail("expected growing trailing word to wrap from Band 0 into Band 1")
+        }
+        XCTAssertGreaterThan(
+            after,
+            before,
+            "wrapping an existing word from Band 0 into Band 1 MUST invalidate Band 0 to erase old glyphs"
+        )
+
+        // Rasterize both bands and verify via bitmap readback that the right half
+        // of Band 0's bottom row (where "WWWW..." used to sit before wrapping) has
+        // ZERO leftover ghost ink while Band 1's top row renders the wrapped word!
+        CATransaction.flush()
+        surface.displayAllBandsForTesting()
+        guard let rep = container.bitmapImageRepForCachingDisplay(in: container.bounds) else {
+            return XCTFail("failed to allocate NSBitmapImageRep")
+        }
+        container.cacheDisplay(in: container.bounds, to: rep)
+        let scale = max(1, rep.pixelsHigh / 512)
+
+        // Right portion of Band 0's bottom row (x=175..255, y=224..254): after
+        // "WWWW..." wrapped onto Band 1, only "aa bb cc dd ee ff gg " remains on
+        // the left of Band 0's bottom row, so the right end must have ZERO ink.
+        var band0RightGhostInk = 0
+        for yPt in 228..<254 {
+            for xPt in 175..<255 {
+                if (rep.colorAt(x: xPt * scale, y: yPt * scale)?.alphaComponent ?? 0) > 0.2 {
+                    band0RightGhostInk += 1
+                }
+            }
+        }
+        // Top of Band 1 (x=0..180, y=256..292) MUST have visible ink from the wrapped word!
+        var band1WrappedInk = 0
+        for yPt in 256..<292 {
+            for xPt in 0..<180 {
+                if (rep.colorAt(x: xPt * scale, y: yPt * scale)?.alphaComponent ?? 0) > 0.2 {
+                    band1WrappedInk += 1
+                }
+            }
+        }
+        XCTAssertEqual(
+            band0RightGhostInk,
+            0,
+            "Band 0 right tail must contain ZERO ghost glyphs after the trailing word wrapped into Band 1"
+        )
+        XCTAssertGreaterThan(
+            band1WrappedInk,
+            40,
+            "Band 1 top row must paint the wrapped trailing word"
+        )
+    }
 }

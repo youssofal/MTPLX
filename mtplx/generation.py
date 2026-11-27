@@ -2520,15 +2520,38 @@ def _tail_coalesce_headroom_ok(extra_rows: int) -> bool:
     return headroom >= needed
 
 
-def _build_prefill_chunk_spans(token_count: int, chunk_size: int) -> list[tuple[int, int]]:
+def _explicit_prefill_chunk_cap() -> int | None:
+    """Explicit chunk-width cap from request-local override or pinned env, else None."""
+    override = _PREFILL_CHUNK_SIZE_OVERRIDE.get()
+    if override is not None:
+        return max(1, int(override))
+    if _prefill_chunk_env_is_pinned():
+        return _prefill_chunk_size()
+    return None
+
+
+def _build_prefill_chunk_spans(
+    token_count: int,
+    chunk_size: int,
+    *,
+    max_chunk_size: int | None = None,
+    check_headroom: bool = True,
+) -> list[tuple[int, int]]:
     """Partition ``token_count`` tokens into contiguous ``(start, end)`` spans of ``chunk_size``,
-    coalescing a small trailing remainder (``chunk < rem <= min(4096, int(chunk * 1.25))``) into
-    the final chunk when ``chunk >= 2048`` and memory headroom allows."""
+    coalescing a small trailing remainder (``chunk < rem <= min(cap, int(chunk * 1.25))``) into
+    the final chunk when ``chunk >= 2048``, no explicit chunk cap forbids expanding, and memory
+    headroom allows."""
     if token_count <= 0:
         return []
     chunk = max(1, int(chunk_size))
+    cap = _TAIL_COALESCE_MAX_ROWS
+    explicit_cap = _explicit_prefill_chunk_cap()
+    if explicit_cap is not None:
+        cap = min(cap, explicit_cap)
+    if max_chunk_size is not None:
+        cap = min(cap, max(1, int(max_chunk_size)))
     coalesce = _prefill_tail_coalesce_enabled() and chunk >= _TAIL_COALESCE_MIN_CHUNK_ROWS
-    max_coalesced = min(_TAIL_COALESCE_MAX_ROWS, int(chunk * _TAIL_COALESCE_MAX_RATIO))
+    max_coalesced = min(cap, int(chunk * _TAIL_COALESCE_MAX_RATIO))
     spans: list[tuple[int, int]] = []
     start = 0
     while start < token_count:
@@ -2536,7 +2559,7 @@ def _build_prefill_chunk_spans(token_count: int, chunk_size: int) -> list[tuple[
         if (
             coalesce
             and chunk < rem <= max_coalesced
-            and _tail_coalesce_headroom_ok(rem - chunk)
+            and (not check_headroom or _tail_coalesce_headroom_ok(rem - chunk))
         ):
             spans.append((start, token_count))
             break
@@ -2544,6 +2567,35 @@ def _build_prefill_chunk_spans(token_count: int, chunk_size: int) -> list[tuple[
         spans.append((start, end))
         start = end
     return spans
+
+
+def prefill_max_coalesced_chunk_rows(
+    new_tokens: int,
+    width: int | None,
+    *,
+    explicit_cap: bool = False,
+) -> int:
+    """Widest chunk span ``_build_prefill_chunk_spans`` may run for ``new_tokens`` at ``width``.
+
+    Used by memory admission so tail coalescing is priced at its actual coalesced
+    span width whenever it can apply, and capped cleanly when an explicit caller
+    or admission width cap forbids expanding past ``width``.
+    """
+    if width is None:
+        return max(1, int(new_tokens))
+    w = max(1, int(width))
+    body = max(0, int(new_tokens) - 1)
+    if body <= 0:
+        return 1
+    spans = _build_prefill_chunk_spans(
+        body,
+        w,
+        max_chunk_size=(w if explicit_cap else None),
+        check_headroom=False,
+    )
+    if not spans:
+        return min(max(1, int(new_tokens)), w)
+    return max(end - start for start, end in spans)
 
 
 def _prefill_chunk_size(context_tokens: int | None = None) -> int:
@@ -2644,6 +2696,7 @@ def _iter_prefill_chunk_spans(
     *,
     mandatory_edges: tuple[int, ...] = (),
     chunk_size: int | None = None,
+    max_chunk_size: int | None = None,
 ) -> list[tuple[int, int]]:
     if token_count <= 0:
         return []
@@ -2653,7 +2706,11 @@ def _iter_prefill_chunk_spans(
         _prefill_chunk_size() if chunk_size is None else max(1, int(chunk_size))
     )
     return _split_spans_at(
-        _build_prefill_chunk_spans(token_count, resolved_chunk_size),
+        _build_prefill_chunk_spans(
+            token_count,
+            resolved_chunk_size,
+            max_chunk_size=max_chunk_size,
+        ),
         mandatory_edges,
     )
 

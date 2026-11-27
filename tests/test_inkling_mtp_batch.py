@@ -874,3 +874,659 @@ def test_generate_batch_with_intra_turn_copy_lane(monkeypatch):
     assert results[0].stats.context_copy_accepted_tokens >= 8
     assert results[1].stats.context_copy_accepted_tokens >= 8
 
+
+# ---------------------------------------------------------------------------
+# 6. Round 1B P0/P1 regression tests (P0-1, P0-2, P0-3, P1-5, P1-6, P1-7)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_prefill_disconnect_and_shared_failure_never_hang_futures(tmp_path, monkeypatch):
+    """P0-1:
+    1. A client disconnecting mid-prefill during initial build_slots settles ONLY
+       that slot's future with its cancel error without killing or hanging siblings.
+    2. A mid-flight arrival disconnecting mid-prefill settles ONLY that arrival
+       without killing or hanging the active batch.
+    3. A shared merge/round failure settles ALL remaining owned futures so no
+       caller ever hangs in future.result().
+    """
+    from mtplx.generation import PostcommitAbort
+    from mtplx.models.inkling import batch_generation as bg
+
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=81)
+    state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(scheduler_mode="mtp_batch"),
+        model_scheduler=None,
+    )
+    service = InklingMTPBatchService(
+        state, decode_batch_max=4, batch_wait_s=0.0, depth=3, auto_schedule=False
+    )
+
+    real_prefill = bg._prefill_slot
+
+    def _prefill_with_disconnect(rt_arg, slot, *, abort_check=None):
+        if slot.request.request_id in {"init-drop", "arrival-drop"}:
+            if slot.request.cancel_event is not None:
+                slot.request.cancel_event.set()
+            raise PostcommitAbort("client_disconnected_mid_prefill")
+        return real_prefill(rt_arg, slot, abort_check=abort_check)
+
+    monkeypatch.setattr(bg, "_prefill_slot", _prefill_with_disconnect)
+
+    # 1. Initial batch: slot 0 disconnects mid-prefill; sibling slot 1 completes!
+    ev_drop = Event()
+    p_ok = [3, 7, 11]
+    f_drop = service.submit(
+        InklingBatchRequest(
+            request_id="init-drop",
+            prompt_ids=(1, 2, 3),
+            max_tokens=8,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+            cancel_event=ev_drop,
+        )
+    )
+    f_ok = service.submit(
+        InklingBatchRequest(
+            request_id="init-ok",
+            prompt_ids=tuple(p_ok),
+            max_tokens=8,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    assert service.pump_once(wait=False) is True
+    assert f_drop.done() and f_ok.done()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        f_drop.result(timeout=1)
+    assert f_ok.result(timeout=1)["tokens"] == _serial_greedy_tokens(rt.model, p_ok, 8)
+
+    # 2. Mid-flight arrival disconnects mid-prefill while 2 active slots decode.
+    late_futures: list[Future] = []
+    p_a, p_b = [3, 7, 11], [5, 9, 13, 17]
+
+    def _spawn_dropping_arrival(_toks):
+        if not late_futures:
+            late_futures.append(
+                service.submit(
+                    InklingBatchRequest(
+                        request_id="arrival-drop",
+                        prompt_ids=(2, 4, 6),
+                        max_tokens=6,
+                        sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                        stop_token_ids=frozenset(),
+                        cancel_event=Event(),
+                    )
+                )
+            )
+
+    fa = service.submit(
+        InklingBatchRequest(
+            request_id="active-a",
+            prompt_ids=tuple(p_a),
+            max_tokens=10,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+            token_callback=_spawn_dropping_arrival,
+        )
+    )
+    fb = service.submit(
+        InklingBatchRequest(
+            request_id="active-b",
+            prompt_ids=tuple(p_b),
+            max_tokens=10,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    assert service.pump_once(wait=False) is True
+    assert len(late_futures) == 1
+    assert late_futures[0].done()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        late_futures[0].result(timeout=1)
+    assert fa.result(timeout=1)["tokens"] == _serial_greedy_tokens(rt.model, p_a, 10)
+    assert fb.result(timeout=1)["tokens"] == _serial_greedy_tokens(rt.model, p_b, 10)
+
+    # 3. Shared merge failure settles EVERY owned future instead of hanging!
+    monkeypatch.setattr(bg, "_prefill_slot", real_prefill)
+    monkeypatch.setattr(
+        bg,
+        "merge_inkling_caches",
+        lambda _caches: (_ for _ in ()).throw(RuntimeError("boom_merge")),
+    )
+    fm0 = service.submit(
+        InklingBatchRequest(
+            request_id="merge-0",
+            prompt_ids=tuple(p_a),
+            max_tokens=6,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    fm1 = service.submit(
+        InklingBatchRequest(
+            request_id="merge-1",
+            prompt_ids=tuple(p_b),
+            max_tokens=6,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    with pytest.raises(RuntimeError, match="boom_merge"):
+        service.pump_once(wait=False)
+    assert fm0.done() and fm1.done()
+    with pytest.raises(RuntimeError, match="boom_merge"):
+        fm0.result(timeout=1)
+    with pytest.raises(RuntimeError, match="boom_merge"):
+        fm1.result(timeout=1)
+
+
+def test_p0_2_batch_memory_admission_protects_32gb_and_preserves_128gb_concurrency(
+    tmp_path, monkeypatch
+):
+    """P0-2:
+    1. `estimate_inkling_batch_kv_bytes` prices padded B * max(prompt_len) global KV
+       and merge peak so a short 2nd request beside a 100K prompt is priced honestly.
+    2. `_inkling_batch_can_admit_memory` blocks over-budget merges on 32 GB while
+       admitting 8 concurrent 16K prompts on 128 GB without regression.
+    3. `InklingMTPBatchService` leaves over-budget concurrent slots/arrivals queued
+       to run serially instead of OOMing.
+    """
+    from mtplx.models.inkling.cache import estimate_inkling_batch_kv_bytes
+    from mtplx.models.inkling.layout import CacheFootprint
+    from mtplx.server import openai as srv
+    from mtplx import system_memory as sm
+
+    GIB = 1024**3
+    fake_rt = SimpleNamespace(
+        target_footprint=CacheFootprint(32768, 4096, 2048, 8 * 1024**2),
+        draft_footprint=CacheFootprint(4096, 1024, 2048, 2 * 1024**2),
+        prefill_working_bytes=lambda _rows: 640 * 1024**2,
+        prompt_chunk_rows=lambda _tokens: 512,
+    )
+    est = estimate_inkling_batch_kv_bytes(
+        fake_rt, [100], existing_batch_size=1, existing_max_len=100_000
+    )
+    # 2 * 100_000 * (32768 + 4096) = 7.37 GB padded merged global KV alone!
+    assert est["merged_kv_bytes"] >= 2 * 100_000 * 36864
+    assert est["total_peak_delta_bytes"] >= est["merged_kv_bytes"]
+
+    # 32 GB Mac (24 GiB limit, 18 GiB active): 100K + 100-tok merge is refused,
+    # while two short 2K prompts fit concurrently.
+    monkeypatch.setattr(
+        srv,
+        "_mlx_memory_stats_live",
+        lambda: {"ok": True, "active_memory_bytes": 18 * GIB, "cache_memory_bytes": 0},
+    )
+    monkeypatch.setattr(srv, "phys_footprint_bytes", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        srv,
+        "_read_system_memory",
+        lambda: sm.SystemMemory(
+            available_bytes=12 * GIB,
+            total_bytes=32 * GIB,
+            level_percent=70,
+            free_bytes=6 * GIB,
+            file_backed_bytes=6 * GIB,
+            wired_bytes=18 * GIB,
+            compressor_bytes=0,
+            swap_used_bytes=0,
+        ),
+    )
+    state_32 = SimpleNamespace(
+        runtime=fake_rt,
+        metal_memory_caps={"memory_limit_bytes": 24 * GIB},
+        allow_swap=False,
+        dashboard=SimpleNamespace(),
+    )
+    ok_long_short, info_ls = srv._inkling_batch_can_admit_memory(
+        state_32, new_prompt_lengths=[100], existing_batch_size=1, existing_max_len=100_000
+    )
+    assert ok_long_short is False
+    assert info_ls["reason"] == "engine_limit"
+
+    ok_short_pair, _ = srv._inkling_batch_can_admit_memory(
+        state_32, new_prompt_lengths=[2048, 2048], existing_batch_size=0, existing_max_len=0
+    )
+    assert ok_short_pair is True
+
+    # 128 GB Mac (90 GiB limit, 18 GiB active): 8 concurrent 16K prompts fit cleanly!
+    monkeypatch.setattr(
+        srv,
+        "_read_system_memory",
+        lambda: sm.SystemMemory(
+            available_bytes=80 * GIB,
+            total_bytes=128 * GIB,
+            level_percent=85,
+            free_bytes=60 * GIB,
+            file_backed_bytes=20 * GIB,
+            wired_bytes=20 * GIB,
+            compressor_bytes=0,
+            swap_used_bytes=0,
+        ),
+    )
+    state_128 = SimpleNamespace(
+        runtime=fake_rt,
+        metal_memory_caps={"memory_limit_bytes": 90 * GIB},
+        allow_swap=False,
+        dashboard=SimpleNamespace(),
+    )
+    ok_128, _ = srv._inkling_batch_can_admit_memory(
+        state_128, new_prompt_lengths=[16_384] * 8, existing_batch_size=0, existing_max_len=0
+    )
+    assert ok_128 is True
+
+    # Service-level serialization when admission_check rejects concurrent merge:
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=83)
+    svc_state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(scheduler_mode="mtp_batch"),
+        model_scheduler=None,
+    )
+    seen_checks: list[tuple[list[int], int, int]] = []
+
+    def _deny_concurrent(*, new_prompt_lengths, existing_batch_size, existing_max_len, max_new_tokens):
+        seen_checks.append((list(new_prompt_lengths), existing_batch_size, existing_max_len))
+        return False
+
+    service = InklingMTPBatchService(
+        svc_state,
+        decode_batch_max=4,
+        batch_wait_s=0.0,
+        depth=3,
+        auto_schedule=False,
+        admission_check=_deny_concurrent,
+    )
+    p0, p1 = [3, 7, 11], [5, 9, 13, 17]
+    f0 = service.submit(
+        InklingBatchRequest(
+            request_id="ser-0",
+            prompt_ids=tuple(p0),
+            max_tokens=6,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    f1 = service.submit(
+        InklingBatchRequest(
+            request_id="ser-1",
+            prompt_ids=tuple(p1),
+            max_tokens=6,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    # First pump runs ser-0 solo and leaves ser-1 queued!
+    assert service.pump_once(wait=False) is True
+    assert f0.done() and not f1.done()
+    assert service.snapshot()["pending"] == 1
+    assert service.snapshot()["admission_deferred"] == 1
+    assert service.snapshot()["solo_runs"] == 1
+    assert service.snapshot()["batched_runs"] == 0
+    # Second pump runs ser-1 serially!
+    assert service.pump_once(wait=False) is True
+    assert f1.done()
+    assert f0.result(timeout=1)["tokens"] == _serial_greedy_tokens(rt.model, p0, 6)
+    assert f1.result(timeout=1)["tokens"] == _serial_greedy_tokens(rt.model, p1, 6)
+    assert len(seen_checks) == 1
+
+
+def test_p0_3_generate_batch_duplicate_request_ids_preserve_ordinal_outputs(tmp_path):
+    """P0-3: Duplicate request_ids in direct generate_batch() never overwrite each other."""
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=85)
+    prompts = [[3, 7, 11], [5, 9, 13, 17, 21], [2, 4, 6, 8]]
+    budgets = [7, 10, 5]
+    reqs = [
+        InklingBatchRequest(
+            request_id="duplicate-id",
+            prompt_ids=tuple(p),
+            max_tokens=m,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+        for p, m in zip(prompts, budgets)
+    ]
+    results = generate_batch(rt, reqs, depth=3)
+    assert len(results) == 3
+    for i, (res, p, m) in enumerate(zip(results, prompts, budgets)):
+        assert res.request_id == "duplicate-id"
+        expected = _serial_greedy_tokens(rt.model, p, m)
+        assert res.tokens == expected, f"slot {i}: {res.tokens} != {expected}"
+    # Verify the three outputs were genuinely distinct (not overwritten by the last slot).
+    assert len({tuple(r.tokens) for r in results}) == 3
+
+
+def test_p1_5_warm_batched_turn_rebanks_consumed_reference_lease(tmp_path, monkeypatch):
+    """P1-5: When a batched slot restores a one-copy reference lease, _prefill_slot
+    re-banks the restored prompt boundary before merging so the session lease is
+    preserved for the next turn instead of forcing a cold re-prefill."""
+    from mtplx.models.inkling import batch_generation as bg
+
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=87)
+    rt.one_copy_store = True
+    rt.tokenizer = SimpleNamespace(eos_token_id=None)
+
+    prompt_ids = [3, 7, 11, 15]
+    solo_cache = rt.make_cache()
+    solo_logits = rt.forward_ar(mx.array([prompt_ids], dtype=mx.int32), cache=solo_cache, logits_keep=1)
+    mx.eval(solo_logits)
+
+    fake_prompt = SimpleNamespace(
+        trunk_cache=solo_cache,
+        logits=solo_logits,
+        hidden=mx.zeros((1, 1, 16), dtype=mx.float32),
+        committed_mtp_cache=None,
+        gdn_boundaries=[],
+        lease_point=None,
+        mtp_history_policy="cycle",
+        prompt_eval_time_s=0.001,
+        cached_tokens=len(prompt_ids),
+        suffix_tokens=0,
+        cache_hit=True,
+        cache_source="ram",
+        ssd_cache_hit=False,
+        ssd_cached_tokens=0,
+        ssd_restore_s=0.0,
+        cache_restore_time_s=0.001,
+        cache_miss_reason=None,
+        restore_mode="reference_lease",
+        prefill_store_snapshot={"stored": False, "skip_reason": "skipped_for_request"},
+    )
+    capture_hidden_seen: list[bool] = []
+    commit_calls: list[dict] = []
+
+    def _fake_restore(rt_arg, pids, **kw):
+        capture_hidden_seen.append(bool(kw.get("capture_hidden")))
+        return fake_prompt
+
+    def _fake_commit(rt_arg, pids, prompt_state, **kw):
+        commit_calls.append(
+            {
+                "pids": list(pids),
+                "session_id": kw.get("session_id"),
+                "cache_offset": int(prompt_state.trunk_cache[0].offset),
+                "has_hidden": prompt_state.hidden is not None,
+            }
+        )
+        return {"stored": True, "mode": "prompt_prefix", "prefix_len": len(pids)}
+
+    monkeypatch.setattr(bg, "restore_or_prefill_prompt_state", _fake_restore)
+    monkeypatch.setattr(bg, "_commit_ar_prompt_state", _fake_commit)
+    monkeypatch.setattr(bg, "one_copy_store", lambda _rt: True)
+
+    fake_bank = object()
+    req = InklingBatchRequest(
+        request_id="warm-lease-0",
+        prompt_ids=tuple(prompt_ids),
+        max_tokens=4,
+        sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+        stop_token_ids=frozenset(),
+        session_bank=fake_bank,
+        session_id="sess-warm",
+        session_restore_mode="reference",
+    )
+    results = generate_batch(rt, [req], depth=3)
+    assert capture_hidden_seen == [True]
+    assert len(commit_calls) == 1
+    assert commit_calls[0] == {
+        "pids": prompt_ids,
+        "session_id": "sess-warm",
+        "cache_offset": len(prompt_ids),
+        "has_hidden": True,
+    }
+    assert results[0].stats.session_prompt_prefix_bank_commit["stored"] is True
+    # Confirm merge_inkling_caches did NOT mutate the re-banked prompt cache!
+    assert int(solo_cache[0].offset) == len(prompt_ids)
+
+
+def test_p1_6_completed_arrival_releases_new_cache_immediately(tmp_path, monkeypatch):
+    """P1-6: After extend_inkling_batch_cache appends an arrival, new_cache is cleared
+    immediately so its KV buffers are not pinned in the pump local frame."""
+    import gc
+    import weakref
+    from mtplx.models.inkling import batch_generation as bg
+
+    rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=89)
+    state = SimpleNamespace(
+        runtime=rt,
+        args=SimpleNamespace(scheduler_mode="mtp_batch"),
+        model_scheduler=None,
+    )
+    service = InklingMTPBatchService(
+        state, decode_batch_max=4, batch_wait_s=0.0, depth=3, auto_schedule=False
+    )
+
+    real_merge = bg.merge_inkling_caches
+    real_step = bg._step_batch_round
+    arrival_cache_refs: list[weakref.ReferenceType] = []
+    alive_on_later_round: list[bool] = []
+    merge_calls = 0
+
+    def _tracking_merge(caches):
+        nonlocal merge_calls
+        merge_calls += 1
+        merged = real_merge(caches)
+        if merge_calls == 2:
+            # 2nd merge call is the mid-flight arrival's `new_cache`!
+            arrival_cache_refs.append(weakref.ref(merged[0]))
+        return merged
+
+    def _checking_step(rt_arg, active_arg, batch_cache_arg, *, effective_depth):
+        if arrival_cache_refs:
+            gc.collect()
+            alive_on_later_round.append(arrival_cache_refs[0]() is not None)
+        return real_step(rt_arg, active_arg, batch_cache_arg, effective_depth=effective_depth)
+
+    monkeypatch.setattr(bg, "merge_inkling_caches", _tracking_merge)
+    monkeypatch.setattr(bg, "_step_batch_round", _checking_step)
+
+    submitted_late: list[Future] = []
+
+    def _submit_arrival(_toks):
+        if not submitted_late:
+            submitted_late.append(
+                service.submit(
+                    InklingBatchRequest(
+                        request_id="late-release",
+                        prompt_ids=(2, 4, 6),
+                        max_tokens=2,
+                        sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                        stop_token_ids=frozenset(),
+                    )
+                )
+            )
+
+    f0 = service.submit(
+        InklingBatchRequest(
+            request_id="long-0",
+            prompt_ids=(3, 7, 11),
+            max_tokens=12,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+            token_callback=_submit_arrival,
+        )
+    )
+    f1 = service.submit(
+        InklingBatchRequest(
+            request_id="long-1",
+            prompt_ids=(5, 9, 13, 17),
+            max_tokens=12,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            stop_token_ids=frozenset(),
+        )
+    )
+    assert service.pump_once(wait=False) is True
+    assert f0.result(timeout=5) and f1.result(timeout=5) and submitted_late[0].result(timeout=5)
+    assert len(arrival_cache_refs) == 1
+    assert alive_on_later_round, "expected at least one round after arrival merge"
+    assert alive_on_later_round[0] is False, "new_cache stayed pinned in _run_continuous local!"
+
+
+def test_p1_7_thinking_guard_batch_route_and_pending_anchor_invariant(monkeypatch):
+    """P1-7:
+    1. `_run_inkling_mtp_batch_generation_dispatched` resolves `thinking_guard` via
+       `_thinking_guard_config_for_request` just like the serial route.
+    2. When an accepted draft token engages thinking-budget steering in
+       `generate_batch()`, that final emitted token is left pending (NOT committed
+       in `kept_by_row` AND reused as next anchor), avoiding duplicate KV tokens.
+    """
+    from mtplx.server import openai as srv
+    from mtplx.thinking_guard import ThinkingGuardConfig
+
+    # Part 1: HTTP batch route resolves thinking_guard from request_observability!
+    sentinel_guard = ThinkingGuardConfig(
+        enabled=True,
+        budget_tokens=4,
+        think_open_token=10,
+        think_close_token=11,
+        forced_close_ids=(11, 12),
+        starts_in_think=True,
+    )
+    submitted_reqs: list[InklingBatchRequest] = []
+
+    class _FakeBatchSvc:
+        def submit(self, req: InklingBatchRequest) -> Future:
+            submitted_reqs.append(req)
+            fut: Future = Future()
+            fut.set_result({"_inkling_mtp_batch_solo": True, "tokens": [1], "text": "ok", "stats": {}})
+            return fut
+
+    fake_state = SimpleNamespace(
+        inkling_mtp_batch_service=_FakeBatchSvc(),
+        runtime=SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2)),
+        args=SimpleNamespace(
+            scheduler_mode="mtp_batch",
+            max_tokens=16,
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            seed=1,
+            draft_temperature=None,
+            draft_top_p=None,
+            draft_top_k=None,
+        ),
+        model_scheduler=None,
+        begin_foreground=lambda: None,
+        end_foreground=lambda: None,
+    )
+    monkeypatch.setattr(srv, "_thinking_guard_config_for_request", lambda *a, **k: sentinel_guard)
+    monkeypatch.setattr(
+        srv,
+        "_generation_params",
+        lambda *a, **k: (16, SamplerConfig(temperature=0.0, top_p=1.0, top_k=0), {}),
+    )
+    monkeypatch.setattr(srv, "_repetition_stop_enabled", lambda _g: False)
+    monkeypatch.setattr(srv, "_resolve_seed", lambda _s, _seed: (1, True))
+    monkeypatch.setattr(srv, "_resolve_draft_sampler_for_request", lambda *a, **k: None)
+    monkeypatch.setattr(srv, "_default_stop_tokens", lambda _tok: {2})
+    monkeypatch.setattr(srv, "_begin_smart_fan_request", lambda *a, **k: None)
+    monkeypatch.setattr(srv, "_end_smart_fan_request", lambda *a, **k: None)
+
+    out = srv._run_inkling_mtp_batch_generation_dispatched(
+        fake_state,
+        [1, 10],
+        response_id="tg-http-1",
+        kwargs={"request_observability": {"request_enable_thinking": True, "request_thinking_budget": 4}},
+    )
+    assert out["text"] == "ok"
+    assert len(submitted_reqs) == 1
+    assert submitted_reqs[0].thinking_guard is sentinel_guard
+
+    # Part 2: When an accepted draft token engages ThinkingGuard steering mid-round,
+    # it must remain pending (not committed in kept_by_row AND re-fed as anchor).
+    COMMITTED_TOKENS: list[int] = []
+
+    class _RecordingCache:
+        def __init__(self, toks: list[int]):
+            self.toks = list(toks)
+
+        @classmethod
+        def merge(cls, items):
+            return cls([list(it.toks) for it in items])
+
+        def filter(self, idx):
+            ids = [int(i) for i in idx.tolist()]
+            self.toks = [self.toks[i] for i in ids]
+
+    class _GuardRuntime:
+        trunk_entries = 1
+        tokenizer = None
+
+        def __init__(self):
+            # Drafter always proposes [21, 22, 23] so token 21 is accepted on round 1!
+            self.drafter = SimpleNamespace(
+                width=4,
+                propose_batch=lambda model, anchors, cache, count, select_tokens=None: mx.array(
+                    [[21, 22, 23][:count] for _ in range(int(anchors.shape[0]))],
+                    dtype=mx.int32,
+                ),
+            )
+            self.model = None
+            self.verify_blocks_seen: list[list[int]] = []
+            self.kept_seen: list[int] = []
+
+        def make_cache(self):
+            return [_RecordingCache([])]
+
+        def _row(self, tok: int) -> mx.array:
+            vals = [-10.0] * 32
+            vals[tok] = 10.0
+            return mx.array(vals, dtype=mx.float32)
+
+        def forward_ar(self, ids, cache, **kwargs):
+            cache[0].toks = [int(t) for t in ids[0].tolist()]
+            # Emit token 20 as tok0 (thinking token #1)
+            return self._row(20)[None, None]
+
+        def verify_batch(self, blocks, cache):
+            b0 = [int(t) for t in blocks[0].tolist()]
+            self.verify_blocks_seen.append(b0)
+            # Base target logits always prefer [21, 22, 23, 24] unless steered!
+            w = len(b0)
+            rows = mx.stack([self._row(21 + i) for i in range(w)], axis=0)[None, :, :]
+            return rows, [], []
+
+        def commit_batch(self, cache, features, tapes, kept_by_row, total):
+            kept = int(kept_by_row[0])
+            self.kept_seen.append(kept)
+            b0 = self.verify_blocks_seen[-1]
+            # Record exactly the committed rows into KV history!
+            cache[0].toks[0].extend(b0[:kept])
+            COMMITTED_TOKENS[:] = list(cache[0].toks[0])
+
+    rt = _GuardRuntime()
+    # Budget = 2 thinking tokens: tok0=20 (count 1), round 1 pos=0 accepts draft 21 (count 2 -> ENGAGES!).
+    # After 21 engages steering, forced close sequence (11, 12) must follow immediately,
+    # and 21 must appear EXACTLY ONCE in COMMITTED_TOKENS (never duplicated!).
+    guard_cfg = ThinkingGuardConfig(
+        enabled=True,
+        budget_tokens=2,
+        think_open_token=10,
+        think_close_token=11,
+        forced_close_ids=(11, 12),
+        starts_in_think=True,
+    )
+    res = generate_batch(
+        rt,
+        [
+            InklingBatchRequest(
+                request_id="tg-anchor-test",
+                prompt_ids=(1, 10),
+                max_tokens=5,
+                sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+                stop_token_ids=frozenset(),
+                thinking_guard=guard_cfg,
+            )
+        ],
+        depth=3,
+    )[0]
+    assert res.tokens == [20, 21, 11, 12, 21]
+    # Round 1 had anchor=20 and accepted draft=21 which engaged steering:
+    # kept_seen[0] MUST be 1 (only anchor=20 committed; 21 stayed pending for round 2)!
+    assert rt.kept_seen[0] == 1
+    assert rt.verify_blocks_seen[0][0] == 20
+    assert rt.verify_blocks_seen[1][0] == 21
+    # KV committed history must contain 20, 21, 11, 12 ONCE each — ZERO duplicate 21!
+    assert COMMITTED_TOKENS[:6] == [1, 10, 20, 21, 11, 12]
+
+

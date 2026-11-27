@@ -1574,6 +1574,9 @@ class SessionBank:
         # overwrite a newer generation and flush_persistence() drains cleanly.
         self._persistence_generation: dict[str, int] = {}
         self._persistence_in_flight: int = 0
+        self._persistence_active: dict[int, int] = {}
+        self._persistence_active_refs: dict[int, SessionBankEntry] = {}
+        self._persistence_deferred_release: dict[int, tuple[SessionBankEntry, bool]] = {}
         self._persistence_futures: set[Any] = set()
         self._persistence_done_cv = threading.Condition(self._persistence_pending_lock)
         self.last_restore_source: str | None = None
@@ -5013,10 +5016,9 @@ class SessionBank:
                 if value is entry:
                     self._entries.pop(key, None)
                     break
-        if not self._persistence_pending_for(entry):
-            entry.release_evicted_payload(keep_logits=keep_logits)
-        else:
-            entry.release_live_refs()
+        if not self._release_evicted_entry_payload(entry, keep_logits=keep_logits):
+            if not self._persistence_active_for(entry):
+                entry.release_live_refs()
         self.lease_handoffs += 1
 
     def _supersede_contained_prefixes(self, tokens: tuple[int, ...]) -> None:
@@ -5639,21 +5641,59 @@ class SessionBank:
             )
         return rows
 
+    def _persistence_active_for(self, entry: SessionBankEntry) -> bool:
+        """Whether an SSD persistence worker is actively encoding ``entry`` right now."""
+
+        entry_id = id(entry)
+        with self._persistence_pending_lock:
+            return int(self._persistence_active.get(entry_id, 0)) > 0
+
     def _persistence_pending_for(self, entry: SessionBankEntry) -> bool:
-        """Whether the newest queued SSD write under this entry's key is
-        this entry's own."""
+        """Whether ``entry`` has a queued OR actively running persistence job."""
 
         key = cold_persistence_key(entry)
+        entry_id = id(entry)
         with self._persistence_pending_lock:
+            if int(self._persistence_active.get(entry_id, 0)) > 0:
+                return True
             entry_ref = self._persistence_pending.get(key)
-        return entry_ref is not None and entry_ref() is entry
+            if entry_ref is not None and entry_ref() is entry:
+                return True
+            return any(ref() is entry for ref in self._persistence_pending.values())
+
+    def _release_evicted_entry_payload(
+        self, entry: SessionBankEntry, *, keep_logits: bool = False
+    ) -> bool:
+        """Release an evicted entry's GPU payload, deferring if an SSD writer is active.
+
+        Returns True if the payload was released immediately, False if a queued
+        or actively running persistence worker still needs it. When a worker is
+        actively reading ``entry``, the release is deferred atomically under
+        ``_persistence_pending_lock`` and executed as soon as the last writer
+        for ``entry`` exits.
+        """
+
+        entry_id = id(entry)
+        with self._persistence_pending_lock:
+            if int(self._persistence_active.get(entry_id, 0)) > 0:
+                prev = self._persistence_deferred_release.get(entry_id)
+                merged_keep = bool(keep_logits) if prev is None else (bool(prev[1]) and bool(keep_logits))
+                self._persistence_deferred_release[entry_id] = (entry, merged_keep)
+                return False
+            if any(ref() is entry for ref in self._persistence_pending.values()):
+                return False
+        entry.release_evicted_payload(keep_logits=keep_logits)
+        return True
 
     def _awaits_queued_write(self, entry: SessionBankEntry) -> bool:
         """Whether RAM holds the only copy of ``entry`` while its own SSD
         write waits in the idle lane: not published, the newest queued write
-        under its key is its own, and either a snapshot or an unadvanced
-        live-reference lease whose live cache can still be spilled."""
+        under its key is its own, not already actively writing, and either a
+        snapshot or an unadvanced live-reference lease whose live cache can
+        still be spilled."""
 
+        if self._persistence_active_for(entry):
+            return False
         if not self._persistence_pending_for(entry) or self.entry_is_durable(entry):
             return False
         if not entry.live_ref_only:
@@ -5996,17 +6036,73 @@ class SessionBank:
         entry_ref = weakref.ref(entry)
 
         def job() -> Any:
-            self._retire_persistence_pending(key, entry_ref)
-            if not self._persistence_generation_current(key, generation):
-                return False
+            entry_id = id(entry)
+            stale_deferred: tuple[SessionBankEntry, bool] | None = None
             with self._persistence_done_cv:
-                self._persistence_in_flight += 1
+                # Atomically transfer queued -> writing under lock so a
+                # concurrent memory-pressure eviction can never observe a gap
+                # and clear the entry's payload while the writer reads it.
+                if self._persistence_pending.get(key) is entry_ref:
+                    self._persistence_pending.pop(key, None)
+                if (
+                    generation is not None
+                    and int(self._persistence_generation.get(key, 0)) != int(generation)
+                ):
+                    if (
+                        entry_id in self._persistence_deferred_release
+                        and int(self._persistence_active.get(entry_id, 0)) <= 0
+                        and not any(
+                            ref() is entry for ref in self._persistence_pending.values()
+                        )
+                    ):
+                        stale_deferred = self._persistence_deferred_release.pop(
+                            entry_id, None
+                        )
+                    stale = True
+                else:
+                    stale = False
+                    self._persistence_in_flight += 1
+                    self._persistence_active[entry_id] = (
+                        int(self._persistence_active.get(entry_id, 0)) + 1
+                    )
+                    self._persistence_active_refs[entry_id] = entry
+            if stale:
+                if stale_deferred is not None:
+                    deferred_entry, keep_logits = stale_deferred
+                    if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
+                        deferred_entry.release_evicted_payload(keep_logits=keep_logits)
+                return False
             try:
                 return body()
             finally:
+                deferred: tuple[SessionBankEntry, bool] | None = None
                 with self._persistence_done_cv:
-                    self._persistence_in_flight = max(0, self._persistence_in_flight - 1)
-                    self._persistence_done_cv.notify_all()
+                    remaining = int(self._persistence_active.get(entry_id, 1)) - 1
+                    if remaining > 0:
+                        self._persistence_active[entry_id] = remaining
+                    else:
+                        self._persistence_active.pop(entry_id, None)
+                        self._persistence_active_refs.pop(entry_id, None)
+                        pending_still = any(
+                            ref() is entry for ref in self._persistence_pending.values()
+                        )
+                        if not pending_still:
+                            deferred = self._persistence_deferred_release.pop(
+                                entry_id, None
+                            )
+                try:
+                    if deferred is not None:
+                        deferred_entry, keep_logits = deferred
+                        if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
+                            deferred_entry.release_evicted_payload(
+                                keep_logits=keep_logits
+                            )
+                finally:
+                    with self._persistence_done_cv:
+                        self._persistence_in_flight = max(
+                            0, self._persistence_in_flight - 1
+                        )
+                        self._persistence_done_cv.notify_all()
 
         job.coalesce_key = key
         if pins:
@@ -6055,9 +6151,25 @@ class SessionBank:
         """Forget ``key``'s pending job if the map still names ``entry_ref``
         (a newer job filed under the key keeps its row)."""
 
+        deferred: tuple[SessionBankEntry, bool] | None = None
         with self._persistence_pending_lock:
             if self._persistence_pending.get(key) is entry_ref:
                 self._persistence_pending.pop(key, None)
+            entry = entry_ref()
+            if entry is not None:
+                entry_id = id(entry)
+                if (
+                    entry_id in self._persistence_deferred_release
+                    and int(self._persistence_active.get(entry_id, 0)) <= 0
+                    and not any(
+                        ref() is entry for ref in self._persistence_pending.values()
+                    )
+                ):
+                    deferred = self._persistence_deferred_release.pop(entry_id, None)
+        if deferred is not None:
+            deferred_entry, keep_logits = deferred
+            if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
+                deferred_entry.release_evicted_payload(keep_logits=keep_logits)
 
     def _cancel_queued_persistence(self, released: set[int]) -> tuple[int, set[str]]:
         """Cancel the pending persistence jobs filed for released entries.
@@ -6211,7 +6323,7 @@ class SessionBank:
             )
         )
         for row in let_go:
-            row["entry"].release_evicted_payload()
+            self._release_evicted_entry_payload(row["entry"])
         if chosen:
             self.eviction_log.append(
                 {
@@ -6477,11 +6589,11 @@ class SessionBank:
         for group_entries in released_groups.values():
             for released_entry in group_entries:
                 if id(released_entry) not in still_held:
-                    released_entry.release_evicted_payload()
+                    self._release_evicted_entry_payload(released_entry)
         for group_queued in queued.values():
             for queued_entry in group_queued:
                 if id(queued_entry) in released_ids and id(queued_entry) not in still_held:
-                    queued_entry.release_evicted_payload()
+                    self._release_evicted_entry_payload(queued_entry)
         redispatched = 0
         if cancelled_keys and self.cold_enqueue_dispatch is not None:
             # A kept entry whose own job was coalesced away by the released
@@ -6718,7 +6830,10 @@ class SessionBank:
         # An evicted entry can never be restored from the bank again, but the
         # object can outlive the dict (a finished request's outcome points at
         # it). Without this an "evicted" lease kept its paged KV allocated.
-        entry.release_live_refs()
+        # Keep live refs intact while an active SSD writer is reading them;
+        # the deferred release drops them as soon as the writer exits.
+        if not self._persistence_active_for(entry):
+            entry.release_live_refs()
         persistence_cancelled = 0
         cancel_error: QueuedPersistenceCancelError | None = None
         if cancel_queued_persistence:
@@ -6730,8 +6845,8 @@ class SessionBank:
                 # The entry is out of RAM either way; its job is not.
                 persistence_cancelled = exc.cancelled
                 cancel_error = exc
-        if cancel_error is None and not self._persistence_pending_for(entry):
-            entry.release_evicted_payload()
+        if cancel_error is None:
+            self._release_evicted_entry_payload(entry)
         record = {
             "reason": reason,
             "session_id": entry.session_id,
