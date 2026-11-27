@@ -499,8 +499,8 @@ def test_tree_project_fast_mock_dispatch_and_refusal_retry(monkeypatch, rows: in
     def _fake_tp(**kw):
         calls.append(kw)
         tg = kw["threadgroup"][0]
-        if tg == 512 and rows == 16 and not sliding:
-            raise launch_limits.GroupRefused("mtplx_inkling_tree_project", 512, 256, "test")
+        if tg == 256 and rows == 16 and not sliding:
+            raise launch_limits.GroupRefused("mtplx_inkling_tree_project", 256, 128, "test")
         return [mx.zeros(s, dtype=d) for s, d in zip(kw["output_shapes"], kw["output_dtypes"])]
 
     monkeypatch.setattr(fv, "_gpu_ready", lambda _um: True)
@@ -531,10 +531,10 @@ def test_tree_project_fast_mock_dispatch_and_refusal_retry(monkeypatch, rows: in
     assert tmap["CONV_CM"] is sliding
     assert tmap["AFFINE"] is False
     if rows == 16 and not sliding:
-        # Verified automatic 512 -> 256 retry on GroupRefused!
-        assert [c["threadgroup"][0] for c in calls] == [512, 256]
+        # Verified automatic 256 -> 128 retry on GroupRefused!
+        assert [c["threadgroup"][0] for c in calls] == [256, 128]
     else:
-        assert last["threadgroup"] == (512, 1, 1)
+        assert last["threadgroup"] == (256, 1, 1)
 
     # Layer 0 (attn_query is None, sliding=True) is now enabled for fast_read Stage A!
     if sliding:
@@ -614,7 +614,7 @@ def test_tree_attn_output_fast_cpu_parity_and_mock_gpu_dispatch(monkeypatch, row
     assert len(calls) == 1
     assert tuple(part_m.shape) == (1, rows, out_dim) and part_m.dtype == mx.float32
     assert tuple(taps_m.shape) == (1, rows, out_dim) and taps_m.dtype == mx.float32
-    assert calls[0]["grid"] == ((out_dim // 16) * 128, 1, 1)
+    assert calls[0]["grid"] == ((out_dim // 8) * 128, 1, 1)
     assert calls[0]["threadgroup"] == (128, 1, 1)
     tmap = dict(calls[0]["template"])
     assert tmap["W"] == rows

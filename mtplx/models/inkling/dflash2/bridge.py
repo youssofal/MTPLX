@@ -461,10 +461,24 @@ class DFlash2Bridge:
         sidecar_dir = resolve_dflash2_dir(
             model_dir,
             explicit_path=explicit_path,
-            allow_hf_cache=allow_hf_cache,
+            allow_hf_cache=False,
         )
+        from_hf_cache = False
+        if sidecar_dir is None and allow_hf_cache:
+            sidecar_dir = resolve_dflash2_dir(None, allow_hf_cache=True)
+            from_hf_cache = sidecar_dir is not None
         if sidecar_dir is None:
             return None
+        if from_hf_cache:
+            try:
+                target_vocab = int(
+                    target_text_config.get("unpadded_vocab_size")
+                    or target_text_config["vocab_size"]
+                )
+                cfg = DFlash2Config.from_dir(sidecar_dir, target_vocab_size=target_vocab)
+                cfg.validate_against_target(target_text_config)
+            except (FileNotFoundError, KeyError, ValueError):
+                return None
         drafter = DFlash2Drafter.from_pretrained(
             sidecar_dir,
             target_text_config=target_text_config,

@@ -91,9 +91,10 @@ def is_dflash2_config(data: Any) -> bool:
 def dflash2_mode(default: str = "auto") -> str:
     """Resolve ``MTPLX_INKLING_DFLASH2`` into ``"auto"``, ``"on"``, or ``"off"``.
 
-    - ``"auto"`` (default): attach DFlash2 whenever ``<model_dir>/drafter/config.json`` or
-      ``MTPLX_INKLING_DFLASH2_PATH`` is present; zero impact when absent.
-    - ``"on"``: also allow local HF cache discovery for ``incoai/Inkling-2-Mini-DFlash2``.
+    - ``"auto"`` (default): attach DFlash2 whenever ``<model_dir>/drafter/config.json``,
+      ``MTPLX_INKLING_DFLASH2_PATH``, or a locally cached ``incoai/Inkling-2-Mini-DFlash2``
+      HF snapshot is present (zero network calls); zero impact when absent.
+    - ``"on"``: same local discovery (explicitly enabled).
     - ``"off"``: disable DFlash2 even if a sidecar exists.
     """
     raw = os.environ.get(DFLASH2_MODE_ENV)

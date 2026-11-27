@@ -221,11 +221,13 @@ class InklingRuntime(MTPLXRuntime):
 
             mode = dflash2_mode()
             if mode != "off":
-                nax = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+                from mtplx.nax_detect import nax_available
+
+                nax = bool(mx.default_device() == mx.gpu and mx.metal.is_available() and nax_available())
                 self.dflash2 = DFlash2Bridge.attach_from_dir(
                     config["text_config"],
                     path,
-                    allow_hf_cache=(mode == "on"),
+                    allow_hf_cache=True,
                     target_unembed=model.unembed,
                     nax=nax,
                 )

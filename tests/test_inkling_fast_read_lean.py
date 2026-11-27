@@ -64,6 +64,7 @@ def test_lean_read_equals_lane_l1(rows, sources, mode, nq, monkeypatch):
     from mtplx.models.inkling.fast import read, read_lean
 
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     closed, partial, queries, gains, _ = _operands(rows, sources, "bfloat16", 13 * rows + sources)
     q = queries[:nq]
     kw = {"gains": gains[:nq]} if mode == 0 else {}
@@ -84,6 +85,7 @@ def test_lean_read_on_a_float16_stream(rows, sources, mode, nq, monkeypatch):
     from mtplx.models.inkling.fast import read, read_lean
 
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     closed, partial, queries, gains, _ = _operands(rows, sources, "float16", 17 * rows + sources, stream="float16")
     q = queries[:nq]
     kw = {"gains": gains[:nq]} if mode == 0 else {}
@@ -101,6 +103,7 @@ def test_lean_read_with_a_float32_partial_and_layer_zero(rows, monkeypatch):
     from mtplx.models.inkling.fast import read, read_lean
 
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     closed, partial, queries, gains, stand_in = _operands(rows, 4, "float32", rows)
     lean, l1, _ = _both(monkeypatch, lambda: read.read(partial, closed, queries[:1], 1e-6, mode=1))
     assert _bits(lean[0], l1[0])
@@ -116,6 +119,7 @@ def test_switch_off_keeps_lane_l1(monkeypatch):
     from mtplx.models.inkling.fast import read, read_lean
 
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     monkeypatch.setenv("MTPLX_INKLING_READ_LEAN", "0")
     closed, partial, queries, gains, _ = _operands(1, 3, "bfloat16", 1)
     read.read(partial, closed, queries[:1], 1e-6, mode=1)
@@ -133,6 +137,7 @@ def test_lean_controllers_equal_lane_l1(rows, sources, controllers, read_in, sep
     from mtplx.models.inkling.fast import read, read_lean
 
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     closed, partial, queries, gains, _ = _operands(rows, sources, "bfloat16", 31 * rows + sources)
     keys = mx.random.split(mx.random.key(rows + 100 * sources), 6)
     messages = mx.random.normal((rows, 4, D), key=keys[0]).astype(mx.float32)

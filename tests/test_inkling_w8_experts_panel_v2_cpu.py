@@ -1115,7 +1115,7 @@ def test_panel_v2_dispatch_static_grids_telemetry_and_kill_switch(monkeypatch):
                 assert calls[0][1]["threadgroup"] == (256, 1, 1)
                 assert dict(calls[0][1]["template"]) == {"W": w, "BM": bm, "MAX_TILES": mt}
 
-                assert calls[1][1]["grid"] == (32 * mt, 576, 1)
+                assert calls[1][1]["grid"] == (4608, 4 * mt, 1)
                 assert calls[1][1]["threadgroup"] == (32, 4, 1)
                 assert dict(calls[1][1]["template"]) == {"T": mx.bfloat16, "BM": bm}
 
@@ -1123,7 +1123,7 @@ def test_panel_v2_dispatch_static_grids_telemetry_and_kill_switch(monkeypatch):
                 assert calls[2][1]["threadgroup"] == (384, 1, 1)
                 assert calls[2][1]["output_dtypes"][0] == (mx.float16 if fp4 else mx.float32)
 
-                assert calls[3][1]["grid"] == (32 * mt, 576, 1)
+                assert calls[3][1]["grid"] == (4608, 4 * mt, 1)
                 assert calls[3][1]["threadgroup"] == (32, 4, 1)
                 assert dict(calls[3][1]["template"]) == {"BM": bm}
 

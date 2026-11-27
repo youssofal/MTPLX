@@ -690,23 +690,21 @@ _CTRL_PREP = """
 _CTRL_DOWN_PANEL = """
     // Shared-weight vectorized bn8 controller down product: reads each 64 x 2D down matrix ONCE
     // across RC = min(W, 8) panel rows simultaneously, bit-identical to _READ mode=2.
-    // Grid: (NC * CHUNKS * 512, 1, 1); Threadgroup: (512, 1, 1) (16 simdgroups = 2 blocks x 8 bn8 slices).
+    // Grid: (NC * CHUNKS * 256, 1, 1); Threadgroup: (256, 1, 1) (8 simdgroups = 4 rows x 8 bn8 slices).
     constexpr uint K2 = 2u * uint(D);
     constexpr uint FULL2 = K2 / 1024u;
     constexpr uint LEFT2 = K2 - FULL2 * 1024u;
     constexpr uint RC = W < 8 ? uint(W) : 8u;
-    const uint sg = simdgroup_index_in_threadgroup;
+    const uint v = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint t = thread_index_in_threadgroup;
     const uint g = threadgroup_position_in_grid.x;
     const uint chunk = g % uint(CHUNKS);
     const uint ctrl = g / uint(CHUNKS);
-    const uint blk = sg / 8u;
-    const uint v = sg % 8u;
-    const uint row0 = chunk * uint(DROWS) + blk * 4u;
+    const uint row0 = chunk * 4u;
     const device T16* dw = ctrl == 0u ? d0 : (ctrl == 1u ? d1 : d2);
 
-    threadgroup float down_part[RC][2][8][4];
+    threadgroup float down_part[RC][8][4];
 
     for (uint rc = 0u; rc < uint(W); rc += RC) {
         float p[4][RC];
@@ -789,17 +787,16 @@ _CTRL_DOWN_PANEL = """
         if (lane == 0u) {
             for (uint rr = 0u; rr < RC; ++rr)
                 for (uint ro = 0u; ro < 4u; ++ro)
-                    down_part[rr][blk][v][ro] = p[ro][rr];
+                    down_part[rr][v][ro] = p[ro][rr];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint idx = t; idx < RC * uint(DROWS); idx += 512u) {
-            const uint rr = idx / uint(DROWS);
-            const uint drow = idx % uint(DROWS);
+        for (uint idx = t; idx < RC * 4u; idx += 256u) {
+            const uint rr = idx / 4u;
+            const uint ro_ = idx % 4u;
             if (rc + rr < uint(W)) {
-                const uint b_ = drow / 4u, ro_ = drow % 4u;
-                float total = down_part[rr][b_][0][ro_];
-                for (uint vv = 1u; vv < 8u; ++vv) total += down_part[rr][b_][vv][ro_];
-                state_out[(size_t(rc + rr) * uint(NC) + ctrl) * 64u + chunk * uint(DROWS) + drow] =
+                float total = down_part[rr][0][ro_];
+                for (uint vv = 1u; vv < 8u; ++vv) total += down_part[rr][vv][ro_];
+                state_out[(size_t(rc + rr) * uint(NC) + ctrl) * 64u + row0 + ro_] =
                     static_cast<float>(static_cast<T16>(total));
             }
         }
@@ -1302,14 +1299,15 @@ def read(partial, closed, queries, eps, *, mode, gains=(), messages=None, read_i
                 ],
                 output_dtypes=[stream, mx.float32, mx.float32],
             )
+            chunks_panel = 64 // 4
             (state_out,) = _ctrl_down_panel_kernel()(
                 inputs=[mixed_out, *d],
                 template=[
                     ("T16", stream), ("D", width), ("W", rows),
-                    ("NC", controllers), ("CHUNKS", chunks), ("DROWS", _DOWN_ROWS),
+                    ("NC", controllers), ("CHUNKS", chunks_panel),
                 ],
-                grid=(controllers * chunks * 512, 1, 1),
-                threadgroup=(512, 1, 1),
+                grid=(controllers * chunks_panel * 256, 1, 1),
+                threadgroup=(256, 1, 1),
                 output_shapes=[(rows, controllers, 64)],
                 output_dtypes=[mx.float32],
             )

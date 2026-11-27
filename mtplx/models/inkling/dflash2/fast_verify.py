@@ -1378,7 +1378,7 @@ def tree_project_fast(
     # divisors for rows > 8 (W=10 -> 5, W=12 -> 6, W=16 -> 8, W=32 -> 8) so FULL_CHUNK=True!
     chunk = _row_chunk(rows)
 
-    for threads in (512, 256):
+    for threads in (256, 128, 512):
         gate_rows_unit = max(32, threads // 4)
         if gate_rows % gate_rows_unit != 0:
             continue
@@ -2768,23 +2768,23 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     // vectorized 8-byte loads for hg (tree_load_x4) & wo (vec<T, 4> = 2x32-bit regs matching
     // fast/attn_output.py lines 76-95), fused with tree-aware 4-tap static attn_sconv
     // indexed by hist_idx[W, 4] + optional residual add.
-    // Grid: ((OUT_DIM / 16) * 128, 1, 1); Threadgroup: (128, 1, 1).
+    // Grid: ((OUT_DIM / 8) * 128, 1, 1); Threadgroup: (128, 1, 1) (2 output rows per simdgroup).
     const int group = int(threadgroup_position_in_grid.x);
     const int sg = int(simdgroup_index_in_threadgroup);
     const int lane = int(thread_index_in_simdgroup);
     const int hidden = int(wo_shape[1]);
     const int width = int(wo_shape[0]);
-    const int first = group * 16 + sg * 4;
+    const int first = group * 8 + sg * 2;
     const size_t wo_s0 = size_t(wo_strides[0]);
     const size_t hg_s1 = size_t(hg_strides[1]);
     constexpr bool unit_stride = UNIT_STRIDE;
     const device T* weights = wo + size_t(first) * wo_s0;
 
-    threadgroup float tg_hist[16][W + 3];
+    threadgroup float tg_hist[8][W + 3];
     if (lane == 0) {
-        for (int o = 0; o < 4; ++o) {
+        for (int o = 0; o < 2; ++o) {
             const int c = first + o;
-            const int lo_idx = sg * 4 + o;
+            const int lo_idx = sg * 2 + o;
             for (int t = 0; t < 3; ++t) {
                 tg_hist[lo_idx][t] = HAS_TAIL
                     ? tail[int64_t(t) * tail_strides[1] + int64_t(c) * tail_strides[2]]
@@ -2796,9 +2796,9 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
     constexpr bool FULL_CHUNK = (W % RCH) == 0;
     const int n_spans = hidden / 128;
     for (int r0 = 0; r0 < W; r0 += RCH) {
-        float sum[RCH][4];
+        float sum[RCH][2];
         for (int w = 0; w < RCH; ++w) {
-            for (int o = 0; o < 4; ++o) {
+            for (int o = 0; o < 2; ++o) {
                 sum[w][o] = 0.0f;
             }
         }
@@ -2817,7 +2817,7 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                         }
                     }
                 }
-                for (int o = 0; o < 4; ++o) {
+                for (int o = 0; o < 2; ++o) {
                     const vec<T, 4> wt = *reinterpret_cast<const device vec<T, 4>*>(
                         wo_base + size_t(o) * wo_s0 + soff
                     );
@@ -2846,7 +2846,7 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
                         }
                     }
                 }
-                for (int o = 0; o < 4; ++o) {
+                for (int o = 0; o < 2; ++o) {
                     const device T* wp = weights + int64_t(o) * int64_t(wo_s0);
                     T wt[4];
                     for (int k = 0; k < 4; ++k) {
@@ -2861,16 +2861,16 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
             }
         }
         for (int w = 0; w < RCH; ++w) {
-            for (int o = 0; o < 4; ++o) {
+            for (int o = 0; o < 2; ++o) {
                 for (ushort hop = 16; hop != 0; hop /= 2) {
                     sum[w][o] += simd_shuffle_down(sum[w][o], hop);
                 }
             }
         }
         if (lane == 0) {
-            for (int o = 0; o < 4; ++o) {
+            for (int o = 0; o < 2; ++o) {
                 const int c = first + o;
-                const int lo_idx = sg * 4 + o;
+                const int lo_idx = sg * 2 + o;
                 for (int w = 0; w < RCH; ++w) {
                     if (FULL_CHUNK || (r0 + w) < W) {
                         const float y = static_cast<float>(static_cast<T>(sum[w][o]));
@@ -2886,9 +2886,9 @@ _TREE_ATTN_OUTPUT_SOURCE = r"""
         const float divisor = as_type<float>(uint(DIVISOR));
         const int64_t h_s0 = hist_idx_strides[0];
         const int64_t h_s1 = hist_idx_strides[1];
-        for (int o = 0; o < 4; ++o) {
+        for (int o = 0; o < 2; ++o) {
             const int c = first + o;
-            const int lo_idx = sg * 4 + o;
+            const int lo_idx = sg * 2 + o;
             float w_c[4];
             for (int j = 0; j < 4; ++j) {
                 w_c[j] = cw[int64_t(j) * cw_strides[0] + int64_t(c) * cw_strides[1]];
@@ -2971,7 +2971,7 @@ def tree_attn_output_fast(
         and conv_weight.dtype == mx.float32
         and int(conv_weight.shape[0]) == 4
         and int(conv_weight.shape[1]) == int(out_weight.shape[0])
-        and int(out_weight.shape[0]) % 16 == 0
+        and int(out_weight.shape[0]) % 8 == 0
         and int(out_weight.shape[1]) % 128 == 0
         and int(hg.shape[2]) == int(out_weight.shape[1])
         and x.ndim == 3
@@ -3007,7 +3007,7 @@ def tree_attn_output_fast(
                     ("DIVISOR", _divisor_bits(4, False)),
                     ("UNIT_STRIDE", bool(unit_stride)),
                 ],
-                grid=((out_size // 16) * 128, 1, 1),
+                grid=((out_size // 8) * 128, 1, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(1, rows, out_size), (1, rows, out_size)],
                 output_dtypes=[mx.float32, mx.float32],

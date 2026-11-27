@@ -2313,7 +2313,7 @@ ROUTE_GROUP_V2 = """
 """
 
 UP_SWIGLU_V2 = """
-    const uint tile_idx = threadgroup_position_in_grid.x;
+    const uint tile_idx = threadgroup_position_in_grid.y;
     const uint e = tile_exp[tile_idx];
     if (e == 0xFFFFFFFFu) return;
     const uint cnt = tile_cnt[tile_idx];
@@ -2321,7 +2321,7 @@ UP_SWIGLU_V2 = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint half_sg = lane >> 4;
     const uint sub = lane & 15u;
-    const uint mid_row = (threadgroup_position_in_grid.y * 4u + sg) * 2u + half_sg;
+    const uint mid_row = (threadgroup_position_in_grid.x * 4u + sg) * 2u + half_sg;
     const uint gate_row = 2u * mid_row;
     const uint up_row = gate_row + 1u;
 #if FP4
@@ -2592,7 +2592,7 @@ MID_QUANT_V2 = """
 """
 
 DOWN_V2 = """
-    const uint tile_idx = threadgroup_position_in_grid.x;
+    const uint tile_idx = threadgroup_position_in_grid.y;
     const uint e = tile_exp[tile_idx];
     if (e == 0xFFFFFFFFu) return;
     const uint cnt = tile_cnt[tile_idx];
@@ -2600,7 +2600,7 @@ DOWN_V2 = """
     const uint sg = simdgroup_index_in_threadgroup;
     const uint half_sg = lane >> 4;
     const uint sub = lane & 15u;
-    const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * 4u + half_sg * 2u;
+    const uint row0 = (threadgroup_position_in_grid.x * 4u + sg) * 4u + half_sg * 2u;
     const uint row1 = row0 + 1u;
 #if FP4
     constexpr uint CW = 144u;
@@ -3098,7 +3098,7 @@ def _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=mx.bfloat1
             *([outer, block.gate_up.outer] if fp4 else []),
         ],
         template=[("T", dtype), ("BM", bm)],
-        grid=(32 * max_tiles, MIDDLE // 2, 1),
+        grid=(32 * (MIDDLE // 8), 4 * max_tiles, 1),
         threadgroup=(32, 4, 1),
         output_shapes=[(pairs, MIDDLE)],
         output_dtypes=[dtype],
@@ -3116,7 +3116,7 @@ def _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=mx.bfloat1
     (raw2,) = _down_v2_kernel(fp4, xh=mid_xh, lut=lut)(
         inputs=[tile_exp, tile_cnt, tile_picks, mid_q, block.down.codes, block.down.scales],
         template=[("BM", bm)],
-        grid=(32 * max_tiles, HIDDEN // 4, 1),
+        grid=(32 * (HIDDEN // 16), 4 * max_tiles, 1),
         threadgroup=(32, 4, 1),
         output_shapes=[(pairs, HIDDEN)],
         output_dtypes=[mx.float32],
