@@ -63,6 +63,8 @@ class PromptCopy:
         self.probation_cap = min(
             self.block_cap, context_copy.context_copy_probation_k()
         )
+        self.allow_self = context_copy.context_copy_self_enabled()
+        self.self_min_continuation = context_copy.context_copy_self_min_continuation()
         self.disabled_reason = None
         if not context_copy.context_copy_enabled():
             self.disabled_reason = "disabled_by_setting"
@@ -70,7 +72,7 @@ class PromptCopy:
             self.disabled_reason = "batched_copy_disabled"
         elif self.max_proposals < 1:
             self.disabled_reason = "no_verified_proposal_rows"
-        elif len(prompt_ids) <= self.ng_min:
+        elif not self.allow_self and len(prompt_ids) <= self.ng_min:
             self.disabled_reason = "no_prompt_continuation"
         # The public fuzzy matcher has a secondary corpus. Rebuild both together in that mode.
         self.indexes = (
@@ -80,8 +82,17 @@ class PromptCopy:
             else None
         )
         self.index = self.covered = None
+        self.turn_index = (
+            context_copy.IntraTurnIndex(
+                len(prompt_ids), self.ng_min, self.ng_max
+            )
+            if self.allow_self and self.disabled_reason is None
+            else None
+        )
+        self.last_source = None
         self.reused = self.probes = self.rounds = self.drafted = 0
         self.accepted = self.accepted_blocks = 0
+        self.self_rounds = self.self_drafted = self.self_accepted = 0
         self.ema, self.seen, self.suspend_until, self.backoff = 0.5, 0, 0, 64
         self.suspensions = 0
         self.width_cap = self.probation_cap
@@ -105,6 +116,7 @@ class PromptCopy:
         self.verify_calls = 0
 
     def decline(self, reason):
+        self.last_source = None
         self.declines[reason] += 1
         return None
 
@@ -117,8 +129,10 @@ class PromptCopy:
             return self.decline("acceptance_backoff")
         if self.gate is not None:
             self.gate.cycle(len(tokens), self.verify_calls)
-        if self.index is None:
-            # Build after streaming the first target token. The corpus is the prompt only.
+        if self.index is None and len(self.prompt) > self.ng_min:
+            # Build after streaming the first target token. Prompt index stays
+            # immutable across the turn so SessionPromptIndexes can reuse it
+            # safely without leaking generated output from this turn.
             start = perf_counter()
             if self.indexes is None:
                 self.index = context_copy.NgramIndex(self.ng_min, self.ng_max)
@@ -128,10 +142,20 @@ class PromptCopy:
                 self.index, self.reused = self.indexes.take(
                     self.session_id, self.covered, self.ng_min, self.ng_max
                 )
-            self.lookup_build_s = perf_counter() - start
+            self.lookup_build_s += perf_counter() - start
+        if self.turn_index is not None and tokens:
+            t_sync = perf_counter()
+            self.turn_index.sync(self.prompt, tokens)
+            self.lookup_build_s += perf_counter() - t_sync
         self.probes += 1
-        pos, ext = self.index.find(
-            context_copy.JoinedTokens(self.prompt, tokens), max_pos=len(self.prompt)
+        corpus = context_copy.JoinedTokens(self.prompt, tokens)
+        pos, ext, source = context_copy.find_in_context(
+            self.index,
+            self.turn_index,
+            corpus,
+            prompt_len=len(self.prompt),
+            allow_self=self.allow_self,
+            min_self_continuation=self.self_min_continuation,
         )
         if pos is None:
             return self.decline("no_prompt_match")
@@ -148,15 +172,24 @@ class PromptCopy:
             if planned < length:
                 self.limits["cost_gate"] += 1
             length = planned
+        if source == "self":
+            span_reason, span_bound = "end_of_generated", len(corpus) - pos
+        else:
+            span_reason, span_bound = "end_of_prompt", len(self.prompt) - pos
         for reason, bound in (
             ("verify_geometry", self.max_proposals),
             ("requested_output_budget", remaining),
-            ("end_of_prompt", len(self.prompt) - pos),
+            (span_reason, span_bound),
         ):
             if bound < length:
                 self.limits[reason] += 1
                 length = bound
-        guesses = [int(t) for t in self.prompt[pos : pos + length]]
+        if length <= 0:
+            return self.decline("no_prompt_match")
+        if source == "self":
+            guesses = [int(corpus[pos + i]) for i in range(length)]
+        else:
+            guesses = [int(t) for t in self.prompt[pos : pos + length]]
         if self.image_pad is not None and self.image_pad in guesses:
             guesses = guesses[: guesses.index(self.image_pad)]
             if not guesses:
@@ -177,6 +210,9 @@ class PromptCopy:
         if aligned < len(guesses):
             self.limits["tile_align"] += 1
             guesses = guesses[:aligned]
+        if not guesses:
+            return self.decline("no_prompt_match")
+        self.last_source = source
         return guesses
 
     @staticmethod
@@ -206,6 +242,11 @@ class PromptCopy:
         self.drafted += offered
         self.accepted += landed
         self.accepted_blocks += int(landed > 0)
+        if self.last_source == "self":
+            self.self_rounds += 1
+            self.self_drafted += offered
+            self.self_accepted += landed
+        self.last_source = None
         # Public 2.12.3 acceptance probation and exponential retry. Timing is telemetry.
         # Measure match viability against a probation-sized prefix so wide-block edit
         # boundaries that still land >= 4 verbatim tokens do not trigger blind lockouts,

@@ -65,6 +65,32 @@ def context_copy_batched_enabled() -> bool:
     }
 
 
+def context_copy_self_enabled() -> bool:
+    """Within-message (intra-turn) copy drafting (default ON;
+    MTPLX_CONTEXT_COPY_SELF=0 disables).
+
+    Extends copy-lane lookup from prompt-only spans to tokens already committed
+    earlier in the current assistant reply (repeated boilerplate, struct fields,
+    table rows, JSON keys, code blocks). Proposals are verified losslessly by
+    target logits under the exact same greedy and sampled rules as prompt copy.
+    """
+    return (os.environ.get("MTPLX_CONTEXT_COPY_SELF") or "").strip().lower() not in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+
+
+def context_copy_self_min_continuation() -> int:
+    """Minimum already-committed continuation tokens required after an
+    intra-turn match before firing a self-copy round (default 2)."""
+    try:
+        return max(1, int(os.environ.get("MTPLX_CONTEXT_COPY_SELF_MIN_CONT") or 2))
+    except ValueError:
+        return 2
+
+
 def context_copy_target_prefix_enabled() -> bool:
     """Opt-in: run context-copy on the target_prefix lane (default OFF, so the
     shipped/PR behaviour is byte-unchanged).
@@ -395,3 +421,180 @@ class NgramIndex:
                 if ext == max_ext:
                     break
         return best_pos, best_ext
+
+
+class IntraTurnIndex:
+    """Incremental n-gram index over tokens committed within the current reply.
+
+    Kept separate from the prompt ``NgramIndex`` so the prompt index can be
+    cached and reused across turns without ever leaking stale generated
+    positions from an earlier reply. Indexes all ``ng_min``-grams whose end
+    position falls in ``(prompt_len, len(corpus)]`` (including grams that
+    straddle the prompt/output boundary).
+
+    Each ``sync(prompt, tokens)`` call processes only the newly committed
+    tokens in O(new_tokens) amortized time, and resets cleanly if a caller
+    supplies a non-monotonic or replaced token list.
+    """
+
+    def __init__(
+        self,
+        prompt_len: int,
+        ng_min: int,
+        ng_max: int,
+        max_candidates: int = 32,
+    ) -> None:
+        self.prompt_len = int(prompt_len)
+        self.ng_min = int(ng_min)
+        self.ng_max = int(ng_max)
+        self.max_candidates = int(max_candidates)
+        self.grams: dict[tuple[int, ...], list[int]] = {}
+        self.indexed = self.prompt_len
+        self._tokens_len = 0
+        self._tokens_id: int | None = None
+        self._first_token: int | None = None
+        self._last_token: int | None = None
+
+    def reset(self) -> None:
+        self.grams.clear()
+        self.indexed = self.prompt_len
+        self._tokens_len = 0
+        self._tokens_id = None
+        self._first_token = None
+        self._last_token = None
+
+    def sync(self, prompt: list[int], tokens: list[int]) -> None:
+        """Index newly committed tokens in ``JoinedTokens(prompt, tokens)``."""
+        t_len = len(tokens)
+        if t_len == 0:
+            if self._tokens_len:
+                self.reset()
+            return
+        # Detect replaced / non-append token sequences (e.g. unit-test probes
+        # reusing one proposer across independent histories) in O(1).
+        same_prefix = (
+            t_len >= self._tokens_len
+            and (
+                self._tokens_len == 0
+                or (
+                    int(tokens[0]) == self._first_token
+                    and int(tokens[self._tokens_len - 1]) == self._last_token
+                )
+            )
+        )
+        if not same_prefix:
+            self.reset()
+        elif t_len == self._tokens_len and id(tokens) == self._tokens_id:
+            return
+        corpus = JoinedTokens(prompt, tokens)
+        total_len = len(corpus)
+        start_e = max(self.indexed + 1, self.prompt_len + 1, self.ng_min)
+        ng_min = self.ng_min
+        grams = self.grams
+        for e in range(start_e, total_len + 1):
+            key = tuple(int(corpus[i]) for i in range(e - ng_min, e))
+            bucket = grams.get(key)
+            if bucket is None:
+                grams[key] = [e]
+            else:
+                bucket.append(e)
+        self.indexed = total_len
+        self._tokens_len = t_len
+        self._tokens_id = id(tokens)
+        self._first_token = int(tokens[0])
+        self._last_token = int(tokens[-1])
+
+    def find(
+        self,
+        corpus: JoinedTokens | list[int],
+        *,
+        min_continuation: int = 2,
+    ) -> tuple[int | None, int]:
+        """Find the best non-overlapping intra-turn match in ``corpus``.
+
+        Guards against degenerate repetition amplification:
+        - Uniform single-token grams (``len(set(tail_key)) <= 1``) are skipped
+          so monotonic token runs never self-amplify.
+        - Overlapping or tight cyclic candidates (``L - pos < max(ng_min, min_continuation, 4)``)
+          are skipped so short 1..3-token periodic oscillations (e.g. ``[a,b,c,a,b,c]``)
+          never self-amplify, while real repeated code/table/JSON spans (>= 4 tokens)
+          draft cleanly.
+        """
+        L = len(corpus)
+        ng_min = self.ng_min
+        min_gap = max(ng_min, int(min_continuation), 4)
+        if L < ng_min + min_gap:
+            return None, -1
+        tail_key = tuple(int(corpus[i]) for i in range(L - ng_min, L))
+        if len(set(tail_key)) <= 1:
+            return None, -1
+        # Block tight periodic repetition loops (period 1, 2, or 3 tokens, e.g.
+        # [a,b,a,b] or [a,b,c,a,b,c]) so intra-turn copy never amplifies short
+        # degenerate oscillations regardless of how many cycles have occurred.
+        for period in (1, 2, 3):
+            if L >= 2 * period:
+                if all(
+                    int(corpus[L - period + j]) == int(corpus[L - 2 * period + j])
+                    for j in range(period)
+                ):
+                    return None, -1
+        cands = self.grams.get(tail_key)
+        if not cands:
+            return None, -1
+        best_pos: int | None = None
+        best_ext = -1
+        max_ext = self.ng_max - ng_min
+        for pos in reversed(cands[-self.max_candidates:]):
+            if L - pos < min_gap:
+                continue
+            ext = 0
+            while (
+                ext < max_ext
+                and pos - ng_min - 1 - ext >= 0
+                and corpus[pos - ng_min - 1 - ext] == corpus[L - ng_min - 1 - ext]
+            ):
+                ext += 1
+            if ext > best_ext:
+                best_ext, best_pos = ext, pos
+                if ext == max_ext:
+                    break
+        return best_pos, best_ext
+
+
+def find_in_context(
+    prompt_index: NgramIndex | None,
+    turn_index: IntraTurnIndex | None,
+    corpus: JoinedTokens | list[int],
+    *,
+    prompt_len: int,
+    allow_self: bool = True,
+    min_self_continuation: int = 2,
+) -> tuple[int | None, int, str | None]:
+    """Search both the prompt index and (optionally) the intra-turn index.
+
+    Returns ``(pos, ext, source)`` where ``source`` is ``"prompt"``, ``"self"``,
+    or ``None``. Longest backward extension wins; on ties, the more recent
+    position wins (intra-turn beats an older prompt hit of equal extension,
+    while a longer prompt match still beats a shorter incidental self hit).
+    """
+    p_pos: int | None = None
+    p_ext = -1
+    if prompt_index is not None and prompt_len > 0:
+        p_pos, p_ext = prompt_index.find(corpus, max_pos=prompt_len)
+
+    s_pos: int | None = None
+    s_ext = -1
+    if allow_self and turn_index is not None:
+        s_pos, s_ext = turn_index.find(
+            corpus, min_continuation=min_self_continuation
+        )
+
+    if p_pos is None and s_pos is None:
+        return None, -1, None
+    if s_pos is None:
+        return p_pos, p_ext, "prompt"
+    if p_pos is None:
+        return s_pos, s_ext, "self"
+    if s_ext > p_ext or (s_ext == p_ext and s_pos > p_pos):
+        return s_pos, s_ext, "self"
+    return p_pos, p_ext, "prompt"
