@@ -1326,6 +1326,700 @@ def _nvfp4_lut_enabled():
     return os.environ.get("MTPLX_INKLING_EXPERT_NVFP4_LUT", "1").strip().lower() not in ("0", "off", "false", "no")
 
 
+def moe_indirect_enabled():
+    """Metal indirect dispatch for MoE panel products (zero wasted threadgroups for unused
+    experts, fusing ROUTE_PLAN into Launch 1). On by default; ``MTPLX_INKLING_MOE_INDIRECT=0``
+    rolls back to direct dispatch."""
+    return os.environ.get("MTPLX_INKLING_MOE_INDIRECT", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def moe_fused_swiglu_enabled():
+    """Fused SwiGLU epilogue inside PANEL gate_up + inline activation quantization inside PANEL
+    down (eliminating the separate SwiGLU launch on all 48 visits for W=2..32). On by default;
+    ``MTPLX_INKLING_MOE_FUSED_SWIGLU=0`` rolls back to separate SwiGLU."""
+    return os.environ.get("MTPLX_INKLING_MOE_FUSED_SWIGLU", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+# ----------------------------------------------------------------------------------------
+# 4-Launch Indirect MoE Collapse (W = 2..32):
+#   1. INPUTS_ROUTE_PLAN: norm + router GEMV (32 TGs) + atomic finish -> top-8 route +
+#      expert plan + 12-byte indirect dispatch descriptors (grid_gu, grid_dn)
+#   2. PANEL_GU_SWIGLU  : indirect-dispatched gate_up + exact SwiGLU epilogue -> h + FP4 peaks
+#   3. PANEL_DN_QUANT   : indirect-dispatched FP4 mid_outer + TG quantize + down -> raw2
+#   4. COMBINE_ROWS     : combine + short_conv + residual add
+# ----------------------------------------------------------------------------------------
+
+PANEL_GU_SWIGLU = """
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+#if INDIRECT
+    if (slot >= indirect_grid[1]) return;
+#else
+    if (slot >= plan[0]) return;
+#endif
+    const device uint* ps = plan + 1 + slot * PLAN_STRIDE;
+    const uint e = ps[0];
+    const uint M = ps[1];
+    const device uint* wexp = codes + size_t(e) * 2304 * CW;
+    const device uchar* sexp = scales + size_t(e) * 2304 * SW;
+#if FP4
+    const float eo = expert_outer[e];
+#endif
+#if FP4 && LUT
+    threadgroup half2 l3_nvfp4_lut[256];
+    {
+        const uint tid_ = thread_position_in_threadgroup.x;
+        for (uint b_ = tid_; b_ < 256u; b_ += uint(S) * 32u) {
+            const uint lo_ = b_ & 0xFu;
+            const uint hi_ = b_ >> 4;
+            const ushort hlo_ = ushort(((lo_ & 7u) << 9) | ((lo_ & 8u) << 12));
+            const ushort hhi_ = ushort(((hi_ & 7u) << 9) | ((hi_ & 8u) << 12));
+            l3_nvfp4_lut[b_] = half2(as_type<half>(hlo_), as_type<half>(hhi_));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+#if FP4
+    threadgroup float tpk[S * MC];
+    threadgroup uint tnan[S * MC];
+#endif
+    for (uint m0 = 0; m0 < M; m0 += MC) {
+        const uint mc = min(uint(MC), M - m0);
+#if FP4
+        float mpk[MC];
+        bool mnan[MC];
+        for (int m = 0; m < MC; ++m) {
+            mpk[m] = 0.0f;
+            mnan[m] = false;
+        }
+#endif
+        for (uint st = 0; st < RPS / R; ++st) {
+            const uint n0 = tile * (S * RPS) + sg * RPS + st * R;
+            float res[MC][R];
+            for (int m = 0; m < MC; ++m)
+                for (int q = 0; q < R; ++q) res[m][q] = 0.0f;
+            for (uint b = 0; b < NBLK; ++b) {
+                float wv[R][NV];
+                float sv[R];
+                for (int q = 0; q < R; ++q) {
+                    const uint n = n0 + q;
+                    const uint sb = sexp[n * SW + (32 / SPL) * b + lane / SPL];
+#if FP4
+                    sv[q] = l3_e4m3(sb) * SFOLD;
+#if LUT
+                    l3_e2m1x8_lut(wexp[n * CW + 32 * b + lane], l3_nvfp4_lut, wv[q]);
+#else
+                    l3_e2m1x8(wexp[n * CW + 32 * b + lane], wv[q]);
+#endif
+#else
+                    sv[q] = l3_e8m0(sb) * SFOLD;
+                    for (int j = 0; j < WPL; ++j)
+                        l3_e4m3x4(wexp[n * CW + (32 * WPL) * b + WPL * lane + j], wv[q] + 4 * j);
+#endif
+                }
+                for (uint m = 0; m < uint(MC); ++m) {
+                    if (m < mc) {
+                        float xv[NV];
+#if XH
+                        const device half* xr = xin + ps[2 + m0 + m] * K + (32 * NV) * b + NV * lane;
+                        const uint4 u = *(const device uint4*)xr;
+                        const float2 h0 = float2(as_type<half2>(u.x)), h1 = float2(as_type<half2>(u.y));
+                        const float2 h2 = float2(as_type<half2>(u.z)), h3 = float2(as_type<half2>(u.w));
+                        xv[0] = h0.x; xv[1] = h0.y; xv[2] = h1.x; xv[3] = h1.y;
+                        xv[4] = h2.x; xv[5] = h2.y; xv[6] = h3.x; xv[7] = h3.y;
+#else
+                        const device float* xr = xin + ps[2 + m0 + m] * K + (32 * NV) * b + NV * lane;
+                        const float4 a = *(const device float4*)xr;
+                        xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+#if NV == 8
+                        const float4 c = *(const device float4*)(xr + 4);
+                        xv[4] = c.x; xv[5] = c.y; xv[6] = c.z; xv[7] = c.w;
+#endif
+#endif
+                        for (int q = 0; q < R; ++q) {
+                            float accum = 0;
+#if FP4
+                            accum += (xv[0] * wv[q][0] + xv[1] * wv[q][1] + xv[2] * wv[q][2] + xv[3] * wv[q][3]);
+                            accum += (xv[4] * wv[q][4] + xv[5] * wv[q][5] + xv[6] * wv[q][6] + xv[7] * wv[q][7]);
+#else
+                            for (int i = 0; i < NV; ++i) accum += xv[i] * wv[q][i];
+#endif
+#if FOLD
+                            const float tt = sv[q] * accum;
+#else
+                            const float full = accum * POW;
+                            const float tt = sv[q] * full;
+#endif
+                            res[m][q] = res[m][q] + tt;
+                        }
+                    }
+                }
+            }
+            for (uint m = 0; m < uint(MC); ++m) {
+                if (m < mc) {
+                    const uint pair = ps[PAIRS_AT + m0 + m];
+                    const uint row_idx = ps[2 + m0 + m];
+                    for (int jj = 0; jj < R / 2; ++jj) {
+                        const float graw = simd_sum(res[m][2 * jj]);
+                        const float uraw = simd_sum(res[m][2 * jj + 1]);
+                        if (lane == 0u) {
+#if FP4
+                            const float scale = row_outer[row_idx] * eo;
+                            const float gs = graw * scale;
+                            const float us = uraw * scale;
+                            const T gq = static_cast<T>(gs);
+                            const T uq = static_cast<T>(us);
+#else
+                            const T gq = static_cast<T>(graw);
+                            const T uq = static_cast<T>(uraw);
+#endif
+                            const float gate = float(gq);
+                            const float up = float(uq);
+                            const float gcap = static_cast<float>(GATE_CAP);
+                            const float ucap = static_cast<float>(UP_CAP);
+                            const float t1 = gate / gcap;
+                            const float t2 = metal::precise::tanh(t1);
+                            const float t3 = gcap * t2;
+                            const float y = 1.0f / (1.0f + metal::exp(metal::abs(gate)));
+                            const float t4 = (gate < 0.0f) ? y : 1.0f - y;
+                            const float t5 = t3 * t4;
+                            const float t6 = up / ucap;
+                            const float t7 = metal::precise::tanh(t6);
+                            const float t8 = ucap * t7;
+                            const float t9 = t5 * t8;
+                            const T mid = static_cast<T>(t9);
+                            h[pair * 1152u + (n0 >> 1) + uint(jj)] = mid;
+#if FP4
+                            const float a = abs(float(mid));
+                            mnan[m] = mnan[m] || isnan(a);
+                            mpk[m] = max(mpk[m], a);
+#endif
+                        }
+                    }
+                }
+            }
+        }
+#if FP4
+        if (lane == 0u) {
+            for (uint m = 0; m < uint(MC); ++m) {
+                tpk[sg * uint(MC) + m] = m < mc ? mpk[m] : 0.0f;
+                tnan[sg * uint(MC) + m] = (m < mc && mnan[m]) ? 1u : 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane < mc) {
+            float best = 0.0f;
+            bool any = false;
+            for (uint s2 = 0; s2 < uint(S); ++s2) {
+                best = max(best, tpk[s2 * uint(MC) + lane]);
+                any = any || (tnan[s2 * uint(MC) + lane] != 0u);
+            }
+            const uint pair = ps[PAIRS_AT + m0 + lane];
+            peaks[pair * uint(NTILE) + tile] = any ? NAN : best;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    }
+"""
+
+PANEL_DN_QUANT = """
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+#if INDIRECT
+    if (slot >= indirect_grid[1]) return;
+#else
+    if (slot >= plan[0]) return;
+#endif
+    const device uint* ps = plan + 1 + slot * PLAN_STRIDE;
+    const uint e = ps[0];
+    const uint M = ps[1];
+    const device uint* wexp = codes + size_t(e) * 2304 * CW;
+    const device uchar* sexp = scales + size_t(e) * 2304 * SW;
+#if FP4 && LUT
+    threadgroup half2 l3_nvfp4_lut[256];
+    {
+        const uint tid_ = thread_position_in_threadgroup.x;
+        for (uint b_ = tid_; b_ < 256u; b_ += uint(S) * 32u) {
+            const uint lo_ = b_ & 0xFu;
+            const uint hi_ = b_ >> 4;
+            const ushort hlo_ = ushort(((lo_ & 7u) << 9) | ((lo_ & 8u) << 12));
+            const ushort hhi_ = ushort(((hi_ & 7u) << 9) | ((hi_ & 8u) << 12));
+            l3_nvfp4_lut[b_] = half2(as_type<half>(hlo_), as_type<half>(hhi_));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+#if FP4
+    threadgroup half xs[MC * 1152];
+    threadgroup float tpeak[MC];
+#else
+    threadgroup float xs[MC * 1152];
+#endif
+    for (uint m0 = 0; m0 < M; m0 += MC) {
+        const uint mc = min(uint(MC), M - m0);
+#if FP4
+        for (uint m = sg; m < mc; m += uint(S)) {
+            const uint pair = ps[PAIRS_AT + m0 + m];
+            float best = 0.0f;
+            bool any = false;
+            for (uint i = lane; i < uint(NTILE13); i += 32u) {
+                const float v = peaks[pair * uint(NTILE13) + i];
+                any = any || isnan(v);
+                best = max(best, v);
+            }
+            best = simd_max(best);
+            any = simd_any(any);
+            if (lane == 0u) {
+                const float pk = any ? NAN : best;
+                tpeak[m] = pk;
+                if (tile == 0u) mid_outer[pair] = pk / 1536.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+        for (uint m = 0; m < mc; ++m) {
+            const uint pair = ps[PAIRS_AT + m0 + m];
+#if FP4
+            const float peak = tpeak[m];
+#else
+            const float peak = 0.0f;
+#endif
+            for (uint g = sg; g < 36u; g += uint(S)) {
+                const uint i = 32u * g + lane;
+                const float hv = float(h[pair * 1152u + i]);
+                const float qv = fused_quantize<bool(FP4)>(hv, peak, lane);
+#if FP4
+                xs[m * 1152u + i] = static_cast<half>(qv);
+#else
+                xs[m * 1152u + i] = qv;
+#endif
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = 0; st < RPS / R; ++st) {
+            const uint n0 = tile * (S * RPS) + sg * RPS + st * R;
+            float res[MC][R];
+            for (int m = 0; m < MC; ++m)
+                for (int q = 0; q < R; ++q) res[m][q] = 0.0f;
+            for (uint b = 0; b < NBLK; ++b) {
+#if HALF_LAST
+                if (b == NBLK - 1 && lane >= 16) break;
+#endif
+                float wv[R][NV];
+                float sv[R];
+                for (int q = 0; q < R; ++q) {
+                    const uint n = n0 + q;
+                    const uint sb = sexp[n * SW + (32 / SPL) * b + lane / SPL];
+#if FP4
+                    sv[q] = l3_e4m3(sb) * SFOLD;
+#if LUT
+                    l3_e2m1x8_lut(wexp[n * CW + 32 * b + lane], l3_nvfp4_lut, wv[q]);
+#else
+                    l3_e2m1x8(wexp[n * CW + 32 * b + lane], wv[q]);
+#endif
+#else
+                    sv[q] = l3_e8m0(sb) * SFOLD;
+                    for (int j = 0; j < WPL; ++j)
+                        l3_e4m3x4(wexp[n * CW + (32 * WPL) * b + WPL * lane + j], wv[q] + 4 * j);
+#endif
+                }
+                for (uint m = 0; m < uint(MC); ++m) {
+                    if (m < mc) {
+                        float xv[NV];
+                        const uint xoff = m * 1152u + (32u * uint(NV)) * b + uint(NV) * lane;
+                        for (int i = 0; i < NV; ++i) xv[i] = float(xs[xoff + uint(i)]);
+                        for (int q = 0; q < R; ++q) {
+                            float accum = 0;
+#if FP4
+                            accum += (xv[0] * wv[q][0] + xv[1] * wv[q][1] + xv[2] * wv[q][2] + xv[3] * wv[q][3]);
+                            accum += (xv[4] * wv[q][4] + xv[5] * wv[q][5] + xv[6] * wv[q][6] + xv[7] * wv[q][7]);
+#else
+                            for (int i = 0; i < NV; ++i) accum += xv[i] * wv[q][i];
+#endif
+#if FOLD
+                            const float tt = sv[q] * accum;
+#else
+                            const float full = accum * POW;
+                            const float tt = sv[q] * full;
+#endif
+                            res[m][q] = res[m][q] + tt;
+                        }
+                    }
+                }
+            }
+            for (uint m = 0; m < uint(MC); ++m) {
+                if (m < mc) {
+                    const uint pair = ps[PAIRS_AT + m0 + m];
+                    for (int q = 0; q < R; ++q) {
+                        const float v = simd_sum(res[m][q]);
+                        if (lane == uint(q)) raw[pair * 2304u + n0 + uint(q)] = v;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+# Indirect-dispatched copy of PANEL (for MTPLX_INKLING_MOE_FUSED_SWIGLU=0 + INDIRECT=1 A/B).
+PANEL_INDIRECT = PANEL.replace("if (slot >= plan[0]) return;", "if (slot >= indirect_grid[1]) return;")
+PANEL_INDIRECT_WIDE = PANEL_WIDE.replace("if (slot >= plan[0]) return;", "if (slot >= indirect_grid[1]) return;")
+
+
+def _dtype_c(dtype):
+    return "bfloat16_t" if dtype == mx.bfloat16 else "half"
+
+
+@lru_cache(maxsize=None)
+def _inputs_route_plan_source(fp4, dtype_c, rows, wide, n_tiles_gu, n_tiles_dn, half_values):
+    """Build complete MSL kernel source for Launch 1: norm + router GEMV (32 TGs) + atomic
+    finish -> top-8 route + expert plan + 12-byte indirect dispatch descriptors."""
+    plan_stride = PLAN_STRIDE_WIDE if wide else PLAN_STRIDE
+    pairs_at = WIDE_PAIRS_AT if wide else 10
+    xout_t = "half" if half_values else "float"
+    kname = (
+        f"custom_kernel_mtplx_inkling_l3_inputs_route_plan_"
+        f"{'nvfp4' if fp4 else 'mxfp8'}_{dtype_c}_w{rows}_"
+        f"{'xh' if half_values else 'xf'}_gu{n_tiles_gu}_dn{n_tiles_dn}"
+    )
+    outer_arg = "device float* outer [[buffer(13)]],\n" if fp4 else ""
+    seed_slot = 14 if fp4 else 13
+    done_slot = 15 if fp4 else 14
+    route_body = ROUTE_PLAN_WIDE if wide else ROUTE_PLAN
+    route_body = (
+        route_body
+        .replace(
+            "    const uint tid = thread_position_in_threadgroup.x;\n"
+            "    const uint lane = thread_index_in_simdgroup;\n"
+            "    const uint sg = simdgroup_index_in_threadgroup;\n"
+            "    threadgroup uint pe[W * 8];\n"
+            "    threadgroup uint used[128];\n"
+            "    threadgroup uint slot_of[128];\n",
+            "    const uint tid = t;\n",
+        )
+        .replace(
+            "        if (lane == 0) plan[0] = total;\n",
+            "        if (lane == 0) {\n"
+            "            plan[0] = total;\n"
+            "            grid_gu[0] = uint(NTILES_GU);\n"
+            "            grid_gu[1] = total;\n"
+            "            grid_gu[2] = 1u;\n"
+            "            grid_dn[0] = uint(NTILES_DN);\n"
+            "            grid_dn[1] = total;\n"
+            "            grid_dn[2] = 1u;\n"
+            "        }\n",
+        )
+    )
+    defines = (
+        f"#include <metal_stdlib>\n"
+        f"#include <metal_atomic>\n"
+        f"using namespace metal;\n"
+        f"typedef bfloat bfloat16_t;\n"
+        f"typedef {dtype_c} T;\n"
+        f"#define FP4 {int(fp4)}\n"
+        f"#define W {int(rows)}\n"
+        f"#define PLAN_STRIDE {int(plan_stride)}\n"
+        f"#define PAIRS_AT {int(pairs_at)}\n"
+        f"#define NTILES_GU {int(n_tiles_gu)}\n"
+        f"#define NTILES_DN {int(n_tiles_dn)}\n"
+    )
+    src = (
+        defines
+        + _header("")
+        + f"""
+kernel void {kname}(
+    const device float* source [[buffer(0)]],
+    const device T* norm_w [[buffer(1)]],
+    const device float* router [[buffer(2)]],
+    const device float* consts [[buffer(3)]],
+    const device float* bias [[buffer(4)]],
+    const device float* rconsts [[buffer(5)]],
+    device float* logits [[buffer(6)]],
+    device {xout_t}* values [[buffer(7)]],
+    device uint* experts [[buffer(8)]],
+    device float* prob [[buffer(9)]],
+    device uint* plan [[buffer(10)]],
+    device uint* grid_gu [[buffer(11)]],
+    device uint* grid_dn [[buffer(12)]],
+    {outer_arg}const device uint* done_seed [[buffer({seed_slot})]],
+    device atomic_uint* done [[buffer({done_slot})]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {{
+    threadgroup uint pe[W * 8];
+    threadgroup uint used[128];
+    threadgroup uint slot_of[128];
+    threadgroup uint is_last_tg[1];
+"""
+        + INPUTS_ROWS
+        + """
+    // Device-scope fence so all 32 threadgroups' router logits are visible to the last TG.
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (t == 0u) {
+        const uint zero_guard = done_seed[1];
+        const uint prev = atomic_fetch_add_explicit(&done[0], 1u, memory_order_relaxed);
+        is_last_tg[0] = (prev == 31u + zero_guard) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last_tg[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+"""
+        + route_body
+        + """
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0u) {
+        atomic_store_explicit(&done[0], 0u, memory_order_relaxed);
+    }
+}
+"""
+    )
+    return kname, src
+
+
+def _register_indirect(name, group):
+    from mtplx.engine.builder import register_indirect_grid
+
+    register_indirect_grid(name, 0, group)
+
+
+@lru_cache(maxsize=None)
+def _panel_gu_swiglu_kernel(fp4, fold, s_val, wide=False, xh=False, lut=True, indirect=True, caps=()):
+    g = PANEL_GEOMETRY[("gu", fp4)]
+    pairs_at = WIDE_PAIRS_AT if wide else 10
+    use_lut = int(bool(lut and fp4))
+    fp4_only = lambda *names: list(names) if fp4 else []
+    defines = {
+        "FP4": int(fp4), "NV": g["NV"], "WPL": g["WPL"], "NBLK": g["NBLK"],
+        "CW": g["CW"], "SW": g["SW"], "SPL": g["SPL"], "K": g["K"], "POW": g["POW"],
+        "PLAN_STRIDE": PLAN_STRIDE_WIDE if wide else PLAN_STRIDE,
+        "PAIRS_AT": pairs_at,
+        "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"),
+        "XH": int(bool(xh and fp4)), "LUT": use_lut, "INDIRECT": int(bool(indirect)),
+    }
+    extra = "".join(f"#define {k} {v}\n" for k, v in defines.items())
+    extra += "".join(f"#define {k} {v}\n" for k, v in caps)
+    cap_tag = "_".join(f"{k.lower()}{str(v).replace('.', 'p')}" for k, v in caps)
+    name = (
+        f"mtplx_inkling_panel_gu_swiglu_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}_s{int(s_val)}"
+        + ("_wide" if wide else "")
+        + ("_xh" if xh and fp4 else "")
+        + ("_lut" if use_lut else "")
+        + ("_ind" if indirect else "")
+        + (f"_{cap_tag}" if cap_tag else "")
+    )
+    if indirect:
+        _register_indirect(name, (32 * int(s_val), 1, 1))
+    inputs = (["indirect_grid"] if indirect else []) + [
+        "plan", "xin", "codes", "scales", *fp4_only("row_outer", "expert_outer")
+    ]
+    outputs = ["h", *fp4_only("peaks")]
+    return launch_limits.kernel(
+        name=name, input_names=inputs, output_names=outputs,
+        source=PANEL_GU_SWIGLU, header=_header(extra), ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _panel_dn_quant_kernel(fp4, fold, s_val, wide=False, lut=True, indirect=True):
+    g = PANEL_GEOMETRY[("dn", fp4)]
+    pairs_at = WIDE_PAIRS_AT if wide else 10
+    use_lut = int(bool(lut and fp4))
+    fp4_only = lambda *names: list(names) if fp4 else []
+    defines = {
+        "FP4": int(fp4), "NV": g["NV"], "WPL": g["WPL"], "NBLK": g["NBLK"],
+        "HALF_LAST": int(fp4), "CW": g["CW"], "SW": g["SW"], "SPL": g["SPL"],
+        "K": g["K"], "POW": g["POW"],
+        "PLAN_STRIDE": PLAN_STRIDE_WIDE if wide else PLAN_STRIDE,
+        "PAIRS_AT": pairs_at,
+        "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"),
+        "LUT": use_lut, "INDIRECT": int(bool(indirect)),
+    }
+    extra = "".join(f"#define {k} {v}\n" for k, v in defines.items())
+    name = (
+        f"mtplx_inkling_panel_dn_quant_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}_s{int(s_val)}"
+        + ("_wide" if wide else "")
+        + ("_lut" if use_lut else "")
+        + ("_ind" if indirect else "")
+    )
+    if indirect:
+        _register_indirect(name, (32 * int(s_val), 1, 1))
+    inputs = (["indirect_grid"] if indirect else []) + ["plan", "h", *fp4_only("peaks"), "codes", "scales"]
+    outputs = ["raw", *fp4_only("mid_outer")]
+    return launch_limits.kernel(
+        name=name, input_names=inputs, output_names=outputs,
+        source=PANEL_DN_QUANT, header=_header(extra), ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _panel_indirect_kernel(product, fp4, fold, s_val, wide=False, xh=False, lut=True):
+    g = PANEL_GEOMETRY[(product, fp4)]
+    pairs_at = WIDE_PAIRS_AT if wide else 10
+    use_lut = int(bool(lut and fp4))
+    defines = {
+        "FP4": int(fp4), "NV": g["NV"], "WPL": g["WPL"], "NBLK": g["NBLK"],
+        "HALF_LAST": int(product == "dn" and fp4), "CW": g["CW"], "SW": g["SW"], "SPL": g["SPL"],
+        "K": g["K"], "POW": g["POW"], "XSEL": 2 if product == "gu" else pairs_at,
+        "PLAN_STRIDE": PLAN_STRIDE_WIDE if wide else PLAN_STRIDE,
+        "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"),
+        "XH": int(bool(xh and fp4)), "LUT": use_lut,
+    }
+    if wide:
+        defines["PAIRS_AT"] = pairs_at
+    extra = "".join(f"#define {k} {v}\n" for k, v in defines.items())
+    name = (
+        f"mtplx_inkling_panel_ind_{product}_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}_s{int(s_val)}"
+        + ("_wide" if wide else "") + ("_xh" if xh and fp4 else "") + ("_lut" if use_lut else "")
+    )
+    _register_indirect(name, (32 * int(s_val), 1, 1))
+    return launch_limits.kernel(
+        name=name, input_names=["indirect_grid", "plan", "xin", "codes", "scales"], output_names=["raw"],
+        source=PANEL_INDIRECT_WIDE if wide else PANEL_INDIRECT, header=_header(extra), ensure_row_contiguous=True,
+    )
+
+
+def _native_launch_atomic():
+    try:
+        import mtplx._engine as native
+
+        return getattr(native, "launch_atomic", None)
+    except ImportError:
+        return None
+
+
+def _collapsed_panel_visit(block, norm_weight, src, fp4, rows, eps, layouts, dtype):
+    """Run Stage E Launches 1..3 in 3 launches (4 total with combine) when fused SwiGLU is on,
+    using atomic inputs+route_plan + Metal indirect dispatch for gate_up and down."""
+    use_ind = moe_indirect_enabled()
+    use_fused = moe_fused_swiglu_enabled()
+    launch_atomic = _native_launch_atomic()
+    if launch_atomic is None or (not use_ind and not use_fused):
+        return None
+    lay = layouts or {}
+    gu_lay = lay.get("gu") or PANEL_LAYOUT[("gu", fp4)]
+    dn_lay = lay.get("dn") or PANEL_LAYOUT[("dn", fp4)]
+    if use_fused and (gu_lay["R"] % 2 != 0 or dn_lay["MC"] > 4):
+        use_fused = False
+        if not use_ind:
+            return None
+    tgr_gu = gu_lay["S"] * gu_lay["RPS"]
+    tgr_dn = dn_lay["S"] * dn_lay["RPS"]
+    ntiles_gu = HIDDEN // tgr_gu
+    ntiles_dn = HIDDEN // tgr_dn
+    pairs = rows * block.count
+    wide = rows > PANEL_ROWS
+    half_values = fp4 and HALF_ACTIVATIONS
+    plan_len = 1 + EXPERTS * (PLAN_STRIDE_WIDE if wide else PLAN_STRIDE)
+    kname, ksrc = _inputs_route_plan_source(
+        fp4, _dtype_c(dtype), rows, wide, ntiles_gu, ntiles_dn, half_values
+    )
+    out_shapes = [(rows, EXPERTS), (rows, HIDDEN), (pairs,), (pairs,), (plan_len,), (3,), (3,)]
+    out_dtypes = [mx.float32, mx.float16 if half_values else mx.float32,
+                  mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32]
+    if fp4:
+        out_shapes.append((rows,))
+        out_dtypes.append(mx.float32)
+    outs = launch_atomic(
+        kname,
+        ksrc,
+        [src, norm_weight, block.router, _consts(float(eps)), block.bias, _route_consts(float(block.scale))],
+        out_shapes,
+        out_dtypes,
+        [],
+        2,  # done[0] atomic counter + done_seed[1] untouched zero sentinel
+        (32, 1, 1),
+        (256, 1, 1),
+        False,
+        False,
+    )
+    logits, values, experts, prob, plan, grid_gu, grid_dn = outs[:7]
+    outer = outs[7] if fp4 else None
+    slots = min(TOP_K * rows, EXPERTS)
+    lut = _nvfp4_lut_enabled()
+    if use_fused:
+        caps = _caps(float(block.gate_cap), float(block.up_cap))
+        gu_kern = _panel_gu_swiglu_kernel(
+            fp4, gu_lay.get("FOLD", 1), gu_lay["S"], wide=wide, xh=half_values,
+            lut=lut, indirect=use_ind, caps=caps,
+        )
+        gu_in = ([grid_gu] if use_ind else []) + [
+            plan, values, block.gate_up.codes, block.gate_up.scales,
+            *([outer, block.gate_up.outer] if fp4 else []),
+        ]
+        gu_outs = gu_kern(
+            inputs=gu_in,
+            template=[
+                ("T", dtype), ("S", gu_lay["S"]), ("RPS", gu_lay["RPS"]),
+                ("R", gu_lay["R"]), ("MC", gu_lay["MC"]), ("NTILE", ntiles_gu),
+            ],
+            grid=(ntiles_gu * 32 * gu_lay["S"], slots, 1),
+            threadgroup=(32 * gu_lay["S"], 1, 1),
+            output_shapes=[(pairs, MIDDLE), *([(pairs, ntiles_gu)] if fp4 else [])],
+            output_dtypes=[dtype, *([mx.float32] if fp4 else [])],
+        )
+        h_mid = gu_outs[0]
+        peaks = gu_outs[1] if fp4 else None
+        dn_kern = _panel_dn_quant_kernel(
+            fp4, dn_lay.get("FOLD", 1), dn_lay["S"], wide=wide, lut=lut, indirect=use_ind,
+        )
+        dn_in = ([grid_dn] if use_ind else []) + [
+            plan, h_mid, *([peaks] if fp4 else []), block.down.codes, block.down.scales,
+        ]
+        dn_outs = dn_kern(
+            inputs=dn_in,
+            template=[
+                ("T", dtype), ("S", dn_lay["S"]), ("RPS", dn_lay["RPS"]),
+                ("R", dn_lay["R"]), ("MC", dn_lay["MC"]), ("NTILE13", ntiles_gu),
+            ],
+            grid=(ntiles_dn * 32 * dn_lay["S"], slots, 1),
+            threadgroup=(32 * dn_lay["S"], 1, 1),
+            output_shapes=[(pairs, HIDDEN), *([(pairs,)] if fp4 else [])],
+            output_dtypes=[mx.float32] * (2 if fp4 else 1),
+        )
+        raw2 = dn_outs[0]
+        mid_outer = dn_outs[1] if fp4 else None
+        _count("panel.4launch_indirect" if use_ind else "panel.4launch_direct")
+        return logits, values, ([outer] if fp4 else []), raw2, mid_outer, experts, prob, h_mid, peaks
+
+    # Indirect dispatch with separate SwiGLU (MTPLX_INKLING_MOE_FUSED_SWIGLU=0 rollback).
+    gu_ind = _panel_indirect_kernel("gu", fp4, gu_lay.get("FOLD", 1), gu_lay["S"], wide=wide, xh=half_values, lut=lut)
+    (raw13,) = gu_ind(
+        inputs=[grid_gu, plan, values, block.gate_up.codes, block.gate_up.scales],
+        template=[("S", gu_lay["S"]), ("RPS", gu_lay["RPS"]), ("R", gu_lay["R"]), ("MC", gu_lay["MC"])],
+        grid=(ntiles_gu * 32 * gu_lay["S"], slots, 1),
+        threadgroup=(32 * gu_lay["S"], 1, 1),
+        output_shapes=[(pairs, HIDDEN)],
+        output_dtypes=[mx.float32],
+    )
+    mid, *mid_outer_l = expert_fusion._kernel("swiglu", fp4, _caps(float(block.gate_cap), float(block.up_cap)))(
+        inputs=[raw13, *([outer, block.gate_up.outer] if fp4 else []), experts, _pair_rows(rows)],
+        template=[("T", dtype), ("W", MIDDLE), ("E", MIDDLE // expert_fusion.THREADS)],
+        grid=(pairs * expert_fusion.THREADS, 1, 1),
+        threadgroup=(expert_fusion.THREADS, 1, 1),
+        output_shapes=[(pairs, 1, MIDDLE), *([(pairs,)] if fp4 else [])],
+        output_dtypes=[mx.float16 if fp4 and HALF_ACTIVATIONS else mx.float32] + ([mx.float32] if fp4 else []),
+    )
+    dn_ind = _panel_indirect_kernel(
+        "dn", fp4, dn_lay.get("FOLD", 1), dn_lay["S"], wide=wide, xh=(mid.dtype == mx.float16), lut=lut,
+    )
+    (raw2,) = dn_ind(
+        inputs=[grid_dn, plan, mid.reshape(pairs, MIDDLE), block.down.codes, block.down.scales],
+        template=[("S", dn_lay["S"]), ("RPS", dn_lay["RPS"]), ("R", dn_lay["R"]), ("MC", dn_lay["MC"])],
+        grid=(ntiles_dn * 32 * dn_lay["S"], slots, 1),
+        threadgroup=(32 * dn_lay["S"], 1, 1),
+        output_shapes=[(pairs, HIDDEN)],
+        output_dtypes=[mx.float32],
+    )
+    _count("panel.5launch_indirect")
+    return logits, values, ([outer] if fp4 else []), raw2, (mid_outer_l[0] if fp4 else None), experts, prob, None, None
+
+
 @lru_cache(maxsize=None)
 def _panel_kernel(product, fp4, fold, wide=False, xh=False, lut=True):
     g = PANEL_GEOMETRY[(product, fp4)]
@@ -1495,6 +2189,14 @@ def expert_visit_parts(block, norm_weight, conv_weight, source, partial, tail, *
     part = partial.reshape(rows, HIDDEN)
     mc = _member_chunk(rows)
     common = (("W", rows),)
+
+    if products == "panel" and stop_after is None:
+        collapsed = _collapsed_panel_visit(block, norm_weight, src, fp4, rows, eps, panel_layouts, dtype)
+        if collapsed is not None:
+            logits, values, outer, raw, mid_outer_m, experts, prob, h, peaks = collapsed
+            mid_outer = [mid_outer_m] if fp4 else []
+            return _combine(fp4, rows, raw, mid_outer, experts, prob, block.down, conv_weight, tail, part,
+                            conv_form, source, trace, logits, values, outer, h, peaks, dtype)
 
     rows_form = inputs_rows_at(rows)
     half_values = fp4 and HALF_ACTIVATIONS and products == "panel"
