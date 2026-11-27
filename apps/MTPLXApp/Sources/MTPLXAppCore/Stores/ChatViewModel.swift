@@ -1381,11 +1381,10 @@ public final class ChatViewModel: ObservableObject {
         maximumFramesPerSecond: Int,
         performanceLock: Bool = false
     ) -> CAFrameRateRange {
-        if performanceLock {
-            return CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        }
-        let maxFPS = Float(max(60, maximumFramesPerSecond))
-        return CAFrameRateRange(minimum: 60, maximum: maxFPS, preferred: maxFPS)
+        StreamCadencePolicy.frameRateRange(
+            screenMaximumFramesPerSecond: maximumFramesPerSecond,
+            performanceLock: performanceLock
+        )
     }
 
     private func updateStreamDisplayLinkFrameRate() {
@@ -1416,9 +1415,11 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private var nominalDisplayLinkFrameInterval: Double {
-        if performanceLock { return 1.0 / 30.0 }
         let maxFPS = (NSScreen.main ?? NSScreen.screens.first)?.maximumFramesPerSecond ?? 60
-        return 1.0 / Double(max(60, maxFPS))
+        return StreamCadencePolicy.nominalFrameInterval(
+            screenMaximumFramesPerSecond: maxFPS,
+            performanceLock: performanceLock
+        )
     }
 
     private func resumeStreamFlushLoopIfNeeded(for stream: ChatTurnStream, now: Double) {

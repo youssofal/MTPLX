@@ -486,9 +486,8 @@ public final class UIStreamPerfProbe: ObservableObject {
         // the app's lifetime (owned by the chat view model), so the cycle
         // is moot and the link never needs invalidation.
         let link = screen.displayLink(target: self, selector: #selector(paintTick(_:)))
-        let maxFPS = Float(max(60, screen.maximumFramesPerSecond))
-        link.preferredFrameRateRange = CAFrameRateRange(
-            minimum: 60, maximum: maxFPS, preferred: maxFPS
+        link.preferredFrameRateRange = StreamCadencePolicy.frameRateRange(
+            screenMaximumFramesPerSecond: screen.maximumFramesPerSecond
         )
         link.isPaused = !turnActive
         link.add(to: .main, forMode: .common)
