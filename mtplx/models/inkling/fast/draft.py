@@ -191,6 +191,40 @@ REF_CONTEXT_TOKENS = 1100
 KV_FIXED_RATIO_PER_1K = 0.0045
 #: Small per-proposal attention compute increment per 1,000 extra tokens as a share of ``cost_ms[0]``.
 KV_ROW_RATIO_PER_1K = 0.00015
+#: Context length above which ``DepthByYield`` snaps deterministically to the odd-depth ladder
+#: ``LONG_CONTEXT_DEPTHS`` so newly grown global KV bank capacities (> 4,096) compile half as many
+#: replay programs while remaining 100% deterministic (pure function of ``context_tokens``).
+LONG_CONTEXT_LADDER_FROM = 4096
+LONG_CONTEXT_DEPTHS = (1, 3, 5, 7)
+#: Beta-Geometric concentration parameter M accounting for bursty token-to-token acceptance
+#: variance (Jensen's inequality: E[P^j] > E[P]^j), preventing systematic under-drafting on
+#: prose and conversational workloads where easy phrases and hard choices alternate.
+ACCEPTANCE_DISPERSION = 12.0
+#: Minimum relative expected tok/s improvement required to switch depth from the previous round,
+#: damping noisy oscillation across adjacent widths.
+SWITCH_HYSTERESIS = 0.03
+
+
+def allowed_depths(low: int, limit: int, context_tokens: int | None) -> tuple[int, ...]:
+    """Deterministic candidate proposal counts for ``DepthByYield.choose``.
+
+    At short contexts (``context_tokens is None`` or ``<= LONG_CONTEXT_LADDER_FROM``), every depth
+    in ``[low, limit]`` is eligible (all pre-warmed at model load). Above
+    ``LONG_CONTEXT_LADDER_FROM``, restricts deterministically to odd depths ``(1, 3, 5, 7)``
+    within ``[low, limit]`` so newly grown global KV bank capacities trigger at most half as many
+    cold replay compilations. Pure function of ``(low, limit, context_tokens)`` — zero mutable
+    cache-state dependence, preserving 100% seeded determinism.
+    """
+    if limit < low:
+        return (low,)
+    if context_tokens is None or int(context_tokens) <= LONG_CONTEXT_LADDER_FROM:
+        return tuple(range(low, limit + 1))
+    if limit == 0:
+        return (0,)
+    odd = tuple(k for k in range(low, limit + 1) if k % 2 == 1)
+    if odd:
+        return odd
+    return (limit,)
 
 
 def context_adjusted_costs(
@@ -225,25 +259,26 @@ class DepthByYield:
     """Per-round proposal count from the yield recent rounds actually had, per text channel.
 
     ``cost_ms[k]`` is the round cost with k proposals (verify width k + 1; k = 0 is a plain
-    step that still keeps the draft history). Measured acceptance of DSpark proposals is
-    nearly flat by position (study: 0.72, 0.68, 0.77, 0.70, 0.76, 0.80, 0.62), so each
-    channel keeps one decayed acceptance rate ``a`` over every proposal it verified, and a
-    round with k proposals is expected to yield 1 + a + ... + a^k tokens. The choice
-    maximises expected tokens per ms; ties go to the shallower depth (fewer wasted rows).
-    When ``context_tokens`` is supplied, ``cost_ms`` is adjusted deterministically for the
-    amortized long-context global KV scan. Every input is a function of the token history,
-    so a seeded request makes the same choices every time.
+    step that still keeps the draft history). Each channel keeps a smoothed acceptance rate ``a``
+    over tested proposals, and predicts expected accepted tokens under a Beta-Geometric model
+    (``dispersion`` M) that accounts for bursty acceptance across phrases so prose and chat do
+    not systematically under-draft. The choice maximises expected tokens per ms with mild
+    hysteresis (``switch_hysteresis``) against width oscillation; above ``LONG_CONTEXT_LADDER_FROM``
+    it snaps deterministically to odd depths ``(1, 3, 5, 7)`` to halve cold capacity compiles.
+    Every input is a function of the token history and ``context_tokens``, so a seeded request
+    makes the same choices every time.
     """
 
     cost_ms: tuple
     max_depth: int = 7
     min_depth: int = 1
-    prior: float = 0.70
-    #: per-channel starting rates, from the real-history study (acceptance-study-2: 1,609
-    #: rounds; reasoning 0.63-0.65, code and calls inside tool calls 0.81-0.85)
-    channel_prior: dict = field(default_factory=lambda: {"reasoning": 0.64, "tool": 0.84, "text": 0.70})
-    prior_weight: float = 6.0
-    decay: float = 0.85
+    prior: float = 0.72
+    #: per-channel starting rates, calibrated across reasoning, prose, chat, and code/tool calls
+    channel_prior: dict = field(default_factory=lambda: {"reasoning": 0.68, "tool": 0.84, "text": 0.72})
+    prior_weight: float = 10.0
+    decay: float = 0.92
+    dispersion: float = ACCEPTANCE_DISPERSION
+    switch_hysteresis: float = SWITCH_HYSTERESIS
     ref_context_tokens: int = REF_CONTEXT_TOKENS
     channel: str = "text"
     _hits: dict = field(default_factory=dict)
@@ -260,10 +295,15 @@ class DepthByYield:
         return hits / tries if tries > 0 else self._prior(channel)
 
     def expected_tokens(self, k, rate=None):
-        a = self.rate() if rate is None else rate
+        a = self.rate() if rate is None else float(rate)
+        a = min(max(a, 0.0), 1.0)
+        m = float(self.dispersion)
         total, chain = 1.0, 1.0
-        for _ in range(k):
-            chain *= a
+        for i in range(k):
+            if m > 0.0:
+                chain *= (m * a + i) / (m + i)
+            else:
+                chain *= a
             total += chain
         return total
 
@@ -277,11 +317,19 @@ class DepthByYield:
         if remaining is not None:
             limit = min(limit, max(0, int(remaining) - 1))
         low = min(self.min_depth, limit)
-        best, best_rate = low, -1.0
-        for k in range(low, limit + 1):
+        candidates = allowed_depths(low, limit, context_tokens)
+        best, best_rate = candidates[0], -1.0
+        rates: dict[int, float] = {}
+        for k in candidates:
             value = self.expected_tokens(k, a) / costs[k]
+            rates[k] = value
             if value > best_rate * (1.0 + 1e-6):
                 best, best_rate = k, value
+        if self.choices and self.switch_hysteresis > 0.0:
+            prev = self.choices[-1]
+            if prev in rates and prev != best:
+                if best_rate <= rates[prev] * (1.0 + self.switch_hysteresis):
+                    best = prev
         self.choices.append(best)
         return best
 

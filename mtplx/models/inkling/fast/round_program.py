@@ -42,6 +42,7 @@ device cannot see).
 from __future__ import annotations
 
 import os
+import struct
 import time
 from functools import lru_cache
 from typing import Any
@@ -526,6 +527,485 @@ def _chunk(slots: int, ring: bool) -> int:
     return max(128, 1 << (max(int(slots) - 1, 1).bit_length() - 8))
 
 
+#: Global bank capacity (rows) from which the tiled ``simdgroup_float8x8`` long-global drafter
+#: attention serves (16K–200K+ contexts). Replay-compatible (grid depends only on ``slots``)
+#: and Class B exact (drafter proposals are always verified losslessly by the target).
+DRAFT_LONG_ATTEND_FROM = 16384
+_SCALE_128_BITS = struct.unpack("<I", struct.pack("<f", 128.0 ** -0.5))[0]
+
+
+def draft_long_attend_enabled() -> bool:
+    """Tiled ``simdgroup_float8x8`` + ``uint4`` double-buffered long-global drafter attention
+    for ``ring=False`` banks with ``slots >= DRAFT_LONG_ATTEND_FROM`` (default ON).
+    ``MTPLX_INKLING_DRAFT_LONG_ATTEND=0`` rolls back to ``_ATTEND`` / ``_MERGE``."""
+    return os.environ.get("MTPLX_INKLING_DRAFT_LONG_ATTEND", "1").strip().lower() not in (
+        "0", "off", "false", "no", ""
+    )
+
+
+def _long_chunk(slots: int) -> int:
+    """History rows per threadgroup for ``_ATTEND_LONG``: 512 up to 64K (saturating GPU cores at
+    16K–64K), 1,024 up to 256K, then doubling so partials stay bounded under 26 MB at any context.
+    Depends ONLY on ``slots`` (never on ``cnt``), keeping the replay grid static per capacity."""
+    if slots <= 65536:
+        return 512
+    return max(1024, 1 << (max(int(slots) - 1, 1).bit_length() - 8))
+
+
+_ATTEND_LONG_HEADER = """#include <metal_simdgroup_matrix>
+inline void draft_unpack_8(const device bfloat16_t* /*tag*/, uint4 w, threadgroup float* dst) {
+    threadgroup float4* d4 = reinterpret_cast<threadgroup float4*>(dst);
+    d4[0] = float4(as_type<float>(w.x << 16), as_type<float>(w.x & 0xffff0000u),
+                   as_type<float>(w.y << 16), as_type<float>(w.y & 0xffff0000u));
+    d4[1] = float4(as_type<float>(w.z << 16), as_type<float>(w.z & 0xffff0000u),
+                   as_type<float>(w.w << 16), as_type<float>(w.w & 0xffff0000u));
+}
+inline void draft_unpack_8(const device half* /*tag*/, uint4 w, threadgroup float* dst) {
+    threadgroup float4* d4 = reinterpret_cast<threadgroup float4*>(dst);
+    d4[0] = float4(float2(as_type<half2>(w.x)), float2(as_type<half2>(w.y)));
+    d4[1] = float4(float2(as_type<half2>(w.z)), float2(as_type<half2>(w.w)));
+}
+"""
+
+# Tiled simdgroup_float8x8 long-global drafter attention (Class B):
+# One threadgroup per (chunk, kv_head, query_block_group) with QB=3 simdgroups (96 threads,
+# 10.25 KiB TG memory -> 3 TGs/core), 16-byte uint4 double-buffered K/V prefetch overlapped with
+# 8x8 MMA score and value tiles, runtime hk_shape[2] so Metal compiles once per CHUNK (not per
+# capacity bucket), and immediate early-out for chunks wholly past valid_cnt.
+_ATTEND_LONG = """
+    const uint c = threadgroup_position_in_grid.x;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint zg = threadgroup_position_in_grid.z;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    constexpr uint NTHREADS = 32u * uint(QB);
+    constexpr uint QV = uint(G) * uint(R);
+    const uint S = uint(hk_shape[2]);
+    const uint NHIST = (S + uint(CHUNK) - 1u) / uint(CHUNK);
+    const uint C = NHIST + 1u;
+    const uint qb = uint(QB) * zg + sgi;
+    const bool block_live = (8u * qb) < QV;
+
+    const uint valid_cnt = metal::min(cnt[0], S);
+    const bool own = (c == NHIST);
+    const uint start = own ? 0u : c * uint(CHUNK);
+    const uint end = own ? uint(R) : metal::min(start + uint(CHUNK), valid_cnt);
+    if (!own && start >= end) {
+        return;
+    }
+
+    threadgroup float ks[8 * 128];
+    threadgroup float vs[8 * 128];
+    threadgroup float tile_all[QB][64];
+    threadgroup float prob_all[QB][64];
+    threadgroup float fac_all[QB][64];
+    threadgroup float* tl = tile_all[sgi];
+    threadgroup float* pt = prob_all[sgi];
+    threadgroup float* fc = fac_all[sgi];
+
+    const float scale = as_type<float>(uint(SCALE));
+
+    simdgroup_float8x8 qt[16];
+    for (uint s2 = 0u; s2 < uint(QB); ++s2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint qb2 = uint(QB) * zg + s2;
+        for (uint i = tid; i < 8u * 128u; i += NTHREADS) {
+            const uint qi2 = i >> 7;
+            const uint d = i & 127u;
+            const uint qv2 = 8u * qb2 + qi2;
+            ks[i] = (qv2 < QV)
+                ? scale * float(q[((size_t(h) * uint(G) + (qv2 / uint(R))) * uint(R) + (qv2 % uint(R))) * 128u + d])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s2 == sgi) {
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_load(qt[b], ks + 8u * b, 128, ulong2(0, 0), true);
+            }
+        }
+    }
+
+    simdgroup_float8x8 acc_o[16];
+    for (uint b = 0u; b < 16u; ++b) {
+        acc_o[b] = simdgroup_float8x8(0.0f);
+    }
+    const uint qi = lane >> 2;
+    const uint kp2 = 2u * (lane & 3u);
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    constexpr uint PIECES = 256u;
+    constexpr uint PER = (PIECES + NTHREADS - 1u) / NTHREADS;
+    uint4 pre[PER];
+
+    if (!own) {
+        const device T* kg = hk + size_t(h) * size_t(S) * 128u;
+        const device T* vg = hv + size_t(h) * size_t(S) * 128u;
+        const uint full_end = start + ((end - start) & ~7u);
+
+        for (uint u = 0u; u < PER; ++u) {
+            const uint piece = tid + u * NTHREADS;
+            pre[u] = uint4(0);
+            if (piece < PIECES) {
+                const uint is_v = piece >> 7;
+                const uint key = (piece >> 4) & 7u;
+                const uint part = piece & 15u;
+                const uint j = start + key;
+                if (j < end) {
+                    const device T* src = (is_v ? vg : kg) + size_t(j) * 128u;
+                    pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                }
+            }
+        }
+
+        for (uint t0 = start; t0 < full_end; t0 += 8u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    threadgroup float* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    draft_unpack_8(static_cast<const device T*>(nullptr), pre[u], dst);
+                }
+            }
+            const uint next_t0 = t0 + 8u;
+            if (next_t0 < full_end) {
+                for (uint u = 0u; u < PER; ++u) {
+                    const uint piece = tid + u * NTHREADS;
+                    if (piece < PIECES) {
+                        const uint is_v = piece >> 7;
+                        const uint key = (piece >> 4) & 7u;
+                        const uint part = piece & 15u;
+                        const device T* src = (is_v ? vg : kg) + size_t(next_t0 + key) * 128u;
+                        pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                    }
+                }
+            } else if (next_t0 < end) {
+                for (uint u = 0u; u < PER; ++u) {
+                    const uint piece = tid + u * NTHREADS;
+                    pre[u] = uint4(0);
+                    if (piece < PIECES) {
+                        const uint is_v = piece >> 7;
+                        const uint key = (piece >> 4) & 7u;
+                        const uint part = piece & 15u;
+                        const uint j = next_t0 + key;
+                        if (j < end) {
+                            const device T* src = (is_v ? vg : kg) + size_t(j) * 128u;
+                            pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!block_live) {
+                continue;
+            }
+            simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, ks + 8u * b, 128);
+                simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+            }
+            simdgroup_store(s_t, tl, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float e0 = tl[kp2 * 8u + qi];
+            float e1 = tl[(kp2 + 1u) * 8u + qi];
+            float tile_max = metal::max(e0, e1);
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+            const float m_new = metal::max(m_run, tile_max);
+            const float alpha = (m_run == -INFINITY) ? 0.0f
+                              : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+            e0 = (m_new == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+            e1 = (m_new == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+            float part_sum = e0 + e1;
+            part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(1));
+            part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(2));
+            l_run = l_run * alpha + part_sum;
+            m_run = m_new;
+            pt[qi * 8u + kp2] = e0;
+            pt[qi * 8u + kp2 + 1u] = e1;
+            const bool skip_scale = simd_all(alpha == 1.0f);
+            if (!skip_scale) {
+                fc[qi * 8u + kp2] = alpha;
+                fc[qi * 8u + kp2 + 1u] = alpha;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 p8;
+            simdgroup_load(p8, pt, 8);
+            if (skip_scale) {
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_float8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            } else {
+                simdgroup_float8x8 f8;
+                simdgroup_load(f8, fc, 8);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_float8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                    acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            }
+        }
+
+        if (full_end < end) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    threadgroup float* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    draft_unpack_8(static_cast<const device T*>(nullptr), pre[u], dst);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (block_live) {
+                simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_float8x8 kb;
+                    simdgroup_load(kb, ks + 8u * b, 128);
+                    simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+                }
+                simdgroup_store(s_t, tl, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint rem = end - full_end;
+                float e0 = (kp2 < rem) ? tl[kp2 * 8u + qi] : -INFINITY;
+                float e1 = (kp2 + 1u < rem) ? tl[(kp2 + 1u) * 8u + qi] : -INFINITY;
+                float tile_max = metal::max(e0, e1);
+                tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+                tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+                const float m_new = metal::max(m_run, tile_max);
+                const float alpha = (m_run == -INFINITY) ? 0.0f
+                                  : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+                e0 = (e0 == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+                e1 = (e1 == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+                float part_sum = e0 + e1;
+                part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(1));
+                part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(2));
+                l_run = l_run * alpha + part_sum;
+                m_run = m_new;
+                pt[qi * 8u + kp2] = e0;
+                pt[qi * 8u + kp2 + 1u] = e1;
+                fc[qi * 8u + kp2] = alpha;
+                fc[qi * 8u + kp2 + 1u] = alpha;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_float8x8 p8, f8;
+                simdgroup_load(p8, pt, 8);
+                simdgroup_load(f8, fc, 8);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_float8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                    acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            }
+        }
+    } else {
+        for (uint t0 = 0u; t0 < uint(R); t0 += 8u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    const uint j = t0 + key;
+                    uint4 w = uint4(0);
+                    if (j < uint(R)) {
+                        const device T* src = is_v
+                            ? (OV_ROWS ? (ov + (size_t(j) * uint(HK) + size_t(h)) * 128u)
+                                       : (ov + (size_t(h) * uint(R) + size_t(j)) * 128u))
+                            : (ok + (size_t(h) * uint(R) + size_t(j)) * 128u);
+                        w = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                    }
+                    threadgroup float* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    draft_unpack_8(static_cast<const device T*>(nullptr), w, dst);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!block_live) {
+                continue;
+            }
+            simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_float8x8 kb;
+                simdgroup_load(kb, ks + 8u * b, 128);
+                simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+            }
+            simdgroup_store(s_t, tl, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint rem = metal::min(8u, uint(R) - t0);
+            float e0 = (kp2 < rem) ? tl[kp2 * 8u + qi] : -INFINITY;
+            float e1 = (kp2 + 1u < rem) ? tl[(kp2 + 1u) * 8u + qi] : -INFINITY;
+            float tile_max = metal::max(e0, e1);
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+            const float m_new = metal::max(m_run, tile_max);
+            const float alpha = (m_run == -INFINITY) ? 0.0f
+                              : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+            e0 = (e0 == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+            e1 = (e1 == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+            float part_sum = e0 + e1;
+            part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(1));
+            part_sum = part_sum + simd_shuffle_xor(part_sum, ushort(2));
+            l_run = l_run * alpha + part_sum;
+            m_run = m_new;
+            pt[qi * 8u + kp2] = e0;
+            pt[qi * 8u + kp2 + 1u] = e1;
+            fc[qi * 8u + kp2] = alpha;
+            fc[qi * 8u + kp2 + 1u] = alpha;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 p8, f8;
+            simdgroup_load(p8, pt, 8);
+            simdgroup_load(f8, fc, 8);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_float8x8 vb;
+                simdgroup_load(vb, vs + 8u * b, 128);
+                acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+            }
+        }
+    }
+
+    if (!block_live) {
+        return;
+    }
+    const size_t row0 = (size_t(h) * size_t(C) + size_t(c)) * size_t(QV) + size_t(8u * qb);
+    for (uint b = 0u; b < 16u; ++b) {
+        simdgroup_store(acc_o[b], pacc + row0 * 128u + 8u * b, 128);
+    }
+    if ((lane & 3u) == 0u) {
+        pm[row0 + qi] = m_run;
+        pl[row0 + qi] = l_run;
+    }
+"""
+
+_MERGE_LONG = """
+    const uint qv = threadgroup_position_in_grid.x;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint d = thread_position_in_threadgroup.x;
+    constexpr uint QV = uint(G) * uint(R);
+    const uint C = uint(pm_shape[1]);
+    const uint NHIST = C - 1u;
+    const uint valid_cnt = metal::min(cnt[0], NHIST * uint(CHUNK));
+    const uint active_hist = (valid_cnt + uint(CHUNK) - 1u) / uint(CHUNK);
+    const size_t head_base = size_t(h) * size_t(C) * size_t(QV) + size_t(qv);
+    const size_t own_pi = head_base + size_t(NHIST) * size_t(QV);
+
+    float mx_ = pm[own_pi];
+    for (uint c = 0u; c < active_hist; ++c) {
+        mx_ = metal::max(mx_, pm[head_base + size_t(c) * size_t(QV)]);
+    }
+    float lsum = 0.0f;
+    float o = 0.0f;
+    for (uint c = 0u; c < active_hist; ++c) {
+        const size_t pi = head_base + size_t(c) * size_t(QV);
+        const float mc = pm[pi];
+        const float w = (mc == -INFINITY) ? 0.0f : metal::fast::exp(mc - mx_);
+        lsum = metal::fma(pl[pi], w, lsum);
+        o = metal::fma(pacc[pi * 128u + d], w, o);
+    }
+    {
+        const float mc = pm[own_pi];
+        const float w = (mc == -INFINITY) ? 0.0f : metal::fast::exp(mc - mx_);
+        lsum = metal::fma(pl[own_pi], w, lsum);
+        o = metal::fma(pacc[own_pi * 128u + d], w, o);
+    }
+    const T val = static_cast<T>(o / lsum);
+    if (OUT_ROWS) {
+        out[((size_t(qv % uint(R)) * (uint(HK) * uint(G)) + size_t(h) * uint(G) + size_t(qv / uint(R))) * 128u + d)] = val;
+    } else {
+        out[((size_t(h) * uint(G) + size_t(qv / uint(R))) * uint(R) + size_t(qv % uint(R))) * 128u + d] = val;
+    }
+"""
+
+
+@lru_cache(maxsize=None)
+def _attend_long_kernels():
+    partials = launch_limits.kernel(
+        name="mtplx_inkling_f1_draft_attend_long",
+        input_names=["q", "hk", "hv", "ok", "ov", "cnt"],
+        output_names=["pm", "pl", "pacc"],
+        source=_ATTEND_LONG,
+        header=_ATTEND_LONG_HEADER,
+    )
+    merge = launch_limits.kernel(
+        name="mtplx_inkling_f1_draft_merge_long",
+        input_names=["pm", "pl", "pacc", "cnt"],
+        output_names=["out"],
+        source=_MERGE_LONG,
+    )
+    return partials, merge
+
+
+def draft_attention_long(q, keys, values, own_k, own_v, count, *,
+                         ov_rows: bool = False, out_rows: bool = False,
+                         chunk: int | None = None):
+    """Tiled ``simdgroup_float8x8`` long-global drafter attention (Class B, 100% replay-compatible).
+
+    Reads global ``keys``/``values`` ``(1, Hk, S, 128)`` with 16-byte ``uint4`` double-buffered
+    prefetch and computes ``S^T = K . Q^T`` and ``O += P . V`` on 8x8 simdgroup matrices.
+    Grid and output shapes depend ONLY on ``slots`` (never on ``count``), and ``S`` is read at
+    runtime from ``hk_shape[2]`` so Metal compiles once per ``CHUNK`` rather than per bank bucket.
+    """
+    _, hq, rows, dim = q.shape
+    hk, slots = keys.shape[1], keys.shape[2]
+    group = hq // hk
+    qv = group * rows
+    if (dim != 128 or qv % 8 or q.dtype not in (mx.bfloat16, mx.float16)
+            or keys.dtype != q.dtype or values.dtype != q.dtype):
+        raise ValueError("draft_attention_long: requires D=128, (G*R)%8==0, bf16/f16")
+    chunk = int(chunk or _long_chunk(slots))
+    if chunk % 8:
+        raise ValueError("draft_attention_long: chunk must be a multiple of 8")
+    nhist = -(-slots // chunk)
+    chunks = nhist + 1
+    qblocks = qv // 8
+    qb = min(qblocks, 4)
+    z_groups = -(-qblocks // qb)
+    cnt_a = count.astype(mx.uint32).reshape(1) if isinstance(count, mx.array) else mx.array([int(count)], mx.uint32)
+    partials, merge = _attend_long_kernels()
+    pm, pl, pacc = partials(
+        inputs=[q, keys, values, own_k if own_k.dtype == keys.dtype else own_k.astype(keys.dtype),
+                own_v if own_v.dtype == values.dtype else own_v.astype(values.dtype), cnt_a],
+        template=[
+            ("T", q.dtype), ("G", group), ("R", rows), ("HK", hk),
+            ("CHUNK", chunk), ("QB", qb), ("OV_ROWS", bool(ov_rows)), ("SCALE", _SCALE_128_BITS),
+        ],
+        grid=(32 * qb * chunks, hk, z_groups),
+        threadgroup=(32 * qb, 1, 1),
+        output_shapes=[(hk, chunks, qv), (hk, chunks, qv), (hk, chunks, qv, 128)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    out_shape = (1, rows, hq * dim) if out_rows else q.shape
+    (out,) = merge(
+        inputs=[pm, pl, pacc, cnt_a],
+        template=[
+            ("T", q.dtype), ("G", group), ("R", rows), ("HK", hk),
+            ("CHUNK", chunk), ("OUT_ROWS", bool(out_rows)),
+        ],
+        grid=(qv * 128, hk, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
 @lru_cache(maxsize=None)
 def _attend_kernels():
     partials = launch_limits.kernel(
@@ -555,6 +1035,16 @@ def draft_attention(q, keys, values, own_k, own_v, count, newest, *, ring: bool,
     if (group * rows % 8 or dim % 32 or q.dtype not in (mx.bfloat16, mx.float16) or keys.dtype != q.dtype
             or values.dtype != q.dtype):
         raise ValueError("draft_attention: 8 simdgroups share the query vectors (bf16 or f16, D a multiple of 32)")
+    if (
+        not ring
+        and chunk is None
+        and draft_long_attend_enabled()
+        and slots >= DRAFT_LONG_ATTEND_FROM
+        and dim == 128
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        return draft_attention_long(q, keys, values, own_k, own_v, count, ov_rows=False, out_rows=False)
     chunk = int(chunk or _chunk(slots, ring))
     if chunk % _TILE:
         raise ValueError("draft_attention: the chunk is a whole number of tiles")
@@ -1395,6 +1885,8 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     draft_quant = getattr(drafter, "draft_quant", None)
     if draft_quant is not None:
         geometry += (("draft_quant", int(draft_quant)),)
+    if not draft_long_attend_enabled():
+        geometry += (("draft_long_attend", False),)
     reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
     cap_key = _state_cap_key(state, drafter, dcache)
     # Only reuse sole-owned scalar buffers on steady-state live replays at this exact capacity
@@ -1942,7 +2434,7 @@ def warm(rt, proposals=None, *, length: int = 1100, seed: int = 20261121, temper
     if proposals_explicit is False and live:
         from . import nucleus as fast_nucleus
 
-        extra_widths = tuple(k for k in (1, 2, 3, 4, 5) if k in live)
+        extra_widths = tuple(k for k in (1, 2, 3, 4, 5, 6, 7) if k in live)
         extra_modes = [
             ("filtered", 1.0, 1.0, True),
             ("greedy", 0.0, 0.0, False),
@@ -2014,5 +2506,7 @@ def _seconds(value: float) -> float:
     return float(f"{value:.3f}")
 
 
-__all__ = ["DraftView", "MAX_PROPOSALS", "NAME", "Round", "draft_inputs", "last_route", "propose",
-           "round_function", "serve", "site", "stage_shares", "warm", "zero_undo_commit_enabled"]
+__all__ = ["DRAFT_LONG_ATTEND_FROM", "DraftView", "MAX_PROPOSALS", "NAME", "Round",
+           "draft_attention_long", "draft_inputs", "draft_long_attend_enabled", "last_route",
+           "propose", "round_function", "serve", "site", "stage_shares", "warm",
+           "zero_undo_commit_enabled"]

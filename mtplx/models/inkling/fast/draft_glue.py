@@ -700,7 +700,12 @@ def _attend_kernels():
 def attention(q, keys, values, own_k, own_v_rows, count_rows, newest, *, ring: bool):
     """``round_program.draft_attention(q, keys, values, own_k, own_v, count, newest)`` then
     ``.transpose(0, 2, 1, 3).reshape(1, R, -1)``, with ``own_v_rows`` the value heads in the
-    projection's layout ``(1, R, Hk, D)`` (``own_v`` is their transpose): ``(1, R, Hq * D)``."""
+    projection's layout ``(1, R, Hk, D)`` (``own_v`` is their transpose): ``(1, R, Hq * D)``.
+
+    For long global banks (``not ring`` and ``slots >= round_program.DRAFT_LONG_ATTEND_FROM``)
+    with ``MTPLX_INKLING_DRAFT_LONG_ATTEND`` enabled (default ON), routes directly to the tiled
+    ``simdgroup_float8x8`` + ``uint4`` prefetch kernel (Class B, 100% replay-compatible, zero
+    dual-execution inside active recordings)."""
     from . import round_program as rp
 
     _, hq, rows, dim = q.shape
@@ -711,8 +716,31 @@ def attention(q, keys, values, own_k, own_v_rows, count_rows, newest, *, ring: b
         out = rp.draft_attention(q, keys, values, own_k, own_v, count_rows, newest, ring=ring)
         return out.transpose(0, 2, 1, 3).reshape(1, rows, hq * dim)
 
-    kernels = _attend_kernels()
     group = hq // hk
+    if (
+        not ring
+        and rp.draft_long_attend_enabled()
+        and slots >= rp.DRAFT_LONG_ATTEND_FROM
+        and dim == 128
+        and group * rows % 8 == 0
+        and count_rows.dtype == mx.uint32
+        and count_rows.size == 1
+        and own_v_rows.shape == (1, rows, hk, dim)
+        and own_k.shape == (1, hk, rows, dim)
+        and q.dtype in _TYPES
+        and keys.dtype == q.dtype
+        and values.dtype == q.dtype
+        and own_k.dtype == q.dtype
+        and own_v_rows.dtype == q.dtype
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        count("draft_glue.attention_long")
+        return rp.draft_attention_long(
+            q, keys, values, own_k, own_v_rows, count_rows, ov_rows=True, out_rows=True
+        )
+
+    kernels = _attend_kernels()
     if (kernels is None or count_rows.dtype != mx.uint32 or newest.dtype != mx.uint32 or count_rows.size != 1
             or newest.size != 1 or own_v_rows.shape != (1, rows, hk, dim) or own_k.shape != (1, hk, rows, dim)
             or group * rows % 8 or dim % 32 or q.dtype not in _TYPES or keys.dtype != q.dtype

@@ -911,9 +911,10 @@ class ReplaySite:
         # as soon as a live family's (``quiet_start``).
         self._warmed_families: "OrderedDict[Any, None]" = OrderedDict()
         # Per step (``begin``'s ``kin``): what each program of it that passed
-        # its bit check launches, as a digest of its kernels in order
+        # its bit check launches, as exact and canonical kernel-order digests
         # (``_steady_elsewhere``).
         self._steady: "OrderedDict[Any, set[bytes]]" = OrderedDict()
+        self._steady_canonical: "OrderedDict[Any, set[bytes]]" = OrderedDict()
         self._open: Ticket | None = None
         self._pins: list = []
         self._pin_sources: list[Callable[[], list]] = []
@@ -2403,9 +2404,27 @@ class ReplaySite:
         names = "\n".join(step.kernel_name or "" for step in ir.steps)
         return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
 
+    @staticmethod
+    def _launched_canonical(ir: ProgramIR) -> bytes:
+        """Canonical kernel-sequence digest for cross-capacity kin matching.
+
+        Preserves total launch count, exact order, and every library kernel name
+        verbatim (including MLX's transient copy kernels), while normalizing
+        ``custom_kernel_*`` names whose template suffixes or long-context variants
+        vary across KV bank capacities (e.g. ``attend_partials`` vs
+        ``attend_partials_c``, ``draft_attend`` vs ``draft_attend_long``).
+        """
+
+        names = "\n".join(
+            "custom_kernel" if (step.kernel_name or "").startswith("custom_kernel_") else (step.kernel_name or "")
+            for step in ir.steps
+        )
+        return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
+
     def _steady_elsewhere(self, entry: _Entry, ir: ProgramIR) -> bool:
         """True (and counted) when a program of this key's step that passed
-        its bit check launches the kernels of ``ir`` in the same order.
+        its bit check launches the kernels of ``ir`` in the same order (either
+        exact names or canonical custom-kernel sequence across bank capacities).
 
         The second recording of a key exists for one question: does the first
         one carry launches the steady path does not make (the copy MLX makes
@@ -2414,19 +2433,25 @@ class ReplaySite:
         has another kernel. A program of the same step at another bank
         capacity that went live was itself seen twice and replayed bit for
         bit, so it is the steady program of the step, and a recording with
-        its kernels in its order carries no such copy. Whether the program
-        computes the right bits is not decided here: that stays the checked
-        call's, as for every program. Sizes, strides and grids are not
-        compared (they are what a capacity changes); a step that launches
-        other kernels at another capacity simply is not vouched for and is
-        recorded twice, as before.
+        its library kernels and custom-kernel slots in the same order carries
+        no such copy. Whether the program computes the right bits is not
+        decided here: that stays the checked call's, as for every program.
+        Sizes, strides, grids, and capacity-specialized custom kernel names
+        are what a capacity changes; a recording with an extra copy or a
+        different library kernel is not vouched for and is recorded twice.
         """
 
         known = self._steady.get(entry.kin)
-        if not known or self._launched(ir) not in known:
+        if not known:
             return False
-        self.counters["steady_by_kin"] += 1
-        return True
+        if self._launched(ir) in known:
+            self.counters["steady_by_kin"] += 1
+            return True
+        canonical = self._steady_canonical.get(entry.kin)
+        if canonical and self._launched_canonical(ir) in canonical:
+            self.counters["steady_by_kin"] += 1
+            return True
+        return False
 
     def _note_steady(self, entry: _Entry) -> None:
         """A program went live: remember what it launches, for its step."""
@@ -2441,6 +2466,14 @@ class ReplaySite:
         else:
             self._steady.move_to_end(entry.kin)
         known.add(self._launched(entry.ir))
+        canonical = self._steady_canonical.get(entry.kin)
+        if canonical is None:
+            canonical = self._steady_canonical[entry.kin] = set()
+            while len(self._steady_canonical) > _REMEMBERED_FAMILIES:
+                self._steady_canonical.popitem(last=False)
+        else:
+            self._steady_canonical.move_to_end(entry.kin)
+        canonical.add(self._launched_canonical(entry.ir))
 
     def _hold_recording(self, entry: _Entry, ir: ProgramIR | None) -> bool:
         if ir is None:
