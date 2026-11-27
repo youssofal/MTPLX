@@ -330,6 +330,14 @@ def test_render_offline_metal_source_smoke():
         qmm.render_offline_metal_source(dtype_name="float", bits=4, group_size=64, bm=16)
 
 
+def test_q8_uses_4byte_aligned_uint32_loads_not_uint2():
+    """Q8 codes can be 4-byte-aligned uint32 views; _SOURCE must use two uint32 loads, not uint2."""
+    assert "const device uint2*" not in qmm._SOURCE
+    assert "reinterpret_cast<const device uint2*>" not in qmm._SOURCE
+    assert "const uint32_t w0 = src32[0];" in qmm._SOURCE
+    assert "const uint32_t w1 = src32[1];" in qmm._SOURCE
+
+
 def test_offline_metal_compile_all_supported_templates():
     """Verify every supported (dtype, bits, group_size, BM, BK, ALIGNED_M) compiles
     cleanly offline with ``xcrun -sdk macosx metal`` (zero GPU execution)."""

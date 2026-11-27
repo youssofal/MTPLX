@@ -571,18 +571,20 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
         if (nc < 0) nc = 0;
     }
 
-    // 1. Committed history read in place (shared across all GROUP query heads).
-    for (int i = sg; i < nc; i += NSG) {
+    // 1. Committed history read in place in chronological oldest-to-newest order
+    //    (matching serial 1-token AR key order and simdgroup assignment).
+    for (int k = sg; k < nc; k += NSG) {
         int slot;
         int dist;
         if (WINDOW) {
-            // i = age (0 = newest committed token, nc - 1 = oldest visible committed token).
-            slot = newest - i;
+            // k = 0 is oldest visible committed key (age = nc - 1); k = nc - 1 is newest (age = 0).
+            const int age = (nc - 1) - k;
+            slot = newest - age;
             if (slot < 0) slot += cap;
-            dist = (i + 1) + depth_r;
+            dist = (age + 1) + depth_r;
         } else {
-            slot = i;
-            dist = (ctx_len - i) + depth_r;
+            slot = k;
+            dist = (ctx_len - k) + depth_r;
         }
         float kv[DPT], vv[DPT];
         for (int d = 0; d < DPT; ++d) {
@@ -602,13 +604,21 @@ _TREE_REL_ATTEND_SINGLE_SOURCE = r"""
         }
     }
 
-    // 2. Visible tree ancestor keys via compact 32-bit ancestor_masks[r].
-    for (int j = sg; j < rows; j += NSG) {
-        if (((mask_r >> uint(j)) & 1u) == 0u) continue;
+    // 2. Visible tree ancestor keys in chronological root-to-node depth order (0 .. depth_r).
+    //    Because tree rows are in preorder (parent < child), ascending set bits of mask_r
+    //    are strictly ascending by depth. Assigning each visible ancestor by chronological
+    //    key ordinal k_pos (continuing from nc) makes the FP32 accumulation order invariant
+    //    to masked sibling rows and bit-identical to serial 1-token AR!
+    int k_pos = nc;
+    uint rem_mask = mask_r;
+    while (rem_mask != 0u) {
+        const int j = int(metal::ctz(rem_mask));
+        rem_mask &= (rem_mask - 1u);
+        if (j >= rows) break;
         const int dist = depth_r - depths[j];
-        if (WINDOW) {
-            if (dist < 0 || dist >= win) continue;
-        }
+        if (WINDOW && (dist < 0 || dist >= win)) continue;
+        const int key_ord = k_pos++;
+        if ((key_ord % NSG) != sg) continue;
         float kv[DPT], vv[DPT];
         for (int d = 0; d < DPT; ++d) {
             const int dim = lane * DPT + d;
@@ -752,9 +762,12 @@ _TREE_REL_ATTEND_SPLIT_PARTIALS_SOURCE = r"""
         }
     }
 
-    if (split == 0) {
-        for (int j = 0; j < rows; ++j) {
-            if (((mask_r >> uint(j)) & 1u) == 0u) continue;
+    if (split == n_splits - 1) {
+        uint rem_mask = mask_r;
+        while (rem_mask != 0u) {
+            const int j = int(metal::ctz(rem_mask));
+            rem_mask &= (rem_mask - 1u);
+            if (j >= rows) break;
             const int dist = depth_r - depths[j];
             float kv[DPT], vv[DPT];
             for (int d = 0; d < DPT; ++d) {

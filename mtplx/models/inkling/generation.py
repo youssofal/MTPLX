@@ -26,6 +26,7 @@ from mtplx.generation import (
 )
 from mtplx.engine import buffer_limits as _buffer_limits
 from mtplx.one_copy import one_copy_store
+from mtplx.progress_heartbeat import tick as _owner_progress_tick
 from mtplx.route_tape import RouteTape, counter_deltas
 from mtplx.sampling import client_controls
 from mtplx.thinking_guard import ThinkingGuard
@@ -140,11 +141,16 @@ def generate(
     # round's rows before its decision (ClientControlledDraw.rows) and the host draw's alike;
     # every emitted token is observed for the repetition penalty, whichever route drew it.
     controls = ClientControlledDraw(sampler, prompt_ids) if client_controls(sampler) else None
+    has_count_penalties = bool(
+        float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0
+        or float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0
+    )
     dflash2_eligible = bool(
         dflash2 is not None
         and constraint is None
         and verify_strategy != "target_prefix"
         and draft_sampler is None
+        and not has_count_penalties
         and (controls is None or controls.names == ("min_p",))
     )
     if rt.drafter is None and not dflash2_eligible:
@@ -648,10 +654,29 @@ def generate(
             elif copied is None and use_device and round_program_on:
                 # The whole round (proposals, verify and decision) as one native program where one
                 # is live (lane L7); otherwise the same round from the pieces below, same law.
-                served = round_program.serve(rt, anchor, cache, min(selected_depth, remaining),
-                                             position=position, seed=round_seed, temperature=target_temperature,
-                                             draft_temperature=draft_temperature, filters=filters, draft_filters=draft_filters,
-                                             **({"stops": stop, "remaining": remaining} if round_commit_on else {}))
+                served = round_program.serve(
+                    rt,
+                    anchor,
+                    cache,
+                    min(selected_depth, remaining),
+                    position=position,
+                    seed=round_seed,
+                    temperature=target_temperature,
+                    draft_temperature=draft_temperature,
+                    filters=filters,
+                    draft_filters=draft_filters,
+                    **(
+                        {
+                            "stops": stop,
+                            "remaining": remaining,
+                            "rewind_possible": bool(
+                                abort_check is not None or guard is not None or repetition is not None
+                            ),
+                        }
+                        if round_commit_on
+                        else {}
+                    ),
+                )
             if served is not None:
                 block = proposed = served.block
                 device_proposal_rounds += 1
@@ -703,13 +728,25 @@ def generate(
             elif use_device:
                 if width > fast_round.MAX_ROWS:
                     count("decision.device.wide_copy")
-                packet = (served.packet if served is not None else
-                          fast_round.decide(controls.rows(rows, proposed, defer_min_p=filters is not None)
-                                            if controls is not None else rows,
-                                            proposed, position=position, seed=round_seed,
-                                            temperature=target_temperature, draft=law, filters=filters))
-                # The round's only read; the owner's eval keeps the stall watchdog ticking.
-                decision = fast_round.read_packet(packet, width, settle=eval_rows)
+                decoded = getattr(served, "decoded_packet", None) if served is not None else None
+                if decoded is not None:
+                    # Live native Engine.step_round already decoded the packet straight from
+                    # unified memory: skip the second NumPy read while ticking the stall watchdog.
+                    _owner_progress_tick()
+                    decision = fast_round.Decision(
+                        int(decoded[0]),
+                        int(decoded[1]),
+                        list(decoded[2]),
+                        list(decoded[3]),
+                    )
+                else:
+                    packet = (served.packet if served is not None else
+                              fast_round.decide(controls.rows(rows, proposed, defer_min_p=filters is not None)
+                                                if controls is not None else rows,
+                                                proposed, position=position, seed=round_seed,
+                                                temperature=target_temperature, draft=law, filters=filters))
+                    # The round's only read; the owner's eval keeps the stall watchdog ticking.
+                    decision = fast_round.read_packet(packet, width, settle=eval_rows)
                 if decision.status in nucleus.REFUSALS:
                     # The GPU accepted this prefix. The first uncertain target law
                     # starts the host walk. A later proposal cannot undo an earlier draw.

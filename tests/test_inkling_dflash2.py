@@ -1101,3 +1101,230 @@ def test_bridge_end_to_end_step_updates_context_kv_and_calib():
     assert committed_paths == [out.path_rows]
     assert ctx.logical_len == 10 + out.kept_rows
     assert bridge.calib.updates > 0
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression Tests: Sampling Support Parity, Independent RNG, Codebook
+#    Validation, and ContextKv Capacity-Sized Partial Rollback
+# ---------------------------------------------------------------------------
+
+
+def test_shape_target_probs_matches_sampling_top_k_top_p_support():
+    """Exact support parity with mtplx.sampling on (0.52, 0.28, 0.20), top_k=2, top_p=0.6:
+    must NOT renormalize top_k before top_p."""
+    from mtplx.sampling import apply_top_p_top_k, min_p_filter, softmax
+
+    probs_in = np.array([0.52, 0.28, 0.20], dtype=np.float64)
+    logits = np.log(probs_in)
+
+    got = shape_target_probs(logits, temperature=1.0, top_k=2, top_p=0.6)
+    want = apply_top_p_top_k(softmax(logits, temperature=1.0), top_p=0.6, top_k=2)
+
+    # Both token 0 (0.52) and token 1 (0.28) must remain in support because cumsum before token 1 is 0.52 < 0.6!
+    assert np.count_nonzero(got) == 2
+    assert got[0] > 0.0 and got[1] > 0.0 and got[2] == 0.0
+    np.testing.assert_allclose(got, np.array([0.52 / 0.80, 0.28 / 0.80, 0.0]), atol=1e-12)
+    np.testing.assert_allclose(got, want, atol=1e-15)
+
+    # Also verify combined top_k + top_p + min_p across diverse rows.
+    rng = np.random.default_rng(909)
+    for _ in range(25):
+        row = rng.normal(0.0, 2.0, size=16)
+        for top_k, top_p, min_p in ((5, 0.7, 0.0), (4, 0.65, 0.15), (0, 0.8, 0.1), (6, 1.0, 0.2)):
+            g = shape_target_probs(row, temperature=0.85, top_k=top_k, top_p=top_p, min_p=min_p)
+            w = apply_top_p_top_k(softmax(row, temperature=0.85), top_p=top_p, top_k=top_k)
+            if min_p > 0.0:
+                w = min_p_filter(w, min_p)
+            np.testing.assert_allclose(g, w, atol=1e-14)
+            np.testing.assert_array_equal(g > 0.0, w > 0.0)
+
+
+def test_dflash2_bridge_step_seed_uses_independent_rng_for_draft_and_verify(monkeypatch):
+    """DFlash2Bridge.step(seed=s, rng=None) must instantiate ONE Generator and share it across
+    both drafting and verification so proposal and verification draws are independent."""
+    from mtplx.models.inkling.dflash2 import bridge as bridge_mod
+
+    cfg = _make_synthetic_dflash2_config(hidden=128, vocab=64, block_size=6, selector_rank=64, selector_top_k=8)
+    weights = _make_synthetic_dflash2_weights(cfg, seed=77)
+    drafter = DFlash2Drafter(cfg, weights, quant_bits=8, quant_group_size=64)
+
+    rng_data = np.random.default_rng(78)
+    embed_table = mx.array(rng_data.normal(0.0, 0.2, size=(cfg.vocab_size, cfg.hidden_size)), dtype=mx.bfloat16)
+    unembed = mx.array(rng_data.normal(0.0, 0.2, size=(cfg.vocab_size, cfg.hidden_size)), dtype=mx.bfloat16)
+    prompt_taps = [
+        mx.array(rng_data.normal(0.0, 0.2, size=(1, 6, cfg.hidden_size)), dtype=mx.bfloat16)
+        for _ in range(4)
+    ]
+    fixed_target_logits = rng_data.normal(0.0, 1.2, size=(32, cfg.vocab_size)).astype(np.float32)
+
+    def _run_once(*, use_seed_only: bool, capture_rngs: list | None = None):
+        bridge = DFlash2Bridge(drafter, max_tree_width=10, max_children=3, nax=True)
+        ctx = bridge.make_context()
+        bridge.observe_committed(prompt_taps, ctx)
+
+        def _mock_verify(tree: DraftTree):
+            taps = [mx.zeros((1, tree.width, cfg.hidden_size), dtype=mx.bfloat16) for _ in range(4)]
+            return mx.array(fixed_target_logits[: tree.width]), taps, lambda _p: None
+
+        kwargs = dict(
+            target_verify_fn=_mock_verify,
+            embed_fn=lambda ids: embed_table[ids],
+            target_unembed=unembed,
+            anchor_id=4,
+            ctx=ctx,
+            context_len=6,
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            remaining=10,
+            use_metal=False,
+        )
+        if use_seed_only:
+            return bridge.step(**kwargs, rng=None, seed=202611)
+        return bridge.step(**kwargs, rng=np.random.default_rng(202611), seed=None)
+
+    seen: list[tuple[str, int, object, object]] = []
+    orig_build = bridge_mod.build_draft_tree
+    orig_verify = bridge_mod.verify_tree
+
+    def _spy_build(*args, **kwargs):
+        if kwargs.get("temperature", 0.0) > 0.0:
+            r = kwargs.get("rng")
+            seen.append(("build", id(r), kwargs.get("seed"), r.bit_generator.state if r is not None else None))
+        return orig_build(*args, **kwargs)
+
+    def _spy_verify(*args, **kwargs):
+        r = kwargs.get("rng")
+        seen.append(("verify", id(r), kwargs.get("seed"), r.bit_generator.state if r is not None else None))
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_mod, "build_draft_tree", _spy_build)
+    monkeypatch.setattr(bridge_mod, "verify_tree", _spy_verify)
+
+    out_seed = _run_once(use_seed_only=True)
+    assert len(seen) == 2
+    assert seen[0][0] == "build" and seen[1][0] == "verify"
+    # Same Generator instance passed to both, with seed=None, and state advanced between them!
+    assert seen[0][1] == seen[1][1]
+    assert seen[0][2] is None and seen[1][2] is None
+    assert seen[0][3] != seen[1][3]
+
+    # Must match calling with an explicit single default_rng(202611) token-for-token!
+    monkeypatch.setattr(bridge_mod, "build_draft_tree", orig_build)
+    monkeypatch.setattr(bridge_mod, "verify_tree", orig_verify)
+    out_explicit = _run_once(use_seed_only=False)
+    assert out_seed.emitted_tokens == out_explicit.emitted_tokens
+    assert out_seed.path_rows == out_explicit.path_rows
+
+
+def test_selector_codebook_and_projection_validation_rejects_malformed_shapes():
+    """Short predecessor/successor codebooks or wrong hidden_projection dimensions must fail at load."""
+    cfg = _make_synthetic_dflash2_config(hidden=128, vocab=64, block_size=8, selector_rank=32, selector_top_k=8)
+    base_weights = _make_synthetic_dflash2_weights(cfg, seed=88)
+
+    # 1. Short predecessor_codebook (rows < effective_vocab_size) -> ValueError
+    short_pred = dict(base_weights)
+    short_pred["candidate_selector.predecessor_codebook"] = mx.zeros((32, cfg.selector_rank), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="predecessor_codebook rows"):
+        DFlash2Drafter(cfg, short_pred, quant_bits=None)
+
+    # 2. Short successor_codebook (rows < effective_vocab_size) -> ValueError
+    short_succ = dict(base_weights)
+    short_succ["candidate_selector.successor_codebook"] = mx.zeros((63, cfg.selector_rank), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="successor_codebook rows"):
+        DFlash2Drafter(cfg, short_succ, quant_bits=None)
+
+    # 3. Wrong hidden_projection output width (!= selector_rank) -> ValueError
+    bad_hproj = dict(base_weights)
+    bad_hproj["candidate_selector.hidden_projection.weight"] = mx.zeros((16, cfg.hidden_size), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="hidden_projection"):
+        DFlash2Drafter(cfg, bad_hproj, quant_bits=None)
+
+    # 4. Wrong hidden_projection input width (!= hidden_size) -> ValueError
+    bad_hproj_in = dict(base_weights)
+    bad_hproj_in["candidate_selector.hidden_projection.weight"] = mx.zeros((cfg.selector_rank, 64), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="hidden_projection"):
+        DFlash2Drafter(cfg, bad_hproj_in, quant_bits=None)
+
+    # 5. Direct CandidateSelector check on out-of-bounds anchor_id / logits vocab
+    drafter = DFlash2Drafter(cfg, dict(base_weights), quant_bits=None)
+    assert drafter.selector is not None
+    with pytest.raises(ValueError, match="anchor_id"):
+        drafter.selector.score_lattice(
+            mx.zeros((1, 2, cfg.hidden_size), dtype=mx.bfloat16),
+            mx.zeros((1, 2, cfg.vocab_size), dtype=mx.float32),
+            anchor_id=cfg.vocab_size,
+            use_metal=False,
+        )
+    with pytest.raises(ValueError, match="do not cover logits vocab"):
+        drafter.selector.score_lattice(
+            mx.zeros((1, 2, cfg.hidden_size), dtype=mx.bfloat16),
+            mx.zeros((1, 2, cfg.vocab_size + 5), dtype=mx.float32),
+            anchor_id=0,
+            use_metal=False,
+        )
+
+
+def test_context_kv_partial_rollback_after_capacity_sized_append():
+    """cap=4, append A, append B,C,D,E, rollback to 2 -> must return [A, B] bit-exact!"""
+    def _tok_batch(vals: list[float]) -> list[tuple[mx.array, mx.array]]:
+        n = len(vals)
+        k = np.zeros((1, 2, n, 4), dtype=np.float32)
+        v = np.zeros((1, 2, n, 4), dtype=np.float32)
+        for i, val in enumerate(vals):
+            k[:, :, i, :] = val
+            v[:, :, i, :] = -val
+        return [(mx.array(k), mx.array(v))]
+
+    # Exact prompt case: cap=4, append [A=1], append [B=2, C=3, D=4, E=5], rollback to 2 -> [1, 2].
+    ctx = ContextKv(num_layers=1, num_kv_heads=2, head_dim=4, window=4, dtype=mx.float32)
+    ctx.append(_tok_batch([1.0]), record_undo=True)
+    ctx.append(_tok_batch([2.0, 3.0, 4.0, 5.0]), record_undo=True)
+    assert ctx.logical_len == 5 and ctx.stored == 4
+    k_before, _, base_before = ctx.ordered_kv(0)
+    assert base_before == 1
+    np.testing.assert_array_equal(np.asarray(k_before)[0, 0, :, 0], [2.0, 3.0, 4.0, 5.0])
+
+    ctx.rollback(2)
+    assert ctx.logical_len == 2 and ctx.stored == 2
+    k2, v2, base2 = ctx.ordered_kv(0)
+    assert base2 == 0
+    np.testing.assert_array_equal(np.asarray(k2)[0, 0, :, 0], [1.0, 2.0])
+    np.testing.assert_array_equal(np.asarray(v2)[0, 0, :, 0], [-1.0, -2.0])
+
+    # Further rollback to 1 using the trimmed undo record must return [1.0]!
+    ctx.rollback(1)
+    assert ctx.logical_len == 1 and ctx.stored == 1
+    k1, _, base1 = ctx.ordered_kv(0)
+    assert base1 == 0
+    np.testing.assert_array_equal(np.asarray(k1)[0, 0, :, 0], [1.0])
+
+    # Wrapped full ring followed by capacity-sized append & partial rollback wrapping across boundary!
+    ctx2 = ContextKv(num_layers=1, num_kv_heads=2, head_dim=4, window=4, dtype=mx.float32)
+    ctx2.append(_tok_batch([10.0, 11.0, 12.0, 13.0]), record_undo=True)
+    ctx2.append(_tok_batch([14.0, 15.0, 16.0]), record_undo=True)  # write_idx=3, ordered=[13,14,15,16]
+    ctx2.append(_tok_batch([20.0, 21.0, 22.0, 23.0]), record_undo=True)  # n==cap=4, logical=11
+    ctx2.rollback(10)  # keep [20, 21, 22] -> ordered must be [16, 20, 21, 22]!
+    assert ctx2.logical_len == 10 and ctx2.stored == 4
+    kw, vw, basew = ctx2.ordered_kv(0)
+    assert basew == 6
+    np.testing.assert_array_equal(np.asarray(kw)[0, 0, :, 0], [16.0, 20.0, 21.0, 22.0])
+    np.testing.assert_array_equal(np.asarray(vw)[0, 0, :, 0], [-16.0, -20.0, -21.0, -22.0])
+
+    # Full rollback past that trimmed append restores [13, 14, 15, 16]!
+    ctx2.rollback(7)
+    kw2, _, basew2 = ctx2.ordered_kv(0)
+    assert basew2 == 3
+    np.testing.assert_array_equal(np.asarray(kw2)[0, 0, :, 0], [13.0, 14.0, 15.0, 16.0])
+
+    # Append strictly > capacity: partial rollback into evicted prefix raises ValueError atomically,
+    # leaving state untouched so full rollback to 1 still succeeds!
+    ctx3 = ContextKv(num_layers=1, num_kv_heads=2, head_dim=4, window=4, dtype=mx.float32)
+    ctx3.append(_tok_batch([1.0]), record_undo=True)
+    ctx3.append(_tok_batch([2.0, 3.0, 4.0, 5.0, 6.0]), record_undo=True)  # logical=6, dropped B=2.0
+    with pytest.raises(ValueError, match="evicted beyond capacity"):
+        ctx3.rollback(2)
+    assert ctx3.logical_len == 6  # atomic: untouched on error
+    ctx3.rollback(1)
+    k3, _, _ = ctx3.ordered_kv(0)
+    np.testing.assert_array_equal(np.asarray(k3)[0, 0, :, 0], [1.0])

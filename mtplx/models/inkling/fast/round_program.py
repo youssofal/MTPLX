@@ -219,7 +219,10 @@ def zero_undo_commit_enabled() -> bool:
         "0", "off", "false", "no", ""
     ):
         return False
-    native = engine_site._native_module()
+    try:
+        native = engine_site._native_module()
+    except Exception:
+        native = None
     return native is not None and hasattr(native, "commit_kv_pair")
 
 
@@ -1127,6 +1130,63 @@ def _has_live_entry(replay: Any, geometry: tuple) -> bool:
     return False
 
 
+def _save_ring_slice(arr, newest: int, save_rows: int):
+    """Copy the ``save_rows`` ring slots starting at ``(newest + 1) % window`` into host bytes
+    without dispatching any GPU kernel or retaining any view reference on ``arr``."""
+    import numpy as np
+
+    window = int(arr.shape[2])
+    n = min(int(save_rows), window)
+    if n <= 0:
+        return None
+    mv = memoryview(arr)
+    try:
+        if not mv.c_contiguous:
+            return None
+        raw_mv = mv.cast("B")
+        try:
+            bpe = int(arr.dtype.size)
+            buf = np.frombuffer(raw_mv, dtype=np.uint8).reshape(
+                *arr.shape[:-1], int(arr.shape[-1]) * bpe
+            )
+            start = (int(newest) + 1) % window
+            head = min(n, window - start)
+            tail = n - head
+            if tail > 0:
+                saved = np.concatenate(
+                    (buf[:, :, start : start + head, :], buf[:, :, :tail, :]),
+                    axis=2,
+                )
+            else:
+                saved = buf[:, :, start : start + head, :].copy()
+            del buf
+            return saved
+        finally:
+            raw_mv.release()
+    finally:
+        mv.release()
+
+
+def _restore_ring_slice(arr, saved, newest: int, devices: int) -> None:
+    """Restore ``min(devices, saved.shape[2])`` displaced ring slots bit-exact into ``arr``."""
+    import numpy as np
+
+    window = int(arr.shape[2])
+    n = min(int(devices), int(saved.shape[2]), window)
+    if n <= 0:
+        return
+    bpe = int(arr.dtype.size)
+    raw_dtype = {1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}[bpe]
+    chunk = np.ascontiguousarray(saved[:, :, :n, :]).view(raw_dtype)
+    raw_mx = mx.array(chunk).view(arr.dtype)
+    start = (int(newest) + 1) % window
+    head = min(n, window - start)
+    tail = n - head
+    arr[:, :, start : start + head, :] = raw_mx[:, :, :head, :]
+    if tail > 0:
+        arr[:, :, :tail, :] = raw_mx[:, :, head:, :]
+
+
 def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit: bool, started: float):
     """Execute a live round program via C++ ``Engine.step_round`` in one nanobind crossing,
     decoding packet + commit counts straight from unified memory with zero NumPy overhead.
@@ -1136,7 +1196,12 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
     """
     if not engine_site.fast_step_enabled():
         return None
+    if engine_runtime.mode() in ("0", "shadow"):
+        return None
     if getattr(replay, "_open", None) is not None or getattr(replay, "_declined", False):
+        return None
+    mixed_fn = getattr(replay, "_mixed_declines", None)
+    if callable(mixed_fn) and mixed_fn():
         return None
     engine = getattr(replay, "_engine", None)
     if engine is None:
@@ -1148,9 +1213,11 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
     entries = getattr(replay, "_entries", None)
     if not isinstance(entries, dict):
         return None
-    # Check layout without re-evaluating already-available GPU state buffers.
-    layout = engine.layout_key(inputs)
-    entry = entries.get((geometry, layout))
+    # Match ReplaySite's (geometry, _layout_key) key without re-evaluating available GPU state buffers.
+    layout_fn = getattr(replay, "_layout_key", None)
+    layout = layout_fn(engine, inputs) if callable(layout_fn) else (len(inputs), engine.layout_key(inputs))
+    key = (geometry, layout)
+    entry = entries.get(key)
     if entry is None or getattr(entry, "state", None) != "live" or entry.program is None:
         return None
     # Honor site shadow-check schedule if enabled.
@@ -1181,8 +1248,14 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
             if lost is not None:
                 raise lost
         return None
+    if hasattr(entries, "move_to_end"):
+        entries.move_to_end(key)
     counters = replay.counters
+    if "calls" in counters:
+        counters["calls"] += 1
     counters["native"] += 1
+    if hasattr(entry, "calls"):
+        entry.calls += 1
     entry.native_runs += 1
     dispatched = counters.get("cut_dispatches")
     if isinstance(dispatched, dict):
@@ -1205,7 +1278,10 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
 def _read_kept_emitted(arr, commit_tuple=None) -> tuple[int, int]:
     if commit_tuple is not None:
         return int(commit_tuple[0]), int(commit_tuple[1])
-    native = engine_site._native_module()
+    try:
+        native = engine_site._native_module()
+    except Exception:
+        native = None
     if native is not None and hasattr(native, "read_u32_pair"):
         k, e = native.read_u32_pair(arr)
         return int(k), int(e)
@@ -1216,7 +1292,8 @@ def _read_kept_emitted(arr, commit_tuple=None) -> tuple[int, int]:
 
 
 def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, draft_temperature,
-          stages=None, spec=None, state=None, stops=None, remaining=None, filters=None, draft_filters=None):
+          stages=None, spec=None, state=None, stops=None, remaining=None, filters=None, draft_filters=None,
+          rewind_possible: bool = True):
     """One DSpark round (proposals, verify, decision): a ``Round``, or None (counted) when
     the stock round must serve it, with nothing changed.
 
@@ -1296,9 +1373,14 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     if draft_quant is not None:
         geometry += (("draft_quant", int(draft_quant)),)
     reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
-    # Only reuse sole-owned scalar buffers on steady-state live replays (never during record/verify).
+    # Only reuse sole-owned scalar buffers on steady-state live replays (never during record/verify/shadow).
     scalar_cache = None
-    if not reference and engine_site.fast_step_enabled() and _has_live_entry(replay, geometry):
+    if (
+        not reference
+        and engine_runtime.mode() != "shadow"
+        and engine_site.fast_step_enabled()
+        and _has_live_entry(replay, geometry)
+    ):
         scalar_cache = getattr(replay, "_mtplx_round_scalars", None)
         if scalar_cache is None:
             scalar_cache = {}
@@ -1413,6 +1495,38 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
             if b.window:
                 before["draft_newest"] = int((dcache[i]._idx - 1) % b.window)
                 break
+        # When zero-undo runs with host-side rewind possible (cancellation, thinking guard,
+        # repetition guard), save ONLY the small displaced sliding-ring slices on host memory
+        # before the round overwrites them (zero GPU dispatches, zero retained buffer views;
+        # global banks append past ``length`` and need no undo copy).
+        target_ring_undo = None
+        draft_ring_undo = None
+        if use_zu and rewind_possible:
+            if state.length + rows > state.window and True in state.local:
+                target_ring_undo = {}
+                for visit, local in enumerate(state.local):
+                    if not local:
+                        continue
+                    kv = state.cache[2 * visit]
+                    sk = _save_ring_slice(kv.keys, before["newest"], rows)
+                    sv = _save_ring_slice(kv.values, before["newest"], rows)
+                    if sk is None or sv is None:
+                        target_ring_undo = None
+                        break
+                    target_ring_undo[visit] = (sk, sv)
+            else:
+                target_ring_undo = {}
+            draft_ring_undo = {}
+            for i, b in enumerate(drafter.blocks):
+                if b.window and state.length + rows > b.window:
+                    entry = dcache[i]
+                    b_newest = int((before["draft_idx"][i] - 1) % b.window)
+                    sk = _save_ring_slice(entry.keys, b_newest, rows)
+                    sv = _save_ring_slice(entry.values, b_newest, rows)
+                    if sk is None or sv is None:
+                        draft_ring_undo = None
+                        break
+                    draft_ring_undo[i] = (b_newest, sk, sv)
 
     def run_mlx(arrays):
         view_ = _view_from(drafter, arrays[first_draft:first_draft + n_draft])
@@ -1530,8 +1644,28 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
 
         def rewind(kept_host):
             count("round.rewind")
-            # Restore target/draft offsets, ring indices, convolution tails, and draft last.
-            # When kept == 0 (e.g. nucleus refusal / non-finite), zero bytes of cache were written.
+            # Restore displaced sliding-ring slots BEFORE resetting cursors and recomputing.
+            # When kept == 0 (e.g. nucleus refusal / non-finite), zero bytes of cache were written;
+            # global banks append past ``length`` and need no undo restore.
+            if kept > 0:
+                if any(local and length + kept > state.window for local in state.local):
+                    if target_ring_undo is None:
+                        raise RuntimeError(
+                            "Cannot rewind zero-undo round after sliding-ring overwrite without saved undo slices"
+                        )
+                    for visit, (old_k, old_v) in target_ring_undo.items():
+                        kv = state.cache[2 * visit]
+                        _restore_ring_slice(kv.keys, old_k, before["newest"], kept)
+                        _restore_ring_slice(kv.values, old_v, before["newest"], kept)
+                if any(b.window and length + kept > b.window for b in drafter.blocks):
+                    if draft_ring_undo is None:
+                        raise RuntimeError(
+                            "Cannot rewind zero-undo round after draft sliding-ring overwrite without saved undo slices"
+                        )
+                    for i, (b_newest, old_k, old_v) in draft_ring_undo.items():
+                        entry = dcache[i]
+                        _restore_ring_slice(entry.keys, old_k, b_newest, kept)
+                        _restore_ring_slice(entry.values, old_v, b_newest, kept)
             for visit, local in enumerate(state.local):
                 kv = state.cache[2 * visit]
                 if local:
@@ -1547,11 +1681,12 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
                 entry.offset = length
             dcache[len(drafter.blocks)][0] = before["draft_last"]
             mx.eval([c.state for c in cache])
-            fresh_state = DecodeState(rt.model, cache[: rt.trunk_entries])
-            fresh_state.prepare()
-            _logits, fresh_caps, fresh_deltas = rt.fast.step(block.reshape(-1).astype(mx.int32), fresh_state)
-            mx.eval(fresh_caps, [d.arrays() for d in fresh_deltas])
-            rt.commit(cache, fresh_caps, FastPending(fresh_state, fresh_deltas, rows), kept_host, rows)
+            if kept_host > 0:
+                fresh_state = DecodeState(rt.model, cache[: rt.trunk_entries])
+                fresh_state.prepare()
+                _logits, fresh_caps, fresh_deltas = rt.fast.step(block.reshape(-1).astype(mx.int32), fresh_state)
+                mx.eval(fresh_caps, [d.arrays() for d in fresh_deltas])
+                rt.commit(cache, fresh_caps, FastPending(fresh_state, fresh_deltas, rows), kept_host, rows)
     else:
         undo = outputs[3 + 1 + n_cap + 6 * visits + 6 * visits + 2 * len(drafter.blocks) + 1:]
 

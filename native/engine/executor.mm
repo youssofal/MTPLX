@@ -706,9 +706,6 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
   if (fresh_.capacity() < program->output_buffers.size()) {
     fresh_.reserve(program->output_buffers.size());
   }
-  if (seen_scratch_.capacity() < program->input_buffers.size()) {
-    seen_scratch_.reserve(program->input_buffers.size());
-  }
   if (first_on_scratch_.capacity() < program->buffers.size()) {
     first_on_scratch_.reserve(program->buffers.size());
   }
@@ -867,13 +864,20 @@ std::string Engine::can_run(
   // distinct. Recorded aliases must preserve their relative offsets above.
   const size_t n = program.input_buffers.size();
   if (n > 1 && !program.clobbered_inputs.empty()) {
-    seen_scratch_.clear();
-    for (int b : program.input_buffers) {
-      seen_scratch_.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
+    // can_run() may execute concurrently without holding mutex_ (with the GIL
+    // released), so keep this scratch thread-local for zero contention and
+    // zero hot-path allocations after warmup.
+    static thread_local std::vector<const void*> seen;
+    seen.clear();
+    if (seen.capacity() < n) {
+      seen.reserve(n);
     }
-    std::sort(seen_scratch_.begin(), seen_scratch_.end());
-    for (size_t k = 1; k < seen_scratch_.size(); ++k) {
-      if (seen_scratch_[k] == seen_scratch_[k - 1]) {
+    for (int b : program.input_buffers) {
+      seen.push_back(inputs[(size_t)program.members[(size_t)b][0]]->buffer().ptr());
+    }
+    std::sort(seen.begin(), seen.end());
+    for (size_t k = 1; k < seen.size(); ++k) {
+      if (seen[k] == seen[k - 1]) {
         return "input_alias";
       }
     }

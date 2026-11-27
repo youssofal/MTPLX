@@ -36,6 +36,7 @@ from typing import Iterable, Sequence
 import mlx.core as mx
 import numpy as np
 
+from mtplx.sampling import apply_top_p_top_k, min_p_filter, softmax
 from .config import configured_tree_width_cap
 
 
@@ -871,7 +872,11 @@ def shape_target_probs(
     top_k: int = 0,
     min_p: float = 0.0,
 ) -> np.ndarray:
-    """Compute exact FP64 target probability vector after temperature, top-k, top-p, and min-p."""
+    """Compute exact FP64 target probability vector matching ``mtplx.sampling``.
+
+    Applies temperature softmax, then ``apply_top_p_top_k`` on full softmax probabilities
+    (without renormalizing ``top_k`` before ``top_p``), then ``min_p_filter``.
+    """
     row = np.asarray(logits_row, dtype=np.float64).reshape(-1)
     if row.size == 0:
         raise ValueError("Empty target logits row")
@@ -883,59 +888,10 @@ def shape_target_probs(
         out[int(np.argmax(row))] = 1.0
         return out
 
-    scaled = row / temp
-    scaled = scaled - np.max(scaled)
-    vocab = scaled.size
-
-    if top_k and 0 < int(top_k) < vocab:
-        k = int(top_k)
-        # Keep top-k entries (ties broken deterministically by lower index).
-        order = np.argsort(-scaled, kind="mergesort")
-        keep = order[:k]
-        sub_logits = scaled[keep]
-        probs_sub = np.exp(sub_logits - np.max(sub_logits))
-        probs_sub /= probs_sub.sum()
-        if 0.0 < float(top_p) < 1.0:
-            cdf = np.cumsum(probs_sub)
-            cut = int(np.searchsorted(cdf, float(top_p), side="left")) + 1
-            cut = max(1, min(cut, len(probs_sub)))
-            keep = keep[:cut]
-            probs_sub = probs_sub[:cut]
-            probs_sub /= probs_sub.sum()
-        if float(min_p) > 0.0:
-            thresh = float(min_p) * float(probs_sub.max())
-            mkeep = probs_sub >= thresh
-            if np.any(mkeep):
-                keep = keep[mkeep]
-                probs_sub = probs_sub[mkeep]
-                probs_sub /= probs_sub.sum()
-        out = np.zeros(vocab, dtype=np.float64)
-        out[keep] = probs_sub
-        return out
-
-    probs = np.exp(scaled)
-    probs /= probs.sum()
-
-    if 0.0 < float(top_p) < 1.0:
-        order = np.argsort(-probs, kind="mergesort")
-        sorted_p = probs[order]
-        cdf = np.cumsum(sorted_p)
-        cut = int(np.searchsorted(cdf, float(top_p), side="left")) + 1
-        cut = max(1, min(cut, vocab))
-        keep = order[:cut]
-        kept_p = sorted_p[:cut]
-        kept_p = kept_p / kept_p.sum()
-        out = np.zeros(vocab, dtype=np.float64)
-        out[keep] = kept_p
-        probs = out
-
+    probs = softmax(row, temperature=temp)
+    probs = apply_top_p_top_k(probs, top_p=float(top_p), top_k=int(top_k or 0))
     if float(min_p) > 0.0:
-        thresh = float(min_p) * float(probs.max())
-        mkeep = probs >= thresh
-        if np.any(mkeep):
-            probs = np.where(mkeep, probs, 0.0)
-            probs /= probs.sum()
-
+        probs = min_p_filter(probs, float(min_p))
     return probs
 
 

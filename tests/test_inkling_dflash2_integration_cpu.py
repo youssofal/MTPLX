@@ -998,6 +998,220 @@ def test_generation_zero_regression_when_dflash2_absent():
     assert "drafter" not in out.stats.inkling_draft_sampling
 
 
+def test_generation_dflash2_declines_presence_and_frequency_penalties():
+    """Requests with non-zero presence_penalty or frequency_penalty must bypass DFlash2 and take
+    the exact count-aware sampler path; DFlash2Bridge.step also fails closed if passed penalties."""
+    from collections import Counter
+    from mtplx.generation import _sample_from_logits
+
+    model, full_cfg = _make_tiny_inkling_model(seed=131)
+    drafter, _, _ = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=137, block_size=5, sliding_window=12)
+    prompt = [3, 5, 7, 9, 11]
+
+    for pen_kwargs in ({"presence_penalty": 1.2}, {"frequency_penalty": 0.9}):
+        sampler = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0, **pen_kwargs)
+        # Serial AR reference with exact count penalties.
+        ref_cache = model.make_cache()
+        h, _ = model.forward(mx.array([prompt], dtype=mx.int32), ref_cache, capture_ids=())
+        logits = model.head(h[:, -1:])
+        counts: Counter[int] = Counter()
+        rng = np.random.default_rng(77)
+        expected: list[int] = []
+        tok, _ = _sample_from_logits(logits[0, -1], sampler, rng, token_counts=counts)
+        counts[tok] += 1
+        expected.append(tok)
+        while len(expected) < 12:
+            h, _ = model.forward(mx.array([[expected[-1]]], dtype=mx.int32), ref_cache, capture_ids=())
+            logits = model.head(h)
+            tok, _ = _sample_from_logits(logits[0, -1], sampler, rng, token_counts=counts)
+            counts[tok] += 1
+            expected.append(tok)
+
+        stub_dspark = _StubBundledDrafter(width=4, vocab=full_cfg["text_config"]["vocab_size"])
+        bridge = DFlash2Bridge(drafter, max_tree_width=10)
+        rt = _TinyInklingRuntime(model, dflash2=bridge, drafter=stub_dspark)
+        out = inkling_generation.generate(
+            rt,
+            prompt,
+            max_tokens=12,
+            sampler=sampler,
+            depth=None,
+            seed=77,
+            stop_token_ids=set(),
+            token_callback=None,
+            prefill_callback=None,
+            session_bank=None,
+            session_id=None,
+            session_restore_mode="auto",
+            session_template_hash=None,
+            session_draft_head_identity=None,
+            session_policy_fingerprint=None,
+            capture_final_state=False,
+            commit_prompt_state_to_bank=False,
+            vision_splice=None,
+            constraint=None,
+            abort_check=None,
+            first_token_logprobs_top_k=None,
+            store_prefix_snapshot=False,
+        )
+        assert out.tokens == expected
+        assert stub_dspark.propose_calls > 0
+        assert "drafter" not in out.stats.inkling_draft_sampling
+
+        # Direct DFlash2Bridge.step fails closed if penalties are explicitly passed.
+        with pytest.raises(ValueError, match="presence_penalty/frequency_penalty"):
+            bridge.step(
+                target_verify_fn=lambda _t: (mx.zeros((1, 1)), [], lambda _p: None),
+                embed_fn=model.embed_tokens,
+                target_unembed=model.unembed,
+                anchor_id=1,
+                ctx=bridge.make_context(),
+                context_len=5,
+                **pen_kwargs,
+                use_metal=False,
+            )
+
+
+@pytest.mark.parametrize("window_mode", [False, True])
+def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bool):
+    """Verify mtplx_inkling_tree_rel_attend assigns visible keys in exact chronological path order
+    (committed keys oldest->newest, then root-to-node ancestors in depth order 0..depth_r), so
+    masked siblings NEVER alter FP32 online-softmax accumulation order and every path node is
+    bit-identical to serial 1-token AR."""
+    sources = fast_verify_metal_sources_for_syntax_check()
+    single_src = sources["tree_rel_attend_single"][1]
+    split_src = sources["tree_rel_attend_split_partials"][1]
+    assert "metal::ctz(rem_mask)" in single_src
+    assert "if ((key_ord % NSG) != sg) continue;" in single_src
+    assert "for (int j = sg; j < rows; j += NSG)" not in single_src
+    assert "metal::ctz(rem_mask)" in split_src
+
+    # Exact FP32 simulation of _TREE_REL_ATTEND_SINGLE_SOURCE on NSG=8 simdgroups.
+    rng = np.random.default_rng(31415 + int(window_mode))
+    nsg = 8
+    hd = 8
+    ctx_len = 25
+    win = 16 if window_mode else 0
+    cap = win if window_mode else 32
+    valid_cnt = min(ctx_len, win) if window_mode else ctx_len
+    newest = 9  # wrapped sliding ring!
+
+    kc = rng.normal(0.0, 0.5, size=(cap, hd)).astype(np.float32)
+    vc = rng.normal(0.0, 0.5, size=(cap, hd)).astype(np.float32)
+    # Path tokens: anchor (depth 0), child (depth 1), grandchild (depth 2).
+    k_path = rng.normal(0.0, 0.5, size=(3, hd)).astype(np.float32)
+    v_path = rng.normal(0.0, 0.5, size=(3, hd)).astype(np.float32)
+    k_sib = rng.normal(0.0, 0.5, size=(2, hd)).astype(np.float32)
+    v_sib = rng.normal(0.0, 0.5, size=(2, hd)).astype(np.float32)
+    q_node = rng.normal(0.0, 0.5, size=(hd,)).astype(np.float32)
+    prof_node = rng.normal(0.0, 0.2, size=(64,)).astype(np.float32)
+    sink_node = np.float32(0.17)
+
+    def _sim_kernel(kc_in, vc_in, kr_in, vr_in, r, mask_r, depths_in, ctx_l, v_cnt, nw):
+        depth_r = int(depths_in[r])
+        nc = min(v_cnt, win - 1 - depth_r) if window_mode else v_cnt
+        nc = max(nc, 0)
+        m_sg = np.full(nsg, -np.inf, dtype=np.float32)
+        l_sg = np.zeros(nsg, dtype=np.float32)
+        acc_sg = np.zeros((nsg, hd), dtype=np.float32)
+
+        def _take(sg_i, kv, vv, dist):
+            dot = np.float32(0.0)
+            for d in range(hd):
+                dot = np.float32(dot + np.float32(q_node[d] * kv[d]))
+            bias = prof_node[dist] if 0 <= dist < len(prof_node) else np.float32(0.0)
+            logit = np.float32(dot + bias)
+            m_old = m_sg[sg_i]
+            m_new = np.float32(max(float(m_old), float(logit)))
+            keep = np.float32(0.0) if np.isneginf(m_old) else np.float32(math.exp(float(np.float32(m_old - m_new))))
+            w = np.float32(math.exp(float(np.float32(logit - m_new))))
+            for d in range(hd):
+                acc_sg[sg_i, d] = np.float32(np.float32(acc_sg[sg_i, d] * keep) + np.float32(w * vv[d]))
+            l_sg[sg_i] = np.float32(np.float32(l_sg[sg_i] * keep) + w)
+            m_sg[sg_i] = m_new
+
+        for k in range(nc):
+            sg_i = k % nsg
+            if window_mode:
+                age = (nc - 1) - k
+                slot = nw - age
+                if slot < 0:
+                    slot += cap
+                dist = (age + 1) + depth_r
+            else:
+                slot = k
+                dist = (ctx_l - k) + depth_r
+            _take(sg_i, kc_in[slot], vc_in[slot], dist)
+
+        k_pos = nc
+        rem = int(mask_r)
+        while rem:
+            lsb = rem & -rem
+            j = lsb.bit_length() - 1
+            rem ^= lsb
+            dist = depth_r - int(depths_in[j])
+            if window_mode and (dist < 0 or dist >= win):
+                continue
+            key_ord = k_pos
+            k_pos += 1
+            _take(key_ord % nsg, kr_in[j], vr_in[j], dist)
+
+        # Sink on sg 0
+        m_old = m_sg[0]
+        m_new = np.float32(max(float(m_old), float(sink_node)))
+        keep = np.float32(0.0) if np.isneginf(m_old) else np.float32(math.exp(float(np.float32(m_old - m_new))))
+        w = np.float32(math.exp(float(np.float32(sink_node - m_new))))
+        for d in range(hd):
+            acc_sg[0, d] = np.float32(acc_sg[0, d] * keep)
+        l_sg[0] = np.float32(np.float32(l_sg[0] * keep) + w)
+        m_sg[0] = m_new
+
+        # Cross-sg merge in order s = 0..NSG-1
+        m_all = np.float32(np.max(m_sg))
+        l_all = np.float32(0.0)
+        o_all = np.zeros(hd, dtype=np.float32)
+        for s in range(nsg):
+            sc = np.float32(0.0) if np.isneginf(m_sg[s]) else np.float32(math.exp(float(np.float32(m_sg[s] - m_all))))
+            l_all = np.float32(l_all + np.float32(l_sg[s] * sc))
+            for d in range(hd):
+                o_all[d] = np.float32(o_all[d] + np.float32(acc_sg[s, d] * sc))
+        return np.array([np.float32(o_all[d] / l_all) for d in range(hd)], dtype=np.float32)
+
+    # 1. Clean 3-node chain: 0 -> 1 -> 2 (query row r=2, mask=0b111)
+    out_chain = _sim_kernel(kc, vc, k_path, v_path, 2, 0b111, [0, 1, 2], ctx_len, valid_cnt, newest)
+
+    # 2. Branching tree with 2 masked siblings BEFORE our path:
+    #    row 0 = path[0], row 1 = sib0, row 2 = sib1, row 3 = path[1], row 4 = path[2] (mask=0b11001)
+    kr_branch = np.stack([k_path[0], k_sib[0], k_sib[1], k_path[1], k_path[2]])
+    vr_branch = np.stack([v_path[0], v_sib[0], v_sib[1], v_path[1], v_path[2]])
+    out_branch = _sim_kernel(kc, vc, kr_branch, vr_branch, 4, 0b11001, [0, 1, 1, 1, 2], ctx_len, valid_cnt, newest)
+
+    # 3. Serial 1-token AR after committing path[0] and path[1] into kc/vc!
+    kc_ser = kc.copy()
+    vc_ser = vc.copy()
+    if window_mode:
+        nw_ser = newest
+        for step_i in (0, 1):
+            nw_ser = (nw_ser + 1) % cap
+            kc_ser[nw_ser] = k_path[step_i]
+            vc_ser[nw_ser] = v_path[step_i]
+        out_serial = _sim_kernel(
+            kc_ser, vc_ser, k_path[2:3], v_path[2:3], 0, 0b1, [0], ctx_len + 2, min(ctx_len + 2, win), nw_ser
+        )
+    else:
+        kc_ser[ctx_len] = k_path[0]
+        vc_ser[ctx_len] = v_path[0]
+        kc_ser[ctx_len + 1] = k_path[1]
+        vc_ser[ctx_len + 1] = v_path[1]
+        out_serial = _sim_kernel(
+            kc_ser, vc_ser, k_path[2:3], v_path[2:3], 0, 0b1, [0], ctx_len + 2, ctx_len + 2, 0
+        )
+
+    # All three MUST be bit-identical in FP32!
+    np.testing.assert_array_equal(out_branch.view(np.uint32), out_chain.view(np.uint32))
+    np.testing.assert_array_equal(out_branch.view(np.uint32), out_serial.view(np.uint32))
+
+
 # ---------------------------------------------------------------------------
 # 5. GPU Metal Parity Suite (Skipped on CPU; Run by Coordinator on GPU)
 # ---------------------------------------------------------------------------

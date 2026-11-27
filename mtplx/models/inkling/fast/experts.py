@@ -1758,17 +1758,31 @@ kernel void {kname}(
 """
         + INPUTS_ROWS
         + """
-    // Device-scope fence so all 32 threadgroups' router logits are visible to the last TG.
-    threadgroup_barrier(mem_flags::mem_device);
+    // Flush every thread's writes to logits/values/outer to device scope, synchronize the
+    // threadgroup, then fence before thread 0 increments the completion counter.
+#if defined(__HAVE_ATOMIC_FENCE__)
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
+    threadgroup_barrier(mem_flags::mem_device);
+#if defined(__HAVE_ATOMIC_FENCE__)
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
     if (t == 0u) {
         const uint zero_guard = done_seed[1];
         const uint prev = atomic_fetch_add_explicit(&done[0], 1u, memory_order_relaxed);
-        is_last_tg[0] = (prev == 31u + zero_guard) ? 1u : 0u;
+        const uint won = (prev == 31u + zero_guard) ? 1u : 0u;
+#if defined(__HAVE_ATOMIC_FENCE__)
+        if (won != 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        }
+#endif
+        is_last_tg[0] = won;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (is_last_tg[0] == 0u) return;
+#if defined(__HAVE_ATOMIC_FENCE__)
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
 """
         + route_body
         + """

@@ -40,6 +40,18 @@ class DraftLinear(nn.Module):
         return None if self.affine is None else int(self.affine.group_size)
 
     @property
+    def out_features(self) -> int:
+        if self.affine is not None:
+            return int(self.affine.codes.shape[0])
+        return int(self.weight.shape[0])
+
+    @property
+    def in_features(self) -> int:
+        if self.affine is not None:
+            return int(self.affine.scales.shape[1]) * int(self.affine.group_size)
+        return int(self.weight.shape[1])
+
+    @property
     def nbytes(self) -> int:
         if self.affine is not None:
             return int(
@@ -91,6 +103,11 @@ class _RingUndoRecord:
     appended: int
     # Per layer: list of (start_slot, saved_k, saved_v) covering overwritten physical slices.
     overwritten: list[list[tuple[int, mx.array, mx.array]]]
+    # Starting physical slot where this append wrote its surviving rows (0 for full-replace
+    # appends with n >= capacity or skipped_prefix > 0, else prev_write_idx), and how many
+    # leading appended rows were discarded before that slot.
+    write_start: int = 0
+    dropped_prefix: int = 0
 
 
 class ContextKv:
@@ -186,8 +203,10 @@ class ContextKv:
         overwritten: list[list[tuple[int, mx.array, mx.array]]] = []
 
         if n >= cap or skip > 0:
-            # Only the newest ``cap`` tokens survive inside the window.
+            # Only the newest ``cap`` tokens survive inside the window, placed from slot 0.
             take = min(n, cap)
+            write_start = 0
+            dropped_prefix = skip + max(0, n - take)
             for li, (k, v) in enumerate(layer_kvs):
                 self._ensure_layer_buffers(li, k.dtype)
                 if record_undo and prev_stored > 0:
@@ -210,6 +229,8 @@ class ContextKv:
             self.stored = take
             self.write_idx = take % cap
         else:
+            write_start = prev_write
+            dropped_prefix = 0
             first_len = min(n, cap - prev_write)
             second_len = n - first_len
             for li, (k, v) in enumerate(layer_kvs):
@@ -256,6 +277,8 @@ class ContextKv:
                     prev_write_idx=prev_write,
                     appended=skip + n,
                     overwritten=overwritten,
+                    write_start=write_start,
+                    dropped_prefix=dropped_prefix,
                 )
             )
 
@@ -272,38 +295,68 @@ class ContextKv:
             self.reset()
             return
 
-        # Rewind exact undo records where available (handles wrap-around past 200K exactly).
-        while self.logical_len > target:
-            if not self._undo:
-                delta = self.logical_len - target
-                if self.logical_len <= self.capacity and delta <= self.stored:
-                    # Ring has never wrapped: simple cursor rewind is exact.
-                    self.logical_len = target
-                    self.stored = target
-                    self.write_idx = target % self.capacity
-                    return
+        # Pre-validate atomically against the undo stack before mutating any state.
+        sim_len = self.logical_len
+        sim_stored = self.stored
+        for rec in reversed(self._undo):
+            if sim_len <= target:
+                break
+            if rec.prev_logical_len < target:
+                if rec.dropped_prefix > 0:
+                    raise ValueError(
+                        f"Cannot partially roll back ContextKv from {self.logical_len} to {target}: "
+                        f"leading {rec.dropped_prefix} tokens of the append were evicted beyond capacity {self.capacity}"
+                    )
+                sim_len = target
+                break
+            sim_len = rec.prev_logical_len
+            sim_stored = rec.prev_stored
+        if sim_len > target:
+            delta = sim_len - target
+            if not (sim_len <= self.capacity and delta <= sim_stored):
                 raise ValueError(
                     f"Rollback from {self.logical_len} to {target} exceeds bounded undo history"
                 )
+
+        # Rewind exact undo records where available (handles wrap-around past 200K exactly).
+        while self.logical_len > target:
+            if not self._undo:
+                # Ring has never wrapped: simple cursor rewind is exact.
+                self.logical_len = target
+                self.stored = target
+                self.write_idx = target % self.capacity
+                return
             rec = self._undo.pop()
             if rec.prev_logical_len < target:
-                # Partial rollback inside the most recent append: restore all slots overwritten
-                # by rec, write back only the kept prefix [0 .. keep_from_rec), and push a
-                # trimmed undo record for that kept prefix so any further rollback stays bit-exact!
+                # Partial rollback inside the most recent append: extract the kept prefix from
+                # where ``rec`` actually wrote it (``rec.write_start`` — slot 0 for capacity-sized
+                # replaces, ``rec.prev_write_idx`` for incremental appends), restore all slots
+                # overwritten by ``rec``, write the kept prefix at ``rec.prev_write_idx``, and push
+                # a trimmed undo record so any further rollback stays bit-exact.
                 keep_from_rec = target - rec.prev_logical_len
                 cap = self.capacity
-                p0 = rec.prev_write_idx
-                f1 = min(keep_from_rec, cap - p0)
+                src0 = rec.write_start
+                s1 = min(keep_from_rec, cap - src0)
+                s2 = keep_from_rec - s1
+                dst0 = rec.prev_write_idx
+                f1 = min(keep_from_rec, cap - dst0)
                 f2 = keep_from_rec - f1
                 trimmed_overwritten: list[list[tuple[int, mx.array, mx.array]]] = []
                 for li in range(self.num_layers):
                     kb = self._keys[li]
                     vb = self._values[li]
-                    k_keep: list[tuple[int, mx.array, mx.array]] = [
-                        (p0, mx.array(kb[:, :, p0 : p0 + f1, :]), mx.array(vb[:, :, p0 : p0 + f1, :]))
-                    ]
-                    if f2 > 0:
-                        k_keep.append((0, mx.array(kb[:, :, :f2, :]), mx.array(vb[:, :, :f2, :])))
+                    if s2 > 0:
+                        kept_k = mx.concatenate(
+                            [mx.array(kb[:, :, src0 : src0 + s1, :]), mx.array(kb[:, :, :s2, :])],
+                            axis=2,
+                        )
+                        kept_v = mx.concatenate(
+                            [mx.array(vb[:, :, src0 : src0 + s1, :]), mx.array(vb[:, :, :s2, :])],
+                            axis=2,
+                        )
+                    else:
+                        kept_k = mx.array(kb[:, :, src0 : src0 + s1, :])
+                        kept_v = mx.array(vb[:, :, src0 : src0 + s1, :])
                     # Restore pre-rec slots completely.
                     for start, sk, sv in rec.overwritten[li]:
                         end = start + int(sk.shape[2])
@@ -313,30 +366,33 @@ class ContextKv:
                     saved_trimmed: list[tuple[int, mx.array, mx.array]] = []
                     if rec.prev_stored > 0:
                         saved_trimmed.append(
-                            (p0, mx.array(kb[:, :, p0 : p0 + f1, :]), mx.array(vb[:, :, p0 : p0 + f1, :]))
+                            (dst0, mx.array(kb[:, :, dst0 : dst0 + f1, :]), mx.array(vb[:, :, dst0 : dst0 + f1, :]))
                         )
                         if f2 > 0:
                             saved_trimmed.append(
                                 (0, mx.array(kb[:, :, :f2, :]), mx.array(vb[:, :, :f2, :]))
                             )
                     trimmed_overwritten.append(saved_trimmed)
-                    # Write back only the kept prefix.
-                    for start, sk, sv in k_keep:
-                        end = start + int(sk.shape[2])
-                        kb[:, :, start:end, :] = sk
-                        vb[:, :, start:end, :] = sv
+                    # Write back only the kept prefix starting at rec.prev_write_idx.
+                    kb[:, :, dst0 : dst0 + f1, :] = kept_k[:, :, :f1, :]
+                    vb[:, :, dst0 : dst0 + f1, :] = kept_v[:, :, :f1, :]
+                    if f2 > 0:
+                        kb[:, :, :f2, :] = kept_k[:, :, f1:, :]
+                        vb[:, :, :f2, :] = kept_v[:, :, f1:, :]
                     self._keys[li] = kb
                     self._values[li] = vb
                 self.logical_len = target
                 self.stored = min(cap, rec.prev_stored + keep_from_rec)
-                self.write_idx = (rec.prev_write_idx + keep_from_rec) % cap
+                self.write_idx = (dst0 + keep_from_rec) % cap
                 self._undo.append(
                     _RingUndoRecord(
                         prev_logical_len=rec.prev_logical_len,
                         prev_stored=rec.prev_stored,
-                        prev_write_idx=rec.prev_write_idx,
+                        prev_write_idx=dst0,
                         appended=keep_from_rec,
                         overwritten=trimmed_overwritten,
+                        write_start=dst0,
+                        dropped_prefix=0,
                     )
                 )
                 return
@@ -667,6 +723,19 @@ class CandidateSelector(nn.Module):
         softcap_mode: str = "after_correction",
     ):
         super().__init__()
+        if pred_codebook.ndim != 2 or succ_codebook.ndim != 2:
+            raise ValueError(
+                f"Selector codebooks must be 2D; got {pred_codebook.shape} and {succ_codebook.shape}"
+            )
+        rank = int(pred_codebook.shape[1])
+        if int(succ_codebook.shape[1]) != rank:
+            raise ValueError(
+                f"Selector codebook rank mismatch: pred={rank}, succ={int(succ_codebook.shape[1])}"
+            )
+        if hidden_projection.out_features != rank:
+            raise ValueError(
+                f"Selector hidden_projection output width ({hidden_projection.out_features}) != codebook rank ({rank})"
+            )
         self.pred_codebook = pred_codebook  # [vocab, rank] dense BF16/FP16
         self.succ_codebook = succ_codebook  # [vocab, rank] dense BF16/FP16
         self.hidden_projection = hidden_projection  # [rank, hidden]
@@ -684,6 +753,18 @@ class CandidateSelector(nn.Module):
         use_metal: bool = True,
     ) -> dict[str, mx.array]:
         """Extract top-K unary candidates and compute pairwise selector edge scores."""
+        vocab_dim = int(draft_logits.shape[-1])
+        pred_rows = int(self.pred_codebook.shape[0])
+        succ_rows = int(self.succ_codebook.shape[0])
+        if vocab_dim > pred_rows or vocab_dim > succ_rows:
+            raise ValueError(
+                f"Selector codebooks ({pred_rows}, {succ_rows}) do not cover logits vocab ({vocab_dim})"
+            )
+        aid = int(anchor_id)
+        if aid < 0 or aid >= pred_rows:
+            raise ValueError(
+                f"anchor_id ({aid}) out of bounds for predecessor_codebook ({pred_rows} rows)"
+            )
         cands, unary = topk_logits_sharded(draft_logits, self.top_k, use_metal=use_metal)
         h_proj = self.hidden_projection(draft_hidden)
         scores0, scores_edges = selector_edge_scores(
@@ -769,19 +850,38 @@ class DFlash2Drafter(nn.Module):
             )
             pred_cb = remaining.pop(pred_key)
             succ_cb = remaining.pop(succ_key)
+            min_vocab = config.effective_vocab_size
             if pred_cb.ndim != 2 or int(pred_cb.shape[1]) != config.selector_rank:
                 raise ValueError(
                     f"predecessor_codebook shape {pred_cb.shape} incompatible with rank {config.selector_rank}"
+                )
+            if int(pred_cb.shape[0]) < min_vocab:
+                raise ValueError(
+                    f"predecessor_codebook rows ({int(pred_cb.shape[0])}) < effective_vocab_size ({min_vocab})"
                 )
             if succ_cb.ndim != 2 or int(succ_cb.shape[1]) != config.selector_rank:
                 raise ValueError(
                     f"successor_codebook shape {succ_cb.shape} incompatible with rank {config.selector_rank}"
                 )
+            if int(succ_cb.shape[0]) < min_vocab:
+                raise ValueError(
+                    f"successor_codebook rows ({int(succ_cb.shape[0])}) < effective_vocab_size ({min_vocab})"
+                )
+            hproj_w = remaining.pop("candidate_selector.hidden_projection.weight")
+            if isinstance(hproj_w, mx.array) and hproj_w.ndim != 2:
+                raise ValueError(
+                    f"candidate_selector.hidden_projection.weight must be 2D; got {hproj_w.shape}"
+                )
             hproj = DraftLinear.from_weight(
-                remaining.pop("candidate_selector.hidden_projection.weight"),
+                hproj_w,
                 bits=quant_bits,
                 group_size=quant_group_size,
             )
+            if hproj.out_features != config.selector_rank or hproj.in_features != config.hidden_size:
+                raise ValueError(
+                    f"candidate_selector.hidden_projection shape ({hproj.out_features}, {hproj.in_features}) "
+                    f"incompatible with (selector_rank={config.selector_rank}, hidden_size={config.hidden_size})"
+                )
             self.selector = CandidateSelector(
                 pred_cb,
                 succ_cb,

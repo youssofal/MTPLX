@@ -1015,7 +1015,15 @@ struct PackedInputMeta {
 """
     merge_tail = """
     // ---- Single-pass atomic-counter merge (Class A bit-identical to _MERGE) ----
+    // Flush every lane's po/pm/ps stores to device scope, synchronize all 32 lanes,
+    // then fence before lane 0 increments the completion counter.
+#if defined(__HAVE_ATOMIC_FENCE__)
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
+    simdgroup_barrier(mem_flags::mem_device);
+#if defined(__HAVE_ATOMIC_FENCE__)
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
     const uint cnt_idx = uint(r) * 8u + uint(g);
     const uint sentinel_idx = uint(ROWS) * 8u;
     uint is_last = 0u;
@@ -1023,12 +1031,20 @@ struct PackedInputMeta {
         const uint zero_guard = done_seed[sentinel_idx];
         const uint prev = atomic_fetch_add_explicit(&done[cnt_idx], 1u, memory_order_relaxed);
         is_last = (prev == uint(span - 1) + zero_guard) ? 1u : 0u;
+#if defined(__HAVE_ATOMIC_FENCE__)
+        if (is_last != 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        }
+#endif
     }
     is_last = simd_broadcast_first(is_last);
     if (is_last == 0u) {
         return;
     }
+    simdgroup_barrier(mem_flags::mem_device);
+#if defined(__HAVE_ATOMIC_FENCE__)
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
 
     constexpr int B32 = BLOCKS / 32;
     for (int h3 = 0; h3 < 3; ++h3) {

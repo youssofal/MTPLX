@@ -185,15 +185,18 @@ _SOURCE = r"""
                     sc * float(((b4 >> 4) & 0x0Fu) | ((b5 & 0x03u) << 4)) + bi);
                 dst[7] = static_cast<T>(sc * float((b5 >> 2) & 0x3Fu) + bi);
             } else if constexpr (BITS == 8) {
-                const uint2 words = *reinterpret_cast<const device uint2*>(src);
-                dst[0] = static_cast<T>(sc * float(words.x & 0xFFu) + bi);
-                dst[1] = static_cast<T>(sc * float((words.x >> 8) & 0xFFu) + bi);
-                dst[2] = static_cast<T>(sc * float((words.x >> 16) & 0xFFu) + bi);
-                dst[3] = static_cast<T>(sc * float((words.x >> 24) & 0xFFu) + bi);
-                dst[4] = static_cast<T>(sc * float(words.y & 0xFFu) + bi);
-                dst[5] = static_cast<T>(sc * float((words.y >> 8) & 0xFFu) + bi);
-                dst[6] = static_cast<T>(sc * float((words.y >> 16) & 0xFFu) + bi);
-                dst[7] = static_cast<T>(sc * float((words.y >> 24) & 0xFFu) + bi);
+                // Q8 codes arrive as 4-byte-aligned uint32_t views; avoid 8-byte-aligned uint2 loads.
+                const device uint32_t* src32 = reinterpret_cast<const device uint32_t*>(src);
+                const uint32_t w0 = src32[0];
+                const uint32_t w1 = src32[1];
+                dst[0] = static_cast<T>(sc * float(w0 & 0xFFu) + bi);
+                dst[1] = static_cast<T>(sc * float((w0 >> 8) & 0xFFu) + bi);
+                dst[2] = static_cast<T>(sc * float((w0 >> 16) & 0xFFu) + bi);
+                dst[3] = static_cast<T>(sc * float((w0 >> 24) & 0xFFu) + bi);
+                dst[4] = static_cast<T>(sc * float(w1 & 0xFFu) + bi);
+                dst[5] = static_cast<T>(sc * float((w1 >> 8) & 0xFFu) + bi);
+                dst[6] = static_cast<T>(sc * float((w1 >> 16) & 0xFFu) + bi);
+                dst[7] = static_cast<T>(sc * float((w1 >> 24) & 0xFFu) + bi);
             }
         }
 

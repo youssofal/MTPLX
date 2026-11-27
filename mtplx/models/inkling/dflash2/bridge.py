@@ -349,6 +349,8 @@ class DFlash2Bridge:
         top_p: float = 1.0,
         top_k: int = 0,
         min_p: float = 0.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
         copy_ids: Sequence[int] | None = None,
         stop_token_ids: Iterable[int] = (),
         remaining: int | None = None,
@@ -366,8 +368,17 @@ class DFlash2Bridge:
           - ``commit_target_fn(path_rows)``: callback that compacts target KV and conv tails to
             ``path_rows``.
         """
+        if float(presence_penalty or 0.0) != 0.0 or float(frequency_penalty or 0.0) != 0.0:
+            raise ValueError(
+                "DFlash2Bridge.step does not apply presence_penalty/frequency_penalty; "
+                "route count-penalized requests through the exact count-aware sampler path"
+            )
         if remaining is not None and int(remaining) <= 0:
             return DFlash2RoundOutput([], 0, 0, 0, 0, False, False, [])
+        # Instantiate ONE generator per step when rng is omitted so proposal draws and
+        # verification acceptance draws are strictly independent.
+        if rng is None:
+            rng = np.random.default_rng(seed)
 
         t_draft_start = perf_counter()
         # 1. Parallel 5-layer draft forward + selector candidate lattice.
@@ -427,7 +438,7 @@ class DFlash2Bridge:
                 temperature=temperature,
                 calib=self.calib,
                 rng=rng,
-                seed=seed,
+                seed=None,
             )
             if copy_ids:
                 active_tree = splice_copy_chain(
@@ -451,7 +462,7 @@ class DFlash2Bridge:
             stop_token_ids=stop_token_ids,
             remaining=remaining,
             rng=rng,
-            seed=seed,
+            seed=None,
         )
 
         # 6. Commit ONLY the accepted path rows into target KV/conv AND DFlash2 ContextKv.
