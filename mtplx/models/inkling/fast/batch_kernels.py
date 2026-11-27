@@ -2952,7 +2952,7 @@ def batch_commit_step(
             can_pair
             and keep_a >= 1
             and all(p is not None for p in prevs_a)
-            and getattr(conv_a, "_mtplx_contiguous_tails", None) == tuple(prevs_a)
+            and getattr(conv_a, "_mtplx_contiguous_tail_ids", None) == tuple(id(p) for p in prevs_a)
         )
         if a_contig and visit + 1 < n_visits:
             conv_b = batch_cache[2 * (visit + 1) + 1]
@@ -2961,7 +2961,7 @@ def batch_commit_step(
             b_contig = (
                 keep_b == keep_a
                 and all(p is not None for p in prevs_b)
-                and getattr(conv_b, "_mtplx_contiguous_tails", None) == tuple(prevs_b)
+                and getattr(conv_b, "_mtplx_contiguous_tail_ids", None) == tuple(id(p) for p in prevs_b)
             )
             if b_contig:
                 new_a, new_b = batch_rollback_conv_pair(
@@ -2976,8 +2976,8 @@ def batch_commit_step(
                 for s in range(4):
                     conv_a[s] = new_a[s]
                     conv_b[s] = new_b[s]
-                object.__setattr__(conv_a, "_mtplx_contiguous_tails", tuple(new_a))
-                object.__setattr__(conv_b, "_mtplx_contiguous_tails", tuple(new_b))
+                object.__setattr__(conv_a, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_a))
+                object.__setattr__(conv_b, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_b))
                 if want_async:
                     async_arrays.extend(new_a)
                     async_arrays.extend(new_b)
@@ -2990,7 +2990,7 @@ def batch_commit_step(
         for s in range(4):
             conv_a[s] = new_tails[s]
         if gpu:
-            object.__setattr__(conv_a, "_mtplx_contiguous_tails", tuple(new_tails))
+            object.__setattr__(conv_a, "_mtplx_contiguous_tail_ids", tuple(id(x) for x in new_tails))
         if want_async:
             async_arrays.extend(new_tails)
         visit += 1
