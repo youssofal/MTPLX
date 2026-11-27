@@ -676,26 +676,24 @@ def test_product_wide_removes_tg_lut_and_half2_decode_is_bit_exact():
                 assert struct.pack("<f", float(ref)) == struct.pack("<f", float(got)), (sc, code, ref, got)
 
 
-def test_prompt_experts_tiling_selects_4x2_for_weight_reuse_and_respects_overrides(monkeypatch):
+def test_prompt_experts_tiling_selects_2x4_for_weight_reuse_and_respects_overrides(monkeypatch):
     from mtplx.models.inkling.fast import prompt_experts as PE
 
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", raising=False)
     # 512 rows x 8 = 4096 pairs across 128 experts (32 pairs/expert < 80) -> 2x2
     assert PE.tiling(512 * 8, 128, n_out=2304) == (64, (2, 2))
-    # 2048 rows x 8 = 16384 pairs across 128 experts (128 pairs/expert >= 80) -> 4x2 (128x64, 10.2 KB TG mem)
-    assert PE.tiling(2048 * 8, 128, n_out=2304) == (128, (4, 2))
-    # 2335 rows x 8 = 18680 pairs across 128 experts (145.9 pairs/expert) -> 4x2 (128x64)
-    assert PE.tiling(2335 * 8, 128, n_out=2304) == (128, (4, 2))
-    # 4096 rows x 8 = 32768 pairs across 128 experts (256 pairs/expert) -> 4x2 (128x64)
-    assert PE.tiling(4096 * 8, 128, n_out=2304) == (128, (4, 2))
-    # Even n_out=192 (multiple of 64, not 128) is served by 4x2!
-    assert PE.tiling(2048 * 8, 128, n_out=192) == (128, (4, 2))
-    # Backward-compatible 2-argument call works identically with WIDE_PLAN
-    assert PE.tiling(16384, 128) == (128, (4, 2))
-    assert PE.tiling(4096, 128) == (64, (2, 2))
-    # Explicit env overrides always win (including 2x4, 2x2, narrow)
-    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x4")
+    # 2048/2335/4096 rows x 8 across 128 experts (>= 80 pairs/expert) -> 2x4 (64x128)
+    assert PE.tiling(2048 * 8, 128, n_out=2304) == (64, (2, 4))
     assert PE.tiling(2335 * 8, 128, n_out=2304) == (64, (2, 4))
+    assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 4))
+    # n_out=192 is not divisible by 32*4=128 -> falls back cleanly to 2x2
+    assert PE.tiling(2048 * 8, 128, n_out=192) == (64, (2, 2))
+    # Backward-compatible 2-argument call works identically with WIDE_PLAN
+    assert PE.tiling(16384, 128) == (64, (2, 4))
+    assert PE.tiling(4096, 128) == (64, (2, 2))
+    # Explicit env overrides always win (including 4x2, 2x2, narrow)
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "4x2")
+    assert PE.tiling(2335 * 8, 128, n_out=2304) == (128, (4, 2))
     monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "2x2")
     assert PE.tiling(4096 * 8, 128, n_out=2304) == (64, (2, 2))
     monkeypatch.setenv("MTPLX_INKLING_PROMPT_EXPERT_TILES", "narrow")

@@ -577,14 +577,6 @@ PRODUCT_WIDE = """
         my_run[0]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < steps; ++step) {
-        const bool has_next = (step + 1) < steps;
-        MtplxPackedPart<bool(FP4), PER> next_part;
-        if (has_next) {
-            const int next = (step + 1) * DEEPW;
-            next_part = mtplx_load_part<bool(FP4), PER>(
-                my_codes + (FP4 ? next / 2 : next),
-                my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)]);
-        }
         if (busy) {
             WeightTile weights_in;
             weights_in.template load<W, STRIDEW, 1>(decoded[step & 1] + own_col * STRIDEW);
@@ -602,8 +594,13 @@ PRODUCT_WIDE = """
             }
             tile_matmad_nax(total, rows_in, as_stored, weights_in, transposed);
         }
-        if (has_next) {
-            mtplx_unpack_part<W, bool(FP4), PER>(next_part, my_run[(step + 1) & 1]);
+        if (step + 1 < steps) {
+            const int next = (step + 1) * DEEPW;
+            mtplx_unpack_part<W, bool(FP4), PER>(
+                mtplx_load_part<bool(FP4), PER>(
+                    my_codes + (FP4 ? next / 2 : next),
+                    my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)]),
+                my_run[(step + 1) & 1]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -900,12 +897,8 @@ PRODUCT_WIDE_AFFINE = (
         _AFFINE_FIRST,
     )
     .replace(
-        '        const bool has_next = (step + 1) < steps;\n        MtplxPackedPart<bool(FP4), PER> next_part;\n        if (has_next) {\n            const int next = (step + 1) * DEEPW;\n            next_part = mtplx_load_part<bool(FP4), PER>(\n                my_codes + (FP4 ? next / 2 : next),\n                my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)]);\n        }',
+        '        if (step + 1 < steps) {\n            const int next = (step + 1) * DEEPW;\n            mtplx_unpack_part<W, bool(FP4), PER>(\n                mtplx_load_part<bool(FP4), PER>(\n                    my_codes + (FP4 ? next / 2 : next),\n                    my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)]),\n                my_run[(step + 1) & 1]);\n        }',
         _AFFINE_LOAD,
-    )
-    .replace(
-        '        if (has_next) {\n            mtplx_unpack_part<W, bool(FP4), PER>(next_part, my_run[(step + 1) & 1]);\n        }\n',
-        '',
     )
 )
 assert (
@@ -1057,10 +1050,9 @@ def fused_swiglu_eligible(n_out, fp4, wide):
 
 #: (SGM, SGN) of the wide tiling by average pairs an expert (highest floor first); None keeps the narrow
 #: kernel (64 x 64 a threadgroup, 64 deep a step). At >= 80 pairs/expert (e.g. >= 1,280 prompt rows across
-#: 128 experts; 2K/2335/4K chunks), 4 x 2 (128 x 64, 256 threads) cuts expert-weight DRAM traffic by ~40%
-#: (1.68 vs 2.80 tiles/expert at T=2335; 2.5 vs 4.5 at T=4096) while keeping threadgroup memory at 10.2 KB
-#: (up to 3 resident TGs/core vs 1 TG/core at 20.5 KB for 2 x 4) and halving per-thread weight decode work.
-WIDE_PLAN = ((80, (4, 2)), (0, (2, 2)))
+#: 128 experts; 2K/2335/4K chunks), 2 x 4 (64 x 128) beat 4 x 2 by +170 ms at 2K (+20.4%) and +167 ms at
+#: 16K on M5 Max (MXFP8 OQ).
+WIDE_PLAN = ((80, (2, 4)), (0, (2, 2)))
 
 
 def tiling(pairs, n_experts, n_out=None):
