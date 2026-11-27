@@ -213,6 +213,35 @@ def engine() -> "Engine":
     return _ENGINE
 
 
+def idle_temporaries_bytes() -> int:
+    """Scratch bytes held by the active process engine when idle, or 0.
+
+    Never loads the compiled module or instantiates an engine on demand.
+    """
+
+    eng = _ENGINE
+    if eng is None:
+        return 0
+    try:
+        if eng.in_flight() or eng.stuck():
+            return 0
+        return max(0, int((eng.counters() or {}).get("pool_bytes") or 0))
+    except Exception:  # noqa: BLE001 - memory telemetry must never break requests
+        return 0
+
+
+def release_idle_temporaries() -> int:
+    """Return idle native scratch buffers to MLX without loading the engine."""
+
+    eng = _ENGINE
+    if eng is None:
+        return 0
+    try:
+        return max(0, int(eng.release_idle_temporaries() or 0))
+    except Exception:  # noqa: BLE001 - reclamation must never break requests
+        return 0
+
+
 # ------------------------------------------------------------------ Engine
 
 

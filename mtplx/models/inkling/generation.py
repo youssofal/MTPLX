@@ -8,6 +8,7 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mtplx.attention_context import attention_phase
 from mtplx.generation import (
     ClientControlledDraw,
     GenerationFinalState,
@@ -426,274 +427,275 @@ def generate(
             )
         stream(tokens)
     pending = bool(tokens)
-    while (
-        pending
-        and (repetition is None or repetition.result is None)
-        and len(tokens) < max_tokens
-        and tokens[-1] not in stop
-        and not (constraint and constraint.stopped)
-    ):
-        if abort_check and abort_check():
-            break
-        anchor = tokens[-1]
-        round_started = perf_counter()
-        # This round's routes only: a copy, host or program round must not carry the last call's.
-        engine_site.reset_route()
-        round_program.reset_route()
-        remaining = max_tokens - len(tokens)
-        steer_active = guard is not None and guard.steering_active
-        use_device = device_ok and not steer_active
-        copied = None if steer_active else copy.propose(tokens, remaining, constraint)
-        selected_depth = (
-            depth_control.choose(remaining, context_tokens=len(prompt_ids) + len(tokens))
-            if depth_control is not None
-            else depth
-        )
-        if copied is None and selected_depth == 0:
-            result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
-                                   return_hidden=capture_final_state)
-            if capture_final_state:
-                logits, hidden = result
-            else:
-                logits = result
-            # Keep the draft history current even on a long run of single-token steps.
-            settle_owner_work(logits, [entry.state for entry in cache[rt.trunk_entries:]])
-            pending = False
+    with attention_phase("decode_verify"):
+        while (
+            pending
+            and (repetition is None or repetition.result is None)
+            and len(tokens) < max_tokens
+            and tokens[-1] not in stop
+            and not (constraint and constraint.stopped)
+        ):
             if abort_check and abort_check():
                 break
-            last_row = logits.reshape(-1, logits.shape[-1])[-1]
-            token = (device_draw(last_row, len(prompt_ids) + len(tokens)) if use_device
-                     else draw(last_row, tokens))
-            tokens.append(token)
-            if guard is not None:
-                guard.observe(tokens)
-            pending = True
-            stream([token])
-            cost = perf_counter() - round_started
-            copy.observe(0, 0, len(tokens), cost)
-            if depth_control is not None:
-                depth_control.observe(0, 0, [token])
-            continue
-        position = len(prompt_ids) + len(tokens)
-        law = served = None
-        if copied is None and use_device and round_program_on and program_decline:
-            count(f"round.decline.{program_decline}")
-        elif copied is None and use_device and round_program_on:
-            # The whole round (proposals, verify and decision) as one native program where one
-            # is live (lane L7); otherwise the same round from the pieces below, same law.
-            served = round_program.serve(rt, anchor, cache, min(selected_depth, remaining),
-                                         position=position, seed=round_seed, temperature=target_temperature,
-                                         draft_temperature=draft_temperature, filters=filters, draft_filters=draft_filters,
-                                         **({"stops": stop, "remaining": remaining} if round_commit_on else {}))
-        if served is not None:
-            block = proposed = served.block
-            device_proposal_rounds += 1
-        elif copied is None and use_device:
-            # Proposals drawn on the GPU from the drafter's soft-capped law at the draft
-            # temperature; the law comes back for the acceptance test.
-            proposed, law = fast_draft.propose(
-                rt.drafter, rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
-                position=position, seed=round_seed, temperature=draft_temperature,
-                shape=(None if controls is None else
-                       (lambda scores: controls.shape_scores(scores, draft_temperature,
-                                                             defer_min_p=draft_filters is not None))),
-                filters=draft_filters,
+            anchor = tokens[-1]
+            round_started = perf_counter()
+            # This round's routes only: a copy, host or program round must not carry the last call's.
+            engine_site.reset_route()
+            round_program.reset_route()
+            remaining = max_tokens - len(tokens)
+            steer_active = guard is not None and guard.steering_active
+            use_device = device_ok and not steer_active
+            copied = None if steer_active else copy.propose(tokens, remaining, constraint)
+            selected_depth = (
+                depth_control.choose(remaining, context_tokens=len(prompt_ids) + len(tokens))
+                if depth_control is not None
+                else depth
             )
-            block = mx.concatenate((mx.array([anchor], mx.int32), proposed))
-            mx.async_eval(block)
-            device_proposal_rounds += 1
-        elif copied is None:
-            proposed = rt.drafter.propose(
-                rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
-                **proposals.options(counts),
-            )
-            block = mx.concatenate((mx.array([anchor]), proposed.astype(mx.int32)))
-            # Verification can build its graph while the GPU finishes the proposals.
-            mx.async_eval(block)
-            device_proposal_rounds += 1
-        else:
-            block = [anchor, *copied]
-            proposed = mx.array(copied, mx.int32)
-        drafted += len(block) - 1
-        t_after_propose = perf_counter()
-        verify_started = t_after_propose
-        verify_forward_done = t_after_propose
-        verify_sync = False
-        if served is not None:
-            rows, features, tapes = served.rows, served.features, served.pending
-        else:
-            proposal_s = max(0.0, t_after_propose - round_started)
-            rows, features, tapes = rt.verify(block, cache)
-            verify_forward_done = perf_counter()
-            verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
-        verified_rows = rows
-        decision = None
-        width = len(block) if isinstance(block, list) else int(block.shape[0])
-        if use_device and width > (fast_round.WIDE_ROWS if wide_decision else fast_round.MAX_ROWS):
-            # A copy round wider than the device decision's 8 rows: the host decides it
-            # (exact under the seed-match rule; counted), the step stays fast.
-            count("decision.host.wide_copy")
-        elif use_device:
-            if width > fast_round.MAX_ROWS:
-                count("decision.device.wide_copy")
-            packet = (served.packet if served is not None else
-                      fast_round.decide(controls.rows(rows, proposed, defer_min_p=filters is not None)
-                                        if controls is not None else rows,
-                                        proposed, position=position, seed=round_seed,
-                                        temperature=target_temperature, draft=law, filters=filters))
-            # The round's only read; the owner's eval keeps the stall watchdog ticking.
-            decision = fast_round.read_packet(packet, width, settle=eval_rows)
-            if decision.status in nucleus.REFUSALS:
-                # The GPU accepted this prefix. The first uncertain target law
-                # starts the host walk. A later proposal cannot undo an earlier draw.
-                count(f"decision.host.{nucleus.REFUSALS[decision.status]}")
-                device_fallback_rounds += 1
-                host_rounds += 1
-            elif decision.status:
-                decision = None  # non-finite rows: the host draw below raises the product's error
-                device_fallback_rounds += 1
-            else:
-                device_rounds += 1
-        if decision is None:
-            host_rounds += 1
-            eval_rows(rows)
-            guesses = block.tolist()[1:] if copied is None else copied
-        else:
-            guesses = decision.tokens[: decision.accepted]
-        eval_done = perf_counter()
-        if served is not None:
-            # A fused round_program executes draft, verify forward, and decision in one command
-            # buffer (or lazily through read_packet). Split its wall span with load-calibrated
-            # stage shares so Speed Truth and Verify Waterfall stay accurate without per-round syncs.
-            fused_s = max(0.0, eval_done - round_started)
-            d_share = getattr(served, "draft_share", None)
-            vf_share = getattr(served, "verify_forward_share", None)
-            if d_share is None or vf_share is None:
-                d_share, vf_share = round_program.stage_shares(
-                    rt, width - 1, committed=bool(getattr(served, "committed", False)),
-                )
-            else:
-                d_share, vf_share = round_program._clamp_stage_shares(d_share, vf_share)
-            proposal_s = fused_s * d_share
-            round_verify_forward_s = fused_s * vf_share
-            round_eval_s = max(0.0, fused_s - proposal_s - round_verify_forward_s)
-        else:
-            round_verify_forward_s = (
-                max(0.0, verify_forward_done - verify_started)
-                if verify_sync
-                else max(0.0, eval_done - verify_started)
-            )
-            round_eval_s = max(0.0, eval_done - verify_forward_done) if verify_sync else 0.0
-        rounds += 1
-        emitted, kept = [], 1
-        pending = False
-        if decision is not None:
-            offered = width - 1
-            host_suffix = decision.status in nucleus.REFUSALS
-            decided_tokens = decision.tokens[:decision.accepted] if host_suffix else decision.tokens
-            for pos, token in enumerate(decided_tokens):
-                if len(tokens) + len(emitted) == max_tokens or (abort_check and abort_check()):
+            if copied is None and selected_depth == 0:
+                result = rt.forward_ar(mx.array([[anchor]]), cache=cache, logits_keep=1,
+                                       return_hidden=capture_final_state)
+                if capture_final_state:
+                    logits, hidden = result
+                else:
+                    logits = result
+                # Keep the draft history current even on a long run of single-token steps.
+                settle_owner_work(logits, [entry.state for entry in cache[rt.trunk_entries:]])
+                pending = False
+                if abort_check and abort_check():
                     break
-                counts[token] += 1
-                if controls is not None:
-                    controls.observe(token)
+                last_row = logits.reshape(-1, logits.shape[-1])[-1]
+                token = (device_draw(last_row, len(prompt_ids) + len(tokens)) if use_device
+                         else draw(last_row, tokens))
+                tokens.append(token)
+                if guard is not None:
+                    guard.observe(tokens)
+                pending = True
+                stream([token])
+                cost = perf_counter() - round_started
+                copy.observe(0, 0, len(tokens), cost)
+                if depth_control is not None:
+                    depth_control.observe(0, 0, [token])
+                continue
+            position = len(prompt_ids) + len(tokens)
+            law = served = None
+            if copied is None and use_device and round_program_on and program_decline:
+                count(f"round.decline.{program_decline}")
+            elif copied is None and use_device and round_program_on:
+                # The whole round (proposals, verify and decision) as one native program where one
+                # is live (lane L7); otherwise the same round from the pieces below, same law.
+                served = round_program.serve(rt, anchor, cache, min(selected_depth, remaining),
+                                             position=position, seed=round_seed, temperature=target_temperature,
+                                             draft_temperature=draft_temperature, filters=filters, draft_filters=draft_filters,
+                                             **({"stops": stop, "remaining": remaining} if round_commit_on else {}))
+            if served is not None:
+                block = proposed = served.block
+                device_proposal_rounds += 1
+            elif copied is None and use_device:
+                # Proposals drawn on the GPU from the drafter's soft-capped law at the draft
+                # temperature; the law comes back for the acceptance test.
+                proposed, law = fast_draft.propose(
+                    rt.drafter, rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
+                    position=position, seed=round_seed, temperature=draft_temperature,
+                    shape=(None if controls is None else
+                           (lambda scores: controls.shape_scores(scores, draft_temperature,
+                                                                 defer_min_p=draft_filters is not None))),
+                    filters=draft_filters,
+                )
+                block = mx.concatenate((mx.array([anchor], mx.int32), proposed))
+                mx.async_eval(block)
+                device_proposal_rounds += 1
+            elif copied is None:
+                proposed = rt.drafter.propose(
+                    rt.model, anchor, cache[rt.trunk_entries :], min(selected_depth, remaining),
+                    **proposals.options(counts),
+                )
+                block = mx.concatenate((mx.array([anchor]), proposed.astype(mx.int32)))
+                # Verification can build its graph while the GPU finishes the proposals.
+                mx.async_eval(block)
+                device_proposal_rounds += 1
+            else:
+                block = [anchor, *copied]
+                proposed = mx.array(copied, mx.int32)
+            drafted += len(block) - 1
+            t_after_propose = perf_counter()
+            verify_started = t_after_propose
+            verify_forward_done = t_after_propose
+            verify_sync = False
+            if served is not None:
+                rows, features, tapes = served.rows, served.features, served.pending
+            else:
+                proposal_s = max(0.0, t_after_propose - round_started)
+                rows, features, tapes = rt.verify(block, cache)
+                verify_forward_done = perf_counter()
+                verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
+            verified_rows = rows
+            decision = None
+            width = len(block) if isinstance(block, list) else int(block.shape[0])
+            if use_device and width > (fast_round.WIDE_ROWS if wide_decision else fast_round.MAX_ROWS):
+                # A copy round wider than the device decision's 8 rows: the host decides it
+                # (exact under the seed-match rule; counted), the step stays fast.
+                count("decision.host.wide_copy")
+            elif use_device:
+                if width > fast_round.MAX_ROWS:
+                    count("decision.device.wide_copy")
+                packet = (served.packet if served is not None else
+                          fast_round.decide(controls.rows(rows, proposed, defer_min_p=filters is not None)
+                                            if controls is not None else rows,
+                                            proposed, position=position, seed=round_seed,
+                                            temperature=target_temperature, draft=law, filters=filters))
+                # The round's only read; the owner's eval keeps the stall watchdog ticking.
+                decision = fast_round.read_packet(packet, width, settle=eval_rows)
+                if decision.status in nucleus.REFUSALS:
+                    # The GPU accepted this prefix. The first uncertain target law
+                    # starts the host walk. A later proposal cannot undo an earlier draw.
+                    count(f"decision.host.{nucleus.REFUSALS[decision.status]}")
+                    device_fallback_rounds += 1
+                    host_rounds += 1
+                elif decision.status:
+                    decision = None  # non-finite rows: the host draw below raises the product's error
+                    device_fallback_rounds += 1
+                else:
+                    device_rounds += 1
+            if decision is None:
+                host_rounds += 1
+                eval_rows(rows)
+                guesses = block.tolist()[1:] if copied is None else copied
+            else:
+                guesses = decision.tokens[: decision.accepted]
+            eval_done = perf_counter()
+            if served is not None:
+                # A fused round_program executes draft, verify forward, and decision in one command
+                # buffer (or lazily through read_packet). Split its wall span with load-calibrated
+                # stage shares so Speed Truth and Verify Waterfall stay accurate without per-round syncs.
+                fused_s = max(0.0, eval_done - round_started)
+                d_share = getattr(served, "draft_share", None)
+                vf_share = getattr(served, "verify_forward_share", None)
+                if d_share is None or vf_share is None:
+                    d_share, vf_share = round_program.stage_shares(
+                        rt, width - 1, committed=bool(getattr(served, "committed", False)),
+                    )
+                else:
+                    d_share, vf_share = round_program._clamp_stage_shares(d_share, vf_share)
+                proposal_s = fused_s * d_share
+                round_verify_forward_s = fused_s * vf_share
+                round_eval_s = max(0.0, fused_s - proposal_s - round_verify_forward_s)
+            else:
+                round_verify_forward_s = (
+                    max(0.0, verify_forward_done - verify_started)
+                    if verify_sync
+                    else max(0.0, eval_done - verify_started)
+                )
+                round_eval_s = max(0.0, eval_done - verify_forward_done) if verify_sync else 0.0
+            rounds += 1
+            emitted, kept = [], 1
+            pending = False
+            if decision is not None:
+                offered = width - 1
+                host_suffix = decision.status in nucleus.REFUSALS
+                decided_tokens = decision.tokens[:decision.accepted] if host_suffix else decision.tokens
+                for pos, token in enumerate(decided_tokens):
+                    if len(tokens) + len(emitted) == max_tokens or (abort_check and abort_check()):
+                        break
+                    counts[token] += 1
+                    if controls is not None:
+                        controls.observe(token)
+                    emitted.append(token)
+                    repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
+                    engaged_now = False
+                    if guard is not None:
+                        guard.observe([*tokens, *emitted])
+                        engaged_now = guard.steering_active
+                    stopping = repeated or token in stop or len(tokens) + len(emitted) == max_tokens
+                    if engaged_now and not stopping and pos < decision.accepted:
+                        # Stop accepting unsteered device proposals right at the thinking
+                        # budget; leave this token pending so the next host round forces
+                        # the close sequence immediately after it.
+                        pending = True
+                        break
+                    if pos < decision.accepted:
+                        accepted += 1
+                        kept += 1
+                    else:
+                        rejects += int(pos < offered)
+                        pending = True
+                        break
+                    if repeated or token in stop:
+                        break
+                if (
+                    host_suffix
+                    and not pending
+                    and len(emitted) == decision.accepted
+                    and not (
+                        emitted and (emitted[-1] in stop or (repetition is not None and repetition.result is not None))
+                    )
+                ):
+                    rows = verified_rows[decision.accepted:]
+                    eval_rows(rows)
+                    guesses = block.tolist()[1 + decision.accepted:] if copied is None else copied[decision.accepted:]
+                else:
+                    rows = None
+            # Emit the target draw on both branches. A match only lets us read the next verified row.
+            # The native draw's rows are computed ahead on worker threads while the walk draws in
+            # order (the same FP64 operations, so the same tokens): a wide copy round walks up to
+            # 32 rows of about 1 ms each on the host while the GPU waits.
+            ahead = (NativeDrawsAhead(rows) if rows is not None and native_draw and constraint is None
+                     and not steer_active and width > 1 else None)
+            for pos, row in enumerate(rows if rows is not None else ()):
+                if len(tokens) + len(emitted) == max_tokens or (
+                    abort_check and abort_check()
+                ):
+                    break
+                working = [*tokens, *emitted]
+                if ahead is None or (guard is not None and guard.steering_active):
+                    token = draw(row, working)
+                else:
+                    token = ahead.draw(pos, rng)
+                    counts[token] += 1
                 emitted.append(token)
                 repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
-                engaged_now = False
                 if guard is not None:
                     guard.observe([*tokens, *emitted])
-                    engaged_now = guard.steering_active
-                stopping = repeated or token in stop or len(tokens) + len(emitted) == max_tokens
-                if engaged_now and not stopping and pos < decision.accepted:
-                    # Stop accepting unsteered device proposals right at the thinking
-                    # budget; leave this token pending so the next host round forces
-                    # the close sequence immediately after it.
-                    pending = True
-                    break
-                if pos < decision.accepted:
+                if pos < len(guesses) and guesses[pos] == token:
                     accepted += 1
                     kept += 1
                 else:
-                    rejects += int(pos < offered)
+                    rejects += int(pos < len(guesses))
                     pending = True
                     break
-                if repeated or token in stop:
+                if repeated or token in stop or (constraint and constraint.stopped):
                     break
-            if (
-                host_suffix
-                and not pending
-                and len(emitted) == decision.accepted
-                and not (
-                    emitted and (emitted[-1] in stop or (repetition is not None and repetition.result is not None))
-                )
-            ):
-                rows = verified_rows[decision.accepted:]
-                eval_rows(rows)
-                guesses = block.tolist()[1 + decision.accepted:] if copied is None else copied[decision.accepted:]
+            if ahead is not None:
+                ahead.close()
+            committed_in_round = served is not None and served.committed
+            if committed_in_round and kept != served.kept:
+                # A cut the device cannot see (a cancellation, the opt-in repetition guard): the
+                # round's writes are undone and the stock commit writes the loop's count (counted).
+                served.rewind(kept)
+            commit(cache, features, tapes, kept, len(block), done=committed_in_round)
+            logits = verified_rows[kept - 1][None, None]
+            if capture_final_state and not pending:
+                hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
+            tokens.extend(emitted)
+            round_s = perf_counter() - round_started
+            copy.observe(len(copied) if copied is not None else 0, kept - 1, len(tokens), round_s)
+            if depth_control is not None:
+                if copied is None:
+                    depth_control.observe(len(block) - 1, kept - 1, emitted)
+                    # The table's price for this round against what it took (DepthTableCheck).
+                    table_check = getattr(rt, "depth_table_check", None)
+                    if table_check is not None:
+                        table_check.observe(len(block) - 1, round_s)
+                else:
+                    depth_control.observe(0, 0, emitted)  # copy rounds only move the channel
+            stream(emitted)
+            round_end = perf_counter()
+            draft_s += proposal_s
+            verify_forward_s += round_verify_forward_s
+            if served is not None:
+                verify_s += max(0.0, (eval_done - round_started) - proposal_s) + max(0.0, round_end - eval_done)
+                fused_rounds += 1
             else:
-                rows = None
-        # Emit the target draw on both branches. A match only lets us read the next verified row.
-        # The native draw's rows are computed ahead on worker threads while the walk draws in
-        # order (the same FP64 operations, so the same tokens): a wide copy round walks up to
-        # 32 rows of about 1 ms each on the host while the GPU waits.
-        ahead = (NativeDrawsAhead(rows) if rows is not None and native_draw and constraint is None
-                 and not steer_active and width > 1 else None)
-        for pos, row in enumerate(rows if rows is not None else ()):
-            if len(tokens) + len(emitted) == max_tokens or (
-                abort_check and abort_check()
-            ):
-                break
-            working = [*tokens, *emitted]
-            if ahead is None or (guard is not None and guard.steering_active):
-                token = draw(row, working)
-            else:
-                token = ahead.draw(pos, rng)
-                counts[token] += 1
-            emitted.append(token)
-            repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
-            if guard is not None:
-                guard.observe([*tokens, *emitted])
-            if pos < len(guesses) and guesses[pos] == token:
-                accepted += 1
-                kept += 1
-            else:
-                rejects += int(pos < len(guesses))
-                pending = True
-                break
-            if repeated or token in stop or (constraint and constraint.stopped):
-                break
-        if ahead is not None:
-            ahead.close()
-        committed_in_round = served is not None and served.committed
-        if committed_in_round and kept != served.kept:
-            # A cut the device cannot see (a cancellation, the opt-in repetition guard): the
-            # round's writes are undone and the stock commit writes the loop's count (counted).
-            served.rewind(kept)
-        commit(cache, features, tapes, kept, len(block), done=committed_in_round)
-        logits = verified_rows[kept - 1][None, None]
-        if capture_final_state and not pending:
-            hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
-        tokens.extend(emitted)
-        round_s = perf_counter() - round_started
-        copy.observe(len(copied) if copied is not None else 0, kept - 1, len(tokens), round_s)
-        if depth_control is not None:
-            if copied is None:
-                depth_control.observe(len(block) - 1, kept - 1, emitted)
-                # The table's price for this round against what it took (DepthTableCheck).
-                table_check = getattr(rt, "depth_table_check", None)
-                if table_check is not None:
-                    table_check.observe(len(block) - 1, round_s)
-            else:
-                depth_control.observe(0, 0, emitted)  # copy rounds only move the channel
-        stream(emitted)
-        round_end = perf_counter()
-        draft_s += proposal_s
-        verify_forward_s += round_verify_forward_s
-        if served is not None:
-            verify_s += max(0.0, (eval_done - round_started) - proposal_s) + max(0.0, round_end - eval_done)
-            fused_rounds += 1
-        else:
-            verify_s += max(0.0, round_end - verify_started)
+                verify_s += max(0.0, round_end - verify_started)
     if repetition is not None:
         repetition.stream(tokens, flush=True)
         if guard is not None:
@@ -714,9 +716,10 @@ def generate(
     final = None
     if capture_final_state and tokens and not repeated:
         if pending:
-            logits, hidden = rt.forward_ar(
-                mx.array([[tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
-            )
+            with attention_phase("decode_verify"):
+                logits, hidden = rt.forward_ar(
+                    mx.array([[tokens[-1]]]), cache=cache, logits_keep=1, return_hidden=True
+                )
         settle_owner_work(logits, hidden)
         final = GenerationFinalState(
             cache,

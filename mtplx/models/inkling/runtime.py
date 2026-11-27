@@ -7,6 +7,8 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
 from mtplx.engine import buffer_limits as _buffer_limits
+from mtplx.engine import runtime as _engine_runtime
+from mtplx.memory_plan import effective_attention_kv_copy_bytes_per_token
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime, _load_tokenizer_resilient
 
@@ -14,6 +16,7 @@ from . import expert_fusion
 from .draft import Drafter
 from .fast import engine_site
 from .fast import prompt_flash
+from .fast import prompt_route
 from .fast import round as fast_round
 from .fast import round_program
 from .fast import draft as fast_draft
@@ -164,6 +167,20 @@ class InklingRuntime(MTPLXRuntime):
                 from .fast import nucleus
 
                 nucleus.warm(self.model.embed_tokens.weight.dtype)
+            # Reclaim startup/calibration temporaries before ready so decode scratch does not
+            # stay pinned ahead of the first prompt, and arm phase-based command-buffer limits.
+            try:
+                _engine_runtime.release_idle_temporaries()
+            except Exception:
+                pass
+            try:
+                mx.clear_cache()
+            except Exception:
+                pass
+            try:
+                _buffer_limits.enable("inkling")
+            except Exception:
+                pass
         # The table against the rounds it prices, whatever made it (DepthTableCheck).
         self.depth_table_check = DepthTableCheck(self.round_cost_ms or fast_draft.RC6_COST_MS_2K)
         # What the load leaves resident beside the weights and the engine's pool (the float32
@@ -184,6 +201,14 @@ class InklingRuntime(MTPLXRuntime):
         from .head import set_engine_limit
 
         set_engine_limit(limit)
+
+    def idle_temporaries_bytes(self):
+        """Bytes currently held in the native engine's idle temporary buffer pool."""
+        return int(_engine_runtime.idle_temporaries_bytes())
+
+    def release_idle_temporaries(self):
+        """Release idle temporary scratch buffers held by the native engine back to MLX."""
+        return int(_engine_runtime.release_idle_temporaries())
 
     def idle_vision_bytes(self):
         """What ``release_idle_vision`` would give back now: the tower's bytes once an image has run, else 0."""
@@ -231,13 +256,24 @@ class InklingRuntime(MTPLXRuntime):
     def prefill_kv_bytes_per_token(self):
         return self.resident_kv_bytes_per_token()
 
-    def attention_kv_copy_bytes_per_token(self):
-        # Stock attention appends a sink slot to chronological K and V.
-        # One global visit's two BF16 arrays grow with the attended history.
+    def attention_kv_copy_bytes_per_token(self, *, prompt_tokens=None):
+        # Stock attention appends a sink slot by copying chronological K and V
+        # (one global visit's two BF16 arrays grow with attended history).
+        # When zero-copy prompt_flash AND fast decode attention ("bc") are both
+        # active, neither prefill nor decode copies K/V — do not charge 4,096 B/tok.
         cfg = self.model.config
         if not self.target_footprint.full_bytes_per_token:
             return 0
-        return 4 * cfg["num_key_value_heads"] * cfg["head_dim"]
+        raw = 4 * cfg["num_key_value_heads"] * cfg["head_dim"]
+        stages = {p.strip() for p in stage_spec().split(",") if p.strip()}
+        zero_copy = bool(
+            prompt_route.flash_attention_on(prompt_tokens)
+            and fast_enabled()
+            and "bc" in stages
+        )
+        return effective_attention_kv_copy_bytes_per_token(
+            raw, zero_copy_attention=zero_copy
+        )
 
     def prefill_cache_layout(self, context_tokens):
         # Global KV, local rings and convolution state stay on the same

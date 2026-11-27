@@ -9957,6 +9957,7 @@ def _commit_ar_prompt_state(
             ),
             "prefix_len": int(entry.prefix_len if entry is not None else len(prompt_ids)),
             "nbytes": int(entry.nbytes if entry is not None else 0),
+            "held_nbytes": int(entry.held_nbytes if entry is not None else 0),
             "elapsed_s": put_done - started,
             "mtp_snapshot_elapsed_s": snapshot_done - started,
             "put_elapsed_s": put_done - snapshot_done,

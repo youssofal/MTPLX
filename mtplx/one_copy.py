@@ -332,6 +332,70 @@ def prefill_rows_target(rt: Any, prompt_tokens: int, plan: Any) -> int:
     return rows
 
 
+def trim_oversized_window_caches(cache: Any) -> int:
+    """Compact oversized one-copy sliding-window caches back to ``max_size`` rows.
+
+    During chunked prefill, ``RotatingKVCache._update_concat`` grows each
+    sliding-window buffer to ``max_size + chunk_rows - 1`` rows (up to 3,071
+    rows for a 1,024-row window under 2,048-row chunks). When the cache is
+    banked as a ``one_copy_lease``, that dead prefill overhang would otherwise
+    stay pinned in RAM for the lease's lifetime. Compacts each oversized
+    ``one_copy_store`` ``RotatingKVCache`` (``keep == 0``) to a contiguous
+    buffer holding its newest ``min(offset, max_size)`` chronological rows and
+    returns the bytes freed.
+    """
+    if not cache:
+        return 0
+    import mlx.core as mx
+    from mlx_lm.models.cache import RotatingKVCache
+
+    freed = 0
+    for kv in cache:
+        if not isinstance(kv, RotatingKVCache):
+            continue
+        if not getattr(kv, "one_copy_store", False):
+            continue
+        max_size = int(getattr(kv, "max_size", 0) or 0)
+        keep = int(getattr(kv, "keep", 0) or 0)
+        keys = getattr(kv, "keys", None)
+        values = getattr(kv, "values", None)
+        if (
+            keep != 0
+            or max_size <= 0
+            or keys is None
+            or values is None
+            or getattr(keys, "ndim", 0) != 4
+            or getattr(values, "ndim", 0) != 4
+        ):
+            continue
+        held_rows = int(keys.shape[2])
+        if held_rows <= max_size:
+            continue
+        old_nbytes = int(keys.nbytes) + int(values.nbytes)
+        offset = int(getattr(kv, "offset", 0) or 0)
+        idx = int(getattr(kv, "_idx", held_rows) or 0)
+        if idx == held_rows:
+            ordered_k, ordered_v = keys, values
+        elif idx < offset:
+            ordered_k = mx.concatenate([keys[:, :, idx:, :], keys[:, :, :idx, :]], axis=2)
+            ordered_v = mx.concatenate([values[:, :, idx:, :], values[:, :, :idx, :]], axis=2)
+        else:
+            ordered_k, ordered_v = keys[:, :, :idx, :], values[:, :, :idx, :]
+        count = min(max(0, offset), max_size, int(ordered_k.shape[2]))
+        if count <= 0:
+            continue
+        tail_k = mx.asarray(ordered_k[:, :, -count:, :], copy=True)
+        tail_v = mx.asarray(ordered_v[:, :, -count:, :], copy=True)
+        mx.eval(tail_k, tail_v)
+        kv.keys = tail_k
+        kv.values = tail_v
+        kv._idx = count
+        new_nbytes = int(tail_k.nbytes) + int(tail_v.nbytes)
+        if old_nbytes > new_nbytes:
+            freed += old_nbytes - new_nbytes
+    return freed
+
+
 def prompt_lease_fields(
     cache: Any,
     *,
@@ -372,6 +436,8 @@ def prompt_lease_fields(
     from .cache_state import snapshot_untrimmable_cache
 
     prompt_len = int(prompt_len)
+    if one_copy_store_cache(cache) and not qsa_entries(cache):
+        trim_oversized_window_caches(cache)
     # For a runtime that opted into the store (``one_copy_store``; Inkling 2 Mini), the read's own
     # checkpoint at the prompt's end, when its retention kept one, is this state already copied and
     # evaluated (``generation._capture_gdn_boundary``): the anchor is that record, not a second
@@ -398,6 +464,19 @@ def prompt_lease_fields(
         record for record in (boundaries or ())
         if int(record[0]) != prompt_len
     ]
+    if (
+        runtime is not None
+        and not one_copy_runtime(runtime)
+        and any(int(record[0]) < prompt_len - 1 for record in kept)
+    ):
+        # Prefill captures a boundary at prompt_len - 1 (prompt_ids[:-1]); with
+        # the prompt-end anchor right beside it at prompt_len, keeping both
+        # duplicates a full recurrent/window snapshot (180+ MiB) for a 1-token
+        # gap while an earlier anchor already covers divergent restores.
+        kept = [
+            record for record in kept
+            if int(record[0]) != prompt_len - 1
+        ]
     if lease_point is not None:
         kept.append(lease_point)
     return {

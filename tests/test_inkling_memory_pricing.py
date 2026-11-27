@@ -5,11 +5,20 @@ from mtplx.models.inkling.runtime import InklingRuntime
 from mtplx.server.openai import _AdmissionGeometry, _admission_growth
 
 
-def test_stock_sink_copy_prices_one_visit_and_preserves_steady_kv():
+def test_stock_sink_copy_prices_one_visit_and_preserves_steady_kv(monkeypatch):
+    from mtplx.models.inkling.fast import prompt_route
+
     native = SimpleNamespace(model=SimpleNamespace(config={"num_key_value_heads": 8, "head_dim": 128}),
                              target_footprint=SimpleNamespace(full_bytes_per_token=32768))
+    # Stock fallback still bills one global visit's sink copy (4,096 B/tok).
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_FLASH", "off")
     rate = InklingRuntime.attention_kv_copy_bytes_per_token(native)
     assert rate == 4096
+    # Mask-free prompt_flash + fast decode attention performs zero K/V copy.
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_FLASH", raising=False)
+    monkeypatch.delenv("MTPLX_INKLING_FAST", raising=False)
+    monkeypatch.setattr(prompt_route, "flash_attention_on", lambda _tokens=None: True)
+    assert InklingRuntime.attention_kv_copy_bytes_per_token(native) == 0
     args = dict(total_ram_bytes=32*2**30, model_weights_bytes=20_161_820_584, kv_bytes_per_token=32768,
                 aux_bytes_per_token=4096, fixed_cache_bytes=179_999_232, requested_context=8192)
     existing = plan_memory(**args)

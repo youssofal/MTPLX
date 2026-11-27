@@ -159,10 +159,24 @@ def row_stable_verify(required: bool) -> Iterator[None]:
 
 @contextmanager
 def attention_phase(phase: str | None) -> Iterator[None]:
-    token = _ATTENTION_PHASE.set(normalize_attention_phase(phase))
+    normalized = normalize_attention_phase(phase)
+    token = _ATTENTION_PHASE.set(normalized)
+    entered_prefill = normalized == "prefill"
+    if entered_prefill:
+        from .engine import buffer_limits as _buffer_limits
+
+        _buffer_limits.prefill_enter()
+    elif normalized in ("decode_verify", "ar_decode"):
+        from .engine import buffer_limits as _buffer_limits
+
+        _buffer_limits.decode_enter()
     try:
         yield
     finally:
+        if entered_prefill:
+            from .engine import buffer_limits as _buffer_limits
+
+            _buffer_limits.prefill_exit()
         _ATTENTION_PHASE.reset(token)
 
 

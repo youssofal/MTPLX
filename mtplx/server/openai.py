@@ -1772,18 +1772,31 @@ def _default_mlx_cache_limit_bytes(
             return int(value)
         return min(
             int(value),
-            max(1 * 1024**3, int(explicit_limit) // _ALLOWANCE_LIMIT_DIVISOR),
+            max(128 * 1024**2, int(explicit_limit) // _ALLOWANCE_LIMIT_DIVISOR),
         )
 
+    def tight_tier_limit(ram_bytes: int) -> int | None:
+        if ram_bytes <= 16 * 1024**3:
+            return 128 * 1024**2
+        if ram_bytes <= 24 * 1024**3:
+            return 256 * 1024**2
+        if ram_bytes <= 36 * 1024**3:
+            return 512 * 1024**2
+        return None
+
     if memory_budget is not None:
+        tight = tight_tier_limit(int(memory_budget))
+        if tight is not None:
+            return bounded(tight)
         return bounded(max(1 * 1024**3, min(8 * 1024**3, memory_budget // 8)))
     total = _total_ram_bytes()
     if total is None:
         if explicit_limit:
             return bounded(8 * 1024**3)
         return None  # unknown machine: leave MLX defaults untouched
-    if total <= 36 * 1024**3:
-        return bounded(2 * 1024**3)
+    tight = tight_tier_limit(int(total))
+    if tight is not None:
+        return bounded(tight)
     if total <= 72 * 1024**3:
         return bounded(4 * 1024**3)
     if total <= 100 * 1024**3:
@@ -3158,7 +3171,7 @@ def _apply_metal_memory_caps(
         # (memory_plan.usable_engine_bytes): 75%, bounded on large
         # unified-memory boxes, and leaving a desktop's apps room from
         # 128 GB up.
-        from mtplx.memory_plan import usable_engine_bytes
+        from mtplx.memory_plan import _ram_share_bytes, usable_engine_bytes
 
         default_mem = usable_engine_bytes(total_ram)
         default_wired = min(
@@ -3166,6 +3179,8 @@ def _apply_metal_memory_caps(
             max(4 * 1024**3, int(total_ram * 0.60)),
             160 * 1024**3,
         )
+        if default_mem > _ram_share_bytes(total_ram):
+            default_wired = min(default_mem, 160 * 1024**3)
     resident_floor = max(0, int(minimum_resident_bytes or 0))
     if resident_floor and total_ram is not None and total_ram > 0:
         system_reserve = _metal_system_reserve_bytes(total_ram)
@@ -4100,6 +4115,12 @@ class ServerState:
             model_ref=str(getattr(args, "model", "") or "") or None,
             descriptor=self.backend_descriptor,
         )
+        try:
+            from mtplx.engine import buffer_limits as _buffer_limits
+
+            _buffer_limits.enable("server")
+        except Exception:
+            pass
         self.model_context_window_max = _resolve_context_window(
             self.runtime.tokenizer,
             args.model,
@@ -22427,6 +22448,84 @@ def _release_allocator_pool() -> dict[str, Any]:
     return receipt
 
 
+def _engine_idle_temporaries_bytes(state: Any | None = None) -> int:
+    """Bytes currently held in the native engine's idle temporary scratch pool."""
+    rt = getattr(state, "runtime", None) if state is not None else None
+    probe = getattr(rt, "idle_temporaries_bytes", None)
+    if callable(probe):
+        try:
+            return max(0, int(probe() or 0))
+        except Exception:  # noqa: BLE001
+            return 0
+    try:
+        from mtplx.engine import runtime as _engine_runtime
+
+        return max(0, int(_engine_runtime.idle_temporaries_bytes() or 0))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _release_engine_idle_temporaries(state: Any | None = None) -> int:
+    """Release idle temporary scratch held by the native engine back to MLX."""
+    rt = getattr(state, "runtime", None) if state is not None else None
+    releaser = getattr(rt, "release_idle_temporaries", None)
+    if callable(releaser):
+        try:
+            return max(0, int(releaser() or 0))
+        except Exception:  # noqa: BLE001
+            return 0
+    try:
+        from mtplx.engine import runtime as _engine_runtime
+
+        return max(0, int(_engine_runtime.release_idle_temporaries() or 0))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _should_write_out_before_release(
+    state: Any | None,
+    *,
+    reading: Any | None = None,
+    urgent: bool = False,
+) -> bool:
+    """Whether a memory-guard release should synchronously spill entries to SSD first.
+
+    Under urgent mid-prefill pressure (``_PrefillSystemGuard``), on tight Macs
+    (<= 36 GiB effective RAM or ``tight_machine`` plans), or when macOS free
+    memory is already below its proactive shed floor, blocking the request on
+    synchronous SSD encoding risks swap thrash or multi-second stalls. Release
+    RAM immediately instead.
+    """
+    raw = os.environ.get("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+    if urgent:
+        return False
+    plan = getattr(state, "memory_plan", None) if state is not None else None
+    if plan is not None and bool(getattr(plan, "tight_machine", False)):
+        return False
+    effective_ram: int | None = None
+    budget = getattr(state, "memory_budget_bytes", None) if state is not None else None
+    if isinstance(budget, int) and budget > 0:
+        effective_ram = budget
+    if reading is not None and getattr(reading, "total_bytes", None):
+        total = int(reading.total_bytes)
+        effective_ram = total if effective_ram is None else min(effective_ram, total)
+    elif plan is not None and getattr(plan, "total_ram_bytes", None):
+        total = int(plan.total_ram_bytes)
+        effective_ram = total if effective_ram is None else min(effective_ram, total)
+    if effective_ram is not None and effective_ram <= 36 * 1024**3:
+        return False
+    if reading is not None:
+        try:
+            shed_floor, _abort = _system_admission_floors(reading, 0)
+            if int(reading.available_bytes) < int(shed_floor):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
 def _settle_released_memory(steady_overhang: int | None) -> dict[str, Any] | None:
     """Wait until memory MLX gave back has left the footprint.
 
@@ -23011,6 +23110,12 @@ class _PrefillSystemGuard:
             "released_sessions": [],
         }
         try:
+            reclaimed_temps = _release_engine_idle_temporaries(self.state)
+            if reclaimed_temps > 0:
+                receipt["idle_temporaries_released_bytes"] = reclaimed_temps
+        except Exception as exc:
+            receipt["idle_temporaries_error"] = repr(exc)
+        try:
             released_pool = _release_allocator_pool()
             if released_pool.get("settle_s") is not None:
                 receipt["pool_settle_s"] = released_pool["settle_s"]
@@ -23048,7 +23153,9 @@ class _PrefillSystemGuard:
                     target,
                     keep_session_ids=_in_flight_session_ids(self.state),
                     reason="prefill_shed_before_abort",
-                    write_out_before_release=True,
+                    write_out_before_release=_should_write_out_before_release(
+                        self.state, reading=reading, urgent=True
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001
                 released = getattr(exc, "receipt", None)
@@ -25051,6 +25158,7 @@ def _release_own_unusable_entries(
     vision_splice: Any | None,
     restore_identity: Mapping[str, Any] | None,
     reason: str,
+    write_out_before_release: bool = True,
 ) -> dict[str, Any] | None:
     """The admission's step 7 for a request already past it: this request's
     own conversation's RAM entries that it does not restore from, other than
@@ -25073,7 +25181,7 @@ def _release_own_unusable_entries(
         "protect_tokens": probe_ids,
         "restore_identity": dict(restore_identity or {}),
         "reason": reason,
-        "write_out_before_release": True,
+        "write_out_before_release": bool(write_out_before_release),
     }
     same_conversation_fn = getattr(session_bank, "same_conversation_entries", None)
     if callable(same_conversation_fn):
@@ -25392,6 +25500,14 @@ def _run_prefill_admission(
             "system": _read_system_memory(),
         }
 
+    early_temps_reclaimed = 0
+    if _engine_idle_temporaries_bytes(state) > 0:
+        early_temps_reclaimed = _release_engine_idle_temporaries(state)
+        if early_temps_reclaimed > 0:
+            try:
+                _release_allocator_pool()
+            except Exception:
+                pass
     now = measure()
     if now["active"] <= 0:
         return None
@@ -25606,6 +25722,15 @@ def _run_prefill_admission(
             now = measure()
     if shed_deficit(now, cheap) <= 0:
         settle(cheap)
+        if early_temps_reclaimed > 0:
+            return {
+                "action": "prefill_admission_idle_temporaries",
+                "prompt_tokens": int(prompt_tokens),
+                "prefill_chunk_requested": widths[0],
+                "prefill_chunk_tokens": widths[0],
+                "reclamation_steps": ["engine_idle_temporaries"],
+                "idle_temporaries_released_bytes": early_temps_reclaimed,
+            }
         return None
 
     identity = dict(restore_identity or {})
@@ -25809,20 +25934,31 @@ def _run_prefill_admission(
             chosen = widest_fit(now, models)
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        if early_pool_clear is not None or own_moved is not None:
-            steps0 = ["allocator_pool"] if early_pool_clear is not None else []
+        if early_temps_reclaimed > 0 or early_pool_clear is not None or own_moved is not None:
+            steps0 = ["engine_idle_temporaries"] if early_temps_reclaimed > 0 else []
+            if early_pool_clear is not None:
+                steps0.append("allocator_pool")
             if own_moved is not None:
                 steps0.append("own_session_to_ssd")
             return {
                 "action": (
                     "prefill_admission_pool_clear"
                     if early_pool_clear is not None
-                    else "prefill_admission_own_session_to_ssd"
+                    else (
+                        "prefill_admission_own_session_to_ssd"
+                        if own_moved is not None
+                        else "prefill_admission_idle_temporaries"
+                    )
                 ),
                 "prompt_tokens": int(prompt_tokens),
                 "prefill_chunk_requested": widths[0],
                 "prefill_chunk_tokens": widths[0],
                 "reclamation_steps": steps0,
+                **(
+                    {"idle_temporaries_released_bytes": early_temps_reclaimed}
+                    if early_temps_reclaimed > 0
+                    else {}
+                ),
                 **(early_pool_clear or {}),
                 **(
                     {"own_session_moved_to_ssd": own_moved}
@@ -25864,6 +26000,9 @@ def _run_prefill_admission(
         )
         receipt["system_memory"] = now["system"].to_dict()
     steps: list[str] = []
+    if early_temps_reclaimed > 0:
+        steps.append("engine_idle_temporaries")
+        receipt["idle_temporaries_released_bytes"] = early_temps_reclaimed
     if early_pool_clear is not None and early_pool_clear_error is None:
         steps.append("allocator_pool")
         receipt["early_pool_clear"] = dict(early_pool_clear)
@@ -26166,7 +26305,9 @@ def _run_prefill_admission(
                         protect_tokens=probe_ids,
                         restore_identity=identity,
                         reason="prefill_admission_idle_release",
-                        write_out_before_release=True,
+                        write_out_before_release=_should_write_out_before_release(
+                            state, reading=now["system"], urgent=False
+                        ),
                     )
                 )
                 clear_pool()
@@ -26208,7 +26349,9 @@ def _run_prefill_admission(
                 "protect_tokens": probe_ids,
                 "restore_identity": identity,
                 "reason": "prefill_admission_own_session",
-                "write_out_before_release": True,
+                "write_out_before_release": _should_write_out_before_release(
+                    state, reading=now["system"], urgent=False
+                ),
             }
             if kept_keys:
                 # The same-conversation entries and their SSD writes stay.
@@ -27902,11 +28045,14 @@ def _return_mlx_pool_when_owner_idle(state: Any) -> dict[str, Any]:
     returned here: after a request, and after the postcommits and SSD
     encodes that follow it. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps it."""
 
+    temps = _release_engine_idle_temporaries(state)
     pool = _mlx_allocator_public_stats().get("cache_memory_bytes")
-    if pool == 0:
+    if pool == 0 and temps == 0:
         return {"cleared": False, "reason": "pool_empty", "pool_bytes": 0}
     receipt = _clear_mlx_cache_after_request(state, reason="owner_idle")
     receipt["pool_bytes"] = pool
+    if temps > 0:
+        receipt["idle_temporaries_released_bytes"] = temps
     return receipt
 
 
@@ -32133,6 +32279,7 @@ def _reject_memory_short_before_stream(state: ServerState, prompt_token_count: i
             return None
         bank = getattr(getattr(state, "sessions", None), "bank", None)
         idle_vision = getattr(getattr(state, "runtime", None), "idle_vision_bytes", None)
+        idle_temps = _engine_idle_temporaries_bytes(state)
         engine = {
             "allocator_pool_bytes": int(stats.get("cache_memory_bytes") or 0),
             "session_bank_bytes": int(getattr(bank, "total_nbytes", 0) or 0) if bank is not None else 0,
@@ -32140,11 +32287,31 @@ def _reject_memory_short_before_stream(state: ServerState, prompt_token_count: i
                 int(getattr(bank, "queued_persistence_bytes", 0) or 0) if bank is not None else 0
             ),
             "idle_vision_tower_bytes": int(idle_vision() or 0) if callable(idle_vision) else 0,
+            "idle_temporaries_bytes": idle_temps,
         }
         reclaimable = sum(engine.values())
         _shed, abort = _system_admission_floors(reading, 0)
         if int(reading.available_bytes) + reclaimable >= int(abort):
             return None
+        # Reclaim pinned native engine temporaries before giving up with 507.
+        if idle_temps > 0:
+            reclaimed_temps = _release_engine_idle_temporaries(state)
+            if reclaimed_temps > 0:
+                try:
+                    _release_allocator_pool()
+                except Exception:
+                    pass
+                reading = _read_system_memory()
+                if reading is None:
+                    return None
+                stats = _mlx_memory_stats_live()
+                if _allocator_reading_failure(stats) is None:
+                    engine["allocator_pool_bytes"] = int(stats.get("cache_memory_bytes") or 0)
+                engine["idle_temporaries_bytes"] = _engine_idle_temporaries_bytes(state)
+                reclaimable = sum(engine.values())
+                _shed, abort = _system_admission_floors(reading, 0)
+                if int(reading.available_bytes) + reclaimable >= int(abort):
+                    return None
         # Memory MLX has just given back may still be leaving the footprint.
         if _settle_released_memory(_STEADY_OVERHANG["bytes"]) is not None:
             reading = _read_system_memory()
@@ -35227,6 +35394,9 @@ def _run_generation(
                     vision_splice=vision_splice,
                     restore_identity=admission_restore_identity,
                     reason=reason,
+                    write_out_before_release=_should_write_out_before_release(
+                        state, urgent=True
+                    ),
                 )
 
             prefill_system_guard = make_prefill_system_guard(

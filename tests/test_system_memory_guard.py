@@ -792,7 +792,11 @@ class TestSmallMacGuardFloors:
 
             wired = int(total * 0.75)
             shed_w, abort_w = sm.system_memory_floors(total, wired_bytes=wired)
-            assert shed_w == 2 * abort_w
+            assert shed_w >= 2 * abort_w
+            if ram >= 48:
+                assert shed_w == 2 * abort_w
+            elif ram in (24, 32, 36):
+                assert shed_w == max(2 * abort_w, wired // 8)
             assert abort_w > abort0, ram
             assert abort_w >= prev_wired, ram
             prev_wired = abort_w

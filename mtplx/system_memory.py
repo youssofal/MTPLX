@@ -454,10 +454,10 @@ def system_memory_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple
     on every 8–36 GiB tier.
     """
 
+    wired = max(0, int(wired_bytes or 0))
     abort = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_ABORT_FLOOR_BYTES", ""))
     if abort is None or abort <= 0:
         total = max(0, int(total_bytes))
-        wired = max(0, int(wired_bytes or 0))
         large_abort = max(
             _ABORT_FLOOR_MIN_BYTES,
             int(total * _ABORT_FLOOR_FRACTION),
@@ -475,7 +475,14 @@ def system_memory_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple
                 abort = small_abort + (large_abort - small_abort) * (offset * offset) // (span * span)
     shed = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", ""))
     if shed is None or shed <= 0:
-        shed = abort * _SHED_FLOOR_MULTIPLE
+        # Sub-48 GiB Macs ease abort_floor below wired // 16 so valid fits are
+        # not refused with 507, while proactive shedding still engages at
+        # wired // 8 so MLX's pool and idle SessionBank entries yield BEFORE
+        # macOS starts compressing and swapping.
+        shed = max(
+            abort * _SHED_FLOOR_MULTIPLE,
+            wired // (_ABORT_FLOOR_WIRED_DIVISOR // _SHED_FLOOR_MULTIPLE),
+        )
     return int(max(shed, abort)), int(abort)
 
 

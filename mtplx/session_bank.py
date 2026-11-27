@@ -262,12 +262,24 @@ DEFAULT_PREFIX_BLOCK_SIZE = 256
 DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS = 512
 DEFAULT_ACTIVE_SESSION_PIN_TTL_S = 600.0
 DEFAULT_PER_SESSION_MAX_ENTRIES = 3
-# The memory guard's release writes an idle session's unwritten entry to the
-# SSD cache before letting it go (release_sessions, write_out_before_release):
-# the request being admitted waits for that write. A first write of a 100K
-# conversation (about 8 GB) streams in a few seconds on an internal SSD; a
-# slower disk gives up here and the entry is dropped as before.
-RELEASE_WRITE_OUT_MAX_S = 30.0
+# The memory guard's release may write an idle session's unwritten entry to the
+# SSD cache before letting it go (release_sessions, write_out_before_release)
+# when memory is not urgently low. Bounded tightly to 2.0 s so a slow or busy
+# disk never stalls a request for 30 s while holding RAM; slower writes give up
+# here and the entry is dropped immediately.
+RELEASE_WRITE_OUT_MAX_S = 2.0
+
+
+def _release_write_out_max_s(override: float | None = None) -> float:
+    if override is not None:
+        return float(override)
+    raw = os.environ.get("MTPLX_RELEASE_WRITE_OUT_MAX_S")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except (TypeError, ValueError):
+            pass
+    return float(RELEASE_WRITE_OUT_MAX_S)
 
 
 def _per_session_max_entries() -> int:
@@ -1245,6 +1257,29 @@ class SessionBankEntry:
         self.cache_ref = None
         self.mtp_history_cache_ref = None
 
+    def release_evicted_payload(self, *, keep_logits: bool = False) -> None:
+        """Drop all GPU array references held by an evicted entry.
+
+        ``release_live_refs`` clears only ``cache_ref`` and
+        ``mtp_history_cache_ref``; for one-copy leases or snapshots whose
+        Python object outlives removal from ``_entries``, ``gdn_boundaries``
+        (180+ MiB each), ``logits``, ``hidden``, ``boundary_logits``, and
+        ``cache_snapshot`` otherwise remain pinned in unified memory.
+        """
+
+        self.release_live_refs()
+        self.gdn_boundaries = []
+        self.gdn_boundary_loader = None
+        if not keep_logits:
+            self.logits = None
+        self.hidden = None
+        self.boundary_logits = None
+        self.mtp_history_snapshot = None
+        self.cache_snapshot = CacheSnapshot(states=(), meta_states=())
+        self.extra_state = None
+        self.lease_pinned_nbytes = 0
+        self.lease_aux_nbytes = 0
+
     def _ensure_boundaries_loaded(
         self, *, should_abort: Callable[[], bool] | None = None
     ) -> None:
@@ -1983,6 +2018,14 @@ class SessionBank:
         def live_ref_entry(reason: str, nbytes: int) -> SessionBankEntry | None:
             if not keep_live_ref or not cache:
                 return None
+            if reason == "one_copy_lease":
+                from .one_copy import (
+                    qsa_entries as _qsa_entries,
+                    trim_oversized_window_caches,
+                )
+
+                if not _qsa_entries(cache):
+                    trim_oversized_window_caches(cache)
             # The draft head's committed history (#499). A caller hands it
             # over either as a live reference or as a snapshot, and the
             # server's generation-final commit always uses the snapshot.
@@ -2003,7 +2046,87 @@ class SessionBank:
                 if mtp_history_cache_ref is not None
                 else _clone_tree(mtp_history_snapshot)
             )
-            kept_boundary_logits = _valid_boundary_logits(normalized_boundaries)
+            lease_boundaries = list(normalized_boundaries)
+            if reason == "one_copy_lease" and len(lease_boundaries) > 1:
+                boundary_sizes = [
+                    _snapshot_nbytes(r[1]) + _tree_nbytes(r[2])
+                    for r in lease_boundaries
+                ]
+                avg_boundary = sum(boundary_sizes) // len(boundary_sizes)
+                if (
+                    len(tokens) < 8192
+                    and avg_boundary >= 64 * 1024 * 1024
+                    and len(lease_boundaries) > 2
+                ):
+                    # Short prompts with heavy checkpoints (e.g. 180 MiB each)
+                    # must not accumulate 4-8 redundant copies inside a <8K
+                    # span: keep the newest anchor plus the best earlier anchor
+                    # (preserving any boundary_logits position).
+                    bl_pos = (
+                        int(boundary_logits[0])
+                        if boundary_logits is not None
+                        else None
+                    )
+                    newest_boundary = lease_boundaries[-1]
+                    earlier_boundaries = lease_boundaries[:-1]
+                    earlier_pick = next(
+                        (
+                            r
+                            for r in reversed(earlier_boundaries)
+                            if bl_pos is not None and int(r[0]) == bl_pos
+                        ),
+                        earlier_boundaries[-1],
+                    )
+                    lease_boundaries = [earlier_pick, newest_boundary]
+            pinned_nbytes = (
+                _live_cache_nbytes(cache)
+                + _live_cache_nbytes(mtp_history_cache_ref)
+            )
+            kept_boundary_logits = _valid_boundary_logits(lease_boundaries)
+            base_aux_nbytes = (
+                _tree_nbytes(logits)
+                + _tree_nbytes(hidden)
+                + _tree_nbytes(kept_mtp_history)
+            )
+            boundary_logits_nbytes = (
+                _tree_nbytes(kept_boundary_logits[1])
+                if kept_boundary_logits is not None
+                else 0
+            )
+            boundaries_nbytes = sum(
+                _snapshot_nbytes(r[1]) + _tree_nbytes(r[2])
+                for r in lease_boundaries
+            )
+            if reason == "one_copy_lease" and len(lease_boundaries) > 1:
+                lease_budget = min(
+                    int(self.per_session_max_bytes),
+                    int(self.effective_max_bytes()),
+                )
+                if (
+                    pinned_nbytes
+                    + base_aux_nbytes
+                    + boundary_logits_nbytes
+                    + boundaries_nbytes
+                    > lease_budget
+                ):
+                    while (
+                        len(lease_boundaries) > 1
+                        and pinned_nbytes
+                        + base_aux_nbytes
+                        + boundary_logits_nbytes
+                        + boundaries_nbytes
+                        > lease_budget
+                    ):
+                        dropped = lease_boundaries.pop(0)
+                        boundaries_nbytes -= _snapshot_nbytes(
+                            dropped[1]
+                        ) + _tree_nbytes(dropped[2])
+                    kept_boundary_logits = _valid_boundary_logits(lease_boundaries)
+                    boundary_logits_nbytes = (
+                        _tree_nbytes(kept_boundary_logits[1])
+                        if kept_boundary_logits is not None
+                        else 0
+                    )
             if lease_kv_offset is not None:
                 recorded_kv_offset: int | None = int(lease_kv_offset)
                 recorded_kv_is_tensor = False
@@ -2053,23 +2176,11 @@ class SessionBank:
                 live_ref_only=True,
                 nbytes=0,
                 oversized_nbytes=max(0, int(nbytes)),
-                lease_pinned_nbytes=(
-                    _live_cache_nbytes(cache)
-                    + _live_cache_nbytes(mtp_history_cache_ref)
-                ),
+                lease_pinned_nbytes=pinned_nbytes,
                 lease_aux_nbytes=(
-                    _tree_nbytes(logits)
-                    + _tree_nbytes(hidden)
-                    + _tree_nbytes(kept_mtp_history)
-                    + (
-                        _tree_nbytes(kept_boundary_logits[1])
-                        if kept_boundary_logits is not None
-                        else 0
-                    )
-                    + sum(
-                        _snapshot_nbytes(r[1]) + _tree_nbytes(r[2])
-                        for r in normalized_boundaries
-                    )
+                    base_aux_nbytes
+                    + boundary_logits_nbytes
+                    + max(0, int(boundaries_nbytes))
                 ),
                 boundary_logits=kept_boundary_logits,
                 session_id=session_id,
@@ -2093,7 +2204,7 @@ class SessionBank:
                 has_recurrent=cache_has_recurrent,
                 restore_floor_tokens=cache_restore_floor,
                 window_nbytes=cache_window_nbytes,
-                gdn_boundaries=list(normalized_boundaries),
+                gdn_boundaries=list(lease_boundaries),
                 lease_kv_offset=recorded_kv_offset,
                 lease_mtp_offset=recorded_mtp_offset,
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
@@ -4673,7 +4784,7 @@ class SessionBank:
             cache=cache,
             logits=_clone_tree(entry.logits),
             hidden=_clone_tree(entry.hidden),
-            restored_nbytes=entry.nbytes,
+            restored_nbytes=int(entry.held_nbytes or entry.nbytes),
             restore_mode="ssd_clone",
             mtp_history_snapshot=_clone_tree(entry.mtp_history_snapshot),
             mtp_history_cache=mtp_history_cache,
@@ -4701,9 +4812,31 @@ class SessionBank:
 
     def _session_nbytes(self, session_id: str | None) -> int:
         return sum(
-            entry.nbytes
+            int(entry.held_nbytes)
             for entry in self._entries.values()
             if entry.session_id == session_id
+        )
+
+    def _session_over_budget(self, session_id: str | None) -> bool:
+        """Whether ``session_id`` exceeds ``per_session_max_bytes``.
+
+        A single live-reference lease is exempt from the per-session snapshot
+        cap (it exists precisely for a single conversation larger than that cap
+        and is governed by ``effective_max_bytes()`` and
+        ``_release_stale_session_leases``). Multiple entries under one session
+        (including anonymous ``session_id=None`` leases) are summed by
+        ``held_nbytes`` so repeated leases cannot accumulate past the cap.
+        """
+        entries = [
+            entry
+            for entry in self._entries.values()
+            if entry.session_id == session_id
+        ]
+        if len(entries) == 1 and entries[0].live_ref_only:
+            return False
+        return (
+            sum(int(entry.held_nbytes) for entry in entries)
+            > self.per_session_max_bytes
         )
 
     def _release_shared_leases(
@@ -4855,11 +4988,17 @@ class SessionBank:
                 )
             )
             if is_routine_handoff:
-                self._retire_superseded_lease(entry)
+                keep_logits = (
+                    newest.boundary_logits is not None
+                    and newest.boundary_logits[1] is entry.logits
+                )
+                self._retire_superseded_lease(entry, keep_logits=keep_logits)
             else:
                 self._evict_entry(entry, reason="superseded_session_lease")
 
-    def _retire_superseded_lease(self, entry: SessionBankEntry) -> None:
+    def _retire_superseded_lease(
+        self, entry: SessionBankEntry, *, keep_logits: bool = False
+    ) -> None:
         """Retire a superseded same-session lease without logging a false eviction."""
         entry.eviction_reason = "superseded_session_lease"
         self._sync_entry_hits(entry)
@@ -4868,7 +5007,10 @@ class SessionBank:
                 if value is entry:
                     self._entries.pop(key, None)
                     break
-        entry.release_live_refs()
+        if not self._persistence_pending_for(entry):
+            entry.release_evicted_payload(keep_logits=keep_logits)
+        else:
+            entry.release_live_refs()
         self.lease_handoffs += 1
 
     def _supersede_contained_prefixes(self, tokens: tuple[int, ...]) -> None:
@@ -5039,7 +5181,7 @@ class SessionBank:
             session_over_budget = {
                 entry.session_id
                 for entry in self._entries.values()
-                if self._session_nbytes(entry.session_id) > self.per_session_max_bytes
+                if self._session_over_budget(entry.session_id)
             }
             reason: str | None = None
             over_budget_only = False
@@ -5868,7 +6010,7 @@ class SessionBank:
             # (a resident main session's persist must survive another
             # session's commit).
             token_ids = entry.token_ids
-            nbytes = int(entry.nbytes)
+            nbytes = int(entry.held_nbytes or entry.oversized_nbytes or entry.nbytes)
             job.pinned_bytes = lambda: (
                 0 if self._entries.get(token_ids) is entry_ref() else nbytes
             )
@@ -5993,7 +6135,11 @@ class SessionBank:
             {
                 "session_id": row["entry"].session_id,
                 "prefix_len": int(row["entry"].prefix_len),
-                "nbytes": int(row["entry"].nbytes),
+                "nbytes": int(
+                    row["entry"].held_nbytes
+                    or row["entry"].oversized_nbytes
+                    or row["entry"].nbytes
+                ),
                 "keys": sorted(row["keys"]),
                 "last_access_s": float(row["entry"].last_access_s),
             }
@@ -6031,7 +6177,11 @@ class SessionBank:
             if target is not None and planned >= target:
                 break
             chosen.append(row)
-            planned += int(row["entry"].nbytes)
+            planned += int(
+                row["entry"].held_nbytes
+                or row["entry"].oversized_nbytes
+                or row["entry"].nbytes
+            )
         failure: QueuedPersistenceCancelError | None = None
         try:
             cancelled, keys = self._cancel_queued_persistence(
@@ -6044,7 +6194,18 @@ class SessionBank:
         # or a bank with no canceller, keeps it held and counted.
         still_held = {id(row["entry"]) for row in self._queued_holders()}
         let_go = [row for row in chosen if id(row["entry"]) not in still_held]
-        freed = int(sum(int(row["entry"].nbytes) for row in let_go))
+        freed = int(
+            sum(
+                int(
+                    row["entry"].held_nbytes
+                    or row["entry"].oversized_nbytes
+                    or row["entry"].nbytes
+                )
+                for row in let_go
+            )
+        )
+        for row in let_go:
+            row["entry"].release_evicted_payload()
         if chosen:
             self.eviction_log.append(
                 {
@@ -6096,6 +6257,7 @@ class SessionBank:
         reason: str = "idle_session_release",
         protect_keys: Any = (),
         write_out_before_release: bool = False,
+        write_out_max_s: float | None = None,
     ) -> dict[str, Any]:
         """Release whole sessions' RAM state until ``target_bytes`` is freed.
 
@@ -6220,23 +6382,27 @@ class SessionBank:
             try:
                 written_out = 0
                 if write_out_before_release:
-                    # While this release holds the session: no request of it
-                    # can start and extend the entry being written.
-                    unwritten = [
-                        entry
-                        for entry in list(members) + held_by_queue
-                        if self._awaits_queued_write(entry)
-                    ]
-                    if unwritten and write_out_deadline is None:
-                        write_out_deadline = time.monotonic() + RELEASE_WRITE_OUT_MAX_S
-                    for entry in unwritten:
-                        started = time.perf_counter()
-                        if self._write_out_before_release(
-                            entry, give_up_at_s=float(write_out_deadline), reason=reason
-                        ):
-                            durable[id(entry)] = True
-                            written_out += 1
-                        write_out_s += time.perf_counter() - started
+                    max_write_out_s = _release_write_out_max_s(write_out_max_s)
+                    if max_write_out_s != 0.0:
+                        # While this release holds the session: no request of it
+                        # can start and extend the entry being written.
+                        unwritten = [
+                            entry
+                            for entry in list(members) + held_by_queue
+                            if self._awaits_queued_write(entry)
+                        ]
+                        if unwritten and write_out_deadline is None:
+                            write_out_deadline = time.monotonic() + max_write_out_s
+                        for entry in unwritten:
+                            started = time.perf_counter()
+                            if self._write_out_before_release(
+                                entry,
+                                give_up_at_s=float(write_out_deadline),
+                                reason=reason,
+                            ):
+                                durable[id(entry)] = True
+                                written_out += 1
+                            write_out_s += time.perf_counter() - started
                 row = {
                     "session_id": session_id,
                     "entries": 0,
@@ -6257,8 +6423,11 @@ class SessionBank:
                     # Out of RAM already; cancelling its queued jobs (below,
                     # with the released entries') is what frees its arrays.
                     released_ids.add(id(entry))
-                    row["queued_persistence_bytes"] += int(entry.nbytes)
-                    released_bytes += int(entry.nbytes)
+                    queued_nbytes = int(
+                        entry.held_nbytes or entry.oversized_nbytes or entry.nbytes
+                    )
+                    row["queued_persistence_bytes"] += queued_nbytes
+                    released_bytes += queued_nbytes
                 for entry in members:
                     if self._entries.get(entry.token_ids) is not entry:
                         continue
@@ -6291,10 +6460,22 @@ class SessionBank:
         # What a queued job still holds is not given back, whatever the
         # release chose: a failed cancel, or a bank with no canceller.
         still_held = {
-            id(row["entry"]): int(row["entry"].nbytes)
+            id(row["entry"]): int(
+                row["entry"].held_nbytes
+                or row["entry"].oversized_nbytes
+                or row["entry"].nbytes
+            )
             for row in self._queued_holders()
             if id(row["entry"]) in released_ids
         }
+        for group_entries in released_groups.values():
+            for released_entry in group_entries:
+                if id(released_entry) not in still_held:
+                    released_entry.release_evicted_payload()
+        for group_queued in queued.values():
+            for queued_entry in group_queued:
+                if id(queued_entry) in released_ids and id(queued_entry) not in still_held:
+                    queued_entry.release_evicted_payload()
         redispatched = 0
         if cancelled_keys and self.cold_enqueue_dispatch is not None:
             # A kept entry whose own job was coalesced away by the released
@@ -6543,6 +6724,8 @@ class SessionBank:
                 # The entry is out of RAM either way; its job is not.
                 persistence_cancelled = exc.cancelled
                 cancel_error = exc
+        if cancel_error is None and not self._persistence_pending_for(entry):
+            entry.release_evicted_payload()
         record = {
             "reason": reason,
             "session_id": entry.session_id,

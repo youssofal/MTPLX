@@ -432,7 +432,7 @@ class TestTheSideRequest:
         assert receipt["sessions"][0]["dropped_entries"] == 0
         assert lane.pending == {}
 
-    def test_the_prefill_shed_writes_out_idle_and_own_conversations(
+    def test_the_prefill_shed_skips_blocking_write_out_under_urgent_pressure(
         self, cold, monkeypatch
     ):
         lane = _Lane()
@@ -469,22 +469,26 @@ class TestTheSideRequest:
                 vision_splice=None,
                 restore_identity=None,
                 reason=reason,
+                write_out_before_release=srv._should_write_out_before_release(
+                    state, urgent=True
+                ),
             )
 
         guard = srv._PrefillSystemGuard(state, own_session_shed=own_session_shed)
         try:
             assert guard() is False
-            # The death signature: the shed runs, the Mac still reads starved.
+            # The death signature: the shed runs immediately without blocking on
+            # synchronous SSD write-out while macOS is starving.
             assert guard() is True
         finally:
             incoming.end_generation()
         assert guard.tripped["reason"] == "death_signature"
         shed = guard.shed
         assert shed["released_sessions"] == ["other"]
-        assert shed["written_out_entries"] == 1
-        assert shed["own_session_written_out_entries"] == 1
-        assert cold.is_published(other)
-        assert cold.is_published(own)
+        assert shed["written_out_entries"] == 0
+        assert shed["own_session_written_out_entries"] == 0
+        assert not cold.is_published(other)
+        assert not cold.is_published(own)
         assert not bank.has_session_entries("other")
         assert not bank.has_session_entries("conv")
         assert lane.pending == {}

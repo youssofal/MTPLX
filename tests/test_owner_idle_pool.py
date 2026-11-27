@@ -158,7 +158,10 @@ def test_the_server_wires_the_return_and_clears_only_a_held_pool(monkeypatch):
     assert cleared == [3 * 1024**3]
 
 
-@pytest.mark.parametrize("ram_gib, pool_gib", [(16, 2), (48, 4), (96, 6), (128, 8)])
-def test_the_pool_bound_is_back_at_its_full_size(monkeypatch, ram_gib, pool_gib):
+@pytest.mark.parametrize(
+    "ram_gib, pool_mib",
+    [(16, 128), (24, 256), (32, 512), (36, 512), (48, 4096), (96, 6144), (128, 8192)],
+)
+def test_the_pool_bound_is_back_at_its_full_size(monkeypatch, ram_gib, pool_mib):
     monkeypatch.setattr(openai, "_total_ram_bytes", lambda: ram_gib * 1024**3)
-    assert openai._default_mlx_cache_limit_bytes() == pool_gib * 1024**3
+    assert openai._default_mlx_cache_limit_bytes() == pool_mib * 1024**2

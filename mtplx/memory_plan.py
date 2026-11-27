@@ -297,6 +297,80 @@ def detect_total_ram_bytes() -> int | None:
     return None
 
 
+# Minimum OS margin kept outside the engine when a user explicitly raises
+# macOS's ``iogpu.wired_limit_mb`` above the default 75% rule. Scales to
+# RAM/8 floored at 4 GiB and capped at 16 GiB (4 GiB on 24-32 GB -> 20/28 GiB
+# max engine envelope when wired_limit_mb is raised; 16 GiB on 128 GB+).
+WIRED_LIMIT_OS_MARGIN_MIN_BYTES = 4 * GIB
+WIRED_LIMIT_OS_MARGIN_MAX_BYTES = 16 * GIB
+
+
+def effective_attention_kv_copy_bytes_per_token(
+    raw_bytes_per_token: int, *, zero_copy_attention: bool = False
+) -> int:
+    """Per-token K/V copy overhead for attention, zeroed when an in-place kernel serves."""
+    if zero_copy_attention:
+        return 0
+    return max(0, int(raw_bytes_per_token or 0))
+
+
+def detect_iogpu_wired_limit_bytes() -> int | None:
+    """User-configured ``iogpu.wired_limit_mb`` on macOS in bytes, or None when 0/unset.
+
+    Uses ctypes ``sysctlbyname`` so sanitized daemon PATHs never break detection.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        size = ctypes.c_size_t(0)
+        rc = libc.sysctlbyname(
+            b"iogpu.wired_limit_mb", None, ctypes.byref(size), None, 0
+        )
+        if rc != 0 or size.value not in (4, 8):
+            return None
+        value = ctypes.c_uint64(0) if size.value == 8 else ctypes.c_uint32(0)
+        out_size = ctypes.c_size_t(ctypes.sizeof(value))
+        rc = libc.sysctlbyname(
+            b"iogpu.wired_limit_mb",
+            ctypes.byref(value),
+            ctypes.byref(out_size),
+            None,
+            0,
+        )
+        if rc == 0 and int(value.value) > 0:
+            return int(value.value) * 1024 * 1024
+    except Exception:
+        pass
+    return None
+
+
+def wired_limit_os_margin_bytes(total_ram_bytes: int) -> int:
+    """Safe OS margin retained outside the engine when honoring ``iogpu.wired_limit_mb``."""
+    return int(
+        min(
+            WIRED_LIMIT_OS_MARGIN_MAX_BYTES,
+            max(WIRED_LIMIT_OS_MARGIN_MIN_BYTES, int(total_ram_bytes) // 8),
+        )
+    )
+
+
+def _resolve_wired_limit_bytes(
+    total_ram_bytes: int, wired_limit_bytes: int | None
+) -> int | None:
+    """Resolve user-raised ``iogpu.wired_limit_mb`` without leaking host sysctl into simulated tiers."""
+    if wired_limit_bytes is not None:
+        val = int(wired_limit_bytes)
+        return val if val > 0 else None
+    host_ram = detect_total_ram_bytes()
+    if host_ram is not None and int(total_ram_bytes) == int(host_ram):
+        return detect_iogpu_wired_limit_bytes()
+    return None
+
+
 def _ram_share_bytes(total_ram_bytes: int) -> int:
     """The 75% rule: min(ram, max(8 GiB, 75% of ram), 192 GiB)."""
     total = int(total_ram_bytes)
@@ -307,28 +381,50 @@ def _ram_share_bytes(total_ram_bytes: int) -> int:
     )
 
 
-def usable_engine_bytes(total_ram_bytes: int) -> int:
-    """The engine's default allocator envelope for a machine of this size."""
+def usable_engine_bytes(
+    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+) -> int:
+    """The engine's default allocator envelope for a machine of this size.
+
+    On Macs under 128 GiB, when macOS reports a user-raised
+    ``iogpu.wired_limit_mb`` above the 75% default (for example 28 GiB on a
+    32 GiB Mac), honor it up to ``total - wired_limit_os_margin_bytes(total)``
+    so the engine is not hard-capped at 75% while still keeping a safe OS margin.
+    Macs from 128 GiB up keep the G5 desktop headroom rule by default.
+    """
     total = int(total_ram_bytes)
     usable = _ram_share_bytes(total)
     if total >= DESKTOP_HEADROOM_MIN_RAM_BYTES:
-        usable = min(usable, total - DESKTOP_HEADROOM_BYTES)
+        return min(usable, total - DESKTOP_HEADROOM_BYTES)
+    wired = _resolve_wired_limit_bytes(total, wired_limit_bytes)
+    if wired is not None and wired > usable:
+        safe_cap = min(
+            max(0, total - wired_limit_os_margin_bytes(total)),
+            ENGINE_RAM_CAP_BYTES,
+        )
+        usable = max(usable, min(wired, safe_cap))
     return usable
 
 
-def max_engine_bytes(total_ram_bytes: int) -> int:
+def max_engine_bytes(
+    total_ram_bytes: int, *, wired_limit_bytes: int | None = None
+) -> int:
     """``--memory-limit max``: everything outside macOS's own reserve, and
-    never less than the default.
+    never less than the default (including any user-raised ``iogpu.wired_limit_mb``).
 
     For a headless server with no desktop to leave room for (issue #548):
     112 GiB on a 128 GB Mac, 56 GiB on 64 GB. On Macs of 32 GB and under the
     default (75% of RAM, at least 8 GiB) already reaches past the reserve
     (8 GiB there), so ``max`` is the default: 8, 12, 18 and 24 GiB on 8, 16,
-    24 and 32 GB. The guard's whole-Mac floors still apply; only the
-    engine's own budget grows.
+    24 and 32 GB (or up to ``total - wired_limit_os_margin_bytes(total)`` when
+    the user raised ``iogpu.wired_limit_mb``). The guard's whole-Mac floors
+    still apply; only the engine's own budget grows.
     """
     total = int(total_ram_bytes)
-    return max(usable_engine_bytes(total), total - system_reserve_bytes(total))
+    return max(
+        usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes),
+        total - system_reserve_bytes(total),
+    )
 
 
 def system_reserve_bytes(total_ram_bytes: int) -> int:
@@ -347,20 +443,24 @@ def system_reserve_bytes(total_ram_bytes: int) -> int:
 
 
 def engine_envelope_bytes(
-    total_ram_bytes: int, *, resident_floor_bytes: int | None = None
+    total_ram_bytes: int,
+    *,
+    resident_floor_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
 ) -> int:
     """The allocator envelope for this machine AND this model.
 
-    The 75% rule for every model whose weights sit under it. A family that
-    declares a resident floor above that rule (Flash-Next on a 96 GB Mac:
-    77.3 GiB of weights + margin against a 72 GiB envelope) is admitted by
-    the Metal caps on the ground that floor + system reserve fits the
-    machine. The same ground defines its envelope: everything outside the
+    The 75% rule for every model whose weights sit under it (lifted up to a
+    user-raised ``iogpu.wired_limit_mb`` with a safe OS margin on < 128 GiB
+    Macs). A family that declares a resident floor above that rule (Flash-Next
+    on a 96 GB Mac: 77.3 GiB of weights + margin against a 72 GiB envelope) is
+    admitted by the Metal caps on the ground that floor + system reserve fits
+    the machine. The same ground defines its envelope: everything outside the
     system reserve. Before this rule the caps raised the limit to the bare
-    floor (80.3 GiB) while the planner kept budgeting 72 GiB, so the
-    catalog offered the pack, the planner printed MODEL DOES NOT FIT, and
-    the fixed-M4 gate (0.97 of a limit that equals the weights) skipped the
-    compiled verifier on nearly every request.
+    floor (80.3 GiB) while the planner kept budgeting 72 GiB, so the catalog
+    offered the pack, the planner printed MODEL DOES NOT FIT, and the fixed-M4
+    gate (0.97 of a limit that equals the weights) skipped the compiled verifier
+    on nearly every request.
 
     Never below the floor; seats whose 75% envelope already covers the
     floor (128 GB and up for Flash-Next) are unchanged.
@@ -373,7 +473,7 @@ def engine_envelope_bytes(
     floor into 112 GiB).
     """
     total = int(total_ram_bytes)
-    base = usable_engine_bytes(total)
+    base = usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
     floor = max(0, int(resident_floor_bytes or 0))
     if floor <= base:
         return base
@@ -563,6 +663,7 @@ def plan_memory(
     tight_window_tokens: int | None = None,
     turn_reserve_bytes: int = 0,
     tight_turn_reserve_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
 ) -> MemoryPlan:
     """Solve the machine's memory geometry.
 
@@ -629,6 +730,15 @@ def plan_memory(
     else:
         planning_ram = total_ram
         budget = None
+    effective_wired = (
+        0
+        if (
+            wired_limit_bytes is None
+            and budget is not None
+            and planning_ram < total_ram
+        )
+        else wired_limit_bytes
+    )
     usable_source = "formula"
     if usable_bytes_override is not None and int(usable_bytes_override) > 0:
         # The override is the Metal limit the server actually configured,
@@ -641,7 +751,9 @@ def plan_memory(
         # refused as "does not fit".
         override = int(usable_bytes_override)
         envelope = engine_envelope_bytes(
-            planning_ram, resident_floor_bytes=resident_floor_bytes
+            planning_ram,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=effective_wired,
         )
         if usable_bytes_explicit and planning_ram >= total_ram:
             usable = min(override, total_ram)
@@ -651,10 +763,18 @@ def plan_memory(
             usable_source = "metal_limit"
     else:
         usable = engine_envelope_bytes(
-            planning_ram, resident_floor_bytes=resident_floor_bytes
+            planning_ram,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=effective_wired,
         )
-    if usable_source == "formula" and usable > usable_engine_bytes(planning_ram):
-        usable_source = "resident_floor"
+    if usable_source == "formula":
+        base_usable = usable_engine_bytes(
+            planning_ram, wired_limit_bytes=effective_wired
+        )
+        if usable > base_usable:
+            usable_source = "resident_floor"
+        elif usable > _ram_share_bytes(planning_ram):
+            usable_source = "wired_limit"
 
     weights = int(model_weights_bytes)
     notes: list[str] = []
@@ -952,6 +1072,11 @@ def describe_plan(plan: MemoryPlan) -> str:
         f"{ram:.0f}G Mac{budget}: engine budget "
         f"{plan.usable_bytes / GIB:.1f}G"
         + (" (Metal limit)" if plan.usable_source == "metal_limit" else "")
+        + (
+            " (iogpu.wired_limit_mb)"
+            if plan.usable_source == "wired_limit"
+            else ""
+        )
         + (
             " (RAM minus the system reserve: the weights sit above the 75% rule)"
             if plan.usable_source == "resident_floor"
