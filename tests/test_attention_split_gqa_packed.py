@@ -828,6 +828,89 @@ def test_linked_siblings_with_mismatched_offsets_reject_shared_mask(monkeypatch)
         mx.eval(compiled_shared_offset(mx.array([16], dtype=mx.int32)))
     assert compiled_sibling_ok == [True]
 
+    # Real multi-layer CompiledVerifyBank / promote_kv_cache_offsets layout:
+    # sibling caches linked outside the trace with identical concrete offsets
+    # receive DISTINCT per-layer tracer offset leaves inside mx.compile +
+    # compiled_step_body() and MUST still pass provenance (otherwise 15/16
+    # full-attention layers silently bail out of packed-GQA verify!).
+    from mtplx.compile_state import compiled_step_body
+
+    s_layer0 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.array([16], dtype=mx.int32),
+    )
+    s_layer1 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.array([16], dtype=mx.int32),
+    )
+    attention_split.link_cache_mask_group([s_layer0, s_layer1])
+    compiled_distinct_leaf_ok: list[tuple[bool, bool]] = []
+
+    @mx.compile
+    def compiled_distinct_per_layer_offsets(off0, off1):
+        s_layer0.cache[2] = off0
+        s_layer1.cache[2] = off1
+        with compiled_step_body():
+            mk = s_layer0.make_mask(q_len)
+            ok0 = attention_split.is_proven_tail_causal_mask(
+                mk, q_len=q_len, capacity=capacity, cache=s_layer0
+            )
+            ok1 = attention_split.is_proven_tail_causal_mask(
+                mk, q_len=q_len, capacity=capacity, cache=s_layer1
+            )
+            compiled_distinct_leaf_ok.append((ok0, ok1))
+        return mk
+
+    with mx.stream(mx.cpu):
+        mx.eval(
+            compiled_distinct_per_layer_offsets(
+                mx.array([16], dtype=mx.int32),
+                mx.array([16], dtype=mx.int32),
+            )
+        )
+    assert compiled_distinct_leaf_ok == [(True, True)]
+
+    # Distinct tracer leaves on siblings linked with MISMATCHED concrete offsets
+    # (16 vs 32) MUST STILL fail provenance inside mx.compile + compiled_step_body().
+    bad_0 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.array([16], dtype=mx.int32),
+    )
+    bad_1 = TensorOffsetKVCache(
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.zeros((1, 1, capacity, 4), dtype=mx.float32),
+        mx.array([32], dtype=mx.int32),
+    )
+    attention_split.link_cache_mask_group([bad_0, bad_1])
+    compiled_mismatched_ok: list[tuple[bool, bool]] = []
+
+    @mx.compile
+    def compiled_mismatched_per_layer_offsets(off0, off1):
+        bad_0.cache[2] = off0
+        bad_1.cache[2] = off1
+        with compiled_step_body():
+            mk = bad_0.make_mask(q_len)
+            ok0 = attention_split.is_proven_tail_causal_mask(
+                mk, q_len=q_len, capacity=capacity, cache=bad_0
+            )
+            ok1 = attention_split.is_proven_tail_causal_mask(
+                mk, q_len=q_len, capacity=capacity, cache=bad_1
+            )
+            compiled_mismatched_ok.append((ok0, ok1))
+        return mk
+
+    with mx.stream(mx.cpu):
+        mx.eval(
+            compiled_mismatched_per_layer_offsets(
+                mx.array([16], dtype=mx.int32),
+                mx.array([32], dtype=mx.int32),
+            )
+        )
+    assert compiled_mismatched_ok == [(True, False)]
+
 
 def test_proven_tail_causal_mask_fails_closed_when_export_to_dot_fails(monkeypatch) -> None:
     """If mx.export_to_dot fails or returns None at registration time,

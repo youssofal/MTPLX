@@ -311,6 +311,45 @@ def test_pull_model_offline_rejects_mismatched_commit_pin_and_non_main_snapshot(
         hf_loader.pull_model(repo2, cache_dir=mtplx_cache)
     assert len(download_attempts) == 1
 
+    # 4) Copied/external-SSD HF snapshot with NO refs/ metadata at all and one
+    #    unambiguous snapshot directory MUST be reusable offline when revision=None.
+    repo3 = "someone/copied-snapshot"
+    copied_snap = _write_hf_snapshot(hub, repo3, sha="d" * 40, write_ref=False)
+    download_attempts.clear()
+    reused_copied = hf_loader.pull_model(repo3, cache_dir=mtplx_cache)
+    assert reused_copied["reused_existing"] is True
+    assert Path(reused_copied["path"]).resolve() == copied_snap.resolve()
+    assert download_attempts == []
+
+
+def test_file_sha256_memoizes_by_stat_and_invalidates_on_change(tmp_path, monkeypatch):
+    """Repeated SHA-256 verification of an unchanged file during a pull must
+    read the file once instead of re-hashing multi-GB shards up to 5x."""
+    target = tmp_path / "shard.safetensors"
+    target.write_bytes(b"initial-weights-payload")
+
+    open_calls = 0
+    orig_open = Path.open
+
+    def counting_open(self, mode="r", *args, **kwargs):
+        nonlocal open_calls
+        if self == target and "r" in str(mode):
+            open_calls += 1
+        return orig_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    d1 = hf_loader._file_sha256(target)
+    d2 = hf_loader._file_sha256(target)
+    d3 = hf_loader._file_sha256(target)
+    assert d1 is not None and d1 == d2 == d3
+    assert open_calls == 1
+
+    # Mutating size/content invalidates the stat-keyed memo entry immediately.
+    target.write_bytes(b"updated-weights-payload-different-size")
+    d4 = hf_loader._file_sha256(target)
+    assert d4 is not None and d4 != d1
+    assert open_calls == 2
+
 
 def test_pull_model_online_branch_prefers_resolved_sha(tmp_path, monkeypatch):
     import sys

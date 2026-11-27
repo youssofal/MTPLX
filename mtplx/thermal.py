@@ -2067,7 +2067,9 @@ def is_desktop_mac() -> bool:
 
 
 # Bounded settle/poll window for manual intermediate RPM verification.
-FAN_RPM_VERIFY_TIMEOUT_S = 0.6
+# Fast SMC readback returns immediately on the first poll (0 ms); a 1.5 s
+# budget avoids false-negative rollbacks to Auto on slower SMC readback.
+FAN_RPM_VERIFY_TIMEOUT_S = 1.5
 FAN_RPM_VERIFY_POLL_INTERVAL_S = 0.15
 
 

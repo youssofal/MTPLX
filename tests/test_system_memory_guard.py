@@ -270,8 +270,8 @@ class TestWiredFloorsAndDeathSignature:
         _shed48, abort48 = sm.system_memory_floors(48 * GIB, wired_bytes=21 * GIB)
         assert abort48 == 21 * GIB // 16
         # Below 48 GiB (including 16 GB): smooth curve still accounts for wired bytes
-        # (512 MiB + wired // 48 at <= 16 GiB, never dropping wired to zero).
-        expected_16 = 512 * MIB + 10 * GIB // 48
+        # (512 MiB + wired // 64 at <= 16 GiB, never dropping wired to zero).
+        expected_16 = 512 * MIB + 10 * GIB // 64
         assert sm.system_memory_floors(16 * GIB, wired_bytes=10 * GIB) == (
             2 * expected_16,
             expected_16,
@@ -798,16 +798,16 @@ class TestSmallMacGuardFloors:
             prev_wired = abort_w
             wired_aborts[ram] = abort_w
 
-        # No 2.5x step cliff at 48 GiB: 36 -> 48 GiB rises smoothly (~1.55x for 1.33x RAM),
-        # and 47.99 GiB joins 48 GiB continuously.
-        assert wired_aborts[48] / wired_aborts[36] < 1.65
+        # No 2.5x step cliff at 48 GiB: 36 -> 48 GiB rises smoothly (~1.84x for 1.33x RAM),
+        # and 47.99 GiB joins 48 GiB continuously while restoring 24–36 GiB headroom.
+        assert wired_aborts[48] / wired_aborts[36] < 1.9
         near_48 = sm.system_memory_floors(48 * GIB - 64 * MIB, wired_bytes=36 * GIB)[1]
         exact_48 = sm.system_memory_floors(48 * GIB, wired_bytes=36 * GIB)[1]
         assert abs(exact_48 - near_48) < 16 * MIB
 
         # Sub-48 GiB Macs still save meaningful headroom compared to raw wired // 16.
-        assert wired_aborts[24] < (18 * GIB) // 16
-        assert wired_aborts[32] < (24 * GIB) // 16
+        assert wired_aborts[24] < 900 * MIB
+        assert wired_aborts[32] < 1100 * MIB
         assert wired_aborts[36] < (27 * GIB) // 16
 
     def test_macs_48gb_and_above_keep_wired_divisor_and_1gib_min(self, monkeypatch):

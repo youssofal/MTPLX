@@ -75,7 +75,7 @@ _ABORT_FLOOR_WIRED_DIVISOR = 16
 _SMALL_MAC_RAM_FLOOR_BYTES = 16 * GIB
 _SMALL_MAC_RAM_CUTOFF_BYTES = 48 * GIB
 _SMALL_MAC_ABORT_FLOOR_MIN_BYTES = 512 * MIB
-_SMALL_MAC_WIRED_DIVISOR = 48
+_SMALL_MAC_WIRED_DIVISOR = 64
 _SHED_FLOOR_MULTIPLE = 2
 
 # The death signature from the machine's own crash receipts (2026-09-03 and
@@ -448,8 +448,9 @@ def system_memory_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple
     """(shed_floor_bytes, abort_floor_bytes) for a machine of this size and wiring.
 
     Macs at or above 48 GiB use ``max(1 GiB, 2.5% RAM, wired // 16)``. Smaller
-    Macs ease smoothly from ``512 MiB + wired // 48`` (at <= 16 GiB) up to the
-    48 GiB curve without any step cliff, keeping wired growth strictly reflected
+    Macs ease smoothly (quadratic ease-in) from ``512 MiB + wired // 64`` (at
+    <= 16 GiB) up to the 48 GiB curve without any step cliff, preserving
+    headroom on 24–36 GiB Macs while keeping wired growth strictly reflected
     on every 8–36 GiB tier.
     """
 
@@ -471,7 +472,7 @@ def system_memory_floors(total_bytes: int, wired_bytes: int | None = 0) -> tuple
             else:
                 span = _SMALL_MAC_RAM_CUTOFF_BYTES - _SMALL_MAC_RAM_FLOOR_BYTES
                 offset = total - _SMALL_MAC_RAM_FLOOR_BYTES
-                abort = small_abort + (large_abort - small_abort) * offset // span
+                abort = small_abort + (large_abort - small_abort) * (offset * offset) // (span * span)
     shed = _parse_bytes(os.environ.get("MTPLX_SYSTEM_MEMORY_SHED_FLOOR_BYTES", ""))
     if shed is None or shed <= 0:
         shed = abort * _SHED_FLOOR_MULTIPLE

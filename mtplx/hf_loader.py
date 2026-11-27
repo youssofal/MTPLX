@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1340,18 +1341,62 @@ def _repo_files_from_snapshot(
     ]
 
 
+# Stat-keyed digest memoization: avoids re-hashing 70+ GB of unchanged shards
+# up to 5x across disk-headroom prediction, superseded-transfer pruning, and
+# download skip checks during a single pull. Any change to size, mtime_ns, or
+# inode invalidates the entry immediately.
+_DIGEST_CACHE_LOCK = threading.Lock()
+_DIGEST_CACHE_MAX = 512
+_DIGEST_CACHE: dict[tuple[str, str, int, int, int], str] = {}
+
+
+def _stat_digest_key(kind: str, path: Path) -> tuple[str, str, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (kind, os.fspath(path), int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+
+
+def _digest_cache_get(key: tuple[str, str, int, int, int] | None) -> str | None:
+    if key is None:
+        return None
+    with _DIGEST_CACHE_LOCK:
+        return _DIGEST_CACHE.get(key)
+
+
+def _digest_cache_put(key: tuple[str, str, int, int, int] | None, value: str) -> None:
+    if key is None:
+        return
+    with _DIGEST_CACHE_LOCK:
+        _DIGEST_CACHE[key] = value
+        if len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+            oldest = next(iter(_DIGEST_CACHE))
+            _DIGEST_CACHE.pop(oldest, None)
+
+
 def _file_sha256(path: Path) -> str | None:
+    key = _stat_digest_key("sha256", path)
+    cached = _digest_cache_get(key)
+    if cached is not None:
+        return cached
     try:
         digest = hashlib.sha256()
         with path.open("rb") as handle:
             for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
                 digest.update(block)
-        return digest.hexdigest().lower()
+        hex_digest = digest.hexdigest().lower()
     except OSError:
         return None
+    _digest_cache_put(key, hex_digest)
+    return hex_digest
 
 
 def _file_git_blob_sha1(path: Path) -> str | None:
+    key = _stat_digest_key("git_sha1", path)
+    cached = _digest_cache_get(key)
+    if cached is not None:
+        return cached
     try:
         size = path.stat().st_size
         digest = hashlib.sha1()
@@ -1359,9 +1404,11 @@ def _file_git_blob_sha1(path: Path) -> str | None:
         with path.open("rb") as handle:
             for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
                 digest.update(block)
-        return digest.hexdigest().lower()
+        hex_digest = digest.hexdigest().lower()
     except OSError:
         return None
+    _digest_cache_put(key, hex_digest)
+    return hex_digest
 
 
 def _recorded_marker_file_identities(
@@ -2582,7 +2629,28 @@ def pull_model(
                 return True
             return False
         if path.parent.name == "snapshots":
-            return _hf_snapshot_matches_ref(path, "main")
+            if _hf_snapshot_matches_ref(path, "main"):
+                return True
+            # If any ref file exists (e.g. refs/main pointing elsewhere or only
+            # a non-main branch ref like refs/v2), never substitute it for main.
+            refs_dir = path.parent.parent / "refs"
+            if refs_dir.is_dir():
+                try:
+                    has_any_ref = any(p.is_file() for p in refs_dir.rglob("*"))
+                except OSError:
+                    has_any_ref = True
+                if has_any_ref:
+                    return False
+            # Copied or external-SSD HF cache with no refs/ metadata at all:
+            # allow offline reuse when there is a single unambiguous snapshot
+            # and no conflicting non-main revision recorded in .mtplx-source.json.
+            try:
+                snapshot_dirs = [p for p in path.parent.iterdir() if p.is_dir()]
+            except OSError:
+                return False
+            if len(snapshot_dirs) != 1:
+                return False
+            return recorded_rev in (None, "main")
         if recorded_rev not in (None, "main"):
             return False
         return True
@@ -2611,7 +2679,7 @@ def pull_model(
         elif path.parent.name == "snapshots" and not _hf_snapshot_matches_ref(path, "main"):
             _resolve_remote_snapshot()
             if remote_sha is None:
-                return False
+                return _offline_revision_verified(path, path_marker)
         return _local_matches_remote_index(path, repo_id, revision)
 
     def _try_reuse(candidate: Path, path_marker: dict[str, Any] | None, *, writable: bool) -> dict[str, Any] | None:

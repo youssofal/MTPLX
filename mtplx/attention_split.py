@@ -100,9 +100,22 @@ def link_cache_mask_group(caches: Any) -> None:
     if len(members) < 2:
         return
     existing = getattr(members[0], "_mtplx_mask_group_id", None)
+    concrete_offsets = [
+        _mask_offset_concrete_int(getattr(entry, "offset", None))
+        for entry in members
+    ]
+    offsets_aligned = (
+        all(off is not None for off in concrete_offsets)
+        and len(set(concrete_offsets)) == 1
+    )
     if existing is not None and all(
         getattr(entry, "_mtplx_mask_group_id", None) == existing for entry in members
     ):
+        for entry in members:
+            try:
+                entry._mtplx_mask_group_aligned = offsets_aligned
+            except Exception:
+                pass
         return
     with _TAIL_CAUSAL_MASK_LOCK:
         _CACHE_MASK_GROUP_COUNTER += 1
@@ -110,6 +123,7 @@ def link_cache_mask_group(caches: Any) -> None:
     for entry in members:
         try:
             entry._mtplx_mask_group_id = group_id
+            entry._mtplx_mask_group_aligned = offsets_aligned
         except Exception:
             pass
 
@@ -315,12 +329,26 @@ def is_proven_tail_causal_mask(
                 )
                 if not same_offset_obj:
                     live_offset_int = _mask_offset_concrete_int(live_offset)
-                    if (
-                        recorded_offset_int is None
-                        or live_offset_int is None
-                        or live_offset_int != recorded_offset_int
-                    ):
-                        return False
+                    if recorded_offset_int is not None or live_offset_int is not None:
+                        if (
+                            recorded_offset_int is None
+                            or live_offset_int is None
+                            or live_offset_int != recorded_offset_int
+                        ):
+                            return False
+                    else:
+                        # Inside mx.compile, each promoted layer in a multi-layer
+                        # cache (e.g. CompiledVerifyBank shadow twins) receives its
+                        # own distinct tracer leaf for `cache[2]`. When sibling
+                        # layers were linked outside the trace with proven-identical
+                        # concrete offsets (`_mtplx_mask_group_aligned=True`) and
+                        # still share the exact same pre-update mask epoch, their
+                        # traced offsets remain in lockstep.
+                        aligned_siblings = bool(
+                            getattr(origin_cache, "_mtplx_mask_group_aligned", False)
+                        ) and bool(getattr(cache, "_mtplx_mask_group_aligned", False))
+                        if not aligned_siblings:
+                            return False
         else:
             live_epoch = (
                 int(getattr(origin_cache, "_mtplx_mask_epoch", 0))
