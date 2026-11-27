@@ -212,11 +212,14 @@ def _commit_enabled() -> bool:
 
 
 def zero_undo_commit_enabled() -> bool:
-    """Zero-undo in-place C++/Metal commit inside the single round program: ON by default
-    when ``round_commit_enabled()`` and native ``commit_kv_pair`` are available.
-    ``MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO=0`` keeps legacy undo buffers for A/B."""
-    if os.environ.get("MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO", "1").strip().lower() in (
-        "0", "off", "false", "no", ""
+    """Zero-undo in-place C++/Metal commit inside the single round program: OFF by default.
+    Measured flat vs GPU-undo committing round on M5 Max when rewind is disabled, and
+    requires per-round CPU sliding-ring backup copies when rewind is possible (every served
+    request with abort_check), which adds ~15 ms/round. Keep the proven 1-CB GPU-undo
+    committing round by default so warm() and serve() share one geometry with zero CPU
+    copy stalls; ``MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO=1`` opts in."""
+    if os.environ.get("MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO", "0").strip().lower() not in (
+        "1", "on", "true", "yes"
     ):
         return False
     try:
@@ -1121,7 +1124,26 @@ def _grow_bank(entry, need: int) -> None:
     entry.keys, entry.values = keys, values
 
 
-def _has_live_entry(replay: Any, geometry: tuple) -> bool:
+def _state_cap_key(state: Any, drafter: Any, dcache: list) -> tuple[int, ...]:
+    """Capacity fingerprint of the target & drafter global KV banks for exact scalar-cache gating."""
+    caps: list[int] = []
+    for visit, local in enumerate(state.local):
+        if not local:
+            kv = state.cache[2 * visit]
+            caps.append(int(kv.keys.shape[2]) if getattr(kv, "keys", None) is not None else 0)
+            break
+    for i, block in enumerate(drafter.blocks):
+        if not block.window:
+            entry = dcache[i]
+            caps.append(int(entry.keys.shape[2]) if getattr(entry, "keys", None) is not None else 0)
+            break
+    return tuple(caps)
+
+
+def _has_live_entry(replay: Any, geometry: tuple, cap_key: tuple[int, ...] | None = None) -> bool:
+    if cap_key is not None:
+        live_caps = getattr(replay, "_mtplx_live_caps", None)
+        return isinstance(live_caps, set) and (geometry, cap_key) in live_caps
     entries = getattr(replay, "_entries", None)
     if not isinstance(entries, dict):
         return False
@@ -1374,13 +1396,16 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     if draft_quant is not None:
         geometry += (("draft_quant", int(draft_quant)),)
     reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
-    # Only reuse sole-owned scalar buffers on steady-state live replays (never during record/verify/shadow).
+    cap_key = _state_cap_key(state, drafter, dcache)
+    # Only reuse sole-owned scalar buffers on steady-state live replays at this exact capacity
+    # (never during record/verify/shadow or on a newly grown global KV bank capacity, which would
+    # trigger const_changed refusals on 4-byte uint32 scalar buffers).
     scalar_cache = None
     if (
         not reference
         and engine_runtime.mode() != "shadow"
         and engine_site.fast_step_enabled()
-        and _has_live_entry(replay, geometry)
+        and _has_live_entry(replay, geometry, cap_key)
     ):
         scalar_cache = getattr(replay, "_mtplx_round_scalars", None)
         if scalar_cache is None:
@@ -1592,6 +1617,11 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
                 inputs = None
             ticket.finish(outputs)
             native, route = True, ("native", None)
+            live_caps = getattr(replay, "_mtplx_live_caps", None)
+            if live_caps is None:
+                live_caps = set()
+                replay._mtplx_live_caps = live_caps
+            live_caps.add((geometry, cap_key))
             for name, n in _PATHS.get(geometry, {}).items():
                 count(name, n)
         else:

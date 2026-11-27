@@ -116,6 +116,10 @@ def test_round_commit_and_zero_undo_defaults_and_rollbacks(monkeypatch):
     native = _load_native_module()
     if native is not None and getattr(native, "SUPPORTS_COMMIT_KV_PAIR", False):
         monkeypatch.setitem(sys.modules, "mtplx._engine", native)
+        # Measured OFF by default (GPU-undo committing round avoids ~15 ms/round CPU ring backup
+        # copies under served abort_check); explicit =1 opts into zero-undo commit.
+        assert round_program.zero_undo_commit_enabled() is False
+        monkeypatch.setenv("MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO", "1")
         assert round_program.zero_undo_commit_enabled() is True
 
     for off in ("0", "off", "false", "no"):
