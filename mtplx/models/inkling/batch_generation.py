@@ -38,6 +38,7 @@ from mtplx.sampling import (
     SparseDistribution,
     client_controls,
     distribution_from_logits,
+    min_p_filter,
     sample_from_distribution,
     verify_one_token,
 )
@@ -214,6 +215,18 @@ class _BatchSlot:
     def steer_active(self) -> bool:
         return self.guard is not None and self.guard.steering_active
 
+    @property
+    def is_standard_sampled(self) -> bool:
+        """True for standard temperature (+ optional top_k/top_p/min_p) sampling
+        with no constraint, additive/repetition penalties, logit_bias, or active steering."""
+        return (
+            float(self.sampler.temperature) > 0.0
+            and self.request.constraint is None
+            and not self.has_penalties
+            and not self.steer_active
+            and (self.controls is None or self.controls.names == ("min_p",))
+        )
+
     def overlay_for(self, working: list[int] | None = None):
         if self.guard is None or not self.guard.steering_active:
             return None
@@ -227,13 +240,18 @@ class _BatchSlot:
             row = self.request.constraint.mask_logits_row(row)
         overlay = self.overlay_for(working)
         if self.controls is not None:
-            row_np = np.asarray(self.controls.rows(row.reshape(1, -1))[0].astype(mx.float32))
-            return distribution_from_logits(
+            row_np = np.asarray(
+                self.controls.rows(row.reshape(1, -1), defer_min_p=True)[0].astype(mx.float32)
+            )
+            probs = distribution_from_logits(
                 row_np,
                 self.sampler,
                 token_counts=self.counts,
                 penalty_overlay=overlay,
             )
+            if float(self.sampler.min_p or 0.0) > 0.0 and float(self.sampler.temperature) > 0.0:
+                probs = min_p_filter(probs, float(self.sampler.min_p))
+            return probs
         row_np = np.asarray(row.astype(mx.float32))
         return distribution_from_logits(
             row_np,
@@ -549,6 +567,411 @@ def _use_fast_batch_verify(rt: Any, batch_size: int, width: int) -> bool:
     return batch_fast_verify_forced()
 
 
+def _sparse_distribution_from_topk_candidates(
+    cand_ids_1d: np.ndarray,
+    cand_vals_1d: np.ndarray,
+    *,
+    vocab_size: int,
+    config: SamplerConfig,
+    sum_exp_full: float | None,
+) -> SparseDistribution | None:
+    """Build an exact ``SparseDistribution`` from ``k_fetch`` GPU top-K candidates.
+
+    Returns ``None`` on tie spillover at the K-th cutoff (when ``k_fetch < vocab_size``
+    and the smallest fetched candidate ties the K-th value) or non-finite mass, so the
+    caller falls back cleanly to full-vocab ``target_distribution`` on that row.
+    """
+    k_fetch = int(cand_ids_1d.shape[0])
+    k = min(max(int(config.top_k or 0), 1), vocab_size)
+    ids = np.asarray(cand_ids_1d, dtype=np.int64)
+    vals = np.asarray(cand_vals_1d, dtype=np.float64)
+    if np.any(np.isnan(vals)):
+        return None
+    v_max_raw = float(np.max(vals))
+    if not np.isfinite(v_max_raw):
+        return None
+
+    # Exact deterministic tie-breaking: value desc, then vocab id asc.
+    order = np.lexsort((ids, -vals))
+    ids = ids[order]
+    vals = vals[order]
+
+    # Argpartition guarantees every unfetched token has logit <= vals[-1].
+    # If vals[-1] < vals[k - 1] strictly, no unfetched token can tie the K-th value.
+    if k_fetch < vocab_size and (k_fetch <= k or vals[-1] >= vals[k - 1]):
+        return None
+
+    top_ids = ids[:k]
+    top_vals = vals[:k]
+    temp = float(config.temperature)
+    top_p = float(config.top_p)
+    min_p = float(getattr(config, "min_p", 0.0) or 0.0)
+
+    v_max = float(top_vals[0])
+    shifted = (top_vals - v_max) / temp
+    exp_k = np.exp(shifted)
+
+    if 0.0 < top_p < 1.0:
+        if sum_exp_full is None or not np.isfinite(sum_exp_full) or sum_exp_full <= 0.0:
+            return None
+        full_probs_k = exp_k / float(sum_exp_full)
+        cum_before = np.empty(k, dtype=np.float64)
+        cum_before[0] = 0.0
+        if k > 1:
+            np.cumsum(full_probs_k[:-1], out=cum_before[1:])
+        keep = cum_before < top_p
+        keep[0] = True
+    else:
+        keep = np.ones(k, dtype=bool)
+
+    kept_ids = top_ids[keep]
+    kept_exp = exp_k[keep]
+    pos = np.isfinite(kept_exp) & (kept_exp > 0.0)
+    if not np.any(pos):
+        return None
+    kept_ids = kept_ids[pos]
+    kept_exp = kept_exp[pos]
+    total = float(kept_exp.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return None
+    probs = kept_exp / total
+
+    if min_p > 0.0:
+        keep_m = probs >= min_p * float(probs.max())
+        kept_ids = kept_ids[keep_m]
+        probs = probs[keep_m]
+        total_m = float(probs.sum())
+        if not np.isfinite(total_m) or total_m <= 0.0:
+            return None
+        probs = probs / total_m
+
+    id_order = np.argsort(kept_ids)
+    return SparseDistribution(kept_ids[id_order], probs[id_order], vocab_size)
+
+
+def _verify_sparse_target_with_q_subset(
+    target_p: SparseDistribution,
+    q_d: float,
+    q_on_target: np.ndarray,
+    draft_token: int,
+    rng: np.random.Generator,
+) -> tuple[int, bool]:
+    """Exact ``verify_one_token`` for sparse ``target_p`` given only ``q(d_tok)`` and
+    ``q(x)`` on ``supp(target_p)`` (since ``max(p(x) - q(x), 0) == 0`` outside support)."""
+    p_d = target_p.probability(draft_token)
+    if q_d <= 0.0:
+        accept_p = 1.0 if p_d > 0.0 else 0.0
+    else:
+        accept_p = min(1.0, p_d / q_d)
+    if float(rng.random()) <= accept_p:
+        return int(draft_token), True
+    residual = np.maximum(target_p.probs - np.asarray(q_on_target, dtype=np.float64), 0.0)
+    residual = np.where(np.isfinite(residual) & (residual > 0.0), residual, 0.0)
+    total = float(residual.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return sample_from_distribution(target_p, rng), False
+    keep = residual > 0.0
+    res_dist = SparseDistribution(
+        target_p.token_ids[keep], residual[keep] / total, target_p.vocab_size
+    )
+    return sample_from_distribution(res_dist, rng), False
+
+
+def _extract_gpu_topk_target(
+    logits: mx.array,
+    topk_slots: list[tuple[int, _BatchSlot]],
+) -> tuple[mx.array, mx.array, mx.array | None, mx.array]:
+    """Lazily extract compact ``[N, W, k_fetch]`` top-K candidates on GPU for all
+    standard-sampled ``top_k > 0`` slots in ONE vectorized pass (zero syncs)."""
+    B = int(logits.shape[0])
+    V = int(logits.shape[-1])
+    idxs = [b for b, _ in topk_slots]
+    if len(idxs) == B and idxs == list(range(B)):
+        sel = logits
+    else:
+        sel = logits[mx.array(idxs, dtype=mx.int32)]
+
+    k_max = max(int(s.sampler.top_k) for _, s in topk_slots)
+    k_fetch = min(V, k_max + 4)
+
+    z_max = mx.max(sel, axis=-1, keepdims=True)
+    row_bad = mx.logical_or(mx.any(mx.isnan(sel), axis=-1), mx.isinf(z_max[..., 0]))
+
+    if k_fetch < V:
+        top_ids = mx.argpartition(-sel, kth=k_fetch - 1, axis=-1)[..., :k_fetch]
+        top_vals = mx.take_along_axis(sel, top_ids, axis=-1).astype(mx.float32)
+    else:
+        top_ids = mx.broadcast_to(
+            mx.arange(V, dtype=mx.uint32)[None, None, :], sel.shape
+        )
+        top_vals = sel.astype(mx.float32)
+
+    need_top_p = any(0.0 < float(s.sampler.top_p) < 1.0 for _, s in topk_slots)
+    if need_top_p:
+        inv_t = mx.array(
+            [1.0 / float(s.sampler.temperature) for _, s in topk_slots],
+            dtype=mx.float32,
+        )[:, None, None]
+        shifted = (sel.astype(mx.float32) - z_max.astype(mx.float32)) * inv_t
+        sum_exp = mx.sum(mx.exp(shifted), axis=-1)
+    else:
+        sum_exp = None
+
+    return top_ids, top_vals, sum_exp, row_bad
+
+
+def _gpu_full_probs_from_logits(
+    sel: mx.array,
+    configs: list[SamplerConfig],
+) -> tuple[mx.array, mx.array]:
+    """Lazily compute exact full-vocab filtered probabilities on GPU for ``top_k == 0``
+    samplers (``temperature > 0``, optional ``top_p < 1.0``, optional ``min_p > 0.0``).
+
+    ``sel`` has shape ``[N, V]`` (2D) or ``[N, W, V]`` (3D). Returns ``(probs, row_bad)``.
+    """
+    V = int(sel.shape[-1])
+    ndim = sel.ndim
+    row_f32 = sel.astype(mx.float32)
+    z_max = mx.max(row_f32, axis=-1, keepdims=True)
+    row_bad = mx.logical_or(mx.any(mx.isnan(row_f32), axis=-1), mx.isinf(z_max[..., 0]))
+    inv_t_vals = [1.0 / max(float(c.temperature), 1e-12) for c in configs]
+    inv_t = mx.array(inv_t_vals, dtype=mx.float32)
+    inv_t = inv_t[:, None] if ndim == 2 else inv_t[:, None, None]
+    probs = mx.softmax((row_f32 - z_max) * inv_t, axis=-1)
+
+    if any(0.0 < float(c.top_p) < 1.0 for c in configs):
+        top_p_arr = mx.array([float(c.top_p) for c in configs], dtype=mx.float32)
+        need_p = mx.array(
+            [0.0 < float(c.top_p) < 1.0 for c in configs], dtype=mx.bool_
+        )
+        if ndim == 2:
+            top_p_arr = top_p_arr[:, None]
+            need_p = need_p[:, None]
+            first_mask = mx.arange(V, dtype=mx.int32)[None, :] == 0
+        else:
+            top_p_arr = top_p_arr[:, None, None]
+            need_p = need_p[:, None, None]
+            first_mask = mx.arange(V, dtype=mx.int32)[None, None, :] == 0
+        order = mx.argsort(-probs, axis=-1)
+        sorted_p = mx.take_along_axis(probs, order, axis=-1)
+        cum_before = mx.cumsum(sorted_p, axis=-1) - sorted_p
+        keep_s = mx.logical_or(first_mask, cum_before < top_p_arr)
+        kept_s = mx.where(keep_s, sorted_p, 0.0)
+        filtered = mx.put_along_axis(mx.zeros_like(probs), order, kept_s, axis=-1)
+        probs = mx.where(need_p, filtered, probs)
+        probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-38)
+
+    if any(float(getattr(c, "min_p", 0.0) or 0.0) > 0.0 for c in configs):
+        min_p_arr = mx.array(
+            [float(getattr(c, "min_p", 0.0) or 0.0) for c in configs],
+            dtype=mx.float32,
+        )
+        min_p_arr = min_p_arr[:, None] if ndim == 2 else min_p_arr[:, None, None]
+        p_max = mx.max(probs, axis=-1, keepdims=True)
+        probs = mx.where(probs >= min_p_arr * p_max, probs, 0.0)
+        probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-38)
+
+    return probs, row_bad
+
+
+def _gpu_sample_topk_draft_step(
+    scores_2d: mx.array,
+    configs: list[SamplerConfig],
+    u_vals: list[float],
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Lazily compute exact top-K (+ top-P / min-P) draft distributions and draw one
+    token per row on GPU with ZERO host syncs.
+
+    Returns ``(top_ids [N, k_eff], q_probs [N, k_eff], chosen_tok [N])``.
+    """
+    N, V = int(scores_2d.shape[0]), int(scores_2d.shape[1])
+    k_max = max(int(c.top_k) for c in configs)
+    k_eff = min(V, k_max)
+
+    if k_eff < V:
+        cand_ids = mx.argpartition(-scores_2d, kth=k_eff - 1, axis=-1)[:, :k_eff]
+        cand_vals = mx.take_along_axis(scores_2d, cand_ids, axis=-1).astype(mx.float32)
+    else:
+        cand_ids = mx.broadcast_to(mx.arange(V, dtype=mx.uint32)[None, :], (N, V))
+        cand_vals = scores_2d.astype(mx.float32)
+
+    ord_k = mx.argsort(-cand_vals, axis=-1)
+    top_ids = mx.take_along_axis(cand_ids, ord_k, axis=-1)
+    top_vals = mx.take_along_axis(cand_vals, ord_k, axis=-1)
+
+    inv_t = mx.array(
+        [1.0 / max(float(c.temperature), 1e-12) for c in configs], dtype=mx.float32
+    )[:, None]
+    top_k_arr = mx.array(
+        [min(int(c.top_k), k_eff) for c in configs], dtype=mx.int32
+    )[:, None]
+    row_max = top_vals[:, :1]
+    exp_k = mx.exp((top_vals - row_max) * inv_t)
+    pos_range = mx.arange(k_eff, dtype=mx.int32)[None, :]
+    keep = pos_range < top_k_arr
+
+    if any(0.0 < float(c.top_p) < 1.0 for c in configs):
+        top_p_arr = mx.array([float(c.top_p) for c in configs], dtype=mx.float32)[:, None]
+        sum_exp = mx.sum(
+            mx.exp((scores_2d.astype(mx.float32) - row_max) * inv_t),
+            axis=-1,
+            keepdims=True,
+        )
+        full_p_k = exp_k / mx.maximum(sum_exp, 1e-38)
+        cum_before = mx.cumsum(full_p_k, axis=-1) - full_p_k
+        p_keep = mx.logical_or(pos_range == 0, cum_before < top_p_arr)
+        keep = mx.logical_and(keep, p_keep)
+
+    if any(float(getattr(c, "min_p", 0.0) or 0.0) > 0.0 for c in configs):
+        min_p_arr = mx.array(
+            [float(getattr(c, "min_p", 0.0) or 0.0) for c in configs],
+            dtype=mx.float32,
+        )[:, None]
+        unnorm = mx.where(keep, exp_k, 0.0)
+        keep = mx.logical_and(keep, unnorm >= min_p_arr * unnorm[:, :1])
+
+    w = mx.where(keep, exp_k, 0.0)
+    w_sum = mx.sum(w, axis=-1, keepdims=True)
+    valid = mx.logical_and(mx.isfinite(w_sum), w_sum > 0.0)
+    fallback_one_hot = mx.where(pos_range == 0, 1.0, 0.0)
+    safe_w = mx.where(valid, w, fallback_one_hot)
+    q_probs = safe_w / mx.sum(safe_w, axis=-1, keepdims=True)
+
+    # Exact inverse-CDF draw over contiguous positive prefix 0..last_pos using slot.draft_rng.
+    cdf = mx.cumsum(q_probs, axis=-1)
+    u_arr = mx.array(u_vals, dtype=mx.float32)[:, None]
+    last_pos = mx.max(mx.where(q_probs > 0.0, pos_range, 0), axis=-1)
+    chosen_pos = mx.minimum(
+        mx.sum((cdf <= u_arr * cdf[:, -1:]).astype(mx.int32), axis=-1),
+        last_pos,
+    )
+    chosen_tok = mx.take_along_axis(top_ids, chosen_pos[:, None], axis=-1)[:, 0].astype(
+        mx.int32
+    )
+    return top_ids, q_probs, chosen_tok
+
+
+def _build_lazy_gpu_draft_selector(
+    active: list[_BatchSlot],
+    draft_modes: list[str],
+    proposal_k: int,
+) -> tuple[Callable[[int, mx.array], mx.array] | None, dict[str, Any]]:
+    """Build a 100% lazy GPU ``select_tokens`` callback for ``Drafter.propose_batch``.
+
+    Executes ZERO mid-draft host syncs and transfers ZERO full-vocab draft logits:
+    - Copy-override and greedy-draft slots use ``argmax`` (``one_hot``).
+    - Sampled ``top_k > 0`` slots draw lazily from compact ``[N, k_eff]`` distributions.
+    - Sampled ``top_k == 0`` slots draw lazily via GPU categorical from ``[N, V]`` probs
+      that stay on device for GPU-side verification.
+    Each slot draws exclusively from its own independent ``slot.draft_rng``.
+    """
+    B = len(active)
+    row_kind: list[str] = []
+    sparse_rows: list[int] = []
+    full_rows: list[int] = []
+    one_hot_rows: list[int] = []
+    for b, slot in enumerate(active):
+        if draft_modes[b] == "copy" or slot.is_greedy or slot.is_draft_greedy:
+            row_kind.append("one_hot")
+            one_hot_rows.append(b)
+        elif int(slot.draft_sampler.top_k or 0) > 0:
+            row_kind.append("sparse_topk")
+            sparse_rows.append(b)
+        else:
+            row_kind.append("full_gpu")
+            full_rows.append(b)
+
+    state: dict[str, Any] = {
+        "row_kind": row_kind,
+        "sparse_rows": sparse_rows,
+        "sparse_pos": {b: i for i, b in enumerate(sparse_rows)},
+        "full_rows": full_rows,
+        "full_pos": {b: i for i, b in enumerate(full_rows)},
+        "sparse_steps": [],  # list[(top_ids [N_s, k_eff], q_probs [N_s, k_eff])]
+        "full_steps": [],    # list[q_full [N_f, V]]
+    }
+    if not sparse_rows and not full_rows:
+        return None, state
+
+    sparse_cfgs = [active[b].draft_sampler for b in sparse_rows]
+    full_cfgs = [active[b].draft_sampler for b in full_rows]
+    # Pre-draw per-slot independent RNG values on CPU so select_fn stays 100% lazy.
+    sparse_u_steps = [
+        [float(active[b].draft_rng.random()) for b in sparse_rows]
+        for _ in range(proposal_k)
+    ]
+    full_seed_steps = [
+        [int(active[b].draft_rng.integers(0, (1 << 63) - 1, dtype=np.int64)) for b in full_rows]
+        for _ in range(proposal_k)
+    ]
+
+    all_sparse = len(sparse_rows) == B
+    all_full = len(full_rows) == B
+    sparse_idx_arr = None if all_sparse else (mx.array(sparse_rows, dtype=mx.int32) if sparse_rows else None)
+    full_idx_arr = None if all_full else (mx.array(full_rows, dtype=mx.int32) if full_rows else None)
+    one_hot_idx_arr = mx.array(one_hot_rows, dtype=mx.int32) if one_hot_rows else None
+
+    def select_fn(step_idx: int, scores_bxv: mx.array) -> mx.array:
+        chosen_by_row: dict[int, mx.array] = {}
+        if all_sparse:
+            t_ids, q_probs, chosen = _gpu_sample_topk_draft_step(
+                scores_bxv, sparse_cfgs, sparse_u_steps[step_idx]
+            )
+            state["sparse_steps"].append((t_ids, q_probs))
+            return chosen
+
+        if all_full:
+            q_full, row_bad = _gpu_full_probs_from_logits(scores_bxv, full_cfgs)
+            safe_q = mx.where(
+                row_bad[:, None],
+                mx.where(mx.arange(int(scores_bxv.shape[-1]), dtype=mx.int32)[None, :] == 0, 1.0, 0.0),
+                q_full,
+            )
+            state["full_steps"].append(safe_q)
+            log_q = mx.where(safe_q > 0.0, mx.log(mx.maximum(safe_q, 1e-45)), -mx.inf)
+            toks = [
+                mx.random.categorical(
+                    log_q[i : i + 1], key=mx.random.key(full_seed_steps[step_idx][i])
+                ).astype(mx.int32)
+                for i in range(B)
+            ]
+            return mx.concatenate(toks, axis=0)
+
+        # Mixed batch: handle each subset lazily and stitch back into [B].
+        if sparse_rows:
+            s_scores = scores_bxv[sparse_idx_arr]
+            t_ids, q_probs, s_chosen = _gpu_sample_topk_draft_step(
+                s_scores, sparse_cfgs, sparse_u_steps[step_idx]
+            )
+            state["sparse_steps"].append((t_ids, q_probs))
+            for i, b in enumerate(sparse_rows):
+                chosen_by_row[b] = s_chosen[i : i + 1]
+
+        if full_rows:
+            f_scores = scores_bxv[full_idx_arr]
+            q_full, row_bad = _gpu_full_probs_from_logits(f_scores, full_cfgs)
+            safe_q = mx.where(
+                row_bad[:, None],
+                mx.where(mx.arange(int(scores_bxv.shape[-1]), dtype=mx.int32)[None, :] == 0, 1.0, 0.0),
+                q_full,
+            )
+            state["full_steps"].append(safe_q)
+            log_q = mx.where(safe_q > 0.0, mx.log(mx.maximum(safe_q, 1e-45)), -mx.inf)
+            for i, b in enumerate(full_rows):
+                chosen_by_row[b] = mx.random.categorical(
+                    log_q[i : i + 1], key=mx.random.key(full_seed_steps[step_idx][i])
+                ).astype(mx.int32)
+
+        if one_hot_rows:
+            g_chosen = mx.argmax(scores_bxv[one_hot_idx_arr], axis=-1).astype(mx.int32)
+            for i, b in enumerate(one_hot_rows):
+                chosen_by_row[b] = g_chosen[i : i + 1]
+
+        return mx.concatenate([chosen_by_row[b] for b in range(B)], axis=0)
+
+    return select_fn, state
+
+
 def _step_batch_round(
     rt: Any,
     active: list[_BatchSlot],
@@ -571,7 +994,6 @@ def _step_batch_round(
     if rt.drafter is None or effective_depth <= 0:
         blocks = mx.array([[a] for a in anchors], dtype=mx.int32)
         use_fast = _use_fast_batch_verify(rt, B, 1)
-        all_plain_greedy = all(slot.is_greedy and not slot.steer_active for slot in active)
         vf_start = time.perf_counter()
         if use_fast:
             logits, features, pending = batch_verify_step(
@@ -580,14 +1002,61 @@ def _step_batch_round(
         else:
             materialize_inkling_batch_cache(batch_cache)
             logits, features, tapes = rt.verify_batch(blocks, batch_cache)
-        if all_plain_greedy:
+        V = int(logits.shape[-1])
+        ar_greedy: list[int] = []
+        ar_topk: list[tuple[int, _BatchSlot]] = []
+        ar_full: list[tuple[int, _BatchSlot]] = []
+        ar_fallback: list[int] = []
+        for idx, slot in enumerate(active):
+            if slot.is_greedy and not slot.steer_active:
+                ar_greedy.append(idx)
+            elif slot.is_standard_sampled and 0 < int(slot.sampler.top_k or 0) < V:
+                ar_topk.append((idx, slot))
+            elif slot.is_standard_sampled:
+                ar_full.append((idx, slot))
+            else:
+                ar_fallback.append(idx)
+
+        to_sync: list[mx.array] = []
+        argmax_ar = None
+        if ar_greedy:
             argmax_ar = mx.argmax(logits[:, 0], axis=-1)
-            settle_owner_work(argmax_ar)
-            greedy_toks = [int(t) for t in argmax_ar.tolist()]
-        else:
-            settle_owner_work(logits)
-            greedy_toks = None
+            to_sync.append(argmax_ar)
+        t_ids = t_vals = t_sum_exp = t_bad = None
+        if ar_topk:
+            t_ids, t_vals, t_sum_exp, t_bad = _extract_gpu_topk_target(logits, ar_topk)
+            to_sync.extend((t_ids, t_vals, t_bad))
+            if t_sum_exp is not None:
+                to_sync.append(t_sum_exp)
+        f_drawn = f_bad = None
+        if ar_full:
+            f_idxs = [b for b, _ in ar_full]
+            f_sel = logits[:, 0] if (len(f_idxs) == B and f_idxs == list(range(B))) else logits[mx.array(f_idxs, dtype=mx.int32), 0]
+            f_probs, f_bad = _gpu_full_probs_from_logits(f_sel, [s.sampler for _, s in ar_full])
+            f_log_p = mx.where(f_probs > 0.0, mx.log(mx.maximum(f_probs, 1e-45)), -mx.inf)
+            f_toks = []
+            for i, (_, slot) in enumerate(ar_full):
+                seed64 = int(slot.rng.integers(0, (1 << 63) - 1, dtype=np.int64))
+                f_toks.append(
+                    mx.random.categorical(f_log_p[i : i + 1], key=mx.random.key(seed64)).astype(mx.int32)
+                )
+            f_drawn = mx.concatenate(f_toks, axis=0)
+            to_sync.extend((f_drawn, f_bad))
+        if ar_fallback or not to_sync:
+            to_sync.append(logits)
+        settle_owner_work(*to_sync)
         vf_s = time.perf_counter() - vf_start
+
+        greedy_toks = [int(t) for t in argmax_ar.tolist()] if argmax_ar is not None else None
+        t_ids_np = np.asarray(t_ids, dtype=np.int64) if t_ids is not None else None
+        t_vals_np = np.asarray(t_vals, dtype=np.float64) if t_vals is not None else None
+        t_se_np = np.asarray(t_sum_exp, dtype=np.float64) if t_sum_exp is not None else None
+        t_bad_np = np.asarray(t_bad, dtype=bool) if t_bad is not None else None
+        ar_topk_pos = {b: i for i, (b, _) in enumerate(ar_topk)}
+        f_drawn_list = [int(t) for t in f_drawn.tolist()] if f_drawn is not None else None
+        f_bad_list = [bool(x) for x in f_bad.tolist()] if f_bad is not None else None
+        ar_full_pos = {b: i for i, (b, _) in enumerate(ar_full)}
+
         if use_fast:
             batch_commit_step(
                 batch_cache,
@@ -610,7 +1079,32 @@ def _step_batch_round(
                 slot.finished = True
                 finished.append(slot)
                 continue
-            if greedy_toks is not None:
+            if idx in ar_topk_pos:
+                ti = ar_topk_pos[idx]
+                dist = (
+                    None
+                    if t_bad_np[ti, 0]
+                    else _sparse_distribution_from_topk_candidates(
+                        t_ids_np[ti, 0],
+                        t_vals_np[ti, 0],
+                        vocab_size=V,
+                        config=slot.sampler,
+                        sum_exp_full=(float(t_se_np[ti, 0]) if t_se_np is not None else None),
+                    )
+                )
+                if dist is not None:
+                    tok = sample_from_distribution(dist, slot.rng)
+                    slot.observe_emitted(tok)
+                else:
+                    tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
+            elif idx in ar_full_pos:
+                fi = ar_full_pos[idx]
+                if not f_bad_list[fi]:
+                    tok = f_drawn_list[fi]
+                    slot.observe_emitted(tok)
+                else:
+                    tok = slot.draw_from_logits(logits[idx, 0], working=slot.tokens)
+            elif greedy_toks is not None and slot.is_greedy and not slot.steer_active:
                 tok = greedy_toks[idx]
                 slot.observe_emitted(tok)
             else:
@@ -643,9 +1137,15 @@ def _step_batch_round(
     ]
     all_copied = all(c is not None and len(c) >= 1 for c in copied_by_row)
     draft_modes: list[str] = ["dspark"] * B
-    draft_dists: list[list[np.ndarray | SparseDistribution | None]] = [
-        [] for _ in range(B)
-    ]
+    draft_state: dict[str, Any] = {
+        "row_kind": ["one_hot"] * B,
+        "sparse_rows": [],
+        "sparse_pos": {},
+        "full_rows": [],
+        "full_pos": {},
+        "sparse_steps": [],
+        "full_steps": [],
+    }
 
     anchor_arr = mx.array(anchors, dtype=mx.int32)
     proposals_list: list[list[int]] | None = None
@@ -662,26 +1162,17 @@ def _step_batch_round(
         )
     else:
         proposal_k = draft_k
-        all_greedy_drafts = all(
-            slot.is_greedy or slot.is_draft_greedy for slot in active
-        )
-        select_fn = None
-        if not all_greedy_drafts:
-            def select_fn(step_idx: int, scores_bxv: mx.array) -> mx.array:
-                settle_owner_work(scores_bxv)
-                chosen = []
-                for b, slot in enumerate(active):
-                    if slot.is_greedy or slot.is_draft_greedy:
-                        tok = int(mx.argmax(scores_bxv[b]).item())
-                        draft_dists[b].append(None)
-                    else:
-                        row_np = np.asarray(scores_bxv[b].astype(mx.float32))
-                        q = distribution_from_logits(row_np, slot.draft_sampler)
-                        tok = sample_from_distribution(q, slot.draft_rng)
-                        draft_dists[b].append(q)
-                    chosen.append(tok)
-                return mx.array(chosen, dtype=mx.int32)
+        copy_override_rows = [
+            (b, [int(t) for t in copied[:proposal_k]])
+            for b, copied in enumerate(copied_by_row)
+            if copied is not None and len(copied) >= proposal_k
+        ]
+        for b, _ in copy_override_rows:
+            draft_modes[b] = "copy"
 
+        select_fn, draft_state = _build_lazy_gpu_draft_selector(
+            active, draft_modes, proposal_k
+        )
         proposed_arr = rt.drafter.propose_batch(
             rt.model,
             anchor_arr,
@@ -690,23 +1181,16 @@ def _step_batch_round(
             select_tokens=select_fn,
         )
         # Splice any per-row copy-lane overrides lazily without breaking the GPU stream!
-        copy_override_rows = [
-            (b, [int(t) for t in copied[:proposal_k]])
-            for b, copied in enumerate(copied_by_row)
-            if copied is not None and len(copied) >= proposal_k
-        ]
         if copy_override_rows:
             rows_cat = [proposed_arr[b : b + 1] for b in range(B)]
             for b, c_toks in copy_override_rows:
                 rows_cat[b] = mx.array([c_toks], dtype=mx.int32)
-                draft_modes[b] = "copy"
             proposed_arr = mx.concatenate(rows_cat, axis=0)
         blocks = mx.concatenate([anchor_arr[:, None], proposed_arr], axis=1)
 
     proposal_s = max(0.0, time.perf_counter() - round_started)
     total_width = 1 + proposal_k
     use_fast = _use_fast_batch_verify(rt, B, total_width)
-    all_plain_greedy = all(slot.is_greedy and not slot.steer_active for slot in active)
 
     verify_started = time.perf_counter()
     if use_fast:
@@ -720,35 +1204,195 @@ def _step_batch_round(
         materialize_inkling_batch_cache(batch_cache)
         logits, features, tapes = rt.verify_batch(blocks, batch_cache)
 
-    # Single GPU sync point per round:
-    # - When all active slots are plain greedy, reduce logits -> argmax [B, W] on GPU
-    #   and read back only (argmax_ids, blocks) (tens of bytes) in ONE sync!
-    # - Otherwise compute argmax_ids for greedy rows while settling logits + blocks once.
-    any_plain_greedy = any(slot.is_greedy and not slot.steer_active for slot in active)
-    argmax_grid: list[list[int]] | None = None
-    if all_plain_greedy:
+    # Classify each slot's target verification lane:
+    #   - "greedy": plain greedy -> mx.argmax on GPU (tens of bytes)
+    #   - "topk": standard sampled with 0 < top_k < V -> compact [N, W, k+4] GPU top-K (~1.5 KB)
+    #   - "full_gpu": standard sampled with top_k == 0 -> GPU softmax/top_p/min_p + residual/bonus draw
+    #   - "fallback": constrained / penalized / logit_bias / repetition_penalty / steering
+    V = int(logits.shape[-1])
+    target_kind: list[str] = []
+    greedy_rows: list[int] = []
+    topk_slots: list[tuple[int, _BatchSlot]] = []
+    full_gpu_slots: list[tuple[int, _BatchSlot]] = []
+    fallback_rows: list[int] = []
+    for b, slot in enumerate(active):
+        if slot.is_greedy and not slot.steer_active:
+            target_kind.append("greedy")
+            greedy_rows.append(b)
+        elif slot.is_standard_sampled and 0 < int(slot.sampler.top_k or 0) < V:
+            target_kind.append("topk")
+            topk_slots.append((b, slot))
+        elif slot.is_standard_sampled:
+            target_kind.append("full_gpu")
+            full_gpu_slots.append((b, slot))
+        else:
+            target_kind.append("fallback")
+            fallback_rows.append(b)
+
+    # Stack lazy GPU draft outputs if the drafter ran sampled steps.
+    has_draft_sparse = len(draft_state["sparse_steps"]) == proposal_k and bool(draft_state["sparse_rows"])
+    has_draft_full = len(draft_state["full_steps"]) == proposal_k and bool(draft_state["full_rows"])
+    draft_sparse_ids_gpu = (
+        mx.stack([s[0] for s in draft_state["sparse_steps"]], axis=1)
+        if has_draft_sparse
+        else None
+    )
+    draft_sparse_probs_gpu = (
+        mx.stack([s[1] for s in draft_state["sparse_steps"]], axis=1)
+        if has_draft_sparse
+        else None
+    )
+    draft_full_gpu = (
+        mx.stack(draft_state["full_steps"], axis=1)
+        if has_draft_full
+        else None
+    )
+
+    # Build ALL GPU-side verification reductions lazily BEFORE the single round sync!
+    to_sync: list[mx.array] = []
+    argmax_arr: mx.array | None = None
+    if greedy_rows:
         argmax_arr = mx.argmax(logits, axis=-1)
-        if proposals_list is None:
-            settle_owner_work(argmax_arr, blocks)
-            proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
-        else:
-            settle_owner_work(argmax_arr)
-        argmax_grid = [[int(t) for t in row] for row in argmax_arr.tolist()]
-    else:
-        if any_plain_greedy:
-            argmax_arr = mx.argmax(logits, axis=-1)
-            if proposals_list is None:
-                settle_owner_work(logits, argmax_arr, blocks)
-                proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+        to_sync.append(argmax_arr)
+
+    topk_ids_gpu = topk_vals_gpu = topk_se_gpu = topk_bad_gpu = None
+    topk_pos = {b: i for i, (b, _) in enumerate(topk_slots)}
+    if topk_slots:
+        topk_ids_gpu, topk_vals_gpu, topk_se_gpu, topk_bad_gpu = _extract_gpu_topk_target(
+            logits, topk_slots
+        )
+        to_sync.extend((topk_ids_gpu, topk_vals_gpu, topk_bad_gpu))
+        if topk_se_gpu is not None:
+            to_sync.append(topk_se_gpu)
+
+    # Cross-case: top-K target paired with full-vocab GPU draft -> gather ONLY q(d_tok) and
+    # q(topk_ids) on GPU so full-vocab draft probs NEVER cross to CPU!
+    cross_q_d_gpu: dict[int, mx.array] = {}
+    cross_q_cand_gpu: dict[int, mx.array] = {}
+    if topk_slots and has_draft_full:
+        for ti, (b, _) in enumerate(topk_slots):
+            if draft_state["row_kind"][b] == "full_gpu" and draft_modes[b] != "copy":
+                fi = draft_state["full_pos"][b]
+                q_b = draft_full_gpu[fi]  # [proposal_k, V]
+                prop_b = blocks[b, 1 : 1 + proposal_k]  # [proposal_k]
+                qd_b = mx.take_along_axis(q_b, prop_b[:, None], axis=-1)[:, 0]
+                qc_b = mx.take_along_axis(q_b, topk_ids_gpu[ti, :proposal_k], axis=-1)
+                cross_q_d_gpu[b] = qd_b
+                cross_q_cand_gpu[b] = qc_b
+                to_sync.extend((qd_b, qc_b))
+
+    # Full-vocab GPU verification for standard-sampled top_k == 0 slots.
+    full_p_d_gpu = full_q_d_gpu = full_drawn_gpu = full_bad_gpu = None
+    full_pos = {b: i for i, (b, _) in enumerate(full_gpu_slots)}
+    if full_gpu_slots:
+        f_idxs = [b for b, _ in full_gpu_slots]
+        f_sel = (
+            logits
+            if (len(f_idxs) == B and f_idxs == list(range(B)))
+            else logits[mx.array(f_idxs, dtype=mx.int32)]
+        )
+        f_probs, full_bad_gpu = _gpu_full_probs_from_logits(
+            f_sel, [s.sampler for _, s in full_gpu_slots]
+        )
+        p_d_rows = []
+        q_d_rows = []
+        drawn_rows = []
+        v_arange = mx.arange(V, dtype=mx.int32)[None, :]
+        for i, (b, slot) in enumerate(full_gpu_slots):
+            prop_b = blocks[b, 1 : 1 + proposal_k]  # [proposal_k]
+            p_props = f_probs[i, :proposal_k]  # [proposal_k, V]
+            p_d_b = mx.take_along_axis(p_props, prop_b[:, None], axis=-1)[:, 0]
+            dkind = draft_state["row_kind"][b]
+            if draft_modes[b] == "copy" or dkind == "one_hot":
+                q_d_b = mx.ones((proposal_k,), dtype=mx.float32)
+                res_b = mx.where(v_arange == prop_b[:, None], 0.0, p_props)
+            elif dkind == "full_gpu" and has_draft_full:
+                q_b = draft_full_gpu[draft_state["full_pos"][b]]
+                q_d_b = mx.take_along_axis(q_b, prop_b[:, None], axis=-1)[:, 0]
+                res_b = mx.maximum(p_props - q_b, 0.0)
+            elif dkind == "sparse_topk" and has_draft_sparse:
+                si = draft_state["sparse_pos"][b]
+                q_b = mx.put_along_axis(
+                    mx.zeros((proposal_k, V), dtype=mx.float32),
+                    draft_sparse_ids_gpu[si],
+                    draft_sparse_probs_gpu[si],
+                    axis=-1,
+                )
+                q_d_b = mx.take_along_axis(q_b, prop_b[:, None], axis=-1)[:, 0]
+                res_b = mx.maximum(p_props - q_b, 0.0)
             else:
-                settle_owner_work(logits, argmax_arr)
-            argmax_grid = [[int(t) for t in row] for row in argmax_arr.tolist()]
-        else:
-            if proposals_list is None:
-                settle_owner_work(logits, blocks)
-                proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
-            else:
-                settle_owner_work(logits)
+                q_d_b = mx.ones((proposal_k,), dtype=mx.float32)
+                res_b = mx.where(v_arange == prop_b[:, None], 0.0, p_props)
+            res_sum = mx.sum(res_b, axis=-1, keepdims=True)
+            safe_res = mx.where(res_sum > 0.0, res_b, p_props)
+            draw_probs = mx.concatenate([safe_res, f_probs[i, proposal_k : proposal_k + 1]], axis=0)
+            draw_log_p = mx.where(
+                draw_probs > 0.0, mx.log(mx.maximum(draw_probs, 1e-45)), -mx.inf
+            )
+            slot_seed = int(slot.rng.integers(0, (1 << 63) - 1, dtype=np.int64))
+            drawn_b = mx.random.categorical(
+                draw_log_p, key=mx.random.key(slot_seed)
+            ).astype(mx.int32)
+            p_d_rows.append(p_d_b)
+            q_d_rows.append(q_d_b)
+            drawn_rows.append(drawn_b)
+        full_p_d_gpu = mx.stack(p_d_rows, axis=0)
+        full_q_d_gpu = mx.stack(q_d_rows, axis=0)
+        full_drawn_gpu = mx.stack(drawn_rows, axis=0)
+        to_sync.extend((full_p_d_gpu, full_q_d_gpu, full_drawn_gpu, full_bad_gpu))
+
+    # Sync compact sparse draft distributions whenever needed by top-K or fallback slots.
+    need_host_draft_sparse = has_draft_sparse and any(
+        draft_state["row_kind"][b] == "sparse_topk"
+        and draft_modes[b] != "copy"
+        and target_kind[b] in ("topk", "fallback")
+        for b in range(B)
+    )
+    if need_host_draft_sparse:
+        to_sync.extend((draft_sparse_ids_gpu, draft_sparse_probs_gpu))
+
+    # Sync full-vocab draft probs ONLY for rare fallback target rows that had full_gpu drafting.
+    fallback_draft_full_gpu: dict[int, mx.array] = {}
+    if has_draft_full and fallback_rows:
+        for b in fallback_rows:
+            if draft_state["row_kind"][b] == "full_gpu" and draft_modes[b] != "copy":
+                arr = draft_full_gpu[draft_state["full_pos"][b]]
+                fallback_draft_full_gpu[b] = arr
+                to_sync.append(arr)
+
+    if fallback_rows:
+        to_sync.append(logits)
+    if proposals_list is None:
+        to_sync.append(blocks)
+
+    # ONE SINGLE GPU SYNC POINT PER ROUND across drafting + verify + sampling!
+    settle_owner_work(*to_sync)
+    if proposals_list is None:
+        proposals_list = [[int(t) for t in row[1:]] for row in blocks.tolist()]
+    argmax_grid = (
+        [[int(t) for t in row] for row in argmax_arr.tolist()]
+        if argmax_arr is not None
+        else None
+    )
+    topk_ids_np = np.asarray(topk_ids_gpu, dtype=np.int64) if topk_ids_gpu is not None else None
+    topk_vals_np = np.asarray(topk_vals_gpu, dtype=np.float64) if topk_vals_gpu is not None else None
+    topk_se_np = np.asarray(topk_se_gpu, dtype=np.float64) if topk_se_gpu is not None else None
+    topk_bad_np = np.asarray(topk_bad_gpu, dtype=bool) if topk_bad_gpu is not None else None
+    draft_s_ids_np = (
+        np.asarray(draft_sparse_ids_gpu, dtype=np.int64) if need_host_draft_sparse else None
+    )
+    draft_s_probs_np = (
+        np.asarray(draft_sparse_probs_gpu, dtype=np.float64) if need_host_draft_sparse else None
+    )
+    cross_q_d_np = {b: np.asarray(a, dtype=np.float64) for b, a in cross_q_d_gpu.items()}
+    cross_q_cand_np = {b: np.asarray(a, dtype=np.float64) for b, a in cross_q_cand_gpu.items()}
+    full_p_d_np = np.asarray(full_p_d_gpu, dtype=np.float64) if full_p_d_gpu is not None else None
+    full_q_d_np = np.asarray(full_q_d_gpu, dtype=np.float64) if full_q_d_gpu is not None else None
+    full_drawn_np = np.asarray(full_drawn_gpu, dtype=np.int64) if full_drawn_gpu is not None else None
+    full_bad_np = np.asarray(full_bad_gpu, dtype=bool) if full_bad_gpu is not None else None
+    fallback_draft_full_np = {
+        b: np.asarray(a, dtype=np.float64) for b, a in fallback_draft_full_gpu.items()
+    }
     verify_forward_s = max(0.0, time.perf_counter() - verify_started)
 
     emitted_by_row: list[list[int]] = [[] for _ in range(B)]
@@ -768,6 +1412,9 @@ def _step_batch_round(
         row_logits = logits[b]
         row_argmax = argmax_grid[b] if argmax_grid is not None else None
         guesses = proposals_list[b]
+        tkind = target_kind[b]
+        dkind = draft_state["row_kind"][b]
+        has_guard = slot.guard is not None
 
         for pos in range(proposal_k):
             if len(slot.tokens) + len(emitted) >= slot.request.max_tokens:
@@ -777,9 +1424,9 @@ def _step_batch_round(
                 slot.cancelled = True
                 stopped_b = True
                 break
-            working = [*slot.tokens, *emitted]
+            working = [*slot.tokens, *emitted] if has_guard else None
             d_tok = guesses[pos]
-            overlay = slot.overlay_for(working)
+            overlay = slot.overlay_for(working) if has_guard else None
             if slot.is_greedy and overlay is None:
                 t_tok = (
                     row_argmax[pos]
@@ -792,23 +1439,116 @@ def _step_batch_round(
                 else:
                     token = t_tok
                     was_accepted = False
+            elif tkind == "topk" and overlay is None:
+                ti = topk_pos[b]
+                target_sp = (
+                    None
+                    if topk_bad_np[ti, pos]
+                    else _sparse_distribution_from_topk_candidates(
+                        topk_ids_np[ti, pos],
+                        topk_vals_np[ti, pos],
+                        vocab_size=V,
+                        config=slot.sampler,
+                        sum_exp_full=(
+                            float(topk_se_np[ti, pos]) if topk_se_np is not None else None
+                        ),
+                    )
+                )
+                if target_sp is not None:
+                    if b in cross_q_d_np:
+                        q_map = {
+                            int(tid): float(qv)
+                            for tid, qv in zip(
+                                topk_ids_np[ti, pos], cross_q_cand_np[b][pos]
+                            )
+                        }
+                        q_on_t = np.array(
+                            [q_map.get(int(t), 0.0) for t in target_sp.token_ids],
+                            dtype=np.float64,
+                        )
+                        token, was_accepted = _verify_sparse_target_with_q_subset(
+                            target_sp,
+                            float(cross_q_d_np[b][pos]),
+                            q_on_t,
+                            d_tok,
+                            slot.rng,
+                        )
+                    else:
+                        if draft_modes[b] == "copy" or dkind != "sparse_topk" or draft_s_ids_np is None:
+                            draft_q: np.ndarray | SparseDistribution = SparseDistribution.one_hot(
+                                d_tok, V
+                            )
+                        else:
+                            si = draft_state["sparse_pos"][b]
+                            d_ids_row = draft_s_ids_np[si, pos]
+                            d_probs_row = draft_s_probs_np[si, pos]
+                            d_keep = d_probs_row > 0.0
+                            draft_q = SparseDistribution(
+                                d_ids_row[d_keep], d_probs_row[d_keep], V
+                            )
+                        decision = verify_one_token(target_sp, draft_q, d_tok, slot.rng)
+                        token = int(decision.token_id)
+                        was_accepted = bool(decision.accepted)
+                else:
+                    # Rare tie spillover or non-finite row -> exact full-vocab fallback.
+                    target_p = slot.target_distribution(row_logits[pos], working=working)
+                    if draft_modes[b] == "copy" or dkind == "one_hot":
+                        draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
+                    elif dkind == "sparse_topk" and draft_s_ids_np is not None:
+                        si = draft_state["sparse_pos"][b]
+                        d_ids_row = draft_s_ids_np[si, pos]
+                        d_probs_row = draft_s_probs_np[si, pos]
+                        d_keep = d_probs_row > 0.0
+                        draft_q = SparseDistribution(
+                            d_ids_row[d_keep], d_probs_row[d_keep], len(target_p)
+                        )
+                    elif dkind == "full_gpu" and has_draft_full:
+                        q_row = draft_full_gpu[draft_state["full_pos"][b], pos]
+                        settle_owner_work(q_row)
+                        draft_q = np.asarray(q_row, dtype=np.float64)
+                    else:
+                        draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
+                    decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
+                    token = int(decision.token_id)
+                    was_accepted = bool(decision.accepted)
+            elif tkind == "full_gpu" and overlay is None:
+                fi = full_pos[b]
+                if not full_bad_np[fi, pos]:
+                    p_val = float(full_p_d_np[fi, pos])
+                    q_val = float(full_q_d_np[fi, pos])
+                    if q_val <= 0.0:
+                        accept_p = 1.0 if p_val > 0.0 else 0.0
+                    else:
+                        accept_p = min(1.0, p_val / q_val)
+                    if float(slot.rng.random()) <= accept_p:
+                        token = d_tok
+                        was_accepted = True
+                    else:
+                        token = int(full_drawn_np[fi, pos])
+                        was_accepted = False
+                else:
+                    # Non-finite target row -> trigger exact NonFiniteLogitsError census.
+                    target_p = slot.target_distribution(row_logits[pos], working=working)
+                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
+                    decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
+                    token = int(decision.token_id)
+                    was_accepted = bool(decision.accepted)
             else:
                 target_p = slot.target_distribution(row_logits[pos], working=working)
-                if draft_modes[b] == "copy":
-                    draft_q: np.ndarray | SparseDistribution = SparseDistribution.one_hot(
-                        d_tok, len(target_p)
+                if draft_modes[b] == "copy" or dkind == "one_hot":
+                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
+                elif dkind == "sparse_topk" and draft_s_ids_np is not None:
+                    si = draft_state["sparse_pos"][b]
+                    d_ids_row = draft_s_ids_np[si, pos]
+                    d_probs_row = draft_s_probs_np[si, pos]
+                    d_keep = d_probs_row > 0.0
+                    draft_q = SparseDistribution(
+                        d_ids_row[d_keep], d_probs_row[d_keep], len(target_p)
                     )
+                elif b in fallback_draft_full_np:
+                    draft_q = fallback_draft_full_np[b][pos]
                 else:
-                    recorded = (
-                        draft_dists[b][pos]
-                        if pos < len(draft_dists[b])
-                        else None
-                    )
-                    draft_q = (
-                        recorded
-                        if recorded is not None
-                        else SparseDistribution.one_hot(d_tok, len(target_p))
-                    )
+                    draft_q = SparseDistribution.one_hot(d_tok, len(target_p))
                 decision = verify_one_token(target_p, draft_q, d_tok, slot.rng)
                 token = int(decision.token_id)
                 was_accepted = bool(decision.accepted)
@@ -820,7 +1560,7 @@ def _step_batch_round(
                 and slot.repetition.observe(slot.tokens, emitted) is not None
             )
             engaged_now = False
-            if slot.guard is not None:
+            if has_guard:
                 slot.guard.observe([*slot.tokens, *emitted])
                 engaged_now = slot.guard.steering_active
             stopping = (
@@ -852,17 +1592,42 @@ def _step_batch_round(
             and not slot.cancelled
             and len(slot.tokens) + len(emitted) < slot.request.max_tokens
         ):
-            working = [*slot.tokens, *emitted]
-            overlay = slot.overlay_for(working)
+            working = [*slot.tokens, *emitted] if has_guard else None
+            overlay = slot.overlay_for(working) if has_guard else None
             if slot.is_greedy and overlay is None and row_argmax is not None:
                 bonus = row_argmax[proposal_k]
+                slot.observe_emitted(bonus)
+            elif tkind == "topk" and overlay is None:
+                ti = topk_pos[b]
+                bonus_sp = (
+                    None
+                    if topk_bad_np[ti, proposal_k]
+                    else _sparse_distribution_from_topk_candidates(
+                        topk_ids_np[ti, proposal_k],
+                        topk_vals_np[ti, proposal_k],
+                        vocab_size=V,
+                        config=slot.sampler,
+                        sum_exp_full=(
+                            float(topk_se_np[ti, proposal_k])
+                            if topk_se_np is not None
+                            else None
+                        ),
+                    )
+                )
+                if bonus_sp is not None:
+                    bonus = sample_from_distribution(bonus_sp, slot.rng)
+                    slot.observe_emitted(bonus)
+                else:
+                    bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
+            elif tkind == "full_gpu" and overlay is None and not full_bad_np[full_pos[b], proposal_k]:
+                bonus = int(full_drawn_np[full_pos[b], proposal_k])
                 slot.observe_emitted(bonus)
             else:
                 bonus = slot.draw_from_logits(row_logits[proposal_k], working=working)
             emitted.append(bonus)
             if slot.repetition is not None:
                 slot.repetition.observe(slot.tokens, emitted)
-            if slot.guard is not None:
+            if has_guard:
                 slot.guard.observe([*slot.tokens, *emitted])
 
         emitted_by_row[b] = emitted

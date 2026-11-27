@@ -68,9 +68,12 @@ from ..projection import stock_messages
 
 BATCH_FAST_VERIFY_ENV = "MTPLX_INKLING_BATCH_FAST_VERIFY"
 BATCH_NATIVE_REPLAY_ENV = "MTPLX_INKLING_BATCH_NATIVE_REPLAY"
+BATCH_SKINNY_LINEAR_ENV = "MTPLX_INKLING_BATCH_SKINNY_LINEAR"
 BATCH_VERIFY_SITE_NAME = "inkling.batch_verify"
 _BATCH_VERIFY_SITE_ATTR = "_mtplx_inkling_batch_verify_site"
 MAX_FAST_BATCH_ROWS = 64
+_SKINNY_LINEAR_MIN_M = 13
+_SKINNY_LINEAR_MAX_M = 32
 _STREAM_DTYPES = (mx.bfloat16, mx.float16)
 
 
@@ -88,6 +91,12 @@ def batch_fast_verify_forced() -> bool:
 def batch_native_replay_enabled() -> bool:
     """Whether native ``ReplaySite`` 1-CB replay is enabled for ``batch_verify_step`` (default ON)."""
     raw = os.environ.get(BATCH_NATIVE_REPLAY_ENV, "1").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def batch_skinny_linear_enabled() -> bool:
+    """Whether the compiled-Metal skinny BF16/FP16 linear kernel is enabled for ``13 <= M <= 32``."""
+    raw = os.environ.get(BATCH_SKINNY_LINEAR_ENV, "1").strip().lower()
     return raw not in ("0", "off", "false", "no")
 
 
@@ -582,8 +591,9 @@ def batch_heads(
 # ---------------------------------------------------------------------------
 
 _BATCH_REL_ATTEND_HEADER = """
-inline float batch_precise_sigmoid(float z) {
-    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(z)));
+inline float batch_fast_sigmoid(float z) {
+    const float az = metal::abs(z);
+    const float y = (az > 88.0f) ? 0.0f : (1.0f / (1.0f + metal::fast::exp(az)));
     return (z < 0.0f) ? y : (1.0f - y);
 }
 """
@@ -807,7 +817,7 @@ _BATCH_REL_ATTEND_PARTIALS_BODY = """
                 const float hv = static_cast<float>(static_cast<T>(acc[g][j] * inv_denom));
                 const size_t g_off = size_t(b) * gate_strides[0] + size_t(w) * gate_strides[1]
                                      + size_t(qh * uint(HD) + d) * gate_strides[2];
-                const float gv = batch_precise_sigmoid(static_cast<float>(gate[g_off]));
+                const float gv = batch_fast_sigmoid(static_cast<float>(gate[g_off]));
                 hg[((size_t(b) * uint(W) + w) * uint(QH) + qh) * uint(HD) + d] = static_cast<T>(hv * gv);
             }
         }
@@ -887,7 +897,7 @@ _BATCH_REL_ATTEND_MERGE_BODY = """
             const float hv = static_cast<float>(static_cast<T>(acc[j] * inv_mass));
             const size_t g_off = size_t(b) * gate_strides[0] + size_t(w) * gate_strides[1]
                                  + size_t(qh * uint(HD) + d) * gate_strides[2];
-            const float gv = batch_precise_sigmoid(static_cast<float>(gate[g_off]));
+            const float gv = batch_fast_sigmoid(static_cast<float>(gate[g_off]));
             hg[((size_t(b) * uint(W) + w) * uint(QH) + qh) * uint(HD) + d] = static_cast<T>(hv * gv);
         }
     }
@@ -928,8 +938,26 @@ def _batch_rel_attend_merge_kernel():
     )
 
 
-def _choose_attention_splits(max_hist: int, window: int) -> int:
+def _choose_attention_splits(
+    max_hist: int,
+    window: int,
+    *,
+    batch_size: int | None = None,
+) -> int:
     effective = min(max_hist, window) if window > 0 else max_hist
+    if batch_size is not None:
+        # High-occupancy 5-tier bucketing for batched decode (grid.y = B * KH):
+        # at B=4, KH=8 (32 y-slices), splits=8 yields 256 TGs for window=1024 and
+        # splits=16 yields 512 TGs for global ctx<=4096, saturating 40+ GPU cores.
+        if effective <= 128:
+            return 1
+        if effective <= 1024:
+            return 8
+        if effective <= 4096:
+            return 16
+        if effective <= 16384:
+            return 32
+        return 64
     if effective <= 128:
         return 1
     if effective <= 1024:
@@ -1012,7 +1040,11 @@ def batch_rel_attend(
         and head_dim <= 128
         and q_heads % kv_heads == 0
     ):
-        splits = int(nsplits) if nsplits is not None else _choose_attention_splits(max_hist, int(window))
+        splits = (
+            int(nsplits)
+            if nsplits is not None
+            else _choose_attention_splits(max_hist, int(window), batch_size=B)
+        )
         splits = max(1, splits)
         rg = max(1, min(W, 8))
         r_groups = -(-W // rg)
@@ -1769,6 +1801,142 @@ def batch_markov_fold_q8_add(
 
 
 # ---------------------------------------------------------------------------
+# 6b. Compiled Metal Skinny BF16/FP16 Linear Projection (13 <= M <= 32)
+# ---------------------------------------------------------------------------
+
+_BATCH_SKINNY_LINEAR_HEADER = """
+inline void bsl_load4(const device half* ptr, thread float* out) {
+    const half4 h_ = *reinterpret_cast<const device half4*>(ptr);
+    out[0] = static_cast<float>(h_.x);
+    out[1] = static_cast<float>(h_.y);
+    out[2] = static_cast<float>(h_.z);
+    out[3] = static_cast<float>(h_.w);
+}
+inline void bsl_load4(const device bfloat16_t* ptr, thread float* out) {
+    const ushort4 v_ = *reinterpret_cast<const device ushort4*>(ptr);
+    out[0] = as_type<float>(uint(v_.x) << 16);
+    out[1] = as_type<float>(uint(v_.y) << 16);
+    out[2] = as_type<float>(uint(v_.z) << 16);
+    out[3] = as_type<float>(uint(v_.w) << 16);
+}
+"""
+
+_BATCH_SKINNY_LINEAR_BODY = """
+    // Single-launch register-tiled BF16/FP16 projection out[M, N] = x[M, K] @ w[N, K]^T
+    // tailored to 13 <= M <= 32 (eliminates the 64-row NAX tile cliff at M=16):
+    // 4 simdgroups (128 threads) per TG, 2 output rows per simdgroup (8 outputs/TG),
+    // RCH = M for M <= 16 (single weight pass) and RCH = ceil(M / 2) for 17 <= M <= 32.
+    const uint group = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint first = group * 8u + sg * 2u;
+    const uint N = uint(w_shape[0]);
+    const uint K = uint(w_shape[1]);
+    if (first >= N) return;
+    const bool has_second = (first + 1u) < N;
+
+    const device T* w0 = w + size_t(first) * size_t(K);
+    const device T* w1 = has_second ? (w0 + size_t(K)) : w0;
+
+    for (uint r0 = 0u; r0 < uint(M); r0 += uint(RCH)) {
+        float sum0[RCH];
+        float sum1[RCH];
+        for (uint r = 0u; r < uint(RCH); ++r) {
+            sum0[r] = 0.0f;
+            sum1[r] = 0.0f;
+        }
+        for (uint col = 4u * lane; col < K; col += 128u) {
+            float wt0[4];
+            float wt1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            bsl_load4(w0 + col, wt0);
+            if (has_second) {
+                bsl_load4(w1 + col, wt1);
+            }
+            for (uint r = 0u; r < uint(RCH); ++r) {
+                const uint row = (r0 + r < uint(M)) ? (r0 + r) : (uint(M) - 1u);
+                float xv[4];
+                bsl_load4(x + size_t(row) * size_t(K) + col, xv);
+                sum0[r] = metal::fma(wt0[0], xv[0], sum0[r]);
+                sum0[r] = metal::fma(wt0[1], xv[1], sum0[r]);
+                sum0[r] = metal::fma(wt0[2], xv[2], sum0[r]);
+                sum0[r] = metal::fma(wt0[3], xv[3], sum0[r]);
+                if (has_second) {
+                    sum1[r] = metal::fma(wt1[0], xv[0], sum1[r]);
+                    sum1[r] = metal::fma(wt1[1], xv[1], sum1[r]);
+                    sum1[r] = metal::fma(wt1[2], xv[2], sum1[r]);
+                    sum1[r] = metal::fma(wt1[3], xv[3], sum1[r]);
+                }
+            }
+        }
+        for (uint r = 0u; r < uint(RCH); ++r) {
+            const float tot0 = simd_sum(sum0[r]);
+            const float tot1 = has_second ? simd_sum(sum1[r]) : 0.0f;
+            if (lane == 0u && (r0 + r) < uint(M)) {
+                const size_t base = size_t(r0 + r) * size_t(N) + size_t(first);
+                out[base] = static_cast<T>(tot0);
+                if (has_second) {
+                    out[base + 1u] = static_cast<T>(tot1);
+                }
+            }
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _batch_skinny_linear_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_batch_skinny_linear",
+        input_names=["x", "w"],
+        output_names=["out"],
+        header=_BATCH_SKINNY_LINEAR_HEADER,
+        source=_BATCH_SKINNY_LINEAR_BODY,
+        ensure_row_contiguous=True,
+    )
+
+
+def batch_skinny_linear(
+    x: mx.array,
+    weight,
+    *,
+    use_metal: bool | None = None,
+) -> mx.array:
+    """Single-launch register-tiled BF16/FP16 linear projection for ``13 <= M <= 32``.
+
+    Eliminates MLX's ``steel_gemm_fused_nax_bm64_bn128`` 64-row tile waste at ``M = 16``
+    (``B=4, W=4``) by reading the weight matrix once for ``M <= 16`` (``RCH = M``) or
+    twice for ``17 <= M <= 32`` (``RCH = ceil(M / 2)``). Falls back cleanly to
+    ``stock_linear`` for ``AffineWeight``, CPU, disabled env switch, or shapes outside
+    the skinny band.
+    """
+    if isinstance(weight, AffineWeight) or not isinstance(weight, mx.array) or weight.ndim != 2:
+        return stock_linear(x, weight)
+    gpu = _metal_gpu_active() if use_metal is None else bool(use_metal)
+    if not gpu or not batch_skinny_linear_enabled():
+        return stock_linear(x, weight)
+    if x.dtype not in _STREAM_DTYPES or weight.dtype != x.dtype:
+        return stock_linear(x, weight)
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    if N < 64 or K < 4 or (K % 4) != 0 or int(x.shape[-1]) != K:
+        return stock_linear(x, weight)
+    M = x.size // K
+    if not (_SKINNY_LINEAR_MIN_M <= M <= _SKINNY_LINEAR_MAX_M):
+        return stock_linear(x, weight)
+    rch = M if M <= 16 else ((M + 1) // 2)
+    x2d = x.reshape(M, K)
+    groups = -(-N // 8)
+    (out,) = _batch_skinny_linear_kernel()(
+        inputs=[x2d, weight],
+        template=[("T", x.dtype), ("M", M), ("RCH", rch)],
+        grid=(groups * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )
+    return out.reshape(*x.shape[:-1], N)
+
+
+# ---------------------------------------------------------------------------
 # 7. Batched Fast-Verify Forward & Deferred Commit Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -1953,7 +2121,14 @@ def _batch_attn_inputs(
     return q_in, k_in, v_in
 
 
-def _batch_project_qkv(layer, q_in: mx.array, k_in: mx.array, v_in: mx.array):
+def _batch_project_qkv(
+    layer,
+    q_in: mx.array,
+    k_in: mx.array,
+    v_in: mx.array,
+    *,
+    gpu: bool | None = None,
+):
     """64-row NAX joined attention projections on flattened ``(1, M, D)``."""
     joined_all = getattr(layer, "_joined_all", None)
     joined_affine_all = getattr(layer, "_joined_affine_all", None)
@@ -1963,7 +2138,7 @@ def _batch_project_qkv(layer, q_in: mx.array, k_in: mx.array, v_in: mx.array):
     if q_in is k_in and k_in is v_in:
         if joined_all is not None:
             nq, ngate, nr, nsink, pad, nk, nv = layer._joined_splits
-            proj = stock_linear(q_in, joined_all)
+            proj = batch_skinny_linear(q_in, joined_all, use_metal=gpu)
             o1 = nq
             o2 = o1 + ngate
             o3 = o2 + nr
@@ -1995,17 +2170,17 @@ def _batch_project_qkv(layer, q_in: mx.array, k_in: mx.array, v_in: mx.array):
                 proj[..., o4 : o4 + nv],
             )
         return (
-            stock_linear(q_in, layer.q),
-            stock_linear(q_in, layer.gate),
-            stock_linear(q_in, layer.r),
+            batch_skinny_linear(q_in, layer.q, use_metal=gpu),
+            batch_skinny_linear(q_in, layer.gate, use_metal=gpu),
+            batch_skinny_linear(q_in, layer.r, use_metal=gpu),
             stock_linear(q_in, layer.sink),
-            stock_linear(k_in, layer.k),
-            stock_linear(v_in, layer.v),
+            batch_skinny_linear(k_in, layer.k, use_metal=gpu),
+            batch_skinny_linear(v_in, layer.v, use_metal=gpu),
         )
 
     if joined_qgrs is not None:
         nq, ngate, nr, nsink, _pad, _nk, _nv = layer._joined_splits
-        proj = stock_linear(q_in, joined_qgrs)
+        proj = batch_skinny_linear(q_in, joined_qgrs, use_metal=gpu)
         o1 = nq
         o2 = o1 + ngate
         o3 = o2 + nr
@@ -2023,12 +2198,12 @@ def _batch_project_qkv(layer, q_in: mx.array, k_in: mx.array, v_in: mx.array):
         o2 = o1 + ngate
         q_lin, gate_lin, r_lin = proj[..., :o1], proj[..., o1:o2], proj[..., o2 : o2 + nr]
     else:
-        q_lin = stock_linear(q_in, layer.q)
-        gate_lin = stock_linear(q_in, layer.gate)
-        r_lin = stock_linear(q_in, layer.r)
+        q_lin = batch_skinny_linear(q_in, layer.q, use_metal=gpu)
+        gate_lin = batch_skinny_linear(q_in, layer.gate, use_metal=gpu)
+        r_lin = batch_skinny_linear(q_in, layer.r, use_metal=gpu)
         sink = stock_linear(q_in, layer.sink)
-    k_lin = stock_linear(k_in, layer.k)
-    v_lin = stock_linear(v_in, layer.v)
+    k_lin = batch_skinny_linear(k_in, layer.k, use_metal=gpu)
+    v_lin = batch_skinny_linear(v_in, layer.v, use_metal=gpu)
     return q_lin, gate_lin, r_lin, sink, k_lin, v_lin
 
 
@@ -2393,7 +2568,7 @@ def prepare_batch_verify_inputs(
         kv_caps.append(int(kv.keys.shape[2]))
         max_hist = max(hc_list) if hc_list else 0
         win = window_size if layer.sliding else 0
-        nsplits_list.append(_choose_attention_splits(max_hist, win))
+        nsplits_list.append(_choose_attention_splits(max_hist, win, batch_size=B))
 
         visit_arrays.append(kv.keys)
         visit_arrays.append(kv.values)
@@ -2596,7 +2771,9 @@ def _batch_verify_flat_forward(
         q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)
 
         # Stage A2: Joined 64-row NAX attention projections (flattened [1, M, D]).
-        q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(layer, q_in, k_in, v_in)
+        q_lin, gate_lin, r_lin, sink_lin, k_lin, v_lin = _batch_project_qkv(
+            layer, q_in, k_in, v_in, gpu=gpu
+        )
 
         k_lin_bxw = k_lin.reshape(B, W, -1)
         v_lin_bxw = v_lin.reshape(B, W, -1)
@@ -2652,7 +2829,9 @@ def _batch_verify_flat_forward(
         )
 
         # Stage C: Output projection + attention short conv + residual.
-        attn_bxw = stock_linear(hg_bxw.reshape(1, M, -1), layer.out).reshape(B, W, D)
+        attn_bxw = batch_skinny_linear(
+            hg_bxw.reshape(1, M, -1), layer.out, use_metal=gpu
+        ).reshape(B, W, D)
         residual_bxw = batch_short_conv(
             attn_bxw,
             conv2,
@@ -3206,7 +3385,7 @@ kernel void mtplx_inkling_batch_rel_attend_partials_impl(
 {{
 {_BATCH_REL_ATTEND_PARTIALS_BODY}
 }}
-template [[host_name("brel_partials_global")]] kernel void mtplx_inkling_batch_rel_attend_partials_impl<half, 4, 4, 24, 8, 3, 128, 1024, 0, 8, 4, 0x3db504f3u>(
+template [[host_name("brel_partials_global")]] kernel void mtplx_inkling_batch_rel_attend_partials_impl<half, 4, 4, 24, 8, 3, 128, 1024, 0, 16, 4, 0x3db504f3u>(
     const device half*, const constant int*, const constant int64_t*,
     const device half*, const constant int*, const constant int64_t*,
     const device half*, const constant int*, const constant int64_t*,
@@ -3232,7 +3411,12 @@ kernel void mtplx_inkling_batch_rel_attend_merge_impl(
 {{
 {_BATCH_REL_ATTEND_MERGE_BODY}
 }}
-template [[host_name("brel_merge_bf16")]] kernel void mtplx_inkling_batch_rel_attend_merge_impl<bfloat16_t, 4, 4, 24, 128, 8>(
+template [[host_name("brel_merge_bf16")]] kernel void mtplx_inkling_batch_rel_attend_merge_impl<bfloat16_t, 4, 4, 24, 128, 16>(
+    const device float*, const device float*, const device float*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    const device bfloat16_t*, const constant int*, const constant int64_t*,
+    device bfloat16_t*, uint3, uint3, uint, uint);
+template [[host_name("brel_merge_bf16_s64")]] kernel void mtplx_inkling_batch_rel_attend_merge_impl<bfloat16_t, 4, 4, 24, 128, 64>(
     const device float*, const device float*, const device float*,
     const device bfloat16_t*, const constant int*, const constant int64_t*,
     const device bfloat16_t*, const constant int*, const constant int64_t*,
@@ -3415,12 +3599,40 @@ template [[host_name("bmarkov_fold_q8_bf16")]] kernel void mtplx_inkling_batch_m
 """,
     ))
 
+    # 7. mtplx_inkling_batch_skinny_linear
+    shaders.append((
+        "mtplx_inkling_batch_skinny_linear",
+        preamble + _BATCH_SKINNY_LINEAR_HEADER + f"""
+template <typename T, int M, int RCH>
+kernel void mtplx_inkling_batch_skinny_linear_impl(
+    const device T* x [[buffer(0)]],
+    const device T* w [[buffer(1)]], const constant int* w_shape [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]])
+{{
+{_BATCH_SKINNY_LINEAR_BODY}
+}}
+template [[host_name("bskinny_linear_bf16_m16")]] kernel void mtplx_inkling_batch_skinny_linear_impl<bfloat16_t, 16, 16>(
+    const device bfloat16_t*, const device bfloat16_t*, const constant int*,
+    device bfloat16_t*, uint3, uint, uint);
+template [[host_name("bskinny_linear_fp16_m24")]] kernel void mtplx_inkling_batch_skinny_linear_impl<half, 24, 12>(
+    const device half*, const device half*, const constant int*,
+    device half*, uint3, uint, uint);
+template [[host_name("bskinny_linear_bf16_m19")]] kernel void mtplx_inkling_batch_skinny_linear_impl<bfloat16_t, 19, 10>(
+    const device bfloat16_t*, const device bfloat16_t*, const constant int*,
+    device bfloat16_t*, uint3, uint, uint);
+""",
+    ))
+
     return shaders
 
 
 __all__ = [
     "BATCH_FAST_VERIFY_ENV",
     "BATCH_NATIVE_REPLAY_ENV",
+    "BATCH_SKINNY_LINEAR_ENV",
     "BATCH_VERIFY_SITE_NAME",
     "BatchVerifyPending",
     "BatchVerifyPrepared",
@@ -3438,6 +3650,8 @@ __all__ = [
     "batch_rollback_conv",
     "batch_rollback_conv_pair",
     "batch_short_conv",
+    "batch_skinny_linear",
+    "batch_skinny_linear_enabled",
     "batch_verify_program_key",
     "batch_verify_site",
     "batch_verify_step",
