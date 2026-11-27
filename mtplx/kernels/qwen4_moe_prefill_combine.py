@@ -66,29 +66,42 @@ def _on_metal_device() -> bool:
 
 
 def combine_eligible(y_sorted, inv_order, scores, shared) -> bool:
-    """Metadata-only checks; anything else keeps the stock tail."""
+    """Metadata-only checks; anything else keeps the stock tail.
+
+    ``scores`` may be ``None`` when ``y_sorted`` already carries the per-row
+    routing weights (for example from a weighted gate/up/SwiGLU epilogue).
+    """
 
     if not _on_metal_device():
         return False
-    if y_sorted.ndim != 2 or inv_order.ndim != 1 or scores.ndim != 2 or shared.ndim != 2:
+    if y_sorted.ndim != 2 or inv_order.ndim != 1 or shared.ndim != 2:
         return False
     if y_sorted.dtype not in (mx.bfloat16, mx.float16):
         return False
-    if scores.dtype != y_sorted.dtype or shared.dtype != y_sorted.dtype:
+    if shared.dtype != y_sorted.dtype:
         return False
     if inv_order.dtype not in (mx.uint32, mx.int32):
         return False
-    rows, top_k = (int(d) for d in scores.shape)
-    hidden = int(y_sorted.shape[1])
+    rows, hidden = (int(d) for d in shared.shape)
+    if rows <= 0 or hidden <= 0 or int(y_sorted.shape[1]) != hidden:
+        return False
+    if scores is not None:
+        if scores.ndim != 2 or scores.dtype != y_sorted.dtype:
+            return False
+        s_rows, top_k = (int(d) for d in scores.shape)
+        if s_rows != rows:
+            return False
+    else:
+        if int(y_sorted.shape[0]) % rows != 0:
+            return False
+        top_k = int(y_sorted.shape[0]) // rows
     if not 0 < top_k <= _MAX_TOP_K:
         return False
-    if int(y_sorted.shape[0]) != rows * top_k or int(inv_order.shape[0]) != rows * top_k:
-        return False
-    return tuple(int(d) for d in shared.shape) == (rows, hidden)
+    return int(y_sorted.shape[0]) == rows * top_k and int(inv_order.shape[0]) == rows * top_k
 
 
 @lru_cache(maxsize=None)
-def _kernel(top_k: int, hidden: int):
+def _kernel(top_k: int, hidden: int, weighted: bool = True):
     ty = min(8, top_k)
     header = f"""
         using namespace metal;
@@ -96,6 +109,34 @@ def _kernel(top_k: int, hidden: int):
         constant constexpr int HIDDEN = {hidden};
         constant constexpr int TY = {ty};
     """
+    if weighted:
+        source = """
+            uint idx = thread_position_in_grid.x;
+            uint row = idx / uint(HIDDEN);
+            uint c = idx - row * uint(HIDDEN);
+
+            T totals[TY];
+            for (int y = 0; y < TY; ++y) {
+                totals[y] = T(0);
+            }
+            for (int r = 0; r < TOP_K; ++r) {
+                size_t src = (size_t)inv_order[(size_t)row * TOP_K + r];
+                T prod = y_sorted[src * (size_t)HIDDEN + c] * scores[(size_t)row * TOP_K + r];
+                totals[r % TY] = prod + totals[r % TY];
+            }
+            T total = totals[0];
+            for (int y = 1; y < TY; ++y) {
+                total = totals[y] + total;
+            }
+            out[idx] = total + shared[idx];
+        """
+        return mx.fast.metal_kernel(
+            name=f"mtplx_qwen4_moe_prefill_combine_k{top_k}_h{hidden}",
+            input_names=["y_sorted", "inv_order", "scores", "shared"],
+            output_names=["out"],
+            header=header,
+            source=source,
+        )
     source = """
         uint idx = thread_position_in_grid.x;
         uint row = idx / uint(HIDDEN);
@@ -107,8 +148,8 @@ def _kernel(top_k: int, hidden: int):
         }
         for (int r = 0; r < TOP_K; ++r) {
             size_t src = (size_t)inv_order[(size_t)row * TOP_K + r];
-            T prod = y_sorted[src * (size_t)HIDDEN + c] * scores[(size_t)row * TOP_K + r];
-            totals[r % TY] = prod + totals[r % TY];
+            T val = y_sorted[src * (size_t)HIDDEN + c];
+            totals[r % TY] = val + totals[r % TY];
         }
         T total = totals[0];
         for (int y = 1; y < TY; ++y) {
@@ -117,8 +158,8 @@ def _kernel(top_k: int, hidden: int):
         out[idx] = total + shared[idx];
     """
     return mx.fast.metal_kernel(
-        name=f"mtplx_qwen4_moe_prefill_combine_k{top_k}_h{hidden}",
-        input_names=["y_sorted", "inv_order", "scores", "shared"],
+        name=f"mtplx_qwen4_moe_prefill_combine_preweighted_k{top_k}_h{hidden}",
+        input_names=["y_sorted", "inv_order", "shared"],
         output_names=["out"],
         header=header,
         source=source,
@@ -128,6 +169,11 @@ def _kernel(top_k: int, hidden: int):
 def moe_prefill_combine_reference(y_sorted, inv_order, scores, shared):
     """The stock tail this kernel replaces, as mlx_lm writes it."""
 
+    if scores is None:
+        rows = int(shared.shape[0])
+        top_k = int(y_sorted.shape[0]) // rows
+        y = y_sorted[inv_order].reshape(rows, top_k, -1)
+        return y.sum(axis=-2) + shared
     rows, top_k = (int(d) for d in scores.shape)
     y = y_sorted[inv_order].reshape(rows, top_k, -1)
     return (y * scores[..., None]).sum(axis=-2) + shared
@@ -138,8 +184,9 @@ def moe_prefill_combine(y_sorted, inv_order, scores, shared):
 
     ``y_sorted`` is ``[rows * top_k, hidden]`` in expert-sorted order,
     ``inv_order`` maps each (row, slot) to its sorted position, ``scores`` is
-    ``[rows, top_k]`` and ``shared`` the gated shared-expert output
-    ``[rows, hidden]``.  Shapes the kernel does not cover take the reference.
+    ``[rows, top_k]`` (or ``None`` when ``y_sorted`` is already weighted), and
+    ``shared`` the gated shared-expert output ``[rows, hidden]``.  Shapes the
+    kernel does not cover take the reference.
     """
 
     if not combine_eligible(y_sorted, inv_order, scores, shared):
@@ -150,11 +197,22 @@ def moe_prefill_combine(y_sorted, inv_order, scores, shared):
 def _launch(y_sorted, inv_order, scores, shared):
     """The kernel itself, for inputs the caller has checked (the self-check probes this)."""
 
-    rows, top_k = (int(d) for d in scores.shape)
-    hidden = int(y_sorted.shape[1])
+    rows, hidden = (int(d) for d in shared.shape)
     total = rows * hidden
-    (out,) = _kernel(top_k, hidden)(
-        inputs=[y_sorted, inv_order, scores, shared],
+    if scores is not None:
+        top_k = int(scores.shape[1])
+        (out,) = _kernel(top_k, hidden, weighted=True)(
+            inputs=[y_sorted, inv_order, scores, shared],
+            template=[("T", y_sorted.dtype)],
+            grid=(total, 1, 1),
+            threadgroup=(256 if total >= 256 else 32, 1, 1),
+            output_shapes=[(rows, hidden)],
+            output_dtypes=[y_sorted.dtype],
+        )
+        return out
+    top_k = int(y_sorted.shape[0]) // rows
+    (out,) = _kernel(top_k, hidden, weighted=False)(
+        inputs=[y_sorted, inv_order, shared],
         template=[("T", y_sorted.dtype)],
         grid=(total, 1, 1),
         threadgroup=(256 if total >= 256 else 32, 1, 1),

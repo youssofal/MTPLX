@@ -459,6 +459,15 @@ def test_the_one_dispatch_tail_equals_the_two_dispatch_parent_bit_for_bit() -> N
         assert want.shape == got.shape == hyper.shape
         assert np.array_equal(np.array(want.view(mx.uint16)), np.array(got.view(mx.uint16))), case
 
+    # Same bit-exactness check for the 1-dispatch shared-only bind() vs bind_two_dispatch().
+    parent_shared = kernel_module.bind_two_dispatch()
+    fused_shared = kernel_module.bind()
+    shared_args = (routed_h, weights, scales, biases, expert_ids, route_scores, shared_down, shared_factor)
+    want_s, got_s = parent_shared(*shared_args), fused_shared(*shared_args)
+    mx.eval(want_s, got_s)
+    assert want_s.shape == got_s.shape == (rows, hidden)
+    assert np.array_equal(np.array(want_s.view(mx.uint16)), np.array(got_s.view(mx.uint16)))
+
 
 def test_routed_residual_route_is_physical_m4_only(monkeypatch) -> None:
     from mtplx import qwen4_m4_stage3 as stage3_module

@@ -416,6 +416,7 @@ def test_bf16_kernels_keep_original_names_and_byte_identical_sources(monkeypatch
     route_kernel.bind()(spec(mx.bfloat16), *(object() for _ in range(6)))
     glu_mod.bind()(spec(mx.bfloat16), *(object() for _ in range(4)))
     down_mod.bind()(spec(mx.bfloat16), *(object() for _ in range(7)))
+    down_mod.bind_two_dispatch()(spec(mx.bfloat16), *(object() for _ in range(7)))
     down_mod.bind_residual_tail()(*(object() for _ in range(8)), spec(mx.bfloat16), object())
     down_mod.bind_residual_tail_two_dispatch()(*(object() for _ in range(8)), spec(mx.bfloat16), object())
     stage3_kernel.bind()(spec(mx.bfloat16), *(object() for _ in range(3)))
@@ -426,6 +427,7 @@ def test_bf16_kernels_keep_original_names_and_byte_identical_sources(monkeypatch
         "mtplx_qwen4_m4_route_logits",
         "mtplx_qwen4_m4_route_tail",
         "mtplx_qwen4_m4_paired_routed_glu",
+        "mtplx_qwen4_m4_routed_down_parallel_shared_tail",
         "mtplx_qwen4_m4_routed_down_reduce",
         "mtplx_qwen4_m4_routed_shared_tail",
         "mtplx_qwen4_m4_routed_down_parallel_residual_tail",
@@ -436,16 +438,18 @@ def test_bf16_kernels_keep_original_names_and_byte_identical_sources(monkeypatch
     assert captured[0]["source"] is route_kernel._LOGITS_SOURCE
     assert captured[1]["source"] is route_kernel._TAIL_SOURCE
     assert captured[2]["source"] is glu_mod._SOURCE
-    assert captured[3]["source"] is down_mod._ROUTED_SOURCE
-    assert captured[4]["source"] is down_mod._TAIL_SOURCE
-    assert captured[5]["source"] is down_mod._PARALLEL_RESIDUAL_SOURCE
-    assert captured[6]["source"] is down_mod._RESIDUAL_TAIL_SOURCE
+    assert captured[3]["source"] is down_mod._PARALLEL_SHARED_SOURCE
+    assert captured[4]["source"] is down_mod._ROUTED_SOURCE
+    assert captured[5]["source"] is down_mod._TAIL_SOURCE
+    assert captured[6]["source"] is down_mod._PARALLEL_RESIDUAL_SOURCE
+    assert captured[7]["source"] is down_mod._RESIDUAL_TAIL_SOURCE
 
     # FP16 dispatches
     captured.clear()
     route_kernel.bind()(spec(mx.float16), *(object() for _ in range(6)))
     glu_mod.bind()(spec(mx.float16), *(object() for _ in range(4)))
     down_mod.bind()(spec(mx.float16), *(object() for _ in range(7)))
+    down_mod.bind_two_dispatch()(spec(mx.float16), *(object() for _ in range(7)))
     down_mod.bind_residual_tail()(*(object() for _ in range(8)), spec(mx.float16), object())
     down_mod.bind_residual_tail_two_dispatch()(*(object() for _ in range(8)), spec(mx.float16), object())
     stage3_kernel.bind()(spec(mx.float16), *(object() for _ in range(3)))

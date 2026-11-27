@@ -431,6 +431,9 @@ _TAIL_SOURCE = """
     // ---- top-10 under the stable ascending sort's (value, index) key ----
     // Slot 9 is written first: the stock path slices the LAST ten of an
     // ascending argsort, so slot j holds the (10 - j)-th largest.
+    // Two barriers per round (20 total vs 40): the loop-end barrier already
+    // separates each round's read of partial[] and write to keys[] from the
+    // next round's reads and writes, and only lid == 0 computes winner.
     for (int s = 0; s < TTOPK; ++s) {
         uint best = 0u;
         #pragma clang loop unroll(full)
@@ -438,13 +441,11 @@ _TAIL_SOURCE = """
             best = max(best, keys[lid * TNR + i]);
         }
         best = simd_max(best);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (slid == 0) partial[sgid] = best;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint winner = partial[0];
-        for (int g = 1; g < TNSG; ++g) winner = max(winner, partial[g]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lid == 0) {
+            uint winner = partial[0];
+            for (int g = 1; g < TNSG; ++g) winner = max(winner, partial[g]);
             selected[TTOPK - 1 - s] = winner;
             // Keys are unique in their low 16 bits, and every real key has the
             // order-map's sign bit set, so 0 can never win a later round.

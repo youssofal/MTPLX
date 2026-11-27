@@ -391,6 +391,113 @@ _PARALLEL_RESIDUAL_SOURCE = """
 """
 
 
+_PARALLEL_SHARED_SOURCE = """
+    const uint output_tile = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint simd_group = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint output_base = output_tile * OUTPUTS_PER_SIMD;
+    threadgroup float dots[TOP_K][OUTPUTS_PER_SIMD];
+
+    for (uint pass = 0; pass < TOP_K / 5; ++pass) {
+        const uint slot = simd_group + pass * 5;
+        const uint expert = expert_ids[row * TOP_K + slot];
+        const device bfloat* x =
+            routed_h + (row * TOP_K + slot) * K + lane * VALUES_PER_THREAD;
+        const device uchar* w = (const device uchar*)weights
+            + ((size_t)expert * HIDDEN + output_base) * WEIGHT_BYTES_PER_ROW
+            + lane * sizeof(uint);
+        const device bfloat* scale = scales
+            + ((size_t)expert * HIDDEN + output_base) * GROUPS_PER_ROW
+            + lane / (GROUP_SIZE / VALUES_PER_THREAD);
+        const device bfloat* bias = biases
+            + ((size_t)expert * HIDDEN + output_base) * GROUPS_PER_ROW
+            + lane / (GROUP_SIZE / VALUES_PER_THREAD);
+
+        float result[OUTPUTS_PER_SIMD] = {0.0f};
+        int k = 0;
+        for (; k < int(K - BLOCK_SIZE); k += BLOCK_SIZE) {
+            float x_thread[VALUES_PER_THREAD];
+            float sum = load_q4_vector(x, x_thread);
+            for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+                result[out] += qdot_q4(
+                    w + out * WEIGHT_BYTES_PER_ROW,
+                    x_thread,
+                    float(scale[out * GROUPS_PER_ROW]),
+                    float(bias[out * GROUPS_PER_ROW]),
+                    sum);
+            }
+            w += BLOCK_SIZE / 2;
+            scale += BLOCK_SIZE / GROUP_SIZE;
+            bias += BLOCK_SIZE / GROUP_SIZE;
+            x += BLOCK_SIZE;
+        }
+        const int remaining = clamp(
+            int(K) - k - int(lane * VALUES_PER_THREAD),
+            0,
+            int(VALUES_PER_THREAD));
+        if (remaining > 0) {
+            float x_thread[VALUES_PER_THREAD];
+            float sum = load_q4_vector_safe(x, x_thread, remaining);
+            for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+                result[out] += qdot_q4_safe(
+                    w + out * WEIGHT_BYTES_PER_ROW,
+                    x_thread,
+                    float(scale[out * GROUPS_PER_ROW]),
+                    float(bias[out * GROUPS_PER_ROW]),
+                    sum,
+                    remaining);
+            }
+        }
+        for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+            result[out] = simd_sum(result[out]);
+        }
+        if (lane == 0) {
+            for (uint out = 0; out < OUTPUTS_PER_SIMD; ++out) {
+                dots[slot][out] = result[out];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint out = simd_group * 32 + lane;
+    if (out >= OUTPUTS_PER_SIMD) {
+        return;
+    }
+    bfloat pending = bfloat(0.0f);
+    bfloat routed_value = bfloat(0.0f);
+    for (uint order_index = 0; order_index < TOP_K; ++order_index) {
+        const uint slot = SLOT_ORDER[order_index];
+        bfloat down_value = bfloat(dots[slot][out]);
+        bfloat product = bfloat(
+            float(down_value) * float(route_scores[row * TOP_K + slot]));
+        if (order_index == 0 || order_index == 2) {
+            pending = product;
+        } else if (order_index == 1) {
+            routed_value = bfloat(float(pending) + float(product));
+        } else if (order_index == 3) {
+            bfloat second = bfloat(float(pending) + float(product));
+            routed_value = bfloat(float(second) + float(routed_value));
+        } else {
+            routed_value = bfloat(float(product) + float(routed_value));
+        }
+    }
+
+    const uint column = output_base + out;
+    const uint index = row * HIDDEN + column;
+    bfloat gated_shared = bfloat(
+        float(shared_factor[row]) * float(shared_down[index]));
+    output[index] = bfloat(
+        float(routed_value) + float(gated_shared));
+"""
+
+
+def parallel_source() -> str:
+    """The one-dispatch routed reduction plus shared-branch addition tail."""
+
+    return _HEADER + _PARALLEL_SHARED_SOURCE
+
+
 def parallel_residual_source() -> str:
     """The one-dispatch routed reduction plus residual tail."""
 
@@ -432,7 +539,66 @@ def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
 
 
 def bind() -> Callable[..., mx.array]:
-    """Bind the routed-only reduction and separate shared-add tail."""
+    """Bind the routed reduction and shared-add tail in one parallel dispatch.
+
+    One dispatch (_PARALLEL_SHARED_SOURCE): five simdgroups own two slots each
+    and emit the exact same bits as ``bind_two_dispatch()`` without the
+    intermediate ``routed_down`` buffer or second launch.
+    """
+
+    grid, threadgroup = parallel_launch_geometry()
+
+    def routed_down_reduce(
+        routed_h,
+        weights,
+        scales,
+        biases,
+        expert_ids,
+        route_scores,
+        shared_down,
+        shared_factor,
+    ):
+        dtype = routed_h.dtype
+        kernel = _kernel(
+            "mtplx_qwen4_m4_routed_down_parallel_shared_tail",
+            dtype,
+            input_names=[
+                "routed_h",
+                "weights",
+                "scales",
+                "biases",
+                "expert_ids",
+                "route_scores",
+                "shared_down",
+                "shared_factor",
+            ],
+            output_names=["output"],
+            header=_HEADER,
+            source=_PARALLEL_SHARED_SOURCE,
+        )
+        (output,) = kernel(
+            inputs=[
+                routed_h,
+                weights,
+                scales,
+                biases,
+                expert_ids,
+                route_scores,
+                shared_down,
+                shared_factor,
+            ],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(ROWS, HIDDEN)],
+            output_dtypes=[dtype],
+        )
+        return output
+
+    return routed_down_reduce
+
+
+def bind_two_dispatch() -> Callable[..., mx.array]:
+    """The two-dispatch spelling of ``bind`` (its parent)."""
 
     grid, threadgroup = launch_geometry()
 
@@ -640,9 +806,11 @@ __all__ = [
     "bind",
     "bind_residual_tail",
     "bind_residual_tail_two_dispatch",
+    "bind_two_dispatch",
     "launch_geometry",
     "parallel_launch_geometry",
     "parallel_residual_source",
+    "parallel_source",
     "residual_tail_source",
     "source",
     "tail_source",

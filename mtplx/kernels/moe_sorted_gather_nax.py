@@ -199,10 +199,12 @@ def _mlx_headers() -> str | None:
 
 # Our kernel body.  Template constants: T (activation dtype), GS, BITS, KD (the
 # reduction width), ND (rows per expert of w), OUTC (output columns), ED
-# (experts) and SWIGLU: the kernel then writes silu(gate) * up, each
-# threadgroup holding 32 gate rows of w and the 32 matching up rows of wu (UD
-# rows per expert, starting at UOFF; wu is w itself at UOFF = ND / 2 for a
-# fused [gate | up] weight).
+# (experts), SWIGLU (write silu(gate) * up, each threadgroup holding 32 gate
+# rows of w and the 32 matching up rows of wu, UD rows per expert starting at
+# UOFF; wu is w itself at UOFF = ND / 2 for a fused [gate | up] weight),
+# WEIGHTED (multiply each output row by row_weights[sorted_row] in the epilogue
+# before storing T, eliminating a standalone weight-multiply dispatch), and
+# WT_F32 (row_weights is float32 vs activation dtype T).
 _SOURCE = r"""
     constexpr int BM = 64;
     constexpr int BN = 64;
@@ -376,18 +378,35 @@ _SOURCE = r"""
         if (tn == 0 && rows > 0) {
             device T* out = y + size_t(row0 + tm) * OUT_COLS + size_t(col0 / 2);
             for (short i = 0; i < TM; i++) {
-                for (short j = 0; j < TN; j++) {
-                    for (short r = 0; r < 2; r++) {
-                        const short row = i * 16 + coord.y + r * 8;
-                        if (row >= rows) {
-                            continue;
-                        }
+                for (short r = 0; r < 2; r++) {
+                    const short row = i * 16 + coord.y + r * 8;
+                    if (row >= rows) {
+                        continue;
+                    }
+                    float rw_f = 1.0f;
+                    T rw_t = T(1);
+                    if constexpr (WEIGHTED) {
+                        const auto rw = row_weights[row0 + tm + row];
+                        rw_f = float(rw);
+                        rw_t = static_cast<T>(rw);
+                    }
+                    for (short j = 0; j < TN; j++) {
                         for (short c = 0; c < 4; c++) {
                             const short e = (i * TN + j) * 8 + r * 4 + c;
                             const T gate = static_cast<T>(vals[e]);
                             const T act = Multiply()(gate, Sigmoid()(gate));
-                            out[size_t(row) * OUT_COLS + j * 16 + coord.x + c] =
-                                Multiply()(act, handoff[e]);
+                            const T glu = Multiply()(act, handoff[e]);
+                            if constexpr (WEIGHTED) {
+                                if constexpr (WT_F32) {
+                                    out[size_t(row) * OUT_COLS + j * 16 + coord.x + c] =
+                                        static_cast<T>(float(glu) * rw_f);
+                                } else {
+                                    out[size_t(row) * OUT_COLS + j * 16 + coord.x + c] =
+                                        Multiply()(glu, rw_t);
+                                }
+                            } else {
+                                out[size_t(row) * OUT_COLS + j * 16 + coord.x + c] = glu;
+                            }
                         }
                     }
                 }
@@ -395,7 +414,33 @@ _SOURCE = r"""
         }
     } else if (rows > 0) {
         device T* out = y + size_t(row0 + tm) * ND + size_t(col0 + tn);
-        if (rows == SM) {
+        if constexpr (WEIGHTED) {
+            const thread float* vals = acc.elems();
+            for (short i = 0; i < TM; i++) {
+                for (short r = 0; r < 2; r++) {
+                    const short row = i * 16 + coord.y + r * 8;
+                    if (row >= rows) {
+                        continue;
+                    }
+                    const auto rw = row_weights[row0 + tm + row];
+                    const float rw_f = float(rw);
+                    const T rw_t = static_cast<T>(rw);
+                    for (short j = 0; j < TN; j++) {
+                        for (short c = 0; c < 4; c++) {
+                            const short e = (i * TN + j) * 8 + r * 4 + c;
+                            const T v = static_cast<T>(vals[e]);
+                            if constexpr (WT_F32) {
+                                out[size_t(row) * ND + j * 16 + coord.x + c] =
+                                    static_cast<T>(float(v) * rw_f);
+                            } else {
+                                out[size_t(row) * ND + j * 16 + coord.x + c] =
+                                    Multiply()(v, rw_t);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (rows == SM) {
             acc.store(out, ND);
         } else {
             acc.store_safe(out, ND, short2(SN, rows));
@@ -413,7 +458,7 @@ def _kernel():
         name="mtplx_moe_gather_rows",
         input_names=[
             "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
-            "tile_start", "row_start", "row_map",
+            "tile_start", "row_start", "row_map", "row_weights",
         ],
         output_names=["y"],
         source=_SOURCE,
@@ -449,13 +494,16 @@ def applies(
     bits,
     mode,
     up: tuple | None = None,
+    row_weights: mx.array | None = None,
 ) -> bool:
     """Whether this gather can take the kernel (shape, dtype and device).
 
     ``tokens`` is ``[n_tokens, 1, K]``; ``row_map`` and ``rhs_indices`` are the
     ``[rows]`` token index and expert of every sorted row.  ``up`` is a
     separate up projection's ``(weight, scales, biases)`` for the SwiGLU
-    epilogue (``w`` then holds the gate rows only).
+    epilogue (``w`` then holds the gate rows only).  ``row_weights`` is an
+    optional ``[rows]`` per-sorted-row routing weight vector (``tokens.dtype``
+    or ``float32``) fused into the epilogue before storing ``T``.
     """
 
     if up is not None:
@@ -478,6 +526,11 @@ def applies(
     rows = int(rhs_indices.shape[0])
     if rows < min_rows() or int(row_map.shape[0]) != rows or row_map.dtype != mx.uint32:
         return False
+    if row_weights is not None:
+        if row_weights.ndim != 1 or int(row_weights.shape[0]) != rows:
+            return False
+        if row_weights.dtype not in (tokens.dtype, mx.float32):
+            return False
     if w.ndim != 3 or w.dtype != mx.uint32:
         return False
     n = int(w.shape[1])
@@ -500,7 +553,20 @@ def _schedule(rhs_indices: mx.array, experts: int) -> tuple[mx.array, mx.array]:
     return tile_start, row_start
 
 
-def _launch(tokens, row_map, w, scales, biases, rhs_indices, *, group_size, bits, swiglu=False, up=None):
+def _launch(
+    tokens,
+    row_map,
+    w,
+    scales,
+    biases,
+    rhs_indices,
+    *,
+    group_size,
+    bits,
+    swiglu=False,
+    up=None,
+    row_weights=None,
+):
     rows = int(rhs_indices.shape[0])
     experts = int(w.shape[0])
     n = int(w.shape[1])
@@ -512,9 +578,15 @@ def _launch(tokens, row_map, w, scales, biases, rhs_indices, *, group_size, bits
     else:  # gate rows in w, up rows in up[0]
         wu, su, bu = up
         up_rows, up_offset, out_cols, cols = int(wu.shape[1]), 0, n, 2 * n
+    weighted = row_weights is not None
+    wt_f32 = bool(weighted and row_weights.dtype == mx.float32)
+    rw_buf = row_weights if weighted else scales
     tile_start, row_start = _schedule(rhs_indices, experts)
     (y,) = _kernel()(
-        inputs=[tokens.reshape(-1, k), w, scales, biases, wu, su, bu, tile_start, row_start, row_map],
+        inputs=[
+            tokens.reshape(-1, k), w, scales, biases, wu, su, bu,
+            tile_start, row_start, row_map, rw_buf,
+        ],
         template=[
             ("T", tokens.dtype),
             ("GS", int(group_size)),
@@ -526,6 +598,8 @@ def _launch(tokens, row_map, w, scales, biases, rhs_indices, *, group_size, bits
             ("OUTC", out_cols),
             ("ED", experts),
             ("SWIGLU", bool(swiglu)),
+            ("WEIGHTED", weighted),
+            ("WT_F32", wt_f32),
         ],
         # Every expert adds at most one partial tile.
         grid=((cols // BN) * THREADS, (rows + BM - 1) // BM + experts, 1),
@@ -547,11 +621,26 @@ def _fail(key: tuple, reason: str) -> None:
     )
 
 
-def _stock(tokens, row_map, w, scales, biases, idx, *, group_size, bits, swiglu, up=None, act=None):
+def _stock(
+    tokens,
+    row_map,
+    w,
+    scales,
+    biases,
+    idx,
+    *,
+    group_size,
+    bits,
+    swiglu,
+    up=None,
+    act=None,
+    row_weights=None,
+):
     """What the kernel replaces: the row copy and the stock sorted gather
     (behind the row guard, so it is correct at every width) and, for
     ``swiglu``, the gate and up halves (split from a fused weight, or ``up``'s
-    own gather) through ``act(up, gate)`` (default ``nn.silu(gate) * up``)."""
+    own gather) through ``act(up, gate)`` (default ``nn.silu(gate) * up``),
+    plus optional per-row scaling by ``row_weights``."""
 
     from mtplx.moe_sorted_gather import gather_qmm as guarded_gather_qmm
 
@@ -562,17 +651,24 @@ def _stock(tokens, row_map, w, scales, biases, idx, *, group_size, bits, swiglu,
         )
 
     y = gather(w, scales, biases)
-    if not swiglu:
-        return y
-    if up is None:
-        gate, upv = mx.split(y, 2, axis=-1)
-    else:
-        gate, upv = y, gather(*up)
-    if act is not None:
-        return act(upv, gate)
-    import mlx.nn as nn
+    if swiglu:
+        if up is None:
+            gate, upv = mx.split(y, 2, axis=-1)
+        else:
+            gate, upv = y, gather(*up)
+        if act is not None:
+            y = act(upv, gate)
+        else:
+            import mlx.nn as nn
 
-    return nn.silu(gate) * upv
+            y = nn.silu(gate) * upv
+    if row_weights is not None:
+        rw = row_weights.reshape(-1, 1, 1)
+        if row_weights.dtype == mx.float32:
+            y = (y.astype(mx.float32) * rw).astype(tokens.dtype)
+        else:
+            y = y * rw
+    return y
 
 
 def _same_bits(a: mx.array, b: mx.array) -> bool:
@@ -591,7 +687,20 @@ def _regime(rows: int, experts: int) -> str:
 
 
 def _canary(
-    key, tokens, row_map, w, scales, biases, rhs_indices, *, group_size, bits, swiglu, up=None, act=None
+    key,
+    tokens,
+    row_map,
+    w,
+    scales,
+    biases,
+    rhs_indices,
+    *,
+    group_size,
+    bits,
+    swiglu,
+    up=None,
+    act=None,
+    row_weights=None,
 ) -> tuple[bool, mx.array | None]:
     """The first call of an instantiation in each row regime runs both ways:
     the kernel and the stock chain on the whole call, compared bit for bit.
@@ -602,7 +711,7 @@ def _canary(
     if passed is not None:
         return passed, None
     _STATS["canaries"] += 1
-    kw = dict(group_size=group_size, bits=bits, swiglu=swiglu, up=up)
+    kw = dict(group_size=group_size, bits=bits, swiglu=swiglu, up=up, row_weights=row_weights)
     try:
         ours = _launch(tokens, row_map, w, scales, biases, rhs_indices, **kw)
         stock = _stock(tokens, row_map, w, scales, biases, rhs_indices, act=act, **kw)
@@ -637,20 +746,30 @@ def gather_rows_qmm(
     swiglu: bool = False,
     up: tuple | None = None,
     act=None,
+    row_weights: mx.array | None = None,
 ) -> mx.array | None:
     """``gather_qmm(tokens[row_map], w, ..., sorted_indices=True)`` as
     ``[rows, 1, N]`` without the copy; with ``swiglu``, ``silu(gate) * up``
     as ``[rows, 1, I]``, where ``w`` is a fused ``[gate | up]`` weight
     (``up`` None, I = N / 2) or the gate weight with ``up`` the up
-    projection's ``(weight, scales, biases)`` (I = N).  ``act(up, gate)`` is
-    the chain the first-use check compares against (default
-    ``nn.silu(gate) * up``).  None when the stock path must run."""
+    projection's ``(weight, scales, biases)`` (I = N).  When ``row_weights``
+    (``[rows]`` in ``tokens.dtype`` or ``float32``) is passed, each output row
+    is scaled in the epilogue before storing ``T``.  ``act(up, gate)`` is the
+    chain the first-use check compares against (default ``nn.silu(gate) * up``).
+    None when the stock path must run."""
 
     key = (
         tokens.dtype, int(group_size), int(bits), tuple(w.shape), bool(swiglu),
-        up is not None, type(act).__name__, _regime(int(rhs_indices.shape[0]), int(w.shape[0])),
+        up is not None, None if row_weights is None else row_weights.dtype,
+        type(act).__name__, _regime(int(rhs_indices.shape[0]), int(w.shape[0])),
     )
-    kw = dict(group_size=int(group_size), bits=int(bits), swiglu=bool(swiglu), up=up)
+    kw = dict(
+        group_size=int(group_size),
+        bits=int(bits),
+        swiglu=bool(swiglu),
+        up=up,
+        row_weights=row_weights,
+    )
     passed, checked = _canary(key, tokens, row_map, w, scales, biases, rhs_indices, act=act, **kw)
     if not passed:
         _STATS["fallbacks"] += 1

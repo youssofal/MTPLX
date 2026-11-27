@@ -149,6 +149,34 @@ def test_swiglu_bit_identical_to_the_stock_chain(dtype, group_size, bits, n, k):
 
 
 @needs_tensor_units
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("wt_dtype", [mx.float32, "same"])
+@pytest.mark.parametrize("group_size,bits", [(32, 4), (64, 4), (64, 8)])
+def test_swiglu_weighted_epilogue_bit_identical_to_stock_chain(dtype, wt_dtype, group_size, bits):
+    tok, row_map, idx = _routed(500, 64, 10, 256, dtype, seed=81)
+    wq, s, b = _weights(64, 128, 256, group_size, bits, dtype, seed=82)
+    w_dtype = dtype if wt_dtype == "same" else wt_dtype
+    mx.random.seed(83)
+    row_weights = (mx.random.uniform(shape=(int(idx.shape[0]),)) * 0.5 + 0.05).astype(w_dtype)
+    mx.eval(row_weights)
+    assert nax_gather.applies(
+        tok, row_map, wq, s, b, idx, group_size=group_size, bits=bits, mode="affine",
+        row_weights=row_weights,
+    )
+    ours = nax_gather.gather_rows_qmm(
+        tok, row_map, wq, s, b, idx, group_size=group_size, bits=bits,
+        swiglu=True, row_weights=row_weights,
+    )
+    assert ours is not None, nax_gather.stats()
+    stock = _stock_swiglu(tok, row_map, wq, s, b, idx, group_size, bits)
+    rw = row_weights.reshape(-1, 1, 1)
+    expected = (stock.astype(mx.float32) * rw).astype(dtype) if w_dtype == mx.float32 else stock * rw
+    assert tuple(ours.shape) == tuple(expected.shape) == (5000, 1, 64)
+    assert np.array_equal(_bits(ours), _bits(expected))
+    assert nax_gather.stats()["canary_failures"] == 0
+
+
+@needs_tensor_units
 def test_swiglu_ragged_runs_empty_experts_and_tile_edges():
     counts = [0, 1, 63, 64, 65, 0, 127, 128, 129, 0, 2000, 1, 0, 3000]
     counts += [0] * (64 - len(counts))
