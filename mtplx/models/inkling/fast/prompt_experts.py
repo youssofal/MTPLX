@@ -37,6 +37,7 @@ from __future__ import annotations
 from collections import Counter
 from functools import lru_cache
 import logging
+import os
 from threading import Lock
 
 import mlx.core as mx
@@ -49,7 +50,11 @@ _counts: Counter = Counter()
 BM = 64  # rows of one expert's run a threadgroup owns
 BN = 64  # output columns a threadgroup owns
 BK = 64  # reduction depth decoded into threadgroup memory at a time
+BM_SIMD = 32  # rows a non-NAX simdgroup_float8x8 threadgroup owns
+BN_SIMD = 64  # output columns a non-NAX simdgroup_float8x8 threadgroup owns
+BK_SIMD = 32  # reduction depth a non-NAX simdgroup_float8x8 threadgroup stages
 SORT_THREADS = 1024
+SORT_THREADS_SIMD = 256
 PRODUCT_THREADS = 128
 
 #: The installed MLX's tensor-unit tile header (and the headers it includes).
@@ -146,7 +151,17 @@ def _sort_kernel():
     )
 
 
-def sort_pairs(experts, top, n_experts, rows_a_tile=BM):
+def available_simd():
+    """(True, None) where the portable simdgroup_float8x8 sorted MoE prefill kernel can run
+    (any Apple Silicon Metal GPU, M1–M5, with zero external tile headers required)."""
+    if os.environ.get("MTPLX_INKLING_PROMPT_EXPERTS_SIMD", "1").strip().lower() in ("0", "off", "false", "no"):
+        return False, "disabled"
+    if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
+        return False, "cpu"
+    return True, None
+
+
+def sort_pairs(experts, top, n_experts, rows_a_tile=BM, threads=SORT_THREADS):
     """Pairs (row-major, ``experts`` flat uint32) grouped by expert: the sorted pairs, their token rows,
     their experts, each pair's sorted position, and each expert's first tile (``rows_a_tile`` rows a tile)
     and first sorted row (``n_experts + 1`` entries, the last the totals)."""
@@ -154,8 +169,8 @@ def sort_pairs(experts, top, n_experts, rows_a_tile=BM):
     order, rows, sorted_experts, inverse, tiles, starts = _sort_kernel()(
         inputs=[experts.reshape(-1)],
         template=[("E", n_experts), ("TOP", top), ("BM", rows_a_tile)],
-        grid=(SORT_THREADS, 1, 1),
-        threadgroup=(SORT_THREADS, 1, 1),
+        grid=(threads, 1, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(pairs,), (pairs,), (pairs,), (pairs,), (n_experts + 1,), (n_experts + 1,)],
         output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.int32, mx.int32],
     )
@@ -377,14 +392,21 @@ PRODUCT_WIDE = """
     SumTile total;
     total.clear();
     constexpr int steps = K / DEEPW;
-    mtplx_decode_part<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], my_run[0]);
+    threadgroup float2 nvfp4_lut[FP4 ? 256 : 1];
+    if (FP4) {
+        for (uint b_ = me; b_ < 256u; b_ += uint(32 * SGM * SGN))
+            nvfp4_lut[b_] = float2(mtplx_e2m1(b_ & 0xFu), mtplx_e2m1(b_ >> 4));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], nvfp4_lut, my_run[0]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int step = 0; step < steps; ++step) {
         if (step + 1 < steps) {
             const int next = (step + 1) * DEEPW;
-            mtplx_decode_part<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),
-                                                 my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],
-                                                 my_run[(step + 1) & 1]);
+            mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),
+                                                     my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],
+                                                     nvfp4_lut,
+                                                     my_run[(step + 1) & 1]);
         }
         if (busy) {
             WeightTile weights_in;
@@ -439,6 +461,164 @@ inline void mtplx_decode_part(const device uint8_t* codes, uint8_t scale_code, t
         }
     }
 }
+
+template <typename W, bool NV, short PER>
+inline void mtplx_decode_part_lut(const device uint8_t* codes, uint8_t scale_code,
+                                  threadgroup const float2* lut, threadgroup W* to) {
+    const device uint* words = (const device uint*)codes;
+    if (NV) {
+        const float scale = mtplx_e4m3(scale_code);
+        for (short b = 0; b < PER / 8; ++b) {
+            const uint word = words[b];
+            const float2 p0 = lut[word & 0xFFu];
+            const float2 p1 = lut[(word >> 8) & 0xFFu];
+            const float2 p2 = lut[(word >> 16) & 0xFFu];
+            const float2 p3 = lut[word >> 24];
+            to[b * 8 + 0] = W(scale * p0.x);
+            to[b * 8 + 1] = W(scale * p0.y);
+            to[b * 8 + 2] = W(scale * p1.x);
+            to[b * 8 + 3] = W(scale * p1.y);
+            to[b * 8 + 4] = W(scale * p2.x);
+            to[b * 8 + 5] = W(scale * p2.y);
+            to[b * 8 + 6] = W(scale * p3.x);
+            to[b * 8 + 7] = W(scale * p3.y);
+        }
+    } else {
+        const float scale = mtplx_e8m0(scale_code);
+        for (short b = 0; b < PER / 4; ++b) {
+            const uint word = words[b];
+            for (short e = 0; e < 4; ++e)
+                to[b * 4 + e] = W(scale * mtplx_e4m3((word >> (8 * e)) & 0xFFu));
+        }
+    }
+}
+"""
+
+#: Portable simdgroup_float8x8 wide-tile sorted MoE prefill product for M1–M4 non-NAX GPUs
+#: (also valid on M5): BM=32 rows x BN=64 cols x BK=32 deep, 4 simdgroups (128 threads),
+#: exact 256-entry threadgroup NVFP4 LUT, direct rowmap reads (zero sorted activation copy),
+#: and coalesced threadgroup-staged store with optional fused outer-scale + cast epilogue.
+#: Threadgroup memory: 32*36*4 (4.5 KB) + 64*36*4 (9.0 KB) + 256*8 (2.0 KB) = 15.5 KB (<= 32 KB).
+PRODUCT_SIMD = """
+    enum : short { BMS = 32, BNS = 64, BKS = 32, STRIDE_S = 36 };
+    threadgroup float xs[BMS * STRIDE_S];
+    threadgroup float ws[BNS * STRIDE_S];
+    threadgroup float2 nvfp4_lut[FP4 ? 256 : 1];
+
+    const int tile = int(threadgroup_position_in_grid.y);
+    if (tile >= tiles[E])
+        return;
+    int lo = 0;
+    int hi = E - 1;
+    while (lo < hi) {
+        const int probe = (lo + hi + 1) >> 1;
+        if (tiles[probe] <= tile)
+            lo = probe;
+        else
+            hi = probe - 1;
+    }
+    const int expert = lo;
+    const int first_row = starts[expert] + (tile - tiles[expert]) * BMS;
+    const int live = min(int(BMS), starts[expert + 1] - first_row);
+    const int first_col = int(threadgroup_position_in_grid.x) * BNS;
+    const uint me = thread_position_in_threadgroup.x;
+    const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    const short own_row = 16 * short(sg >> 1);
+    const short own_col = 32 * short(sg & 1);
+
+    if (FP4) {
+        for (uint b_ = me; b_ < 256u; b_ += 128u)
+            nvfp4_lut[b_] = float2(mtplx_e2m1(b_ & 0xFu), mtplx_e2m1(b_ >> 4));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint xr = me >> 2;
+    const uint xc = (me & 3u) * 8u;
+    const bool x_live = int(xr) < live;
+#if PROMPT_ROWMAP
+    const uint x_row = x_live ? rowmap[first_row + int(xr)] : 0u;
+#else
+    const uint x_row = x_live ? uint(first_row + int(xr)) : 0u;
+#endif
+    const device T* my_x = x + size_t(x_row) * K + xc;
+
+    const uint wc = me >> 1;
+    const uint half_k = me & 1u;
+    const size_t weight_row = size_t(expert) * N + size_t(first_col) + wc;
+    const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (FP4 ? K / 2 : K)
+                                     + half_k * (FP4 ? 8 : 16);
+    const device uint8_t* my_scales = s + weight_row * (K / (FP4 ? 16 : 32));
+    threadgroup float* my_w = ws + wc * STRIDE_S + half_k * 16;
+
+    simdgroup_float8x8 acc[2][4];
+    for (short m = 0; m < 2; ++m)
+        for (short n = 0; n < 4; ++n)
+            acc[m][n] = simdgroup_float8x8(0.0f);
+
+    constexpr int steps = K / BKS;
+    for (int step = 0; step < steps; ++step) {
+        const int depth = step * BKS;
+        threadgroup float* xdst = xs + xr * STRIDE_S + xc;
+        if (x_live) {
+            for (short i = 0; i < 8; ++i)
+                xdst[i] = static_cast<float>(my_x[depth + i]);
+        } else {
+            for (short i = 0; i < 8; ++i)
+                xdst[i] = 0.0f;
+        }
+        if (FP4) {
+            const float sc = mtplx_e4m3(my_scales[step * 2 + int(half_k)]);
+            const device uint8_t* ptr = my_codes + step * 16;
+            for (short j = 0; j < 8; ++j) {
+                const float2 pair = nvfp4_lut[ptr[j]];
+                my_w[2 * j + 0] = sc * pair.x;
+                my_w[2 * j + 1] = sc * pair.y;
+            }
+        } else {
+            const float sc = mtplx_e8m0(my_scales[step]);
+            const device uint8_t* ptr = my_codes + step * 32;
+            for (short j = 0; j < 16; ++j)
+                my_w[j] = sc * mtplx_e4m3(ptr[j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short kk = 0; kk < BKS; kk += 8) {
+            simdgroup_float8x8 a[2], b[4];
+            for (short m = 0; m < 2; ++m)
+                simdgroup_load(a[m], xs + (own_row + m * 8) * STRIDE_S + kk, STRIDE_S, ulong2(0, 0), false);
+            for (short n = 0; n < 4; ++n)
+                simdgroup_load(b[n], ws + (own_col + n * 8) * STRIDE_S + kk, STRIDE_S, ulong2(0, 0), true);
+            for (short m = 0; m < 2; ++m)
+                for (short n = 0; n < 4; ++n)
+                    simdgroup_multiply_accumulate(acc[m][n], a[m], b[n], acc[m][n]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Reuse ws (64 * 36 = 2,304 floats >= 32 * 64 = 2,048 floats) to stage coalesced output stores.
+    for (short m = 0; m < 2; ++m)
+        for (short n = 0; n < 4; ++n)
+            simdgroup_store(acc[m][n], ws + (own_row + m * 8) * BNS + (own_col + n * 8), BNS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = me; idx < uint(live) * uint(BNS); idx += 128u) {
+        const int r = int(idx >> 6);
+        const int c = int(idx & 63u);
+        const size_t at = size_t(first_row + r) * N + size_t(first_col + c);
+        const float val = ws[idx];
+#if SIMD_ROUNDED
+#if ROUNDED_SCALED
+#if PROMPT_ROWMAP
+        const float scale = outer[rowmap[first_row + r]] * expert_outer[expert];
+#else
+        const float scale = outer[first_row + r] * expert_outer[expert];
+#endif
+        y[at] = static_cast<O>(val * scale);
+#else
+        y[at] = static_cast<O>(val);
+#endif
+#else
+        y[at] = val;
+#endif
+    }
 """
 
 #: The products' epilogue for a caller that would scale and round each float32 sum itself (the prompt route's
@@ -489,7 +669,22 @@ inline void mtplx_decode_affine(const device uint8_t* codes, float scale, float 
 """
 
 
-PRODUCT_WIDE_AFFINE = (PRODUCT_WIDE.replace('    const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (FP4 ? K / 2 : K)\n                                     + my_part * (FP4 ? PER / 2 : PER);\n    const device uint8_t* my_scales = s + weight_row * (K / (FP4 ? 16 : 32));', _AFFINE_SETUP).replace('    mtplx_decode_part<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], my_run[0]);', _AFFINE_FIRST).replace('            mtplx_decode_part<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),\n                                                 my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],\n                                                 my_run[(step + 1) & 1]);', _AFFINE_LOOP))
+PRODUCT_WIDE_AFFINE = (
+    PRODUCT_WIDE
+    .replace(
+        '    const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (FP4 ? K / 2 : K)\n                                     + my_part * (FP4 ? PER / 2 : PER);\n    const device uint8_t* my_scales = s + weight_row * (K / (FP4 ? 16 : 32));',
+        _AFFINE_SETUP,
+    )
+    .replace(
+        '    threadgroup float2 nvfp4_lut[FP4 ? 256 : 1];\n    if (FP4) {\n        for (uint b_ = me; b_ < 256u; b_ += uint(32 * SGM * SGN))\n            nvfp4_lut[b_] = float2(mtplx_e2m1(b_ & 0xFu), mtplx_e2m1(b_ >> 4));\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)], nvfp4_lut, my_run[0]);',
+        _AFFINE_FIRST,
+    )
+    .replace(
+        '            mtplx_decode_part_lut<W, bool(FP4), PER>(my_codes + (FP4 ? next / 2 : next),\n                                                     my_scales[(next + int(my_part) * PER) / (FP4 ? 16 : 32)],\n                                                     nvfp4_lut,\n                                                     my_run[(step + 1) & 1]);',
+        _AFFINE_LOOP,
+    )
+)
+assert "mtplx_decode_affine" in PRODUCT_WIDE_AFFINE and "nvfp4_lut" not in PRODUCT_WIDE_AFFINE
 
 
 #: (SGM, SGN) of the wide tiling by average pairs an expert; None keeps the narrow kernel (64 x 64 a
@@ -588,6 +783,60 @@ def affine_product(x, weight):
         output_dtypes=[flat.dtype],
     )
     return y.reshape(*lead, n_out)
+
+
+@lru_cache(maxsize=None)
+def _simd_product_kernel(mapped, rounded=None):
+    inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
+    if rounded == "scaled":
+        inputs += ["outer", "expert_outer"]
+    header = (
+        "#include <metal_simdgroup_matrix>\n"
+        + DECODE
+        + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+        + f"#define SIMD_ROUNDED {int(rounded is not None)}\n"
+        + f"#define ROUNDED_SCALED {int(rounded == 'scaled')}\n"
+    )
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_expert_simd"
+        + ("_mapped" if mapped else "")
+        + (f"_{rounded}" if rounded else ""),
+        input_names=inputs,
+        output_names=["y"],
+        source=PRODUCT_SIMD,
+        header=header,
+    )
+
+
+def simd_product(x, packed, tiles, starts, pairs, rowmap=None, rounded=None):
+    """Portable simdgroup_float8x8 sorted MoE product (M1–M4 non-NAX and M5): BM=32, BN=64, BK=32,
+    128 threads, exact 256-entry NVFP4 threadgroup LUT, direct ``rowmap`` reads, and optional fused
+    outer-scale + cast epilogue ``rounded=(dtype, outer, expert_outer)``."""
+    fp4 = packed.mode == "nvfp4"
+    n_experts, n_out, words = packed.codes.shape
+    depth = words * (8 if fp4 else 4)
+    if depth % BK_SIMD or n_out % BN_SIMD or x.shape[-1] != depth:
+        raise ValueError(f"prompt expert simd product: shape {x.shape} against {packed.codes.shape}")
+    _count(f"{packed.mode}.simd.{'mapped' if rowmap is not None else 'sorted'}.{str(x.dtype).split('.')[-1]}")
+    tiles_bound = -(-pairs // BM_SIMD) + n_experts
+    inputs = [x.reshape(-1, depth)] + ([rowmap] if rowmap is not None else [])
+    template = [("T", x.dtype), ("FP4", fp4), ("K", depth), ("N", n_out), ("E", n_experts)]
+    extra, form, out_dtype = [], None, mx.float32
+    if rounded is not None:
+        out_dtype, outer, expert_outer = rounded
+        form = "cast" if outer is None else "scaled"
+        template += [("O", out_dtype)]
+        if outer is not None:
+            extra = [outer.reshape(-1), expert_outer.reshape(-1)]
+    (y,) = _simd_product_kernel(rowmap is not None, form)(
+        inputs=inputs + [packed.codes.view(mx.uint8), packed.scales, tiles, starts] + extra,
+        template=template,
+        grid=((n_out // BN_SIMD) * PRODUCT_THREADS, tiles_bound, 1),
+        threadgroup=(PRODUCT_THREADS, 1, 1),
+        output_shapes=[(pairs, n_out)],
+        output_dtypes=[out_dtype],
+    )
+    return y
 
 
 def product(x, packed, tiles, starts, pairs, rowmap=None, weights=mx.bfloat16, wide=None, rounded=None):

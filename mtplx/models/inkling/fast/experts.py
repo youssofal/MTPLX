@@ -119,6 +119,16 @@ inline void l3_e2m1x8(uint w, thread float* v) {
     v[0] = f04.x; v[1] = f15.x; v[2] = f26.x; v[3] = f37.x;
     v[4] = f04.y; v[5] = f15.y; v[6] = f26.y; v[7] = f37.y;
 }
+// Exact 256-entry byte LUT equivalent of l3_e2m1x8: each byte maps two E2M1 nibbles (low, high)
+// straight to the exact half2 bit patterns produced by l3_e2m1x8 (1 KB threadgroup memory).
+inline void l3_e2m1x8_lut(uint w, threadgroup const half2* lut, thread float* v) {
+    const float2 p0 = float2(lut[w & 0xFFu]);
+    const float2 p1 = float2(lut[(w >> 8) & 0xFFu]);
+    const float2 p2 = float2(lut[(w >> 16) & 0xFFu]);
+    const float2 p3 = float2(lut[w >> 24]);
+    v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+    v[4] = p2.x; v[5] = p2.y; v[6] = p3.x; v[7] = p3.y;
+}
 // Four e4m3 codes of a word as the raw table values (MLX's fp8.h before its x 256).
 inline void l3_e4m3x4(uint w, thread float* v) {
     const float2 f02 = float2(as_type<half2>(((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8)));
@@ -957,6 +967,20 @@ PANEL = """
     const uint M = ps[1];
     const device uint* wexp = codes + size_t(e) * 2304 * CW;
     const device uchar* sexp = scales + size_t(e) * 2304 * SW;
+#if FP4 && LUT
+    threadgroup half2 l3_nvfp4_lut[256];
+    {
+        const uint tid_ = thread_position_in_threadgroup.x;
+        for (uint b_ = tid_; b_ < 256u; b_ += uint(S) * 32u) {
+            const uint lo_ = b_ & 0xFu;
+            const uint hi_ = b_ >> 4;
+            const ushort hlo_ = ushort(((lo_ & 7u) << 9) | ((lo_ & 8u) << 12));
+            const ushort hhi_ = ushort(((hi_ & 7u) << 9) | ((hi_ & 8u) << 12));
+            l3_nvfp4_lut[b_] = half2(as_type<half>(hlo_), as_type<half>(hhi_));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     for (uint st = 0; st < RPS / R; ++st) {
         const uint n0 = tile * (S * RPS) + sg * RPS + st * R;
         for (uint m0 = 0; m0 < M; m0 += MC) {
@@ -975,7 +999,11 @@ PANEL = """
                     const uint sb = sexp[n * SW + (32 / SPL) * b + lane / SPL];
 #if FP4
                     sv[q] = l3_e4m3(sb) * SFOLD;
+#if LUT
+                    l3_e2m1x8_lut(wexp[n * CW + 32 * b + lane], l3_nvfp4_lut, wv[q]);
+#else
                     l3_e2m1x8(wexp[n * CW + 32 * b + lane], wv[q]);
+#endif
 #else
                     sv[q] = l3_e8m0(sb) * SFOLD;
                     for (int j = 0; j < WPL; ++j)
@@ -1292,32 +1320,41 @@ PANEL_LAYOUT = {
 }
 
 
+def _nvfp4_lut_enabled():
+    """Exact 256-entry threadgroup NVFP4 byte LUT (1 KB TG mem, bit-identical to l3_e2m1x8).
+    On by default for all NVFP4 panel kernels; ``MTPLX_INKLING_EXPERT_NVFP4_LUT=0`` rolls back."""
+    return os.environ.get("MTPLX_INKLING_EXPERT_NVFP4_LUT", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
 @lru_cache(maxsize=None)
-def _panel_kernel(product, fp4, fold, wide=False, xh=False):
+def _panel_kernel(product, fp4, fold, wide=False, xh=False, lut=True):
     g = PANEL_GEOMETRY[(product, fp4)]
     pairs_at = WIDE_PAIRS_AT if wide else 10
+    use_lut = int(bool(lut and fp4))
     defines = {"FP4": int(fp4), "NV": g["NV"], "WPL": g["WPL"], "NBLK": g["NBLK"],
                "HALF_LAST": int(product == "dn" and fp4), "CW": g["CW"], "SW": g["SW"], "SPL": g["SPL"],
                "K": g["K"], "POW": g["POW"], "XSEL": 2 if product == "gu" else pairs_at,
                "PLAN_STRIDE": PLAN_STRIDE_WIDE if wide else PLAN_STRIDE,
-               "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"), "XH": int(bool(xh and fp4))}
+               "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"), "XH": int(bool(xh and fp4)),
+               "LUT": use_lut}
     if wide:
         defines["PAIRS_AT"] = pairs_at
     extra = "".join(f"#define {k} {v}\n" for k, v in defines.items())
     name = (f"mtplx_inkling_panel_{product}_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}" + ("_wide" if wide else "")
-            + ("_xh" if xh and fp4 else ""))
+            + ("_xh" if xh and fp4 else "") + ("_lut" if use_lut else ""))
     return launch_limits.kernel(name=name, input_names=["plan", "xin", "codes", "scales"], output_names=["raw"],
                                 source=PANEL_WIDE if wide else PANEL, header=_header(extra), ensure_row_contiguous=True)
 
 
 @lru_cache(maxsize=None)
-def _panel_prompt_kernel(fp4, fold, body=1):
+def _panel_prompt_kernel(fp4, fold, body=1, lut=True):
     g = PANEL_GEOMETRY[("gu", fp4)]
+    use_lut = int(bool(lut and fp4))
     defines = {"FP4": int(fp4), "NV": g["NV"], "WPL": g["WPL"], "NBLK": g["NBLK"], "HALF_LAST": 0,
                "CW": g["CW"], "SW": g["SW"], "SPL": g["SPL"], "K": g["K"], "POW": g["POW"],
-               "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f")}
+               "FOLD": int(fold), "SFOLD": (g["POW"] if fold else "1.0f"), "LUT": use_lut}
     extra = "".join(f"#define {k} {v}\n" for k, v in defines.items())
-    name = f"mtplx_inkling_panel_prompt{body}_gu_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}"
+    name = f"mtplx_inkling_panel_prompt{body}_gu_{'nvfp4' if fp4 else 'mxfp8'}_f{int(fold)}" + ("_lut" if use_lut else "")
     return launch_limits.kernel(name=name, input_names=["sorted_experts", "sorted_rows", "xin", "codes", "scales"],
                                 output_names=["raw"], source=PANEL_PROMPT if body == 1 else PANEL_PROMPT2,
                                 header=_header(extra), ensure_row_contiguous=True)
@@ -1340,7 +1377,7 @@ def prompt_gate_up(block, values, sorted_experts, sorted_rows, layout=None):
     template = [("S", lay["S"]), ("RPS", lay["RPS"]), ("MC", lay["MC"]), ("PAIRS", pairs)]
     if body == 1:
         template.insert(2, ("R", lay["R"]))
-    return _panel_prompt_kernel(fp4, lay.get("FOLD", 1), body)(
+    return _panel_prompt_kernel(fp4, lay.get("FOLD", 1), body, lut=_nvfp4_lut_enabled())(
         inputs=[sorted_experts, sorted_rows, values.reshape(-1, HIDDEN), block.gate_up.codes, block.gate_up.scales],
         template=template,
         grid=((HIDDEN // tgr) * 32 * lay["S"], block.gate_up.codes.shape[0], 1), threadgroup=(32 * lay["S"], 1, 1),
@@ -1364,7 +1401,8 @@ def _route_plan_kernel(wide=False):
 def _panel_raw(product, fp4, plan, xin, codes, scales, rows, layout=None):
     lay = layout or PANEL_LAYOUT[(product, fp4)]
     tgr = lay["S"] * lay["RPS"]
-    return _panel_kernel(product, fp4, lay.get("FOLD", 1), rows > PANEL_ROWS, xin.dtype == mx.float16)(
+    return _panel_kernel(product, fp4, lay.get("FOLD", 1), rows > PANEL_ROWS, xin.dtype == mx.float16,
+                         lut=_nvfp4_lut_enabled())(
         inputs=[plan, xin, codes, scales],
         template=[("S", lay["S"]), ("RPS", lay["RPS"]), ("R", lay["R"]), ("MC", lay["MC"])],
         grid=((HIDDEN // tgr) * 32 * lay["S"], min(TOP_K * rows, EXPERTS), 1), threadgroup=(32 * lay["S"], 1, 1),

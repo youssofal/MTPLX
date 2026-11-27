@@ -626,14 +626,20 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     bits, group = (4, 16) if fp4 else (8, 32)
     scalars = [(rows,)] if fp4 else []
     ours = prompt_kernels()
-    if not ours:  # MLX's sort and products: counted in the request's attention receipt and /health
-        from .attention import _note_route
+    from .fast import prompt_experts
 
-        _note_route(f"prompt_experts.products.mlx.{prompt_kernels_unserved() or 'unavailable'}")
     # MLX multiplies sorted pairs on its tile kernel only from 4 pairs an expert on; below that each
     # pair is its one-row product. An NVFP4 product's sums are exact, so either is ours; an MXFP8
     # block below that keeps MLX's products (and the fast route's MXFP8 gate-up its panel).
     tiled = fp4 or invariant or pairs >= SORTED_TILE_PAIRS * block.router.shape[0]
+    # On non-NAX GPUs (M1–M4), serve prompt chunks on our portable simdgroup_float8x8 sorted MoE
+    # kernel (PRODUCT_SIMD: BM=32, BN=64, BK=32, 256-entry NVFP4 LUT, direct rowmap reads, fused
+    # rounded epilogue) under the fast route (on by default), avoiding MLX argsorts and sorted copies.
+    ours_simd = (not ours) and (fast or invariant) and tiled and prompt_experts.available_simd()[0]
+    if not ours and not ours_simd:  # MLX's sort and products: counted in the request's attention receipt and /health
+        from .attention import _note_route
+
+        _note_route(f"prompt_experts.products.mlx.{prompt_kernels_unserved() or 'unavailable'}")
     # Wherever MLX's products serve the fast route (every GPU without the tensor units, M1 to M4; an M5 whose
     # launches are declined or switched off) its MXFP8 gate-up takes MLX's sorted product (not the one-row panel)
     # on bfloat16 operands where the stream is bfloat16 (exact for the rounded inputs, and MLX's bfloat16 output
@@ -641,18 +647,29 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     # packs): a bfloat16 output there would round every sum to bfloat16 before the float16 stream. NVFP4 blocks
     # keep float32 operands with MLX's products: a bfloat16 sum rounded before its outer scale moved real blocks'
     # output by 3.5%, for 2% of the products' time. Class C, the prompt read's.
-    without = fast and tiled and not fp4 and not ours
+    without = fast and tiled and not fp4 and not ours and not ours_simd
     fast = (fast or invariant) and not fp4 and tiled
-    # bfloat16 operands: the fast route's MXFP8 products, and NVFP4 products on our launches. MLX's
-    # products of an MXFP8 block take float32 operands, and so do ours in their place.
-    if without:
+    # bfloat16 operands: the fast route's MXFP8 products, and NVFP4 products on our launches; float16
+    # operands for NVFP4 on FP16 streams with our SIMD launches (exact: <=6 significant bits).
+    if ours_simd:
+        if flat.dtype == mx.bfloat16:
+            operand = mx.bfloat16
+        else:
+            operand = mx.float16 if fp4 else mx.float32
+    elif without:
         operand = mx.bfloat16 if flat.dtype == mx.bfloat16 else mx.float32
     else:
         operand = mx.bfloat16 if fast or (ours and fp4) else mx.float32
 
-    # Kernels writing the rounded expert inputs in bfloat16 (OPERAND); without it the kernel source is
+    # Kernels writing the rounded expert inputs in 16-bit (OPERAND); without it the kernel source is
     # the float32 route's, unchanged.
-    narrow = (("OPERAND", "bfloat16_t"),) if operand == mx.bfloat16 else ()
+    narrow = (
+        (("OPERAND", "bfloat16_t"),)
+        if operand == mx.bfloat16
+        else (("OPERAND", "half"),)
+        if operand == mx.float16
+        else ()
+    )
     router_in, values, *outer = _kernel("inputs", fp4, narrow)(
         inputs=[flat],
         template=[("T", flat.dtype), ("W", width), ("E", width // THREADS)],
@@ -672,11 +689,14 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         raise TypeError("Inkling router logits must be float32 for the fused route")
     experts, _, prob = route(logits, block.bias, count, block.scale, variant)
     if ours:
-        from .fast import prompt_experts
-
         rows_a_tile, wide = prompt_experts.tiling(pairs, block.router.shape[0])
         order, sorted_rows, sorted_experts, inverse, tiles, starts = prompt_experts.sort_pairs(
             experts, count, block.router.shape[0], rows_a_tile)
+    elif ours_simd:
+        wide = None
+        order, sorted_rows, sorted_experts, inverse, tiles, starts = prompt_experts.sort_pairs(
+            experts, count, block.router.shape[0], prompt_experts.BM_SIMD,
+            threads=prompt_experts.SORT_THREADS_SIMD)
     else:
         # The stock body's sort: pairs ordered by expert, each pair's row its index // count.
         order = mx.argsort(experts)
@@ -685,12 +705,18 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         inverse = None
     # Our products scale and round each sum in their epilogue as the SwiGLU and the combine would (half the
     # bytes, the same values); a traced call keeps the float32 sums it records.
-    rounded = ours and trace is None
+    rounded = (ours or ours_simd) and trace is None
     rounded13 = False
     if fp4 or fast:
         if ours:
             raw13 = prompt_experts.product(
                 values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows, wide=wide,
+                rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
+                if rounded else None)
+            rounded13 = rounded
+        elif ours_simd:
+            raw13 = prompt_experts.simd_product(
+                values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows,
                 rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
                 if rounded else None)
             rounded13 = rounded
@@ -724,6 +750,12 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     if ours and tiled:
         raw2 = prompt_experts.product(
             mid, block.down, tiles, starts, pairs, wide=wide,
+            rounded=((flat.dtype, mid_outer[0], block.down.outer) if fp4 else (flat.dtype, None, None))
+            if rounded else None)
+        rounded2 = rounded
+    elif ours_simd and tiled:
+        raw2 = prompt_experts.simd_product(
+            mid, block.down, tiles, starts, pairs,
             rounded=((flat.dtype, mid_outer[0], block.down.outer) if fp4 else (flat.dtype, None, None))
             if rounded else None)
         rounded2 = rounded
@@ -894,14 +926,16 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
             plan, refusal, out, proof = _decide(state, block, flat, linear, stock, variant)
             proofs.append(proof)
             if plan is not None:
+                from .fast import prompt_experts as _prompt_experts
+
                 without = _without_tensor_units() and not prompt_kernels()
-                if prompt and fmt == "mxfp8" and _prompt_fast("experts"):
-                    # The prompt read's fast route (on by default, class C): the MXFP8 gate-up on the sorted
-                    # product instead of the one-row panel: ours on bfloat16 operands where our launches serve
-                    # (M5), else MLX's (M1 to M4, or an M5 with them declined; see `routed_sorted`). NVFP4 blocks
-                    # keep their own route and counter.
-                    state.record(_key(fmt, rows, "prompt_fast." + variant + (".without_tensor_units" if without else "")),
-                                 *proofs)
+                simd_prompt = without and _prompt_experts.available_simd()[0]
+                if prompt and _prompt_fast("experts") and (fmt == "mxfp8" or simd_prompt):
+                    # The prompt read's fast route (on by default, class C): on tensor-unit GPUs (M5)
+                    # MXFP8 takes our NAX sorted product; on non-NAX GPUs (M1–M4) both NVFP4 and MXFP8
+                    # take our portable simdgroup_float8x8 sorted MoE product when available.
+                    suffix = ".simd" if simd_prompt else (".without_tensor_units" if without else "")
+                    state.record(_key(fmt, rows, "prompt_fast." + variant + suffix), *proofs)
                     return routed_sorted(block, flat, linear, variant=variant, fast=True).reshape(hidden.shape)
                 state.record(_key(fmt, rows, ("prompt_fused." if prompt else "fused.") + variant), *proofs)
                 if out is None:
