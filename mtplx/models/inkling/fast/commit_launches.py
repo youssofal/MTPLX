@@ -30,6 +30,227 @@ from .. import launch_limits
 from . import round as fast_round
 from .round_program import _tails_kernel
 
+
+_COMMIT_BOUNDS = """
+    // Single-simdgroup exact replacement for fast_round.commit_count + status==0 guard.
+    // packet[0] = n (accepted proposals, 0..ROWS-1), packet[1] = status (0 = OK),
+    // packet[2..2+ROWS-1] = candidate emitted tokens, stops[0..NSTOPS-1] = stop ids (-2 pad).
+    const uint lane = thread_index_in_simdgroup;
+    const int n = packet[0];
+    const int status = packet[1];
+    const int rem = remaining[0];
+    int first = ROWS;
+    if (lane < uint(ROWS)) {
+        const int tok = packet[2 + lane];
+        bool hit = false;
+        if (int(lane) <= n) {
+            for (uint s = 0; s < uint(NSTOPS); ++s) {
+                if (tok == stops[s]) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) first = int(lane);
+    }
+    first = simd_min(first);
+    if (lane == 0) {
+        const int rem_pos = rem > 0 ? rem : 0;
+        const int n_pos = n >= 0 ? n : 0;
+        const int emitted = min(min(n_pos + 1, rem_pos), first + 1);
+        const int raw_kept = (status == 0 && rem_pos > 0) ? (1 + min(n_pos, emitted)) : 0;
+        const int clamped_kept = min(max(raw_kept, 0), ROWS);
+        const int bound = (status == 0 && rem_pos > 0) ? min(ROWS, min(rem_pos + 1, first + 2)) : 0;
+        kept_emitted[0] = uint(clamped_kept);
+        kept_emitted[1] = uint(max(emitted, 0));
+        max_keep[0] = uint(max(bound, 0));
+    }
+"""
+
+# Two consecutive visits' four convolution tails in a single Metal launch (25 buffers <= 31).
+_TAILS_PAIR = """
+    uint gid = thread_position_in_grid.x;
+    const uint a0 = KEEP * A0, a1 = KEEP * A1, a2 = KEEP * A2, a3 = KEEP * A3;
+    const uint b0 = KEEP * B0, b1 = KEEP * B1, b2 = KEEP * B2, b3 = KEEP * B3;
+    const uint k = kept[0];
+    if (gid < a0) { uint r = gid / A0, c = gid % A0, s = r + k;
+        oa0[gid] = s < KEEP ? ta0[s * A0 + c] : pa0[(s - KEEP) * A0 + c]; return; }
+    gid -= a0;
+    if (gid < a1) { uint r = gid / A1, c = gid % A1, s = r + k;
+        oa1[gid] = s < KEEP ? ta1[s * A1 + c] : pa1[(s - KEEP) * A1 + c]; return; }
+    gid -= a1;
+    if (gid < a2) { uint r = gid / A2, c = gid % A2, s = r + k;
+        oa2[gid] = s < KEEP ? ta2[s * A2 + c] : pa2[(s - KEEP) * A2 + c]; return; }
+    gid -= a2;
+    if (gid < a3) { uint r = gid / A3, c = gid % A3, s = r + k;
+        oa3[gid] = s < KEEP ? ta3[s * A3 + c] : pa3[(s - KEEP) * A3 + c]; return; }
+    gid -= a3;
+    if (gid < b0) { uint r = gid / B0, c = gid % B0, s = r + k;
+        ob0[gid] = s < KEEP ? tb0[s * B0 + c] : pb0[(s - KEEP) * B0 + c]; return; }
+    gid -= b0;
+    if (gid < b1) { uint r = gid / B1, c = gid % B1, s = r + k;
+        ob1[gid] = s < KEEP ? tb1[s * B1 + c] : pb1[(s - KEEP) * B1 + c]; return; }
+    gid -= b1;
+    if (gid < b2) { uint r = gid / B2, c = gid % B2, s = r + k;
+        ob2[gid] = s < KEEP ? tb2[s * B2 + c] : pb2[(s - KEEP) * B2 + c]; return; }
+    gid -= b2;
+    if (gid < b3) { uint r = gid / B3, c = gid % B3, s = r + k;
+        ob3[gid] = s < KEEP ? tb3[s * B3 + c] : pb3[(s - KEEP) * B3 + c]; }
+"""
+
+_SELECT_LAST = """
+    const uint c = thread_position_in_grid.x;
+    if (c >= uint(D)) return;
+    const uint k = kept[0];
+    if (k > 0u) {
+        const uint row = min(k - 1u, uint(ROWS - 1));
+        out[c] = mixed[size_t(row) * uint(D) + c];
+    } else {
+        out[c] = prev_last[c];
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _commit_bounds_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_commit_bounds",
+        input_names=["packet", "stops", "remaining"],
+        output_names=["kept_emitted", "max_keep"],
+        source=_COMMIT_BOUNDS,
+    )
+
+
+@lru_cache(maxsize=1)
+def _tails_pair_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_l7_tails_pair",
+        input_names=[
+            "ta0", "ta1", "ta2", "ta3", "pa0", "pa1", "pa2", "pa3",
+            "tb0", "tb1", "tb2", "tb3", "pb0", "pb1", "pb2", "pb3",
+            "kept",
+        ],
+        output_names=["oa0", "oa1", "oa2", "oa3", "ob0", "ob1", "ob2", "ob3"],
+        source=_TAILS_PAIR,
+    )
+
+
+@lru_cache(maxsize=1)
+def _select_last_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_l7_select_last",
+        input_names=["mixed", "prev_last", "kept"],
+        output_names=["out"],
+        source=_SELECT_LAST,
+    )
+
+
+def commit_bounds(packet, rows: int, stops, remaining):
+    """One-launch exact walk over ``packet`` with stop ids and remaining budget.
+
+    Returns ``(kept_emitted (2,) uint32, max_keep (1,) uint32)`` where
+    ``kept_emitted == [kept, emitted]`` (exact match to ``fast_round.commit_count``
+    with the ``packet[1] == 0`` guard) and ``max_keep`` is the strict upper bound
+    enforced inside ``commit_kv_pair`` so rejected or post-stop rows are never committed.
+    """
+    rows = int(rows)
+    if not isinstance(stops, mx.array):
+        stops = mx.array([int(t) for t in stops] or [-2], mx.int32)
+    else:
+        stops = stops.astype(mx.int32).reshape(-1)
+    if not isinstance(remaining, mx.array):
+        remaining = mx.array([int(remaining)], mx.int32)
+    else:
+        remaining = remaining.astype(mx.int32).reshape(1)
+    if mx.default_device() == mx.gpu and mx.metal.is_available() and rows <= 32:
+        return _commit_bounds_kernel()(
+            inputs=[packet.astype(mx.int32), stops, remaining],
+            template=[("ROWS", rows), ("NSTOPS", int(stops.shape[0]))],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(2,), (1,)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+    # Exact CPU / wide fallback matching the Metal kernel bit for bit.
+    n = mx.maximum(packet[0].astype(mx.int32), mx.array(0, mx.int32))
+    status_ok = packet[1].astype(mx.int32) == mx.array(0, mx.int32)
+    rem_pos = mx.maximum(remaining[0].astype(mx.int32), mx.array(0, mx.int32))
+    tokens = packet[2 : 2 + rows].astype(mx.int32)
+    idx = mx.arange(rows, dtype=mx.int32)
+    hit = mx.any(tokens[:, None] == stops[None, :], axis=1) & (idx <= n)
+    first = mx.where(mx.any(hit), mx.argmax(hit.astype(mx.int32)).astype(mx.int32), mx.array(rows, mx.int32))
+    emitted = mx.maximum(mx.minimum(mx.minimum(n + 1, rem_pos), first + 1), mx.array(0, mx.int32))
+    active = status_ok & (rem_pos > 0)
+    raw_kept = mx.where(active, mx.minimum(1 + mx.minimum(n, emitted), mx.array(rows, mx.int32)), mx.array(0, mx.int32))
+    bound = mx.where(
+        active,
+        mx.minimum(mx.array(rows, mx.int32), mx.minimum(rem_pos + 1, first + 2)),
+        mx.array(0, mx.int32),
+    )
+    kept_emitted = mx.stack([raw_kept.astype(mx.uint32), emitted.astype(mx.uint32)])
+    return kept_emitted, bound.astype(mx.uint32).reshape(1)
+
+
+def tails_pair(tails_a, rows_a, tails_b, rows_b, kept):
+    """Update two visits' four convolution tails in a single Metal launch (or CPU fallback)."""
+    if len(tails_a) != 4 or len(rows_a) != 4 or len(tails_b) != 4 or len(rows_b) != 4:
+        raise ValueError("each visit has four convolution tails")
+    keep = int(tails_a[0].shape[1])
+    if int(tails_b[0].shape[1]) != keep:
+        raise ValueError("paired visits must share convolution tail length")
+    kept_u = kept.astype(mx.uint32).reshape(1) if isinstance(kept, mx.array) else fast_round._const([int(kept)], mx.uint32)
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        wa = [int(t.shape[-1]) for t in tails_a]
+        wb = [int(t.shape[-1]) for t in tails_b]
+        total = keep * (sum(wa) + sum(wb))
+        outs = _tails_pair_kernel()(
+            inputs=[*tails_a, *rows_a, *tails_b, *rows_b, kept_u],
+            template=[
+                ("KEEP", keep),
+                ("A0", wa[0]), ("A1", wa[1]), ("A2", wa[2]), ("A3", wa[3]),
+                ("B0", wb[0]), ("B1", wb[1]), ("B2", wb[2]), ("B3", wb[3]),
+            ],
+            grid=(total, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[t.shape for t in (*tails_a, *tails_b)],
+            output_dtypes=[t.dtype for t in (*tails_a, *tails_b)],
+        )
+        return outs[:4], outs[4:]
+
+    def _cpu_tails(tails, rows):
+        k = int(kept_u.item())
+        out = []
+        for t, p in zip(tails, rows):
+            if k <= 0:
+                out.append(t)
+            elif k >= keep:
+                out.append(p[:, k - keep : k, :])
+            else:
+                out.append(mx.concatenate([t[:, k:, :], p[:, :k, :]], axis=1))
+        return out
+
+    return _cpu_tails(tails_a, rows_a), _cpu_tails(tails_b, rows_b)
+
+
+def select_last_row(mixed, prev_last, kept):
+    """Select ``mixed[:, kept - 1 : kept, :]`` when ``kept > 0`` else ``prev_last`` in 1 launch."""
+    rows, width = int(mixed.shape[1]), int(mixed.shape[2])
+    kept_u = kept.astype(mx.uint32).reshape(1) if isinstance(kept, mx.array) else fast_round._const([int(kept)], mx.uint32)
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        return _select_last_kernel()(
+            inputs=[mixed, prev_last, kept_u],
+            template=[("ROWS", rows), ("D", width)],
+            grid=(width, 1, 1),
+            threadgroup=(min(256, width), 1, 1),
+            output_shapes=[prev_last.shape],
+            output_dtypes=[prev_last.dtype],
+        )[0]
+    k = int(kept_u.item())
+    if k > 0:
+        idx = min(k - 1, rows - 1)
+        return mixed[:, idx : idx + 1, :].astype(prev_last.dtype)
+    return prev_last
+
 _MIX = """
     uint gid = thread_position_in_grid.x;
     if (gid >= N) return;
@@ -188,4 +409,4 @@ def mix(features, weights, norm_weight, eps: float):
     return mx.fast.rms_norm(mixed, norm_weight, eps).astype(dtype)
 
 
-__all__ = ["mix", "mix_norm", "visit_tails"]
+__all__ = ["commit_bounds", "mix", "mix_norm", "select_last_row", "tails_pair", "visit_tails"]

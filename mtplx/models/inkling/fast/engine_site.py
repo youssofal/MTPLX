@@ -29,6 +29,7 @@ place of ``decode_panel``; it returns exactly what ``decode_panel`` returns.
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -148,9 +149,32 @@ def round_inputs(state, ids):
     return round_state, [ids, *inputs]
 
 
-def state_inputs(state):
+def fast_step_enabled() -> bool:
+    """C++ tight round-step fast path (single nanobind crossing + unified-memory packet read +
+    reusable scalar buffers + bounded spin-lead): ON by default, ``MTPLX_NATIVE_ENGINE_FAST_STEP=0``
+    rolls back to the standard Python replay path."""
+    return os.environ.get("MTPLX_NATIVE_ENGINE_FAST_STEP", "1").strip().lower() not in (
+        "0", "off", "false", "no", ""
+    )
+
+
+def _native_module():
+    try:
+        import mtplx._engine as native
+
+        return native
+    except ImportError:
+        return None
+
+
+def state_inputs(state, *, scalar_cache: dict | None = None):
     """``(RoundState, inputs)`` without the ids (``pos``, ``newest``, ``count``, then per
-    visit keys, values and four tails), or ``(None, reason)``."""
+    visit keys, values and four tails), or ``(None, reason)``.
+
+    When ``scalar_cache`` is supplied on a live fast-step replay, updates reusable sole-owned
+    uint32 scalar buffers in place via C++ ``write_scalar_inplace`` instead of allocating
+    three fresh MLX scalar arrays each round.
+    """
     window = state.window
     newest = None
     for visit, local in enumerate(state.local):
@@ -162,9 +186,24 @@ def state_inputs(state):
             elif slot != newest:
                 return None, "ring_skew"
     length = state.length
-    pos = mx.array(length, mx.uint32)
-    newest_a = mx.array(0 if newest is None else newest, mx.uint32)
-    count_a = mx.array(min(length, window), mx.uint32)
+    newest_val = 0 if newest is None else newest
+    count_val = min(length, window)
+    pos = newest_a = count_a = None
+    if scalar_cache is not None and fast_step_enabled():
+        native = _native_module()
+        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+        cached = scalar_cache.get("target_scalars")
+        if writer is not None and cached is not None:
+            p0, n0, c0 = cached
+            if writer(p0, (length,)) and writer(n0, (newest_val,)) and writer(c0, (count_val,)):
+                pos, newest_a, count_a = p0, n0, c0
+    if pos is None:
+        pos = mx.array(length, mx.uint32)
+        newest_a = mx.array(newest_val, mx.uint32)
+        count_a = mx.array(count_val, mx.uint32)
+        if scalar_cache is not None:
+            mx.eval(pos, newest_a, count_a)
+            scalar_cache["target_scalars"] = (pos, newest_a, count_a)
     inputs = [pos, newest_a, count_a]
     for visit in range(len(state.local)):
         kv, conv = state.cache[2 * visit], state.cache[2 * visit + 1]

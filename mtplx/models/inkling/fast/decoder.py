@@ -77,12 +77,14 @@ def _arrays(tree):
 
 
 def round_commit_enabled():
-    """The committing round (lane L7: the one-program round also writes the kept rows):
-    off unless MTPLX_INKLING_ROUND_COMMIT=1. By default the program decides the round and
-    the stock commit writes the kept rows (candidate 7's served A/B, same seeds and rounds:
-    the committing round was not faster warm and slower cold). The served loop and the
-    load's warm-up read the same switch, so the load warms the variant that serves."""
-    return os.environ.get("MTPLX_INKLING_ROUND_COMMIT", "off").strip().lower() not in ("0", "off", "false", "no")
+    """The committing round (zero-undo in-place KV/tail commit inside the single round
+    program): ON by default so verify + decision + KV/tail/draft commit execute in one
+    command buffer with zero undo copies. ``MTPLX_INKLING_ROUND_COMMIT=0`` cleanly restores
+    the deciding-only round with host-side commit. The served loop and load warm-up read
+    the same switch."""
+    return os.environ.get("MTPLX_INKLING_ROUND_COMMIT", "1").strip().lower() not in (
+        "0", "off", "false", "no", ""
+    )
 
 
 class FastPending:
@@ -96,6 +98,26 @@ class FastPending:
 
     def __len__(self):
         return len(self.deltas)
+
+
+class CommittedPending:
+    """Lightweight pending handle for a zero-undo committing round (no delta outputs kept)."""
+
+    __slots__ = ("state", "deltas", "rows", "_visits")
+
+    def __init__(self, state, visits: int, rows: int):
+        self.state = state
+        self.deltas = ()
+        self.rows = rows
+        self._visits = int(visits)
+
+    def __iter__(self):  # route-tape bookkeeping counts four convolution slots a visit
+        stub = (None, None, None, None)
+        for _ in range(self._visits):
+            yield stub
+
+    def __len__(self):
+        return self._visits
 
 
 class FastDecoder:
@@ -545,6 +567,6 @@ def fast_health(rt=None):
     return report
 
 
-__all__ = ["DECLINED", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled", "fast_health", "fast_mode",
-           "fit_round_costs", "measure_round_costs", "observe_fast_request", "round_commit_enabled",
-           "round_costs"]
+__all__ = ["CommittedPending", "DECLINED", "DepthTableCheck", "FastDecoder", "FastPending", "fast_enabled",
+           "fast_health", "fast_mode", "fit_round_costs", "measure_round_costs", "observe_fast_request",
+           "round_commit_enabled", "round_costs"]

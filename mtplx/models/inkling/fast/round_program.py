@@ -200,6 +200,8 @@ def _output_name(index: int) -> str:
         return "packet"
     if index == 1:
         return "ids"
+    if index == 2:
+        return "kept_emitted_or_logits"
     return engine_site._output_name(index - 2)
 
 
@@ -207,6 +209,41 @@ def _commit_enabled() -> bool:
     from .decoder import round_commit_enabled
 
     return bool(round_commit_enabled())
+
+
+def zero_undo_commit_enabled() -> bool:
+    """Zero-undo in-place C++/Metal commit inside the single round program: ON by default
+    when ``round_commit_enabled()`` and native ``commit_kv_pair`` are available.
+    ``MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO=0`` keeps legacy undo buffers for A/B."""
+    if os.environ.get("MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO", "1").strip().lower() in (
+        "0", "off", "false", "no", ""
+    ):
+        return False
+    native = engine_site._native_module()
+    return native is not None and hasattr(native, "commit_kv_pair")
+
+
+def _default_spin_lead_us() -> int:
+    raw = os.environ.get("MTPLX_NATIVE_ENGINE_SPIN_US", "150").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 150
+
+
+def _ensure_spin_lead(engine: Any) -> None:
+    native = getattr(engine, "_native", None)
+    if native is None or not hasattr(native, "set_spin_lead_us"):
+        return
+    if getattr(engine, "_mtplx_spin_configured", False):
+        return
+    us = _default_spin_lead_us() if engine_site.fast_step_enabled() else 0
+    try:
+        if hasattr(native, "spin_lead_us") and int(native.spin_lead_us()) == 0 and us > 0:
+            native.set_spin_lead_us(us)
+        engine._mtplx_spin_configured = True
+    except Exception:
+        pass
 
 
 def site(rt: Any):
@@ -289,7 +326,7 @@ def _bucket(entry, length: int) -> None:
     entry.step = BANK_STEP
 
 
-def draft_inputs(drafter, dcache, length: int):
+def draft_inputs(drafter, dcache, length: int, *, scalar_cache: dict | None = None):
     """``(DraftView, inputs)`` for one round, or ``(None, reason)``. Puts the drafter's
     caches in the fixed layout first (cheap when they already are: every round but the
     first after a prefill, a multi-row commit of a window block, or a bank growth)."""
@@ -327,10 +364,24 @@ def draft_inputs(drafter, dcache, length: int):
             if rows and (slot != newest):
                 return None, "draft_ring_skew"
             newest, rows = slot, min(length, block.window)
-    offset = mx.array(length, mx.int32)
-    newest_a = mx.array(newest, mx.uint32)
-    count_a = mx.array(rows, mx.uint32)
-    length_a = mx.array(length, mx.uint32)
+    offset = newest_a = count_a = length_a = None
+    if scalar_cache is not None and engine_site.fast_step_enabled():
+        native = engine_site._native_module()
+        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+        cached = scalar_cache.get("draft_scalars")
+        if writer is not None and cached is not None:
+            o0, n0, c0, l0 = cached
+            if (writer(o0, (length,)) and writer(n0, (newest,))
+                    and writer(c0, (rows,)) and writer(l0, (length,))):
+                offset, newest_a, count_a, length_a = o0, n0, c0, l0
+    if offset is None:
+        offset = mx.array(length, mx.int32)
+        newest_a = mx.array(newest, mx.uint32)
+        count_a = mx.array(rows, mx.uint32)
+        length_a = mx.array(length, mx.uint32)
+        if scalar_cache is not None:
+            mx.eval(offset, newest_a, count_a, length_a)
+            scalar_cache["draft_scalars"] = (offset, newest_a, count_a, length_a)
     keys = [dcache[i].keys for i in range(len(blocks))]
     values = [dcache[i].values for i in range(len(blocks))]
     view = DraftView(keys, values, offset, newest_a, count_a, length_a, last, windows)
@@ -664,19 +715,19 @@ def propose(drafter, target, anchor, view: DraftView, count_: int, *, position, 
 # ------------------------------------------------------------------------------- a round
 def round_function(rt, anchor, position, seed, view: DraftView, round_state, proposals: int, *,
                    temperature: float, draft_temperature: float, stages, params=None, draft_params=None,
-                   stops=None, remaining=None, filters=None, draft_filters=None):
+                   stops=None, remaining=None, filters=None, draft_filters=None, zero_undo=None):
     """The round as MLX builds it (lazy): [packet, ids (W,), logits, captures..., deltas...].
     What the program records and what serves when no program is live. ``params`` and
     ``draft_params`` carry the sampled temperatures as data (``round.law_params``).
 
     With ``stops`` ((S,) int32, padded with -2) and ``remaining`` ((1,) int32) the round also
-    commits: [packet, ids, [kept, emitted] (2,) uint32, logits, captures..., deltas..., then
-    the state the commit wrote (per visit keys, values and four tails; per drafter block keys
-    and values; the drafter's last feature), then the old rows of every ring slot it wrote]."""
+    commits. In zero-undo mode (default when native ``commit_kv_pair`` is available), returns
+    ``[packet, ids, [kept, emitted] (2,) uint32, logits, captures..., target_new..., draft_new...,
+    last]`` with zero undo buffers and zero delta outputs; otherwise returns the legacy undo layout."""
     model = rt.model
     # Lane F1: the drafter's glue in launches of ours (fast/draft_glue.py, the same bits);
     # MTPLX_INKLING_DRAFT_GLUE=0 serves propose below.
-    from . import draft_glue
+    from . import commit_launches, draft_glue
 
     proposer = draft_glue.propose if draft_glue.enabled() and draft_kernel_on() else propose
     ids, law = proposer(rt.drafter, model, anchor, view, proposals, position=position, seed=seed,
@@ -687,11 +738,16 @@ def round_function(rt, anchor, position, seed, view: DraftView, round_state, pro
                                temperature=temperature, draft=law, params=params, filters=filters)
     if stops is None:
         return [packet, block, *engine_site.flatten(logits, captures, deltas)]
-    # The commit, inside the round: the loop's own walk over the packet (stops, the request's
-    # remaining budget), then the kept rows written into the state and observed by the drafter.
     rows = proposals + 1
+    use_zu = zero_undo_commit_enabled() if zero_undo is None else bool(zero_undo)
+    if use_zu:
+        kept_emitted, max_keep = commit_launches.commit_bounds(packet, rows, stops, remaining)
+        kept = kept_emitted[:1]
+        target_new = _commit_target_inplace(round_state, deltas, kept, max_keep, rows)
+        draft_new, last = _observe_draft_inplace(rt.drafter, view, captures, kept, max_keep, rows)
+        return [packet, block, kept_emitted, logits, *captures, *target_new, *draft_new, last]
+    # Legacy undo committing path (MTPLX_INKLING_ROUND_COMMIT_ZERO_UNDO=0 rollback).
     kept, emitted = fast_round.commit_count(packet, rows, stops=stops, remaining=remaining)
-    # a row that is no law: nothing kept (kept constants, not fresh host scalars: see commit_count)
     kept = mx.where(packet[1] == fast_round._const(0, packet.dtype), kept, mx.zeros_like(kept))
     target_new, target_undo = _commit_target(round_state, deltas, kept, rows)
     draft_new, last, draft_undo = _observe_draft(rt.drafter, view, captures, kept, rows)
@@ -862,6 +918,118 @@ def _observe_draft(drafter, view, captures, kept, rows: int):
     return new, last, undo
 
 
+def _commit_kv_inplace(keys, values, new_k, new_v, base_idx, kept, max_keep, *, is_ring: bool):
+    """Single-launch C++/Metal in-place KV commit for either a window ring or a global bank."""
+    native = engine_site._native_module()
+    return native.commit_kv_pair(
+        keys,
+        values,
+        new_k if new_k.dtype == keys.dtype else new_k.astype(keys.dtype),
+        new_v if new_v.dtype == values.dtype else new_v.astype(values.dtype),
+        base_idx.astype(mx.uint32).reshape(1) if base_idx.dtype != mx.uint32 or base_idx.ndim != 1 else base_idx,
+        kept.astype(mx.uint32).reshape(1) if kept.dtype != mx.uint32 or kept.ndim != 1 else kept,
+        max_keep.astype(mx.uint32).reshape(1) if max_keep.dtype != mx.uint32 or max_keep.ndim != 1 else max_keep,
+        bool(is_ring),
+    )
+
+
+def _commit_target_inplace(st, deltas, kept, max_keep, rows: int):
+    """Zero-undo in-place commit of all target visits inside the single round command buffer.
+
+    Each visit's K/V pair is committed in ONE native ``commit_kv_pair`` launch writing ONLY
+    ``i < min(kept, max_keep)`` rows (zero undo copies, zero ``put_along_axis``, zero
+    ``slice_update``). Consecutive visits' convolution tails are paired into 1 launch per
+    2 visits (24 launches instead of 48).
+    """
+    from . import commit_launches
+
+    kept_u = kept.astype(mx.uint32).reshape(1)
+    max_u = max_keep.astype(mx.uint32).reshape(1)
+    start_u = st.pos.astype(mx.uint32).reshape(1)
+    newest_u = st.newest.astype(mx.uint32).reshape(1)
+    visits = len(st.local)
+    kv_out = []
+    for visit, local in enumerate(st.local):
+        delta = deltas[visit]
+        if local:
+            keys, values, _newest, _count = st.window_view(visit)
+            keys, values = _commit_kv_inplace(keys, values, delta.keys, delta.values, newest_u, kept_u, max_u, is_ring=True)
+        else:
+            keys, values, _count = st.global_view(visit)
+            keys, values = _commit_kv_inplace(keys, values, delta.keys, delta.values, start_u, kept_u, max_u, is_ring=False)
+        kv_out.append((keys, values))
+    tails_out = [None] * visits
+    visit = 0
+    while visit + 1 < visits:
+        ta = [st.tail(visit, slot) for slot in range(4)]
+        tb = [st.tail(visit + 1, slot) for slot in range(4)]
+        oa, ob = commit_launches.tails_pair(ta, deltas[visit].taps, tb, deltas[visit + 1].taps, kept_u)
+        tails_out[visit] = oa
+        tails_out[visit + 1] = ob
+        visit += 2
+    if visit < visits:
+        tails = [st.tail(visit, slot) for slot in range(4)]
+        widths = [int(t.shape[-1]) for t in tails]
+        keep = int(tails[0].shape[1])
+        tails_out[visit] = _tails_kernel()(
+            inputs=[*tails, *deltas[visit].taps, kept_u],
+            template=[("KEEP", keep), ("W0", widths[0]), ("W1", widths[1]), ("W2", widths[2]), ("W3", widths[3])],
+            grid=(keep * sum(widths), 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[t.shape for t in tails],
+            output_dtypes=[t.dtype for t in tails],
+        )
+    new = []
+    for visit in range(visits):
+        keys, values = kv_out[visit]
+        new += [keys, values, *tails_out[visit]]
+    return new
+
+
+def _observe_draft_inplace(drafter, view, captures, kept, max_keep, rows: int):
+    """Zero-undo in-place drafter observation inside the single round command buffer.
+
+    Uses fused 1-launch ``commit_launches.mix_norm`` (4 launches instead of ~64),
+    1-launch ``commit_kv_pair`` per block (3 launches instead of 8, zero undo), and
+    1-launch ``commit_launches.select_last_row`` (1 launch instead of 5).
+    """
+    from . import commit_launches
+
+    kept_u = kept.astype(mx.uint32).reshape(1)
+    max_u = max_keep.astype(mx.uint32).reshape(1)
+    newest_u = view.newest.astype(mx.uint32).reshape(1)
+    start_u = view.length.astype(mx.uint32).reshape(1)
+    eps = drafter.cfg["rms_norm_eps"]
+    new = []
+    for index, block in enumerate(drafter.blocks):
+        w_norm = block.w["dflare_norm.weight"]
+        features = (
+            commit_launches.mix_norm(captures, drafter.blend, index, w_norm, eps)
+            if mx.default_device() == mx.gpu and mx.metal.is_available()
+            else None
+        )
+        if features is None:
+            features = _mix(drafter, captures, index, w_norm)
+        k_heads, values = block.project_kv_ctx(features)
+        keys = block.rotate(block.normalize(k_heads, "self_attn.k_norm_ctx"), view.offset)
+        ring_k, ring_v = view.keys[index], view.values[index]
+        ring_k, ring_v = _commit_kv_inplace(
+            ring_k, ring_v, keys, values, newest_u if block.window else start_u,
+            kept_u, max_u, is_ring=bool(block.window),
+        )
+        new += [ring_k, ring_v]
+    markov_w = drafter.markov["dflare_norm.weight"]
+    mixed = (
+        commit_launches.mix_norm(captures, drafter.blend, -1, markov_w, eps)
+        if mx.default_device() == mx.gpu and mx.metal.is_available()
+        else None
+    )
+    if mixed is None:
+        mixed = _mix(drafter, captures, -1, markov_w)
+    last = commit_launches.select_last_row(mixed, view.last, kept_u)
+    return new, last
+
+
 class Round:
     """What one served round hands the generation loop (the same objects a stock round has).
 
@@ -872,14 +1040,15 @@ class Round:
     stock commit writes that count instead."""
 
     __slots__ = ("block", "rows", "features", "pending", "packet", "native", "route", "committed", "kept",
-                 "emitted", "_rewind", "draft_share", "verify_forward_share")
+                 "emitted", "_rewind", "draft_share", "verify_forward_share", "decoded_packet")
 
     def __init__(self, block, rows, features, pending, packet, native, route, committed=False, kept=None,
-                 emitted=None, rewind=None, draft_share=None, verify_forward_share=None):
+                 emitted=None, rewind=None, draft_share=None, verify_forward_share=None, decoded_packet=None):
         self.block, self.rows, self.features, self.pending = block, rows, features, pending
         self.packet, self.native, self.route = packet, native, route
         self.committed, self.kept, self.emitted, self._rewind = committed, kept, emitted, rewind
         self.draft_share, self.verify_forward_share = draft_share, verify_forward_share
+        self.decoded_packet = decoded_packet
 
     def rewind(self, kept: int) -> None:
         """Undo this round's commit and commit ``kept`` rows the stock way (rare, counted)."""
@@ -948,6 +1117,104 @@ def _grow_bank(entry, need: int) -> None:
     entry.keys, entry.values = keys, values
 
 
+def _has_live_entry(replay: Any, geometry: tuple) -> bool:
+    entries = getattr(replay, "_entries", None)
+    if not isinstance(entries, dict):
+        return False
+    for (geom, _layout), entry in entries.items():
+        if geom == geometry and getattr(entry, "state", None) == "live" and getattr(entry, "program", None) is not None:
+            return True
+    return False
+
+
+def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit: bool, started: float):
+    """Execute a live round program via C++ ``Engine.step_round`` in one nanobind crossing,
+    decoding packet + commit counts straight from unified memory with zero NumPy overhead.
+
+    Returns ``(outputs, pkt_tuple, commit_tuple)`` on hit, or ``None`` to fall through cleanly
+    to the standard ``replay.begin`` path (warming, recording, verifying, shadow check, or refusal).
+    """
+    if not engine_site.fast_step_enabled():
+        return None
+    if getattr(replay, "_open", None) is not None or getattr(replay, "_declined", False):
+        return None
+    engine = getattr(replay, "_engine", None)
+    if engine is None:
+        return None
+    native = getattr(engine, "_native", None)
+    step_fn = getattr(native, "step_round", None) if native is not None else None
+    if step_fn is None:
+        return None
+    entries = getattr(replay, "_entries", None)
+    if not isinstance(entries, dict):
+        return None
+    # Check layout without re-evaluating already-available GPU state buffers.
+    layout = engine.layout_key(inputs)
+    entry = entries.get((geometry, layout))
+    if entry is None or getattr(entry, "state", None) != "live" or entry.program is None:
+        return None
+    # Honor site shadow-check schedule if enabled.
+    shadow_every = int(getattr(replay, "_shadow_every", 0) or 0)
+    if shadow_every > 0 and (entry.native_runs + 1) % shadow_every == 0:
+        return None
+    _ensure_spin_lead(engine)
+    dispatch_code, barriers_code = engine._form(entry.program)
+    reason, outputs, pkt_tuple, commit_tuple = step_fn(
+        entry.program.native,
+        inputs,
+        0,
+        rows,
+        2 if commit else -1,
+        engine._program_split(entry.program),
+        1,
+        dispatch_code,
+        barriers_code,
+        engine.min_run,
+        bool(getattr(engine, "encode_early", False)),
+    )
+    if reason:
+        if reason.startswith("failed:"):
+            from mtplx.engine.runtime import _failure
+
+            replay._refuse(entry, f"replay_lost_{reason.split(':', 2)[1]}", reason)
+            _dec, lost = _failure(reason, entry.program)
+            if lost is not None:
+                raise lost
+        return None
+    counters = replay.counters
+    counters["native"] += 1
+    entry.native_runs += 1
+    dispatched = counters.get("cut_dispatches")
+    if isinstance(dispatched, dict):
+        for cut, n_cut in entry.cut_dispatches.items():
+            dispatched[cut] = dispatched.get(cut, 0) + n_cut
+    try:
+        last = engine.last_run()
+    except Exception:
+        last = None
+    now = time.perf_counter()
+    if last:
+        for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
+            counters[name] += int(last.get(name, 0) or 0)
+        counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+        counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
+    counters["native_wall_s"] += now - started
+    return list(outputs), pkt_tuple, commit_tuple
+
+
+def _read_kept_emitted(arr, commit_tuple=None) -> tuple[int, int]:
+    if commit_tuple is not None:
+        return int(commit_tuple[0]), int(commit_tuple[1])
+    native = engine_site._native_module()
+    if native is not None and hasattr(native, "read_u32_pair"):
+        k, e = native.read_u32_pair(arr)
+        return int(k), int(e)
+    import numpy as np
+
+    vals = np.asarray(arr).tolist()
+    return int(vals[0]), int(vals[1])
+
+
 def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, draft_temperature,
           stages=None, spec=None, state=None, stops=None, remaining=None, filters=None, draft_filters=None):
     """One DSpark round (proposals, verify, decision): a ``Round``, or None (counted) when
@@ -963,7 +1230,7 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     round also commits, inside the same program: the loop then skips ``rt.commit`` and calls
     ``Round.rewind(kept)`` only if its own walk keeps a count other than ``Round.kept``.
     """
-    from .decoder import FastPending, fast_mode, stage_spec
+    from .decoder import CommittedPending, FastPending, fast_mode, stage_spec
     from .step import stages_for
 
     k = int(proposals)
@@ -976,6 +1243,7 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
         return _decline("no_drafter", k)
     if not 1 <= k <= MAX_PROPOSALS:
         return _decline("proposals", k)
+    stop_ids = []
     if commit:
         stop_ids = sorted({int(t) for t in stops})
         if len(stop_ids) > MAX_STOPS or remaining is None or int(remaining) < 1:
@@ -984,6 +1252,7 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
             count("round.commit_declined.stops" if len(stop_ids) > MAX_STOPS else "round.commit_declined.remaining")
             commit = False
             stops = remaining = None
+    use_zu = commit and zero_undo_commit_enabled()
     decoder = rt.fast
     if spec is None:
         spec = stage_spec() if mx.default_device() == mx.gpu and mx.metal.is_available() else ""
@@ -1012,10 +1281,32 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
             kv = state.cache[2 * visit]
             if not local and state.length + rows > kv.keys.shape[2]:
                 state._grow(kv, state.length + rows)
-    round_state, target_inputs = engine_site.state_inputs(state)
+    t_target, t_draft = float(temperature or 0.0), float(draft_temperature or 0.0)
+    greedy, draft_greedy = t_target <= 0, t_draft <= 0
+    geometry = ("round", k, "greedy" if greedy else "sampled", "greedy" if draft_greedy else "sampled",
+                ("commit_zu" if use_zu else "commit") if commit else "decide",
+                "dattn" if draft_kernel_on() else "sdpa", spec,
+                tuple(model.capture_ids), engine_site.identity(rt))
+    if filters is not None or draft_filters is not None:
+        geometry += (("filtered", filters is not None, draft_filters is not None),)
+    draft_unembed = getattr(drafter, "draft_unembed", None)
+    if draft_unembed is not None:
+        geometry += (("draft_head", int(draft_unembed.bits), int(draft_unembed.group_size)),)
+    draft_quant = getattr(drafter, "draft_quant", None)
+    if draft_quant is not None:
+        geometry += (("draft_quant", int(draft_quant)),)
+    reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
+    # Only reuse sole-owned scalar buffers on steady-state live replays (never during record/verify).
+    scalar_cache = None
+    if not reference and engine_site.fast_step_enabled() and _has_live_entry(replay, geometry):
+        scalar_cache = getattr(replay, "_mtplx_round_scalars", None)
+        if scalar_cache is None:
+            scalar_cache = {}
+            replay._mtplx_round_scalars = scalar_cache
+    round_state, target_inputs = engine_site.state_inputs(state, scalar_cache=scalar_cache)
     if round_state is None:
         return _decline(target_inputs, k)
-    view, draft_in = draft_inputs(drafter, dcache, state.length)
+    view, draft_in = draft_inputs(drafter, dcache, state.length, scalar_cache=scalar_cache)
     if view is None:
         return _decline(draft_in, k)
     if commit:
@@ -1026,50 +1317,75 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
                 _grow_bank(entry, state.length + rows)
                 grown = True
         if grown:
-            view, draft_in = draft_inputs(drafter, dcache, state.length)
-    anchor_a = mx.array([int(anchor)], mx.int32)
-    position_a = mx.array(int(position), mx.uint32)
-    seed_a = fast_round._seed_words(seed)
-    t_target, t_draft = float(temperature or 0.0), float(draft_temperature or 0.0)
-    greedy, draft_greedy = t_target <= 0, t_draft <= 0
+            view, draft_in = draft_inputs(drafter, dcache, state.length, scalar_cache=scalar_cache)
+    seed_lo, seed_hi = fast_round.seed_pair(seed) if seed is not None else fast_round.seed_pair(0)
+    anchor_a = position_a = seed_a = None
+    if scalar_cache is not None and seed is not None:
+        native = engine_site._native_module()
+        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+        cached_h = scalar_cache.get("head_scalars")
+        if writer is not None and cached_h is not None:
+            a0, p0, s0 = cached_h
+            if writer(a0, (int(anchor),)) and writer(p0, (int(position),)) and writer(s0, (seed_lo, seed_hi)):
+                anchor_a, position_a, seed_a = a0, p0, s0
+    fresh_eval = []
+    if anchor_a is None:
+        anchor_a = mx.array([int(anchor)], mx.int32)
+        position_a = mx.array(int(position), mx.uint32)
+        seed_a = fast_round._seed_words(seed)
+        fresh_eval += [anchor_a, position_a, seed_a]
+        if scalar_cache is not None and seed is not None:
+            scalar_cache["head_scalars"] = (anchor_a, position_a, seed_a)
     cap = model.config.get("final_logit_softcapping") or 0.0
     # The temperatures are data: one program per greedy/sampled pair serves every temperature.
     params_a = None if greedy else fast_round.law_params(k + 1, t_target)
     draft_params_a = None if draft_greedy else fast_round.law_params(1, t_draft, cap)
+    if params_a is not None:
+        fresh_eval.append(params_a)
+    if draft_params_a is not None:
+        fresh_eval.append(draft_params_a)
     head = [anchor_a, position_a, seed_a, *(a for a in (params_a, draft_params_a) if a is not None)]
     head.extend(a for a in (filters, draft_filters) if a is not None)
     stops_a = remaining_a = None
     if commit:
-        stops_a = mx.array(stop_ids + [-2] * (MAX_STOPS - len(stop_ids)), mx.int32)
-        remaining_a = mx.array([int(remaining)], mx.int32)
+        padded_stops = stop_ids + [-2] * (MAX_STOPS - len(stop_ids))
+        if scalar_cache is not None:
+            native = engine_site._native_module()
+            writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+            cached_c = scalar_cache.get("commit_scalars")
+            if writer is not None and cached_c is not None:
+                st0, rm0, last_stops = cached_c
+                ok_s = (last_stops == padded_stops) or writer(st0, padded_stops)
+                if ok_s and writer(rm0, (int(remaining),)):
+                    stops_a, remaining_a = st0, rm0
+                    if last_stops != padded_stops:
+                        scalar_cache["commit_scalars"] = (st0, rm0, padded_stops)
+        if stops_a is None:
+            stops_a = mx.array(padded_stops, mx.int32)
+            remaining_a = mx.array([int(remaining)], mx.int32)
+            fresh_eval += [stops_a, remaining_a]
+            if scalar_cache is not None:
+                scalar_cache["commit_scalars"] = (stops_a, remaining_a, padded_stops)
         head += [stops_a, remaining_a]
+    if scalar_cache is not None and fresh_eval:
+        mx.eval(*fresh_eval)
     first_draft = len(head)
     inputs = [*head, *draft_in, *target_inputs]
     first_target = first_draft + len(draft_in)
     n_draft = len(draft_in)
     del target_inputs, draft_in, head
-    geometry = ("round", k, "greedy" if greedy else "sampled", "greedy" if draft_greedy else "sampled",
-                "commit" if commit else "decide", "dattn" if draft_kernel_on() else "sdpa", spec,
-                tuple(model.capture_ids), engine_site.identity(rt))
-    if filters is not None or draft_filters is not None:
-        geometry += (("filtered", filters is not None, draft_filters is not None),)
-    draft_unembed = getattr(drafter, "draft_unembed", None)
-    if draft_unembed is not None:
-        geometry += (("draft_head", int(draft_unembed.bits), int(draft_unembed.group_size)),)
-    draft_quant = getattr(drafter, "draft_quant", None)
-    if draft_quant is not None:
-        geometry += (("draft_quant", int(draft_quant)),)
     n_cap = len(model.capture_ids)
     visits = len(state.local)
     windows = None
     before = None
+    delta_count = 0 if use_zu else 6 * visits
     if commit:
         # Nothing but the cache containers and ``inputs`` may hold an array the program writes:
         # the engine writes it in place, and MLX takes its buffer when recording.
         del view
         # The banks the round writes only its own rows of, checked in place (the rings are
         # read before they are written, so their checks run on private copies).
-        out_state = 3 + 1 + n_cap + 6 * visits
+        out_state = 3 + 1 + n_cap + delta_count
         out_draft = out_state + 6 * visits
         windows = []
         for visit, local in enumerate(state.local):
@@ -1103,25 +1419,39 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
         return round_function(rt, anchor_a, position_a, seed_a, view_, round_state, k,
                               temperature=t_target, draft_temperature=t_draft, stages=stages,
                               params=params_a, draft_params=draft_params_a, stops=stops_a, remaining=remaining_a,
-                              filters=filters, draft_filters=draft_filters)
+                              filters=filters, draft_filters=draft_filters, zero_undo=use_zu)
 
     def install(outputs):
-        base = 3 + 1 + n_cap + 6 * visits
+        base = 3 + 1 + n_cap + delta_count
+        cache_list = state.cache
         for visit in range(visits):
-            kv, conv = state.cache[2 * visit], state.cache[2 * visit + 1]
-            kv.keys, kv.values = outputs[base + 6 * visit], outputs[base + 6 * visit + 1]
-            for slot in range(4):
-                conv[slot] = outputs[base + 6 * visit + 2 + slot]
+            kv, conv = cache_list[2 * visit], cache_list[2 * visit + 1]
+            off = base + 6 * visit
+            kv.keys, kv.values = outputs[off], outputs[off + 1]
+            conv[0] = outputs[off + 2]
+            conv[1] = outputs[off + 3]
+            conv[2] = outputs[off + 4]
+            conv[3] = outputs[off + 5]
         base += 6 * visits
-        for i in range(len(drafter.blocks)):
+        n_dblocks = len(drafter.blocks)
+        for i in range(n_dblocks):
             dcache[i].keys, dcache[i].values = outputs[base + 2 * i], outputs[base + 2 * i + 1]
-        dcache[len(drafter.blocks)][0] = outputs[base + 2 * len(drafter.blocks)]
+        dcache[n_dblocks][0] = outputs[base + 2 * n_dblocks]
 
     started = time.perf_counter()
-    # A diagnostic reference arm: the same round function served on MLX every round, never
-    # replayed (equal seeds then give equal token ids to the replayed program's).
-    reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
-    if reference or not replay.plan(geometry, family=geometry):
+    pkt_tuple = commit_tuple = None
+    fast_hit = None
+    if not reference and scalar_cache is not None:
+        fast_hit = _try_fast_step(replay, geometry, inputs, rows, commit, started)
+    if fast_hit is not None:
+        outputs, pkt_tuple, commit_tuple = fast_hit
+        if commit:
+            install(outputs)
+            inputs = None
+        native, route = True, ("native", None)
+        for name, n in _PATHS.get(geometry, {}).items():
+            count(name, n)
+    elif reference or not replay.plan(geometry, family=geometry):
         why = "reference" if reference else (replay.last_decline or "declined")
         if not reference and why not in (WARMING, KEY_NEW):
             # Refused, record-only or strided: the round function on MLX would run the step on
@@ -1167,17 +1497,22 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     inputs = None
     packet, block = outputs[0], outputs[1]
     offset = 3 if commit else 2
-    logits, captures, deltas = engine_site.unflatten(outputs[offset : offset + 1 + n_cap + 6 * visits], n_cap)
+    if use_zu:
+        logits = outputs[offset]
+        captures = list(outputs[offset + 1 : offset + 1 + n_cap])
+        deltas = ()
+        pending = CommittedPending(state, visits, rows)
+    else:
+        logits, captures, deltas = engine_site.unflatten(outputs[offset : offset + 1 + n_cap + 6 * visits], n_cap)
+        pending = FastPending(state, deltas, rows)
     count(f"round.native.k{k}" if native else f"round.mlx.{route[1]}")
     _note(route[0], route[1], k)
-    pending = FastPending(state, deltas, rows)
     draft_share, verify_forward_share = stage_shares(rt, k, committed=commit)
     if not commit:
         return Round(block, logits[0], captures, pending, packet, native, route[0],
-                     draft_share=draft_share, verify_forward_share=verify_forward_share)
-    import numpy as np
-
-    kept, emitted = (int(v) for v in np.asarray(outputs[2]).tolist())
+                     draft_share=draft_share, verify_forward_share=verify_forward_share,
+                     decoded_packet=pkt_tuple)
+    kept, emitted = _read_kept_emitted(outputs[2], commit_tuple)
     length = before["length"]
     for visit, local in enumerate(state.local):
         kv = state.cache[2 * visit]
@@ -1189,46 +1524,74 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
         if b.window and kept:
             entry._idx = (before["draft_idx"][i] + kept - 1) % b.window + 1
         entry.offset = length + kept
-    undo = outputs[3 + 1 + n_cap + 6 * visits + 6 * visits + 2 * len(drafter.blocks) + 1:]
     count("round.commit")
+    if use_zu:
+        count("round.commit.zero_undo")
 
-    def rewind(kept_host):
-        count("round.rewind")
-        devices = kept
-        windows_t = [v for v, local in enumerate(state.local) if local]
-        for j, visit in enumerate(windows_t):
-            kv = state.cache[2 * visit]
-            old_k, old_v = undo[2 * j], undo[2 * j + 1]
-            for i in range(devices):
-                slot = (before["newest"] + 1 + i) % state.window
-                kv.keys[:, :, slot : slot + 1, :] = old_k[:, :, i : i + 1, :]
-                kv.values[:, :, slot : slot + 1, :] = old_v[:, :, i : i + 1, :]
-            kv._idx = before["target_idx"][visit]
-        for visit in range(visits):
-            state.cache[2 * visit].offset = length
-            conv = state.cache[2 * visit + 1]
-            for slot in range(4):
-                conv[slot] = before["tails"][visit][slot]
-        draft_undo = undo[2 * len(windows_t):]
-        j = 0
-        for i, b in enumerate(drafter.blocks):
-            entry = dcache[i]
-            if b.window:
-                old_k, old_v = draft_undo[2 * j], draft_undo[2 * j + 1]
-                for r in range(devices):
-                    slot = (before["draft_newest"] + 1 + r) % b.window
-                    entry.keys[:, :, slot : slot + 1, :] = old_k[:, :, r : r + 1, :]
-                    entry.values[:, :, slot : slot + 1, :] = old_v[:, :, r : r + 1, :]
-                entry._idx = before["draft_idx"][i]
-                j += 1
-            entry.offset = length
-        dcache[len(drafter.blocks)][0] = before["draft_last"]
-        mx.eval([c.state for c in cache])
-        rt.commit(cache, captures, FastPending(state, deltas, rows), kept_host, rows)
+        def rewind(kept_host):
+            count("round.rewind")
+            # Restore target/draft offsets, ring indices, convolution tails, and draft last.
+            # When kept == 0 (e.g. nucleus refusal / non-finite), zero bytes of cache were written.
+            for visit, local in enumerate(state.local):
+                kv = state.cache[2 * visit]
+                if local:
+                    kv._idx = before["target_idx"][visit]
+                kv.offset = length
+                conv = state.cache[2 * visit + 1]
+                for slot in range(4):
+                    conv[slot] = before["tails"][visit][slot]
+            for i, b in enumerate(drafter.blocks):
+                entry = dcache[i]
+                if b.window:
+                    entry._idx = before["draft_idx"][i]
+                entry.offset = length
+            dcache[len(drafter.blocks)][0] = before["draft_last"]
+            mx.eval([c.state for c in cache])
+            fresh_state = DecodeState(rt.model, cache[: rt.trunk_entries])
+            fresh_state.prepare()
+            _logits, fresh_caps, fresh_deltas = rt.fast.step(block.reshape(-1).astype(mx.int32), fresh_state)
+            mx.eval(fresh_caps, [d.arrays() for d in fresh_deltas])
+            rt.commit(cache, fresh_caps, FastPending(fresh_state, fresh_deltas, rows), kept_host, rows)
+    else:
+        undo = outputs[3 + 1 + n_cap + 6 * visits + 6 * visits + 2 * len(drafter.blocks) + 1:]
+
+        def rewind(kept_host):
+            count("round.rewind")
+            devices = kept
+            windows_t = [v for v, local in enumerate(state.local) if local]
+            for j, visit in enumerate(windows_t):
+                kv = state.cache[2 * visit]
+                old_k, old_v = undo[2 * j], undo[2 * j + 1]
+                for i in range(devices):
+                    slot = (before["newest"] + 1 + i) % state.window
+                    kv.keys[:, :, slot : slot + 1, :] = old_k[:, :, i : i + 1, :]
+                    kv.values[:, :, slot : slot + 1, :] = old_v[:, :, i : i + 1, :]
+                kv._idx = before["target_idx"][visit]
+            for visit in range(visits):
+                state.cache[2 * visit].offset = length
+                conv = state.cache[2 * visit + 1]
+                for slot in range(4):
+                    conv[slot] = before["tails"][visit][slot]
+            draft_undo = undo[2 * len(windows_t):]
+            j = 0
+            for i, b in enumerate(drafter.blocks):
+                entry = dcache[i]
+                if b.window:
+                    old_k, old_v = draft_undo[2 * j], draft_undo[2 * j + 1]
+                    for r in range(devices):
+                        slot = (before["draft_newest"] + 1 + r) % b.window
+                        entry.keys[:, :, slot : slot + 1, :] = old_k[:, :, r : r + 1, :]
+                        entry.values[:, :, slot : slot + 1, :] = old_v[:, :, r : r + 1, :]
+                    entry._idx = before["draft_idx"][i]
+                    j += 1
+                entry.offset = length
+            dcache[len(drafter.blocks)][0] = before["draft_last"]
+            mx.eval([c.state for c in cache])
+            rt.commit(cache, captures, FastPending(state, deltas, rows), kept_host, rows)
 
     return Round(block, logits[0], captures, pending, packet, native, route[0], committed=True, kept=kept,
                  emitted=emitted, rewind=rewind, draft_share=draft_share,
-                 verify_forward_share=verify_forward_share)
+                 verify_forward_share=verify_forward_share, decoded_packet=pkt_tuple)
 
 
 # ------------------------------------------------------------------------------- warm-up
@@ -1417,4 +1780,4 @@ def _seconds(value: float) -> float:
 
 
 __all__ = ["DraftView", "MAX_PROPOSALS", "NAME", "Round", "draft_inputs", "last_route", "propose",
-           "round_function", "serve", "site", "stage_shares", "warm"]
+           "round_function", "serve", "site", "stage_shares", "warm", "zero_undo_commit_enabled"]
