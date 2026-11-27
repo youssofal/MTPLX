@@ -198,6 +198,9 @@ FUSED_DISPATCHES_PER_LAYER = 2
 
 #: Compiled (logits, tail) kernels per stream dtype; BF16 keeps the original names.
 _KERNELS: dict[Any, tuple[Any, Any]] = {}
+#: Compiled standalone tail-only kernels (ROUTE_TAIL_ONLY) per stream dtype for
+#: non-stage-3 Qwen4 packs (e.g. Bare-Speed Q4/g64 and Q2 on M1/M2).
+_TAIL_ONLY_KERNELS: dict[Any, Any] = {}
 
 
 def router_bytes_per_layer() -> int:
@@ -468,12 +471,14 @@ _TAIL_SOURCE = """
         for (int j = 0; j < TTOPK; ++j) {
             route_scores[gid * TTOPK + j] = picked[j] / total;
         }
+#ifndef ROUTE_TAIL_ONLY
         // unary_ops.h Sigmoid at T = bfloat16_t, exactly as spelled there.
         const bfloat sx = shared_logits[gid];
         auto sigmoid_y = 1 / (1 + metal::exp(metal::abs(sx)));
         shared_factor[gid] = sx < bfloat(0.0f)
             ? bfloat(sigmoid_y)
             : bfloat(1 - sigmoid_y);
+#endif
     }
 """
 
@@ -522,17 +527,7 @@ def _projection_fields(projection: Any, name: str) -> tuple[Any, Any, Any]:
     return weight, scales, biases
 
 
-def check_contract(block: Any, *, index: int) -> None:
-    """Validate the router and shared-gate packs. Raises -- never returns False.
-
-    Everything the two kernels hardcode is checked here: expert count, top-k,
-    the ``norm_topk_prob`` renormalise, and both q8/g64 packs down to dtype and
-    shape. An armed flag on a pack the kernel cannot serve fails at model build
-    with the offending field named, never mid-forward and never by silently
-    reverting to the ten-dispatch scaffold.
-    """
-
-    label = f"MTPLX_QWEN4_ROUTE_KERNEL layer {index}"
+def _check_routing(block: Any, label: str) -> None:
     if int(getattr(block, "num_experts", -1)) != NUM_EXPERTS:
         raise ValueError(
             f"{label}: requires {NUM_EXPERTS} experts, got "
@@ -548,6 +543,20 @@ def check_contract(block: Any, *, index: int) -> None:
             f"{label}: requires top-k probability normalization; the kernel "
             "always renormalises"
         )
+
+
+def check_contract(block: Any, *, index: int) -> None:
+    """Validate the router and shared-gate packs. Raises -- never returns False.
+
+    Everything the two kernels hardcode is checked here: expert count, top-k,
+    the ``norm_topk_prob`` renormalise, and both q8/g64 packs down to dtype and
+    shape. An armed flag on a pack the kernel cannot serve fails at model build
+    with the offending field named, never mid-forward and never by silently
+    reverting to the ten-dispatch scaffold.
+    """
+
+    label = f"MTPLX_QWEN4_ROUTE_KERNEL layer {index}"
+    _check_routing(block, label)
     specs = (
         ("mlp.gate", block.gate, (NUM_EXPERTS, BYTES_PER_ROW // 4)),
         (
@@ -711,6 +720,213 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES) -> Callable[..., tuple]:
     return route
 
 
+def tail_only_source(dtype: Any = mx.float16) -> tuple[str, str]:
+    """Return ``(header, source)`` for the standalone ROUTE_TAIL_ONLY kernel."""
+
+    header = "#define ROUTE_TAIL_ONLY\n" + specialize(_TAIL_HEADER, dtype)
+    source = specialize(_TAIL_SOURCE, dtype)
+    return header, source
+
+
+def _block_gate_stream_dtype(block: Any) -> Any | None:
+    gate = getattr(block, "gate", None)
+    if gate is None:
+        return None
+    scales = getattr(gate, "scales", None)
+    if scales is not None:
+        return scales.dtype
+    weight = getattr(gate, "weight", None)
+    if weight is not None:
+        return weight.dtype
+    return None
+
+
+def check_tail_contract(
+    block: Any, *, index: int, allowed_dtypes: tuple[Any, ...] = SUPPORTED_STREAM_DTYPES
+) -> Any:
+    """Validate an MoE block for standalone routing-tail fusion; returns its stream dtype."""
+
+    label = f"MTPLX_QWEN4_ROUTE_TAIL layer {index}"
+    _check_routing(block, label)
+    dtype = _block_gate_stream_dtype(block)
+    if dtype not in allowed_dtypes:
+        raise ValueError(
+            f"{label}: mlp.gate stream dtype {dtype!r} not in {allowed_dtypes!r}"
+        )
+    return dtype
+
+
+def _bind_tail_only(dtype: Any) -> Callable[[mx.array], tuple[mx.array, mx.array]]:
+    kernel = _TAIL_ONLY_KERNELS.get(dtype)
+    if kernel is None:
+        header, source = tail_only_source(dtype)
+        kernel = mx.fast.metal_kernel(
+            name="mtplx_qwen4_m4_route_tail_only" + kernel_suffix(dtype),
+            input_names=["logits"],
+            output_names=["expert_ids", "route_scores"],
+            header=header,
+            source=source,
+            ensure_row_contiguous=True,
+        )
+        _TAIL_ONLY_KERNELS[dtype] = kernel
+    tail_grid, tail_threadgroup = tail_geometry()
+
+    def tail(logits: mx.array) -> tuple[mx.array, mx.array]:
+        return kernel(
+            inputs=[logits],
+            grid=tail_grid,
+            threadgroup=tail_threadgroup,
+            output_shapes=[(ROWS, TOP_K), (ROWS, TOP_K)],
+            output_dtypes=[mx.uint32, dtype],
+        )
+
+    return tail
+
+
+def _stock_tail_only(logits: mx.array) -> tuple[mx.array, mx.array]:
+    gates = mx.softmax(logits, axis=-1, precise=True)
+    inds = mx.argpartition(gates, kth=-TOP_K, axis=-1)[..., -TOP_K:]
+    scores = mx.take_along_axis(gates, inds, axis=-1)
+    scores = scores / scores.sum(axis=-1, keepdims=True)
+    return inds.astype(mx.uint32), scores.astype(logits.dtype)
+
+
+def _probe_tail_only_exact(
+    tail: Callable[[mx.array], tuple[mx.array, mx.array]],
+    *,
+    dtype: Any,
+    representative_block: Any | None = None,
+    hidden_size: int | None = None,
+) -> tuple[bool, str | None]:
+    """Prove bit-exact parity of the standalone routing-tail kernel on this GPU."""
+
+    from mtplx.compile_state import compiled_step_body
+    from mtplx.qwen4_m4_stage3 import _same_bits
+
+    # Probe logits directly (covers normal scale, near-ties, tiny scale, and all-zeros ties).
+    base = mx.sin(mx.arange(ROWS * NUM_EXPERTS, dtype=mx.float32) * 0.0009765625).reshape(
+        ROWS, NUM_EXPERTS
+    )
+    noise = mx.random.normal((ROWS, NUM_EXPERTS), key=mx.random.key(0))
+    logit_probes = [
+        rows.astype(dtype)
+        for rows in (base, noise, noise * 0.001, mx.zeros((ROWS, NUM_EXPERTS), dtype=mx.float32))
+    ]
+    stock_fn = mx.compile(_stock_tail_only)
+    fused_fn = mx.compile(tail)
+    for idx, probe in enumerate(logit_probes):
+        with compiled_step_body():
+            checks = [_same_bits(w, g) for w, g in zip(stock_fn(probe), fused_fn(probe))]
+        mx.eval(checks)
+        for name, ok in zip(("expert_ids", "route_scores"), checks):
+            if not ok.item():
+                return False, f"logit_probe_{idx}_{name}_mismatch"
+
+    # Also verify end-to-end through one representative block's `_verify_route`
+    # when available, matching PR #660's exact compiled path.
+    if (
+        representative_block is not None
+        and hasattr(representative_block, "_verify_route")
+        and hidden_size is not None
+        and hidden_size > 0
+    ):
+        sample = mx.sin(mx.arange(ROWS * hidden_size, dtype=mx.float32) * 0.0009765625).reshape(
+            1, ROWS, hidden_size
+        )
+        h_noise = mx.random.normal(sample.shape, key=mx.random.key(0))
+        h_probes = [
+            rows.astype(dtype)
+            for rows in (sample, h_noise, h_noise * 0.001, mx.zeros_like(sample))
+        ]
+        stock_block = mx.compile(lambda h: representative_block._verify_route(h))
+        fused_block = mx.compile(lambda h: representative_block._verify_route(h, tail))
+        for idx, probe in enumerate(h_probes):
+            with compiled_step_body():
+                checks = [
+                    _same_bits(w, g)
+                    for w, g in zip(stock_block(probe), fused_block(probe))
+                ]
+            mx.eval(checks)
+            for name, ok in zip(("expert_ids", "route_scores"), checks):
+                if not ok.item():
+                    return False, f"block_probe_{idx}_{name}_mismatch"
+    return True, None
+
+
+def install_route_tail(inner: Any) -> dict[str, Any]:
+    """Install the bit-exact standalone routing-tail kernel on eligible Qwen4 MoE blocks.
+
+    Speeds up compiled fixed-M4 verify on non-stage-3 packs (such as Bare-Speed
+    Q4/g64 and Q2 packs on M1/M2) where the full stage-3 routed kernels do not
+    engage. Safe by construction: non-matching configs, non-Metal environments,
+    or any failed GPU bit-exactness probe leave stock routing untouched.
+    """
+
+    if not mx.metal.is_available():
+        return {"installed": False, "reason": "no_metal"}
+    layers = getattr(inner, "layers", None) or ()
+    blocks = [getattr(layer, "mlp", None) for layer in layers]
+    blocks = [b for b in blocks if b is not None and hasattr(b, "_verify_route")]
+    if not blocks:
+        return {"installed": False, "reason": "no_eligible_blocks"}
+
+    stream_dtype: Any | None = None
+    for index, block in enumerate(blocks):
+        try:
+            dtype = check_tail_contract(block, index=index)
+        except ValueError as exc:
+            return {"installed": False, "reason": f"contract_mismatch:{exc}"}
+        if stream_dtype is None:
+            stream_dtype = dtype
+        elif dtype != stream_dtype:
+            return {"installed": False, "reason": "mixed_stream_dtypes"}
+
+    tail = _bind_tail_only(stream_dtype)
+    hidden_size = int(getattr(getattr(inner, "args", None), "hidden_size", 0) or 0)
+    try:
+        ok, mismatch = _probe_tail_only_exact(
+            tail,
+            dtype=stream_dtype,
+            representative_block=blocks[0],
+            hidden_size=hidden_size or None,
+        )
+    except Exception as exc:
+        return {"installed": False, "reason": f"probe_error:{type(exc).__name__}"}
+    if not ok:
+        return {"installed": False, "reason": mismatch or "probe_mismatch"}
+
+    for block in blocks:
+        block._mtplx_route_tail = tail
+    return {
+        "installed": True,
+        "layers": len(blocks),
+        "dtype": str(stream_dtype),
+    }
+
+
+def install_tail_fp16(inner: Any) -> None:
+    """Strict FP16 routing-tail installer (PR #660 API). Raises on mismatch."""
+
+    blocks = [layer.mlp for layer in inner.layers]
+    for index, block in enumerate(blocks):
+        check_tail_contract(block, index=index, allowed_dtypes=(mx.float16,))
+    tail = _bind_tail_only(mx.float16)
+    hidden_size = int(inner.args.hidden_size)
+    ok, mismatch = _probe_tail_only_exact(
+        tail,
+        dtype=mx.float16,
+        representative_block=blocks[0] if blocks else None,
+        hidden_size=hidden_size,
+    )
+    if not ok:
+        raise ValueError(
+            f"MTPLX_QWEN4_ROUTE_KERNEL_FP16: {mismatch} "
+            "(not bit-exact with the stock routing scaffold)"
+        )
+    for block in blocks:
+        block._mtplx_route_tail = tail
+
+
 def stock_route(block: Any, x: mx.array) -> tuple:
     """The ten-dispatch scaffold, isolated, as the kernel's reference.
 
@@ -769,11 +985,15 @@ __all__ = [
     "bind",
     "check_contract",
     "check_input",
+    "check_tail_contract",
+    "install_route_tail",
+    "install_tail_fp16",
     "logits_geometry",
     "logits_source",
     "metal_order_reference",
     "router_bytes_per_layer",
     "stock_route",
     "tail_geometry",
+    "tail_only_source",
     "tail_source",
 ]

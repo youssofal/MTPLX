@@ -416,6 +416,20 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_qsa_pooled_row = qsa_pooled_row.install(inner)
 
+    # Standalone bit-exact MoE routing-tail fusion for non-stage-3 packs
+    # (e.g. Bare-Speed Q4/g64 and Q2 on M1/M2; PR #660). ON by default, with
+    # MTPLX_QWEN4_ROUTE_TAIL=0 / MTPLX_QWEN4_ROUTE_KERNEL_FP16=0 kill-switches.
+    from mtplx.kernels import qwen4_m4_route
+    from mtplx.runtime_options import env_bool
+
+    route_tail_on = env_bool("MTPLX_QWEN4_ROUTE_TAIL", default=True) and env_bool(
+        "MTPLX_QWEN4_ROUTE_KERNEL_FP16", default=True
+    )
+    if route_tail_on:
+        runtime._mtplx_qwen4_route_tail = qwen4_m4_route.install_route_tail(inner)
+    else:
+        runtime._mtplx_qwen4_route_tail = {"installed": False, "reason": "disabled_by_env"}
+
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 
 
