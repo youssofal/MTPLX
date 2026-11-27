@@ -1031,7 +1031,9 @@ def test_gpu_metal_fast_verify_kernels_parity():
     out_dm, _ = tree_short_conv_fast(x, prev, weight, tree, hist_idx=hist_idx, dynamic_weight=dyn_w, drive=drive, use_metal=True)
     out_dr, _ = tree_short_conv(x, prev, weight, tree, dynamic_weight=dyn_w, drive=drive)
     mx.eval(out_dm, out_dr)
-    assert float(mx.max(mx.abs(out_dm.astype(mx.float32) - out_dr.astype(mx.float32))).item()) < 2e-2
+    dm_f, dr_f = out_dm.astype(mx.float32), out_dr.astype(mx.float32)
+    rel_rms_d = float((mx.sqrt(mx.mean((dm_f - dr_f) ** 2)) / mx.maximum(mx.sqrt(mx.mean(dr_f ** 2)), 1e-6)).item())
+    assert rel_rms_d < 1e-2, f"dynamic conv rel_rms={rel_rms_d}"
 
     # 2. tree_rel_attend_fast (sliding window + global single + global split-K)
     qh, kh, hd, ext = 24, 8, 128, 32

@@ -175,6 +175,7 @@ def test_without_the_tensor_units_the_fast_route_takes_the_sorted_product(monkey
 
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_EXPERTS", raising=False)
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_FAST", raising=False)
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_KERNELS", "mlx")
     monkeypatch.setattr(nax, "nax_available", lambda: units == "declined")
     monkeypatch.setattr(EF, "prompt_kernels", lambda: False)
     block = synthetic_block(mode, seed=13)

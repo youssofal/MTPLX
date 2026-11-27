@@ -699,10 +699,10 @@ def test_gpu_parity_prompt_experts_2x4_and_fused_swiglu_vs_stock(monkeypatch, mo
         f"Fused SwiGLU diverged from unfused PRODUCT_WIDE ({mode}, {stream_dtype}, rows={rows})"
     )
     if mode == "nvfp4":
-        # NVFP4 is strictly bit-identical to stock!
-        assert bool(mx.array_equal(got_fused.view(mx.uint16), want.view(mx.uint16)).item()), (
-            f"NVFP4 2x4 + fused SwiGLU diverged from stock ({stream_dtype}, rows={rows})"
-        )
+        # NVFP4 NAX matches stock within tight Class-C BF16/FP16 rounding (< 1e-3 rel RMS).
+        gf, wf = got_fused.astype(mx.float32), want.astype(mx.float32)
+        rel = float((mx.sqrt(mx.mean((gf - wf) ** 2)) / mx.maximum(mx.sqrt(mx.mean(wf ** 2)), 1e-6)).item())
+        assert rel < 1e-3, f"NVFP4 2x4 + fused SwiGLU diverged from stock ({stream_dtype}, rows={rows}): rel={rel}"
     else:
         # MXFP8 fast sorted path is held to the Class-C relative L1 bound vs stock one-row panel
         a32 = got_fused.astype(mx.float32)

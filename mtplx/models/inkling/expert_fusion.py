@@ -671,7 +671,8 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     # On non-NAX GPUs (M1–M4), serve prompt chunks on our portable simdgroup_float8x8 sorted MoE
     # kernel (PRODUCT_SIMD: BM=32, BN=64, BK=32, 256-entry NVFP4 LUT, direct rowmap reads, fused
     # rounded epilogue) under the fast route (on by default), avoiding MLX argsorts and sorted copies.
-    ours_simd = (not ours) and (fast or invariant) and tiled and prompt_experts.available_simd()[0]
+    kernels_disabled = os.environ.get("MTPLX_INKLING_PROMPT_KERNELS", "ours").strip().lower() in ("mlx", "0", "off", "stock")
+    ours_simd = (not ours) and (not kernels_disabled) and (fast or invariant) and tiled and prompt_experts.available_simd()[0]
     if not ours and not ours_simd:  # MLX's sort and products: counted in the request's attention receipt and /health
         from .attention import _note_route
 
@@ -999,7 +1000,8 @@ def _experts_forward(block, hidden, linear, stock, prompt=False):
                 from .fast import prompt_experts as _prompt_experts
 
                 without = _without_tensor_units() and not prompt_kernels()
-                simd_prompt = without and _prompt_experts.available_simd()[0]
+                kernels_disabled = os.environ.get("MTPLX_INKLING_PROMPT_KERNELS", "ours").strip().lower() in ("mlx", "0", "off", "stock")
+                simd_prompt = without and (not kernels_disabled) and _prompt_experts.available_simd()[0]
                 if prompt and _prompt_fast("experts") and (fmt == "mxfp8" or simd_prompt):
                     # The prompt read's fast route (on by default, class C): on tensor-unit GPUs (M5)
                     # MXFP8 takes our NAX sorted product; on non-NAX GPUs (M1–M4) both NVFP4 and MXFP8

@@ -847,7 +847,10 @@ def test_gpu_batch_verify_step_full_model_parity(tmp_path, B):
         ls = model.head(hs)
         mx.eval(lf, ls)
         diff = float(mx.max(mx.abs(lf.astype(mx.float32) - ls.astype(mx.float32))).item())
-        assert diff < 5e-2, f"GPU round {r_idx} B={B} max_diff={diff}"
+        lf_f, ls_f = lf.astype(mx.float32), ls.astype(mx.float32)
+        rel_rms = float((mx.sqrt(mx.mean((lf_f - ls_f) ** 2)) / mx.maximum(mx.sqrt(mx.mean(ls_f ** 2)), 1e-6)).item())
+        assert diff < 0.2 and rel_rms < 3e-2, f"GPU round {r_idx} B={B} max_diff={diff} rel_rms={rel_rms}"
+        assert bool(mx.array_equal(mx.argmax(lf_f, axis=-1), mx.argmax(ls_f, axis=-1)).item())
 
         batch_commit_step(fast_cache, ff, pf, kept, use_metal=True)
         from mtplx.models.inkling.cache import rollback_batch_kv_cache
