@@ -208,6 +208,10 @@ def _unserved(x, matrices, invariant=False):
         return "launch_error"
     if not 1 <= len(matrices) <= MAX_MATRICES:
         return "matrices"
+    # Outside invariant-sum mode, a single 16-bit matrix projection saves zero launches over
+    # MLX's native NAX GEMM and otherwise triggers expensive first-use _ordered_operands probes.
+    if not invariant and len(matrices) < 2 and x.dtype != mx.float32:
+        return "single_matrix"
     if x.dtype not in (mx.bfloat16, mx.float16, mx.float32) or x.shape[-1] % 32:
         return "operand"
     for w in matrices:

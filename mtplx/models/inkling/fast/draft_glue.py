@@ -65,7 +65,17 @@ def _close(a, b, tol: float = 2e-2) -> bool:
     af, bf = a.astype(mx.float32), b.astype(mx.float32)
     diff = mx.abs(af - bf)
     finite = bool(mx.all(mx.isfinite(af)).item())
-    return finite and float(mx.max(diff).item()) <= tol
+    if not finite:
+        return False
+    if a.dtype in (mx.bfloat16, mx.float16):
+        # Allow <= 2 ULPs relative to operand magnitude (1 BF16 ULP at |x|=8 is 0.0625)
+        # while keeping mean error tightly bounded.
+        ulp = 2.0 ** -7 if a.dtype == mx.bfloat16 else 2.0 ** -10
+        scale = mx.maximum(mx.abs(bf), mx.array(1.0, dtype=mx.float32))
+        max_rel = float(mx.max(diff / scale).item())
+        mean_abs = float(mx.mean(diff).item())
+        return max_rel <= max(2.0 * ulp, tol * 0.5) and mean_abs <= tol
+    return float(mx.max(diff).item()) <= tol
 
 
 def _decided_close(key, ours, stock, tol: float = 2e-2):
@@ -74,8 +84,8 @@ def _decided_close(key, ours, stock, tol: float = 2e-2):
     if verdict is None:
         try:
             got, want = ours(), stock()
-            got_t = got if isinstance(got, tuple) else (got,)
-            want_t = want if isinstance(want, tuple) else (want,)
+            got_t = tuple(got) if isinstance(got, (tuple, list)) else (got,)
+            want_t = tuple(want) if isinstance(want, (tuple, list)) else (want,)
             mx.eval(*got_t, *want_t)
             verdict = len(got_t) == len(want_t) and all(_close(a, b, tol=tol) for a, b in zip(got_t, want_t))
         except (RuntimeError, ValueError):
