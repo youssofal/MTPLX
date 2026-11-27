@@ -1,20 +1,27 @@
-"""M5 NAX fused loop-controller forget/gain matmul + tanh mix for prompt chunks.
+"""M5 NAX fused loop-controller kernels for prompt chunks:
 
-Replaces the non-NAX ``simdgroup_float8x8`` staging path on tensor-unit GPUs (M5+) with direct
-register-resident ``NAXTile`` + ``tile_matmad_nax`` multiply-accumulates (loading MLX's installed
-``tensor_tiles`` header via ``mtplx.kernels.library_headers``; zero copied header source):
+1. ``CONTROLLER_DOWN_NAX`` & ``CONTROLLER_DOWN_NAX_3`` (on-the-fly norm + cast + down-projection):
+   Eliminates the ``(rows, 2D)`` ``mixed`` DRAM intermediate completely by consuming per-row
+   reciprocal RMS scalars ``inv`` (``(rows, 2)`` or ``(rows, 6)`` FP32 from
+   ``prompt_loop.controller_rms_inv(_3)``) and multiplying ``concat(MT(x * inv_x), MT(msg * inv_m))``
+   against ``down_w.T`` directly on M5 NAX tensor units (``NAXTile<MT, 2, 2>`` + ``tile_matmad_nax``
+   into FP32 ``NAXTile<float, 2, 2>`` accumulators, rounded once to ``MT``).
+   * Tile geometry: ``DOWN_BM = 32``, ``DOWN_BN = 64`` (= full ``RANK = 64``), 2 simdgroups
+     (``DOWN_THREADS = 64`` threads, ``1 x 2`` of ``32 x 32``) — maximizes core occupancy across
+     all 40 M5 Max cores even for 1-controller MLP visits at ``rows = 2048``.
+   * Zero threadgroup memory and zero ``threadgroup_barrier``s: each lane loads its 4 fixed rows
+     as 16-byte aligned ``float4``s directly into ``NAXTile`` registers via ``BaseNAXFrag::get_coord()``.
+   * Rollback switch: ``MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX=0`` (default ON on M5 NAX; also disabled
+     when ``MTPLX_INKLING_PROMPT_LOOP_NAX=0``).
 
-* Tile geometry: ``BM = 64``, ``BN = 64``, ``RANK = 64`` (4 simdgroups = 128 threads, each simdgroup
-  owning a ``32 x 32`` output tile).
-* Zero threadgroup memory and zero ``threadgroup_barrier``s: each simdgroup streams ``state``
-  (``32 x 16`` per step across ``k0 = 0, 16, 32, 48``) directly into ``NAXTile<MT, 2, 1>`` registers
-  and multiplies it against BOTH ``forget_w`` and ``gain_w`` into FP32 ``NAXTile<float, 2, 2>``
-  accumulators, eliminating all ``st_tile`` / ``w_tile`` / ``f_out`` / ``g_out`` threadgroup spills.
-* Epilogue straight from accumulator registers: 16-byte aligned ``float4`` loads of ``x`` and
-  ``msg``, ``(1.0f - metal::precise::tanh(f)) * x + metal::precise::tanh(g) * msg``, and 16-byte
-  aligned ``float4`` stores into ``h``.
-* Supports BF16, FP16, and FP32 ``forget_w`` / ``gain_w`` (and BF16 / FP16 / FP32 ``state``).
-* Rollback switch: ``MTPLX_INKLING_PROMPT_LOOP_NAX=0`` (default ON on M5 NAX).
+2. ``CONTROLLER_FG_MIX_NAX`` & ``CONTROLLER_FG_MIX_NAX_3`` (forget/gain matmul + ``precise::tanh`` mix):
+   Replaces the non-NAX ``simdgroup_float8x8`` staging path on tensor-unit GPUs (M5+) with direct
+   register-resident ``NAXTile`` + ``tile_matmad_nax`` multiply-accumulates (loading MLX's installed
+   ``tensor_tiles`` header via ``mtplx.kernels.library_headers``; zero copied header source):
+   * Tile geometry: ``BM = 64``, ``BN = 64``, ``RANK = 64`` (4 simdgroups = 128 threads, each simdgroup
+     owning a ``32 x 32`` output tile).
+   * Zero threadgroup memory and zero ``threadgroup_barrier``s.
+   * Rollback switch: ``MTPLX_INKLING_PROMPT_LOOP_NAX=0`` (default ON on M5 NAX).
 """
 
 from __future__ import annotations
@@ -33,10 +40,14 @@ _lock = Lock()
 _counts: Counter = Counter()
 
 ENV_SWITCH = "MTPLX_INKLING_PROMPT_LOOP_NAX"
+DOWN_ENV_SWITCH = "MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX"
 BM = 64
 BN = 64
 RANK = 64
 THREADS = 128
+DOWN_BM = 32
+DOWN_BN = 64
+DOWN_THREADS = 64
 _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 
 
@@ -53,6 +64,15 @@ def _count(key):
 def enabled() -> bool:
     """Whether the M5 NAX fused loop-controller path is enabled (default ON; ``=0`` disables)."""
     return os.environ.get(ENV_SWITCH, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def down_enabled() -> bool:
+    """Whether the M5 NAX fused on-the-fly norm + down-projection path is enabled
+    (default ON on M5 NAX; ``MTPLX_INKLING_PROMPT_LOOP_DOWN_NAX=0`` or
+    ``MTPLX_INKLING_PROMPT_LOOP_NAX=0`` disables)."""
+    if not enabled():
+        return False
+    return os.environ.get(DOWN_ENV_SWITCH, "1").strip().lower() not in ("0", "off", "false", "no")
 
 
 @lru_cache(maxsize=1)
@@ -82,6 +102,40 @@ def available():
     if header is None:
         _log.warning("Inkling prompt loop NAX controller declined: %s", why)
         return False, "headers"
+    return True, None
+
+
+def down_available():
+    """``(True, None)`` where ``CONTROLLER_DOWN_NAX`` / ``CONTROLLER_DOWN_NAX_3`` can run:
+    enabled, Metal GPU, NAX tensor units, and readable installed MLX ``tensor_tiles`` headers;
+    else ``(False, reason)``."""
+    if not down_enabled():
+        return False, "disabled"
+    return available()
+
+
+def down_eligible(x, message, down_w):
+    """``(True, None)`` when ``controller_down_nax`` can serve these operands, else ``(False, reason)``."""
+    ok, why = down_available()
+    if not ok:
+        return False, why
+    if not (isinstance(x, mx.array) and isinstance(message, mx.array) and isinstance(down_w, mx.array)):
+        return False, "array_type"
+    if x.ndim != 3 or message.ndim != 3:
+        return False, "ndim"
+    rows, ns, width = x.shape
+    if rows <= 0 or ns <= 0 or message.shape[0] != rows or message.shape[1] <= 0 or message.shape[-1] != width:
+        return False, "shape"
+    if width <= 0 or width % DOWN_BN != 0 or width > 4096:
+        return False, "width"
+    if down_w.ndim != 2 or down_w.shape[0] != RANK:
+        return False, "rank"
+    if down_w.shape[1] != 2 * width:
+        return False, "weight_shape"
+    if x.dtype != mx.float32 or message.dtype != mx.float32:
+        return False, "stream_dtype"
+    if down_w.dtype not in _SUPPORTED_DTYPES:
+        return False, "weight_dtype"
     return True, None
 
 
@@ -301,6 +355,282 @@ CONTROLLER_FG_MIX_NAX_3 = """
 """
 
 
+# Inline helper for on-the-fly norm + cast + NAX down-projection:
+# Loads 4 fixed rows per lane as 16-byte aligned float4 vectors directly into NAXTile<MT, 2, 2>
+# registers across STEP_K = 32 (two 16-deep fragments in ascending order, matching MLX's gemm_loop),
+# multiplies by inv_v[q] and casts via static_cast<MT>(1.0f * (v * inv)), and accumulates into
+# FP32 NAXTile<float, 2, 2> with zero threadgroup memory and zero threadgroup barriers.
+_DOWN_HEADER = """
+struct MtplxRowFeed {
+    const device float* ptr[4];
+    float inv[4];
+    bool real[4];
+};
+
+template <typename MT, int D, bool FULL>
+inline void mtplx_down_accum_half(
+    thread NAXTile<float, 2, 2>& acc,
+    const thread MtplxRowFeed& feed,
+    const device MT* dw_half) {
+    using InTile = NAXTile<MT, 2, 2>;
+    constexpr metal::bool_constant<false> as_stored{};
+    constexpr metal::bool_constant<true> transposed{};
+    STEEL_PRAGMA_NO_UNROLL
+    for (int k0 = 0; k0 < D; k0 += 32) {
+        InTile at;
+        STEEL_PRAGMA_UNROLL
+        for (short fr = 0; fr < 2; ++fr) {
+            STEEL_PRAGMA_UNROLL
+            for (short fk = 0; fk < 2; ++fk) {
+                thread auto& frag = at.frag_at(fr, fk);
+                const int koff = k0 + int(fk) * 16;
+                STEEL_PRAGMA_UNROLL
+                for (short pr = 0; pr < 2; ++pr) {
+                    const short q = fr * 2 + pr;
+                    if constexpr (FULL) {
+                        const float4 v = *reinterpret_cast<const device float4*>(feed.ptr[q] + koff);
+                        const float iv = feed.inv[q];
+                        STEEL_PRAGMA_UNROLL
+                        for (short e = 0; e < 4; ++e)
+                            frag[pr * 4 + e] = static_cast<MT>(1.0f * (v[e] * iv));
+                    } else if (feed.real[q]) {
+                        const float4 v = *reinterpret_cast<const device float4*>(feed.ptr[q] + koff);
+                        const float iv = feed.inv[q];
+                        STEEL_PRAGMA_UNROLL
+                        for (short e = 0; e < 4; ++e)
+                            frag[pr * 4 + e] = static_cast<MT>(1.0f * (v[e] * iv));
+                    } else {
+                        STEEL_PRAGMA_UNROLL
+                        for (short e = 0; e < 4; ++e)
+                            frag[pr * 4 + e] = MT(0);
+                    }
+                }
+            }
+        }
+        InTile wt;
+        wt.load(dw_half + k0, 2 * D);
+        tile_matmad_nax(acc, at, as_stored, wt, transposed);
+    }
+}
+"""
+
+
+# Fused M5 NAX on-the-fly norm + down-projection for 1 controller (MLP):
+# - 32x64 output tile per threadgroup (1x2 simdgroups of 32x32, 64 threads total) covering full RANK=64.
+# - Zero threadgroup memory and zero threadgroup barriers.
+# - Walks x[:, SRC, 0..D-1] * inv_x against dw[:, 0..D-1], then msg[:, MSG, 0..D-1] * inv_m against
+#   dw[:, D..2*D-1], accumulating into a single FP32 NAXTile<float, 2, 2> and storing once as MT.
+CONTROLLER_DOWN_NAX = """
+    // Template constants: MT (bfloat16_t, half, or float), D (hidden width, multiple of 64),
+    // NS, SRC, NM, MSG.
+    // Inputs: x (rows, NS, D) float32, msg (rows, NM, D) float32, inv (rows, 2) float32,
+    //         dw (64, 2*D) MT.
+    // Output: state (rows, 64) MT.
+    enum : int { BM_DOWN = 32, RANK_NAX = 64 };
+    const int rows = int(x_shape[0]);
+    const int own_row = int(threadgroup_position_in_grid.y) * BM_DOWN;
+    const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    const int own_col = 32 * int(sg);
+    const int live_rows = min(32, rows - own_row);
+    if (live_rows <= 0)
+        return;
+
+    const short2 place = BaseNAXFrag::get_coord();
+    MtplxRowFeed x_feed;
+    MtplxRowFeed m_feed;
+    STEEL_PRAGMA_UNROLL
+    for (short q = 0; q < 4; ++q) {
+        const int lr = int(q >> 1) * 16 + int(q & 1) * 8 + int(place.y);
+        const bool ok = lr < live_rows;
+        x_feed.real[q] = ok;
+        m_feed.real[q] = ok;
+        const int gr = own_row + (ok ? lr : 0);
+        x_feed.ptr[q] = x + (size_t(gr) * uint(NS) + uint(SRC)) * uint(D) + size_t(place.x);
+        m_feed.ptr[q] = msg + (size_t(gr) * uint(NM) + uint(MSG)) * uint(D) + size_t(place.x);
+        const float2 iv = ok ? *reinterpret_cast<const device float2*>(inv + size_t(gr) * 2u) : float2(0.0f);
+        x_feed.inv[q] = iv.x;
+        m_feed.inv[q] = iv.y;
+    }
+
+    NAXTile<float, 2, 2> acc;
+    acc.clear();
+
+    const device MT* dw_base = dw + size_t(own_col) * (2u * uint(D));
+    device MT* st_dst = state + size_t(own_row) * RANK_NAX + own_col;
+    if (live_rows == 32) {
+        mtplx_down_accum_half<MT, D, true>(acc, x_feed, dw_base);
+        mtplx_down_accum_half<MT, D, true>(acc, m_feed, dw_base + D);
+        acc.store(st_dst, RANK_NAX);
+    } else {
+        mtplx_down_accum_half<MT, D, false>(acc, x_feed, dw_base);
+        mtplx_down_accum_half<MT, D, false>(acc, m_feed, dw_base + D);
+        acc.store_rows(st_dst, RANK_NAX, short(live_rows));
+    }
+"""
+
+
+# Batched 1-launch M5 NAX on-the-fly norm + down-projection for all 3 attention controllers.
+# Maps ctrl = threadgroup_position_in_grid.x (grid.x = 3) so all 3 controllers at the same
+# row tile execute back-to-back and share x hot in L2/SLC on sliding visits (NS == 1).
+CONTROLLER_DOWN_NAX_3 = """
+    // Template constants: MT (bfloat16_t, half, or float), D (hidden width, multiple of 64), NS, NM.
+    // Inputs: x (rows, NS, D) float32, msg (rows, NM, D) float32, inv (rows, 6) float32,
+    //         dw0/dw1/dw2 (64, 2*D) MT.
+    // Outputs: s0/s1/s2 (rows, 64) MT.
+    enum : int { BM_DOWN = 32, RANK_NAX = 64 };
+    const int rows = int(x_shape[0]);
+    const uint ctrl = threadgroup_position_in_grid.x;
+    const int own_row = int(threadgroup_position_in_grid.y) * BM_DOWN;
+    const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    const int own_col = 32 * int(sg);
+    const int live_rows = min(32, rows - own_row);
+    if (ctrl >= 3u || live_rows <= 0)
+        return;
+
+    const uint src = NS == 1 ? 0u : ctrl;
+    const device MT* dw_ptr = ctrl == 0u ? dw0 : (ctrl == 1u ? dw1 : dw2);
+    device MT* st_ptr = ctrl == 0u ? s0 : (ctrl == 1u ? s1 : s2);
+
+    const short2 place = BaseNAXFrag::get_coord();
+    MtplxRowFeed x_feed;
+    MtplxRowFeed m_feed;
+    STEEL_PRAGMA_UNROLL
+    for (short q = 0; q < 4; ++q) {
+        const int lr = int(q >> 1) * 16 + int(q & 1) * 8 + int(place.y);
+        const bool ok = lr < live_rows;
+        x_feed.real[q] = ok;
+        m_feed.real[q] = ok;
+        const int gr = own_row + (ok ? lr : 0);
+        x_feed.ptr[q] = x + (size_t(gr) * uint(NS) + src) * uint(D) + size_t(place.x);
+        m_feed.ptr[q] = msg + (size_t(gr) * uint(NM) + ctrl) * uint(D) + size_t(place.x);
+        const float2 iv = ok
+            ? *reinterpret_cast<const device float2*>(inv + size_t(gr) * 6u + size_t(ctrl) * 2u)
+            : float2(0.0f);
+        x_feed.inv[q] = iv.x;
+        m_feed.inv[q] = iv.y;
+    }
+
+    NAXTile<float, 2, 2> acc;
+    acc.clear();
+
+    const device MT* dw_base = dw_ptr + size_t(own_col) * (2u * uint(D));
+    device MT* st_dst = st_ptr + size_t(own_row) * RANK_NAX + own_col;
+    if (live_rows == 32) {
+        mtplx_down_accum_half<MT, D, true>(acc, x_feed, dw_base);
+        mtplx_down_accum_half<MT, D, true>(acc, m_feed, dw_base + D);
+        acc.store(st_dst, RANK_NAX);
+    } else {
+        mtplx_down_accum_half<MT, D, false>(acc, x_feed, dw_base);
+        mtplx_down_accum_half<MT, D, false>(acc, m_feed, dw_base + D);
+        acc.store_rows(st_dst, RANK_NAX, short(live_rows));
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _down_nax_kernel():
+    header, why = _installed_tile_header()
+    if header is None:
+        raise RuntimeError(f"tensor_tiles header unavailable: {why}")
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_loop_down_nax",
+        input_names=["x", "msg", "inv", "dw"],
+        output_names=["state"],
+        source=CONTROLLER_DOWN_NAX,
+        header=header + _DOWN_HEADER,
+    )
+
+
+@lru_cache(maxsize=1)
+def _down_nax3_kernel():
+    header, why = _installed_tile_header()
+    if header is None:
+        raise RuntimeError(f"tensor_tiles header unavailable: {why}")
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_loop_down_nax3",
+        input_names=["x", "msg", "inv", "dw0", "dw1", "dw2"],
+        output_names=["s0", "s1", "s2"],
+        source=CONTROLLER_DOWN_NAX_3,
+        header=header + _DOWN_HEADER,
+    )
+
+
+def controller_down_nax(x, src, message, msg_idx, inv, down_w):
+    """Fused M5 NAX on-the-fly norm + down-projection into ``down_w.dtype`` ``(rows, 64)``.
+
+    Computes ``concat(MT(x[:, src] * inv[:, 0]), MT(message[:, msg_idx] * inv[:, 1])) @ down_w.T``
+    directly on tensor units without materializing the ``(rows, 2D)`` ``mixed`` DRAM buffer.
+    """
+    ok, why = down_eligible(x, message, down_w)
+    if not ok:
+        raise ValueError(f"controller_down_nax ineligible: {why}")
+    rows, ns, width = x.shape
+    nm = message.shape[1]
+    src_i = int(src)
+    msg_i = int(msg_idx)
+    if not 0 <= src_i < ns:
+        raise ValueError(f"controller_down_nax src={src_i} out of range for NS={ns}")
+    if not 0 <= msg_i < nm:
+        raise ValueError(f"controller_down_nax msg_idx={msg_i} out of range for NM={nm}")
+    if not isinstance(inv, mx.array) or inv.ndim != 2 or inv.shape != (rows, 2) or inv.dtype != mx.float32:
+        raise ValueError(f"controller_down_nax inv must be float32 ({rows}, 2)")
+    mt = down_w.dtype
+    _count(f"down_nax.{str(mt).split('.')[-1]}")
+    (state,) = _down_nax_kernel()(
+        inputs=[x, message, inv, down_w],
+        template=[
+            ("MT", mt),
+            ("D", width),
+            ("NS", ns),
+            ("SRC", src_i),
+            ("NM", nm),
+            ("MSG", msg_i),
+        ],
+        grid=(DOWN_THREADS, -(-rows // DOWN_BM), 1),
+        threadgroup=(DOWN_THREADS, 1, 1),
+        output_shapes=[(rows, RANK)],
+        output_dtypes=[mt],
+    )
+    return state
+
+
+def controller_down_nax_3(x, message, inv, downs):
+    """Batched 1-launch M5 NAX on-the-fly norm + down-projection for all 3 attention controllers."""
+    if len(downs) != 3:
+        raise ValueError("controller_down_nax_3 expects 3 down weights")
+    for i in range(3):
+        ok, why = down_eligible(x, message, downs[i])
+        if not ok:
+            raise ValueError(f"controller_down_nax_3 ineligible[{i}]: {why}")
+    if any(d.dtype != downs[0].dtype for d in downs[1:]):
+        raise ValueError("controller_down_nax_3 requires homogeneous down weight dtypes")
+    rows, ns, width = x.shape
+    nm = message.shape[1]
+    if ns not in (1, 3):
+        raise ValueError(f"controller_down_nax_3 requires NS in (1, 3), got {ns}")
+    if nm < 3:
+        raise ValueError(f"controller_down_nax_3 requires NM >= 3, got {nm}")
+    if not isinstance(inv, mx.array) or inv.ndim != 2 or inv.shape != (rows, 6) or inv.dtype != mx.float32:
+        raise ValueError(f"controller_down_nax_3 inv must be float32 ({rows}, 6)")
+    mt = downs[0].dtype
+    _count(f"down_nax3.{str(mt).split('.')[-1]}")
+    return list(
+        _down_nax3_kernel()(
+            inputs=[x, message, inv, *downs],
+            template=[
+                ("MT", mt),
+                ("D", width),
+                ("NS", ns),
+                ("NM", nm),
+            ],
+            grid=(3 * DOWN_THREADS, -(-rows // DOWN_BM), 1),
+            threadgroup=(DOWN_THREADS, 1, 1),
+            output_shapes=[(rows, RANK)] * 3,
+            output_dtypes=[mt] * 3,
+        )
+    )
+
+
 @lru_cache(maxsize=1)
 def _fg_mix_nax_kernel():
     header, why = _installed_tile_header()
@@ -434,15 +764,26 @@ def controller_fg_mix_nax_3(states, forgets, gains, x, message, dtype=None):
 __all__ = [
     "BM",
     "BN",
+    "CONTROLLER_DOWN_NAX",
+    "CONTROLLER_DOWN_NAX_3",
     "CONTROLLER_FG_MIX_NAX",
     "CONTROLLER_FG_MIX_NAX_3",
+    "DOWN_BM",
+    "DOWN_BN",
+    "DOWN_ENV_SWITCH",
+    "DOWN_THREADS",
     "ENV_SWITCH",
     "RANK",
     "THREADS",
     "available",
+    "controller_down_nax",
+    "controller_down_nax_3",
     "controller_fg_mix_nax",
     "controller_fg_mix_nax_3",
     "counts",
+    "down_available",
+    "down_eligible",
+    "down_enabled",
     "eligible",
     "enabled",
 ]

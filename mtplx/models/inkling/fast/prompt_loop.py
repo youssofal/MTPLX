@@ -4,9 +4,16 @@ On passes two and three every visit drives each of its sources (three for attent
 through a low-rank controller fed by the visit's cross-pass message (``model.Controller``): two gain-free
 norms, their concatenation and cast, a down product, the forget and gain products, and the tanh mix; then
 each source is normed with its input gain. The prompt path writes that as about fifteen MLX launches a
-controller and two a norm. Here a controller is four launches (its inputs, its down product, its forget and
-gain products as one, its mix: the products by ``fast/prompt_gemm.py``) and a visit's norms one:
+controller and two a norm. On M5 NAX GPUs, ``controller_rms_inv`` / ``controller_rms_inv_3`` emits only
+the tiny per-row reciprocal RMS scalars (``(rows, 2)`` or ``(rows, 6)`` FP32) and
+``prompt_loop_nax.controller_down_nax`` / ``controller_down_nax_3`` fuses the on-the-fly norm + cast +
+down-projection directly on tensor units (eliminating the ``(rows, 2D)`` ``mixed`` buffer completely),
+followed by ``controller_fg_mix_nax`` / ``controller_fg_mix_nax_3``; non-NAX GPUs fall back cleanly to
+``controller_inputs`` + ``shared_linear`` + ``controller_fg_mix``:
 
+``controller_rms_inv`` / ``controller_rms_inv_3``
+    MLX's single-row RMS reciprocal ``rsqrt(mean(x^2) + eps)`` for source and message into ``(rows, 2)``
+    or ``(rows, 6)`` FP32 (bit-identical to ``rms_single_row``, 1 barrier, coalesced ``float4`` loads).
 ``controller_inputs``
     MLX's single-row RMS norm of the source and of the message, each four values a thread multiplied and
     added from zero, summed across the simdgroup, then across the simdgroups' totals (zero-padded to 32),
@@ -170,6 +177,44 @@ CONTROLLER_INPUTS = """
             mtplx_store4_norm(dst_x, col, uint(D), xv[k], inv_x);
             mtplx_store4_norm(dst_m, col, uint(D), mv[k], inv_m);
         }
+    }
+"""
+
+CONTROLLER_RMS_INV = """
+    // One threadgroup (TPG <= 256 threads) a row: exact reciprocal RMS (inv_x, inv_m) of source SRC
+    // of x (rows, NS, D) and message MSG of msg (rows, NM, D), both float32, into inv (rows, 2) float32.
+    // Coalesced float4 loads, 1 barrier total, zero register retention across the barrier, bit-identical
+    // to MLX rms_single_row.
+    constexpr uint NG = (uint(D) + 127u) / 128u;
+    constexpr uint NSG = uint(TPG) / 32u;
+    constexpr uint CHUNKS = (NG + NSG - 1u) / NSG;
+    const uint r = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float totals[2][32];
+    const device float* x_row = x + (size_t(r) * uint(NS) + uint(SRC)) * uint(D);
+    const device float* m_row = msg + (size_t(r) * uint(NM) + uint(MSG)) * uint(D);
+    for (uint k = 0u; k < CHUNKS; ++k) {
+        const uint g = sg + k * NSG;
+        if (g < NG) {
+            const uint col = g * 128u + lane * 4u;
+            const float4 xv = mtplx_load4_f32(x_row, col, uint(D));
+            const float4 mv = mtplx_load4_f32(m_row, col, uint(D));
+            const float sx = simd_sum(mtplx_sq4(xv));
+            const float sm = simd_sum(mtplx_sq4(mv));
+            if (lane == 0u) {
+                totals[0][g] = sx;
+                totals[1][g] = sm;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float eps = as_type<float>(uint(EPS));
+        const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+        const float inv_m = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+        if (lane == 0u)
+            *reinterpret_cast<device float2*>(inv + size_t(r) * 2u) = float2(inv_x, inv_m);
     }
 """
 
@@ -480,6 +525,91 @@ CONTROLLER_INPUTS_3 = """
     }
 """
 
+# Batched 1-launch reciprocal RMS for all 3 attention controllers into inv (rows, 6) float32:
+# layout per row is [inv_x0, inv_m0, inv_x1, inv_m1, inv_x2, inv_m2].
+# - Window visits (NS == 1, grid = rows TGs): reads shared x[r, 0, :] and msg[r, 0..2, :] in one
+#   pass with 1 barrier total (computing inv_x ONCE and writing it to slots 0, 2, 4).
+# - Global visits (NS == 3, grid = rows * 3 TGs): 1 TG per (row, c), 1 barrier total.
+CONTROLLER_RMS_INV_3 = """
+    constexpr uint NG = (uint(D) + 127u) / 128u;
+    constexpr uint NSG = uint(TPG) / 32u;
+    constexpr uint CHUNKS = (NG + NSG - 1u) / NSG;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const float eps = as_type<float>(uint(EPS));
+    threadgroup float totals[4][32];
+    if (NS == 1) {
+        const uint r = threadgroup_position_in_grid.x;
+        const device float* x_row = x + size_t(r) * uint(D);
+        const device float* msg_base = msg + size_t(r) * uint(NM) * uint(D);
+        const device float* msg0 = msg_base;
+        const device float* msg1 = msg_base + uint(D);
+        const device float* msg2 = msg_base + 2u * uint(D);
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                const float4 vx = mtplx_load4_f32(x_row, col, uint(D));
+                const float4 vm0 = mtplx_load4_f32(msg0, col, uint(D));
+                const float4 vm1 = mtplx_load4_f32(msg1, col, uint(D));
+                const float4 vm2 = mtplx_load4_f32(msg2, col, uint(D));
+                const float sx = simd_sum(mtplx_sq4(vx));
+                const float sm0 = simd_sum(mtplx_sq4(vm0));
+                const float sm1 = simd_sum(mtplx_sq4(vm1));
+                const float sm2 = simd_sum(mtplx_sq4(vm2));
+                if (lane == 0u) {
+                    totals[0][g] = sx;
+                    totals[1][g] = sm0;
+                    totals[2][g] = sm1;
+                    totals[3][g] = sm2;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+            const float inv_m0 = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+            const float inv_m1 = mtplx_rms_finish(totals, 2u, lane, NG, uint(D), eps);
+            const float inv_m2 = mtplx_rms_finish(totals, 3u, lane, NG, uint(D), eps);
+            if (lane == 0u) {
+                device float* dst = inv + size_t(r) * 6u;
+                *reinterpret_cast<device float2*>(dst + 0u) = float2(inv_x, inv_m0);
+                *reinterpret_cast<device float2*>(dst + 2u) = float2(inv_x, inv_m1);
+                *reinterpret_cast<device float2*>(dst + 4u) = float2(inv_x, inv_m2);
+            }
+        }
+    } else {
+        const uint g_id = threadgroup_position_in_grid.x;
+        const uint r = g_id / 3u;
+        const uint c = g_id % 3u;
+        const device float* x_row = x + (size_t(r) * uint(NS) + c) * uint(D);
+        const device float* m_row = msg + (size_t(r) * uint(NM) + c) * uint(D);
+        for (uint k = 0u; k < CHUNKS; ++k) {
+            const uint g = sg + k * NSG;
+            if (g < NG) {
+                const uint col = g * 128u + lane * 4u;
+                const float4 xv = mtplx_load4_f32(x_row, col, uint(D));
+                const float4 mv = mtplx_load4_f32(m_row, col, uint(D));
+                const float sx = simd_sum(mtplx_sq4(xv));
+                const float sm = simd_sum(mtplx_sq4(mv));
+                if (lane == 0u) {
+                    totals[0][g] = sx;
+                    totals[1][g] = sm;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float inv_x = mtplx_rms_finish(totals, 0u, lane, NG, uint(D), eps);
+            const float inv_m = mtplx_rms_finish(totals, 1u, lane, NG, uint(D), eps);
+            if (lane == 0u) {
+                device float* dst = inv + size_t(r) * 6u + size_t(c) * 2u;
+                *reinterpret_cast<device float2*>(dst) = float2(inv_x, inv_m);
+            }
+        }
+    }
+"""
+
 # Batched 3-controller forget/gain matmul + tanh mix for attention sources in one launch (grid.z = 3).
 CONTROLLER_FG_MIX_3 = """
     constexpr uint BM = 32;
@@ -594,6 +724,8 @@ def _kernel(which):
     spec = {
         "inputs": (["x", "msg"], ["mixed"], CONTROLLER_INPUTS, _RMS),
         "inputs3": (["x", "msg"], ["m0", "m1", "m2"], CONTROLLER_INPUTS_3, _RMS),
+        "rms_inv": (["x", "msg"], ["inv"], CONTROLLER_RMS_INV, _RMS),
+        "rms_inv3": (["x", "msg"], ["inv"], CONTROLLER_RMS_INV_3, _RMS),
         "mix": (["forget", "gain", "x", "msg"], ["h"], CONTROLLER_MIX, ""),
         "fg_mix": (["state", "fw", "gw", "x", "msg"], ["h"], CONTROLLER_FG_MIX, "#include <metal_simdgroup_matrix>\n"),
         "fg_mix3": (
@@ -606,6 +738,81 @@ def _kernel(which):
     }[which]
     return launch_limits.kernel(name=f"mtplx_inkling_prompt_loop_{which}", input_names=spec[0], output_names=spec[1],
                                 source=spec[2], header=spec[3])
+
+
+def controller_rms_inv(x, source, message, index, eps):
+    """float32 ``(rows, 2)``: exact per-row reciprocal RMS ``(inv_x, inv_m)`` for ``x[:, source]``
+    and ``message[:, index]`` (``x`` ``(rows, NS, D)``, ``message`` ``(rows, NM, D)``, float32)."""
+    if x.ndim != 3 or message.ndim != 3:
+        raise ValueError("controller_rms_inv expects 3D x and message")
+    if x.dtype != mx.float32 or message.dtype != mx.float32:
+        raise ValueError("controller_rms_inv expects float32 x and message")
+    rows, ns, width = x.shape
+    nm = message.shape[1]
+    if rows <= 0 or message.shape[0] != rows or message.shape[-1] != width:
+        raise ValueError("controller_rms_inv shape mismatch between x and message")
+    if not 1 <= width <= 4096:
+        raise ValueError(f"controller_rms_inv width={width} out of range [1, 4096]")
+    src_i = int(source)
+    msg_i = int(index)
+    if not 0 <= src_i < ns:
+        raise ValueError(f"controller_rms_inv source={src_i} out of range for NS={ns}")
+    if not 0 <= msg_i < nm:
+        raise ValueError(f"controller_rms_inv index={msg_i} out of range for NM={nm}")
+    tpg = _threads(width)
+    (inv,) = _kernel("rms_inv")(
+        inputs=[x, message],
+        template=[
+            ("D", width),
+            ("NS", ns),
+            ("SRC", src_i),
+            ("NM", nm),
+            ("MSG", msg_i),
+            ("EPS", _f32_bits(eps)),
+            ("TPG", tpg),
+        ],
+        grid=(rows * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
+        output_shapes=[(rows, 2)],
+        output_dtypes=[mx.float32],
+    )
+    return inv
+
+
+def controller_rms_inv_3(x, message, eps):
+    """Batched 1-launch float32 ``(rows, 6)`` reciprocal RMS for all 3 attention controllers:
+    ``[inv_x0, inv_m0, inv_x1, inv_m1, inv_x2, inv_m2]`` per row."""
+    if x.ndim != 3 or message.ndim != 3:
+        raise ValueError("controller_rms_inv_3 expects 3D x and message")
+    if x.dtype != mx.float32 or message.dtype != mx.float32:
+        raise ValueError("controller_rms_inv_3 expects float32 x and message")
+    rows, ns, width = x.shape
+    nm = message.shape[1]
+    if rows <= 0 or message.shape[0] != rows or message.shape[-1] != width:
+        raise ValueError("controller_rms_inv_3 shape mismatch between x and message")
+    if ns not in (1, 3):
+        raise ValueError(f"controller_rms_inv_3 requires NS in (1, 3), got {ns}")
+    if nm < 3:
+        raise ValueError(f"controller_rms_inv_3 requires NM >= 3, got {nm}")
+    if not 1 <= width <= 4096:
+        raise ValueError(f"controller_rms_inv_3 width={width} out of range [1, 4096]")
+    tpg = _threads(width)
+    tgs = rows if ns == 1 else rows * 3
+    (inv,) = _kernel("rms_inv3")(
+        inputs=[x, message],
+        template=[
+            ("D", width),
+            ("NS", ns),
+            ("NM", nm),
+            ("EPS", _f32_bits(eps)),
+            ("TPG", tpg),
+        ],
+        grid=(tgs * tpg, 1, 1),
+        threadgroup=(tpg, 1, 1),
+        output_shapes=[(rows, 6)],
+        output_dtypes=[mx.float32],
+    )
+    return inv
 
 
 def controller_inputs(x, source, message, index, eps, dtype=mx.bfloat16):
@@ -714,16 +921,26 @@ def controller_fg_mix(state, forget_w, gain_w, x, source, message, index):
 
 def controller(ctrl, x, source, message, index, eps):
     """``model.Controller.__call__(x[:, source], message[:, index], eps)`` as three launches (float32
-    ``(rows, D)``): ``controller_inputs``, ``controller_down``, and fused ``controller_fg_mix`` reading
-    stored 16-bit forget/gain weights directly into FP32 accumulators (or four launches when
-    ``MTPLX_INKLING_PROMPT_LOOP_FUSED=0``)."""
+    ``(rows, D)``): on M5 NAX, ``controller_rms_inv`` + ``controller_down_nax`` (eliminating the
+    ``(rows, 2D)`` ``mixed`` DRAM buffer) + ``controller_fg_mix_nax``; otherwise ``controller_inputs``,
+    ``controller_down``, and fused ``controller_fg_mix`` reading stored 16-bit forget/gain weights
+    directly into FP32 accumulators (or four launches when ``MTPLX_INKLING_PROMPT_LOOP_FUSED=0``)."""
     from ..model import shared_linear
 
-    mixed = controller_inputs(x, source, message, index, eps, _operand(ctrl.down))
-    (state,) = shared_linear(mixed, [ctrl.down], "controller_down")
+    fused = _fused_fg_enabled()
+    state = None
+    if fused:
+        from . import prompt_loop_nax
+
+        if prompt_loop_nax.down_eligible(x, message, ctrl.down)[0]:
+            inv = controller_rms_inv(x, source, message, index, eps)
+            state = prompt_loop_nax.controller_down_nax(x, source, message, index, inv, ctrl.down)
+    if state is None:
+        mixed = controller_inputs(x, source, message, index, eps, _operand(ctrl.down))
+        (state,) = shared_linear(mixed, [ctrl.down], "controller_down")
     width = x.shape[-1]
     if (
-        _fused_fg_enabled()
+        fused
         and state.shape[-1] == 64
         and width % 64 == 0
         and ctrl.forget.dtype == ctrl.gain.dtype
@@ -806,24 +1023,36 @@ def controller_fg_mix_3(states, forgets, gains, x, message):
 
 
 def _controllers_batched(ctrls, x, message, eps):
-    """Run 3 attention controllers in 5 launches instead of 9 (1 inputs3 + 3 down + 1 fg_mix3/nax3)."""
+    """Run 3 attention controllers in 3 launches on M5 NAX (1 rms_inv3 + 1 down_nax3 + 1 fg_mix_nax3),
+    eliminating the ``(rows, 2D)`` ``mixed3`` DRAM intermediates, or 5 launches otherwise
+    (1 inputs3 + 3 down + 1 fg_mix3/nax3)."""
     from ..model import shared_linear
+    from . import prompt_loop_nax
 
     op = _operand(ctrls[0].down)
     width = x.shape[-1]
     if (
         not _fused_fg_enabled()
+        or op is None
         or width % 64 != 0
         or any(_operand(c.down) != op for c in ctrls)
         or any(c.forget.dtype != ctrls[0].forget.dtype or c.gain.dtype != ctrls[0].forget.dtype for c in ctrls)
         or ctrls[0].forget.dtype not in (*_STREAMS, mx.float32)
     ):
         return None
-    mixed3 = controller_inputs_3(x, message, eps, op)
-    states = [shared_linear(mixed3[i], [ctrls[i].down], "controller_down")[0] for i in range(3)]
+    downs = [c.down for c in ctrls]
+    if (
+        x.shape[1] in (1, 3)
+        and message.shape[1] >= 3
+        and all(prompt_loop_nax.down_eligible(x, message, d)[0] for d in downs)
+    ):
+        inv3 = controller_rms_inv_3(x, message, eps)
+        states = prompt_loop_nax.controller_down_nax_3(x, message, inv3, downs)
+    else:
+        mixed3 = controller_inputs_3(x, message, eps, op)
+        states = [shared_linear(mixed3[i], [ctrls[i].down], "controller_down")[0] for i in range(3)]
     if any(s.shape[-1] != 64 or s.dtype != states[0].dtype for s in states):
         return None
-    from . import prompt_loop_nax
 
     if prompt_loop_nax.eligible(states[0], ctrls[0].forget, ctrls[0].gain, x, message)[0]:
         if x.shape[1] in (1, 3) and message.shape[1] >= 3:
