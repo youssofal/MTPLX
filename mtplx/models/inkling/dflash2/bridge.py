@@ -466,10 +466,26 @@ class DFlash2Bridge:
         )
 
         # 6. Commit ONLY the accepted path rows into target KV/conv AND DFlash2 ContextKv.
+        # Chain commit + observe lazily without a blocking mx.eval sync so GPU work overlaps
+        # with calibration, streaming, and next-round Python tree preparation.
         commit_target_fn(ver.path_rows)
-        kept_idx = mx.array(ver.path_rows, dtype=mx.int32)
-        kept_captures = [cap[:, kept_idx, :] for cap in captures]
-        self.observe_committed(kept_captures, ctx, first_pos=ctx.logical_len)
+        kept_n = len(ver.path_rows)
+        if ver.path_rows == list(range(kept_n)):
+            kept_captures = [cap[:, :kept_n, :] for cap in captures]
+        else:
+            kept_idx = mx.array(ver.path_rows, dtype=mx.int32)
+            kept_captures = [cap[:, kept_idx, :] for cap in captures]
+        self.observe_committed(
+            kept_captures, ctx, first_pos=ctx.logical_len, record_undo=False
+        )
+        ctx_bufs = [
+            arr
+            for pair in zip(ctx._keys, ctx._values)
+            for arr in pair
+            if arr is not None
+        ]
+        if ctx_bufs:
+            mx.async_eval(*ctx_bufs)
         last_logits = target_logits[ver.path_rows[-1]][None, None] if ver.path_rows else None
 
         # 7. Update online TreeCalib from verified node outcomes.

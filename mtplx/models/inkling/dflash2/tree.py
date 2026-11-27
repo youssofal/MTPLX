@@ -153,15 +153,25 @@ class CandidateLattice:
 
     @classmethod
     def from_mlx(cls, lattice_dict: dict[str, mx.array], anchor_id: int) -> CandidateLattice:
-        cands = np.asarray(lattice_dict["candidates"].astype(mx.int32))
-        unary = np.asarray(lattice_dict["unary"].astype(mx.float32))
-        s0 = np.asarray(lattice_dict["scores0"].astype(mx.float32))
-        se = np.asarray(lattice_dict["scores_edges"].astype(mx.float32))
+        cands_mx = lattice_dict["candidates"]
+        unary_mx = lattice_dict["unary"]
+        s0_mx = lattice_dict["scores0"]
+        se_mx = lattice_dict["scores_edges"]
+        if cands_mx.dtype != mx.int32:
+            cands_mx = cands_mx.astype(mx.int32)
+        if unary_mx.dtype != mx.float32:
+            unary_mx = unary_mx.astype(mx.float32)
+        if s0_mx.dtype != mx.float32:
+            s0_mx = s0_mx.astype(mx.float32)
+        if se_mx.dtype != mx.float32:
+            se_mx = se_mx.astype(mx.float32)
+        # Single batched evaluation for the tiny <= 4 KB lattice tensors (zero extra syncs).
+        mx.eval(cands_mx, unary_mx, s0_mx, se_mx)
         return cls(
-            candidates=cands,
-            unary=unary,
-            scores0=s0,
-            scores_edges=se,
+            candidates=np.asarray(cands_mx),
+            unary=np.asarray(unary_mx),
+            scores0=np.asarray(s0_mx),
+            scores_edges=np.asarray(se_mx),
             anchor_id=int(anchor_id),
         )
 
@@ -745,6 +755,7 @@ class AdaptiveTreeBudget:
         self.kv_tile_ms_per_1k = float(kv_tile_ms_per_1k)
         self.kv_row_ms_per_1k = float(kv_row_ms_per_1k)
         self.tie_margin = float(tie_margin)
+        self._buckets: tuple[int, ...] = (4, 8, 12, 16, 32)
         self.calibrated_buckets: dict[int, float] = {}
         if base_verify_ms is not None:
             self._base_ms = [float(x) for x in base_verify_ms]
@@ -869,20 +880,49 @@ class AdaptiveTreeBudget:
                     break
             ladder.append(bucket_cost[target_b])
         self._base_ms = ladder
+        self._buckets = tuple(sorted_buckets)
         self.calibrated_buckets = dict(measured_map)
         if draft_cost_ms is not None and math.isfinite(float(draft_cost_ms)) and float(draft_cost_ms) >= 0.0:
             self.draft_cost_ms = float(draft_cost_ms)
 
+    def _bucket_width(self, width: int) -> int:
+        w = max(1, int(width))
+        if w == 1:
+            return 1
+        for b in self._buckets:
+            if w <= b:
+                return b
+        return int(self._buckets[-1])
+
+    def row_groups_for_width(self, width: int) -> int:
+        """Number of global-KV row-sharing passes (``ceil(bucket(width) / kv_tile_width)``)."""
+        bw = self._bucket_width(width)
+        return max(1, (bw + self.kv_tile_width - 1) // self.kv_tile_width)
+
     def round_cost_ms(self, width: int, context_len: int) -> float:
-        """Estimated total round wall time in ms for verify width ``width`` at ``context_len``."""
+        """Estimated total round wall time in ms for verify width ``width`` at ``context_len``.
+
+        At ``context_len >= 8192``, global attention scans ``context_len`` keys
+        ``n_row_groups = ceil(bucket(width) / 8)`` times (``W <= 8``: 1 pass; ``W = 9..16``:
+        2 passes; ``W > 16``: 4 passes), scaling the long-context KV scan cost accordingly.
+        """
         w = max(1, int(width))
         base = self._base_ms[w] if w < len(self._base_ms) else (
             self._base_ms[-1] + 2.0 * (w - (len(self._base_ms) - 1))
         )
         draft = self.draft_cost_ms if w > 1 else 0.0
-        ctx_k = max(0, int(context_len)) / 1024.0
-        kv_tiles = math.ceil(w / self.kv_tile_width)
-        attn_ms = (kv_tiles * self.kv_tile_ms_per_1k + w * self.kv_row_ms_per_1k) * ctx_k
+        ctx = max(0, int(context_len))
+        ctx_k = ctx / 1024.0
+        n_row_groups = self.row_groups_for_width(w)
+        if ctx >= 8_192:
+            short_k = 8.0
+            extra_k = ctx_k - short_k
+            attn_ms = (
+                (n_row_groups * self.kv_tile_ms_per_1k + w * self.kv_row_ms_per_1k) * short_k
+                + (n_row_groups * self.kv_tile_ms_per_1k * 1.35 + w * self.kv_row_ms_per_1k) * extra_k
+            )
+        else:
+            attn_ms = (n_row_groups * self.kv_tile_ms_per_1k + w * self.kv_row_ms_per_1k) * ctx_k
         return base + draft + attn_ms
 
     @staticmethod
@@ -1126,6 +1166,218 @@ def verify_tree_greedy(
     )
 
 
+def _gpu_metal_available() -> bool:
+    return bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+
+
+def _shape_sparse_topk_row(
+    top_ids: np.ndarray,
+    top_vals: np.ndarray,
+    raw_max: float,
+    row_sum_exp: float | None,
+    *,
+    temperature: float,
+    top_p: float,
+    min_p: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact FP64 shaping on pre-extracted descending top-K ``(ids, logits)``.
+
+    Preserves exact ``mtplx.sampling.apply_top_p_top_k`` semantics (full-vocab softmax
+    probabilities before ``top_p`` cutoff — never renormalizing ``top_k`` before ``top_p``),
+    followed by ``min_p`` filtering.
+    """
+    ids = np.asarray(top_ids, dtype=np.int64).reshape(-1)
+    vals = np.asarray(top_vals, dtype=np.float64).reshape(-1)
+    temp = float(temperature)
+    scaled = (vals - float(raw_max)) / temp
+    ex = np.exp(scaled)
+    if row_sum_exp is not None and 0.0 < float(top_p) < 1.0:
+        denom = float(row_sum_exp)
+        if not math.isfinite(denom) or denom <= 0.0:
+            raise ValueError("Target logits contain non-finite values")
+        p_full_k = ex / denom
+        cumulative = np.cumsum(p_full_k)
+        cumulative_before = np.concatenate(([0.0], cumulative[:-1]))
+        keep = cumulative_before < float(top_p)
+        if not np.any(keep):
+            keep[0] = True
+        ids = ids[keep]
+        probs = p_full_k[keep]
+    else:
+        probs = ex
+    total = float(probs.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        ids = ids[:1]
+        probs = np.array([1.0], dtype=np.float64)
+    else:
+        probs = probs / total
+    if float(min_p) > 0.0:
+        m_keep = probs >= float(min_p) * float(probs.max())
+        if np.any(m_keep):
+            ids = ids[m_keep]
+            probs = probs[m_keep]
+            probs = probs / float(probs.sum())
+    return ids, probs
+
+
+def _extract_topk_device_batch(
+    sub_logits: mx.array,
+    top_k: int,
+    *,
+    temperature: float,
+    top_p: float,
+) -> tuple[mx.array, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, mx.array | None]:
+    """Extract top-K IDs and logits for all ``W`` tree rows in ONE device evaluation.
+
+    Transfers only ``O(W * top_k)`` values (~2.8 KB for ``W=16, top_k=20``) instead of the
+    full ``[W, 200K]`` logits matrix (12.8 MB). Uses the compiled Metal ``topk_logits_sharded``
+    kernel on GPU for ``top_k <= 32`` (exact lower-ID tie-breaking built in), and pure MLX
+    ``argpartition`` + exact boundary tie counter otherwise.
+    """
+    k = int(top_k)
+    need_z = 0.0 < float(top_p) < 1.0
+    temp = float(temperature)
+
+    if (
+        _gpu_metal_available()
+        and 1 <= k <= 32
+        and sub_logits.dtype in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        from .kernels import topk_logits_sharded
+
+        finite_mx = mx.all(mx.isfinite(sub_logits))
+        top_ids_mx, top_vals_mx = topk_logits_sharded(sub_logits, k=k, use_metal=True)
+        raw_max_mx = top_vals_mx[:, 0:1]
+        if need_z:
+            row_sum_exp_mx = mx.sum(
+                mx.exp((sub_logits.astype(mx.float32) - raw_max_mx) / temp), axis=-1
+            )
+            mx.eval(finite_mx, top_ids_mx, top_vals_mx, row_sum_exp_mx)
+            row_sum_np = np.asarray(row_sum_exp_mx, dtype=np.float64)
+        else:
+            mx.eval(finite_mx, top_ids_mx, top_vals_mx)
+            row_sum_np = None
+        if not bool(finite_mx.item()):
+            raise ValueError("Target logits contain non-finite values")
+        top_ids_np = np.asarray(top_ids_mx, dtype=np.int64)
+        top_vals_np = np.asarray(top_vals_mx, dtype=np.float64)
+        raw_max_np = top_vals_np[:, 0]
+        return sub_logits, top_ids_np, top_vals_np, raw_max_np, row_sum_np, None, None, None
+
+    sub_f32 = sub_logits.astype(mx.float32)
+    finite_mx = mx.all(mx.isfinite(sub_f32))
+    part_idx_mx = mx.argpartition(-sub_f32, kth=k - 1, axis=-1)[:, :k]
+    part_vals_mx = mx.take_along_axis(sub_f32, part_idx_mx, axis=-1)
+    raw_max_mx = mx.max(part_vals_mx, axis=-1, keepdims=True)
+    kth_val_mx = mx.min(part_vals_mx, axis=-1, keepdims=True)
+    n_ge_kth_mx = mx.sum(sub_f32 >= kth_val_mx, axis=-1)
+    if need_z:
+        row_sum_exp_mx = mx.sum(mx.exp((sub_f32 - raw_max_mx) / temp), axis=-1)
+        mx.eval(
+            finite_mx,
+            part_idx_mx,
+            part_vals_mx,
+            raw_max_mx,
+            kth_val_mx,
+            n_ge_kth_mx,
+            row_sum_exp_mx,
+        )
+        row_sum_np = np.asarray(row_sum_exp_mx, dtype=np.float64)
+    else:
+        mx.eval(finite_mx, part_idx_mx, part_vals_mx, raw_max_mx, kth_val_mx, n_ge_kth_mx)
+        row_sum_np = None
+    if not bool(finite_mx.item()):
+        raise ValueError("Target logits contain non-finite values")
+    return (
+        sub_f32,
+        np.asarray(part_idx_mx, dtype=np.int64),
+        np.asarray(part_vals_mx, dtype=np.float64),
+        np.asarray(raw_max_mx, dtype=np.float64).reshape(-1),
+        row_sum_np,
+        np.asarray(kth_val_mx, dtype=np.float64).reshape(-1),
+        np.asarray(n_ge_kth_mx, dtype=np.int64).reshape(-1),
+        kth_val_mx,
+    )
+
+
+def _resolve_topk_row(
+    row_idx: int,
+    top_k: int,
+    vocab: int,
+    sub_f32: mx.array,
+    part_idx_np: np.ndarray,
+    part_vals_np: np.ndarray,
+    kth_val_np: np.ndarray | None,
+    n_ge_kth_np: np.ndarray | None,
+    kth_val_mx: mx.array | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact descending ``(ids, vals)`` with ascending token-ID tie-breaking for ``row_idx``."""
+    raw_ids = part_idx_np[row_idx]
+    raw_vals = part_vals_np[row_idx]
+    if n_ge_kth_np is None:
+        # Already sorted with lower-ID tie-breaking by topk_logits_sharded.
+        return raw_ids, raw_vals
+    if int(n_ge_kth_np[row_idx]) == int(top_k):
+        order = np.lexsort((raw_ids, -raw_vals))
+        return raw_ids[order], raw_vals[order]
+    # Exact tie at the K-th logit: keep all strictly-greater entries and pick lowest IDs on device.
+    kv = float(kth_val_np[row_idx])
+    gt_mask = raw_vals > kv
+    gt_ids = raw_ids[gt_mask]
+    gt_vals = raw_vals[gt_mask]
+    need = int(top_k) - int(gt_ids.size)
+    eq_ids_mx = mx.where(
+        sub_f32[row_idx] == kth_val_mx[row_idx, 0],
+        mx.arange(vocab, dtype=mx.int32),
+        mx.array(vocab, dtype=mx.int32),
+    )
+    tie_pick_mx = mx.argpartition(eq_ids_mx, kth=need - 1)[:need]
+    mx.eval(tie_pick_mx)
+    tie_ids = np.sort(np.asarray(tie_pick_mx, dtype=np.int64))
+    tie_vals = np.full(need, kv, dtype=np.float64)
+    comb_ids = np.concatenate([gt_ids, tie_ids])
+    comb_vals = np.concatenate([gt_vals, tie_vals])
+    order = np.lexsort((comb_ids, -comb_vals))
+    return comb_ids[order], comb_vals[order]
+
+
+def shape_target_probs_sparse_device(
+    logits_row: mx.array,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 20,
+    min_p: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Device-native sparse top-K target shaper returning ``(token_ids, probs)`` matching ``shape_target_probs``."""
+    row_2d = logits_row.reshape(1, -1) if logits_row.ndim == 1 else logits_row[:1]
+    vocab = int(row_2d.shape[1])
+    k = int(top_k or 0)
+    if k <= 0 or k >= vocab:
+        dense = shape_target_probs(
+            np.asarray(row_2d[0].astype(mx.float32), dtype=np.float64),
+            temperature=temperature,
+            top_p=top_p,
+            top_k=k,
+            min_p=min_p,
+        )
+        nz = np.flatnonzero(dense > 0.0).astype(np.int64)
+        return nz, dense[nz]
+    sub_f32, pidx, pvals, rmax, rsum, kval_np, nge_np, kval_mx = _extract_topk_device_batch(
+        row_2d, k, temperature=temperature, top_p=top_p
+    )
+    t_ids, t_vals = _resolve_topk_row(0, k, vocab, sub_f32, pidx, pvals, kval_np, nge_np, kval_mx)
+    return _shape_sparse_topk_row(
+        t_ids,
+        t_vals,
+        float(rmax[0]),
+        None if rsum is None else float(rsum[0]),
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+    )
+
+
 def _sample_categorical(probs: np.ndarray, rng: np.random.Generator) -> int:
     total = float(probs.sum())
     if total <= 0.0 or not math.isfinite(total):
@@ -1134,6 +1386,214 @@ def _sample_categorical(probs: np.ndarray, rng: np.random.Generator) -> int:
     u = float(rng.random()) * float(cdf[-1])
     idx = int(np.searchsorted(cdf, u, side="right"))
     return min(idx, probs.size - 1)
+
+
+def _sample_device_categorical(
+    log_weights: mx.array,
+    rng: np.random.Generator,
+) -> tuple[int, bool]:
+    """Draw one categorical token on device via ``mx.random.categorical`` (4-byte transfer)."""
+    draw_seed = int(rng.integers(0, (1 << 31) - 1))
+    has_valid = mx.any(mx.isfinite(log_weights))
+    safe_log = mx.where(has_valid, log_weights, mx.zeros_like(log_weights))
+    tok = mx.random.categorical(safe_log, key=mx.random.key(draw_seed))
+    mx.eval(has_valid, tok)
+    return int(tok.item()), bool(has_valid.item())
+
+
+def _build_node_support(
+    tree: DraftTree,
+    cur: int,
+    vocab: int,
+    extra_ids: Sequence[int] | np.ndarray = (),
+) -> tuple[np.ndarray, dict[int, int], bool, np.ndarray, np.ndarray]:
+    """Build compact support ``S_u`` (candidate support U children U optional sparse target IDs)."""
+    support_list: list[int] = []
+    support_index: dict[int, int] = {}
+    has_stochastic_q = cur in tree.parent_candidates and cur in tree.parent_q_base
+    if has_stochastic_q:
+        cands_u = tree.parent_candidates[cur]
+        q_base_u = np.asarray(tree.parent_q_base[cur], dtype=np.float64)
+        for tok in cands_u:
+            t = int(tok)
+            if 0 <= t < vocab and t not in support_index:
+                support_index[t] = len(support_list)
+                support_list.append(t)
+    else:
+        cands_u = np.empty(0, dtype=np.int32)
+        q_base_u = np.empty(0, dtype=np.float64)
+
+    for c in tree.children_of[cur]:
+        t = int(tree.tokens[c])
+        if 0 <= t < vocab and t not in support_index:
+            support_index[t] = len(support_list)
+            support_list.append(t)
+
+    for tok in extra_ids:
+        t = int(tok)
+        if 0 <= t < vocab and t not in support_index:
+            support_index[t] = len(support_list)
+            support_list.append(t)
+
+    support_arr = np.array(support_list, dtype=np.int32)
+    q_base_aligned = np.zeros(len(support_list), dtype=np.float64)
+    if has_stochastic_q:
+        for tok, qv in zip(cands_u, q_base_u):
+            idx = support_index.get(int(tok))
+            if idx is not None:
+                q_base_aligned[idx] += float(qv)
+        qb_sum = float(q_base_aligned.sum())
+        if qb_sum > 0.0:
+            q_base_aligned /= qb_sum
+
+    return support_arr, support_index, has_stochastic_q, q_base_aligned, cands_u
+
+
+def _run_node_rejection_loop(
+    tree: DraftTree,
+    cur: int,
+    support_index: dict[int, int],
+    has_stochastic_q: bool,
+    q_base_aligned: np.ndarray,
+    p_rem_in: np.ndarray,
+    out_mass: float,
+    rng: np.random.Generator,
+    outcomes: list[tuple[int, int, float, bool, bool]],
+) -> tuple[int | None, np.ndarray, float]:
+    """Run exact multi-child without-replacement rejection over ``tree.children_of[cur]``."""
+    accepted_child = None
+    used_stochastic_slots: set[int] = set()
+    n_sup = int(p_rem_in.size)
+
+    for c in tree.children_of[cur]:
+        tok = int(tree.tokens[c])
+        tok_slot = support_index[tok]
+        is_copy_node = bool(tree.node_is_copy[c])
+
+        if is_copy_node or not has_stochastic_q or not tree.is_stochastic:
+            q_vec = np.zeros(n_sup, dtype=np.float64)
+            q_vec[tok_slot] = 1.0
+            q_tok = 1.0
+        else:
+            q_vec = q_base_aligned.copy()
+            for prev_slot in used_stochastic_slots:
+                q_vec[prev_slot] = 0.0
+            q_sum = float(q_vec.sum())
+            if q_sum <= 1e-15:
+                q_vec[:] = 0.0
+                q_vec[tok_slot] = 1.0
+                q_tok = 1.0
+            else:
+                q_vec /= q_sum
+                q_tok = float(q_vec[tok_slot])
+            used_stochastic_slots.add(tok_slot)
+
+        p_tok = float(p_rem_in[tok_slot])
+        alpha = (
+            1.0
+            if (q_tok <= 0.0 and p_tok > 0.0)
+            else (0.0 if q_tok <= 0.0 else min(1.0, p_tok / q_tok))
+        )
+        u_draw = float(rng.random())
+
+        if u_draw < alpha:
+            accepted_child = c
+            outcomes.append((c, int(tree.depths[c]), float(q_tok), True, is_copy_node))
+            break
+
+        outcomes.append((c, int(tree.depths[c]), float(q_tok), False, is_copy_node))
+        r_in = np.maximum(p_rem_in - q_vec, 0.0)
+        z_total = out_mass + float(r_in.sum())
+        if z_total > 1e-15:
+            p_rem_in = r_in / z_total
+            out_mass = out_mass / z_total
+
+    return accepted_child, p_rem_in, out_mass
+
+
+def _verify_node_sparse_target(
+    tree: DraftTree,
+    cur: int,
+    target_ids: np.ndarray,
+    target_probs: np.ndarray,
+    vocab: int,
+    rng: np.random.Generator,
+    outcomes: list[tuple[int, int, float, bool, bool]],
+) -> tuple[int | None, int]:
+    """Exact verification at node ``cur`` given the complete sparse target support ``(target_ids, target_probs)``.
+
+    Because ``target_ids`` covers 100% of the positive-probability support of ``p_target``,
+    ``out_mass == 0.0`` identically and every draft/copy token outside ``target_ids`` has
+    ``p_target[tok] == 0.0``. Returns ``(accepted_child_or_None, emitted_token)``.
+    """
+    children = tree.children_of[cur]
+    if not children:
+        pick = int(target_ids[_sample_categorical(target_probs, rng)])
+        return None, pick
+
+    support_arr, support_index, has_stochastic_q, q_base_aligned, _ = _build_node_support(
+        tree, cur, vocab, extra_ids=target_ids
+    )
+    p_rem_in = np.zeros(support_arr.size, dtype=np.float64)
+    for tok, prob in zip(target_ids, target_probs):
+        slot = support_index.get(int(tok))
+        if slot is not None:
+            p_rem_in[slot] += float(prob)
+
+    accepted_child, p_rem_in, _ = _run_node_rejection_loop(
+        tree, cur, support_index, has_stochastic_q, q_base_aligned, p_rem_in, 0.0, rng, outcomes
+    )
+    if accepted_child is not None:
+        return accepted_child, int(tree.tokens[accepted_child])
+
+    if float(p_rem_in.sum()) > 1e-15:
+        bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+    else:
+        bonus = int(target_ids[_sample_categorical(target_probs, rng)])
+    return None, bonus
+
+
+def _verify_node_dense_np(
+    tree: DraftTree,
+    cur: int,
+    p_full: np.ndarray,
+    vocab: int,
+    rng: np.random.Generator,
+    outcomes: list[tuple[int, int, float, bool, bool]],
+) -> tuple[int | None, int]:
+    """Exact verification at node ``cur`` against dense FP64 target probabilities ``p_full``."""
+    children = tree.children_of[cur]
+    if not children:
+        return None, _sample_categorical(p_full, rng)
+
+    support_arr, support_index, has_stochastic_q, q_base_aligned, _ = _build_node_support(
+        tree, cur, vocab
+    )
+    p_rem_in = p_full[support_arr].copy()
+    out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
+
+    accepted_child, p_rem_in, out_mass = _run_node_rejection_loop(
+        tree, cur, support_index, has_stochastic_q, q_base_aligned, p_rem_in, out_mass, rng, outcomes
+    )
+    if accepted_child is not None:
+        return accepted_child, int(tree.tokens[accepted_child])
+
+    in_total = float(p_rem_in.sum())
+    total = in_total + out_mass
+    if total <= 1e-15:
+        bonus = _sample_categorical(p_full, rng)
+    else:
+        pick_out = float(rng.random()) * total >= in_total
+        if pick_out and out_mass > 0.0:
+            p_out = p_full.copy()
+            p_out[support_arr] = 0.0
+            if float(p_out.sum()) > 1e-15:
+                bonus = _sample_categorical(p_out, rng)
+            else:
+                bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+        else:
+            bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+    return None, bonus
 
 
 def verify_tree_sampled(
@@ -1151,9 +1611,14 @@ def verify_tree_sampled(
 ) -> TreeVerificationResult:
     """100% mathematically lossless multi-child tree rejection sampling without replacement.
 
-    Uses exact sparse-support residual updates ``p_rem <- max(p_rem - q_i, 0) / Z_i``
-    which are algebraically identical to full-vocabulary residual updates while running
-    in O(K) per sibling check.
+    When ``target_logits`` is an ``mx.array``, runs heavy vocabulary-wide shaping directly
+    on device to eliminate full ``[W, V]`` host transfers and CPU NumPy softmax/sorts:
+      - For ``0 < top_k <= 256`` (including native ``top_k=20, top_p=0.95``), extracts only
+        ``[W, top_k]`` IDs/logits + per-row ``sum_exp`` in ONE device op (~2.8 KB vs 12.8 MB)
+        and executes exact FP64 ``top_p``/``min_p`` + sparse rejection over ``<= K + 20`` IDs.
+      - For ``top_k == 0`` (pure temperature / ``top_p`` / ``min_p``), computes softmax and
+        filtering on device, transfers only the tiny candidate support (or compact nucleus),
+        and performs any outside-support residual draw on device via ``mx.random.categorical``.
     """
     if float(temperature) <= 0.0:
         return verify_tree_greedy(
@@ -1176,138 +1641,267 @@ def verify_tree_sampled(
         vocab = int(logits_np.shape[1])
         logits_mx = None
 
+    top_k_int = int(top_k or 0)
+    top_k_eff = top_k_int if (0 < top_k_int < vocab) else 0
+    temp_f = float(temperature)
+    top_p_f = float(top_p)
+    min_p_f = float(min_p)
+
     cur = 0
     path_rows = [0]
     emitted: list[int] = []
     outcomes: list[tuple[int, int, float, bool, bool]] = []
 
-    while True:
-        row_vec = (
-            np.asarray(logits_mx[cur].astype(mx.float32), dtype=np.float64)
-            if is_mx
-            else logits_np[cur]
+    if is_mx and 0 < top_k_eff <= 256:
+        # Fast Case A: batched device top-K extraction (~2.8 KB transfer total across all W rows).
+        (
+            sub_f32,
+            part_idx_np,
+            part_vals_np,
+            raw_max_np,
+            row_sum_np,
+            kth_val_np,
+            n_ge_kth_np,
+            kth_val_mx,
+        ) = _extract_topk_device_batch(
+            logits_mx[: tree.width], top_k_eff, temperature=temp_f, top_p=top_p_f
         )
-        p_full = shape_target_probs(
-            row_vec,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-        )
-        children = tree.children_of[cur]
-        if not children:
-            emitted.append(_sample_categorical(p_full, rng))
-            break
-
-        # Build the compact active support S_u = union of candidate support + child tokens.
-        support_list: list[int] = []
-        support_index: dict[int, int] = {}
-        has_stochastic_q = cur in tree.parent_candidates and cur in tree.parent_q_base
-        if has_stochastic_q:
-            cands_u = tree.parent_candidates[cur]
-            q_base_u = np.asarray(tree.parent_q_base[cur], dtype=np.float64)
-            for tok in cands_u:
-                t = int(tok)
-                if 0 <= t < vocab and t not in support_index:
-                    support_index[t] = len(support_list)
-                    support_list.append(t)
-        else:
-            cands_u = np.empty(0, dtype=np.int32)
-            q_base_u = np.empty(0, dtype=np.float64)
-
-        for c in children:
-            t = int(tree.tokens[c])
-            if 0 <= t < vocab and t not in support_index:
-                support_index[t] = len(support_list)
-                support_list.append(t)
-
-        support_arr = np.array(support_list, dtype=np.int32)
-        p_rem_in = p_full[support_arr].copy()
-        out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
-
-        # Base draft probabilities aligned to support_arr (for stochastic children).
-        q_base_aligned = np.zeros(len(support_list), dtype=np.float64)
-        if has_stochastic_q:
-            for tok, qv in zip(cands_u, q_base_u):
-                idx = support_index.get(int(tok))
-                if idx is not None:
-                    q_base_aligned[idx] += float(qv)
-            qb_sum = float(q_base_aligned.sum())
-            if qb_sum > 0.0:
-                q_base_aligned /= qb_sum
-
-        accepted_child = None
-        used_stochastic_slots: set[int] = set()
-
-        for c in children:
-            tok = int(tree.tokens[c])
-            tok_slot = support_index[tok]
-            is_copy_node = bool(tree.node_is_copy[c])
-
-            if is_copy_node or not has_stochastic_q or not tree.is_stochastic:
-                # Deterministic / copy-lane child: exact point-mass proposal q_i = delta_tok.
-                q_vec = np.zeros(len(support_list), dtype=np.float64)
-                q_vec[tok_slot] = 1.0
-                q_tok = 1.0
-            else:
-                # Stochastic child drawn without replacement from q_base_aligned minus prior siblings.
-                q_vec = q_base_aligned.copy()
-                for prev_slot in used_stochastic_slots:
-                    q_vec[prev_slot] = 0.0
-                q_sum = float(q_vec.sum())
-                if q_sum <= 1e-15:
-                    # Fallback to point mass if base support exhausted.
-                    q_vec[:] = 0.0
-                    q_vec[tok_slot] = 1.0
-                    q_tok = 1.0
-                else:
-                    q_vec /= q_sum
-                    q_tok = float(q_vec[tok_slot])
-                used_stochastic_slots.add(tok_slot)
-
-            p_tok = float(p_rem_in[tok_slot])
-            alpha = 1.0 if (q_tok <= 0.0 and p_tok > 0.0) else (0.0 if q_tok <= 0.0 else min(1.0, p_tok / q_tok))
-            u_draw = float(rng.random())
-
-            if u_draw < alpha:
-                accepted_child = c
-                outcomes.append(
-                    (c, int(tree.depths[c]), float(q_tok), True, is_copy_node)
-                )
+        while True:
+            t_ids, t_vals = _resolve_topk_row(
+                cur,
+                top_k_eff,
+                vocab,
+                sub_f32,
+                part_idx_np,
+                part_vals_np,
+                kth_val_np,
+                n_ge_kth_np,
+                kth_val_mx,
+            )
+            target_ids, target_probs = _shape_sparse_topk_row(
+                t_ids,
+                t_vals,
+                float(raw_max_np[cur]),
+                None if row_sum_np is None else float(row_sum_np[cur]),
+                temperature=temp_f,
+                top_p=top_p_f,
+                min_p=min_p_f,
+            )
+            accepted_child, tok_out = _verify_node_sparse_target(
+                tree, cur, target_ids, target_probs, vocab, rng, outcomes
+            )
+            emitted.append(tok_out)
+            if accepted_child is None:
                 break
-
-            outcomes.append((c, int(tree.depths[c]), float(q_tok), False, is_copy_node))
-            # Exact residual update: r = max(p_rem - q_i, 0), Z = out_mass + sum(r_in).
-            r_in = np.maximum(p_rem_in - q_vec, 0.0)
-            z_total = out_mass + float(r_in.sum())
-            if z_total > 1e-15:
-                p_rem_in = r_in / z_total
-                out_mass = out_mass / z_total
-            # Else p_rem == q_i up to machine eps (alpha == 1 a.s.); keep p_rem_in unchanged.
-
-        if accepted_child is not None:
-            emitted.append(int(tree.tokens[accepted_child]))
             cur = accepted_child
             path_rows.append(cur)
-        else:
-            # All children rejected: draw exact bonus/correction token from p_rem.
-            in_total = float(p_rem_in.sum())
-            total = in_total + out_mass
-            if total <= 1e-15:
-                bonus = _sample_categorical(p_full, rng)
-            else:
-                pick_out = float(rng.random()) * total >= in_total
-                if pick_out and out_mass > 0.0:
-                    p_out = p_full.copy()
-                    p_out[support_arr] = 0.0
-                    if float(p_out.sum()) > 1e-15:
-                        bonus = _sample_categorical(p_out, rng)
+
+    elif is_mx and top_k_eff == 0:
+        # Fast Case B: device-native softmax + min_p / top_p + sparse support gather & device bonus draw.
+        sub_f32 = logits_mx[: tree.width].astype(mx.float32)
+        finite_mx = mx.all(mx.isfinite(sub_f32))
+        raw_max_mx = mx.max(sub_f32, axis=-1, keepdims=True)
+        mx.eval(finite_mx, raw_max_mx)
+        if not bool(finite_mx.item()):
+            raise ValueError("Target logits contain non-finite values")
+
+        while True:
+            scaled_r = (sub_f32[cur] - raw_max_mx[cur]) / temp_f
+            if 0.0 < top_p_f < 1.0:
+                probs_r = mx.softmax(scaled_r, axis=-1)
+                order_r = mx.argsort(-probs_r)
+                sorted_p = probs_r[order_r]
+                cum = mx.cumsum(sorted_p)
+                cum_before = mx.concatenate([mx.zeros((1,), dtype=mx.float32), cum[:-1]], axis=0)
+                keep_sorted = cum_before < top_p_f
+                n_keep_mx = mx.sum(keep_sorted)
+                mx.eval(n_keep_mx)
+                n_keep = max(1, int(n_keep_mx.item()))
+                has_tie_mx = (
+                    (sorted_p[n_keep - 1] == sorted_p[n_keep])
+                    if n_keep < vocab
+                    else mx.array(False)
+                )
+                if n_keep <= 512:
+                    top_ids_r = order_r[:n_keep]
+                    top_p_r = sorted_p[:n_keep]
+                    mx.eval(has_tie_mx, top_ids_r, top_p_r)
+                    if not bool(has_tie_mx.item()):
+                        t_ids = np.asarray(top_ids_r, dtype=np.int64)
+                        t_probs = np.asarray(top_p_r, dtype=np.float64)
+                        t_probs = t_probs / float(t_probs.sum())
+                        if min_p_f > 0.0:
+                            m_keep = t_probs >= min_p_f * float(t_probs.max())
+                            if np.any(m_keep):
+                                t_ids = t_ids[m_keep]
+                                t_probs = t_probs[m_keep]
+                                t_probs = t_probs / float(t_probs.sum())
+                        accepted_child, tok_out = _verify_node_sparse_target(
+                            tree, cur, t_ids, t_probs, vocab, rng, outcomes
+                        )
                     else:
-                        bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
+                        row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
+                        p_full = shape_target_probs(
+                            row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
+                        )
+                        accepted_child, tok_out = _verify_node_dense_np(
+                            tree, cur, p_full, vocab, rng, outcomes
+                        )
                 else:
-                    bonus = int(support_arr[_sample_categorical(p_rem_in, rng)])
-            emitted.append(bonus)
-            break
+                    mx.eval(has_tie_mx)
+                    if bool(has_tie_mx.item()):
+                        row_vec = np.asarray(sub_f32[cur], dtype=np.float64)
+                        p_full = shape_target_probs(
+                            row_vec, temperature=temp_f, top_p=top_p_f, top_k=0, min_p=min_p_f
+                        )
+                        accepted_child, tok_out = _verify_node_dense_np(
+                            tree, cur, p_full, vocab, rng, outcomes
+                        )
+                    else:
+                        keep_all = (
+                            keep_sorted & (sorted_p >= min_p_f * sorted_p[0])
+                            if min_p_f > 0.0
+                            else keep_sorted
+                        )
+                        kept_p = mx.where(keep_all, sorted_p, mx.array(0.0, dtype=mx.float32))
+                        p_vocab = mx.zeros((vocab,), dtype=mx.float32).at[order_r].add(kept_p)
+                        p_vocab = p_vocab / mx.sum(p_vocab)
+                        log_vocab = mx.where(
+                            p_vocab > 0.0,
+                            mx.log(mx.maximum(p_vocab, mx.array(1e-38, dtype=mx.float32))),
+                            mx.array(-float("inf"), dtype=mx.float32),
+                        )
+                        children = tree.children_of[cur]
+                        if not children:
+                            tok_out, _ = _sample_device_categorical(log_vocab, rng)
+                            accepted_child = None
+                        else:
+                            support_arr, support_index, has_stochastic_q, q_base_aligned, _ = (
+                                _build_node_support(tree, cur, vocab)
+                            )
+                            sup_mx = mx.array(support_arr, dtype=mx.int32)
+                            sup_p_mx = p_vocab[sup_mx]
+                            mx.eval(sup_p_mx)
+                            p_rem_in = np.asarray(sup_p_mx, dtype=np.float64)
+                            out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
+                            accepted_child, p_rem_in, out_mass = _run_node_rejection_loop(
+                                tree,
+                                cur,
+                                support_index,
+                                has_stochastic_q,
+                                q_base_aligned,
+                                p_rem_in,
+                                out_mass,
+                                rng,
+                                outcomes,
+                            )
+                            if accepted_child is not None:
+                                tok_out = int(tree.tokens[accepted_child])
+                            else:
+                                in_total = float(p_rem_in.sum())
+                                total = in_total + out_mass
+                                if total <= 1e-15:
+                                    tok_out, _ = _sample_device_categorical(log_vocab, rng)
+                                elif float(rng.random()) * total >= in_total and out_mass > 0.0:
+                                    in_sup = mx.zeros((vocab,), dtype=mx.int32).at[sup_mx].add(1) > 0
+                                    out_log = mx.where(
+                                        in_sup,
+                                        mx.array(-float("inf"), dtype=mx.float32),
+                                        log_vocab,
+                                    )
+                                    tok_dev, ok_dev = _sample_device_categorical(out_log, rng)
+                                    tok_out = (
+                                        tok_dev
+                                        if ok_dev
+                                        else int(support_arr[_sample_categorical(p_rem_in, rng)])
+                                    )
+                                else:
+                                    tok_out = int(support_arr[_sample_categorical(p_rem_in, rng)])
+            else:
+                # Pure temperature + optional min_p on device (zero full-vocab transfer!).
+                unnorm_r = mx.exp(scaled_r)
+                if min_p_f > 0.0:
+                    keep_r = unnorm_r >= min_p_f
+                    unnorm_r = mx.where(keep_r, unnorm_r, mx.array(0.0, dtype=mx.float32))
+                    log_r = mx.where(keep_r, scaled_r, mx.array(-float("inf"), dtype=mx.float32))
+                else:
+                    log_r = scaled_r
+                children = tree.children_of[cur]
+                if not children:
+                    tok_out, _ = _sample_device_categorical(log_r, rng)
+                    accepted_child = None
+                else:
+                    support_arr, support_index, has_stochastic_q, q_base_aligned, _ = (
+                        _build_node_support(tree, cur, vocab)
+                    )
+                    sup_mx = mx.array(support_arr, dtype=mx.int32)
+                    z_r = mx.sum(unnorm_r)
+                    sup_unnorm = unnorm_r[sup_mx]
+                    mx.eval(z_r, sup_unnorm)
+                    z_val = float(z_r.item())
+                    p_rem_in = np.asarray(sup_unnorm, dtype=np.float64) / z_val
+                    out_mass = max(0.0, float(1.0 - p_rem_in.sum()))
+                    accepted_child, p_rem_in, out_mass = _run_node_rejection_loop(
+                        tree,
+                        cur,
+                        support_index,
+                        has_stochastic_q,
+                        q_base_aligned,
+                        p_rem_in,
+                        out_mass,
+                        rng,
+                        outcomes,
+                    )
+                    if accepted_child is not None:
+                        tok_out = int(tree.tokens[accepted_child])
+                    else:
+                        in_total = float(p_rem_in.sum())
+                        total = in_total + out_mass
+                        if total <= 1e-15:
+                            tok_out, _ = _sample_device_categorical(log_r, rng)
+                        elif float(rng.random()) * total >= in_total and out_mass > 0.0:
+                            in_sup = mx.zeros((vocab,), dtype=mx.int32).at[sup_mx].add(1) > 0
+                            out_log = mx.where(
+                                in_sup, mx.array(-float("inf"), dtype=mx.float32), log_r
+                            )
+                            tok_dev, ok_dev = _sample_device_categorical(out_log, rng)
+                            tok_out = (
+                                tok_dev
+                                if ok_dev
+                                else int(support_arr[_sample_categorical(p_rem_in, rng)])
+                            )
+                        else:
+                            tok_out = int(support_arr[_sample_categorical(p_rem_in, rng)])
+
+            emitted.append(tok_out)
+            if accepted_child is None:
+                break
+            cur = accepted_child
+            path_rows.append(cur)
+
+    else:
+        # Exact host FP64 path (NumPy inputs or top_k > 256).
+        while True:
+            row_vec = (
+                np.asarray(logits_mx[cur].astype(mx.float32), dtype=np.float64)
+                if is_mx
+                else logits_np[cur]
+            )
+            p_full = shape_target_probs(
+                row_vec,
+                temperature=temp_f,
+                top_p=top_p_f,
+                top_k=top_k_int,
+                min_p=min_p_f,
+            )
+            accepted_child, tok_out = _verify_node_dense_np(
+                tree, cur, p_full, vocab, rng, outcomes
+            )
+            emitted.append(tok_out)
+            if accepted_child is None:
+                break
+            cur = accepted_child
+            path_rows.append(cur)
 
     kept_path, final_tokens, stopped, acc_count = _apply_stop_and_budget(
         path_rows, emitted, stop_token_ids=stop_token_ids, remaining=remaining
@@ -1474,6 +2068,7 @@ __all__ = [
     "build_draft_tree",
     "max_tree_width_for_context",
     "shape_target_probs",
+    "shape_target_probs_sparse_device",
     "splice_copy_chain",
     "verify_multi_child_batch_np",
     "verify_tree",

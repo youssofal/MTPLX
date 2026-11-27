@@ -4,16 +4,123 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import time
 from typing import Any, Callable
+import weakref
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from mtplx.engine import runtime as engine_runtime
+from mtplx.engine import sites
+
+from .. import launch_limits
 from ..draft import draft_head_group_size, quantize_draft_head
 from ..precision import AffineWeight
+from . import kernels as dflash2_kernels
 from .config import DFlash2Config, dflash2_quant_bits
 from .kernels import grouped_dynamic_conv, selector_edge_scores, topk_logits_sharded
+
+DRAFT_REPLAY_ENV = "MTPLX_INKLING_DFLASH2_DRAFT_REPLAY"
+DRAFT_REPLAY_NAME = "inkling.dflash2_draft"
+_DRAFT_SITE_ATTR = "_mtplx_inkling_dflash2_draft_site"
+_REPLAY_OFF_VALUES = ("0", "off", "false", "no")
+_METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+
+
+def draft_replay_enabled() -> bool:
+    """Whether native 1-CB ReplaySite acceleration for DFlash2 drafting is enabled (default True)."""
+    return os.environ.get(DRAFT_REPLAY_ENV, "1").strip().lower() not in _REPLAY_OFF_VALUES
+
+
+def _draft_replay_ready(use_metal: bool) -> bool:
+    return bool(use_metal and mx.default_device() == mx.gpu and mx.metal.is_available())
+
+
+def _extract_weight_arrays(obj: Any) -> list[mx.array]:
+    """Collect unique ``mx.array`` weights owned by an unembed head or target embedding."""
+    out: list[mx.array] = []
+    seen: set[int] = set()
+
+    def _add(arr: Any) -> None:
+        if isinstance(arr, mx.array) and id(arr) not in seen:
+            seen.add(id(arr))
+            out.append(arr)
+
+    if obj is None:
+        return out
+    if isinstance(obj, mx.array):
+        _add(obj)
+        return out
+    if isinstance(obj, AffineWeight):
+        _add(obj.codes)
+        _add(obj.scales)
+        _add(obj.biases)
+        return out
+    if isinstance(obj, nn.Module):
+        from mlx.utils import tree_flatten
+
+        for _name, val in tree_flatten(obj.parameters()):
+            _add(val)
+        return out
+    if hasattr(obj, "weight") and hasattr(obj, "gain"):
+        _add(getattr(obj, "weight", None))
+        _add(getattr(obj, "gain", None))
+        packed = getattr(obj, "packed", None)
+        if packed is not None:
+            for arr in _extract_weight_arrays(packed):
+                _add(arr)
+    return out
+
+
+def _drafter_weights(drafter: Any) -> list:
+    return sites.module_weights(drafter)
+
+
+def _named_drafter_weights(drafter: Any) -> list[tuple[str, Any]]:
+    if drafter is None:
+        return []
+    from mlx.utils import tree_flatten
+
+    return [
+        (name, value)
+        for name, value in tree_flatten(drafter.parameters())
+        if hasattr(value, "nbytes")
+    ]
+
+
+def _draft_output_name(index: int) -> str:
+    names = ("candidates", "unary", "all_scores")
+    return names[index] if 0 <= index < len(names) else f"out[{index}]"
+
+
+def draft_site(drafter: Any):
+    """The process-lifetime ReplaySite for ``DFlash2Drafter.draft_lattice`` stored on ``drafter``."""
+    replay = getattr(drafter, _DRAFT_SITE_ATTR, None)
+    if replay is None:
+        replay = sites.site_for(
+            drafter,
+            _DRAFT_SITE_ATTR,
+            DRAFT_REPLAY_NAME,
+            weights=_drafter_weights,
+            pin_operands=True,
+            names=_named_drafter_weights,
+            output_names=_draft_output_name,
+            fence_strided=False,
+            split=0,
+        )
+        ref = weakref.ref(drafter)
+
+        def _extra_pins() -> list:
+            owner = ref()
+            if owner is None:
+                return []
+            return list(getattr(owner, "_replay_extra_pins", ()))
+
+        replay.pin_before_each_recording(_extra_pins)
+    return replay
 
 
 class DraftLinear(nn.Module):
@@ -137,8 +244,15 @@ class ContextKv:
         self.capacity = int(window)
         self.dtype = dtype
 
-        self._keys: list[mx.array | None] = [None] * self.num_layers
-        self._values: list[mx.array | None] = [None] * self.num_layers
+        shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
+        # Pre-allocate fixed-shape rotating ring buffers once so buffer geometry never changes
+        # across decode steps (enabling 1-CB ReplaySite replay on every round).
+        self._keys: list[mx.array | None] = [
+            mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)
+        ]
+        self._values: list[mx.array | None] = [
+            mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)
+        ]
         self.logical_len: int = 0
         self.stored: int = 0
         self.write_idx: int = 0
@@ -170,8 +284,16 @@ class ContextKv:
         return total
 
     def _ensure_layer_buffers(self, layer_idx: int, dtype: mx.Dtype) -> None:
-        if self._keys[layer_idx] is None:
-            shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
+        shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
+        kb = self._keys[layer_idx]
+        vb = self._values[layer_idx]
+        if (
+            kb is None
+            or vb is None
+            or kb.dtype != dtype
+            or tuple(kb.shape) != shape
+            or tuple(vb.shape) != shape
+        ):
             self._keys[layer_idx] = mx.zeros(shape, dtype=dtype)
             self._values[layer_idx] = mx.zeros(shape, dtype=dtype)
             self.dtype = dtype
@@ -460,8 +582,9 @@ class ContextKv:
         self.write_idx = 0
 
     def reset(self) -> None:
-        self._keys = [None] * self.num_layers
-        self._values = [None] * self.num_layers
+        shape = (1, self.num_kv_heads, self.capacity, self.head_dim)
+        self._keys = [mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)]
+        self._values = [mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)]
         self.logical_len = 0
         self.stored = 0
         self.write_idx = 0
@@ -544,6 +667,47 @@ def _build_block_mask(
     return mx.where(allowed, zero, ninf)[None, None, :, :]
 
 
+def _build_ring_block_mask(
+    layer_type: str,
+    cap: int,
+    window: int,
+    q_len: int,
+    anchor_pos_mx: mx.array,
+    ctx_meta: mx.array,
+    dtype: mx.Dtype,
+) -> mx.array:
+    """Pure-MLX fixed-shape ``[1, 1, q_len, cap + q_len]`` ring mask for 1-CB ReplaySite.
+
+    Reads physical ring buffers in place (zero ring-unrotation copy) and matches
+    ``ContextKv.ordered_kv(max_tokens=window-1)`` + ``_build_block_mask`` identically for
+    every ``stored in [1, cap]``, ``write_idx in [0, cap)``, and arbitrary ``anchor_pos``.
+    """
+    base_p = ctx_meta[0]
+    stored_n = ctx_meta[1]
+    write_p = ctx_meta[2]
+    slots = mx.arange(cap, dtype=mx.int32)
+    is_full = stored_n >= cap
+    chrono_wrapped = (slots - write_p + cap) % cap
+    chrono = mx.where(is_full, chrono_wrapped, slots)
+    valid_slot = mx.where(is_full, mx.ones((cap,), dtype=mx.bool_), slots < stored_n)
+    if window > 0:
+        min_chrono = mx.maximum(stored_n - (window - 1), 0)
+        valid_slot = valid_slot & (chrono >= min_chrono)
+    slot_pos = base_p + chrono
+    blk_pos = anchor_pos_mx + mx.arange(q_len, dtype=mx.int32)
+    q_pos = blk_pos[:, None]
+    if layer_type == "sliding_attention" and window > 0:
+        ctx_allowed = valid_slot[None, :] & (mx.abs(q_pos - slot_pos[None, :]) < window)
+        blk_allowed = mx.abs(q_pos - blk_pos[None, :]) < window
+    else:
+        ctx_allowed = mx.broadcast_to(valid_slot[None, :], (q_len, cap))
+        blk_allowed = mx.ones((q_len, q_len), dtype=mx.bool_)
+    allowed = mx.concatenate([ctx_allowed, blk_allowed], axis=1)
+    zero = mx.array(0.0, dtype=dtype)
+    ninf = mx.array(-float("inf"), dtype=dtype)
+    return mx.where(allowed, zero, ninf)[None, None, :, :]
+
+
 class DFlash2Layer(nn.Module):
     """One sliding-attention transformer block with grouped dynamic convs."""
 
@@ -621,7 +785,7 @@ class DFlash2Layer(nn.Module):
         if weights:
             raise ValueError(f"Unknown DFlash2 layer {layer_idx} weights: {sorted(weights)}")
 
-    def _project_q(self, x: mx.array, offset: int) -> mx.array:
+    def _project_q(self, x: mx.array, offset: int | mx.array) -> mx.array:
         bsz, seq_len, _ = x.shape
         q = self.q_proj(x).reshape(bsz, seq_len, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, self.q_norm, self.eps).transpose(0, 2, 1, 3)
@@ -634,7 +798,7 @@ class DFlash2Layer(nn.Module):
             offset=offset,
         )
 
-    def _project_k(self, x: mx.array, offset: int) -> mx.array:
+    def _project_k(self, x: mx.array, offset: int | mx.array) -> mx.array:
         bsz, seq_len, _ = x.shape
         k = self.k_proj(x).reshape(bsz, seq_len, self.n_kv_heads, self.head_dim)
         k = mx.fast.rms_norm(k, self.k_norm, self.eps).transpose(0, 2, 1, 3)
@@ -687,6 +851,55 @@ class DFlash2Layer(nn.Module):
         )
         attn = mx.fast.scaled_dot_product_attention(
             q, kv_k, kv_v, scale=self.head_dim ** -0.5, mask=mask
+        )
+        attn_flat = attn.transpose(0, 2, 1, 3).reshape(bsz, q_len, self.n_heads * self.head_dim)
+        o_out = self.o_proj(attn_flat)
+        if self.attention_conv is not None and attn_finish_dyn is not None:
+            o_out = self.attention_conv.finish(o_out, attn_finish_dyn, use_metal=use_metal)
+        x = x + o_out
+
+        ff_normed = mx.fast.rms_norm(x, self.post_attn_norm, self.eps)
+        mlp_finish_dyn = None
+        if self.mlp_conv is not None:
+            mlp_in, mlp_finish_dyn = self.mlp_conv.prepare(ff_normed, use_metal=use_metal)
+        else:
+            mlp_in = ff_normed
+
+        gate = self.gate_proj(mlp_in)
+        up = self.up_proj(mlp_in)
+        mlp_out = self.down_proj(nn.silu(gate) * up)
+        if self.mlp_conv is not None and mlp_finish_dyn is not None:
+            mlp_out = self.mlp_conv.finish(mlp_out, mlp_finish_dyn, use_metal=use_metal)
+        return x + mlp_out
+
+    def forward_block_ring(
+        self,
+        x: mx.array,
+        ctx_k: mx.array,
+        ctx_v: mx.array,
+        anchor_pos: mx.array,
+        ring_mask: mx.array,
+        *,
+        use_metal: bool = True,
+    ) -> mx.array:
+        """Pure-array block forward reading fixed-shape physical ring buffers in place."""
+        bsz, q_len, _ = x.shape
+        normed = mx.fast.rms_norm(x, self.input_norm, self.eps)
+        attn_finish_dyn = None
+        if self.attention_conv is not None:
+            attn_in, attn_finish_dyn = self.attention_conv.prepare(normed, use_metal=use_metal)
+        else:
+            attn_in = normed
+
+        q = self._project_q(attn_in, anchor_pos)
+        bk = self._project_k(attn_in, anchor_pos)
+        bv = self._project_v(attn_in)
+
+        kv_k = mx.concatenate([ctx_k, bk], axis=2)
+        kv_v = mx.concatenate([ctx_v, bv], axis=2)
+
+        attn = mx.fast.scaled_dot_product_attention(
+            q, kv_k, kv_v, scale=self.head_dim ** -0.5, mask=ring_mask
         )
         attn_flat = attn.transpose(0, 2, 1, 3).reshape(bsz, q_len, self.n_heads * self.head_dim)
         o_out = self.o_proj(attn_flat)
@@ -785,6 +998,98 @@ class CandidateSelector(nn.Module):
             "scores0": scores0,
             "scores_edges": scores_edges,
         }
+
+    def score_lattice_arrays(
+        self,
+        draft_hidden: mx.array,
+        draft_logits: mx.array,
+        anchor_arr: mx.array,
+        selector_params: mx.array,
+        *,
+        use_metal: bool = True,
+    ) -> list[mx.array]:
+        """Pure-array selector scoring for 1-CB ReplaySite (zero dynamic Python-scalar constants).
+
+        Returns 3 disjoint contiguous arrays ``[candidates, unary, all_scores]`` so ``ReplaySite``
+        outputs never alias each other; callers slice ``scores0 = all_scores[0]`` and
+        ``scores_edges = all_scores[1:].reshape(m - 1, k, k)`` outside the recorded graph.
+        """
+        logits_2d = draft_logits[0] if draft_logits.ndim == 3 else draft_logits
+        c2, u2 = topk_logits_sharded(logits_2d, self.top_k, use_metal=use_metal)
+        h_proj = self.hidden_projection(draft_hidden)
+        hp = h_proj[0] if h_proj.ndim == 3 else h_proj
+        m, k = int(c2.shape[0]), int(c2.shape[1])
+        rank = int(hp.shape[-1])
+
+        if (
+            dflash2_kernels._gpu_ready(use_metal)
+            and 1 <= k <= 16
+            and self.pred_codebook.dtype in _METAL_DTYPES
+            and self.succ_codebook.dtype == self.pred_codebook.dtype
+        ):
+            dt = self.pred_codebook.dtype
+            total_rows = 1 + max(0, m - 1) * k
+            try:
+                all_scores = dflash2_kernels._selector_edges_kernel()(
+                    inputs=[
+                        mx.contiguous(c2.astype(mx.int32)),
+                        mx.contiguous(u2.astype(mx.float32)),
+                        mx.contiguous(hp.astype(dt)),
+                        mx.contiguous(self.pred_codebook),
+                        mx.contiguous(self.succ_codebook),
+                        anchor_arr,
+                        selector_params,
+                    ],
+                    template=[
+                        ("T", dt),
+                        ("K", k),
+                        ("R", rank),
+                        ("AFTER_CORRECTION", 1 if self.softcap_mode == "after_correction" else 0),
+                    ],
+                    grid=(32 * k, total_rows, 1),
+                    threadgroup=(32 * k, 1, 1),
+                    output_shapes=[(total_rows, k)],
+                    output_dtypes=[mx.float32],
+                )[0]
+                return [c2, u2, all_scores]
+            except launch_limits.GroupRefused:
+                pass
+
+        # Pure-MLX fallback reading anchor_arr & selector_params dynamically (no Python scalars).
+        u_f = u2.astype(mx.float32)
+        hp_f = hp.astype(mx.float32)
+        cap = float(self.softcap or 0.0)
+        ew = selector_params[1]
+        u_base = (
+            (mx.tanh(u_f / cap) * cap)
+            if (cap > 0.0 and self.softcap_mode == "before_correction")
+            else u_f
+        )
+        flat_cands = c2.reshape(-1)
+        pred_rows = self.pred_codebook[flat_cands].astype(mx.float32).reshape(m, k, -1)
+        succ_rows = self.succ_codebook[flat_cands].astype(mx.float32).reshape(m, k, -1)
+        anchor_vec = self.pred_codebook[anchor_arr[0]].astype(mx.float32)
+        ah0 = anchor_vec * hp_f[0]
+        dot0 = succ_rows[0] @ ah0
+        raw0 = u_base[0] + ew * dot0
+        scores0 = (
+            (mx.tanh(raw0 / cap) * cap)
+            if (cap > 0.0 and self.softcap_mode == "after_correction")
+            else raw0
+        ).astype(mx.float32)
+        if m > 1:
+            ah = pred_rows[:-1] * hp_f[1:, None, :]
+            dots = ah @ succ_rows[1:].swapaxes(-1, -2)
+            raw_edges = u_base[1:, None, :] + ew * dots
+            scores_edges = (
+                (mx.tanh(raw_edges / cap) * cap)
+                if (cap > 0.0 and self.softcap_mode == "after_correction")
+                else raw_edges
+            ).astype(mx.float32)
+            all_scores = mx.concatenate([scores0[None, :], scores_edges.reshape(-1, k)], axis=0)
+        else:
+            all_scores = scores0[None, :]
+        return [c2, u2, all_scores]
 
 
 class DFlash2Drafter(nn.Module):
@@ -902,6 +1207,14 @@ class DFlash2Drafter(nn.Module):
             if target_unembed is not None and draft_head_bits is not None
             else None
         )
+        # Native ReplaySite telemetry (stored via object.__setattr__ so nn.Module never
+        # registers replay state or external weight pins inside self.parameters()).
+        object.__setattr__(self, "_replay_extra_pins", [])
+        object.__setattr__(self, "_draft_replay_native_rounds", 0)
+        object.__setattr__(self, "_draft_replay_mlx_rounds", 0)
+        object.__setattr__(self, "_draft_replay_eager_rounds", 0)
+        object.__setattr__(self, "_draft_replay_last_route", "")
+        object.__setattr__(self, "_draft_replay_last_decline", None)
 
     @classmethod
     def from_pretrained(
@@ -1049,6 +1362,69 @@ class DFlash2Drafter(nn.Module):
             logits = mx.tanh(logits / cap) * cap
         return logits
 
+    def draft_replay_stats(self) -> dict[str, Any]:
+        """Return native ReplaySite telemetry for ``DFlash2Drafter.draft_lattice``."""
+        return {
+            "enabled": draft_replay_enabled(),
+            "native_rounds": int(getattr(self, "_draft_replay_native_rounds", 0)),
+            "mlx_rounds": int(getattr(self, "_draft_replay_mlx_rounds", 0)),
+            "eager_rounds": int(getattr(self, "_draft_replay_eager_rounds", 0)),
+            "last_route": str(getattr(self, "_draft_replay_last_route", "")),
+            "last_decline": getattr(self, "_draft_replay_last_decline", None),
+        }
+
+    def _draft_forward_body(
+        self,
+        embed_fn: Callable[[mx.array], mx.array],
+        target_unembed: mx.array | AffineWeight,
+        x_in: mx.array,
+        anchor_pos_mx: mx.array,
+        ctx_meta: mx.array,
+        anchor_arr: mx.array,
+        selector_params: mx.array,
+        ctx_ks: list[mx.array],
+        ctx_vs: list[mx.array],
+        *,
+        embed_in_site: bool,
+        cap: int,
+        use_metal: bool,
+    ) -> list[mx.array]:
+        """Pure-array 5-layer draft forward + selector scoring for 1-CB ReplaySite."""
+        noise_embeds = embed_fn(x_in) if embed_in_site else x_in
+        x = noise_embeds.astype(self.hidden_norm.dtype)
+        q_len = int(x.shape[1])
+
+        ring_masks: dict[tuple[str, int], mx.array] = {}
+        for li, layer in enumerate(self.layers):
+            mkey = (layer.layer_type, layer.window)
+            rmask = ring_masks.get(mkey)
+            if rmask is None:
+                rmask = _build_ring_block_mask(
+                    layer.layer_type,
+                    cap,
+                    layer.window,
+                    q_len,
+                    anchor_pos_mx,
+                    ctx_meta,
+                    x.dtype,
+                )
+                ring_masks[mkey] = rmask
+            x = layer.forward_block_ring(
+                x, ctx_ks[li], ctx_vs[li], anchor_pos_mx, rmask, use_metal=use_metal
+            )
+
+        blk_hidden = mx.fast.rms_norm(x, self.norm, self.cfg.rms_norm_eps)
+        draft_hidden = blk_hidden[:, 1:, :]
+        logits = self.draft_logits(draft_hidden, target_unembed)
+        assert self.selector is not None
+        return self.selector.score_lattice_arrays(
+            draft_hidden,
+            logits,
+            anchor_arr,
+            selector_params,
+            use_metal=use_metal,
+        )
+
     def draft_lattice(
         self,
         embed_fn: Callable[[mx.array], mx.array],
@@ -1061,14 +1437,190 @@ class DFlash2Drafter(nn.Module):
         edge_weight: float = 1.0,
         use_metal: bool = True,
     ) -> dict[str, mx.array]:
-        """Run one parallel block forward + selector lattice scoring for ``anchor_id``."""
+        """Run one parallel block forward + selector lattice scoring for ``anchor_id``.
+
+        Uses a single-command-buffer native ``ReplaySite`` (``inkling.dflash2_draft``,
+        ``split=0``) over pre-allocated fixed-shape ``ContextKv`` ring buffers on Metal GPU,
+        with clean eager fallback when ``MTPLX_INKLING_DFLASH2_DRAFT_REPLAY=0``,
+        ``ctx.stored == 0``, ``use_metal=False``, or off GPU.
+        """
         bs = self.cfg.block_size if block_size is None else int(block_size)
         if bs < 2 or bs > self.cfg.block_size:
             raise ValueError(f"block_size must be in [2, {self.cfg.block_size}], got {bs}")
-        block_ids = mx.array([[int(anchor_id)] + [self.mask_token_id] * (bs - 1)], dtype=mx.int32)
+        aid = int(anchor_id)
+        pos = ctx.logical_len if anchor_pos is None else int(anchor_pos)
+        block_ids = mx.array([[aid] + [self.mask_token_id] * (bs - 1)], dtype=mx.int32)
+
+        replay_decline: str | None = None
+        if not draft_replay_enabled():
+            replay_decline = "draft_replay_disabled_by_env"
+        elif not _draft_replay_ready(use_metal):
+            replay_decline = "cpu_or_metal_off"
+        elif engine_runtime.mode() == "0":
+            replay_decline = "native_engine_off"
+        elif self.selector is None:
+            replay_decline = "no_selector"
+        elif ctx.stored <= 0:
+            replay_decline = "empty_ctx"
+        elif len(ctx._keys) != len(self.layers) or any(
+            k is None or v is None for k, v in zip(ctx._keys, ctx._values)
+        ):
+            replay_decline = "unallocated_ctx"
+        else:
+            expected_kv_shape = (1, self.cfg.num_key_value_heads, ctx.capacity, self.cfg.head_dim)
+            if any(
+                tuple(k.shape) != expected_kv_shape or tuple(v.shape) != expected_kv_shape
+                for k, v in zip(ctx._keys, ctx._values)
+            ):
+                replay_decline = "unexpected_ctx_shape"
+
+        if replay_decline is None:
+            pred_rows = int(self.selector.pred_codebook.shape[0])
+            succ_rows = int(self.selector.succ_codebook.shape[0])
+            if self.cfg.effective_vocab_size > pred_rows or self.cfg.effective_vocab_size > succ_rows:
+                raise ValueError(
+                    f"Selector codebooks ({pred_rows}, {succ_rows}) do not cover logits vocab ({self.cfg.effective_vocab_size})"
+                )
+            if aid < 0 or aid >= pred_rows:
+                raise ValueError(
+                    f"anchor_id ({aid}) out of bounds for predecessor_codebook ({pred_rows} rows)"
+                )
+
+            replay = draft_site(self)
+            if replay.declined():
+                replay_decline = "engine_unavailable"
+            else:
+                head = self.draft_unembed if self.draft_unembed is not None else target_unembed
+                embed_pins = _extract_weight_arrays(embed_fn)
+                embed_in_site = bool(embed_pins)
+                extra_pins = _extract_weight_arrays(head)
+                if embed_in_site:
+                    extra_pins.extend(embed_pins)
+                object.__setattr__(self, "_replay_extra_pins", extra_pins)
+
+                x_in = block_ids if embed_in_site else embed_fn(block_ids)
+                anchor_pos_mx = mx.array(pos, dtype=mx.int32)
+                ctx_meta = mx.array([ctx.base_pos, ctx.stored, ctx.write_idx], dtype=mx.int32)
+                anchor_arr = mx.array([aid], dtype=mx.int32)
+                selector_params = mx.array(
+                    [float(self.selector.softcap or 0.0), float(edge_weight)], dtype=mx.float32
+                )
+                ctx_ks = [k for k in ctx._keys if k is not None]
+                ctx_vs = [v for v in ctx._values if v is not None]
+                inputs: list[mx.array] = [
+                    x_in,
+                    anchor_pos_mx,
+                    ctx_meta,
+                    anchor_arr,
+                    selector_params,
+                ]
+                for k_buf, v_buf in zip(ctx_ks, ctx_vs):
+                    inputs.append(k_buf)
+                    inputs.append(v_buf)
+
+                geometry = (
+                    bs,
+                    ctx.capacity,
+                    str(ctx.dtype),
+                    embed_in_site,
+                    id(head),
+                    id(embed_fn) if embed_in_site else 0,
+                    bool(use_metal),
+                )
+                started = time.perf_counter()
+                if not replay.plan(geometry, family=geometry):
+                    reason = replay.last_decline or "declined"
+                    del inputs
+                    outputs = self._draft_forward_body(
+                        embed_fn,
+                        target_unembed,
+                        x_in,
+                        anchor_pos_mx,
+                        ctx_meta,
+                        anchor_arr,
+                        selector_params,
+                        ctx_ks,
+                        ctx_vs,
+                        embed_in_site=embed_in_site,
+                        cap=ctx.capacity,
+                        use_metal=use_metal,
+                    )
+                    object.__setattr__(
+                        self,
+                        "_draft_replay_mlx_rounds",
+                        int(getattr(self, "_draft_replay_mlx_rounds", 0)) + 1,
+                    )
+                    object.__setattr__(self, "_draft_replay_last_route", f"draft_replay_mlx:{reason}")
+                    object.__setattr__(self, "_draft_replay_last_decline", reason)
+                else:
+                    ticket = replay.begin(geometry, inputs, planned=True, started=started)
+                    del inputs
+                    if ticket.native:
+                        outputs = ticket.outputs
+                        ticket.finish(outputs)
+                        object.__setattr__(
+                            self,
+                            "_draft_replay_native_rounds",
+                            int(getattr(self, "_draft_replay_native_rounds", 0)) + 1,
+                        )
+                        object.__setattr__(self, "_draft_replay_last_route", f"draft_native_b{bs}")
+                        object.__setattr__(self, "_draft_replay_last_decline", None)
+                    else:
+                        outputs = self._draft_forward_body(
+                            embed_fn,
+                            target_unembed,
+                            x_in,
+                            anchor_pos_mx,
+                            ctx_meta,
+                            anchor_arr,
+                            selector_params,
+                            ctx_ks,
+                            ctx_vs,
+                            embed_in_site=embed_in_site,
+                            cap=ctx.capacity,
+                            use_metal=use_metal,
+                        )
+                        ticket.finish(outputs)
+                        reason = ticket.reason or ticket.kind
+                        object.__setattr__(
+                            self,
+                            "_draft_replay_mlx_rounds",
+                            int(getattr(self, "_draft_replay_mlx_rounds", 0)) + 1,
+                        )
+                        object.__setattr__(
+                            self, "_draft_replay_last_route", f"draft_replay_{ticket.kind}"
+                        )
+                        object.__setattr__(
+                            self,
+                            "_draft_replay_last_decline",
+                            reason if ticket.kind == "fallback" else None,
+                        )
+                c_out, u_out, all_scores = outputs[0], outputs[1], outputs[2]
+                m_out, k_out = int(c_out.shape[0]), int(c_out.shape[1])
+                scores0_out = all_scores[0]
+                scores_edges_out = (
+                    all_scores[1:].reshape(m_out - 1, k_out, k_out)
+                    if m_out > 1
+                    else mx.zeros((0, k_out, k_out), dtype=mx.float32)
+                )
+                return {
+                    "candidates": c_out,
+                    "unary": u_out,
+                    "scores0": scores0_out,
+                    "scores_edges": scores_edges_out,
+                }
+
+        object.__setattr__(
+            self,
+            "_draft_replay_eager_rounds",
+            int(getattr(self, "_draft_replay_eager_rounds", 0)) + 1,
+        )
+        object.__setattr__(self, "_draft_replay_last_route", "draft_eager")
+        object.__setattr__(self, "_draft_replay_last_decline", replay_decline)
+
         noise_embeds = embed_fn(block_ids)
         blk_hidden = self.forward_block(
-            noise_embeds, ctx, anchor_pos=anchor_pos, use_metal=use_metal
+            noise_embeds, ctx, anchor_pos=pos, use_metal=use_metal
         )
         draft_hidden = blk_hidden[:, 1:, :]
         logits = self.draft_logits(draft_hidden, target_unembed)
@@ -1076,7 +1628,7 @@ class DFlash2Drafter(nn.Module):
             return self.selector.score_lattice(
                 draft_hidden,
                 logits,
-                int(anchor_id),
+                aid,
                 edge_weight=edge_weight,
                 use_metal=use_metal,
             )
@@ -1102,8 +1654,12 @@ class DFlash2Drafter(nn.Module):
 __all__ = [
     "CandidateSelector",
     "ContextKv",
+    "DRAFT_REPLAY_ENV",
+    "DRAFT_REPLAY_NAME",
     "DFlash2Drafter",
     "DFlash2Layer",
     "DraftLinear",
     "GroupedDynamicCausalConv",
+    "draft_replay_enabled",
+    "draft_site",
 ]

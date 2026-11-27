@@ -27,6 +27,7 @@ from .fast.decoder import (DECLINED, DepthTableCheck, FastDecoder, FastPending, 
 from .fast.state import MAX_PANEL
 from .fast.step import wide_rows_exact
 from .cache import (
+    _PROMPT_ROWS,
     rollback_batch_conv_tape,
     rollback_batch_kv_cache,
     settle_bank_steps,
@@ -40,25 +41,98 @@ from .vision import VisionTower
 _dflash2_prefill_observer: ContextVar = ContextVar(
     "inkling_dflash2_prefill_observer", default=None
 )
+_dflash2_prefill_total_tokens: ContextVar = ContextVar(
+    "inkling_dflash2_prefill_total_tokens", default=None
+)
 
 
 @contextmanager
-def observe_dflash2_prefill(ctx):
-    """Stream chunked prefill target taps into a DFlash2 ``ContextKv`` in O(1) memory."""
-    token = _dflash2_prefill_observer.set(ctx)
+def observe_dflash2_prefill(ctx, total_tokens: int | None = None):
+    """Stream chunked prefill target taps into a DFlash2 ``ContextKv`` in O(1) memory.
+
+    When ``total_tokens`` (or ``ctx.prefill_target_len``, or the enclosing ``prompt_rows``
+    context) is known, prefill chunks strictly preceding ``total_tokens - ctx.window`` are
+    skipped with zero K/V projections because the rotating ring would overwrite them before
+    decode starts.
+    """
+    tok_ctx = _dflash2_prefill_observer.set(ctx)
+    tok_len = _dflash2_prefill_total_tokens.set(
+        int(total_tokens) if total_tokens is not None else None
+    )
     try:
         yield ctx
     finally:
-        _dflash2_prefill_observer.reset(token)
+        _dflash2_prefill_total_tokens.reset(tok_len)
+        _dflash2_prefill_observer.reset(tok_ctx)
 
 
-def _feed_dflash2_observer(dflash2, obs, features, pre_offset: int) -> None:
+def _dflash2_keep_from(obs, total_tokens: int | None = None) -> int | None:
+    """Earliest absolute token position that survives in ``obs`` at the end of prefill."""
+    if obs is None:
+        return None
+    target_total = total_tokens
+    if target_total is None:
+        target_total = _dflash2_prefill_total_tokens.get()
+    if target_total is None:
+        target_total = getattr(obs, "prefill_target_len", None)
+    if target_total is None:
+        target_total = _PROMPT_ROWS.get()
+    if target_total is None:
+        return None
+    total_int = int(target_total)
+    if total_int <= 0:
+        return None
+    return max(0, total_int - int(obs.window))
+
+
+def _advance_dflash2_skipped_chunk(obs, chunk_end: int) -> None:
+    """Advance ``obs`` past a prefill chunk that lies completely before ``keep_from``."""
+    end_pos = int(chunk_end)
+    if obs.stored > 0:
+        obs.reset()
+    if end_pos > obs.logical_len:
+        obs.advance_empty(end_pos)
+
+
+def _feed_dflash2_observer(
+    dflash2,
+    obs,
+    features,
+    pre_offset: int,
+    *,
+    total_tokens: int | None = None,
+) -> None:
     if obs is None or dflash2 is None or not features:
         return
-    if obs.stored == 0 and pre_offset > obs.logical_len:
-        obs.advance_empty(pre_offset)
-    if obs.logical_len == pre_offset:
-        dflash2.observe_committed(features, obs, first_pos=pre_offset, record_undo=False)
+    chunk_rows = int(features[0].shape[1])
+    if chunk_rows <= 0:
+        return
+    pre = int(pre_offset)
+    keep_from = _dflash2_keep_from(obs, total_tokens=total_tokens)
+    if keep_from is not None:
+        chunk_end = pre + chunk_rows
+        if chunk_end <= keep_from:
+            # Entire chunk will be overwritten in the rotating ring before decode starts.
+            _advance_dflash2_skipped_chunk(obs, chunk_end)
+            return
+        if pre < keep_from < chunk_end:
+            # Slice only the surviving tail [keep_from - pre :] and project zero dropped rows.
+            drop = keep_from - pre
+            sliced = [feat[:, drop:, :] for feat in features]
+            if obs.stored > 0:
+                obs.reset()
+            if keep_from > obs.logical_len:
+                obs.advance_empty(keep_from)
+            if obs.logical_len == keep_from:
+                dflash2.observe_committed(
+                    sliced, obs, first_pos=keep_from, record_undo=False
+                )
+            return
+
+    if obs.stored == 0 and pre > obs.logical_len:
+        obs.advance_empty(pre)
+    if obs.logical_len == pre:
+        dflash2.observe_committed(features, obs, first_pos=pre, record_undo=False)
 
 
 def make_weights_resident(model, drafter):
@@ -763,11 +837,22 @@ class InklingRuntime(MTPLXRuntime):
         dflash2 = getattr(self, "dflash2", None)
         observe_dflash2 = dflash2_obs is not None and dflash2 is not None
         pre_offset = int(cache[0].offset) if (observe_dflash2 and cache) else 0
+        chunk_rows = int(input_ids.shape[-1])
+        keep_from = _dflash2_keep_from(dflash2_obs) if observe_dflash2 else None
+        skip_dflash2_chunk = bool(
+            observe_dflash2
+            and keep_from is not None
+            and (pre_offset + chunk_rows) <= keep_from
+        )
+        need_dflash2_taps = observe_dflash2 and not skip_dflash2_chunk
         served = self.fast.forward_one(
-            input_ids, cache, return_hidden or observe_dflash2, emit_logits, input_embeddings
+            input_ids, cache, return_hidden or need_dflash2_taps, emit_logits, input_embeddings
         )
         if served is not DECLINED:
-            if observe_dflash2:
+            if skip_dflash2_chunk:
+                _advance_dflash2_skipped_chunk(dflash2_obs, pre_offset + chunk_rows)
+                return served
+            if need_dflash2_taps:
                 logits_s, hidden_cat = served
                 n_taps = len(dflash2.capture_ids)
                 h_dim = int(self.model.config["hidden_size"])
@@ -781,15 +866,17 @@ class InklingRuntime(MTPLXRuntime):
             return served
         captures = (
             self.model.capture_ids
-            if return_hidden or self.drafter is not None or observe_dflash2
+            if return_hidden or self.drafter is not None or need_dflash2_taps
             else ()
         )
         # The global visits' banks at the rows the read reaches, allocated once (cache.prompt_rows).
-        size_global_banks(cache, int(input_ids.shape[-1]))
+        size_global_banks(cache, chunk_rows)
         h, features = self.model.forward(
             input_ids, cache[: self.trunk_entries], input_embeddings, captures
         )
-        if observe_dflash2:
+        if skip_dflash2_chunk:
+            _advance_dflash2_skipped_chunk(dflash2_obs, pre_offset + chunk_rows)
+        elif need_dflash2_taps:
             _feed_dflash2_observer(dflash2, dflash2_obs, features, pre_offset)
         if self.drafter:
             self.drafter.observe(features, cache[self.trunk_entries :])
