@@ -2153,9 +2153,978 @@ def _pair_rows(rows):
     return mx.repeat(mx.arange(rows, dtype=mx.uint32), TOP_K)
 
 
+# ----------------------------------------------------------------------------------------
+# PANEL_V2: Half-Simdgroup Grouped Decode/Verify MoE (W = 2..32, NVFP4 & MXFP8)
+#   1. ROUTE_GROUP_V2 : top-8 routing + compact expert-tile packing (BM=4 for W<=4, BM=8 for W=5..32)
+#   2. UP_SWIGLU_V2   : 16-lane half-simdgroups (16 K-vals/lane = 256/sweep), fused gate+up+SwiGLU -> h[T]
+#   3. MID_QUANT_V2   : 1 TG/pair (384 threads = 12 simdgroups x 3 groups of 32) exact NVFP4/MXFP8 quant
+#   4. DOWN_V2        : 16-lane half-simdgroups (2 output rows/half-sg, 4 sweeps + sub<8 tail) -> raw2
+# ----------------------------------------------------------------------------------------
+
+_V2_HELPERS = """
+// 4-step butterfly reduction within each 16-lane half-simdgroup (lanes 0..15 and 16..31
+// stay strictly isolated because every XOR mask is < 16).
+inline float mtplx_v2_sum16(float v) {
+    v += simd_shuffle_xor(v, 8u);
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+
+// Branchless unpack of 8 E2M1 nibbles (raw table values: e2m1 * 2^-14) into two float4s.
+inline void mtplx_v2_e2m1x8(uint w, thread float4& lo, thread float4& hi) {
+    const float2 f04 = float2(as_type<half2>(((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12)));
+    const float2 f15 = float2(as_type<half2>(((w & 0x00700070u) << 5) | ((w & 0x00800080u) << 8)));
+    const float2 f26 = float2(as_type<half2>(((w & 0x07000700u) << 1) | ((w & 0x08000800u) << 4)));
+    const float2 f37 = float2(as_type<half2>(((w & 0x70007000u) >> 3) | (w & 0x80008000u)));
+    lo = float4(f04.x, f15.x, f26.x, f37.x);
+    hi = float4(f04.y, f15.y, f26.y, f37.y);
+}
+
+// 256-entry threadgroup byte LUT unpack of 8 E2M1 nibbles (bit-identical to mtplx_v2_e2m1x8).
+inline void mtplx_v2_e2m1x8_lut(uint w, threadgroup const half2* lut,
+                                thread float4& lo, thread float4& hi) {
+    const float2 p0 = float2(lut[w & 0xFFu]);
+    const float2 p1 = float2(lut[(w >> 8) & 0xFFu]);
+    const float2 p2 = float2(lut[(w >> 16) & 0xFFu]);
+    const float2 p3 = float2(lut[w >> 24]);
+    lo = float4(p0.x, p0.y, p1.x, p1.y);
+    hi = float4(p2.x, p2.y, p3.x, p3.y);
+}
+
+// Branchless unpack of 4 E4M3 bytes (raw table values: e4m3 * 2^-8) into one float4.
+inline float4 mtplx_v2_e4m3x4(uint w) {
+    const float2 f02 = float2(as_type<half2>(((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8)));
+    const float2 f13 = float2(as_type<half2>(((w & 0x7F007F00u) >> 1) | (w & 0x80008000u)));
+    return float4(f02.x, f13.x, f02.y, f13.y);
+}
+
+// Folded NVFP4 block scale: l3_e4m3(b) * 16384.0f == l3_e4m3_raw(b) * 2^22 (bit-exact in FP32).
+inline float mtplx_v2_nvfp4_scale(uint b) {
+    return float(as_type<half>(ushort(((b & 127u) << 7) | ((b & 128u) << 8)))) * 4194304.0f;
+}
+
+// Folded MXFP8 block scale: l3_e8m0(b) * 256.0f.
+inline float mtplx_v2_mxfp8_scale(uint b) {
+    return l3_e8m0(b) * 256.0f;
+}
+
+// Load 8 contiguous half activations (16-byte aligned) as two float4s.
+inline void mtplx_v2_load_x8_half(const device half* p, thread float4& x0, thread float4& x1) {
+    const uint4 u = *(const device uint4*)(p);
+    x0 = float4(float2(as_type<half2>(u.x)), float2(as_type<half2>(u.y)));
+    x1 = float4(float2(as_type<half2>(u.z)), float2(as_type<half2>(u.w)));
+}
+
+// Load 8 contiguous float activations (16-byte aligned) as two float4s.
+inline void mtplx_v2_load_x8_float(const device float* p, thread float4& x0, thread float4& x1) {
+    x0 = *(const device float4*)(p);
+    x1 = *(const device float4*)(p + 4u);
+}
+
+// Exact capped SwiGLU returning stream type T (matches expert_fusion.SWIGLU statements).
+template <typename T>
+inline T mtplx_v2_capped_swiglu(T gq, T uq, float gcap, float ucap) {
+    const float gate = float(gq);
+    const float up = float(uq);
+    const float t1 = gate / gcap;
+    const float t2 = metal::precise::tanh(t1);
+    const float t3 = gcap * t2;
+    const float y = 1.0f / (1.0f + metal::exp(metal::abs(gate)));
+    const float t4 = (gate < 0.0f) ? y : 1.0f - y;
+    const float t5 = t3 * t4;
+    const float t6 = up / ucap;
+    const float t7 = metal::precise::tanh(t6);
+    const float t8 = ucap * t7;
+    const float t9 = t5 * t8;
+    return static_cast<T>(t9);
+}
+"""
+
+ROUTE_GROUP_V2 = """
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup uint pe[W * 8];
+    threadgroup uint cnt_e[128];
+    threadgroup uint tile_base_e[128];
+    threadgroup uint total_tiles_tg[1];
+    for (uint r = sg; r < uint(W); r += 8u) {
+        uint ex;
+        float pr;
+        l3_route_row(logits + r * 128u, bias, rconsts[0], rconsts[1], lane, ex, pr);
+        if (lane < 8u) {
+            pe[r * 8u + lane] = ex;
+            experts[r * 8u + lane] = ex;
+            prob[r * 8u + lane] = pr;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) {
+        uint c = 0u;
+        for (uint i = 0u; i < uint(W) * 8u; ++i) {
+            c += (pe[i] == tid) ? 1u : 0u;
+        }
+        cnt_e[tid] = c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint tc[4];
+        uint mine = 0u;
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint c = cnt_e[4u * lane + q];
+            tc[q] = (c + uint(BM) - 1u) / uint(BM);
+            mine += tc[q];
+        }
+        uint base = simd_prefix_exclusive_sum(mine);
+        const uint total_tiles = simd_sum(mine);
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint e = 4u * lane + q;
+            tile_base_e[e] = base;
+            const uint c = cnt_e[e];
+            for (uint t = 0u; t < tc[q]; ++t) {
+                const uint rem = c - t * uint(BM);
+                tile_exp[base + t] = e;
+                tile_cnt[base + t] = rem < uint(BM) ? rem : uint(BM);
+            }
+            base += tc[q];
+        }
+        if (lane == 0u) {
+            total_tiles_tg[0] = total_tiles;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total_tiles = total_tiles_tg[0];
+    for (uint t = total_tiles + tid; t < uint(MAX_TILES); t += 256u) {
+        tile_exp[t] = 0xFFFFFFFFu;
+        tile_cnt[t] = 0u;
+    }
+    for (uint p = tid; p < uint(W) * 8u; p += 256u) {
+        const uint e = pe[p];
+        uint pos = 0u;
+        for (uint q = 0u; q < p; ++q) {
+            pos += (pe[q] == e) ? 1u : 0u;
+        }
+        const uint t_off = pos / uint(BM);
+        const uint m_off = pos % uint(BM);
+        tile_picks[(tile_base_e[e] + t_off) * uint(BM) + m_off] = p;
+    }
+"""
+
+UP_SWIGLU_V2 = """
+    const uint tile_idx = threadgroup_position_in_grid.x;
+    const uint e = tile_exp[tile_idx];
+    if (e == 0xFFFFFFFFu) return;
+    const uint cnt = tile_cnt[tile_idx];
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint half_sg = lane >> 4;
+    const uint sub = lane & 15u;
+    const uint mid_row = (threadgroup_position_in_grid.y * 4u + sg) * 2u + half_sg;
+    const uint gate_row = 2u * mid_row;
+    const uint up_row = gate_row + 1u;
+#if FP4
+    constexpr uint CW = 288u;
+    constexpr uint SW = 144u;
+    const float eo = expert_outer[e];
+#else
+    constexpr uint CW = 576u;
+    constexpr uint SW = 72u;
+#endif
+    const device uint* wgate = codes + (size_t(e) * 2304u + gate_row) * CW;
+    const device uint* wup = codes + (size_t(e) * 2304u + up_row) * CW;
+    const device uchar* sgate = scales + (size_t(e) * 2304u + gate_row) * SW;
+    const device uchar* sup = scales + (size_t(e) * 2304u + up_row) * SW;
+#if FP4 && LUT
+    threadgroup half2 v2_nvfp4_lut[256];
+    {
+        const uint tid_ = sg * 32u + lane;
+        for (uint b_ = tid_; b_ < 256u; b_ += 128u) {
+            const uint lo_ = b_ & 0xFu;
+            const uint hi_ = b_ >> 4;
+            const ushort hlo_ = ushort(((lo_ & 7u) << 9) | ((lo_ & 8u) << 12));
+            const ushort hhi_ = ushort(((hi_ & 7u) << 9) | ((hi_ & 8u) << 12));
+            v2_nvfp4_lut[b_] = half2(as_type<half>(hlo_), as_type<half>(hhi_));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    const device uint* tp = tile_picks + tile_idx * uint(BM);
+    if (cnt == 1u) {
+        const uint p0 = tp[0];
+        const uint r0 = p0 >> 3;
+        const uint xbase = r0 * 2304u + sub * 16u;
+        float ag0 = 0.0f;
+        float au0 = 0.0f;
+        for (uint b = 0u; b < 9u; ++b) {
+            const uint xoff = xbase + b * 256u;
+#if FP4
+            const float sc_g = mtplx_v2_nvfp4_scale(sgate[b * 16u + sub]);
+            const float sc_u = mtplx_v2_nvfp4_scale(sup[b * 16u + sub]);
+            const uint2 gw = *(const device uint2*)(wgate + b * 32u + sub * 2u);
+            const uint2 uw = *(const device uint2*)(wup + b * 32u + sub * 2u);
+#else
+            const float sc_g = mtplx_v2_mxfp8_scale(sgate[b * 8u + (sub >> 1)]);
+            const float sc_u = mtplx_v2_mxfp8_scale(sup[b * 8u + (sub >> 1)]);
+            const uint4 gw = *(const device uint4*)(wgate + b * 64u + sub * 4u);
+            const uint4 uw = *(const device uint4*)(wup + b * 64u + sub * 4u);
+#endif
+            float4 x0, x1, f0, f1;
+#if XH
+            mtplx_v2_load_x8_half(xin + xoff, x0, x1);
+#else
+            mtplx_v2_load_x8_float(xin + xoff, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(gw.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(gw.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(gw.x);
+            f1 = mtplx_v2_e4m3x4(gw.y);
+#endif
+            ag0 = metal::fma(sc_g, metal::dot(x0, f0) + metal::dot(x1, f1), ag0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(uw.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(uw.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(uw.x);
+            f1 = mtplx_v2_e4m3x4(uw.y);
+#endif
+            au0 = metal::fma(sc_u, metal::dot(x0, f0) + metal::dot(x1, f1), au0);
+#if XH
+            mtplx_v2_load_x8_half(xin + xoff + 8u, x0, x1);
+#else
+            mtplx_v2_load_x8_float(xin + xoff + 8u, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(gw.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(gw.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(gw.z);
+            f1 = mtplx_v2_e4m3x4(gw.w);
+#endif
+            ag0 = metal::fma(sc_g, metal::dot(x0, f0) + metal::dot(x1, f1), ag0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(uw.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(uw.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(uw.z);
+            f1 = mtplx_v2_e4m3x4(uw.w);
+#endif
+            au0 = metal::fma(sc_u, metal::dot(x0, f0) + metal::dot(x1, f1), au0);
+        }
+        const float graw = mtplx_v2_sum16(ag0);
+        const float uraw = mtplx_v2_sum16(au0);
+        if (sub == 0u) {
+#if FP4
+            const float scale = row_outer[r0] * eo;
+            const T gq = static_cast<T>(graw * scale);
+            const T uq = static_cast<T>(uraw * scale);
+#else
+            const T gq = static_cast<T>(graw);
+            const T uq = static_cast<T>(uraw);
+#endif
+            h[p0 * 1152u + mid_row] = mtplx_v2_capped_swiglu<T>(
+                gq, uq, static_cast<float>(GATE_CAP), static_cast<float>(UP_CAP));
+        }
+    } else {
+        uint m_off[BM];
+        float ag[BM];
+        float au[BM];
+        #pragma unroll
+        for (uint m = 0u; m < uint(BM); ++m) {
+            m_off[m] = (m < cnt) ? ((tp[m] >> 3) * 2304u + sub * 16u) : 0u;
+            ag[m] = 0.0f;
+            au[m] = 0.0f;
+        }
+        for (uint b = 0u; b < 9u; ++b) {
+#if FP4
+            const float sc_g = mtplx_v2_nvfp4_scale(sgate[b * 16u + sub]);
+            const float sc_u = mtplx_v2_nvfp4_scale(sup[b * 16u + sub]);
+            const uint2 gw = *(const device uint2*)(wgate + b * 32u + sub * 2u);
+            const uint2 uw = *(const device uint2*)(wup + b * 32u + sub * 2u);
+#else
+            const float sc_g = mtplx_v2_mxfp8_scale(sgate[b * 8u + (sub >> 1)]);
+            const float sc_u = mtplx_v2_mxfp8_scale(sup[b * 8u + (sub >> 1)]);
+            const uint4 gw = *(const device uint4*)(wgate + b * 64u + sub * 4u);
+            const uint4 uw = *(const device uint4*)(wup + b * 64u + sub * 4u);
+#endif
+            float4 fg0, fg1, fu0, fu1;
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(gw.x, v2_nvfp4_lut, fg0, fg1);
+            mtplx_v2_e2m1x8_lut(uw.x, v2_nvfp4_lut, fu0, fu1);
+#else
+            mtplx_v2_e2m1x8(gw.x, fg0, fg1);
+            mtplx_v2_e2m1x8(uw.x, fu0, fu1);
+#endif
+#else
+            fg0 = mtplx_v2_e4m3x4(gw.x);
+            fg1 = mtplx_v2_e4m3x4(gw.y);
+            fu0 = mtplx_v2_e4m3x4(uw.x);
+            fu1 = mtplx_v2_e4m3x4(uw.y);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(xin + m_off[m] + b * 256u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(xin + m_off[m] + b * 256u, x0, x1);
+#endif
+                    ag[m] = metal::fma(sc_g, metal::dot(x0, fg0) + metal::dot(x1, fg1), ag[m]);
+                    au[m] = metal::fma(sc_u, metal::dot(x0, fu0) + metal::dot(x1, fu1), au[m]);
+                }
+            }
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(gw.y, v2_nvfp4_lut, fg0, fg1);
+            mtplx_v2_e2m1x8_lut(uw.y, v2_nvfp4_lut, fu0, fu1);
+#else
+            mtplx_v2_e2m1x8(gw.y, fg0, fg1);
+            mtplx_v2_e2m1x8(uw.y, fu0, fu1);
+#endif
+#else
+            fg0 = mtplx_v2_e4m3x4(gw.z);
+            fg1 = mtplx_v2_e4m3x4(gw.w);
+            fu0 = mtplx_v2_e4m3x4(uw.z);
+            fu1 = mtplx_v2_e4m3x4(uw.w);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(xin + m_off[m] + b * 256u + 8u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(xin + m_off[m] + b * 256u + 8u, x0, x1);
+#endif
+                    ag[m] = metal::fma(sc_g, metal::dot(x0, fg0) + metal::dot(x1, fg1), ag[m]);
+                    au[m] = metal::fma(sc_u, metal::dot(x0, fu0) + metal::dot(x1, fu1), au[m]);
+                }
+            }
+        }
+        float my_g = 0.0f;
+        float my_u = 0.0f;
+        #pragma unroll
+        for (uint m = 0u; m < uint(BM); ++m) {
+            if (m < cnt) {
+                const float gv = mtplx_v2_sum16(ag[m]);
+                const float uv = mtplx_v2_sum16(au[m]);
+                if (sub == m) {
+                    my_g = gv;
+                    my_u = uv;
+                }
+            }
+        }
+        if (sub < cnt) {
+            const uint p = tp[sub];
+#if FP4
+            const uint r = p >> 3;
+            const float scale = row_outer[r] * eo;
+            const T gq = static_cast<T>(my_g * scale);
+            const T uq = static_cast<T>(my_u * scale);
+#else
+            const T gq = static_cast<T>(my_g);
+            const T uq = static_cast<T>(my_u);
+#endif
+            h[p * 1152u + mid_row] = mtplx_v2_capped_swiglu<T>(
+                gq, uq, static_cast<float>(GATE_CAP), static_cast<float>(UP_CAP));
+        }
+    }
+"""
+
+MID_QUANT_V2 = """
+    const uint pair = threadgroup_position_in_grid.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const device T* hrow = h + pair * 1152u;
+#if FP4
+    threadgroup float scratch[12];
+    float hv[3];
+    float local = 0.0f;
+    bool nan_seen = false;
+    #pragma unroll
+    for (uint c = 0u; c < 3u; ++c) {
+        const uint idx = (c * 12u + sg) * 32u + lane;
+        const float v = float(hrow[idx]);
+        hv[c] = v;
+        const float a = abs(v);
+        nan_seen = nan_seen || isnan(a);
+        local = max(local, a);
+    }
+    const float peak = fused_row_peak_fast(local, nan_seen, scratch, sg, lane, 12u);
+    if (sg == 0u && lane == 0u) {
+        mid_outer[pair] = peak / 1536.0f;
+    }
+    #pragma unroll
+    for (uint c = 0u; c < 3u; ++c) {
+        const uint idx = (c * 12u + sg) * 32u + lane;
+        const float q = fused_quantize<true>(hv[c], peak, lane);
+#if XH
+        mid_q[pair * 1152u + idx] = static_cast<half>(q);
+#else
+        mid_q[pair * 1152u + idx] = q;
+#endif
+    }
+#else
+    #pragma unroll
+    for (uint c = 0u; c < 3u; ++c) {
+        const uint idx = (c * 12u + sg) * 32u + lane;
+        const float v = float(hrow[idx]);
+        mid_q[pair * 1152u + idx] = fused_quantize<false>(v, 0.0f, lane);
+    }
+#endif
+"""
+
+DOWN_V2 = """
+    const uint tile_idx = threadgroup_position_in_grid.x;
+    const uint e = tile_exp[tile_idx];
+    if (e == 0xFFFFFFFFu) return;
+    const uint cnt = tile_cnt[tile_idx];
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint half_sg = lane >> 4;
+    const uint sub = lane & 15u;
+    const uint row0 = (threadgroup_position_in_grid.y * 4u + sg) * 4u + half_sg * 2u;
+    const uint row1 = row0 + 1u;
+#if FP4
+    constexpr uint CW = 144u;
+    constexpr uint SW = 72u;
+#else
+    constexpr uint CW = 288u;
+    constexpr uint SW = 36u;
+#endif
+    const device uint* w0 = codes + (size_t(e) * 2304u + row0) * CW;
+    const device uint* w1 = codes + (size_t(e) * 2304u + row1) * CW;
+    const device uchar* s0 = scales + (size_t(e) * 2304u + row0) * SW;
+    const device uchar* s1 = scales + (size_t(e) * 2304u + row1) * SW;
+#if FP4 && LUT
+    threadgroup half2 v2_nvfp4_lut[256];
+    {
+        const uint tid_ = sg * 32u + lane;
+        for (uint b_ = tid_; b_ < 256u; b_ += 128u) {
+            const uint lo_ = b_ & 0xFu;
+            const uint hi_ = b_ >> 4;
+            const ushort hlo_ = ushort(((lo_ & 7u) << 9) | ((lo_ & 8u) << 12));
+            const ushort hhi_ = ushort(((hi_ & 7u) << 9) | ((hi_ & 8u) << 12));
+            v2_nvfp4_lut[b_] = half2(as_type<half>(hlo_), as_type<half>(hhi_));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    const device uint* tp = tile_picks + tile_idx * uint(BM);
+    if (cnt == 1u) {
+        const uint p0 = tp[0];
+        const uint xbase = p0 * 1152u + sub * 16u;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        #pragma unroll
+        for (uint b = 0u; b < 4u; ++b) {
+            const uint xoff = xbase + b * 256u;
+#if FP4
+            const float sc0 = mtplx_v2_nvfp4_scale(s0[b * 16u + sub]);
+            const float sc1 = mtplx_v2_nvfp4_scale(s1[b * 16u + sub]);
+            const uint2 dw0 = *(const device uint2*)(w0 + b * 32u + sub * 2u);
+            const uint2 dw1 = *(const device uint2*)(w1 + b * 32u + sub * 2u);
+#else
+            const float sc0 = mtplx_v2_mxfp8_scale(s0[b * 8u + (sub >> 1)]);
+            const float sc1 = mtplx_v2_mxfp8_scale(s1[b * 8u + (sub >> 1)]);
+            const uint4 dw0 = *(const device uint4*)(w0 + b * 64u + sub * 4u);
+            const uint4 dw1 = *(const device uint4*)(w1 + b * 64u + sub * 4u);
+#endif
+            float4 x0, x1, f0, f1;
+#if XH
+            mtplx_v2_load_x8_half(mid_q + xoff, x0, x1);
+#else
+            mtplx_v2_load_x8_float(mid_q + xoff, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw0.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw0.x);
+            f1 = mtplx_v2_e4m3x4(dw0.y);
+#endif
+            a0 = metal::fma(sc0, metal::dot(x0, f0) + metal::dot(x1, f1), a0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw1.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw1.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw1.x);
+            f1 = mtplx_v2_e4m3x4(dw1.y);
+#endif
+            a1 = metal::fma(sc1, metal::dot(x0, f0) + metal::dot(x1, f1), a1);
+#if XH
+            mtplx_v2_load_x8_half(mid_q + xoff + 8u, x0, x1);
+#else
+            mtplx_v2_load_x8_float(mid_q + xoff + 8u, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw0.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw0.z);
+            f1 = mtplx_v2_e4m3x4(dw0.w);
+#endif
+            a0 = metal::fma(sc0, metal::dot(x0, f0) + metal::dot(x1, f1), a0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw1.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw1.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw1.z);
+            f1 = mtplx_v2_e4m3x4(dw1.w);
+#endif
+            a1 = metal::fma(sc1, metal::dot(x0, f0) + metal::dot(x1, f1), a1);
+        }
+        if (sub < 8u) {
+            const uint xoff = xbase + 1024u;
+#if FP4
+            const float sc0 = mtplx_v2_nvfp4_scale(s0[64u + sub]);
+            const float sc1 = mtplx_v2_nvfp4_scale(s1[64u + sub]);
+            const uint2 dw0 = *(const device uint2*)(w0 + 128u + sub * 2u);
+            const uint2 dw1 = *(const device uint2*)(w1 + 128u + sub * 2u);
+#else
+            const float sc0 = mtplx_v2_mxfp8_scale(s0[32u + (sub >> 1)]);
+            const float sc1 = mtplx_v2_mxfp8_scale(s1[32u + (sub >> 1)]);
+            const uint4 dw0 = *(const device uint4*)(w0 + 256u + sub * 4u);
+            const uint4 dw1 = *(const device uint4*)(w1 + 256u + sub * 4u);
+#endif
+            float4 x0, x1, f0, f1;
+#if XH
+            mtplx_v2_load_x8_half(mid_q + xoff, x0, x1);
+#else
+            mtplx_v2_load_x8_float(mid_q + xoff, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw0.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw0.x);
+            f1 = mtplx_v2_e4m3x4(dw0.y);
+#endif
+            a0 = metal::fma(sc0, metal::dot(x0, f0) + metal::dot(x1, f1), a0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw1.x, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw1.x, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw1.x);
+            f1 = mtplx_v2_e4m3x4(dw1.y);
+#endif
+            a1 = metal::fma(sc1, metal::dot(x0, f0) + metal::dot(x1, f1), a1);
+#if XH
+            mtplx_v2_load_x8_half(mid_q + xoff + 8u, x0, x1);
+#else
+            mtplx_v2_load_x8_float(mid_q + xoff + 8u, x0, x1);
+#endif
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw0.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw0.z);
+            f1 = mtplx_v2_e4m3x4(dw0.w);
+#endif
+            a0 = metal::fma(sc0, metal::dot(x0, f0) + metal::dot(x1, f1), a0);
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw1.y, v2_nvfp4_lut, f0, f1);
+#else
+            mtplx_v2_e2m1x8(dw1.y, f0, f1);
+#endif
+#else
+            f0 = mtplx_v2_e4m3x4(dw1.z);
+            f1 = mtplx_v2_e4m3x4(dw1.w);
+#endif
+            a1 = metal::fma(sc1, metal::dot(x0, f0) + metal::dot(x1, f1), a1);
+        }
+        const float v0 = mtplx_v2_sum16(a0);
+        const float v1 = mtplx_v2_sum16(a1);
+        if (sub == 0u) {
+            *(device float2*)(raw + p0 * 2304u + row0) = float2(v0, v1);
+        }
+    } else {
+        uint m_off[BM];
+        float a0[BM];
+        float a1[BM];
+        #pragma unroll
+        for (uint m = 0u; m < uint(BM); ++m) {
+            m_off[m] = (m < cnt) ? (tp[m] * 1152u + sub * 16u) : 0u;
+            a0[m] = 0.0f;
+            a1[m] = 0.0f;
+        }
+        for (uint b = 0u; b < 4u; ++b) {
+#if FP4
+            const float sc0 = mtplx_v2_nvfp4_scale(s0[b * 16u + sub]);
+            const float sc1 = mtplx_v2_nvfp4_scale(s1[b * 16u + sub]);
+            const uint2 dw0 = *(const device uint2*)(w0 + b * 32u + sub * 2u);
+            const uint2 dw1 = *(const device uint2*)(w1 + b * 32u + sub * 2u);
+#else
+            const float sc0 = mtplx_v2_mxfp8_scale(s0[b * 8u + (sub >> 1)]);
+            const float sc1 = mtplx_v2_mxfp8_scale(s1[b * 8u + (sub >> 1)]);
+            const uint4 dw0 = *(const device uint4*)(w0 + b * 64u + sub * 4u);
+            const uint4 dw1 = *(const device uint4*)(w1 + b * 64u + sub * 4u);
+#endif
+            float4 f00, f01, f10, f11;
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.x, v2_nvfp4_lut, f00, f01);
+            mtplx_v2_e2m1x8_lut(dw1.x, v2_nvfp4_lut, f10, f11);
+#else
+            mtplx_v2_e2m1x8(dw0.x, f00, f01);
+            mtplx_v2_e2m1x8(dw1.x, f10, f11);
+#endif
+#else
+            f00 = mtplx_v2_e4m3x4(dw0.x);
+            f01 = mtplx_v2_e4m3x4(dw0.y);
+            f10 = mtplx_v2_e4m3x4(dw1.x);
+            f11 = mtplx_v2_e4m3x4(dw1.y);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(mid_q + m_off[m] + b * 256u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(mid_q + m_off[m] + b * 256u, x0, x1);
+#endif
+                    a0[m] = metal::fma(sc0, metal::dot(x0, f00) + metal::dot(x1, f01), a0[m]);
+                    a1[m] = metal::fma(sc1, metal::dot(x0, f10) + metal::dot(x1, f11), a1[m]);
+                }
+            }
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.y, v2_nvfp4_lut, f00, f01);
+            mtplx_v2_e2m1x8_lut(dw1.y, v2_nvfp4_lut, f10, f11);
+#else
+            mtplx_v2_e2m1x8(dw0.y, f00, f01);
+            mtplx_v2_e2m1x8(dw1.y, f10, f11);
+#endif
+#else
+            f00 = mtplx_v2_e4m3x4(dw0.z);
+            f01 = mtplx_v2_e4m3x4(dw0.w);
+            f10 = mtplx_v2_e4m3x4(dw1.z);
+            f11 = mtplx_v2_e4m3x4(dw1.w);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(mid_q + m_off[m] + b * 256u + 8u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(mid_q + m_off[m] + b * 256u + 8u, x0, x1);
+#endif
+                    a0[m] = metal::fma(sc0, metal::dot(x0, f00) + metal::dot(x1, f01), a0[m]);
+                    a1[m] = metal::fma(sc1, metal::dot(x0, f10) + metal::dot(x1, f11), a1[m]);
+                }
+            }
+        }
+        if (sub < 8u) {
+#if FP4
+            const float sc0 = mtplx_v2_nvfp4_scale(s0[64u + sub]);
+            const float sc1 = mtplx_v2_nvfp4_scale(s1[64u + sub]);
+            const uint2 dw0 = *(const device uint2*)(w0 + 128u + sub * 2u);
+            const uint2 dw1 = *(const device uint2*)(w1 + 128u + sub * 2u);
+#else
+            const float sc0 = mtplx_v2_mxfp8_scale(s0[32u + (sub >> 1)]);
+            const float sc1 = mtplx_v2_mxfp8_scale(s1[32u + (sub >> 1)]);
+            const uint4 dw0 = *(const device uint4*)(w0 + 256u + sub * 4u);
+            const uint4 dw1 = *(const device uint4*)(w1 + 256u + sub * 4u);
+#endif
+            float4 f00, f01, f10, f11;
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.x, v2_nvfp4_lut, f00, f01);
+            mtplx_v2_e2m1x8_lut(dw1.x, v2_nvfp4_lut, f10, f11);
+#else
+            mtplx_v2_e2m1x8(dw0.x, f00, f01);
+            mtplx_v2_e2m1x8(dw1.x, f10, f11);
+#endif
+#else
+            f00 = mtplx_v2_e4m3x4(dw0.x);
+            f01 = mtplx_v2_e4m3x4(dw0.y);
+            f10 = mtplx_v2_e4m3x4(dw1.x);
+            f11 = mtplx_v2_e4m3x4(dw1.y);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(mid_q + m_off[m] + 1024u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(mid_q + m_off[m] + 1024u, x0, x1);
+#endif
+                    a0[m] = metal::fma(sc0, metal::dot(x0, f00) + metal::dot(x1, f01), a0[m]);
+                    a1[m] = metal::fma(sc1, metal::dot(x0, f10) + metal::dot(x1, f11), a1[m]);
+                }
+            }
+#if FP4
+#if LUT
+            mtplx_v2_e2m1x8_lut(dw0.y, v2_nvfp4_lut, f00, f01);
+            mtplx_v2_e2m1x8_lut(dw1.y, v2_nvfp4_lut, f10, f11);
+#else
+            mtplx_v2_e2m1x8(dw0.y, f00, f01);
+            mtplx_v2_e2m1x8(dw1.y, f10, f11);
+#endif
+#else
+            f00 = mtplx_v2_e4m3x4(dw0.z);
+            f01 = mtplx_v2_e4m3x4(dw0.w);
+            f10 = mtplx_v2_e4m3x4(dw1.z);
+            f11 = mtplx_v2_e4m3x4(dw1.w);
+#endif
+            #pragma unroll
+            for (uint m = 0u; m < uint(BM); ++m) {
+                if (m < cnt) {
+                    float4 x0, x1;
+#if XH
+                    mtplx_v2_load_x8_half(mid_q + m_off[m] + 1024u + 8u, x0, x1);
+#else
+                    mtplx_v2_load_x8_float(mid_q + m_off[m] + 1024u + 8u, x0, x1);
+#endif
+                    a0[m] = metal::fma(sc0, metal::dot(x0, f00) + metal::dot(x1, f01), a0[m]);
+                    a1[m] = metal::fma(sc1, metal::dot(x0, f10) + metal::dot(x1, f11), a1[m]);
+                }
+            }
+        }
+        float my_v0 = 0.0f;
+        float my_v1 = 0.0f;
+        #pragma unroll
+        for (uint m = 0u; m < uint(BM); ++m) {
+            if (m < cnt) {
+                const float v0 = mtplx_v2_sum16(a0[m]);
+                const float v1 = mtplx_v2_sum16(a1[m]);
+                if (sub == m) {
+                    my_v0 = v0;
+                    my_v1 = v1;
+                }
+            }
+        }
+        if (sub < cnt) {
+            const uint p = tp[sub];
+            *(device float2*)(raw + p * 2304u + row0) = float2(my_v0, my_v1);
+        }
+    }
+"""
+
+
+def _v2_header(extra=""):
+    return _header(_V2_HELPERS + extra)
+
+
+def panel_v2_enabled() -> bool:
+    """Half-simdgroup grouped decode/verify MoE (PANEL_V2, W = 2..32).
+
+    ON by default; set ``MTPLX_INKLING_EXPERT_PANEL_V2=0`` (or ``off``/``false``/``no``)
+    to fall back to the legacy ``PANEL`` path for A/B bisecting.
+    """
+    raw = os.environ.get("MTPLX_INKLING_EXPERT_PANEL_V2")
+    if raw is None or raw.strip() == "":
+        return True
+    return raw.strip().lower() not in ("0", "off", "false", "no")
+
+
+def panel_v2_bm(rows: int) -> int:
+    """Tile member cap BM for PANEL_V2: 4 for W <= 4, 8 for W = 5..32."""
+    return 4 if int(rows) <= 4 else 8
+
+
+def panel_v2_max_tiles(rows: int, bm: int | None = None) -> int:
+    """Tight, compile-time static upper bound on expert tiles for ``rows`` tokens.
+
+    For P = rows * TOP_K picks across EXPERTS=128 experts, with each active expert
+    split into ceil(c_e / BM) tiles:
+      * P <= 128: at most P tiles (every pick on a distinct expert);
+      * P > 128:  at most 128 + (P - 128) // BM tiles (exact achievable maximum).
+    """
+    bm_val = panel_v2_bm(rows) if bm is None else int(bm)
+    pairs = int(rows) * TOP_K
+    if pairs <= EXPERTS:
+        return pairs
+    return EXPERTS + (pairs - EXPERTS) // bm_val
+
+
+@lru_cache(maxsize=None)
+def _route_group_v2_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_panel_v2_route_group",
+        input_names=["logits", "bias", "rconsts"],
+        output_names=["experts", "prob", "tile_exp", "tile_cnt", "tile_picks"],
+        source=ROUTE_GROUP_V2,
+        header=_v2_header(),
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _up_swiglu_v2_kernel(fp4, xh=True, lut=False, caps=()):
+    use_xh = int(bool(fp4 and xh))
+    use_lut = int(bool(fp4 and lut))
+    fp4_only = lambda *names: list(names) if fp4 else []
+    extra = f"#define FP4 {int(fp4)}\n#define XH {use_xh}\n#define LUT {use_lut}\n"
+    extra += "".join(f"#define {k} {v}\n" for k, v in caps)
+    cap_tag = "_".join(
+        f"{k.lower()}{str(v).replace('.', 'p').replace('-', 'm')}" for k, v in caps
+    )
+    name = (
+        f"mtplx_inkling_panel_v2_up_swiglu_{'nvfp4' if fp4 else 'mxfp8'}"
+        + ("_xh" if use_xh else "")
+        + ("_lut" if use_lut else "")
+        + (f"_{cap_tag}" if cap_tag else "")
+    )
+    return launch_limits.kernel(
+        name=name,
+        input_names=[
+            "tile_exp", "tile_cnt", "tile_picks", "xin", "codes", "scales",
+            *fp4_only("row_outer", "expert_outer"),
+        ],
+        output_names=["h"],
+        source=UP_SWIGLU_V2,
+        header=_v2_header(extra),
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _mid_quant_v2_kernel(fp4, xh=True):
+    use_xh = int(bool(fp4 and xh))
+    fp4_only = lambda *names: list(names) if fp4 else []
+    extra = f"#define FP4 {int(fp4)}\n#define XH {use_xh}\n"
+    name = (
+        f"mtplx_inkling_panel_v2_mid_quant_{'nvfp4' if fp4 else 'mxfp8'}"
+        + ("_xh" if use_xh else "")
+    )
+    return launch_limits.kernel(
+        name=name,
+        input_names=["h"],
+        output_names=["mid_q", *fp4_only("mid_outer")],
+        source=MID_QUANT_V2,
+        header=_v2_header(extra),
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _down_v2_kernel(fp4, xh=True, lut=False):
+    use_xh = int(bool(fp4 and xh))
+    use_lut = int(bool(fp4 and lut))
+    extra = f"#define FP4 {int(fp4)}\n#define XH {use_xh}\n#define LUT {use_lut}\n"
+    name = (
+        f"mtplx_inkling_panel_v2_down_{'nvfp4' if fp4 else 'mxfp8'}"
+        + ("_xh" if use_xh else "")
+        + ("_lut" if use_lut else "")
+    )
+    return launch_limits.kernel(
+        name=name,
+        input_names=["tile_exp", "tile_cnt", "tile_picks", "mid_q", "codes", "scales"],
+        output_names=["raw"],
+        source=DOWN_V2,
+        header=_v2_header(extra),
+        ensure_row_contiguous=True,
+    )
+
+
+def _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=mx.bfloat16):
+    """Half-simdgroup grouped decode/verify MoE products for W = 2..32 (4 launches).
+
+    Static grids depend solely on (rows, BM, MAX_TILES) for full ReplaySite compatibility.
+    Strictly preserves exact NVFP4 and MXFP8 activation quantization on both gate_up and down.
+    """
+    pairs = rows * block.count
+    bm = panel_v2_bm(rows)
+    max_tiles = panel_v2_max_tiles(rows, bm)
+    lut = _nvfp4_lut_enabled()
+    in_xh = bool(fp4 and values.dtype == mx.float16)
+    mid_xh = bool(fp4 and HALF_ACTIVATIONS)
+
+    experts, prob, tile_exp, tile_cnt, tile_picks = _route_group_v2_kernel()(
+        inputs=[logits, block.bias, _route_consts(float(block.scale))],
+        template=[("W", rows), ("BM", bm), ("MAX_TILES", max_tiles)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(pairs,), (pairs,), (max_tiles,), (max_tiles,), (max_tiles * bm,)],
+        output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32],
+    )
+    caps = _caps(float(block.gate_cap), float(block.up_cap))
+    (h_mid,) = _up_swiglu_v2_kernel(fp4, xh=in_xh, lut=lut, caps=caps)(
+        inputs=[
+            tile_exp, tile_cnt, tile_picks, values,
+            block.gate_up.codes, block.gate_up.scales,
+            *([outer, block.gate_up.outer] if fp4 else []),
+        ],
+        template=[("T", dtype), ("BM", bm)],
+        grid=(32 * max_tiles, MIDDLE // 2, 1),
+        threadgroup=(32, 4, 1),
+        output_shapes=[(pairs, MIDDLE)],
+        output_dtypes=[dtype],
+    )
+    mid_outs = _mid_quant_v2_kernel(fp4, xh=mid_xh)(
+        inputs=[h_mid],
+        template=[("T", dtype)],
+        grid=(pairs * 384, 1, 1),
+        threadgroup=(384, 1, 1),
+        output_shapes=[(pairs, MIDDLE), *([(pairs,)] if fp4 else [])],
+        output_dtypes=[mx.float16 if mid_xh else mx.float32, *([mx.float32] if fp4 else [])],
+    )
+    mid_q = mid_outs[0]
+    mid_outer_m = mid_outs[1] if fp4 else None
+    (raw2,) = _down_v2_kernel(fp4, xh=mid_xh, lut=lut)(
+        inputs=[tile_exp, tile_cnt, tile_picks, mid_q, block.down.codes, block.down.scales],
+        template=[("BM", bm)],
+        grid=(32 * max_tiles, HIDDEN // 4, 1),
+        threadgroup=(32, 4, 1),
+        output_shapes=[(pairs, HIDDEN)],
+        output_dtypes=[mx.float32],
+    )
+    _count("panel_v2_nvfp4" if fp4 else "panel_v2_mxfp8")
+    return raw2, mid_outer_m, experts, prob
+
+
 def _panel_products(block, fp4, rows, logits, values, outer, layouts=None, dtype=mx.bfloat16):
-    """Route + plan, gate-up products, RC6's SwiGLU and down-input rounding, down products
-    (4 launches), each distinct expert of the panel read once."""
+    """Route + plan, gate-up products, SwiGLU and down-input rounding, down products
+    (4 launches), each distinct expert of the panel read once.
+
+    Routes W = 2..32 through half-simdgroup ``PANEL_V2`` by default (disable via
+    ``MTPLX_INKLING_EXPERT_PANEL_V2=0`` for A/B comparison against legacy ``PANEL``).
+    """
+    if layouts is None and 2 <= rows <= MAX_ROWS and panel_v2_enabled():
+        return _panel_v2_products(block, fp4, rows, logits, values, outer, dtype=dtype)
     pairs = rows * block.count
     wide = rows > PANEL_ROWS
     experts, prob, plan = _route_plan_kernel(wide)(
@@ -2211,7 +3180,7 @@ HALF_ACTIVATIONS = os.environ.get("MTPLX_INKLING_EXPERT_HALF_X", "1").lower() no
 
 
 def products_for(rows):
-    if PRODUCTS in ("mlx", "own"):
+    if PRODUCTS in ("mlx", "own", "panel_v2"):
         return PRODUCTS
     if PRODUCTS == "panel":
         return "panel"
@@ -2243,7 +3212,7 @@ def expert_visit_parts(block, norm_weight, conv_weight, source, partial, tail, *
                             conv_form, source, trace, logits, values, outer, h, peaks, dtype)
 
     rows_form = inputs_rows_at(rows)
-    half_values = fp4 and HALF_ACTIVATIONS and products == "panel"
+    half_values = fp4 and HALF_ACTIVATIONS and products in ("panel", "panel_v2")
     logits, values, *outer = _kernel("inputs_rows" if rows_form else "inputs", fp4)(
         inputs=[src, norm_weight, block.router, _consts(float(eps))],
         template=[*common, ("T", dtype)],
@@ -2256,8 +3225,11 @@ def expert_visit_parts(block, norm_weight, conv_weight, source, partial, tail, *
     if stop_after == "inputs":
         return logits, values
     dn = block.down
-    if products in ("mlx", "panel"):
-        if products == "panel":
+    if products in ("mlx", "panel", "panel_v2"):
+        if products == "panel_v2":
+            raw, mid_outer_m, experts, prob = _panel_v2_products(block, fp4, rows, logits, values,
+                                                                 outer[0] if fp4 else None, dtype=dtype)
+        elif products == "panel":
             raw, mid_outer_m, experts, prob = _panel_products(block, fp4, rows, logits, values,
                                                               outer[0] if fp4 else None, panel_layouts, dtype)
         else:
