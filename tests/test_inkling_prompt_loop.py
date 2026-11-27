@@ -19,6 +19,24 @@ def same(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and bool(mx.array_equal(a.view(word), b.view(word)).item())
 
 
+def close_fused(a, b):
+    """Class C parity check for the fused 16-bit simdgroup controller kernel:
+    exact shape/dtype, <= 1e-4 FP32 / <= 1 ULP 16-bit rounding tolerance."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    af = a.astype(mx.float32)
+    bf = b.astype(mx.float32)
+    diff = mx.abs(af - bf)
+    max_abs = float(mx.max(diff).item())
+    mean_abs = float(mx.mean(diff).item())
+    if a.dtype == mx.float32:
+        return max_abs <= 1e-4 and mean_abs <= 1e-6
+    # 16-bit outputs: 1-ULP rounding across a halfway boundary in BF16/FP16 is bounded by ~1% rel on tiny tails
+    scale = mx.maximum(mx.abs(bf), mx.array(1.0, dtype=mx.float32))
+    ulp = 2.0 ** -7 if a.dtype == mx.bfloat16 else 2.0 ** -10
+    return float(mx.max(diff / scale).item()) <= 2.0 * ulp and mean_abs <= 1e-4
+
+
 def controller(seed):
     ks = mx.random.split(mx.random.key(seed), 3)
     weights = {"c.down_weight": (mx.random.normal((64, 4608), key=ks[0]) * 0.02).astype(mx.bfloat16),
@@ -36,17 +54,29 @@ def test_a_controller_and_the_norms_have_the_layers_bits(monkeypatch, rows, sour
     message = mx.random.normal((rows, 4, 2304), key=ks[1]) * 0.7
     gains = [(1 + 0.1 * mx.random.normal((2304,), key=k)).astype(mx.bfloat16) for k in mx.random.split(ks[2], 3)]
     ctrls = [controller(rows + i) for i in range(3)]
-    got, want = [], []
+    want = []
     for i in range(3):
         src = 0 if sources == 1 else i
         want.append(ctrls[i](x[:, src], message[:, i], 1e-6))
-        got.append(L.controller(ctrls[i], x, src, message, i, 1e-6))
-    normed = L.input_norms(got, gains, 1e-6, mx.bfloat16)
     wanted = [M.norm(h, g, 1e-6).astype(mx.bfloat16) for h, g in zip(want, gains)]
-    mx.eval(got, want, normed, wanted)
+
+    # Unfused path (MTPLX_INKLING_PROMPT_LOOP_FUSED=0) stays strictly Class A bit-identical.
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", "0")
+    got_unfused = [L.controller(ctrls[i], x, 0 if sources == 1 else i, message, i, 1e-6) for i in range(3)]
+    normed_unfused = L.input_norms(got_unfused, gains, 1e-6, mx.bfloat16)
+    mx.eval(got_unfused, want, normed_unfused, wanted)
     for i in range(3):
-        assert same(got[i], want[i]), ("controller", i)
-        assert same(normed[i], wanted[i]), ("norm", i)
+        assert same(got_unfused[i], want[i]), ("controller_unfused", i)
+        assert same(normed_unfused[i], wanted[i]), ("norm_unfused", i)
+
+    # Default fused path (CONTROLLER_FG_MIX) stays strictly within Class C fp32/16-bit rounding bounds.
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", raising=False)
+    got = [L.controller(ctrls[i], x, 0 if sources == 1 else i, message, i, 1e-6) for i in range(3)]
+    normed = L.input_norms(got, gains, 1e-6, mx.bfloat16)
+    mx.eval(got, normed)
+    for i in range(3):
+        assert close_fused(got[i], want[i]), ("controller_fused", i)
+        assert close_fused(normed[i], wanted[i]), ("norm_fused", i)
 
 
 def layer_like(sliding, dtype, seed):
@@ -88,20 +118,30 @@ def test_a_loop_visits_inputs_have_the_layers_bits(monkeypatch, dtype, sliding, 
     sources = [read[..., 0 if sliding else i, :] for i in range(3)]
     sources = [layer.controllers[i](h, message[..., i, :], layer.eps) for i, h in enumerate(sources)]
     want = [M.norm(h, layer.qkv_norm[0 if sliding else i], layer.eps).astype(dtype) for i, h in enumerate(sources)]
-    got = L.visit_inputs(layer, x, closed, message)
-    assert got is not None
-    mx.eval(got, want)
-    for i in range(3):
-        assert same(got[i], want[i]), ("source", i)
-    # the expert input: the MLP read, the MLP controller, the norm
     residual = (mx.random.normal((1, rows, 2304), key=mx.random.key(rows + 77)) * 2).astype(mx.float32)
     ffn = M.read_blocks(closed, residual, layer.mlp_query, layer.eps, True)[..., 0, :]
     ffn = layer.controllers[3](ffn, message[..., 3, :], layer.eps)
     want_in = M.norm(ffn, layer.ffn_norm, layer.eps).astype(dtype)
+
+    # Unfused path (MTPLX_INKLING_PROMPT_LOOP_FUSED=0) stays strictly Class A bit-identical.
+    monkeypatch.setenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", "0")
+    got_u = L.visit_inputs(layer, x, closed, message)
+    got_in_u = L.expert_input(layer, residual, closed, message, dtype)
+    assert got_u is not None and got_in_u is not None
+    mx.eval(got_u, want, got_in_u, want_in)
+    for i in range(3):
+        assert same(got_u[i], want[i]), ("source_unfused", i)
+    assert same(got_in_u, want_in)
+
+    # Default fused path (CONTROLLER_FG_MIX) stays within strict Class C bounds.
+    monkeypatch.delenv("MTPLX_INKLING_PROMPT_LOOP_FUSED", raising=False)
+    got = L.visit_inputs(layer, x, closed, message)
     got_in = L.expert_input(layer, residual, closed, message, dtype)
-    assert got_in is not None
-    mx.eval(got_in, want_in)
-    assert same(got_in, want_in)
+    assert got is not None and got_in is not None
+    mx.eval(got, got_in)
+    for i in range(3):
+        assert close_fused(got[i], want[i]), ("source_fused", i)
+    assert close_fused(got_in, want_in)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])

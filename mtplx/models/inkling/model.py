@@ -701,10 +701,14 @@ class Layer(nn.Module):
         shape = (*q_input.shape[:2], self.q_scale.shape[0])
         width = self.q_scale.shape[-1]
         use_joined = tape is None and q_input.shape[1] > 32
+        joined_all = getattr(self, "_joined_all", None) if use_joined else None
+        joined_affine_all = getattr(self, "_joined_affine_all", None) if use_joined else None
+        joined_qgrs = getattr(self, "_joined_qgrs", None) if use_joined else None
+        joined_affine_qgr = getattr(self, "_joined_affine_qgr", None) if use_joined else None
         if q_input is k_input and k_input is v_input:
-            if use_joined and self._joined_all is not None:
+            if joined_all is not None:
                 nq, ngate, nr, nsink, pad, nk, nv = self._joined_splits
-                (proj,) = shared_linear(q_input, [self._joined_all], "visit_projections", tape)
+                (proj,) = shared_linear(q_input, [joined_all], "visit_projections", tape)
                 o1 = nq
                 o2 = o1 + ngate
                 o3 = o2 + nr
@@ -717,10 +721,10 @@ class Layer(nn.Module):
                 sink = proj[..., o3:o4]
                 k_lin = proj[..., o5:o6]
                 v_lin = proj[..., o6 : o6 + nv]
-            elif use_joined and self._joined_affine_all is not None:
+            elif joined_affine_all is not None:
                 nq, ngate, nr, _nsink, _pad, nk, nv = self._joined_splits
                 proj, sink = shared_linear(
-                    q_input, [self._joined_affine_all, self.sink], "visit_projections", tape
+                    q_input, [joined_affine_all, self.sink], "visit_projections", tape
                 )
                 o1 = nq
                 o2 = o1 + ngate
@@ -736,9 +740,9 @@ class Layer(nn.Module):
                     q_input, [self.q, self.r, self.sink, self.gate, self.k, self.v], "visit_projections", tape
                 )
         else:
-            if use_joined and self._joined_qgrs is not None:
+            if joined_qgrs is not None:
                 nq, ngate, nr, nsink, _pad, _nk, _nv = self._joined_splits
-                (proj,) = shared_linear(q_input, [self._joined_qgrs], "query_projections", tape)
+                (proj,) = shared_linear(q_input, [joined_qgrs], "query_projections", tape)
                 o1 = nq
                 o2 = o1 + ngate
                 o3 = o2 + nr
@@ -746,10 +750,10 @@ class Layer(nn.Module):
                 gate_lin = proj[..., o1:o2]
                 r_lin = proj[..., o2:o3]
                 sink = proj[..., o3 : o3 + nsink]
-            elif use_joined and self._joined_affine_qgr is not None:
+            elif joined_affine_qgr is not None:
                 nq, ngate, nr, _nsink, _pad, _nk, _nv = self._joined_splits
                 proj, sink = shared_linear(
-                    q_input, [self._joined_affine_qgr, self.sink], "query_projections", tape
+                    q_input, [joined_affine_qgr, self.sink], "query_projections", tape
                 )
                 o1 = nq
                 o2 = o1 + ngate
