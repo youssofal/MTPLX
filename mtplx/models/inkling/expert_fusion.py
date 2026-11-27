@@ -131,6 +131,100 @@ inline bool fused_before(float a, uint ia, float b, uint ib) {
     bool more = (an || bn) ? (!bn && an) : (b < a);
     return less || (!more && ia < ib);
 }
+// High-occupancy single-simd reduction of per-simdgroup row maxima (simds <= 32, exact NaN handling).
+inline float fused_row_peak_fast(float local, bool nan_seen, threadgroup float* scratch,
+                                 uint simd, uint lane, uint simds) {
+    float m = simd_max(local);
+    bool n = simd_any(nan_seen);
+    if (simds == 1u)
+        return n ? NAN : m;
+    if (lane == 0u)
+        scratch[simd] = n ? NAN : m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sv = lane < simds ? scratch[lane] : 0.0f;
+    bool any = simd_any(isnan(sv));
+    float peak = simd_max(sv);
+    return any ? NAN : peak;
+}
+// Vectorized 4-element quantization bit-identical to fused_quantize (1 lane per element):
+// 4 consecutive threads hold one 16-element NVFP4 block (exact same binary reduction tree as
+// simd_shuffle_xor d=1,2,4,8); 8 consecutive threads hold one 32-element MXFP8 block.
+template <bool NVFP4>
+inline float4 fused_quantize4(float4 v, float peak, uint lane) {
+    float top = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    if (NVFP4) {
+        float outer = peak / 1536.0f;
+        top = max(top, simd_shuffle_xor(top, 1u));
+        top = max(top, simd_shuffle_xor(top, 2u));
+        float encoder = peak > 0.0f ? 1536.0f / peak : 0.0f;
+        float s6 = fused_e4m3(top * (encoder / 6.0f));
+        float s4 = fused_e4m3(top * (encoder / 4.0f));
+        float d6 = s6 * outer;
+        float d4 = s4 * outer;
+        float4 a = s6 == 0.0f ? float4(0.0f) : float4(
+            fused_e2m1(v.x / d6) * s6,
+            fused_e2m1(v.y / d6) * s6,
+            fused_e2m1(v.z / d6) * s6,
+            fused_e2m1(v.w / d6) * s6);
+        float4 b = s4 == 0.0f ? float4(0.0f) : float4(
+            fused_e2m1(v.x / d4) * s4,
+            fused_e2m1(v.y / d4) * s4,
+            fused_e2m1(v.z / d4) * s4,
+            fused_e2m1(v.w / d4) * s4);
+        float ae0 = abs(a.x * outer - v.x), ae1 = abs(a.y * outer - v.y),
+              ae2 = abs(a.z * outer - v.z), ae3 = abs(a.w * outer - v.w);
+        float be0 = abs(b.x * outer - v.x), be1 = abs(b.y * outer - v.y),
+              be2 = abs(b.z * outer - v.z), be3 = abs(b.w * outer - v.w);
+        float ae = (ae0 + ae1) + (ae2 + ae3);
+        float be = (be0 + be1) + (be2 + be3);
+        ae += simd_shuffle_xor(ae, 1u);
+        be += simd_shuffle_xor(be, 1u);
+        ae += simd_shuffle_xor(ae, 2u);
+        be += simd_shuffle_xor(be, 2u);
+        uint first = lane & ~3u;
+        return simd_shuffle(be, first) < simd_shuffle(ae, first) ? b : a;
+    } else {
+        (void)peak;
+        (void)lane;
+        top = max(top, simd_shuffle_xor(top, 1u));
+        top = max(top, simd_shuffle_xor(top, 2u));
+        top = max(top, simd_shuffle_xor(top, 4u));
+        float scale = top > 0.0f ? exp2(ceil(log2(top / 448.0f))) : 1.0f;
+        return float4(
+            fused_e4m3(v.x / scale) * scale,
+            fused_e4m3(v.y / scale) * scale,
+            fused_e4m3(v.z / scale) * scale,
+            fused_e4m3(v.w / scale) * scale);
+    }
+}
+template <typename T>
+inline float fused_capped_swiglu(T gq, T uq, float gcap, float ucap) {
+    float gate = float(gq);
+    float up = float(uq);
+    float t1 = gate / gcap;
+    float t2 = metal::precise::tanh(t1);
+    float t3 = gcap * t2;
+    float y = 1.0f / (1.0f + metal::exp(metal::abs(gate)));
+    float t4 = (gate < 0.0f) ? y : 1.0f - y;
+    float t5 = t3 * t4;
+    float t6 = up / ucap;
+    float t7 = metal::precise::tanh(t6);
+    float t8 = ucap * t7;
+    float t9 = t5 * t8;
+    T m = static_cast<T>(t9);
+    return float(m);
+}
+inline float fused_combine_step(float acc, float q, float pr) {
+    float w = q * pr;
+    float u = w + 0.0f;
+    return u + acc;
+}
+template <typename T>
+struct alignas(16) MtplxVec8 {
+    static_assert(sizeof(T) == 2, "MtplxVec8 requires 16-bit elements");
+    vec<T, 4> lo;
+    vec<T, 4> hi;
+};
 """
 
 INPUTS = """
@@ -382,8 +476,286 @@ _COMBINE_SCALE = """        float v = raw[s * H + c];
 assert COMBINE_SORTED.count(_COMBINE_SCALE) == 1
 COMBINE_SORTED_ROUNDED = COMBINE_SORTED.replace(_COMBINE_SCALE, "        T q = raw[s * H + c];")
 
+# Vectorized high-occupancy prompt glue kernels (Class A bit-exact against scalar THREADS=384 / scalar-col
+# stages; TPG <= 256 -> zero launch_limits probe overhead and higher core occupancy):
+# - INPUTS_VEC: 4 elements/thread (TPG=192 for W=2304, E_VEC=3), coalesced vec<T,4> / float4 / vec<OPERAND,4>
+#   loads & stores, 4x fewer E4M3 scale ops, 8x fewer shuffles, single-simd row-peak reduction.
+# - QUANTIZE_MID_VEC: 4 elements/thread (TPG=96 for W=1152, E_VEC=3), single-pass in 12 float regs,
+#   reads h_swiglu once and writes quantized mid once with 4x fewer E4M3 scale ops & 8x fewer shuffles.
+# - SWIGLU_ROUNDED_VEC: 4 output elements/thread (TPG=96 for W=1152, E_VEC=3), coalesced 2x vec<T,4>
+#   interleaved gate/up loads (accelerates non-NAX M1-M4 SIMD & unfused fallback).
+# - COMBINE_SORTED_VEC8 & COMBINE_SORTED_ROUNDED_VEC8: 8 columns/thread (TPG=96 for H=2304, 3 TGs/row),
+#   128-bit coalesced MtplxVec8<T> / 2x float4 loads & 128-bit stores, 8x fewer inv/prob/scale loads.
+PROMPT_GLUE_VEC_ENV = "MTPLX_INKLING_EXPERT_PROMPT_GLUE_VEC"
+_PROMPT_GLUE_VEC_STAGES = frozenset({"inputs", "quantize_mid", "swiglu_rounded", "combine"})
+
+INPUTS_VEC = """
+    uint row = threadgroup_position_in_grid.x;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+#if FP4
+    uint simd = simdgroup_index_in_threadgroup;
+    threadgroup float scratch[32];
+    float local = 0.0f;
+    bool nan_seen = false;
+#endif
+    float4 v[E_VEC];
+    const device vec<T, 4>* x4 = reinterpret_cast<const device vec<T, 4>*>(x + size_t(row) * uint(W));
+    device float4* r4 = reinterpret_cast<device float4*>(router_in + size_t(row) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        uint idx4 = uint(c) * uint(TPG) + t;
+        vec<T, 4> raw_v = x4[idx4];
+        float4 fv(float(raw_v.x), float(raw_v.y), float(raw_v.z), float(raw_v.w));
+        v[c] = fv;
+        r4[idx4] = fv;
+#if FP4
+        float4 av = abs(fv);
+        nan_seen = nan_seen || isnan(av.x) || isnan(av.y) || isnan(av.z) || isnan(av.w);
+        local = max(local, max(max(av.x, av.y), max(av.z, av.w)));
+#endif
+    }
+#if FP4
+    float peak = fused_row_peak_fast(local, nan_seen, scratch, simd, lane, uint(TPG) / 32u);
+    if (t == 0u) outer[row] = peak / 1536.0f;
+#else
+    float peak = 0.0f;
+#endif
+#ifdef OPERAND
+    device vec<OPERAND, 4>* v4 = reinterpret_cast<device vec<OPERAND, 4>*>(values + size_t(row) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        float4 qv = fused_quantize4<bool(FP4)>(v[c], peak, lane);
+        v4[uint(c) * uint(TPG) + t] = vec<OPERAND, 4>(
+            static_cast<OPERAND>(qv.x), static_cast<OPERAND>(qv.y),
+            static_cast<OPERAND>(qv.z), static_cast<OPERAND>(qv.w));
+    }
+#else
+    device float4* v4 = reinterpret_cast<device float4*>(values + size_t(row) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        v4[uint(c) * uint(TPG) + t] = fused_quantize4<bool(FP4)>(v[c], peak, lane);
+    }
+#endif
+"""
+
+QUANTIZE_MID_VEC = """
+    uint p = threadgroup_position_in_grid.x;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+#if FP4
+    uint simd = simdgroup_index_in_threadgroup;
+    threadgroup float scratch[32];
+    float local = 0.0f;
+    bool nan_seen = false;
+#endif
+    float4 h[E_VEC];
+    const device vec<T, 4>* r4 = reinterpret_cast<const device vec<T, 4>*>(raw + size_t(p) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        uint idx4 = uint(c) * uint(TPG) + t;
+        vec<T, 4> m4 = r4[idx4];
+        float4 hv(float(m4.x), float(m4.y), float(m4.z), float(m4.w));
+        h[c] = hv;
+#if FP4
+        float4 av = abs(hv);
+        nan_seen = nan_seen || isnan(av.x) || isnan(av.y) || isnan(av.z) || isnan(av.w);
+        local = max(local, max(max(av.x, av.y), max(av.z, av.w)));
+#endif
+    }
+#if FP4
+    float peak = fused_row_peak_fast(local, nan_seen, scratch, simd, lane, uint(TPG) / 32u);
+    if (t == 0u) mid_outer[p] = peak / 1536.0f;
+#else
+    float peak = 0.0f;
+#endif
+#ifdef OPERAND
+    device vec<OPERAND, 4>* v4 = reinterpret_cast<device vec<OPERAND, 4>*>(values + size_t(p) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        float4 qv = fused_quantize4<bool(FP4)>(h[c], peak, lane);
+        v4[uint(c) * uint(TPG) + t] = vec<OPERAND, 4>(
+            static_cast<OPERAND>(qv.x), static_cast<OPERAND>(qv.y),
+            static_cast<OPERAND>(qv.z), static_cast<OPERAND>(qv.w));
+    }
+#else
+    device float4* v4 = reinterpret_cast<device float4*>(values + size_t(p) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        v4[uint(c) * uint(TPG) + t] = fused_quantize4<bool(FP4)>(h[c], peak, lane);
+    }
+#endif
+"""
+
+SWIGLU_ROUNDED_VEC = """
+    uint p = threadgroup_position_in_grid.x;
+    uint t = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+#if FP4
+    uint simd = simdgroup_index_in_threadgroup;
+    threadgroup float scratch[32];
+    float local = 0.0f;
+    bool nan_seen = false;
+#endif
+    float gcap = static_cast<float>(GATE_CAP);
+    float ucap = static_cast<float>(UP_CAP);
+    float4 h[E_VEC];
+    const device vec<T, 4>* r4 = reinterpret_cast<const device vec<T, 4>*>(raw + size_t(p) * (2u * uint(W)));
+    for (int c = 0; c < E_VEC; ++c) {
+        uint idx4 = uint(c) * uint(TPG) + t;
+        vec<T, 4> gu0 = r4[2u * idx4];
+        vec<T, 4> gu1 = r4[2u * idx4 + 1u];
+        float4 hv(
+            fused_capped_swiglu<T>(gu0.x, gu0.y, gcap, ucap),
+            fused_capped_swiglu<T>(gu0.z, gu0.w, gcap, ucap),
+            fused_capped_swiglu<T>(gu1.x, gu1.y, gcap, ucap),
+            fused_capped_swiglu<T>(gu1.z, gu1.w, gcap, ucap));
+        h[c] = hv;
+#if FP4
+        float4 av = abs(hv);
+        nan_seen = nan_seen || isnan(av.x) || isnan(av.y) || isnan(av.z) || isnan(av.w);
+        local = max(local, max(max(av.x, av.y), max(av.z, av.w)));
+#endif
+    }
+#if FP4
+    float peak = fused_row_peak_fast(local, nan_seen, scratch, simd, lane, uint(TPG) / 32u);
+    if (t == 0u) mid_outer[p] = peak / 1536.0f;
+#else
+    float peak = 0.0f;
+#endif
+#ifdef OPERAND
+    device vec<OPERAND, 4>* v4 = reinterpret_cast<device vec<OPERAND, 4>*>(values + size_t(p) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        float4 qv = fused_quantize4<bool(FP4)>(h[c], peak, lane);
+        v4[uint(c) * uint(TPG) + t] = vec<OPERAND, 4>(
+            static_cast<OPERAND>(qv.x), static_cast<OPERAND>(qv.y),
+            static_cast<OPERAND>(qv.z), static_cast<OPERAND>(qv.w));
+    }
+#else
+    device float4* v4 = reinterpret_cast<device float4*>(values + size_t(p) * uint(W));
+    for (int c = 0; c < E_VEC; ++c) {
+        v4[uint(c) * uint(TPG) + t] = fused_quantize4<bool(FP4)>(h[c], peak, lane);
+    }
+#endif
+"""
+
+COMBINE_SORTED_VEC8 = """
+    uint c8 = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    if (c8 >= uint(H / 8)) return;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    const size_t col = size_t(c8) * 8u;
+    for (int k = 0; k < K; ++k) {
+        uint p = n * uint(K) + uint(k);
+        uint s = inv[p];
+        float pr = prob[p];
+        const device float4* r4 = reinterpret_cast<const device float4*>(raw + size_t(s) * size_t(H) + col);
+        const float4 v0 = r4[0];
+        const float4 v1 = r4[1];
+#if FP4
+        float scale = mid_outer[s] * expert_outer[experts[p]];
+        const vec<T, 4> q0(static_cast<T>(v0.x * scale), static_cast<T>(v0.y * scale),
+                           static_cast<T>(v0.z * scale), static_cast<T>(v0.w * scale));
+        const vec<T, 4> q1(static_cast<T>(v1.x * scale), static_cast<T>(v1.y * scale),
+                           static_cast<T>(v1.z * scale), static_cast<T>(v1.w * scale));
+#else
+        const vec<T, 4> q0(static_cast<T>(v0.x), static_cast<T>(v0.y),
+                           static_cast<T>(v0.z), static_cast<T>(v0.w));
+        const vec<T, 4> q1(static_cast<T>(v1.x), static_cast<T>(v1.y),
+                           static_cast<T>(v1.z), static_cast<T>(v1.w));
+#endif
+        acc0.x = fused_combine_step(acc0.x, float(q0.x), pr);
+        acc0.y = fused_combine_step(acc0.y, float(q0.y), pr);
+        acc0.z = fused_combine_step(acc0.z, float(q0.z), pr);
+        acc0.w = fused_combine_step(acc0.w, float(q0.w), pr);
+        acc1.x = fused_combine_step(acc1.x, float(q1.x), pr);
+        acc1.y = fused_combine_step(acc1.y, float(q1.y), pr);
+        acc1.z = fused_combine_step(acc1.z, float(q1.z), pr);
+        acc1.w = fused_combine_step(acc1.w, float(q1.w), pr);
+    }
+    const MtplxVec8<T> packed{
+        vec<T, 4>(static_cast<T>(acc0.x), static_cast<T>(acc0.y),
+                  static_cast<T>(acc0.z), static_cast<T>(acc0.w)),
+        vec<T, 4>(static_cast<T>(acc1.x), static_cast<T>(acc1.y),
+                  static_cast<T>(acc1.z), static_cast<T>(acc1.w)),
+    };
+    *reinterpret_cast<device MtplxVec8<T>*>(out + size_t(n) * size_t(H) + col) = packed;
+"""
+
+COMBINE_SORTED_ROUNDED_VEC8 = """
+    uint c8 = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    if (c8 >= uint(H / 8)) return;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    const size_t col = size_t(c8) * 8u;
+    for (int k = 0; k < K; ++k) {
+        uint p = n * uint(K) + uint(k);
+        uint s = inv[p];
+        float pr = prob[p];
+        const MtplxVec8<T> q = *reinterpret_cast<const device MtplxVec8<T>*>(raw + size_t(s) * size_t(H) + col);
+        acc0.x = fused_combine_step(acc0.x, float(q.lo.x), pr);
+        acc0.y = fused_combine_step(acc0.y, float(q.lo.y), pr);
+        acc0.z = fused_combine_step(acc0.z, float(q.lo.z), pr);
+        acc0.w = fused_combine_step(acc0.w, float(q.lo.w), pr);
+        acc1.x = fused_combine_step(acc1.x, float(q.hi.x), pr);
+        acc1.y = fused_combine_step(acc1.y, float(q.hi.y), pr);
+        acc1.z = fused_combine_step(acc1.z, float(q.hi.z), pr);
+        acc1.w = fused_combine_step(acc1.w, float(q.hi.w), pr);
+    }
+    const MtplxVec8<T> packed{
+        vec<T, 4>(static_cast<T>(acc0.x), static_cast<T>(acc0.y),
+                  static_cast<T>(acc0.z), static_cast<T>(acc0.w)),
+        vec<T, 4>(static_cast<T>(acc1.x), static_cast<T>(acc1.y),
+                  static_cast<T>(acc1.z), static_cast<T>(acc1.w)),
+    };
+    *reinterpret_cast<device MtplxVec8<T>*>(out + size_t(n) * size_t(H) + col) = packed;
+"""
+
 PROMPT_ROWS = 4096  # widest prompt chunk the sorted route serves (the prompt read uses 512; a request may ask wider)
 SORTED_TILE_PAIRS = 4  # pairs an expert from which MLX's sorted product runs its tile kernel
+
+
+def prompt_glue_vec_enabled(stage=None):
+    """Whether vectorized high-occupancy prompt glue kernels run in ``routed_sorted``.
+
+    Default ON (``MTPLX_INKLING_EXPERT_PROMPT_GLUE_VEC=1``). Set ``0``/``off``/``false``/``no`` to
+    restore the original scalar ``THREADS=384`` / 1-col combine kernels, or pass a comma-separated
+    subset of ``inputs,quantize_mid,swiglu_rounded,combine`` for per-stage A/B bisecting on GPU.
+    """
+    raw = os.environ.get(PROMPT_GLUE_VEC_ENV, "1").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw in ("", "1", "on", "true", "all"):
+        return True
+    chosen = {part.strip() for part in raw.split(",") if part.strip()}
+    if not chosen.issubset(_PROMPT_GLUE_VEC_STAGES):
+        raise ValueError(
+            f"{PROMPT_GLUE_VEC_ENV} must be on/off or a comma-separated subset of {sorted(_PROMPT_GLUE_VEC_STAGES)}"
+        )
+    return True if stage is None else (stage in chosen)
+
+
+def _vec_threads(width):
+    """Threadgroup size (<= 256, multiple of 32) for vec4-quantized row kernels
+    (``INPUTS_VEC``, ``QUANTIZE_MID_VEC``, ``SWIGLU_ROUNDED_VEC``), or None if ineligible."""
+    w = int(width)
+    if w <= 0 or w % 128 != 0:
+        return None
+    n_sg_total = (w // 4) // 32
+    for nsg in (8, 6, 4, 3, 2, 1):
+        if n_sg_total % nsg == 0:
+            if n_sg_total // nsg <= 8:
+                return nsg * 32
+            return None
+    return None
+
+
+def _combine_vec8_threads(width):
+    """Threadgroup size (<= 256, multiple of 32) for 8-column vectorized combine, or None if ineligible."""
+    w = int(width)
+    if w <= 0 or w % 8 != 0:
+        return None
+    cols8 = w // 8
+    for tpg in (192, 128, 96, 64, 32):
+        if cols8 % tpg == 0:
+            return tpg
+    return min(128, max(32, ((cols8 + 31) // 32) * 32))
 
 
 def mlx_literal(value):
@@ -399,6 +771,7 @@ def kernel_spec(stage, fp4, options=()):
     fp4_only = lambda *names: list(names) if fp4 else []
     inputs, outputs, body = {
         "inputs": (["x"], ["router_in", "values", *fp4_only("outer")], INPUTS),
+        "inputs_vec": (["x"], ["router_in", "values", *fp4_only("outer")], INPUTS_VEC),
         "route": (["router", "bias", "consts"], ["experts", "rows", "prob"], ROUTE),
         "swiglu": (
             ["raw", *fp4_only("row_outer", "expert_outer"), "experts", "rows"],
@@ -415,11 +788,20 @@ def kernel_spec(stage, fp4, options=()):
             ["out"],
             COMBINE_SORTED,
         ),
+        "combine_sorted_vec8": (
+            ["raw", *fp4_only("mid_outer", "expert_outer"), "experts", "prob", "inv"],
+            ["out"],
+            COMBINE_SORTED_VEC8,
+        ),
         "swiglu_rounded": (["raw", "experts", "rows"], ["values", *fp4_only("mid_outer")], SWIGLU_ROUNDED),
+        "swiglu_rounded_vec": (["raw"], ["values", *fp4_only("mid_outer")], SWIGLU_ROUNDED_VEC),
         "quantize_mid": (["raw"], ["values", *fp4_only("mid_outer")], QUANTIZE_MID),
+        "quantize_mid_vec": (["raw"], ["values", *fp4_only("mid_outer")], QUANTIZE_MID_VEC),
         "combine_sorted_rounded": (["raw", "experts", "prob", "inv"], ["out"], COMBINE_SORTED_ROUNDED),
+        "combine_sorted_rounded_vec8": (["raw", "prob", "inv"], ["out"], COMBINE_SORTED_ROUNDED_VEC8),
     }[stage]
-    header = HEADER + f"constexpr constant int THREADS = {THREADS};\n#define FP4 {int(fp4)}\n"
+    threads_def = f"constexpr constant int THREADS = {THREADS};\n" if "THREADS" in body else ""
+    header = HEADER + threads_def + f"#define FP4 {int(fp4)}\n"
     header += "".join(f"#define {key} {value}\n" for key, value in options)
     name = f"mtplx_inkling_fused_{stage}_{'nvfp4' if fp4 else 'mxfp8'}"
     name += "".join(f"_{key.lower()}_{re.sub(r'[^0-9A-Za-z]', 'x', str(value))}" for key, value in options)
@@ -707,14 +1089,25 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         if operand == mx.float16
         else ()
     )
-    router_in, values, *outer = _kernel("inputs", fp4, narrow)(
-        inputs=[flat],
-        template=[("T", flat.dtype), ("W", width), ("E", width // THREADS)],
-        grid=(rows * THREADS, 1, 1),
-        threadgroup=(THREADS, 1, 1),
-        output_shapes=[(rows, width), (rows, 1, width), *scalars],
-        output_dtypes=[mx.float32, operand] + ([mx.float32] if fp4 else []),
-    )
+    tpg_in = _vec_threads(width) if prompt_glue_vec_enabled("inputs") else None
+    if tpg_in is not None:
+        router_in, values, *outer = _kernel("inputs_vec", fp4, narrow)(
+            inputs=[flat],
+            template=[("T", flat.dtype), ("W", width), ("TPG", tpg_in), ("E_VEC", (width // 4) // tpg_in)],
+            grid=(rows * tpg_in, 1, 1),
+            threadgroup=(tpg_in, 1, 1),
+            output_shapes=[(rows, width), (rows, 1, width), *scalars],
+            output_dtypes=[mx.float32, operand] + ([mx.float32] if fp4 else []),
+        )
+    else:
+        router_in, values, *outer = _kernel("inputs", fp4, narrow)(
+            inputs=[flat],
+            template=[("T", flat.dtype), ("W", width), ("E", width // THREADS)],
+            grid=(rows * THREADS, 1, 1),
+            threadgroup=(THREADS, 1, 1),
+            output_shapes=[(rows, width), (rows, 1, width), *scalars],
+            output_dtypes=[mx.float32, operand] + ([mx.float32] if fp4 else []),
+        )
     if ours:
         # The router's product as our launch with MLX's sums where the shape is admitted (fast/prompt_gemm.py).
         from .fast import prompt_gemm
@@ -762,14 +1155,25 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
                 stream_dtype=flat.dtype, rowmap=sorted_rows, wide=wide,
                 outer=outer[0], expert_outer=block.gate_up.outer,
             )
-            mid, *mid_outer = _kernel("quantize_mid", True, narrow)(
-                inputs=[h_swiglu],
-                template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
-                grid=(pairs * THREADS, 1, 1),
-                threadgroup=(THREADS, 1, 1),
-                output_shapes=[(pairs, 1, middle), (pairs,)],
-                output_dtypes=[operand, mx.float32],
-            )
+            tpg_mid = _vec_threads(middle) if prompt_glue_vec_enabled("quantize_mid") else None
+            if tpg_mid is not None:
+                mid, *mid_outer = _kernel("quantize_mid_vec", True, narrow)(
+                    inputs=[h_swiglu],
+                    template=[("T", flat.dtype), ("W", middle), ("TPG", tpg_mid), ("E_VEC", (middle // 4) // tpg_mid)],
+                    grid=(pairs * tpg_mid, 1, 1),
+                    threadgroup=(tpg_mid, 1, 1),
+                    output_shapes=[(pairs, 1, middle), (pairs,)],
+                    output_dtypes=[operand, mx.float32],
+                )
+            else:
+                mid, *mid_outer = _kernel("quantize_mid", True, narrow)(
+                    inputs=[h_swiglu],
+                    template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
+                    grid=(pairs * THREADS, 1, 1),
+                    threadgroup=(THREADS, 1, 1),
+                    output_shapes=[(pairs, 1, middle), (pairs,)],
+                    output_dtypes=[operand, mx.float32],
+                )
         else:
             # MXFP8: capped SwiGLU + 32-element down-input quantization fused directly into gate_up (1 launch!).
             mid = prompt_experts.product_swiglu(
@@ -808,15 +1212,26 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
             from .fast.experts import prompt_gate_up
 
             raw13 = prompt_gate_up(block, values, sorted_experts, sorted_rows)
-        mid, *mid_outer = _kernel("swiglu_rounded" if rounded13 else "swiglu", fp4, caps + narrow)(
-            inputs=[raw13.reshape(pairs, 2 * middle),
-                    *([outer[0], block.gate_up.outer] if fp4 and not rounded13 else []), sorted_experts, sorted_rows],
-            template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
-            grid=(pairs * THREADS, 1, 1),
-            threadgroup=(THREADS, 1, 1),
-            output_shapes=[(pairs, 1, middle), *([(pairs,)] if fp4 else [])],
-            output_dtypes=[operand] + ([mx.float32] if fp4 else []),
-        )
+        tpg_sw = _vec_threads(middle) if (rounded13 and prompt_glue_vec_enabled("swiglu_rounded")) else None
+        if tpg_sw is not None:
+            mid, *mid_outer = _kernel("swiglu_rounded_vec", fp4, caps + narrow)(
+                inputs=[raw13.reshape(pairs, 2 * middle)],
+                template=[("T", flat.dtype), ("W", middle), ("TPG", tpg_sw), ("E_VEC", (middle // 4) // tpg_sw)],
+                grid=(pairs * tpg_sw, 1, 1),
+                threadgroup=(tpg_sw, 1, 1),
+                output_shapes=[(pairs, 1, middle), *([(pairs,)] if fp4 else [])],
+                output_dtypes=[operand] + ([mx.float32] if fp4 else []),
+            )
+        else:
+            mid, *mid_outer = _kernel("swiglu_rounded" if rounded13 else "swiglu", fp4, caps + narrow)(
+                inputs=[raw13.reshape(pairs, 2 * middle),
+                        *([outer[0], block.gate_up.outer] if fp4 and not rounded13 else []), sorted_experts, sorted_rows],
+                template=[("T", flat.dtype), ("W", middle), ("E", middle // THREADS)],
+                grid=(pairs * THREADS, 1, 1),
+                threadgroup=(THREADS, 1, 1),
+                output_shapes=[(pairs, 1, middle), *([(pairs,)] if fp4 else [])],
+                output_dtypes=[operand] + ([mx.float32] if fp4 else []),
+            )
     rounded2 = False
     if ours and tiled:
         raw2 = prompt_experts.product(
@@ -836,15 +1251,37 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
             group_size=group, bits=bits, mode=block.down.mode, sorted_indices=True,
         )
         inverse = mx.argsort(order) if inverse is None else inverse
-    (out,) = _kernel("combine_sorted_rounded" if rounded2 else "combine_sorted", fp4)(
-        inputs=[raw2.reshape(pairs, width),
-                *([mid_outer[0], block.down.outer] if fp4 and not rounded2 else []), experts, prob, inverse],
-        template=[("T", flat.dtype), ("H", width), ("K", count)],
-        grid=(width, rows, 1),
-        threadgroup=(256 if width % 256 == 0 else 128, 1, 1),
-        output_shapes=[(rows, width)],
-        output_dtypes=[flat.dtype],
-    )
+    tpg_comb = _combine_vec8_threads(width) if prompt_glue_vec_enabled("combine") else None
+    if tpg_comb is not None:
+        if rounded2:
+            (out,) = _kernel("combine_sorted_rounded_vec8", fp4)(
+                inputs=[raw2.reshape(pairs, width), prob, inverse],
+                template=[("T", flat.dtype), ("H", width), ("K", count)],
+                grid=(width // 8, rows, 1),
+                threadgroup=(tpg_comb, 1, 1),
+                output_shapes=[(rows, width)],
+                output_dtypes=[flat.dtype],
+            )
+        else:
+            (out,) = _kernel("combine_sorted_vec8", fp4)(
+                inputs=[raw2.reshape(pairs, width),
+                        *([mid_outer[0], block.down.outer] if fp4 else []), experts, prob, inverse],
+                template=[("T", flat.dtype), ("H", width), ("K", count)],
+                grid=(width // 8, rows, 1),
+                threadgroup=(tpg_comb, 1, 1),
+                output_shapes=[(rows, width)],
+                output_dtypes=[flat.dtype],
+            )
+    else:
+        (out,) = _kernel("combine_sorted_rounded" if rounded2 else "combine_sorted", fp4)(
+            inputs=[raw2.reshape(pairs, width),
+                    *([mid_outer[0], block.down.outer] if fp4 and not rounded2 else []), experts, prob, inverse],
+            template=[("T", flat.dtype), ("H", width), ("K", count)],
+            grid=(width, rows, 1),
+            threadgroup=(256 if width % 256 == 0 else 128, 1, 1),
+            output_shapes=[(rows, width)],
+            output_dtypes=[flat.dtype],
+        )
     if trace is not None:
         trace.update(router_in=router_in, values13=values, logits=logits, experts=experts, prob=prob,
                      order=order, sorted_rows=sorted_rows, sorted_experts=sorted_experts, inverse=inverse,

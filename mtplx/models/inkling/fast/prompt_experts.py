@@ -489,9 +489,8 @@ PRODUCT = """
             const thread auto& frag = total.frag_at(f >> 1, f & 1);
             const int col = first_col + own_col + (f & 1) * 16 + int(place.x);
             for (short pair_row = 0; pair_row < 2; ++pair_row) {
-                const short q = (f >> 1) * 2 + pair_row;
-                if (real[q]) {
-                    const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
                     const size_t at = size_t(first_row + r) * N + size_t(col);
                     *(device float4*)(y + at) = float4(
                         frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
@@ -505,15 +504,38 @@ PRODUCT = """
 
 #: The wide tiling (``PRODUCT_WIDE``): the same products in the same order with more rows and columns a
 #: threadgroup. ``SGM`` x ``SGN`` simdgroups each own a 32 x 32 output tile, so a threadgroup owns
-#: ``32 SGM`` rows of one expert's run and ``32 SGN`` columns; the reduction runs 32 deep a step through two
-#: threadgroup buffers, with software-pipelined DRAM loads of step + 1 overlapping step's NAX MMA and
-#: register-direct branchless half2 unpack (one barrier a step).
+#: ``32 SGM`` rows of one expert's run and ``32 SGN`` columns; the reduction runs 32 deep a step.
+#: With ``STAGE_X=1`` (default ON; ``MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X=0`` restores double-buffered
+#: weights with direct ``x`` loads), both the decoded weight tile (``stage.w``) and the active input
+#: tile (``stage.x``) are cooperatively staged in a single-buffered 15.0 KiB threadgroup buffer
+#: (fitting 2 resident TGs/core on 2 x 4 vs 1 TG/core at 20.0 KiB), cutting ``x`` global traffic by
+#: ``SGN``x (4x for 2 x 4) with 16-byte coalesced ``uint4`` loads, feeding ``NAXTile::load`` directly
+#: from threadgroup memory, and freeing ~14 K-loop registers per thread.
 #: Every output element is still its 16-deep fragments in ascending order into float32, so the sums are the
 #: narrow kernel's and MLX's sorted product's.
+STAGE_X_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X"
+
+
+def stage_x_enabled():
+    """Whether M5 NAX ``PRODUCT_WIDE`` cooperatively stages ``x`` and weights in a single-buffered
+    threadgroup tile (15 KB for 2x4 -> 2 TGs/core, 4x fewer ``x`` reads). Default ON;
+    ``MTPLX_INKLING_PROMPT_EXPERTS_STAGE_X=0`` restores double-buffered weights + direct ``x`` reads."""
+    return os.environ.get(STAGE_X_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
 PRODUCT_WIDE = """
-    enum : short { BMW = 32 * SGM, BNW = 32 * SGN, DEEPW = 32, STRIDEW = DEEPW + 16 / short(sizeof(W)),
+#ifndef STAGE_X
+#define STAGE_X 1
+#endif
+    enum : short { BMW = 32 * SGM, BNW = 32 * SGN, DEEPW = 32,
+                   STRIDEW = DEEPW + 16 / short(sizeof(W)),
+                   STRIDEX = DEEPW + 16 / short(sizeof(T)),
                    PER = 32 / SGM };   // weights a thread decodes a step: one column's PER consecutive weights
+#if STAGE_X
+    threadgroup MtplxWideStage<W, T, BNW, STRIDEW, BMW, STRIDEX> stage;
+#else
     threadgroup W decoded[2][BNW * STRIDEW];
+#endif
 
     const int tile = int(threadgroup_position_in_grid.y);
     if (tile >= tiles[E])
@@ -536,22 +558,6 @@ PRODUCT_WIDE = """
     const short own_col = 32 * short(group_id % SGN);
     const bool busy = live > own_row;
 
-    const short2 place = BaseNAXFrag::get_coord();
-    const device T* feed[4];
-    uint input_rows[4];
-    bool real[4];
-    for (short q = 0; q < 4; ++q) {
-        const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + place.y;
-        real[q] = r < live;
-#if PROMPT_ROWMAP
-        const uint input_row = rowmap[first_row + (real[q] ? int(r) : 0)];
-#else
-        const uint input_row = uint(first_row + (real[q] ? int(r) : 0));
-#endif
-        input_rows[q] = input_row;
-        feed[q] = x + size_t(input_row) * K + place.x;
-    }
-
     // The weights this thread decodes each step: column `me / SGM` of the block, PER deep from `(me % SGM) PER`.
     const uint me = thread_position_in_threadgroup.x;
     const uint my_col = me / uint(SGM);
@@ -560,18 +566,106 @@ PRODUCT_WIDE = """
     const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (FP4 ? K / 2 : K)
                                      + my_part * (FP4 ? PER / 2 : PER);
     const device uint8_t* my_scales = s + weight_row * (K / (FP4 ? 16 : 32));
-    threadgroup W* my_run[2] = {decoded[0] + my_col * STRIDEW + my_part * PER,
-                                decoded[1] + my_col * STRIDEW + my_part * PER};
 
     using SumTile = NAXTile<float, 2, 2>;
     using RowTile = NAXTile<T, 2, 2>;
     using WeightTile = NAXTile<W, 2, 2>;
-    typedef vec<T, 4> four_t;      // four consecutive values of one input row, one load
     constexpr metal::bool_constant<false> as_stored{};
     constexpr metal::bool_constant<true> transposed{};
     SumTile total;
     total.clear();
     constexpr int steps = K / DEEPW;
+#if STAGE_X
+    threadgroup W* my_run = stage.w + my_col * STRIDEW + my_part * PER;
+    constexpr bool fast_x_stage = (DEEPW % SGN) == 0 && ((DEEPW / SGN) % 4) == 0;
+    constexpr short XPER = fast_x_stage ? (DEEPW / SGN) : 4;
+    const uint my_xr = fast_x_stage ? (me / uint(SGN)) : 0u;
+    const uint my_xc = fast_x_stage ? ((me % uint(SGN)) * uint(XPER)) : 0u;
+    const bool my_x_live = fast_x_stage && (int(my_xr) < live);
+#if PROMPT_ROWMAP
+    const uint my_x_row = my_x_live ? rowmap[first_row + int(my_xr)] : 0u;
+#else
+    const uint my_x_row = my_x_live ? uint(first_row + int(my_xr)) : 0u;
+#endif
+    const device T* my_x = x + size_t(my_x_row) * K + my_xc;
+    threadgroup T* my_x_dst = stage.x + my_xr * STRIDEX + my_xc;
+
+    for (int step = 0; step < steps; ++step) {
+        const MtplxPackedPart<bool(FP4), PER> w_part = mtplx_load_part<bool(FP4), PER>(
+            my_codes + step * (FP4 ? DEEPW / 2 : DEEPW),
+            my_scales[(step * DEEPW + int(my_part) * PER) / (FP4 ? 16 : 32)]);
+        if constexpr (fast_x_stage) {
+            constexpr short XBYTES = XPER * short(sizeof(T));
+            if constexpr ((XBYTES % 16) == 0) {
+                constexpr short XV = XBYTES / 16;
+                threadgroup uint4* xdst = reinterpret_cast<threadgroup uint4*>(my_x_dst);
+                if (my_x_live) {
+                    const device uint4* xsrc = reinterpret_cast<const device uint4*>(my_x + step * DEEPW);
+                    for (short i = 0; i < XV; ++i)
+                        xdst[i] = xsrc[i];
+                } else {
+                    for (short i = 0; i < XV; ++i)
+                        xdst[i] = uint4(0);
+                }
+            } else {
+                constexpr short XV = XPER / 4;
+                threadgroup vec<T, 4>* xdst = reinterpret_cast<threadgroup vec<T, 4>*>(my_x_dst);
+                if (my_x_live) {
+                    const device vec<T, 4>* xsrc = reinterpret_cast<const device vec<T, 4>*>(my_x + step * DEEPW);
+                    for (short i = 0; i < XV; ++i)
+                        xdst[i] = xsrc[i];
+                } else {
+                    for (short i = 0; i < XV; ++i)
+                        xdst[i] = vec<T, 4>(0);
+                }
+            }
+        } else {
+            constexpr uint NT = uint(32 * SGM * SGN);
+            for (uint idx = me; idx < uint(BMW * (DEEPW / 4)); idx += NT) {
+                const uint xr = idx >> 3;
+                const uint xc = (idx & 7u) * 4u;
+                threadgroup vec<T, 4>* xdst = reinterpret_cast<threadgroup vec<T, 4>*>(stage.x + xr * STRIDEX + xc);
+                if (int(xr) < live) {
+#if PROMPT_ROWMAP
+                    const uint x_row = rowmap[first_row + int(xr)];
+#else
+                    const uint x_row = uint(first_row + int(xr));
+#endif
+                    *xdst = *reinterpret_cast<const device vec<T, 4>*>(x + size_t(x_row) * K + step * DEEPW + xc);
+                } else {
+                    *xdst = vec<T, 4>(0);
+                }
+            }
+        }
+        mtplx_unpack_part<W, bool(FP4), PER>(w_part, my_run);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (busy) {
+            WeightTile weights_in;
+            weights_in.template load<W, STRIDEW, 1>(stage.w + own_col * STRIDEW);
+            RowTile rows_in;
+            rows_in.template load<T, STRIDEX, 1>(stage.x + own_row * STRIDEX);
+            tile_matmad_nax(total, rows_in, as_stored, weights_in, transposed);
+        }
+        if (step + 1 < steps)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#else
+    const short2 load_place = BaseNAXFrag::get_coord();
+    const device T* feed[4];
+    bool real[4];
+    for (short q = 0; q < 4; ++q) {
+        const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + load_place.y;
+        real[q] = r < live;
+#if PROMPT_ROWMAP
+        const uint input_row = rowmap[first_row + (real[q] ? int(r) : 0)];
+#else
+        const uint input_row = uint(first_row + (real[q] ? int(r) : 0));
+#endif
+        feed[q] = x + size_t(input_row) * K + load_place.x;
+    }
+    threadgroup W* my_run[2] = {decoded[0] + my_col * STRIDEW + my_part * PER,
+                                decoded[1] + my_col * STRIDEW + my_part * PER};
+    typedef vec<T, 4> four_t;      // four consecutive values of one input row, one load
     mtplx_unpack_part<W, bool(FP4), PER>(
         mtplx_load_part<bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)]),
         my_run[0]);
@@ -604,14 +698,15 @@ PRODUCT_WIDE = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+#endif
     if (busy) {
+        const short2 place = BaseNAXFrag::get_coord();
         for (short f = 0; f < 4; ++f) {
             const thread auto& frag = total.frag_at(f >> 1, f & 1);
             const int col = first_col + own_col + (f & 1) * 16 + int(place.x);
             for (short pair_row = 0; pair_row < 2; ++pair_row) {
-                const short q = (f >> 1) * 2 + pair_row;
-                if (real[q]) {
-                    const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
                     const size_t at = size_t(first_row + r) * N + size_t(col);
                     *(device float4*)(y + at) = float4(
                         frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
@@ -623,6 +718,12 @@ PRODUCT_WIDE = """
 """
 
 DECODE_PART = """
+template <typename W, typename T, short BNW, short STRIDEW, short BMW, short STRIDEX>
+struct alignas(16) MtplxWideStage {
+    alignas(16) W w[BNW * STRIDEW];
+    alignas(16) T x[BMW * STRIDEX];
+};
+
 // PER consecutive weights of one output column, inside one scale group, split into a non-blocking
 // vectorized device load (mtplx_load_part) and register-direct branchless half2 unpack + vec4
 // threadgroup store (mtplx_unpack_part) so DRAM weight fetches overlap NAX MMA latency.
@@ -824,15 +925,15 @@ PRODUCT_SIMD = """
 #: SwiGLU and combine): the pair's outer scale (its row's or its own, times its expert's) times the sum, rounded
 #: once to the stream's type O, as those stages compute it; or the sum rounded to O where there is no outer scale
 #: (MXFP8). Half the bytes written and read, the same values.
-_STORE = """                if (real[q]) {
-                    const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+_STORE = """                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
                     const size_t at = size_t(first_row + r) * N + size_t(col);
                     *(device float4*)(y + at) = float4(
                         frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
                         frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
                 }"""
-_STORE_ROUNDED = """                if (real[q]) {
-                    const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+_STORE_ROUNDED = """                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
                     const size_t at = size_t(first_row + r) * N + size_t(col);
 #if ROUNDED_SCALED
 #if PROMPT_ROWMAP
@@ -863,6 +964,11 @@ _STORE_ROUNDED = """                if (real[q]) {
 _AFFINE_SETUP = """    const device uint8_t* my_codes = (const device uint8_t*)w + weight_row * (K / 2) + my_part * (PER / 2);
     const device T* my_scales = s + weight_row * (K / 64);
     const device T* my_biases = b + weight_row * (K / 64);"""
+_AFFINE_STAGED_LOAD = """        mtplx_decode_affine<W, PER>(
+            my_codes + step * (DEEPW / 2),
+            float(my_scales[(step * DEEPW + int(my_part) * PER) / 64]),
+            float(my_biases[(step * DEEPW + int(my_part) * PER) / 64]),
+            my_run);"""
 _AFFINE_FIRST = """    mtplx_decode_affine<W, PER>(my_codes, float(my_scales[(my_part * PER) / 64]),
                                 float(my_biases[(my_part * PER) / 64]), my_run[0]);"""
 _AFFINE_LOAD = """        const bool has_next = (step + 1) < steps;
@@ -893,6 +999,14 @@ PRODUCT_WIDE_AFFINE = (
         _AFFINE_SETUP,
     )
     .replace(
+        '        const MtplxPackedPart<bool(FP4), PER> w_part = mtplx_load_part<bool(FP4), PER>(\n            my_codes + step * (FP4 ? DEEPW / 2 : DEEPW),\n            my_scales[(step * DEEPW + int(my_part) * PER) / (FP4 ? 16 : 32)]);\n',
+        '',
+    )
+    .replace(
+        '        mtplx_unpack_part<W, bool(FP4), PER>(w_part, my_run);',
+        _AFFINE_STAGED_LOAD,
+    )
+    .replace(
         '    mtplx_unpack_part<W, bool(FP4), PER>(\n        mtplx_load_part<bool(FP4), PER>(my_codes, my_scales[(my_part * PER) / (FP4 ? 16 : 32)]),\n        my_run[0]);',
         _AFFINE_FIRST,
     )
@@ -912,7 +1026,7 @@ assert PRODUCT.count(_STORE) == 1 and PRODUCT_WIDE.count(_STORE) == 1 and PRODUC
 
 #: Fused capped SwiGLU + down-input quantization epilogues for ``PRODUCT_WIDE`` on M5 NAX:
 #: - MXFP8 (``FP4 == false``): fuses capped SwiGLU AND exact 32-element MXFP8 quantization directly
-#:   into ``PRODUCT_WIDE`` using ``decoded`` as zero-overhead threadgroup staging (1 launch total,
+#:   into ``PRODUCT_WIDE`` using ``stage`` / ``decoded`` as zero-overhead threadgroup staging (1 launch total,
 #:   eliminating ``raw13`` and the separate ``SWIGLU`` launch completely).
 #: - NVFP4 (``FP4 == true``): fuses outer-scale multiplication, stream cast, and capped SwiGLU
 #:   directly into ``PRODUCT_WIDE`` from accumulator registers (halving DRAM write/read traffic from
@@ -948,13 +1062,13 @@ inline O mtplx_capped_swiglu(float gate_raw, float up_raw) {
 """
 
 _WIDE_EPILOGUE = """    if (busy) {
+        const short2 place = BaseNAXFrag::get_coord();
         for (short f = 0; f < 4; ++f) {
             const thread auto& frag = total.frag_at(f >> 1, f & 1);
             const int col = first_col + own_col + (f & 1) * 16 + int(place.x);
             for (short pair_row = 0; pair_row < 2; ++pair_row) {
-                const short q = (f >> 1) * 2 + pair_row;
-                if (real[q]) {
-                    const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r < live) {
                     const size_t at = size_t(first_row + r) * N + size_t(col);
                     *(device float4*)(y + at) = float4(
                         frag[pair_row * 4 + 0], frag[pair_row * 4 + 1],
@@ -965,19 +1079,31 @@ _WIDE_EPILOGUE = """    if (busy) {
     }"""
 
 _WIDE_EPILOGUE_SWIGLU_NVFP4 = """    if (busy) {
+        const short2 place = BaseNAXFrag::get_coord();
         const float exp_scale = expert_outer[expert];
         float row_scale[4];
-        for (short q = 0; q < 4; ++q)
-            row_scale[q] = real[q] ? (outer[input_rows[q]] * exp_scale) : 0.0f;
+        for (short q = 0; q < 4; ++q) {
+            const short r = own_row + (q >> 1) * 16 + (q & 1) * 8 + place.y;
+            if (r < live) {
+#if PROMPT_ROWMAP
+                const uint input_row = rowmap[first_row + int(r)];
+#else
+                const uint input_row = uint(first_row + int(r));
+#endif
+                row_scale[q] = outer[input_row] * exp_scale;
+            } else {
+                row_scale[q] = 0.0f;
+            }
+        }
         const size_t half_n = size_t(N / 2);
         for (short f = 0; f < 4; ++f) {
             const thread auto& frag = total.frag_at(f >> 1, f & 1);
             const size_t col_j = size_t((first_col + own_col + (f & 1) * 16 + place.x) >> 1);
             for (short pair_row = 0; pair_row < 2; ++pair_row) {
-                const short q = (f >> 1) * 2 + pair_row;
-                if (!real[q])
-                    continue;
                 const short r = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r >= live)
+                    continue;
+                const short q = (f >> 1) * 2 + pair_row;
                 const float sc = row_scale[q];
                 const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0] * sc, frag[pair_row * 4 + 1] * sc);
                 const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2] * sc, frag[pair_row * 4 + 3] * sc);
@@ -988,19 +1114,27 @@ _WIDE_EPILOGUE_SWIGLU_NVFP4 = """    if (busy) {
     }"""
 
 _WIDE_EPILOGUE_SWIGLU_MXFP8 = """    static_assert((BNW % 64) == 0, "MXFP8 fused SwiGLU requires even SGN (BNW multiple of 64)");
+#if STAGE_X
+    static_assert(sizeof(O) * BMW * (BNW / 2) <= sizeof(stage),
+                  "MXFP8 fused SwiGLU staging exceeds stage threadgroup scratch");
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup O* h_stage = reinterpret_cast<threadgroup O*>(&stage);
+#else
     static_assert(sizeof(O) * BMW * (BNW / 2) <= sizeof(decoded),
                   "MXFP8 fused SwiGLU staging exceeds decoded threadgroup scratch");
     threadgroup O* h_stage = reinterpret_cast<threadgroup O*>(&decoded[0][0]);
+#endif
     constexpr uint half_bnw = uint(BNW / 2);
     if (busy) {
+        const short2 place = BaseNAXFrag::get_coord();
         for (short f = 0; f < 4; ++f) {
             const thread auto& frag = total.frag_at(f >> 1, f & 1);
             const uint local_j = uint((own_col + (f & 1) * 16 + place.x) >> 1);
             for (short pair_row = 0; pair_row < 2; ++pair_row) {
-                const short q = (f >> 1) * 2 + pair_row;
-                if (!real[q])
+                const short r_s = own_row + (f >> 1) * 16 + pair_row * 8 + place.y;
+                if (r_s >= live)
                     continue;
-                const uint r = uint(own_row + (f >> 1) * 16 + pair_row * 8 + place.y);
+                const uint r = uint(r_s);
                 const O m0 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 0], frag[pair_row * 4 + 1]);
                 const O m1 = mtplx_capped_swiglu<O>(frag[pair_row * 4 + 2], frag[pair_row * 4 + 3]);
                 *reinterpret_cast<threadgroup vec<O, 2>*>(h_stage + r * half_bnw + local_j) = vec<O, 2>(m0, m1);
@@ -1076,7 +1210,7 @@ def tiling(pairs, n_experts, n_out=None):
 
 
 @lru_cache(maxsize=None)
-def _product_kernel(mapped, wide=None, rounded=None):
+def _product_kernel(mapped, wide=None, rounded=None, stage_x=True):
     """``rounded``: None (float32 sums), "cast" (the sums rounded to O) or "scaled" (outer scale times the sum,
     rounded to O)."""
     header, _ = _installed_tile_header()
@@ -1086,26 +1220,31 @@ def _product_kernel(mapped, wide=None, rounded=None):
         source = source.replace(_STORE, _STORE_ROUNDED)
         if rounded == "scaled":
             inputs += ["outer", "expert_outer"]
+    stage_tag = ("" if stage_x else "_nosx") if wide else ""
+    stage_def = f"#define STAGE_X {int(stage_x)}\n" if wide else ""
     return launch_limits.kernel(
         name="mtplx_inkling_prompt_expert_product" + ("_mapped" if mapped else "")
-             + (f"_w{wide[0]}x{wide[1]}" if wide else "") + (f"_{rounded}" if rounded else ""),
+             + (f"_w{wide[0]}x{wide[1]}" if wide else "") + stage_tag + (f"_{rounded}" if rounded else ""),
         input_names=inputs,
         output_names=["y"],
         source=source,
         header=header + DECODE + (DECODE_PART if wide else "") + f"#define PROMPT_ROWMAP {int(mapped)}\n"
-               + (f"#define ROUNDED_SCALED {int(rounded == 'scaled')}\n" if rounded else ""),
+               + stage_def + (f"#define ROUNDED_SCALED {int(rounded == 'scaled')}\n" if rounded else ""),
     )
 
 
 @lru_cache(maxsize=None)
-def _affine_kernel():
+def _affine_kernel(stage_x=True):
     header, _ = _installed_tile_header()
     return launch_limits.kernel(
-        name="mtplx_inkling_prompt_affine_product",
+        name="mtplx_inkling_prompt_affine_product" + ("" if stage_x else "_nosx"),
         input_names=["x", "w", "s", "b", "tiles", "starts"],
         output_names=["y"],
         source=PRODUCT_WIDE_AFFINE.replace(_STORE, _STORE_ROUNDED),
-        header=header + DECODE + DECODE_PART + DECODE_AFFINE + "#define PROMPT_ROWMAP 0\n#define ROUNDED_SCALED 0\n",
+        header=(
+            header + DECODE + DECODE_PART + DECODE_AFFINE
+            + f"#define PROMPT_ROWMAP 0\n#define ROUNDED_SCALED 0\n#define STAGE_X {int(stage_x)}\n"
+        ),
     )
 
 
@@ -1133,7 +1272,7 @@ def affine_product(x, weight):
     n_out = weight.codes.shape[0]
     tiles_n = -(-rows // BM)
     _count("affine.dense")
-    (y,) = _affine_kernel()(
+    (y,) = _affine_kernel(stage_x_enabled())(
         inputs=[flat, weight.codes.view(mx.uint8), weight.scales, weight.biases,
                 mx.array([0, tiles_n], dtype=mx.int32), mx.array([0, rows], dtype=mx.int32)],
         template=[("T", flat.dtype), ("W", mx.bfloat16 if flat.dtype == mx.bfloat16 else mx.float16), ("FP4", True),
@@ -1229,7 +1368,7 @@ def product(x, packed, tiles, starts, pairs, rowmap=None, weights=mx.bfloat16, w
         template += [("O", out_dtype)]
         if outer is not None:
             extra = [outer.reshape(-1), expert_outer.reshape(-1)]
-    (y,) = _product_kernel(rowmap is not None, wide, form)(
+    (y,) = _product_kernel(rowmap is not None, wide, form, stage_x_enabled() if wide else True)(
         inputs=inputs + [packed.codes.view(mx.uint8), packed.scales, tiles, starts] + extra,
         template=template,
         grid=((n_out // cols) * threads, tiles_bound, 1),
@@ -1241,7 +1380,7 @@ def product(x, packed, tiles, starts, pairs, rowmap=None, weights=mx.bfloat16, w
 
 
 @lru_cache(maxsize=None)
-def _product_swiglu_kernel(mapped, wide, fp4, gate_cap_lit, up_cap_lit):
+def _product_swiglu_kernel(mapped, wide, fp4, gate_cap_lit, up_cap_lit, stage_x=True):
     header, _ = _installed_tile_header()
     source = PRODUCT_WIDE_SWIGLU_NVFP4 if fp4 else PRODUCT_WIDE_SWIGLU_MXFP8
     inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
@@ -1252,7 +1391,9 @@ def _product_swiglu_kernel(mapped, wide, fp4, gate_cap_lit, up_cap_lit):
     return launch_limits.kernel(
         name="mtplx_inkling_prompt_expert_swiglu"
         + ("_mapped" if mapped else "")
-        + f"_w{wide[0]}x{wide[1]}_{'nvfp4' if fp4 else 'mxfp8'}_g{safe_g}_u{safe_u}",
+        + f"_w{wide[0]}x{wide[1]}"
+        + ("" if stage_x else "_nosx")
+        + f"_{'nvfp4' if fp4 else 'mxfp8'}_g{safe_g}_u{safe_u}",
         input_names=inputs,
         output_names=["y"],
         source=source,
@@ -1261,6 +1402,7 @@ def _product_swiglu_kernel(mapped, wide, fp4, gate_cap_lit, up_cap_lit):
             + DECODE
             + DECODE_PART
             + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+            + f"#define STAGE_X {int(stage_x)}\n"
             + f"#define GATE_CAP {gate_cap_lit}\n"
             + f"#define UP_CAP {up_cap_lit}\n"
             + SWIGLU_EPILOGUE_HEADER
@@ -1334,7 +1476,7 @@ def product_swiglu(
         resolved_out_dtype = out_dtype or stream_dtype
         template.append(("M_OUT", resolved_out_dtype))
         out_shape = (pairs, 1, n_out // 2)
-    (y,) = _product_swiglu_kernel(rowmap is not None, wide, fp4, gate_cap_lit, up_cap_lit)(
+    (y,) = _product_swiglu_kernel(rowmap is not None, wide, fp4, gate_cap_lit, up_cap_lit, stage_x_enabled())(
         inputs=inputs,
         template=template,
         grid=((n_out // cols) * threads, tiles_bound, 1),
