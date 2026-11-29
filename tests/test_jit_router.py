@@ -207,6 +207,39 @@ def test_swap_waits_for_requests_in_flight(router, supervisor):
     assert time.monotonic() - started > 0.8
 
 
+def test_steady_traffic_for_loaded_model_cannot_starve_a_swap(supervisor):
+    alpha, beta = supervisor.resolve("Org/Alpha"), supervisor.resolve("Org/Beta")
+    supervisor.acquire(alpha)  # lease held, so the swap must wait for it
+    done = {}
+
+    def swap():
+        done["port"] = supervisor.acquire(beta)
+
+    swapper = threading.Thread(target=swap, daemon=True)
+    swapper.start()
+    time.sleep(0.3)
+    stop = threading.Event()
+    late: list[int] = []
+
+    def late_alpha():
+        # Arrives after the swap is pending; must queue behind it.
+        late.append(supervisor.acquire(alpha))
+
+    threading.Thread(target=late_alpha, daemon=True).start()
+    time.sleep(0.3)
+    assert not late, "a new request for the old model jumped the pending swap"
+    supervisor.release()  # the original lease drains
+    swapper.join(timeout=30)
+    assert "port" in done and supervisor.current == beta
+    supervisor.release()
+    deadline = time.monotonic() + 30
+    while not late and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert late and supervisor.current == alpha
+    supervisor.release()
+    stop.set()
+
+
 def test_unknown_model_is_404_and_leaves_loaded_model_alone(router, supervisor):
     _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
     status, body = _json(router, "POST", "/v1/chat/completions", {"model": "gpt-4"})

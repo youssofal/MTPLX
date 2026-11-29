@@ -309,6 +309,19 @@ class ModelSupervisor:
         """
 
         next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+
+        def wait_once() -> None:
+            # Caller holds self._cond.
+            nonlocal next_tick
+            self._cond.wait(timeout=max(0.05, next_tick - time.monotonic()))
+            if tick is not None and time.monotonic() >= next_tick:
+                next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
+                self._cond.release()
+                try:
+                    tick()
+                finally:
+                    self._cond.acquire()
+
         with self._cond:
             while True:
                 if (
@@ -319,17 +332,20 @@ class ModelSupervisor:
                     self._leases += 1
                     assert self._port is not None
                     return self._port
-                if self._swapping_to is None and self._leases == 0:
+                if self._swapping_to is None:
+                    # Reserve the swap now, before the old model's leases
+                    # drain: new requests for the old model then queue behind
+                    # it instead of keeping the lease count above zero forever.
                     self._swapping_to = model.model_id
                     break
-                self._cond.wait(timeout=max(0.05, next_tick - time.monotonic()))
-                if tick is not None and time.monotonic() >= next_tick:
-                    next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
-                    self._cond.release()
-                    try:
-                        tick()
-                    finally:
-                        self._cond.acquire()
+                wait_once()
+            try:
+                while self._leases:
+                    wait_once()
+            except BaseException:
+                self._swapping_to = None
+                self._cond.notify_all()
+                raise
         try:
             self._swap_to(model, tick)
         except BaseException:
