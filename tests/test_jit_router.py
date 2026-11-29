@@ -227,7 +227,6 @@ def test_steady_traffic_for_loaded_model_cannot_starve_a_swap(supervisor):
     swapper = threading.Thread(target=swap, daemon=True)
     swapper.start()
     time.sleep(0.3)
-    stop = threading.Event()
     late: list[int] = []
 
     def late_alpha():
@@ -246,7 +245,6 @@ def test_steady_traffic_for_loaded_model_cannot_starve_a_swap(supervisor):
         time.sleep(0.1)
     assert late and supervisor.current == alpha
     supervisor.release()
-    stop.set()
 
 
 def test_unknown_model_is_404_and_leaves_loaded_model_alone(router, supervisor):
@@ -265,6 +263,35 @@ def test_model_too_big_is_refused_before_stopping_the_loaded_one(router, supervi
     assert supervisor.current.model_id == "Org/Alpha"
     status, _ = _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
     assert status == 200 and len(supervisor.spawned) == 1
+
+
+def test_fit_check_uses_headroom_and_disk_size_for_unlisted_models(supervisor):
+    supervisor._ram_gib = 64.0  # 8 GiB reserved: 56 GiB for a model
+    tight = JitModel("Org/Tight", "/m/t", 60.0, frozenset({"org/tight"}))
+    with pytest.raises(jit_router.JitError) as caught:
+        supervisor._check_fits(tight)
+    assert caught.value.status == 503
+    local = JitModel("Local/Big", "/m/l", None, frozenset({"big"}), size_gib=80.0)
+    with pytest.raises(jit_router.JitError):
+        supervisor._check_fits(local)
+    supervisor._check_fits(JitModel("Org/Ok", "/m/o", 40.0, frozenset({"ok"})))
+    for ram, peak in ((8.0, 2.86), (16.0, 10.0)):
+        supervisor._ram_gib = ram  # small Macs must still run catalog packs
+        supervisor._check_fits(JitModel("Org/S", "/m/s", peak, frozenset({"s"})))
+    supervisor._ram_gib = 64.0
+    supervisor._check_fits(JitModel("Local/NoSize", "/m/n", None, frozenset({"n"})))
+
+
+def test_passthrough_holds_a_lease_so_idle_reaping_cannot_stop_the_child(supervisor):
+    supervisor.acquire(supervisor.resolve("Org/Alpha"))
+    supervisor.release()
+    assert supervisor.lease_current() is not None
+    assert supervisor._leases == 1
+    supervisor.release()
+    assert supervisor._leases == 0
+    supervisor._stop_child()
+    assert supervisor.lease_current() is None
+    assert supervisor._leases == 0
 
 
 def test_model_less_request_uses_loaded_model_else_asks(router, supervisor):
@@ -377,6 +404,13 @@ def test_streaming_load_failure_is_an_sse_error_frame(router, supervisor):
     assert status == 200
     assert "model_failed_to_load" in data.decode()
     assert data.decode().rstrip().endswith("data: [DONE]")
+
+
+def test_too_big_model_on_a_stream_is_a_real_503(router, supervisor):
+    status, data = _request(
+        router, "POST", "/v1/chat/completions", {"model": "Org/Huge", "stream": True}
+    )
+    assert status == 503 and b"model_does_not_fit" in data
 
 
 def test_warm_stream_keeps_the_upstream_status(router, supervisor):

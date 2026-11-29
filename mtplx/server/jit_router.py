@@ -97,6 +97,9 @@ class JitModel:
     ref: str
     peak_memory_gib: float | None
     names: frozenset[str]
+    # Weights on disk. For a model outside the catalog (no measured peak)
+    # this is the floor of what loading it will wire.
+    size_gib: float | None = None
 
 
 def _key(value: str) -> str:
@@ -148,6 +151,9 @@ def discover_models(
                 ref=str(installed.path),
                 peak_memory_gib=catalog.peak_memory_gib if catalog else None,
                 names=frozenset(names),
+                size_gib=float(installed.size_bytes) / 1_073_741_824.0
+                if installed.size_bytes
+                else None,
             )
         )
     return models
@@ -358,6 +364,10 @@ class ModelSupervisor:
                     assert self._port is not None
                     return self._port
                 if self._swapping_to is None:
+                    # Refuse a model that cannot fit while nothing is
+                    # reserved or committed, so the caller gets a plain 503
+                    # and the loaded model keeps serving.
+                    self._check_fits(model)
                     # Reserve the swap now, before the old model's leases
                     # drain: new requests for the old model then queue behind
                     # it instead of keeping the lease count above zero forever.
@@ -386,6 +396,20 @@ class ModelSupervisor:
             assert self._port is not None
             return self._port
 
+    def lease_current(self) -> int | None:
+        """Lease whatever model is loaded, or None if none is serving.
+
+        A request that does not name a model still needs the lease: without
+        it idle reaping or a swap can stop the child under the request.
+        """
+
+        with self._cond:
+            if not self._alive() or self._swapping_to is not None:
+                return None
+            self._leases += 1
+            assert self._port is not None
+            return self._port
+
     def release(self) -> None:
         with self._cond:
             self._leases = max(0, self._leases - 1)
@@ -400,6 +424,9 @@ class ModelSupervisor:
         port = _free_port()
         argv = child_serve_argv(self._raw_argv, model_ref=model.ref, port=port)
         print(f"[mtplx-jit] loading {model.model_id}", file=sys.stderr, flush=True)
+        with self._cond:
+            if self._closed:
+                raise JitError(503, "shutting_down", "the router is shutting down")
         proc = self._spawn(argv)
         with self._cond:
             self._loading_proc = proc
@@ -426,17 +453,32 @@ class ModelSupervisor:
     def _check_fits(self, model: JitModel) -> None:
         # Checked before the working model is stopped: a refused swap must
         # leave the previous model serving.
-        if (
-            self._ram_gib is not None
-            and model.peak_memory_gib is not None
-            and model.peak_memory_gib > self._ram_gib
-        ):
+        if self._ram_gib is None:
+            return
+        # The old child is stopped before the new one loads, so what matters
+        # is what the Mac can give one model: RAM outside macOS's own
+        # reserve, the same envelope `--memory-limit max` uses.
+        headroom = self._headroom_gib()
+        need = model.peak_memory_gib
+        if need is None:
+            # Not in the catalog, so no measured peak: the weights on disk
+            # are a lower bound on what it will wire.
+            need = model.size_gib
+        if need is not None and need > headroom:
             raise JitError(
                 503,
                 "model_does_not_fit",
-                f"{model.model_id} needs about {model.peak_memory_gib:.0f} GiB "
-                f"and this Mac has {self._ram_gib:.0f} GiB",
+                f"{model.model_id} needs about {need:.0f} GiB and this Mac "
+                f"can give a model about {headroom:.0f} GiB "
+                f"({self._ram_gib:.0f} GiB total)",
             )
+
+    def _headroom_gib(self) -> float:
+        assert self._ram_gib is not None
+        from mtplx.memory_plan import max_engine_bytes
+
+        total = int(self._ram_gib * 1_073_741_824)
+        return max_engine_bytes(total) / 1_073_741_824.0
 
     @staticmethod
     def _spawn_child(argv: list[str]) -> subprocess.Popen[Any]:
@@ -691,14 +733,17 @@ def make_handler(
             self._send_json(200, payload)
 
         def _passthrough_current(self, body: bytes) -> None:
-            port = supervisor.port
+            port = supervisor.lease_current()
             if port is None:
                 raise JitError(
                     503,
                     "no_model_loaded",
                     "no model is loaded yet; send a request that names one",
                 )
-            self._proxy(port, body, committed=False)
+            try:
+                self._proxy(port, body, committed=False)
+            finally:
+                supervisor.release()
 
         def _routed(self, path: str, body: bytes) -> None:
             try:
