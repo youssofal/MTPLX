@@ -232,6 +232,10 @@ class ModelSupervisor:
         self._catalog_at = 0.0
         self._current: JitModel | None = None
         self._proc: subprocess.Popen[Any] | None = None
+        # The child being loaded. It is not serving yet, so it is not
+        # ``_proc``, but shutdown must still be able to find and stop it.
+        self._loading_proc: subprocess.Popen[Any] | None = None
+        self._closed = False
         self._port: int | None = None
         self._leases = 0
         # A swap in progress blocks new leases on the old model too, so a
@@ -355,13 +359,25 @@ class ModelSupervisor:
         argv = child_serve_argv(self._raw_argv, model_ref=model.ref, port=port)
         print(f"[mtplx-jit] loading {model.model_id}", file=sys.stderr, flush=True)
         proc = self._spawn(argv)
+        with self._cond:
+            self._loading_proc = proc
+            closed = self._closed
         try:
+            if closed:
+                raise JitError(503, "shutting_down", "the router is shutting down")
             self._wait_ready(proc, port, tick)
+            with self._cond:
+                if self._closed:
+                    raise JitError(503, "shutting_down", "the router is shutting down")
+                self._proc, self._port, self._current = proc, port, model
+                self._loading_proc = None
         except BaseException:
+            with self._cond:
+                if self._loading_proc is proc:
+                    self._loading_proc = None
             self._terminate(proc)
             raise
         with self._cond:
-            self._proc, self._port, self._current = proc, port, model
             self._last_active = time.monotonic()
         print(f"[mtplx-jit] {model.model_id} ready", file=sys.stderr, flush=True)
 
@@ -474,6 +490,14 @@ class ModelSupervisor:
 
     def shutdown(self) -> None:
         self._reaper_stop.set()
+        with self._cond:
+            self._closed = True
+            loading = self._loading_proc
+            self._loading_proc = None
+        # A child still loading holds wired model memory just like a served
+        # one; stop it here instead of leaving it orphaned.
+        if loading is not None:
+            self._terminate(loading)
         self._stop_child()
 
 

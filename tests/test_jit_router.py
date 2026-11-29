@@ -261,6 +261,47 @@ def test_idle_model_is_unloaded_and_reloaded_on_demand(fake_script, supervisor):
         sup.shutdown()
 
 
+def test_shutdown_during_load_stops_the_loading_child(tmp_path, supervisor):
+    # A child that never becomes healthy: the router is stopped mid-load.
+    sleeper = tmp_path / "sleeper.py"
+    sleeper.write_text("import time\ntime.sleep(300)\n")
+    spawned: list[subprocess.Popen] = []
+
+    def spawn(argv):
+        proc = subprocess.Popen(
+            [sys.executable, str(sleeper)], start_new_session=True
+        )
+        spawned.append(proc)
+        return proc
+
+    sup = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=_models,
+        spawn=spawn,
+        ready_timeout_s=60.0,
+        stop_grace_s=5.0,
+        ram_gib=128.0,
+    )
+    errors: list[BaseException] = []
+
+    def load():
+        try:
+            sup.acquire(sup.resolve("Org/Alpha"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=load, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not spawned and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert spawned and spawned[0].poll() is None
+    sup.shutdown()
+    thread.join(timeout=10)
+    assert spawned[0].poll() is not None, "loading child was orphaned"
+    assert not thread.is_alive() and errors
+
+
 def test_idle_flag_is_not_forwarded_to_children():
     argv = child_serve_argv(
         ["serve", "--jit", "--jit-idle-unload", "300", "--depth", "3"],
