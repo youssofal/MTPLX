@@ -771,7 +771,7 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
             cache_dir=cache_dir, search_dirs=search_dirs, allow=allow or None
         ),
         default_ref=default_ref,
-        idle_unload_s=float(getattr(args, "jit_idle_unload", 0) or 0),
+        idle_unload_s=float(getattr(args, "jit_idle_unload", 300.0) or 0),
     )
     server = ThreadingHTTPServer((host, port), make_handler(supervisor, api_key=api_key))
     server.daemon_threads = True
