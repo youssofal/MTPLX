@@ -51,7 +51,14 @@ FAKE_CHILD = textwrap.dedent(
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(n) or b"{}")
-            if req.get("stream"):
+            if req.get("fail"):
+                body = b'{"error": {"code": "busy", "message": "no"}}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif req.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
@@ -370,6 +377,32 @@ def test_streaming_load_failure_is_an_sse_error_frame(router, supervisor):
     assert status == 200
     assert "model_failed_to_load" in data.decode()
     assert data.decode().rstrip().endswith("data: [DONE]")
+
+
+def test_warm_stream_keeps_the_upstream_status(router, supervisor):
+    _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
+    status, data = _request(
+        router,
+        "POST",
+        "/v1/chat/completions",
+        {"model": "Org/Alpha", "stream": True, "fail": True},
+    )
+    assert status == 503 and b"busy" in data
+    assert not data.startswith(b": loading")
+
+
+def test_responses_stream_load_failure_uses_responses_error_events(router, supervisor):
+    supervisor._check_fits = lambda model: None
+    supervisor._spawn = lambda argv: subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.exit(3)"]
+    )
+    status, data = _request(
+        router, "POST", "/v1/responses", {"model": "Org/Alpha", "stream": True}
+    )
+    text = data.decode()
+    assert status == 200
+    assert "event: error" in text and "event: response.failed" in text
+    assert "model_failed_to_load" in text and "[DONE]" not in text
 
 
 def test_models_lists_every_installed_model_and_marks_the_loaded_one(router, supervisor):

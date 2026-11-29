@@ -304,19 +304,40 @@ class ModelSupervisor:
     # -- leases -----------------------------------------------------------
 
     def acquire(
-        self, model: JitModel, *, tick: Callable[[], None] | None = None
+        self,
+        model: JitModel,
+        *,
+        tick: Callable[[], None] | None = None,
+        on_wait: Callable[[], None] | None = None,
     ) -> int:
         """Load ``model`` if needed and lease it; returns the child's port.
 
         ``tick`` runs about every KEEPALIVE_INTERVAL_S while this waits, so a
-        streaming caller can keep its connection warm.
+        streaming caller can keep its connection warm. ``on_wait`` runs once,
+        just before this first has to wait or load, and never when the model
+        is already loaded and free to lease.
         """
 
         next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
 
+        notified = False
+
+        def notify_wait() -> None:
+            # Caller holds self._cond; it is released around the callback.
+            nonlocal notified
+            if notified or on_wait is None:
+                return
+            notified = True
+            self._cond.release()
+            try:
+                on_wait()
+            finally:
+                self._cond.acquire()
+
         def wait_once() -> None:
             # Caller holds self._cond.
             nonlocal next_tick
+            notify_wait()
             self._cond.wait(timeout=max(0.05, next_tick - time.monotonic()))
             if tick is not None and time.monotonic() >= next_tick:
                 next_tick = time.monotonic() + KEEPALIVE_INTERVAL_S
@@ -344,6 +365,7 @@ class ModelSupervisor:
                     break
                 wait_once()
             try:
+                notify_wait()
                 while self._leases:
                     wait_once()
             except BaseException:
@@ -698,20 +720,28 @@ def make_handler(
                     except OSError:
                         pass
 
-            if streaming:
-                # Open the event stream now: a model load takes far longer
-                # than a client waits for response headers.
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.close_connection = True
+            def commit() -> None:
+                # Open the event stream only once a load or swap has to be
+                # waited out: that takes far longer than a client waits for
+                # headers. A warm model answers with its own real status.
+                nonlocal committed
+                if committed or not streaming:
+                    return
                 committed = True
-                self.wfile.write(b": loading model\n\n")
-                self.wfile.flush()
+                self.close_connection = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b": loading model\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass  # a hung-up client must not abort a shared load
+
             try:
-                port = supervisor.acquire(model, tick=tick)
+                port = supervisor.acquire(model, tick=tick, on_wait=commit)
             except JitError as error:
                 if not committed:
                     raise
@@ -724,7 +754,28 @@ def make_handler(
 
         def _stream_error(self, path: str, code: str, message: str) -> None:
             payload = json.dumps({"error": {"message": message, "type": code, "code": code}})
-            if path.startswith("/v1/messages"):
+            if path.startswith("/v1/responses"):
+                error = {
+                    "type": "error",
+                    "sequence_number": 1,
+                    "code": code,
+                    "message": message,
+                    "param": None,
+                }
+                failed = {
+                    "type": "response.failed",
+                    "sequence_number": 2,
+                    "response": {
+                        "object": "response",
+                        "status": "failed",
+                        "error": {"code": code, "message": message},
+                    },
+                }
+                frame = (
+                    f"event: error\ndata: {json.dumps(error)}\n\n"
+                    f"event: response.failed\ndata: {json.dumps(failed)}\n\n"
+                )
+            elif path.startswith("/v1/messages"):
                 frame = f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': code, 'message': message}})}\n\n"
             else:
                 frame = f"data: {payload}\n\ndata: [DONE]\n\n"
