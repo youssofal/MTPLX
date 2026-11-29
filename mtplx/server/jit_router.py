@@ -20,6 +20,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -185,6 +186,9 @@ def child_serve_argv(
         "127.0.0.1",
         "--port",
         str(port),
+        # The child is loopback-only and the router is its sole caller; the
+        # router checks the key, and the child must accept its own probes.
+        "--no-auth",
         *passthrough,
     ]
 
@@ -417,7 +421,14 @@ class ModelSupervisor:
         # Own session: the `mtplx serve` wrapper and the server module it
         # spawns die together on killpg. Killing the wrapper alone leaves the
         # module holding the whole model wired.
-        return subprocess.Popen(argv, start_new_session=True)
+        # Keep the router's key out of the child: with it in the environment
+        # the child would require auth and reject the router's own probes.
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("MTPLX_API_KEY", "MTPLX_AUTH")
+        }
+        return subprocess.Popen(argv, start_new_session=True, env=env)
 
     def _wait_ready(
         self,
@@ -553,7 +564,9 @@ def make_handler(
             bearer = self.headers.get("Authorization", "")
             supplied = bearer[7:] if bearer.lower().startswith("bearer ") else None
             supplied = supplied or self.headers.get("x-api-key")
-            return supplied == api_key
+            return supplied is not None and secrets.compare_digest(
+                supplied.encode("utf-8"), api_key.encode("utf-8")
+            )
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -724,7 +737,8 @@ def make_handler(
             headers = {
                 k: v
                 for k, v in self.headers.items()
-                if k.lower() not in _HOP_BY_HOP and k.lower() != "host"
+                if k.lower() not in _HOP_BY_HOP
+                and k.lower() not in ("host", "authorization", "x-api-key")
             }
             if body:
                 headers["Content-Length"] = str(len(body))

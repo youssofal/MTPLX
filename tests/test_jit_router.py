@@ -45,7 +45,9 @@ FAKE_CHILD = textwrap.dedent(
                 self._json({"object": "list", "data": [
                     {"id": model, "capability": "chat", "context_length": 4096}]})
             else:
-                self._json({"path": self.path})
+                self._json({"path": self.path,
+                            "auth": self.headers.get("Authorization"),
+                            "x_api_key": self.headers.get("x-api-key")})
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(n) or b"{}")
@@ -161,7 +163,7 @@ def test_child_argv_keeps_user_flags_and_drops_router_flags():
     assert argv[1:5] == ["-P", "-m", "mtplx.cli", "serve"]
     assert argv[5:] == [
         "--model", "/m/alpha", "--host", "127.0.0.1", "--port", "5555",
-        "--depth", "3", "--no-stats-footer",
+        "--no-auth", "--depth", "3", "--no-stats-footer",
     ]
     assert "secret" not in argv
 
@@ -396,7 +398,7 @@ def test_other_paths_pass_through_once_a_model_is_loaded(router, supervisor):
     assert status == 503 and body["error"]["code"] == "no_model_loaded"
     _json(router, "POST", "/v1/chat/completions", {"model": "Org/Alpha"})
     status, body = _json(router, "GET", "/admin/sessions")
-    assert status == 200 and body == {"path": "/admin/sessions"}
+    assert status == 200 and body["path"] == "/admin/sessions"
 
 
 def test_api_key_is_enforced_by_the_router(supervisor):
@@ -416,6 +418,42 @@ def test_api_key_is_enforced_by_the_router(supervisor):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_client_credentials_are_not_forwarded_to_the_child(supervisor):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), jit_router.make_handler(supervisor, api_key="s3cret")
+    )
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        auth = {"Authorization": "Bearer s3cret"}
+        _request(port, "POST", "/v1/chat/completions", {"model": "Org/Alpha"}, auth)
+        status, body = _json(port, "GET", "/v1/other", headers=auth)
+        assert status == 200 and body["auth"] is None
+        status, body = _json(port, "GET", "/v1/other", headers={"x-api-key": "s3cret"})
+        assert status == 200 and body["x_api_key"] is None
+        assert _request(port, "GET", "/v1/other", headers={"x-api-key": "nope"})[0] == 401
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_child_env_drops_the_router_api_key(monkeypatch):
+    monkeypatch.setenv("MTPLX_API_KEY", "k")
+    monkeypatch.setenv("MTPLX_AUTH", "k")
+    monkeypatch.setenv("KEEP_ME", "1")
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(jit_router.subprocess, "Popen", fake_popen)
+    ModelSupervisor._spawn_child(["x"])
+    assert "MTPLX_API_KEY" not in seen["env"] and "MTPLX_AUTH" not in seen["env"]
+    assert seen["env"]["KEEP_ME"] == "1"
 
 
 def test_discover_lists_only_installed_models_and_honours_the_allowlist(tmp_path):
