@@ -1368,3 +1368,196 @@ def attend_c(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, new
         output_dtypes=[dtype],
     )
     return hg
+
+
+# Experimental compact FP16 attention partials.
+_base_attend = _attend
+
+# ---- compact partials writeback ----
+
+_OLD_WRITE = """    for (int h3 = 0; h3 < 3; ++h3) {
+        const size_t c = (size_t(r) * 24 + size_t(3 * g + h3)) * BLOCKS + size_t(chain);
+        for (int j = 0; j < 4; ++j) {
+            // Two-pass partials are stored in the query type, as MLX stores them.
+            po[c * 128 + 4 * lane + j] = two ? static_cast<float>(static_cast<T>(ch[h3].acc[j])) : ch[h3].acc[j];
+        }
+        if (lane == 0) {
+            pm[c] = ch[h3].peak;
+            ps[c] = ch[h3].mass;
+        }
+    }
+"""
+
+_NEW_WRITE = """    for (int h3 = 0; h3 < 3; ++h3) {
+        const size_t c = (size_t(r) * 24 + size_t(3 * g + h3)) * BLOCKS + size_t(chain);
+        const size_t panel = (size_t(r) * 24 + size_t(3 * g + h3)) * (32 * 128);
+        if (two) {
+            const size_t w = panel + size_t(chain) * 64 + 2 * lane;
+            const uint b0 = as_type<ushort>(static_cast<T>(ch[h3].acc[0]));
+            const uint b1 = as_type<ushort>(static_cast<T>(ch[h3].acc[1]));
+            const uint b2 = as_type<ushort>(static_cast<T>(ch[h3].acc[2]));
+            const uint b3 = as_type<ushort>(static_cast<T>(ch[h3].acc[3]));
+            po[w] = b0 | (b1 << 16);
+            po[w + 1] = b2 | (b3 << 16);
+        } else {
+            const size_t w = panel + size_t(chain) * 128 + 4 * lane;
+            for (int j = 0; j < 4; ++j) {
+                po[w + j] = as_type<uint>(ch[h3].acc[j]);
+            }
+        }
+        if (lane == 0) {
+            pm[c] = ch[h3].peak;
+            ps[c] = ch[h3].mass;
+        }
+    }
+"""
+
+assert _PARTIALS.count(_OLD_WRITE) == 1
+_PARTIALS_COMPACT = _PARTIALS.replace(_OLD_WRITE, _NEW_WRITE)
+
+# The installed wide derivation, applied to the compact text (writeback untouched by it).
+_PARTIALS_WIDE_COMPACT = (_PARTIALS_COMPACT
+    .replace("    const int rho = int(threadgroup_position_in_grid.x);   // physical position residue\n",
+             "    const int rho = int(threadgroup_position_in_grid.x) / NG;   // physical position residue\n"
+             "    const int rgroup = int(threadgroup_position_in_grid.x) % NG;\n")
+    .replace("    const int r = int(simdgroup_index_in_threadgroup);     // panel row\n",
+             "    const int rl = int(simdgroup_index_in_threadgroup);    // row of the group\n"
+             "    const int r = RG * rgroup + rl;                         // panel row\n"
+             "    if (r >= ROWS) {\n"
+             "        return;\n"
+             "    }\n")
+    .replace("threadgroup float qsh[LONG ? ROWS * 3 * 128 : 1];", "threadgroup float qsh[LONG ? RG * 3 * 128 : 1];")
+    .replace("threadgroup float esh[LONG == 2 ? ROWS * 32 * 4 : 1];", "threadgroup float esh[LONG == 2 ? RG * 32 * 4 : 1];")
+    .replace("threadgroup float* qr = qsh + r * 3 * 128;", "threadgroup float* qr = qsh + rl * 3 * 128;")
+    .replace("threadgroup float4* qr4 = (threadgroup float4*)(qsh + r * 3 * 128);",
+             "threadgroup float4* qr4 = (threadgroup float4*)(qsh + rl * 3 * 128);")
+    .replace("threadgroup float4* es = (threadgroup float4*)(esh + r * 32 * 4);",
+             "threadgroup float4* es = (threadgroup float4*)(esh + rl * 32 * 4);"))
+assert _PARTIALS_WIDE_COMPACT.count("rl * ") == 3 and "/ NG" in _PARTIALS_WIDE_COMPACT
+
+# ---- compact merge reads ----
+
+_OLD_TWO_READ = """        for (int b = 0; b < BLOCKS / 32; ++b) {
+            const size_t c = base + sg + 32 * b;
+            const float keep = metal::fast::exp(pm[c] - peak);
+            for (int d = 0; d < 4; ++d) {
+                part[d] += keep * po[c * 128 + 4 * lane + d];
+            }
+        }
+"""
+
+_NEW_TWO_READ = """        for (int b = 0; b < BLOCKS / 32; ++b) {
+            const size_t c = base + sg + 32 * b;
+            const float keep = metal::fast::exp(pm[c] - peak);
+            const size_t w = (size_t(r) * 24 + size_t(h)) * (32 * 128) + (size_t(sg) + 32 * b) * 64 + 2 * lane;
+            const uint w0 = po[w];
+            const uint w1 = po[w + 1];
+            const float v0 = static_cast<float>(as_type<half>(ushort(w0 & 0xFFFFu)));
+            const float v1 = static_cast<float>(as_type<half>(ushort(w0 >> 16)));
+            const float v2 = static_cast<float>(as_type<half>(ushort(w1 & 0xFFFFu)));
+            const float v3 = static_cast<float>(as_type<half>(ushort(w1 >> 16)));
+            part[0] += keep * v0;
+            part[1] += keep * v1;
+            part[2] += keep * v2;
+            part[3] += keep * v3;
+        }
+"""
+
+_OLD_ONE_READ = """        for (int d = 0; d < 4; ++d) {
+            part[d] = po[(base + sg) * 128 + 4 * lane + d];
+        }
+"""
+
+_NEW_ONE_READ = """        const size_t w1p = (size_t(r) * 24 + size_t(h)) * (32 * 128) + size_t(sg) * 128 + 4 * lane;
+        for (int d = 0; d < 4; ++d) {
+            part[d] = as_type<float>(po[w1p + d]);
+        }
+"""
+
+assert _MERGE.count(_OLD_TWO_READ) == 1 and _MERGE.count(_OLD_ONE_READ) == 1
+_MERGE_COMPACT = _MERGE.replace(_OLD_TWO_READ, _NEW_TWO_READ).replace(_OLD_ONE_READ, _NEW_ONE_READ)
+
+_INPUTS["mtplx_inkling_fast_attend_partials_compact"] = _INPUTS["mtplx_inkling_fast_attend_partials"]
+_OUTPUTS["mtplx_inkling_fast_attend_partials_compact"] = _OUTPUTS["mtplx_inkling_fast_attend_partials"]
+_INPUTS["mtplx_inkling_fast_attend_partials_wide_compact"] = _INPUTS["mtplx_inkling_fast_attend_partials"]
+_OUTPUTS["mtplx_inkling_fast_attend_partials_wide_compact"] = _OUTPUTS["mtplx_inkling_fast_attend_partials"]
+_INPUTS["mtplx_inkling_fast_attend_merge_compact"] = _INPUTS["mtplx_inkling_fast_attend_merge"]
+_OUTPUTS["mtplx_inkling_fast_attend_merge_compact"] = _OUTPUTS["mtplx_inkling_fast_attend_merge"]
+
+_opt9_stats = {"compact_calls": 0, "base_calls": 0}
+
+
+def opt9_health():
+    return dict(_opt9_stats)
+
+
+def _compact_on(dtype, blocks):
+    return (dtype == mx.float16 and blocks == 64
+            and os.environ.get("MTPLX_OPT9_COMPACT", "1").strip().lower() not in ("0", "off", "false", "no"))
+
+
+def _attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newest, pos,
+            rel_basis, *, window, plan, one_launch_window=False, long=None, grouped=None):
+    threshold, blocks = plan or reduction_plan()
+    if not _compact_on(q.dtype, blocks):
+        _opt9_stats["base_calls"] += 1
+        return _base_attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newest, pos,
+                            rel_basis, window=window, plan=plan, one_launch_window=one_launch_window,
+                            long=long, grouped=grouped)
+    _opt9_stats["compact_calls"] += 1
+    rows = q.shape[1]
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"A panel holds 1 to {MAX_ROWS} rows, got {rows}")
+    if window and blocks <= 128 and one_launch_window:
+        hg = attend_window(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newest,
+                           pos, rel_basis, plan=(threshold, blocks), or_none=True)
+        if hg is not None:
+            return hg
+    dtype = q.dtype
+    if long is None or long is True:
+        long = long_order(rows)
+    prof = profiles(rel, rel_basis)
+    pos_a, count_a, newest_a = _u32(pos), _u32(count), _u32(newest)
+    wide = (not window and rows > WIDE_GROUP) if grouped is None else bool(grouped)
+    template = [("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks),
+                ("THRESH", threshold), ("SCALE", SCALE_BITS),
+                ("ROWS", rows), ("LONG", int(long) if (long and not window and (rows <= 8 or wide)
+                                                    and dtype in (mx.bfloat16, mx.float16) and lane_tree_ok()) else 0)]
+    chains = rows * HEADS * blocks
+    po_shape = (chains * HEAD_DIM // 2,)
+    if not wide and rows > WIDE_GROUP:
+        narrow = dict(inputs=[q, keys, values, k_rows, v_rows, prof, sink, pos_a, count_a, newest_a],
+                      template=template, grid=(32 * rows * blocks, KV_HEADS, 1), threadgroup=(32 * rows, 1, 1),
+                      output_shapes=[po_shape, (chains,), (chains,)],
+                      output_dtypes=[mx.uint32, mx.float32, mx.float32])
+        instead = f"a {rows}-row panel's partials run in row groups of {WIDE_GROUP} (the same bits)"
+        if not _kernel("mtplx_inkling_fast_attend_partials_compact", _PARTIALS_COMPACT, _HEADER).runs(instead, **narrow):
+            wide = True
+    if wide:
+        groups = -(-rows // WIDE_GROUP)
+        po, pm, ps = _kernel("mtplx_inkling_fast_attend_partials_wide_compact", _PARTIALS_WIDE_COMPACT, _HEADER)(
+            inputs=[q, keys, values, k_rows, v_rows, prof, sink, pos_a, count_a, newest_a],
+            template=[*template, ("RG", WIDE_GROUP), ("NG", groups)],
+            grid=(32 * WIDE_GROUP * blocks * groups, KV_HEADS, 1),
+            threadgroup=(32 * WIDE_GROUP, 1, 1),
+            output_shapes=[po_shape, (chains,), (chains,)],
+            output_dtypes=[mx.uint32, mx.float32, mx.float32],
+        )
+    else:
+        po, pm, ps = _kernel("mtplx_inkling_fast_attend_partials_compact", _PARTIALS_COMPACT, _HEADER)(
+            inputs=[q, keys, values, k_rows, v_rows, prof, sink, pos_a, count_a, newest_a],
+            template=template,
+            grid=(32 * rows * blocks, KV_HEADS, 1),
+            threadgroup=(32 * rows, 1, 1),
+            output_shapes=[po_shape, (chains,), (chains,)],
+            output_dtypes=[mx.uint32, mx.float32, mx.float32],
+        )
+    (hg,) = _kernel("mtplx_inkling_fast_attend_merge_compact", _MERGE_COMPACT)(
+        inputs=[po, pm, ps, gate_logits, pos_a, count_a],
+        template=[("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks), ("THRESH", threshold)],
+        grid=(1024 * HEADS, rows, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(1, rows, HEADS * HEAD_DIM)],
+        output_dtypes=[dtype],
+    )
+    return hg
