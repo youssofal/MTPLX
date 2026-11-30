@@ -106,7 +106,7 @@ def visit_handover_policy(rows, *, architecture=None, is_tensor=None):
         return (HAND_OVER_VISITS, False) if asynchronous() else (0, False)
     gen = prompt_flash.gpu_generation(architecture)
     if 0 < gen <= 14:
-        return (1 if int(rows) >= 1024 else 2, True)
+        return (4 if int(rows) >= 1024 else 2, True)
     if not asynchronous():
         return (0, False)
     return (2 if int(rows) >= 1024 else HAND_OVER_VISITS, False)
