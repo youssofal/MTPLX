@@ -233,6 +233,15 @@ def _same_as_mlx(dtype, plan, window, history, rows, rot):
 
 
 _HEADER = """
+template <typename Scalar> inline float packed_low(uint bits) {
+    if constexpr (metal::is_same_v<Scalar, half>) return float(as_type<half2>(bits).x);
+    else return as_type<float>(bits << 16);
+}
+template <typename Scalar> inline float packed_high(uint bits) {
+    if constexpr (metal::is_same_v<Scalar, half>) return float(as_type<half2>(bits).y);
+    else return as_type<float>(bits & 0xffff0000u);
+}
+
 // A softmax chain of one query head, the part this lane holds: the largest logit taken so far
 // (peak), the sum of exp(logit - peak) over the chain's keys (mass), and the matching weighted
 // sum of value rows over this lane's four dimensions (acc). Every operation below is the one the
@@ -349,10 +358,10 @@ _PARTIALS = """
                 float kf[32];
                 for (int u = 0; u < 4; ++u) {
                     const uint4 w = kp[4 * cc + u];
-                    kf[8 * u + 0] = as_type<float>(w.x << 16); kf[8 * u + 1] = as_type<float>(w.x & 0xffff0000u);
-                    kf[8 * u + 2] = as_type<float>(w.y << 16); kf[8 * u + 3] = as_type<float>(w.y & 0xffff0000u);
-                    kf[8 * u + 4] = as_type<float>(w.z << 16); kf[8 * u + 5] = as_type<float>(w.z & 0xffff0000u);
-                    kf[8 * u + 6] = as_type<float>(w.w << 16); kf[8 * u + 7] = as_type<float>(w.w & 0xffff0000u);
+                    kf[8 * u + 0] = packed_low<T>(w.x); kf[8 * u + 1] = packed_high<T>(w.x);
+                    kf[8 * u + 2] = packed_low<T>(w.y); kf[8 * u + 3] = packed_high<T>(w.y);
+                    kf[8 * u + 4] = packed_low<T>(w.z); kf[8 * u + 5] = packed_high<T>(w.z);
+                    kf[8 * u + 6] = packed_low<T>(w.w); kf[8 * u + 7] = packed_high<T>(w.w);
                 }
                 for (int h3 = 0; h3 < 3; ++h3) {
                     const threadgroup float* qv = qr + h3 * 128 + 32 * cc;
@@ -396,8 +405,8 @@ _PARTIALS = """
             if (all_fast) {
                 for (int t = 0; t < 32; ++t) {
                     const uint2 vb = *(const device uint2*)(vrow + size_t(t) * vstep);
-                    const float vv[4] = {as_type<float>(vb.x << 16), as_type<float>(vb.x & 0xffff0000u),
-                                         as_type<float>(vb.y << 16), as_type<float>(vb.y & 0xffff0000u)};
+                    const float vv[4] = {packed_low<T>(vb.x), packed_high<T>(vb.x),
+                                         packed_low<T>(vb.y), packed_high<T>(vb.y)};
                     for (int h3 = 0; h3 < 3; ++h3) {
                         const float w = simd_shuffle(wt[h3], ushort(t));
                         ch[h3].mass = ch[h3].mass + w;
@@ -411,8 +420,8 @@ _PARTIALS = """
             } else {
                 for (int t = 0; t < 32; ++t) {
                     const uint2 vb = *(const device uint2*)(vrow + size_t(t) * vstep);
-                    const float vv[4] = {as_type<float>(vb.x << 16), as_type<float>(vb.x & 0xffff0000u),
-                                         as_type<float>(vb.y << 16), as_type<float>(vb.y & 0xffff0000u)};
+                    const float vv[4] = {packed_low<T>(vb.x), packed_high<T>(vb.x),
+                                         packed_low<T>(vb.y), packed_high<T>(vb.y)};
                     for (int h3 = 0; h3 < 3; ++h3) {
                         const float keep = simd_shuffle(kp3[h3], ushort(t));
                         const float w = simd_shuffle(wt[h3], ushort(t));
@@ -453,14 +462,14 @@ _PARTIALS = """
                     const uint4 w0 = kp[4 * cc + 2 * hh];
                     const uint4 w1 = kp[4 * cc + 2 * hh + 1];
                     const float kf[16] = {
-                        as_type<float>(w0.x << 16), as_type<float>(w0.x & 0xffff0000u),
-                        as_type<float>(w0.y << 16), as_type<float>(w0.y & 0xffff0000u),
-                        as_type<float>(w0.z << 16), as_type<float>(w0.z & 0xffff0000u),
-                        as_type<float>(w0.w << 16), as_type<float>(w0.w & 0xffff0000u),
-                        as_type<float>(w1.x << 16), as_type<float>(w1.x & 0xffff0000u),
-                        as_type<float>(w1.y << 16), as_type<float>(w1.y & 0xffff0000u),
-                        as_type<float>(w1.z << 16), as_type<float>(w1.z & 0xffff0000u),
-                        as_type<float>(w1.w << 16), as_type<float>(w1.w & 0xffff0000u)};
+                        packed_low<T>(w0.x), packed_high<T>(w0.x),
+                        packed_low<T>(w0.y), packed_high<T>(w0.y),
+                        packed_low<T>(w0.z), packed_high<T>(w0.z),
+                        packed_low<T>(w0.w), packed_high<T>(w0.w),
+                        packed_low<T>(w1.x), packed_high<T>(w1.x),
+                        packed_low<T>(w1.y), packed_high<T>(w1.y),
+                        packed_low<T>(w1.z), packed_high<T>(w1.z),
+                        packed_low<T>(w1.w), packed_high<T>(w1.w)};
                     for (int h3 = 0; h3 < 3; ++h3) {
                         float part[4];
                         for (int m4 = 0; m4 < 4; ++m4) {
@@ -524,8 +533,8 @@ _PARTIALS = """
                     }
                     for (int u = 0; u < 4; ++u) {
                         const float4 w4 = es[t0 + u];
-                        const float vv[4] = {as_type<float>(vb[u].x << 16), as_type<float>(vb[u].x & 0xffff0000u),
-                                             as_type<float>(vb[u].y << 16), as_type<float>(vb[u].y & 0xffff0000u)};
+                        const float vv[4] = {packed_low<T>(vb[u].x), packed_high<T>(vb[u].x),
+                                             packed_low<T>(vb[u].y), packed_high<T>(vb[u].y)};
                         ch[0].mass = ch[0].mass + w4.x;
                         ch[1].mass = ch[1].mass + w4.y;
                         ch[2].mass = ch[2].mass + w4.z;
@@ -543,8 +552,8 @@ _PARTIALS = """
             } else {
                 for (int t = 0; t < 32; ++t) {
                     const uint2 vb = vrow[size_t(t) * vstep2];
-                    const float vv[4] = {as_type<float>(vb.x << 16), as_type<float>(vb.x & 0xffff0000u),
-                                         as_type<float>(vb.y << 16), as_type<float>(vb.y & 0xffff0000u)};
+                    const float vv[4] = {packed_low<T>(vb.x), packed_high<T>(vb.x),
+                                         packed_low<T>(vb.y), packed_high<T>(vb.y)};
                     const float4 w4 = es[t];
                     const float w3[3] = {w4.x, w4.y, w4.z};
                     for (int h3 = 0; h3 < 3; ++h3) {
@@ -1014,7 +1023,7 @@ def _attend(q, rel, sink, gate_logits, k_rows, v_rows, keys, values, count, newe
     template = [("T", dtype), ("WINDOW", bool(window)), ("BLOCKS", blocks),
                 ("THRESH", threshold), ("SCALE", SCALE_BITS),
                 ("ROWS", rows), ("LONG", int(long) if (long and not window and (rows <= 8 or wide)
-                                                    and dtype == mx.bfloat16 and lane_tree_ok()) else 0)]
+                                                    and dtype in (mx.bfloat16, mx.float16) and lane_tree_ok()) else 0)]
     chains = rows * HEADS * blocks
     if not wide and rows > WIDE_GROUP:
         narrow = dict(inputs=[q, keys, values, k_rows, v_rows, prof, sink, pos_a, count_a, newest_a],
