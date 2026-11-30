@@ -884,6 +884,418 @@ def _kernel_simd_partial():
     )
 
 
+_SOURCE_SIMD_TG = """
+    using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
+    typedef vec<T, 8> tpiece;
+    typedef vec<float, 8> fpiece;
+    typedef vec<T, 2> tfrag;
+    typedef vec<float, 2> ffrag;
+    constexpr int D = 128;
+    constexpr int DP = D / 16;
+    constexpr int TG_ROWS = (TG_M / G) * 16;
+    constexpr int K_STRIDE = 136;
+    const float scale_log2 = as_type<float>(uint(SCALE)) * 1.4426950408889634f;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    threadgroup T kv_tile[32 * K_STRIDE];
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const int sg = int(tid >> 5);
+    const short2 here = Frag::get_coord(ushort(tid & 31u));
+    const short fr = here.y;
+    const short fc = here.x;
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const int rows = int(params[0]);
+    const int total = int(params[1]);
+    const int hist = total - rows;
+    const int tg_row0 = int(threadgroup_position_in_grid.x) * TG_ROWS;
+    const int tg_row_last = min(tg_row0 + TG_ROWS, rows) - 1;
+    const int blk_row0 = tg_row0 + (sg / G) * 16;
+    const int head = kvh * G + sg % G;
+
+    int qrow[2];
+    int pos[2];
+    bool live[2];
+    INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+        qrow[rp] = blk_row0 + int(fr) + 8 * rp;
+        live[rp] = qrow[rp] < rows;
+        pos[rp] = hist + qrow[rp];
+    }
+
+    const uint q_dim = uint(q_strides[3]);
+    const uint k_dim = uint(k_strides[3]);
+    const uint v_dim = uint(v_strides[3]);
+    const uint q_step = (q_dim == 1u && q_strides[2] % 2 == 0 && q_strides[1] % 2 == 0) ? 0u : q_dim;
+
+    tpiece qp[DP];
+    INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+        const device T* src = q + (size_t(head) * size_t(q_strides[1]) +
+                                   size_t(live[rp] ? qrow[rp] : 0) * size_t(q_strides[2]) + size_t(fc) * size_t(q_dim));
+        INK_EVERY for (short p = 0; p < DP; ++p) {
+            INK_EVERY for (short h = 0; h < 2; ++h) {
+                const tfrag x = ink_two(src + uint(16 * p + 8 * h) * q_dim, q_step);
+                qp[p][rp * 4 + 2 * h] = live[rp] ? x[0] : T(0);
+                qp[p][rp * 4 + 2 * h + 1] = live[rp] ? x[1] : T(0);
+            }
+        }
+    }
+    const fpiece zero8 = fpiece(0.0f);
+    fpiece acc[DP] = {zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8};
+    float run_max[2];
+    float run_sum[2] = {1.0f, 1.0f};
+    const device T* prof_row[2];
+    INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+        const int r = live[rp] ? qrow[rp] : 0;
+        run_max[rp] = live[rp]
+            ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E
+            : -INFINITY;
+        prof_row[rp] = prof + (size_t(r) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));
+    }
+    const uint prof_step = uint(prof_strides[3]);
+
+    const device T* k_base = k + size_t(kvh) * size_t(k_strides[1]);
+    const device T* v_base = v + size_t(kvh) * size_t(v_strides[1]);
+    const uint k_row = uint(k_strides[2]);
+    const uint v_row = uint(v_strides[2]);
+    const bool k_vec = (k_dim == 1u) && ((k_row & 7u) == 0u) && ((size_t(k_strides[1]) & 7u) == 0u);
+    const bool v_vec = (v_dim == 1u) && ((v_row & 7u) == 0u) && ((size_t(v_strides[1]) & 7u) == 0u);
+
+    const int pos_lo = hist + tg_row0;
+    const int pos_hi = hist + tg_row_last;
+    const int t_end = pos_hi / 32 + 1;
+    int t_begin = 0;
+    int t_near = 0;
+    if (WINDOW > 0) {
+        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;
+        t_near = t_begin;
+    } else {
+        const int clear = pos_lo - EXTENT + 1;
+        t_near = clear > 0 ? min(clear / 32, t_end) : 0;
+    }
+
+    const uint tg_threads = TG_M * 32u;
+    for (int t = t_begin; t < t_end; ++t) {
+        const int base = t * 32;
+        const bool near = t >= t_near;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 512u; idx += tg_threads) {
+            uint kr = idx >> 4;
+            uint kd = (idx & 15u) << 3;
+            int gkey = base + int(kr);
+            gkey = gkey < total ? gkey : 0;
+            const device T* kp = k_base + size_t(gkey) * k_row + kd * k_dim;
+            *reinterpret_cast<threadgroup vec<T, 8>*>(kv_tile + kr * K_STRIDE + kd) =
+                k_vec ? *reinterpret_cast<const device vec<T, 8>*>(kp)
+                      : vec<T, 8>(kp[0], kp[k_dim], kp[2u * k_dim], kp[3u * k_dim],
+                                  kp[4u * k_dim], kp[5u * k_dim], kp[6u * k_dim], kp[7u * k_dim]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        fpiece s[2];
+        s[0] = fpiece(0.0f);
+        s[1] = fpiece(0.0f);
+        INK_EVERY for (short p = 0; p < DP; ++p) {
+            tfrag kf[2][2][2];
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short kb = 0; kb < 2; ++kb) {
+                    const uint kdim_off = uint(16 * p + 8 * kb + int(fr));
+                    INK_EVERY for (short cb = 0; cb < 2; ++cb) {
+                        const uint kr0 = uint(16 * j + 8 * cb + int(fc));
+                        kf[j][kb][cb] = tfrag(kv_tile[kr0 * K_STRIDE + kdim_off],
+                                              kv_tile[(kr0 + 1u) * K_STRIDE + kdim_off]);
+                    }
+                }
+            }
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short rb = 0; rb < 2; ++rb) {
+                    INK_EVERY for (short cb = 0; cb < 2; ++cb) {
+                        ffrag d = ffrag(s[j][4 * rb + 2 * cb], s[j][4 * rb + 2 * cb + 1]);
+                        INK_EVERY for (short kb = 0; kb < 2; ++kb) {
+                            tfrag a = tfrag(qp[p][4 * rb + 2 * kb], qp[p][4 * rb + 2 * kb + 1]);
+                            Frag::template mma<T, T, float>(d, a, kf[j][kb][cb], d);
+                        }
+                        s[j][4 * rb + 2 * cb] = d[0];
+                        s[j][4 * rb + 2 * cb + 1] = d[1];
+                    }
+                }
+            }
+        }
+
+        INK_EVERY for (short j = 0; j < 2; ++j) {
+            INK_EVERY for (short e = 0; e < 8; ++e) {
+                const short rp = e >> 2;
+                const short c = e & 3;
+                float x = s[j][e] * scale_log2;
+                if (near) {
+                    const int key = base + 16 * j + int(fc) + (c & 1) + 8 * (c >> 1);
+                    const int d = pos[rp] - key;
+                    const bool seen = live[rp] && d >= 0 && (WINDOW == 0 || d < WINDOW);
+                    if (!seen) {
+                        x = -INFINITY;
+                    } else if (d < EXTENT) {
+                        x = fma(float(prof_row[rp][uint(d) * prof_step]), LOG2E, x);
+                    }
+                }
+                s[j][e] = x;
+            }
+        }
+
+        float corr[2];
+        INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+            float m = -INFINITY;
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short col = 0; col < 4; ++col) {
+                    m = max(m, s[j][rp * 4 + col]);
+                }
+            }
+            m = max(m, simd_shuffle_xor(m, ushort(1)));
+            m = max(m, simd_shuffle_xor(m, ushort(8)));
+            const float nm = max(run_max[rp], m);
+            corr[rp] = fast::exp2(run_max[rp] - nm);
+            float sum = 0.0f;
+            INK_EVERY for (short j = 0; j < 2; ++j) {
+                INK_EVERY for (short col = 0; col < 4; ++col) {
+                    const float w = fast::exp2(s[j][rp * 4 + col] - nm);
+                    s[j][rp * 4 + col] = w;
+                    sum += w;
+                }
+            }
+            sum += simd_shuffle_xor(sum, ushort(1));
+            sum += simd_shuffle_xor(sum, ushort(8));
+            run_sum[rp] = run_sum[rp] * corr[rp] + sum;
+            run_max[rp] = nm;
+        }
+        if (simd_any(corr[0] != 1.0f || corr[1] != 1.0f)) {
+            INK_EVERY for (short p = 0; p < DP; ++p) {
+                INK_EVERY for (short e = 0; e < 8; ++e) {
+                    acc[p][e] *= corr[e >> 2];
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 512u; idx += tg_threads) {
+            uint vr = idx >> 4;
+            uint vd = (idx & 15u) << 3;
+            int gkey = base + int(vr);
+            gkey = gkey < total ? gkey : 0;
+            const device T* vp = v_base + size_t(gkey) * v_row + vd * v_dim;
+            *reinterpret_cast<threadgroup vec<T, 8>*>(kv_tile + vr * K_STRIDE + vd) =
+                v_vec ? *reinterpret_cast<const device vec<T, 8>*>(vp)
+                      : vec<T, 8>(vp[0], vp[v_dim], vp[2u * v_dim], vp[3u * v_dim],
+                                  vp[4u * v_dim], vp[5u * v_dim], vp[6u * v_dim], vp[7u * v_dim]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        INK_EVERY for (short j = 0; j < 2; ++j) {
+            INK_EVERY for (short g = 0; g < DP; ++g) {
+                tfrag vf[2][2];
+                INK_EVERY for (short kb = 0; kb < 2; ++kb) {
+                    const uint vr = uint(16 * j + 8 * kb + int(fr));
+                    INK_EVERY for (short cb = 0; cb < 2; ++cb) {
+                        const uint vd = uint(16 * g + 8 * cb + int(fc));
+                        vf[kb][cb] = *reinterpret_cast<const threadgroup vec<T, 2>*>(kv_tile + vr * K_STRIDE + vd);
+                    }
+                }
+                INK_EVERY for (short rb = 0; rb < 2; ++rb) {
+                    INK_EVERY for (short cb = 0; cb < 2; ++cb) {
+                        ffrag d = ffrag(acc[g][4 * rb + 2 * cb], acc[g][4 * rb + 2 * cb + 1]);
+                        INK_EVERY for (short kb = 0; kb < 2; ++kb) {
+                            ffrag a = ffrag(s[j][4 * rb + 2 * kb], s[j][4 * rb + 2 * kb + 1]);
+                            Frag::template mma<float, T, float>(d, a, vf[kb][cb], d);
+                        }
+                        acc[g][4 * rb + 2 * cb] = d[0];
+                        acc[g][4 * rb + 2 * cb + 1] = d[1];
+                    }
+                }
+            }
+        }
+    }
+
+    // Store
+    INK_EVERY for (short rp = 0; rp < 2; ++rp) {
+        if (!live[rp]) {
+            continue;
+        }
+        const float inv = 1.0f / run_sum[rp];
+        device T* o = out + (size_t(qrow[rp]) * size_t(HQ) + size_t(head)) * size_t(D) + size_t(fc);
+        INK_EVERY for (short p = 0; p < DP; ++p) {
+            INK_EVERY for (short h = 0; h < 2; ++h) {
+                ink_put_two(o + 16 * p + 8 * h, vec<T, 2>(T(acc[p][rp * 4 + 2 * h] * inv), T(acc[p][rp * 4 + 2 * h + 1] * inv)));
+            }
+        }
+    }
+"""
+
+
+def _derive_simd_tg_partial():
+    src = _SOURCE_SIMD_TG
+    replacements = (
+        (
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;\n",
+            "    const int rows = int(params[0]);\n"
+            "    const int total = int(params[1]);\n"
+            "    const int hist = total - rows;\n"
+            "    const int t_lo = int(params[2]);\n"
+            "    const int t_hi = int(params[3]);\n"
+            "    const bool include_sink = int(params[4]) != 0;\n",
+        ),
+        (
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {1.0f, 1.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        run_max[rp] = live[rp]\n"
+            "            ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "            : -INFINITY;\n",
+            "    float run_max[2];\n"
+            "    float run_sum[2] = {include_sink ? 1.0f : 0.0f, include_sink ? 1.0f : 0.0f};\n"
+            "    const device T* prof_row[2];\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        const int r = live[rp] ? qrow[rp] : 0;\n"
+            "        run_max[rp] = (live[rp] && include_sink)\n"
+            "            ? float(sink[size_t(r) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E\n"
+            "            : -INFINITY;\n",
+        ),
+        (
+            "    const int t_end = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end) : 0;\n"
+            "    }\n",
+            "    const int t_end_all = pos_hi / 32 + 1;\n"
+            "    int t_begin = 0;\n"
+            "    int t_near = 0;\n"
+            "    if (WINDOW > 0) {\n"
+            "        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;\n"
+            "        t_near = t_begin;\n"
+            "    } else {\n"
+            "        const int clear = pos_lo - EXTENT + 1;\n"
+            "        t_near = clear > 0 ? min(clear / 32, t_end_all) : 0;\n"
+            "    }\n"
+            "    t_begin = max(t_begin, t_lo);\n"
+            "    const int t_end = min(t_end_all, t_hi);\n",
+        ),
+        (
+            "            const float nm = max(run_max[rp], m);\n"
+            "            corr[rp] = fast::exp2(run_max[rp] - nm);\n"
+            "            float sum = 0.0f;\n"
+            "            INK_EVERY for (short j = 0; j < 2; ++j) {\n"
+            "                INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                    const float w = fast::exp2(s[j][rp * 4 + col] - nm);\n"
+            "                    s[j][rp * 4 + col] = w;\n"
+            "                    sum += w;\n"
+            "                }\n"
+            "            }\n"
+            "            sum += simd_shuffle_xor(sum, ushort(1));\n"
+            "            sum += simd_shuffle_xor(sum, ushort(8));\n"
+            "            run_sum[rp] = run_sum[rp] * corr[rp] + sum;\n"
+            "            run_max[rp] = nm;\n",
+            "            const float nm = max(run_max[rp], m);\n"
+            "            if (nm > -INFINITY) {\n"
+            "                corr[rp] = (run_max[rp] > -INFINITY) ? fast::exp2(run_max[rp] - nm) : 0.0f;\n"
+            "                float sum = 0.0f;\n"
+            "                INK_EVERY for (short j = 0; j < 2; ++j) {\n"
+            "                    INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                        const float w = fast::exp2(s[j][rp * 4 + col] - nm);\n"
+            "                        s[j][rp * 4 + col] = w;\n"
+            "                        sum += w;\n"
+            "                    }\n"
+            "                }\n"
+            "                sum += simd_shuffle_xor(sum, ushort(1));\n"
+            "                sum += simd_shuffle_xor(sum, ushort(8));\n"
+            "                run_sum[rp] = run_sum[rp] * corr[rp] + sum;\n"
+            "                run_max[rp] = nm;\n"
+            "            } else {\n"
+            "                corr[rp] = 1.0f;\n"
+            "                INK_EVERY for (short j = 0; j < 2; ++j) {\n"
+            "                    INK_EVERY for (short col = 0; col < 4; ++col) {\n"
+            "                        s[j][rp * 4 + col] = 0.0f;\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n",
+        ),
+        (
+            "    // Store\n"
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const float inv = 1.0f / run_sum[rp];\n"
+            "        device T* o = out + (size_t(qrow[rp]) * size_t(HQ) + size_t(head)) * size_t(D) + size_t(fc);\n"
+            "        INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "            INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                ink_put_two(o + 16 * p + 8 * h, vec<T, 2>(T(acc[p][rp * 4 + 2 * h] * inv), T(acc[p][rp * 4 + 2 * h + 1] * inv)));\n"
+            "            }\n"
+            "        }\n"
+            "    }\n",
+            "    INK_EVERY for (short rp = 0; rp < 2; ++rp) {\n"
+            "        if (!live[rp]) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const size_t stat_at = size_t(qrow[rp]) * size_t(HQ) + size_t(head);\n"
+            "        device float* o = out_acc + stat_at * size_t(D) + size_t(fc);\n"
+            "        INK_EVERY for (short p = 0; p < DP; ++p) {\n"
+            "            INK_EVERY for (short h = 0; h < 2; ++h) {\n"
+            "                ink_put_two(o + 16 * p + 8 * h, vec<float, 2>(acc[p][rp * 4 + 2 * h], acc[p][rp * 4 + 2 * h + 1]));\n"
+            "            }\n"
+            "        }\n"
+            "        if (fc == 0) {\n"
+            "            out_max[stat_at] = run_max[rp];\n"
+            "            out_sum[stat_at] = run_sum[rp];\n"
+            "        }\n"
+            "    }\n",
+        ),
+    )
+    for old, new in replacements:
+        if src.count(old) != 1:
+            raise RuntimeError(f"tg partial mismatch: {old.splitlines()[0].strip()}")
+        src = src.replace(old, new)
+    return src
+
+
+_SOURCE_SIMD_TG_PARTIAL = _derive_simd_tg_partial()
+
+
+@lru_cache(maxsize=None)
+def _kernel_simd_tg():
+    text, why = simd_text()
+    if text is None:
+        raise RuntimeError(f"library headers: {why}")
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_simd_tg",
+        input_names=["q", "k", "v", "prof", "sink", "params"],
+        output_names=["out"],
+        header=text + _HEADER_SIMD,
+        source=_SOURCE_SIMD_TG,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_simd_tg_partial():
+    text, why = simd_text()
+    if text is None:
+        raise RuntimeError(f"library headers: {why}")
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_simd_tg_partial",
+        input_names=["q", "k", "v", "prof", "sink", "params"],
+        output_names=["out_acc", "out_max", "out_sum"],
+        header=text + _HEADER_SIMD,
+        source=_SOURCE_SIMD_TG_PARTIAL,
+        ensure_row_contiguous=False,
+    )
+
+
 @lru_cache(maxsize=None)
 def _kernel(gated=False):
     text, why = library_text()
@@ -1050,6 +1462,14 @@ def merge_online_softmax(acc_a, max_a, sum_a, acc_b, max_b, sum_b):
     return new_acc, new_max, new_sum
 
 
+def _use_tg_kv(launch_form, group, tgbar, gate, tg_m_arg):
+    if launch_form != "simd" or gate is not None or not tgbar or group != 3:
+        return False
+    if tg_m_arg is None and not os.environ.get("MTPLX_INKLING_PROMPT_FLASH_TGM"):
+        return True
+    return tg_m_arg == 6
+
+
 def _flash_attention_split(
     query,
     key,
@@ -1062,12 +1482,24 @@ def _flash_attention_split(
     tg_m,
     tgbar,
     gate=None,
+    tg_kv=False,
 ):
     _, heads, rows, _ = query.shape
     kv_heads, keys = key.shape[1], key.shape[2]
     group = heads // kv_heads
     tg_rows = (tg_m // group) * 16
-    kernel = _kernel_simd_partial()
+    kernel = _kernel_simd_tg_partial() if tg_kv else _kernel_simd_partial()
+    tpl = [
+        ("T", query.dtype),
+        ("G", group),
+        ("TG_M", tg_m),
+        ("HQ", heads),
+        ("WINDOW", int(window)),
+        ("EXTENT", int(profiles.shape[3])),
+        ("SCALE", SCALE_BITS),
+    ]
+    if not tg_kv:
+        tpl.append(("TGBAR", bool(tgbar)))
     acc = run_max = run_sum = None
     for idx, (t_lo, t_hi) in enumerate(splits):
         include_sink = 1 if idx == 0 else 0
@@ -1080,16 +1512,7 @@ def _flash_attention_split(
                 sink,
                 mx.array([rows, keys, int(t_lo), int(t_hi), include_sink], mx.int32),
             ],
-            template=[
-                ("T", query.dtype),
-                ("G", group),
-                ("TG_M", tg_m),
-                ("HQ", heads),
-                ("WINDOW", int(window)),
-                ("EXTENT", int(profiles.shape[3])),
-                ("SCALE", SCALE_BITS),
-                ("TGBAR", bool(tgbar)),
-            ],
+            template=tpl,
             grid=(-(-rows // tg_rows) * tg_m * 32, kv_heads, 1),
             threadgroup=(tg_m * 32, 1, 1),
             output_shapes=[(1, rows, heads, HEAD_DIM), (1, rows, heads), (1, rows, heads)],
@@ -1121,6 +1544,7 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     logits) it returns the gated result ``(1, rows, heads * 128)`` the output projection reads.
     Call only where :func:`decline` returned None."""
     d = settings()
+    tg_m_arg = tg_m
     tg_m = d[0] if tg_m is None else tg_m
     tgbar = d[1] if tgbar is None else tgbar
     if gate is not None:
@@ -1128,10 +1552,13 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     _, heads, rows, _ = query.shape
     kv_heads, keys = key.shape[1], key.shape[2]
     group = heads // kv_heads
+    launch_form = form()
+    tg_kv = _use_tg_kv(launch_form, group, tgbar, gate, tg_m_arg)
+    if tg_kv:
+        tg_m = 6
     if tg_m % group:
         raise ValueError("a threadgroup holds whole sets of the heads a key/value head serves")
     tg_rows = (tg_m // group) * 16
-    launch_form = form()
     splits = key_split_plan(rows, keys, window, launch_form=launch_form) if key_splits is None else list(key_splits)
     if len(splits) > 1 and launch_form != "tensor":
         return _flash_attention_split(
@@ -1145,7 +1572,19 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
             tg_m=tg_m,
             tgbar=tgbar,
             gate=gate,
+            tg_kv=tg_kv,
         )
+    if tg_kv:
+        (out,) = _kernel_simd_tg()(
+            inputs=[query, key, value, profiles, sink, mx.array([rows, keys], mx.int32)],
+            template=[("T", query.dtype), ("G", group), ("TG_M", tg_m), ("HQ", heads), ("WINDOW", int(window)),
+                      ("EXTENT", int(profiles.shape[3])), ("SCALE", SCALE_BITS)],
+            grid=(-(-rows // tg_rows) * tg_m * 32, kv_heads, 1),
+            threadgroup=(tg_m * 32, 1, 1),
+            output_shapes=[(1, rows, heads, HEAD_DIM)],
+            output_dtypes=[query.dtype],
+        )
+        return out.transpose(0, 2, 1, 3)
     build = _kernel if launch_form == "tensor" else _kernel_simd
     (out,) = build(gate is not None)(
         inputs=[query, key, value, profiles, sink, mx.array([rows, keys], mx.int32)] + ([gate] if gate is not None else []),
