@@ -43,7 +43,7 @@ def _usable(blocks):
         return "off"
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return "device"
-    if any(b.dtype != mx.bfloat16 for b in blocks):
+    if blocks[0].dtype not in (mx.bfloat16, mx.float16) or any(b.dtype != blocks[0].dtype for b in blocks):
         return "stream_dtype"
     if len(blocks) > 5 or blocks[0].shape[-1] % 128 or blocks[0].shape[-1] > 4096:
         return "shape"
@@ -87,7 +87,7 @@ def pass_stack(prior, eps, stand_in):
 
     rows, width = prior[-1].shape[1], prior[-1].shape[-1]
     queries = stand_in.reshape(-1)[:width].reshape(1, width)
-    return _decide(("stack", rows, len(prior), width),
+    return _decide(("stack", rows, len(prior), width, str(prior[0].dtype)),
                    lambda: depth_keys(prior[-1], list(prior[:-1]), queries, eps), stock)
 
 
