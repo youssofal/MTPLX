@@ -626,6 +626,10 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     bits, group = (4, 16) if fp4 else (8, 32)
     scalars = [(rows,)] if fp4 else []
     ours = prompt_kernels()
+    m1 = fp4 and flat.dtype == mx.float16 and not ours and rows >= 256 and trace is None
+    if m1:
+        from .fast import m1_experts
+        from .fast import prompt_experts
     if not ours:  # MLX's sort and products: counted in the request's attention receipt and /health
         from .attention import _note_route
 
@@ -645,14 +649,16 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     fast = (fast or invariant) and not fp4 and tiled
     # bfloat16 operands: the fast route's MXFP8 products, and NVFP4 products on our launches. MLX's
     # products of an MXFP8 block take float32 operands, and so do ours in their place.
-    if without:
+    if m1:
+        operand = mx.float16
+    elif without:
         operand = mx.bfloat16 if flat.dtype == mx.bfloat16 else mx.float32
     else:
         operand = mx.bfloat16 if fast or (ours and fp4) else mx.float32
 
-    # Kernels writing the rounded expert inputs in bfloat16 (OPERAND); without it the kernel source is
+    # Kernels writing the rounded expert inputs in bfloat16/float16 (OPERAND); without it the kernel source is
     # the float32 route's, unchanged.
-    narrow = (("OPERAND", "bfloat16_t"),) if operand == mx.bfloat16 else ()
+    narrow = (("OPERAND", "bfloat16_t" if operand == mx.bfloat16 else "half"),) if operand in (mx.bfloat16, mx.float16) else ()
     router_in, values, *outer = _kernel("inputs", fp4, narrow)(
         inputs=[flat],
         template=[("T", flat.dtype), ("W", width), ("E", width // THREADS)],
@@ -671,7 +677,10 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     if logits.dtype != mx.float32:
         raise TypeError("Inkling router logits must be float32 for the fused route")
     experts, _, prob = route(logits, block.bias, count, block.scale, variant)
-    if ours:
+    if m1:
+        order, sorted_rows, sorted_experts, inverse, tiles, starts = prompt_experts.sort_pairs(
+            experts, count, block.router.shape[0], m1_experts.BM)
+    elif ours:
         from .fast import prompt_experts
 
         rows_a_tile, wide = prompt_experts.tiling(pairs, block.router.shape[0])
@@ -688,7 +697,11 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
     rounded = ours and trace is None
     rounded13 = False
     if fp4 or fast:
-        if ours:
+        if m1:
+            raw13 = m1_experts.product(values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows,
+                                       rounded=(flat.dtype, outer[0], block.gate_up.outer))
+            rounded13 = True
+        elif ours:
             raw13 = prompt_experts.product(
                 values, block.gate_up, tiles, starts, pairs, rowmap=sorted_rows, wide=wide,
                 rounded=((flat.dtype, outer[0], block.gate_up.outer) if fp4 else (flat.dtype, None, None))
@@ -721,7 +734,11 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         output_dtypes=[operand] + ([mx.float32] if fp4 else []),
     )
     rounded2 = False
-    if ours and tiled:
+    if m1:
+        raw2 = m1_experts.product(mid, block.down, tiles, starts, pairs,
+                                  rounded=(flat.dtype, mid_outer[0], block.down.outer))
+        rounded2 = True
+    elif ours and tiled:
         raw2 = prompt_experts.product(
             mid, block.down, tiles, starts, pairs, wide=wide,
             rounded=((flat.dtype, mid_outer[0], block.down.outer) if fp4 else (flat.dtype, None, None))
