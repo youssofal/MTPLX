@@ -68,9 +68,9 @@ def _unserved(partial, closed, gain, where):
     width = partial.shape[-1]
     if width % 128 or width > 4096:
         return "width"
-    if gain.dtype != mx.bfloat16 or partial.dtype not in (mx.bfloat16, mx.float32):
+    if gain.dtype not in (mx.float16, mx.bfloat16) or partial.dtype not in (gain.dtype, mx.float32):
         return "stream_dtype"
-    if any(c.dtype != mx.bfloat16 for c in closed):
+    if any(c.dtype != gain.dtype for c in closed) or (not closed and partial.dtype == mx.float32):
         return "stream_dtype"
     return None
 
@@ -224,7 +224,7 @@ def heads(layer, q_lin, r_lin, k_conv, v_conv, offset):
         reason = "disabled"
     elif not (mx.default_device() == mx.gpu and mx.metal.is_available()):
         reason = "cpu"
-    elif q_lin.dtype != mx.bfloat16 or k_conv.dtype != mx.bfloat16 or v_conv.dtype != mx.bfloat16 or r_lin.dtype != mx.bfloat16:
+    elif q_lin.dtype not in (mx.float16, mx.bfloat16) or any(a.dtype != q_lin.dtype for a in (k_conv, v_conv, r_lin)):
         reason = "stream_dtype"
     elif head_dim != 128 or q_lin.shape[-1] != q_heads * head_dim or r_lin.shape[-1] != q_heads * rel_dim:
         reason = "geometry"
