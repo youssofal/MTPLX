@@ -357,7 +357,8 @@ class ModelSupervisor:
             while True:
                 if (
                     self._alive()
-                    and self._current == model
+                    and self._current is not None
+                    and self._current.ref == model.ref
                     and self._swapping_to in (None, model.model_id)
                 ):
                     self._leases += 1
@@ -702,9 +703,9 @@ def make_handler(
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
-                    "loaded": loaded == model,
+                    "loaded": loaded is not None and loaded.ref == model.ref,
                 }
-                if loaded == model:
+                if loaded is not None and loaded.ref == model.ref:
                     for field in (
                         "supports_vision",
                         "modalities",

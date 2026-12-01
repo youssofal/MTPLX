@@ -550,3 +550,30 @@ def test_discover_lists_only_installed_models_and_honours_the_allowlist(tmp_path
         ]
     finally:
         model_catalog._is_complete_install = real
+
+
+def test_loaded_model_is_not_reloaded_when_its_disk_size_changes(fake_script, supervisor):
+    import dataclasses
+
+    sup = ModelSupervisor(
+        raw_argv=["serve", "--jit"],
+        discover=_models,
+        spawn=supervisor._spawn,
+        ready_timeout_s=30.0,
+        stop_grace_s=5.0,
+        ram_gib=128.0,
+    )
+    try:
+        model = sup.resolve("Org/Alpha")
+        sup.acquire(model)
+        sup.release()
+        first = supervisor.spawned[-1]
+        # A rescan of the folder after a sidecar write yields a new size.
+        rescanned = dataclasses.replace(model, size_gib=(model.size_gib or 0.0) + 1.0)
+        assert rescanned != model and rescanned.ref == model.ref
+        sup.acquire(rescanned)
+        sup.release()
+        assert supervisor.spawned[-1] is first and first.poll() is None
+        assert len(supervisor.spawned) == 1
+    finally:
+        sup.shutdown()
