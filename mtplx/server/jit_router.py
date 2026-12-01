@@ -493,6 +493,14 @@ class ModelSupervisor:
             for k, v in os.environ.items()
             if k not in ("MTPLX_API_KEY", "MTPLX_AUTH")
         }
+        # The child lives in its own session, so it never sees the SIGHUP
+        # from a closing terminal, and nothing signals it if the router is
+        # SIGKILLed or crashes. Both the `mtplx serve` wrapper and the server
+        # module already watch a parent pid and stop themselves when it goes
+        # away; point them at the router so the model is never left wired.
+        router_pid = str(os.getpid())
+        env["MTPLX_APP_PARENT_PID"] = router_pid
+        env["MTPLX_AIME_PARENT_PID"] = router_pid
         return subprocess.Popen(argv, start_new_session=True, env=env)
 
     def _wait_ready(
@@ -932,6 +940,9 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    # Closing the terminal sends SIGHUP; unhandled it kills the router
+    # without running the cleanup below.
+    signal.signal(signal.SIGHUP, stop)
     installed = supervisor.models(refresh=True)
     print(
         f"[mtplx-jit] listening on http://{host}:{port} "

@@ -577,3 +577,45 @@ def test_loaded_model_is_not_reloaded_when_its_disk_size_changes(fake_script, su
         assert len(supervisor.spawned) == 1
     finally:
         sup.shutdown()
+
+
+def test_child_is_told_to_exit_when_the_router_dies(monkeypatch):
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("mtplx.server.jit_router.subprocess.Popen", fake_popen)
+    monkeypatch.setenv("MTPLX_API_KEY", "secret")
+    ModelSupervisor._spawn_child(["serve"])
+    import os
+
+    env = seen["env"]
+    assert env["MTPLX_APP_PARENT_PID"] == str(os.getpid())
+    assert env["MTPLX_AIME_PARENT_PID"] == str(os.getpid())
+    assert "MTPLX_API_KEY" not in env and seen["start_new_session"] is True
+
+
+def test_router_shuts_down_cleanly_on_sighup(tmp_path):
+    script = tmp_path / "r.py"
+    script.write_text(textwrap.dedent("""
+        import argparse, sys
+        from mtplx.server import jit_router
+        jit_router.discover_models = lambda **k: []
+        args = argparse.Namespace(host="127.0.0.1", port=0)
+        print("start", flush=True)
+        rc = jit_router.run_jit_router(args, [])
+        print("clean-exit", rc, flush=True)
+    """))
+    import os, signal as sg
+    proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "start"
+        time.sleep(1.5)
+        proc.send_signal(sg.SIGHUP)
+        out, _ = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert "clean-exit 0" in out and proc.returncode == 0
