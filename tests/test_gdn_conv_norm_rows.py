@@ -132,3 +132,27 @@ def test_rows_gate_refusals(gdn, monkeypatch):
     assert not gdn._fused_conv_norm_rows_applies(1, 4, None, ragged)
     monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "0")
     assert not gdn._fused_conv_norm_rows_applies(1, 4, None, cache)
+
+
+@pytest.mark.parametrize("layout", ["slack", "offset", "stepped"])
+def test_the_view_kernel_reads_a_conv_state_in_any_layout(layout):
+    """Launch cut ``gdn_qkv_view`` binds the conv state as it lies (never ``mx.contiguous``,
+    which also copied a state in a recycled buffer 16 KB too big): the stock kernel's bits."""
+
+    if mx.default_device().type != mx.DeviceType.gpu:
+        pytest.skip("Metal kernel needs the GPU")
+    from mtplx.kernels import gdn_conv_norm
+
+    from tests.test_gdn_rows_fused import state_layouts
+
+    key = mx.random.key(17)
+    wide = (mx.random.normal((4, 16480), key=key) * 1.7).astype(mx.bfloat16)
+    state = mx.random.normal((3, 10240), key=mx.random.split(key, 2)[0]).astype(mx.bfloat16)
+    cw = (mx.random.normal((10240, 4), key=mx.random.split(key, 2)[1]) * 0.5).astype(mx.bfloat16)
+    rows = wide[:, :10240]
+    stock = gdn_conv_norm.fused_gdn_conv_norm_rows(rows, state, cw)
+    placed, _delta = state_layouts(state, mx.zeros((2, 2)))[layout]
+    got = gdn_conv_norm.fused_gdn_conv_norm_rows(rows, placed, cw, in_place=True)
+    mx.eval(*stock, *got)
+    for left, right in zip(stock, got):
+        assert (mx.view(left, mx.uint16) == mx.view(right, mx.uint16)).all().item()

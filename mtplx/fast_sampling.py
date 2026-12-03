@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from functools import partial
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -407,6 +408,8 @@ class _SerialCandidates(NamedTuple):
 def _device_serial_candidates(
     rows: mx.array,
     config: SamplerConfig,
+    *,
+    alongside: tuple[mx.array, ...] = (),
 ) -> _SerialCandidates:
     """Device half of ``_device_serial_support_arrays``: one read.
 
@@ -414,6 +417,8 @@ def _device_serial_candidates(
     the gathers are element-wise, ``argpartition`` sorts each row on its
     own, and ``logsumexp`` over the last axis reduces each row in its own
     threadgroup with a kernel chosen by the row length alone.
+
+    ``alongside`` are arrays of the caller's to evaluate in the same read.
     """
 
     vocab_size = int(rows.shape[-1])
@@ -435,10 +440,10 @@ def _device_serial_candidates(
     if 0.0 < float(config.top_p) < 1.0:
         log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
         cand_probs = mx.exp(cand_vals - log_total)
-        mx.eval(cand_idx, cand_vals, cand_probs)
+        mx.eval(cand_idx, cand_vals, cand_probs, *alongside)
         cand_prob_rows = np.asarray(cand_probs, dtype=np.float64)
     else:
-        mx.eval(cand_idx, cand_vals)
+        mx.eval(cand_idx, cand_vals, *alongside)
         cand_prob_rows = None
     return _SerialCandidates(
         scaled=scaled,
@@ -557,10 +562,467 @@ def _device_serial_support_arrays(
     dropped entries exactly zero, vocab_size). Non-finite logits surface as
     non-finite prob rows for the caller's fallback.
     """
+    selected = _selected_serial_support_arrays(logits, config)
+    if selected is not None:
+        return selected
+    return _sorted_serial_support_arrays(logits, config)
+
+
+def _sorted_serial_support_arrays(
+    logits: mx.array,
+    config: SamplerConfig,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """``_device_serial_support_arrays`` by the full sort: the reference read."""
+
     rows = logits.reshape(-1, logits.shape[-1]).astype(mx.float32)
     candidates = _device_serial_candidates(rows, config)
     token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
     return token_rows, prob_rows, candidates.vocab_size
+
+
+# ---------------------------------------------------------------------------
+# The same support read without sorting the vocabulary (class A)
+# ---------------------------------------------------------------------------
+#
+# The reference read sorts every row of logits whole (on Metal ``argpartition``
+# is a merge sort with indices over the vocabulary) to keep 4k candidates, of
+# which the host keeps the best k. ``kernels/topk_select`` returns the best k
+# of each row directly, in the order the host imposes (value descending, id
+# ascending), with the same float32 scale. The 4k candidates exist to prove
+# that no token tied with the k-th value was cut off; here one comparison
+# counts the values at or above the k-th, and a row with 4k or more of them
+# (the reference's own spill condition) is given back to the reference read.
+# So are rows holding non-finite candidates. Every row this read serves has
+# the reference's token ids and probabilities bit for bit: the probabilities
+# come from the same ``logsumexp`` and ``exp`` on the same values, and the
+# host half is the reference's own function.
+#
+# On by default. It is proven on this GPU before it serves (the kernel's own
+# probe, once a process: where the model is installed, ``prove_selected_read``,
+# or on the first read of a process that installed none) and its first read of
+# each geometry is compared with the reference read of the same logits; a
+# difference turns it off for the process and is counted. That comparison is
+# made inside the read: the reference's candidates are evaluated by the same
+# ``mx.eval``, so no read, the first of a geometry included, costs the host a
+# second trip to the device. The launch-cut switch turns it off like any cut
+# (``MTPLX_QWEN4_LAUNCH_CUTS=0`` or ``a,-topk_select``).
+
+_SELECTED_CUT = "topk_select"
+_SELECTED_OFF_TOKENS = frozenset({"0", "off", "none", "false", "no", "-" + _SELECTED_CUT})
+_SELECTED: dict[str, Any] = {"verdict": None, "checked": set(), "served": 0, "declined": {}}
+
+
+def selected_read_report() -> dict[str, Any]:
+    """Process totals of the selected support read: reads served, reads given
+    back to the reference read by reason, and why it is off if it is."""
+
+    return {
+        "served": int(_SELECTED["served"]),
+        "declined": dict(_SELECTED["declined"]),
+        "off_reason": _SELECTED["verdict"] or None,
+    }
+
+
+def _selected_decline(reason: str) -> None:
+    bucket = _SELECTED["declined"]
+    bucket[reason] = bucket.get(reason, 0) + 1
+    return None
+
+
+def _selected_switched_off() -> bool:
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    return bool(raw) and any(
+        token.strip().lower() in _SELECTED_OFF_TOKENS for token in raw.split(",")
+    )
+
+
+def prove_selected_read() -> dict[str, Any]:
+    """Run the selection kernels' probe now, and report.
+
+    Called where a model is installed, so the first sampled read of the
+    process finds the verdict made and the kernels built. A read that arrives
+    with nothing installed still proves them on first use. Nothing is probed
+    or remembered while arrays are not made on the GPU.
+    """
+
+    from .kernels import launch_cuts
+
+    if not _selected_switched_off() and launch_cuts.on_gpu():
+        _selected_read_proven()
+    return selected_read_report()
+
+
+def _selected_read_proven() -> bool:
+    verdict = _SELECTED["verdict"]
+    if verdict is None:
+        try:
+            from .kernels import launch_cuts, topk_select
+
+            if not launch_cuts.on_gpu():
+                # Arrays are made on the CPU just now (a caller's choice of
+                # default device, which it puts back): the sorted read serves
+                # this call and nothing is remembered. The verdict is made on
+                # the first read that finds arrays on the GPU. (Remembering
+                # "not on the GPU" switched the read off for the rest of a
+                # process that only passed through the CPU once.)
+                _selected_decline("arrays are not made on the GPU")
+                return False
+            why = topk_select._probe()
+        except Exception as exc:  # noqa: BLE001 - a probe that cannot run leaves the reference read serving
+            why = f"probe raised {type(exc).__name__}: {exc}"
+        verdict = _SELECTED["verdict"] = "" if why is None else str(why)
+        if verdict:
+            print(f"[mtplx] selected support read off, the sorted read serves: {verdict}", flush=True)
+    return verdict == ""
+
+
+def selected_top_k(
+    logits: mx.array,
+    k: int,
+    temperature: float,
+    *,
+    check: bool = True,
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """``(scaled [rows, vocab], idx [rows, k], vals [rows, k])``, lazy: the k
+    best of each row as ``argpartition(-scaled, kth=k - 1)[..., :k]`` returns
+    them on Metal, by selection. None when the sort has to serve.
+
+    With ``check`` the first call of a geometry is evaluated and compared
+    with the sorted statements on these logits; a caller that compares its own
+    final arrays with its own reference passes ``check=False``.
+    """
+
+    if _selected_switched_off() or _SELECTED["verdict"]:
+        return None
+    from .kernels import topk_select
+
+    unserved = topk_select.serves(logits, k)
+    if unserved is not None:
+        # "k" (more than 32 candidates wanted), "dtype" or "vocabulary".
+        return _selected_decline(unserved)
+    if not _selected_read_proven():
+        return None
+    if check:
+        vocab_size = int(logits.shape[-1])
+        geometry = ("top_k", vocab_size, int(k), int(logits.size) // vocab_size, str(logits.dtype))
+        if geometry not in _SELECTED["checked"]:
+            why = topk_select.check(logits, int(k), float(temperature))
+            if why is not None:
+                _selected_off(f"first read of {geometry}: {why} differed from the sorted read")
+                return None
+            _SELECTED["checked"].add(geometry)
+    return topk_select.top_k(logits, int(k), float(temperature))
+
+
+def _selected_off(why: str) -> None:
+    _SELECTED["verdict"] = why
+    print(f"[mtplx] selected support read off, the sorted read serves: {why}", flush=True)
+    _selected_decline("first_use_differed")
+
+
+def _selected_serial_support_arrays(
+    logits: mx.array,
+    config: SamplerConfig,
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """The three results of ``_sorted_serial_support_arrays``, or None when
+    the reference read has to serve these logits."""
+
+    vocab_size = int(logits.shape[-1])
+    k = min(int(config.top_k), vocab_size)
+    m = min(max(4 * k, k), vocab_size)
+    if m <= k:
+        return None
+    picked = selected_top_k(logits, k, config.temperature, check=False)
+    if picked is None:
+        return None
+    scaled, top_idx, top_vals = picked
+    top_p_active = 0.0 < float(config.top_p) < 1.0
+    # How many values of the row reach its k-th: the reference's tie proof.
+    reach = mx.sum(scaled >= top_vals[:, k - 1 : k], axis=-1)
+    if top_p_active:
+        log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
+        top_probs = mx.exp(top_vals - log_total)
+        wanted = (top_idx, top_vals, top_probs, reach)
+    else:
+        top_probs = None
+        wanted = (top_idx, top_vals, reach)
+    geometry = (vocab_size, k, int(logits.size) // vocab_size, str(logits.dtype), top_p_active)
+    reference = None
+    if geometry in _SELECTED["checked"]:
+        mx.eval(*wanted)
+    else:
+        # First read of a geometry: the reference's candidates come back in
+        # this same device read, so the proof costs no read of its own.
+        reference = _device_serial_candidates(
+            logits.reshape(-1, vocab_size).astype(mx.float32), config, alongside=wanted
+        )
+    prob_rows = None if top_probs is None else np.asarray(top_probs, dtype=np.float64)
+    value_rows = np.asarray(top_vals, dtype=np.float32)
+    if not np.isfinite(value_rows).all() or (
+        prob_rows is not None and not np.isfinite(prob_rows).all()
+    ):
+        return _selected_decline("non_finite")
+    if (np.asarray(reach) >= m).any():
+        return _selected_decline("cutoff_ties")
+    candidates = _SerialCandidates(
+        scaled=scaled,
+        ids=np.asarray(top_idx, dtype=np.int64),
+        vals=value_rows,
+        probs=prob_rows,
+        vocab_size=vocab_size,
+        k=k,
+        m=k,
+    )
+    token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+    if reference is not None:
+        want_tokens, want_probs = _serial_support_from_candidates(reference, config)
+        if not (
+            np.array_equal(want_tokens, token_rows)
+            and want_probs.tobytes() == prob_rows.tobytes()
+        ):
+            _selected_off(f"first read of {geometry} differed from the sorted read")
+            return want_tokens, want_probs, vocab_size
+        _SELECTED["checked"].add(geometry)
+    _SELECTED["served"] += 1
+    return token_rows, prob_rows, vocab_size
+
+
+# ---------------------------------------------------------------------------
+# The selected read made by the verify step itself (class A)
+# ---------------------------------------------------------------------------
+#
+# A sampled round reads the support of its verify rows right after the verify
+# forward: a second trip to the GPU for a handful of launches, most of whose
+# time is the trip (0.5 to 0.7 ms a round on Flash-Next on an M5 Max, 11 Nov
+# 2026). The device half of the selected read above is a pure function of the
+# logits and three numbers of the sampler (k, the temperature, whether top-p
+# is on), so the verify step can make it itself: ``step_read`` are the same
+# statements, built into the step's graph after its logits, and the step
+# returns their results beside its other outputs. The compiled MLX step and
+# the native executor's program (which replays whatever the step launches)
+# then hand the round its support with the forward, and the host half
+# (``batched_distributions_from_step_read``) is the selected read's own.
+#
+# Proven like the selected read: the first read of each geometry is compared
+# with the read made the usual way on the same logits (token ids and
+# probabilities bit for bit); a difference turns it off for the process, is
+# counted, and that round and every later one read the usual way. Rows the
+# selected read gives back to the sorted read (non-finite values, a tie at
+# the cut-off) are given back here too. ``MTPLX_QWEN4_LAUNCH_CUTS`` with
+# ``-verify_read`` (or anything that turns the selected read off) turns it
+# off.
+
+_STEP_READ_OFF_TOKENS = _SELECTED_OFF_TOKENS | {"-verify_read"}
+_STEP_READ: dict[str, Any] = {"verdict": None, "checked": set(), "served": 0, "declined": {}}
+
+
+def step_read_report() -> dict[str, Any]:
+    """Process totals of the read made inside the verify step."""
+
+    return {
+        "served": int(_STEP_READ["served"]),
+        "declined": dict(_STEP_READ["declined"]),
+        "off_reason": _STEP_READ["verdict"] or None,
+    }
+
+
+def _step_read_decline(reason: str) -> None:
+    bucket = _STEP_READ["declined"]
+    bucket[reason] = bucket.get(reason, 0) + 1
+    return None
+
+
+def step_read_plan(config: SamplerConfig | None) -> tuple[int, float, bool] | None:
+    """What a verify step needs to make this sampler's read itself:
+    ``(k, temperature, top-p on)``. None when the round reads the usual way
+    (greedy, no top-k, more candidates than the selection kernels return, the
+    selected read off or unproven on this GPU, this read switched off)."""
+
+    if config is None or config.temperature <= 0 or config.top_k <= 0:
+        return None
+    if _STEP_READ["verdict"] or _SELECTED["verdict"]:
+        return None
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    if raw and any(token.strip().lower() in _STEP_READ_OFF_TOKENS for token in raw.split(",")):
+        return None
+    from .kernels import topk_select
+
+    k = int(config.top_k)
+    if not 1 <= k <= topk_select.MAX_K or not _selected_read_proven():
+        return None
+    return (k, float(config.temperature), 0.0 < float(config.top_p) < 1.0)
+
+
+def step_read(logits: mx.array, plan: tuple[int, float, bool]) -> tuple[mx.array, ...]:
+    """The device half of the selected read of ``logits`` ([..., vocab]), lazy:
+    ``(top_idx, top_vals, [top_probs], reach)``, the statements of
+    ``_selected_serial_support_arrays``. Empty when the selection kernels do
+    not take these logits (their type, a vocabulary too small)."""
+
+    k, temperature, top_p_active = plan
+    vocab_size = int(logits.shape[-1])
+    if min(max(4 * k, k), vocab_size) <= k:
+        return ()
+    from .kernels import topk_select
+
+    if topk_select.serves(logits, k) is not None:
+        return ()
+    scaled, top_idx, top_vals = topk_select.top_k(logits, int(k), float(temperature))
+    # How many values of the row reach its k-th: the reference's tie proof.
+    reach = mx.sum(scaled >= top_vals[:, k - 1 : k], axis=-1)
+    if top_p_active:
+        log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
+        return (top_idx, top_vals, mx.exp(top_vals - log_total), reach)
+    return (top_idx, top_vals, reach)
+
+
+def _support_from_step_read(
+    arrays: tuple[mx.array, ...],
+    plan: tuple[int, float, bool],
+    logits: mx.array,
+    config: SamplerConfig,
+    rows: int,
+) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Check and decode the device read with the sampler's original support arithmetic."""
+
+    if _STEP_READ["verdict"] or step_read_plan(config) != tuple(plan):
+        return None
+    k, _temperature, top_p_active = plan
+    if len(arrays) != (4 if top_p_active else 3):
+        return None
+    vocab_size = int(logits.shape[-1])
+    total_rows = int(logits.size) // vocab_size
+    rows = int(rows)
+    if not 0 < rows <= total_rows or int(arrays[0].shape[0]) != total_rows:
+        return None
+    m = min(max(4 * k, k), vocab_size)
+    top_idx, top_vals = arrays[0], arrays[1]
+    reach = arrays[-1]
+    prob_rows = (
+        np.asarray(arrays[2], dtype=np.float64)[:rows] if top_p_active else None
+    )
+    value_rows = np.asarray(top_vals, dtype=np.float32)[:rows]
+    if not np.isfinite(value_rows).all() or (
+        prob_rows is not None and not np.isfinite(prob_rows).all()
+    ):
+        return _step_read_decline("non_finite")
+    if (np.asarray(reach)[:rows] >= m).any():
+        return _step_read_decline("cutoff_ties")
+    candidates = _SerialCandidates(
+        scaled=None,  # (read only for a tie at the cut-off, given back above)
+        ids=np.asarray(top_idx, dtype=np.int64)[:rows],
+        vals=value_rows,
+        probs=prob_rows,
+        vocab_size=vocab_size,
+        k=k,
+        m=k,
+    )
+    token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+    geometry = (vocab_size, k, rows, total_rows, str(logits.dtype), top_p_active)
+    if geometry not in _STEP_READ["checked"]:
+        # First read of a geometry: the same rows read the usual way (a
+        # check, so it is not counted as a read served).
+        usual = logits.reshape(total_rows, vocab_size)[:rows]
+        served_before = _SELECTED["served"]
+        want_tokens, want_probs, _ = _device_serial_support_arrays(usual, config)
+        _SELECTED["served"] = served_before
+        if not (
+            np.array_equal(want_tokens, token_rows)
+            and want_probs.tobytes() == prob_rows.tobytes()
+        ):
+            _STEP_READ["verdict"] = f"first read of {geometry} differed from the usual read"
+            print(
+                "[mtplx] verify-step support read off, the usual read serves: "
+                + _STEP_READ["verdict"],
+                flush=True,
+            )
+            _step_read_decline("first_use_differed")
+            return None
+        _STEP_READ["checked"].add(geometry)
+    return token_rows, prob_rows, vocab_size
+
+
+def batched_distributions_from_step_read(
+    arrays: tuple[mx.array, ...], plan: tuple[int, float, bool], logits: mx.array,
+    config: SamplerConfig, rows: int,
+) -> BatchedSparseDistributions | None:
+    """The fixed-width reader's normalized matrix, or None when the ordinary read must serve."""
+    support = _support_from_step_read(arrays, plan, logits, config, rows)
+    if support is None:
+        return None
+    token_rows, prob_rows, vocab_size = support
+    try:
+        batch = BatchedSparseDistributions._from_execution_arrays(
+            token_rows, prob_rows, vocab_size=vocab_size
+        )
+    except FloatingPointError:
+        return _step_read_decline("floating_point")
+    _STEP_READ["served"] += 1
+    return batch
+
+
+def sparse_distributions_from_step_read(arrays, plan, logits, config):
+    """Independent solo distributions from a joint program's checked device read."""
+    rows = int(logits.size) // int(logits.shape[-1])
+    support = _support_from_step_read(arrays, plan, logits, config, rows)
+    if support is None:
+        return None
+    ids, probs, vocab_size = support
+    values = [_serial_row_distribution(i, p, vocab_size) for i, p in zip(ids, probs, strict=True)]
+    if any(value is None for value in values):
+        return _step_read_decline("floating_point")
+    _STEP_READ["served"] += 1
+    return values
+
+
+def row_distribution_from_step_read(
+    arrays: tuple[mx.array, ...],
+    plan: tuple[int, float, bool],
+    config: SamplerConfig,
+    vocab_size: int,
+    logits_dtype: Any,
+) -> SparseDistribution | None:
+    """``sparse_distribution_from_mlx_logits`` of one row, from ``step_read``
+    arrays a program made on that row (the draft step's own read).
+
+    The selected read's host half on the selected read's device statements,
+    so the distribution is the one the separate read gives, bit for bit. None
+    when the row has to be read the usual way: the plan is not this sampler's,
+    the read is off, this read's geometry has not had its first-use proof yet
+    (the usual read of the same geometry makes it), or the row is one the
+    selected read gives back (non-finite values, a tie at the cut-off).
+    """
+
+    if _STEP_READ["verdict"] or _SELECTED["verdict"] or step_read_plan(config) != tuple(plan):
+        return None
+    k, _temperature, top_p_active = plan
+    if len(arrays) != (4 if top_p_active else 3) or int(arrays[0].shape[0]) != 1:
+        return None
+    # The usual one-row read of these logits proves its geometry on its first
+    # read (``_selected_serial_support_arrays``); this read serves only after.
+    if (int(vocab_size), int(k), 1, str(logits_dtype), top_p_active) not in _SELECTED["checked"]:
+        return None
+    m = min(max(4 * k, k), int(vocab_size))
+    prob_rows = np.asarray(arrays[2], dtype=np.float64) if top_p_active else None
+    value_rows = np.asarray(arrays[1], dtype=np.float32)
+    if not np.isfinite(value_rows).all() or (prob_rows is not None and not np.isfinite(prob_rows).all()):
+        return _selected_decline("non_finite")
+    if (np.asarray(arrays[-1]) >= m).any():
+        return _selected_decline("cutoff_ties")
+    candidates = _SerialCandidates(
+        scaled=None,  # (read only for a tie at the cut-off, given back above)
+        ids=np.asarray(arrays[0], dtype=np.int64),
+        vals=value_rows,
+        probs=prob_rows,
+        vocab_size=int(vocab_size),
+        k=int(k),
+        m=int(k),
+    )
+    token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+    distribution = _serial_row_distribution(token_rows[0], prob_rows[0], int(vocab_size))
+    if distribution is not None:
+        _SELECTED["served"] += 1
+    return distribution
 
 
 def _device_serial_support_arrays_relaxed_ties(
@@ -658,15 +1120,16 @@ def sparse_distribution_from_mlx_logits(
     if config.temperature <= 0 or config.top_k <= 0:
         return None
 
-    row = apply_penalties_mlx(
+    penalized = apply_penalties_mlx(
         logits.reshape(-1),
         token_counts,
         config.presence_penalty,
         config.frequency_penalty,
         penalty_overlay=penalty_overlay,
     )
-    row = row.astype(mx.float32)
-    token_rows, prob_rows, vocab_size = _device_serial_support_arrays(row, config)
+    row = penalized.astype(mx.float32)
+    # The read takes the row as the model made it and casts it itself.
+    token_rows, prob_rows, vocab_size = _device_serial_support_arrays(penalized, config)
     dist = _serial_row_distribution(token_rows[0], prob_rows[0], vocab_size)
     if dist is not None:
         return dist
@@ -807,7 +1270,7 @@ def sparse_distributions_from_mlx_logits(
         return None
 
     rows = logits.reshape(-1, logits.shape[-1]).astype(mx.float32)
-    token_rows, prob_rows, vocab_size = _device_serial_support_arrays(rows, config)
+    token_rows, prob_rows, vocab_size = _device_serial_support_arrays(logits, config)
     host_rows: np.ndarray | None = None
     distributions: list[SparseDistribution] = []
     for index in range(token_rows.shape[0]):
@@ -837,7 +1300,7 @@ def batched_sparse_distributions_from_mlx_logits(
     k = min(int(config.top_k), vocab_size)
     if k <= 0:
         return None
-    token_rows, prob_rows, _ = _device_serial_support_arrays(rows, config)
+    token_rows, prob_rows, _ = _device_serial_support_arrays(logits, config)
     try:
         return BatchedSparseDistributions._from_execution_arrays(
             token_rows, prob_rows, vocab_size=vocab_size

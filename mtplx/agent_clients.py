@@ -866,7 +866,161 @@ def client_copies() -> list[dict[str, Any]]:
                 "running_pids": [],
             }
         )
+    claude = clients_dir() / "claude-desktop"
+    if claude.is_dir():
+        rows.append(
+            {
+                "name": "claude-desktop",
+                "description": "the experimental Claude app copy (mtplx connect claude-code --desktop)",
+                "path": str(claude),
+                "exists": True,
+                "bytes": folder_size_bytes(claude),
+                "running_pids": [],
+            }
+        )
     return rows
+
+
+# Claude desktop app: an isolated instance (EXPERIMENTAL, NOT LIVE-TESTED) -------
+#
+# Read from the app bundle (Claude 5.1231.2), never run tonight: signed builds
+# ignore CLAUDE_USER_DATA_DIR, but the app checks for Chromium's
+# --user-data-dir switch, and in third-party mode it reads a gateway from a
+# local "config library" under <userData>-3p/configLibrary (_meta.json names
+# the applied entry, <uuid>.json holds flat keys such as inferenceProvider,
+# inferenceGatewayBaseUrl, inferenceGatewayApiKey, inferenceModels and
+# deploymentMode). So `open -n` with an MTPLX-owned --user-data-dir and an
+# MTPLX-owned config library should give a separate Claude window on MTPLX
+# beside the user's own. Two limits are already known: the app keeps only
+# Anthropic model ids in inferenceModels, so MTPLX's model is listed under an
+# Anthropic name (MTPLX answers any chat model id with the served model), and
+# whether a signed build honours --user-data-dir needs the founder's click.
+#
+# Proven on 17 Nov with Claude 5.11492.5 against a recording stand-in (no
+# model yet): the signed build honours --user-data-dir (it keeps its data in
+# <userData>-3p), opens on "Claude is set up to run through a custom inference
+# gateway", and its Code mode runs the bundled Claude Code 2.1.325 against the
+# gateway; that Claude Code takes CLAUDE_CONFIG_DIR and other variables from
+# the app's own launch environment. Without toolSearchEnabled it sends every
+# MCP tool up front: see build_claude_desktop_plan. What the app shares with
+# the user's own copy by bundle id is macOS's, not MTPLX's: StoreKit stamps
+# the app's preferences file at every launch, and the folder panel records
+# its last folder there.
+
+CLAUDE_DESKTOP_BUNDLE_ID = "com.anthropic.claudefordesktop"
+CLAUDE_DESKTOP_MODEL_ALIAS = "claude-sonnet-4-5"
+# MTPLX's one entry in its own config library.
+CLAUDE_DESKTOP_CONFIG_ID = "6d9f1a2c-0b7e-4c1f-9a51-6d7c3f2e8b10"
+
+
+def claude_desktop_user_data() -> Path:
+    return clients_dir() / "claude-desktop" / "user-data"
+
+
+def find_claude_desktop_app(search_dirs: tuple[Path, ...] | None = None) -> dict[str, Any] | None:
+    import plistlib
+    import xml.parsers.expat
+
+    for root in search_dirs or (Path("/Applications"), Path.home() / "Applications"):
+        bundle = Path(root) / "Claude.app"
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                info = plistlib.load(handle)
+        except (
+            OSError,
+            ValueError,
+            plistlib.InvalidFileException,
+            xml.parsers.expat.ExpatError,
+        ):
+            continue
+        if not isinstance(info, dict):
+            continue
+        if info.get("CFBundleIdentifier") == CLAUDE_DESKTOP_BUNDLE_ID:
+            return {"path": str(bundle), "version": str(info.get("CFBundleShortVersionString") or "")}
+    return None
+
+
+def build_claude_desktop_plan(
+    *,
+    app_path: str,
+    base_url: str,
+    api_key: str | None,
+    user_data: str | Path | None = None,
+    tool_search: bool = True,
+) -> dict[str, Any]:
+    """Claude desktop on MTPLX in its own instance. Not yet run on a model.
+
+    ``tool_search`` (the server's health ``anthropic_tool_search``, as for the
+    terminal plan) turns on the app's own ``toolSearchEnabled``: without it
+    the app sends every MCP tool up front at a gateway. With the founder's
+    config (14 MCP servers, 3 plugins) the first request then carried 901
+    tools, 307,363 prompt tokens on Flash-Next, past the 262,144 window, so no
+    session could start; with it, 34 tools and 41,582 tokens (17 Nov,
+    Claude 5.11492.5, bundled Claude Code 2.1.325)."""
+
+    data_dir = str(user_data or claude_desktop_user_data())
+    library = Path(data_dir + "-3p") / "configLibrary"
+    entry = {
+        "deploymentMode": "3p",
+        "inferenceProvider": "gateway",
+        "inferenceGatewayBaseUrl": base_url.rstrip("/"),
+        "inferenceGatewayApiKey": api_key or LOCAL_API_KEY,
+        "inferenceModels": [{"name": CLAUDE_DESKTOP_MODEL_ALIAS}],
+        "toolSearchEnabled": bool(tool_search),
+    }
+    return {
+        "client": "claude-code",
+        "surface": "desktop",
+        "verified": False,
+        "argv": ["/usr/bin/open", "-n", app_path, "--args", f"--user-data-dir={data_dir}"],
+        "env": {},
+        "unset_env": [],
+        "files": {
+            str(library / "_meta.json"): json.dumps(
+                {"appliedId": CLAUDE_DESKTOP_CONFIG_ID}, indent=2, sort_keys=True
+            )
+            + "\n",
+            str(library / f"{CLAUDE_DESKTOP_CONFIG_ID}.json"): json.dumps(
+                entry, indent=2, sort_keys=True
+            )
+            + "\n",
+        },
+        "folders": [data_dir, data_dir + "-3p"],
+    }
+
+
+def open_claude_desktop(
+    *,
+    base_url: str,
+    api_key: str | None,
+    app: dict[str, Any] | None = None,
+    tool_search: bool = True,
+) -> dict[str, Any]:
+    """Open the Claude app as MTPLX's own instance. Never the user's own
+    Claude app, its data folder or ~/.claude. Experimental, not yet run on a
+    model; ``pid`` is always None (the copy is not tracked yet)."""
+
+    if sys.platform != "darwin":
+        return {"ok": False, "error": "the Claude desktop app needs macOS"}
+    app = app or find_claude_desktop_app()
+    if not app:
+        return {"ok": False, "error": "the Claude desktop app is not installed"}
+    plan = build_claude_desktop_plan(
+        app_path=app["path"], base_url=base_url, api_key=api_key, tool_search=tool_search
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_plan_files(plan)
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "plan": plan}
+    if completed.returncode != 0:
+        error = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
+        return {"ok": False, "error": error, "plan": plan}
+    return {"ok": True, "plan": plan, "app": app, "pid": None, "closed_previous": []}
 
 
 def desktop_app_for(
@@ -877,7 +1031,8 @@ def desktop_app_for(
     no app MTPLX can open. ``app`` (``--app``) asks for the app whatever the
     setting says. ``choice`` is the saved setting
     (``client_opening.saved_choice``). Codex's default is MTPLX's own copy of
-    its app, DeepSeek Harness's its browser app, Claude Code's the terminal."""
+    its app, DeepSeek Harness's its browser app, Claude Code's the terminal
+    (its app copy is experimental)."""
 
     from mtplx import client_opening
 
@@ -894,7 +1049,7 @@ def desktop_app_for(
     if client == "codex":
         found = find_codex_desktop_app()
         return found if found and found.get("supported") else None
-    return None
+    return find_claude_desktop_app()
 
 
 def open_desktop_copy(
@@ -907,8 +1062,11 @@ def open_desktop_copy(
     api_key: str | None,
     vision: bool = False,
     workspace: str | None = None,
+    tool_search: bool = True,
 ) -> dict[str, Any]:
-    """Open the app ``desktop_app_for(client)`` found, on this server."""
+    """Open the app ``desktop_app_for(client)`` found, on this server.
+    ``tool_search``: the server's health ``anthropic_tool_search`` (Claude's
+    app only)."""
 
     if client == deepseek_harness.CLIENT_ID:
         return open_deepseek_harness_web(
@@ -918,6 +1076,10 @@ def open_desktop_copy(
             api_key=api_key,
             vision=vision,
             workspace=workspace or os.getcwd(),
+        )
+    if client == "claude-code":
+        return open_claude_desktop(
+            base_url=base_url, api_key=api_key, app=app, tool_search=tool_search
         )
     return open_codex_desktop(
         base_url=base_url,
@@ -969,7 +1131,7 @@ def open_deepseek_harness_web(
 def desktop_copy_root(client: str) -> Path:
     if client == deepseek_harness.CLIENT_ID:
         return deepseek_harness.root_dir()
-    return codex_desktop_root()
+    return clients_dir() / "claude-desktop" if client == "claude-code" else codex_desktop_root()
 
 
 # The fixture the app's Swift twin is compared against ------------------------
@@ -1028,6 +1190,21 @@ def app_parity_fixture() -> dict[str, Any]:
             desktop_rows.append(
                 {"inputs": {**case, "existing_config": existing}, "plan": plan}
             )
+    claude_desktop_rows = [
+        {
+            "inputs": {"base_url": base_url, "api_key": api_key},
+            "plan": build_claude_desktop_plan(
+                app_path="/Applications/Claude.app",
+                base_url=base_url,
+                api_key=api_key,
+                user_data="<user-data>",
+            ),
+        }
+        for base_url, api_key in [
+            *((case["base_url"], case["api_key"]) for case in FIXTURE_CASES),
+            ("http://127.0.0.1:8000/", 'sk-"quoted"'),
+        ]
+    ]
     return {
         "version": 2,
         "generated_by": "scripts/write_agent_client_plans.py",
@@ -1036,4 +1213,6 @@ def app_parity_fixture() -> dict[str, Any]:
         "codex_desktop_min_version": list(CODEX_DESKTOP_MIN_VERSION),
         "rows": rows,
         "codex_desktop_rows": desktop_rows,
+        "claude_desktop_bundle_id": CLAUDE_DESKTOP_BUNDLE_ID,
+        "claude_desktop_rows": claude_desktop_rows,
     }

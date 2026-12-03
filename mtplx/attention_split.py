@@ -19,11 +19,17 @@ from .attention_context import (
 )
 from .attention_math import attention_gate
 from .compile_state import in_compiled_step_body, is_compile_trace_error
+from .kernels import attention_verify
 from .rope_origin import (
     cache_owns_rotary_origin,
     note_unowned_rotary_origin,
     rope_offset_of,
 )
+
+
+#: A prefill forward at least this wide may take the tensor-unit attention for
+#: 256-wide heads (kernels/prefill_attention_nax.py); narrower ones keep MLX's.
+_PREFILL_ATTENTION_NAX_MIN_ROWS = 256
 
 
 def _env_enabled(name: str, *, default: bool = False) -> bool:
@@ -797,6 +803,35 @@ def _attention_has_gated_q_proj(attn: Any) -> bool:
     return int(weight.shape[0]) == expected
 
 
+def _prefill_attention_nax_wanted(attn: Any, x: mx.array, mask: Any) -> bool:
+    """Whether this forward takes the body below for the tensor-unit attention
+    of 256-wide heads (kernels/prefill_attention_nax.py): an eager prefill
+    forward of at least _PREFILL_ATTENTION_NAX_MIN_ROWS rows with the causal
+    mask, on a layer whose heads are 256 wide, with the route switched on.
+    The body is the stock forward row for row up to the attention call."""
+
+    if not (isinstance(mask, str) and mask == "causal"):
+        return False
+    if x.ndim != 3 or int(x.shape[1]) < _PREFILL_ATTENTION_NAX_MIN_ROWS:
+        return False
+    if int(getattr(attn, "head_dim", 0) or 0) != 256:
+        return False
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    from .kernels import prefill_attention_nax
+
+    return prefill_attention_nax.route_enabled()
+
+
+def _stock_rotated_qk(attn, queries, keys, offset):
+    batch, rows = queries.shape[:2]
+    queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+    keys = attn.k_norm(keys.reshape(batch, rows, attn.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+    if offset is None:
+        return attn.rope(queries), attn.rope(keys)
+    return attn.rope(queries, offset=offset), attn.rope(keys, offset=offset)
+
+
 def _install_split_attention_hook(attn: Any) -> bool:
     cls = type(attn)
     if getattr(cls, "_mtplx_split_full_attention_installed", False):
@@ -809,9 +844,13 @@ def _install_split_attention_hook(attn: Any) -> bool:
         x: mx.array,
         mask: mx.array | None = None,
         cache: Any | None = None,
+        *,
+        projections=None,
+        output_projection=None,
     ) -> mx.array:
         route_off = not getattr(self, "_mtplx_split_full_attention_enabled", False)
-        if route_off and not cache_owns_rotary_origin(cache):
+        nax_prefill = route_off and _prefill_attention_nax_wanted(self, x, mask)
+        if route_off and not nax_prefill and not cache_owns_rotary_origin(cache):
             # No MTPLX attention route asked for, and the cache has no rotary
             # origin of its own: the stock forward, untouched. A cache that
             # owns one (an image request on a compiled route) rotates at it
@@ -838,20 +877,25 @@ def _install_split_attention_hook(attn: Any) -> bool:
         from mlx_lm.models.base import scaled_dot_product_attention
 
         B, L, _ = x.shape
-        q_proj_output = self.q_proj(x)
+        if projections is None:
+            projections = attention_verify.project(self, x)
+        if projections is None:
+            q_proj_output, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        else:
+            q_proj_output, keys, values = projections
         queries, gate = mx.split(
             q_proj_output.reshape(B, L, self.num_attention_heads, -1),
             2,
             axis=-1,
         )
-        gate = gate.reshape(B, L, -1)
+        # (The gate stays the split's 4-D view: see the tail.)
 
-        keys = self.k_proj(x)
-        values = self.v_proj(x)
-        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(
-            keys.reshape(B, L, self.num_key_value_heads, -1)
-        ).transpose(0, 2, 1, 3)
+        rope_offset = _cache_rope_offset(cache)
+        rotated = attention_verify.output(self, q_proj_output, keys, rope_offset)
+        if rotated is None:
+            queries, keys = _stock_rotated_qk(self, queries, keys, None if cache is None else rope_offset)
+        else:
+            queries, keys = rotated
         values = values.reshape(B, L, self.num_key_value_heads, -1).transpose(
             0,
             2,
@@ -893,16 +937,18 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and can_slice_mask
         )
         if cache is not None:
-            rope_offset = _cache_rope_offset(cache)
-            queries = self.rope(queries, offset=rope_offset)
-            keys = self.rope(keys, offset=rope_offset)
             if blockwise_enabled or vllm_metal_paged_enabled:
                 cache.update_without_fetch(keys, values)
+            elif in_compiled_step_body() and getattr(self, "_mtplx_history_writer", None) is not None:
+                from .graphbank import TensorOffsetKVCache
+                from .kernels import history_rows
+                if type(cache) is TensorOffsetKVCache:
+                    write = history_rows.writer(self, cache.keys, cache.values, keys, values, cache.offset)
+                    keys, values = cache.update_and_fetch(keys, values, write_rows=write)
+                else:
+                    keys, values = cache.update_and_fetch(keys, values)
             else:
                 keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
 
         chunk_size = int(getattr(self, "_mtplx_split_full_attention_chunk_size", 1))
         threshold = int(getattr(self, "_mtplx_split_full_attention_threshold", 1024))
@@ -943,6 +989,8 @@ def _install_split_attention_hook(attn: Any) -> bool:
         # to the query-group kernel instead of the second-bank path the QL
         # sweep measured as the depth cliff. Off = shipping behavior.
         gqa_packed_wide = _env_enabled("MTPLX_GQA_PACKED_WIDE")
+        nax_flash = _env_enabled("MTPLX_NAX_FLASH_ROUTE", default=getattr(self, "_mtplx_default_nax_flash", False))
+        nax_flash_wide = _env_enabled("MTPLX_NAX_FLASH_WIDE") and nax_flash
         gqa_packed_max_q = 16 if gqa_packed_wide else 8
         q_len = int(queries.shape[2])
         q_head_dim = int(queries.shape[3])
@@ -987,12 +1035,25 @@ def _install_split_attention_hook(attn: Any) -> bool:
             and not vllm_metal_paged_enabled
             # 8 rows since 2026-07-21 (second float4 bank): depth 4's
             # verify window is q_len 5; QL <= 4 compiles identically.
-            and 2 <= q_len <= gqa_packed_max_q
+            and 2 <= q_len <= max(
+                gqa_packed_max_q,
+                # MTPLX_NAX_FLASH_WIDE: the flash-decoding kernel also takes the
+                # 9..32-row verify windows (context-copy blocks); the scalar
+                # packed kernels still stop at their own limits and bail.
+                32 if nax_flash_wide else 0,
+            )
             and can_slice_mask
             and packed_kv_valid
             and packed_bounds_valid
             and packed_capacity >= gqa_packed_threshold
         )
+        checked = getattr(self, "_mtplx_portable_thresholds", None)
+        price_declined = False
+        if should_use_gqa_packed and checked is not None:
+            floor = checked.get(int(queries.shape[2]))
+            if floor is None or int(cache.keys.shape[2]) < floor:
+                price_declined = True
+                should_use_gqa_packed = False
         if should_use_gqa_packed and isinstance(mask, mx.array):
             # Only the capacity-wide tail-causal bool mask emitted by our cache
             # adapters' make_mask helper for this exact cache & pre-update offset
@@ -1025,6 +1086,11 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 _count_gqa_packed_route_bail("offset_out_of_bounds")
             elif packed_capacity < gqa_packed_threshold:
                 _count_gqa_packed_route_bail("capacity_below_threshold")
+            elif price_declined:
+                _count_gqa_packed_route_bail("portable_shape_below_winning_capacity")
+                if getattr(self, "_mtplx_count_verify_attention", False):
+                    from .kernels import launch_cuts
+                    launch_cuts.declined("packed_verify_attention", "width or capacity not admitted by its race")
             elif not can_slice_mask:
                 _count_gqa_packed_route_bail("mask_type_unsupported")
             elif (
@@ -1123,6 +1189,7 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 )
         elif should_use_gqa_packed:
             from .kernels.sdpa_gqa_packed import (
+                sdpa_gqa_packed_portable,
                 sdpa_gqa_packed_tail,
                 sdpa_gqa_packed_tail_grouped,
             )
@@ -1133,9 +1200,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # for every packed-eligible window. Walk bench 72.7k QL4:
             # 1.08 ms/layer vs packed 1.42 (-24%) at half the power. Bails
             # fall through to the scalar routes unchanged.
-            if _env_enabled("MTPLX_NAX_FLASH_ROUTE") and int(queries.shape[2]) >= 2:
+            if nax_flash and int(queries.shape[2]) >= 2:
                 from .kernels.sdpa_nax_flash import sdpa_nax_flash
-                from .kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
+                from .kernels.sdpa_nax_flash_dsplit import (
+                    sdpa_nax_flash_dsplit,
+                    sdpa_nax_flash_dsplit_wide,
+                )
 
                 # Variant B (head-dim split, 64 accumulators/thread, no spills) owns the
                 # M<=32 windows (QL<=5 at GQA 6): 0.917 vs 1.015 ms/layer at 72.7k, 0.257 vs
@@ -1146,6 +1216,22 @@ def _install_split_attention_hook(attn: Any) -> bool:
                         queries=queries,
                         keys=packed_keys,
                         values=packed_values,
+                        offset=cache.offset,
+                        scale=self.scale,
+                    )
+                # MTPLX_NAX_FLASH_WIDE: q_len 9..32 (54..192 rows per KV head) in one
+                # KV pass, the query rows tiled in groups inside the dsplit kernel.
+                # q_len 6..8 stay on variant A, which is as fast there.
+                if (
+                    output is None
+                    and nax_flash_wide
+                    and int(queries.shape[2]) >= 9
+                    and not lane_disabled("nax_flash_dsplit_wide_sdpa")
+                ):
+                    output = sdpa_nax_flash_dsplit_wide(
+                        queries=queries,
+                        keys=cache.keys,
+                        values=cache.values,
                         offset=cache.offset,
                         scale=self.scale,
                     )
@@ -1202,6 +1288,12 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     )
             if output is not None:
                 pass
+            elif checked is not None and int(queries.shape[2]) <= 8:
+                route = "gqa_packed_portable"
+                output = sdpa_gqa_packed_portable(
+                    queries=queries, keys=cache.keys, values=cache.values, offset=cache.offset,
+                    scale=self.scale, mask=mask if isinstance(mask, mx.array) else None,
+                )
             # Grouped wins past the second-bank register cliff: 2026-08-25
             # three-way sweep at 71k — bank2 ahead at QL5-6; grouped ahead
             # from QL7 (QL8 68.6 vs stock 83.7; QL9 with the mixed 4+5 v3
@@ -1225,6 +1317,9 @@ def _install_split_attention_hook(attn: Any) -> bool:
                     scale=self.scale,
                 )
             if output is not None:
+                if getattr(self, "_mtplx_count_verify_attention", False):
+                    from .kernels import launch_cuts
+                    launch_cuts.engaged("packed_verify_attention")
                 self._mtplx_gqa_packed_sdpa_calls = (
                     int(getattr(self, "_mtplx_gqa_packed_sdpa_calls", 0)) + 1
                 )
@@ -1312,19 +1407,55 @@ def _install_split_attention_hook(attn: Any) -> bool:
                 cached_prefix_len=cached_prefix_len,
             )
         else:
-            output = scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                cache=cache,
-                scale=self.scale,
-                mask=mask,
-            )
+            from .kernels import wide_attention
+
+            output = wide_attention.output(self, queries, keys, values, mask)
+            if output is not None:
+                route = "verify_wide_attention"
+            if (
+                isinstance(mask, str)
+                and mask == "causal"
+                and int(queries.shape[2]) >= _PREFILL_ATTENTION_NAX_MIN_ROWS
+                and current_attention_phase() == "prefill"
+                and not in_compiled_step_body()
+            ):
+                from .kernels import prefill_attention_nax
+
+                if prefill_attention_nax.route_enabled():
+                    output = prefill_attention_nax.prefill_attention(
+                        queries, keys, values, scale=self.scale
+                    )
+                    if output is not None:
+                        route = "prefill_attention_nax"
+            if output is None and in_compiled_step_body() and getattr(cache, "attention_rows", 0):
+                from .kernels import dense_causal_attention
+
+                output = dense_causal_attention.read(queries, cache.keys, cache.values, self.scale, mask)
+                if output is not None:
+                    route = dense_causal_attention.CUT
+            if output is None:
+                output = scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    cache=cache,
+                    scale=self.scale,
+                    mask=mask,
+                )
         _note_kv_attention(self, cache, queries, output, mask, route, fallback)
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(attention_gate(output, gate))
+        # The gate multiplies the output in its 4-D layout. Both operands are
+        # strided views (the split's half, the transposed output): reshaped to
+        # 3-D first, each was a copy launch of its own in every attention
+        # layer of a verify forward. The gate reads them where they are and
+        # writes a contiguous product, whose reshape is free. Same bits: an
+        # elementwise product does not depend on its operands' layout
+        # (tests/test_attention_gate_layout.py, eager and traced).
+        gated = attention_gate(output.transpose(0, 2, 1, 3), gate)
+        project = self.o_proj if output_projection is None else output_projection
+        return project(gated.reshape(B, L, -1))
 
     cls.__call__ = split_call
+    cls._mtplx_attention_with_projections = split_call
     cls._mtplx_split_full_attention_installed = True
     return True
 
@@ -1370,6 +1501,9 @@ def configure_split_full_attention(
     enabled: bool | None = None,
     chunk_size: int | None = None,
     threshold: int | None = None,
+    portable_thresholds: dict[int, int] | None = None,
+    count_verify: bool = False,
+    packed_verify: bool | None = None,
 ) -> dict[str, int | bool]:
     """Configure query-chunked SDPA for Qwen3Next full-attention layers."""
 
@@ -1377,11 +1511,22 @@ def configure_split_full_attention(
     blockwise = _env_enabled("MTPLX_BLOCKWISE_ATTN", default=False)
     sdpa_2pass = _env_enabled("MTPLX_SDPA_2PASS", default=False)
     vllm_metal_paged = _env_enabled("MTPLX_VLLM_METAL_PAGED_ATTN", default=False)
-    gqa_packed = _env_enabled("MTPLX_GQA_PACKED_SDPA", default=False)
+    gqa_packed = _env_enabled("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify
+    default_flash = packed_verify is True and portable_thresholds is None
     blockwise_threshold = int(os.environ.get("MTPLX_BLOCKWISE_ATTN_THRESHOLD", "1024"))
     sdpa_2pass_threshold = int(os.environ.get("MTPLX_SDPA_2PASS_THRESHOLD", "1024"))
     sdpa_2pass_max_q = int(os.environ.get("MTPLX_SDPA_2PASS_MAX_Q", "16"))
-    default_gqa_threshold = _default_gqa_packed_threshold(enabled=gqa_packed)
+    from .kernels.sdpa_gqa_packed import PORTABLE_START, TENSOR_UNIT_FLOOR
+
+    default_gqa_threshold = (
+        PORTABLE_START
+        if portable_thresholds is not None
+        else (
+            TENSOR_UNIT_FLOOR
+            if packed_verify is True
+            else _default_gqa_packed_threshold(enabled=gqa_packed)
+        )
+    )
     gqa_packed_threshold, gqa_packed_threshold_explicit = _parse_gqa_packed_threshold(
         os.environ.get("MTPLX_GQA_PACKED_SDPA_THRESHOLD"),
         default=default_gqa_threshold,
@@ -1447,6 +1592,9 @@ def configure_split_full_attention(
         attn._mtplx_sdpa_2pass_enabled = bool(sdpa_2pass)
         attn._mtplx_sdpa_2pass_threshold = int(sdpa_2pass_threshold)
         attn._mtplx_sdpa_2pass_max_q = int(sdpa_2pass_max_q)
+        attn._mtplx_portable_thresholds = portable_thresholds
+        attn._mtplx_count_verify_attention = count_verify
+        attn._mtplx_default_nax_flash = default_flash
         attn._mtplx_gqa_packed_sdpa_enabled = bool(gqa_packed)
         attn._mtplx_gqa_packed_sdpa_threshold = int(gqa_packed_threshold)
         attn._mtplx_gqa_packed_sdpa_threshold_explicit = bool(

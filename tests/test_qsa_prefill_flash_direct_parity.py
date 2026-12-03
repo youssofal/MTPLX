@@ -103,10 +103,12 @@ def test_direct_equals_staged_bit_for_bit(monkeypatch, name, rows, total, kwargs
         assert np.abs(got[:, row, :] - ref).max() <= 2e-3 + 2e-2 * np.abs(ref).max(), (name, row)
 
 
-def test_an_unknown_switch_value_serves_the_direct_source(monkeypatch):
+def test_an_unknown_switch_value_serves_the_default_source(monkeypatch):
     monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_KERNEL", "something-else")
-    assert flash._kernel_variant() == "direct"
+    assert flash._kernel_variant() == "split"
     monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_KERNEL", " Staged ")
     assert flash._kernel_variant() == "staged"
-    monkeypatch.delenv("MTPLX_QSA_PREFILL_FLASH_KERNEL")
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_KERNEL", "direct")
     assert flash._kernel_variant() == "direct"
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_FLASH_KERNEL")
+    assert flash._kernel_variant() == "split"

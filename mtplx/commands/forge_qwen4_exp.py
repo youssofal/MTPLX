@@ -38,14 +38,16 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from mtplx.backends.fences import STAGED_NGRAM_LAYOUT
+
 NGRAM_FILE = "ngram-table.safetensors"
 MTP_FILE = "mtp.safetensors"
 NGRAM_KEY = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{index}.weight"
 
 #: The runtime's fixed-M4 verify lane (qwen4_fixed_verify) pins the production
 #: sidecar layout to 4-bit / 32-group; other widths load but are refused at the
-#: first request. Kept as data so the guard and this lane cannot disagree.
-NGRAM_PRODUCTION_LAYOUT = (4, 32)
+#: first request. One value, read by the guard and by this lane.
+NGRAM_PRODUCTION_LAYOUT = STAGED_NGRAM_LAYOUT
 
 QUALITY_RECIPE = "flash-next-optimized-quality"
 SPEED_RECIPE = "flash-next-optimized-speed"

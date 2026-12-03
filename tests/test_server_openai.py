@@ -560,6 +560,42 @@ def test_mtp_batch_over_context_request_fails_before_cohort_admission():
         )
 
 
+def test_native_install_failure_keeps_the_loaded_model_available_serially():
+    from mtplx.kernels import launch_cuts
+
+    state = _mtp_batch_dispatch_state()
+    failed = Future()
+    failed.set_exception(ValueError("unsupported verify layout"))
+    state.model_scheduler = SimpleNamespace(submit_foreground=lambda *args, **kwargs: failed)
+    state.mtp_batch_lane = state.mtp_batch_service = None
+    reason = "ValueError: unsupported verify layout"
+    assert openai._install_mtp_lane_on_owner(state, object(), {}, native=True) is None
+    health = openai._mtplx_scheduler_state(state)
+    assert health["mode"] == "serial" and health["active_lane"] == "solo_mtp"
+    assert health["native_cohort_install_fallback"] == reason
+    assert launch_cuts.report()["cohort_verify"]["declined"][f"install: {reason}"] >= 1
+    with pytest.raises(ValueError, match="unsupported verify layout"):
+        openai._install_mtp_lane_on_owner(state, object(), {}, native=False)
+
+
+def test_native_preflight_failure_keeps_startup_on_the_serial_path(monkeypatch):
+    from mtplx.kernels import launch_cuts
+
+    args = parse_args(["--scheduler-mode", "mtp_batch", "--mtp-batch-numerics", "b1-exact"])
+    monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify")
+    def refused(_args):
+        raise openai.A3BMTPBatchInstallError("native cache check failed")
+    def next_startup_step(_args):
+        raise StopIteration("past scheduler validation")
+    monkeypatch.setattr(openai, "_validate_mtp_batch_settings", refused)
+    monkeypatch.setattr(openai, "_resolve_precision", next_startup_step)
+    state = openai.ServerState.__new__(openai.ServerState)
+    with pytest.raises(StopIteration, match="past scheduler validation"):
+        state.__init__(args)
+    assert args.scheduler_mode == "serial"
+    assert state.native_cohort_install_fallback.endswith("native cache check failed")
+
+
 def test_mtp_batch_scheduler_health_reports_real_width_and_acceptance():
     state = _mtp_batch_dispatch_state()
     state.mtp_batch_lane.numerics_profile = "balanced"
@@ -896,8 +932,13 @@ def test_qwen4_exp_family_defaults_octet_and_nax_neutralize(tmp_path, monkeypatc
     explicit operator export must win over both defaults.
     """
 
+    from mtplx.backends import candidate_shapes
+
+    # A hyper-connection layout the compiled verify step does not serve
+    # (attention without an indexer: mtplx/backends/fences.py). The lane is
+    # gated by the step's fence, not by one exact tuple of Flash-Next's sizes.
     (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
+        json.dumps(candidate_shapes.DENSE_ORDINARY_ATTENTION.config()), encoding="utf-8"
     )
     args = SimpleNamespace(
         generation_mode="mtp",
@@ -916,12 +957,21 @@ def test_qwen4_exp_family_defaults_octet_and_nax_neutralize(tmp_path, monkeypatc
     overrides = openai._server_runtime_env_overrides(args, {})
     for key in _QWEN4_EXP_FAMILY_ENV_DEFAULTS:
         assert overrides.get(key) == "1", key
-    # The PR #391 lane (davidtai) is geometry-gated: a bare qwen4_exp config
-    # keeps turbo's lazy target-distribution defaults untouched, the one
-    # measured fixed-M4 geometry pins the batched pair by default (below).
+    # The PR #391 lane (davidtai) is geometry-gated: a layout outside the
+    # compiled verify step keeps turbo's lazy target-distribution defaults
+    # untouched; a pack the step serves pins the batched pair by default.
     assert "MTPLX_BATCH_TARGET_ARRAYS" not in overrides
     assert "MTPLX_LAZY_TARGET_DISTRIBUTIONS" not in overrides
     assert overrides.get("MTPLX_NAX_VERIFY") == "0"
+    # A bare qwen4_exp config is the loader's defaults, Flash-Next's own sizes: the measured lane.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8")
+    on_lane = openai._server_runtime_env_overrides(
+        SimpleNamespace(generation_mode="mtp", verify_strategy="capture_commit", model=str(bare)), {}
+    )
+    assert on_lane.get("MTPLX_BATCH_TARGET_ARRAYS") == "1"
+    assert on_lane.get("MTPLX_LAZY_TARGET_DISTRIBUTIONS") == "0"
 
     # Every emitted key must survive the boot-time validator — the 08-27
     # turbo QA boot died on an unregistered MTPLX_FUSED_GDN_STEP while this
@@ -1887,11 +1937,14 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
     # Every call passing vision_splice must target a function that
     # declares the parameter (or **kwargs), resolved by real signatures.
     import ast
+    import inspect
+    from functools import partial
 
     import mtplx.generation
     import mtplx.models.inkling.generation
     import mtplx.runtime
     import mtplx.vision.splice
+    from mtplx.engine import cohort_qwen35
 
     # Inkling's loop is imported where it is called (generate_mtpk), so its own module
     # is scanned for the signature of the ``generate`` that call reaches.
@@ -1926,8 +1979,20 @@ def test_vision_splice_kwargs_always_match_callee_signatures():
 
     assert len(calls) >= 10, "vision_splice call sites disappeared; audit is stale"
 
+    # The native prefill hook is a partial bound at install. Resolve its
+    # actual target just as we resolve the plain function calls below.
+    installer = ast.parse(inspect.getsource(cohort_qwen35.install))
+    native_prefill, = (node.value for node in ast.walk(installer)
+                       if isinstance(node, ast.keyword) and node.arg == "prefill_request")
+    assert isinstance(native_prefill, ast.Call) and getattr(cohort_qwen35, native_prefill.func.id) is partial
+    native_callback = getattr(cohort_qwen35, native_prefill.args[0].id)
+    native_source, first_line = inspect.getsourcelines(openai._native_cohort_prefill)
+    native_lines = range(first_line, first_line + len(native_source))
     problems = []
     for filename, lineno, func in calls:
+        if filename == "openai.py" and lineno in native_lines and ast.unparse(func) == "lane.prefill_request":
+            assert "vision_splice" in inspect.signature(native_callback).parameters
+            continue
         if not isinstance(func, ast.Name):
             problems.append(
                 f"{filename}:{lineno} passes vision_splice to a non-plain callee"

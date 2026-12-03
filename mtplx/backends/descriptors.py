@@ -1283,6 +1283,12 @@ def model_family_from_inspection(
         # sampler/draft/reasoning policy never rides the dense-27B qwen3_8
         # contract (#268 kept them apart by exclusion; this is the positive
         # identity).
+        if _inspection_states_backend(inspection, QWEN3_NEXT_DESCRIPTOR.backend_id):
+            # The name is of the Qwen 4 generation and the checkpoint is a
+            # plain trunk: draft, KV and reasoning policy follow the trunk
+            # that will run, so it takes the newest dense contract, not the
+            # hyper-connection one.
+            return "qwen3_8"
         return "qwen4_exp"
     if backend_id == GEMMA4_ASSISTANT_DESCRIPTOR.backend_id or "gemma4" in text or "gemma-4" in text:
         return "gemma4"
@@ -1646,6 +1652,19 @@ def descriptor_for_backend_id(value: str | None) -> BackendDescriptor:
     return DESCRIPTORS_BY_BACKEND_ID.get(backend_id, NATIVE_CONTRACT_DESCRIPTOR)
 
 
+def _inspection_states_backend(inspection: dict[str, Any] | None, backend_id: str) -> bool:
+    """The inspection itself names this backend or its architecture; a silent
+    inspection (which ``backend_id_from_inspection`` defaults) states nothing."""
+
+    data = inspection or {}
+    compatibility = data.get("compatibility") if isinstance(data.get("compatibility"), dict) else {}
+    stated = data.get("recommended_backend") or compatibility.get("recommended_backend")
+    if stated:
+        return str(stated) == backend_id
+    descriptor = descriptor_for_architecture_id(data.get("mtp_arch") or compatibility.get("arch_id"))
+    return descriptor is not None and descriptor.backend_id == backend_id
+
+
 def backend_id_from_inspection(inspection: dict[str, Any] | None) -> str:
     data = inspection or {}
     compatibility = data.get("compatibility") if isinstance(data.get("compatibility"), dict) else {}
@@ -1706,6 +1725,13 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
     ref_family = model_family_from_inspection(
         model_ref=ref_text, descriptor=descriptor
     )
+    if (ref_family != "qwen3_8" and getattr(runtime, "dense_verify_default", False)
+            and getattr(runtime, "mtp_enabled", False) and family_semantics.request_field == "depth"):
+        text = getattr(runtime.model, "language_model", runtime.model)
+        if len(getattr(getattr(text, "mtp", None), "layers", ())) == 1:
+            from mtplx.kernels.launch_cuts import DECODE_WIDTHS
+
+            family_semantics = replace(family_semantics, maximum=max(DECODE_WIDTHS) - 1)
     family_reasoning = (
         reasoning_policy_for_model(ref_text, None, descriptor)
         if reasoning_family_override_applies(ref_family, descriptor.backend_id)
@@ -1722,7 +1748,32 @@ def descriptor_from_runtime(runtime: Any, args: Any | None = None) -> BackendDes
             sampler_defaults=family_sampler,
             reasoning_codec=family_reasoning,
         )
-    return descriptor
+    return with_lane_depth_ceiling(descriptor, args)
+
+
+def with_lane_depth_ceiling(descriptor: BackendDescriptor, args: Any | None) -> BackendDescriptor:
+    """``descriptor`` with its draft depth maximum raised to the lane's own.
+
+    A lane may draft deeper than its family's contract (the 35B-A3B lane: its
+    head used recursively, ``profiles.QWEN36_35B_LANE_MAX_DEPTH``). `mtplx
+    serve` hands the server that ceiling (``--lane-depth-ceiling``), and it
+    bounds every depth the server takes: a request's, the live settings', the
+    launch default's clamp, and what /health and the settings page report.
+    It only ever raises the family's maximum, and only for a depth control.
+    """
+
+    lane_ceiling = getattr(args, "_lane_depth_ceiling", None) if args is not None else None
+    if lane_ceiling is None:
+        # No lane ceiling: nothing to raise, and nothing of the descriptor is read
+        # (a codec-only stand-in has no draft semantics).
+        return descriptor
+    semantics = descriptor.draft_semantics
+    if (
+        semantics.request_field != "depth"
+        or int(lane_ceiling) <= int(semantics.maximum)
+    ):
+        return descriptor
+    return replace(descriptor, draft_semantics=replace(semantics, maximum=int(lane_ceiling)))
 
 
 def _arg_value(args: Any, names: tuple[str, ...], default: Any = None) -> Any:

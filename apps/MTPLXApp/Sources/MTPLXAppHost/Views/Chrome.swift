@@ -241,7 +241,7 @@ struct PerformanceLockToggle: View {
         .disabled(isUpdating)
         .help(
             active
-                ? "Performance Lock is on: 1 Hz polling, animations paused."
+                ? tr("Performance Lock is on: 1 Hz polling, animations paused.")
                 : tr("Performance Lock pauses animations and drops polling to 1 Hz so the dashboard never steals GPU from the model.")
         )
     }

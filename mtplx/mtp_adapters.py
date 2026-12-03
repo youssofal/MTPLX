@@ -43,6 +43,10 @@ class AdapterState:
 class LoRALinear(nn.Module):
     """LoRA residual around an existing MLX linear module."""
 
+    # Instances made in this process. While it is zero no module anywhere is
+    # one, so the per-draft-step depth context skips walking the target paths.
+    created = 0
+
     def __init__(
         self,
         base: nn.Module,
@@ -71,6 +75,7 @@ class LoRALinear(nn.Module):
             else None
         )
         self.active_depth: int | None = None
+        LoRALinear.created += 1
 
     def __call__(self, x: mx.array) -> mx.array:
         base_out = self.base(x)
@@ -246,6 +251,9 @@ def freeze_for_mtp_adapter_training(model: Any) -> None:
 
 def iter_mtp_lora_modules(model: Any) -> list[tuple[str, LoRALinear]]:
     root = _mtp_root(model)
+    if not LoRALinear.created:
+        # Walking eight target paths cost 26 us of host time per draft step.
+        return []
     modules: list[tuple[str, LoRALinear]] = []
     targets = list(getattr(root, "_mtplx_lora_targets", DEFAULT_C4_LORA_TARGETS))
     for target in targets:

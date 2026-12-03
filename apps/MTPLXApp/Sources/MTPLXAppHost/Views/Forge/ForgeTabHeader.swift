@@ -133,8 +133,6 @@ struct ForgeTabHeader: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(isMidBuild
-              ? "A build is in progress — jump back to it"
-              : "Start a new build")
+        .help(isMidBuild ? tr("A build is in progress. Go back to it.") : tr("Start a new build"))
     }
 }

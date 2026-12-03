@@ -514,3 +514,95 @@ def test_prequantized_nondivisor_padded_geometry_keeps_declared_contract() -> No
     weights = _geometry_weights(packed_cols=641, scale_groups=64)
     corrected = _contract_with_prequantized_tensor_geometry(contract, weights)
     assert corrected.mtp_quant_group_size == 64
+
+
+@pytest.mark.parametrize(("dtype_name", "expert_switch", "products"), [
+    ("float16", None, 10), ("bfloat16", None, 10),
+    ("bfloat16", "MTPLX_QWEN_ROW_OWNED_ROUTER", 9),
+    ("bfloat16", "MTPLX_A3B_WHOLE_MOE_FUSION", 5),
+])
+def test_compacting_a_draft_preserves_the_dtype_and_never_visits_the_target(
+    dtype_name, expert_switch, products, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mtplx.kernels.first_use import ProofCache
+    from mtplx.mtp_patch import compact_dense_draft_weights
+
+    dtype = getattr(mx, dtype_name)
+    if expert_switch:
+        monkeypatch.setenv(expert_switch, "1")
+    def linear(inputs=64):
+        m = nn.Linear(inputs, 64, bias=False)
+        m.set_dtype(dtype)
+        return m
+
+    attention = SimpleNamespace(**{key: linear() for key in ("q_proj", "k_proj", "v_proj", "o_proj")})
+    shared = SimpleNamespace(**{key: linear() for key in ("gate_proj", "up_proj", "down_proj")})
+    block = SimpleNamespace(switch_mlp=object(), shared_expert=shared, gate=linear(), shared_expert_gate=linear())
+    draft = SimpleNamespace(fc=linear(128), layers=[SimpleNamespace(self_attn=attention, mlp=block)])
+    target = linear(128)
+    model = SimpleNamespace(mtp=draft, fc=target)
+    geometry = SimpleNamespace(width=64, draft_head=SimpleNamespace(layers=1))
+    proofs = ProofCache(dtype_name, tmp_path)
+    # An independently corrupted pack must refuse the entire swap and leave fc alone.
+    original_fc = draft.fc
+    conversion = nn.QuantizedLinear.from_linear
+    with monkeypatch.context() as patch:
+        def broken(product, *args, **kwargs):
+            packed = conversion(product, *args, **kwargs)
+            packed.scales = mx.full_like(packed.scales, float("inf"))
+            return packed
+        patch.setattr(nn.QuantizedLinear, "from_linear", broken)
+        assert not compact_dense_draft_weights(model, geometry, ProofCache(None, None))
+        assert draft.fc is original_fc
+    changed = compact_dense_draft_weights(model, geometry, proofs)
+    assert len(changed) == proofs.checks == products
+    assert draft.fc.bits == attention.q_proj.bits == 4
+    assert draft.fc.scales.dtype == attention.q_proj.scales.dtype == dtype
+    if expert_switch:
+        assert isinstance(block.gate, nn.Linear) and block.gate.weight.dtype == dtype
+    else:
+        assert block.gate.bits == 8 and block.gate.scales.dtype == dtype
+    if expert_switch == "MTPLX_A3B_WHOLE_MOE_FUSION":
+        assert all(isinstance(m, nn.Linear) for m in (block.shared_expert_gate, shared.gate_proj, shared.up_proj, shared.down_proj))
+    else:
+        assert shared.up_proj.scales.dtype == dtype
+    assert model.fc is target and isinstance(model.fc, nn.Linear)
+    assert compact_dense_draft_weights(model, geometry, proofs) == ()
+    assert model._mtplx_compact_draft_weights == changed and not model._mtplx_prepacked_draft_weights
+
+
+def test_the_pack_contract_alone_stores_the_draft_head_at_eight_bits() -> None:
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from mtplx.mtp_patch import _quantize_mtp_module, draft_head_formats
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(128, 128, bias=False)
+            self.down_proj = nn.Linear(128, 128, bias=False)
+
+    class Head(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(256, 128, bias=False)
+            self.layers = [Layer()]
+            self.norm = nn.RMSNorm(128)
+
+    contract = MTPContract().with_runtime_metadata(
+        {"mtp_contract": {"mtp_quant_bits": 8, "mtp_quant_group_size": 64, "mtp_quant_mode": "affine"}}
+    )
+    assert contract.mtp_quant_bits == 8
+    head = Head()
+    head.set_dtype(mx.bfloat16)
+    model = SimpleNamespace(language_model=SimpleNamespace(mtp=head))
+    assert draft_head_formats(model) == {"bfloat16": 3}
+    _quantize_mtp_module(head, contract)
+    assert draft_head_formats(model) == {"8-bit affine, group 64": 3}
+    assert draft_head_formats(SimpleNamespace(language_model=SimpleNamespace(mtp=None))) == {}

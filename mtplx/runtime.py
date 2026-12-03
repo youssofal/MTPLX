@@ -10,17 +10,20 @@ import os
 import re
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import draft_replay
 from .artifacts import (
     inspect_model,
     load_config,
     mtp_weights_present_on_disk,
     text_config,
 )
+from .backends import signature as _signature
 from .backends.registry import (
     ARCHITECTURE_DECLARED_MODULES,
     ModelCompatibilityError,
@@ -32,6 +35,8 @@ from .mtp_adapters import (
     mtp_adapter_depth,
 )
 from .mtp_patch import MTPContract, inject_mtp_support, validate_mtp_support
+from .prefill_profile import forward_scope as _prefill_profile_scope
+from .kernels.launch_cuts import counted_forward
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +91,39 @@ def _preflight_laguna_system_memory(config: dict[str, Any]) -> None:
     )
 
 
+#: Per function: (the keyword names it takes, whether it takes ``**kwargs``).
+_KEYWORDS: "weakref.WeakKeyDictionary[Any, tuple[frozenset[str], bool]]" = weakref.WeakKeyDictionary()
+
+
+def _keywords(fn: Any) -> tuple[frozenset[str], bool]:
+    """The parameter names ``fn`` takes and whether it takes ``**kwargs``.
+
+    Read once per function. The draft entry points ask before every draft
+    step and every history append, and building a signature each time was 5
+    microseconds of host time per call (the answer cannot change: a function
+    replaced by another one is another key).
+    """
+
+    key = getattr(fn, "__func__", fn)
+    try:
+        return _KEYWORDS[key]
+    except (KeyError, TypeError):
+        pass
+    try:
+        params = py_inspect.signature(fn).parameters
+    except Exception:
+        params = {}
+    view = (
+        frozenset(params),
+        any(param.kind == py_inspect.Parameter.VAR_KEYWORD for param in params.values()),
+    )
+    try:
+        _KEYWORDS[key] = view
+    except TypeError:
+        pass  # not weakly referenceable: asked again at the next call
+    return view
+
+
 @dataclass
 class MTPLXRuntime:
     model: Any
@@ -93,6 +131,11 @@ class MTPLXRuntime:
     model_path: Path
     mtp_enabled: bool
     contract: MTPContract
+    dense_verify_default: bool = field(default=False, kw_only=True)
+    kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
+    routed_moe_lane: bool = field(default=False, kw_only=True)
+    sampled_draft_chain_default: bool = field(default=False, kw_only=True)
+    draft_vocabulary: str | None = field(default=None, kw_only=True)
     mtp_adapter_path: Path | None = None
     mtp_adapter_metadata: dict[str, Any] | None = None
     mtp_adapter_merge_report: dict[str, Any] | None = None
@@ -158,6 +201,7 @@ class MTPLXRuntime:
         text_model = getattr(self.model, "language_model", self.model)
         return text_model.model.embed_tokens(input_ids)
 
+    @counted_forward
     def forward_ar(
         self,
         input_ids,
@@ -221,13 +265,18 @@ class MTPLXRuntime:
                 self._count("compiled_forward_calls")
                 return compiled(input_ids, cache)
             if not kwargs:
-                return self.model(input_ids, cache=cache)
-        return self.model(
-            input_ids,
-            cache=cache,
-            return_hidden=return_hidden,
-            **kwargs,
-        )
+                with _prefill_profile_scope(self, sequence_len, cache):
+                    return self.model(input_ids, cache=cache)
+        # A nullcontext unless MTPLX_PREFILL_PROFILE names a folder
+        # (mtplx.prefill_profile): then one wide and one narrow prefill
+        # forward per process are profiled module by module.
+        with _prefill_profile_scope(self, sequence_len, cache):
+            return self.model(
+                input_ids,
+                cache=cache,
+                return_hidden=return_hidden,
+                **kwargs,
+            )
 
     def _compiled_ar_forward(self, cache):
         """Compiled target forward (MTPLX_COMPILE_AR_FORWARD).
@@ -277,6 +326,7 @@ class MTPLXRuntime:
             self._compiled_ar_key = cache_key
         return self._compiled_ar
 
+    @counted_forward
     def forward_ar_capture(
         self,
         input_ids,
@@ -336,6 +386,7 @@ class MTPLXRuntime:
             postconv_implementations=postconv_implementations,
         )
 
+    @counted_forward
     def draft_mtp(
         self,
         hidden_states,
@@ -346,6 +397,7 @@ class MTPLXRuntime:
         mtp_hidden_variant: str | None = None,
         mtp_depth: int | None = None,
         position_offset: int | None = None,
+        joined_inputs=None,
     ):
         if not self.mtp_enabled:
             raise RuntimeError("MTP is not enabled for this runtime")
@@ -366,14 +418,27 @@ class MTPLXRuntime:
                 "mtp_hidden_variant": resolved_hidden_variant,
                 "position_offset": position_offset,
             }
-            try:
-                params = py_inspect.signature(self.model.mtp_forward).parameters
-            except Exception:
-                params = {}
+            params, accepts_kwargs = _keywords(self.model.mtp_forward)
+            if joined_inputs is not None and (accepts_kwargs or "joined_inputs" in params):
+                kwargs["joined_inputs"] = joined_inputs
             if "mtp_depth" in params:
                 kwargs["mtp_depth"] = mtp_depth
-            return self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            recording = draft_replay.recording()
+            offset = draft_replay.cache_length(mtp_cache) if recording else 0
+            exact = getattr(self, "_mtplx_exact_draft", None)
+            step = None if exact is None else exact.run(self, hidden_states, next_token_ids, mtp_cache,
+                                                         resolved_concat_order, resolved_hidden_variant, position_offset)
+            if step is None:
+                result = self.model.mtp_forward(hidden_states, next_token_ids, **kwargs)
+            else:
+                result = step if return_hidden else step[0]
+        if recording:
+            draft_replay.record(
+                hidden_states, next_token_ids, offset=offset, position=position_offset, depth=mtp_depth
+            )
+        return result
 
+    @counted_forward
     def update_mtp_cache(
         self,
         hidden_states,
@@ -383,6 +448,7 @@ class MTPLXRuntime:
         mtp_hidden_variant: str | None = None,
         position_offset: int | None = None,
         input_embeddings=None,
+        joined_inputs=None,
     ):
         if not self.mtp_enabled:
             raise RuntimeError("MTP is not enabled for this runtime")
@@ -397,14 +463,7 @@ class MTPLXRuntime:
         )
         update = getattr(self.model, "mtp_update_cache", None)
         if update is not None:
-            try:
-                params = py_inspect.signature(update).parameters
-            except Exception:
-                params = {}
-            accepts_kwargs = any(
-                param.kind == py_inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            )
+            params, accepts_kwargs = _keywords(update)
             candidates = {
                 "mtp_cache": mtp_cache,
                 "concat_order": resolved_concat_order,
@@ -412,6 +471,8 @@ class MTPLXRuntime:
                 "position_offset": position_offset,
                 "input_embeddings": input_embeddings,
             }
+            if joined_inputs is not None:
+                candidates["joined_inputs"] = joined_inputs
             kwargs = {
                 key: value
                 for key, value in candidates.items()
@@ -573,8 +634,6 @@ def _install_architectures_declared_module_alias(config: dict[str, Any]) -> bool
         return True
     # Neither its model_type nor its architectures name a class of ours. Its
     # contents can: a hybrid trunk whose every key the module reads.
-    from .backends import signature as _signature
-
     signed = _signature.renamed_plain_trunk(config)
     if signed is not None:
         try:
@@ -621,6 +680,32 @@ def _export_derived_model_geometry(config: dict[str, Any] | None) -> int | None:
     return None
 
 
+
+def _older_fp16_dense_refusal(text) -> str | None:
+    """The FP16 4B and 9B on a Mac without tensor units keep the shipped route.
+
+    Measured on the older-family path (20 Nov): at 64K the dense lane ran 52 to
+    54 tok/s native or eager against the shipped route's 61 to 69 (restored
+    greedy 52.10 against 69.48, sampled 53.81 against 63.84, both at thermal
+    level 2), its eager round 55.2 against 41.9 ms. The 4K gain does not pay for
+    a lane that loses on long agent turns, so these packs keep the parent's
+    route at every context until the cost is found. Naming dense_causal_attention
+    in the launch-cut switch keeps the lane for measurement."""
+
+    import mlx.core as mx
+
+    from . import nax_detect
+    from .kernels import dense_causal_attention, launch_cuts
+
+    args = getattr(text, "args", None)
+    norm = getattr(getattr(text, "model", None), "norm", None)
+    geometry = (int(getattr(args, "num_attention_heads", 0) or 0), int(getattr(args, "num_key_value_heads", 0) or 0),
+                int(getattr(args, "head_dim", 0) or 0))
+    if (getattr(getattr(norm, "weight", None), "dtype", None) == mx.float16 and geometry == (16, 4, 256)
+            and not nax_detect.nax_available() and not launch_cuts.named(dense_causal_attention.CUT)):
+        return "FP16 dense trunk without tensor units: the shipped route measured faster at 64K"
+    return None
+
 def load(
     model_path: Path | str,
     *,
@@ -632,6 +717,7 @@ def load(
     gemma4_target_distribution_mode: str | None = None,
     proj_quant: str | None = None,
     proj_requant: str | None = None,
+    defer_draft_lm_head: bool = False,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -639,9 +725,18 @@ def load(
     ``MTPLX_PROJ_REQUANT`` environment variables) quantize the trunk
     ``*_proj`` Linears at load time — see :mod:`mtplx.proj_quant`. Applied
     to the trunk only, before MTP injection, so a draft head's precision is
-    never reduced.
+    never reduced. The loader also prepares a routed pack's recommended
+    compact output head. Launchers that install their own spec can defer
+    that step to their existing startup stage.
     """
     path = Path(model_path)
+    # The native executor (mtplx/engine) learns each Metal kernel at the
+    # moment MLX compiles it, so its module has to be in the process before
+    # the first kernel of this load is built. Never raises; with
+    # MTPLX_NATIVE_ENGINE=0 nothing is loaded.
+    from .engine.site import load_early as _load_native_engine_early
+
+    _load_native_engine_early()
     # Before any model can run a forward: mlx-lm's switch layers get the
     # sorted-rows guard and, on tensor-unit GPUs, the row-map SwiGLU route
     # (mtplx.moe_sorted_gather; each a no-op where it cannot apply).
@@ -783,6 +878,18 @@ def load(
                 deepseek_v4_attn_proj_wide_m3_report,
             )
     runtime_metadata = _load_runtime_metadata(path)
+    from .backends.fences import DRAFT_VOCABULARY
+    from .kernels import launch_cuts
+    from .kernels.first_use import ProofCache, moe_geometry
+
+    geometry = moe_geometry(config)
+    routed_moe_lane = geometry is not None and launch_cuts.on_gpu()
+    proofs = None
+    if routed_moe_lane:
+        # In-memory weight edits have no immutable pack identity.
+        proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+    dense_trunk = compact_dense_draft = False
+    dense_refusal = None
     contract = (
         (contract or MTPContract())
         .with_runtime_metadata(runtime_metadata, preserve_explicit=True)
@@ -865,7 +972,16 @@ def load(
         )
         from .native_mlp import configure_native_mlp
 
-        configure_split_full_attention(model)
+        thresholds = None
+        attention_budget = None
+        if routed_moe_lane:
+            from .kernels.sdpa_gqa_packed import model_thresholds
+
+            thresholds, attention_budget = model_thresholds(model, path, config, geometry, proofs)
+            configure_split_full_attention(model, portable_thresholds=thresholds, count_verify=True,
+                                           packed_verify=attention_budget is not None)
+        else:
+            configure_split_full_attention(model)
         configure_native_mlp(model)
         from .dense_mrope import configure_dense_mrope
 
@@ -892,6 +1008,11 @@ def load(
         # packed matmul each. Must run after MTP injection so the draft block's
         # MoE layer is packed too, and after load-coverage validation so the
         # packed parameter tree is never compared against checkpoint keys.
+        if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_weights"):
+            from .mtp_patch import compact_dense_draft_weights
+
+            compacted = compact_dense_draft_weights(model, geometry, proofs)
+            logger.info("[draft] compact dense products: %s", compacted)
         if moe_pack_gate_up_enabled():
             pack_report = configure_moe_packed_projections(model)
             logger.info("[moe-pack] %s", pack_report)
@@ -909,22 +1030,12 @@ def load(
         if nax_env_enabled():
             nax_report = install_nax_qlinear_patch()
             logger.info("[nax-verify] %s", nax_report)
-        from .kernels.gdn_blocked_prefill import (
-            blocked_prefill_env_enabled,
-            install_gdn_blocked_prefill_patch,
-        )
+        from .kernels.gdn_recurrence_wide import serve_stock_hybrid_experts
 
-        if blocked_prefill_env_enabled():
-            gdn_prefill_report = install_gdn_blocked_prefill_patch()
-            logger.info("[gdn-blocked-prefill] %s", gdn_prefill_report)
-            if not gdn_prefill_report.get("installed"):
-                from .demotions import note as _note_demotion
-
-                _note_demotion(
-                    "gdn_blocked_prefill_not_engaged",
-                    "MTPLX_GDN_BLOCKED_PREFILL is on but the patch did not "
-                    f"install: {gdn_prefill_report.get('error') or 'unknown error'}",
-                )
+        # Class C retains its existing tensor-unit default and explicit operator override.
+        wide_recurrence_report = serve_stock_hybrid_experts(model)
+        if wide_recurrence_report.get("served"):
+            logger.info("[gdn-wide-recurrence] %s", wide_recurrence_report)
         from .qwen_row_owned_router import (
             install_qwen_row_owned_routers,
             prepare_qwen_row_owned_routers,
@@ -950,7 +1061,16 @@ def load(
         postconv_factory = None
         from .kernel_selfcheck import maybe_run_model_selfcheck
 
-        selfcheck_report = maybe_run_model_selfcheck(model)
+        selfcheck_report = (maybe_run_model_selfcheck(model, geometry=geometry, proofs=proofs, attention_budget=attention_budget)
+                            if routed_moe_lane else maybe_run_model_selfcheck(model))
+        if attention_budget is not None and thresholds is None and selfcheck_report is None:
+            launch_cuts.model_verdict("packed_verify_attention", "tensor-unit attention selfcheck unavailable")
+            configure_split_full_attention(model, portable_thresholds={}, count_verify=True, packed_verify=False)
+        # The sampler's top-k read by selection proves its kernels here, once
+        # a process, so no request's first sampled read carries the probe.
+        from .fast_sampling import prove_selected_read
+
+        prove_selected_read()
         if whole_moe_plan is not None and router_plan is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError
 
@@ -977,6 +1097,55 @@ def load(
             config=config,
             gdn_postconv_factory=postconv_factory,
         )
+        # Last, so routes that take a MoE block for themselves (the row-owned
+        # router, the whole-MoE fusion) keep theirs: every stock Qwen 3.5/3.6
+        # MoE block left gets the one-kernel prefill tail (class A, from #558).
+        from .moe_prefill_combine import install as _install_moe_prefill_combine
+
+        combine_report = _install_moe_prefill_combine(model, proofs=proofs)
+        if combine_report.get("installed"):
+            logger.info("[moe-prefill-combine] %s", combine_report)
+        # A trunk of routed expert blocks runs each block's decode rows in
+        # four launches where this GPU proves them bit for bit (launch cut
+        # expert_block); every other model is left alone.  After every lane
+        # above that rewrites a block or its router, so the proof is made on
+        # the block that will serve; and after the prefill combine, whose
+        # block it binds: decode rows take the four launches, a prefill chunk
+        # stays the combine's (installed the other way round, the combine
+        # would skip every block this lane had taken).
+        from .kernels import expert_block
+
+        expert_block_report = expert_block.install(
+            model, include_draft=bool(mtp_enabled and routed_moe_lane and launch_cuts.requested("draft_expert_block")),
+            proofs=proofs,
+        )
+        if expert_block_report["layers"] or expert_block_report["declined"] or expert_block_report["fenced"]:
+            logger.info("[expert-block] %s", expert_block_report)
+        from .backends import signature
+        from .engine.sites_qwen35 import dense_pack_refusal, serves_dense
+
+        if signature.family(config) == signature.QWEN3_5 and serves_dense(model):
+            from .backends import fences
+            from .backends.geometry import Geometry
+
+            # The loaded argument object has resolved any omitted config
+            # defaults. Individual matrices still carry their own quantization.
+            text = getattr(model, "language_model", model)
+            geometry = Geometry.from_config(vars(text.args))
+            dense_refusal = (fences.DENSE_VERIFY.why_not(geometry) or dense_pack_refusal(model)
+                             or _older_fp16_dense_refusal(text))
+            dense_trunk = dense_refusal is None
+            if dense_refusal:
+                fences.count_decline(fences.DENSE_VERIFY.name, dense_refusal)
+                logger.info("[dense-verify] %s", dense_refusal)
+        if dense_trunk:
+            proofs = ProofCache(None, None) if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
+            for index in geometry.recurrent_layers:
+                object.__setattr__(text.model.layers[index].linear_attn, "_mtplx_dense_commit", True)
+            compact_dense_draft = (
+                len(getattr(getattr(text, "mtp", None), "layers", ())) == 1
+                and fences.DRAFT_VOCABULARY.admits(vocab=geometry.vocab)
+            )
     adapter_path = Path(mtp_adapter) if mtp_adapter is not None else None
     adapter_metadata = None
     adapter_merge_report = None
@@ -988,6 +1157,12 @@ def load(
             adapter_merge_report = merge_installed_mtp_lora_adapters(model)
     elif merge_mtp_adapter:
         raise RuntimeError("merge_mtp_adapter requires mtp_adapter")
+    if dense_trunk:
+        from .kernels import dense_mlp
+
+        # Prove the final matrices, including any attached or merged draft
+        # adapter. A wrapped projection must execute its own forward.
+        logger.info("[dense-mlp] %d layers bound", dense_mlp.install(model, proof_cache=proofs))
     deepseek_v4_o_lora_report = None
     deepseek_v4_attention_island_report = None
     if str(config.get("model_type") or "").lower() == "deepseek_v4":
@@ -1048,12 +1223,28 @@ def load(
         if _is_laguna_s_2_1_mlx_4bit_config(config)
         else MTPLXRuntime
     )
+    vocabulary = ("builtin:qwen38-code-64k" if mtp_enabled and compact_dense_draft
+                  and launch_cuts.requested("compact_draft_vocabulary") else None)
+    if mtp_enabled and routed_moe_lane and launch_cuts.requested("compact_draft_vocabulary"):
+        why = DRAFT_VOCABULARY.why_not(geometry)
+        if why:
+            launch_cuts.model_verdict("compact_draft_vocabulary", why)
+        else:
+            vocabulary = "builtin:qwen38-code-64k"
     runtime = runtime_class(
         model,
         tokenizer,
         path,
         mtp_enabled,
         contract,
+        dense_verify_default=dense_trunk,
+        kernel_proofs=proofs,
+        routed_moe_lane=routed_moe_lane,
+        sampled_draft_chain_default=bool(
+            mtp_enabled and (routed_moe_lane or compact_dense_draft)
+            and launch_cuts.requested("sampled_draft_chain")
+        ),
+        draft_vocabulary=vocabulary,
         mtp_adapter_path=adapter_path,
         mtp_adapter_metadata=adapter_metadata,
         mtp_adapter_merge_report=adapter_merge_report,
@@ -1064,10 +1255,42 @@ def load(
         a3b_whole_moe_installed=False,
         qwen_row_owned_router_report=router_report,
     )
-    if str((config or {}).get("model_type") or "").lower() in {
-        "qwen4_exp",
-        "qwen4_exp_text",
-    }:
+    runtime.dense_verify_refusal = dense_refusal
+    if routed_moe_lane and vocabulary and not defer_draft_lm_head:
+        from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
+        from .profiles import get_profile
+
+        spec = None
+        try:
+            spec = draft_lm_head_spec_from_runtime_contract(runtime_metadata)
+            if spec is None:
+                requirement = get_profile((runtime_metadata or {}).get("recommended_profile")).draft_lm_head
+                spec = asdict(requirement) if requirement is not None else None
+        except (AttributeError, TypeError, ValueError) as exc:
+            launch_cuts.model_verdict("compact_draft_vocabulary", f"unusable draft head recommendation: {exc}")
+        if spec is not None:
+            _install_draft_lm_head(runtime, **spec)
+    from .kernels import verify_cut
+    # Use the routed model's existing proof store. A modified dense trunk
+    # also needs live proofs for the weights its forward will actually read.
+    hybrid_proofs = proofs
+    if hybrid_proofs is None and (proj_quant or proj_requant or mtp_adapter):
+        hybrid_proofs = ProofCache(None, None)
+    installed = verify_cut.install_hybrid(runtime, config, path, proofs=hybrid_proofs)
+    if installed is not None:
+        runtime.kernel_proofs = installed
+    if dense_trunk and installed is not None:
+        runtime.dense_proof_report = {
+            "checks": installed.checks, "cache_hits": installed.hits,
+            "recurrent_layout_gpu_ns": installed.race_report("dense_recurrent_rows"),
+            "dense_mlp_races": {cut: installed.race_report(cut) for cut in ("dense_gate_up", "dense_down_residual")},
+        }
+    if _signature.is_qwen4(config):
+        from .backends import fences as _fences
+
+        runtime.qwen4_lane_plan = _fences.plan(config)
+        for line in runtime.qwen4_lane_plan.lines():
+            logger.info(line)
         relaxed_draft_ties = (
             os.environ.get("MTPLX_QWEN4_RELAXED_DRAFT_TIES", "").strip().lower()
             in {"1", "true", "yes", "on"}
@@ -1136,6 +1359,13 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
+        # Decode steps on MLX's graph bind whole weight tensors, so MLX's
+        # command-buffer size rule closes a buffer after nearly every launch;
+        # prefill keeps the rule (mtplx/engine/buffer_limits.py).
+        from .engine import buffer_limits as _buffer_limits
+
+        runtime.qwen4_buffer_rule_report = _buffer_limits.enable(_signature.QWEN4)
+        logger.info("[qwen4-buffer-rule] %s", runtime.qwen4_buffer_rule_report)
     if whole_moe_plan is not None:
         if compiled_target_factory is None:
             from .a3b_whole_moe import A3BWholeMoeConfigError
@@ -1234,6 +1464,16 @@ def _model_classes_for_config(config: dict[str, Any]) -> tuple[type, type] | Non
     )
     if loader is not None:
         return loader()
+    if _signature.is_qwen4(config):
+        # A hyper-connection trunk under a model_type this table has not
+        # seen: its config's contents say which class builds it.
+        logger.warning(
+            "[model-signature] model_type %r is not one this build knows; its "
+            "config has the blocks of the hyper-connection trunk and every "
+            "key in it is read, so it loads through mtplx.models.qwen4_exp",
+            config.get("model_type"),
+        )
+        return _qwen4_exp_model_classes()
     if not _is_laguna_s_2_1_mlx_4bit_config(config):
         return None
     from .models.laguna import Model, ModelArgs
@@ -1297,7 +1537,9 @@ def _refuse_double_shifted_trunk_norms(model: Any, config: dict[str, Any]) -> No
     tensor mean decides it. Refusal with the cause beats silently serving a
     corrupted trunk — the hide-nothing law.
     """
-    family = str(config.get("model_type") or "").lower()
+    # By contents too: a plain trunk published under a new name is loaded by
+    # the same sanitize and can be double-shifted the same way.
+    family = _signature.family(config) or str(config.get("model_type") or "").lower()
     if family not in {"qwen3_5", "qwen3_next", "qwen3next"}:
         return
     weight = None

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import expected_mtp_file, is_mtp_key, normalize_mtp_key, text_config
+from .attention_context import prefill_yield_callback
 from .constants import (
     EXPECTED_ALL_PREQUANTIZED_MTP_KEYS,
     EXPECTED_PREQUANTIZED_MTP_KEYS,
@@ -264,6 +265,27 @@ def _text_model(model: Any) -> Any:
     return getattr(model, "language_model", model)
 
 
+def draft_head_formats(model: Any) -> dict[str, int]:
+    """The loaded draft head's projections counted by storage format, as /health
+    reports them, so a pack's head contract (``mtp_quant_bits``) can be confirmed
+    from the running server: ``{"8-bit affine, group 64": 8}`` or ``{"bfloat16": 8}``."""
+    import mlx.nn as nn
+
+    head = getattr(_text_model(model), "mtp", None)
+    formats: dict[str, int] = {}
+    if not isinstance(head, nn.Module):
+        return formats
+    for _path, module in head.named_modules():
+        if isinstance(module, nn.QuantizedLinear):
+            key = f"{module.bits}-bit {getattr(module, 'mode', 'affine')}, group {module.group_size}"
+        elif isinstance(module, nn.Linear):
+            key = str(module.weight.dtype).removeprefix("mlx.core.")
+        else:
+            continue
+        formats[key] = formats.get(key, 0) + 1
+    return formats
+
+
 def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
     import mlx.nn as nn
 
@@ -316,6 +338,93 @@ def _quantize_mtp_module(mtp: Any, contract: MTPContract) -> None:
         return False
 
     nn.quantize(mtp, class_predicate=predicate)
+
+
+def compact_dense_draft_weights(model: Any, geometry, proofs) -> tuple[str, ...]:
+    """Pack the proposal's remaining dense products after checking their quantized arithmetic."""
+    from mlx import nn
+    import mlx.core as mx
+    from .a3b_whole_moe import a3b_whole_moe_enabled
+    from .kernels import launch_cuts
+    from .kernels.first_use import Mismatch
+    from .qwen_row_owned_router import qwen_row_owned_router_enabled
+
+    cut = "compact_draft_weights"
+    text = _text_model(model)
+    draft = getattr(text, "mtp", None)
+    if draft is None or len(draft.layers) != 1 or geometry.draft_head.layers != len(draft.layers):
+        launch_cuts.model_verdict(cut, "unsupported draft layer count")
+        return ()
+    fc = draft.fc
+    inputs = fc.scales.shape[-1] * fc.group_size if isinstance(fc, nn.QuantizedLinear) else fc.weight.shape[-1]
+    if (fc.weight.shape[0], inputs) != (geometry.width, 2 * geometry.width):
+        launch_cuts.model_verdict(cut, "the draft projection differs from the config width")
+        return ()
+    layer = draft.layers[0]
+    if not hasattr(layer.mlp, "switch_mlp") or not hasattr(layer.mlp, "shared_expert"):
+        launch_cuts.model_verdict(cut, "draft has no routed and shared experts")
+        return ()
+    targets = [(draft, "fc", "fc", 4), (layer.mlp, "gate", "router", 8),
+               (layer.mlp, "shared_expert_gate", "shared_router", 8)]
+    for owner, prefix, names in (
+        (layer.self_attn, "attention", ("q_proj", "k_proj", "v_proj", "o_proj")),
+        (layer.mlp.shared_expert, "shared_expert", ("gate_proj", "up_proj", "down_proj")),
+    ):
+        targets.extend((owner, name, f"{prefix}.{name}", 4) for name in names)
+    pending = []
+    previous = getattr(text, "_mtplx_compact_draft_weights", ())
+    already_packed = []
+    # Explicit expert implementations validate their dense sidecar storage at load.
+    whole_block = a3b_whole_moe_enabled()
+    dense_router = whole_block or qwen_row_owned_router_enabled()
+    for owner, name, label, bits in targets:
+        expert_product = owner is layer.mlp or owner is layer.mlp.shared_expert
+        if (dense_router and label == "router") or (whole_block and expert_product):
+            launch_cuts.declined(cut, f"{label}: selected expert route requires dense storage", at_install=True)
+            continue
+        original = getattr(owner, name)
+        if isinstance(original, nn.QuantizedLinear):
+            if label not in previous:
+                already_packed.append(label)
+            continue
+        if not isinstance(original, nn.Linear) or original.weight.dtype not in (mx.float16, mx.bfloat16):
+            launch_cuts.model_verdict(cut, f"{label}: unsupported draft product")
+            return ()
+        try:
+            packed = nn.QuantizedLinear.from_linear(original, group_size=64, bits=bits)
+            mx.eval(packed.parameters())
+        except (RuntimeError, ValueError) as exc:
+            launch_cuts.model_verdict(cut, f"{label}: {exc}")
+            return ()
+
+        def check():
+            # Compare the actual packed projection to the untouched dense sidecar.
+            # RMS across eight independent input rows catches a wrong scale or
+            # row layout without asking a low-bit proposal to reproduce dense bits.
+            x = mx.random.normal((8, original.weight.shape[-1]), key=mx.random.key(31), dtype=original.weight.dtype)
+            expected = original(x).astype(mx.float32)
+            actual = packed(x).astype(mx.float32)
+            error = mx.sqrt(mx.mean(mx.square(actual - expected)))
+            signal = mx.sqrt(mx.mean(mx.square(expected)))
+            relative = float((error / mx.maximum(signal, 1e-12)).item())
+            bound = 3.0 / ((1 << bits) - 1)
+            if not 0 <= relative <= bound:  # includes nonfinite weights and output
+                return None, Mismatch(f"packed-to-dense relative RMS {relative:g} exceeds {bound:g}")
+            return {"relative_rms": relative, "bound": bound}, None
+
+        _, why = proofs.decide(cut, [label, list(original.weight.shape), str(original.weight.dtype), bits], check)
+        if why is not None:
+            launch_cuts.model_verdict(cut, f"{label}: {why}")
+            return ()
+        pending.append((owner, name, label, packed))
+
+    for owner, name, _, packed in pending:
+        setattr(owner, name, packed)
+    launch_cuts.model_verdict(cut, None)
+    changed = tuple(label for _, _, label, _ in pending)
+    object.__setattr__(text, "_mtplx_compact_draft_weights", (*previous, *changed))
+    object.__setattr__(text, "_mtplx_prepacked_draft_weights", tuple(already_packed))
+    return changed
 
 
 def _stack_mtp_moe_experts(
@@ -763,29 +872,32 @@ def inject_mtp_support(
     mtp_file = expected_mtp_file(model_path, config)
     mtp_weights: dict[str, Any] | None = None
     mtp_source = mtp_file
-    if mtp_file.exists():
-        contract = _mtp_contract_for_weight_keys(contract, _mtp_file_keys(mtp_file), config)
-        mtp_weights = _load_mtp_weights(
-            mtp_file,
-            config,
-            prequantized=contract.mtp_prequantized,
-        )
-    else:
-        embedded_weight_map = _embedded_mtp_weight_map(model_path)
-        contract = _mtp_contract_for_weight_keys(
-            contract,
-            tuple(embedded_weight_map),
-            config,
-        )
-        mtp_weights = _load_embedded_mtp_weights(
-            model_path,
-            config,
-            prequantized=contract.mtp_prequantized,
-        )
-        mtp_source = model_path / "model*.safetensors::embedded-mtp"
-        if not mtp_weights:
-            logger.warning("[MTP inject] MTP weights not found: %s", mtp_file)
-            return False
+    from .compressed_tensors import capture_norm_repairs
+
+    with capture_norm_repairs() as norm_receipt:
+        if mtp_file.exists():
+            contract = _mtp_contract_for_weight_keys(contract, _mtp_file_keys(mtp_file), config)
+            mtp_weights = _load_mtp_weights(
+                mtp_file,
+                config,
+                prequantized=contract.mtp_prequantized,
+            )
+        else:
+            embedded_weight_map = _embedded_mtp_weight_map(model_path)
+            contract = _mtp_contract_for_weight_keys(
+                contract,
+                tuple(embedded_weight_map),
+                config,
+            )
+            mtp_weights = _load_embedded_mtp_weights(
+                model_path,
+                config,
+                prequantized=contract.mtp_prequantized,
+            )
+            mtp_source = model_path / "model*.safetensors::embedded-mtp"
+            if not mtp_weights:
+                logger.warning("[MTP inject] MTP weights not found: %s", mtp_file)
+                return False
     if contract.mtp_prequantized:
         contract = _contract_with_prequantized_tensor_geometry(contract, mtp_weights)
         contract = _contract_with_prequantized_module_specs(
@@ -825,13 +937,15 @@ def inject_mtp_support(
     text_model._mtplx_mtp_quant_policy = contract.mtp_quant_policy
     # Which draft-head gains the load restored (compressed_tensors.
     # unshifted_mtp_norms): reported in /health and every request's log row.
-    from .compressed_tensors import LAST_MTP_NORM_REPAIRS
-
-    text_model._mtplx_draft_head_norm_repairs = [dict(r) for r in LAST_MTP_NORM_REPAIRS]
+    text_model._mtplx_draft_head_norm_checked = norm_receipt["checked"]
+    text_model._mtplx_draft_head_norm_repairs = norm_receipt["repairs"]
 
     original_text_class = text_model.__class__
 
     class _MTPLXTextModel(original_text_class):
+        # _mtp_core below calls the configured projection directly.
+        _mtplx_uses_configured_draft_head = True
+
         def __call__(
             self,
             inputs,
@@ -841,18 +955,31 @@ def inject_mtp_support(
             hidden_variant: str | None = None,
             emit_logits: bool = True,
             logits_keep: int | None = None,
+            taps: dict[int, mx.array] | None = None,
             **kwargs,
         ):
+            """``taps`` maps layer indices to slots this forward fills with
+            those layers' outputs (a block drafter reads them)."""
+
+            from .kernels import token_embedding
             inner = self.model
-            hidden_states = input_embeddings if input_embeddings is not None else inner.embed_tokens(inputs)
+            hidden_states = input_embeddings if input_embeddings is not None else token_embedding.lookup(inner.embed_tokens, inputs)
             if cache is None:
                 cache = [None] * len(inner.layers)
 
             fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
             ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
-            for layer, layer_cache in zip(inner.layers, cache):
+            checkpoint = prefill_yield_callback() if hidden_states.shape[1] >= 64 else None
+            for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
                 mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+                if taps is not None and layer_idx in taps:
+                    taps[layer_idx] = hidden_states
+                if checkpoint is not None and (layer_idx + 1) % 2 == 0:
+                    # Retain the solo prefill chunk, masks and reductions. Bound the amount of
+                    # queued GPU work before giving the owner back to the other requests.
+                    mx.eval(hidden_states)
+                    checkpoint()
 
             pre_norm = hidden_states
             variant = hidden_variant or getattr(self, "_mtplx_hidden_variant", "post_norm")
@@ -911,7 +1038,12 @@ def inject_mtp_support(
             )
 
         def _mtp_full_attention_layer(self, layer, x, *, mask=None, cache=None, position_offset: int | None = None):
+            dense = getattr(layer, "_mtplx_dense_mlp", None) if x.shape[1] == 1 else None
             if position_offset is None:
+                if dense is not None:
+                    attention = layer.self_attn(layer.input_layernorm(x), mask=mask, cache=cache)
+                    h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                    return dense.output(layer.mlp, h, normed, draft=True)
                 return layer(x, mask=mask, cache=cache)
             if layer.is_linear:
                 raise ValueError("explicit MTP position offsets require a full-attention MTP layer")
@@ -943,8 +1075,15 @@ def inject_mtp_support(
                 3,
             )
 
-            queries = attn.rope(queries, offset=int(position_offset))
-            keys = attn.rope(keys, offset=int(position_offset))
+            # An array offset is a compiled route's rotary origin (the draft
+            # program's history offset plus an image request's delta): it
+            # stays an array, so the trace reads it at call time.
+            if isinstance(position_offset, mx.array):
+                rope_at = position_offset
+            else:
+                rope_at = int(position_offset)
+            queries = attn.rope(queries, offset=rope_at)
+            keys = attn.rope(keys, offset=rope_at)
             paged_mtp_enabled = (
                 os.environ.get("MTPLX_VLLM_METAL_PAGED_MTP_ATTN", "")
                 .strip()
@@ -987,8 +1126,14 @@ def inject_mtp_support(
                     mask=mask,
                 )
             output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            h = x + attn.o_proj(output * mx.sigmoid(gate))
-            return h + layer.mlp(layer.post_attention_layernorm(h))
+            attention = attn.o_proj(output * mx.sigmoid(gate))
+            if dense is not None:
+                h, normed = dense.post_norm(layer.post_attention_layernorm, x, attention, draft=True)
+                return dense.output(layer.mlp, h, normed, draft=True)
+            h = x + attention
+            from .kernels.expert_block import layer_output
+
+            return layer_output(layer, h, layer.post_attention_layernorm(h), draft=True)
 
         def _mtp_core(
             self,
@@ -1000,20 +1145,28 @@ def inject_mtp_support(
             position_offset: int | None = None,
             emit_logits: bool = True,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             # Vision prompts: the caller passes the same spliced embedding
             # rows the trunk prefill consumed, so the MTP history sees the
             # image content instead of raw image-pad embeddings (#103).
+            from .kernels import draft_input_norms, token_embedding
             input_embeds = (
                 input_embeddings
                 if input_embeddings is not None
-                else self.model.embed_tokens(next_token_ids)
+                else token_embedding.lookup(self.model.embed_tokens, next_token_ids)
             )
-            e = self.mtp.pre_fc_norm_embedding(input_embeds)
-            h = self.mtp.pre_fc_norm_hidden(hidden_states)
+
             order = concat_order or getattr(self, "_mtplx_concat_order", "embedding_hidden")
-            parts = [e, h] if order == "embedding_hidden" else [h, e]
-            x = self.mtp.fc(mx.concatenate(parts, axis=-1))
+            joined = joined_inputs
+            if joined is None:
+                joined = draft_input_norms.output(self.mtp, input_embeds, hidden_states, order, streams=hidden_states.shape[0])
+            if joined is None:
+                joined = draft_input_norms.stock(self.mtp, input_embeds, hidden_states, order)
+            x = self.mtp.fc(joined)
+            if getattr(self, "_mtplx_compact_draft_weights", ()):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("compact_draft_weights")
             fc_hidden = x
             num_draft_layers = len(self.mtp.layers)
             if mtp_cache:
@@ -1024,6 +1177,20 @@ def inject_mtp_support(
                         "layers; rebuild it with make_mtp_cache()"
                     )
                 layer_caches = mtp_cache
+                if int(x.shape[1]) == 1:
+                    # Inside the draft program's scope (an admitted request's
+                    # eager steps, the program's check reference, a program
+                    # arm's one-row replay), a one-row draft step attends over
+                    # its history's whole buffer under a mask, as the program
+                    # (and the compiled verify bank) does, so the two give the
+                    # same bits (draft side only: the target's distribution
+                    # never depends on the draft's arithmetic). Every other
+                    # call, a history update included, keeps the stock step
+                    # (a history update's written rows are projections taken
+                    # before the attention, so they could not change anyway).
+                    from .draft_program import capacity_views
+
+                    layer_caches = capacity_views(layer_caches)
             else:
                 layer_caches = [None] * num_draft_layers
             # All draft-layer caches advance in lockstep, so the mask derived
@@ -1050,6 +1217,15 @@ def inject_mtp_support(
             if not emit_logits:
                 return None, hidden
             draft_lm_head = getattr(self, "_mtplx_draft_lm_head", None)
+            compact_head = getattr(self, "_mtplx_frspec_draft_head", None)
+            if draft_lm_head is not None and draft_lm_head is compact_head:
+                from .compact_vocab_guard import full_head as _guard_full_head
+
+                if _guard_full_head():
+                    # This request's text keeps falling outside the compact
+                    # table (mtplx/compact_vocab_guard.py): propose from the
+                    # full head the table was cut from. Same output domain.
+                    draft_lm_head = getattr(self, "_mtplx_frspec_saved_head", None) or draft_lm_head
             logits = (
                 draft_lm_head(post_norm)
                 if draft_lm_head is not None
@@ -1059,6 +1235,9 @@ def inject_mtp_support(
                     else self.lm_head(post_norm)
                 )
             )
+            if draft_lm_head is not None and draft_lm_head is getattr(self, "_mtplx_frspec_draft_head", None):
+                from .kernels import launch_cuts
+                launch_cuts.engaged("compact_draft_vocabulary")
             return logits, hidden
 
         def mtp_forward(
@@ -1071,6 +1250,7 @@ def inject_mtp_support(
             return_hidden: bool = False,
             mtp_hidden_variant: str = "post_norm",
             position_offset: int | None = None,
+            joined_inputs=None,
         ):
             logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1080,6 +1260,7 @@ def inject_mtp_support(
                 mtp_hidden_variant=mtp_hidden_variant,
                 position_offset=position_offset,
                 emit_logits=True,
+                joined_inputs=joined_inputs,
             )
             if not return_hidden:
                 return logits
@@ -1094,6 +1275,7 @@ def inject_mtp_support(
             mtp_hidden_variant: str | None = None,
             position_offset: int | None = None,
             input_embeddings=None,
+            joined_inputs=None,
         ):
             _logits, hidden = self._mtp_core(
                 hidden_states,
@@ -1105,6 +1287,7 @@ def inject_mtp_support(
                 position_offset=position_offset,
                 emit_logits=False,
                 input_embeddings=input_embeddings,
+                joined_inputs=joined_inputs,
             )
             return hidden
 

@@ -8,6 +8,8 @@ does not confirm the device's prediction.
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,7 +151,7 @@ def test_claim_declines_without_a_live_frspec_head():
 # ---------------------------------------------------------------------------
 
 
-def _runtime():
+def _runtime(*, disjoint=False):
     from mtplx.mtp_patch import MTPContract
     from mtplx.runtime import MTPLXRuntime
 
@@ -157,6 +159,9 @@ def _runtime():
     draft_table = (
         table + np.random.default_rng(202).normal(0, 0.7, size=(VOCAB, VOCAB))
     ).astype(np.float32)
+    if disjoint:
+        table[:, :VOCAB // 2] = -np.inf
+        draft_table[:, VOCAB // 2:] = -np.inf
     target = mx.array(table)
     draft = mx.array(draft_table)
 
@@ -228,11 +233,11 @@ def _events_are_recorded(monkeypatch):
     monkeypatch.delenv("MTPLX_DROP_EVENTS", raising=False)
 
 
-def _generate(seed: int, max_tokens: int = 48):
+def _generate(seed: int, max_tokens: int = 48, *, disjoint=False):
     from mtplx.generation import generate_mtpk
 
     return generate_mtpk(
-        _runtime(),
+        _runtime(disjoint=disjoint),
         [3],
         max_tokens=max_tokens,
         sampler=SamplerConfig(temperature=1.0, top_p=0.95, top_k=TOP_K),
@@ -301,3 +306,303 @@ def test_an_unconfirmed_prediction_finishes_serially_with_the_same_tokens(monkey
         for event in (on.stats.events or [])
         for draft in event.get("drafts", [])
     )
+
+
+# ------------------------------------------------- fewer launches per draft step
+
+
+def _bits(array) -> bytes:
+    return np.asarray(array).tobytes()
+
+
+def test_a_read_made_while_arrays_are_on_the_cpu_does_not_switch_the_selection_off(monkeypatch):
+    """Some callers set the default device to the CPU for a while and put it
+    back. A support read made then is the sorted read's, counted, and nothing
+    is remembered: the next read on the GPU proves the kernels and is served.
+    (Remembered, it made the selection's tests depend on which test ran
+    before them in the same process.)"""
+
+    from mtplx import fast_sampling
+    from mtplx.kernels import launch_cuts
+
+    if not mx.metal.is_available():
+        pytest.skip("the selection kernels are Metal kernels")
+    monkeypatch.setitem(fast_sampling._SELECTED, "verdict", None)
+    monkeypatch.setitem(fast_sampling._SELECTED, "declined", {})
+    previous = mx.default_device()
+    values = np.random.default_rng(1).normal(0, 3.0, size=(1, 65_536)).astype(np.float32)
+    row = mx.array(values).astype(mx.bfloat16)
+    mx.eval(row)
+    mx.set_default_device(mx.cpu)
+    try:
+        assert not launch_cuts.on_gpu()
+        assert fast_sampling.selected_top_k(row, 20, 1.0) is None
+        assert fast_sampling._SELECTED["verdict"] is None
+        assert fast_sampling.selected_read_report()["declined"] == {"arrays are not made on the GPU": 1}
+        assert fast_sampling.prove_selected_read()["off_reason"] is None
+    finally:
+        mx.set_default_device(previous)
+    if not launch_cuts.on_gpu():
+        pytest.skip("this process makes its arrays on the CPU")
+    assert fast_sampling.prove_selected_read()["off_reason"] is None
+    assert fast_sampling._SELECTED["verdict"] == ""
+    assert fast_sampling.selected_top_k(row, 20, 1.0) is not None
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_draft_support_by_selection_is_the_sorted_support(monkeypatch, temperature):
+    """The k best of the compact row by the selection kernels: the sorted
+    statements' three arrays, bit for bit, in the same order."""
+
+    from mtplx import fast_sampling
+    from mtplx.kernels import launch_cuts
+
+    if not launch_cuts.on_gpu():
+        pytest.skip("the selection kernels are Metal kernels")
+    plan = _plan(rows=65_536, top_k=20, temperature=temperature)
+    rng = np.random.default_rng(3)
+    declined = dict(fast_sampling.selected_read_report()["declined"])
+    for case in range(4):
+        values = rng.normal(0, 3.0, size=(1, 1, 65_536)).astype(np.float32)
+        if case == 3:
+            values = np.round(values * 2.0) / 2.0  # many exact ties, some at the cut
+        row = mx.array(values).astype(mx.bfloat16)
+        monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
+        got = chain.device_support(plan, row)
+        monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,-topk_select")
+        want = chain.device_support(plan, row)
+        mx.eval(*got, *want)
+        for name, a, b in zip(("rows", "values", "probabilities"), got, want):
+            assert a.dtype == b.dtype and a.shape == b.shape, name
+            assert _bits(a) == _bits(b), f"{name} differ in case {case}"
+    report = fast_sampling.selected_read_report()
+    assert report["off_reason"] is None
+    assert report["declined"] == declined  # every row was served by the selection
+
+
+def test_the_one_launch_pick_predicts_what_the_statements_predict(monkeypatch):
+    """One kernel instead of the sorts and scans: the same prediction away
+    from a cdf edge, for candidates in any order, with ties, with and without
+    a nucleus; and the launch-cut switch gives the statements back."""
+
+    for top_p in (0.95, 1.0, 0.5):
+        plan = _plan(top_p=top_p)
+        rng = np.random.default_rng(int(top_p * 100))
+        for trial in range(200):
+            local = rng.choice(VOCAB, size=TOP_K, replace=False).astype(np.uint32)
+            vals = rng.normal(0, 2.5, size=TOP_K).astype(np.float32)
+            if trial % 5 == 0:
+                vals[2:5] = vals[2]
+            probs = np.exp(vals - np.logaddexp.reduce(vals.astype(np.float64)) - 0.2).astype(np.float32)
+            uniform = float(rng.random())
+            dist = chain.host_distribution(plan, local, vals, probs)
+            host = chain.host_pick(dist, uniform)
+            args = (mx.array(local), mx.array(vals), mx.array(probs), mx.array(uniform, dtype=mx.float32))
+            monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
+            before = chain._PICK["served"]
+            kernel = int(chain.device_predict(plan, *args).item())
+            assert chain._PICK["served"] == before + 1, chain._PICK["verdict"]
+            monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,-draft_pick")
+            statements = int(chain.device_predict(plan, *args).item())
+            assert chain._PICK["served"] == before + 1
+            cdf = np.cumsum(dist.probs)
+            cdf /= cdf[-1]
+            if np.min(np.abs(cdf - uniform)) >= 1e-5:
+                assert kernel == host, (top_p, trial)
+                if trial % 5:
+                    # (The statements order equal values by position, which is
+                    # the row order only for candidates handed over sorted.)
+                    assert statements == host, (top_p, trial)
+
+
+def test_sampled_chain_reads_the_configured_full_vocabulary_in_id_order():
+    from types import SimpleNamespace
+
+    head = SimpleNamespace(weight=mx.zeros((256, 16)))
+    text = SimpleNamespace(_mtplx_uses_configured_draft_head=True, _mtplx_draft_lm_head=head)
+    runtime = SimpleNamespace(model=text)
+    sampler = SamplerConfig(temperature=0.6, top_k=20, top_p=0.95)
+    plan, reason = chain.claim(runtime, sampler)
+    assert plan is not None, reason
+    row = mx.random.normal((1, 1, 256), key=mx.random.key(31))
+    assert mx.array_equal(chain._compact_row(plan, row), row.reshape(-1)).item()
+    np.testing.assert_array_equal(plan.ids_np, np.arange(256))
+    token, distribution = chain.serial_read(plan, row, 0.5)
+    assert token in distribution.token_ids
+    chain.release(plan)
+
+
+@pytest.fixture
+def builtin_proposal_logits(monkeypatch):
+    """The shipping table with overlapping proposal and target-only probability mass."""
+    from pathlib import Path
+    from mtplx import frspec_draft
+
+    monkeypatch.delenv("MTPLX_FRSPEC_VOCAB", raising=False)
+    monkeypatch.delenv("MTPLX_FRSPEC_N", raising=False)
+    ids = np.asarray(frspec_draft.load_frspec_ids("builtin:qwen38-code-64k"), dtype=np.int64)
+    asset = Path(frspec_draft.__file__).with_name("data") / "qwen38_code_ranked_64k.npy"
+    np.testing.assert_array_equal(ids, np.load(asset, allow_pickle=False))
+    domain = np.arange(248_320)
+    assert ids.shape == (65_536,) and len(ids) < ids[-1] < len(domain) and np.all(np.diff(ids) > 0)
+    omitted = np.setdiff1d(domain, ids, assume_unique=True)
+    kept = ids[np.linspace(0, len(ids) - 1, 20, dtype=int)]
+    outside = omitted[np.linspace(0, len(omitted) - 1, 10, dtype=int)]
+    # Exact in both half precisions, including at the native sampler's cutoff.
+    scores = np.arange(20, 0, -1, dtype=np.float32) / 32
+    draft = np.full(len(domain), -12, np.float32)
+    target = draft.copy()
+    draft[kept] = scores
+    target[kept[::2]] = scores[::2]
+    target[outside] = scores[1::2]
+    return ids, target, draft
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_rejection_removes_every_uncommitted_target_and_draft_cache_row(
+    monkeypatch, queued, dtype, builtin_proposal_logits
+):
+    from compact_proposal_law import PROMPT, continuation, runtime
+
+    ids, target, draft = builtin_proposal_logits
+    target[ids] = -np.inf
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
+    result = continuation(runtime(target, draft, ids, dtype=dtype, track_cache=True), 17, length=18, final_state=True)
+    assert result.stats.rejected_drafts > 0 and sum(result.stats.accepted_by_depth) == 0
+    assert (result.stats.sampled_draft_chain_rounds > 0) == queued
+    assert set(result.tokens).isdisjoint(ids)
+    state = result.final_state
+    assert state.safe_to_commit
+    for caches, expected in ((state.final_trunk_cache, PROMPT + list(result.tokens)),
+                             (state.final_committed_mtp_cache, list(result.tokens))):
+        cache, = caches
+        assert max(cache.trimmed) >= 2  # the verify and draft both wrote speculative successors
+        assert cache.offset == len(expected)
+        assert cache.state[0].reshape(-1).tolist() == expected
+    print("BUILTIN_COMPACT_REJECT " + json.dumps(dict(
+        dtype=str(dtype), queued=queued, rejected=result.stats.rejected_drafts,
+        target_cache=state.final_trunk_cache[0].offset, draft_cache=state.final_committed_mtp_cache[0].offset,
+        outside_table=len(result.tokens),
+    )))
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_compact_device_distribution_matches_independently_ranked_full_logits(dtype):
+    from compact_proposal_law import IDS, NATIVE, logits, reference, runtime
+
+    target, draft = logits()
+    rt = runtime(target, draft, dtype=dtype)
+    plan, why = chain.claim(rt, NATIVE)
+    assert plan is not None, why
+    row = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+    local, values, probs = chain.device_support(plan, row)
+    q = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs)).to_dense()
+    rounded = np.asarray(mx.array(draft).astype(dtype).astype(mx.float32))
+    expected = reference(rounded, IDS)
+    np.testing.assert_array_equal(np.flatnonzero(q), np.flatnonzero(expected))
+    np.testing.assert_allclose(q, expected, rtol=4e-7, atol=2e-8)
+    assert not np.allclose(q[:len(IDS)], expected[IDS])  # a local-id scatter would fail
+    chain.release(plan)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_million_proposals_from_the_shipped_table_keep_the_native_target_law(dtype, builtin_proposal_logits):
+    from hashlib import sha256
+    from compact_proposal_law import NATIVE, assess, reference, runtime
+    from mtplx.sampling import acceptance_probability, residual_distribution
+
+    ids, target, draft = builtin_proposal_logits
+    rt = runtime(target, draft, ids, dtype=dtype)
+    plan, reason = chain.claim(rt, NATIVE)
+    assert plan is not None, reason
+    try:
+        logits = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+        local, values, probs = chain.device_support(plan, logits)
+        q_sparse = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs))
+    finally:
+        chain.release(plan)
+    p = reference(target, np.arange(len(target)))
+    expected_q = reference(draft, ids)
+    assert q_sparse is not None and q_sparse.vocab_size == len(target)
+    np.testing.assert_array_equal(q_sparse.token_ids, np.flatnonzero(expected_q))
+    np.testing.assert_allclose(q_sparse.to_dense(), expected_q, rtol=4e-7, atol=2e-8)
+    assert 0.2 < p[ids].sum() < 0.8
+    p_sparse = SparseDistribution(np.flatnonzero(p), p[p > 0], len(p))
+    rng = np.random.default_rng(78)
+    picks = rng.choice(len(q_sparse.token_ids), size=1_000_000, p=q_sparse.probs)
+    tokens = q_sparse.token_ids[picks]
+    ratio = np.array([acceptance_probability(p_sparse, q_sparse, int(i)) for i in q_sparse.token_ids])
+    dropped = rng.random(len(tokens)) >= ratio[picks]
+    residual = residual_distribution(p_sparse, q_sparse)
+    tokens[dropped] = rng.choice(residual.token_ids, size=int(dropped.sum()), p=residual.probs)
+    row = assess(np.bincount(tokens, minlength=len(p)), p, len(tokens), int((~dropped).sum()),
+                 int(dropped.sum()), 0, 78)
+    counts = row.pop("counts")
+    row.update(dtype=str(dtype), ranked_ids=len(ids), target_ids=len(p),
+               table_sha256=sha256(ids.astype("<i4").tobytes()).hexdigest(),
+               emitted_outside_table=int((~np.isin(tokens, ids)).sum()),
+               counts={int(i): counts[i] for i in p_sparse.token_ids})
+    print("BUILTIN_COMPACT_LAW " + json.dumps(row))
+
+
+def test_target_only_mass_and_equal_compact_logits_at_a_nucleus_boundary():
+    from compact_proposal_law import IDS, NATIVE, reference, runtime
+
+    scores = np.full(96, -np.inf, np.float32)
+    scores[IDS[:16]] = 1
+    rt = runtime(np.zeros(96), scores)
+    plan, why = chain.claim(rt, NATIVE)
+    assert plan is not None, why
+    row = rt.model._mtplx_draft_lm_head(mx.array([[3]]))
+    local, values, probs = chain.device_support(plan, row)
+    law = chain.host_distribution(plan, np.asarray(local), np.asarray(values), np.asarray(probs))
+    np.testing.assert_array_equal(law.to_dense(), reference(scores, IDS))
+    chain.release(plan)
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["serial", "queued"])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("use_builtin", [False, True], ids=["small-table", "shipped-table"])
+def test_compact_two_token_continuations_follow_the_native_target(
+    monkeypatch, queued, dtype, use_builtin, builtin_proposal_logits
+):
+    from compact_proposal_law import NATIVE, IDS, check_draws, continuation, logits, reference, runtime
+
+    monkeypatch.setenv("MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN", str(int(queued)))
+    ids, target, draft = builtin_proposal_logits if use_builtin else (IDS, *logits())
+    rt = runtime(target, draft, ids, dtype=dtype)
+    input_logits = np.asarray(mx.array(target, dtype=dtype).astype(mx.float32))
+    expected = reference(input_logits, np.arange(len(target)), NATIVE)
+    assert 0.05 < expected[ids].sum() < 0.95
+    # Quick deterministic integration gate in the suite; release qualification
+    # runs the same entry point and laws with 100,000 independent seeds per reader.
+    draws = 100_000 if os.environ.get("MTPLX_RUN_COMPACT_LAW") == "1" else 512
+    row = check_draws(lambda seed: continuation(rt, seed), expected, draws, queued=queued)
+    if use_builtin:
+        counts = row.pop("counts")
+        row["counts"] = {int(i): counts[i] for i in np.flatnonzero(expected)}
+    print("COMPACT_LAW " + json.dumps({"dtype": str(dtype), "table_rows": len(ids), **row}))
+
+
+def test_numpy_candidate_probabilities_reconstruct_the_exact_full_id_nucleus():
+    from compact_proposal_law import IDS, NATIVE, reference, runtime
+
+    # Multiples of 3/8 give exactly representable scaled scores at T=0.6.
+    # Enumerate the full row independently; pass the host a deliberately
+    # shuffled top-k. This isolates the id remap, tie order and nucleus from
+    # the device's float32 exp rounding, which the device test bounds.
+    draft = (np.random.default_rng(98).permutation(96) - 95) * 0.375
+    rt = runtime(np.zeros(96), draft)
+    plan, reason = chain.claim(rt, NATIVE)
+    assert plan is not None, reason
+    scaled = draft[IDS] / NATIVE.temperature
+    raw = np.exp(scaled - scaled.max())
+    raw /= raw.sum()
+    ordered = np.argsort(-scaled, kind="stable")[:NATIVE.top_k]
+    local = np.random.default_rng(49).permutation(ordered)
+    actual = chain.host_distribution(plan, local, scaled[local], raw[local]).to_dense()
+    expected = reference(draft, IDS, NATIVE)
+    assert 1 < np.count_nonzero(expected) < NATIVE.top_k
+    np.testing.assert_array_equal(actual, expected)
+    chain.release(plan)

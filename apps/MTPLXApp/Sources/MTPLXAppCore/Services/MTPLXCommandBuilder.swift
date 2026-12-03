@@ -308,6 +308,12 @@ public struct MTPLXCommandBuilder: Sendable {
         if let contextWindow = resolved.contextWindow, contextWindow > 0 {
             arguments.append(contentsOf: ["--context-window", String(contextWindow)])
         }
+        // The speed and quality dial. Quality (the model's full output) is
+        // the daemon's own default, so only another position rides on argv.
+        let precision = MTPLXPrecision.normalized(configuration.precision)
+        if precision != .quality {
+            arguments.append(contentsOf: ["--precision", precision.rawValue])
+        }
         // Issue #448: the stall watchdog deadline is a setting, not a shell
         // export the GUI-launched daemon can never see. Only a changed value
         // rides on argv so the daemon's own default stays authoritative.
@@ -419,6 +425,15 @@ public struct MTPLXCommandBuilder: Sendable {
         environment.merge(resolved.ramSessionCacheEnvironment) { _, new in new }
         environment = Self.appSubprocessEnvironment(environment: environment)
         environment["MTPLX_APP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        // Older engines consume the ordinary preset argv. Current engines can
+        // resolve defaults for the loaded model while honoring Settings pins.
+        environment["MTPLX_APP_PRESET_FLAGS"] = nil
+        if target != .benchmark && SchedulingOverridePreset(configuration.schedulingPreset) == .targetDefault {
+            var flags = ["scheduler-mode", "batching-preset"]
+            if configuration.adaptiveDepth == nil { flags.append("adaptive-policy") }
+            if configuration.batchWaitMs == nil { flags.append("batch-wait-ms") }
+            environment["MTPLX_APP_PRESET_FLAGS"] = flags.joined(separator: ",")
+        }
         environment["MTPLX_MANAGED_CLIENT_CONTROLS"] = configuration.controlClientSettings ? "app" : "client"
         if resolved.pagedKVQuantization != "off" {
             environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"] = resolved.pagedKVQuantization

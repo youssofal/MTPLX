@@ -29,8 +29,10 @@
    "name": "Hermes"
   },
   {
-   "app_name": null,
-   "app_surfaces": [],
+   "app_name": "Claude",
+   "app_surfaces": [
+    "mtplx-app"
+   ],
    "config_key": "claude_code_opens_in",
    "default": "terminal",
    "id": "claude-code",
@@ -980,17 +982,13 @@
    "client": "claude-code",
    "opening": {
     "client": "claude-code",
-    "note": "Claude Code has no app to open; opening Terminal",
-    "surface": "terminal",
-    "terminal": {
-     "bundle_id": "com.apple.Terminal",
-     "name": "Terminal",
-     "path": "/System/Applications/Utilities/Terminal.app"
-    }
+    "note": null,
+    "surface": "mtplx-app",
+    "terminal": null
    },
    "terminal_for": {
     "client": "claude-code",
-    "note": "Claude Code has no app to open; opening Terminal",
+    "note": null,
     "surface": "terminal",
     "terminal": {
      "bundle_id": "com.apple.Terminal",

@@ -3119,7 +3119,8 @@ def _read_paged_offsets(members: list[Any]) -> list[int] | None:
     return offsets
 
 
-def _admit_paged_growth(transient_bytes: int, *, detail: str) -> None:
+def admit_kv_growth(transient_bytes: int, *, detail: str, layout: str = "paged",
+                    error_type: type[Exception] = PagedKVGrowthRefused) -> None:
     """Refuse a growth whose transient would push the desktop under its floor.
 
     The same line the prefill admission holds (``system_memory``): what the
@@ -3157,8 +3158,8 @@ def _admit_paged_growth(transient_bytes: int, *, detail: str) -> None:
         return
     _shed_floor, abort_floor = admission_floors(reading, int(transient_bytes))
     gib = float(1024**3)
-    raise PagedKVGrowthRefused(
-        f"insufficient memory to grow the paged KV cache: {detail} needs "
+    raise error_type(
+        f"insufficient memory to grow the {layout} KV cache: {detail} needs "
         f"{transient_bytes / gib:.2f} GiB while this Mac has "
         f"{reading.available_bytes / gib:.2f} GiB available and keeps "
         f"{abort_floor / gib:.2f} GiB free for the desktop; refusing before "
@@ -3234,7 +3235,7 @@ def reserve_paged_window(entries: Any, window_tokens: int) -> int:
         f"growing {len(plans)} caches from {first_rows} to {first_new_rows} rows "
         f"for a {window}-row window at offset {offsets[0]}"
     )
-    _admit_paged_growth(grown_bytes + tail_bytes, detail=detail)
+    admit_kv_growth(grown_bytes + tail_bytes, detail=detail)
     for entry, _rows, grown_blocks in plans:
         entry._grow_to_blocks(grown_blocks)
     print(

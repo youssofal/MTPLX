@@ -65,8 +65,9 @@ public struct ForgeLocalIndex {
                 directoryEnumerator.skipDescendants() // don't recurse into the model
 
                 let metadata = MTPLXRuntimeMetadata.read(at: runtimeJSON.path)
-                let isForgedLocal = metadata?.forgeProvenance?.forgedLocally == true
                 let canonicalURL = ModelLibrary.canonicalURL(for: url.path, fileManager: fileManager)
+                let isForgedLocal = metadata?.forgeProvenance?.forgedLocally == true
+                    && !Self.isCatalogPack(metadata, folder: canonicalURL)
                 let matchedOption = registered.first {
                     $0.localCandidates.contains {
                         ModelLibrary.canonicalURL(for: $0, fileManager: fileManager).path
@@ -111,6 +112,22 @@ public struct ForgeLocalIndex {
         }
 
         return entries.sorted { ($0.forgedAt ?? .distantPast) > ($1.forgedAt ?? .distantPast) }
+    }
+
+    /// A pack of MTPLX's catalog: its public model id names a catalog entry
+    /// or, with no id, its folder is one (the engine identifies a pack the
+    /// same way: an id claim first, else the name). Catalog packs are built
+    /// with Forge too and keep its `forged_locally` stamp after a download,
+    /// so without this every user's downloaded Flash-Next listed as forged
+    /// on their Mac, with a Publish button. A user's own build is no catalog
+    /// entry, though Forge stamps a public id on it (its sanitized name,
+    /// `forge_local_public_model_id`); one they registered (`customModels`)
+    /// is listed whatever it is.
+    static func isCatalogPack(_ metadata: MTPLXRuntimeMetadata?, folder: URL) -> Bool {
+        if let id = metadata?.publicModelID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return MTPLXModelOption.option(matching: id) != nil
+        }
+        return MTPLXModelOption.option(matching: folder.path) != nil
     }
 
     private static func canonicalRoots(

@@ -148,9 +148,9 @@ def _recorded_rounds(monkeypatch) -> list[dict]:
     rounds: list[dict] = []
     real = graphbank.CompiledVerifyBank._forward_installed_fixed_m4
 
-    def recording(self, input_ids, host_input_ids, completion_tokens, committed_count, cache):
+    def recording(self, input_ids, host_input_ids, completion_tokens, committed_count, cache, **kwargs):
         logits, hidden, extra = real(
-            self, input_ids, host_input_ids, completion_tokens, committed_count, cache
+            self, input_ids, host_input_ids, completion_tokens, committed_count, cache, **kwargs
         )
         dispatch = self._fixed_m4_dispatch
         record: dict[str, object] = {

@@ -2860,8 +2860,16 @@ class EngineSessionManager:
         reason: str = "idle_session_release",
         write_out_before_release: bool = False,
         write_out_max_s: float | None = None,
+        durable_only: bool = False,
+        max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Give back the memory of conversations that are not generating.
+
+        ``durable_only``: only conversations the cold tier holds whole leave
+        RAM (``SessionBank.release_sessions``), and a conversation whose
+        postcommit is still pending is skipped, not aborted: the state it is
+        about to bank is on no disk. ``max_session_bytes`` skips a
+        conversation holding more than that in RAM.
 
         The bank holds the arrays (snapshots, live caches, leases); this
         manager knows which sessions are generating. A coding agent's
@@ -2898,6 +2906,9 @@ class EngineSessionManager:
             if not session.begin_release_hold():
                 return None
             try:
+                if durable_only and session.has_pending_postcommit():
+                    session.end_release_hold()
+                    return None
                 if session.has_pending_postcommit():
                     outcome = session.abort_pending_postcommit(reason)
                     if outcome.get("aborted"):
@@ -2917,6 +2928,8 @@ class EngineSessionManager:
                 reason=reason,
                 write_out_before_release=write_out_before_release,
                 write_out_max_s=write_out_max_s,
+                durable_only=durable_only,
+                max_session_bytes=max_session_bytes,
             )
         except QueuedPersistenceCancelError as exc:
             # The release happened; a queued job it could not cancel still

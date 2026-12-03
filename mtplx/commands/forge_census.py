@@ -5,7 +5,7 @@ small files only (``config.json``, the weight index, the JSON header of each
 shard, the generation config, the chat template) and answers, in seconds:
 
 * which family the config's contents make it, and under which name;
-* its geometry, size by size;
+* its geometry, the candidate shape it matches, and which sizes differ;
 * every config key no model class reads and every value no code implements;
 * every tensor outside the prefixes we map;
 * a dry load: the model class is built from the config, the upstream tensor
@@ -13,6 +13,8 @@ shard, the generation config, the chat template) and answers, in seconds:
   evaluates, and the result is compared with the class's parameters, name
   for name and shape for shape.  The same for the draft head and for the
   vision tower (Law 1: every tower key, against upstream);
+* the lane plan: which fenced fast paths these sizes get, and which they do
+  not, with what a pack runs instead;
 * whether the sampler in ``generation_config.json`` is the family's law, and
   whether the chat template is the one our parser was written against.
 
@@ -30,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from mtplx.backends import signature
+from mtplx.backends import candidate_shapes, fences, signature
 from mtplx.backends.geometry import Geometry
 
 TRUNK_PREFIXES = ("model.language_model.", "language_model.")
@@ -184,6 +186,9 @@ class Census:
     named: bool = False
     blocks: tuple[str, ...] = ()
     geometry: Geometry | None = None
+    candidate: str | None = None
+    differences: tuple[str, ...] = ()
+    plan: fences.LanePlan | None = None
     tensors: dict[str, int] = field(default_factory=dict)
     vision: dict[str, Any] = field(default_factory=dict)
     draft_head: dict[str, Any] = field(default_factory=dict)
@@ -208,6 +213,9 @@ class Census:
             out.append(f"  blocks: {', '.join(self.blocks)}")
         if self.geometry is not None:
             out.append(f"  geometry: {self.geometry.describe()}")
+        if self.candidate is not None:
+            sizes = "; ".join(self.differences) if self.differences else "same sizes"
+            out.append(f"  candidate shape: {self.candidate} ({sizes})")
         if self.tensors:
             out.append("  tensors: " + ", ".join(f"{count} {group}" for group, count in self.tensors.items()))
         if self.vision:
@@ -218,6 +226,14 @@ class Census:
             out.append(f"  sampler: {self.sampler.get('summary')}")
         if self.template:
             out.append(f"  chat template: {self.template.get('summary')}")
+        if self.plan is not None:
+            declined = self.plan.declined
+            out.append(
+                "  fast paths: every fenced path serves these sizes"
+                if not declined
+                else f"  fast paths: {len(declined)} do not serve these sizes"
+            )
+            out += [f"    {verdict.fence.name}: {verdict.why_not}" for verdict in declined]
         out += [f"  note: {note}" for note in self.notes]
         if self.go:
             out.append("  GO: nothing is dropped or guessed")
@@ -238,6 +254,9 @@ class Census:
             "blocks": list(self.blocks),
             "geometry": self.geometry.describe() if self.geometry else None,
             "sizes": self.geometry.sizes() if self.geometry else None,
+            "candidate": self.candidate,
+            "differences": list(self.differences),
+            "lane_plan": self.plan.report() if self.plan else None,
             "tensors": dict(self.tensors),
             "vision": dict(self.vision),
             "draft_head": dict(self.draft_head),
@@ -289,13 +308,13 @@ def _read_config(census: Census, config: Mapping[str, Any]) -> None:
             census.geometry = Geometry.from_config(config)
         except KeyError as missing:
             census.stops.append(f"text config: {missing.args[0]} is not stated, and no size can be guessed for it")
-        if not found.named and found.family == signature.QWEN4:
-            # The loader picks this trunk's class by its model_type, and a
-            # pack of it keeps the publisher's name (signature.under_own_name).
-            census.stops.append(
-                f"model_type {census.model_type!r} is new and its contents are a hyper-connection trunk: "
-                "this build loads that trunk under its own model_type only, so a pack of this checkpoint would not load"
-            )
+        else:
+            shape, differences = candidate_shapes.nearest(config)
+            census.candidate, census.differences = (shape.name if shape else None), differences
+            if shape is None and not found.named:
+                # A family under its own name is tested by the packs it ships.
+                census.stops.append(f"no tested shape has this combination of blocks: {differences[0]}")
+            census.plan = fences.plan(config)
     unknown = sorted(
         key
         for key in config

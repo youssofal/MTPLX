@@ -154,8 +154,48 @@ _SOURCE = r"""
 """
 
 
+#: Launch cut ``qsa_pooled_inplace``: the row of a block that is known at
+#: trace time to complete (every block a window of ``ratio`` rows or more
+#: fills).  The select always takes the new row there, so this form does not
+#: read the bank at all: no old row, and the capacity comes as a scalar.  The
+#: bank then has one reader in the step, its own ``slice_update``, and MLX
+#: writes the row into it in place instead of copying the whole bank first
+#: (it does not write into a buffer an earlier launch of the same command
+#: buffer read).  Each edit must apply exactly once.
+_ALWAYS_EDITS = (
+    (
+        "const int blk = min(block_index, int(pooled_shape[1]) - 1);",
+        "const int blk = min(block_index, capacity[0] - 1);",
+    ),
+    ("    const bool completed = nb_total[0] > block_index;\n", ""),
+    (
+        "row[d] = completed ? value : pooled[(size_t)blk * D + d];",
+        "row[d] = value;",
+    ),
+)
+
+
+def _always_source() -> str:
+    source = _SOURCE
+    for before, after in _ALWAYS_EDITS:
+        if source.count(before) != 1:
+            raise RuntimeError("qsa pooled row: an in-place edit no longer applies once")
+        source = source.replace(before, after)
+    return source
+
+
 @lru_cache(maxsize=None)
-def _kernel(dtype_name: str, head_dim: int, half: int, ratio: int, eps: float, amp: bool, sum_spelling: int, rotation: int):
+def _kernel(
+    dtype_name: str,
+    head_dim: int,
+    half: int,
+    ratio: int,
+    eps: float,
+    amp: bool,
+    sum_spelling: int,
+    rotation: int,
+    always: bool = False,
+):
     header = (
         f"#define D {int(head_dim)}u\n"
         f"#define HALF {int(half)}u\n"
@@ -166,18 +206,21 @@ def _kernel(dtype_name: str, head_dim: int, half: int, ratio: int, eps: float, a
         f"#define POOL_SUM {int(sum_spelling)}\n"
         f"#define POOL_ROTATION {int(rotation)}\n"
     )
-    inputs = ["raw", "pooled", "block", "nb_total", "delta", "gamma", "inv_freq"]
+    if always:
+        inputs = ["raw", "capacity", "block", "delta", "gamma", "inv_freq"]
+    else:
+        inputs = ["raw", "pooled", "block", "nb_total", "delta", "gamma", "inv_freq"]
     if amp:
         inputs.append("amp")
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_pooled_row_{dtype_name}_d{head_dim}_h{half}_r{ratio}"
-            f"_s{sum_spelling}_o{rotation}{'_amp' if amp else ''}"
+            f"_s{sum_spelling}_o{rotation}{'_amp' if amp else ''}{'_w' if always else ''}"
         ),
         input_names=inputs,
         output_names=["row"],
         header=header,
-        source=_SOURCE,
+        source=_always_source() if always else _SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -202,10 +245,16 @@ def pooled_row(
     eps: float,
     amplitude: float = 1.0,
     spelling: Optional[tuple[int, int]] = None,
+    always: bool = False,
 ) -> mx.array:
     """The ``[1, 1, head_dim]`` row the stock update writes at ``min(block,
     capacity - 1)``: the pooled, normed, rotated block when ``nb_total >
-    block``, else the bank's own row there."""
+    block``, else the bank's own row there.
+
+    ``always`` is for a block the caller knows completes (``nb_total > block``
+    for every offset): the same row, computed without reading ``pooled``, whose
+    shape and dtype are all that is used of it.
+    """
 
     if spelling is None:
         spelling = _STATE["spelling"] or (0, 0)
@@ -214,17 +263,28 @@ def pooled_row(
     amp = float(amplitude) != 1.0
     kernel = _kernel(
         str(pooled.dtype).split(".")[-1], head_dim, half, int(ratio),
-        float(eps), amp, int(spelling[0]), int(spelling[1]),
+        float(eps), amp, int(spelling[0]), int(spelling[1]), bool(always),
     )
-    inputs = [
-        raw_keys,
-        pooled,
-        _scalar_int32(block),
-        _scalar_int32(nb_total),
-        _scalar_int32(0 if delta is None else delta),
-        gamma,
-        inv_freq.astype(mx.float32) if inv_freq.dtype != mx.float32 else inv_freq,
-    ]
+    frequencies = inv_freq.astype(mx.float32) if inv_freq.dtype != mx.float32 else inv_freq
+    if always:
+        inputs = [
+            raw_keys,
+            _scalar_int32(int(pooled.shape[1])),
+            _scalar_int32(block),
+            _scalar_int32(0 if delta is None else delta),
+            gamma,
+            frequencies,
+        ]
+    else:
+        inputs = [
+            raw_keys,
+            pooled,
+            _scalar_int32(block),
+            _scalar_int32(nb_total),
+            _scalar_int32(0 if delta is None else delta),
+            gamma,
+            frequencies,
+        ]
     if amp:
         inputs.append(float32_operand(float(amplitude)))
     (row,) = kernel(
@@ -513,3 +573,42 @@ __all__ = [
     "serves",
     "switched_on",
 ]
+
+
+
+def _inplace_probe() -> Optional[str]:
+    """The always-completing row against the selecting one where the block completes."""
+
+    from mtplx.kernels import launch_cuts
+
+    head_dim, half, ratio = HEAD_DIM, 32, 4
+    inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, 2 * half, 2, dtype=mx.float32) / (2 * half)))
+    for dtype in (mx.bfloat16, mx.float16):
+        for capacity_blocks in (7, 23, 2048):
+            keys = mx.random.split(mx.random.key(611 + capacity_blocks), 3)
+            raw = (mx.random.normal((1, capacity_blocks * ratio, head_dim), key=keys[0]) * 2.0).astype(dtype)
+            bank = mx.random.normal((1, capacity_blocks, head_dim), key=keys[1]).astype(dtype)
+            gamma = (1.0 + 0.1 * mx.random.normal((head_dim,), key=keys[2])).astype(dtype)
+            for spelling in ((0, 0), (0, 1), (0, 2), (1, 0)):
+                for block, delta in ((0, 0), (3, 0), (capacity_blocks - 1, 0), (5, -12), (capacity_blocks + 2, 7)):
+                    common = dict(ratio=ratio, eps=1e-6, amplitude=1.0, spelling=spelling)
+                    want = pooled_row(raw, bank, block, block + 1, delta, gamma, inv_freq, **common)
+                    got = pooled_row(raw, bank, block, block + 1, delta, gamma, inv_freq, always=True, **common)
+                    mx.eval(want, got)
+                    if not launch_cuts.bits_equal(want, got):
+                        return f"row differs at block {block}, delta {delta}, {capacity_blocks} blocks, spelling {spelling}, {dtype}"
+    return None
+
+
+def _register_cuts() -> None:
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.register(
+        "qsa_pooled_inplace",
+        "A",
+        "pooled-key row of a completing block written into the bank in place (the whole bank was copied per layer per forward)",
+        _inplace_probe,
+    )
+
+
+_register_cuts()

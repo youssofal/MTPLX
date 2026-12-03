@@ -1,10 +1,36 @@
+# Portions of this file are adapted from MLX.
+# Copyright (c) 2024 Apple Inc.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
 """Exact fixed-M4 paired routed gate/up producer for Qwen4 Flash-Next.
 
-The kernel specializes MLX 0.32.2's affine q4/group-32
-``gather_qmv_fast`` arithmetic for the installed physical-M4 pack.  Each
-threadgroup pairs fused-pack rows ``j`` and ``640 + j`` so the hidden-input
-tile is loaded once, then applies the stock BF16 sigmoid/SILU/product
-boundaries and emits only the existing routed activation tensor.
+The kernel specializes MLX 0.32.2's affine q4 ``gather_qmv_fast``
+arithmetic for the installed physical-M4 pack, at the routed experts' group
+size: 32 (Optimized Speed) or 64 (Bare Speed).  ``qmv_fast_impl`` takes the
+group size only in where a lane reads its scale (``lane / (group / 16)``)
+and how far the scale pointer steps per 512-value block, so the 64 kernel is
+the 32 one with that constant changed; the 32 source is the shipped one, byte
+for byte.  Each threadgroup pairs fused-pack rows ``j`` and ``640 + j`` so the
+hidden-input tile is loaded once, then applies the stock BF16
+sigmoid/SILU/product boundaries and emits only the existing routed
+activation tensor.
 """
 
 from __future__ import annotations
@@ -23,9 +49,11 @@ INTERMEDIATE = 640
 THREADS = 64
 OUTPUTS_PER_SIMD = 4
 OUTPUTS_PER_THREADGROUP = 8
+#: Group sizes of the routed experts' 4-bit packs this kernel is written for.
+GROUP_SIZES = (32, 64)
 
-#: Compiled kernel per stream dtype; BF16 keeps the original name.
-_KERNELS: dict[Any, Any] = {}
+#: Compiled kernel per (group_size, stream dtype); BF16 group-32 keeps the original name.
+_KERNELS: dict[tuple[int, Any], Any] = {}
 
 
 _HEADER = f"""
@@ -169,10 +197,28 @@ _SOURCE = """
 """
 
 
-def source() -> str:
+_GROUP_LINE = "    constant constexpr uint GROUP_SIZE = 32;\n"
+
+
+def header(group_size: int = 32) -> str:
+    """The kernel header at the routed packs' group size (32 is the shipped text)."""
+
+    if int(group_size) not in GROUP_SIZES:
+        raise ValueError(f"routed gate/up kernel: group size {group_size} is not one of {GROUP_SIZES}")
+    if _HEADER.count(_GROUP_LINE) != 1:
+        raise RuntimeError("routed gate/up kernel: the header's group-size line changed")
+    return _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+
+
+def kernel_name(group_size: int = 32) -> str:
+    base = "mtplx_qwen4_m4_paired_routed_glu"
+    return base if int(group_size) == 32 else f"{base}_g{int(group_size)}"
+
+
+def source(group_size: int = 32) -> str:
     """Return the exact paired q4 QMV and BF16 GLU source."""
 
-    return _HEADER + _SOURCE
+    return header(group_size) + _SOURCE
 
 
 def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
@@ -184,16 +230,18 @@ def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     )
 
 
-def bind() -> Callable[..., mx.array]:
+def bind(group_size: int = 32) -> Callable[..., mx.array]:
     """Bind the construction-validated paired routed-GU producer."""
 
+    group_size = int(group_size)
     grid, threadgroup = launch_geometry()
 
     def _kernel(dtype):
-        kernel = _KERNELS.get(dtype)
+        key = (group_size, dtype)
+        kernel = _KERNELS.get(key)
         if kernel is None:
             kernel = mx.fast.metal_kernel(
-                name="mtplx_qwen4_m4_paired_routed_glu" + kernel_suffix(dtype),
+                name=kernel_name(group_size) + kernel_suffix(dtype),
                 input_names=[
                     "value",
                     "weights",
@@ -202,11 +250,11 @@ def bind() -> Callable[..., mx.array]:
                     "expert_ids",
                 ],
                 output_names=["routed_h"],
-                header=specialize(_HEADER, dtype),
+                header=specialize(header(group_size), dtype),
                 source=specialize(_SOURCE, dtype),
                 ensure_row_contiguous=True,
             )
-            _KERNELS[dtype] = kernel
+            _KERNELS[key] = kernel
         return kernel
 
     def routed_glu(value, weights, scales, biases, expert_ids):
@@ -222,4 +270,4 @@ def bind() -> Callable[..., mx.array]:
     return routed_glu
 
 
-__all__ = ["bind", "launch_geometry", "source"]
+__all__ = ["GROUP_SIZES", "bind", "header", "kernel_name", "launch_geometry", "source"]

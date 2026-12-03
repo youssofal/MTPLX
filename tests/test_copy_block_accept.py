@@ -28,6 +28,7 @@ import pytest
 import mtplx.generation as generation
 from mtplx.fast_sampling import (
     _block_read_chunk_rows,
+    prove_selected_read,
     sparse_distribution_from_mlx_logits,
     sparse_distribution_rows_from_mlx_logits,
     sparse_distributions_from_mlx_logits,
@@ -66,6 +67,16 @@ def metal():
     assert mx.default_device() == mx.gpu
     yield
     mx.set_default_device(previous)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _sampler_installed():
+    """What a model install does for the sampler: the selection kernels' probe
+    runs once, before any read. These tests read with no model installed, so
+    without this the first read of the process carries that probe, and the
+    read counts below would depend on which test runs first."""
+
+    prove_selected_read()
 
 
 def _per_row_block_accept(block_logits, block, sampler, rng):

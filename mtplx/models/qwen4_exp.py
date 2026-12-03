@@ -59,13 +59,16 @@ from mtplx.attention_context import vision_rope_state
 from mtplx.demotions import note as _note_demotion
 from mlx_lm.models.qwen3_5 import GatedDeltaNet as _Qwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_next import (
+    Qwen3NextMLP as _DenseMLP,
     Qwen3NextSparseMoeBlock as _Qwen3NextSparseMoeBlock,
 )
 
 from mtplx import moe_sorted_gather, nax_detect
+from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
 from mtplx.compile_state import in_compiled_step_body
 from mtplx.kernels import hc_verify_read
+from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
 from mtplx.attention_math import attention_gate
 from mtplx.float32_operand import float32_operand
 from mtplx.runtime_options import qwen4_opdiet_enabled, qwen4_verify_glue_enabled
@@ -102,6 +105,8 @@ class TextArgs(BaseModelArgs):
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
     decoder_sparse_step: int = 1
+    # Dense MLP width, for a trunk without routed experts (num_experts 0).
+    intermediate_size: Optional[int] = None
 
     # Gated Residual / hyper-connections
     hc_count: int = 4
@@ -139,6 +144,20 @@ class TextArgs(BaseModelArgs):
     mrope_section: Optional[list] = None
     mrope_interleaved: bool = False
 
+    # The draft head as the upstream config declares it: ``mtp`` is its own
+    # sub-config (num_hidden_layers, layer_types), the count is repeated flat.
+    mtp: Optional[Dict[str, Any]] = None
+    mtp_num_hidden_layers: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, params):
+        # The defaults above are Flash-Next's. A config under another name
+        # that leaves a block out (no experts, no indexer) means a model
+        # without that block, not Flash-Next's (mtplx/backends/signature.py).
+        from mtplx.backends import signature
+
+        return super().from_dict(signature.explicit_blocks(params))
+
     def __post_init__(self):
         if self.rope_parameters:
             self.partial_rotary_factor = self.rope_parameters.get(
@@ -167,6 +186,13 @@ class TextArgs(BaseModelArgs):
     @property
     def rotary_dim(self) -> int:
         return int(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def draft_head_layers(self) -> int:
+        """Decoder layers of the MTP head (one unless the config says more)."""
+
+        declared = (self.mtp or {}).get("num_hidden_layers") or self.mtp_num_hidden_layers
+        return max(1, int(declared or 1))
 
     @property
     def eos_id(self) -> int:
@@ -771,6 +797,25 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         super().__init__(args)
         if getattr(args, "output_gate_type", "sigmoid") == "sigmoid":
             self.norm = SigmoidRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
+        # The fused kernels have this layer's sizes compiled in. Each is asked
+        # once, here, for the sizes it depends on; a layer of other sizes is
+        # counted under the fence's name and keeps its staged chain.
+        self._conv_kernels_fit = _fences.RECURRENT_KERNELS.admits(
+            conv_width=self.conv_dim,
+            key_width=self.key_dim,
+            conv_kernel=self.conv_kernel_size,
+            key_head_dim=self.head_k_dim,
+        )
+        self._step_kernels_fit = self._conv_kernels_fit and _fences.RECURRENT_KERNELS.admits(
+            key_heads=self.num_k_heads,
+            value_heads=self.num_v_heads,
+            value_head_dim=self.head_v_dim,
+        )
+        self._output_kernel_fits = _fences.RECURRENT_OUTPUT_KERNEL.admits(
+            value_heads=self.num_v_heads,
+            value_head_dim=self.head_v_dim,
+            width=args.hidden_size,
+        )
 
     def __call__(
         self,
@@ -778,13 +823,25 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
-        from mlx_lm.models.gated_delta import gated_delta_update
+        # mlx-lm's recurrence, served at prefill width by the 32-column
+        # kernel where it applies (mtplx.kernels.gdn_recurrence_wide, class C
+        # against the stock kernel: float32 sums in another order).
+        from mtplx.kernels.gdn_recurrence_wide import gated_delta_update
 
         B, S, _ = inputs.shape
 
         fused_in = getattr(self, "in_proj_fused", None)
         if fused_in is not None:
             qkv, z, b, a = fused_in(inputs)
+            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+                # Launch cut gdn_rows (class A, proved on this layer's own
+                # weights at install): the conv, both gates, the recurrence,
+                # the norm and the output gate of these rows in one launch.
+                from mtplx.kernels import gdn_rows_fused
+
+                served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
+                if served is not None:
+                    return served
             z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         else:
             qkv = _linear(self.in_proj_qkv, inputs)
@@ -846,13 +903,25 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             v = v_f.reshape(B, S, self.num_v_heads, self.head_v_dim)
             state = cache[1] if cache else None
         elif self._fused_conv_norm_rows_applies(B, S, mask, cache):
-            from mtplx.kernels.gdn_conv_norm import fused_gdn_conv_norm_rows
+            from mtplx.kernels import gdn_conv_norm, launch_cuts
 
-            q_f, k_f, v_f, new_state = fused_gdn_conv_norm_rows(
-                qkv.reshape(S, -1),
-                conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
-                self.conv1d.weight,
-            )
+            if launch_cuts.serves("gdn_qkv_view"):
+                # The rows as the fused projection wrote them (a column slice,
+                # not contiguous at more than one row): read in place, no
+                # flattening copy.  Same kernel arithmetic, same bits.
+                launch_cuts.engaged("gdn_qkv_view")
+                q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows(
+                    qkv.squeeze(0),
+                    conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
+                    self.conv1d.weight,
+                    in_place=True,
+                )
+            else:
+                q_f, k_f, v_f, new_state = gdn_conv_norm.fused_gdn_conv_norm_rows(
+                    qkv.reshape(S, -1),
+                    conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
+                    self.conv1d.weight,
+                )
             cache[0] = new_state.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
             q = q_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
             k = k_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
@@ -1003,9 +1072,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
+        if not self._conv_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1029,11 +1096,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache is not None and getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048 or self.conv_kernel_size != 4:
-            return False
-        if self.head_k_dim != 128 or self.head_v_dim != 128:
-            return False
-        if self.num_k_heads != 16 or self.num_v_heads != 48:
+        if not self._step_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1054,9 +1117,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
+        if not self._conv_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1082,11 +1143,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache[1] is None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
-            return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128 or self.num_k_heads != 16:
+        if not self._step_kernels_fit:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
@@ -1103,7 +1160,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         # output path is invisible to replay.
         if B * S != 1 or not _fused_gdn_out_enabled():
             return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128:
+        if not self._output_kernel_fits:
             return False
         if not isinstance(self.norm, SigmoidRMSNormGated):
             return False
@@ -1140,6 +1197,12 @@ class GatedResidual(nn.Module):
         self.input_mix_weight_up = nn.Linear(args.hc_lowrank, hc_hidden, bias=False)
         if use_combine:
             self.block_inject_weight = nn.Linear(hc_hidden, self.hc_count, bias=False)
+        # The one-row read kernels have these three sizes compiled in (the
+        # prefill reads check an owner themselves and are asked every time);
+        # asked once, here: a module of other sizes is counted and keeps its chain.
+        self._stream_kernels_fit = _fences.STREAM_KERNELS.admits(
+            width=args.hidden_size, streams=args.hc_count, stream_rank=args.hc_lowrank
+        )
 
     def _fused_read_applies(self, hyper_input: mx.array) -> bool:
         # The fused kernel hardcodes the family geometry and reads bf16
@@ -1147,10 +1210,10 @@ class GatedResidual(nn.Module):
         # dims, prefill widths) stays on the eager chain.
         if not _fused_hc_enabled():
             return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
+        if not self._stream_kernels_fit:
             return False
         down = self.input_mix_weight_down
-        if hasattr(down, "scales") or down.weight.shape[0] != 320:
+        if hasattr(down, "scales"):
             return False
         if down.weight.dtype != hyper_input.dtype:
             return False
@@ -1165,7 +1228,7 @@ class GatedResidual(nn.Module):
         # widths (rows 2..8) and prefill stay on the eager chain.
         if not _fused_hc_v3_enabled():
             return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
+        if not self._stream_kernels_fit:
             return False
         if "block_inject_weight" not in self:
             return False
@@ -1188,18 +1251,67 @@ class GatedResidual(nn.Module):
             self._v3_pack = prepare_v3_pack(self)
         return True
 
-    def _verify_rows_read_applies(self, hyper_input: mx.array, pending=None) -> bool:
+    def _v3_pending_read(self, hyper_input: mx.array, pending):
+        """The one-row read with the pending write inside it (launch cut
+        hc_v3_pending, class A), or None when the write runs first."""
+
+        from mtplx.kernels import hyper_connection_v3 as v3
+        from mtplx.kernels import launch_cuts
+
+        block_out, inject = pending
+        dtype = hyper_input.dtype
+        if hyper_input.size != self.hc_count * self.hidden_size or not _fused_hc_v3_enabled():
+            return None
+        if not launch_cuts.requested(v3.PENDING_CUT):
+            return None
+        if block_out.dtype != dtype or inject.dtype != dtype or self.hc_norm.weight.dtype != dtype:
+            # A block output of another element type promotes the stock write.
+            return None
+        if block_out.size != self.hidden_size or inject.size != self.hc_count:
+            return None
+        if not self._v3_read_applies(hyper_input) or not launch_cuts.serves(v3.PENDING_CUT):
+            return None
+        mixed, inject_out, written = v3.fused_hyper_read_v3_pending(
+            hyper_input.reshape(-1),
+            self.hc_norm.weight,
+            self._v3_pack,
+            block_out.reshape(-1),
+            inject.reshape(-1),
+        )
+        launch_cuts.engaged(v3.PENDING_CUT)
+        lead = hyper_input.shape[:-1]
+        return (
+            mixed.reshape(*lead, self.hidden_size),
+            written.reshape(hyper_input.shape),
+            inject_out.reshape(*lead, self.hc_count),
+        )
+
+    def _verify_rows_read_context(self, hyper_input: mx.array, pending=None):
         # The verify-width read (mtplx.kernels.hc_verify_read) reproduces the
-        # compiled stock chain bit for bit, so it engages only inside a
-        # compiled step body (whose fused lowering that is), at the widths
-        # its install probe proved on this GPU.
-        if not in_compiled_step_body():
-            return False
+        # stock chain bit for bit in the contexts its probes proved on this
+        # GPU, each at its own widths: a compiled step body (the fused
+        # lowering), the eager verify forward, and the eager one-row decode
+        # forward (whose inject gate is the standalone sigmoid).  Returns the
+        # context that serves this call, or None.
+        context = hc_verify_read.call_context()
+        if context is None:
+            return None
         rows = 1
         for s in hyper_input.shape[:-1]:
             rows *= s
         if not hc_verify_read.MIN_ROWS <= rows <= hc_verify_read.MAX_ROWS:
-            return False
+            return None
+        if rows == 1 and self._stream_kernels_fit and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
+            # The pack's own one-row read keeps one row: it is what ships
+            # there.  (A pack its kernels do not fit has none, and takes this
+            # read at one row where the probes proved it.)
+            return None
+        if context != hc_verify_read.COMPILED and _fused_hc_enabled():
+            # An operator's eager read (1 to 8 rows) keeps its eager calls.
+            return None
+        return context if self._verify_rows_read_applies(hyper_input, pending, context, rows) else None
+
+    def _verify_rows_read_applies(self, hyper_input: mx.array, pending, context: str, rows: int) -> bool:
         if pending is not None:
             # The kernels write the stream in its own dtype. A block output
             # or inject of another dtype promotes the stock write (a float32
@@ -1212,9 +1324,9 @@ class GatedResidual(nn.Module):
                 return False
             if tuple(inject.shape) != lead + (self.hc_count,):
                 return False
-        return hc_verify_read.serves(self, hyper_input.dtype, rows)
+        return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
 
-    def _verify_rows_read(self, hyper_input: mx.array, pending):
+    def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
         lead = hyper_input.shape[:-1]
         rows = 1
         for s in lead:
@@ -1235,8 +1347,9 @@ class GatedResidual(nn.Module):
             hc=self.hc_count,
             eps=self.hc_norm.eps,
             sigmoid=hc_verify_read.installed_sigmoid(),
+            plain_inject=context == hc_verify_read.EAGER_PLAIN,
         )
-        hc_verify_read.note_engaged(rows)
+        hc_verify_read.note_engaged(rows, context)
         mixed = mixed.reshape(*lead, self.hidden_size)
         if not combine:
             return mixed
@@ -1256,9 +1369,27 @@ class GatedResidual(nn.Module):
         comes back as the second output is the written one.
         """
 
-        if self._verify_rows_read_applies(hyper_input, pending):
-            return self._verify_rows_read(hyper_input, pending)
+        context = self._verify_rows_read_context(hyper_input, pending)
+        if context is not None:
+            return self._verify_rows_read(hyper_input, pending, context)
+        if pending is None and "block_inject_weight" not in self:
+            # A mixer at one row (launch cut hc_mixer_row): three launches
+            # where it was bound on its own weights, None everywhere else.
+            mixed = hc_verify_read.mixer_row(self, hyper_input)
+            if mixed is not None:
+                return mixed
+        if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
+            # Prefill chunks: the read with fewer passes over its stream when a
+            # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
+            from mtplx.kernels import prefill_hc_read
+
+            fused = prefill_hc_read.switch_read(self, hyper_input, pending)
+            if fused is not None:
+                return fused
         if pending is not None:
+            served = self._v3_pending_read(hyper_input, pending)
+            if served is not None:
+                return served
             hyper_input = _hyper_residual_write(hyper_input, *pending)
         if self._v3_read_applies(hyper_input):
             from mtplx.kernels.hyper_connection_v3 import fused_hyper_read_v3
@@ -1329,6 +1460,13 @@ def _named_gated_residuals(owner: Any):
 
 
 class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
+    def __init__(self, args):
+        super().__init__(args)
+        # The fused decode and verify kernels below have the trunk's width
+        # compiled in and no check of their own. Asked once, here: a block of
+        # another width is counted and keeps the stock chain.
+        self._expert_kernels_fit = _fences.EXPERT_LANE.admits(width=args.hidden_size)
+
     def __call__(self, x: mx.array) -> mx.array:
         # Fused decode path (MTPLX_FUSED_MOE_DECODE=1 + sanitize-fused gu
         # weights): collapses gate_up -> GLU -> down -> weighted-sum into two
@@ -1340,6 +1478,7 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             x.shape[-2] == 1
             and x.size == x.shape[-1]  # B*S == 1
             and _fused_moe_decode_enabled()
+            and self._expert_kernels_fit
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
             and sw.group_size in (32, 64)
@@ -1383,6 +1522,7 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and 2 <= x.shape[-2] <= 4
             and x.size == x.shape[-2] * x.shape[-1]  # B == 1
             and _fused_moe_verify_enabled()
+            and self._expert_kernels_fit
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
             and sw.group_size in (32, 64)
@@ -1654,14 +1794,20 @@ class _FusedGateUpSwitchGLU(nn.Module):
         (optionally pre-weighted by ``scores`` in the same epilogue).
         """
 
+        from mtplx.kernels import prefill_moe_tiles
+
         if scores is not None:
             tokens, row_map, idx, inv_order, sorted_scores = (
                 moe_sorted_gather.sort_rows_weighted(x, indices, scores)
             )
+            h = None
         else:
             tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
             sorted_scores = None
-        h = moe_sorted_gather.swiglu_rows(
+            # Prefill chunks: either product on per-expert tiles when its switch is
+            # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
+            h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx)
+        h = h if h is not None else moe_sorted_gather.swiglu_rows(
             tokens,
             row_map,
             self.gu_weight,
@@ -1673,7 +1819,9 @@ class _FusedGateUpSwitchGLU(nn.Module):
             mode=self.mode,
             row_weights=sorted_scores,
         )
-        y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
+        y = prefill_moe_tiles.switch_down(self.down_proj, h, idx)
+        if y is None:
+            y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
         return y, inv_order
 
     def sorted_experts(self, x, indices, *, scores: Optional[mx.array] = None):
@@ -1828,6 +1976,18 @@ class _FusedGDNInProj(nn.Module):
         return mx.split(y, self._splits, axis=-1)
 
 
+def _trunk_width(model) -> int:
+    """The hidden size every input projection of ``model``'s trunk reads.
+
+    The sanitize-time fusions below recover a pack's bits and group size
+    from its packed shapes, which takes the input width: Flash-Next's 2,560
+    written here as a number would unpack any other trunk at the wrong bits
+    without an error.
+    """
+
+    return int(model.language_model.args.hidden_size)
+
+
 _LAYER_GDN_RE = re.compile(
     r"^(.*\.layers\.(\d+)\.linear_attn)\.in_proj_qkv\.weight$"
 )
@@ -1867,7 +2027,7 @@ def _fuse_gdn_in_proj_sanitize(model, out: dict) -> dict:
         if any(w.shape[-1] != k_words or s.shape[-1] != n_groups for w, s, _ in parts):
             continue  # mixed packing: stay stock
         gdn = model.layers[idx].linear_attn
-        k_in = 2560  # in_proj input dim = hidden (same contract as gate_up)
+        k_in = _trunk_width(model)  # in_proj input dim = hidden (same contract as gate_up)
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -1954,10 +2114,13 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         ):
             parts = parts[:3]
             fused_subs = fused_subs[:3]
+        # An attention layer without an indexer keeps its three products: the
+        # fused form is proven on layers that have one, and a trunk of
+        # ordinary attention is outside the verify lane that asks for it.
         attn = model.layers[idx].self_attn
         if getattr(attn, "indexer", None) is None:
             continue
-        k_in = 2560  # attention input dim = hidden (same contract as gate_up)
+        k_in = _trunk_width(model)  # attention input dim = hidden (same contract as gate_up)
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -2233,6 +2396,88 @@ def _qsa_dense_band_sdpa_applies(q: mx.array, k: mx.array, mask) -> bool:
     return dense_band_eligible(q, k, mask)
 
 
+def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
+    """Dense prefill attention in query-row slices (mtplx.kernels.prefill_dense_rows).
+
+    The module decides: with ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` unset the
+    slices are on where this Mac has little memory beside the model and off
+    elsewhere, a number is that slice height on any Mac and ``0`` is the
+    single call.  This guard used to return early while the switch was unset,
+    so the automatic rule never ran and the wide-chunk memory bill, which
+    follows the module, charged a slice for a plane that was whole.
+    Prefill forwards only: the slices are evaluated one at a time, which a
+    compiled verify trace must never do.
+    """
+
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    from mtplx.kernels import prefill_dense_rows
+
+    return prefill_dense_rows.applies(q, k, mask)
+
+
+_PREFILL_DENSE_F32_SLICE_ROWS = 512
+
+
+def _prefill_dense_float32_applies(q: mx.array, mask) -> bool:
+    """``MTPLX_QWEN4_PREFILL_DENSE_F32=1``: a measuring instrument.
+
+    The dense prefill lane computes its scores and probabilities in the cache
+    dtype (bf16: 8 bits of mantissa on every score).  With this switch a dense
+    prefill forward computes them in float32 instead, 512 query rows at a
+    time, and rounds only the result.  A run with the sparse lanes held off
+    (``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=0`` and a prompt under the general
+    crossover) is then the exactness yardstick for both lanes: the logits
+    either lane should be compared WITH, where comparing the lanes with each
+    other only says that one of them moved.  Slow and memory-hungry by
+    design; nothing reads it unless the switch is set.
+    """
+
+    if not os.environ.get("MTPLX_QWEN4_PREFILL_DENSE_F32"):
+        return False
+    if current_attention_phase() != "prefill" or in_compiled_step_body():
+        return False
+    return (
+        mask is not None
+        and q.ndim == 4
+        and int(q.shape[2]) >= 32
+        and q.dtype in (mx.bfloat16, mx.float16)
+    )
+
+
+def _prefill_dense_float32(q, k, v, *, scale, mask):
+    """Dense masked attention with float32 arithmetic, in the input dtype."""
+
+    keys = k.astype(mx.float32)
+    values = v.astype(mx.float32)
+    rows = int(q.shape[2])
+    pieces = []
+    for start in range(0, rows, _PREFILL_DENSE_F32_SLICE_ROWS):
+        stop = min(rows, start + _PREFILL_DENSE_F32_SLICE_ROWS)
+        piece = mx.fast.scaled_dot_product_attention(
+            q[:, :, start:stop].astype(mx.float32),
+            keys,
+            values,
+            scale=scale,
+            mask=mask[..., start:stop, :],
+        ).astype(q.dtype)
+        # One slice's score plane alive at a time.
+        mx.eval(piece)
+        pieces.append(piece)
+    return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=2)
+
+
+def _prefill_dense_slice(q, k, v, *, scale, mask):
+    """One slice of a row-sliced dense prefill attention: the call the dense
+    site makes for an unsliced forward, on that slice's rows."""
+
+    if _qsa_dense_band_sdpa_applies(q, k, mask):
+        from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
+
+        return dense_band_sdpa(q, k, v, scale=scale, mask=mask)
+    return _verify_sdpa(q, k, v, scale=scale, mask=mask)
+
+
 def verify_route_max_rows() -> int:
     """The widest forward that takes a verify window's routes in every layer.
 
@@ -2259,6 +2504,127 @@ def verify_route_max_rows() -> int:
     )
 
 
+def _expert_count_harvest(cache) -> None:
+    """MTPLX_QWEN4_EXPERT_COUNT (a measuring switch, off by default): write the
+    round's routing before its captures are dropped (kernels/expert_count.py)."""
+
+    from mtplx.kernels import expert_count
+
+    if expert_count.enabled():
+        expert_count.harvest_cache(cache)
+
+
+#: Set by the dense attention exit while launch cut ``qsa_epilogue`` will take
+#: the SDPA head chunks: ``_verify_sdpa`` then returns them unconcatenated.
+_VERIFY_SDPA_AS_PARTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "qwen4_exp_verify_sdpa_as_parts", default=False
+)
+
+
+def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
+    """``_verify_sdpa`` before its concatenation: the head chunks, in head order.
+
+    One element when the call is not chunked.  The attention epilogue reads
+    the chunks where SDPA wrote them (launch cut ``qsa_epilogue``).
+    """
+
+    n_q_heads = q.shape[1]
+    S = q.shape[2]
+    n_kv_heads = k.shape[1]
+    if _verify_sdpa_head_chunk_enabled():
+        plan = _verify_sdpa_head_chunk_plan(S, n_q_heads, n_kv_heads)
+        if plan is not None:
+            heads_per_chunk, chunks = plan
+            _record_verify_sdpa_head_chunk(S, heads_per_chunk, chunks, n_kv_heads)
+            B, _, _, D = q.shape
+            gqa = n_q_heads // n_kv_heads
+            qg = q.reshape(B, n_kv_heads, gqa, S, D)
+            outs = []
+            for j in range(n_kv_heads):
+                kj = k[:, j : j + 1]
+                vj = v[:, j : j + 1]
+                for hs in range(0, gqa, heads_per_chunk):
+                    he = min(hs + heads_per_chunk, gqa)
+                    outs.append(
+                        mx.fast.scaled_dot_product_attention(
+                            qg[:, j, hs:he], kj, vj, scale=scale, mask=mask
+                        )
+                    )
+            return outs
+    return [mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)]
+
+
+def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
+    """True when launch cut ``qsa_epilogue`` is on for this forward (it reads
+    the SDPA head chunks one by one; otherwise SDPA concatenates them itself,
+    as shipped)."""
+
+    if current_attention_phase() != "decode_verify" or not (
+        gate_heads.dtype == mx.bfloat16 or in_compiled_step_body()
+    ):
+        return False
+    from mtplx.kernels import launch_cuts, qsa_epilogue
+
+    return launch_cuts.serves(qsa_epilogue.CUT)
+
+
+def _attention_epilogue_row_applies(gate_heads: mx.array) -> bool:
+    """True for an eager call outside a verify forward where launch cut
+    ``qsa_epilogue_row`` is on: there the gate is the standalone sigmoid and a
+    separate multiply (``attention_gate``), which the cut's table holds.  A
+    compiled body fuses the two another way and keeps the stock chain."""
+
+    if gate_heads.dtype != mx.bfloat16 and gate_heads.dtype != mx.float16:
+        return False
+    if current_attention_phase() not in ("unknown", "ar_decode"):
+        return False
+    from mtplx.compile_state import compile_trace_active
+    from mtplx.kernels import launch_cuts, qsa_epilogue
+
+    if compile_trace_active() or launch_cuts.call_context() == launch_cuts.COMPILED:
+        return False
+    return launch_cuts.serves(qsa_epilogue.ROW_CUT)
+
+
+def _attention_epilogue(
+    parts: list, gate_heads: mx.array, gate: mx.array, B: int, S: int
+) -> mx.array:
+    """``[B, S, heads * dim]``: the attention output in row layout, gated.
+
+    ``parts`` are SDPA outputs ``[B, heads_i, S, dim]`` in head order,
+    ``gate_heads`` is the gate as the projection wrote it, ``[B, S, heads,
+    dim]``, and ``gate`` its ``[B, S, heads * dim]`` reshape.  On a verify
+    forward the launch cut ``qsa_epilogue`` does the concatenation, the
+    transpose, the gate's reshape and the gate multiply in one launch, bit for
+    bit; everything else runs the chain below, which is the shipped one.
+    """
+
+    if _attention_epilogue_takes_parts(gate_heads):
+        from mtplx.kernels import launch_cuts, qsa_epilogue
+
+        why = qsa_epilogue.serves(parts, gate_heads)
+        if why is None:
+            launch_cuts.engaged(qsa_epilogue.CUT)
+            return qsa_epilogue.gated_output(parts, gate_heads)
+        launch_cuts.declined(qsa_epilogue.CUT, why)
+    elif S == 1 and B == 1 and _attention_epilogue_row_applies(gate_heads):
+        # One row outside a verify forward (a draft step, the eager one-row
+        # decode forward): launch cut qsa_epilogue_row, the same kernel with
+        # the standalone sigmoid's table.
+        from mtplx.kernels import launch_cuts, qsa_epilogue
+
+        why = qsa_epilogue.serves_row(parts, gate_heads)
+        if why is None:
+            launch_cuts.engaged(qsa_epilogue.ROW_CUT)
+            return qsa_epilogue.gated_output(
+                parts, gate_heads, qsa_epilogue.plain_table(gate_heads.dtype)
+            )
+        launch_cuts.declined(qsa_epilogue.ROW_CUT, why)
+    out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+    out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+    return attention_gate(out, gate)
+
+
 def _verify_sdpa(q, k, v, *, scale, mask):
     """SDPA that stays on the fused kernel across the small-q_len verify band.
 
@@ -2269,8 +2635,15 @@ def _verify_sdpa(q, k, v, *, scale, mask):
     GQA-expands k/v -- the term that tips a 262K-context decode over the Metal
     limit (kIOGPUCommandBufferCallbackErrorOutOfMemory).  Splitting the query
     heads keeps every dispatch on the bounded fused kernel with no O(T) plane.
+
+    This is the one function every dense attention exit calls.  When the exit
+    has set ``_VERIFY_SDPA_AS_PARTS`` (launch cut ``qsa_epilogue`` is about to
+    read the head chunks where SDPA wrote them) it returns the list of chunks
+    instead of their concatenation; the SDPA calls are the same.
     """
 
+    if _VERIFY_SDPA_AS_PARTS.get():
+        return _verify_sdpa_parts(q, k, v, scale=scale, mask=mask)
     n_q_heads = q.shape[1]
     S = q.shape[2]
     n_kv_heads = k.shape[1]
@@ -2464,14 +2837,17 @@ _QSA_PREFILL_WIDE_ROWS = 2048
 
 
 def _qsa_prefill_wide_min_context() -> int:
-    """History crossover for forwards of 2,048 rows or more (0 = the general one).
+    """The lowered sparse crossover (0 = the general one).
 
     The selector's fixed cost is paid per forward, so it amortizes sooner over
     a wide forward than over a warm turn's short suffix.  Flash-Next on an M5
     Max, 2026-09-18, 4,096-row chunks: the masked dense lane runs 1,132 tok/s
     at 16K of history, 817 at 20K and 695 at 28K, while the block-sparse lane
-    holds 1,125 from 16K up.  Narrow forwards keep the 32,768 crossover their
-    own A/B chose.
+    holds 1,125 from 16K up.  It serves forwards of 2,048 rows or more
+    (``_qsa_prefill_lowered_min_rows``); narrow forwards keep the 32,768
+    crossover their own A/B chose.  A wide forward is past this crossover when
+    its history is, and also when the context it reaches is
+    (``_qsa_prefill_reaches_wide_crossover``).
     """
 
     try:
@@ -2480,11 +2856,61 @@ def _qsa_prefill_wide_min_context() -> int:
         return 0
 
 
+def _qsa_prefill_lowered_min_rows() -> int:
+    """Rows from which a prefill forward takes the lowered sparse crossover.
+
+    2,048, the wide forwards the crossover was measured for: a warm turn's
+    suffix keeps the dense lane below 32,768 tokens of context.
+
+    ``MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS`` is an A/B switch for the next step,
+    off by default: set to 64 it sends a suffix of 64 rows or more to the
+    sparse lane from the lowered crossover.  Measured on the kernels only, one
+    attention layer, dense lane (stock selection and MLX's masked attention)
+    against sparse lane (indexer kernels and the split attention kernel),
+    milliseconds, interleaved in one process on an M5 Max (receipts
+    narrow-crossover-1 and narrow-crossover-low-1 of 2026-11-11, taken while
+    another job used the GPU, so the pairs count and the absolute values do
+    not): 64 rows 1.01 against 0.78 at 4K of context, 1.36 against 0.72 at 8K,
+    1.56 against 0.58 at 16K, 2.69 against 0.71 at 32K; 1,024 rows 4.11
+    against 3.34, 7.58 against 3.79, 15.07 against 4.65, 32.78 against 5.82;
+    32 rows is a tie (0.49 against 0.46 at 4K).  What decides the default:
+    first text per warm turn of a real client session, both arms.
+    """
+
+    try:
+        raw = int(os.environ.get("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS") or 0)
+    except ValueError:
+        raw = 0
+    return raw if raw >= 2 else _QSA_PREFILL_WIDE_ROWS
+
+
 def _qsa_prefill_crossover(rows: int, general: int) -> int:
     wide = _qsa_prefill_wide_min_context()
-    if wide >= 2049 and int(rows) >= _QSA_PREFILL_WIDE_ROWS:
+    if wide >= 2049 and int(rows) >= _qsa_prefill_lowered_min_rows():
         return min(int(general), wide)
     return int(general)
+
+
+def _qsa_prefill_reaches_wide_crossover(rows: int, total_tokens: int) -> bool:
+    """A forward of 2,048 rows or more that ENDS at or past the wide crossover.
+
+    The history floors below read a forward's EARLIEST query, so that a narrow
+    restored suffix straddling a crossover does not pay the selector for rows
+    with little to skip.  A wide forward spreads the selector over all of its
+    rows, and the dense lane it would otherwise take scores every row against
+    every key: so a wide forward is past the crossover as soon as the context
+    it reaches is.  With the crossover at 4,096 that includes the forward that
+    opens a prompt (its rows under 2,052 tokens of context select every block,
+    which the selector and the sparse kernel both serve).  It can only admit a
+    forward the history floor would not, never refuse one.
+    """
+
+    wide = _qsa_prefill_wide_min_context()
+    return (
+        wide >= 2049
+        and int(rows) >= _QSA_PREFILL_WIDE_ROWS
+        and int(total_tokens) >= wide
+    )
 
 
 def _qsa_prefill_floor(rows: int) -> int:
@@ -2500,11 +2926,13 @@ def _qsa_prefill_flash_floor(rows: int) -> int:
 
 
 def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
-    """The canonical width plus the family's wide prefill chunk, when armed.
+    """The canonical width plus the family's wide prefill rungs, when armed.
 
-    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against live memory
-    and falls back to the 2,048 plan, so both widths are full chunks of real
-    prompts and both earn a captured graph.  Two traces, never one per tail.
+    MTPLX_QWEN4_PREFILL_WIDE_CHUNK is granted per request against memory, a
+    rung at a time (``generation._wide_prefill_rungs``: 4,096, then 3,072
+    where MTPLX_QWEN4_PREFILL_MID_RUNG offers it), and falls back to the
+    2,048 plan, so every rung offered is a full chunk of real prompts and
+    earns a captured graph.  One trace per rung, never one per tail.
     """
 
     rows = {_qsa_prefill_compile_rows()}
@@ -2513,7 +2941,9 @@ def _qsa_prefill_compile_row_set() -> tuple[int, ...]:
     except ValueError:
         wide = 0
     if wide > 2048:
-        rows.add(wide)
+        from mtplx.generation import _wide_prefill_rungs
+
+        rows.update(_wide_prefill_rungs(wide))
     return tuple(sorted(rows))
 
 
@@ -2539,8 +2969,12 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
         # Gate on the earliest query in the chunk, not its final T.  A large
         # restored/SSD chunk may straddle the crossover; routing it by final T
         # would make its early rows pay the exact fixed-cost pathology this
-        # guard exists to avoid.
-        and int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+        # guard exists to avoid.  A wide forward is the exception, see the
+        # helper.
+        and (
+            int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)
+            or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
+        )
     ):
         return False
     # Capability/pipeline resolution is only useful for eligible prefill
@@ -2557,9 +2991,9 @@ def _qsa_large_prefill_enabled(rows: int, total_tokens: int) -> bool:
 def _qsa_prefill_flash_attention_enabled(rows: int, total_tokens: int) -> bool:
     """Whether compact block selections should bypass stock dense SDPA."""
 
-    return (
-        _qsa_large_prefill_enabled(rows, total_tokens)
-        and int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+    return _qsa_large_prefill_enabled(rows, total_tokens) and (
+        int(total_tokens) - int(rows) >= _qsa_prefill_flash_floor(rows)
+        or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)
     )
 
 
@@ -2727,7 +3161,7 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
                 continue  # bf16/tiny checkpoints: stock path
             if (gb is None) != (ub is None):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
+            k_in = _trunk_width(model)  # gate/up input dim = hidden for both blocks
             group_size = k_in // gs.shape[-1]
             bits = (gw.shape[-1] * 32) // k_in
             if gb is None:
@@ -2762,9 +3196,112 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
     return out
 
 
+def _fuse_mtp_gate_up(mtp, out: dict) -> int:
+    """The draft head's expert block with gate and up as one pack each, as the trunk's blocks have them.
+
+    ``out`` is the head's weight dict before it is loaded (``attach_mtp``:
+    keys without the ``mtp.`` prefix, arrays still lazy), ``mtp`` the module
+    they will be loaded into.  Same swap as ``_fuse_gate_up_sanitize`` and
+    under the same switch: the routed and the shared expert modules of the
+    head's one layer become the fused variants with placeholder parameters,
+    the dict gets the lazily concatenated packs under the fused names, and
+    the per-projection keys go.  A row of a concatenated pack is the row it
+    was, so every product keeps its bits; what the fused layout buys is the
+    one-row expert lane (``kernels/moe_rows.install_draft_layer``), which a
+    draft step then takes in 4 launches instead of 26.  It is part of launch
+    cut ``moe_draft_row``: with the cut switched off the head is loaded as it
+    always was.  Returns the number of modules fused (0: the head keeps the
+    split layout and the stock chain).
+    """
+
+    if not _fused_gate_up_enabled():
+        return 0
+    from mtplx.kernels import launch_cuts, moe_rows
+
+    if not launch_cuts.requested(moe_rows.DRAFT_CUT):
+        # The cut's rollback is the whole parent path: split packs, the
+        # original modules, the stock chain.
+        return 0
+    fused = 0
+    for index, layer in enumerate(getattr(mtp, "layers", ())):
+        block = getattr(layer, "mlp", None)
+        if block is None:
+            continue
+        for sub, cat_axis in (("switch_mlp", 1), ("shared_expert", 0)):
+            base = f"layers.{index}.mlp.{sub}"
+            gw = out.get(f"{base}.gate_proj.weight")
+            uw = out.get(f"{base}.up_proj.weight")
+            gs = out.get(f"{base}.gate_proj.scales")
+            us = out.get(f"{base}.up_proj.scales")
+            gb = out.get(f"{base}.gate_proj.biases")
+            ub = out.get(f"{base}.up_proj.biases")
+            if gw is None or uw is None or gs is None or us is None or gb is None or ub is None:
+                continue  # unquantized or non-affine packs: the stock chain
+            if gw.dtype != mx.uint32 or tuple(gw.shape) != tuple(uw.shape) or tuple(gs.shape) != tuple(us.shape):
+                continue
+            k_in = int(mtp.hyper_connection_mixer.hidden_size)  # gate/up input dim = hidden for both blocks
+            group_size = k_in // gs.shape[-1]
+            bits = (gw.shape[-1] * 32) // k_in
+            mod = getattr(block, sub)
+            cls = _FusedGateUpSwitchGLU if sub == "switch_mlp" else _FusedGateUpMLP
+            gu_w = mx.concatenate([gw, uw], axis=cat_axis)
+            gu_s = mx.concatenate([gs, us], axis=cat_axis)
+            gu_b = mx.concatenate([gb, ub], axis=cat_axis)
+            setattr(
+                block,
+                sub,
+                cls(
+                    mod.down_proj,
+                    mx.zeros(gu_w.shape, dtype=gu_w.dtype),
+                    mx.zeros(gu_s.shape, dtype=gu_s.dtype),
+                    mx.zeros(gu_b.shape, dtype=gu_b.dtype),
+                    group_size,
+                    bits,
+                    "affine",
+                ),
+            )
+            out[f"{base}.gu_weight"] = gu_w
+            out[f"{base}.gu_scales"] = gu_s
+            out[f"{base}.gu_biases"] = gu_b
+            for proj in ("gate_proj", "up_proj"):
+                for part in ("weight", "scales", "biases"):
+                    out.pop(f"{base}.{proj}.{part}", None)
+            fused += 1
+    if fused:
+        print(f"[qwen4_exp] draft head: fused gate+up in {fused} modules", flush=True)
+    return fused
+
+
 # Armed around a speculative verify forward: GDN layers retain the exact
 # recurrence rows so a rejected window commits by replaying only the
 # gated-delta recurrence (see Qwen4ExpTextModel.commit_verified_window).
+#
+# The layer that carries the n-gram embedding is a GDN layer too and retains
+# the same rows. Its commit replays the whole layer over the kept rows (the
+# n-gram injection, the hyper-connection read, the input projection, the
+# convolution, the recurrence). The other form, True here: its recurrent state
+# is committed from its rows like every other GDN layer's and only the n-gram
+# injection is replayed, for the two slots it owns (its convolution state and
+# the n-gram context). The same statements on the same values;
+# ``tests/engine/test_commit_site_tiny.py`` holds the two forms to the same
+# tokens and logits.
+#
+# OFF, and not exact on the real pack. Measured there on 11 November 2026:
+# with it on the answer at seed 17 parted from the baseline's at about token
+# 40 (windows n3i2 and n3i3, text hash 7c7ad8dd against d0c6c4aa), and with it
+# off the baseline's text came back (window n3l4). The cause is not found.
+# The tiny pack holds the two forms to the same tokens and logits, and still
+# does in the product's shape (a table with values read on the host, the
+# sampled draft chain, this capture-commit: the pack of
+# tests/engine/test_product_shape_tiny.py, 137 rounds on 11 November), so
+# where the n-gram history is kept is not the cause. What the real pack runs
+# and no tiny pack can: the kernels bound to the production head geometry,
+# among them the fused row kernels of the verify forward that capture these
+# rows and the one-launch commit kernel, and a 4-bit table dequantized after
+# the gather. It also bought nothing: the next verify call's wait for its
+# inputs stayed at 1.0 ms a round. It stays off until the difference is
+# reproduced and found.
+_PLE_COMMIT_FROM_ROWS = False
 _VERIFY_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_verify_capture", default=False
 )
@@ -2787,6 +3324,16 @@ _COMPILED_VERIFY_PLE: contextvars.ContextVar[Optional[mx.array]] = (
 # never built. Every cache leaf is bit-identical (the test compares bits).
 _QSA_HISTORY_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "qwen4_exp_qsa_history_only", default=False
+)
+
+# Launch cut ``qsa_draft_rows`` (mtplx/kernels/qsa_draft_rows.py): armed by
+# ``Attention._indexer_select`` around the indexer for a one-row step the cut
+# can serve. The eager selector then returns its selection (the sorted blocks
+# and the tail's start) instead of the boolean mask over every row it would
+# build from it, and the attention runs over exactly the rows that mask lets
+# through.
+_QSA_DRAFT_ROWS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "qwen4_exp_qsa_draft_rows", default=False
 )
 
 
@@ -3558,8 +4105,21 @@ class QSAIndexer(nn.Module):
             if fused_row:
                 # The row below (mean, norm, rotation, select) in one kernel,
                 # bit for bit with it (mtplx.kernels.qsa_pooled_row).
-                from mtplx.kernels import qsa_pooled_row
+                from mtplx.kernels import launch_cuts, qsa_pooled_row
 
+                # Launch cut qsa_pooled_inplace: a window of ``ratio`` rows or
+                # more completes its first ``rows // ratio`` blocks whatever
+                # the offset ((offset + rows) // ratio >= offset // ratio +
+                # rows // ratio), so the select below always takes the new row
+                # for them.  The row is then computed without reading the
+                # bank, and the write under it is the bank's only reader in
+                # the step: MLX writes the row in place instead of copying the
+                # whole bank (capacity / ratio x head_dim values) first.
+                certain = rel < step_rows // self.ratio and launch_cuts.serves(
+                    "qsa_pooled_inplace"
+                )
+                if certain:
+                    launch_cuts.engaged("qsa_pooled_inplace")
                 merged = qsa_pooled_row.pooled_row(
                     cache.raw_keys,
                     pooled,
@@ -3571,6 +4131,7 @@ class QSAIndexer(nn.Module):
                     ratio=self.ratio,
                     eps=self.k_layernorm.eps,
                     amplitude=self._rope_attention_scaling,
+                    always=certain,
                 )
                 qsa_pooled_row.note_engaged()
                 pooled = mx.slice_update(pooled, merged, safe_block, axes=(1,))
@@ -3729,13 +4290,24 @@ class QSAIndexer(nn.Module):
             ratio=self.ratio,
             topk=self.block_topk,
         )
-        part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
         if rows_gather:
+            from mtplx.kernels import qsa_block_topk
+
+            # Launch cut qsa_block_topk: the token lists read only the last
+            # k_eff columns of the sort; a long bank gets them from the
+            # library's block sort and one rank launch (same columns, same
+            # order) instead of the full merge sort.
+            scores_2d = masked.reshape(S, nb_total)
+            if k_eff == self.block_topk and qsa_block_topk.serves(scores_2d, k_eff):
+                part = qsa_block_topk.last_k(scores_2d, k_eff)
+            else:
+                part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
             qsa_verify_select.note_engaged(S, "rows-gather")
             token_idx, token_ok = qsa_verify_select.token_lists(
                 part, pos_start, ratio=self.ratio, topk=self.block_topk
             )
             return ("gather_rows", token_idx, token_ok)
+        part = mx.argpartition(masked, kth=nb_total - k_eff, axis=-1)
         qsa_verify_select.note_engaged(S, "dense")
         return qsa_verify_select.dense_mask(
             part, pos_start, ratio=self.ratio, topk=self.block_topk
@@ -3817,6 +4389,22 @@ class QSAIndexer(nn.Module):
             )
             _qsa_prefill_count("eager_selector")
             return ("flash_prefill", block_ids, block_valid)
+
+        if (
+            S == 1
+            and not fixed_capacity
+            and _QSA_DRAFT_ROWS.get()
+            and not _qsa_flash_enabled()
+            and not _qsa_gather_decode_enabled()
+        ):
+            # Launch cut qsa_draft_rows, asked for by the caller: the same
+            # selection, handed over as blocks instead of a mask. One row's
+            # complete blocks are all valid here (the selection runs past the
+            # budget only), so the visible rows are the chosen blocks' rows and
+            # the open tail: what the mask below would hold.
+            blk_ids = mx.sort(top_idx[0].astype(mx.int32))
+            tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+            return ("draft_rows", blk_ids, tail_start)
 
         selected = mx.zeros((S, nb_total), dtype=mx.bool_)
         selected = mx.put_along_axis(
@@ -4069,7 +4657,9 @@ class QSAIndexer(nn.Module):
         _glue.note_prep_call()
         return True
 
-    def _prepare_queries_m4(self, q: mx.array, pos_start) -> mx.array:
+    def _prepare_queries_m4(
+        self, q: mx.array, pos_start, *, float32_out: bool = False
+    ) -> mx.array:
         """RMSNorm + partial RoPE in one dispatch, instead of twelve.
 
         This is the SHIPPED ``qsa_indexer_prepare_queries_metal``, whose
@@ -4091,6 +4681,7 @@ class QSAIndexer(nn.Module):
             pos_start=pos_start,
             eps=self.rms_norm_eps,
             attention_scaling=self._rope_attention_scaling,
+            float32_out=float32_out,
         )
 
     def _prepare_queries_eager(self, q: mx.array, pos_start: int) -> mx.array:
@@ -4573,7 +5164,15 @@ class QSAIndexer(nn.Module):
             if self._verify_glue_rope_idx():
                 # MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope_idx': RMSNorm and
                 # partial RoPE through the shipped fused preparation kernel.
-                q = self._prepare_queries_m4(q, rope_start)
+                # Launch cut qsa_idx_f32: every consumer below reads these
+                # queries as float32 (the block-score product), so the kernel
+                # stores them as float32 and the cast that followed is gone.
+                from mtplx.kernels import launch_cuts
+
+                as_float32 = q.dtype != mx.float32 and launch_cuts.serves("qsa_idx_f32")
+                if as_float32:
+                    launch_cuts.engaged("qsa_idx_f32")
+                q = self._prepare_queries_m4(q, rope_start, float32_out=as_float32)
             else:
                 q = self._prepare_queries_plain(q, rope_start)
             cache.write_raw(k)
@@ -4598,11 +5197,11 @@ class QSAIndexer(nn.Module):
         pooled_backing = cache.pooled
         large_prefill = not decode and _qsa_large_prefill_enabled(S, T)
         if large_prefill and self._prefill_selector_supported(q, pooled):
-            from mtplx.kernels.qsa_indexer_prefill import (
-                qsa_indexer_prefill_blocks_metal,
-            )
+            # The selector behind its first-use proof (the simd selector
+            # against the network one, once per process).
+            from mtplx.kernels import qsa_indexer_prefill_proof
 
-            block_ids, block_valid, _ = qsa_indexer_prefill_blocks_metal(
+            block_ids, block_valid, _ = qsa_indexer_prefill_proof.blocks_metal(
                 q,
                 pooled,
                 pos_start=pos_start,
@@ -4613,6 +5212,13 @@ class QSAIndexer(nn.Module):
                 score_workspace_bytes=_qsa_prefill_score_workspace_bytes(),
             )
             _qsa_prefill_count("metal_selector")
+            if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                # Diagnostic only (mtplx.kernels.qsa_prefill_dump).
+                from mtplx.kernels import qsa_prefill_dump
+
+                qsa_prefill_dump.note_indexer(
+                    q, pooled[:, :nb_total], pos_start=pos_start, total_tokens=T
+                )
             return ("flash_prefill", block_ids, block_valid)
 
         # The original custom selector scores a row serially inside one
@@ -4698,6 +5304,14 @@ class QSAIndexer(nn.Module):
         if S == 1:
             return self._call_decode(hidden, pos_start, cache, qk_rows)
         return self._call_prefill(hidden, pos_start, cache, qk_rows)
+
+
+def _qsa_draft_rows_wanted(attention: "Attention", x: mx.array, total: int) -> bool:
+    from mtplx.kernels import qsa_draft_rows
+
+    return qsa_draft_rows.wanted(
+        attention.n_heads, attention.n_kv_heads, attention.head_dim, x.dtype, total
+    )
 
 
 def _qsa_rows_gather_attention(
@@ -4926,6 +5540,18 @@ class Attention(nn.Module):
             else None
         )
 
+    def _indexer_select(self, x, pos_start, cache, qk_rows, draft_rows: bool):
+        """The indexer's answer for this forward; its selection itself when
+        ``draft_rows`` (launch cut qsa_draft_rows)."""
+
+        if not draft_rows:
+            return self.indexer(x, pos_start, cache, qk_rows=qk_rows)
+        token = _QSA_DRAFT_ROWS.set(True)
+        try:
+            return self.indexer(x, pos_start, cache, qk_rows=qk_rows)
+        finally:
+            _QSA_DRAFT_ROWS.reset(token)
+
     def _verify_glue_rope(self, rows: int) -> bool:
         """True when ``MTPLX_QWEN4_VERIFY_GLUE``'s ``qsa_rope`` serves this call.
 
@@ -4955,6 +5581,14 @@ class Attention(nn.Module):
         fixed = bool(getattr(cache, "fixed_capacity", False))
         rope_start = cache.rope_offset if fixed else pos_start
         vrope = None if fixed else vision_rope_state()
+        # Launch cut qsa_draft_rows: a one-row step past 32K rows asks the
+        # indexer for its selection instead of a mask.
+        draft_rows = (
+            S == 1
+            and not fixed
+            and self.indexer is not None
+            and _qsa_draft_rows_wanted(self, x, pos_start + 1)
+        )
 
         fused = getattr(self, "qkv_fused", None)
         if fused is not None:
@@ -4969,25 +5603,26 @@ class Attention(nn.Module):
                 q, k, v = outs
                 idx_rows = None
             sel_mask = (
-                self.indexer(x, pos_start, cache, qk_rows=idx_rows)
+                self._indexer_select(x, pos_start, cache, idx_rows, draft_rows)
                 if self.indexer is not None
                 else None
             )
         else:
             sel_mask = None
             if self.indexer is not None:
-                sel_mask = self.indexer(x, pos_start, cache)
+                sel_mask = self._indexer_select(x, pos_start, cache, None, draft_rows)
             q = _linear(self.q_proj, x)
             k = _linear(self.k_proj, x)
             v = _linear(self.v_proj, x)
 
-        q, gate = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
-        gate = gate.reshape(B, S, -1)
+        q, gate_heads = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
+        gate = gate_heads.reshape(B, S, -1)
         k = k.reshape(B, S, self.n_kv_heads, -1)
         v = v.reshape(B, S, self.n_kv_heads, -1)
 
         q = self.q_norm(q)
         k = self.k_norm(k)
+        q_head_major = False
         if vrope is not None and self._mrope_axes is not None:
             # Vision request on a stock cache: image tokens rope at (t, h, w)
             # grid positions from the request's M-RoPE table; spans past the
@@ -5012,14 +5647,22 @@ class Attention(nn.Module):
             # both rotations as ONE dispatch. Same arithmetic, same order --
             # the install probe proved it bit-exact against whichever stock
             # spelling this process armed.
+            from mtplx.kernels import launch_cuts
             from mtplx.kernels.qwen4_m4_rope import rope_qk
 
+            # Launch cut qsa_q_heads: the kernel writes the query in the
+            # [B, heads, S, dim] layout it is transposed to below, so an SDPA
+            # head chunk is a contiguous block instead of a copy.
+            q_head_major = launch_cuts.serves("qsa_q_heads")
+            if q_head_major:
+                launch_cuts.engaged("qsa_q_heads")
             rotated_q, k = rope_qk(
                 q,
                 k,
                 self._inv_freq,
                 pos_start=rope_start,
                 attention_scaling=self._rope_attention_scaling,
+                head_major=q_head_major,
             )
             q = rotated_q
             cos = sin = None
@@ -5044,7 +5687,8 @@ class Attention(nn.Module):
             q = _apply_partial_rope(q, cos, sin)
             k = _apply_partial_rope(k, cos, sin)
 
-        q = q.transpose(0, 2, 1, 3)
+        if not q_head_major:
+            q = q.transpose(0, 2, 1, 3)
         k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
         if not fixed:
@@ -5063,6 +5707,23 @@ class Attention(nn.Module):
             # Diagnostic rollback only. The reference model applies QSA to
             # images too; dropping selection changed its attention function.
             sel_mask = None
+
+        if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "draft_rows":
+            # Launch cut qsa_draft_rows: the stock call's two passes over the
+            # visible rows only, read in the cache's own buffers.
+            from mtplx.kernels import launch_cuts, qsa_draft_rows
+
+            _, blk_ids, tail_start = sel_mask
+            keys, values = cache.kv.keys, cache.kv.values
+            if qsa_draft_rows.serves(q, keys, values, int(T)):
+                launch_cuts.engaged(qsa_draft_rows.CUT)
+                out = qsa_draft_rows.attention(
+                    q, keys, values, blk_ids, tail_start, int(T), self.scale,
+                    ratio=self.indexer.ratio,
+                )
+                return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
+            launch_cuts.declined(qsa_draft_rows.CUT, "layout")
+            sel_mask = qsa_draft_rows.dense_mask(blk_ids, tail_start, int(T), self.indexer.ratio)
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash":
             # Block-sparse flash attention over the indexer's exact visible
@@ -5095,6 +5756,14 @@ class Attention(nn.Module):
             )
 
             _, block_ids, block_valid = sel_mask
+            if os.environ.get("MTPLX_QWEN4_PREFILL_SELECT_STATS"):
+                # Diagnostic only (mtplx.kernels.prefill_select_stats): how
+                # much neighbouring rows' selections overlap.  Never a speed run.
+                from mtplx.kernels import prefill_select_stats
+
+                prefill_select_stats.note(
+                    block_ids, block_valid, pos_start=pos_start, total_tokens=T
+                )
 
             def _qsa_flash_supported() -> bool:
                 return bool(
@@ -5113,6 +5782,40 @@ class Attention(nn.Module):
                 )
 
             def _qsa_flash_call():
+                if os.environ.get("MTPLX_QWEN4_PREFILL_SPARSE_GROUPS"):
+                    # Groups of neighbouring rows from the union of their
+                    # blocks (mtplx.kernels.prefill_sparse_groups, class C,
+                    # off unless the switch names a group size); it declines
+                    # with None and the per-row kernel below serves.
+                    from mtplx.kernels import prefill_sparse_groups
+
+                    grouped = prefill_sparse_groups.attend(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                    )
+                    if grouped is not None:
+                        return grouped
+                if os.environ.get("MTPLX_QWEN4_PREFILL_ATTENTION_DUMP"):
+                    # Diagnostic only: write this call's inputs for an offline
+                    # comparison of the lanes (mtplx.kernels.qsa_prefill_dump).
+                    from mtplx.kernels import qsa_prefill_dump
+
+                    qsa_prefill_dump.write(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                    )
                 return qsa_prefill_flash(
                     q,
                     cache.kv.keys,
@@ -5206,17 +5909,37 @@ class Attention(nn.Module):
             # through a dense [S, T] mask. See _qsa_rows_gather_attention
             # (adapting community PR #380 by @maceip).
             _, tok_idx, tok_ok = sel_mask
-            out = _qsa_rows_gather_attention(
-                q,
-                k,
-                v,
-                tok_idx,
-                tok_ok,
-                self.scale,
-                _qsa_rows_gather_kv_route(cache, S),
+            from mtplx.kernels import qsa_rows_attend
+
+            # Launch cut qsa_rows_attend: the two products read the listed
+            # rows in the bank itself, so the gathered K/V copies are never
+            # made. A fixed bank on this lane hands its whole leaves over; any
+            # other cache's ``k``/``v`` are strided slices of its backing
+            # arrays, and the token lists index those backings directly.
+            bank_k, bank_v = (
+                (k, v)
+                if fixed
+                else (getattr(cache.kv, "keys", None), getattr(cache.kv, "values", None))
             )
-            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-            return self.o_proj(attention_gate(out, gate))
+            if (
+                isinstance(bank_k, mx.array)
+                and isinstance(bank_v, mx.array)
+                and tuple(bank_v.shape) == tuple(bank_k.shape)
+                and int(bank_k.shape[2]) >= int(T)
+                and qsa_rows_attend.serves(q, bank_k, tok_idx, self.indexer.ratio)
+            ):
+                out = qsa_rows_attend.attention(q, bank_k, bank_v, tok_idx, tok_ok, self.scale)
+            else:
+                out = _qsa_rows_gather_attention(
+                    q,
+                    k,
+                    v,
+                    tok_idx,
+                    tok_ok,
+                    self.scale,
+                    _qsa_rows_gather_kv_route(cache, S),
+                )
+            return self.o_proj(_attention_epilogue([out], gate_heads, gate, B, S))
 
         if sel_mask is not None and sel_mask.ndim == 1:
             # QSA gather lane (decode): the indexer returned the selected
@@ -5236,18 +5959,41 @@ class Attention(nn.Module):
         else:
             mask = None
 
-        if _qsa_dense_band_sdpa_applies(q, k, mask):
+        if _prefill_dense_float32_applies(q, mask):
+            # Diagnostic only, never a product setting: the dense lane with
+            # float32 scores and probabilities, the yardstick both prefill
+            # lanes are measured against (MTPLX_QWEN4_PREFILL_DENSE_F32).
+            parts = [_prefill_dense_float32(q, k, v, scale=self.scale, mask=mask)]
+        elif _prefill_dense_row_slices_apply(q, k, mask):
+            # Wide prefill below the sparse crossover, a slice of query rows
+            # at a time so the score plane is one slice tall (bit-identical to
+            # the single call; mtplx.kernels.prefill_dense_rows: on by itself
+            # where memory is short, MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE=0 is
+            # the single call).
+            from mtplx.kernels import prefill_dense_rows
+
+            parts = [
+                prefill_dense_rows.sdpa(
+                    q, k, v, scale=self.scale, mask=mask, inner=_prefill_dense_slice
+                )
+            ]
+        elif _qsa_dense_band_sdpa_applies(q, k, mask):
             # Wide prefill below the sparse crossover: MLX's own fallback
             # with the boolean mask applied in the score GEMM instead of a
             # separate where pass (bit-identical;
             # mtplx.kernels.qsa_dense_band_sdpa).
             from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
 
-            out = dense_band_sdpa(q, k, v, scale=self.scale, mask=mask)
+            parts = [dense_band_sdpa(q, k, v, scale=self.scale, mask=mask)]
+        elif _attention_epilogue_takes_parts(gate_heads):
+            token = _VERIFY_SDPA_AS_PARTS.set(True)
+            try:
+                parts = _verify_sdpa(q, k, v, scale=self.scale, mask=mask)
+            finally:
+                _VERIFY_SDPA_AS_PARTS.reset(token)
         else:
-            out = _verify_sdpa(q, k, v, scale=self.scale, mask=mask)
-        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-        return _linear(self.o_proj, attention_gate(out, gate))
+            parts = [_verify_sdpa(q, k, v, scale=self.scale, mask=mask)]
+        return _linear(self.o_proj, _attention_epilogue(parts, gate_heads, gate, B, S))
 
 
 _MASK64 = (1 << 64) - 1
@@ -5371,7 +6117,7 @@ class _SidecarGather:
         import numpy as np
         from collections import OrderedDict
 
-        from mtplx.ple_row_gather import madvise_choice
+        from mtplx.ple_row_gather import madvise_choice, prefill_warm_choice
 
         self.bits = bits
         self.group_size = group_size
@@ -5379,6 +6125,8 @@ class _SidecarGather:
         self._row_meta = []
         self.vectorized_gathers = 0
         self.pread_gathers = 0
+        self.advised_gathers = 0
+        self.prefill_warm = prefill_warm_choice()
         self.madvise_applied, _advice_value = madvise_choice()
         self._fd = os.open(str(path), os.O_RDONLY)
         for name, (info, data_start) in entries.items():
@@ -5563,6 +6311,7 @@ class _SidecarGather:
         *,
         vectorized: bool | None = None,
         record=None,
+        warm: str | None = None,
     ):
         """Worker-thread half of the big-gather branch of `_rows_matrices`.
 
@@ -5573,6 +6322,12 @@ class _SidecarGather:
         prefill chunk is far above `_HOT_PATH_MAX_ROWS`, but this checks it
         rather than assuming it.
 
+        Cold rows are brought in as ``warm`` says, else as the sidecar's
+        ``prefill_warm`` choice says (``ple_row_gather.PREFILL_WARM_ENV``):
+        ``advise`` asks the kernel for their pages and gathers at once,
+        ``pool`` reads them first on the pread pool.  Where the maps cannot be
+        advised the pool reads them, as before.
+
         Safe off the owner thread: the memmaps are read-only, `flat` is the
         caller's private array, and the only shared mutation is the separate
         `lookahead_batches` counter.  Bit-identical by construction -- it is
@@ -5582,6 +6337,7 @@ class _SidecarGather:
         import numpy as np
 
         from mtplx.ple_row_gather import (
+            advise_rows,
             cold_map_names,
             gather_matrices,
             warm_decision,
@@ -5597,7 +6353,8 @@ class _SidecarGather:
             from mtplx.ple_row_gather import enabled as _vectorized_enabled
 
             vectorized = _vectorized_enabled()
-        if vectorized and len(uniq) > self._HOT_PATH_MAX_ROWS:
+        decided = bool(vectorized) and len(uniq) > self._HOT_PATH_MAX_ROWS
+        if decided:
             # MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY: the warm pass is ~165 ms of
             # GIL-contended pread per 32,768 rows and the fancy index behind
             # it is 0.44 ms, so on a page-warm table the warm pass IS the
@@ -5611,6 +6368,24 @@ class _SidecarGather:
             cold = None
         if path == "vectorized":
             self.vectorized_gathers += 1
+        elif (
+            decided
+            and self._pool is not None
+            and len(uniq)
+            and (warm or self.prefill_warm) == "advise"
+            and advise_rows(
+                [maps[name] for name in cold] if cold else list(maps.values()),
+                uniq,
+            )
+            is not None
+        ):
+            # The kernel reads the cold pages (one madvise per run of pages,
+            # on this thread; no thread reads a row) and the gather below
+            # waits only for the pages still on their way, with the GIL
+            # released in the fancy index.  The same pages the pool would
+            # read, so the same bytes: class A.
+            self.advised_gathers += 1
+            path = "advise"
         else:
             self.pread_gathers += 1
             if self._pool is not None and len(uniq):
@@ -5673,14 +6448,28 @@ class _SidecarGather:
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
             miss_np = np.asarray(miss, dtype=np.int64)
-            if self._pool is not None:
-                self._warm(miss_np)
+            # Rows a prefetch already asked for are in memory or on their way.
+            # The others are asked for together now (the kernel reads them in
+            # parallel and the indexing below waits only for what is still in
+            # flight); where the maps cannot be advised the pread pool reads
+            # them first, as before.
+            pending = getattr(self, "_warm_pending", None)
+            unasked = [r for r in miss if r not in pending] if pending else miss
+            if unasked and not self._advise_rows(unasked) and self._pool is not None:
+                self._warm(
+                    miss_np
+                    if len(unasked) == len(miss)
+                    else np.asarray(unasked, dtype=np.int64)
+                )
             fetched = {
                 name: np.ascontiguousarray(self._maps[name][0][miss_np])
                 for name in names
             }
             for i, r in enumerate(miss):
                 hot[r] = tuple(fetched[name][i] for name in names)
+            pending = getattr(self, "_warm_pending", None)
+            if pending:
+                pending.difference_update(miss)
         self.hot_hits += len(uniq) - len(miss)
         self.hot_misses += len(miss)
         rows = []
@@ -5695,35 +6484,123 @@ class _SidecarGather:
             for j, name in enumerate(names)
         }
 
-    def prefetch_rows_np(self, flat) -> int:
-        """Pull rows into the hot-row cache ahead of the gather that needs them.
+    def _advise_plan(self):
+        """Per map: its memory map, the array's first byte inside it and the
+        row size.  ``None`` when a map is not a plain two-dimensional memory
+        map (then the pread pool reads ahead instead)."""
+        plan = getattr(self, "_advise_plan_cache", False)
+        if plan is not False:
+            return plan
+        import mmap as _mmap
 
-        Owner-thread only, like every other touch of the cache.  The decode
-        loop calls this while the GPU is busy with the draft steps, for the
-        verify window tokens it already knows; the verify's own gather then
-        finds the rows hot.  Bytes are never produced here, so the gather's
-        result cannot differ: it reads the same cache entries or, on a miss,
-        the same maps.  Returns the rows that had to be read (0 when the hot
-        cache is off or the request is too large for it).
+        import numpy as np
+
+        plan = []
+        try:
+            for mm, _tag in self._maps.values():
+                handle = getattr(mm, "_mmap", None)
+                # Only a map that is the mapping itself: a view of one (the
+                # interleaved row file's fields) starts elsewhere inside it.
+                if (
+                    handle is None
+                    or not isinstance(mm, np.memmap)
+                    or mm.ndim != 2
+                    or mm.base is not handle
+                    or not mm.flags.c_contiguous
+                ):
+                    plan = None
+                    break
+                plan.append(
+                    (
+                        handle,
+                        int(mm.offset) % _mmap.ALLOCATIONGRANULARITY,
+                        int(mm.strides[0]),
+                    )
+                )
+        except (AttributeError, TypeError, ValueError):
+            plan = None
+        self._advise_plan_cache = plan or None
+        return self._advise_plan_cache
+
+    def _advise_rows(self, rows) -> bool:
+        """Ask the kernel to read these rows' pages now, and do not wait.
+
+        ``madvise(MADV_WILLNEED)`` on each row's bytes: the kernel issues the
+        reads together and the call returns at once.  Measured on the M5 Max
+        on 11 Nov on this table (162 cold pages, the rows of one verify
+        window): 0.48 ms to ask and 0.09 ms to touch them a millisecond later,
+        against 1.4 ms through the pread pool (most of it the pool's own
+        hand-offs) and 6.1 ms faulting them one by one.  Returns False where
+        the maps cannot be advised; the caller then uses the pool.
+        """
+        plan = self._advise_plan()
+        if not plan:
+            return False
+        import mmap as _mmap
+
+        page = _mmap.PAGESIZE
+        will_need = getattr(_mmap, "MADV_WILLNEED", None)
+        if will_need is None:
+            self._advise_plan_cache = None
+            return False
+        try:
+            for handle, first, row_bytes in plan:
+                advise = handle.madvise
+                for row in rows:
+                    start = first + int(row) * row_bytes
+                    begin = start - start % page
+                    advise(will_need, begin, start + row_bytes - begin)
+        except (OSError, ValueError):
+            self._advise_plan_cache = None
+            return False
+        return True
+
+    def prefetch_rows_np(self, flat) -> int:
+        """Start reading rows from the SSD ahead of the gather that needs them.
+
+        The decode loop calls this for the verify window tokens it already
+        knows, one more token each call.  It must not wait and must not hand
+        work to threads one row at a time: the draft steps' GPU work is over
+        in under a tenth of a millisecond of waiting, so everything done here
+        is host time in every round (11 Nov, real pack: 2.1 ms of a 30 ms
+        round went to four calls that each read their rows through the pread
+        pool before returning; the pool's hand-offs, not the SSD, were most of
+        it).  The rows not held and not asked for yet are advised to the
+        kernel and the call returns; the verify's own gather then finds their
+        pages in memory and fills the hot-row cache in one pass.  Bytes are
+        never produced here, so the gather's result cannot differ: it reads
+        the same maps.  Returns the rows whose read was started (0 when the
+        hot cache is off, the request is too large for it, or nothing new was
+        asked for).
         """
         import numpy as np
 
         flat = np.asarray(flat, dtype=np.int64).reshape(-1)
         if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
-        misses_before = self.hot_misses
-        hits_before = self.hot_hits
-        # The same map tuple `gather_np` asks for: a cached row is a tuple in
-        # that order, so the two callers must never disagree about it.
-        names = ("weight",) if self.bits == 0 else ("weight", "scales", "biases")
-        self._rows_matrices(flat, names)
-        fetched = self.hot_misses - misses_before
-        # The verify's gather is the receipt reader; keep its hit/miss ledger
-        # a statement about gathers, and count prefetch work on its own.
-        self.hot_misses = misses_before
-        self.hot_hits = hits_before
-        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + fetched
-        return fetched
+        hot = self._hot
+        # Owner-thread state, like the cache: rows whose read was started and
+        # that no gather has collected yet, so a growing window prefix is not
+        # asked for once per call.
+        pending = getattr(self, "_warm_pending", None)
+        if pending is None:
+            pending = self._warm_pending = set()
+        fresh = [
+            row
+            for row in dict.fromkeys(flat.tolist())
+            if row not in hot and row not in pending
+        ]
+        if not fresh:
+            return 0
+        if not self._advise_rows(fresh):
+            if self._pool is None:
+                return 0  # nothing can read ahead without holding this thread
+            self._submit_warm(np.asarray(fresh, dtype=np.int64), counted=False)
+        if len(pending) + len(fresh) > self._HOT_PATH_MAX_ROWS:
+            pending.clear()  # rows asked for and never gathered (a cut round)
+        pending.update(fresh)
+        self.prefetched_rows = getattr(self, "prefetched_rows", 0) + len(fresh)
+        return len(fresh)
 
     def gather_raw_np(self, flat) -> tuple[mx.array, mx.array, mx.array]:
         """Gather the exact packed q4 row payload without dequantizing it."""
@@ -6045,6 +6922,7 @@ class NGramEmbedding(nn.Module):
         *,
         vectorized: bool | None = None,
         record=None,
+        warm: str | None = None,
     ):
         """Hash one PLANNED prompt span and gather its rows -- worker thread."""
 
@@ -6057,6 +6935,7 @@ class NGramEmbedding(nn.Module):
             self._sidecar_map_names(sidecar),
             vectorized=vectorized,
             record=record,
+            warm=warm,
         )
         if prepared is None:
             return None
@@ -6067,31 +6946,57 @@ class NGramEmbedding(nn.Module):
         """The first chunk's gather, started at request arrival.
 
         Same expression, same maps, same ids as `prefill_lookahead_prepare`;
-        it exists only to match the early lane's submit signature and to carry
-        the receipt dict the worker fills in.
+        it exists only to match the early lane's submit signature, to carry
+        the receipt dict the worker fills in, and to read cold rows on the
+        pread pool: this gather runs before any forward, so its read time is
+        the time to first token, and there the pool is the faster reader.
         """
 
         return self.prefill_lookahead_prepare(
-            plan_ids, start, end, vectorized=True, record=record
+            plan_ids, start, end, vectorized=True, record=record, warm="pool"
         )
 
     def first_gather_prefetch_rest(self, plan_ids, start: int, record):
-        """Page-warm the REST of the prompt's rows -- worker thread, no wait.
+        """Page-warm the REST of the prompt's rows -- worker thread.
 
         Chained off the first chunk's future rather than merely submitted
         after it, so it can never delay the take whatever the pool's worker
         count.  It is the madvise(WILLNEED)
         equivalent for a hash-scattered row set: the rows are hashed span by
-        span (bounded memory), unioned, and then either read in ascending order
+        span (bounded memory), and then either read in ascending order
         straight off the memmaps when they are already in core, or handed to
         the sidecar's own 16-thread pread pool when they are not -- the same
         pool, and the same GIL-releasing reads, that each chunk's gather would
         otherwise issue for itself one chunk at a time.
+
+        Cold rows are asked for in the order the prefill needs them, a span
+        at a time.  The kernel is asked first (``ple_row_gather.advise_rows``:
+        it issues the reads itself, no thread reads a row and nothing waits),
+        and only the maps that are not in core.  A chunk whose rows are still
+        on their way when its own gather runs reads them through the pool as
+        before, and waits for those pages alone.  Where the maps cannot be
+        advised the pread pool reads the span, and each span is waited for
+        before the next is queued, for this reason: the pool is
+        first in, first out and every chunk's own gather queues its reads
+        there too: with the whole prompt's rows queued at once in file order
+        (as this did until 2026-11-11) the third chunk's gather waited behind
+        all of them, and the GPU sat idle until the last row of the prompt had
+        been read (64K cold on a 128 GB Mac whose table is 57% in core: 6.8 GB
+        read over 7.6 s, no forward started for the last 3.7 s of it; rows
+        n3p1-1111-1951).  Span by span the reads run ahead of the forwards (two
+        spans a second against a forward every 1.7 s), so a later chunk finds
+        its rows in core and never enters the pool, and one that does waits
+        behind one span at most.  The same rows are read, each once.
         """
 
         import numpy as np
 
-        from mtplx.ple_row_gather import cold_map_names, touch_rows, warm_decision
+        from mtplx.ple_row_gather import (
+            advise_rows,
+            cold_map_names,
+            touch_rows,
+            warm_decision,
+        )
 
         sidecar = self.ngram_embedding._sidecar
         if sidecar is None:
@@ -6114,12 +7019,50 @@ class NGramEmbedding(nn.Module):
         if path == "vectorized":
             touched = touch_rows(maps, rows)
         elif sidecar._pool is not None:
-            sidecar._submit_warm(
-                rows,
-                counted=False,
-                only=cold_map_names(dict(zip(names, maps)), rows),
+            only = cold_map_names(dict(zip(names, maps)), rows)
+            cold_maps = (
+                maps
+                if only is None
+                else [m for name, m in zip(names, maps) if name in set(only)]
             )
-            touched = int(rows.shape[0])
+            seen = None
+            touched = 0
+            advised = 0
+            advising = True
+            if record is not None:
+                # A status read while this runs shows the path and how far it
+                # has got.
+                record["prefetch_rest_path"] = "advise"
+                record["prefetch_rest_rows"] = 0
+                record["prefetch_rest_advised_rows"] = 0
+            for piece in pieces:
+                fresh = (
+                    piece
+                    if seen is None
+                    else np.setdiff1d(piece, seen, assume_unique=True)
+                )
+                if not fresh.size:
+                    continue
+                if advising and advise_rows(cold_maps, fresh) is not None:
+                    advised += int(fresh.size)
+                else:
+                    # The maps cannot be advised: the pool reads this span
+                    # and every later one, each waited for.
+                    advising = False
+                    if only is None:
+                        sidecar._warm(fresh, counted=False)
+                    else:
+                        sidecar._warm(fresh, counted=False, only=only)
+                touched += int(fresh.size)
+                if record is not None:
+                    record["prefetch_rest_rows"] = touched
+                    record["prefetch_rest_advised_rows"] = advised
+                seen = fresh if seen is None else np.union1d(seen, fresh)
+            path = (
+                "advise"
+                if advised == touched
+                else ("pread" if advised == 0 else "advise_then_pread")
+            )
         else:
             # Cold rows and MTPLX_NGRAM_PREFETCH=0: reading them here would be
             # serial demand faults with the GIL held, which is the generation
@@ -6366,7 +7309,10 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args)
-        self.mlp = SparseMoeBlock(args)
+        if args.num_experts:
+            self.mlp = SparseMoeBlock(args)
+        else:
+            self.mlp = _DenseMLP(args.hidden_size, args.intermediate_size)
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
         if (layer_idx + 1) in args.ple_layer_ids:
@@ -6390,6 +7336,22 @@ class DecoderLayer(nn.Module):
         block_out = self.mlp(mixed)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
+
+    def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
+        """The statements of ``__call__`` that write ``cache``, and none after them.
+
+        A commit replays a recurrent layer over the rows it keeps for what
+        that leaves in the layer's cache (``commit_verified_window``). The
+        layer's output is not read there: the second hyper-connection read,
+        the expert block and the residual write were built on the host at
+        every commit and never evaluated. The cache gets the same statements
+        on the same values, so every slot holds the bits ``__call__`` leaves.
+        """
+
+        if "ple" in self:
+            hidden = hidden + self.ple(hidden, input_ids, cache)
+        mixed, _hyper, _inject = self.attn_hyper_connection(hidden)
+        self.linear_attn(mixed, ssm_mask, cache)
 
 
 class Qwen4ExpTextModel(nn.Module):
@@ -6560,13 +7522,18 @@ class Qwen4ExpTextModel(nn.Module):
 
         return take_boundary_captures(cache)
 
-    def __call__(self, inputs, cache=None, input_embeddings=None):
+    def __call__(self, inputs, cache=None, input_embeddings=None, taps=None):
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward(inputs, cache, input_embeddings)
-        return self._forward(inputs, cache, input_embeddings)
+                return self._forward(inputs, cache, input_embeddings, taps)
+        return self._forward(inputs, cache, input_embeddings, taps)
 
-    def _forward(self, inputs, cache=None, input_embeddings=None):
+    def _forward(self, inputs, cache=None, input_embeddings=None, taps=None):
+        """``taps`` maps layer indices to slots this forward fills with those
+        layers' widened outputs (a block drafter reads them); a forward asked
+        for taps runs the layer loop, since the compiled decode runs keep no
+        per-layer outputs."""
+
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         if cache is None:
             cache = [None] * len(self.layers)
@@ -6582,6 +7549,7 @@ class Qwen4ExpTextModel(nn.Module):
             # GDN states are S-invariant so the same run fns serve all
             # widths. Prefill and masked/padded forwards stay eager.
             1 <= h.shape[1] <= 4
+            and taps is None
             and ssm_mask is None
             and not self._gdn_compile_explicit_off
             and self._gdn_compiled_env
@@ -6600,6 +7568,8 @@ class Qwen4ExpTextModel(nn.Module):
                 ):
                     c._mtplx_verify_ple = (h, inputs)
                 h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
+                if taps is not None and index in taps:
+                    taps[index] = h
                 if midloop and index < last and (index + 1) % midloop == 0:
                     mx.async_eval(
                         h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -6644,7 +7614,10 @@ class Qwen4ExpTextModel(nn.Module):
                 c = ArraysCache(size=2)
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
-                h = layer(h, input_ids=None, ssm_mask=None, cache=c)
+                # A traced body: the decode-width lanes read the compiled
+                # lowering's tables here (mtplx.kernels.launch_cuts).
+                with _launch_cuts_traced_body():
+                    h = layer(h, input_ids=None, ssm_mask=None, cache=c)
                 out_states.extend((c[0], c[1]))
                 if capture:
                     # __call__ ran under the capture scope during THIS trace,
@@ -6705,6 +7678,7 @@ class Qwen4ExpTextModel(nn.Module):
         return h
 
     def clear_verify_capture(self, cache) -> None:
+        _expert_count_harvest(cache)
         for entry in cache:
             if entry is None:
                 continue
@@ -6733,6 +7707,7 @@ class Qwen4ExpTextModel(nn.Module):
         *,
         keep_tokens: int,
         verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         """Repair-free commit of a speculative verify window.
 
@@ -6740,13 +7715,23 @@ class Qwen4ExpTextModel(nn.Module):
         pure-GDN layer replays ONLY its gated-delta recurrence over the kept
         rows from the pre-verify snapshot state; the single PLE-carrying
         layer replays its full (cheap, <=window-rows) layer forward from its
-        snapshot slots. Everything is lazy — no eval here; the next round's
-        eval pulls the replay. Validates every entry before mutating any so
+        snapshot slots. Validates every entry before mutating any so
         a refusal leaves the cache intact for the rollback+re-forward
         fallback. Returns True when the commit landed.
+
+        The pure-GDN replays go through the native executor's commit site
+        (``mtplx/engine/commit_qwen4.py``): once their program is live they
+        are computed here, in one command buffer, and nothing of them is left
+        for the next round to evaluate. Until then, and wherever the executor
+        does not serve, they are the lazy graph they always were; the PLE
+        layer's replay always is. ``committed_tokens`` is the length of the
+        answer so far, for that site's quiet start.
         """
         from mlx_lm.models.gated_delta import gated_delta_update
 
+        from mtplx.kernels import gdn_commit
+
+        _expert_count_harvest(cache)
         keep_tokens = int(keep_tokens)
         verified_tokens = int(verified_tokens)
         trim_n = verified_tokens - keep_tokens
@@ -6790,7 +7775,16 @@ class Qwen4ExpTextModel(nn.Module):
                     )
                 if len(pre) < 4:
                     return self._refuse_commit(i, "ple_snapshot_short")
-                plan.append(("ple", i, cap))
+                rows = getattr(entry, "_mtplx_verify_rows", None)
+                if (
+                    _PLE_COMMIT_FROM_ROWS
+                    and rows is not None
+                    and rows[0].shape[1] == verified_tokens
+                    and pre[1] is not None
+                ):
+                    plan.append(("ple_rows", i, (cap, rows)))
+                else:
+                    plan.append(("ple", i, cap))
                 continue
             rows = getattr(entry, "_mtplx_verify_rows", None)
             if rows is None:
@@ -6803,6 +7797,70 @@ class Qwen4ExpTextModel(nn.Module):
                 return self._refuse_commit(i, "gdn_snapshot_short")
             plan.append(("gdn", i, rows))
 
+        def replay_gdn(layer, rows, pre):
+            """One pure-GDN layer's (conv tail, state) after the kept rows."""
+
+            qkv, q, k, v, a, b = rows
+            gdn = layer.linear_attn
+            conv_pre = pre[0]
+            if conv_pre is None:
+                conv_pre = mx.zeros(
+                    (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
+                    dtype=qkv.dtype,
+                )
+            # Launch cut gdn_commit (class A, proven per layer at install):
+            # the kept rows' gates, the recurrence and the conv window in one
+            # launch instead of the six below. The native commit records and
+            # replays whichever of the two forms this layer runs.
+            replayed = (
+                None
+                if gdn.training
+                else gdn_commit.replay(
+                    gdn, qkv, k, v, a, b, conv_pre, pre[1], keep_tokens
+                )
+            )
+            if replayed is not None:
+                return replayed
+            _, new_state = gated_delta_update(
+                q[:, :keep_tokens],
+                k[:, :keep_tokens],
+                v[:, :keep_tokens],
+                a[:, :keep_tokens],
+                b[:, :keep_tokens],
+                gdn.A_log,
+                gdn.dt_bias,
+                pre[1],
+                None,
+                use_kernel=not gdn.training,
+            )
+            conv_input = mx.concatenate([conv_pre, qkv[:, :keep_tokens]], axis=1)
+            return (
+                mx.contiguous(conv_input[:, -(gdn.conv_kernel_size - 1) :, :]),
+                new_state,
+            )
+
+        gdn_plan = [
+            (i, payload[1] if kind == "ple_rows" else payload)
+            for kind, i, payload in plan
+            if kind in ("gdn", "ple_rows")
+        ]
+        if gdn_plan:
+            from ..engine.commit_qwen4 import commit_recurrent
+
+            replayed = commit_recurrent(
+                self,
+                [(self.layers[i], payload, snapshot_states[i]) for i, payload in gdn_plan],
+                replay_gdn,
+                keep_tokens=keep_tokens,
+                verified_tokens=verified_tokens,
+                committed_tokens=committed_tokens,
+            )
+            for (i, _payload), (conv_tail, new_state) in zip(gdn_plan, replayed):
+                entry = cache[i]
+                entry[0] = conv_tail
+                entry[1] = new_state
+                entry._mtplx_verify_rows = None
+
         for kind, i, payload in plan:
             entry = cache[i]
             layer = self.layers[i]
@@ -6810,44 +7868,32 @@ class Qwen4ExpTextModel(nn.Module):
                 if trim_n:
                     entry.trim(trim_n)
                 continue
-            pre = snapshot_states[i]
             if kind == "gdn":
-                qkv, q, k, v, a, b = payload
-                gdn = layer.linear_attn
-                conv_pre = pre[0]
-                if conv_pre is None:
-                    conv_pre = mx.zeros(
-                        (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),
-                        dtype=qkv.dtype,
-                    )
-                _, new_state = gated_delta_update(
-                    q[:, :keep_tokens],
-                    k[:, :keep_tokens],
-                    v[:, :keep_tokens],
-                    a[:, :keep_tokens],
-                    b[:, :keep_tokens],
-                    gdn.A_log,
-                    gdn.dt_bias,
-                    pre[1],
-                    None,
-                    use_kernel=not gdn.training,
-                )
-                conv_input = mx.concatenate(
-                    [conv_pre, qkv[:, :keep_tokens]], axis=1
-                )
-                entry[0] = mx.contiguous(
-                    conv_input[:, -(gdn.conv_kernel_size - 1) :, :]
-                )
-                entry[1] = new_state
-                entry._mtplx_verify_rows = None
-            else:  # ple
+                continue  # committed above
+            pre = snapshot_states[i]
+            if kind == "ple_rows":
+                # The recurrent slots are committed above. The n-gram
+                # injection owns the others: it is replayed alone, as the
+                # layer's first statement would call it.
+                (h_in, ids), _rows = payload
+                for j in range(2, len(pre)):
+                    entry[j] = pre[j]
+                ple = layer.ple
+                kept_ids = ids[:, :keep_tokens]
+                ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
+                ple(h_in[:, :keep_tokens], kept_ids, entry)
+                entry._mtplx_verify_ple = None
+            elif kind == "ple":
                 h_in, ids = payload
                 for j in range(len(pre)):
                     entry[j] = pre[j]
                 ple = layer.ple
                 kept_ids = ids[:, :keep_tokens]
                 ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
-                layer(
+                # Only what the layer leaves in its cache is wanted here: the
+                # statements up to the recurrent block, the same ones on the
+                # same values (``DecoderLayer.replay_state``).
+                layer.replay_state(
                     h_in[:, :keep_tokens],
                     input_ids=kept_ids,
                     ssm_mask=None,
@@ -6875,6 +7921,7 @@ class TextModel(nn.Module):
         hidden_variant: str | None = None,
         emit_logits: bool = True,
         logits_keep: int = 0,
+        taps: dict | None = None,
     ):
         # hidden_variant is accepted for the runtime contract's sake but this
         # family has exactly one draft input: the pre-mixer WIDENED stream.
@@ -6882,7 +7929,8 @@ class TextModel(nn.Module):
         # cache-only chunk skips the [1, S, 248320] head matmul entirely
         # (~1.02 GB per 2048-token chunk that used to be built and thrown
         # away 128 times per 262K cold prefill — the #393 audit receipt).
-        out = self.model(inputs, cache, input_embeddings)
+        # taps: see Qwen4ExpTextModel._forward.
+        out = self.model(inputs, cache, input_embeddings, taps=taps)
         if not emit_logits:
             return (None, self.model._last_widened) if return_hidden else None
         if logits_keep:
@@ -6961,7 +8009,10 @@ class TextModel(nn.Module):
         return self.mtp.fuse_and_run_history(hidden_states, emb, mtp_cache)
 
     def make_mtp_cache(self):
-        return [QSACache(self.model.args.indexer_compress_ratio or 4)]
+        ratio = self.model.args.indexer_compress_ratio or 4
+        head = getattr(self, "mtp", None)
+        layers = len(head.layers) if head is not None else self.model.args.draft_head_layers
+        return [QSACache(ratio) for _ in range(layers)]
 
     def make_cache(self):
         ratio = self.model.args.indexer_compress_ratio or 4
@@ -6985,16 +8036,18 @@ class Qwen4ExpMTP(nn.Module):
     (pre_fc_norm_hidden is [hc*d]); each 2560-wide substream goes through the
     SHARED fc_hidden [d,d]; the normed+projected token embedding
     (pre_fc_norm_embedding -> fc_embedding, both [d]-sized) is broadcast-added
-    into every substream; the fused widened stream runs ONE full-attention
-    DecoderLayer (QSA + MoE + hyper-connections, its own tensors) and this
-    head's own mixer collapses back to d for the SHARED trunk lm_head.
+    into every substream; the fused widened stream runs the head's
+    full-attention DecoderLayers (attention, MLP and hyper-connections, their
+    own tensors; one layer in Flash-Next, as many as ``TextArgs.mtp`` says
+    elsewhere) and this head's own mixer collapses back to d for the SHARED
+    trunk lm_head.
 
     Correctness is graded by measured acceptance — the probability-ratio
     verify contract keeps outputs exact for ANY draft head, so a mis-wiring
     can only cost speed, never quality.
     """
 
-    def __init__(self, args: TextArgs):
+    def __init__(self, args: TextArgs, layers: Optional[int] = None):
         super().__init__()
         d = args.hidden_size
         self.pre_fc_norm_embedding = nn.RMSNorm(d, eps=args.rms_norm_eps)
@@ -7005,7 +8058,7 @@ class Qwen4ExpMTP(nn.Module):
             i for i, t in enumerate(args.layer_types)
             if t != "linear_attention" and (i + 1) not in args.ple_layer_ids
         )
-        self.layers = [DecoderLayer(args, fa_idx)]
+        self.layers = [DecoderLayer(args, fa_idx) for _ in range(layers or args.draft_head_layers)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self._hc = args.hc_count
         object.__setattr__(self, "_mtp_prepare_inputs_impl", self._prepare_inputs_eager)
@@ -7050,13 +8103,15 @@ class Qwen4ExpMTP(nn.Module):
         }
 
     def fuse_and_run(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
-        """Fuse (widened, token embedding) and run the head's layer; returns
+        """Fuse (widened, token embedding) and run the head's layers; returns
         the PRE-mixer widened output — the recursion state for deeper drafts."""
         h = self._mtp_prepare_inputs_impl(widened, tok_emb)
-        # cache is the make_mtp_cache() list (runtime convention); the single
-        # layer consumes its own QSACache entry
-        layer_cache = cache[0] if cache is not None else None
-        return self.layers[0](h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        # cache is the make_mtp_cache() list (runtime convention): one
+        # QSACache entry for each of the head's layers.
+        for index, layer in enumerate(self.layers):
+            layer_cache = cache[index] if cache is not None else None
+            h = layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        return h
 
     def fuse_and_run_history(
         self,
@@ -7073,8 +8128,12 @@ class Qwen4ExpMTP(nn.Module):
         """
 
         h = self._prepare_inputs_eager(widened, tok_emb)
-        layer_cache = cache[0] if cache is not None else None
-        layer = self.layers[0]
+        # Every layer but the last feeds the next, so it runs whole; only the
+        # last one's output is the thing a prefill loop throws away.
+        for index, layer in enumerate(self.layers[:-1]):
+            h = layer(h, input_ids=None, ssm_mask=None, cache=cache[index] if cache is not None else None)
+        layer = self.layers[-1]
+        layer_cache = cache[len(self.layers) - 1] if cache is not None else None
         if (
             isinstance(layer_cache, QSACache)
             and not getattr(layer_cache, "fixed_capacity", False)
@@ -7089,7 +8148,7 @@ class Qwen4ExpMTP(nn.Module):
                 layer.self_attn(mixed, layer_cache)
             finally:
                 _QSA_HISTORY_ONLY.reset(token)
-            return _qsa_cache_arrays(layer_cache)
+            return [leaf for entry in cache for leaf in _qsa_cache_arrays(entry)]
         return layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
 
     def __call__(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
@@ -7171,7 +8230,10 @@ class Model(nn.Module):
             return False
         raw = mx.load(str(path))
         args = self.language_model.args
-        mtp = Qwen4ExpMTP(args)
+        # The sidecar is the head: its tensor names say how many layers it
+        # has, whatever the config declares (shipped configs have left the
+        # declaration null before).
+        mtp = Qwen4ExpMTP(args, layers=_sidecar_head_layers(raw))
 
         flat = dict(raw)
         stripped = {}
@@ -7186,6 +8248,10 @@ class Model(nn.Module):
                 stripped[n] = (stripped[n].astype(mx.float32) + 1.0).astype(
                     stripped[n].dtype
                 )
+
+        # The expert block's gate and up as one pack each, like the trunk's
+        # (lazy concatenation: the split packs never come off the file).
+        _fuse_mtp_gate_up(mtp, stripped)
 
         from mlx.utils import tree_flatten as _tf
 
@@ -7270,13 +8336,20 @@ class Model(nn.Module):
         self.language_model.model.clear_verify_capture(cache)
 
     def commit_verified_window(
-        self, cache, snapshot_states, *, keep_tokens: int, verified_tokens: int
+        self,
+        cache,
+        snapshot_states,
+        *,
+        keep_tokens: int,
+        verified_tokens: int,
+        committed_tokens: int | None = None,
     ) -> bool:
         return self.language_model.model.commit_verified_window(
             cache,
             snapshot_states,
             keep_tokens=keep_tokens,
             verified_tokens=verified_tokens,
+            committed_tokens=committed_tokens,
         )
 
     # -- weight plumbing ---------------------------------------------------
@@ -7443,6 +8516,17 @@ class Model(nn.Module):
         return predicate
 
 
+def _sidecar_head_layers(tensors) -> Optional[int]:
+    """How many decoder layers an MTP sidecar's tensor names describe."""
+
+    indices = {
+        int(match.group(1))
+        for match in (re.match(r"mtp\.layers\.(\d+)\.", name) for name in tensors)
+        if match
+    }
+    return max(indices) + 1 if indices else None
+
+
 def _tree_keys(module: nn.Module):
     from mlx.utils import tree_flatten
 
@@ -7467,11 +8551,9 @@ def is_qwen4_exp_mtp_config(config: dict) -> bool:
     decided by :meth:`Model.attach_mtp` at inject time — mirroring the
     DeepSeek-V4 "weight presence is decided later" convention.
     """
-    cfg = config or {}
-    mt = str(cfg.get("model_type") or "").lower()
-    tc = cfg.get("text_config") or {}
-    tmt = str(tc.get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(config)
 
 
 def inject_qwen4_exp_mtp_support(

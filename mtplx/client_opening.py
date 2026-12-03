@@ -62,7 +62,9 @@ CLIENTS: tuple[Client, ...] = (
     Client("pi", "Pi", "pi_opens_in", (), TERMINAL),
     Client("opencode", "OpenCode", "opencode_opens_in", (OWN_APP,), OWN_APP, "OpenCode"),
     Client("hermes", "Hermes", "hermes_opens_in", (OWN_APP,), OWN_APP, "Hermes"),
-    Client("claude-code", "Claude Code", "claude_code_opens_in", (), TERMINAL),
+    # MTPLX's Claude app copy is experimental until its first launch is
+    # proven, so Claude Code opens in a terminal unless the user picks it.
+    Client("claude-code", "Claude Code", "claude_code_opens_in", (MTPLX_APP,), TERMINAL, "Claude"),
     Client("codex", "Codex", "codex_opens_in", (MTPLX_APP,), MTPLX_APP, "Codex"),
     # Its app is its browser app (`dsh web`), which MTPLX starts and stops.
     Client(

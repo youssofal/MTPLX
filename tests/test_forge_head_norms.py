@@ -147,6 +147,8 @@ def test_an_fp16_sibling_is_checked_at_float16_resolution(tmp_path):
 
 
 def test_a_headers_only_source_is_named_as_such(tmp_path):
+    from mtplx.engine.tools import synth_source
+
     def checkpoint(name, metadata):
         folder = tmp_path / name
         folder.mkdir()
@@ -154,6 +156,7 @@ def test_a_headers_only_source_is_named_as_such(tmp_path):
         (folder / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
         return folder
 
+    assert audit.SYNTHETIC_MARKER == synth_source.MARKER
     assert audit.headers_only(checkpoint("synthetic", {audit.SYNTHETIC_MARKER: "1"}))
     assert not audit.headers_only(checkpoint("published", {"format": "pt"}))
 

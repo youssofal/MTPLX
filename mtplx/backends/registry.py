@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from mtplx.backends import signature
 from mtplx.profiles import DEFAULT_PROFILE_NAME, PROFILE_CHOICES, resolve_profile_name
 from mtplx.version import __version__
 
@@ -881,6 +882,13 @@ def _detect_arch_id(inspection: Any) -> str | None:
     if _support_alias_matches(qwen4_support, combined):
         return "qwen4-next"
 
+    # No name of ours matched.  A new generation ships under a string nothing
+    # here has seen; what its config contains still says which trunk it is
+    # (mtplx/backends/signature.py), and that outranks the generic rows below.
+    signed = _SIGNATURE_ARCH_IDS.get(_unnamed_family(inspection))
+    if signed is not None:
+        return signed
+
     supports = [
         support
         for support in ARCHITECTURE_CATALOG.values()
@@ -901,6 +909,39 @@ def _detect_arch_id(inspection: Any) -> str | None:
     if "mtp" in combined or "nextn" in combined:
         return "generic-mtp"
     return None
+
+
+def _unnamed_family(inspection: Any) -> str | None:
+    """The family an inspection's config signs as, when its name says nothing.
+
+    A ``model_type`` that mlx-lm has a module for is that module's business,
+    whatever keys its config shares with ours, with one exception: a
+    hyper-connection trunk. The loader builds every config of that family
+    with our class by its contents (``runtime._model_classes_for_config``
+    asks the signature before any mlx-lm module), so the catalog names the
+    same family; otherwise an mlx-lm upgrade that adds, say, a ``qwen4``
+    module (it added ``qwen4_exp`` on 16 November 2026) would leave our model
+    planned as another family's, off its lanes and its engine, without a word.
+    """
+
+    signed = getattr(inspection, "family_signature", None)
+    if signed is None:
+        return None
+    if signed == signature.QWEN4:
+        return signed
+    model_type = _text(getattr(inspection, "model_type", None))
+    return None if _mlx_lm_module_exists(model_type) else signed
+
+
+def _mlx_lm_module_exists(name: str) -> bool:
+    import importlib.util
+
+    if not name:
+        return False
+    try:
+        return importlib.util.find_spec(f"mlx_lm.models.{name}") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _has_mtp_markers(inspection: Any) -> bool:
@@ -1293,6 +1334,14 @@ _INTREE_MODEL_TYPES = (
     _INTREE_CLASS_LOADER_MODEL_TYPES | _INTREE_DEDICATED_RUNTIME_MODEL_TYPES
 )
 
+# Families a config can be recognised as from its contents alone, with the
+# catalog row and the module that builds each.
+_SIGNATURE_ARCH_IDS = {
+    signature.QWEN4: "qwen4-next",
+    signature.QWEN3_5: "qwen3-next-mtp",
+    signature.QWEN3_5_MOE: "qwen3-next-mtp",
+}
+
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
 # geometry + pinned sidecars). A gate failure here refuses outright and is
 # never eligible for the constructable AR fallback.
@@ -1381,6 +1430,9 @@ def _native_construction_path(inspection: Any) -> str | None:
         return f"in-tree MTPLX model '{model_type}'"
     if bool(getattr(inspection, "laguna_s_2_1_mlx_4bit_match", False)):
         return "in-tree MTPLX model 'laguna'"
+    signed = _unnamed_family(inspection)
+    if signed == signature.QWEN4:
+        return f"in-tree MTPLX model '{signed}' (model_type '{model_type}' recognised by its config's contents)"
 
     _spec_exists = _mlx_lm_module_exists
 
@@ -1404,6 +1456,8 @@ def _native_construction_path(inspection: Any) -> str | None:
         target = _DECLARED_MODULES_LOWERED.get(token.lower().replace("-", "_"))
         if target is not None and _spec_exists(target):
             return f"declared architecture {token} via mlx-lm module '{target}'"
+    if signed is not None and _spec_exists(signed):
+        return f"bundled mlx-lm module '{signed}' (model_type '{model_type}' recognised by its config's contents)"
     return None
 
 
@@ -1590,6 +1644,33 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
     # refuse).
     native_path = _native_construction_path(inspection)
     constructable = native_path is not None and _passes_mlx_lm_ar_gate(inspection)
+    unread = tuple(getattr(inspection, "signature_unread", ()) or ())
+    if native_path is None and unread:
+        # Its blocks are a family's, its name is not, and it carries keys no
+        # model class reads: built anyway, those keys would be dropped in
+        # silence and the output would be wrong with nothing to show for it.
+        return CompatibilityVerdict(
+            tier=TIER_ARCH_COMPATIBLE_UNVERIFIED,
+            arch_id=detected_arch_id,
+            supported=False,
+            recognized=True,
+            can_run=False,
+            exit_code=EXIT_UNVERIFIED,
+            message=(
+                "this checkpoint has the blocks of a family MTPLX serves, under a "
+                "model_type this build does not know, and its config carries "
+                f"{len(unread)} setting{'s' if len(unread) != 1 else ''} no model class reads: "
+                + "; ".join(unread[:6])
+                + ("; ..." if len(unread) > 6 else "")
+                + ". Refusing to build it with those dropped; `mtplx forge census` lists them all."
+            ),
+            recommended_profile=DEFAULT_PROFILE_NAME,
+            unsafe_force_required=False,
+            unverified_model=True,
+            mtp_supported="no",
+            runtime_compatibility="unread-config-keys",
+            support_level="unread-config-keys",
+        )
     needs_remote_code = (
         bool(getattr(inspection, "requires_remote_code", False))
         if is_remote

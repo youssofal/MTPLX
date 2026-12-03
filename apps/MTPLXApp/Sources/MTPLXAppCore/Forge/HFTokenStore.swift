@@ -12,8 +12,8 @@ import Security
 //
 // We deliberately do NOT integrate the official `huggingface_hub`
 // OAuth device flow — token-paste is the dominant pattern across
-// HF's own ecosystem (huggingface_hub.HfApi, mlx-lm.convert,
-// jjang-ai/jangq) and OAuth would add an engineering bill for an
+// HF's own ecosystem (huggingface_hub.HfApi and the conversion tools
+// built on it) and OAuth would add an engineering bill for an
 // audience that's predominantly developer-tier.
 
 public struct HFTokenStore: Sendable {

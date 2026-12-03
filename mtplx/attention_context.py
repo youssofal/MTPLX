@@ -6,7 +6,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Hashable, Iterator
+from typing import Any, Callable, Hashable, Iterator
 
 from .compile_state import compiled_dispatch_scope, current_dispatch_identity
 
@@ -31,6 +31,25 @@ _MODEL_FORWARD_KIND: ContextVar[str] = ContextVar(
     "mtplx_model_forward_kind",
     default="other",
 )
+_PREFILL_YIELD: ContextVar[Callable[[], None] | None] = ContextVar("mtplx_prefill_yield", default=None)
+
+
+@contextmanager
+def interleave_prefill(callback: Callable[[], None]) -> Iterator[None]:
+    """Let the model owner advance existing decoders between layers of an arriving prompt."""
+    token = _PREFILL_YIELD.set(callback)
+    try:
+        yield
+    finally:
+        _PREFILL_YIELD.reset(token)
+
+
+def prefill_yield_callback() -> Callable[[], None] | None:
+    callback = _PREFILL_YIELD.get()
+    if callback is None or current_attention_phase() != "prefill":
+        return None
+    from .compile_state import compile_trace_active, in_compiled_step_body
+    return None if compile_trace_active() or in_compiled_step_body() else callback
 
 
 def normalize_attention_phase(phase: str | None) -> str:
@@ -178,6 +197,19 @@ def attention_phase(phase: str | None) -> Iterator[None]:
 
             _buffer_limits.prefill_exit()
         _ATTENTION_PHASE.reset(token)
+
+
+_BUFFER_LIMITS: list = []
+
+
+def _buffer_limits():
+    if not _BUFFER_LIMITS:
+        try:
+            from .engine import buffer_limits
+        except Exception:  # noqa: BLE001 - the phase must be set either way
+            buffer_limits = None
+        _BUFFER_LIMITS.append(buffer_limits)
+    return _BUFFER_LIMITS[0]
 
 
 @contextmanager

@@ -130,6 +130,34 @@ def test_a_single_unshifted_gain_alone_gets_its_plus_one(monkeypatch):
     assert float(stripped["layers.0.post_attention_layernorm.weight"].mean().item()) > 1.8
 
 
+def test_the_fp16_siblings_head_is_repaired_as_loaded(monkeypatch, tmp_path):
+    """M1 and M2 users run the FP16 siblings, whose head ships the same gain in
+    float16: the repair fires on float16 gains through the 35B loader's own read
+    of the file, adds exactly 1.0 and keeps float16."""
+    from mtplx import compressed_tensors as ct
+    from mtplx.mtp_patch import _load_mtp_weights
+
+    monkeypatch.delenv(ct.MTP_NORM_REPAIR_ENV, raising=False)
+    path = tmp_path / "mtp.safetensors"
+    mx.save_safetensors(
+        str(path), {k: v.astype(mx.float16) for k, v in _unshifted_post_attention_sidecar().items()}
+    )
+    stored = mx.load(str(path))
+    loaded = _load_mtp_weights(path, {}, prequantized=True)
+    key = "layers.0.post_attention_layernorm.weight"  # the loader strips the mtp. namespace
+    assert stored[f"mtp.{key}"].dtype == mx.float16
+    assert loaded[key].dtype == mx.float16
+    assert bool(mx.array_equal(loaded[key], stored[f"mtp.{key}"] + 1.0))
+    assert [r["tensor"] for r in ct.LAST_MTP_NORM_REPAIRS] == [key]
+    for other in (
+        "layers.0.input_layernorm.weight",
+        "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight",
+        "norm.weight",
+    ):
+        assert bool(mx.array_equal(loaded[other], stored[f"mtp.{other}"])), other
+
+
 def test_the_repair_switch_loads_every_gain_as_stored(monkeypatch):
     from mtplx import compressed_tensors as ct
 
@@ -166,18 +194,41 @@ def test_every_installed_head_is_repaired_only_where_a_gain_missed_its_shift():
 
     from mtplx import compressed_tensors as ct
 
-    models = Path.home() / ".mtplx" / "models"
-    heads = sorted(path for path in models.glob("*/mtp.safetensors") if path.is_file())
+    from mtplx.hf_loader import MTP_SIDECAR_FALLBACKS
+
+    models = Path(os.environ.get("MTPLX_NORMSCAN_MODEL_DIR", Path.home() / ".mtplx" / "models"))
+    # Every head layout the loader reads (mtp.safetensors, mtp/weights.safetensors,
+    # model-mtp.safetensors): the Qwen 3.5 and 3.6 dense packs keep theirs in mtp/.
+    heads = (
+        sorted({path for rel in MTP_SIDECAR_FALLBACKS for path in models.glob(f"*/{rel}") if path.is_file()})
+        if models.is_dir()
+        else []
+    )
     extra = [Path(p) for p in os.environ.get("MTPLX_NORMSCAN_EXTRA", "").split(":") if p]
     if not heads and not extra:
         pytest.skip("no installed MTP heads on this machine")
     for path in heads + extra:
         weights = mx.load(str(path))
         flagged = ct.unshifted_mtp_norms(weights) if not mtp_sidecar_norms_are_delta(weights) else []
-        name = path.parent.name
+        name = path.relative_to(models).parts[0] if path in heads else path.parent.name
         expected = (
             ["mtp.layers.0.post_attention_layernorm.weight"]
             if path in heads and "Qwen3.6-35B-A3B-MTPLX-Optimized-" in name
             else []
         )
         assert flagged == expected, (str(path), flagged)
+
+
+def test_load_receipt_distinguishes_a_completed_scan_from_an_enabled_switch(monkeypatch):
+    from mtplx import compressed_tensors as ct
+
+    with ct.capture_norm_repairs() as unused:
+        pass
+    assert unused == {"checked": False, "repairs": []}
+    with ct.capture_norm_repairs() as scanned:
+        ct.shift_delta_mtp_norms(_absolute_sidecar())
+    assert scanned == {"checked": True, "repairs": []}
+    monkeypatch.setenv(ct.MTP_NORM_REPAIR_ENV, "0")
+    with ct.capture_norm_repairs() as off:
+        ct.shift_delta_mtp_norms(_unshifted_post_attention_sidecar())
+    assert off == unused

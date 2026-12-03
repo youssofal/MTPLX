@@ -41,8 +41,10 @@ public enum ClientOpenings {
                appSurfaces: [ownApp], defaultChoice: ownApp, appName: "OpenCode"),
         Client(id: "hermes", name: "Hermes", configKey: "hermes_opens_in",
                appSurfaces: [ownApp], defaultChoice: ownApp, appName: "Hermes"),
+        // MTPLX's Claude app copy is experimental until its first launch is
+        // proven, so Claude Code opens in a terminal unless the user picks it.
         Client(id: "claude-code", name: "Claude Code", configKey: "claude_code_opens_in",
-               appSurfaces: [], defaultChoice: terminalChoice, appName: nil),
+               appSurfaces: [mtplxApp], defaultChoice: terminalChoice, appName: "Claude"),
         Client(id: "codex", name: "Codex", configKey: "codex_opens_in",
                appSurfaces: [mtplxApp], defaultChoice: mtplxApp, appName: "Codex"),
         // Its app is its browser app (`dsh web`), which MTPLX starts and stops.

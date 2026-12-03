@@ -7586,7 +7586,12 @@ def test_public_model_ids_resolve_to_hf_model_defaults(public_model_id, expected
     assert args.model == expected_model
 
 
-def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
+@pytest.mark.parametrize(
+    "hf_model_id",
+    [QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID, QWEN36_35B_OPTIMIZED_BALANCE_HF_MODEL_ID],
+    ids=["speed", "balance"],
+)
+def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch, hf_model_id):
     calls = {}
 
     monkeypatch.setattr(
@@ -7620,7 +7625,7 @@ def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
         [
             "serve",
             "--model",
-            QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID,
+            hf_model_id,
             "--yes",
         ]
     )
@@ -7630,8 +7635,12 @@ def test_serve_uses_measured_qwen36_35b_speed_defaults(monkeypatch):
 
     cmd = calls["cmd"]
     assert exc.value.code == 0
-    assert cmd[cmd.index("--depth") + 1] == "1"
-    assert cmd[cmd.index("--verify-strategy") + 1] == "target_prefix"
+    assert cmd[cmd.index("--depth") + 1] == "3"
+    assert cmd[cmd.index("--verify-strategy") + 1] == "capture_commit"
+    # Pinned depth 3 with the policy off; the lane's own choice, what the
+    # app's adaptive-depth switch turns on, rides along for the server.
+    assert "--adaptive-policy" not in cmd
+    assert cmd[cmd.index("--lane-adaptive-policy") + 1] == "rounds"
     assert cmd[cmd.index("--draft-temperature") + 1] == "0.6"
     assert cmd[cmd.index("--draft-top-p") + 1] == "0.95"
     assert cmd[cmd.index("--draft-top-k") + 1] == "20"

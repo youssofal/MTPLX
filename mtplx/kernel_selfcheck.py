@@ -40,6 +40,7 @@ Env:
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import sys
@@ -91,7 +92,7 @@ def _env_on(name: str, *, default: bool = False) -> bool:
     return raw in {"1", "true", "on", "yes"}
 
 
-def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) -> bool:
+def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False, packed_verify: bool | None = None) -> bool:
     """Selfcheck runs by default whenever a turbo kernel lane is active.
 
     ``prism_ternary``: the model is a Prism (Ternary Bonsai) load, whose two
@@ -108,7 +109,7 @@ def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False) 
         prism_ternary
         or flash_next
         or _env_on("MTPLX_NAX_VERIFY")
-        or _env_on("MTPLX_GQA_PACKED_SDPA")
+        or (_env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify)
         or _env_on("MTPLX_QWEN_ROW_OWNED_ROUTER")
         or _env_on("MTPLX_QWEN_COMBINE_TAIL")
         or _env_on("MTPLX_FUSE_GDN_POST_CONV")
@@ -251,16 +252,16 @@ def _check_qwen_combine_tail_m1_m2(mx, dtype) -> float:
     return 0.0
 
 
-def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4) -> float:
+def _check_gqa_packed(mx, dtype, kernel=None, *, d=128, q_len=4, heads=None) -> float:
     from .kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
 
-    hq, hk = (24, 4) if d == 256 else (8, 2)
+    hq, hk = heads or ((24, 4) if d == 256 else (8, 2))
     capacity, offset = 512, 200
     scale = d**-0.5
-    mx.random.seed(11)
-    queries = (mx.random.normal((1, hq, q_len, d), dtype=mx.float32) * 0.5).astype(dtype)
-    keys = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
-    values = (mx.random.normal((1, hk, capacity, d), dtype=mx.float32) * 0.5).astype(dtype)
+    seeds = mx.random.split(mx.random.key(11), 3)
+    queries = (mx.random.normal((1, hq, q_len, d), key=seeds[0]) * 0.5).astype(dtype)
+    keys = (mx.random.normal((1, hk, capacity, d), key=seeds[1]) * 0.5).astype(dtype)
+    values = (mx.random.normal((1, hk, capacity, d), key=seeds[2]) * 0.5).astype(dtype)
     out = (kernel or sdpa_gqa_packed_tail)(
         queries=queries,
         keys=keys,
@@ -717,6 +718,11 @@ def run_kernel_selfcheck(
     flash_next: bool = False,
     matmul_layout: str = "affine",
     moe_dtypes: Any = None,
+    attention_geometry=None,
+    attention_budget=None,
+    attention_dtype=None,
+    packed_verify: bool | None = None,
+    proofs=None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
 
@@ -909,6 +915,24 @@ def run_kernel_selfcheck(
         )
         lanes["qmm_m4_wide"] = _STATUS_SKIPPED  # single m4 impl covers all N at 4-bit
         lanes["qmm_m6_wide"] = _STATUS_SKIPPED
+        if nax_verify.m5_rows_lane_enabled():
+            # Opt-in exact 5-row lane (MTPLX_M5_ROWS_LANE=1); only probed, and
+            # only reported, when the switch is on. A mismatch routes M=5 back
+            # to stock. The pipelined m16 tile (MTPLX_NAX_M16_PIPELINED=1) is
+            # covered by the qmm_m16_nax probe below, which runs whichever
+            # kernel the switch selects.
+            _record(
+                "qmm_m5",
+                _QMM_TOLERANCE,
+                lambda: _check_qmm_lane(
+                    mx,
+                    lambda x, w, s, b: nax_verify.nax_qmm_m5(x, w, s, b, group_size=group_size),
+                    5,
+                    4,
+                    group_size,
+                    dtype,
+                ),
+            )
         if nax_verify.nax_available():
             _record(
                 "qmm_m16_nax",
@@ -925,6 +949,19 @@ def run_kernel_selfcheck(
                 callables=(_check_qmm_lane, nax_verify.nax_qmm_m16),
                 env_keys=("MTPLX_FORCE_GPU_FAMILY_FALLBACK",),
             )
+            if nax_verify.m32_tile_enabled():
+                _record(
+                    "qmm_m32_nax",
+                    _QMM_TOLERANCE,
+                    lambda: _check_qmm_lane(
+                        mx,
+                        lambda x, w, s, b: nax_verify.nax_qmm_m32(x, w, s, b, group_size=group_size),
+                        24,
+                        4,
+                        group_size,
+                        dtype,
+                    ),
+                )
         else:
             lanes["qmm_m16_nax"] = _STATUS_SKIPPED
     elif nax_on and bits == 8:
@@ -1074,13 +1111,50 @@ def run_kernel_selfcheck(
     else:
         lanes["qwen_combine_tail_m1_m2"] = _STATUS_SKIPPED
 
-    if _env_on("MTPLX_GQA_PACKED_SDPA"):
+    def record_attention(
+        lane,
+        kernel=None,
+        *,
+        rows=4,
+        d=128,
+        modules=(),
+        callables=(),
+        env_keys=(),
+    ):
+        if attention_geometry is None:
+            _record(
+                lane,
+                _SDPA_TOLERANCE,
+                lambda: _check_gqa_packed(mx, dtype, kernel, d=d, q_len=rows),
+                modules=modules,
+                callables=callables,
+                env_keys=env_keys,
+            )
+            return
+        from .kernels import launch_cuts
+        from .kernels.sdpa_gqa_packed import PROOF_CAPACITIES, prove_attention, verify_kernel
+        from .nax_detect import nax_available
+
+        fallback = kernel or verify_kernel(rows, False, portable=not nax_available())
+        results, why = prove_attention(
+            proofs,
+            lane,
+            fallback,
+            attention_geometry,
+            attention_dtype or dtype,
+            rows,
+            PROOF_CAPACITIES[-1] if attention_budget is None else attention_budget,
+        )
+        launch_cuts.model_verdict("packed_verify_attention", f"{lane}: {why}" if why else None)
+        lanes[lane] = _STATUS_FALLBACK if why else _STATUS_OK
+        dmax[lane] = float("inf") if why else max(row["packed_max_abs"] for row in results)
+
+    packed_on = _env_on("MTPLX_GQA_PACKED_SDPA") if packed_verify is None else packed_verify
+    if packed_on:
         from .kernels import sdpa_gqa_packed as _sgp
 
-        _record(
+        record_attention(
             "gqa_packed_sdpa",
-            _SDPA_TOLERANCE,
-            lambda: _check_gqa_packed(mx, dtype),
             modules=(
                 "mtplx.kernel_selfcheck",
                 "mtplx.kernels.sdpa_gqa_packed",
@@ -1096,7 +1170,10 @@ def run_kernel_selfcheck(
     # cannot certify these. Probe both physical geometries before serving,
     # and retain the established packed route on non-G17 GPUs / older macOS.
     from .kernels.sdpa_nax_flash import sdpa_nax_flash
-    from .kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
+    from .kernels.sdpa_nax_flash_dsplit import (
+        sdpa_nax_flash_dsplit,
+        sdpa_nax_flash_dsplit_wide,
+    )
     from .kernels.sdpa_nax_tile import sdpa_nax_tile
 
     for lane, env, kernel, rows, lane_mods, lane_envs in (
@@ -1137,6 +1214,43 @@ def run_kernel_selfcheck(
             ),
         ),
         (
+            "nax_flash_dsplit4_sdpa",
+            "MTPLX_NAX_FLASH_DSPLIT4",
+            functools.partial(sdpa_nax_flash_dsplit, ndh=4),
+            4,
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_2pass_paged",
+                "mtplx.nax_detect",
+            ),
+            (
+                "MTPLX_NAX_FLASH_DSPLIT",
+                "MTPLX_NAX_FLASH_DSPLIT4",
+                "MTPLX_NAX_FLASH_DSPLIT_BLOCKS",
+                "MTPLX_FORCE_GPU_FAMILY_FALLBACK",
+            ),
+        ),
+        # 13 rows = 78 query rows per KV head: three row groups, the last one partial.
+        (
+            "nax_flash_dsplit_wide_sdpa",
+            "MTPLX_NAX_FLASH_WIDE",
+            sdpa_nax_flash_dsplit_wide,
+            13,
+            (
+                "mtplx.kernel_selfcheck",
+                "mtplx.kernels.sdpa_nax_flash_dsplit",
+                "mtplx.kernels.sdpa_2pass_paged",
+                "mtplx.nax_detect",
+            ),
+            (
+                "MTPLX_NAX_FLASH_WIDE",
+                "MTPLX_NAX_FLASH_DSPLIT",
+                "MTPLX_NAX_FLASH_DSPLIT_BLOCKS",
+                "MTPLX_FORCE_GPU_FAMILY_FALLBACK",
+            ),
+        ),
+        (
             "nax_tile_sdpa",
             "MTPLX_NAX_TILE_ROUTE",
             sdpa_nax_tile,
@@ -1156,13 +1270,17 @@ def run_kernel_selfcheck(
             ),
         ),
     ):
-        if _env_on("MTPLX_GQA_PACKED_SDPA") and _env_on(env) and nax_verify.nax_available():
-            _record(
+        enabled = _env_on(env) or (
+            packed_verify is True
+            and env == "MTPLX_NAX_FLASH_ROUTE"
+            and env not in os.environ
+        )
+        if packed_on and enabled and nax_verify.nax_available():
+            record_attention(
                 lane,
-                _SDPA_TOLERANCE,
-                lambda kernel=kernel, rows=rows: _check_gqa_packed(
-                    mx, dtype, kernel, d=256, q_len=rows
-                ),
+                kernel,
+                rows=rows,
+                d=256,
                 modules=lane_mods,
                 callables=(_check_gqa_packed, kernel),
                 env_keys=lane_envs,
@@ -1512,8 +1630,6 @@ def _model_compute_dtype(model: Any, *, prefer_moe: bool = False):
             if dt is not None:
                 return dt
     return None
-
-
 def _model_quant_signature(model: Any):
     """(dtype, bits, group_size) of the first quantized trunk projection.
 
@@ -1567,15 +1683,24 @@ def _flash_next_model(model: Any) -> bool:
     return isinstance(model_class, type) and isinstance(model, model_class)
 
 
-def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
+def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attention_budget=None) -> dict[str, Any] | None:
     """Run the selfcheck for a freshly loaded model if turbo lanes are active.
 
     Called once from ``runtime.load()`` before the runtime is returned; any
     failure inside the probe itself must never break model loading.
     """
+    model_shapes = None
+    try:
+        # The warm-up builds a copy round's pipelines for this model's widths.
+        from .kernels.copy_round_warmup import note_served_model
+
+        model_shapes = note_served_model(model)
+    except Exception as exc:  # noqa: BLE001 - a load never fails over a warm-up's bookkeeping
+        logger.warning("[mtplx] copy round warm-up could not read the model: %s", exc)
     prism_ternary = _prism_ternary_model(model)
     flash_next = _flash_next_model(model)
-    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next):
+    packed_verify = attention_budget is not None if geometry is not None else None
+    if not selfcheck_enabled(prism_ternary=prism_ternary, flash_next=flash_next, packed_verify=packed_verify):
         return None
     try:
         import mlx.core as mx
@@ -1616,6 +1741,14 @@ def maybe_run_model_selfcheck(model: Any) -> dict[str, Any] | None:
         }
         if moe_dtypes_to_check is not None:
             run_kwargs["moe_dtypes"] = moe_dtypes_to_check
+        if geometry is not None:
+            run_kwargs.update(
+                attention_geometry=(geometry.heads, geometry.kv_heads, geometry.head_dim),
+                proofs=proofs,
+                attention_budget=attention_budget,
+                attention_dtype=getattr(model_shapes, "dtype", dtype),
+                packed_verify=packed_verify,
+            )
         report = run_kernel_selfcheck(
             dtype,
             bits,

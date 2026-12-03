@@ -1,11 +1,11 @@
 """The sizes of a hybrid trunk, read once from its config.
 
-Code that would otherwise compare a checkpoint with Flash-Next's numbers
+Everything that used to compare a loaded model with Flash-Next's numbers
 (2,560 wide, 48 layers, 512 experts, one n-gram layer) asks a ``Geometry``
-instead; the census and the forge do.  It holds for both hybrid families
-(with and without hyper-connection streams), so a routed-expert model
-without n-gram rows and with ordinary attention is described by the same
-value.
+instead: the lane plan, the engine's site keys, the kernel fences, the
+synthetic packs, the forge.  It holds for both hybrid families (with and
+without hyper-connection streams), so a routed-expert model without n-gram
+rows and with ordinary attention is described by the same value.
 
 Like ``signature``, this is data only and imports no model module.
 """
@@ -214,7 +214,7 @@ class Geometry:
         return len(self.attention_layers) * 2 * self.kv_heads * self.head_dim * 2
 
     def sizes(self) -> dict[str, Any]:
-        """Every size under one flat name.
+        """Every size under one flat name: the vocabulary fences are written in.
 
         An absent block's sizes are None.
         """

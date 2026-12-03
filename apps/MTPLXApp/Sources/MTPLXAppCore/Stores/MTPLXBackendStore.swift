@@ -5503,10 +5503,41 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent() else { return false }
         // Where the user picked (Settings, or `codex_opens_in` /
         // `claude_code_opens_in`): Codex as MTPLX's own copy of its app by
-        // default when a proven build is installed; the client's CLI in the
-        // picked terminal otherwise or if that fails.
+        // default when a proven build is installed, Claude Code as MTPLX's
+        // own copy of the Claude app only when picked (experimental); the
+        // client's CLI in the picked terminal otherwise or if that fails.
         var terminalNotice: ClientHandoffNotice?
         let opensAppCopy = ClientOpenings.currentSurface(client.target) == ClientOpenings.mtplxApp
+        if client == .claudeCode, opensAppCopy {
+            if let app = ClaudeDesktopIntegration.findApp() {
+                let desktop = await agentCLIIntegration.launchClaudeDesktop(
+                    app: app,
+                    baseURL: baseURL,
+                    apiKey: activeAPIKey
+                )
+                await supervisor.logs.append(
+                    "Claude desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",
+                    stream: .system
+                )
+                guard isCurrent() else { return false }
+                if desktop.action == .launched {
+                    return true
+                }
+                terminalNotice = ClientHandoffNotice(
+                    target: .claudeCode,
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.claudeCode).terminalName),
+                    detail: tr("MTPLX could not open the Claude app: %@", desktop.detail),
+                    isWarning: true
+                )
+            } else {
+                terminalNotice = ClientHandoffNotice(
+                    target: .claudeCode,
+                    status: tr("%@ opened in %@", client.displayName, ClientOpenings.currentTerminal(.claudeCode).terminalName),
+                    detail: tr("The Claude app is not installed, so Claude Code opened in the terminal."),
+                    isWarning: false
+                )
+            }
+        }
         if client == .codex, opensAppCopy, let app = CodexDesktopIntegration.findApp() {
             if app.supported {
                 // A copy from an earlier Start is closed and reopened on this

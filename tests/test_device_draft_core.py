@@ -115,3 +115,39 @@ def test_state_signature_survives_shape_stable_swaps() -> None:
     # Capacity growth changes the traced shapes and must invalidate.
     cache[0].compile_state[0][0] = mx.zeros((1, 4, 64, 64), dtype=mx.float16)
     assert _device_core_state_signature(cache) != first
+
+
+@pytest.mark.parametrize("core", ["device-d2", "device"])
+def test_each_device_core_compiles_its_draft_in_the_compiled_arithmetic_context(core, monkeypatch):
+    from compact_proposal_law import logits, runtime
+    from mtplx import generation
+    from mtplx.kernels import launch_cuts
+
+    rt = runtime(*logits())
+    observed = []
+    rt.routed_moe_lane = True
+    actual = rt.model.mtp_forward
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {})
+
+    def probe(*args, **kwargs):
+        observed.append(launch_cuts.call_context())
+        launch_cuts.engaged("test_device_forward")
+        return actual(*args, **kwargs)
+
+    rt.model.mtp_forward = probe
+    hidden = mx.zeros((1, 1, 2))
+    token = mx.array([[3]])
+    if core == "device-d2":
+        compiled = generation._make_device_d2_draft_core(rt, hidden, token, mtp_hidden_variant="post_norm")
+    else:
+        compiled = generation._make_device_draft_core_inner(
+            rt, hidden, token, mtp_hidden_variant="post_norm", depth=2, mtp_cache=[],
+            draft_sampler=SamplerConfig(temperature=0), seed=11, frspec_ids=None, frspec_full_vocab=0)
+    assert observed[-2:] == [launch_cuts.COMPILED, launch_cuts.COMPILED]
+    assert not launch_cuts._ENGAGED.get("test_device_forward")
+    for n in range(2):
+        if core == "device-d2":
+            generation._run_device_d2_draft_core(compiled, hidden, 3)
+        else:
+            generation._run_device_draft_core(compiled, hidden, 3, seed=n)
+    assert launch_cuts._ENGAGED["test_device_forward"] == 4

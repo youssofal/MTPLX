@@ -1,5 +1,7 @@
+import csv
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -181,6 +183,39 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     assert legacy.read_text() == "old format"
 
 
+def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
+    from mtplx.kernels.first_use import GpuRace
+
+    # Nine interleaved buffers per arm on a busy Mac. Its original health record
+    # kept both GPU endpoints and the encode-plus-GPU minima for all 80 shapes.
+    fixture = Path(__file__).parent / "fixtures/recurrent_rows_gpu_ranges.csv"
+    decisions = Counter()
+    cold = ProofCache("busy GPU", tmp_path)
+    results = []
+    with fixture.open() as data:
+        for shape, row in enumerate(csv.DictReader(data)):
+            stock = int(row["stock_gpu_ns"]), int(row["stock_gpu_max_ns"])
+            candidate = int(row["candidate_gpu_ns"]), int(row["candidate_gpu_max_ns"])
+            sample = GpuRace(stock, candidate, 1)
+            result = cold.decide("recurrent_rows", shape, lambda: (True, None), race=lambda _: sample)
+            results.append(result)
+            decision = cold.timing_for("recurrent_rows", shape)["decision"]
+            decisions[decision] += 1
+            if decision == "win":
+                assert result == (True, None)
+                assert max(candidate) < min(stock)
+                assert 100 * int(row["candidate_encode_gpu_ns"]) <= 95 * int(row["stock_encode_gpu_ns"])
+    assert decisions == {"win": 52, "loss": 10, "inconclusive": 18}
+
+    def unexpected(*_):
+        pytest.fail("a warm load repeated a recorded decision")
+
+    warm = ProofCache("busy GPU", tmp_path)
+    for shape, result in enumerate(results):
+        assert warm.decide("recurrent_rows", shape, unexpected, race=unexpected) == result
+    assert (cold.checks, warm.hits, warm.checks) == (80, 80, 0)
+
+
 def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
@@ -213,6 +248,112 @@ def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, m
     settled = ProofCache("device", tmp_path)
     assert settled.decide("tile", 1, lambda: pytest.fail("settled win retried"), race=lambda _: overlap) == (True, None)
 
+
+def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
+    import mlx.core as mx
+    from mtplx.engine.runtime import available
+    from mtplx.kernels.first_use import gpu_minima, _RACE_ROUNDS
+
+    if not available():
+        pytest.skip("native Metal timing module unavailable")
+    x = mx.ones(4096)
+    weight = mx.arange(4096, dtype=mx.float32)
+    timing = gpu_minima(lambda v: v + weight, lambda v: v * weight, [x], pinned=[weight])
+    assert len(timing.stock) == len(timing.candidate) == _RACE_ROUNDS
+    assert timing.repeats > 1 and all(t > 0 for t in timing)
+    assert float(mx.sum(x).item()) == 4096
+    different = gpu_minima(lambda v: v * weight, lambda v: (v * weight, mx.sum(v)), [x], pinned=[weight])
+    receipt = different.receipt()
+    assert receipt["stock_launches"] < receipt["candidate_launches"]
+    assert receipt["price_metric"] == "encode_plus_gpu" and len(different.stock_encode) == _RACE_ROUNDS
+
+
+@pytest.mark.parametrize("settings", [None, {"num_experts": 0}, {"hc_count": 4}])
+def test_incomplete_routed_model_geometry_counts_each_affected_cut(monkeypatch, settings):
+    from mtplx.kernels import first_use, launch_cuts
+    from tests.a3b_tiny_synth import TEXT_CONFIG
+
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {})
+    text = {"hidden_size": 32} if settings is None else {**TEXT_CONFIG, **settings}
+    assert first_use.moe_geometry({"model_type": "qwen3_5_moe", "text_config": text}) is None
+    for cut in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
+                "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
+        reason, = launch_cuts._DECLINED[cut]
+        assert "geometry" in reason and launch_cuts._DECLINED[cut][reason] == 1
+
+
+def test_routed_install_uses_config_geometry_on_an_unrecognized_pack_and_gpu(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from mtplx import mtp_patch, runtime
+    from mtplx.kernels import expert_block, recurrent_projections
+    from mtplx.qwen4_draft_device_chain import claim, release
+    from mtplx.sampling import SamplerConfig
+    from tests.a3b_tiny_synth import tiny_model, tiny_model_with_draft_head
+
+    path = tmp_path / "independent-pack-name"
+    path.mkdir()
+    tiny_model_with_draft_head(path, vocab_size=248_320)
+    monkeypatch.setattr(runtime, "_load_base_model", lambda p, config: (
+        tiny_model(vocab_size=248_320), SimpleNamespace(eos_token_id=0)))
+    actual = mx.device_info
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**actual(*args), "device_name": "unrecognized GPU"})
+    monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS", raising=False)
+    config = json.loads((path / "config.json").read_text())
+    config["public_model_id"] = "unrecognized-serving-id"
+    (path / "config.json").write_text(json.dumps(config))
+    seen, stores = {}, []
+    def projected(model, layout, store):
+        seen["projections"] = layout.width
+        stores.append(store)
+        return {}
+    def compacted(model, layout, store):
+        seen["weights"] = layout.width
+        stores.append(store)
+        return ()
+    def experts(model, *, include_draft, proofs):
+        seen["experts"] = include_draft
+        stores.append(proofs)
+        return {"layers": 0, "declined": {}, "fenced": {}}
+    monkeypatch.setattr(recurrent_projections, "install", projected)
+    monkeypatch.setattr(mtp_patch, "compact_dense_draft_weights", compacted)
+    monkeypatch.setattr(expert_block, "install", experts)
+    loaded = runtime.load(path, mtp=True)
+    assert loaded.routed_moe_lane and loaded.sampled_draft_chain_default
+    assert loaded.draft_vocabulary == "builtin:qwen38-code-64k"
+    text = getattr(loaded.model, "language_model", loaded.model)
+    assert text._mtplx_draft_lm_head is text._mtplx_frspec_draft_head
+    plan, why = claim(loaded, SamplerConfig(temperature=0.6, top_p=0.95, top_k=20))
+    assert why is None and plan.rows == 65_536
+    release(plan)
+    assert seen == {"projections": 128, "weights": 128, "experts": True}
+    assert loaded.kernel_proofs is not None and all(store is loaded.kernel_proofs for store in stores)
+
+
+def test_dense_hybrid_keeps_held_routed_cuts_out_of_its_defaults(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mtplx.kernels import launch_cuts, verify_cut
+    from mtplx.kernels.first_use import ProofCache
+
+    launch_cuts.load_all()
+    model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+    runtime = SimpleNamespace(model=model, dense_verify_default=True)
+    called = []
+    installers = {name: (lambda target, n=name: called.append(n)) for name in (
+        "dense_recurrent_rows", "recurrent_projections", "residual_norm", "verify_head_offsets",
+    )}
+    monkeypatch.setattr(launch_cuts, "hybrid_installers", lambda: installers.copy())
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    for switch, expected in (("a", ["dense_recurrent_rows", "recurrent_projections"]),
+                             ("a,+residual_norm", ["dense_recurrent_rows", "recurrent_projections", "residual_norm"])):
+        called.clear()
+        monkeypatch.setenv(launch_cuts.ENV, switch)
+        verify_cut.install_hybrid(runtime, {"model_type": "qwen3_5"}, tmp_path, proofs=ProofCache(None, None))
+        assert called == expected
+    runtime.dense_verify_default = False
+    called.clear()
+    verify_cut.install_hybrid(runtime, {"model_type": "qwen3_5"}, tmp_path, proofs=ProofCache(None, None))
+    assert called == []
 
 
 def test_a_launch_sensitive_price_uses_each_buffers_encode_and_gpu_time(tmp_path):

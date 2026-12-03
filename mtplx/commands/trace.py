@@ -1533,6 +1533,49 @@ def _fmt_thinking(summary: dict | None) -> str:
     )
 
 
+def _think_tokens(row: dict) -> Any:
+    """The turn's reasoning tokens: the client's count when it reports one,
+    else the server's (Pi and Hermes report none)."""
+
+    client = row.get("client_reasoning_tokens")
+    return client if client is not None else row.get("reasoning_tokens")
+
+
+def _thinking_s(row: dict) -> float | None:
+    """Thinking before the answer: from the request's arrival to its last
+    reasoning delta (0 for a turn that streamed none); None for a row from a
+    server that did not record it."""
+
+    if row.get("reasoning_s") is not None:
+        return float(row["reasoning_s"])
+    if row.get("reasoning_tokens") is not None or row.get("first_visible_s") is not None:
+        return 0.0
+    return None
+
+
+def _thinking_summary(rows: list[dict]) -> dict | None:
+    """Thinking before the answer over a session's streamed turns."""
+
+    waits = sorted(w for w in map(_thinking_s, rows) if w is not None)
+    if not waits:
+        return None
+    return {
+        "turns": len(waits),
+        "median_s": round(statistics.median(waits), 2),
+        "over_10s": sum(1 for wait in waits if wait > 10.0),
+        "longest_s": round(waits[-1], 2),
+    }
+
+
+def _fmt_thinking(summary: dict | None) -> str:
+    if not summary:
+        return "-"
+    return (
+        f"median {summary['median_s']:.1f}s, {summary['over_10s']} of"
+        f" {summary['turns']} turns over 10s (longest {_fmt_dur(summary['longest_s'])})"
+    )
+
+
 def _turn_row(turn: dict) -> dict:
     message = turn["message"]
     receipt = turn.get("receipt") or {}

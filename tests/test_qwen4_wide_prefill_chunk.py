@@ -15,6 +15,7 @@ import json
 import pytest
 
 from mtplx import generation
+from mtplx.attention_context import attention_phase
 from mtplx.models import qwen4_exp
 from mtplx.server import openai as oa
 from tests.test_env_flag_parsing import (
@@ -28,6 +29,13 @@ PREFILL_KEYS = (
     "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
 )
 GIB = 2**30
+
+
+@pytest.fixture(autouse=True)
+def _mid_rung_offered(monkeypatch):
+    # These seats price the 3,072 rung, which is offered only behind its
+    # switch (tests/test_wide_prefill_mid_rung_switch.py holds the default).
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MID_RUNG", "1")
 
 
 def _lane_args(tmp_path, monkeypatch):
@@ -58,7 +66,7 @@ def test_prefill_width_is_stamped_on_tensor_unit_gpus(tmp_path, monkeypatch):
     monkeypatch.setattr(oa, "_qwen4_tensor_unit_gpu", lambda: True)
     overrides = oa._server_runtime_env_overrides(args, {})
     assert overrides["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] == "4096"
-    assert overrides["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "16384"
+    assert overrides["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "4096"
     # The general crossovers are not touched: a warm turn's short suffix
     # keeps the 32,768 its own A/B chose.
     assert "MTPLX_QSA_PREFILL_MIN_CONTEXT" not in overrides
@@ -201,9 +209,38 @@ def test_the_compiled_selector_accepts_the_canonical_and_the_wide_width(monkeypa
     monkeypatch.delenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", raising=False)
     assert qwen4_exp._qsa_prefill_compile_row_set() == (2048,)
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "4096")
-    assert qwen4_exp._qsa_prefill_compile_row_set() == (2048, 4096)
+    # Every rung the admission may grant is a full chunk of real prompts.
+    assert qwen4_exp._qsa_prefill_compile_row_set() == (2048, 3072, 4096)
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "junk")
     assert qwen4_exp._qsa_prefill_compile_row_set() == (2048,)
+
+
+def test_the_rungs_offered_for_a_prompt(monkeypatch):
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "4096")
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
+    assert generation.qwen4_wide_prefill_rungs(None, prompt_tokens=131072) == [4096, 3072]
+    assert generation.qwen4_wide_prefill_rungs(None, prompt_tokens=2049) == [4096, 3072]
+    assert generation.qwen4_wide_prefill_rungs(None, prompt_tokens=2048) == []
+    # A rung the prompt cannot fill buys nothing over the next one down.
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "8192")
+    assert generation.qwen4_wide_prefill_rungs(None, prompt_tokens=3000) == [4096, 3072]
+
+
+def test_the_live_gate_grants_3072_where_4096_does_not_fit(monkeypatch):
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "4096")
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
+    # Flat bill (no geometry on this runtime): KV + 8 GiB at 4,096 rows, 6 GiB
+    # at 3,072. The line is 0.97 of 110 GiB; 4,096 is about 1 GiB over it.
+    kv = 65536 * 28_416
+    line = int(110 * GIB * 0.97)
+    live = line - kv - 7 * GIB
+    _memory(monkeypatch, limit=110 * GIB, live=live)
+    receipt: dict = {}
+    assert (
+        generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=65536, receipt=receipt)
+        == 3072
+    )
+    assert receipt["granted"] is True and receipt["granted_chunk_tokens"] == 3072
 
 
 def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
@@ -211,6 +248,7 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
         "MTPLX_QSA_PREFILL_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
     ):
         monkeypatch.delenv(key, raising=False)
     assert qwen4_exp._qsa_prefill_crossover(4096, 32768) == 32768
@@ -219,15 +257,82 @@ def test_the_lowered_crossover_applies_to_wide_forwards_only(monkeypatch):
     assert qwen4_exp._qsa_prefill_crossover(2048, 32768) == 16384
     assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 32768
     assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 32768
+    # The A/B switch (off by default) sends a warm turn's suffix there too.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert qwen4_exp._qsa_prefill_crossover(2047, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(64, 32768) == 16384
+    assert qwen4_exp._qsa_prefill_crossover(63, 32768) == 32768
+    for junk in ("junk", "0", "-4"):
+        monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", junk)
+        assert qwen4_exp._qsa_prefill_lowered_min_rows() == 2048
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
     # It can only lower the crossover, never raise an operator's lower one.
     assert qwen4_exp._qsa_prefill_crossover(4096, 8192) == 8192
     monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", "0")
     assert qwen4_exp._qsa_prefill_crossover(4096, 32768) == 32768
 
 
+def test_a_wide_forward_is_past_the_crossover_when_the_context_it_reaches_is(monkeypatch):
+    for key in (
+        "MTPLX_QSA_PREFILL_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS",
+        "MTPLX_QSA_PREFILL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(qwen4_exp, "_qsa_prefill_enabled", lambda: True)
+    reaches = qwen4_exp._qsa_prefill_reaches_wide_crossover
+
+    def sparse(rows, total):
+        with attention_phase("prefill"):
+            return (
+                qwen4_exp._qsa_large_prefill_enabled(rows, total),
+                qwen4_exp._qsa_prefill_flash_attention_enabled(rows, total),
+            )
+
+    # Unarmed: only the history floors (32,768) admit.
+    assert not reaches(4096, 4096) and not reaches(8192, 65536)
+    assert sparse(4096, 32768) == (False, False)
+    assert sparse(4096, 36864) == (True, True)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", "4096")
+    # The forward that opens a prompt, at either chunk width.
+    assert sparse(4096, 4096) == (True, True)
+    assert sparse(8192, 8192) == (True, True)
+    # Later forwards, and a 2,048-row plan's second forward.
+    assert sparse(4096, 8192) == (True, True)
+    assert sparse(2048, 4096) == (True, True)
+    # A short prompt's only forward stays dense, and so does every forward
+    # under 2,048 rows short of the general floor.
+    assert sparse(3000, 3000) == (False, False)
+    assert sparse(2048, 2048) == (False, False)
+    assert sparse(2047, 20000) == (False, False)
+    assert sparse(600, 30000) == (False, False)
+    assert sparse(600, 33368) == (True, True)
+    # With the A/B switch at 64 a suffix is judged by its first row's history
+    # against the lowered crossover, down to 64 rows.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS", "64")
+    assert sparse(2047, 20000) == (True, True)
+    assert sparse(600, 30000) == (True, True)
+    assert sparse(64, 4160) == (True, True)
+    assert sparse(600, 4695) == (False, False)
+    assert sparse(600, 4696) == (True, True)
+    assert sparse(63, 30000) == (False, False)
+    assert sparse(63, 32831) == (True, True)
+    assert sparse(3000, 3000) == (False, False)
+    monkeypatch.delenv("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")
+    # The rule only admits: an operator's lower general floors still serve.
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_MIN_CONTEXT", "2049")
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT", "2049")
+    assert sparse(600, 3000) == (True, True)
+    # Outside prefill nothing changes.
+    assert qwen4_exp._qsa_large_prefill_enabled(4096, 8192) is False
+
+
 def test_the_measured_128_gb_seat(monkeypatch):
-    """96 GiB engine budget, 88.3 GB live: granted through 64K, refused at 128K
-    (measured peaks 98.8 and 100.0 GB against a 103.1 GB budget)."""
+    """96 GiB engine budget, 88.3 GB live: 4,096 rows granted through 64K, not
+    at 128K (measured peaks 98.8 and 100.0 GB against a 103.1 GB budget), where
+    the 3,072 rung's bill (2 GiB less transient on the flat bill) fits."""
 
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "4096")
     monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
@@ -235,7 +340,8 @@ def test_the_measured_128_gb_seat(monkeypatch):
     _memory(monkeypatch, limit=96 * GIB, live=int(88.3e9))
     assert generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=4061) == 4096
     assert generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=65502) == 4096
-    assert generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=131039) is None
+    # 88.3 + 3.72 KV + 8.59 = 100.6 GB over the 99.99 GB line; 3,072: 98.5.
+    assert generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=131039) == 3072
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_PRESSURE", "0.99")
     assert generation.qwen4_wide_prefill_chunk_tokens(None, prompt_tokens=131039) == 4096
 
@@ -382,7 +488,10 @@ def test_the_flat_bill_is_the_rollback(monkeypatch):
         generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=131_039, receipt=receipt)
         is None
     )
-    assert receipt["need_bytes"] == 131_039 * 28_416 + 8 * GIB
+    # Neither rung fits (103.1 and 101.0 GB against 99.99); the receipt names
+    # the last one it billed.
+    assert receipt["billed_chunk_tokens"] == 3072
+    assert receipt["need_bytes"] == 131_039 * 28_416 + 6 * GIB
     assert "dense_attention_bytes" not in receipt
 
 
@@ -395,8 +504,16 @@ def test_a_mac_without_the_sparse_lane_is_billed_the_whole_score_matrix(monkeypa
     assert bill["dense_attention_bytes"] == 4096 * 65_502 * (2 * 24 + 7)
     assert bill["need_bytes"] > 17e9
     _memory(monkeypatch, limit=96 * GIB, live=int(84e9))
+    receipt: dict = {}
+    # 4,096 rows: 84 + 19.3 GB over the 99.99 GB line. 3,072 rows carry the
+    # whole score matrix too, at 3,072 rows (15.3 GB): 99.3, granted.
+    assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502, receipt=receipt) == 3072
+    assert receipt["dense_attention_keys"] == 65_502
+    assert receipt["dense_attention_bytes"] == 3072 * 65_502 * (2 * 24 + 7)
+    _memory(monkeypatch, limit=96 * GIB, live=int(85e9))
     assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) is None
     # The same seat with the lane on has 16 GB of room and needs 7.
+    _memory(monkeypatch, limit=96 * GIB, live=int(84e9))
     rt = _itemized(monkeypatch, sparse_lane=True)
     assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) == 4096
 
@@ -449,18 +566,20 @@ def test_the_bill_without_mid_loop_evals_covers_the_measured_peaks(monkeypatch):
             rt, rows=4096, prompt_tokens=prompt, per_token=28_416
         )
         assert measured < bill["need_bytes"] < measured + 2.5e9
-    # So tonight's two seats are refused without them, as the peaks say.
+    # So tonight's two seats are refused 4,096 rows without them, as the peaks
+    # say: at 64K the 3,072 rung fits (89.9 + 8.19 = 98.1 GB against 99.99),
+    # at 128K neither does (90.8 + 9.72 = 100.5).
     _memory(monkeypatch, limit=96 * GIB, live=int(89.9e9))
-    assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) is None
+    assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) == 3072
     _memory(monkeypatch, limit=96 * GIB, live=int(90.8e9))
     assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=131_039) is None
 
 
-def test_the_rungs_are_the_stamped_width_then_powers_of_two_down_to_4096():
-    assert generation._wide_prefill_rungs(4096) == [4096]
-    assert generation._wide_prefill_rungs(8192) == [8192, 4096]
-    assert generation._wide_prefill_rungs(16_384) == [16_384, 8192, 4096]
-    assert generation._wide_prefill_rungs(6000) == [6000, 4096]
+def test_the_rungs_are_the_stamped_width_then_powers_of_two_down_to_4096_then_3072():
+    assert generation._wide_prefill_rungs(4096) == [4096, 3072]
+    assert generation._wide_prefill_rungs(8192) == [8192, 4096, 3072]
+    assert generation._wide_prefill_rungs(16_384) == [16_384, 8192, 4096, 3072]
+    assert generation._wide_prefill_rungs(6000) == [6000, 4096, 3072]
     assert generation._wide_prefill_rungs(3000) == [3000]
 
 
@@ -495,8 +614,21 @@ def test_a_stamp_of_8192_degrades_to_4096_before_it_degrades_to_a_refusal(monkey
     assert receipt["granted"] is True and receipt["granted_chunk_tokens"] == 4096
     assert receipt["need_bytes"] == narrow_bill["need_bytes"]
     assert demotions.since(before).get("qwen4_wide_prefill_chunk_refused", 0) == 0
-    # Room for neither: the 2,048-row plan, counted.
+    # Room for 3,072 only: the last rung, still no refusal.
+    mid_bill = generation._qwen4_wide_prefill_need(
+        rt, rows=3072, prompt_tokens=65_502, per_token=28_416
+    )
+    assert mid_bill["need_bytes"] < narrow_bill["need_bytes"]
     _memory(monkeypatch, limit=96 * GIB, live=line - narrow_bill["need_bytes"] + 1)
+    receipt = {}
+    assert (
+        generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502, receipt=receipt)
+        == 3072
+    )
+    assert receipt["granted"] is True and receipt["granted_chunk_tokens"] == 3072
+    assert demotions.since(before).get("qwen4_wide_prefill_chunk_refused", 0) == 0
+    # Room for none of them: the 2,048-row plan, counted.
+    _memory(monkeypatch, limit=96 * GIB, live=line - mid_bill["need_bytes"] + 1)
     receipt = {}
     assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502, receipt=receipt) is None
     assert receipt["granted"] is False and receipt["granted_chunk_tokens"] == 0

@@ -9,7 +9,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -852,6 +852,11 @@ class ModelInspection:
     vision_header_verified: bool = False
     vision_header_error: str | None = None
     vision_header_tensors: int | None = None
+    #: The family the config's contents say this is (``backends.signature``),
+    #: whatever its ``model_type`` says; None when it is no hybrid trunk or
+    #: when it carries keys no model class reads (``signature_unread``).
+    family_signature: str | None = None
+    signature_unread: tuple[str, ...] = ()
 
     @property
     def vision(self) -> dict[str, Any]:
@@ -958,6 +963,7 @@ class ModelInspection:
             "support_level": self.compatibility.get("support_level"),
             "support_notes": self.compatibility.get("support_notes"),
             "unverified_model": self.compatibility.get("unverified_model", False),
+            "family_signature": self.family_signature,
         }
 
     def to_json(self) -> str:
@@ -2267,47 +2273,26 @@ def _inspect_hf_model(repo_id: str) -> ModelInspection:
         runtime_contract_path=(
             runtime_contract_path if runtime_contract_data is not None else None
         ),
+        **_signature_fields(config),
     )
     from mtplx.backends.registry import compatibility_for_inspection
 
     compatibility = compatibility_for_inspection(inspection).to_dict()
-    return ModelInspection(
-        model_dir=inspection.model_dir,
-        source=inspection.source,
-        resolved_revision=inspection.resolved_revision,
-        config_exists=inspection.config_exists,
-        architecture=inspection.architecture,
-        model_type=inspection.model_type,
-        mtp_num_hidden_layers=inspection.mtp_num_hidden_layers,
-        hidden_size=inspection.hidden_size,
-        num_hidden_layers=inspection.num_hidden_layers,
-        vocab_size=inspection.vocab_size,
-        num_experts=inspection.num_experts,
-        num_experts_per_tok=inspection.num_experts_per_tok,
-        laguna_s_2_1_mlx_4bit_match=inspection.laguna_s_2_1_mlx_4bit_match,
-        laguna_s_2_1_artifacts_complete=inspection.laguna_s_2_1_artifacts_complete,
-        mtp_pattern=inspection.mtp_pattern,
-        quantization=inspection.quantization,
-        sidecars=inspection.sidecars,
-        gemma4_pair=inspection.gemma4_pair,
-        vision_declared=inspection.vision_declared,
-        vision_expected_tensors=inspection.vision_expected_tensors,
-        vision_missing_keys=inspection.vision_missing_keys,
-        vision_dtypes=inspection.vision_dtypes,
-        vision_header_verified=inspection.vision_header_verified,
-        vision_header_error=inspection.vision_header_error,
-        vision_header_tensors=inspection.vision_header_tensors,
-        missing_index_shards=inspection.missing_index_shards,
-        requires_remote_code=inspection.requires_remote_code,
-        model_files=inspection.model_files,
-        repo_files=inspection.repo_files,
-        weight_keys=inspection.weight_keys,
-        mtp=inspection.mtp,
-        runtime_contract_data=inspection.runtime_contract_data,
-        runtime_contract_error=inspection.runtime_contract_error,
-        runtime_contract_path=inspection.runtime_contract_path,
-        compatibility=compatibility,
-    )
+    return replace(inspection, compatibility=compatibility)
+
+
+def _signature_fields(config: dict[str, Any]) -> dict[str, Any]:
+    """What the config's own keys say it is, for ``ModelInspection``."""
+
+    from mtplx.backends import signature
+
+    found = signature.read(config)
+    if found is None:
+        return {}
+    return {
+        "family_signature": found.family if found.servable else None,
+        "signature_unread": () if found.servable else found.unread,
+    }
 
 
 def inspect_model(model_dir: Path | str) -> ModelInspection:
@@ -2535,43 +2520,12 @@ def inspect_model(model_dir: Path | str) -> ModelInspection:
         repo_files=_local_repo_files(model_path),
         weight_keys=weight_keys,
         mtp=mtp,
+        **_signature_fields(config),
     )
     from mtplx.backends.registry import compatibility_for_inspection
 
     compatibility = compatibility_for_inspection(inspection).to_dict()
-    return ModelInspection(
-        model_dir=inspection.model_dir,
-        source=inspection.source,
-        config_exists=inspection.config_exists,
-        architecture=inspection.architecture,
-        model_type=inspection.model_type,
-        mtp_num_hidden_layers=inspection.mtp_num_hidden_layers,
-        hidden_size=inspection.hidden_size,
-        num_hidden_layers=inspection.num_hidden_layers,
-        vocab_size=inspection.vocab_size,
-        num_experts=inspection.num_experts,
-        num_experts_per_tok=inspection.num_experts_per_tok,
-        laguna_s_2_1_mlx_4bit_match=inspection.laguna_s_2_1_mlx_4bit_match,
-        laguna_s_2_1_artifacts_complete=inspection.laguna_s_2_1_artifacts_complete,
-        mtp_pattern=inspection.mtp_pattern,
-        quantization=inspection.quantization,
-        sidecars=inspection.sidecars,
-        vision_declared=inspection.vision_declared,
-        vision_expected_tensors=inspection.vision_expected_tensors,
-        vision_missing_keys=inspection.vision_missing_keys,
-        vision_dtypes=inspection.vision_dtypes,
-        vision_header_verified=inspection.vision_header_verified,
-        vision_header_error=inspection.vision_header_error,
-        vision_header_tensors=inspection.vision_header_tensors,
-        model_files=inspection.model_files,
-        repo_files=inspection.repo_files,
-        weight_keys=inspection.weight_keys,
-        mtp=inspection.mtp,
-        runtime_contract_data=inspection.runtime_contract_data,
-        runtime_contract_error=inspection.runtime_contract_error,
-        runtime_contract_path=inspection.runtime_contract_path,
-        compatibility=compatibility,
-    )
+    return replace(inspection, compatibility=compatibility)
 
 
 def require_primary_mtp_artifact(model_dir: Path | str) -> ModelInspection:

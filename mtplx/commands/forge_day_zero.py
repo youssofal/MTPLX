@@ -15,15 +15,14 @@ first stopped and the timings of a rehearsal are files, not memories.
                     sibling for M1 and M2 is derived from its parent's pack
                     (its packed weights byte for byte, its bfloat16 cast)
     vision/<pack>   Law 1, key by key: the pack's tower against upstream's
-    gate/<pack>     an FP16 sibling against its parent: logits and a greedy
-                    continuation
+    gate/<pack>     same answers with the engine on and off
     rows/<pack>     speed, memory and first text through ``mtplx serve``
     texts           the catalog entries (Python and Swift) and the cards
     publish         the upload commands, for the founder's word
 
-``gate`` and ``rows`` load a model and need the machine cool and alone, so
-they are not run from here: the command prints what to run and goes on once
-the file it writes exists.  ``publish`` is never run.
+``gate`` and ``rows`` need the machine through the safety kit, cool and
+alone, so they are not run from here: the command prints the line to run and
+goes on once the file that line writes exists.  ``publish`` is never run.
 """
 
 from __future__ import annotations
@@ -202,6 +201,14 @@ class Day:
     def pack_path(self, pack: Pack) -> Path:
         return Path(self.result(f"build/{pack.slug}")["path"])
 
+    def serve_as(self, pack: Pack, *arms: str) -> str:
+        """The launcher's argument that serves ``arms`` under the pack's own
+        id.  The harness knows the ids of published packs only; any other
+        pack it would serve under Flash-Next's, with that id's launch defaults."""
+
+        served = forge_release_kit.served_id(self.model, pack.kind)
+        return " ".join(f"--arm-model-id {arm}={served}" for arm in arms)
+
 
 @dataclass(frozen=True)
 class Step:
@@ -240,30 +247,25 @@ def steps(day: Day) -> list[Step]:
                 "every draft-head norm against upstream's stored value plus one, tensor by tensor",
                 run=_bind(_head_norms, pack),
             ),
-        ]
-        if parent is not None:
-            out += [
-                Step(
-                    f"gate/{pack.slug}",
-                    f"the same answers as {parent.kind} (logits and a greedy continuation)",
-                    handoff=_bind(_gate_line, pack, parent),
-                    awaits=_bind(_parent_check_file, pack),
-                ),
-                Step(
-                    f"rows/{pack.slug}",
-                    f"the rows of {parent.kind} (the same packed weights: not a separate speed claim)",
-                    run=_bind(_rows_of_parent, pack, parent),
-                ),
-            ]
-        else:
-            out.append(
-                Step(
-                    f"rows/{pack.slug}",
-                    "speed, memory and first text through mtplx serve",
-                    handoff=_bind(_rows_line, pack),
-                    awaits=_bind(_handoff_file, "rows", pack),
-                )
+            Step(
+                f"gate/{pack.slug}",
+                "same answers with the engine on and off (text, image)" + (", and against its parent" if parent else ""),
+                handoff=_bind(_gate_line, pack),
+                awaits=_bind(_handoff_file, "gate", pack),
+            ),
+            Step(
+                f"rows/{pack.slug}",
+                f"the rows of {parent.kind} (the same packed weights: not a separate speed claim)",
+                run=_bind(_rows_of_parent, pack, parent),
             )
+            if parent is not None
+            else Step(
+                f"rows/{pack.slug}",
+                "speed, memory and first text through mtplx serve",
+                handoff=_bind(_rows_line, pack),
+                awaits=_bind(_handoff_file, "rows", pack),
+            ),
+        ]
     out += [
         Step("texts", "catalog entries (Python and Swift) and the cards, from the measured rows", run=_texts),
         Step("publish", "upload: the founder's word", handoff=_publish_lines),
@@ -495,12 +497,23 @@ def _handoff_file(day: Day, kind: str, pack: Pack) -> Path:
     return day.out / kind / f"{pack.slug}.json"
 
 
-def _gate_line(day: Day, pack: Pack, parent: Pack) -> str:
-    return (
-        "compare the sibling with its parent, one model at a time (argmax agreement and top-20 overlap at least "
-        "0.90 on the last prompt positions, and a greedy continuation; the casts are exact, so only the "
+def _gate_line(day: Day, pack: Pack) -> str:
+    line = (
+        "run a correctness window on the pack with the engine on and off, then record its verdict:\n"
+        f"      <launcher> dzg-{pack.slug} --order cand,candoff --cells flappy,L4096,image --fixed-salt day-zero "
+        f"--arm-pack cand={day.pack_path(pack)} --arm-pack candoff={day.pack_path(pack)} "
+        f"{day.serve_as(pack, 'cand', 'candoff')} "
+        "--arm-env candoff=MTPLX_NATIVE_ENGINE=0 --min-cool 0 --die-max 99 --no-pulse\n"
+        f"      same_answers.py <the window's rows folder> --out {_handoff_file(day, 'gate', pack)}"
+    )
+    parent = _parent_of(day, pack)
+    if parent is None:
+        return line
+    return line + (
+        "\n      and the sibling against its parent, one model at a time (argmax agreement and top-20 overlap at "
+        "least 0.90 on the last prompt positions, and a greedy continuation; the casts are exact, so only the "
         "activations' rounding differs):\n"
-        f"      <python> scripts/quality_fp16_parent_logitdiff_20260707.py --parent {day.pack_path(parent)} "
+        f"      polite.sh --big <python> scripts/quality_fp16_parent_logitdiff_20260707.py --parent {day.pack_path(parent)} "
         f"--sibling {day.pack_path(pack)} --output {_parent_check_file(day, pack)}"
     )
 
@@ -527,15 +540,17 @@ def _rows_of_parent(day: Day, pack: Pack, parent: Pack) -> dict[str, Any]:
 def _rows_line(day: Day, pack: Pack) -> str:
     stamped = day.result(f"build/{pack.slug}").get("recommended_profile") or "its stamped profile"
     other = "sustained" if stamped == "turbo" else "turbo"
-    served = forge_release_kit.served_id(day.model, pack.kind)
     return (
-        f"measure the pack through `mtplx serve` under the id {served} (served {stamped}, as stamped), interleaved "
-        f"with itself on the {other} profile and with the best pack users have today, at the family's own "
-        "sampler: first text, prompt reading and decode from 4K to 131K and on an image turn, and peak memory. "
-        f"Record the rows of the stamped profile as JSON in {_handoff_file(day, 'rows', pack)} "
-        "(peak_memory_gib, measured_on, and the rows the card states).\n"
-        f"      if the {other} profile finishes the task sooner, set recommended_profile to {other} in the pack's "
-        "mtplx_runtime.json and record its rows instead"
+        f"run a scored window on the pack (served {stamped}, as stamped) beside itself on the {other} profile and "
+        "beside the best pack users have today, then record its rows:\n"
+        f"      <launcher> dzr-{pack.slug} --order cand,candp,candb,cand,candp,candb "
+        "--cells flappy,L4096,L16384,L65536,L131072,image "
+        f"--arm-pack cand={day.pack_path(pack)} --arm-pack candp={day.pack_path(pack)} --arm-argv 'candp=--profile {other}' "
+        f"{day.serve_as(pack, 'cand', 'candp')} "
+        "--arm-pack candb=<today's best pack> --hold --purge\n"
+        f"      card_rows.py <the window's rows folder> --arm cand --out {_handoff_file(day, 'rows', pack)}\n"
+        f"      if candp wins the task's wall-clock, set recommended_profile to {other} in the pack's mtplx_runtime.json "
+        "and record the rows again with --arm candp"
     )
 
 
@@ -544,6 +559,9 @@ def _texts(day: Day) -> dict[str, Any]:
 
     described = []
     for pack in day.packs:
+        gate = json.loads(_handoff_file(day, "gate", pack).read_text(encoding="utf-8"))
+        if gate.get("same") is not True:
+            raise Stop(f"{pack.kind}: the engine changed an answer ({_handoff_file(day, 'gate', pack)}); nothing is written about it")
         if _parent_of(day, pack) is not None:
             check = _parent_check_file(day, pack)
             against = json.loads(check.read_text(encoding="utf-8")) if check.exists() else {}

@@ -778,6 +778,15 @@ def _decoded_for_one_request(entry: Any) -> bool:
     return bool(getattr(entry, "decoded_for_request", False))
 
 
+def _decoded_for_one_request(entry: Any) -> bool:
+    """Whether ``entry`` is a snapshot the SSD tier decoded for one lookup and
+    the bank never held (``_cold_near_prefix_candidate``): its arrays are
+    referenced by nothing else, so a restore may take them instead of
+    copying them. The caller checks the bank does not hold it."""
+
+    return bool(getattr(entry, "decoded_for_request", False))
+
+
 def _cache_kv_offset(cache: list[Any] | None) -> int | None:
     """Tokens the attention layers of a stock cache hold, or None."""
 
@@ -6446,8 +6455,16 @@ class SessionBank:
         protect_keys: Any = (),
         write_out_before_release: bool = False,
         write_out_max_s: float | None = None,
+        durable_only: bool = False,
+        max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Release whole sessions' RAM state until ``target_bytes`` is freed.
+
+        ``durable_only`` stops before the first session that has anything
+        not published to the cold tier: only conversations a restore can
+        read back from disk leave RAM, nothing is dropped (the admission's
+        step before it narrows a prefill chunk). ``max_session_bytes`` skips
+        a session that holds more than that in RAM.
 
         The last reclamation step before the server refuses a prompt that
         does not fit. A chosen session gives up every RAM entry it owns
@@ -6551,6 +6568,10 @@ class SessionBank:
         for group in sorted(groups, key=order_key):
             if target is not None and released_bytes >= target:
                 break
+            if durable_only and order_key(group)[0]:
+                # Sorted with the wholly published sessions first: the rest
+                # would lose state no disk holds.
+                break
             members = [
                 entry
                 for entry in groups[group]
@@ -6559,6 +6580,10 @@ class SessionBank:
             ]
             held_by_queue = list(queued.get(group, ()))
             if not members and not held_by_queue:
+                continue
+            if max_session_bytes is not None and sum(
+                int(entry.held_nbytes) for entry in members
+            ) > int(max_session_bytes):
                 continue
             session_id = (members or held_by_queue)[0].session_id
             releaser = None

@@ -6,11 +6,13 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from .kernels.expert_block import layer_output
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +452,54 @@ def _target_layer_eval_every(context_len: int) -> int:
                 selected = max(0, every)
         return selected
     return int(os.environ.get("MTPLX_TARGET_LAYER_EVAL_EVERY", "0") or "0")
+
+
+def _verify_async_chunk_layers() -> int:
+    """Layers per non-blocking submit inside a decode verify (0 = off).
+
+    ``MTPLX_VERIFY_ASYNC_CHUNK_LAYERS=N`` makes the eager verify forward call
+    ``mx.async_eval`` on the residual stream every N layers, so the GPU starts
+    on layers 0..N-1 while the host is still building the graph for the rest.
+    Same kernels, same inputs, only the submit points move: the output is
+    bit-identical. Inside a graph transformation (the compiled verify trace)
+    nothing is submitted, so the compiled path is unchanged. Measured on
+    Qwen3.6-35B-A3B (6-bit, eager verify) at depth 2: the host spends ~2 ms
+    per round building the verify graph with the GPU idle; N=8 cut the round
+    from ~26 to ~23.7 ms (M5 Pro, 2026-09-30).
+    Default off.
+    """
+
+    raw = os.environ.get("MTPLX_VERIFY_ASYNC_CHUNK_LAYERS", "").strip().lower()
+    if raw in {"", "0", "off", "false", "no", "none"}:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _try_async_submit(array: mx.array) -> bool:
+    """``mx.async_eval(array)`` unless a graph transformation is tracing.
+
+    The chunked submit only belongs on the eager verify path. Inside an
+    ``mx.compile`` trace (the compiled verify bank, a compiled forward) an
+    ``async_eval`` raises, and the bank would count that as a trace failure
+    and demote the whole verify to eager. Returns False when tracing, so the
+    caller stops submitting for the rest of the forward and the traced graph
+    is exactly the one built with the switch off.
+    """
+
+    from .compile_state import compile_trace_active
+
+    if compile_trace_active():
+        return False
+    try:
+        mx.async_eval(array)
+    except ValueError as exc:
+        if "graph transformation" not in str(exc):
+            raise
+        return False
+    return True
 
 
 def _make_linear_conv1d_kernel():
@@ -1004,10 +1054,24 @@ def _make_linear_gated_delta_from_conv_tape_kernel():
     )
 
 
-def _make_linear_gated_delta_from_conv_tape_replay_kernel():
-    if not mx.metal.is_available():
-        return None
+def _tape_replay_source(copy_window: bool = False, *, device_keep: bool = False) -> str:
+    """The tape replay kernel's source: ``Steps`` rows of the recurrence from
+    ``state_in``, as the capture recorded them.
 
+    ``copy_window`` stages every kept key first and also copies the selected
+    convolution window (the dense commit). ``device_keep`` is the round
+    program's commit: the kept row count ``keep`` is an input read on the
+    device. Every row kept (``keep >= T``) starts from the verify's own final
+    state and replays none; otherwise ``keep`` rows replay from ``state_in``.
+    It also copies the convolution tail of row ``keep - 1`` (``all_conv`` into
+    ``next_conv``), as ``commit_captured_prefix`` does. The stock kernel's
+    text is the same either way, so one source serves both.
+    """
+
+    if device_keep and copy_window:
+        raise ValueError("the device-kept commit has no window copy")
+    state_source = "(keep >= T ? final_state : state_in)" if device_keep else "state_in"
+    steps = "(keep >= T ? 0 : keep)" if device_keep else "Steps"
     source = """
         auto n = thread_position_in_grid.z;
         auto b_idx = n / Hv;
@@ -1020,19 +1084,20 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel():
         auto dv_idx = thread_position_in_grid.y;
         float inv_scale = 1.0f / metal::sqrt(float(Dk));
         float k_scale = static_cast<float>(static_cast<InT>(inv_scale));
-        threadgroup float k_shared[Dk];
+    """
+    read_state = """
 
-        const device StT* state_ptr = state_in + (n * Dv + dv_idx) * Dk;
+        const device StT* state_ptr = """ + state_source + """ + (n * Dv + dv_idx) * Dk;
         float state[n_per_t];
         for (int i = 0; i < n_per_t; ++i) {
           auto s_idx = n_per_t * dk_idx + i;
           state[i] = static_cast<float>(state_ptr[s_idx]);
         }
 
-        for (int t = 0; t < Steps; ++t) {
+    """
+    read_key = """
           auto conv_t = conv_out + (b_idx * T + t) * ConvDim;
           auto k_t = conv_t + KeyDim + hk_idx * Dk;
-          auto g_t = g + (b_idx * T + t) * Hv;
 
           if (local_dv_idx == 0) {
             float k_sum = 0.0f;
@@ -1048,33 +1113,98 @@ def _make_linear_gated_delta_from_conv_tape_replay_kernel():
             for (int i = 0; i < n_per_t; ++i) {
               auto s_idx = n_per_t * dk_idx + i;
               auto k_norm = static_cast<InT>(k_raw[i] * k_inv);
-              k_shared[s_idx] =
+              KEY(s_idx) =
                 static_cast<float>(static_cast<InT>(static_cast<float>(k_norm) * k_scale));
             }
           }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
+    update_state = """
 
+          auto g_t = g + (b_idx * T + t) * Hv;
           auto delta = tape[((b_idx * T + t) * Hv + hv_idx) * Dv + dv_idx];
           for (int i = 0; i < n_per_t; ++i) {
             auto s_idx = n_per_t * dk_idx + i;
             state[i] = state[i] * g_t[hv_idx];
-            state[i] = state[i] + k_shared[s_idx] * delta;
+            state[i] = state[i] + KEY(s_idx) * delta;
             state[i] = static_cast<float>(static_cast<StT>(state[i]));
           }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
+    """
+    loop = "for (int t = 0; t < " + steps + "; ++t) {\n"
+    barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    if copy_window:
+        # Stage every kept key before updating state. A length-three commit
+        # needs one shared-memory barrier instead of six.
+        source += "threadgroup float keys[Steps][Dk];\n#define KEY(i) keys[t][i]\n"
+        source += loop + read_key + "}\n" + barrier + read_state + loop + update_state + "}\n"
+    else:
+        source += "threadgroup float keys[Dk];\n#define KEY(i) keys[i]\n"
+        source += read_state + loop + read_key + barrier + update_state + barrier + "}\n"
+    source += """
         auto state_t = state_out + (n * Dv + dv_idx) * Dk;
         for (int i = 0; i < n_per_t; ++i) {
           auto s_idx = n_per_t * dk_idx + i;
           state_t[s_idx] = static_cast<StT>(state[i]);
         }
+        #undef KEY
     """
+    if copy_window:
+        # The same recurrence on its ordinary contiguous operands. Bind the
+        # selected convolution window as a view and write an owned tail.
+        # Strides are in elements and include a non-contiguous channel axis.
+        source += """
+            const size_t elements = size_t(WindowRows) * ConvDim;
+            const size_t worker = (size_t(dv_idx) * Hv + hv_idx) * 32 + dk_idx;
+            for (size_t at = worker; at < elements; at += size_t(Hv) * Dv * 32) {
+                const size_t src = b_idx * window_strides[0] + (
+                    window_strides[1] == ConvDim && window_strides[2] == 1 ? at :
+                    (at / ConvDim) * window_strides[1] + (at % ConvDim) * window_strides[2]);
+                window_out[b_idx * elements + at] = window[src];
+            }
+        """
+    if device_keep:
+        source += """
+        const size_t index = (size_t(n)*Dv+dv_idx)*32+dk_idx;
+        const size_t span = size_t(Hv)*Dv*32*B;
+        for (size_t j=index; j<size_t(B)*ConvKeep*ConvDim; j+=span) {
+            const size_t per_batch = size_t(ConvKeep)*ConvDim;
+            const size_t ix = (j/per_batch*T+(keep-1))*per_batch+j%per_batch;
+            next_conv[j] = all_conv[ix];
+        }
+    """
+    return source
+
+
+@lru_cache(maxsize=2)
+def _make_linear_gated_delta_from_conv_tape_replay_kernel(copy_window: bool = False):
+    if not mx.metal.is_available():
+        return None
+    inputs = ["tape", "conv_out", "g", "state_in", "T"]
+    outputs = ["state_out"]
+    name = "mtplx_linear_gated_delta_from_conv_tape_replay_v1"
+    if copy_window:
+        inputs.append("window")
+        outputs.append("window_out")
+        name = "mtplx_dense_tape_commit"
     return mx.fast.metal_kernel(
-        name="mtplx_linear_gated_delta_from_conv_tape_replay_v1",
-        input_names=["tape", "conv_out", "g", "state_in", "T"],
-        output_names=["state_out"],
-        source=source,
+        name=name, input_names=inputs, output_names=outputs, source=_tape_replay_source(copy_window),
+        ensure_row_contiguous=not copy_window,
+    )
+
+
+@lru_cache(maxsize=1)
+def make_tape_commit_kernel():
+    """The round program's commit (``_tape_replay_source(device_keep=True)``):
+    inputs ``tape, conv_out, g, state_in, T, keep, final_state, all_conv``,
+    outputs ``state_out, next_conv``. Templates as the replay's, plus
+    ``ConvKeep`` (convolution rows kept) and ``B`` (batch)."""
+
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="mtplx_round_tape_commit",
+        input_names=["tape", "conv_out", "g", "state_in", "T", "keep", "final_state", "all_conv"],
+        output_names=["state_out", "next_conv"],
+        source=_tape_replay_source(device_keep=True),
     )
 
 
@@ -1436,7 +1566,7 @@ def _maybe_contiguous_authoritative_gdn_leaf(value: mx.array) -> mx.array:
 
 
 def _gdn_tape_meta(gdn: Any) -> dict[str, int]:
-    return {
+    meta = {
         "conv_dim": int(gdn.conv_dim),
         "head_k_dim": int(gdn.head_k_dim),
         "head_v_dim": int(gdn.head_v_dim),
@@ -1444,6 +1574,9 @@ def _gdn_tape_meta(gdn: Any) -> dict[str, int]:
         "num_v_heads": int(gdn.num_v_heads),
         "key_dim": int(gdn.key_dim),
     }
+    if getattr(gdn, "_mtplx_dense_commit", False):
+        meta["dense_commit"] = 1
+    return meta
 
 
 def _gdn_meta_int(meta: Any, name: str) -> int:
@@ -1762,6 +1895,13 @@ def _ensure_split_gdn_projections(gdn: Any) -> bool:
 def _gdn_input_projections(
     gdn: Any, inputs: mx.array
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    binding = getattr(gdn, "_mtplx_recurrent_inputs", None)
+    if binding is not None:
+        from .kernels.recurrent_projections import project
+
+        joined = project(binding, inputs, layer=gdn)
+        if joined is not None:
+            return joined
     _ensure_split_gdn_projections(gdn)
     fuse_mode = os.environ.get("MTPLX_FUSE_GDN_PROJECTIONS", "").lower()
     if fuse_mode in {"all", "4to1", "one"}:
@@ -1802,14 +1942,18 @@ def _gdn_input_projections(
 
 
 def _stock_conv1d_capture(qkv: mx.array, base_conv_state: mx.array, gdn: Any):
-    """Run the exact MLX Conv1d path and capture each linear-prefix state."""
-    B, T, _ = qkv.shape
-    keep = int(base_conv_state.shape[1])
-    conv_input = mx.concatenate([base_conv_state, qkv], axis=1)
-    conv_out = nn.silu(gdn.conv1d(conv_input))
-    conv_states = mx.stack(
-        [conv_input[:, i + 1 : i + 1 + keep, :] for i in range(T)],
-        axis=1,
+    """Convolve the tape and expose the state after every verified row."""
+    batch, rows, channels = qkv.shape
+    keep = base_conv_state.shape[1]
+    tape = mx.concatenate([base_conv_state, qkv], axis=1)
+    conv_out = nn.silu(gdn.conv1d(tape))
+    # Row r retains tape rows r+1 through r+keep. Adjacent windows share
+    # all but one row, so both the row and the lag advance by one tape stride.
+    conv_states = mx.as_strided(
+        tape,
+        shape=(batch, rows, keep, channels),
+        strides=((rows + keep) * channels, channels, channels, 1),
+        offset=channels if rows and keep else 0,
     )
     return conv_out, conv_states
 
@@ -2058,6 +2202,7 @@ def _linear_gated_delta_from_conv_tape_replay(
     gdn_meta: Any,
     *,
     steps: int,
+    window: mx.array | None = None,
 ):
     if _linear_gated_delta_from_conv_tape_replay_kernel is None:
         return None
@@ -2081,8 +2226,18 @@ def _linear_gated_delta_from_conv_tape_replay(
         tgy = 8 if Dv % 8 == 0 else 4
     input_type = conv_out.dtype
     state_type = state.dtype
-    (state_out,) = _linear_gated_delta_from_conv_tape_replay_kernel(
-        inputs=[tape, conv_out, g, state, T],
+    kernel = _linear_gated_delta_from_conv_tape_replay_kernel
+    inputs = [tape, conv_out, g, state]
+    extra_template = []
+    shapes, dtypes = [state.shape], [state_type]
+    if window is not None:
+        kernel = _make_linear_gated_delta_from_conv_tape_replay_kernel(True)
+        inputs = [mx.contiguous(value) for value in inputs]
+        extra_template = [("WindowRows", int(window.shape[1]))]
+        shapes.append(window.shape)
+        dtypes.append(window.dtype)
+    outputs = kernel(
+        inputs=[*inputs, T, *(() if window is None else (window,))],
         template=[
             ("InT", input_type),
             ("StT", state_type),
@@ -2093,13 +2248,13 @@ def _linear_gated_delta_from_conv_tape_replay(
             ("KeyDim", _gdn_meta_int(gdn_meta, "key_dim")),
             ("ConvDim", _gdn_meta_int(gdn_meta, "conv_dim")),
             ("Steps", steps),
+            *extra_template,
         ],
         grid=(32, Dv, B * Hv),
         threadgroup=(32, tgy, 1),
-        output_shapes=[state.shape],
-        output_dtypes=[state_type],
+        output_shapes=shapes, output_dtypes=dtypes,
     )
-    return state_out
+    return outputs[0] if window is None else (outputs[0], outputs[1])
 
 
 def _linear_gated_delta_from_conv_inline_g_capture(
@@ -2670,11 +2825,19 @@ def _stock_gated_delta_capture(
     state: mx.array,
     mask: Any,
     gdn: Any,
+    *,
+    cohort: bool = False,
 ):
     """Capture per-position recurrent state through stock MLX single-token steps."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.models.gated_delta import compute_g, gated_delta_kernel, gated_delta_ops, gated_delta_update
 
     T = int(q.shape[1])
+    # A sigmoid on a slice can reuse a nonzero byte offset. In the joint
+    # recording read beta from a single allocation. Keep compute_g at its
+    # original token width, where its compiled arithmetic was proved.
+    beta = mx.sigmoid(b) if cohort else None
+    use_kernel = not gdn.training and mx.default_device() == mx.gpu and mx.metal.is_available()
+    update = gated_delta_kernel if use_kernel else gated_delta_ops
     outs = []
     states = []
     current = state
@@ -2682,18 +2845,14 @@ def _stock_gated_delta_capture(
         step_mask = None
         if mask is not None and not isinstance(mask, str):
             step_mask = mask[:, idx : idx + 1]
-        out, current = gated_delta_update(
-            q[:, idx : idx + 1, :, :],
-            k[:, idx : idx + 1, :, :],
-            v[:, idx : idx + 1, :, :],
-            a[:, idx : idx + 1, :],
-            b[:, idx : idx + 1, :],
-            gdn.A_log,
-            gdn.dt_bias,
-            current,
-            step_mask,
-            use_kernel=not gdn.training,
-        )
+        row = slice(idx, idx + 1)
+        qkv = q[:, row], k[:, row], v[:, row]
+        if beta is None:
+            out, current = gated_delta_update(*qkv, a[:, row], b[:, row], gdn.A_log,
+                                              gdn.dt_bias, current, step_mask, use_kernel=not gdn.training)
+        else:
+            decay = compute_g(gdn.A_log, a[:, row], gdn.dt_bias)
+            out, current = update(*qkv, decay, beta[:, row], current, step_mask)
         outs.append(out)
         states.append(current)
     return mx.concatenate(outs, axis=1), mx.stack(states, axis=1)
@@ -2710,6 +2869,21 @@ def _count_gdn_capture_fallback(reason: str) -> None:
     gdn_capture_fallback_counts[reason] = gdn_capture_fallback_counts.get(reason, 0) + 1
 
 
+def _stock_tape_rows(gdn, qkv, z, a, b, conv_state, state):
+    """The ordinary convolution, gate, recurrent tape, normalization and convolution commit."""
+    from mlx_lm.models.gated_delta import compute_g
+
+    conv_out, conv_states = _stock_conv1d_capture(qkv, conv_state, gdn)
+    beta = mx.sigmoid(b)
+    decay = compute_g(gdn.A_log, a, gdn.dt_bias)
+    result = _linear_gated_delta_from_conv_tape_capture(conv_out, decay, beta, state, gdn)
+    if result is None:
+        return None
+    out, final_state, tape = result
+    last_conv = mx.contiguous(conv_states[:, -1, :, :])
+    return gdn.norm(out, z), conv_out, conv_states, decay, final_state, tape, last_conv
+
+
 def gdn_forward_with_capture(
     gdn: Any,
     inputs: mx.array,
@@ -2717,6 +2891,9 @@ def gdn_forward_with_capture(
     cache: Any = None,
     *,
     capture_backend: str | None = None,
+    cohort: bool = False,
+    projections=None,
+    output_projection=None,
 ):
     if getattr(gdn, "sharding_group", None) is not None:
         _count_gdn_capture_fallback("sharding_group")
@@ -2725,7 +2902,8 @@ def gdn_forward_with_capture(
     from mlx_lm.models.gated_delta import compute_g
 
     B, S, _ = inputs.shape
-    qkv, z, b, a = _gdn_input_projections(gdn, inputs)
+    project = gdn.out_proj if output_projection is None else output_projection
+    qkv, z, b, a = _gdn_input_projections(gdn, inputs) if projections is None else projections
     z = z.reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
 
     if cache is not None and cache[0] is not None:
@@ -2735,6 +2913,39 @@ def gdn_forward_with_capture(
             (B, gdn.conv_kernel_size - 1, gdn.conv_dim),
             dtype=inputs.dtype,
         )
+
+    # A layer bound to the launch cut recurrent_rows runs everything between its
+    # projections in one launch, where this width is proven: the gated rows the
+    # output projection takes, and what the tape lane captures of them.
+    if resolve_gdn_capture_backend(capture_backend) == "linear_gdn_from_conv_tape":
+        from .kernels import recurrent_rows
+
+        rows_state = cache[1] if cache and cache[1] is not None else None
+        if rows_state is None:
+            rows_state = mx.zeros(
+                (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
+            )
+        rows = recurrent_rows.rows(gdn, qkv, z, a, b, conv_state, rows_state, mask)
+        if rows is None and not recurrent_rows.other_lane_requested():
+            rows = _stock_tape_rows(gdn, qkv, z, a, b, conv_state, rows_state)
+            if rows is None:
+                _count_gdn_capture_fallback("delta_none:linear_gdn_from_conv_tape")
+                return gdn(inputs, mask=mask, cache=cache), None
+        if rows is not None:
+            out, conv_out, conv_states, g, final_state, tape, last_conv = rows
+            if cache is not None:
+                cache[0] = last_conv
+                cache[1] = _maybe_contiguous_authoritative_gdn_leaf(final_state)
+                cache.advance(S)
+            out = project(out.reshape(B, S, -1))
+            return out, {
+                "conv_states": conv_states,
+                "conv_out": conv_out,
+                "g": g,
+                "state_in": rows_state,
+                "tape": tape,
+                "gdn_meta": _gdn_tape_meta(gdn),
+            }
 
     conv_capture = None
     if _env_enabled("MTPLX_LINEAR_CONV1D_CAPTURE"):
@@ -2865,7 +3076,7 @@ def gdn_forward_with_capture(
         inv_scale = k.shape[-1] ** -0.5
         q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
         k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
-        out, states = _stock_gated_delta_capture(q, k, v, a, b, state, mask, gdn)
+        out, states = _stock_gated_delta_capture(q, k, v, a, b, state, mask, gdn, cohort=cohort)
 
     if cache is not None:
         cache[0] = mx.contiguous(conv_states[:, -1, :, :])
@@ -2917,7 +3128,7 @@ def gdn_forward_with_capture(
 
             out = stocklike_qmv8_matmul(out, gdn.out_proj)
         else:
-            out = gdn.out_proj(out)
+            out = project(out)
     if final_only_capture:
         return out, {"final_only": True}
     if backend == "linear_gdn_from_conv_tape":
@@ -3134,16 +3345,58 @@ def forward_with_gdn_capture(
     *,
     hidden_variant: str | None = None,
     capture_backend: str | None = None,
+    taps: dict[int, mx.array] | None = None,
 ):
+    """The verify forward: logits plus the recurrent-state captures a commit needs.
+
+    ``taps`` maps layer indices to slots this forward fills with those layers'
+    outputs, so a block drafter's inputs come out of the verify itself.
+    """
+
+    layers = verify_layer_steps(
+        model, inputs, cache, return_hidden, hidden_variant=hidden_variant,
+        capture_backend=capture_backend, taps=taps,
+    )
+    try:
+        layer, h, mlp_input = next(layers)
+        while True:
+            layer, h, mlp_input = layers.send(layer_output(layer, h, mlp_input))
+    except StopIteration as end:
+        return end.value
+
+
+def verify_layer_steps(
+    model: Any,
+    inputs: mx.array,
+    cache=None,
+    return_hidden: bool = False,
+    *,
+    hidden_variant: str | None = None,
+    capture_backend: str | None = None,
+    taps: dict[int, mx.array] | None = None,
+    collect_recurrent: bool = False,
+    collect_attention: bool = False,
+    collect_residual: bool = False,
+    collect_head: bool = False,
+    input_embeddings=None,
+):
+    """Yield the inputs to each expert block (a dense layer's own MLP runs here). The caller supplies that
+    block's residual output."""
+    from .kernels import token_embedding, verify_head
+
     text_model = getattr(model, "language_model", model)
     inner = text_model.model
-    hidden_states = inner.embed_tokens(inputs)
+    hidden_states = token_embedding.lookup(inner.embed_tokens, inputs) if input_embeddings is None else input_embeddings
     if cache is None:
         cache = [None] * len(inner.layers)
 
     from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
+    head_offsets = verify_head.origins(text_model, cache, int(inputs.shape[1]))
     fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
+    # The dense compiled key includes this attention view. It is a Python
+    # extent even while tracing, so a long-context choice needs no GPU read.
+    dense_attention_rows = getattr(cache[inner.fa_idx], "attention_rows", 0)
     ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
     captures: dict[int, dict[str, mx.array]] = {}
     backend = resolve_gdn_capture_backend(capture_backend)
@@ -3158,7 +3411,13 @@ def forward_with_gdn_capture(
         and int(inputs.shape[1]) <= max(1, layer_eval_max_q)
         and context_len >= max(0, layer_eval_threshold)
     )
+    async_chunk = _verify_async_chunk_layers()
+    if async_chunk and int(inputs.shape[1]) > max(1, layer_eval_max_q):
+        async_chunk = 0
+    last_layer_idx = len(inner.layers) - 1
+    from .kernels import residual_norm
 
+    diagnostic_norm = _env_enabled("MTPLX_FUSE_POST_NORM_RESIDUAL")
     for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
         mask = ssm_mask if layer.is_linear else fa_mask
         normed = layer.input_layernorm(hidden_states)
@@ -3171,32 +3430,34 @@ def forward_with_gdn_capture(
             }:
                 r = mx.zeros_like(normed)
             else:
-                r, capture = gdn_forward_with_capture(
-                    layer.linear_attn,
-                    normed,
-                    mask=mask,
-                    cache=layer_cache,
-                    capture_backend=backend,
-                )
+                if collect_recurrent:
+                    r, capture = yield layer.linear_attn, normed, mask, layer_cache
+                else:
+                    r, capture = gdn_forward_with_capture(
+                        layer.linear_attn, normed, mask=mask, cache=layer_cache, capture_backend=backend,
+                    )
                 if capture is not None:
                     if capture.get("final_only"):
                         captures["__final_only__"] = True
                     else:
                         captures[layer_idx] = capture
         else:
-            r = layer.self_attn(normed, mask=mask, cache=layer_cache)
-        if os.environ.get("MTPLX_FUSE_POST_NORM_RESIDUAL", "").lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+            if collect_attention:
+                r = yield layer.self_attn, normed, mask, layer_cache
+            else:
+                r = layer.self_attn(normed, mask=mask, cache=layer_cache)
+        dense = getattr(layer, "_mtplx_dense_mlp", None)
+        shared_sum = None
+        if collect_residual:
+            shared_sum = yield (None if diagnostic_norm else layer.post_attention_layernorm), hidden_states, r
+        if shared_sum is not None:
+            h, mlp_input = shared_sum
+        elif diagnostic_norm:
             from .kernel_selfcheck import lane_disabled
             from .kernels.fused_norm import fused_add_rmsnorm
 
             if lane_disabled("fused_add_rmsnorm"):
-                h = hidden_states + r
-                mlp_input = layer.post_attention_layernorm(h)
+                h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
             else:
                 # 512-lane dispatch diverges from the unfused reference at
                 # fp16 above 64 rows (2^15 grid boundary; probed 2026-08-24,
@@ -3215,20 +3476,43 @@ def forward_with_gdn_capture(
                         else (512 if hidden_states.dtype == mx.bfloat16 else None)
                     ),
                 )
+        elif (fused_sum := residual_norm.output(layer.post_attention_layernorm, hidden_states, r,
+                                                streams=hidden_states.shape[0])) is not None:
+            h, mlp_input = fused_sum
+        elif dense is not None:
+            h, mlp_input = dense.post_norm(layer.post_attention_layernorm, hidden_states, r)
         else:
-            h = hidden_states + r
-            mlp_input = layer.post_attention_layernorm(h)
-        hidden_states = h + layer.mlp(mlp_input)
+            h, mlp_input = residual_norm.stock(layer.post_attention_layernorm, hidden_states, r)
+        # h + layer.mlp(mlp_input): a dense layer's MLP runs here in its own
+        # kernels; any other block's output comes from the caller, which runs
+        # it as ``layer_output`` does (a routed expert block the lane is bound
+        # to in its four launches, any other MLP as it always did).
+        if dense is not None:
+            hidden_states = dense.output(layer.mlp, h, mlp_input, attention_rows=dense_attention_rows)
+        else:
+            hidden_states = yield layer, h, mlp_input
+        if taps is not None and layer_idx in taps:
+            taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:
             mx.eval(hidden_states)
+        elif (
+            async_chunk
+            and (layer_idx + 1) % async_chunk == 0
+            and layer_idx != last_layer_idx
+            and not _try_async_submit(hidden_states)
+        ):
+            # Tracing (compiled verify): submit nothing for the rest.
+            async_chunk = 0
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
-    logits = (
-        inner.embed_tokens.as_linear(post_norm)
-        if text_model.args.tie_word_embeddings
-        else text_model.lm_head(post_norm)
-    )
+    if collect_head:
+        logits = yield text_model, post_norm, head_offsets
+    else:
+        logits = verify_head.output(head_offsets, post_norm)
+        if logits is None:
+            logits = (inner.embed_tokens.as_linear(post_norm) if text_model.args.tie_word_embeddings
+                      else text_model.lm_head(post_norm))
     if return_hidden:
         hidden = pre_norm if hidden_variant == "pre_norm" else post_norm
         return logits, hidden, captures
@@ -3256,6 +3540,7 @@ def commit_captured_prefix(
     }
     trim_tokens = verified_tokens - keep_tokens
     capture_index = keep_tokens - 1
+    dense_tape = False
     for capture in captures.values():
         if isinstance(capture, dict):
             if "conv_states" not in capture:
@@ -3268,12 +3553,27 @@ def commit_captured_prefix(
             capture_start = int(capture.get("capture_start", 0))
             if capture_index - capture_start < 0:
                 return False
+            meta = capture.get("gdn_meta")
+            if isinstance(meta, dict) and meta.get("dense_commit"):
+                dense_tape = True
+    offsets = {}
+    if dense_tape and trim_tokens:
+        from .kernels.dense_kv_trim import trimmed_offsets
+
+        offsets = trimmed_offsets(cache, captures, trim_tokens)
     for layer_idx, entry in enumerate(cache):
         capture = captures.get(layer_idx)
         if capture is not None and hasattr(entry, "state"):
             capture_start = int(capture.get("capture_start", 0))
             adjusted_index = capture_index - capture_start
-            conv_state = mx.contiguous(capture["conv_states"][:, adjusted_index, :, :])
+            window = capture["conv_states"][:, adjusted_index, :, :]
+            fused = None
+            meta = capture.get("gdn_meta")
+            if "tape" in capture and isinstance(meta, dict) and meta.get("dense_commit"):
+                from .kernels.dense_tape_commit import commit
+
+                fused = commit(capture, window, capture_index + 1)
+            conv_state = mx.contiguous(window) if fused is None else fused[1]
             if "conv" in detach_requested:
                 from .cache_state import detach_array_leaf
 
@@ -3284,7 +3584,7 @@ def commit_captured_prefix(
                         conv_state.nbytes
                     )
             if "tape" in capture:
-                replayed_state = _linear_gated_delta_from_conv_tape_replay(
+                replayed_state = fused[0] if fused is not None else _linear_gated_delta_from_conv_tape_replay(
                     capture["tape"],
                     capture["conv_out"],
                     capture["g"],
@@ -3311,6 +3611,8 @@ def commit_captured_prefix(
             from .cache_state import replace_recurrent_cache_state
 
             replace_recurrent_cache_state(entry, [conv_state, gdn_state])
+        elif layer_idx in offsets:
+            entry.cache[2] = offsets[layer_idx]
         elif trim_tokens and hasattr(entry, "is_trimmable") and entry.is_trimmable():
             entry.trim(trim_tokens)
     return True

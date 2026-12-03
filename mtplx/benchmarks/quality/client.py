@@ -1,7 +1,7 @@
 """The instrument's only way into a model: an OpenAI-compatible server.
 
 Measuring through the server measures what users run (the pack, its kernels,
-the server's settings, the chat template and the reasoning and tool parsers),
+the dial's settings, the chat template and the reasoning and tool parsers),
 and lets the same suite score other engines that speak the same API.
 """
 

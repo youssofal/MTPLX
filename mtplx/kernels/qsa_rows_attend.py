@@ -1,0 +1,455 @@
+"""Rows-gather attention of the verify rows straight from the K/V bank (class A).
+
+Past the rows-gather floor (16,384 tokens of context) each verify row attends
+to its own token list: the tokens of its selected blocks and its visible tail,
+``K = topk * ratio + ratio`` of them (2,052 on Flash-Next).  The stock chain
+(``_qsa_rows_gather_attention``) is, per attention layer and per verify:
+
+1. a gather of the listed K and V rows into ``[1, H_kv, S, K, D]`` copies,
+2. ``matmul(q, K^T)``: the library's matrix-vector kernel, once per (head, row),
+3. cast, scale, the validity select and the softmax (float32),
+4. a cast of the weights to the element type,
+5. ``matmul(weights, V)``: the library's vector-matrix kernel.
+
+Steps 1, 2, 4 and 5 are two kernels here, and the gathered copies are never
+made (16.8 MB written per layer per verify at 4 rows):
+
+* ``scores``: step 2 on the bank's own rows.  A thread group of four listed
+  tokens is four consecutive rows of the bank (a block is ``ratio`` = 4
+  consecutive tokens, and so is the tail), so the product reads them in place,
+  and a thread serves several heads of its K/V group from the same rows.
+* ``values``: steps 4 and 5 on the bank's own rows, each row found through the
+  token list, exactly the rows the gather would have copied (an invalid slot
+  reads token 0, as the gather does).
+
+Step 3 stays the library's own kernels, on the same graph.
+
+EXACTNESS.  The sums are the library's sums because the kernels run the
+library's own templates (``GEMVKernel`` and ``GEMVTKernel`` of the installed
+MLX, read from its ``mlx/backend/metal/kernels/gemv.h`` when the kernels are
+built; no copy lives in this tree), instantiated with the parameters the
+library picks for these two products.  Only where a row lives changes: the
+scores template is handed the bank row that the gathered matrix would hold,
+and the values template reads its rows through the token list and its weights
+through the element-type cast (three textual edits to addressing, checked to
+apply exactly; the accumulation statements are untouched).  How columns are
+spread over threads differs from the library's dispatch; each output's lanes
+and their order do not.
+
+An invalid slot's score is replaced by -inf in step 3 whatever was read, so
+the scores kernel may read the three rows after token 0 there (inside the
+bank).  The values kernel never relies on that: it reads the listed row.
+
+``_probe`` compares the whole attention against the stock function, bit for
+bit, on this GPU before the cut serves: random banks, token lists with
+invalid blocks and partly visible tails, three row counts, eager and compiled.
+An install whose header is not readable, whose templates are not the ones
+these kernels call, or whose GPU picks other kernels for the stock products
+(the probe then differs) keeps the stock chain with a printed reason.
+"""
+
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from typing import Any, Optional
+
+import mlx.core as mx
+
+from mtplx.kernels import launch_cuts
+
+CUT = "qsa_rows_attend"
+RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
+MIN_ROWS = 2
+MAX_ROWS = 32  # the widest rows-gather window the server stamps (copy windows)
+_SUPPORTED = (mx.bfloat16, mx.float16)
+
+#: Heads of one K/V group a scores thread serves from the rows it has loaded.
+SCORE_HEADS_PER_THREAD = 4
+#: Columns per thread and simdgroups per threadgroup of the values kernel
+#: (the library dispatches 4 and 2; timed here, 16 and 1 is the shortest).
+VALUE_COLUMNS_PER_THREAD = 16
+VALUE_SIMDGROUPS = 1
+
+_GEMV_HEADER = "mlx/backend/metal/kernels/gemv.h"
+_SCALAR_PARAMETER = re.compile(r"const constant (int|float)& (\w+) \[\[buffer\(\d+\)\]\]")
+
+
+def _once(text: str, before: str, after: str, count: int = 1) -> str:
+    if text.count(before) != count:
+        raise ValueError(f"expected {count} of {before!r}, found {text.count(before)}")
+    return text.replace(before, after)
+
+
+_LOOP_BARRIER = re.compile(r"\n[ \t]*threadgroup_barrier\(mem_flags::mem_none\);(?=\s*MLX_MTL_PRAGMA_UNROLL\s*for \(int tm = 0; tm < TM; tm\+\+\) \{\s*v_coeff\[tm\])")
+
+
+@lru_cache(maxsize=2)
+def _library_templates(loop_barrier: bool = True) -> tuple[Optional[str], Optional[str]]:
+    """``(source, None)`` with the installed library's two product templates, or
+    ``(None, reason)``.  ``loop_barrier=False`` drops the vector-matrix loop's
+    per-iteration barrier (it synchronizes nothing: ``mem_none``)."""
+
+    from pathlib import Path
+
+    from mtplx.kernels.hc_verify_read import _balanced_block
+
+    try:
+        root = Path(mx.__file__).resolve().parent / "include"
+        text = (root / _GEMV_HEADER).read_text()
+        define = next(line for line in text.splitlines() if line.startswith("#define MLX_MTL_CONST "))
+        acc = _balanced_block(text, "struct DefaultAccT {")
+        acc_complex = _balanced_block(text, "struct DefaultAccT<complex64_t> {")
+        rows = _balanced_block(text, "struct GEMVKernel {")
+        columns = _balanced_block(text, "struct GEMVTKernel {")
+        # Sizes arrive by value (the library binds them as buffers of its own kernel).
+        rows, found_rows = _SCALAR_PARAMETER.subn(r"const \1 \2", rows)
+        columns, found_columns = _SCALAR_PARAMETER.subn(r"const \1 \2", columns)
+        if found_rows != 6 or found_columns != 6:
+            raise ValueError("the templates' size parameters are not the six these kernels pass")
+        # The values product reads float32 weights through the element-type
+        # cast, and each matrix row through the token list.
+        columns = _once(
+            columns,
+            "const device T* in_vec [[buffer(1)]],",
+            "const device float* in_vec [[buffer(1)]],\n      const device int* mtplx_rows,",
+        )
+        columns = _once(
+            columns,
+            "static_cast<AccT>(in_vec[bm + tm])",
+            "static_cast<AccT>(static_cast<T>(in_vec[bm + tm]))",
+            2,
+        )
+        columns = _once(
+            columns,
+            "mat[size_t(bm + tm) * marix_ld + out_col + tn]",
+            "mat[size_t(mtplx_rows[bm + tm]) * marix_ld + out_col + tn]",
+            2,
+        )
+        if not loop_barrier:
+            columns, dropped = _LOOP_BARRIER.subn("", columns)
+            if dropped != 1:
+                raise ValueError("the vector-matrix loop's barrier is not where these kernels expect it")
+        for needle in ("result[tm] += inter[tn] * v_coeff[tn];", "simd_shuffle_down(result[tm], sn)"):
+            if needle not in rows:
+                raise ValueError(f"the matrix-vector template has no {needle!r}")
+        for needle in ("result[tn] += vc * inter[tn];", "simd_shuffle_down(result[tn], SN * sm)"):
+            if needle not in columns:
+                raise ValueError(f"the vector-matrix template has no {needle!r}")
+    except (OSError, ValueError, StopIteration) as exc:
+        return None, f"the installed MLX product templates are not usable here ({type(exc).__name__}: {exc})"
+    return "\n".join((define, acc, acc_complex, rows, columns)) + "\n", None
+
+
+def _constants(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int = SCORE_HEADS_PER_THREAD) -> str:
+    return (
+        f"constant constexpr uint HEADS = {heads}u;\n"
+        f"constant constexpr uint KV_HEADS = {kv_heads}u;\n"
+        f"constant constexpr uint REP = {heads // kv_heads}u;\n"
+        f"constant constexpr uint ROWS = {rows}u;\n"
+        f"constant constexpr int SELECTED = {selected};\n"
+        f"constant constexpr int DIM = {dim};\n"
+        f"constant constexpr uint SCORE_HEADS = {score_heads}u;\n"
+    )
+
+
+# One simdgroup: four listed tokens of one (K/V head, row), 32 column lanes, the
+# library's matrix-vector layout.  The four tokens are four consecutive bank
+# rows starting at the first one's (module docstring), so the template is
+# handed that row as its matrix and writes its four outputs in place.
+_SCORES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint pair = threadgroup_position_in_grid.y;
+    const uint group = threadgroup_position_in_grid.z;
+    const uint kvh = pair / ROWS;
+    const uint row = pair % ROWS;
+    const int first = int(tile) * 16 + int(sg) * 4;
+    if (first >= SELECTED) {
+        return;
+    }
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t capacity = (size_t)keys_shape[2];
+    const size_t token = (size_t)token_idx[(size_t)row * SELECTED + first];
+    const device T* mat = keys + ((size_t)kvh * capacity + token) * DIM;
+    for (uint j = 0; j < SCORE_HEADS; ++j) {
+        const size_t slot = (size_t)(kvh * REP + group * SCORE_HEADS + j) * ROWS + row;
+        GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+            mat, q + slot * DIM, no_bias, scores + slot * SELECTED + first,
+            DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+            uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+    }
+"""
+
+# One threadgroup: a tile of columns of one (head, row), the library's
+# vector-matrix layout (eight row lanes per column).
+_VALUES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+    const uint head = slot / ROWS;
+    const uint row = slot % ROWS;
+    const uint kvh = head / REP;
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t capacity = (size_t)values_shape[2];
+    GEMVTKernel<T, 1, VALUE_BN, 8, 4, 4, VALUE_TN, false>::run(
+        values + (size_t)kvh * capacity * DIM,
+        probs + (size_t)slot * SELECTED,
+        token_idx + (size_t)row * SELECTED,
+        no_bias,
+        out + (size_t)slot * DIM,
+        SELECTED, DIM, DIM, 1.0f, 0.0f, 0, no_memory,
+        uint3(tile, 0, 0), uint3(lane, sg, 0), sg, lane);
+"""
+
+
+def _library_source(loop_barrier: bool = True) -> str:
+    source, reason = _library_templates(loop_barrier)
+    if source is None:
+        raise RuntimeError(reason)
+    return source
+
+
+@lru_cache(maxsize=None)
+def _scores_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_rows_scores_h{heads}_k{kv_heads}_r{rows}_s{selected}_d{dim}_p{score_heads}",
+        input_names=["q", "keys", "token_idx"],
+        output_names=["scores"],
+        header=_library_source() + _constants(heads, kv_heads, rows, selected, dim, score_heads),
+        source=_SCORES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _values_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, columns: int, simdgroups: int, loop_barrier: bool = True):
+    header = (
+        _library_source(loop_barrier)
+        + _constants(heads, kv_heads, rows, selected, dim)
+        + f"constant constexpr int VALUE_TN = {columns};\n"
+        + f"constant constexpr int VALUE_BN = {simdgroups};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_rows_values_h{heads}_k{kv_heads}_r{rows}_s{selected}_d{dim}_t{columns}_b{simdgroups}{'' if loop_barrier else '_nb'}",
+        input_names=["probs", "values", "token_idx"],
+        output_names=["out"],
+        header=header,
+        source=_VALUES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def scores(q: mx.array, keys: mx.array, token_idx: mx.array, *, heads_per_thread: int = SCORE_HEADS_PER_THREAD) -> mx.array:
+    """``matmul(q, gathered K^T)`` as the stock chain stores it: ``[1, H_kv, rep, S, K]``."""
+
+    _, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    (out,) = _scores_kernel(heads, kv_heads, rows, selected, dim, heads_per_thread)(
+        inputs=[q, keys, token_idx],
+        template=[("T", q.dtype)],
+        grid=((selected + 15) // 16 * 128, kv_heads * rows, heads // kv_heads // heads_per_thread),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, kv_heads, heads // kv_heads, rows, selected)],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
+def values(
+    probs: mx.array,
+    bank: mx.array,
+    token_idx: mx.array,
+    *,
+    heads: int,
+    dtype,
+    columns: int = VALUE_COLUMNS_PER_THREAD,
+    simdgroups: int = VALUE_SIMDGROUPS,
+    loop_barrier: bool = True,
+) -> mx.array:
+    """``matmul(weights, gathered V)`` from float32 weights: ``[1, H, S, D]``."""
+
+    kv_heads, dim = int(bank.shape[1]), int(bank.shape[-1])
+    rows, selected = (int(v) for v in token_idx.shape)
+    per_group = 4 * columns * simdgroups
+    (out,) = _values_kernel(heads, kv_heads, rows, selected, dim, columns, simdgroups, loop_barrier)(
+        inputs=[probs, bank, token_idx],
+        template=[("T", dtype)],
+        grid=(dim // per_group * 32 * simdgroups, heads * rows, 1),
+        threadgroup=(32 * simdgroups, 1, 1),
+        output_shapes=[(1, heads, rows, dim)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+def geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
+    """The shapes the two kernels are written for (no probe, no switch)."""
+
+    if q.ndim != 4 or keys.ndim != 4 or token_idx.ndim != 2:
+        return False
+    _, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    return (
+        q.dtype in _SUPPORTED
+        and keys.dtype == q.dtype
+        and int(ratio) == RATIO
+        and MIN_ROWS <= rows <= MAX_ROWS
+        and int(token_idx.shape[0]) == rows
+        and kv_heads > 0
+        and heads != kv_heads
+        and heads % kv_heads == 0
+        and (heads // kv_heads) % SCORE_HEADS_PER_THREAD == 0
+        and selected % RATIO == 0  # whole blocks, then one tail of four tokens
+        and selected >= 2 * RATIO
+        and dim % (4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS) == 0
+        and dim % 128 == 0
+        and int(keys.shape[2]) % RATIO == 0
+        and int(keys.shape[2]) >= RATIO
+    )
+
+
+def serves(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
+    return geometry_served(q, keys, token_idx, ratio) and launch_cuts.serves(CUT)
+
+
+def attention(
+    q: mx.array,
+    keys: mx.array,
+    bank_values: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+) -> mx.array:
+    """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies."""
+
+    from mtplx.float32_operand import float32_operand
+
+    heads = int(q.shape[1])
+    raw = scores(q, keys, token_idx)
+    scaled = raw.astype(mx.float32) * float32_operand(scale)
+    scaled = mx.where(token_ok[None, None, None], scaled, mx.array(-mx.inf, dtype=mx.float32))
+    probs = mx.softmax(scaled, axis=-1)
+    launch_cuts.engaged(CUT)
+    return values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)
+
+
+# ---------------------------------------------------------------------------
+# The proof at install.
+# ---------------------------------------------------------------------------
+
+
+def token_lists(position: int, rows: int, blocks: int, capacity: int, key) -> tuple[mx.array, mx.array]:
+    """Token lists as the selector hands them over, for verify rows at ``position``.
+
+    ``blocks`` selected blocks per row, drawn from the bank's complete blocks,
+    some of them not yet visible to the row (those slots are invalid and point
+    at token 0), then the row's tail of four tokens, visible up to the row's
+    own position.
+    """
+
+    import numpy as np
+
+    seed = int(mx.random.randint(0, 1 << 30, (1,), key=key).item())
+    rng = np.random.default_rng(seed)
+    idx = np.zeros((rows, blocks * RATIO + RATIO), dtype=np.int32)
+    ok = np.zeros((rows, blocks * RATIO + RATIO), dtype=bool)
+    for row in range(rows):
+        qpos = position + row
+        visible = (qpos + 1) // RATIO
+        chosen = rng.choice(capacity // RATIO, size=blocks, replace=False)
+        for slot, block in enumerate(chosen):
+            valid = int(block) < visible
+            for j in range(RATIO):
+                ok[row, slot * RATIO + j] = valid
+                idx[row, slot * RATIO + j] = int(block) * RATIO + j if valid else 0
+        for j in range(RATIO):
+            token = visible * RATIO + j
+            valid = token <= qpos
+            ok[row, blocks * RATIO + j] = valid
+            idx[row, blocks * RATIO + j] = token if valid else 0
+    return mx.array(idx), mx.array(ok)
+
+
+def stock_attention(q, keys, bank_values, token_idx, token_ok, scale):
+    from mtplx.models.qwen4_exp import _qsa_rows_gather_attention, _qsa_stock_rows_gather_kv
+
+    return _qsa_rows_gather_attention(q, keys, bank_values, token_idx, token_ok, scale, _qsa_stock_rows_gather_kv)
+
+
+def check(
+    *,
+    heads: int = 24,
+    kv_heads: int = 2,
+    dim: int = 256,
+    blocks: int = 512,
+    capacity: int = 4096,
+    rows: int = 4,
+    position: int = 3001,
+    seed: int = 0,
+    dtype=mx.bfloat16,
+    compiled: bool = False,
+    spread: float = 1.0,
+) -> Optional[str]:
+    """One comparison against the stock function; None when the bits are equal."""
+
+    keys_ = mx.random.split(mx.random.key(9100 + seed), 4)
+    q = (mx.random.normal((1, heads, rows, dim), key=keys_[0]) * spread).astype(dtype)
+    bank_k = mx.random.normal((1, kv_heads, capacity, dim), key=keys_[1]).astype(dtype)
+    bank_v = (mx.random.normal((1, kv_heads, capacity, dim), key=keys_[2]) * spread).astype(dtype)
+    token_idx, token_ok = token_lists(position, rows, blocks, capacity, keys_[3])
+    scale = float(dim) ** -0.5
+    if not geometry_served(q, bank_k, token_idx, RATIO):
+        return f"geometry not served ({heads} heads, {kv_heads} K/V heads, {rows} rows, {dim} wide, {blocks} blocks)"
+
+    def stock(q, k, v, idx, ok):
+        return stock_attention(q, k, v, idx, ok, scale)
+
+    def mine(q, k, v, idx, ok):
+        return attention(q, k, v, idx, ok, scale)
+
+    want = (mx.compile(stock) if compiled else stock)(q, bank_k, bank_v, token_idx, token_ok)
+    got = (mx.compile(mine) if compiled else mine)(q, bank_k, bank_v, token_idx, token_ok)
+    mx.eval(want, got)
+    if tuple(want.shape) != tuple(got.shape):
+        return f"shape {tuple(got.shape)} against {tuple(want.shape)}"
+    if not launch_cuts.bits_equal(want, got):
+        return (
+            f"attention output differs ({rows} rows at position {position}, seed {seed}, "
+            f"{'compiled' if compiled else 'eager'}, {dtype})"
+        )
+    return None
+
+
+def _probe() -> Optional[str]:
+    source, reason = _library_templates()
+    if source is None:
+        return reason
+    cases = (
+        # rows, position: every block visible; early (most blocks invalid); a partly visible tail
+        dict(rows=4, position=4093 - 4, seed=0),
+        dict(rows=4, position=1202, seed=1, spread=4.0),
+        dict(rows=4, position=37, seed=2),
+        dict(rows=2, position=2500, seed=3),
+        dict(rows=7, position=3000, seed=4, spread=0.25),
+    )
+    for case in cases:
+        for compiled in (True, False):
+            why = check(compiled=compiled, **case)
+            if why is not None:
+                return why
+    return None
+
+
+launch_cuts.register(
+    CUT,
+    "A",
+    "rows-gather attention from the bank's own rows: no gathered K/V copies, heads share the key rows (7 launches to 4)",
+    _probe,
+)

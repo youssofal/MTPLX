@@ -125,6 +125,48 @@ def test_every_width_matches_the_compiled_stock_chain_bit_for_bit(dtype, rows):
     _assert_same(mixer, x, None)
 
 
+#: A dense 27B's streams: wider than the 4,096 values MLX's single-row norm takes.
+WIDE = SimpleNamespace(hc_count=4, hidden_size=5120, hc_lowrank=640, rms_norm_eps=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows", [2, 4, 8])
+def test_a_stream_wider_than_one_norm_row_matches_the_compiled_stock_chain_bit_for_bit(dtype, rows):
+    """Above 4,096 values the library normalises a row with its looped kernel,
+    whose lanes each go round the row more than once; the read's norm follows
+    that order, and every other stage takes its sizes from the module."""
+
+    assert hc_verify_read.geometry_supported(WIDE.hc_count, WIDE.hidden_size, WIDE.hc_lowrank)
+    reader = _residual(WIDE, dtype=dtype, seed=rows)
+    mixer = _residual(WIDE, dtype=dtype, combine=False, seed=100 + rows)
+    x, block, gates = _stream(WIDE, rows, dtype=dtype, seed=200 + rows)
+    _assert_same(reader, x, None)
+    _assert_same(reader, x, (block, gates))
+    _assert_same(mixer, x, None)
+
+
+def test_the_wide_norm_is_a_second_kernel_and_flash_next_compiles_the_one_it_always_did():
+    """Widening must not move a byte of what Flash-Next runs: its norm kernel
+    is the single-row source, under the header it had, and only a stream wider
+    than 4,096 values gets the looped one."""
+
+    import hashlib
+
+    header, source = hc_verify_read._norm_program(4, 2560, 320, 1e-6, True)
+    assert source is hc_verify_read._NORM_SOURCE
+    assert hashlib.sha256(source.encode()).hexdigest()[:16] == "dc3f6d0539842b48"
+    assert header.endswith(
+        "constant constexpr uint VL = 640u;\n"
+        "constant constexpr uint VS = 20u;\n"
+        "constant constexpr uint ROUNDS = 3u;\n"
+        "#define HC_NORM_PENDING 1\n"
+    )
+    wide_header, wide_source = hc_verify_read._norm_program(4, 5120, 640, 1e-6, False)
+    assert wide_source is hc_verify_read._NORM_LOOPED_SOURCE
+    assert "constant constexpr uint ROUNDS = 4u;\nconstant constexpr uint PASSES = 2u;\n" in wide_header
+    assert not hc_verify_read.geometry_supported(4, 8196, 640)  # three rounds of the looped norm: not served
+
+
 def test_signed_zero_products_leave_the_stream_sum_as_the_stock_reduce_does():
     # A column whose normed value is -0 in every stream makes every product
     # -0; the stock column reduce starts each stream from +0, so the mean is
@@ -317,6 +359,88 @@ def test_a_width_the_probe_did_not_prove_keeps_the_stock_chain():
     assert hc_verify_read.engagement()["traces"] == 0
 
 
+# -- every decode width, in every context a decode forward runs in ------------
+
+_DECODE_CASES = [
+    (context, rows)
+    for context in hc_verify_read.CONTEXTS
+    for rows in range(1, 9)
+    if not (context == hc_verify_read.EAGER_PLAIN and rows != 1)
+]
+
+
+@needs_the_read
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("context,rows", _DECODE_CASES)
+def test_every_decode_width_matches_the_stock_chain_of_its_context(context, rows, dtype):
+    for combine, pending, seed in ((True, False, 3), (True, True, 4), (False, False, 5)):
+        module = _residual(dtype=dtype, combine=combine, seed=seed)
+        x, block, gates = _stream(FAMILY, rows, dtype=dtype, seed=seed + rows)
+        want = hc_verify_read._stock_read(module, context, x, block, gates, pending)
+        if not combine:
+            want = (want, None, None)
+        got = hc_verify_read.read_rows(
+            x.reshape(rows, -1),
+            module.hc_norm.weight,
+            module.input_mix_weight_down.weight,
+            module.input_mix_weight_up.weight,
+            module.block_inject_weight.weight if combine else None,
+            block.reshape(rows, -1) if pending else None,
+            gates.reshape(rows, -1) if pending else None,
+            hc=module.hc_count,
+            eps=module.hc_norm.eps,
+            sigmoid=hc_verify_read.sigmoid_table(dtype),
+            plain_inject=context == hc_verify_read.EAGER_PLAIN,
+        )
+        for want_part, got_part in zip(want, got):
+            if want_part is None or (got_part is x.reshape(rows, -1)):
+                continue
+            mx.eval(want_part, got_part)
+            np.testing.assert_array_equal(_bits(got_part), _bits(want_part.reshape(got_part.shape)))
+
+
+@needs_the_read
+def test_plain_decode_takes_the_read_only_where_it_was_proved():
+    from mtplx.attention_context import attention_phase
+
+    model, report = _installed_model()
+    assert report["installed"], report
+    reader = model.layers[0].attn_hyper_connection
+    x, block, gates = _stream(FAMILY, 1, seed=21)
+    with attention_phase("ar_decode"):
+        mx.eval(reader(x, pending=(block, gates)))
+    assert hc_verify_read.engagement()["eager_reads"] == 0  # one row was not proved yet
+
+    added = hc_verify_read.extend(model, (1,), hc_verify_read.EAGER_PLAIN)
+    assert added["added"] == [1], added
+    with attention_phase("ar_decode"):
+        got = reader(x, pending=(block, gates))
+        mx.eval(got)
+    assert hc_verify_read.engagement()["eager_reads"] == 1
+    want = hc_verify_read._stock_read(reader, hc_verify_read.EAGER_PLAIN, x, block, gates, True)
+    for want_part, got_part in zip(want, got):
+        np.testing.assert_array_equal(_bits(got_part), _bits(want_part))
+    # Prefill and the verify forward are other contexts: not proved, not served.
+    for phase in ("prefill", "decode_verify", "unknown"):
+        with attention_phase(phase):
+            mx.eval(reader(x, pending=(block, gates)))
+    assert hc_verify_read.engagement()["eager_reads"] == 1
+
+
+@needs_the_read
+def test_an_operators_one_row_lane_keeps_its_eager_calls(monkeypatch):
+    from mtplx.attention_context import attention_phase
+
+    model, _report = _installed_model()
+    hc_verify_read.extend(model, (1,), hc_verify_read.EAGER_PLAIN)
+    monkeypatch.setenv("MTPLX_FUSED_HC", "1")
+    reader = model.layers[0].attn_hyper_connection
+    x, _block, _gates = _stream(FAMILY, 1, seed=22)
+    with attention_phase("ar_decode"):
+        mx.eval(reader(x))
+    assert hc_verify_read.engagement()["eager_reads"] == 0
+
+
 def test_a_pending_write_on_the_stock_path_is_written_before_the_read():
     # The hand-over must not change the stock path: reading with a pending
     # write equals writing first and then reading.
@@ -406,15 +530,21 @@ def test_with_the_production_v3_flag_one_row_keeps_the_v3_read(monkeypatch, tmp_
     assert report["installed"], report
     reader = model.layers[0].attn_hyper_connection
     # The device probe dispatches the v3 kernels once itself; take it first.
+    # So does the probe of launch cut hc_v3_pending, whose read is the v3 read
+    # with the pending write inside its first kernel: either entry is the v3 read.
     served_v3 = hyper_connection_v3.device_supports_hyper_v3()
+    from mtplx.kernels import launch_cuts
+
+    launch_cuts.serves(hyper_connection_v3.PENDING_CUT)
     calls = []
-    real = hyper_connection_v3.fused_hyper_read_v3
+    for name in ("fused_hyper_read_v3", "fused_hyper_read_v3_pending"):
+        real = getattr(hyper_connection_v3, name)
 
-    def counted(*args, **kwargs):
-        calls.append(1)
-        return real(*args, **kwargs)
+        def counted(*args, _real=real, **kwargs):
+            calls.append(1)
+            return _real(*args, **kwargs)
 
-    monkeypatch.setattr(hyper_connection_v3, "fused_hyper_read_v3", counted)
+        monkeypatch.setattr(hyper_connection_v3, name, counted)
     x1, block1, gates1 = _stream(FAMILY, 1, seed=19)
     with compiled_step_body():
         one = reader(x1, pending=(block1, gates1))
@@ -570,6 +700,13 @@ def test_quantized_mixers_keep_the_stock_chain():
 )
 def test_the_device_route_follows_the_library_wide_gemv(architecture, served):
     assert hc_verify_read.device_route(architecture)[0] is served
+
+
+@pytest.mark.parametrize("architecture", ["applegpu_g13g", "applegpu_g14s", "applegpu_g13d",
+                                           "applegpu_g14d", "applegpu_g15d", "applegpu_g16d"])
+def test_explicit_read_keeps_unqualified_compiler_and_dual_die_fences(architecture, monkeypatch):
+    monkeypatch.setenv(hc_verify_read.ENV, "1")
+    assert not hc_verify_read.device_route(architecture)[0]
 
 
 @pytest.mark.parametrize("architecture", ["applegpu_g15d", "applegpu_g18p", "applegpu_g14s", "mystery", None])

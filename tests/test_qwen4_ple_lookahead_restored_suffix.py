@@ -87,7 +87,9 @@ class _EchoSidecar:
 
     bits = 4
 
-    def prepare_rows_np(self, flat, names, *, vectorized=False, record=None):
+    def prepare_rows_np(
+        self, flat, names, *, vectorized=False, record=None, warm=None
+    ):
         return (int(len(np.unique(flat))), {name: flat for name in names})
 
 

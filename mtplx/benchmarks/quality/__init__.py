@@ -1,5 +1,5 @@
-"""The quality instrument: does a pack still give the model's answers, and at
-what length?
+"""The quality instrument: does a pack, or a position of the speed and quality
+dial, still give the model's answers, and at what length?
 
 Four measurements, all taken through an OpenAI-compatible server so they
 cover what users run:

@@ -390,7 +390,7 @@ public final class ForgeOrchestrator: ObservableObject {
 
         case .backendNotAvailable:
             backendUnavailable = true
-            buildFailure = tr("Forge backend not available. Install or update MTPLX 1.x to use this tab.")
+            buildFailure = tr("Forge is not available in the installed MTPLX. Install or update MTPLX to use it.")
             isBuilding = false
         }
     }
@@ -560,7 +560,7 @@ public final class ForgeOrchestrator: ObservableObject {
             isPublishing = false
         case .backendNotAvailable:
             backendUnavailable = true
-            publishFailure = tr("Forge backend not available — install MTPLX 1.x to publish.")
+            publishFailure = tr("Forge is not available in the installed MTPLX. Install or update MTPLX to publish.")
             isPublishing = false
         }
     }

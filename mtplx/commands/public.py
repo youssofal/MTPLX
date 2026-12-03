@@ -130,6 +130,9 @@ from mtplx.profiles import (
     QWEN38_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID,
     QWEN38_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+    QWEN36_35B_LANE_FIXED_DEPTH,
+    QWEN36_35B_LANE_MAX_DEPTH,
+    QWEN36_35B_LANE_POLICY,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_HF_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
     QWEN36_35B_OPTIMIZED_BALANCE_HF_MODEL_ID,
@@ -670,12 +673,28 @@ def _looks_like_gemma4_model_ref(value: Any) -> bool:
     return (path / "mtplx_pair.json").exists()
 
 
+#: The models the 35B-A3B lane serves (``_apply_qwen36_35b_optimized_speed_defaults``).
+QWEN36_35B_LANE_MODEL_IDS = frozenset(
+    {
+        QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID,
+        QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID,
+    }
+)
+
+
 def _public_depth_ceiling(args: Any) -> int:
     # Measurement-only override (acceptance at draft positions above the
     # family ceiling is read from an eager run; no product lane sets this).
     raw_ceiling = os.environ.get("MTPLX_EXPERIMENT_DEPTH_CEILING", "").strip()
     if raw_ceiling.isdigit() and 1 <= int(raw_ceiling) <= 8:
         return int(raw_ceiling)
+    # The 35B-A3B lane's own ceiling (its head used recursively), from the
+    # same public id the lane's defaults key on, so `--depth` is checked here
+    # against what the lane will hand the server (``--lane-depth-ceiling``).
+    if _public_model_id_for_args(args, getattr(args, "model", None)) in QWEN36_35B_LANE_MODEL_IDS:
+        return QWEN36_35B_LANE_MAX_DEPTH
     refs = (getattr(args, "model", None), getattr(args, "model_id", None))
     if any(_looks_like_gemma4_model_ref(ref) for ref in refs):
         return MAX_GEMMA4_SPECULATIVE_DEPTH
@@ -688,6 +707,9 @@ def _public_depth_ceiling(args: Any) -> int:
             return draft_semantics_for_model(
                 str(ref), descriptor=descriptor
             ).maximum
+        dense = _dense_mtp_depth_ceiling(str(ref), getattr(args, "cache_dir", None))
+        if dense is not None:
+            return dense
         # The artifact ref decides the ceiling. Once the default served
         # name became the 3.8 id (2026-08-14 flip), letting the model_id
         # alias widen the gate would grant D4-D6 to any non-3.8 artifact
@@ -696,6 +718,33 @@ def _public_depth_ceiling(args: Any) -> int:
         # artifact supports it.
         break
     return MAX_PUBLIC_SPECULATIVE_DEPTH
+
+
+def _dense_mtp_depth_ceiling(model: str, cache_dir=None) -> int | None:
+    """The native verify width of a local dense hybrid with a recursive MTP head."""
+    from mtplx.artifacts import expected_mtp_file, load_config
+    from mtplx.backends import fences, signature
+    from mtplx.backends.geometry import Geometry
+    from mtplx.hf_loader import resolve_model_path
+    from mtplx.kernels.launch_cuts import DECODE_WIDTHS
+
+    try:
+        path = resolve_model_path(model, cache_dir=cache_dir)
+        config = load_config(path)
+    except (OSError, ValueError):
+        return None
+    if (
+        signature.family(config) == signature.QWEN3_5
+        and signature.text_section(config).get("mtp_num_hidden_layers") == 1
+        and expected_mtp_file(path, config).is_file()
+    ):
+        try:
+            geometry = Geometry.from_config(config)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not fences.DENSE_VERIFY.why_not(geometry):
+            return max(DECODE_WIDTHS) - 1
+    return None
 
 
 def _validate_public_depth(args: Any, *, printer=print) -> int | None:
@@ -1374,17 +1423,55 @@ def _apply_qwen36_35b_optimized_speed_defaults(args: Any, model_id: str) -> None
     # The -FP16 sibling shares the byte-identical INT packs and the measured
     # launch defaults; the app's substring detection already applied them to
     # it while this exact-id gate skipped it (2026-08-03 parity audit).
-    if model_id not in {
-        QWEN36_35B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
-        QWEN36_35B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
-    }:
+    # The Balance pack (6-bit body) and its sibling take the same lane since
+    # its body joined the compiled bank (graphbank._compiled_verify_bits_gate_ok,
+    # V3 night 2): the lane the Speed pack measured on that bank (window
+    # moe-1), in place of the fixed depth 2 it ran on the eager verify. Its
+    # draft sampler and template are these values by its own contract already.
+    if model_id not in QWEN36_35B_LANE_MODEL_IDS:
         return
     cli_flags = getattr(args, "_cli_flags", set()) or set()
+    # The lane drafts with its head used recursively, so it may go deeper
+    # than the family's contract of 3: requests, the live settings and
+    # `--depth` take up to this (``--lane-depth-ceiling``); the default
+    # below stays the measured one.
+    args._lane_depth_ceiling = QWEN36_35B_LANE_MAX_DEPTH
     injected = set(getattr(args, "_injected_default_flags", set()) or set())
+    # Capture-commit verification, which the server runs on the compiled bank
+    # for this family (_server_runtime_env_overrides), every round drafting
+    # three tokens. With the draft head's norm repaired (V3 night 2, the packs
+    # shipped it without its +1) the drafts keep 0.91 / 0.90 / 0.87 by step on
+    # the founder prompt, and a fixed depth 3 beats both depth 1 (200.1 and
+    # 206.4 against 180.2 and 181.7 tok/s, window layersw5) and the per-round
+    # choice (230.3 against 202.1 on the founder prompt, 165.0 against 158.1
+    # at cold 16K, window leadw5; the choice ends a round after one draft in
+    # a third of its rounds). So the default is the fixed depth with the
+    # policy off, and the choice (``profiles.QWEN36_35B_LANE_POLICY``) is what
+    # the adaptive-depth switch turns on (``--adaptive-policy rounds``).
+    # The fixed-width throughput service has its own depth-one contract.
+    # The native request-local cohort uses the same verify policy as solo.
+    scheduler = getattr(args, "scheduler_mode", "serial")
+    batch_service = str(getattr(scheduler, "value", scheduler)) == "mtp_batch"
+    if batch_service:
+        from mtplx.mtp_batch_numerics import native_exact_requested
+        batch_service = not native_exact_requested(getattr(args, "mtp_batch_numerics", None))
     if "depth" not in cli_flags:
-        args.depth = 1
+        # The fixed depth, also the choice's ceiling when the switch is on
+        # (both 3).
+        args.depth = 1 if batch_service else QWEN36_35B_LANE_FIXED_DEPTH
     if "verify-strategy" not in cli_flags:
-        args.verify_strategy = "target_prefix"
+        args.verify_strategy = "target_prefix" if batch_service else "capture_commit"
+    # Over a client table's policy too (`mtplx start pi` and `hermes` set the
+    # expected-value one, unmeasured on this MoE), as the app's 35B preset
+    # replaces its targets' policy: only a policy the user typed stays.
+    if "adaptive-policy" not in cli_flags and not batch_service:
+        args.adaptive_policy = "none"
+    if not batch_service:
+        # The lane's own per-round choice, what the app's adaptive-depth switch
+        # turns on live: the app names it expected_value when the daemon runs
+        # none, and the server gives this lane its own policy instead
+        # (``--lane-adaptive-policy``, ``_mtplx_apply_settings_payload``).
+        args._lane_adaptive_policy = QWEN36_35B_LANE_POLICY
     if "draft-temperature" not in cli_flags:
         args.draft_temperature = 0.6
         injected.add("draft-temperature")
@@ -2488,9 +2575,9 @@ def _model_config_is_qwen4_exp(model: str) -> bool:
             cfg = json.load(fh)
     except Exception:
         return False
-    mt = str(cfg.get("model_type") or "").lower()
-    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(cfg)
 
 def _depth_sweep_native60(
     *,
@@ -2602,7 +2689,7 @@ class _temporary_env:
                 os.environ[key] = value
 
 
-def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
+def _compiled_verify_fence_report(args: Any, health: dict[str, Any] | None = None) -> dict[str, Any]:
     """Static compiled-verify fence status for doctor (issue #255).
 
     The fence is the context ceiling of the compiled verify step: above it
@@ -2656,6 +2743,17 @@ def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         max_context = engine_default_max_context
         max_source = "engine default"
+    live = ((health or {}).get("degradation") or {}).get("compiled_verify") or {}
+    dense = bool(live.get("dense_verify"))
+    if dense:
+        mode, mode_source = live["mode"], "loaded dense runtime"
+        max_context, max_source = 0, "dense attention"
+    elif default_model and _dense_mtp_depth_ceiling(default_model, getattr(args, "model_cache", None)):
+        dense = True
+        if mode_source == "engine default":
+            mode = "off" if os.environ.get("MTPLX_NATIVE_ENGINE", "").strip() == "0" else "on"
+            mode_source = "dense model default"
+        max_context, max_source = 0, "dense attention"
     return {
         "mode": mode,
         "mode_source": mode_source,
@@ -2665,7 +2763,7 @@ def _compiled_verify_fence_report(args: Any) -> dict[str, Any]:
         "fenced": bool(max_context),
         "resolved_default_profile": profile_name,
         "default_model": default_model,
-        "above_fence_behavior": "eager verify per call",
+        "above_fence_behavior": "dense verify has no paged context ceiling" if dense else "eager verify per call",
     }
 
 
@@ -2731,7 +2829,6 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
             "fanmax_counts_for_product_gate": False,
             "benchmark_exactness_smoke_context": 2048,
         },
-        "compiled_verify": _compiled_verify_fence_report(args),
     }
     if key_error is not None:
         report["api_key_error"] = key_error
@@ -2752,6 +2849,8 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
             diag_port = 8000
     else:
         diag_port = 8000
+    health = _http_json(f"http://{host}:{diag_port}/health", timeout=1.0)
+    report["compiled_verify"] = _compiled_verify_fence_report(args, health)
     report["diagnostics"] = build_diagnostics_payload(
         model_cache=getattr(args, "model_cache", None),
         model_search_dirs=getattr(args, "model_search_dirs", None),
@@ -2865,9 +2964,9 @@ def _doctor_explain_family_settings(health: dict[str, Any] | None) -> dict[str, 
             config = None
     family = "unknown"
     try:
-        if config is not None and "qwen4_exp" in json.dumps(
-            [config.get("model_type"), (config.get("text_config") or {}).get("model_type")]
-        ):
+        from mtplx.backends import signature
+
+        if signature.is_qwen4(config):
             family = "qwen4_exp"
         else:
             family = str(model_family_from_inspection(None, model_ref=model_ref))
@@ -10239,6 +10338,21 @@ def cmd_serve_public(args: Any) -> int:
                     "Use the existing server, or stop that terminal with Ctrl-C to restart."
                 )
                 return 0
+        agent_client = str(getattr(args, "quickstart_agent_client", "") or "").strip()
+        if agent_client:
+            base = _server_url(
+                str(getattr(args, "host", "127.0.0.1")),
+                int(getattr(args, "port", 8000)),
+            )
+            health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
+            if health.get("ok"):
+                _open_agent_client_on_running_server(
+                    args, health, client=agent_client, api_key=api_key
+                )
+                _print_serve_start_line(
+                    "Use the existing server, or stop that terminal with Ctrl-C to restart."
+                )
+                return 0
         if bool(getattr(args, "quickstart_hermes", False)):
             base = _server_url(
                 str(getattr(args, "host", "127.0.0.1")),
@@ -10425,6 +10539,12 @@ def cmd_serve_public(args: Any) -> int:
     _apply_model_contract_depth_default(args, inspection, profile)
     _apply_backend_serve_defaults(args, inspection)
     _apply_qwen36_35b_optimized_speed_defaults(args, model_id)
+    if generation_mode == "mtp" and model_family_from_inspection(inspection, model_ref=str(runtime_model)) != "qwen3_8":
+        dense_ceiling = _dense_mtp_depth_ceiling(str(runtime_model))
+        if dense_ceiling is not None:
+            args._lane_depth_ceiling = dense_ceiling
+    from mtplx.mtp_batch_numerics import apply_cohort_serve_defaults
+    apply_cohort_serve_defaults(args, runtime_model, generation_mode=generation_mode)
     backend_descriptor = descriptor_from_inspection(inspection)
     draft_lm_head = _model_draft_lm_head_spec(inspection, profile) or {
         "bits": 4,
@@ -10498,6 +10618,8 @@ def cmd_serve_public(args: Any) -> int:
         "--fan-mode",
         fan_mode,
     ]
+    if getattr(args, "precision", None):
+        cmd.extend(["--precision", str(args.precision)])
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -10604,6 +10726,15 @@ def cmd_serve_public(args: Any) -> int:
     ssd_min_prefix = getattr(args, "ssd_session_cache_min_prefix_tokens", None)
     if ssd_min_prefix is not None:
         cmd.extend(["--ssd-session-cache-min-prefix-tokens", str(ssd_min_prefix)])
+    lane_depth_ceiling = getattr(args, "_lane_depth_ceiling", None)
+    if lane_depth_ceiling is not None:
+        # The lane's own depth ceiling (``descriptors.descriptor_from_runtime``).
+        cmd.extend(["--lane-depth-ceiling", str(int(lane_depth_ceiling))])
+    lane_adaptive_policy = getattr(args, "_lane_adaptive_policy", None)
+    if lane_adaptive_policy:
+        # The lane's own per-round choice, what the app's adaptive-depth switch
+        # turns on live (``_mtplx_apply_settings_payload``).
+        cmd.extend(["--lane-adaptive-policy", str(lane_adaptive_policy)])
     adaptive_policy = str(getattr(args, "adaptive_policy", "none") or "none")
     if adaptive_policy != "none":
         cmd.extend(["--adaptive-policy", adaptive_policy])
@@ -10778,6 +10909,8 @@ def cmd_serve_public(args: Any) -> int:
     if getattr(args, "strict_warmup", False):
         cmd.append("--strict-warmup")
     child_env_base = os.environ.copy()
+    # The app's provenance applies to this public serve invocation only.
+    child_env_base.pop("MTPLX_APP_PRESET_FLAGS", None)
     child_env_base.update(
         paged_kv_quantization_env(
             getattr(args, "paged_kv_quantization", "off") or "off"
@@ -11314,7 +11447,7 @@ def _generate_one_shot_public(
     )
 
     try:
-        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False)
+        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
         draft_lm_head = _draft_lm_head_spec_for_runtime(draft_lm_head, rt, args)
         draft_report = None
         if (
@@ -12577,6 +12710,9 @@ def _batching_command_suffix(
         parts.extend(["--scheduler-mode", shlex.quote(scheduler_mode)])
     if always_include_scheduler or batching_preset != "latency":
         parts.extend(["--batching-preset", shlex.quote(batching_preset)])
+    numerics = getattr(args, "mtp_batch_numerics", None)
+    if scheduler_mode == "mtp_batch" and numerics and numerics != "throughput":
+        parts.extend(["--mtp-batch-numerics", shlex.quote(str(numerics))])
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -12614,6 +12750,8 @@ def _batching_command_suffix(
     paged_kv_quantization = str(getattr(args, "paged_kv_quantization", "off") or "off")
     if paged_kv_quantization != "off":
         parts.extend(["--paged-kv-quantization", shlex.quote(paged_kv_quantization)])
+    if getattr(args, "precision", None):
+        parts.extend(["--precision", shlex.quote(str(args.precision))])
     return (" " + " ".join(parts)) if parts else ""
 
 
@@ -14288,7 +14426,15 @@ def _quickstart_apply_local_model_defaults(
     *,
     model: str,
 ) -> dict[str, Any] | None:
+    from mtplx.mtp_batch_numerics import MTPBatchNumerics, apply_cohort_serve_defaults, native_exact_requested
+
     model_path = Path(str(model)).expanduser()
+    native = native_exact_requested(MTPBatchNumerics.B1_EXACT)
+    if native and not model_path.exists():
+        local, _ = _quickstart_resolve_model(model, cache_dir=getattr(args, "cache_dir", None),
+                                             download=False, **_model_search_kwargs(args))
+        if local is not None:
+            model_path = Path(local)
     if not model_path.exists():
         # A Hugging Face id or a catalog name is a pack on disk when the start would find it: preview that pack,
         # as the start serves it. A pack not downloaded yet is inspected only once it is on disk; until then an
@@ -14321,6 +14467,9 @@ def _quickstart_apply_local_model_defaults(
     _apply_backend_serve_defaults(args, inspection)
     if gate_exit is not None:
         return inspection
+    if native:
+        _apply_qwen36_35b_optimized_speed_defaults(args, _public_model_id_for_args(args, str(model_path)))
+        apply_cohort_serve_defaults(args, model_path, generation_mode=_generation_mode_from_args(args))
     return inspection
 
 
@@ -14400,6 +14549,8 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),
+        # The dial (mtplx/precision.py); None: the server's default, Quality.
+        ("precision", None),
         # None = "the flag was not given", so the child falls back to
         # MTPLX_NGRAM_PREWARM / the default. Forwarding it as True here would
         # make every `mtplx start` overrule a shell-set value.
@@ -14797,12 +14948,18 @@ def _quickstart_agent_client_payload(
                 api_key=getattr(args, "api_key", None),
                 vision=_model_vision_enabled(str(getattr(args, "model", "") or model_id)),
             )
-        else:
+        elif client == "codex":
             desktop_plan = agent_clients.build_codex_desktop_plan(
                 app_path=desktop_app["path"],
                 base_url=server_url,
                 model_id=model_id,
                 context_window=window,
+                api_key=getattr(args, "api_key", None),
+            )
+        else:
+            desktop_plan = agent_clients.build_claude_desktop_plan(
+                app_path=desktop_app["path"],
+                base_url=server_url,
                 api_key=getattr(args, "api_key", None),
             )
         desktop = {
@@ -14811,6 +14968,7 @@ def _quickstart_agent_client_payload(
             "files": sorted(desktop_plan["files"]),
             "folder": str(agent_clients.desktop_copy_root(client)),
             "separate_history": True,
+            "experimental": client == "claude-code",
         }
     terminal = client_opening.terminal_for(client, client_opening.saved_choice(client))
     return {
@@ -14924,6 +15082,15 @@ def _quickstart_run_agent_client(
                 else "`--app` opens its browser app instead."
             )
         )
+    elif payload["surface"] == "desktop" and client == "claude-code":
+        _quickstart_line(
+            "[3/4] Claude Code opens as MTPLX's own copy of the Claude app (experimental) "
+            f"once the model is ready, talking to {payload['server_url']}."
+        )
+        _quickstart_line(
+            "      It is a separate copy with its own data; your own Claude app and "
+            "~/.claude are not touched. `--cli` opens the Claude Code CLI instead."
+        )
     elif payload["surface"] == "desktop":
         _quickstart_line(
             "[3/4] Codex opens as MTPLX's own copy of the Codex app once the model "
@@ -15024,7 +15191,7 @@ def _open_agent_client_on_running_server(
     _print_serve_start_line(f"{name} model: {model_id}")
     desktop_app = _agent_client_desktop_app_for_start(args, client)
     if desktop_app is not None:
-        app_name = {"codex": "Codex"}.get(client, f"{name} browser")
+        app_name = {"claude-code": "Claude", "codex": "Codex"}.get(client, f"{name} browser")
         opened = agent_clients.open_desktop_copy(
             client,
             desktop_app,
@@ -15034,6 +15201,7 @@ def _open_agent_client_on_running_server(
             api_key=api_key,
             vision=vision,
             workspace=workspace,
+            tool_search=health.get("anthropic_tool_search") is not False,
         )
         if opened.get("ok") and client == "deepseek-harness":
             _print_serve_start_line(
@@ -15783,7 +15951,7 @@ def _quickstart_run_terminal_chat_body(
     quiet_progress = not sys.stdout.isatty()
     with ModelLoadProgress("Loading model", quiet=quiet_progress) as progress:
         progress.set_subtitle(f"profile {profile.name}")
-        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False)
+        rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
         progress.set_subtitle("ready")
     _quickstart_line(f"Model ready in {time.perf_counter() - started:.1f}s")
     _quickstart_line(f"Generation mode: {_generation_mode_label(generation_mode)}")
@@ -16888,6 +17056,74 @@ def _connect_codex_desktop(
     return 0 if result.get("ok") else 1
 
 
+def _connect_claude_desktop(args: Any, *, server_url: str, tool_search: bool = True) -> int:
+    """``mtplx connect claude-code --desktop``: experimental, not yet run on a model.
+    ``tool_search``: the server's ``anthropic_tool_search`` (see
+    ``agent_clients.build_claude_desktop_plan``).
+
+    Writes only MTPLX-owned files (~/.mtplx/clients/claude-desktop) and opens
+    a separate Claude instance on them; the user's Claude app, its data folder
+    and ~/.claude are never read or written.
+    """
+
+    from mtplx import agent_clients
+
+    app = agent_clients.find_claude_desktop_app()
+    payload: dict[str, Any] = {
+        "integration": "claude-code",
+        "surface": "desktop",
+        "experimental": True,
+        "verified": False,
+        "base_url": server_url,
+        "app": app,
+        "edits_user_config": False,
+    }
+    if not app:
+        payload["error"] = "the Claude desktop app is not installed"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(f"mtplx connect claude-code --desktop: {payload['error']}", file=sys.stderr)
+        return 1
+    plan = agent_clients.build_claude_desktop_plan(
+        app_path=app["path"],
+        base_url=server_url,
+        api_key=os.environ.get(args.api_key_env) or None,
+        tool_search=tool_search,
+    )
+    for folder in plan["folders"]:
+        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload["files_written"] = agent_clients.write_plan_files(plan)
+    payload["command"] = plan["argv"]
+    if sys.platform != "darwin":
+        payload["error"] = "the Claude desktop app needs macOS"
+        if getattr(args, "json", False):
+            _print(payload)
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    try:
+        completed = subprocess.run(
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+        )
+        payload["opened"] = completed.returncode == 0
+        if completed.returncode != 0:
+            payload["error"] = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        payload["opened"] = False
+        payload["error"] = str(exc)
+    if getattr(args, "json", False):
+        _print(payload)
+    elif payload.get("opened"):
+        print("Opened a separate Claude window on MTPLX (experimental, not yet verified).")
+        print(f"  gateway {server_url}; model listed as {agent_clients.CLAUDE_DESKTOP_MODEL_ALIAS} (served by MTPLX)")
+        print("  If it shows the claude.ai sign-in instead, quit that window: your own")
+        print("  Claude app, its data and ~/.claude were not touched.")
+    else:
+        print(f"mtplx connect claude-code --desktop: {payload.get('error')}", file=sys.stderr)
+    return 0 if payload.get("opened") else 1
+
+
 def _connect_deepseek_harness(
     args: Any, *, server_url: str, model_id: str, context_window: int | None, live: dict[str, Any]
 ) -> int:
@@ -17131,12 +17367,11 @@ def cmd_integrate_public(args: Any) -> int:
                 live=live,
             )
         if action == "claude-code" and getattr(args, "desktop", False):
-            print(
-                "mtplx connect claude-code --desktop: Claude Code opens in a terminal; "
-                "MTPLX opens no copy of the Claude app",
-                file=sys.stderr,
+            return _connect_claude_desktop(
+                args,
+                server_url=server_url,
+                tool_search=live.get("anthropic_tool_search", True),
             )
-            return 2
         # The credential is the server's key from the named variable, else
         # MTPLX's local placeholder: Claude Code must always carry a gateway
         # credential or it sends the user's claude.ai login to this server.
@@ -18203,6 +18438,8 @@ def cmd_config_public(args: Any) -> int:
         )
     if key == "reasoning" and value not in {"auto", "on", "off"}:
         raise SystemExit("reasoning must be auto, on, or off")
+    if key == "precision" and value not in {"quality", "balanced", "speed"}:
+        raise SystemExit("precision must be quality, balanced, or speed")
     if key == "reasoning_effort" and value not in REASONING_EFFORT_CHOICES:
         raise SystemExit(
             "reasoning_effort must be " + ", ".join(REASONING_EFFORT_CHOICES)

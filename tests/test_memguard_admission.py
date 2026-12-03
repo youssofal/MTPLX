@@ -1205,7 +1205,11 @@ class TestPerChunkSupplyCheck:
             allow_swap=False,
             metal_memory_caps={"memory_limit_bytes": self._LIMIT},
             sessions=SimpleNamespace(
-                bank=SimpleNamespace(total_nbytes=int(bank), lease_nbytes=int(lease), queued_persistence_bytes=0)
+                bank=SimpleNamespace(
+                    total_nbytes=int(bank),
+                    lease_nbytes=int(lease),
+                    queued_persistence_bytes=0,
+                )
             ),
         )
         events: list = []
@@ -1287,7 +1291,9 @@ class TestPerChunkSupplyCheck:
         lease, before, after, priced = (
             8_413_941_968, 83_712_516_774, 83_822_682_792, 1_304_672_384,
         )
-        guard, box = self._priced_guard(monkeypatch, priced=priced, active=before, bank=lease, lease=lease)
+        guard, box = self._priced_guard(
+            monkeypatch, priced=priced, active=before, bank=lease, lease=lease
+        )
         assert guard() is False
         box["active"] = after
         guard.state.sessions.bank.total_nbytes = 0

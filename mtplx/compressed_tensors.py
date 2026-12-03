@@ -11,6 +11,7 @@ import shutil
 import struct
 from collections import Counter
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,19 @@ MTP_NORM_REPAIR_ENV = "MTPLX_DRAFT_HEAD_NORM_REPAIR"
 #: "mean_after", "min_before"}]; the runtime stamps it on the model and the
 #: server reports it in /health and in every request's log row.
 LAST_MTP_NORM_REPAIRS: list[dict[str, Any]] = []
+
+_NORM_RECEIPT = ContextVar("mtp_norm_receipt", default=None)
+
+
+@contextlib.contextmanager
+def capture_norm_repairs():
+    """The scan and repairs actually performed for this model load."""
+    receipt = {"checked": False, "repairs": []}
+    token = _NORM_RECEIPT.set(receipt)
+    try:
+        yield receipt
+    finally:
+        _NORM_RECEIPT.reset(token)
 
 
 def convert_compressed_tensors_awq_to_mlx(
@@ -881,7 +895,12 @@ def _repair_unshifted_mtp_norms(weights: dict[str, Any]) -> dict[str, Any]:
     """An absolute sidecar with each gain that missed its +1 given it, recorded
     in LAST_MTP_NORM_REPAIRS and logged. Off under MTPLX_DRAFT_HEAD_NORM_REPAIR=0."""
 
-    keys = unshifted_mtp_norms(weights) if draft_head_norm_repair_enabled() else []
+    if not draft_head_norm_repair_enabled():
+        return weights
+    keys = unshifted_mtp_norms(weights)
+    receipt = _NORM_RECEIPT.get()
+    if receipt is not None:
+        receipt["checked"] = True
     if not keys:
         return weights
     repaired = dict(weights)
@@ -895,6 +914,8 @@ def _repair_unshifted_mtp_norms(weights: dict[str, Any]) -> dict[str, Any]:
             "min_before": round(float(value.min().item()), 4),
         }
         LAST_MTP_NORM_REPAIRS.append(record)
+        if receipt is not None:
+            receipt["repairs"].append(record)
         logging.getLogger(__name__).warning(
             "[mtp norms] %s missed its +1 in an absolute sidecar (mean %.4f, min %.4f): restored to mean %.4f "
             "(%s=0 to load it as stored)",

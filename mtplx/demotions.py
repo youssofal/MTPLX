@@ -37,17 +37,63 @@ KINDS: dict[str, str] = {
         "this process: it was built against a different MLX or failed its "
         "readiness proof, so Flash-Next prefill runs the pure-MLX path."
     ),
+    "qsa_prefill_split_check_failed": (
+        "The faster sparse prefill attention kernel failed its first-use check "
+        "on this GPU, so Flash-Next sparse prefill chunks run the earlier "
+        "kernel (about half the attention speed) for the life of the process."
+    ),
+    "qsa_prefill_simd_selector_check_failed": (
+        "The faster block selector of Flash-Next sparse prefill failed its "
+        "first-use check on this GPU, so the general selector serves (about ten "
+        "times the time of that step at 16K tokens of context, twice at 64K) "
+        "for the life of the process."
+    ),
+    "qsa_prefill_kept_selector_check_failed": (
+        "The one-read block selector of Flash-Next sparse prefill failed its "
+        "first-use check on this GPU, so the earlier selectors serve prompts "
+        "past 32K tokens (about twice the time of that step at 64K tokens of "
+        "context, three times at 131K) for the life of the process."
+    ),
+    "qsa_prefill_score_reuse_check_failed": (
+        "The block indexer's faster score kernel of Flash-Next sparse prefill "
+        "(each query row read once for several key tiles) failed its first-use "
+        "check on this GPU, so the earlier score kernel serves (slower on long "
+        "prompts) for the life of the process."
+    ),
+    "gdn_wide_recurrence_check_failed": (
+        "The faster GDN prefill recurrence kernel failed its first-use check on "
+        "this GPU, so prefill runs the stock recurrence (about twice the time "
+        "of that step) for the life of the process."
+    ),
+    "moe_prefill_combine_check_failed": (
+        "The one-kernel MoE combine of the Qwen 3.5/3.6 MoE prefill differed "
+        "from the stock block on its first forward (or did not build), so "
+        "prefill writes the three full-width expert tensors again for the life "
+        "of the process."
+    ),
+    "moe_prefill_combine_blocks_owned_elsewhere": (
+        "Some Qwen 3.5/3.6 MoE blocks already belonged to another lane's class "
+        "when the one-kernel prefill combine was installed, so the combine does "
+        "not serve their prefill: they run that class's prefill tail (the stock "
+        "three-tensor tail unless that class has its own)."
+    ),
     "qwen4_wide_prefill_chunk_refused": (
         "A Flash-Next prompt prefilled in 2,048-row chunks because the wider "
         "chunk did not fit under the memory line for that request."
     ),
     "fixed_m4_lane_skipped": (
-        "A Flash-Next request ran without the compiled verifier (memory gate, "
-        "operator ceiling, or a draft depth below 3)."
+        "A Flash-Next request ran without the compiled verifier (memory gate "
+        "or operator ceiling)."
     ),
     "fixed_m4_uncompiled_round": (
-        "A Flash-Next verify round ran eager because its width has no compiled "
-        "route (only verify width 4, draft depth 3, is compiled)."
+        "A Flash-Next verify round ran eager because of its width (one row and "
+        "five or more have no compiled route; two and three rows are compiled "
+        "from a width's third round of a request)."
+    ),
+    "fixed_m4_narrow_retired": (
+        "Flash-Next compiled verify rounds of two and three rows could not be "
+        "traced on this GPU and were retired to the eager forward for the life "
+        "of the process."
     ),
     "fixed_m4_dispatch_retired": (
         "The Flash-Next compiled verifier failed to dispatch on this GPU and "
@@ -55,8 +101,9 @@ KINDS: dict[str, str] = {
     ),
     "copy_round_eager": (
         "A copy-block round ran on the eager forward (the Flash-Next batched "
-        "lane compiles copy blocks only with MTPLX_FIXED_M4_COPY_WINDOWS=1, "
-        "and then only full-length blocks on a bucketed rows-gather bank)."
+        "lane replays a copy block natively only once the executor has its "
+        "program: a full-length block on a bucketed rows-gather bank, past the "
+        "window's warm calls; MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps every block eager)."
     ),
     "fixed_m4_copy_windows_retired": (
         "Flash-Next compiled copy windows failed to dispatch on this GPU and "
@@ -83,9 +130,11 @@ KINDS: dict[str, str] = {
         "and did not bank one, so a later turn of that session restores from "
         "an earlier boundary and re-prefills more."
     ),
-    "gdn_blocked_prefill_not_engaged": (
-        "The blocked GDN prefill kernel was requested but a prefill-sized call "
-        "ran the stock path."
+    "dense_older_fp16_long_eager": (
+        "A Qwen 3.5 dense verify at 64K tokens of context or more, with an FP16 "
+        "pack on a Mac without tensor units (M1 to M4), ran on the shipped eager "
+        "route, where the compiled verifier measured slower: counted once for a "
+        "request that starts there, and once per round for one that grows past it."
     ),
     "vision_request_eager_verify": (
         "An image request ran on the eager verifier. Image requests take the "
@@ -107,6 +156,17 @@ KINDS: dict[str, str] = {
         "An image request's draft head kept sequential positions (its history "
         "cache is windowed, reset or on an explicit position mode); only the "
         "draft acceptance rate is affected, the verifier stays exact."
+    ),
+    "vision_attention_native_check_failed": (
+        "The image model's attention at its heads' own width (72) failed its "
+        "first-use check on this GPU, so it runs on heads padded to 80 (about "
+        "an eighth more time in that step, three more copies) for the life of "
+        "the process."
+    ),
+    "vision_rotary_check_failed": (
+        "The image model's rotary embedding in one kernel failed its first-use "
+        "check on this GPU, so it runs as MLX's separate kernels (about ten a "
+        "layer and two copies) for the life of the process."
     ),
     "vision_mrope_tensor_offset_call": (
         "An attention route reached a tensor-offset cache that owns no rotary "
@@ -140,6 +200,7 @@ _BANK_REASON_KINDS: dict[str, str] = {
     "growth_budget_exhausted": "compiled_verify_growth_demotion",
     "block_window_capacity": "compiled_verify_growth_demotion",
     "context_above_threshold": "compiled_verify_context_fence",
+    "older_fp16_long": "dense_older_fp16_long_eager",
 }
 
 

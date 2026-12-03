@@ -139,6 +139,7 @@ def test_ghostty_1_4_info_plist_is_detected_without_false_positives(tmp_path):
         ("hermes", None, co.OWN_APP, None),
         ("claude-code", None, co.TERMINAL, "Terminal"),
         ("claude-code", "Ghostty", co.TERMINAL, "Ghostty"),
+        ("claude-code", co.MTPLX_APP, co.MTPLX_APP, None),
         ("codex", None, co.MTPLX_APP, None),
         ("codex", "Ghostty", co.TERMINAL, "Ghostty"),
     ],
@@ -274,6 +275,52 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     script = Path(calls[-1][3]).read_text()
     assert script.endswith("exec opencode --model mtplx/mtplx-qwen38-27b-optimized-speed\n")
     assert "command -v opencode" in script
+
+
+def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, capsys):
+    """The Claude app copy is experimental: never the default, and when picked
+    the server opens it on MTPLX-owned folders only."""
+
+    from mtplx.server import openai as server
+
+    app = {"path": "/Applications/Claude.app", "version": "5.1231.2"}
+    monkeypatch.setattr(ac, "find_claude_desktop_app", lambda search_dirs=None: app)
+    assert ac.desktop_app_for("claude-code", choice=None) is None
+    assert ac.desktop_app_for("claude-code", choice=co.MTPLX_APP) == app
+    assert ac.desktop_app_for("claude-code", cli=True, choice=co.MTPLX_APP) is None
+    monkeypatch.setattr(co, "saved_choice", lambda client, config=None: co.MTPLX_APP)
+    opened = []
+    monkeypatch.setattr(
+        ac, "open_claude_desktop", lambda **kw: opened.append(kw) or {"ok": True, "pid": None}
+    )
+
+    class Now:
+        def __init__(self, _delay, fn):
+            self.fn = fn
+            self.daemon = True
+
+        def start(self):
+            self.fn()
+
+    monkeypatch.setattr(server, "Timer", Now)
+    monkeypatch.setattr(server, "served_execution_window", lambda state: {"tokens": 65536})
+    lists_tools = [True]
+    monkeypatch.setattr(server, "_served_template_lists_tools_as_json_lines", lambda state: lists_tools[0])
+    args = SimpleNamespace(
+        launch_agent_client="claude-code", agent_client_cli=False, model_id="m",
+        host="127.0.0.1", port=8123, api_key=None, agent_client_workspace="",
+    )
+    server._open_agent_client_later(SimpleNamespace(args=args))
+    assert opened == [
+        {"base_url": "http://127.0.0.1:8123", "api_key": None, "app": app, "tool_search": True}
+    ]
+    out = capsys.readouterr().out
+    assert "MTPLX's own copy of the Claude app (experimental)" in out
+    assert str(ac.clients_dir() / "claude-desktop") in out
+    # A served template that cannot load a deferred tool: the app is not asked for tool search.
+    lists_tools[0] = False
+    server._open_agent_client_later(SimpleNamespace(args=args))
+    assert opened[-1]["tool_search"] is False
 
 
 def test_the_swift_fixture_is_current():

@@ -89,7 +89,7 @@ from mtplx.one_copy import (
     one_copy_store,
     prefill_slack_rows as one_copy_prefill_slack_rows,
 )
-from mtplx.mtp_patch import MTPContract
+from mtplx.mtp_patch import MTPContract, draft_head_formats
 from mtplx.mtp_batch_numerics import (
     MTP_BATCH_NUMERICS_CHOICES,
     MTPBatchNumerics,
@@ -111,6 +111,7 @@ from mtplx.backends.descriptors import (
     set_draft_control_arg,
     sync_backend_arg_aliases,
     target_distribution_mode_from_args,
+    with_lane_depth_ceiling,
 )
 from mtplx.backends.registry import load_runtime_contract
 from mtplx.batching import BatchSchedulerConfig, SchedulerMode, SchedulerPreset
@@ -132,6 +133,7 @@ from mtplx.server.stream_recovery import (
 )
 from mtplx.server.prefill_safety import (
     make_prefill_system_guard,
+    make_prefill_width_steps,
     score_prompt_with_memory_policy,
     settle_wide_prefill_chunk,
 )
@@ -312,6 +314,7 @@ def _safe_stdout_print(*values: Any, **kwargs: Any) -> bool:
 try:
     from mtplx.generation import (
         PostcommitAbort,
+        a3b_route_decline_counts as _a3b_route_decline_counts,
         _default_stop_tokens,
         _sample_from_logits,
         _strip_terminal_stop,
@@ -975,7 +978,14 @@ def _server_runtime_env_overrides(
     )
     scheduler_mode = getattr(args, "scheduler_mode", "serial")
     scheduler_mode = str(getattr(scheduler_mode, "value", scheduler_mode))
-    if scheduler_mode == SchedulerMode.MTP_BATCH.value:
+    from mtplx.mtp_batch_numerics import native_exact_requested
+
+    native_cohort = scheduler_mode == SchedulerMode.MTP_BATCH.value and native_exact_requested(
+        getattr(args, "mtp_batch_numerics", None)
+    )
+    if native_cohort and verify_strategy == "target_prefix" and os.environ.get("MTPLX_COMPILED_TARGET_PREFIX") is None:
+        overrides.setdefault("MTPLX_COMPILED_TARGET_PREFIX", "1")
+    if scheduler_mode == SchedulerMode.MTP_BATCH.value and not native_cohort:
         overrides.update(
             {
                 "MTPLX_A3B_GDN_POSTCONV_IMPL": "headquarter",
@@ -993,6 +1003,56 @@ def _server_runtime_env_overrides(
         and verify_strategy not in VERIFY_SNAPSHOT_OPTIONAL_STRATEGIES
     ):
         overrides["MTPLX_SKIP_VERIFY_SNAPSHOT"] = "0"
+    if (
+        generation_mode == "mtp"
+        and verify_strategy == "capture_commit"
+        and (scheduler_mode != SchedulerMode.MTP_BATCH.value or native_cohort)
+        and _served_model_type_is_qwen3_5_moe(args)
+    ):
+        # The Qwen 3.6 35B-A3B verifies on the compiled bank, where the native
+        # verify site serves it and its dense KV grows in steps
+        # (graphbank.DENSE_CAPACITY_STEP); its sustained profile leaves the
+        # bank off. Capture-commit records the actual routed trunk, including
+        # mixed projection precisions. An explicit operator export wins.
+        if os.environ.get("MTPLX_COMPILED_VERIFY") is None:
+            overrides.setdefault("MTPLX_COMPILED_VERIFY", "1")
+        # The round reads all its verify rows' distributions at once (the
+        # batched read) instead of one row at a time, each a trip to the GPU
+        # after the forward (0.71 ms a round, bars-1117-0448 depth 1). Batched,
+        # the compiled bank's steps make the read themselves inside the verify
+        # program (graphbank.set_step_read), so it comes back with the forward.
+        # The same pair Flash-Next's lane pins. "When unset" only, as above.
+        # All weights have already produced their full-vocabulary target logits.
+        # Batching that read has the same support and saves the per-row GPU fences.
+        for key, value in (
+            ("MTPLX_BATCH_TARGET_ARRAYS", "1"),
+            ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0"),
+        ):
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
+        # The long-context verify attention the 27B packs ship with (turbo
+        # profile): from a dense KV capacity of 8,192 the verify window reads
+        # each KV head once for all of its rows, up to the offset (the
+        # tensor-unit head-dim split to 32 rows a KV head, the key-split
+        # tensor-unit kernel past that, the scalar packed kernel where both
+        # decline). MLX's kernel walks the whole capacity step, masked rows
+        # included, once per query head and row: 32 walks a layer at depth 3
+        # on this model's 8 heads a KV head, which is why its decode fell with
+        # context. Receipt: V3 night 2 window prefillw4-1117-1035 (WORK, pinned
+        # depth 3): decode 172.6 to 174.6 tok/s at 4K, 144.8 to 186.3 at 16K,
+        # 81.7 to 120.1 at 64K, peak flat. Class C, as on the 27B.
+        from mtplx.kernels.sdpa_gqa_packed import PORTABLE_START, TENSOR_UNIT_FLOOR
+
+        tensor_units = _qwen4_tensor_unit_gpu()
+        attention = {
+            "MTPLX_GQA_PACKED_SDPA": "1",
+            "MTPLX_GQA_PACKED_SDPA_THRESHOLD": str(TENSOR_UNIT_FLOOR if tensor_units else PORTABLE_START),
+        }
+        if tensor_units:
+            attention["MTPLX_NAX_FLASH_ROUTE"] = "1"
+        for key, value in attention.items():
+            if os.environ.get(key) is None:
+                overrides.setdefault(key, value)
     if generation_mode == "mtp" and _served_model_type_is_qwen4_exp(args):
         # Flash-Next rejection rollback REQUIRES the recurrent-state
         # snapshot: it is both the safety fallback and the pre-state source
@@ -1087,8 +1147,8 @@ def _server_runtime_env_overrides(
             # below, and a pack contract value is carried unchanged. The
             # two gates that are consumed at model LOAD and refuse a
             # mismatched pack loudly (the stage-3 combine tail pins every
-            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
-            # lm_head) are pack-checked from config.json here, so a catalog
+            # MoE layer's group sizes, FR-Spec prunes the native lm_head of a
+            # supported layout) are pack-checked from config.json here, so a
             # pack outside their contract boots on the rest of the lane
             # instead of dying at load.
             lane_defaults = [
@@ -1176,10 +1236,16 @@ def _server_runtime_env_overrides(
             # on (graphbank.from_qsa_cache; the first port's 249,670-token
             # refusal was exactly the fused flag armed with rows-gather off),
             # so it is derived from the resolved pair, never stamped alone.
+            # Its kernel has the attention bank's shape compiled in and the
+            # promotion refuses any other, so a pack outside that fence boots
+            # on the lane without it (and is told so at startup).
+            from mtplx.backends import fences as _fences
+
             if (
                 _qwen4_port_opt_in(overrides, "MTPLX_QWEN4_FIXED_M4_VERIFY")
                 and _qwen4_port_opt_in(overrides, "MTPLX_QSA_GATHER")
                 and os.environ.get("MTPLX_QSA_M4_FUSED_KV_GATHER") is None
+                and not _served_fence_decline(args, _fences.SELECTED_ROW_GATHER)
             ):
                 overrides.setdefault("MTPLX_QSA_M4_FUSED_KV_GATHER", "1")
             # Rows-gather width 32 (2026-09-02 overnight window: ~3 ms/round
@@ -1187,7 +1253,7 @@ def _server_runtime_env_overrides(
             # rows-gather engage floor and under MTPLX_QSA_GATHER=0.
             if os.environ.get("MTPLX_QSA_GATHER_MAX_ROWS") is None:
                 overrides.setdefault("MTPLX_QSA_GATHER_MAX_ROWS", "32")
-            if mtp_head_loads and _served_model_lm_head_is_q8_g64(args):
+            if mtp_head_loads and _served_model_lm_head_serves_frspec(args):
                 if os.environ.get("MTPLX_FRSPEC_DRAFT") is None:
                     overrides.setdefault("MTPLX_FRSPEC_DRAFT", "1")
                 if (
@@ -1280,7 +1346,7 @@ def _server_runtime_env_overrides(
     # Flash-Next's own prefill width lives there too (2026-09-18): a
     # 4,096-row chunk granted per request by the prefill admission after its
     # reclamation (prefill_safety.settle_wide_prefill_chunk), and for forwards of 2,048
-    # rows or more the block-sparse attention lane from 16,384 tokens of
+    # rows or more the block-sparse attention lane from 4,096 tokens of
     # history. Both were measured on an M5 Max, so the block asks for tensor
     # units and an M1 to M4 keeps today's values.
     for key, value in _served_family_env_stamp(args).items():
@@ -1360,15 +1426,20 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
         return {}
 
 
+def _served_model_type_is_qwen3_5_moe(args: argparse.Namespace) -> bool:
+    """The Qwen 3.6 35B-A3B family: its packs and their FP16 siblings."""
+
+    from mtplx.backends import signature
+    return signature.family(_served_model_config(args)) == signature.QWEN3_5_MOE
+
+
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
-    try:
-        with open(Path(str(args.model)) / "config.json", "rb") as fh:
-            cfg = json.load(fh)
-    except Exception:
-        return False
-    mt = str(cfg.get("model_type") or "").lower()
-    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    """Whether the served pack is a hyper-connection trunk, by its config's
+    contents (mtplx/backends/signature.py): a new model_type string is still
+    this family."""
+    from mtplx.backends import signature
+
+    return signature.is_qwen4(_served_model_config(args))
 
 
 _QWEN4_PORT_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -1467,6 +1538,18 @@ def _served_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
+def _served_fence_decline(args: argparse.Namespace, fence: Any) -> str:
+    """Why the served pack's sizes are outside ``fence`` (mtplx/backends/fences.py);
+    "" when they are inside, or when the pack is no hyper-connection trunk."""
+    from mtplx.backends import fences
+
+    plan = fences.plan(_served_model_config(args))
+    if plan is None:
+        return ""
+    verdict = plan.verdict(fence)
+    return "the pack has no such block" if verdict.absent else verdict.why_not
+
+
 def _served_module_quantization(
     config: Mapping[str, Any], module: str
 ) -> tuple[int, int, str] | None:
@@ -1492,60 +1575,179 @@ def _served_module_quantization(
     return bits, group_size, str(entry.get("mode") or "affine")
 
 
-def _served_model_lm_head_is_q8_g64(args: argparse.Namespace) -> bool:
-    """FR-Spec pack predicate.
+def _quantization_text(layout: tuple[int, int, str] | None) -> str:
+    if layout is None:
+        return "unquantized"
+    bits, group_size, mode = layout
+    return f"Q{bits}/g{group_size}" + ("" if mode == "affine" else f" {mode}")
 
-    The builtin ranked table prunes the native Q8/g64 affine lm_head
-    (frspec_draft.install_frspec_draft_head) and any other head layout
-    fails the model LOAD (draft_lm_head raises), so the default only stamps
-    the lever on packs carrying that head. Catalog receipt 2026-09-02:
-    Optimized-Speed ships lm_head Q8/g64, Bare-Speed ships Q4/g64.
-    """
+
+def _frspec_head_decline(args: argparse.Namespace) -> str:
+    """Why the FR-Spec draft head cannot be built from this pack's head; "" when it can."""
+    from mtplx.frspec_draft import NATIVE_HEAD_LAYOUTS, native_head_layout_supported
+
+    from mtplx.backends import fences
+
     config = _served_model_config(args)
     if config is None:
-        return False
+        return "the pack's config.json is not readable"
+    outside = _served_fence_decline(args, fences.DRAFT_VOCABULARY)
+    if outside:
+        return f"{outside} (the ranked list is this tokenizer's)"
     text = config.get("text_config")
     if isinstance(text, Mapping) and text.get("tie_word_embeddings"):
-        return False
-    return _served_module_quantization(config, "language_model.lm_head") == (
-        8,
-        64,
-        "affine",
+        return "the pack ties its head to the embedding"
+    layout = _served_module_quantization(config, "language_model.lm_head")
+    if layout is not None and native_head_layout_supported(*layout):
+        return ""
+    served = ", ".join(sorted(_quantization_text(item) for item in NATIVE_HEAD_LAYOUTS))
+    return f"lm_head is {_quantization_text(layout)}; the pruned head is built from {served} heads"
+
+
+def _served_model_lm_head_serves_frspec(args: argparse.Namespace) -> bool:
+    """FR-Spec pack predicate.
+
+    The builtin ranked table prunes the native lm_head
+    (frspec_draft.install_frspec_draft_head), and a head layout outside
+    ``frspec_draft.NATIVE_HEAD_LAYOUTS`` fails the model LOAD (draft_lm_head
+    raises), so the default stamps the lever only on packs carrying one of
+    those heads. Catalog receipt 2026-09-02: Optimized-Speed ships lm_head
+    Q8/g64, Bare-Speed ships Q4/g64; both are in the set.
+    """
+    return not _frspec_head_decline(args)
+
+
+def _qwen4_stage3_module_contract(routed_group: int, shared_bits: int) -> tuple:
+    """Per-module quantization the M=4 stage-3 expert lane pins for every MoE
+    layer of one packing (mtplx.kernels.expert_packing: router Q8/g64, shared
+    expert and its gate Q{shared_bits}/g64, routed experts Q4/g{routed_group});
+    the installer raises on any other geometry at model load."""
+    shared = (int(shared_bits), 64, "affine")
+    routed = (4, int(routed_group), "affine")
+    return (
+        ("mlp.gate", (8, 64, "affine")),
+        ("mlp.shared_expert_gate", shared),
+        ("mlp.shared_expert.gate_proj", shared),
+        ("mlp.shared_expert.up_proj", shared),
+        ("mlp.shared_expert.down_proj", shared),
+        ("mlp.switch_mlp.gate_proj", routed),
+        ("mlp.switch_mlp.up_proj", routed),
+        ("mlp.switch_mlp.down_proj", routed),
     )
 
 
-# Per-module quantization the M=4 stage-3 combine tail pins for every MoE
-# layer (qwen4_m4_stage3 contracts: router and shared expert Q8/g64, routed
-# experts Q4/g32); the installer raises on any other geometry at model load.
-_QWEN4_STAGE3_MODULE_CONTRACT = (
-    ("mlp.gate", (8, 64, "affine")),
-    ("mlp.shared_expert_gate", (8, 64, "affine")),
-    ("mlp.shared_expert.gate_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.up_proj", (8, 64, "affine")),
-    ("mlp.shared_expert.down_proj", (8, 64, "affine")),
-    ("mlp.switch_mlp.gate_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.up_proj", (4, 32, "affine")),
-    ("mlp.switch_mlp.down_proj", (4, 32, "affine")),
+# Optimized Speed's contract (router and shared expert Q8/g64, routed Q4/g32).
+_QWEN4_STAGE3_MODULE_CONTRACT = _qwen4_stage3_module_contract(32, 8)
+
+
+_QWEN4_STAGE3_SERVES = (
+    "the expert lane serves routed experts at Q4/g32 or Q4/g64 with the router "
+    "at Q8/g64 and the shared expert and its gate at Q8/g64 or Q4/g64, one "
+    "packing in every layer"
 )
+
+
+def _qwen4_stage3_decline(args: argparse.Namespace) -> str:
+    """Why the stage-3 expert lane cannot serve this pack; "" when it can.
+
+    Every MoE layer must carry one packing the expert lane serves: Optimized
+    Speed's (routed Q4/g32, shared Q8/g64) or Bare Speed's (routed Q4/g64,
+    shared Q4/g64), the same in every layer.
+    """
+    from mtplx.backends import fences
+    from mtplx.kernels.expert_packing import ExpertPacking, supported
+
+    config = _served_model_config(args)
+    if config is None:
+        return "the pack's config.json is not readable"
+    outside = _served_fence_decline(args, fences.EXPERT_LANE)
+    if outside:
+        return f"{outside} (the expert kernels have their sizes compiled in)"
+    text = config.get("text_config")
+    layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
+    if not isinstance(layers, int) or layers <= 0:
+        return "the pack's config.json gives no layer count"
+    routed = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
+    )
+    shared = _served_module_quantization(
+        config, "language_model.model.layers.0.mlp.shared_expert.gate_proj"
+    )
+    if routed is None or shared is None or not supported(
+        ExpertPacking(int(routed[1]), int(shared[0]))
+    ):
+        return (
+            f"layer 0 has routed experts at {_quantization_text(routed)} and the "
+            f"shared expert at {_quantization_text(shared)}; {_QWEN4_STAGE3_SERVES}"
+        )
+    contract = _qwen4_stage3_module_contract(int(routed[1]), int(shared[0]))
+    for index in range(layers):
+        for module, expected in contract:
+            layout = _served_module_quantization(
+                config, f"language_model.model.layers.{index}.{module}"
+            )
+            if layout != expected:
+                return (
+                    f"layer {index} {module} is {_quantization_text(layout)}, "
+                    f"not {_quantization_text(expected)}; {_QWEN4_STAGE3_SERVES}"
+                )
+    return ""
 
 
 def _served_model_pack_is_stage3_geometry(args: argparse.Namespace) -> bool:
     """Stage-3 pack predicate over config.json's per-module quantization."""
-    config = _served_model_config(args)
-    if config is None:
-        return False
-    text = config.get("text_config")
-    layers = text.get("num_hidden_layers") if isinstance(text, Mapping) else None
-    if not isinstance(layers, int) or layers <= 0:
-        return False
-    return all(
-        _served_module_quantization(
-            config, f"language_model.model.layers.{index}.{module}"
-        )
-        == expected
-        for index in range(layers)
-        for module, expected in _QWEN4_STAGE3_MODULE_CONTRACT
-    )
+    return not _qwen4_stage3_decline(args)
+
+
+def _qwen4_pack_lane_notes(
+    args: argparse.Namespace, overrides: Mapping[str, str]
+) -> list[str]:
+    """Startup lines naming a Flash-Next lane this pack does not get, and why.
+
+    The expert lane (stage 3 and the launch cuts built on it) and the FR-Spec
+    draft head (with the sampled draft chain and the K20 pre-scatter) are
+    stamped per pack from config.json; a pack outside their contracts boots
+    without them, and before these lines the log said nothing (the launch cuts
+    still announced themselves on). Nothing is printed for a lane the operator
+    set, for a pack that gets every lane, or outside the hyper-connection
+    family.
+
+    The pack's sizes come first (mtplx/backends/fences.py): every fast path
+    whose kernels are built for other sizes is named with what the pack runs
+    instead, so a pack of a new geometry never boots slow in silence.
+    """
+    from mtplx.backends import fences
+
+    plan = fences.plan(_served_model_config(args))
+    if plan is None:
+        return []
+    notes = plan.lines(besides=(fences.EXPERT_LANE, fences.DRAFT_VOCABULARY))
+    if not plan.serves(fences.FIXED_VERIFY):
+        return notes
+    if (
+        os.environ.get("MTPLX_QWEN4_M4_STAGE3") is None
+        and "MTPLX_QWEN4_M4_STAGE3" not in overrides
+        and _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
+        and not plan.verdict(fences.EXPERT_LANE).absent
+    ):
+        reason = _qwen4_stage3_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] expert lane off for this pack (stage 3, and the launch cuts "
+                f"moe_shared, moe_one_row, moe_draft_row and the wider rows with it): {reason}"
+            )
+    if (
+        bool(getattr(args, "load_mtp", True))
+        and os.environ.get("MTPLX_FRSPEC_DRAFT") is None
+        and "MTPLX_FRSPEC_DRAFT" not in overrides
+    ):
+        reason = _frspec_head_decline(args)
+        if reason:
+            notes.append(
+                "[mtplx] FR-Spec draft head off for this pack (every draft step reads "
+                f"the whole head; the sampled draft chain and the K20 pre-scatter are off with it): {reason}"
+            )
+    return notes
 
 
 def _assert_fast_path_env() -> dict[str, dict[str, Any]]:
@@ -2537,14 +2739,19 @@ def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
         or ""
     )
     model_context_window_max = getattr(state, "model_context_window_max", None)
-    return descriptor_for_model(
-        descriptor,
-        model_ref=model_ref,
-        inspection=(
-            {"model_context_window": int(model_context_window_max)}
-            if model_context_window_max
-            else None
+    # The family's contract for the model, then the lane's own depth ceiling
+    # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
+    return with_lane_depth_ceiling(
+        descriptor_for_model(
+            descriptor,
+            model_ref=model_ref,
+            inspection=(
+                {"model_context_window": int(model_context_window_max)}
+                if model_context_window_max
+                else None
+            ),
         ),
+        getattr(state, "args", None),
     )
 
 
@@ -2840,6 +3047,7 @@ def _open_agent_client_later(state: Any, *, delay_s: float = 1.0) -> None:
             api_key=getattr(args, "api_key", None),
             vision=vision,
             workspace=workspace,
+            tool_search=_served_template_lists_tools_as_json_lines(state),
         )
         if not result.get("ok"):
             _startup_line(
@@ -3580,6 +3788,21 @@ def _validate_mtp_batch_settings(args: argparse.Namespace) -> None:
             "settings (--mtp-batch-numerics, --verify-strategy target_prefix); the "
             "default scheduler serves one request at a time and queues the rest."
         )
+    from mtplx.mtp_batch_numerics import native_exact_requested
+    native = native_exact_requested(numerics)
+    if native:
+        capacity = _scheduler_config_from_args(args).to_dict()
+        limits = min(int(capacity["decode_batch_max"]), int(capacity["max_active_requests"]))
+        if not (str(args.generation_mode) == "mtp" and args.load_mtp):
+            raise A3BMTPBatchInstallError("native mtp_batch requires generation_mode=mtp and load_mtp=true")
+        if not 1 <= int(args.depth) <= 3 or not 1 <= limits <= 8:
+            raise A3BMTPBatchInstallError("native mtp_batch supports one to three drafts and one to eight active streams")
+        if str(args.verify_strategy) not in ("capture_commit", "target_prefix"):
+            raise A3BMTPBatchInstallError("native mtp_batch requires capture_commit or target_prefix verification")
+        if str(args.verify_core).replace("-", "_") not in ("stock", "linear_gdn_from_conv_tape"):
+            raise A3BMTPBatchInstallError("native mtp_batch requires stock or linear-gdn-from-conv-tape captures")
+        _require_mlx_lm_arrays_cache_fix()
+        return
     required = (
         (str(getattr(args, "generation_mode", "")) == "mtp", "generation_mode=mtp"),
         (bool(getattr(args, "load_mtp", False)), "load_mtp=true"),
@@ -3695,12 +3918,87 @@ def _coerce_family_verify_strategy(args: argparse.Namespace) -> None:
         args.verify_strategy = "batched"
 
 
+def _resolve_precision(args: argparse.Namespace) -> tuple[Any, Any]:
+    """The dial's position for this model and Mac (mtplx/precision.py).
+
+    A lossy position sets ``args.paged_kv_quantization`` to its history
+    width; Quality leaves the KV switch as given, so an explicit ``--kv-quant``
+    still applies. Returns the resolution and the model's capability.
+    """
+
+    from mtplx import precision as dial
+    from mtplx.nax_detect import nax_available
+
+    position = dial.parse_position(getattr(args, "precision", None))
+    capability = dial.capability_for_model(
+        model_ref=str(getattr(args, "model", "") or "") or None,
+        descriptor=descriptor_for_backend_id(getattr(args, "backend_id", None)),
+        tensor_units=nax_available(),
+    )
+    resolved = dial.resolve(position, capability)
+    if position is not dial.Position.QUALITY:
+        args.paged_kv_quantization = resolved.precision.kv_quantization
+    return resolved, capability
+
+
+def _precision_receipt(resolved: Any, kv_quantization: str) -> dict[str, Any]:
+    """The dial's fields for every request-log row and /health: the position
+    asked for, the one it runs as, and the widths actually in use (a
+    ``--kv-quant`` given beside Quality shows as ``custom``)."""
+
+    fields = dict(resolved.to_dict())
+    history = {"off": 16, "q8": 8, "q4": 4}.get(str(kv_quantization), 16)
+    if history != resolved.precision.history_bits:
+        fields.update(
+            precision_effective="custom",
+            history_bits=history,
+            lossless=history == 16 and resolved.precision.operand_bits == 16,
+        )
+    return fields
+
+
+def _serve_serial_after_native_failure(state, exc):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.expert_block import cohort
+
+    reason = f"{type(exc).__name__}: {exc}"
+    state.native_cohort_install_fallback = reason
+    state.args.scheduler_mode = SchedulerMode.SERIAL.value
+    state.args.mtp_batch_numerics = MTPBatchNumerics.THROUGHPUT.value
+    launch_cuts.declined(cohort.CUT, f"install: {reason}", at_install=True)
+    _startup_line(f"[4/6] Native cohort install failed ({reason}). Serving requests serially.")
+
+
+def _install_mtp_lane_on_owner(state, installer, settings, *, native):
+    try:
+        lane = state.model_scheduler.submit_foreground(
+            installer, state.runtime, **settings, batch_key="startup.mtp_batch_lane",
+        ).result()
+        if native and (lane is None or not lane.selfcheck.get("ok")):
+            raise A3BMTPBatchInstallError("native cohort self-check did not pass")
+        return lane
+    except Exception as exc:
+        if not native:
+            raise
+        _serve_serial_after_native_failure(state, exc)
+        return None
+
+
 class ServerState:
     def __init__(self, args: argparse.Namespace) -> None:
-        _coerce_family_verify_strategy(args)
-        _validate_mtp_batch_settings(args)
-        _validate_hyper_settings(args)
         self.args = args
+        _coerce_family_verify_strategy(args)
+        try:
+            _validate_mtp_batch_settings(args)
+        except A3BMTPBatchInstallError as exc:
+            from mtplx.mtp_batch_numerics import native_exact_requested
+            if args.scheduler_mode != SchedulerMode.MTP_BATCH or not native_exact_requested(args.mtp_batch_numerics):
+                raise
+            _serve_serial_after_native_failure(self, exc)
+        _validate_hyper_settings(args)
+        # The dial sets the attention-history width (the KV switch below)
+        # for this model and Mac before that switch is checked and applied.
+        self.precision, self.precision_capability = _resolve_precision(args)
         try:
             args.paged_kv_quantization = normalize_paged_kv_quantization(
                 getattr(args, "paged_kv_quantization", "off")
@@ -3734,6 +4032,7 @@ class ServerState:
                 )
                 args.paged_kv_quantization = "off"
         apply_paged_kv_quantization_env(args.paged_kv_quantization)
+        self.precision_fields = _precision_receipt(self.precision, args.paged_kv_quantization)
         self.model_id = args.model_id
         # Retrieval models are independent of the MTP generation path: they are
         # loaded on first use and may be absent entirely.
@@ -3849,6 +4148,8 @@ class ServerState:
                 args,
                 self.model_runtime_env_overrides,
             )
+            for note in _qwen4_pack_lane_notes(args, runtime_env_overrides):
+                _startup_line(note)
             clear_cache_every = getattr(args, "clear_cache_every", None)
             if clear_cache_every is not None:
                 if clear_cache_every < 0:
@@ -3857,7 +4158,7 @@ class ServerState:
                     clear_cache_every
                 )
             self.runtime_env_overrides = runtime_env_overrides
-            apply_profile_env(
+            previous_profile_env = apply_profile_env(
                 self.profile.name,
                 runtime_env_overrides=self.runtime_env_overrides,
             )
@@ -3907,6 +4208,7 @@ class ServerState:
             self.runtime = self.model_scheduler.submit_foreground(
                 load,
                 args.model,
+                defer_draft_lm_head=True,
                 mtp=bool(args.load_mtp),
                 contract=MTPContract(
                     mtp_quant_bits=getattr(args, "mtp_quant_bits", None),
@@ -3944,6 +4246,15 @@ class ServerState:
             note_limit = getattr(self.runtime, "note_metal_memory_limit", None)
             if callable(note_limit):
                 note_limit(int(pinned_limit))
+        if (getattr(self.runtime, "dense_verify_default", False)
+                and args.generation_mode == "mtp" and not args.diagnostic_env_ablation):
+            # Read all verified rows in the replay. The loaded geometry owns
+            # the default, while explicit operator and checkpoint settings win.
+            for key, value in (("MTPLX_BATCH_TARGET_ARRAYS", "1"), ("MTPLX_LAZY_TARGET_DISTRIBUTIONS", "0")):
+                if previous_profile_env.get(key, os.environ.get(key)) is None and key not in self.runtime_env_overrides:
+                    os.environ[key] = self.runtime_env_overrides[key] = value
+            self.profile_env_status = profile_env_status(self.profile.name, runtime_env_overrides=self.runtime_env_overrides)
+            self.fast_path_env_status = _fast_path_env_status(runtime_env_overrides=self.runtime_env_overrides)
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
         args.backend_id = self.backend_descriptor.backend_id
         if self.backend_descriptor.uses_draft_lm_head:
@@ -4003,6 +4314,16 @@ class ServerState:
                 f"{_repair.get('mean_before')} -> {_repair.get('mean_after')} "
                 "(MTPLX_DRAFT_HEAD_NORM_REPAIR=0 loads it as stored)"
             )
+        # How the head the drafts run through is stored, as loaded (a pack's
+        # mtp_quant_bits contract, a prequantized sidecar, or the source BF16).
+        self.draft_head_formats = (
+            draft_head_formats(_model_for_repairs) if self.runtime.mtp_enabled else {}
+        )
+        if self.draft_head_formats:
+            _startup_line(
+                "[mtp head] "
+                + ", ".join(f"{count} at {form}" for form, count in self.draft_head_formats.items())
+            )
         scheduler_config = _scheduler_config_from_args(args)
         self.mtp_batch_lane = None
         self.mtp_batch_lanes: dict[int, Any] = {}
@@ -4020,25 +4341,33 @@ class ServerState:
             self.mtp_batch_omit_speculative_bonus = str(
                 os.environ.get("MTPLX_OMIT_SPECULATIVE_BONUS", "")
             ).strip().lower() in {"1", "true", "yes", "on"}
-            self.mtp_batch_lane = self.model_scheduler.submit_foreground(
-                install_a3b_mtp_batch_lane,
-                self.runtime,
-                numerics=args.mtp_batch_numerics,
-                batch_key="startup.mtp_batch_lane",
-            ).result()
-            self.mtp_batch_lanes = {
-                int(self.mtp_batch_lane.geometry.cohort_slots): self.mtp_batch_lane
-            }
-            _startup_line(
-                "[4/6] mtp_batch lane installed: "
-                f"width={int(self.mtp_batch_lane.geometry.cohort_slots)} "
-                f"route={self.mtp_batch_lane.route_id} "
-                f"selfcheck_ok={bool(self.mtp_batch_lane.selfcheck.get('ok'))}"
-            )
-            if (
-                normalize_mtp_batch_numerics(args.mtp_batch_numerics)
-                is MTPBatchNumerics.THROUGHPUT
-            ):
+            from mtplx.engine import cohort_qwen35
+            from mtplx.mtp_batch_numerics import native_exact_requested
+
+            native_requested = native_exact_requested(args.mtp_batch_numerics)
+            installer = install_a3b_mtp_batch_lane
+            settings = {"numerics": args.mtp_batch_numerics}
+            if native_requested:
+                capacities = scheduler_config.to_dict()
+                installer = cohort_qwen35.install
+                settings = dict(
+                    speculative_depth=int(args.depth),
+                    cohort_slots=min(int(capacities["decode_batch_max"]), int(capacities["max_active_requests"])),
+                    prefill_chunk_tokens=_served_prefill_chunk_default(args), capture_backend=args.verify_core,
+                    verify_strategy=args.verify_strategy,
+                )
+            self.mtp_batch_lane = _install_mtp_lane_on_owner(self, installer, settings, native=native_requested)
+            if self.mtp_batch_lane is None:
+                scheduler_config = _scheduler_config_from_args(args)
+            else:
+                self.mtp_batch_lanes[int(self.mtp_batch_lane.geometry.cohort_slots)] = self.mtp_batch_lane
+                _startup_line(
+                    "[4/6] mtp_batch lane installed: "
+                    f"width={int(self.mtp_batch_lane.geometry.cohort_slots)} "
+                    f"route={self.mtp_batch_lane.route_id} "
+                    f"selfcheck_ok={bool(self.mtp_batch_lane.selfcheck.get('ok'))}"
+                )
+            if self.mtp_batch_lane is not None and normalize_mtp_batch_numerics(args.mtp_batch_numerics) is MTPBatchNumerics.THROUGHPUT:
                 # Native small-cohort width: 2-3 request cohorts run a
                 # physical B3/T2 graph instead of B8 with five inert rows.
                 # Install fails closed — a B3 selfcheck failure aborts
@@ -4133,7 +4462,7 @@ class ServerState:
         self.allow_swap = _allow_swap_enabled(args)
         if self.allow_swap:
             # The paged KV cache admits its own growth against the same line
-            # (cache_state._admit_paged_growth); env is the plumbing because
+            # (cache_state.admit_kv_growth); env is the plumbing because
             # cache_state has no server handle, as for the context window.
             os.environ["MTPLX_ALLOW_SWAP"] = "1"
         # Machine memory plan (issue #305): weights are a disk scan, RAM a
@@ -18198,6 +18527,33 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
         )
     except Exception:
         pass
+    try:
+        # Prefill kernel routes, same cumulative-since-boot reading: forwards
+        # each fast path served, its first-use checks, and the forwards it
+        # handed back to the stock path (a silent slowdown otherwise).
+        from ..kernels.gdn_recurrence_wide import stats as _wide_recurrence_stats
+        from ..moe_prefill_combine import stats as _moe_combine_stats
+
+        wide = _wide_recurrence_stats()
+        record.setdefault(
+            "prefill_routes",
+            {
+                "gdn_wide_recurrence": {
+                    key: wide.get(key, 0)
+                    for key in ("calls", "checks", "check_failures", "fallbacks", "unchecked_calls")
+                },
+                "moe_prefill_combine": _moe_combine_stats(),
+            },
+        )
+    except Exception:
+        pass
+    try:
+        runtime = getattr(state, "runtime", None)
+        if getattr(runtime, "routed_moe_lane", False):
+            record.update(_moe_route_receipt(state, forward_counts=record.get("launch_cuts") or {}))
+    except Exception as exc:  # diagnostic metadata cannot fail a completed request
+        record["kernel_observability_error"] = type(exc).__name__
+        LOGGER.debug("Routed request counters unavailable: %s", exc)
     # Wall clock for the row. Every completion path (normal, cancelled,
     # disconnected, the OpenCode title fast path) funnels through this sink,
     # so stamping it here is what lets the dashboard's request log say when a
@@ -18211,6 +18567,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> Non
     for key, value in _thermal_pressure.receipt_fields(
         record.get("request_received_monotonic_s"), record.get("ttft_s")
     ).items():
+        record.setdefault(key, value)
+    # The speed and quality dial this row was served at (mtplx/precision.py).
+    for key, value in (getattr(state, "precision_fields", None) or {}).items():
         record.setdefault(key, value)
     # Why this request re-read part of its prompt, as its prefill events said.
     rereads = getattr(getattr(state, "dashboard", None), "rereads", None)
@@ -19318,6 +19677,156 @@ def _round_timing_series(stats: dict[str, Any]) -> list[dict[str, float]]:
     return series
 
 
+# Request totals that are phases of a decode round, in the order a round runs
+# them. Each is its own timer in the generation loop (mtplx/generation.py).
+_ROUND_PHASE_TOTALS = (
+    ("draft", "draft_time_s"),
+    ("snapshot", "snapshot_time_s"),
+    ("verify_forward", "verify_forward_time_s"),
+    ("verify_eval", "verify_eval_time_s"),
+    ("accept", "accept_time_s"),
+    ("bonus_sample", "bonus_time_s"),
+    ("commit", "commit_time_s"),
+    ("capture_commit", "capture_commit_time_s"),
+    ("rollback", "rollback_time_s"),
+    ("repair", "repair_time_s"),
+    ("history", "mtp_history_append_settle_time_s"),
+)
+
+
+def _round_phases_ms(stats: dict[str, Any], decode_elapsed_s: float) -> dict[str, Any] | None:
+    """Where a decode round's time goes: milliseconds per verify round, one row.
+
+    The request's phase totals divided by its verify rounds, so one request
+    log row answers "what does a round cost and where" without per-round
+    events. ``round`` is the decode wall per round; ``unattributed`` is what
+    no phase timer covers (the round's window reservation, host work between
+    the phases, the stream). ``bonus_sample`` is the next primary. Inside
+    ``verify_eval``: ``distributions`` (the target distributions) and
+    ``lazy_bonus_commit``. Inside ``verify_forward``, when the native
+    executor served rounds: ``native`` holds its own means over those rounds
+    (``pre``, ``inputs``, ``site``, ``engine_wall``, ``gpu``, ``encode``,
+    ``wait``, ``post``; mtplx/engine/site.py) and ``native_share`` says how
+    many of the rounds they are.
+    """
+
+    rounds = int(stats.get("verify_calls") or 0)
+    if rounds <= 0:
+        return None
+
+    def per_round(name: str) -> float:
+        return round(float(stats.get(name) or 0.0) * 1000.0 / rounds, 3)
+
+    phases: dict[str, Any] = {"rounds": rounds}
+    total = 0.0
+    for label, name in _ROUND_PHASE_TOTALS:
+        phases[label] = per_round(name)
+        total += phases[label]
+    wall = round(max(0.0, float(decode_elapsed_s)) * 1000.0 / rounds, 3)
+    phases["round"] = wall
+    phases["unattributed"] = round(wall - total, 3)
+    phases["distributions"] = per_round("verify_target_distribution_time_s")
+    phases["lazy_bonus_commit"] = per_round("lazy_bonus_commit_time_s")
+    graphbank = stats.get("graphbank")
+    verify = graphbank.get("compiled_verify") if isinstance(graphbank, dict) else None
+    native = verify.get("native_engine") if isinstance(verify, dict) else None
+    timing = native.get("timing_ms") if isinstance(native, dict) else None
+    if isinstance(timing, dict) and timing.get("samples"):
+        phases["native_share"] = round(int(timing["samples"]) / rounds, 4)
+        phases["native"] = {
+            name: value.get("mean")
+            for name, value in timing.items()
+            if isinstance(value, dict) and "mean" in value
+        }
+    return phases
+
+
+def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
+    """Which path served each verify round of a request, with the reasons.
+
+    One object in the request log row: ``rounds`` (every verify round),
+    ``native`` (replayed by the native executor) and ``mlx`` (served by the
+    MLX path), and under ``mlx_reasons`` why, by count:
+
+    * the site's own reasons for a call it was offered (mtplx/engine/site.py):
+      ``unavailable`` (no usable compiled module), ``disabled`` (the switch),
+      ``warming``, ``key_new``, ``request_start``, ``recording``,
+      ``verifying`` (what a new geometry owes once), a refused program, ...;
+    * ``copy_round``: a context-copy block round that ran the eager forward;
+    * the compiled lane's reasons for a round it ran eager
+      (``fixed_m4_short_window``, ``fixed_m4_dispatch_retired``, its
+      ``fallback_reasons``);
+    * ``no_compiled_lane``: the request had no compiled verify lane at all;
+    * ``not_offered``: a round on the compiled lane that never reached the
+      site (the first dispatch of a process, which proves the lane).
+
+    ``engine`` is ``on``, ``off`` or ``unavailable: <why>``. Nothing here is
+    an error: every round has a path and the answer is the same on both.
+    """
+
+    rounds = int(stats.get("verify_calls") or 0)
+    if rounds <= 0:
+        return None
+    graphbank = stats.get("graphbank")
+    bank = graphbank.get("compiled_verify") if isinstance(graphbank, dict) else None
+    bank = bank if isinstance(bank, dict) else {}
+    site = bank.get("native_engine")
+    site = site if isinstance(site, dict) else {}
+    native = int(site.get("native") or 0)
+    reasons: dict[str, int] = {}
+
+    def add(reason: Any, count: Any) -> None:
+        count = int(count or 0)
+        if count > 0:
+            reasons[str(reason)] = reasons.get(str(reason), 0) + count
+
+    for reason, count in (site.get("fallback") or {}).items():
+        add(reason, count)
+    windows = bank.get("fixed_m4_copy_windows")
+    compiled_windows = (
+        sum(int(v or 0) for v in (windows.get("compiled") or {}).values())
+        if isinstance(windows, dict)
+        else 0
+    )
+    generic_windows = int(bank.get("copy_rounds_offered", bank.get("compiled_copy_calls")) or 0)
+    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows - generic_windows)
+    for reason, count in (bank.get("uncompiled_rounds") or {}).items():
+        add(reason, count)
+    for reason, count in (bank.get("fallback_reasons") or {}).items():
+        add(reason, count)
+    left = rounds - native - sum(reasons.values())
+    if left > 0:
+        add("not_offered" if bank else "no_compiled_lane", left)
+    if site:
+        if site.get("mode") == "0":
+            engine = "off"
+        elif site.get("unavailable"):
+            engine = f"unavailable: {site['unavailable']}"
+        else:
+            engine = "on"
+    else:
+        # No site on this request (no compiled lane, or a parity run): the
+        # process-wide answer, which never loads the module by itself.
+        try:
+            from mtplx.engine import runtime as _engine_runtime
+
+            if _engine_runtime.mode() == "0":
+                engine = "off"
+            else:
+                why = _engine_runtime.unavailable()
+                engine = f"unavailable: {why}" if why else "on"
+        except Exception as exc:  # noqa: BLE001 - the log row must be written
+            engine = f"unknown: {exc!r}"[:120]
+    return {
+        "rounds": rounds,
+        "native": native,
+        "mlx": rounds - native,
+        "native_share": round(native / rounds, 4),
+        "engine": engine,
+        "mlx_reasons": dict(sorted(reasons.items())),
+    }
+
+
 def _metrics_envelope(
     *,
     stats: dict[str, Any],
@@ -19435,6 +19944,8 @@ def _metrics_envelope(
             stats.get("verify_hidden_eval_time_s") or 0.0
         ),
         "round_timing_ms": _round_timing_series(stats),
+        "round_phases_ms": _round_phases_ms(stats, decode_elapsed_s),
+        "native_rounds": _native_rounds(stats),
         "context_copy_active": bool(stats.get("context_copy_active") or False),
         "context_copy_probes": int(stats.get("context_copy_probes") or 0),
         "context_copy_rounds": int(stats.get("context_copy_rounds") or 0),
@@ -19459,6 +19970,7 @@ def _metrics_envelope(
         "context_copy_suspended": bool(stats.get("context_copy_suspended") or False),
         "context_copy_backoff_tokens": int(stats.get("context_copy_backoff_tokens") or 0),
         "context_copy_index_reused_tokens": int(stats.get("context_copy_index_reused_tokens") or 0),
+        "a3b_route_declined": stats.get("a3b_route_declined"),
         "sampled_draft_chain_rounds": int(
             stats.get("sampled_draft_chain_rounds") or 0
         ),
@@ -19472,6 +19984,13 @@ def _metrics_envelope(
         **({"inkling_draft_sampling": stats["inkling_draft_sampling"]} if stats.get("inkling_draft_sampling") else {}),
         **({"inkling_output_ids_sha256": stats["inkling_output_ids_sha256"]} if stats.get("inkling_output_ids_sha256") else {}),
         **({"inkling_target_draw": stats["inkling_target_draw"]} if stats.get("inkling_target_draw") else {}),
+        # The compact-table guard: the head the request ended on and its switches.
+        **({"compact_vocabulary_guard": stats["compact_vocabulary_guard"]}
+           if stats.get("compact_vocabulary_guard") else {}),
+        **({"launch_cuts": stats["launch_cuts"]} if stats.get("launch_cuts") else {}),
+        # The round's own depth choice (off by default): emitted when it ran.
+        **({"sampled_draft_chain_gate": stats["sampled_draft_chain_gate"]}
+           if stats.get("sampled_draft_chain_gate") else {}),
         "verify_joint_eval_time_s": float(stats.get("verify_joint_eval_time_s") or 0.0),
         "verify_target_distribution_time_s": float(
             stats.get("verify_target_distribution_time_s") or 0.0
@@ -19529,6 +20048,10 @@ def _metrics_envelope(
         # Recurrent checkpoints the prompt left for later turns, and for an
         # image prompt how close to its first image the newest one sits.
         "session_checkpoints": stats.get("session_checkpoints") or {},
+        # The read split into its forwards: rows, wall and n-gram wait of
+        # each, so a slow read says whether it was the GPU, the width of the
+        # read or rows that were not in memory yet.
+        "prefill_forwards": stats.get("prefill_forwards") or {},
         "prompt_state_total_time_s": float(
             stats.get("prompt_state_total_time_s") or 0.0
         ),
@@ -20531,12 +21054,14 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "permanent_eager": "unknown",
         "reason": "unknown",
     }
+    loaded = getattr(state, "runtime", None)
     try:
         from mtplx.graphbank import compiled_verify_mode
 
-        compiled_verify["mode"] = str(compiled_verify_mode())
+        compiled_verify["mode"] = str(compiled_verify_mode(loaded))
     except BaseException:
         pass
+    runtime_mode = compiled_verify["mode"]
     snapshot_data: Any = None
     module_status: Any = None
     try:
@@ -20564,6 +21089,11 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
                 if value is not None:
                     compiled_verify[key] = value
 
+    if getattr(loaded, "dense_verify_default", False):
+        compiled_verify["mode"] = runtime_mode
+        compiled_verify["dense_verify"] = True
+        compiled_verify["max_context_tokens"] = 0  # The context limit prices paged entries only.
+
     profile_env_overridden: list[str] = []
     try:
         from mtplx.profiles import profile_env_status
@@ -20571,7 +21101,7 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         status = profile_env_status(
             getattr(getattr(state, "profile", None), "name", None),
             runtime_env_overrides=getattr(
-                state, "model_runtime_env_overrides", None
+                state, "runtime_env_overrides", getattr(state, "model_runtime_env_overrides", None)
             ),
         )
         for key in sorted(status):
@@ -20691,12 +21221,135 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
     except Exception:
         demotions = "unknown"
 
+    try:
+        routed = _moe_route_receipt(state)
+    except Exception as exc:
+        LOGGER.debug("Routed health counters unavailable: %s", exc)
+        routed = {"kernel_observability_error": type(exc).__name__}
     return {
         "compiled_verify": compiled_verify,
         "profile_env_overridden": profile_env_overridden,
         "nax": nax,
         "demotions": demotions,
+        "prefill_lanes": _health_prefill_lanes_payload(),
+        "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
+        **routed,
     }
+
+
+def _moe_route_receipt(state, *, forward_counts=None):
+    runtime = getattr(state, "runtime", None)
+    if not getattr(runtime, "routed_moe_lane", False):
+        return {}
+    proofs = getattr(runtime, "kernel_proofs", None)
+    head_report = getattr(state, "draft_lm_head", None)
+    frspec = head_report.get("frspec") if isinstance(head_report, dict) else None
+    frspec = frspec if isinstance(frspec, dict) else {}
+    ranked = {"compact_vocabulary_installed": bool(frspec.get("installed")),
+              "draft_vocabulary_rows": frspec.get("n", 0)}
+    if forward_counts is not None:
+        used = bool(forward_counts.get("compact_draft_vocabulary", {}).get("engaged"))
+        return {**ranked, "draft_vocabulary_in_use": used,
+                "draft_vocabulary": frspec.get("vocabulary") if used else None}
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    head = getattr(text, "_mtplx_frspec_draft_head", None)
+    in_use = head is not None and (
+        getattr(text, "_mtplx_draft_lm_head", None) is head
+        or getattr(getattr(text, "_mtp_draft_head_logits", None), "__self__", None) is head
+    )
+    identity_error = getattr(proofs, "identity_error", None)
+    return {
+        **ranked,
+        "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
+                          "disk_cache_declines": int(identity_error is not None), "identity_error": identity_error},
+        "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
+        "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
+        "draft_vocabulary_in_use": in_use,
+        "draft_vocabulary": frspec.get("vocabulary") if in_use else None,
+        "draft_head_norm_checked": bool(getattr(text, "_mtplx_draft_head_norm_checked", False)),
+        # Requests the compact-table guard moved to the full head, and its switches, since boot.
+        "compact_vocabulary_guard_totals": _compact_vocab_guard_totals(),
+    }
+
+
+def _compact_vocab_guard_totals() -> dict[str, Any]:
+    from mtplx import compact_vocab_guard
+
+    return {"enabled": compact_vocab_guard.enabled(), **compact_vocab_guard.totals()}
+
+
+def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
+    """Every launch cut this process was asked for or has counted: whether it
+    proved itself on this GPU (True, False, or None before its first eligible
+    call), why not when it did not, how many forwards it served, and
+    how many calls it could have served and handed to the stock path, by
+    reason. A cut whose proof fails prints one line and the stock path serves;
+    until this block that line was the only place it showed, and a decline
+    showed nowhere. Every read is defensive."""
+
+    cuts: dict[str, Any] = {}
+    try:
+        from mtplx.kernels import launch_cuts as _cuts
+
+        for name, entry in _cuts.report().items():
+            races = proofs.race_report(name) if proofs is not None else []
+            if not (
+                races or
+                entry.get("requested")
+                or entry.get("engaged")
+                or entry.get("declined")
+                or entry.get("proven") is not None
+            ):
+                continue
+            cuts[name] = {
+                key: entry.get(key)
+                for key in ("requested", "default", "proven", "off_reason", "engaged", "declined")
+            }
+            if races:
+                cuts[name]["races"] = races
+    except Exception:
+        return {}
+    return cuts
+
+
+def _health_prefill_lanes_payload() -> dict[str, Any]:
+    """The positive receipts of the per-process proven prefill lanes: whether
+    each proved itself on this GPU (True, False, or None before its first
+    eligible call) and, for the block selectors, how many calls it served,
+    checked and handed back. A demotion says when a lane failed; this says it
+    ran (BARE's note of 2026-11-12: "kept-keys selector on" alone could not
+    be told from "on and never called"). Every read is defensive."""
+
+    lanes: dict[str, Any] = {}
+    try:
+        from mtplx.kernels import qsa_indexer_prefill as _selectors
+
+        lanes["simd_selector"] = {
+            "proven": _selectors.simd_topk_proven(),
+            **_selectors.simd_topk_stats(),
+        }
+        lanes["kept_selector"] = {
+            "proven": _selectors.kept_topk_proven(),
+            **_selectors.kept_topk_stats(),
+        }
+        lanes["score_reuse"] = {
+            "proven": _selectors.score_reuse_proven(),
+            "requested": _selectors.score_reuse_requested(),
+            **_selectors.score_reuse_stats(),
+        }
+    except Exception:
+        pass
+    try:
+        from mtplx.vision import qwen3_vl_tower as _tower
+
+        lanes["vision_attention_own_width"] = {
+            "proven": _tower._NATIVE_SDPA_STATE.get("passed"),
+            "mode": _tower._sdpa_heads_mode(),
+        }
+    except Exception:
+        pass
+    return lanes
 
 
 def _server_fan_mode(state: Any) -> str:
@@ -20810,9 +21463,9 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return coerced
     if name == "adaptive_policy":
         text = str(value).strip().lower()
-        if text not in {"none", "streak", "expected_value", "cost"}:
+        if text not in {"none", "streak", "expected_value", "cost", "rounds"}:
             raise ValueError(
-                "adaptive_policy must be one of none, streak, expected_value, cost"
+                "adaptive_policy must be one of none, streak, expected_value, cost, rounds"
             )
         return text
     if name == "generation_mode":
@@ -20909,6 +21562,7 @@ def _mtplx_apply_settings_payload(
     applied: dict[str, Any] = {}
     with state.lock:
         backend = _backend_descriptor(state)
+        previous_policy = str(getattr(state.args, "adaptive_policy", "none") or "none")
         for key, raw in payload.items():
             if raw is None:
                 continue
@@ -20924,14 +21578,16 @@ def _mtplx_apply_settings_payload(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if key == "depth":
+                lane = getattr(state, "mtp_batch_lane", None)
+                installed_depth = lane.geometry.speculative_depth if getattr(lane, "native_programs", ()) else 1
                 if (
                     _scheduler_config_from_args(state.args).mode
                     == SchedulerMode.MTP_BATCH
-                    and int(value) != 1
+                    and int(value) != installed_depth
                 ):
                     raise HTTPException(
                         status_code=409,
-                        detail="mtp_batch has a fixed installed depth of 1",
+                        detail=f"mtp_batch has a fixed installed depth of {installed_depth}",
                     )
                 minimum = int(backend.draft_semantics.minimum)
                 maximum = int(backend.draft_semantics.maximum)
@@ -20976,6 +21632,18 @@ def _mtplx_apply_settings_payload(
             else:
                 setattr(state.args, key, value)
             applied[key] = value
+        lane_policy = getattr(state.args, "_lane_adaptive_policy", None)
+        if (
+            lane_policy not in (None, "none", "expected_value")
+            and previous_policy == "none"
+            and applied.get("adaptive_policy") == "expected_value"
+        ):
+            # The app turns "adaptive depth" on under its own default name
+            # when the daemon runs no policy; on a lane with its own per-round
+            # choice (the 35B-A3B's ``rounds``, ``--lane-adaptive-policy``) the
+            # switch means that choice.
+            state.args.adaptive_policy = lane_policy
+            applied["adaptive_policy"] = lane_policy
         implicit_draft_updates: dict[str, Any] = {}
         draft_fields = {"draft_temperature", "draft_top_p", "draft_top_k"}
         explicit_draft = bool(draft_fields.intersection(applied))
@@ -21371,6 +22039,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
     b1_exact_serial = bool(
         config.mode == SchedulerMode.MTP_BATCH
         and getattr(mtp_batch_lane, "numerics_profile", None) == "b1-exact"
+        and not getattr(mtp_batch_lane, "native_programs", ())
     )
     if mtp_batch_service is not None and hasattr(mtp_batch_service, "snapshot"):
         try:
@@ -21414,7 +22083,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         active_lane = "mtp_batch_b1_exact_serial"
         mtp_disabled_reason = None
     elif mtp_batch_has_cohort and mtp_available:
-        active_lane = "mtp_batch_width_8"
+        active_lane = "native_cohort" if getattr(mtp_batch_lane, "native_programs", ()) else "mtp_batch_width_8"
         mtp_disabled_reason = None
     elif config.mode == SchedulerMode.MTP_BATCH and mtp_available:
         active_lane = (
@@ -21460,7 +22129,8 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         "mode": config.mode.value,
         "preset": config.preset.value,
         "scheduler_policy": (
-            "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
+            "native_ragged_cohort" if getattr(mtp_batch_lane, "native_programs", ())
+            else "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
         ),
         "active_lane": active_lane,
         "active_requests": active_requests,
@@ -21468,6 +22138,8 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         "mtp_disabled_reason": mtp_disabled_reason,
         "mtp_batch_numerics": getattr(mtp_batch_lane, "numerics_profile", None),
         "mtp_batch_route_id": getattr(mtp_batch_lane, "route_id", None),
+        **({"native_cohort_install_fallback": state.native_cohort_install_fallback}
+           if getattr(state, "native_cohort_install_fallback", None) else {}),
         "mtp_batch_config_fingerprint": getattr(
             mtp_batch_lane, "config_fingerprint", None
         ),
@@ -22061,6 +22733,14 @@ def _resource_count_failure_http_exception(
             f"shortage of memory. {outcome}"
         ),
     )
+
+
+def _critical_prefill_pressure_exception(state: "ServerState") -> HTTPException:
+    desktop_short = getattr(state.dashboard, "last_memory_pressure_source", None) == "system_available"
+    detail = ("the Mac ran out of free memory during prefill (other apps hold the rest); "
+              "aborted before the desktop started to swap" if desktop_short else
+              "sustained critical memory pressure during prefill; aborted before the allocator wall")
+    return _allocation_failure_http_exception(state, RuntimeError(detail))
 
 
 def _allocation_failure_http_exception(
@@ -22872,6 +23552,22 @@ class _PrefillSystemGuard:
         self.settle_s += float(waited.get("waited_s") or 0.0)
         self.settle_last = waited
         return verdict
+
+    def engine_reading(self) -> tuple[int, int] | None:
+        """What the engine holds and its limit, read as the engine line below
+        reads them; None without a limit or an allocator reading."""
+
+        stats = _mlx_memory_stats_live()
+        if self.limit <= 0 or _allocator_reading_failure(stats) is not None:
+            return None
+        active = int(stats.get("active_memory_bytes") or 0)
+        pool = int(stats.get("cache_memory_bytes") or 0)
+        if active <= 0:
+            return None
+        live, _fields = _footprint_floor(
+            self.state, limit=self.limit, allocator_bytes=active + pool
+        )
+        return int(live) - pool, int(self.limit)
 
     def _evaluate(self) -> dict[str, Any]:
         """Read the engine and the Mac once and name the line crossed, if any."""
@@ -25289,7 +25985,11 @@ def _prefill_admission_shed(
     order, measuring again after each step:
 
       0. a narrower prefill chunk, when the request's wide one is what
-         crosses the line;
+         crosses the line; before it, what costs nothing now: the
+         allocator pool when the Mac's line needs its pages, then the RAM
+         copies of what the SSD cache already holds (this conversation's
+         entries the prompt does not restore from, then idle conversations
+         held whole on disk, ``release_idle_sessions(durable_only=True)``);
       1. the allocator pool;
       2. this request's banked copy of its prompt, when that copy is what
          crosses the line (the generation-final commit still banks the
@@ -25897,6 +26597,43 @@ def _run_prefill_admission(
                 return w
         return widths[-1]
 
+    def same_cost_wider(snapshot: Mapping[str, Any], base: Any) -> Any:
+        # What a request that fits nowhere runs at once reclamation is done:
+        # ``base`` (``cheapest``), or a wider rung that costs it the same.
+        # Reclamation keeps pricing ``base``, so nobody's state is taken for
+        # the wider rung. It must keep the request's growth within
+        # _NARROW_CHUNK_MIN_SAVING_BYTES of the least, never turn an admitted
+        # request into a refused one, and its forwards must fit as any
+        # admitted prefill's do: each reserves at most that much more than
+        # base's, or the prefill alone clears both shed lines (so the
+        # per-chunk check keeps the same headroom). Both happen on the 128 GB
+        # Mac with Flash-Next: a 2,105-token screenshot turn at 148K and 151K
+        # (his 2026-11-12 session, rows 701 and 703: 2.48 against 2.45 GB)
+        # read in two forwards at 2,048 rows instead of one at 4,096, 0.3 to
+        # 0.5 s more; a 193,533-token cold prompt whose peak is the start of
+        # its answer (12.66 GB at either width, window n4a2) read all of it at
+        # 2,048 rows.
+        held = models[base]
+        if refusal_deficit(snapshot, held) > 0:
+            return base  # refused either way: the receipt keeps base's arithmetic
+        least = min(int(models[w]["growth_bytes"]) for w in widths)
+        for w in widths:
+            if w == base:
+                break
+            model = models[w]
+            if int(model["growth_bytes"]) > least + _NARROW_CHUNK_MIN_SAVING_BYTES:
+                continue
+            if refusal_deficit(snapshot, model) > 0:
+                continue
+            extra = int(model["chunk_bytes"]) - int(held["chunk_bytes"])
+            prefill_alone = {"growth_bytes": int(model["prefill_end_bytes"])}
+            if (
+                extra <= _NARROW_CHUNK_MIN_SAVING_BYTES
+                or shed_deficit(snapshot, prefill_alone) <= 0
+            ):
+                return w
+        return base
+
     models = price()
     chosen = widest_fit(now, models)
     early_pool_clear: dict[str, Any] | None = None
@@ -25953,14 +26690,84 @@ def _run_prefill_admission(
                 pass
             now = measure()
             chosen = widest_fit(now, models)
+    idle_moved: dict[str, Any] | None = None
+    idle_moved_error: BaseException | None = None
+    sessions_manager = getattr(state, "sessions", None)
+    release_on_ssd = getattr(sessions_manager, "release_idle_sessions", None)
+    if (
+        chosen is not _ADMISSION_NO_FIT
+        and chosen != widths[0]
+        and callable(release_on_ssd)
+        and shed_deficit(now, models[widths[0]]) > 0
+    ):
+        # Then idle conversations the SSD cache holds whole: their RAM copies
+        # go before the request gives up its chunk width, and one that comes
+        # back is read from disk. A narrower chunk is a certain cost to this
+        # prompt: window n4d1
+        # (2026-11-12, 128 GB, Flash-Next) read a cold 130,047-token prompt at
+        # 2,048 rows for 224 MB, 1,808 against 2,028 tok/s and 8 to 10 s more
+        # first text, beside a six-turn session's 1.80 GB lease that had been
+        # on SSD for 40 s; the pressure trim after the prompt evicted that
+        # lease anyway. A conversation with anything not on disk yet, or a
+        # postcommit still pending, keeps its RAM state, and the narrower
+        # chunk serves as before. So does one larger than the state this
+        # prompt brings in: the wide chunk saves time in proportion to the
+        # prompt, a conversation's restore from SSD costs time in proportion
+        # to its size (seconds for a long one, a fraction of a second from
+        # RAM), and a subagent's medium prompt must not send its parent's
+        # long conversation to disk for a second or two of prefill.
+        keep_ids = set(_in_flight_session_ids(state))
+        if session_id:
+            keep_ids.add(str(session_id))
+        try:
+            idle_moved = release_on_ssd(
+                shed_deficit(now, models[widths[0]]),
+                keep_session_ids=keep_ids,
+                protect_tokens=probe_ids,
+                restore_identity=identity,
+                reason="prefill_admission_idle_on_ssd",
+                durable_only=True,
+                max_session_bytes=int(models[widths[0]].get("live_prefill_bytes") or 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Reported with the reclamation steps (and the guard's health),
+            # never dropped; the narrower chunk still serves.
+            idle_moved_error = exc
+            partial = getattr(exc, "receipt", None)
+            idle_moved = dict(partial) if isinstance(partial, dict) else {}
+            idle_moved["error"] = repr(exc)
+        # Until this step runs cleanly again, /health says it failed.
+        _note_guard_health(
+            state, where="prefill_admission_idle_on_ssd", error=idle_moved_error
+        )
+        if int((idle_moved or {}).get("entries") or 0) > 0:
+            try:
+                import mlx.core as _mx
+
+                _mx.clear_cache()
+            except Exception:
+                pass
+            now = measure()
+            # What the restore reads may have been another conversation's.
+            restore = plan_restore()
+            reused_tokens = restore["reused_tokens"]
+            reused_mode = restore["reused_mode"]
+            copies = restore["copies"]
+            miss_tokens = max(0, prompt_tokens - reused_tokens)
+            models = price()
+            chosen = widest_fit(now, models)
+        elif idle_moved_error is None:
+            idle_moved = None
     if chosen is not _ADMISSION_NO_FIT and chosen == widths[0]:
         settle(models[chosen])
-        if early_temps_reclaimed > 0 or early_pool_clear is not None or own_moved is not None:
+        if early_temps_reclaimed > 0 or early_pool_clear is not None or own_moved is not None or idle_moved is not None:
             steps0 = ["engine_idle_temporaries"] if early_temps_reclaimed > 0 else []
             if early_pool_clear is not None:
                 steps0.append("allocator_pool")
             if own_moved is not None:
                 steps0.append("own_session_to_ssd")
+            if idle_moved is not None:
+                steps0.append("idle_sessions_to_ssd")
             return {
                 "action": (
                     "prefill_admission_pool_clear"
@@ -25968,7 +26775,11 @@ def _run_prefill_admission(
                     else (
                         "prefill_admission_own_session_to_ssd"
                         if own_moved is not None
-                        else "prefill_admission_idle_temporaries"
+                        else (
+                            "prefill_admission_idle_on_ssd"
+                            if idle_moved is not None
+                            else "prefill_admission_idle_temporaries"
+                        )
                     )
                 ),
                 "prompt_tokens": int(prompt_tokens),
@@ -25984,6 +26795,11 @@ def _run_prefill_admission(
                 **(
                     {"own_session_moved_to_ssd": own_moved}
                     if own_moved is not None
+                    else {}
+                ),
+                **(
+                    {"idle_sessions_moved_to_ssd": idle_moved}
+                    if idle_moved is not None
                     else {}
                 ),
             }
@@ -26030,11 +26846,16 @@ def _run_prefill_admission(
     if own_moved is not None:
         steps.append("own_session_to_ssd")
         receipt["own_session_moved_to_ssd"] = own_moved
+    if idle_moved is not None:
+        steps.append("idle_sessions_to_ssd")
+        receipt["idle_sessions_moved_to_ssd"] = idle_moved
     # A reclamation step that raises is recorded in the receipt and must not
     # cost the request, but it must not pass silently either: the guard's
     # health reports it (_note_guard_health) until a later admission gets
     # through reclamation cleanly.
     step_errors: list[BaseException] = []
+    if idle_moved_error is not None:
+        step_errors.append(idle_moved_error)
     # The session's entry that holds the most of this prompt beyond what the
     # restore reuses (same_conversation_entries: in RAM or held by a queued
     # SSD write, sharing at least half of itself with the prompt). It is the
@@ -26546,7 +27367,15 @@ def _run_prefill_admission(
         # the abort lines.
         chosen = widest_fit(now, models)
         if chosen is _ADMISSION_NO_FIT:
-            chosen = narrow
+            chosen = same_cost_wider(now, narrow)
+            if chosen != narrow:
+                receipt["same_cost_wider_chunk"] = {
+                    "instead_of": narrow,
+                    "growth_bytes": int(models[chosen]["growth_bytes"]),
+                    "instead_growth_bytes": int(models[narrow]["growth_bytes"]),
+                    "chunk_bytes": int(models[chosen]["chunk_bytes"]),
+                    "instead_chunk_bytes": int(models[narrow]["chunk_bytes"]),
+                }
     current = models[chosen]
     settle(current)
     receipt["prefill_chunk_tokens"] = chosen
@@ -27560,6 +28389,63 @@ class _OwnerStallProbe:
         return None
 
 
+def _precision_startup_line(state: Any) -> None:
+    """One line when the dial is not at Quality, or a position does less here."""
+
+    fields = getattr(state, "precision_fields", None) or {}
+    requested = fields.get("precision")
+    effective = fields.get("precision_effective")
+    if not requested or (requested == "quality" and effective == "quality"):
+        return
+    if effective == "custom":
+        _startup_line(
+            f"Precision: {requested}, with attention history in {fields.get('history_bits')} bits "
+            "from --kv-quant."
+        )
+    elif effective != requested:
+        _startup_line(
+            f"Precision: {requested} runs as {effective} for this model on this Mac."
+        )
+    else:
+        _startup_line(
+            f"Precision: {requested} (attention history {fields.get('history_bits')}-bit, "
+            f"wide matrix operands {fields.get('operand_bits')}-bit; answers can differ "
+            "from quality)."
+        )
+
+
+def _precision_health(state: Any) -> dict[str, Any]:
+    """The dial for /health: what this server runs and what each position
+    does for this model on this Mac (the app shows only the ones that do
+    something)."""
+
+    capability = getattr(state, "precision_capability", None)
+    if capability is None:
+        return {}
+    from mtplx import precision as dial
+
+    return {
+        **(getattr(state, "precision_fields", None) or {}),
+        "positions": [resolved.to_dict() for resolved in dial.positions(capability)],
+    }
+
+
+def _native_engine_health() -> dict[str, Any]:
+    """The native executor's switch, availability and per-site totals, for /health.
+
+    Process totals since load: calls each site served natively and every call
+    it did not, by reason (mtplx/engine/site.py). Never raises and never loads
+    the compiled module when the switch is off.
+    """
+
+    try:
+        from mtplx.engine.sites_qwen4 import process_report
+
+        return process_report()
+    except Exception as exc:  # noqa: BLE001 - /health must answer
+        return {"error": repr(exc)[:200]}
+
+
 def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     """Load-time install receipts of the Flash-Next lanes, for /health.
 
@@ -27573,6 +28459,21 @@ def _qwen4_install_reports(state: Any) -> dict[str, Any]:
     if runtime is None:
         return {}
     out: dict[str, Any] = {}
+    dense_refusal = getattr(runtime, "dense_verify_refusal", None)
+    if dense_refusal or getattr(runtime, "dense_verify_default", False):
+        from mtplx.backends import fences
+
+        out["dense_verify"] = {
+            "enabled": bool(getattr(runtime, "dense_verify_default", False)),
+            "refusal": dense_refusal,
+            "counts": fences.declines().get(fences.DENSE_VERIFY.name, {}),
+            "first_use": getattr(runtime, "dense_proof_report", None),
+        }
+    lane_plan = getattr(runtime, "qwen4_lane_plan", None)
+    if lane_plan is not None:
+        # Which fenced fast paths this pack's sizes get, which they do not and
+        # why, and the calls each fence has turned away since load.
+        out["lane_plan"] = lane_plan.report()
     stage3 = getattr(runtime, "qwen4_m4_stage3_report", None)
     if isinstance(stage3, dict):
         out["m4_stage3"] = stage3
@@ -27793,18 +28694,25 @@ def _session_keep_live_refs_for_request(
     if _anonymous_coding_agent_tool_request(tool_names):
         return True
     if one_copy and session_id:
-        # A one-copy runtime keeps the conversation in buffers sized to the
-        # conversation, so its live cache IS the snapshot a copying store
-        # would take: a lease holds no byte the snapshot would not, and the
-        # follow-up adopts it instead of copying it back. The snapshot cost
-        # a client that names no session a second copy of its state at every
-        # follow-up (4.24 GB restored by copy at 131K tokens, window n4a1),
-        # and above the per-session budget nothing at all: the answer's state
-        # was dropped and the whole 194K conversation re-read in the
-        # background for 136 s, after which the follow-up was refused for
-        # memory (window n4a2, 12 Nov). The prompt of the same request was
-        # already banked as a lease (prompt_lease_fields); the answer now is
-        # too. Leases count against the bank's byte budget like snapshots.
+        # The reason below is a paged cache's: its live containers reserve
+        # the request's capacity. A one-copy runtime sizes the conversation's
+        # buffers to the conversation plus the answer's first reserve (at
+        # most 1,024 rows, whatever max_tokens says), rounded to the bank's
+        # capacity class (graphbank.FixedM4CapacityPlan), so a lease pins
+        # that and never max_tokens, and the bank counts it at its buffers'
+        # real size (held_nbytes). That is up to a quarter more than a
+        # compact snapshot holds at rest (tiny pack, 40 one-off prompts at
+        # max_tokens 65,536: tests/engine/test_sessionless_lease_tiny.py),
+        # where the snapshot cost a client that names no session a second
+        # copy of its state at every answer and follow-up (4.24 GB restored
+        # by copy at 131K tokens, window n4a1), and above the per-session
+        # budget nothing at all: the answer's state was dropped and the
+        # whole 194K conversation re-read in the background for 136 s, after
+        # which the follow-up was refused for memory (window n4a2, 12 Nov).
+        # The follow-up that resolves to this session adopts the lease;
+        # another session sharing the prefix is served a copy
+        # (session_bank._lease_owned_by). The prompt of the same request was
+        # already banked as a lease (prompt_lease_fields).
         return True
     # Anonymous auto sessions are useful as cloneable prefix snapshots, but
     # retaining their live paged-KV containers preserves the full request
@@ -28354,6 +29262,8 @@ PUBLIC_MTPLX_STATS_KEYS = (
     # Inkling's fast decode: lane set, steps served (verify.w<W>, decode.w1), engine
     # replays, decisions by route, and every fallback with its reason.
     "inkling_fast",
+    "a3b_route_declined",
+    "launch_cuts",
     # Grammar-constrained decoding (response_format) counters.
     "constraint_active",
     "constraint_completed",
@@ -28395,6 +29305,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "pre_first_token_setup_s",
     "session_restore_served",
     "session_checkpoints",
+    "prefill_forwards",
     "prompt_state_total_time_s",
     "prompt_state_unattributed_time_s",
     "first_primary_sample_time_s",
@@ -28498,6 +29409,9 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "mtp_batch_real_width",
     "mtp_batch_fixed_width",
     "mtp_batch_route_id",
+    "native_cohort",
+    "native_verify_widths",
+    "native_cohort_serial_fallback",
     "target_verify_cycles",
     "verify_timing_scope",
     "mlx_finalize_scope",
@@ -29439,6 +30353,14 @@ def _policy_fingerprint(
                 f"{getattr(mtp_batch_lane, 'config_fingerprint', 'unknown')}",
             )
         )
+    # History kept at a lossy precision is another conversation state for the
+    # same tokens. A lossless server adds nothing here, so what it banked
+    # before the dial existed still restores.
+    from mtplx.precision import Precision
+
+    precision_identity = Precision.served(_effective_paged_kv_quantization()).identity
+    if precision_identity:
+        parts.append(f"precision={precision_identity}")
     if normalized_cache_scope and normalized_cache_scope != "stable":
         parts.append(f"cache_scope={normalized_cache_scope}")
     return ";".join(parts)
@@ -29836,9 +30758,8 @@ def _adaptive_config(
             }
         )
     elif policy == "cost":
-        config["marginal_ms_prior"] = float(
-            getattr(args, "adaptive_cost_marginal_ms", 7.0) or 7.0
-        )
+        # `cost` runs the per-round policy (see _make_adaptive_policy).
+        config["runs"] = "rounds"
     elif policy == "expected_value":
         configured_base_depth = max(1, int(args.adaptive_ev_base_depth))
         effective_base_depth = max(
@@ -29897,15 +30818,13 @@ def _make_adaptive_policy(
             increase_after=int(args.adaptive_increase_after),
             decrease_after=int(args.adaptive_decrease_after),
         )
-    if policy == "cost":
-        from mtplx.adaptive import CostModelDepthPolicy
+    if policy in {"rounds", "cost"}:
+        # `cost` asked for the depth that writes the most tokens per
+        # millisecond from the rounds' measured costs; the per-round policy
+        # does that, deciding after each draft step, so both names run it.
+        from mtplx.round_depth import RoundDepth
 
-        return CostModelDepthPolicy(
-            max_depth=effective_max_depth,
-            min_depth=effective_min_depth,
-            marginal_ms=float(getattr(args, "adaptive_cost_marginal_ms", 0.0) or 0.0)
-            or None,
-        )
+        return RoundDepth(max_depth=effective_max_depth, min_depth=effective_min_depth)
     if policy == "expected_value":
         effective_base_depth = max(
             effective_min_depth,
@@ -31114,12 +32033,44 @@ def _keep_live_state_over_prediction_enabled() -> bool:
     return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _render_decides_next_prompt(
+    compatibility: Mapping[str, Any], *, thinking_enabled: bool
+) -> bool:
+    """True when the server's render of the answered turn is how the next
+    prompt will read whatever the client sends back, so the "guess" is not one.
+
+    With thinking off, the Qwen 3.5, 3.6 and 3.8 templates end the prompt they
+    serve with an empty think block (``<think>\\n\\n</think>\\n\\n`` after
+    ``<|im_start|>assistant\\n``) and render an answered turn without it. The
+    stream the engine holds then parts from every next prompt inside the
+    served prompt, before the first written token, and no client can close
+    that gap: with thinking off there is no reasoning to send back. Banking
+    that stream made every next turn resume at the last recurrent checkpoint
+    before the prompt's end and read the whole answer again: on the 35B at
+    16K, 617 tokens and 0.31 s to first text against 2.12.3's 42 tokens and
+    0.08 s (rows ``bars-1117-0448``, cell T16384, 17 November). Refused, the
+    turn goes to the idle re-read of the rendered history, which builds the
+    next prompt's state while the client is away, as 2.12.3 does.
+
+    A divergence inside the written tokens (a re-serialised tool call, a stop
+    token) or any turn with thinking on keeps the live state: there the client
+    decides what comes back (Pi sends its reasoning back, which the render
+    leaves out).
+    """
+
+    if thinking_enabled:
+        return False
+    offset = compatibility.get("divergence_offset_in_turn")
+    return isinstance(offset, int) and offset < 0
+
+
 def _live_state_over_prediction(
     compatibility: Mapping[str, Any],
     *,
     prompt_ids: Sequence[int],
     generated: Mapping[str, Any],
     prompt_vision_splice: Any,
+    thinking_enabled: bool = True,
 ) -> dict[str, Any] | None:
     """Keep the state that wrote the answer when only the guess disagrees.
 
@@ -31142,12 +32093,16 @@ def _live_state_over_prediction(
 
     None (the old refusal stands) for any other refusal, when the caller did
     not say how its prompt's images were spliced, when the images cannot be
-    keyed, or when the switch is off.
+    keyed, when the server's own render decides the next prompt
+    (``_render_decides_next_prompt``: a thinking-off turn whose prompt
+    scaffold the next prompt drops), or when the switch is off.
     """
 
     if not _keep_live_state_over_prediction_enabled():
         return None
     if str(compatibility.get("reason") or "") not in _PREDICTION_MISMATCH_REASONS:
+        return None
+    if _render_decides_next_prompt(compatibility, thinking_enabled=thinking_enabled):
         return None
     if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
         return None
@@ -31297,6 +32252,7 @@ def _store_generation_final_history_snapshot(
             prompt_ids=prompt_ids,
             generated=generated,
             prompt_vision_splice=prompt_vision_splice,
+            thinking_enabled=thinking_enabled,
         )
         if kept is not None:
             compatibility = kept
@@ -33508,6 +34464,10 @@ def _finalize_mtp_batch_generation(
     restore_info = (request_observability or {}).get("mtp_batch_session_restore")
     restore_hit = bool(isinstance(restore_info, dict) and restore_info.get("hit"))
     restored_tokens = int(restore_info.get("restore_point") or 0) if restore_hit else 0
+    if stats.get("native_cohort") is not None:
+        restore_hit = bool(stats.get("session_cache_hit"))
+        restored_tokens = int(stats.get("cached_tokens") or 0)
+    depth = int(stats.get("speculative_depth") or 1)
     envelope = _metrics_envelope(
         stats=stats,
         prompt_tokens=len(prompt_ids),
@@ -33522,7 +34482,7 @@ def _finalize_mtp_batch_generation(
         session_restore_mode=(
             "mtp_batch_boundary_restore" if restore_hit else "mtp_batch_cold"
         ),
-        mtp_depth=1,
+        mtp_depth=depth,
         generation_limits=generation_limits,
     )
     if restore_hit:
@@ -33549,9 +34509,9 @@ def _finalize_mtp_batch_generation(
         }
     )
     envelope["generation_mode"] = "mtp"
-    envelope["requested_mtp_depth"] = 1
-    envelope["requested_speculative_depth"] = 1
-    envelope["speculative_depth"] = 1
+    envelope["requested_mtp_depth"] = depth
+    envelope["requested_speculative_depth"] = depth
+    envelope["speculative_depth"] = depth
     envelope["long_context_mtp_depth_policy"] = {}
     # The enabled lane carries no per-cycle timers: adding them would perturb
     # the measured hot path. Verify engagement is the physical cycle count;
@@ -33684,23 +34644,27 @@ def _validate_mtp_batch_request_contract(
     depth: int | None,
     resolved_mtp_depth: int | None,
     first_token_logprobs_top_k: int | None = None,
-) -> None:
-    if constraint_spec is not None:
-        raise MTPBatchRequestError("mtp_batch does not support response_format")
-    if first_token_logprobs_top_k is not None:
-        raise MTPBatchRequestError("mtp_batch does not support logprobs")
-    if vision_splice is not None:
-        raise MTPBatchRequestError("mtp_batch does not support vision_splice")
-    if background_request:
-        raise MTPBatchRequestError("mtp_batch does not support background_request")
-    for field, value in (
-        ("depth", depth),
-        ("resolved_mtp_depth", resolved_mtp_depth),
-    ):
-        if value is not None and int(value) != 1:
-            raise MTPBatchRequestError(f"mtp_batch requires {field}=1")
+) -> str | None:
+    """Return the native request's solo route reason, or reject a fixed MLX lane's unsupported request."""
     service = getattr(state, "mtp_batch_service", None)
     lane = getattr(state, "mtp_batch_lane", None)
+    native = bool(getattr(lane, "native_programs", ()))
+    installed_depth = lane.geometry.speculative_depth if native else 1
+    solo_reason = None
+    for unsupported, reason in (
+        (constraint_spec is not None, "mtp_batch does not support response_format"),
+        (first_token_logprobs_top_k is not None, "mtp_batch does not support logprobs"),
+        (vision_splice is not None and not native, "mtp_batch does not support vision_splice"),
+        (background_request, "mtp_batch does not support background_request"),
+        (depth is not None and depth != installed_depth, f"mtp_batch requires depth={installed_depth}"),
+        (resolved_mtp_depth is not None and resolved_mtp_depth != installed_depth,
+         f"mtp_batch requires resolved_mtp_depth={installed_depth}"),
+    ):
+        if unsupported:
+            if native:
+                solo_reason = reason
+                break
+            raise MTPBatchRequestError(reason)
     if service is None or lane is None:
         raise MTPBatchRequestError(
             "mtp_batch service was not installed at construction"
@@ -33710,6 +34674,7 @@ def _validate_mtp_batch_request_contract(
             "mtp_batch requires prompt_tokens + max_tokens <= "
             f"{lane.geometry.max_context_tokens}"
         )
+    return solo_reason
 
 
 def _build_mtp_batch_session_hooks(
@@ -33932,6 +34897,65 @@ def _mtp_batch_compatibility_key(
     )
 
 
+def _native_cohort_prefill(state, lane, job, kwargs, prompt, *, abort_check, vision_splice, prefill_callback):
+    """Price the incoming request on the model owner with the ordinary prefill and restore guards."""
+    from mtplx.generation import prefill_chunk_size_override
+
+    bank = kwargs.get("session_bank")
+    restore_mode = _session_bank_restore_mode(kwargs.get("session_restore_mode"))
+    identity = {
+        "model_path": str(state.runtime.model_path), "mtp_enabled": state.runtime.mtp_enabled,
+        "template_hash": kwargs.get("session_template_hash"), "mtp_history_policy": "committed",
+        "draft_head_identity": state.draft_head_identity, "policy_fingerprint": kwargs.get("session_policy_fingerprint"),
+    }
+    pricing = {}
+    chunk = getattr(state.args, "prefill_chunk_tokens", None)
+    shed = _prefill_admission_shed(
+        state, prompt_ids=prompt, session_bank=bank, session_id=job.session_id,
+        vision_splice=vision_splice, max_new_tokens=job.max_tokens, mtp_depth=lane.geometry.speculative_depth,
+        prefill_chunk_tokens=chunk, restore_mode=restore_mode, restore_identity=identity, pricing=pricing,
+        commit_prompt_prefix=bool(kwargs.get("commit_prompt_prefix_to_bank", True)),
+    )
+    if shed is not None:
+        job.request_observability["prefill_admission_shed"] = shed
+        if shed.get("refused"):
+            raise _prefill_admission_refusal(state, shed)
+        chunk = shed.get("prefill_chunk_tokens") or chunk
+
+    def shed_own_session(reason):
+        return _release_own_unusable_entries(
+            session_bank=bank, session_id=job.session_id, prompt_ids=prompt, vision_splice=vision_splice,
+            restore_identity=identity, reason=reason,
+        )
+
+    guard = make_prefill_system_guard(
+        state, prompt_tokens=len(prompt), chunk_tokens=chunk, priced=pricing.get("growth"),
+        own_session_shed=shed_own_session,
+    )
+    def should_abort():
+        if abort_check():
+            return True
+        if guard() and guard.tripped is not None:
+            job.request_observability["prefill_system_abort"] = dict(guard.tripped)
+            raise _prefill_system_abort_exception(state, guard.tripped)
+        if _pressure_abort_requested(state):
+            raise _critical_prefill_pressure_exception(state)
+        return False
+
+    def progress(event):
+        guard.note_prefill_progress(event)
+        prefill_callback(event)
+
+    with prefill_chunk_size_override(chunk):
+        return lane.prefill_request(
+            prompt, abort_check=should_abort, vision_splice=vision_splice, prefill_callback=progress,
+            session_bank=bank, session_id=job.session_id, restore_mode=restore_mode, template_hash=identity["template_hash"],
+            draft_head_identity=state.draft_head_identity, policy_fingerprint=identity["policy_fingerprint"],
+            store_prefix_snapshot=False if (shed or {}).get("prompt_publish_skipped") else None,
+            observability=job.request_observability,
+        )
+
+
 def _run_mtp_batch_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -33963,7 +34987,7 @@ def _run_mtp_batch_generation_dispatched(
     generation_limits["uncapped_repetition_stop_enabled"] = bool(
         _repetition_stop_enabled(generation_limits)
     )
-    _validate_mtp_batch_request_contract(
+    solo_reason = _validate_mtp_batch_request_contract(
         state,
         prompt_ids,
         response_max=response_max,
@@ -33976,16 +35000,18 @@ def _run_mtp_batch_generation_dispatched(
     )
     generation_seed, _seed_is_explicit = _resolve_seed(state, kwargs.get("seed"))
     request_observability = dict(kwargs.get("request_observability") or {})
+    if solo_reason is not None:
+        request_observability["native_cohort_serial_fallback"] = solo_reason
     solo_kwargs = dict(kwargs)
     finalize_ownership = solo_kwargs.pop(
         "mtp_batch_finalize_ownership", MTPBatchFinalizeOwnership()
     )
     solo_kwargs["seed"] = generation_seed
     solo_kwargs["request_observability"] = dict(request_observability)
-    b1_exact_serial = getattr(lane, "numerics_profile", None) == "b1-exact"
+    b1_exact_serial = getattr(lane, "numerics_profile", None) == "b1-exact" and not getattr(lane, "native_programs", ())
     session_restore_hook: Callable[[], Any] | None = None
     session_commit_hook: Callable[..., Any] | None = None
-    if kwargs.get("session_bank") is not None and not b1_exact_serial:
+    if kwargs.get("session_bank") is not None and not (b1_exact_serial or getattr(lane, "native_programs", ())):
         session_restore_hook, session_commit_hook = _build_mtp_batch_session_hooks(
             state,
             prompt_ids=prompt_ids,
@@ -34023,6 +35049,9 @@ def _run_mtp_batch_generation_dispatched(
     )
     cancel_event = kwargs.get("cancel_event") or Event()
     omit_bonus = bool(getattr(state, "mtp_batch_omit_speculative_bonus", False))
+    native = bool(getattr(lane, "native_programs", ()))
+    if native:
+        request_observability["mtp_batch_session_cache_bypass"] = False
     job = MTPBatchJob(
         request_id=response_id or f"mtpbatch-{uuid.uuid4().hex}",
         prompt_ids=prompt_ids,
@@ -34033,11 +35062,13 @@ def _run_mtp_batch_generation_dispatched(
         stop_token_ids=_default_stop_tokens(state.runtime.tokenizer),
         token_callback=kwargs.get("token_callback"),
         prefill_callback=kwargs.get("prefill_callback"),
-        compatibility_key=_mtp_batch_compatibility_key(
-            lane, omit_bonus, sampler, draft_sampler
-        ),
+        compatibility_key=(lane.config_fingerprint if native
+                           else _mtp_batch_compatibility_key(lane, omit_bonus, sampler, draft_sampler)),
         generation_limits=generation_limits,
-        solo_runner=lambda _job: _run_generation(state, prompt_ids, **solo_kwargs),
+        capture_final_state=native and kwargs.get("session_bank") is not None,
+        solo_runner=lambda member: _run_generation(
+            state, prompt_ids, **{**solo_kwargs, "request_observability": member.request_observability}
+        ),
         cancel_error=lambda item: _StreamCancelled(
             f"request {item.request_id} cancelled"
         ),
@@ -34049,6 +35080,10 @@ def _run_mtp_batch_generation_dispatched(
         session_restore=session_restore_hook,
         session_commit=session_commit_hook,
     )
+    if native:
+        from functools import partial
+        job.vision_splice = kwargs.get("vision_splice")
+        job.prepare_prompt = partial(_native_cohort_prefill, state, lane, job, kwargs)
     smart_fan_lease = _begin_smart_fan_request(
         state,
         request_id=_smart_fan_request_id(job.request_id, "mtpbatch"),
@@ -34077,13 +35112,15 @@ def _run_mtp_batch_generation_dispatched(
     # the envelope stages, so copy the truth back before finalization. At
     # width 8 the values equal the defaults (byte-identical payloads).
     sealed_stats = generated.get("stats") or {}
-    for width_truth_key in (
-        "scheduler_policy",
-        "mtp_batch_fixed_width",
-        "mtp_batch_route_id",
-    ):
-        if width_truth_key in sealed_stats:
-            request_observability[width_truth_key] = sealed_stats[width_truth_key]
+    completed_fields = ("scheduler_policy", "mtp_batch_fixed_width", "mtp_batch_route_id")
+    if native:
+        completed_fields += (
+            "native_cohort", "native_verify_widths", "cached_tokens", "new_prefill_tokens", "cache_source",
+            "session_cache_hit", "ssd_cache_hit", "ssd_cached_tokens", "ssd_restore_s", "prompt_eval_time_s",
+        )
+    for field in completed_fields:
+        if field in sealed_stats:
+            request_observability[field] = sealed_stats[field]
     return _finalize_mtp_batch_generation(
         state,
         prompt_ids,
@@ -34821,6 +35858,8 @@ def _run_generation_dispatched(
         default=getattr(state.args, "generation_mode", "mtp"),
     )
     request_observability_for_lane = dict(kwargs.get("request_observability") or {})
+    if install_failure := getattr(state, "native_cohort_install_fallback", None):
+        request_observability_for_lane["native_cohort_serial_fallback"] = install_failure
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
@@ -35679,6 +36718,21 @@ def _run_generation(
                     return True
                 return prefill_system_guard()
 
+            # A wide read re-chooses its width at each chunk boundary (behind
+            # its switch); the streaming prefill finds it on the abort check.
+            _prefill_abort_check.prefill_width_steps = make_prefill_width_steps(
+                state, prompt_tokens=len(prompt_ids), granted=prefill_chunk_tokens,
+                rungs=wide_prefill_rungs, priced=admission_pricing.get("growth"),
+                guard=prefill_system_guard,
+            )
+            if (
+                _prefill_abort_check.prefill_width_steps is not None
+                and request_observability is not None
+            ):
+                request_observability["prefill_width_steps"] = (
+                    _prefill_abort_check.prefill_width_steps.receipt
+                )
+
             # The generation's prefill progress also tells the per-chunk
             # check when the forwards are done.
             _outer_prefill_callback = prefill_callback
@@ -35893,21 +36947,7 @@ def _run_generation(
                     state, prefill_system_guard.tripped
                 )
             if _pressure_abort_requested(state) and not client_cancelled:
-                desktop_short = (
-                    getattr(state.dashboard, "last_memory_pressure_source", None)
-                    == "system_available"
-                )
-                raise _allocation_failure_http_exception(
-                    state,
-                    RuntimeError(
-                        "sustained critical memory pressure during prefill; "
-                        "aborted before the allocator wall"
-                        if not desktop_short
-                        else "the Mac ran out of free memory during prefill "
-                        "(other apps hold the rest); aborted before the "
-                        "desktop started to swap"
-                    ),
-                )
+                raise _critical_prefill_pressure_exception(state)
             raise _StreamCancelled("client disconnected during prefill")
         finally:
             from mtplx.generation import set_live_decode_sink
@@ -36332,8 +37372,9 @@ def _background_warmup_enabled() -> bool:
     When on (default), the extended warmup runs on the model scheduler's
     idle lane AFTER the 16-token proof-of-life warmup instead of blocking
     startup (~5 s on the 27B): the server reports ready immediately and
-    the extended coverage (packed-GQA pipelines + a small context ladder)
-    warms silently while the daemon is idle. Real requests always win —
+    the extended coverage (a small context ladder) warms silently while the
+    daemon is idle; the packed verify pipelines, a compile no request can
+    preempt, are built before ready instead. Real requests always win —
     the idle lane only runs when no foreground work is queued, and every
     warming generation carries a foreground-yield abort (the postcommit
     prefill mechanism) so a request arriving mid-step cancels the step at
@@ -36422,14 +37463,9 @@ class _BackgroundWarmup:
         self.state = state
         self._status_host = status_host
         self.prompt_ids = [int(token) for token in prompt_ids] or [0]
-        self.steps: list[dict[str, Any]] = [
-            {
-                "kind": "gqa_packed_pipelines",
-                "state": "pending",
-                "elapsed_s": 0.0,
-                "yields": 0,
-            }
-        ]
+        # The packed verify pipelines are warmed before ready (_run_startup_warmup):
+        # a compile here could not yield to the first request.
+        self.steps: list[dict[str, Any]] = []
         for ctx in _warmup_ladder_contexts(state):
             self.steps.append(
                 {
@@ -36579,14 +37615,11 @@ class _BackgroundWarmup:
         started = time.perf_counter()
         yielded = False
         try:
-            if step["kind"] == "gqa_packed_pipelines":
-                step["state"] = "ok" if _prewarm_gqa_packed_pipelines() else "skipped"
-            else:
-                generated = self._ladder_generation(int(step["context"]))
-                tok_s = generated.get("tok_s")
-                if isinstance(tok_s, (int, float)):
-                    step["tok_s"] = round(float(tok_s), 2)
-                step["state"] = "ok"
+            generated = self._ladder_generation(int(step["context"]))
+            tok_s = generated.get("tok_s")
+            if isinstance(tok_s, (int, float)):
+                step["tok_s"] = round(float(tok_s), 2)
+            step["state"] = "ok"
         except _StreamCancelled:
             yielded = True
         except BaseException as exc:
@@ -36696,33 +37729,65 @@ class _BackgroundWarmup:
 
 
 def _prewarm_gqa_packed_pipelines() -> bool:
-    """Compile the packed-GQA verify kernel pipelines (QL=2..4) off the
-    request path. Shapes are runtime args; one call per template compiles
-    the Metal pipeline for every capacity. ~0.2 s, ~70 MB transient."""
+    """Warm the packed verify pipelines before the first long request.
+
+    Compile the loaded text trunk's grouping and element type for its verify widths.
+    """
     try:
         import mlx.core as mx
 
         from mtplx.attention_split import _env_enabled as _split_env_enabled
-        from mtplx.kernels.sdpa_gqa_packed import sdpa_gqa_packed_tail
+        from mtplx.kernels.copy_round_warmup import served
+        from mtplx.kernels.sdpa_gqa_packed import threshold_from_env, verify_widths, verify_kernel
+        from mtplx.kernels.sdpa_nax_flash import sdpa_nax_flash
+        from mtplx.kernels.sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit
 
         if not _split_env_enabled("MTPLX_GQA_PACKED_SDPA"):
             return False
-        capacity = 8192
-        keys = mx.zeros((1, 4, capacity, 256), dtype=mx.bfloat16)
-        values = mx.zeros((1, 4, capacity, 256), dtype=mx.bfloat16)
-        for q_len in (2, 3, 4):
-            queries = mx.zeros((1, 24, q_len, 256), dtype=mx.bfloat16)
-            out = sdpa_gqa_packed_tail(
-                queries=queries,
-                keys=keys,
-                values=values,
-                offset=capacity - 8,
-                scale=0.0625,
-            )
-            if out is not None:
-                mx.eval(out)
-        return True
-    except Exception:
+        shapes = served()
+        if shapes is None or shapes.attention is None:
+            return False
+        query_heads, kv_heads, head_size = shapes.attention
+        dtype = shapes.dtype
+        flash = _split_env_enabled("MTPLX_NAX_FLASH_ROUTE")
+        floors = shapes.portable_thresholds
+        wide = _split_env_enabled("MTPLX_GQA_PACKED_WIDE")
+        if floors is None:
+            floors = dict.fromkeys(verify_widths(wide), threshold_from_env())
+        warmed = False
+        last_capacity = None
+        for q_len, capacity in sorted(floors.items(), key=lambda pair: (pair[1], pair[0])):
+            if capacity != last_capacity:
+                keys = mx.zeros((1, kv_heads, capacity, head_size), dtype=dtype)
+                values = mx.zeros_like(keys)
+                last_capacity = capacity
+            window = {
+                "queries": mx.zeros((1, query_heads, q_len, head_size), dtype=dtype),
+                "keys": keys,
+                "values": values,
+                "offset": capacity - 8,
+                "scale": head_size**-0.5,
+            }
+            # The scalar kernel (served wherever the tensor-unit one declines)
+            # and, with the flash route on, the kernel that serves the window.
+            portable = verify_kernel(q_len, wide, portable=shapes.portable_thresholds is not None)
+            outs = [portable(**window)]
+            if flash:
+                accelerated = sdpa_nax_flash_dsplit(**window)
+                outs.append(sdpa_nax_flash(**window) if accelerated is None else accelerated)
+            built = [out for out in outs if out is not None]
+            if built:
+                mx.eval(built)
+                warmed = True
+        # The wide verify lanes of a copy round, when one is switched on.
+        from mtplx.kernels.copy_round_warmup import warm_copy_round_pipelines
+
+        warm_copy_round_pipelines()
+        return warmed
+    except (RuntimeError, TypeError, ValueError, OSError) as exc:
+        from mtplx.attention_split import _count_gqa_packed_route_bail
+        _count_gqa_packed_route_bail("prewarm_failed")
+        LOGGER.warning("Packed attention prewarm failed: %s", exc)
         return False
 
 
@@ -36785,6 +37850,19 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         }
     )
     if _extended_warmup_enabled():
+        # The packed verify pipelines compile once per Mac and build (0.24-0.74 s
+        # on an M5 Max for the 35B's shapes), and a request cannot preempt that
+        # compile: run after ready, it held a resumed session's first turn in the
+        # queue for 0.5 s. It is first-use work, so it is paid here, before ready.
+        prewarm_started = time.perf_counter()
+        try:
+            warmed = _submit_foreground_model_work(
+                state, _prewarm_gqa_packed_pipelines, batch_key="startup.gqa_prewarm"
+            ).result()
+            status["gqa_packed_pipelines"] = {"warmed": bool(warmed)}
+        except Exception as exc:  # warming never blocks startup; the error is shown in /health
+            status["gqa_packed_pipelines"] = {"warmed": False, "error": f"{type(exc).__name__}: {exc}"}
+        status["gqa_packed_pipelines"]["elapsed_s"] = round(time.perf_counter() - prewarm_started, 3)
         if _background_warmup_enabled():
             # Lane E2: run the extended pass on the idle model lane instead
             # of blocking startup. The status key is created here — before
@@ -36835,7 +37913,6 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 ).result()
                 extended["prefill_tokens"] = len(long_ids)
                 extended["tok_s"] = gen.get("tok_s")
-                extended["gqa_packed_pipelines"] = _prewarm_gqa_packed_pipelines()
                 extended["ran"] = True
             except BaseException as exc:  # pragma: no cover - never blocks startup
                 extended["error"] = f"{type(exc).__name__}: {exc}"
@@ -37882,6 +38959,27 @@ class _ThinkingContentStreamSplitter:
         return any(
             marker.startswith(text_lower) for marker in cls._TOOL_CONTROL_MARKERS
         )
+
+    @staticmethod
+    def _thinking_emit_len(pending: str, keep: int) -> int:
+        """How much reasoning text can go out now.
+
+        Every marker the reasoning channel must not split (a reasoning tag,
+        a tool-call opener, a chat-template sentinel) begins with ``<``, so
+        only a ``<`` in the last ``keep`` characters can be the start of one
+        that is still arriving.  Text before it flows at once and without one
+        nothing is held.  MTPLX_STREAM_REASONING_MARKER_HOLD=0 brings back the
+        hold as it shipped until 2.12.3: the tail held unconditionally, 32
+        characters, about three decode rounds before the first visible word
+        of every reasoning turn (measured 10 Nov, Flash-Next: first text at
+        0.058 s warm against 0.182 s, the same bytes on both channels).
+        """
+
+        start = max(0, len(pending) - keep)
+        if os.environ.get("MTPLX_STREAM_REASONING_MARKER_HOLD", "").strip() == "0":
+            return start
+        marker_at = pending.find("<", start)
+        return len(pending) if marker_at < 0 else marker_at
 
     @staticmethod
     def _reasoning_control_marker_has_partial_prefix(text: str) -> bool:
@@ -41374,6 +42472,9 @@ def create_app(state: ServerState) -> FastAPI:
                 "enabled": _server_vision_spec(state) is not None,
                 "formats": ["png", "jpeg", "webp"],
             },
+            # Requests the A3B compiled target-prefix route (the batch
+            # service's) did not take, by reason: an image turn among them.
+            "a3b_route_declines": _a3b_route_decline_counts(),
             "generation_mode": state.args.generation_mode,
             "default_generation_mode": state.args.generation_mode,
             "runtime_mode": runtime_mode,
@@ -41439,6 +42540,7 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "paged_kv_quantization": _effective_paged_kv_quantization(),
             "paged_kv_quantization_detail": _paged_kv_quantization_detail(),
+            "precision": _precision_health(state),
             "kernel_selfcheck": _kernel_selfcheck_health_payload(),
             "memory_guard": _memory_guard_health(state),
             "rate_limit_per_minute": int(state.args.rate_limit),
@@ -41482,9 +42584,11 @@ def create_app(state: ServerState) -> FastAPI:
             ),
             "draft_head_identity": state.draft_head_identity,
             "draft_head_norm_repairs": getattr(state, "draft_head_norm_repairs", []),
+            "draft_head_formats": getattr(state, "draft_head_formats", {}),
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
+            "native_engine": _native_engine_health(),
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (
@@ -44047,6 +45151,7 @@ def create_app(state: ServerState) -> FastAPI:
                     prompt_ids=prompt_ids,
                     generated=generated,
                     prompt_vision_splice=vision_splice,
+                    thinking_enabled=thinking_enabled,
                 )
                 if banked_tokens
                 else None
@@ -49147,6 +50252,10 @@ def create_app(state: ServerState) -> FastAPI:
             ),
         )
 
+    from .block_drafter_probe import register_block_drafter_probe
+
+    register_block_drafter_probe(app, state)
+
     # Mount the dashboard SPA last so its catch-all does not shadow the
     # explicit routes above (FastAPI/Starlette route resolution is order-
     # sensitive once a StaticFiles mount with html=True is involved).
@@ -49297,7 +50406,6 @@ def _model_declared_sampler_defaults(
         path = resolve_model_path(ref)
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
         mt = str(config.get("model_type", "")).lower()
-        tmt = str((config.get("text_config") or {}).get("model_type") or "").lower()
         if mt == "hy_v3":
             gen = json.loads(
                 (path / "generation_config.json").read_text(encoding="utf-8")
@@ -49312,7 +50420,9 @@ def _model_declared_sampler_defaults(
                 # HF convention: top_k -1/0 = disabled; project sampler treats <=0 as off.
                 out["top_k"] = max(0, top_k)
             return out or None
-        if "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt):
+        from mtplx.backends import signature as _signature
+
+        if _signature.is_qwen4(config):
             inspection = {"model_type": "qwen4_exp"}
     except Exception:
         # No readable metadata here (an uncached HF id, a partial folder):
@@ -49758,6 +50868,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Paged KV cache quantization mode: off, q8, or q4.",
     )
     parser.add_argument(
+        "--precision",
+        choices=["quality", "balanced", "speed"],
+        default=None,
+        help=(
+            "The speed and quality dial (mtplx/precision.py): quality (default), "
+            "balanced (8-bit attention history where the model has a route), "
+            "speed (also 8-bit wide matrix operands where the Mac and model have "
+            "one). It sets --kv-quant for this model; a lossy position is part of "
+            "a conversation's cache identity."
+        ),
+    )
+    parser.add_argument(
         "--warmup-tokens",
         type=int,
         default=_env_int("MTPLX_WARMUP_COUNT", 16),
@@ -49890,9 +51012,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--adaptive-policy",
-        choices=["none", "streak", "expected_value", "cost"],
+        choices=["none", "streak", "expected_value", "cost", "rounds"],
         default="none",
         help="Optional per-request native-MTP depth policy. Exact sampler semantics remain unchanged.",
+    )
+    # Set by `mtplx serve` for a lane that drafts deeper than its family's
+    # contract (the 35B-A3B: ``profiles.QWEN36_35B_LANE_MAX_DEPTH``): the
+    # deepest depth a request, the live settings or the launch may take
+    # (``descriptors.descriptor_from_runtime``).
+    parser.add_argument(
+        "--lane-depth-ceiling",
+        dest="_lane_depth_ceiling",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    # Set by `mtplx serve` for a lane with its own per-round choice (the
+    # 35B-A3B's ``rounds``): what the live settings give it when the app turns
+    # adaptive depth on (``_mtplx_apply_settings_payload``).
+    parser.add_argument(
+        "--lane-adaptive-policy",
+        dest="_lane_adaptive_policy",
+        default=None,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--adaptive-min-depth", type=int, default=1)
     parser.add_argument("--adaptive-start-depth", type=int, default=1)
@@ -50446,6 +51588,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     _start_aime_parent_watchdog_from_env()
+    # Before anything compiles a Metal kernel (see mtplx.runtime.load).
+    from mtplx.engine.site import load_early as _load_native_engine_early
+
+    _load_native_engine_early()
     try:
         state = ServerState(args)
     except (A3BMTPBatchInstallError, RetrievalError) as exc:
@@ -50504,6 +51650,7 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Opening live dashboard in your browser...")
         _open_browser_later(_startup_browser_dashboard_url(args), delay_s=1.6)
     _sync_launched_client_window(state)
+    _precision_startup_line(state)
     if args.launch_pi:
         command = str(args.pi_launch_command or "").strip()
         if command:

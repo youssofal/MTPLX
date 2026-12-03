@@ -385,7 +385,7 @@ elif [[ "$REQUIRE_RUNTIME_WHEEL_RESOURCE" == "1" ]]; then
 fi
 if [[ -n "$NATIVE_RUNTIME_WHEEL_SOURCE" ]]; then
   if [[ ! -f "$NATIVE_RUNTIME_WHEEL_SOURCE" || ! -f "$RUNTIME_WHEEL_SOURCE" ]]; then
-    echo "error: native runtime requires both native and pure fallback wheels" >&2
+    echo "error: native runtime requires both enhanced and baseline wheels" >&2
     exit 1
   fi
   mkdir -p "$BUNDLE_DIR/Contents/Resources/Runtime/Native"

@@ -83,7 +83,12 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
                 ? tr("Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools.")
                 : tr("Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.")
         case .claudeCode:
-            return tr("Use Claude Code in the terminal, powered by MTPLX.")
+            // The terminal by default; MTPLX's own copy of the Claude app
+            // when picked in Settings (ClientOpenings), experimental.
+            return ClientOpenings.currentSurface(.claudeCode) == ClientOpenings.mtplxApp
+                && ClaudeDesktopIntegration.findApp() != nil
+                ? tr("Opens a separate copy of the Claude app (experimental), powered by MTPLX.")
+                : tr("Use Claude Code in the terminal, powered by MTPLX.")
         case .codex:
             // The Codex app as MTPLX's own instance when installed and not
             // set to a terminal, else the Codex CLI in the picked terminal

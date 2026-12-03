@@ -407,6 +407,91 @@ def test_health_degradation_block_is_additive_with_defensive_defaults():
     assert nax["available"] in (True, False, "unknown")
 
 
+def test_health_carries_the_static_race_and_requests_carry_forward_counts(monkeypatch, tmp_path):
+    from mtplx.kernels import launch_cuts
+    from mtplx.kernels.first_use import ProofCache
+    from tests.test_request_log_privacy import _logged_record, _state_with_log
+
+    monkeypatch.setitem(launch_cuts.CUTS, "priced", ("A", "priced kernel"))
+    cache = ProofCache("gpu", tmp_path / "proofs")
+    cache.decide("priced", [16, 2, 256], lambda: (True, None), race=lambda _: (100, 98))
+    state = _state_with_log(tmp_path)
+    state.runtime = SimpleNamespace(kernel_proofs=cache, model=SimpleNamespace(), routed_moe_lane=True)
+    launch_cuts.engaged("priced", 4)
+    openai._record_request_metrics(state, {"request_id": "race", "launch_cuts": {"priced": {"engaged": 1, "declined": {}}}})
+    assert _logged_record(state)["launch_cuts"]["priced"] == {"engaged": 1, "declined": {}}
+    assert "kernel_proofs" not in _logged_record(state)
+    race, = openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"]
+    assert race["measured_s"] >= 0
+    assert race == {"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
+                    "decision": "tie", "confirmed": True, "measured_s": race["measured_s"], "from_cache": False}
+
+
+def test_request_vocab_label_tracks_a_real_draft_forward():
+    state = SimpleNamespace(runtime=SimpleNamespace(routed_moe_lane=True),
+                            draft_lm_head={"frspec": {"installed": True, "n": 48, "vocabulary": "ranked"}})
+    used = openai._moe_route_receipt(state, forward_counts={"compact_draft_vocabulary": {"engaged": 2}})
+    assert used["compact_vocabulary_installed"] and used["draft_vocabulary"] == "ranked"
+    idle = openai._moe_route_receipt(state, forward_counts={})
+    assert idle["compact_vocabulary_installed"] and not idle["draft_vocabulary_in_use"]
+
+
+def test_health_counts_one_unavailable_disk_proof_cache_per_loaded_model():
+    from mtplx.kernels.first_use import ProofCache
+
+    cache = ProofCache(None, None, identity_error="weight shard disappeared")
+    runtime = SimpleNamespace(routed_moe_lane=True, kernel_proofs=cache)
+    state = SimpleNamespace(runtime=runtime)
+    for _ in range(2):
+        proof = openai._health_degradation_payload(state)["kernel_proofs"]
+        assert proof["disk_cache_declines"] == 1 and proof["identity_error"] == "weight shard disappeared"
+    runtime.kernel_proofs = ProofCache(None, None)
+    assert openai._health_degradation_payload(state)["kernel_proofs"]["disk_cache_declines"] == 0
+
+
+def test_health_degradation_counts_the_launch_cuts(monkeypatch):
+    """A cut that served, one whose proof failed and one that handed calls to
+    the stock path are each told apart in /health; a cut nobody asked for and
+    nothing counted stays out of it."""
+
+    from mtplx.kernels import launch_cuts
+
+    cuts = {
+        "test_cut_serving": ("A", "serves"),
+        "test_cut_failed": ("A", "its proof failed here"),
+        "test_cut_declining": ("A", "hands some calls back"),
+        "test_cut_unasked": ("A", "nobody named it"),
+    }
+    monkeypatch.setattr(launch_cuts, "CUTS", cuts)
+    monkeypatch.setattr(
+        launch_cuts, "_VERDICT", {"test_cut_serving": "", "test_cut_failed": "bits differ at row 3"}
+    )
+    monkeypatch.setattr(launch_cuts, "_ENGAGED", {"test_cut_serving": 7, "test_cut_declining": 2})
+    monkeypatch.setattr(launch_cuts, "_DECLINED", {"test_cut_declining": {"layout": 5}})
+    monkeypatch.setenv(
+        launch_cuts.ENV, "a,+test_cut_serving,+test_cut_failed,+test_cut_declining"
+    )
+
+    block = openai._health_degradation_payload(SimpleNamespace())["launch_cuts"]
+
+    assert block["test_cut_serving"] == {
+        "requested": True, "default": False, "proven": True, "off_reason": None,
+        "engaged": 7, "declined": {},
+    }
+    assert block["test_cut_failed"]["proven"] is False
+    assert block["test_cut_failed"]["off_reason"] == "bits differ at row 3"
+    assert block["test_cut_failed"]["engaged"] == 0
+    assert block["test_cut_declining"]["proven"] is None
+    assert block["test_cut_declining"]["declined"] == {"layout": 5}
+    assert "test_cut_unasked" not in block
+
+    def boom():
+        raise RuntimeError("report failed")
+
+    monkeypatch.setattr(launch_cuts, "report", boom)
+    assert openai._health_degradation_payload(SimpleNamespace())["launch_cuts"] == {}
+
+
 def test_health_degradation_never_crashes_when_probes_blow_up(monkeypatch):
     import mtplx.graphbank as graphbank
     import mtplx.nax_verify as nax_verify

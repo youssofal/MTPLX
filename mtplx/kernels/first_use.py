@@ -1,50 +1,24 @@
-"""Prove a kernel once on the first shape that reaches it, and reuse the proof where it holds.
-
-A Metal kernel replaces part of a model's graph only after it has been compared with the graph it
-replaces, on the Mac, the build and the weights in front of it.  That comparison costs a little at
-first use; ``ProofCache`` keeps its result on disk, so the same pack on the same Mac and build pays
-for it once.
-
-    proofs = ProofCache.for_pack(pack_folder)
-    plan, reason = proofs.decide("my_kernel", shape, prove)
-
-``prove()`` returns ``(plan, None)`` when the kernel may serve this shape and ``(None, reason)`` when
-it may not.  A plan is anything JSON can hold.  What is kept:
-
-* a plan, and a refusal whose reason is a ``Mismatch`` (the comparison finished and the kernel was
-  wrong), are saved and reused on every later load;
-* any other refusal, an ``Incomplete`` comparison, or an exception inside ``prove`` lasts one model
-  load and is checked again on the next.
-
-A record is bound to an identity: this package's sources and the MLX Metal headers they build
-against, the mtplx, MLX and mlx-lm versions, the OS, the GPU and its architecture (with any
-override), and every weight file of the pack.  Change one and the proof is taken again.  Records
-live under ``~/.mtplx/cache/kernel-proofs`` (``MTPLX_KERNEL_PROOF_DIR`` moves them) and expire
-thirty days after their build was last used; when the folder cannot be written the proofs are kept
-in memory and every kernel still gets its live check.
-
-``decide(..., race=timer)`` also prices the kernel: ``timer(plan)`` returns the GPU time in
-nanoseconds of the stock graph and of the kernel (two integers, or a ``GpuRace`` of several
-samples each), and the kernel serves only when it is faster by a margin.  This module ships no
-timer of its own.
-"""
+"""Reuse a cut's install-time proof on the GPU, software and weights that passed it."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from threading import RLock
 
 from mtplx import __version__
+from mtplx.backends import signature
+from mtplx.backends.geometry import Geometry
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +26,7 @@ log = logging.getLogger(__name__)
 # A busy GPU may vary both arms while still pricing every replay of one below the other.
 _RACE_MARGIN_PERCENT = 5
 _OVERLAP_RETRY_SECONDS = 24 * 60 * 60
+_RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
 
 
 def _race_decision(stock, candidate):
@@ -93,6 +68,25 @@ class GpuRace:
                           candidate_encode_gpu_ns=min(candidate), stock_encode_gpu_max_ns=max(stock),
                           candidate_encode_gpu_max_ns=max(candidate))
         return fields
+
+
+def moe_geometry(config):
+    """The ordinary recurrent Qwen MoE trunk. Dense and hyper-connection trunks have their own lanes."""
+    if signature.family(config) != signature.QWEN3_5_MOE:
+        return None
+    try:
+        geometry = Geometry.from_config(config)
+        if geometry.experts is None or geometry.streams != 1:
+            raise ValueError("the routed trunk requires experts and one residual stream")
+        return geometry
+    except (KeyError, TypeError, ValueError) as exc:
+        from . import launch_cuts
+        reason = f"unreadable routed-expert geometry: {exc}"
+        log.warning("%s", reason)
+        for name in ("recurrent_projections", "draft_expert_block", "compact_draft_weights",
+                     "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
+            launch_cuts.declined(name, reason)
+        return None
 
 
 def _digest(value):
@@ -187,6 +181,7 @@ class ProofCache:
         self.identity_error = identity_error
         self._memo = {}
         self._races = {}
+        self._published = set()
         self._lock = RLock()
         self._prepared = False
         self.hits = 0
@@ -212,7 +207,9 @@ class ProofCache:
             package = Path(__file__).resolve().parents[1]
             roots = [package, Path(mx.__file__).resolve().parent / "include/mlx/backend/metal/kernels"]
             if (package.parent / "pyproject.toml").is_file():
-                roots.append(package.parent / "native_extensions")
+                roots.extend(package.parent / name for name in ("native/engine", "native/bindings", "native_extensions"))
+            if native := os.getenv("MTPLX_NATIVE_ENGINE_MODULE"):
+                roots.append(Path(native))
             identity = {
                 "schema": 3, "build": _source_digest(*roots), "mtplx": __version__,
                 "mlx": mx.__version__, "mlx_lm": version("mlx-lm"), "os": platform.release(),
@@ -243,6 +240,18 @@ class ProofCache:
     def race_report(self, name):
         """Per-shape GPU minima and their decision, including results reused from disk."""
         return list(self._races.get(name, {}).values())
+
+    def verdict(self, name, shape, prove, *, race=None):
+        """Publish each shape's model-bound decision once per boot, including a refusal."""
+        from . import launch_cuts
+
+        with self._lock:
+            result = self._decide(name, shape, prove, race)
+            key = (name, _digest(shape), race is not None)
+            if key not in self._published:
+                launch_cuts.model_verdict(name, result[1])
+                self._published.add(key)
+            return result
 
     def timing_for(self, name, shape):
         return self._races.get(name, {}).get(_digest([name, shape, True]))
@@ -330,3 +339,70 @@ class ProofCache:
             except OSError as exc:
                 log.warning("Could not save %s proof at %s: %s", name, path, exc)
         return self._memo[key]
+
+
+def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fresh_inputs=None):
+    """Time warmed, interleaved batches on the process engine. A mutable history needs fresh private inputs for every replay.
+
+    Closed-over weights are declared as explicit replay inputs, so timing them cannot
+    pin another copy of a model for the lifetime of the process. Each arm reuses one
+    set of output/scratch buffers, with a barrier between invocations.
+    Unequal launch counts always include encoder time. Callers may also request it for equal counts.
+    """
+    import mlx.core as mx
+    from mtplx.engine.runtime import engine
+
+    executor = engine()
+    operands = list(inputs) + list(pinned)
+    mx.eval(*operands)
+
+    def fresh():
+        private = fresh_inputs(inputs)
+        result = list(private) + list(pinned)
+        mx.eval(*result)
+        return result
+
+    def timed(program):
+        receipt, why = executor.time_form(program, fresh() if fresh_inputs else operands, dispatch="concurrent", barriers="recorded", split=0)
+        if why or receipt["command_buffers"] != 1 or receipt["gpu_ns"] <= 0:
+            raise RuntimeError(why or "missing single-buffer GPU time")
+        return int(receipt["gpu_ns"]), int(receipt["encode_ns"])
+
+    programs = []
+    for name, arm in (("stock", stock), ("candidate", candidate)):
+        mx.eval(arm(*(fresh()[:len(inputs)] if fresh_inputs else inputs)))
+        program, _ = executor.record_function(lambda *xs: arm(*xs[:len(inputs)]),
+                                              fresh() if fresh_inputs else operands, name=name)
+        illegal_writes = any(fresh_inputs is None or index >= len(inputs) for index in program.clobbered_inputs)
+        if illegal_writes or not program.ir.steps or any(b.role == "seed" for b in program.ir.buffers):
+            raise ValueError(f"{name} timing requires an independently repeatable graph")
+        programs.append(program)
+
+    launches = (len(programs[0].ir.steps), len(programs[1].ir.steps))
+    include_encode = include_encode or launches[0] != launches[1]
+    # Repeating a mutable graph would advance its KV offset inside the same buffer.
+    repeats = 1 if fresh_inputs else min(_MAX_REPEATS, max(2, math.ceil(_BUFFER_NS / min(timed(p)[0] for p in programs))))
+    while True:
+        batches = programs
+        if repeats > 1:
+            batches = []
+            for program in programs:
+                steps = program.ir.steps
+                between = [replace(steps[0], barrier_before=True), *steps[1:]]
+                batches.append(executor.seal(replace(program.ir, steps=steps + between * (repeats - 1))))
+        samples = [[], []]
+        encodes = [[], []]
+        order = (0, 1, 1, 0)
+        for trial in range(2 * _RACE_ROUNDS):
+            index = order[trial % len(order)]
+            elapsed, encode = timed(batches[index])
+            if elapsed < _MIN_BUFFER_NS:
+                break
+            samples[index].append(max(1, round(elapsed / repeats)))
+            if include_encode:
+                encodes[index].append(max(0, round(encode / repeats)))
+        else:
+            return GpuRace(tuple(samples[0]), tuple(samples[1]), repeats, tuple(encodes[0]), tuple(encodes[1]), launches)
+        if fresh_inputs or repeats == _MAX_REPEATS:
+            raise RuntimeError("GPU timing batch was shorter than one millisecond")
+        repeats = min(_MAX_REPEATS, math.ceil(_BUFFER_NS * repeats / elapsed))

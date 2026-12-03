@@ -223,6 +223,9 @@ class A3BMTPBatchRequest:
     # state (with interior GDN boundaries) before the B8 merge nulls it.
     session_restore: Callable[[], Any] | None = None
     session_commit: Callable[..., Any] | None = None
+    prepare_prompt: Callable[..., Any] | None = None
+    capture_final_state: bool = False
+    vision_splice: Any = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,8 @@ class A3BMTPBatchStreamResult:
     # parallel token list it kept (the service's job.tokens is fed by
     # on_token, which fired before the trim).
     repetition_stop: RepetitionStopResult | None = None
+    final_state: Any = None
+    drafted_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -3364,6 +3369,7 @@ def generate_a3b_mtp_batch(
                 cycles=row_terminal_cycle[row],
                 accepted_drafts=row_accepted[row],
                 rejected_drafts=row_rejected[row],
+                drafted_tokens=row_accepted[row] + row_rejected[row],
                 terminal_perf_s=row_terminal_perf[row],
                 repetition_stop=row_repetition[row],
             )

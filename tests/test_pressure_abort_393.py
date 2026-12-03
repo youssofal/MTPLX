@@ -146,8 +146,16 @@ class TestPrefillAbortWiring:
         assert "_pressure_abort_requested(state)" in body
         assert "prefill_system_guard()" in body
 
-    def test_pressure_abort_maps_to_507_not_stream_cancel(self):
-        src = inspect.getsource(srv)
-        assert "sustained critical memory pressure during prefill" in src
-        cut = src.index("sustained critical memory pressure during prefill")
-        assert "_allocation_failure_http_exception" in src[cut - 2000 : cut]
+    def test_pressure_abort_maps_to_507_not_stream_cancel(self, monkeypatch):
+        from types import SimpleNamespace
+
+        shed = []
+        state = _State(4096)
+        state.dashboard = SimpleNamespace(last_memory_pressure_source="allocator")
+        monkeypatch.setattr(srv, "_shed_after_allocation_failure", shed.append)
+        error = srv._critical_prefill_pressure_exception(state)
+        assert error.status_code == 507
+        assert "sustained critical memory pressure during prefill" in error.detail
+        assert shed == [state]
+        assert "raise _critical_prefill_pressure_exception(state)" in inspect.getsource(srv._run_generation)
+        assert "raise _critical_prefill_pressure_exception(state)" in inspect.getsource(srv._native_cohort_prefill)

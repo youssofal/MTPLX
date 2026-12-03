@@ -618,3 +618,22 @@ def test_c4_report_includes_live_cycle_pretrain_row():
 
     assert "| pretrain adapter | 0.6000 | 0.8000 | 0.8300 | 0.5900 | 0.8600 |" in report
     assert "- live-cycle pretrain preserved: False" in report
+
+
+def test_depth_walk_finds_nothing_until_a_lora_module_exists_and_everything_after(monkeypatch):
+    from mtplx.mtp_adapters import mtp_adapter_depth
+
+    monkeypatch.setattr(LoRALinear, "created", 0)
+    model = _Model()
+    assert iter_mtp_lora_modules(model) == []
+    with mtp_adapter_depth(model, 2):
+        pass
+    with pytest.raises(RuntimeError, match="no injected MTP module"):
+        iter_mtp_lora_modules(nn.Module())
+
+    install_mtp_lora_adapters(model, rank=2, targets=["fc", "layers.0.self_attn.q_proj"])
+    found = iter_mtp_lora_modules(model)
+    assert [target for target, _ in found] == ["fc", "layers.0.self_attn.q_proj"]
+    with mtp_adapter_depth(model, 2):
+        assert [module.active_depth for _, module in found] == [2, 2]
+    assert [module.active_depth for _, module in found] == [None, None]

@@ -62,7 +62,7 @@ class HeadNormMismatch(RuntimeError):
     """A built pack's draft head would run on gains its upstream was not trained with."""
 
 
-#: What a synthetic, headers-only checkpoint writes in its safetensors metadata: headers
+#: What the suite's synthetic checkpoints write in their metadata (``engine/tools/synth_source.MARKER``): headers
 #: only, no tensor data, so there are no values to compare. Never in a real checkpoint.
 SYNTHETIC_MARKER = "mtplx_synthetic_source"
 

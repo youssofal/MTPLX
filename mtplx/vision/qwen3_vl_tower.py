@@ -17,13 +17,29 @@ mergers for this family and returns an empty deepstack list.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 
+# The head widths a tower pads its heads to for MLX's fused attention.
 _FUSED_SDPA_DIMS = (64, 80, 128)
+# Head widths the pinned MLX (0.32.2) serves as they are: the 72-wide heads
+# of every Qwen 3.5 to 3.8 tower (1,152 wide, 16 heads) run its 72-wide
+# kernel instead of the 80-wide one on heads padded with zeros. Same tiles,
+# eight columns fewer: the eight zero columns only ever add exact zeros, so
+# the two outputs are the same bits, and the 72-wide call skips the three pad
+# copies and a ninth of the work (a 1500x1420 screenshot, 8,272 patches, M5
+# Max: 22.95 against 25.90 ms an attention call, 1.165 against 1.350 s the
+# tower, receipts vision-tower-2). Proven per process on the first call;
+# ``MTPLX_VISION_SDPA_HEADS=pad`` restores the padded call.
+_NATIVE_SDPA_DIMS = (72,)
+_NATIVE_SDPA_STATE: dict = {"passed": None, "detail": ""}
+_SDPA_HEADS_ENV = "MTPLX_VISION_SDPA_HEADS"
 
 # Vision tower weights ship under one of two checkpoint prefixes. mlx-vlm's
 # qwen3_5/qwen3_6 layout uses ``vision_tower.*``; HF's
@@ -116,15 +132,85 @@ class Qwen3VLVisionConfig:
         return cls(**{k: v for k, v in params.items() if k in known})
 
 
-def _fused_sdpa(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
-    # MLX's fused SDPA kernel only supports certain head dims; pad up to the
-    # nearest supported size (72 -> 80 for this family) and slice back.
+def _sdpa_heads_mode() -> str:
+    """``auto`` (default): heads MLX serves as they are run as they are once
+    proven; ``pad``: always pad (the call before 2026-11-12); a width (``96``,
+    ``128``): pad to it, for measuring another kernel."""
+
+    raw = (os.environ.get(_SDPA_HEADS_ENV) or "auto").strip().lower()
+    if raw in ("auto", "pad") or raw.isdigit():
+        return raw
+    return "auto"
+
+
+def _padded_sdpa(
+    q: mx.array, k: mx.array, v: mx.array, scale: float, target: int | None = None
+) -> mx.array:
+    # Pad the heads with zeros up to a width MLX's fused attention serves and
+    # slice the output back.
     d = q.shape[-1]
-    target = next((t for t in _FUSED_SDPA_DIMS if d <= t), d)
+    if target is None:
+        target = next((t for t in _FUSED_SDPA_DIMS if d <= t), d)
     if target != d:
         pad = [(0, 0)] * (q.ndim - 1) + [(0, target - d)]
         q, k, v = mx.pad(q, pad), mx.pad(k, pad), mx.pad(v, pad)
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)[..., :d]
+
+
+def _note_native_sdpa(passed: bool, detail: str) -> None:
+    _NATIVE_SDPA_STATE["passed"] = bool(passed)
+    _NATIVE_SDPA_STATE["detail"] = str(detail)
+    state = "on" if passed else "off"
+    print(f"[vision] attention at the heads' own width {state}: {detail}", file=sys.stderr, flush=True)
+    if not passed:
+        from mtplx.demotions import note
+
+        note("vision_attention_native_check_failed", detail)
+
+
+def _fused_sdpa(q: mx.array, k: mx.array, v: mx.array, scale: float) -> mx.array:
+    d = int(q.shape[-1])
+    mode = _sdpa_heads_mode()
+    if mode.isdigit() and int(mode) > d:
+        return _padded_sdpa(q, k, v, scale, target=int(mode))
+    if mode != "auto" or d not in _NATIVE_SDPA_DIMS or _NATIVE_SDPA_STATE["passed"] is False:
+        return _padded_sdpa(q, k, v, scale)
+    if _NATIVE_SDPA_STATE["passed"] is None and not _prove_native_sdpa(q, scale):
+        return _padded_sdpa(q, k, v, scale)
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+
+
+_PROOF_ROWS = 256
+
+
+def _prove_native_sdpa(q: mx.array, scale: float) -> bool:
+    """First call of the process: heads of this call's width and dtype through
+    both kernels, compared element for element. The proof's rows are few on
+    purpose: an MLX whose fused attention did not serve this width would run
+    the unfused attention, whose score matrix is rows squared per head."""
+
+    d = int(q.shape[-1])
+    heads = int(q.shape[1]) if q.ndim == 4 else 1
+    try:
+        key = mx.random.key(20261112)
+        kq, kk, kv = mx.random.split(key, 3)
+        shape = (1, heads, _PROOF_ROWS, d)
+        pq, pk, pv = (mx.random.normal(shape, key=s).astype(q.dtype) for s in (kq, kk, kv))
+        native = mx.fast.scaled_dot_product_attention(pq, pk, pv, scale=scale)
+        padded = _padded_sdpa(pq, pk, pv, scale)
+        same = mx.array_equal(native, padded)
+        mx.eval(native, padded, same)
+        equal = bool(same.item())
+    except Exception as exc:  # a dispatch or compile failure on this GPU
+        _note_native_sdpa(False, f"{type(exc).__name__}: {exc}")
+        return False
+    if not equal:
+        _note_native_sdpa(False, f"the {d}-wide kernel does not equal the padded call")
+        return False
+    _note_native_sdpa(
+        True, f"equals the padded call bit for bit ({heads} heads of {d}, {_PROOF_ROWS} rows)"
+    )
+    return True
 
 
 def _rotate_half(x: mx.array) -> mx.array:
@@ -149,6 +235,130 @@ def _apply_rotary_pos_emb_vision(tensor: mx.array, freqs: mx.array) -> mx.array:
 
     output = (tensor * cos) + (_rotate_half(tensor) * sin)
     return output.astype(orig_dtype)
+
+
+def _rotary_qkv_ops(packed: mx.array, freqs: mx.array, heads: int):
+    """q, k, v in SDPA's layout from the packed qkv projection, by MLX ops:
+    split, rotary embedding on q and k (float32 products and sum, then the
+    input dtype), and the head transpose."""
+
+    n = packed.shape[0]
+    qkv = packed.reshape(n, 3, heads, -1).transpose(1, 0, 2, 3)
+    q, k, v = mx.split(qkv, 3)
+    q = _apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), freqs)[0]
+    k = _apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), freqs)[0]
+    return q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
+
+
+# The same in one kernel: each output element of q, k and v read once from the
+# packed rows and written in SDPA's (1, heads, rows, width) layout. The two
+# float32 products are rounded apart and then summed, as MLX's separate
+# kernels do (no fused multiply-add), so q and k are the same bits. About ten
+# kernels and two transposed copies per layer become one (a 1500x1420
+# screenshot: 27 layers, 8,272 rows). Proven per process on the first call;
+# ``MTPLX_VISION_FUSED_ROTARY=0`` restores the ops.
+_ROTARY_SOURCE = """
+    #pragma clang fp contract(off)
+    uint e = thread_position_in_grid.x;
+    uint which = thread_position_in_grid.y;
+    uint n = packed_shape[0];
+    if (e >= H * n * D) return;
+    uint j = e % D;
+    uint t = (e / D) % n;
+    uint h = e / (D * n);
+    uint base = t * (3 * H * D) + which * (H * D) + h * D;
+    if (which == 2) { v_out[e] = packed[base + j]; return; }
+    uint jj = j < HALF ? j : j - HALF;
+    float c = cosv[t * HALF + jj];
+    float s = sinv[t * HALF + jj];
+    float x = float(packed[base + j]);
+    float r = j < HALF ? -float(packed[base + j + HALF]) : float(packed[base + j - HALF]);
+    float a = x * c;
+    float b = r * s;
+    float o = a + b;
+    if (which == 0) { q_out[e] = static_cast<T>(o); } else { k_out[e] = static_cast<T>(o); }
+"""
+_ROTARY_STATE: dict = {"passed": None, "detail": ""}
+_ROTARY_ENV = "MTPLX_VISION_FUSED_ROTARY"
+
+
+@lru_cache(maxsize=16)
+def _rotary_kernel(heads: int, width: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_vision_rotary_qkv_h{heads}_d{width}",
+        input_names=["packed", "cosv", "sinv"],
+        output_names=["q_out", "k_out", "v_out"],
+        header=(
+            f"constant constexpr uint H = {heads};\n"
+            f"constant constexpr uint D = {width};\n"
+            f"constant constexpr uint HALF = {width // 2};\n"
+        ),
+        source=_ROTARY_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def _rotary_kernel_call(packed: mx.array, freqs: mx.array, heads: int):
+    n = int(packed.shape[0])
+    width = int(packed.shape[1]) // (3 * heads)
+    outs = _rotary_kernel(heads, width)(
+        inputs=[packed, mx.cos(freqs), mx.sin(freqs)],
+        template=[("T", packed.dtype)],
+        grid=(heads * n * width, 3, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, heads, n, width)] * 3,
+        output_dtypes=[packed.dtype] * 3,
+    )
+    return outs[0], outs[1], outs[2]
+
+
+def _note_rotary(passed: bool, detail: str) -> None:
+    _ROTARY_STATE["passed"] = bool(passed)
+    _ROTARY_STATE["detail"] = str(detail)
+    state = "on" if passed else "off"
+    print(f"[vision] rotary embedding in one kernel {state}: {detail}", file=sys.stderr, flush=True)
+    if not passed:
+        from mtplx.demotions import note
+
+        note("vision_rotary_check_failed", detail)
+
+
+def _rotary_qkv(packed: mx.array, freqs: mx.array, heads: int):
+    """q, k, v from the one kernel, or None for the ops (switched off, a shape
+    or dtype it does not take, or a failed proof)."""
+
+    if (os.environ.get(_ROTARY_ENV) or "1").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    if _ROTARY_STATE["passed"] is False:
+        return None
+    if packed.ndim != 2 or packed.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    width = int(packed.shape[1]) // (3 * heads)
+    if width * 3 * heads != int(packed.shape[1]) or width % 2 or freqs.shape != (packed.shape[0], width // 2):
+        return None
+    if freqs.dtype != mx.float32:
+        return None
+    try:
+        fused = _rotary_kernel_call(packed, freqs, heads)
+    except Exception as exc:  # a compile or dispatch failure on this GPU
+        _note_rotary(False, f"{type(exc).__name__}: {exc}")
+        return None
+    if _ROTARY_STATE["passed"] is None:
+        # First call of the process: the caller's own rows through both, every
+        # element of q, k and v compared.
+        try:
+            ops = _rotary_qkv_ops(packed, freqs, heads)
+            same = mx.all(mx.stack([mx.array_equal(a, b) for a, b in zip(fused, ops)]))
+            mx.eval(*fused, *ops, same)
+            equal = bool(same.item())
+        except Exception as exc:
+            _note_rotary(False, f"{type(exc).__name__}: {exc}")
+            return None
+        if not equal:
+            _note_rotary(False, "its first call does not equal the ops")
+            return ops
+        _note_rotary(True, f"first call equals the ops bit for bit ({int(packed.shape[0])} rows)")
+    return fused
 
 
 def _conv_weight_in_mlx_layout(arr: mx.array) -> bool:
@@ -246,17 +456,12 @@ class Attention(nn.Module):
         self, x: mx.array, split_indices: list[int], rotary_pos_emb: mx.array
     ) -> mx.array:
         seq_length = x.shape[0]
-        qkv = (
-            self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3)
-        )
-        q, k, v = mx.split(qkv, 3)
-
-        q = _apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), rotary_pos_emb)[0]
-        k = _apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
-
-        q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
-        v = v.transpose(0, 2, 1, 3)
+        packed = self.qkv(x)
+        rotated = _rotary_qkv(packed, rotary_pos_emb, self.num_heads)
+        if rotated is not None:
+            q, k, v = rotated
+        else:
+            q, k, v = _rotary_qkv_ops(packed, rotary_pos_emb, self.num_heads)
 
         # Attention is restricted to each frame; split_indices are the interior
         # cumulative sequence boundaries (empty for a single image).

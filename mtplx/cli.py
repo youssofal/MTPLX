@@ -150,6 +150,7 @@ PUBLIC_COMMAND_GROUPS = (
         (
             ("settings", "Get or set live daemon settings"),
             ("config", "Show or edit the MTPLX user config"),
+            ("precision", "What the speed and quality dial does for a model on this Mac"),
             ("doctor", "Check MTPLX CLI, model, thermal, and environment health"),
             ("trace", "Diagnose coding sessions: timelines, TPS curves, autopsies, live status"),
             ("tune", "Find the fastest AR/MTP draft depth for this Mac (AR, D1-D8)"),
@@ -914,7 +915,7 @@ def _add_mtp_toggle_args(parser: argparse._ActionsContainer) -> None:
 # MLX/FastAPI-free, so the CLI can import it without dragging in the server).
 SCHEDULER_MODE_CHOICES = tuple(mode.value for mode in SchedulerMode)
 BATCHING_PRESET_CHOICES = ("solo", "latency", "agent", "throughput")
-ADAPTIVE_POLICY_CHOICES = ("none", "streak", "expected_value", "cost")
+ADAPTIVE_POLICY_CHOICES = ("none", "streak", "expected_value", "cost", "rounds")
 
 
 def _add_ngram_prewarm_args(
@@ -1136,6 +1137,22 @@ def _add_paged_kv_quant_args(
         default=None,
         help=help_text,
     )
+    # The speed and quality dial (mtplx/precision.py) beside the KV switch it
+    # sets: every command that takes --kv-quant takes this.
+    parser.add_argument(
+        "--precision",
+        choices=["quality", "balanced", "speed"],
+        default=None,
+        help=(
+            "The speed and quality dial. quality (default) is the model's full "
+            "output. balanced keeps attention history in 8 bits where the model "
+            "has that route (about half the KV memory, so a longer context fits; "
+            "output can differ). speed also runs wide matrix products in 8 bits "
+            "where the Mac and model have that route. A position does only what "
+            "this model and Mac support (`mtplx precision` shows it); a lossy one "
+            "is part of a conversation's cache identity."
+        ),
+    )
 
 
 def _add_adaptive_args(
@@ -1255,9 +1272,13 @@ def cmd_settings_public(args: argparse.Namespace) -> int:
 
 
 def cmd_hardware_public(args: argparse.Namespace) -> int:
+    from .engine import coverage
     from .hardware import inspect_hardware
 
     payload = inspect_hardware()
+    # Which models the Metal engine serves on this Mac (the app's V3 badge),
+    # from the checks the engine itself makes before it serves.
+    payload["native_engine"] = coverage.status()
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
@@ -1279,8 +1300,52 @@ def cmd_hardware_public(args: argparse.Namespace) -> int:
     # to a human reads as "your Mac failed a check", which is not what the
     # field means. The JSON document keeps both fields unchanged.
     print("acceleration profile: not measured by this command")
+    native = payload["native_engine"]
+    print(
+        "Metal engine (V3): serves "
+        + ", ".join(coverage.SERVED_BACKENDS.get(name, name) for name in native["serves"])
+        if native["serves"]
+        else f"Metal engine (V3): serves nothing here ({native['reason'] or 'unavailable'})"
+    )
     for warning in payload.get("warnings") or []:
         print(f"warning: {warning}")
+    return 0
+
+
+def cmd_precision_public(args: argparse.Namespace) -> int:
+    """``mtplx precision``: what each dial position does for one model on
+    this Mac, from the same resolution the server runs (mtplx/precision.py)."""
+
+    from . import precision as dial
+    from .config import load_user_config
+    from .nax_detect import nax_available
+    from .profiles import DEFAULT_HF_MODEL_ID
+
+    model = args.model or load_user_config().model or DEFAULT_HF_MODEL_ID
+    tensor_units = bool(nax_available())
+    capability = dial.capability_for_model(model_ref=str(model), tensor_units=tensor_units)
+    positions = [
+        {**resolved.to_dict(), "does_something": resolved.does_something}
+        for resolved in dial.positions(capability)
+    ]
+    payload = {
+        "model": str(model),
+        "family": capability.family,
+        "tensor_units": tensor_units,
+        "default": dial.DEFAULT_POSITION.value,
+        "positions": positions,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    print(f"The speed and quality dial for {model} on this Mac:")
+    for row in positions:
+        if row["does_something"]:
+            parts = f"attention history {row['history_bits']}-bit, wide matrix operands {row['operand_bits']}-bit"
+            exact = "the model's full output" if row["lossless"] else "output can differ from quality"
+            print(f"  {row['precision']:<9} {parts} ({exact})")
+        else:
+            print(f"  {row['precision']:<9} same as {row['precision_effective']} here")
     return 0
 
 
@@ -1777,6 +1842,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
                     "name": "opencode",
                     "command": "mtplx connect opencode",
                     "purpose": "Use MTPLX in OpenCode with MTPLX-owned reasoning and sampler policy.",
+                },
+                {
+                    "name": "deepseek-harness",
+                    "command": "mtplx connect deepseek-harness --open",
+                    "purpose": "Open DeepSeek Harness on MTPLX with its telemetry off, in its own MTPLX home; ~/.dsh stays as it is.",
                 },
                 {
                     "name": "deepseek-harness",
@@ -2649,6 +2719,19 @@ def build_parser() -> argparse.ArgumentParser:
     hardware_inspect_p.add_argument("--json", action="store_true")
     hardware_inspect_p.set_defaults(func=cmd_hardware_public)
 
+    precision_p = sub.add_parser(
+        "precision",
+        help="What the speed and quality dial does for a model on this Mac",
+        description=(
+            "Each position of the dial (`--precision quality|balanced|speed` on "
+            "`mtplx start` and `mtplx serve`) for one model on this Mac: what it runs "
+            "and whether it differs from the position below it. Loads no model."
+        ),
+    )
+    precision_p.add_argument("--model", default=None, help="Model reference (default: the configured model)")
+    precision_p.add_argument("--json", action="store_true")
+    precision_p.set_defaults(func=cmd_precision_public)
+
     start_flow_p = sub.add_parser(
         "start",
         help="Interactive setup -> chat (model · mode · web/CLI/Pi/OpenCode/Hermes"
@@ -3456,6 +3539,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=v3_text(
             "codex: open the Codex desktop app as MTPLX's own instance "
             "(its own folders under ~/.mtplx/clients; ~/.codex is not touched). "
+            "claude-code: experimental, not yet verified: a separate Claude "
+            "desktop window on MTPLX (your Claude app and ~/.claude are not touched). "
             "deepseek-harness: its browser app"
         ) or argparse.SUPPRESS,
     )
@@ -4217,7 +4302,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["list", "remove"],
         help="list (default), remove NAME",
     )
-    clients_p.add_argument("name", nargs="?", metavar="NAME", help=v3_text("codex-desktop", "a copy's name, as listed"))
+    clients_p.add_argument("name", nargs="?", metavar="NAME", help=v3_text("codex-desktop or claude-desktop", "a copy's name, as listed"))
     clients_p.add_argument("--yes", action="store_true", help="Skip the delete confirmation prompt")
     clients_p.add_argument("--json", action="store_true")
     clients_p.set_defaults(func=cmd_clients_public)

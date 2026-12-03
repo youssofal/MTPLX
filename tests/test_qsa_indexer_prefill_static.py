@@ -341,20 +341,9 @@ def test_compiled_graph_key_matches_mlx_shape_dtype_layout_contract():
     assert "actual C++ strides" in source
 
 
-def test_supported_mpp_dispatch_is_fail_closed_and_stride_explicit():
-    source = BACKEND.read_text()
-    factory = ast.get_source_segment(source, _function("_prefill_mpp_score_kernel"))
-    dispatch = ast.get_source_segment(
-        source, _function("qsa_indexer_prefill_scores_mpp")
-    )
-    assert factory is not None and dispatch is not None
-    assert "ensure_row_contiguous=False" in factory
-    assert "try:" not in factory
-    assert "except" not in factory
-    assert "try:" not in dispatch
-    assert "except" not in dispatch
-    assert "return None" not in dispatch
-    assert "raise ValueError" in dispatch
+# That both MPP score dispatches raise for a signature they do not serve, let a
+# failing kernel through, and are built to read their inputs' own strides is
+# asserted by calling them: tests/test_qsa_prefill_score_reuse.py.
 
 
 def test_mpp_runtime_parity_gate_is_prepared_but_not_imported_here():
@@ -378,7 +367,15 @@ def test_two_stage_chunk_loop_feeds_scores_to_dedicated_topk():
     assert "qsa_indexer_prefill_score_chunk_rows" in calls
     assert "qsa_indexer_prefill_scores" in calls
     assert "qsa_indexer_prefill_scores_mpp_supported" in calls
-    assert "qsa_indexer_prefill_scores_mpp" in calls
+    # The MPP producer: the reuse kernel once proven, else the tile kernel.
+    assert "_mpp_scores" in calls
+    producer = _function("_mpp_scores")
+    producer_calls = {
+        node.func.id
+        for node in ast.walk(producer)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert {"qsa_indexer_prefill_scores_mpp", "qsa_indexer_prefill_scores_mpp_reuse"} <= producer_calls
     assert "qsa_indexer_prefill_topk_metal" in calls
     assert any(isinstance(node, ast.For) for node in ast.walk(function))
 

@@ -662,7 +662,6 @@ def _installed_text_model(head, *, route="native_mtp_head"):
     if route == "native_mtp_head":
         text._mtplx_bind_draft_lm_head(head)
     elif route == "legacy_swap":
-        text._mtplx_frspec_saved_head = text._mtplx_draft_lm_head
         text._mtplx_draft_lm_head = head
     elif route != "none":  # pragma: no cover - test typo guard
         raise AssertionError(f"unknown route {route!r}")

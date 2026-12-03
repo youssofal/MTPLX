@@ -155,6 +155,28 @@ QWEN36_35B_OPTIMIZED_BALANCE_PUBLIC_MODEL_ID = (
 QWEN36_35B_OPTIMIZED_BALANCE_FP16_PUBLIC_MODEL_ID = (
     "mtplx-qwen36-35b-a3b-optimized-balance-fp16"
 )
+#: The 35B-A3B lane's draft depths (``commands.public._apply_qwen36_35b_
+#: optimized_speed_defaults``). The draft head is one layer used recursively,
+#: so nothing in it stops at 3: a request, the live settings and ``--depth``
+#: may ask this lane for up to ``..._MAX_DEPTH`` (the server takes it as the
+#: lane's ceiling, ``--lane-depth-ceiling``). Rounds draft up to
+#: ``..._POLICY_DEPTH`` by default, with the per-round choice on or off: with
+#: the draft head's norm repaired (V3 night 2) fixed depth 3 drafts faster
+#: than 1 on this MoE, founder prompt, 2,048 tokens, 200.1 and 206.4 against
+#: 180.2 and 181.7 tok/s (window layersw5, both depths in each of two arms, a
+#: draft replay recording in all four, UNSCORED). The default stays 3 until a
+#: measured deeper one wins on this pack.
+QWEN36_35B_LANE_MAX_DEPTH = 6
+QWEN36_35B_LANE_POLICY_DEPTH = 3
+#: The lane's default: every round drafts this fixed depth, the per-round
+#: choice off (``QWEN36_35B_LANE_POLICY``, what the adaptive-depth switch
+#: turns on, drafts up to ``..._POLICY_DEPTH``). On the repaired draft head
+#: pinned depth 3 beat the choice: founder prompt, 1,024 tokens, 230.3 against
+#: 202.1 tok/s; cold 16K decode 165.0 against 158.1 (window leadw5, V3 night 2,
+#: UNSCORED); and it beat fixed depth 1, 200.1 / 206.4 against 180.2 / 181.7
+#: (window layersw5).
+QWEN36_35B_LANE_FIXED_DEPTH = 3
+QWEN36_35B_LANE_POLICY = "rounds"
 QWEN38_BARE_SPEED_HF_MODEL_ID = "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed"
 QWEN38_OPTIMIZED_SPEED_HF_MODEL_ID = (
     "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
@@ -422,6 +444,12 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_COMPILED_VERIFY",
         "MTPLX_COMPILED_VERIFY_MAX_LEN",
         "MTPLX_COMPILED_TARGET_PREFIX",
+        # The long-context verify attention (packed GQA with the tensor-unit
+        # flash route), stamped by the Qwen 3.6 35B-A3B lane's server defaults
+        # (V3 night 2); the turbo profile sets the same three for the 27B.
+        "MTPLX_GQA_PACKED_SDPA",
+        "MTPLX_GQA_PACKED_SDPA_THRESHOLD",
+        "MTPLX_NAX_FLASH_ROUTE",
         # PR #391 Flash-Next ports (davidtai): each key is the gate for one
         # ported step, default ON for the measured fixed-M4 geometry since
         # 2026-09-02 (server family block) and registered so operator A/B

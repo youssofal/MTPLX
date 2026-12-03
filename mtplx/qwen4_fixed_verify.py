@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from functools import partial
 from types import MethodType
@@ -21,57 +22,18 @@ _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
 
 
 def is_qwen4_fixed_verify_config(config: dict[str, Any]) -> bool:
-    """Identify the one measured Flash-Next fixed-M4 model geometry."""
+    """Whether a pack's config is one the fixed verify step serves.
 
-    text = config.get("text_config")
-    if not isinstance(text, dict):
-        return False
-    observed = (
-        config.get("model_type"),
-        text.get("model_type"),
-        text.get("hidden_size"),
-        text.get("num_hidden_layers"),
-        text.get("hc_count"),
-        text.get("hc_lowrank"),
-        text.get("indexer_compress_ratio"),
-        text.get("linear_num_key_heads"),
-        text.get("linear_num_value_heads"),
-        text.get("linear_key_head_dim"),
-        text.get("linear_value_head_dim"),
-        text.get("ple_layer_ids"),
-        text.get("ngram_size"),
-        text.get("ngram_vocab_size_base"),
-        text.get("heads_per_ngram"),
-        text.get("ple_embed_dim"),
-        text.get("ngram_sidecar"),
-        text.get("num_experts"),
-        text.get("num_experts_per_tok"),
-        text.get("moe_intermediate_size"),
-        text.get("vocab_size"),
-    )
-    return observed == (
-        "qwen4_exp",
-        "qwen4_exp_text",
-        2560,
-        48,
-        4,
-        320,
-        4,
-        16,
-        48,
-        128,
-        128,
-        [2],
-        3,
-        20_000_000,
-        8,
-        2560,
-        True,
-        512,
-        10,
-        640,
-        248_320,
-    )
+    The step is generic in every size (its kernels prove themselves on the
+    loaded weights, the engine checks each program bit for bit on first use),
+    so the answer is the lane plan's: a hyper-connection trunk inside the
+    step's few shape limits (``mtplx.backends.fences.FIXED_VERIFY``).
+    """
+
+    from .backends import fences
+
+    plan = fences.plan(config)
+    return plan is not None and plan.serves(fences.FIXED_VERIFY)
 
 
 def qwen4_fixed_verify_enabled() -> bool:
@@ -85,6 +47,23 @@ def _text_model(runtime: Any):
 
 def _inner(runtime: Any):
     return _text_model(runtime).model
+
+
+def _no_ngram_aux(self: Any, input_ids, cache) -> mx.array:
+    """The step's auxiliary input for a model without n-gram rows.
+
+    The step is called as ``(ids, auxiliary, ...state)`` whatever the model:
+    with no n-gram layer nothing reads the auxiliary, and one evaluated
+    scalar keeps the call's shape without a second form of the step.
+    """
+
+    del input_ids, cache
+    aux = getattr(self, "_mtplx_no_ngram_aux", None)
+    if aux is None:
+        aux = mx.zeros((1,), dtype=mx.int32)
+        mx.eval(aux)
+        self._mtplx_no_ngram_aux = aux
+    return aux
 
 
 def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
@@ -112,14 +91,26 @@ def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
 class _FixedM4SidecarAux:
     """Construction-bound host row gather for the physical-M4 verifier."""
 
-    __slots__ = ("_gather", "_output_dim", "_prefetch", "_prompt_tail", "_rows")
+    __slots__ = (
+        "_count_cache",
+        "_gather",
+        "_output_dim",
+        "_prefetch",
+        "_prompt_tail",
+        "_rows",
+    )
 
-    def __init__(self, *, prompt_tail, rows, gather, output_dim, prefetch=None):
+    def __init__(
+        self, *, prompt_tail, rows, gather, output_dim, prefetch=None, count_cache=None
+    ):
         self._prompt_tail = prompt_tail
         self._rows = rows
         self._gather = gather
         self._output_dim = output_dim
         self._prefetch = prefetch
+        # MTPLX_QWEN4_EXPERT_COUNT only: the request's cache, whose capture
+        # layer holds the previous round's expert ids (kernels/expert_count.py).
+        self._count_cache = count_cache
 
     def prefetch(self, host_input_prefix, completion_tokens, committed_count) -> int:
         """Warm the sidecar's hot rows for the first tokens of the next window.
@@ -149,6 +140,10 @@ class _FixedM4SidecarAux:
         completion_tokens,
         committed_count,
     ) -> mx.array:
+        if self._count_cache is not None:
+            from .kernels import expert_count
+
+            expert_count.harvest_cache(self._count_cache)
         ids_np = np.asarray((host_input_ids,), dtype=np.int64)
         previous = _fixed_m4_previous_tokens(
             self._prompt_tail,
@@ -197,16 +192,18 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         previous.dtype,
         int(inner.args.ple_embed_dim),
     )
-    production = int(inner.args.hidden_size) == 2560
-    exact = observed == (2, 3, 8, (1, 2), mx.int64, 2560)
-    internally_consistent = (
+    # The gathered rows enter the step at the table's own width (one row of
+    # every hash head per token); the layer projects them to the trunk, so a
+    # table narrower or wider than the trunk is served like Flash-Next's.
+    consistent = (
         observed[0:2] == (2, 3)
         and observed[2] > 0
         and observed[3] == (1, 2)
         and observed[4] == mx.int64
-        and observed[5] == int(inner.args.hidden_size)
+        and observed[5] > 0
+        and observed[5] % (observed[0] * observed[2]) == 0
     )
-    if sidecar is None or (not exact if production else not internally_consistent):
+    if sidecar is None or not consistent:
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary geometry mismatch: {observed}"
         )
@@ -216,33 +213,9 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary constants mismatch: {const_shapes}"
         )
-    if production:
-        storage = (
-            int(sidecar.bits),
-            int(sidecar.group_size),
-            tuple(
-                (name, tuple(sidecar._maps[name][0].shape[1:]), sidecar._maps[name][1])
-                for name in ("weight", "scales", "biases")
-            ),
-        )
-        # The 16-bit metadata type is BF16, or F16 on the FP16 packs (M1/M2); the
-        # sidecar decodes both (``_maps`` dtype), scales and biases share it.
-        meta_dtype = sidecar._maps["scales"][1]
-        if meta_dtype not in ("BF16", "F16"):
-            meta_dtype = "BF16"
-        expected_storage = (
-            4,
-            32,
-            (
-                ("weight", (20,), "U32"),
-                ("scales", (5,), meta_dtype),
-                ("biases", (5,), meta_dtype),
-            ),
-        )
-        if storage != expected_storage:
-            raise ValueError(
-                f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}"
-            )
+    storage = _sidecar_storage_problem(sidecar)
+    if storage:
+        raise ValueError(f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}")
     prompt_tail = tuple(
         [int(embedding.eos_id), int(embedding.eos_id)]
         + [int(token) for token in prompt_ids[-2:]]
@@ -264,13 +237,48 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         ngram_size=int(embedding.ngram_size),
         heads_per_ngram=int(embedding.heads_per_ngram),
     )
+    from .kernels import expert_count
+
     return _FixedM4SidecarAux(
         prompt_tail=prompt_tail,
         rows=rows,
         gather=sidecar.gather_np,
         output_dim=int(inner.args.ple_embed_dim),
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
+        count_cache=cache if expert_count.enabled() else None,
     )
+
+
+def _sidecar_storage_problem(sidecar: Any) -> str:
+    """Why the staged gather does not serve a quantized n-gram sidecar; "" when it does.
+
+    The gather is validated at one packing (``fences.STAGED_NGRAM_LAYOUT``,
+    the one the forge writes), at whatever row width the table has: a row of
+    ``d`` values at ``b`` bits in groups of ``g`` is ``d * b / 32`` words with
+    ``d / g`` scales and as many biases (Flash-Next: 160 values, 20 words, 5
+    and 5).  A raw table (0 bits), or a gather that is not a packed table at
+    all (the suites bind their own), has no packing to agree with.
+    """
+
+    from .backends.fences import STAGED_NGRAM_LAYOUT
+
+    bits = int(getattr(sidecar, "bits", 0) or 0)
+    if bits <= 0:
+        return ""
+    group = int(sidecar.group_size)
+    if (bits, group) != STAGED_NGRAM_LAYOUT:
+        return f"{bits} bits in groups of {group}; the staged gather is validated at {STAGED_NGRAM_LAYOUT}"
+    columns = {name: (int(sidecar._maps[name][0].shape[1]), sidecar._maps[name][1]) for name in sidecar._maps}
+    if set(columns) != {"weight", "scales", "biases"}:
+        return f"arrays {sorted(columns)}"
+    (words, word_type), (scales, scale_type), (biases, bias_type) = (columns[name] for name in ("weight", "scales", "biases"))
+    # The forge writes bfloat16 scales and biases; an FP16 sibling (forge_fp16) float16 ones. Either way the
+    # gather dequantizes to that type, as the in-graph table of the same file does.
+    if word_type != "U32" or scale_type != bias_type or scale_type not in ("BF16", "F16"):
+        return f"stored as {word_type} words with {scale_type} scales and {bias_type} biases"
+    if scales != biases or words * 32 != scales * group * bits:
+        return f"{bits} bits in groups of {group}: {words} words, {scales} scales, {biases} biases a row"
+    return ""
 
 
 def _forward_ar_capture(
@@ -287,12 +295,20 @@ def _forward_ar_capture(
     text = _text_model(self)
     if cache is None:
         cache = text.make_cache()
-    with verify_capture_scope(), compiled_verify_ple_scope(compiled_aux):
-        logits, hidden = text(
-            input_ids,
-            cache=cache,
-            return_hidden=True,
-        )
+    from .kernels import expert_count
+
+    counting = expert_count.begin()  # None unless MTPLX_QWEN4_EXPERT_COUNT is set
+    expert_ids = None
+    try:
+        with verify_capture_scope(), compiled_verify_ple_scope(compiled_aux):
+            logits, hidden = text(
+                input_ids,
+                cache=cache,
+                return_hidden=True,
+            )
+    finally:
+        if counting is not None:
+            expert_ids = expert_count.end(counting, len(text.model.layers))
 
     captures: dict[int, dict[str, mx.array]] = {}
     for index, layer in enumerate(text.model.layers):
@@ -313,6 +329,15 @@ def _forward_ar_capture(
                 )
             layer_capture.update(zip(_PLE_ROW_NAMES, ple_rows))
         captures[index] = layer_capture
+    if expert_ids is not None:
+        # The measuring switch: the routing of every block rides out as one
+        # more capture of the layer chosen at install; an eager forward's is
+        # written here (a compiled step's is read by the host next round).
+        from .compile_state import in_compiled_step_body
+
+        captures[expert_count.capture_layer()][expert_count.CAPTURE_NAME] = expert_ids
+        if not in_compiled_step_body():
+            expert_count.harvest(expert_ids)
     if return_hidden:
         return logits, hidden, captures
     return logits, captures
@@ -346,35 +371,45 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     ple = tuple(
         index for index, layer in enumerate(layers) if getattr(layer, "ple", None)
     )
-    if not linear or not qsa or len(ple) != 1 or not layers[ple[0]].is_linear:
-        raise ValueError("qwen4 fixed-M4 verifier requires mixed QSA/GDN and one PLE")
+    from .backends import fences
+    from .backends.geometry import Geometry
 
-    args = inner.args
-    if int(args.hidden_size) == 2560:
-        observed = (
-            len(layers),
-            len(linear),
-            len(qsa),
-            int(args.hc_count),
-            int(args.indexer_compress_ratio),
+    outside = fences.FIXED_VERIFY.why_not(Geometry.from_config(dataclasses.asdict(inner.args)))
+    if outside:
+        raise ValueError(f"qwen4 fixed-M4 verifier does not serve this model: {outside}")
+    ngram_layer = ple[0] if ple else None
+
+    from .kernels import expert_count
+
+    count_layer = None
+    if expert_count.enabled():
+        # MTPLX_QWEN4_EXPERT_COUNT: one more capture, on the first GDN layer
+        # that carries no n-gram rows (its extra slot is otherwise unused).
+        count_layer = next(index for index in linear if index != ngram_layer)
+        expert_count.set_capture_layer(count_layer)
+        print(
+            f"[mtplx] expert count on: each 4-row verify forward writes a line to {expert_count.path()}",
+            flush=True,
         )
-        if observed != (48, 36, 12, 4, 4):
-            raise ValueError(f"qwen4 fixed-M4 production geometry mismatch: {observed}")
-
     extra = []
     for index in linear:
-        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ple[0] else ())
+        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ngram_layer else ())
+        if index == count_layer:
+            names = names + (expert_count.CAPTURE_NAME,)
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
-    runtime.prepare_compiled_verify_aux = MethodType(
-        _prepare_compiled_verify_aux, runtime
-    )
-    ple_embedding = layers[ple[0]].ple.ple_embedding
-    if ple_embedding.ngram_embedding._sidecar is not None:
-        runtime.build_fixed_m4_compiled_verify_aux = MethodType(
-            _build_fixed_m4_compiled_verify_aux, runtime
+    if ngram_layer is None:
+        runtime.prepare_compiled_verify_aux = MethodType(_no_ngram_aux, runtime)
+    else:
+        runtime.prepare_compiled_verify_aux = MethodType(
+            _prepare_compiled_verify_aux, runtime
         )
+        ple_embedding = layers[ngram_layer].ple.ple_embedding
+        if ple_embedding.ngram_embedding._sidecar is not None:
+            runtime.build_fixed_m4_compiled_verify_aux = MethodType(
+                _build_fixed_m4_compiled_verify_aux, runtime
+            )
     runtime.commit_compiled_verify_captures = MethodType(
         _commit_compiled_verify_captures, runtime
     )
@@ -410,6 +445,61 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_qsa_verify_select = qsa_verify_select.install(inner, rows=(4,))
 
+    # Every other decode width (launch cut decode_widths, class A): plain
+    # decode's one row and the 2 to 8 rows of the other draft depths run the
+    # same two lanes.  Each width is proved like the four-row one and added
+    # only if it passes; the read is also proved against the eager verify
+    # forward and the eager one-row decode forward, which is what plain decode
+    # runs.  A width that fails keeps the stock chain and is counted.
+    from mtplx.kernels import launch_cuts as _widths
+
+    if _widths.serves(_widths.WIDTHS_CUT):
+        reports = {
+            "hc_read": [
+                hc_verify_read.extend(
+                    inner,
+                    (1,) if context == hc_verify_read.EAGER_PLAIN else _widths.DECODE_WIDTHS,
+                    context,
+                )
+                for context in hc_verify_read.CONTEXTS
+            ],
+            "qsa_select": [qsa_verify_select.extend(inner, _widths.DECODE_WIDTHS)],
+        }
+        for lane, lane_reports in reports.items():
+            for report in lane_reports:
+                for width, why in report["declined"].items():
+                    _widths.declined(_widths.WIDTHS_CUT, f"{lane} {report.get('context', 'compiled')} {width} rows: {why}")
+        runtime._mtplx_decode_widths = reports
+
+    # The copy lane's windows. Its compiled route (MTPLX_FIXED_M4_COPY_WINDOWS,
+    # off in 2.12.3) replays the verify step at the lane's own widths, 9 to 25
+    # rows; without these two lines every layer of such a window runs the
+    # stock chains, because the two lanes above are proved at 4 rows only.
+    # Each width is proved the same way and added only if it passes: the
+    # hyper-connection read where the library's wide product is still its
+    # parent (9 and 13 rows; 17 and 25 keep the stock chain), the selection at
+    # every width. With the route off nothing is proved and nothing changes.
+    # Each lane also needs its own name in MTPLX_QWEN4_LAUNCH_CUTS
+    # (hc_read_widths, qsa_select_widths): new, so off until named.
+    from .graphbank import fixed_m4_copy_windows_enabled
+
+    if fixed_m4_copy_windows_enabled():
+        from mtplx.kernels import launch_cuts as _launch_cuts
+
+        from .context_copy import (
+            context_copy_block_k,
+            context_copy_probation_k,
+            ladder_widths,
+        )
+
+        copy_rows = tuple(
+            sorted(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
+        )
+        if _launch_cuts.serves("hc_read_widths"):
+            runtime._mtplx_hc_verify_read_copy_rows = hc_verify_read.extend(inner, copy_rows)
+        if _launch_cuts.serves("qsa_select_widths"):
+            runtime._mtplx_qsa_verify_select_copy_rows = qsa_verify_select.extend(inner, copy_rows)
+
     # The fixed bank's pooled-key row (mean, norm, rotation, select) in one
     # kernel before the stock bank write, proved against the compiled update.
     from mtplx.kernels import qsa_pooled_row
@@ -429,6 +519,35 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         runtime._mtplx_qwen4_route_tail = qwen4_m4_route.install_route_tail(inner)
     else:
         runtime._mtplx_qwen4_route_tail = {"installed": False, "reason": "disabled_by_env"}
+
+    # Launch cuts (mtplx/kernels/launch_cuts.py): each requested cut proves
+    # itself bit for bit against the path it replaces here, so no trace runs a
+    # probe and the first round finds its kernels built.
+    from mtplx.kernels import launch_cuts
+
+    runtime._mtplx_launch_cuts = launch_cuts.prove_all()
+
+    # Launch cut hc_mixer_row: the trunk's mixer and the draft head's at one
+    # row, each bound only after its own weights give the stock chain's bits.
+    head = getattr(_text_model(runtime), "mtp", None)
+    runtime._mtplx_hc_mixer_row = hc_verify_read.install_mixers(
+        {
+            "trunk": getattr(inner, "hyper_connection_mixer", None),
+            "draft head": getattr(head, "hyper_connection_mixer", None),
+        }
+    )
+
+    # Launch cut gdn_rows: each GDN layer is bound only after its own weights
+    # give the six-launch chain's bits through the one launch.
+    from mtplx.kernels import gdn_rows_fused
+
+    runtime._mtplx_gdn_rows = gdn_rows_fused.install(inner)
+
+    # Launch cut gdn_commit: the same layers' commit after a round that keeps
+    # some rows, bound per layer on its own gate parameters.
+    from mtplx.kernels import gdn_commit
+
+    runtime._mtplx_gdn_commit = gdn_commit.install(inner)
 
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 

@@ -239,25 +239,76 @@ def test_both_sources_use_fp32_online_softmax_and_tensorops_pv():
     assert "pv_a[elem] = T(probabilities[token_half][elem])" in direct
 
 
-def test_the_source_switch_defaults_to_direct_and_keeps_the_staged_rollback():
-    assert _literal("_KERNEL_VARIANTS") == ("direct", "staged")
+def test_the_source_switch_defaults_to_split_and_keeps_both_older_sources():
+    assert _literal("_KERNEL_VARIANTS") == ("split", "direct", "staged")
+    assert _literal("_DEFAULT_VARIANT") == "split"
     variant = _function_source("_kernel_variant")
-    assert 'os.environ.get("MTPLX_QSA_PREFILL_FLASH_KERNEL") or "direct"' in variant
-    assert 'return raw if raw in _KERNEL_VARIANTS else "direct"' in variant
+    assert 'os.environ.get("MTPLX_QSA_PREFILL_FLASH_KERNEL") or ""' in variant
+    assert "return raw if raw in _KERNEL_VARIANTS else _DEFAULT_VARIANT" in variant
     factory = _function_source("_kernel")
-    assert "source=_STAGED_SOURCE if staged else _SOURCE" in factory
-    assert '+ ("" if staged else "_direct")' in factory
-    assert "kernel = _kernel(_kernel_variant())" in _function_source("qsa_prefill_flash")
+    assert "header, source = _SPLIT_HEADER, _SPLIT_SOURCE" in factory
+    assert "header, source = _HEADER, (_STAGED_SOURCE if staged else _SOURCE)" in factory
+    assert '"" if staged else "_direct"' in factory
+    entry = _function_source("qsa_prefill_flash")
+    assert "variant = _kernel_variant()" in entry
+    assert "out = _split_checked(queries, keys, values, block_ids, block_valid, **arguments)" in entry
+    # A call the split source hands back is served by the direct source.
+    assert 'variant = "direct"' in entry
+    assert "return _launch(variant, queries, keys, values, block_ids, block_valid, **arguments)" in entry
+
+
+def test_the_split_source_is_checked_on_first_use_and_counts_what_it_hands_back():
+    checked = _function_source("_split_checked")
+    assert "_SPLIT_CHECKED.get(key)" in checked
+    assert "in_compiled_step_body" in checked
+    assert '_launch(\n            "direct"' in checked
+    assert "_SPLIT_RMS_BOUND" in checked and "_SPLIT_MAX_BOUND" in checked
+    assert "mx.isfinite(ours)" in checked
+    for counter in ("split_fallbacks", "split_checks", "split_unchecked_calls", "split_calls"):
+        assert f'_STATS["{counter}"] += 1' in checked, counter
+    assert '_STATS["split_check_failures"] += 1' in _function_source("_split_fail")
+
+
+def test_the_split_source_is_two_simdgroups_a_row_and_kv_head_each_owning_half_the_dims():
+    source = _literal("_SPLIT_SOURCE")
+    # The header is the shared one plus the split source's own helpers.
+    header_node = _assignment("_SPLIT_HEADER")
+    assert ast.unparse(header_node.left) == "_HEADER"
+    header = ast.literal_eval(header_node.right)
+    assert ast.unparse(_assignment("_SPLIT_THREADS")) == "2 * _SIMD_WIDTH"
+    assert "const int dim_half_owned = int(thread_at >> 5)" in source
+    assert "const int row = work / KV_HEADS" in source
+    assert "const int kv_head = work - row * KV_HEADS" in source
+    # Products of 32 head dims and of 16 tokens in two pieces.
+    assert "16, 32, 32, false, true, true" in source
+    assert "16, 32, 32, false, false, true" in source
+    assert source.count("mm_qk.run(qk_a, qk_b, qk_c)") == 1
+    assert header.count("mm_pv.run(pv_a, pv_b, DEST)") == 2
+    assert "p_low[elem] = PT(probabilities[elem] - float(high))" in source
+    # The halves meet through 4 KiB of threadgroup memory, two barriers a tile.
+    assert "threadgroup float exchange[2 * EXCHANGE]" in source
+    assert source.count("threadgroup_barrier(mem_flags::mem_threadgroup)") == 2
+    # Same selection semantics as the other two sources.
+    assert "uint local_active_slots = 0u" in source
+    assert source.count("block_id >= 0 && block_id < complete_blocks") == 3
+    assert "metal::remove_addrspace_t<decltype(" in source
+    for stride_name in ("q_strides", "k_strides", "v_strides", "block_ids_strides", "block_valid_strides"):
+        assert stride_name in source, stride_name
+    for token in ("mx.take", "scaled_dot_product_attention", "dense_mask", "concatenate"):
+        assert token not in source and token not in header
 
 
 def test_wrapper_launch_and_output_contract_match_one_tg_per_row_and_kv_head():
-    implementation = _function_source("qsa_prefill_flash")
-    assert "grid=(rows * _KV_HEADS * _THREADS, 1, 1)" in implementation
-    assert "threadgroup=(_THREADS, 1, 1)" in implementation
+    implementation = _function_source("_launch")
+    assert "threads = _SPLIT_THREADS if split else _THREADS" in implementation
+    assert "grid=(rows * _KV_HEADS * threads, 1, 1)" in implementation
+    assert "threadgroup=(threads, 1, 1)" in implementation
     assert "output_shapes=[(_BATCH, _Q_HEADS, rows, _HEAD_DIM)]" in implementation
     assert "output_dtypes=[queries.dtype]" in implementation
-    assert 'template=[("T", queries.dtype)]' in implementation
+    assert 'template = [("T", queries.dtype)]' in implementation
+    assert 'template += [("PT", mx.float16)]' in implementation
     assert ".reshape(" not in implementation
+    assert ".reshape(" not in _function_source("qsa_prefill_flash")
 
 
 def test_validator_and_entry_point_fail_closed_outside_the_contract():

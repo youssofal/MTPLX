@@ -218,6 +218,20 @@ def gather_qmm(
     return y[: x.shape[0] - pad] if pad else y
 
 
+def inverse_permutation(order: mx.array) -> mx.array:
+    """``argsort(order)`` for a permutation ``order``, by one scatter.
+
+    The inverse of a permutation is unique, so ``inv[order[i]] = i`` is the
+    same array a second sort returns, element for element, in one pass over
+    the routed rows instead of a sort of them (M5 Max, 40,960 routed rows of a
+    4,096-row forward: 0.44 ms for the sort against 0.17 ms for the scatter,
+    each timed with its own sync, three repetitions; night-4 PREFILL receipts
+    moe-sort-0-smoke)."""
+
+    n = int(order.shape[0])
+    return mx.zeros((n,), dtype=order.dtype).at[order].add(mx.arange(n, dtype=order.dtype))
+
+
 def sort_rows(x: mx.array, indices: mx.array):
     """Expert-sort the routed rows of ``x`` without copying them.
 
@@ -232,7 +246,7 @@ def sort_rows(x: mx.array, indices: mx.array):
     top_k = int(indices.shape[-1])
     flat = indices.flatten()
     order = mx.argsort(flat)
-    inv_order = mx.argsort(order)
+    inv_order = inverse_permutation(order)
     row_map = (order // top_k).astype(mx.uint32)
     tokens = x.reshape(-1, 1, x.shape[-1])
     return tokens, row_map, flat[order], inv_order
@@ -449,6 +463,66 @@ def _glu_projections(module: Any):
     return gate, up
 
 
+def _rows_route_sorted(module: Any, x: mx.array, indices: mx.array):
+    """The row-map route of a quantized SwiGLU ``SwitchGLU`` up to the unsort:
+    ``(y_sorted, inv_order)`` with the down projection's ``[routed_rows, 1,
+    hidden]`` output in expert-sorted order, or None where the kernel does not
+    take the call (training, narrow widths, another layout, M1 to M4, a failed
+    check)."""
+
+    from mtplx.kernels import moe_sorted_gather_nax as kernel
+
+    if getattr(module, "training", False) or int(indices.size) < kernel.min_rows():
+        return None
+    projections = _glu_projections(module)
+    if projections is None or not kernel.available():
+        return None
+    gate, up = projections
+    up_weights = (up.weight, up.scales, up.biases)
+    tokens, row_map, idx, inv_order = sort_rows(x, indices)
+    kw = dict(group_size=int(gate.group_size), bits=int(gate.bits))
+    if not kernel.applies(
+        tokens, row_map, gate.weight, gate.scales, gate.biases, idx, mode="affine", up=up_weights, **kw
+    ):
+        return None
+    h = kernel.gather_rows_qmm(
+        tokens, row_map, gate.weight, gate.scales, gate.biases, idx,
+        swiglu=True, up=up_weights, act=module.activation, **kw,
+    )
+    if h is None:
+        return None
+    return switch_linear(module.down_proj, h, idx, sorted_indices=True), inv_order
+
+
+def switch_glu_sorted(module: Any, x: mx.array, indices: mx.array):
+    """mlx-lm's ``SwitchGLU`` sorted regime without its last step, the unsort.
+
+    Returns ``(y_sorted, inv_order)``: the down projection's ``[routed_rows, 1,
+    hidden]`` output in expert-sorted order and the permutation that unsorts
+    it, from exactly the calls ``SwitchGLU.__call__`` makes (the row-map route
+    where it applies, else mlx-lm's gather-sort and the three guarded switch
+    linears), so ``y_sorted[inv_order]`` is the stock call's output bit for
+    bit.  None where the stock call would not sort (fewer than 64 routed rows,
+    mlx-lm's own threshold), in training, or for another layout: the caller
+    then runs the module as it is.
+    """
+
+    if getattr(module, "training", False) or int(indices.size) < 64:
+        return None
+    if _glu_projections(module) is None:
+        return None
+    routed = _rows_route_sorted(module, x, indices)
+    if routed is not None:
+        return routed
+    from mlx_lm.models.switch_layers import _gather_sort
+
+    rows, idx, inv_order = _gather_sort(mx.expand_dims(x, (-2, -3)), indices)
+    x_up = module.up_proj(rows, idx, sorted_indices=True)
+    x_gate = module.gate_proj(rows, idx, sorted_indices=True)
+    y = module.down_proj(module.activation(x_up, x_gate), idx, sorted_indices=True)
+    return y, inv_order
+
+
 def switch_glu_rows(module: Any, x: mx.array, indices: mx.array, original) -> mx.array:
     """mlx-lm's ``SwitchGLU.__call__`` with its sorted regime on the row-map kernel.
 
@@ -460,30 +534,12 @@ def switch_glu_rows(module: Any, x: mx.array, indices: mx.array, original) -> mx
     another activation or layout, M1 to M4, a failed check) runs ``original``.
     """
 
-    from mtplx.kernels import moe_sorted_gather_nax as kernel
-
-    if getattr(module, "training", False) or int(indices.size) < kernel.min_rows():
-        return original(module, x, indices)
-    projections = _glu_projections(module)
-    if projections is None or not kernel.available():
-        return original(module, x, indices)
-    gate, up = projections
-    up_weights = (up.weight, up.scales, up.biases)
-    tokens, row_map, idx, inv_order = sort_rows(x, indices)
-    kw = dict(group_size=int(gate.group_size), bits=int(gate.bits))
-    if not kernel.applies(
-        tokens, row_map, gate.weight, gate.scales, gate.biases, idx, mode="affine", up=up_weights, **kw
-    ):
-        return original(module, x, indices)
-    h = kernel.gather_rows_qmm(
-        tokens, row_map, gate.weight, gate.scales, gate.biases, idx,
-        swiglu=True, up=up_weights, act=module.activation, **kw,
-    )
-    if h is None:
+    routed = _rows_route_sorted(module, x, indices)
+    if routed is None:
         return original(module, x, indices)
     from mlx_lm.models.switch_layers import _scatter_unsort
 
-    y = switch_linear(module.down_proj, h, idx, sorted_indices=True)
+    y, inv_order = routed
     return _scatter_unsort(y, inv_order, indices.shape).squeeze(-2)
 
 

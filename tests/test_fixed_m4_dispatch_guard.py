@@ -254,6 +254,7 @@ def test_the_delta_is_bound_once_as_one_int32_value():
     bank = object.__new__(graphbank.CompiledVerifyBank)
     bank._rope_delta = None
     bank._rope_delta_value = None
+    bank._dense_view_rows = ()
     bank._adopt_rope_delta(None)
     assert bank._rope_args() == ()
     assert bank._verify_key(4, None, 0) == (4, "", 0, 0)

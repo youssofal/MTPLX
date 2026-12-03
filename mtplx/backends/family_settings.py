@@ -175,8 +175,9 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
             "810 to 1,250 tok/s, 16K 1,208 to 1,340, 64K 1,002 to 1,126 with "
             "the tail ladder; 8,192 ties on speed with 3.4 GB more peak. "
             "Granted per request by the prefill admission after its "
-            "reclamation (prefill_safety.settle_wide_prefill_chunk), else the "
-            "2,048 plan"
+            "reclamation, a rung at a time (4,096, then 3,072 where "
+            "MTPLX_QWEN4_PREFILL_MID_RUNG offers it: "
+            "prefill_safety.settle_wide_prefill_chunk), else the 2,048 plan"
         ),
         env=("MTPLX_QWEN4_PREFILL_WIDE_CHUNK",),
         engine_default=0,
@@ -188,22 +189,29 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
         source=INHERITED,
         receipt=(
             "tied to the chunk width (qwen4_exp._qsa_prefill_compile_rows); "
-            "an armed wide chunk earns the second captured width "
-            "(_qsa_prefill_compile_row_set). Moves with P2.2"
+            "an armed wide chunk earns a captured width per rung "
+            "(_qsa_prefill_compile_row_set: 4,096, and 3,072 where offered). "
+            "Moves with P2.2"
         ),
         env=("MTPLX_QSA_PREFILL_COMPILE_ROWS",),
         engine_default=2048,
     ),
     ModelTunedSetting(
         key="qsa_prefill_wide_min_context",
-        value=16384,
+        value=4096,
         source=MEASURED,
         receipt=(
-            "2026-09-18, M5 Max: 4,096-row forwards on the masked dense lane "
-            "run 1,132 tok/s at 16K of history, 817 at 20K, 695 at 28K, the "
-            "block-sparse lane holds 1,100 to 1,165; armed from 8K it loses "
-            "(1,317 against 1,433). Forwards under 2,048 rows keep the 32,768 "
-            "crossover their own A/B chose"
+            "2026-11-11, M5 Max 128 GB, cold prompts, one window (rows "
+            "n3p1-1111-1951): sparse from the first 4,096-row forward with "
+            "the head-dimension-split kernel runs 2,410.7 tok/s at 16K and "
+            "1,797.9 at 64K, lifetime peak 91.29 and 96.68 GB, against "
+            "1,856.8 and 1,507.2 tok/s, 96.35 and 100.28 GB for the same "
+            "window's baseline arm at the 16,384 crossover (that arm also "
+            "lacks the 32-column GDN recurrence). Exactness: class C against "
+            "the dense lane, gate tables at 4K, 12K and 16K in receipts/"
+            "n3-gate-prefill.md. 16,384 was the 2026-09-18 value, when the "
+            "older kernel armed from 8K lost (1,317 against 1,433). Forwards "
+            "under 2,048 rows keep the 32,768 crossover their own A/B chose"
         ),
         env=("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",),
         engine_default=0,

@@ -123,14 +123,18 @@ def test_the_lane_needs_a_wide_prefill_forward(monkeypatch, tensor_units, rows, 
 @pytest.mark.parametrize(
     "n,k,bits,group",
     [(1280, 2560, 4, 32),   # routed/shared gate+up geometry, 4-bit g32
-     (2560, 640, 8, 64)],   # shared-expert down projection, 8-bit g64
+     (2560, 640, 8, 64),    # shared-expert down projection, 8-bit g64
+     (2560, 6144, 4, 32)],  # GDN and attention out projections, 4-bit g32
 )
-def test_the_dense_gemm_is_bit_identical_to_the_quantized_matmul(monkeypatch, n, k, bits, group):
+# Every width a Flash-Next prefill chunk runs at: the 2,048 plan, the 3,072
+# rung and 4,096.
+@pytest.mark.parametrize("rows", [2048, 3072, 4096])
+def test_the_dense_gemm_is_bit_identical_to_the_quantized_matmul(monkeypatch, n, k, bits, group, rows):
     # Forced on, so this pins the dense GEMM itself and cannot pass by
     # comparing the quantized matmul with itself.
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DQ_GEMM", "1")
     wq, sc, bi = _quantized(n, k, bits, group)
-    x = (mx.random.normal((1, 2048, k)) * 0.5).astype(mx.bfloat16)
+    x = (mx.random.normal((1, rows, k)) * 0.5).astype(mx.bfloat16)
     with attention_phase("prefill"):
         got = qwen4_exp._projection(x, wq, sc, bi, group_size=group, bits=bits, mode="affine")
     want = mx.quantized_matmul(x, wq, sc, bi, transpose=True, group_size=group, bits=bits)

@@ -55,13 +55,24 @@ def test_large_prefill_is_phase_gated_with_device_scoped_auto_default():
     assert "int(rows) >= _qsa_prefill_min_rows()" in route
     # The gate reads the EARLIEST query's history.  Since 2026-09-18 the floor
     # passes through _qsa_prefill_crossover, which may only LOWER it, and only
-    # for forwards of 2,048 rows or more (MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT).
+    # for forwards of 2,048 rows or more (MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT;
+    # the row floor has an A/B switch, off by default).
     assert "int(total_tokens) - int(rows) >= _qsa_prefill_floor(rows)" in route
+    # Since 2026-11-11 a forward of 2,048 rows or more is also past the
+    # crossover when the context it REACHES is: it can only admit.
+    assert "or _qsa_prefill_reaches_wide_crossover(rows, total_tokens)" in route
+    reaches = _source(_top_function("_qsa_prefill_reaches_wide_crossover"))
+    assert "wide >= 2049" in reaches
+    assert "int(rows) >= _QSA_PREFILL_WIDE_ROWS" in reaches
+    assert "int(total_tokens) >= wide" in reaches
     assert "_qsa_prefill_crossover(rows, _qsa_prefill_min_context())" in _source(
         _top_function("_qsa_prefill_floor")
     )
     crossover = _source(_top_function("_qsa_prefill_crossover"))
-    assert "int(rows) >= _QSA_PREFILL_WIDE_ROWS" in crossover
+    assert "int(rows) >= _qsa_prefill_lowered_min_rows()" in crossover
+    lowered = _source(_top_function("_qsa_prefill_lowered_min_rows"))
+    assert 'os.environ.get("MTPLX_QSA_PREFILL_LOWERED_MIN_ROWS")' in lowered
+    assert "else _QSA_PREFILL_WIDE_ROWS" in lowered
     assert "return min(int(general), wide)" in crossover
     assert "return int(general)" in crossover
     assert 'os.environ.get("MTPLX_QSA_PREFILL_MIN_CONTEXT") or 32768' in (
@@ -132,7 +143,8 @@ def test_indexer_routes_large_prefill_to_compact_blocks_in_both_paths():
     assert 'return "prefill_blocks"' in mode
     assert 'if mode == "prefill_blocks"' in compiled
     assert '("flash_prefill", block_ids, block_valid)' in compiled
-    assert "qsa_indexer_prefill_blocks_metal(" in rows
+    # The Metal block selector, behind the simd selector's first-use proof.
+    assert "qsa_indexer_prefill_proof.blocks_metal(" in rows
     assert 'return ("flash_prefill", block_ids, block_valid)' in rows
 
     # The scalar row selector must never become the accidental large-S route.
@@ -140,8 +152,9 @@ def test_indexer_routes_large_prefill_to_compact_blocks_in_both_paths():
 
 
 def test_compile_capture_is_limited_to_the_full_chunk_widths():
-    """One canonical width, plus the family's wide prefill chunk when the lane
-    arms it (2026-09-18): two traces at most, never one per suffix tail."""
+    """One canonical width, plus the family's wide prefill rungs when the lane
+    arms it (2026-09-18; the 3,072 rung 2026-11-12): one trace per full chunk
+    width, never one per suffix tail."""
 
     supported = _source(_class_method("QSAIndexer", "_compiled_route_supported"))
     constructor = _source(_class_method("QSAIndexer", "_get_compiled_indexer_core"))
@@ -153,6 +166,7 @@ def test_compile_capture_is_limited_to_the_full_chunk_widths():
     assert "rows = {_qsa_prefill_compile_rows()}" in row_set
     assert 'os.environ.get("MTPLX_QWEN4_PREFILL_WIDE_CHUNK")' in row_set
     assert "if wide > 2048:" in row_set
+    assert "rows.update(_wide_prefill_rungs(wide))" in row_set
     assert 'mode == "update_only"' in supported
     assert 'current_attention_phase() == "prefill"' in supported
     assert (
@@ -197,3 +211,41 @@ def test_all_prefill_knobs_are_registered_for_validated_operator_overrides():
         "MTPLX_QSA_PREFILL_COMPILE_ROWS",
     ):
         assert f'"{key}"' in profiles
+
+
+def test_the_float32_dense_yardstick_is_a_switch_nobody_reads_unset(monkeypatch):
+    """MTPLX_QWEN4_PREFILL_DENSE_F32: a measuring instrument for the exactness
+    gate (dense prefill attention with float32 scores), off unless set."""
+
+    import mlx.core as mx
+    import numpy as np
+
+    from mtplx.attention_context import attention_phase
+    from mtplx.models import qwen4_exp
+
+    mx.random.seed(5)
+    rows, total = 40, 600
+    q = (mx.random.normal((1, 4, rows, 16)) * 3.0).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, total, 16)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, total, 16)).astype(mx.bfloat16)
+    mask = (mx.arange(total)[None, :] <= (total - rows + mx.arange(rows))[:, None])[None, None]
+    monkeypatch.delenv("MTPLX_QWEN4_PREFILL_DENSE_F32", raising=False)
+    with attention_phase("prefill"):
+        assert not qwen4_exp._prefill_dense_float32_applies(q, mask)
+        monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_F32", "1")
+        assert qwen4_exp._prefill_dense_float32_applies(q, mask)
+        assert not qwen4_exp._prefill_dense_float32_applies(q, None)
+        assert not qwen4_exp._prefill_dense_float32_applies(q[:, :, :8], mask[..., :8, :])
+    assert not qwen4_exp._prefill_dense_float32_applies(q, mask)  # not a prefill forward
+    monkeypatch.setattr(qwen4_exp, "_PREFILL_DENSE_F32_SLICE_ROWS", 16)
+    got = qwen4_exp._prefill_dense_float32(q, k, v, scale=0.25, mask=mask)
+    assert got.dtype == mx.bfloat16 and tuple(got.shape) == (1, 4, rows, 16)
+    qn, kn, vn = (np.array(a[0].astype(mx.float32), dtype=np.float64) for a in (q, k, v))
+    mn = np.array(mask[0, 0])
+    worst = 0.0
+    for head in range(4):
+        scores = np.where(mn, (qn[head] @ kn[head // 2].T) * 0.25, -np.inf)
+        p = np.exp(scores - scores.max(-1, keepdims=True))
+        ref = (p / p.sum(-1, keepdims=True)) @ vn[head // 2]
+        worst = max(worst, float(np.abs(np.array(got[0, head].astype(mx.float32)) - ref).max()))
+    assert worst <= 2e-2  # bf16 rounding of the result only

@@ -1,9 +1,10 @@
 """Every environment switch of the native decode engine, in one place.
 
-Nothing here has to be set.  The engine and its dispatch form are on by
-themselves wherever the compiled module loads and passes its start check, from
-the app, ``mtplx start`` and bare ``mtplx serve`` alike: no launch surface sets
-any of these names, so the three resolve the same lane.
+Nothing here has to be set.  The engine, its dispatch form, the launch cuts of
+the default set and the first-word stream patch are on by themselves wherever
+they are proven, from the app, ``mtplx start`` and bare ``mtplx serve`` alike:
+no launch surface sets any of these names (``tests/test_native_engine_default_lane.py``
+holds that), so the three resolve the same lane.
 
 What is left is of three kinds:
 
@@ -16,7 +17,8 @@ What is left is of three kinds:
                 are asked to know.
 
 ``set_now()`` is what /health reports, so a process that runs with any of
-them set says so.
+them set says so.  ``tests/engine/test_switches.py`` keeps this table equal to
+what the source reads.
 """
 
 from __future__ import annotations
@@ -44,6 +46,11 @@ SWITCHES: tuple[Switch, ...] = (
         "mlx: MLX's own size rule everywhere, as before (mtplx/engine/buffer_limits.py)",
     ),
     Switch(
+        "MTPLX_NATIVE_ENGINE_EARLY_COMMIT", "rollback",
+        "after a native round the commit of a rejected window is handed to MLX when it is made",
+        "0: it is evaluated at the next verify call, which then waits for it, as before",
+    ),
+    Switch(
         "MTPLX_NATIVE_ENGINE_REPLAY", "rollback", "replays",
         "0: record, build and dump programs but never replay one",
     ),
@@ -58,6 +65,30 @@ SWITCHES: tuple[Switch, ...] = (
     Switch(
         "MTPLX_NATIVE_ENGINE_SPLIT", "rollback", "256",
         "launches per command buffer while the rest is encoded; 0: one command buffer",
+    ),
+    Switch(
+        "MTPLX_QWEN4_LAUNCH_CUTS", "rollback", "the default set (mtplx/kernels/launch_cuts.py)",
+        "0: the shipped graph; -name: without that cut; +name: a cut outside the default set too",
+    ),
+    Switch(
+        "MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "rollback",
+        "1,024 rows with the engine on at head dimension 256 on the GPU, else the exact bank",
+        "rows a verify bank under 16,384 tokens rounds up to inside its attention class; 0: exact",
+    ),
+    Switch(
+        "MTPLX_FIXED_M4_COPY_WINDOWS", "rollback",
+        "a full-length copy window replays on the fixed-M4 lane once the executor takes it, else eager",
+        "0: every copy window runs the eager forward, as in 2.12.3 (same tokens); "
+        "1: every eligible window through the compiled step, executor or not (measuring)",
+    ),
+    Switch(
+        "MTPLX_QWEN4_FIXED_M4_NARROW", "rollback",
+        "a verify round of two or three rows replays the lane's step at its width, from the width's third round",
+        "0: those rounds run the eager short window, as in 2.12.3 (same tokens)",
+    ),
+    Switch(
+        "MTPLX_STREAM_REASONING_MARKER_HOLD", "rollback", "reasoning text flows unless a marker may be arriving",
+        "0: hold the last 32 characters of reasoning text unconditionally, as until 2.12.3",
     ),
     # ----------------------------------------------------------- diagnostic
     Switch("MTPLX_NATIVE_ENGINE_MODULE", "diagnostic", "the packaged module", "path of a built module to load instead"),
@@ -76,7 +107,9 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("MTPLX_NATIVE_ENGINE_MIN_RUN", "diagnostic", "4", "shortest run of dependent launches that gets a serial pass"),
     Switch("MTPLX_NATIVE_ENGINE_COPY_INLINE", "diagnostic", "off", "1: send inline constants as bytes on every launch, as MLX does"),
     Switch("MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY", "diagnostic", "off", "N[:code]: report the Nth finished replay as lost (tests)"),
+    Switch("MTPLX_QWEN4_EXPERT_COUNT", "diagnostic", "off", "file that receives the routed experts of every verify forward"),
     # ---------------------------------------------------------------- lever
+    Switch("MTPLX_NATIVE_ENGINE_COMMIT", "lever", "off", "1: replay the recurrent layers' commit of a rejected window on the executor"),
     Switch("MTPLX_NATIVE_ENGINE_ENCODE_EARLY", "lever", "off", "1: encode a replay before MLX's queue is empty, commit after"),
     Switch("MTPLX_NATIVE_ENGINE_SPIN_US", "lever", "0", "microseconds before a replay is due from which its wait watches instead of sleeping"),
 )

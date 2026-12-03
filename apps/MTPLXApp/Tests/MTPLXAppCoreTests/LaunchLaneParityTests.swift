@@ -130,6 +130,10 @@ final class LaunchLaneParityTests: XCTestCase {
                 let argv = command.arguments
                 let cell = "\(row.client) / \(row.family) / \(seat) GB / switch \(String(describing: row.adaptiveDepthSwitch))"
                 cells += 1
+                let generated = command.environment["MTPLX_APP_PRESET_FLAGS"]?.split(separator: ",")
+                XCTAssertEqual(generated?.contains("scheduler-mode") ?? false, target != .benchmark, cell)
+                XCTAssertEqual(generated?.contains("adaptive-policy") ?? false,
+                               target != .benchmark && row.adaptiveDepthSwitch == nil, cell)
 
                 for (key, flag) in [
                     ("scheduler_mode", "--scheduler-mode"),

@@ -78,7 +78,9 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var hardwareTask: Task<Void, Never>?
     @FocusState private var customRepoFocused: Bool
 
-    private let popoverWidth: CGFloat = 420
+    // 448: a Flash-Next name with its V3 and Installed badges fits whole
+    // (at 420 "Optimized Speed" lost its middle).
+    private let popoverWidth: CGFloat = 448
     private let modelListMaxHeight: CGFloat = 340
     private let modelRowEstimatedHeight: CGFloat = 76
     private let cornerRadius: CGFloat = Motion.overlayCornerRadius
@@ -114,6 +116,9 @@ struct ModelPickerOverlay: View, Equatable {
             hardwareTask = nil
         }
         .onChange(of: catalogSignature) { _, _ in
+            preparePickerRows()
+        }
+        .onChange(of: detectedHardware) { _, _ in
             preparePickerRows()
         }
         .onChange(of: presented) { _, isOn in
@@ -344,6 +349,7 @@ struct ModelPickerOverlay: View, Equatable {
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
+            servedByNativeEngine: detectedHardware?.nativeEngineServes(row.option) ?? false,
             selected: row.selected,
             applying: applyingModelID == row.id,
             removing: removingModelID == row.id,
@@ -1076,6 +1082,8 @@ struct ModelRowView: View {
     let detail: String
     let isInstalled: Bool
     var isOnDisconnectedDrive = false
+    /// The V3 badge: the Metal engine serves this model on this Mac.
+    var servedByNativeEngine = false
     let selected: Bool
     let applying: Bool
     let removing: Bool
@@ -1094,7 +1102,7 @@ struct ModelRowView: View {
         Button(action: action) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    HStack(alignment: servedByNativeEngine ? .center : .firstTextBaseline, spacing: 9) {
                         // .middle: builds of one model differ at the end of
                         // their names (6-bit, a test suffix), which a tail
                         // cut hides. Single-line, untracked text, the same
@@ -1106,6 +1114,9 @@ struct ModelRowView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(displayName)
+                        if servedByNativeEngine {
+                            V3Badge()
+                        }
                         statusBadge
                     }
                     Text(detail)

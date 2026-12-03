@@ -92,6 +92,10 @@ def lane(monkeypatch):
         }:
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    # This file is the compiled step at copy widths: every eligible window
+    # takes it, whether or not the native executor would take the call (by
+    # default the executor decides: tests/engine/test_copy_windows_engine.py).
+    monkeypatch.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1")
     # Import-frozen switches of the serve lane: off unless a test arms them.
     monkeypatch.setattr(runtime_options, "_QWEN4_OPDIET", False)
     monkeypatch.setattr(runtime_options, "_QWEN4_VERIFY_GLUE", False)
@@ -456,8 +460,13 @@ def stub_mx(lane):
     return lane
 
 
-def test_the_opt_in_is_off_by_default(lane):
-    assert graphbank.fixed_m4_copy_windows_enabled() is False
+def test_copy_windows_are_on_by_default_and_zero_is_the_rollback(lane):
+    lane.delenv("MTPLX_FIXED_M4_COPY_WINDOWS", raising=False)
+    assert graphbank.fixed_m4_copy_windows_enabled() is True
+    assert graphbank.fixed_m4_copy_windows_mode() == "engine"
+    for value in ("0", "off", "false", "no"):
+        lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", value)
+        assert graphbank.fixed_m4_copy_windows_enabled() is False
     lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1")
     assert graphbank.fixed_m4_copy_windows_enabled() is True
 
@@ -639,10 +648,7 @@ def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1"):
     lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
     lane.setenv("MTPLX_COMPILED_VERIFY", mode)
     lane.setenv("MTPLX_QSA_GATHER_MAX_ROWS", "32")  # the serve lane's width
-    if copy_windows:
-        lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1")
-    else:
-        lane.delenv("MTPLX_FIXED_M4_COPY_WINDOWS", raising=False)
+    lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1" if copy_windows else "0")
     # Every round is a copy round, so no four-row round proves the lane in
     # this request; its own proof is tests/test_fixed_m4_dispatch_guard.py.
     lane.setitem(graphbank._FIXED_M4_LANE, "proven", True)
