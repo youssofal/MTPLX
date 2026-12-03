@@ -6,13 +6,14 @@
   weight, float32, (W, S, D) as RC6 stacks them"), in one launch.
 * The final depth read and the final norm before the head, ``norm(read(closed, x, final_query),
   final_norm).astype(dtype)``: MLX's stack, norm, two matrix-vector products and a softmax, then a
-  norm and a cast. The read kernel's mode 0 is that read followed by a gained norm and the bf16 cast
-  (the visit's attention input reads take it at every layer), in one launch.
+  norm and a cast. The read kernel's mode 0 is that read followed by a gained norm and cast to the
+  stream's 16-bit type (bf16 or fp16; the visit's attention input reads take it at every layer), in
+  one launch.
 
-Class A: each form is decided per shape on the first call on this Mac, against the MLX expression
-it replaces, bit for bit (one evaluation of both, before the engine records the step); a shape that
-differs, a float16 stream (the FP16 siblings: the kernel rounds to bf16) or a CPU run keeps MLX's
-launches, counted ``fallback.frame_reads.<why>``. ``MTPLX_INKLING_FRAME_READS=0`` turns both off.
+Class A: each form is decided per shape and stream dtype on the first call on this Mac, against the
+MLX expression it replaces, bit for bit (one evaluation of both, before the engine records the step);
+a shape that differs, mixed or unsupported stream dtypes, or a CPU run keeps MLX's launches, counted
+``fallback.frame_reads.<why>``. ``MTPLX_INKLING_FRAME_READS=0`` turns both off.
 """
 
 from __future__ import annotations
@@ -43,7 +44,9 @@ def _usable(blocks):
         return "off"
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return "device"
-    if any(b.dtype != mx.bfloat16 for b in blocks):
+    if not blocks:
+        return "shape"
+    if blocks[0].dtype not in (mx.bfloat16, mx.float16) or any(b.dtype != blocks[0].dtype for b in blocks):
         return "stream_dtype"
     if len(blocks) > 5 or blocks[0].shape[-1] % 128 or blocks[0].shape[-1] > 4096:
         return "shape"
@@ -87,7 +90,7 @@ def pass_stack(prior, eps, stand_in):
 
     rows, width = prior[-1].shape[1], prior[-1].shape[-1]
     queries = stand_in.reshape(-1)[:width].reshape(1, width)
-    return _decide(("stack", rows, len(prior), width),
+    return _decide(("stack", rows, len(prior), width, str(prior[0].dtype)),
                    lambda: depth_keys(prior[-1], list(prior[:-1]), queries, eps), stock)
 
 
@@ -95,6 +98,8 @@ def final_hidden(model, panel, closed, x, stock):
     """The final read and norm before the head, ``(1, W, D)`` in ``x``'s dtype: the read kernel's
     mode 0 where proven, else ``stock()`` (the reference's two lines)."""
     why = _usable([*closed, x]) if model.config.get("attn_res_normalize_values", True) else "values"
+    if why is None and model.final_norm.dtype not in (x.dtype, mx.float32):
+        why = "stream_dtype"
     if why is not None:
         if why != "off":
             count(f"fallback.frame_reads.final_{why}")
@@ -108,7 +113,7 @@ def final_hidden(model, panel, closed, x, stock):
                       model.eps, mode=0, gains=[model.final_norm])
         return out.reshape(1, rows, width)
 
-    return _decide(("final", rows, len(closed), width, str(model.final_norm.dtype)), kernel, stock)
+    return _decide(("final", rows, len(closed), width, str(x.dtype), str(model.final_norm.dtype)), kernel, stock)
 
 
 __all__ = ["enabled", "final_hidden", "pass_stack"]

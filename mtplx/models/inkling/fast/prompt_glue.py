@@ -41,6 +41,7 @@ PROMPT_MIN_ROWS = 33
 CONV_HEADS_ENV = "MTPLX_INKLING_PROMPT_CONV_HEADS"
 SHORT_CONV_ENV = "MTPLX_INKLING_PROMPT_SHORT_CONV"
 INPUT_NORM_ENV = "MTPLX_INKLING_PROMPT_INPUT_NORM"
+FP16_ENV = "MTPLX_INKLING_PROMPT_GLUE_FP16"
 
 _CONV_HEADS_RB = 8
 _CONV_HEADS_NSG = 4
@@ -85,6 +86,24 @@ def short_conv_enabled() -> bool:
 def input_norm_fast_enabled() -> bool:
     """Whether the dedicated ``<= 256``-thread coalesced ``input_norm`` kernel is enabled (default ON)."""
     return os.environ.get(INPUT_NORM_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def fp16_enabled() -> bool:
+    """Whether FP16 streams (M1-M4 FP16 packs) are served by prompt_glue kernels (default ON).
+
+    BF16 streams (e.g. M5 packs) are always served independently of this switch.
+    ``MTPLX_INKLING_PROMPT_GLUE_FP16=0`` disables FP16 prompt_glue without affecting BF16.
+    """
+    return os.environ.get(FP16_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _stream_dtype_ok(dtype) -> bool:
+    """Return True when ``dtype`` is an admitted 16-bit prompt_glue stream dtype."""
+    if dtype == mx.bfloat16:
+        return True
+    if dtype == mx.float16:
+        return fp16_enabled()
+    return False
 
 
 def min_rows():
@@ -536,9 +555,11 @@ def _unserved(partial, closed, gain, where):
     width = partial.shape[-1]
     if width % 128 or width > 4096:
         return "width"
-    if gain.dtype not in _STREAM_TYPES or partial.dtype not in (gain.dtype, mx.float32):
+    if not _stream_dtype_ok(gain.dtype) or partial.dtype not in (gain.dtype, mx.float32):
         return "stream_dtype"
     if any(c.dtype != gain.dtype for c in closed):
+        return "stream_dtype"
+    if not closed and partial.dtype == mx.float32 and not input_norm_fast_enabled():
         return "stream_dtype"
     return None
 
@@ -924,10 +945,12 @@ def conv_heads(layer, q_lin, r_lin, k_lin, v_lin, k_input, v_input, conv, offset
         _count("conv_heads.mlx.offset")
         return None
     if (
-        q_lin.dtype not in _STREAM_TYPES
+        not _stream_dtype_ok(q_lin.dtype)
         or r_lin.dtype != q_lin.dtype
         or k_lin.dtype != q_lin.dtype
         or v_lin.dtype != q_lin.dtype
+        or layer.q_scale.dtype != q_lin.dtype
+        or layer.r_scale.dtype != q_lin.dtype
     ):
         _count("conv_heads.mlx.stream_dtype")
         return None
@@ -1449,10 +1472,12 @@ def heads(layer, q_lin, r_lin, k_conv, v_conv, offset):
     elif not (mx.default_device() == mx.gpu and mx.metal.is_available()):
         reason = "cpu"
     elif (
-        q_lin.dtype not in _STREAM_TYPES
+        not _stream_dtype_ok(q_lin.dtype)
         or k_conv.dtype != q_lin.dtype
         or v_conv.dtype != q_lin.dtype
         or r_lin.dtype != q_lin.dtype
+        or layer.q_scale.dtype != q_lin.dtype
+        or layer.r_scale.dtype != q_lin.dtype
     ):
         reason = "stream_dtype"
     elif head_dim != 128 or q_lin.shape[-1] != q_heads * head_dim or r_lin.shape[-1] != q_heads * rel_dim:
@@ -1538,7 +1563,7 @@ def output_gate(h, gate_lin):
         reason = "disabled"
     elif not (mx.default_device() == mx.gpu and mx.metal.is_available()):
         reason = "cpu"
-    elif h.dtype not in (mx.bfloat16, mx.float16) or gate_lin.dtype != h.dtype:
+    elif not _stream_dtype_ok(h.dtype) or gate_lin.dtype != h.dtype:
         reason = "stream_dtype"
     elif gate_lin.shape[1] != h.shape[2] or gate_lin.shape[2] != h.shape[1] * h.shape[3]:
         reason = "geometry"
@@ -1947,6 +1972,11 @@ mtplx_inkling_prompt_output_gate_impl<bfloat16_t, 24, 128>(
     const device bfloat16_t*, const constant int64_t*,
     const device bfloat16_t*, const constant int*, const constant int64_t*,
     device bfloat16_t*, uint3);
+template [[host_name("output_gate_fp16")]] kernel void
+mtplx_inkling_prompt_output_gate_impl<half, 24, 128>(
+    const device half*, const constant int64_t*,
+    const device half*, const constant int*, const constant int64_t*,
+    device half*, uint3);
 """,
     ))
 

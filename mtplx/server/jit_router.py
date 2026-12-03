@@ -57,6 +57,12 @@ CHILD_READY_TIMEOUT_S = 900.0
 CHILD_STOP_GRACE_S = 6.0
 _CHILD_SIGKILL_WAIT_S = 2.0
 _CATALOG_TTL_S = 10.0
+# Idle unload stays opt-in / OFF by default so users never hit unexpected cold
+# reloads after a short pause; explicit ``--jit-idle-unload SECONDS`` or
+# ``MTPLX_JIT_IDLE_UNLOAD`` enables it (300 s preset when toggled on).
+DEFAULT_IDLE_UNLOAD_S = 0.0
+OPT_IN_IDLE_UNLOAD_S = 300.0
+IDLE_UNLOAD_ENV = "MTPLX_JIT_IDLE_UNLOAD"
 _HOP_BY_HOP = frozenset(
     {
         "connection",
@@ -464,16 +470,58 @@ def child_serve_argv(
     ]
 
 
+def resolve_idle_unload_seconds(
+    args: Any, env: Mapping[str, str] | None = None
+) -> float:
+    """Resolve effective JIT idle-unload timeout (default OFF / 0.0 s).
+
+    Explicit ``--jit-idle-unload SECONDS`` takes precedence; otherwise
+    ``MTPLX_JIT_IDLE_UNLOAD`` opts in (``1``/``on``/``true``/``yes`` selects
+    the 300 s preset, or pass a positive number of seconds).
+    """
+
+    raw_cli = getattr(args, "jit_idle_unload", None)
+    if raw_cli is not None:
+        cli_val = float(raw_cli)
+        if cli_val > 0.0:
+            return cli_val
+    cli_flags = getattr(args, "_cli_flags", None)
+    if cli_flags is not None and "jit_idle_unload" in cli_flags:
+        return DEFAULT_IDLE_UNLOAD_S
+    source_env = os.environ if env is None else env
+    raw_env = str(source_env.get(IDLE_UNLOAD_ENV, "") or "").strip().lower()
+    if not raw_env or raw_env in {"0", "off", "false", "no"}:
+        return DEFAULT_IDLE_UNLOAD_S
+    if raw_env in {"1", "on", "true", "yes", "default"}:
+        return OPT_IN_IDLE_UNLOAD_S
+    try:
+        parsed = float(raw_env)
+    except ValueError:
+        return DEFAULT_IDLE_UNLOAD_S
+    return parsed if parsed > 0.0 else DEFAULT_IDLE_UNLOAD_S
+
+
+def _same_model_ref(a: JitModel | None, b: JitModel | None) -> bool:
+    """Compare models by ``ref`` so metadata rescans (e.g. disk size) do not trigger reloads."""
+
+    return a is not None and b is not None and a.ref == b.ref
+
+
 def child_serve_env(
     base_env: Mapping[str, str] | None = None,
     *,
     raw_argv: Iterable[str] | None = None,
+    parent_pid: int | None = None,
 ) -> dict[str, str]:
     """Environment for the internal loopback child, with auth env vars scrubbed.
 
     When ``--memory-limit`` is explicitly set without ``--memory-budget``,
     strip ``MTPLX_MEMORY_BUDGET`` so the child's memory planner enforces the
     exact same usable budget as the router's fit check.
+
+    Also points both parent-PID watchdogs (``MTPLX_APP_PARENT_PID`` and
+    ``MTPLX_AIME_PARENT_PID``) at the router process so a child running in its
+    own session exits promptly if the router crashes or receives SIGKILL.
     """
 
     env = dict(os.environ if base_env is None else base_env)
@@ -488,6 +536,9 @@ def child_serve_env(
             and not (cli_budget is not None and str(cli_budget).strip())
         ):
             env.pop("MTPLX_MEMORY_BUDGET", None)
+    router_pid = str(os.getpid() if parent_pid is None else int(parent_pid))
+    env["MTPLX_APP_PARENT_PID"] = router_pid
+    env["MTPLX_AIME_PARENT_PID"] = router_pid
     return env
 
 
@@ -698,7 +749,7 @@ class ModelSupervisor:
                 raise JitError(503, "server_shutting_down", "router is shutting down")
             if (
                 self._alive()
-                and self._current == model
+                and _same_model_ref(self._current, model)
                 and self._swapping_to is None
             ):
                 self._leases += 1
@@ -734,7 +785,7 @@ class ModelSupervisor:
                     if (
                         not reserved
                         and self._alive()
-                        and self._current == model
+                        and _same_model_ref(self._current, model)
                         and self._swapping_to is None
                     ):
                         self._leases += 1
@@ -1476,15 +1527,16 @@ def make_handler(
             now = int(time.time())
             data = []
             for model in supervisor.models(refresh=True):
+                is_loaded = _same_model_ref(loaded, model)
                 entry: dict[str, Any] = {
                     "id": model.model_id,
                     "object": "model",
                     "created": now,
                     "owned_by": "mtplx",
                     "capability": "chat",
-                    "loaded": loaded == model,
+                    "loaded": is_loaded,
                 }
-                if loaded == model:
+                if is_loaded:
                     for field in (
                         "supports_vision",
                         "modalities",
@@ -1860,7 +1912,7 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
             cache_dir=cache_dir, search_dirs=search_dirs, allow=allow or None
         ),
         default_ref=default_ref,
-        idle_unload_s=float(getattr(args, "jit_idle_unload", 0) or 0),
+        idle_unload_s=resolve_idle_unload_seconds(args),
         cache_dir=cache_dir,
         search_dirs=search_dirs,
     )
@@ -1910,11 +1962,16 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
 
     prev_sigterm: Any = None
     prev_sigint: Any = None
+    prev_sighup: Any = None
     signals_installed = False
     try:
         if threading.current_thread() is threading.main_thread():
             prev_sigterm = signal.signal(signal.SIGTERM, stop)
             prev_sigint = signal.signal(signal.SIGINT, stop)
+            # Closing the terminal sends SIGHUP; unhandled it terminates the
+            # router without running supervisor.shutdown() to stop the child.
+            if hasattr(signal, "SIGHUP"):
+                prev_sighup = signal.signal(signal.SIGHUP, stop)
             signals_installed = True
         installed = supervisor.models(refresh=True)
         print(
@@ -1940,6 +1997,8 @@ def run_jit_router(args: Any, raw_argv: list[str]) -> int:
         if signals_installed:
             signal.signal(signal.SIGTERM, prev_sigterm)
             signal.signal(signal.SIGINT, prev_sigint)
+            if hasattr(signal, "SIGHUP") and prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
         server.server_close()
         supervisor.shutdown()
     return 0
