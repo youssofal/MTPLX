@@ -61,6 +61,140 @@ def _policy_uses_committed_history(policy: str | None) -> bool:
     return normalized in {"committed", "last_window"}
 
 
+# Session-bank snapshot schema version (v3 / Contract C5 / Fable P2-3):
+# v2 = legacy v2.13 snapshots (implicit token-major KV, no compute-mode stamp)
+# v3 = explicit BANK_SCHEMA_VERSION + execution_profile_digest capturing KV
+#      layout (dim_major_v vs token_major vs tiered S-Mode) and immutable
+#      compute mode (lossless / smode_std / smode_extreme). Mismatches trigger
+#      a counted clean re-read rather than silently restoring corrupt state.
+LEGACY_BANK_SCHEMA_VERSION: int = 2
+BANK_SCHEMA_VERSION: int = 3
+
+_FINGERPRINT_KEY_SCHEMA = "bsv"
+_FINGERPRINT_KEY_PROFILE = "epd"
+_FINGERPRINT_KEY_KV_LAYOUT = "kv_layout"
+_FINGERPRINT_KEY_COMPUTE_MODE = "compute_mode"
+
+
+@dataclass(frozen=True)
+class BankSnapshotHeader:
+    """Versioned snapshot header & match identity for RAM and SSD bank entries."""
+
+    bank_schema_version: int = BANK_SCHEMA_VERSION
+    execution_profile_digest: str | None = None
+    kv_layout: str | None = None
+    compute_mode: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bank_schema_version": int(self.bank_schema_version),
+            "execution_profile_digest": self.execution_profile_digest,
+            "kv_layout": self.kv_layout,
+            "compute_mode": self.compute_mode,
+        }
+
+
+def compute_execution_profile_digest(
+    *,
+    model_path: str = "",
+    kv_layout: str = "token_major",
+    compute_mode: str = "lossless",
+    bank_schema_version: int = BANK_SCHEMA_VERSION,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Deterministic SHA-256 digest capturing KV layout, compute mode, and schema."""
+    import json
+
+    payload: dict[str, Any] = {
+        "bank_schema_version": int(bank_schema_version),
+        "model_path": str(model_path),
+        "kv_layout": str(kv_layout or "token_major").strip().lower(),
+        "compute_mode": str(compute_mode or "lossless").strip().lower(),
+    }
+    if extra:
+        payload["extra"] = {str(k): extra[k] for k in sorted(extra)}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def parse_bank_header_from_fingerprint(
+    fingerprint: str | None,
+    *,
+    default_schema_version: int = LEGACY_BANK_SCHEMA_VERSION,
+) -> BankSnapshotHeader:
+    """Extract versioned bank header tokens embedded in a policy_fingerprint string."""
+    parts: dict[str, str] = {}
+    for segment in str(fingerprint or "").split(";"):
+        key, sep, value = segment.partition("=")
+        if sep and key:
+            parts[key.strip()] = value.strip()
+    raw_ver = parts.get(_FINGERPRINT_KEY_SCHEMA)
+    if raw_ver is not None:
+        try:
+            schema_ver = int(raw_ver)
+        except (TypeError, ValueError):
+            schema_ver = default_schema_version
+    else:
+        schema_ver = default_schema_version
+    return BankSnapshotHeader(
+        bank_schema_version=schema_ver,
+        execution_profile_digest=parts.get(_FINGERPRINT_KEY_PROFILE) or None,
+        kv_layout=parts.get(_FINGERPRINT_KEY_KV_LAYOUT) or None,
+        compute_mode=parts.get(_FINGERPRINT_KEY_COMPUTE_MODE) or None,
+    )
+
+
+def build_bank_policy_fingerprint(
+    base_fingerprint: str | None = None,
+    *,
+    bank_schema_version: int | None = None,
+    execution_profile_digest: str | None = None,
+    kv_layout: str | None = None,
+    compute_mode: str | None = None,
+) -> str | None:
+    """Compose ``policy_fingerprint`` carrying v3 schema & profile digest keys.
+
+    Returns ``base_fingerprint`` unchanged when no v3 identity fields are given
+    so legacy callers keep byte-identical fingerprint strings.
+    """
+    if (
+        bank_schema_version is None
+        and execution_profile_digest is None
+        and kv_layout is None
+        and compute_mode is None
+    ):
+        return base_fingerprint
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    v3_keys = {
+        _FINGERPRINT_KEY_SCHEMA,
+        _FINGERPRINT_KEY_PROFILE,
+        _FINGERPRINT_KEY_KV_LAYOUT,
+        _FINGERPRINT_KEY_COMPUTE_MODE,
+    }
+    if base_fingerprint:
+        for segment in str(base_fingerprint).split(";"):
+            if not segment:
+                continue
+            key, sep, value = segment.partition("=")
+            if sep and key.strip() in v3_keys:
+                continue
+            if sep:
+                ordered.append((key.strip(), value.strip()))
+                seen.add(key.strip())
+            else:
+                ordered.append((segment, ""))
+    if bank_schema_version is not None:
+        ordered.append((_FINGERPRINT_KEY_SCHEMA, str(int(bank_schema_version))))
+    if compute_mode is not None:
+        ordered.append((_FINGERPRINT_KEY_COMPUTE_MODE, str(compute_mode).strip().lower()))
+    if kv_layout is not None:
+        ordered.append((_FINGERPRINT_KEY_KV_LAYOUT, str(kv_layout).strip().lower()))
+    if execution_profile_digest is not None:
+        ordered.append((_FINGERPRINT_KEY_PROFILE, str(execution_profile_digest).strip()))
+    return ";".join(f"{k}={v}" if v != "" else k for k, v in ordered)
+
+
 def _restore_identity_compatible(
     entry: "SessionBankEntry",
     *,
@@ -71,6 +205,10 @@ def _restore_identity_compatible(
     mtp_history_policy: str | None,
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
+    bank_schema_version: int | None = None,
+    execution_profile_digest: str | None = None,
+    kv_layout: str | None = None,
+    compute_mode: str | None = None,
 ) -> bool:
     """Mirror restore()'s identity gates (None parameter = wildcard)."""
     if model_path is not None and entry.model_path != str(model_path):
@@ -89,6 +227,21 @@ def _restore_identity_compatible(
         draft_head_identity is not None
         and entry.draft_head_identity != draft_head_identity
     ):
+        return False
+    if (
+        bank_schema_version is not None
+        and int(getattr(entry, "bank_schema_version", LEGACY_BANK_SCHEMA_VERSION))
+        != int(bank_schema_version)
+    ):
+        return False
+    if (
+        execution_profile_digest is not None
+        and getattr(entry, "execution_profile_digest", None) != execution_profile_digest
+    ):
+        return False
+    if kv_layout is not None and getattr(entry, "kv_layout", None) != kv_layout:
+        return False
+    if compute_mode is not None and getattr(entry, "compute_mode", None) != compute_mode:
         return False
     if (
         policy_fingerprint is not None
@@ -328,6 +481,8 @@ class CacheMissReason(str, Enum):
     MODEL_MISMATCH = "model_mismatch"
     TEMPLATE_MISMATCH = "template_mismatch"
     POLICY_MISMATCH = "policy_mismatch"
+    SCHEMA_VERSION_MISMATCH = "schema_version_mismatch"
+    PROFILE_DIGEST_MISMATCH = "profile_digest_mismatch"
     EVICTED = "evicted"
     BACKGROUND_BYPASS = "background_bypass"
     SESSION_BUSY = "session_busy"
@@ -1181,6 +1336,14 @@ class SessionBankEntry:
     mtp_history_policy: str | None = None
     draft_head_identity: str | None = None
     policy_fingerprint: str | None = None
+    # V3 snapshot header (Contract C5 / Fable P2-3 / Astra B8):
+    # Explicit bank schema version and execution profile digest (capturing KV
+    # layout and immutable compute mode) prevent v2.13 or cross-mode state
+    # corruption on restore.
+    bank_schema_version: int = BANK_SCHEMA_VERSION
+    execution_profile_digest: str | None = None
+    kv_layout: str | None = None
+    compute_mode: str | None = None
     mtp_history_snapshot: Any | None = None
     snapshot_epoch: int = 0
     mtp_snapshot_epoch: int | None = None
@@ -1226,6 +1389,15 @@ class SessionBankEntry:
     @property
     def prefix_len(self) -> int:
         return len(self.token_ids)
+
+    @property
+    def snapshot_header(self) -> BankSnapshotHeader:
+        return BankSnapshotHeader(
+            bank_schema_version=int(self.bank_schema_version),
+            execution_profile_digest=self.execution_profile_digest,
+            kv_layout=self.kv_layout,
+            compute_mode=self.compute_mode,
+        )
 
     @property
     def held_nbytes(self) -> int:
@@ -1494,6 +1666,11 @@ class SessionBank:
         cold_tier: Any | None = None,
         checkpoint_budget_bytes: int | None = None,
         runtime: Any | None = None,
+        bank_schema_version: int = BANK_SCHEMA_VERSION,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_schema_version: bool = False,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
@@ -1608,6 +1785,105 @@ class SessionBank:
         self.shed_gdn_boundaries_to_fit: bool = _shed_boundaries_enabled()
         self.boundary_shed_puts: int = 0
         self.boundary_shed_records: int = 0
+        # V3 immutable bank schema & execution-profile identity (Contract C5 / P2-3 / B8).
+        self.bank_schema_version: int = int(bank_schema_version)
+        self.execution_profile_digest: str | None = (
+            str(execution_profile_digest) if execution_profile_digest is not None else None
+        )
+        self.kv_layout: str | None = (
+            str(kv_layout).strip().lower() if kv_layout is not None else None
+        )
+        self.compute_mode: str | None = (
+            str(compute_mode).strip().lower() if compute_mode is not None else None
+        )
+        self.strict_schema_version: bool = bool(
+            strict_schema_version
+            or self.execution_profile_digest is not None
+            or self.kv_layout is not None
+            or self.compute_mode is not None
+        )
+        # Counted clean re-read telemetry on schema version or profile digest mismatch.
+        self.schema_mismatch_rereads: int = 0
+        self.profile_digest_mismatch_rereads: int = 0
+
+    def _resolve_v3_identity(
+        self,
+        *,
+        policy_fingerprint: str | None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        for_write: bool = False,
+    ) -> tuple[int, str | None, str | None, str | None, str | None, bool]:
+        """Resolve effective (schema_ver, digest, kv_layout, compute_mode, policy_fp, strict)."""
+        eff_digest = (
+            str(execution_profile_digest)
+            if execution_profile_digest is not None
+            else self.execution_profile_digest
+        )
+        eff_layout = (
+            str(kv_layout).strip().lower() if kv_layout is not None else self.kv_layout
+        )
+        eff_mode = (
+            str(compute_mode).strip().lower() if compute_mode is not None else self.compute_mode
+        )
+        explicit_v3 = (
+            bank_schema_version is not None
+            or eff_digest is not None
+            or eff_layout is not None
+            or eff_mode is not None
+            or self.strict_schema_version
+        )
+        eff_schema = (
+            int(bank_schema_version)
+            if bank_schema_version is not None
+            else int(self.bank_schema_version)
+        )
+        if explicit_v3 and (for_write or eff_digest is not None or eff_layout is not None or eff_mode is not None or self.strict_schema_version or bank_schema_version is not None):
+            eff_fp = build_bank_policy_fingerprint(
+                policy_fingerprint,
+                bank_schema_version=eff_schema,
+                execution_profile_digest=eff_digest,
+                kv_layout=eff_layout,
+                compute_mode=eff_mode,
+            )
+        else:
+            eff_fp = policy_fingerprint
+        return eff_schema, eff_digest, eff_layout, eff_mode, eff_fp, explicit_v3
+
+    def _check_entry_v3_header(
+        self,
+        entry: SessionBankEntry,
+        *,
+        expected_schema_version: int,
+        execution_profile_digest: str | None,
+        kv_layout: str | None,
+        compute_mode: str | None,
+        count_mismatch: bool = True,
+    ) -> str | None:
+        """Validate entry schema version & profile digest; return miss reason or None."""
+        entry_schema = int(getattr(entry, "bank_schema_version", LEGACY_BANK_SCHEMA_VERSION))
+        if entry_schema != int(expected_schema_version):
+            if count_mismatch:
+                self.schema_mismatch_rereads += 1
+            return CacheMissReason.SCHEMA_VERSION_MISMATCH.value
+        if (
+            execution_profile_digest is not None
+            and getattr(entry, "execution_profile_digest", None) != execution_profile_digest
+        ):
+            if count_mismatch:
+                self.profile_digest_mismatch_rereads += 1
+            return CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+        if kv_layout is not None and getattr(entry, "kv_layout", None) != kv_layout:
+            if count_mismatch:
+                self.profile_digest_mismatch_rereads += 1
+            return CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+        if compute_mode is not None and getattr(entry, "compute_mode", None) != compute_mode:
+            if count_mismatch:
+                self.profile_digest_mismatch_rereads += 1
+            return CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+        return None
 
     # Capability marker for generation: near_prefix_candidates accepts
     # min_restore_tokens so resident-duplicate eligibility mirrors the
@@ -1861,6 +2137,10 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
         mtp_history_snapshot: Any | None = None,
         mtp_history_cache_ref: list[Any] | None = None,
         snapshot_epoch: int = 0,
@@ -1874,6 +2154,22 @@ class SessionBank:
         resumed_at: int | None = None,
         boundary_logits: tuple[int, Any] | None = None,
     ) -> SessionBankEntry | None:
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            _strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=True,
+        )
+        policy_fingerprint = eff_policy_fp
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
@@ -1929,11 +2225,23 @@ class SessionBank:
             # Boundaries describe the token prefix, so an identical key keeps
             # them valid.
             prior = self._entries.get(tokens)
-            if prior is not None and prior.gdn_boundaries:
-                normalized_boundaries = list(prior.gdn_boundaries)
-            inherited_loader = (
-                getattr(prior, "gdn_boundary_loader", None) if prior is not None else None
-            )
+            if prior is not None and _restore_identity_compatible(
+                prior,
+                model_path=str(runtime.model_path),
+                mtp_enabled=bool(runtime.mtp_enabled),
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                bank_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
+            ):
+                if prior.gdn_boundaries:
+                    normalized_boundaries = list(prior.gdn_boundaries)
+                inherited_loader = getattr(prior, "gdn_boundary_loader", None)
             if not normalized_boundaries and inherited_loader is None:
                 # Prefix-entry inheritance (#121, 2026-07-16): boundary
                 # records describe token PREFIXES, so any stored entry that
@@ -1943,7 +2251,20 @@ class SessionBank:
                 # otherwise store boundary-less entries and push the next
                 # divergent agent turn onto the fail-closed cold path.
                 prefix_donor = self.longest_prefix(tokens)
-                if prefix_donor is not None:
+                if prefix_donor is not None and _restore_identity_compatible(
+                    prefix_donor,
+                    model_path=str(runtime.model_path),
+                    mtp_enabled=bool(runtime.mtp_enabled),
+                    hidden_variant=hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    bank_schema_version=eff_schema_ver,
+                    execution_profile_digest=eff_profile_digest,
+                    kv_layout=eff_kv_layout,
+                    compute_mode=eff_compute_mode,
+                ):
                     # A loader-backed donor (exact SSD restore after a
                     # restart) counts too: its records live on disk behind
                     # the loader, and sharing the loader callable is safe —
@@ -1977,6 +2298,10 @@ class SessionBank:
                     mtp_history_policy=mtp_history_policy,
                     draft_head_identity=draft_head_identity,
                     policy_fingerprint=policy_fingerprint,
+                    bank_schema_version=eff_schema_ver,
+                    execution_profile_digest=eff_profile_digest,
+                    kv_layout=eff_kv_layout,
+                    compute_mode=eff_compute_mode,
                 )
             ):
                 supplied = {position for position, _state, _hidden in normalized_boundaries}
@@ -1997,14 +2322,29 @@ class SessionBank:
             # same client resumes. A set already within it is kept whole.
             from .vision.splice import image_key_runs
 
+            img_spans = tuple(image_key_runs(tokens))
+            prompt_end_pos = len(tokens) - 1
+            tail_backoff = default_tail_backoff()
+            if img_spans:
+                # P2-2 hardening: when the newest image ends within tail_backoff
+                # of prompt_end (e.g., screenshot + brief caption), the default
+                # limit (prompt_end - tail_backoff) falls inside the image span,
+                # pushing the post-image checkpoint behind pre_image/turn/system
+                # slots where tight checkpoint budgets could evict it. Clamping
+                # the tail backoff past the last image protects BOTH pre-image
+                # and post-image anchors within the existing byte budget.
+                last_img_end = int(img_spans[-1][1])
+                if prompt_end_pos - tail_backoff < last_img_end <= len(tokens):
+                    prompt_end_pos = len(tokens)
+                    tail_backoff = 0
             normalized_boundaries = retain_checkpoints(
                 normalized_boundaries,
                 AnchorPlan(
                     budget_bytes=self.checkpoint_budget_bytes,
-                    prompt_end=len(tokens) - 1,
-                    tail_backoff=default_tail_backoff(),
+                    prompt_end=prompt_end_pos,
+                    tail_backoff=tail_backoff,
                     restore_point=resumed_at or None,
-                    image_spans=tuple(image_key_runs(tokens)),
+                    image_spans=img_spans,
                     system_end=system_segment_end(tokens),
                     turn_start=user_turn_start(tokens),
                 ),
@@ -2197,6 +2537,10 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                bank_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
                 mtp_history_snapshot=kept_mtp_history,
                 snapshot_epoch=int(snapshot_epoch),
                 mtp_snapshot_epoch=(
@@ -2422,6 +2766,10 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            bank_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
             mtp_history_snapshot=_clone_tree(mtp_history_snapshot),
             snapshot_epoch=int(snapshot_epoch),
             mtp_snapshot_epoch=(
@@ -2468,11 +2816,31 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
         mtp_history_snapshot: Any | None = None,
         snapshot_epoch: int = 0,
         mtp_snapshot_epoch: int | None = None,
         nbytes_override: int | None = None,
     ) -> SessionBankEntry | None:
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            _strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=True,
+        )
+        policy_fingerprint = eff_policy_fp
         tokens = as_token_tuple(token_ids)
         if not tokens:
             raise ValueError("cannot store an empty prefix")
@@ -2524,6 +2892,10 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            bank_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
             mtp_history_snapshot=_clone_tree(mtp_history_snapshot),
             snapshot_epoch=int(snapshot_epoch),
             mtp_snapshot_epoch=(
@@ -2733,6 +3105,10 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
         min_restore_tokens: int = 0,
         runtime: Any | None = None,
     ) -> list[tuple[SessionBankEntry, int]]:
@@ -2743,6 +3119,22 @@ class SessionBank:
         if a new prompt shares a large stable token prefix, restore to the last
         full block and prefill only the changed suffix.
         """
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        policy_fingerprint = eff_policy_fp
         tokens = as_token_tuple(token_ids)
         gap_limit = max(0, int(max_token_gap))
         min_match = max(1, int(min_matched_tokens))
@@ -2875,6 +3267,10 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                bank_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
             ):
                 return False, _effective, _has_mtp, False
             if committed_required and not _has_mtp:
@@ -3064,6 +3460,11 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            bank_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
+            strict_v3=strict_v3,
         )
         if cold_match is not None:
             cold_entry, cold_matched = cold_match
@@ -3140,6 +3541,11 @@ class SessionBank:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        bank_schema_version: int = BANK_SCHEMA_VERSION,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
         resident_duplicates: dict[str, dict[str, Any]] | None = None,
         min_useful_matched_tokens: int = 0,
         min_restore_point: int = 0,
@@ -3195,6 +3601,41 @@ class SessionBank:
         if record is None or matched <= 0:
             return None
         metadata = dict(getattr(record, "metadata", {}) or {})
+        parsed_header = parse_bank_header_from_fingerprint(
+            metadata.get("policy_fingerprint"),
+            default_schema_version=(
+                int(metadata["bank_schema_version"])
+                if metadata.get("bank_schema_version") is not None
+                else (LEGACY_BANK_SCHEMA_VERSION if strict_v3 else BANK_SCHEMA_VERSION)
+            ),
+        )
+        record_schema = int(
+            metadata.get("bank_schema_version")
+            if metadata.get("bank_schema_version") is not None
+            else parsed_header.bank_schema_version
+        )
+        record_digest = (
+            metadata.get("execution_profile_digest")
+            or parsed_header.execution_profile_digest
+        )
+        record_kv_layout = metadata.get("kv_layout") or parsed_header.kv_layout
+        record_compute_mode = metadata.get("compute_mode") or parsed_header.compute_mode
+        if record_schema != int(bank_schema_version):
+            self.schema_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.SCHEMA_VERSION_MISMATCH.value
+            return None
+        if execution_profile_digest is not None and record_digest != execution_profile_digest:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
+        if kv_layout is not None and record_kv_layout != kv_layout:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
+        if compute_mode is not None and record_compute_mode != compute_mode:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
         record_boundaries = list(getattr(record, "gdn_boundaries", None) or [])
         record_nbytes = int(getattr(record, "nbytes", 0) or 0)
         if record_nbytes <= 0:
@@ -3229,6 +3670,10 @@ class SessionBank:
             mtp_history_policy=metadata.get("mtp_history_policy"),
             draft_head_identity=metadata.get("draft_head_identity"),
             policy_fingerprint=metadata.get("policy_fingerprint"),
+            bank_schema_version=record_schema,
+            execution_profile_digest=record_digest,
+            kv_layout=record_kv_layout,
+            compute_mode=record_compute_mode,
             mtp_history_snapshot=_clone_tree(record.mtp_history_snapshot),
             cache_snapshot_prefix_len=(
                 int(record.cache_snapshot_prefix_len)
@@ -3368,9 +3813,29 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
     ) -> SessionBankRestore | None:
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        policy_fingerprint = eff_policy_fp
         mode = str(mode).replace("-", "_")
         if mode == "reference_lease":
             mode = "reference"
@@ -3410,6 +3875,11 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                bank_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
+                strict_v3=strict_v3,
                 ram_refusal=ram_refusal,
                 cache_factory=cache_factory,
                 mtp_cache_factory=mtp_cache_factory,
@@ -3442,6 +3912,17 @@ class SessionBank:
             return cold_fallback()
         if draft_head_identity is not None and entry.draft_head_identity != draft_head_identity:
             self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
+            return cold_fallback()
+        header_miss = self._check_entry_v3_header(
+            entry,
+            expected_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
+            count_mismatch=True,
+        )
+        if header_miss is not None:
+            self.last_miss_reason = header_miss
             return cold_fallback()
         if policy_fingerprint is not None and entry.policy_fingerprint != policy_fingerprint:
             self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
@@ -4051,6 +4532,12 @@ class SessionBank:
             "checkpoint_budget_bytes": self.checkpoint_budget_bytes,
             "boundary_shed_puts": int(self.boundary_shed_puts),
             "boundary_shed_records": int(self.boundary_shed_records),
+            "bank_schema_version": int(self.bank_schema_version),
+            "execution_profile_digest": self.execution_profile_digest,
+            "kv_layout": self.kv_layout,
+            "compute_mode": self.compute_mode,
+            "schema_mismatch_rereads": int(self.schema_mismatch_rereads),
+            "profile_digest_mismatch_rereads": int(self.profile_digest_mismatch_rereads),
             "per_session_max_bytes": self.per_session_max_bytes,
             "idle_ttl_s": self.idle_ttl_s,
             "entries": len(entries),
@@ -4095,6 +4582,10 @@ class SessionBank:
                     "mtp_history_policy": entry.mtp_history_policy,
                     "draft_head_identity": entry.draft_head_identity,
                     "policy_fingerprint": entry.policy_fingerprint,
+                    "bank_schema_version": int(entry.bank_schema_version),
+                    "execution_profile_digest": entry.execution_profile_digest,
+                    "kv_layout": entry.kv_layout,
+                    "compute_mode": entry.compute_mode,
                     "hits": int(entry.hits),
                     "cumulative_hits": int(entry.hits),
                     "nbytes": int(
@@ -4591,6 +5082,11 @@ class SessionBank:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        bank_schema_version: int = BANK_SCHEMA_VERSION,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        strict_v3: bool = False,
         ram_refusal: dict[str, Any] | None = None,
         cache_factory: Callable[[], list[Any]] | None = None,
         mtp_cache_factory: Callable[[], list[Any]] | None = None,
@@ -4667,6 +5163,41 @@ class SessionBank:
             self.last_miss_reason = "ssd_missing_mtp_history"
             return None
         metadata = dict(getattr(record, "metadata", {}) or {})
+        parsed_header = parse_bank_header_from_fingerprint(
+            metadata.get("policy_fingerprint"),
+            default_schema_version=(
+                int(metadata["bank_schema_version"])
+                if metadata.get("bank_schema_version") is not None
+                else (LEGACY_BANK_SCHEMA_VERSION if strict_v3 else BANK_SCHEMA_VERSION)
+            ),
+        )
+        record_schema = int(
+            metadata.get("bank_schema_version")
+            if metadata.get("bank_schema_version") is not None
+            else parsed_header.bank_schema_version
+        )
+        record_digest = (
+            metadata.get("execution_profile_digest")
+            or parsed_header.execution_profile_digest
+        )
+        record_kv_layout = metadata.get("kv_layout") or parsed_header.kv_layout
+        record_compute_mode = metadata.get("compute_mode") or parsed_header.compute_mode
+        if record_schema != int(bank_schema_version):
+            self.schema_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.SCHEMA_VERSION_MISMATCH.value
+            return None
+        if execution_profile_digest is not None and record_digest != execution_profile_digest:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
+        if kv_layout is not None and record_kv_layout != kv_layout:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
+        if compute_mode is not None and record_compute_mode != compute_mode:
+            self.profile_digest_mismatch_rereads += 1
+            self.last_miss_reason = CacheMissReason.PROFILE_DIGEST_MISMATCH.value
+            return None
         record_boundaries = list(getattr(record, "gdn_boundaries", None) or [])
         record_nbytes = int(getattr(record, "nbytes", 0) or 0)
         if record_nbytes <= 0:
@@ -4701,6 +5232,10 @@ class SessionBank:
             mtp_history_policy=metadata.get("mtp_history_policy"),
             draft_head_identity=metadata.get("draft_head_identity"),
             policy_fingerprint=metadata.get("policy_fingerprint"),
+            bank_schema_version=record_schema,
+            execution_profile_digest=record_digest,
+            kv_layout=record_kv_layout,
+            compute_mode=record_compute_mode,
             mtp_history_snapshot=_clone_tree(record.mtp_history_snapshot),
             snapshot_epoch=int(metadata.get("snapshot_epoch") or len(record.token_ids)),
             mtp_snapshot_epoch=(
@@ -4922,6 +5457,10 @@ class SessionBank:
             mtp_history_policy=source.mtp_history_policy,
             draft_head_identity=source.draft_head_identity,
             policy_fingerprint=source.policy_fingerprint,
+            bank_schema_version=source.bank_schema_version,
+            execution_profile_digest=source.execution_profile_digest,
+            kv_layout=source.kv_layout,
+            compute_mode=source.compute_mode,
             mtp_history_cache_ref=mtp_history_cache,
             snapshot_epoch=position,
             mtp_snapshot_epoch=position if mtp_history_cache is not None else None,
@@ -5067,6 +5606,10 @@ class SessionBank:
             and entry.model_path == container.model_path
             and entry.template_hash == container.template_hash
             and entry.policy_fingerprint == container.policy_fingerprint
+            and entry.bank_schema_version == container.bank_schema_version
+            and entry.execution_profile_digest == container.execution_profile_digest
+            and entry.kv_layout == container.kv_layout
+            and entry.compute_mode == container.compute_mode
             and entry.mtp_history_policy == container.mtp_history_policy
             and entry.draft_head_identity == container.draft_head_identity
             and entry.hidden_variant == container.hidden_variant
@@ -5385,6 +5928,10 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
         near_prefix: bool = True,
     ) -> dict[str, Any]:
         """What the prompt's restore would read from RAM, by its own rules.
@@ -5424,6 +5971,21 @@ class SessionBank:
         if not prompt_tokens:
             return plan
         tokens = as_token_tuple(prompt_tokens)
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            _strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
         identity = {
             "model_path": model_path,
             "mtp_enabled": mtp_enabled,
@@ -5431,7 +5993,11 @@ class SessionBank:
             "template_hash": template_hash,
             "mtp_history_policy": mtp_history_policy,
             "draft_head_identity": draft_head_identity,
-            "policy_fingerprint": policy_fingerprint,
+            "policy_fingerprint": eff_policy_fp,
+            "bank_schema_version": eff_schema_ver,
+            "execution_profile_digest": eff_profile_digest,
+            "kv_layout": eff_kv_layout,
+            "compute_mode": eff_compute_mode,
         }
 
         def take(entry: SessionBankEntry, reuse: int, mode: str) -> None:

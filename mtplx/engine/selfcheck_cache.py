@@ -126,6 +126,22 @@ def detect_macos_version() -> str:
     return platform.platform() or "unknown"
 
 
+def detect_os_build() -> str:
+    """Return exact macOS version + build identifier (e.g. ``27.0.1/26A434``)."""
+    from .verdict_table import detect_os_build as _detect_os_build
+
+    return _detect_os_build()
+
+
+def detect_native_api_version() -> int:
+    """Return the active native engine ABI/API version integer."""
+    from .verdict_table import (
+        detect_native_api_version as _detect_native_api_version,
+    )
+
+    return _detect_native_api_version()
+
+
 def detect_gpu_arch_or_chip() -> str:
     try:
         from ..nax_detect import gpu_architecture
@@ -583,6 +599,30 @@ def source_path_of(obj: Any) -> Path | None:
         return None
 
 
+def fingerprint_to_verdict_key(
+    fingerprint: SelfCheckFingerprint,
+    *,
+    os_build: str | None = None,
+    native_api_version: int | None = None,
+):
+    """Bridge a legacy 7-field ``SelfCheckFingerprint`` to a v3 ``VerdictKey``."""
+    from .verdict_table import VerdictKey
+
+    return VerdictKey(
+        gpu_family=fingerprint.gpu_arch_or_chip,
+        os_build=detect_os_build() if os_build is None else str(os_build),
+        mlx_version=fingerprint.mlx_version,
+        kernel_source_hash=fingerprint.kernel_source_sha256,
+        native_api_version=(
+            detect_native_api_version()
+            if native_api_version is None
+            else int(native_api_version)
+        ),
+        kernel_id=fingerprint.check_id,
+        profile_sig=fingerprint.dtype_sig,
+    )
+
+
 __all__ = [
     "CACHE_ENV_VAR",
     "CACHE_PATH_ENV_VAR",
@@ -599,6 +639,9 @@ __all__ = [
     "detect_macos_version",
     "detect_mlx_version",
     "detect_mtplx_version",
+    "detect_native_api_version",
+    "detect_os_build",
+    "fingerprint_to_verdict_key",
     "make_fingerprint",
     "run_cached_selfcheck",
     "selfcheck_cache_enabled",
