@@ -39,8 +39,14 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+from dataclasses import dataclass
+import hashlib
 import os
+import struct
+import sys
+import threading
 from functools import lru_cache
+from pathlib import Path
 
 __all__ = [
     "ENV_FLAG",
@@ -49,10 +55,22 @@ __all__ = [
     "PREWARM_AT_LOAD_ENV",
     "PREWARM_ENV",
     "PREWARM_CHUNK_BYTES",
+    "DEFAULT_MAX_SEGMENT_BYTES",
     "MINCORE_INCORE",
     "PAGE_SIZE",
     "RESIDENT_FRACTION_THRESHOLD",
     "SAMPLE_ROWS",
+    "PLEBudgetExhaustedError",
+    "PLEBudgetLease",
+    "PLEBudgetManager",
+    "PLEFileRevision",
+    "PLEFileRevisionError",
+    "PLESegment",
+    "SegmentedPLETable",
+    "assert_file_revision",
+    "compute_file_revision",
+    "default_ple_budget_manager",
+    "detect_max_buffer_length",
     "enabled",
     "gather_matrices",
     "last_prewarm",
@@ -83,6 +101,7 @@ __all__ = [
     "read_runs",
     "resident_fraction",
     "touch_rows",
+    "verify_file_revision",
     "warm_decision",
     "advise_rows",
 ]
@@ -1250,3 +1269,920 @@ def estimate_kv_reservation_bytes(model_dir, context_tokens: int) -> tuple[int, 
     aux = qsa_aux_bytes_per_token_from_config(config) or 0
     total = int(tokens * (per_token * factor + aux))
     return total, f"config(kv={quant},tokens={tokens})"
+
+
+# ---------------------------------------------------------------------------
+# V3 Segmented, maxBufferLength-safe, file-revision-checked PLE storage &
+# per-table memory budget leases (Astra H15)
+# ---------------------------------------------------------------------------
+
+#: Default ceiling per mapped segment (2 GiB). Automatically clamped against
+#: Metal ``maxBufferLength`` when available so flagship 45B-row / 512-shard
+#: tables never create a single buffer exceeding hardware/driver limits.
+DEFAULT_MAX_SEGMENT_BYTES = 2 * 1024**3
+
+#: Maximum safetensors JSON header size hashed for revision fingerprints.
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+#: Head/tail sample windows for non-safetensors raw files.
+_RAW_HEAD_DIGEST_BYTES = 64 * 1024
+_RAW_TAIL_DIGEST_BYTES = 4 * 1024
+
+_DTYPE_TAG_TO_NP = {
+    "U32": "uint32",
+    "BF16": "uint16",
+    "F16": "uint16",
+    "F32": "float32",
+    "U16": "uint16",
+    "U8": "uint8",
+    "I32": "int32",
+}
+
+
+class PLEFileRevisionError(RuntimeError):
+    """Raised when an on-disk PLE table/shard changes beneath a live mapping."""
+
+
+class PLEBudgetExhaustedError(RuntimeError):
+    """Raised when a PLE table's minimum required lease cannot be satisfied."""
+
+
+@dataclass(frozen=True)
+class PLEFileRevision:
+    """Immutable on-disk fingerprint of a PLE sidecar or shard file.
+
+    Captures stat metadata (``size_bytes``, ``mtime_ns``, ``inode``) plus a
+    SHA-256 ``header_digest`` over the safetensors length prefix + JSON header
+    (or head/tail sample for raw interleaved files).
+    """
+
+    path: str
+    size_bytes: int
+    mtime_ns: int
+    inode: int
+    header_digest: str
+    format_kind: str = "safetensors"
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "size_bytes": int(self.size_bytes),
+            "mtime_ns": int(self.mtime_ns),
+            "inode": int(self.inode),
+            "header_digest": self.header_digest,
+            "format_kind": self.format_kind,
+        }
+
+
+def compute_file_revision(path) -> PLEFileRevision:
+    """Compute ``(size_bytes, mtime_ns, inode, header_digest)`` for ``path``."""
+
+    resolved = str(Path(path).resolve())
+    st = os.stat(resolved)
+    size_bytes = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+    inode = int(st.st_ino)
+    hasher = hashlib.sha256()
+    format_kind = "raw"
+
+    with open(resolved, "rb") as fh:
+        prefix = fh.read(8)
+        is_safetensors = False
+        header_len = 0
+        if len(prefix) == 8:
+            header_len = int(struct.unpack("<Q", prefix)[0])
+            if 0 < header_len <= min(_MAX_SAFETENSORS_HEADER_BYTES, max(0, size_bytes - 8)):
+                first_byte = fh.read(1)
+                if first_byte == b"{":
+                    is_safetensors = True
+                    format_kind = "safetensors"
+                    hasher.update(prefix)
+                    hasher.update(first_byte)
+                    remaining = header_len - 1
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        remaining -= len(chunk)
+        if not is_safetensors:
+            fh.seek(0)
+            head = fh.read(min(size_bytes, _RAW_HEAD_DIGEST_BYTES))
+            hasher.update(head)
+            if size_bytes > _RAW_HEAD_DIGEST_BYTES:
+                tail_pos = max(0, size_bytes - _RAW_TAIL_DIGEST_BYTES)
+                fh.seek(tail_pos)
+                hasher.update(fh.read(_RAW_TAIL_DIGEST_BYTES))
+
+    return PLEFileRevision(
+        path=resolved,
+        size_bytes=size_bytes,
+        mtime_ns=mtime_ns,
+        inode=inode,
+        header_digest=hasher.hexdigest(),
+        format_kind=format_kind,
+    )
+
+
+def verify_file_revision(
+    expected: PLEFileRevision,
+    *,
+    check_header_digest: bool = False,
+) -> tuple[bool, str]:
+    """Check whether ``expected.path`` still matches its mapped revision.
+
+    Fast path checks ``stat(2)`` (size + mtime_ns + inode). When
+    ``check_header_digest=True``, also re-hashes the file header to detect
+    in-place header mutations with preserved timestamps/sizes.
+    """
+
+    try:
+        st = os.stat(expected.path)
+    except OSError as exc:
+        return False, f"file_unavailable({expected.path}: {exc})"
+
+    if int(st.st_size) != int(expected.size_bytes):
+        return (
+            False,
+            f"size_mismatch({expected.path}: expected={expected.size_bytes}, actual={st.st_size})",
+        )
+    if int(st.st_mtime_ns) != int(expected.mtime_ns):
+        return (
+            False,
+            f"mtime_mismatch({expected.path}: expected={expected.mtime_ns}, actual={st.st_mtime_ns})",
+        )
+    if int(st.st_ino) != int(expected.inode):
+        return (
+            False,
+            f"inode_mismatch({expected.path}: expected={expected.inode}, actual={st.st_ino})",
+        )
+    if check_header_digest:
+        current = compute_file_revision(expected.path)
+        if current.header_digest != expected.header_digest:
+            return (
+                False,
+                f"header_digest_mismatch({expected.path}: "
+                f"expected={expected.header_digest[:16]}, actual={current.header_digest[:16]})",
+            )
+    return True, "ok"
+
+
+def assert_file_revision(
+    expected: PLEFileRevision,
+    *,
+    check_header_digest: bool = False,
+) -> None:
+    """Verify ``expected`` or raise :class:`PLEFileRevisionError`."""
+
+    ok, reason = verify_file_revision(expected, check_header_digest=check_header_digest)
+    if not ok:
+        raise PLEFileRevisionError(
+            f"PLE backing file changed beneath live mapping: {reason}"
+        )
+
+
+def detect_max_buffer_length(fallback_bytes: int = DEFAULT_MAX_SEGMENT_BYTES) -> int:
+    """Query Metal ``max_buffer_length`` if MLX is already loaded, without importing MLX."""
+
+    mlx_mod = sys.modules.get("mlx.core")
+    if mlx_mod is not None:
+        info = None
+        for getter in (
+            getattr(mlx_mod, "device_info", None),
+            getattr(getattr(mlx_mod, "metal", None), "device_info", None),
+        ):
+            if callable(getter):
+                try:
+                    info = getter()
+                    break
+                except Exception:
+                    info = None
+        if isinstance(info, dict):
+            raw = info.get("max_buffer_length")
+            if isinstance(raw, int) and raw > 0:
+                return int(raw)
+    return int(fallback_bytes)
+
+
+class PLEBudgetLease:
+    """Active per-table RAM budget lease held by one PLE table."""
+
+    def __init__(
+        self,
+        manager: "PLEBudgetManager",
+        table_key: tuple[int, str],
+        *,
+        requested_bytes: int,
+        granted_bytes: int,
+        generation: int,
+    ) -> None:
+        self._manager = manager
+        self.table_key = (int(table_key[0]), str(table_key[1]))
+        self.requested_bytes = max(0, int(requested_bytes))
+        self.granted_bytes = max(0, int(granted_bytes))
+        self.generation = int(generation)
+        self._active = True
+
+    @property
+    def layer_idx(self) -> int:
+        return self.table_key[0]
+
+    @property
+    def table_name(self) -> str:
+        return self.table_key[1]
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def release(self) -> int:
+        """Release this lease back to its :class:`PLEBudgetManager`."""
+
+        if not self._active:
+            return 0
+        self._active = False
+        return self._manager.release(self)
+
+    def resize(self, new_requested_bytes: int, *, min_bytes: int = 0) -> "PLEBudgetLease":
+        """Atomically re-acquire this table's lease with a new byte target."""
+
+        return self._manager.acquire(
+            self.table_key,
+            int(new_requested_bytes),
+            min_bytes=int(min_bytes),
+        )
+
+    def __enter__(self) -> "PLEBudgetLease":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+    def to_dict(self) -> dict:
+        return {
+            "layer_idx": self.layer_idx,
+            "table_name": self.table_name,
+            "requested_bytes": self.requested_bytes,
+            "granted_bytes": self.granted_bytes,
+            "active": self._active,
+            "generation": self.generation,
+        }
+
+
+class PLEBudgetManager:
+    """Thread-safe per-table RAM budget coordinator for multi-PLE isolation.
+
+    Enforces ``sum(active_lease.granted_bytes) <= total_budget_bytes`` across
+    all PLE layers ``(layer_idx, table_name)`` so multi-PLE models and reloads
+    can never double-spend RAM or starve KV / OS headroom.
+    """
+
+    def __init__(self, total_budget_bytes: int) -> None:
+        self._lock = threading.Lock()
+        self._total_budget_bytes = max(0, int(total_budget_bytes))
+        self._leases: dict[tuple[int, str], PLEBudgetLease] = {}
+        self._generation = 0
+
+    @property
+    def total_budget_bytes(self) -> int:
+        with self._lock:
+            return self._total_budget_bytes
+
+    def set_total_budget_bytes(self, total_budget_bytes: int) -> None:
+        with self._lock:
+            self._total_budget_bytes = max(0, int(total_budget_bytes))
+
+    @property
+    def leased_bytes(self) -> int:
+        with self._lock:
+            return sum(l.granted_bytes for l in self._leases.values() if l.active)
+
+    @property
+    def available_bytes(self) -> int:
+        with self._lock:
+            used = sum(l.granted_bytes for l in self._leases.values() if l.active)
+            return max(0, self._total_budget_bytes - used)
+
+    def acquire(
+        self,
+        table_key: tuple[int, str],
+        requested_bytes: int,
+        *,
+        min_bytes: int = 0,
+    ) -> PLEBudgetLease:
+        """Acquire or replace a per-table memory budget lease."""
+
+        norm_key = (int(table_key[0]), str(table_key[1]))
+        req = max(0, int(requested_bytes))
+        floor = max(0, int(min_bytes))
+        if floor > req:
+            raise ValueError(f"min_bytes ({floor}) exceeds requested_bytes ({req})")
+
+        with self._lock:
+            existing = self._leases.get(norm_key)
+            used_other = sum(
+                lease.granted_bytes
+                for k, lease in self._leases.items()
+                if k != norm_key and lease.active
+            )
+            avail = max(0, self._total_budget_bytes - used_other)
+            if avail < floor:
+                raise PLEBudgetExhaustedError(
+                    f"PLE budget exhausted for {norm_key}: need min {floor} B, "
+                    f"available {avail} B (total={self._total_budget_bytes} B)"
+                )
+            granted = min(req, avail)
+            if existing is not None:
+                existing._active = False
+            self._generation += 1
+            lease = PLEBudgetLease(
+                self,
+                norm_key,
+                requested_bytes=req,
+                granted_bytes=granted,
+                generation=self._generation,
+            )
+            self._leases[norm_key] = lease
+            return lease
+
+    def release(self, lease: PLEBudgetLease) -> int:
+        """Release ``lease`` if it is still the active lease for its table key."""
+
+        with self._lock:
+            current = self._leases.get(lease.table_key)
+            if current is lease:
+                del self._leases[lease.table_key]
+                freed = lease.granted_bytes
+                lease._active = False
+                return freed
+            lease._active = False
+            return 0
+
+    def rebalance_fair(
+        self, requests: dict[tuple[int, str], int]
+    ) -> dict[tuple[int, str], PLEBudgetLease]:
+        """Water-filling fair budget allocation across multiple PLE tables."""
+
+        norm_reqs = {
+            (int(k[0]), str(k[1])): max(0, int(v)) for k, v in requests.items()
+        }
+        with self._lock:
+            # Preserve existing lease objects so owning tables' lease handles stay live
+            # and release cleanly on close().
+            preserved: dict[tuple[int, str], PLEBudgetLease] = {}
+            for k in norm_reqs:
+                old = self._leases.pop(k, None)
+                if old is not None:
+                    preserved[k] = old
+            used_other = sum(
+                l.granted_bytes for l in self._leases.values() if l.active
+            )
+            remaining = max(0, self._total_budget_bytes - used_other)
+            grants: dict[tuple[int, str], int] = {k: 0 for k in norm_reqs}
+            pending = sorted(norm_reqs.keys())
+            while pending and remaining > 0:
+                share = remaining // len(pending)
+                if share == 0:
+                    # Distribute remaining single bytes deterministically in key order.
+                    for k in pending:
+                        if remaining <= 0:
+                            break
+                        if grants[k] < norm_reqs[k]:
+                            grants[k] += 1
+                            remaining -= 1
+                    break
+                next_pending = []
+                for k in pending:
+                    want = norm_reqs[k] - grants[k]
+                    take = min(want, share)
+                    grants[k] += take
+                    remaining -= take
+                    if grants[k] < norm_reqs[k]:
+                        next_pending.append(k)
+                pending = next_pending
+
+            out: dict[tuple[int, str], PLEBudgetLease] = {}
+            for k in sorted(norm_reqs.keys()):
+                self._generation += 1
+                lease = preserved.get(k)
+                if lease is not None:
+                    lease.requested_bytes = norm_reqs[k]
+                    lease.granted_bytes = grants[k]
+                    lease.generation = self._generation
+                    lease._active = True
+                else:
+                    lease = PLEBudgetLease(
+                        self,
+                        k,
+                        requested_bytes=norm_reqs[k],
+                        granted_bytes=grants[k],
+                        generation=self._generation,
+                    )
+                self._leases[k] = lease
+                out[k] = lease
+            return out
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            active = {
+                f"layer_{k[0]}:{k[1]}": l.to_dict()
+                for k, l in sorted(self._leases.items())
+                if l.active
+            }
+            leased = sum(l["granted_bytes"] for l in active.values())
+            return {
+                "total_budget_bytes": self._total_budget_bytes,
+                "leased_bytes": leased,
+                "available_bytes": max(0, self._total_budget_bytes - leased),
+                "active_tables": len(active),
+                "leases": active,
+            }
+
+
+_DEFAULT_PLE_BUDGET_LOCK = threading.Lock()
+_DEFAULT_PLE_BUDGET_MANAGER: PLEBudgetManager | None = None
+
+
+def default_ple_budget_manager() -> PLEBudgetManager:
+    """Process-wide PLE memory budget manager (lazy, never imports MLX)."""
+
+    global _DEFAULT_PLE_BUDGET_MANAGER
+    with _DEFAULT_PLE_BUDGET_LOCK:
+        if _DEFAULT_PLE_BUDGET_MANAGER is None:
+            override = (os.environ.get("MTPLX_PLE_BUDGET_BYTES") or "").strip()
+            if override.isdigit():
+                budget = int(override)
+            else:
+                free_b, _ = free_memory_bytes()
+                reserved_b, _ = prewarm_reservation()
+                budget = max(0, free_b - reserved_b - AUTO_MARGIN_BYTES)
+            _DEFAULT_PLE_BUDGET_MANAGER = PLEBudgetManager(budget)
+        return _DEFAULT_PLE_BUDGET_MANAGER
+
+
+class PLESegment:
+    """One ``maxBufferLength``-safe contiguous row slice of a PLE backing file.
+
+    Isolated by ``(layer_idx, shard_idx, map_name, segment_idx)`` and guarded
+    by an immutable :class:`PLEFileRevision` fingerprint.
+    """
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        shard_idx: int,
+        segment_idx: int,
+        map_name: str,
+        path: str,
+        row_start: int,
+        row_end: int,
+        byte_offset: int,
+        byte_length: int,
+        cols: int,
+        dtype_tag: str,
+        revision: PLEFileRevision,
+        madvise_value: int | None = None,
+    ) -> None:
+        import numpy as np
+
+        self.layer_idx = int(layer_idx)
+        self.shard_idx = int(shard_idx)
+        self.segment_idx = int(segment_idx)
+        self.map_name = str(map_name)
+        self.path = str(path)
+        self.row_start = int(row_start)
+        self.row_end = int(row_end)
+        self.num_rows = self.row_end - self.row_start
+        self.byte_offset = int(byte_offset)
+        self.byte_length = int(byte_length)
+        self.cols = int(cols)
+        self.dtype_tag = str(dtype_tag)
+        self.np_dtype = np.dtype(_DTYPE_TAG_TO_NP[self.dtype_tag])
+        self.row_bytes = int(self.cols) * int(self.np_dtype.itemsize)
+        self.revision = revision
+        self._madvise_value = madvise_value
+        self._memmap = None
+        self._fd: int | None = None
+
+    @property
+    def isolation_key(self) -> tuple[int, int, str, int]:
+        return (self.layer_idx, self.shard_idx, self.map_name, self.segment_idx)
+
+    def memmap(self):
+        """Lazily open the read-only NumPy memmap for this segment only."""
+
+        if self._memmap is None:
+            import numpy as np
+
+            mm = np.memmap(
+                self.path,
+                mode="r",
+                dtype=self.np_dtype,
+                offset=self.byte_offset,
+                shape=(self.num_rows, self.cols),
+            )
+            if self._madvise_value is not None:
+                try:
+                    mm._mmap.madvise(self._madvise_value)
+                except (AttributeError, OSError, ValueError):
+                    pass
+            self._memmap = mm
+        return self._memmap
+
+    def fd(self) -> int:
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_RDONLY)
+        return self._fd
+
+    def read_rows_pread(self, local_rows) -> "object":
+        """Read ``local_rows`` directly via ``os.pread`` (cold-table SSD path)."""
+
+        import numpy as np
+
+        arr = np.empty((len(local_rows), self.cols), dtype=self.np_dtype)
+        fd = self.fd()
+        rb = self.row_bytes
+        base = self.byte_offset
+        for i, r in enumerate(local_rows):
+            raw = os.pread(fd, rb, base + int(r) * rb)
+            if len(raw) != rb:
+                raise PLEFileRevisionError(
+                    f"Short pread on {self.path} segment {self.isolation_key}: "
+                    f"expected {rb} B, got {len(raw)} B"
+                )
+            arr[i] = np.frombuffer(raw, dtype=self.np_dtype)
+        return arr
+
+    def close(self) -> None:
+        if self._memmap is not None:
+            try:
+                handle = getattr(self._memmap, "_mmap", None)
+                if handle is not None:
+                    handle.close()
+            except Exception:
+                pass
+            self._memmap = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+
+class SegmentedPLETable:
+    """Segmented, ``maxBufferLength``-safe, file-revision-checked PLE storage.
+
+    Preserves the low-RAM SSD row-gather path cleanly for 45B-row / 512-shard
+    flagship tables while enforcing:
+      1. Every segment satisfies ``segment.byte_length <= max_segment_bytes``
+         (clamped by Metal ``maxBufferLength``).
+      2. Every backing file is fingerprinted by ``(size, mtime_ns, inode,
+         header_digest)`` and verified against silent replacement/corruption.
+      3. Strict ``(layer_idx, shard_idx)`` isolation across multi-PLE layers.
+      4. Optional per-table :class:`PLEBudgetLease` tracking so multi-PLE tables
+         share the system RAM budget without oversubscription.
+    """
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        table_name: str,
+        segments_by_map: dict[str, list[PLESegment]],
+        revisions: dict[str, PLEFileRevision],
+        max_segment_bytes: int,
+        lease: PLEBudgetLease | None = None,
+    ) -> None:
+        import numpy as np
+
+        self.layer_idx = int(layer_idx)
+        self.table_name = str(table_name)
+        self.table_key = (self.layer_idx, self.table_name)
+        self.segments_by_map = {
+            name: sorted(segs, key=lambda s: s.row_start)
+            for name, segs in segments_by_map.items()
+        }
+        self.revisions = dict(revisions)
+        self.max_segment_bytes = int(max_segment_bytes)
+        self.lease = lease
+
+        # Validate contiguous, non-overlapping row ranges and consistent total_rows across maps.
+        self._row_ends: dict[str, np.ndarray] = {}
+        totals = set()
+        shard_pairs: set[tuple[int, int]] = set()
+        for name, segs in self.segments_by_map.items():
+            if not segs:
+                raise ValueError(f"PLE map {name!r} has zero segments")
+            cursor = 0
+            ends = []
+            for seg in segs:
+                if seg.layer_idx != self.layer_idx:
+                    raise ValueError(
+                        f"Cross-layer segment isolation violation: segment layer {seg.layer_idx} "
+                        f"!= table layer {self.layer_idx}"
+                    )
+                if seg.row_start != cursor:
+                    raise ValueError(
+                        f"Non-contiguous PLE segment for map {name!r}: expected row_start={cursor}, "
+                        f"got {seg.row_start}"
+                    )
+                if seg.byte_length > self.max_segment_bytes and seg.num_rows > 1:
+                    raise ValueError(
+                        f"PLE segment {seg.isolation_key} exceeds max_segment_bytes "
+                        f"({seg.byte_length} > {self.max_segment_bytes})"
+                    )
+                cursor = seg.row_end
+                ends.append(seg.row_end)
+                shard_pairs.add((seg.layer_idx, seg.shard_idx))
+            self._row_ends[name] = np.asarray(ends, dtype=np.int64)
+            totals.add(cursor)
+        if len(totals) != 1:
+            raise ValueError(f"Mismatched total row counts across PLE maps: {totals}")
+        self.total_rows = int(next(iter(totals)))
+        self.shard_keys = tuple(sorted(shard_pairs))
+
+        # Explicit route & audit counters.
+        self.revision_checks = 0
+        self.revision_failures = 0
+        self.segment_gathers = 0
+        self.vectorized_gathers = 0
+        self.advised_gathers = 0
+        self.pread_gathers = 0
+
+    @staticmethod
+    def _effective_segment_cap(
+        max_segment_bytes: int | None,
+        max_buffer_length: int | None,
+    ) -> int:
+        hw_cap = (
+            int(max_buffer_length)
+            if max_buffer_length is not None
+            else detect_max_buffer_length(DEFAULT_MAX_SEGMENT_BYTES)
+        )
+        req_cap = (
+            DEFAULT_MAX_SEGMENT_BYTES
+            if max_segment_bytes is None
+            else int(max_segment_bytes)
+        )
+        cap = min(max(1, req_cap), max(1, hw_cap))
+        return cap
+
+    @classmethod
+    def from_safetensors(
+        cls,
+        path,
+        entries: dict[str, tuple[dict, int]],
+        *,
+        layer_idx: int = 0,
+        shard_idx: int = 0,
+        table_name: str = "ngram",
+        max_segment_bytes: int | None = None,
+        max_buffer_length: int | None = None,
+        madvise_value: int | None = None,
+        budget_manager: PLEBudgetManager | None = None,
+        requested_lease_bytes: int = 0,
+        min_lease_bytes: int = 0,
+    ) -> "SegmentedPLETable":
+        """Build a segmented table from one safetensors file's header entries."""
+
+        shard_spec = {
+            "shard_idx": int(shard_idx),
+            "path": path,
+            "entries": entries,
+        }
+        return cls.from_shards(
+            [shard_spec],
+            layer_idx=layer_idx,
+            table_name=table_name,
+            max_segment_bytes=max_segment_bytes,
+            max_buffer_length=max_buffer_length,
+            madvise_value=madvise_value,
+            budget_manager=budget_manager,
+            requested_lease_bytes=requested_lease_bytes,
+            min_lease_bytes=min_lease_bytes,
+        )
+
+    @classmethod
+    def from_shards(
+        cls,
+        shard_specs: list[dict],
+        *,
+        layer_idx: int = 0,
+        table_name: str = "ngram",
+        max_segment_bytes: int | None = None,
+        max_buffer_length: int | None = None,
+        madvise_value: int | None = None,
+        budget_manager: PLEBudgetManager | None = None,
+        requested_lease_bytes: int = 0,
+        min_lease_bytes: int = 0,
+    ) -> "SegmentedPLETable":
+        """Build a segmented table over 1..512+ shards with strict ``(layer_idx, shard_idx)`` isolation."""
+
+        import numpy as np
+
+        if not shard_specs:
+            raise ValueError("shard_specs must be non-empty")
+        cap = cls._effective_segment_cap(max_segment_bytes, max_buffer_length)
+        ordered_specs = sorted(shard_specs, key=lambda s: int(s["shard_idx"]))
+        seen_shards: set[int] = set()
+        revisions: dict[str, PLEFileRevision] = {}
+        segments_by_map: dict[str, list[PLESegment]] = {}
+        row_cursors: dict[str, int] = {}
+
+        for spec in ordered_specs:
+            s_idx = int(spec["shard_idx"])
+            if s_idx in seen_shards:
+                raise ValueError(
+                    f"Duplicate PLE shard_idx={s_idx} for layer_idx={layer_idx}"
+                )
+            seen_shards.add(s_idx)
+            resolved_path = str(Path(spec["path"]).resolve())
+            if resolved_path not in revisions:
+                revisions[resolved_path] = compute_file_revision(resolved_path)
+            rev = revisions[resolved_path]
+
+            entries = spec["entries"]
+            for name, (info, data_start) in entries.items():
+                dtype_tag = str(info["dtype"])
+                shape = tuple(int(x) for x in info["shape"])
+                if len(shape) != 2:
+                    raise ValueError(
+                        f"PLE map {name!r} in shard {s_idx} must be 2D, got {shape}"
+                    )
+                shard_rows, cols = shape
+                itemsize = int(np.dtype(_DTYPE_TAG_TO_NP[dtype_tag]).itemsize)
+                row_bytes = cols * itemsize
+                base_off = int(data_start) + int(info["data_offsets"][0])
+
+                rows_per_seg = max(1, cap // max(1, row_bytes))
+                global_cursor = row_cursors.get(name, 0)
+                seg_list = segments_by_map.setdefault(name, [])
+
+                local_row = 0
+                seg_local_idx = 0
+                while local_row < shard_rows:
+                    take = min(rows_per_seg, shard_rows - local_row)
+                    seg_off = base_off + local_row * row_bytes
+                    seg_len = take * row_bytes
+                    seg_list.append(
+                        PLESegment(
+                            layer_idx=layer_idx,
+                            shard_idx=s_idx,
+                            segment_idx=seg_local_idx,
+                            map_name=name,
+                            path=resolved_path,
+                            row_start=global_cursor,
+                            row_end=global_cursor + take,
+                            byte_offset=seg_off,
+                            byte_length=seg_len,
+                            cols=cols,
+                            dtype_tag=dtype_tag,
+                            revision=rev,
+                            madvise_value=madvise_value,
+                        )
+                    )
+                    global_cursor += take
+                    local_row += take
+                    seg_local_idx += 1
+                row_cursors[name] = global_cursor
+
+        lease = None
+        if budget_manager is not None and requested_lease_bytes > 0:
+            lease = budget_manager.acquire(
+                (int(layer_idx), str(table_name)),
+                int(requested_lease_bytes),
+                min_bytes=int(min_lease_bytes),
+            )
+
+        return cls(
+            layer_idx=layer_idx,
+            table_name=table_name,
+            segments_by_map=segments_by_map,
+            revisions=revisions,
+            max_segment_bytes=cap,
+            lease=lease,
+        )
+
+    def verify_revisions(self, *, check_header_digest: bool = False) -> None:
+        """Verify every backing shard's file revision; fail loudly on drift."""
+
+        self.revision_checks += 1
+        for rev in self.revisions.values():
+            ok, reason = verify_file_revision(
+                rev, check_header_digest=check_header_digest
+            )
+            if not ok:
+                self.revision_failures += 1
+                raise PLEFileRevisionError(
+                    f"PLE table layer={self.layer_idx} ({self.table_name}) stale mapping: {reason}"
+                )
+
+    def segment_count(self, map_name: str | None = None) -> int:
+        if map_name is not None:
+            return len(self.segments_by_map[map_name])
+        return sum(len(segs) for segs in self.segments_by_map.values())
+
+    def max_segment_bytes_actual(self) -> int:
+        return max(
+            (seg.byte_length for segs in self.segments_by_map.values() for seg in segs),
+            default=0,
+        )
+
+    def gather_rows(
+        self,
+        flat_rows,
+        names=None,
+        *,
+        verify_revision: bool = True,
+        check_header_digest: bool = False,
+        warm_mode: str = "advise",
+    ) -> dict:
+        """Low-RAM SSD row gather across segmented, revision-checked shards."""
+
+        import numpy as np
+
+        if verify_revision:
+            self.verify_revisions(check_header_digest=check_header_digest)
+
+        map_names = tuple(self.segments_by_map.keys()) if names is None else tuple(names)
+        flat = np.asarray(flat_rows, dtype=np.int64).reshape(-1)
+        if flat.size == 0:
+            return {
+                name: np.empty(
+                    (0, self.segments_by_map[name][0].cols),
+                    dtype=self.segments_by_map[name][0].np_dtype,
+                )
+                for name in map_names
+            }
+        if int(flat.min()) < 0 or int(flat.max()) >= self.total_rows:
+            raise IndexError(
+                f"PLE row index out of bounds [0, {self.total_rows}): "
+                f"min={int(flat.min())}, max={int(flat.max())}"
+            )
+
+        uniq, inverse = np.unique(flat, return_inverse=True)
+        out: dict[str, np.ndarray] = {}
+        for name in map_names:
+            segs = self.segments_by_map[name]
+            ends = self._row_ends[name]
+            seg_ids = np.searchsorted(ends, uniq, side="right")
+            result_uniq = np.empty((uniq.size, segs[0].cols), dtype=segs[0].np_dtype)
+
+            for seg_idx in np.unique(seg_ids).tolist():
+                seg = segs[int(seg_idx)]
+                mask = seg_ids == seg_idx
+                local_rows = uniq[mask] - seg.row_start
+                self.segment_gathers += 1
+
+                if warm_mode == "pread":
+                    self.pread_gathers += 1
+                    result_uniq[mask] = seg.read_rows_pread(local_rows)
+                    continue
+
+                mm = seg.memmap()
+                path, _frac = warm_decision([mm], local_rows)
+                if path == "vectorized":
+                    self.vectorized_gathers += 1
+                    result_uniq[mask] = np.ascontiguousarray(mm[local_rows])
+                elif warm_mode == "advise" and advise_rows([mm], local_rows) is not None:
+                    self.advised_gathers += 1
+                    result_uniq[mask] = np.ascontiguousarray(mm[local_rows])
+                else:
+                    self.pread_gathers += 1
+                    result_uniq[mask] = seg.read_rows_pread(local_rows)
+
+            out[name] = result_uniq[inverse]
+        return out
+
+    def receipt(self) -> dict:
+        return {
+            "layer_idx": self.layer_idx,
+            "table_name": self.table_name,
+            "total_rows": self.total_rows,
+            "shards": len(self.shard_keys),
+            "segments": {k: len(v) for k, v in self.segments_by_map.items()},
+            "max_segment_bytes_cap": self.max_segment_bytes,
+            "max_segment_bytes_actual": self.max_segment_bytes_actual(),
+            "revision_checks": self.revision_checks,
+            "revision_failures": self.revision_failures,
+            "segment_gathers": self.segment_gathers,
+            "vectorized_gathers": self.vectorized_gathers,
+            "advised_gathers": self.advised_gathers,
+            "pread_gathers": self.pread_gathers,
+            "lease": None if self.lease is None else self.lease.to_dict(),
+        }
+
+    def close(self) -> None:
+        for segs in self.segments_by_map.values():
+            for seg in segs:
+                seg.close()
+        if self.lease is not None:
+            self.lease.release()
+
+    def __enter__(self) -> "SegmentedPLETable":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
