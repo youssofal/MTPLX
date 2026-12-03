@@ -1,14 +1,14 @@
-"""What a block drafter checkpoint declares, read from its ``config.json``.
+"""What an MTPLX block drafter checkpoint declares, read from its ``config.json``.
 
-A block drafter is a small model that proposes a whole block of tokens in one
-forward pass. It sees the conversation only through hidden states tapped from
-a few of the target's layers, and it borrows the target's embedding table and
-LM head. Published checkpoints share that backbone and differ in how the
-block's rows become one chain of tokens, so the spec names that part
-(``ProposalHead``) and everything else is geometry.
+A block drafter is a small model that proposes a whole block (or tree) of tokens
+in one forward pass. It sees the conversation only through hidden states tapped
+from a few of the target's layers, and it borrows the target's embedding table
+and LM head. Checkpoints share that backbone and differ in how the block's rows
+become a chain or tree of tokens, so the spec names that part (``ProposalHead``)
+and everything else is geometry.
 
 The kind of checkpoint is read from the fields its config carries, never from
-its name or declared class.
+its repository name or declared class.
 """
 
 from __future__ import annotations
@@ -18,6 +18,18 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+#: Supported block-drafter backbone identifiers (MTPLX-native and compatible trunks).
+SUPPORTED_BACKBONES: frozenset[str] = frozenset(
+    {
+        "mtplx_block_drafter",
+        "qwen3",
+        "qwen3_5",
+        "qwen4",
+        "qwen4_moe",
+        "qwen4_exp",
+    }
+)
 
 
 class DrafterSpecError(ValueError):
@@ -110,6 +122,81 @@ class BlockDrafterSpec:
         if problems:
             raise DrafterSpecError("drafter does not fit this target: " + "; ".join(problems))
 
+    def to_config_dict(self, *, model_type: str = "mtplx_block_drafter") -> dict[str, Any]:
+        """Serialize this spec to a clean MTPLX-native ``config.json`` dictionary."""
+        if model_type not in SUPPORTED_BACKBONES:
+            raise DrafterSpecError(f"unsupported backbone {model_type!r}")
+        draft: dict[str, Any] = {
+            "block_size": int(self.block_size),
+            "mask_token_id": int(self.mask_token_id),
+            "target_layer_ids": [int(x) for x in self.tap_layers],
+        }
+        layer_types = [
+            "sliding_attention" if layer.window is not None else "full_attention"
+            for layer in self.layers
+        ]
+        windows = [layer.window for layer in self.layers if layer.window is not None]
+        sliding_window = max(windows) if windows else None
+        causal_flags = {layer.causal for layer in self.layers}
+        config: dict[str, Any] = {
+            "model_type": model_type,
+            "hidden_size": int(self.hidden_size),
+            "intermediate_size": int(self.intermediate_size),
+            "num_attention_heads": int(self.num_heads),
+            "num_key_value_heads": int(self.num_kv_heads),
+            "head_dim": int(self.head_dim),
+            "vocab_size": int(self.vocab_size),
+            "rms_norm_eps": float(self.rms_norm_eps),
+            "rope_parameters": {
+                "rope_theta": float(self.rope_theta),
+                "rope_type": "default",
+            },
+            "num_hidden_layers": int(self.num_layers),
+            "num_target_layers": int(self.target_layers),
+            "layer_types": layer_types,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "mtplx_block_drafter_version": 1,
+            "block_drafting": draft,
+        }
+        if sliding_window is not None:
+            config["sliding_window"] = int(sliding_window)
+        if len(causal_flags) == 1:
+            config["is_causal"] = next(iter(causal_flags))
+
+        if self.head is ProposalHead.PAIRWISE:
+            draft.update(
+                selector_top_k=int(self.candidates),
+                selector_rank=int(self.selector_rank),
+                conv_kernel_size=int(self.conv_kernel),
+                conv_group_size=int(self.conv_group),
+            )
+        elif self.head is ProposalHead.CODE_BRIDGE:
+            assert self.bridge is not None
+            draft.update(
+                selected_prefix_code_bridge={
+                    "code_size": int(self.bridge.code_size),
+                    "rank": int(self.bridge.rank),
+                    "eps": float(self.bridge.eps),
+                },
+                selected_prefix_feature_writes=True,
+                selected_prefix_feature_write_mode="independent",
+                selected_prefix_terminal=False,
+                selected_prefix_decode_mode="serial",
+                selected_prefix_feature_layers=list(range(1, self.num_layers + 1)),
+                selected_prefix_last_write_refine={
+                    "kind": "exact_sender",
+                    "version": 1,
+                    "head_topk": int(self.candidates),
+                },
+            )
+            config["code_bridge_second_pass"] = {
+                "mode": "serial_table",
+                "first_exact": int(self.num_layers - 1),
+                "head_topk": int(self.candidates),
+            }
+        return config
+
 
 def load_spec(path: str | Path) -> BlockDrafterSpec:
     root = Path(path)
@@ -134,7 +221,10 @@ def _draft_section(raw: dict[str, Any]) -> dict[str, Any]:
 
 def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
     draft = _draft_section(raw)
-    _require(raw.get("model_type") == "qwen3", f"unsupported backbone {raw.get('model_type')!r}")
+    _require(
+        raw.get("model_type") in SUPPORTED_BACKBONES,
+        f"unsupported backbone {raw.get('model_type')!r}",
+    )
     _require(raw.get("hidden_act", "silu") == "silu", "only SiLU feed-forward layers are supported")
     _require(not raw.get("attention_bias", False), "attention biases are not supported")
 

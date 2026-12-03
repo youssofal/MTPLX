@@ -1,25 +1,26 @@
-"""A block drafter: one forward pass proposes a block of tokens.
+"""Clean-room MTPLX block drafter: one forward pass proposes a block or tree of tokens.
 
 The block is the last committed token (the anchor) followed by mask tokens.
 Every drafter layer attends over two things: the conversation as seen through
 the target's tapped hidden states (projected once per committed position and
 kept in a ``ContextRing``), and the block's own rows. The final rows go
-through the target's LM head; a proposal head turns them into one chain.
-
-The forward is written from the method's description and the checkpoints'
-tensor layouts; the arithmetic follows the rounding points the published
-weights were trained with, so acceptance measured here is the drafter's own.
+through the target's LM head; a proposal head turns them into a transition
+table consumable by both chain sampling and the V3 tree verifier (C2/C4).
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
 from .spec import BlockDrafterSpec, DrafterSpecError, ProposalHead, load_spec
 
@@ -138,12 +139,18 @@ class _ContextAttention(nn.Module):
         return keys, self._split(self.v_proj(x), self.kv_heads)
 
     def __call__(
-        self, x: mx.array, context_keys: mx.array, context_values: mx.array, position: int, mask: mx.array
+        self,
+        x: mx.array,
+        context_keys: mx.array | None,
+        context_values: mx.array | None,
+        position: int,
+        mask: mx.array,
     ) -> mx.array:
         queries = self._rope(self.q_norm(self._split(self.q_proj(x), self.heads)), position)
         keys, values = self.key_value(x, position)
-        keys = mx.concatenate([context_keys, keys], axis=2)
-        values = mx.concatenate([context_values, values], axis=2)
+        if context_keys is not None and context_values is not None:
+            keys = mx.concatenate([context_keys, keys], axis=2)
+            values = mx.concatenate([context_values, values], axis=2)
         out = mx.fast.scaled_dot_product_attention(
             queries, keys, values, scale=self.head_dim**-0.5, mask=mask
         )
@@ -344,6 +351,20 @@ class BlockDrafter(nn.Module):
         pairs = [layer.self_attn.key_value(context, position) for layer in self.layers]
         ring.append([k for k, _ in pairs], [v for _, v in pairs], position)
 
+    def observe_path(
+        self,
+        ring: ContextRing,
+        taps: mx.array,
+        path_row_indices: Sequence[int],
+        position: int,
+    ) -> None:
+        """Add tree-verified committed rows ``path_row_indices`` (from C4 DecisionCommit) to ``ring``."""
+        if not path_row_indices:
+            return
+        idx = mx.array([int(r) for r in path_row_indices], dtype=mx.int32)
+        selected = mx.take(taps, idx, axis=0)
+        self.observe(ring, selected, position)
+
     def propose(
         self, ring: ContextRing, anchor: int, target: TargetHead, *, candidates: int | None = None
     ) -> BlockProposal:
@@ -370,6 +391,7 @@ class BlockDrafter(nn.Module):
         width = candidates if spec.head is ProposalHead.INDEPENDENT else spec.candidates
         if not width:
             raise DrafterSpecError("an independent head needs the request's top-k as its candidate count")
+        width = min(int(width), int(spec.vocab_size))
         candidate_ids = mx.argpartition(-logits.astype(mx.float32), kth=width - 1, axis=-1)[:, :width]
         senders = mx.concatenate(
             [mx.full((1, width), anchor, dtype=candidate_ids.dtype), candidate_ids[:-1]], axis=0
@@ -394,22 +416,53 @@ class BlockDrafter(nn.Module):
 
         attention = self.spec.layers[index]
         rows = self.spec.block_size
-        row_pos = mx.arange(position, position + rows)[:, None]
-        context_pos = mx.arange(ring.start, ring.end)[None, :]
-        sees_context = mx.ones((rows, ring.end - ring.start), dtype=mx.bool_)
-        if attention.window is not None:
-            sees_context = (row_pos - context_pos) < attention.window
         block_index = mx.arange(rows)
         sees_block = (
             block_index[None, :] <= block_index[:, None]
             if attention.causal
             else mx.ones((rows, rows), dtype=mx.bool_)
         )
+        ctx_len = ring.end - ring.start
+        if ctx_len <= 0 or ring.keys[index] is None:
+            return sees_block
+        row_pos = mx.arange(position, position + rows)[:, None]
+        context_pos = mx.arange(ring.start, ring.end)[None, :]
+        sees_context = mx.ones((rows, ctx_len), dtype=mx.bool_)
+        if attention.window is not None:
+            sees_context = (row_pos - context_pos) < attention.window
         return mx.concatenate([sees_context, sees_block], axis=1)
 
 
+def save_block_drafter(
+    drafter: BlockDrafter,
+    path: str | Path,
+    *,
+    model_type: str = "mtplx_block_drafter",
+) -> Path:
+    """Save an MTPLX-trained block drafter atomically in native MTPLX layout."""
+    root = Path(path)
+    root.mkdir(parents=True, exist_ok=True)
+    params = dict(tree_flatten(drafter.parameters()))
+    mx.eval(params)
+    params["mtplx_block_drafter_version"] = mx.array(1, dtype=mx.int64)
+
+    weights_tmp = root / ".model.tmp.safetensors"
+    weights_dst = root / "model.safetensors"
+    mx.save_safetensors(str(weights_tmp), params)
+    os.replace(weights_tmp, weights_dst)
+
+    config_tmp = root / "config.json.tmp"
+    config_dst = root / "config.json"
+    config_tmp.write_text(
+        json.dumps(drafter.spec.to_config_dict(model_type=model_type), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    os.replace(config_tmp, config_dst)
+    return root
+
+
 def load_block_drafter(path: str | Path) -> BlockDrafter:
-    """Load a published checkpoint, as stored, with strict name and shape checks."""
+    """Load an MTPLX-trained (or compatible) block drafter with strict name and shape checks."""
 
     root = Path(path)
     spec = load_spec(root)
@@ -424,9 +477,7 @@ def load_block_drafter(path: str | Path) -> BlockDrafter:
     return drafter
 
 
-# Checkpoint tensor names -> this module's names. Only names differ; every
-# tensor keeps its layout, except the bridge's read projections, which the
-# checkpoint stores as the early layers' stack plus the last layer's.
+# Compatible checkpoint tensor renames -> MTPLX native module names.
 _RENAMES = (
     ("candidate_selector.hidden_projection.", "selector.row_projection."),
     ("candidate_selector.predecessor_codebook", "selector.sender_codes"),
@@ -441,8 +492,9 @@ _RENAMES = (
     (".mlp_conv.kernel_projection.", ".mlp_conv.dynamic."),
 )
 
-# Markers a checkpoint carries to say which revision of a part it holds.
+# Revision markers validated at load time.
 _REVISION_MARKERS = {
+    "mtplx_block_drafter_version": 1,
     "draft_block_causal_version": 1,
     "last_write_refine_version": 1,
     "selected_prefix_bridge.independent_write_version": 1,
@@ -459,7 +511,7 @@ def _our_names(tensors: dict[str, mx.array], spec: BlockDrafterSpec) -> dict[str
                 raise DrafterSpecError(f"unsupported checkpoint revision {name}={int(tensor.item())}")
             continue
         if name == "selected_prefix_bridge.out.weight":
-            # The terminal projection: this revision trains it off.
+            # Terminal projection is disabled in this revision.
             if bool(mx.any(tensor != 0).item()):
                 raise DrafterSpecError("the checkpoint's terminal bridge projection is not zero")
             continue
@@ -468,7 +520,7 @@ def _our_names(tensors: dict[str, mx.array], spec: BlockDrafterSpec) -> dict[str
                 name = name.replace(old, new, 1)
                 break
         named[name] = tensor
-    if spec.head is ProposalHead.CODE_BRIDGE:
+    if spec.head is ProposalHead.CODE_BRIDGE and "bridge.read" not in named:
         early = named.pop("bridge.early_read_weights")
         last = named.pop("bridge.read_weight")
         named["bridge.read"] = mx.concatenate([early, last[None]], axis=0)
