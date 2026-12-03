@@ -637,6 +637,70 @@ def _rope_inv_freq_and_scaling_for(args: TextArgs) -> tuple[mx.array, float]:
     return _rope_inv_freq_and_scaling(args)
 
 
+# ---------------------------------------------------------------------------
+# MTPLX v3 Wave 2-3 kernel gates & explicit route counters (zero silent fallbacks)
+# ---------------------------------------------------------------------------
+
+def _v3_flag_enabled(env_name: str, default: str = "1") -> bool:
+    raw = (os.environ.get(env_name) or default).strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _v3_gdn_tree_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_GDN_TREE", "1")
+
+
+def _v3_hc_decode_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_HC_DECODE", "1")
+
+
+def _v3_qsa_index_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_QSA_INDEX", "1")
+
+
+def _v3_ple_segmented_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_PLE_SEGMENTED", "1")
+
+
+def _is_gpu_metal_context() -> bool:
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+_V3_ROUTE_COUNTERS: dict[str, int] = {
+    "gdn_v3_tree_verify": 0,
+    "gdn_v3_commit_path": 0,
+    "gdn_v3_fallback": 0,
+    "hc_v3_pre_mix": 0,
+    "hc_v3_post_mix": 0,
+    "hc_v3_fallback": 0,
+    "qsa_v3_score_select": 0,
+    "qsa_v3_tree_select": 0,
+    "qsa_v3_fallback": 0,
+    "qsa_atomic_mrope_rollback": 0,
+    "qsa_atomic_path_commit": 0,
+    "ple_segmented_attach": 0,
+    "ple_segmented_gather": 0,
+    "ple_revision_verified": 0,
+}
+
+
+def _v3_route_count(name: str, delta: int = 1) -> None:
+    _V3_ROUTE_COUNTERS[name] = _V3_ROUTE_COUNTERS.get(name, 0) + int(delta)
+
+
+def v3_route_counters() -> dict[str, int]:
+    """Snapshot of explicit V3 GDN / HC / QSA / PLE route engagement counters."""
+
+    return dict(_V3_ROUTE_COUNTERS)
+
+
+def reset_v3_route_counters() -> None:
+    """Reset explicit V3 route counters (tests & diagnostics)."""
+
+    for key in _V3_ROUTE_COUNTERS:
+        _V3_ROUTE_COUNTERS[key] = 0
+
+
 def _hyper_residual_write(
     hyper: mx.array, block_out: mx.array, inject: mx.array
 ) -> mx.array:
@@ -650,6 +714,38 @@ def _hyper_residual_write(
     contiguous array on both sides -- lets the multiply and the add fuse into
     one kernel. Same operands, same order, same result.
     """
+
+    if (
+        _v3_hc_decode_enabled()
+        and _is_gpu_metal_context()
+        and not in_compiled_step_body()
+        and not qwen4_opdiet_enabled("resid")
+    ):
+        rows = 1
+        for dim in hyper.shape[:-1]:
+            rows *= int(dim)
+        if 1 <= rows < _HC_COMPILE_MIN_ROWS:
+            from mtplx.kernels.v3_hc_decode import (
+                hc_decode_supported,
+                hc_residual_write,
+            )
+
+            hc_count = int(inject.shape[-1])
+            hidden_dim = int(block_out.shape[-1])
+            if (
+                block_out.dtype == hyper.dtype
+                and inject.dtype == hyper.dtype
+                and int(hyper.shape[-1]) == hc_count * hidden_dim
+                and hc_decode_supported(hc_count, hidden_dim, hyper.dtype)
+            ):
+                _v3_route_count("hc_v3_post_mix")
+                return hc_residual_write(hyper, block_out, inject)
+            _v3_route_count("hc_v3_fallback")
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"v3_hc_post_mix declined hc={hc_count}, H={hidden_dim}, "
+                f"dtype={hyper.dtype}, out_dtype={block_out.dtype}",
+            )
 
     if not qwen4_opdiet_enabled("resid"):
         return hyper + (block_out[..., None, :] * inject[..., :, None]).reshape(
@@ -1265,6 +1361,302 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         return True
 
+    def _tree_causal_conv1d(
+        self,
+        qkv: mx.array,
+        conv_state: mx.array,
+        parents: Sequence[int],
+    ) -> mx.array:
+        """Exact ancestor-chain causal depthwise conv1d over tree nodes (zero sibling bleed)."""
+        B, W, C = (int(d) for d in qkv.shape)
+        K = int(self.conv_kernel_size)
+        n_keep = K - 1
+        # Concatenate [conv_state (n_keep rows), qkv (W rows)] -> index table [B, n_keep + W, C].
+        stream = mx.concatenate([conv_state, qkv], axis=1)
+        idx_rows: list[list[int]] = []
+        for w in range(W):
+            chain: list[int] = []
+            cur = w
+            seen: set[int] = set()
+            while 0 <= cur < W and cur not in seen and len(chain) < K:
+                seen.add(cur)
+                chain.append(n_keep + cur)
+                p = int(parents[cur])
+                if p < 0:
+                    break
+                cur = p
+            chain.reverse()
+            pad_len = K - len(chain)
+            prefix = list(range(n_keep - pad_len, n_keep)) if pad_len > 0 else []
+            idx_rows.append(prefix + chain)
+        gather_idx = mx.array(idx_rows, dtype=mx.int32).reshape(-1)
+        windows = mx.take(stream, gather_idx, axis=1).reshape(B, W, K, C)
+        # MLX nn.Conv1d stores depthwise weight as [C, K, 1] -> transpose to [1, 1, K, C].
+        w_conv = self.conv1d.weight.reshape(C, K).T[None, None, :, :]
+        conv_out = (windows.astype(mx.float32) * w_conv.astype(mx.float32)).sum(axis=2)
+        if getattr(self.conv1d, "bias", None) is not None:
+            conv_out = conv_out + self.conv1d.bias.astype(mx.float32)
+        return nn.silu(conv_out).astype(qkv.dtype)
+
+    def verify_tree(
+        self,
+        inputs: mx.array,
+        parent_idx: Optional[Sequence[int] | mx.array] = None,
+        *,
+        cache: Optional[Any] = None,
+        conv_state: Optional[mx.array] = None,
+        delta_state: Optional[mx.array] = None,
+        split_k: Optional[int] = None,
+        force_simd: Optional[bool] = None,
+    ) -> tuple[mx.array, dict[str, Any]]:
+        """Non-destructive speculative tree/chain verification for GatedDeltaNet.
+
+        Runs single-dispatch pure-Metal ``mtplx_gdn_tree_step`` (Class C) on GPU
+        across both chains (``W=1..16``) and arbitrary branching trees
+        (``parent_idx[W]``), never mutating ``cache`` so rejected branches
+        cannot bleed into recurrent state. Returns ``(out, commit_payload)``;
+        hand ``commit_payload`` to :meth:`commit_tree_path` once the accepted
+        path is chosen.
+        """
+        from mtplx.kernels.v3_gdn_tree import (
+            gdn_compute_decay_beta,
+            gdn_tree_supported,
+            gdn_tree_verify_gated,
+        )
+
+        B, W, _ = (int(d) for d in inputs.shape)
+        if parent_idx is None:
+            parents = [w - 1 for w in range(W)]
+        elif isinstance(parent_idx, mx.array):
+            parents = [int(x) for x in parent_idx.reshape(-1).tolist()]
+        else:
+            parents = [int(x) for x in parent_idx]
+        if len(parents) != W:
+            raise ValueError(f"parent_idx length {len(parents)} != W={W}")
+
+        fused_in = getattr(self, "in_proj_fused", None)
+        if fused_in is not None:
+            qkv, z, b, a = fused_in(inputs)
+            z = z.reshape(B, W, self.num_v_heads, self.head_v_dim)
+        else:
+            qkv = _linear(self.in_proj_qkv, inputs)
+            z = _linear(self.in_proj_z, inputs).reshape(
+                B, W, self.num_v_heads, self.head_v_dim
+            )
+            b = self.in_proj_b(inputs)
+            a = self.in_proj_a(inputs)
+
+        if conv_state is None:
+            if cache is not None and cache[0] is not None:
+                conv_state = cache[0]
+            else:
+                conv_state = mx.zeros(
+                    (B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype
+                )
+        if delta_state is None:
+            if cache is not None and cache[1] is not None:
+                delta_state = cache[1]
+            else:
+                delta_state = mx.zeros(
+                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                    dtype=mx.float32,
+                )
+
+        conv_out = self._tree_causal_conv1d(qkv, conv_state, parents)
+        q, k, v = [
+            t.reshape(B, W, h, d)
+            for t, h, d in zip(
+                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+            )
+        ]
+
+        inv_scale = self.head_k_dim**-0.5
+
+        def _l2norm(x: mx.array) -> mx.array:
+            xf = x.astype(mx.float32)
+            return (xf * mx.rsqrt((xf * xf).sum(-1, keepdims=True) + 1e-6)).astype(
+                x.dtype
+            )
+
+        q = inv_scale * _l2norm(q)
+        k = _l2norm(k)
+
+        use_v3 = (
+            _v3_gdn_tree_enabled()
+            and not self.training
+            and _is_gpu_metal_context()
+            and gdn_tree_supported(
+                num_heads=self.num_v_heads,
+                num_k_heads=self.num_k_heads,
+                dv=self.head_v_dim,
+                dk=self.head_k_dim,
+                num_nodes=W,
+            )
+        )
+        if use_v3:
+            _v3_route_count("gdn_v3_tree_verify")
+            gated, decay, beta = gdn_tree_verify_gated(
+                delta_state,
+                q,
+                k,
+                v,
+                a,
+                b,
+                z,
+                self.A_log,
+                self.dt_bias,
+                self.norm.weight,
+                parents,
+                output_gate_type=self.output_gate_type,
+                rms_norm_eps=self.layer_norm_epsilon,
+                scale_q=False,
+                split_k=split_k,
+                force_simd=force_simd,
+            )
+        else:
+            if _is_gpu_metal_context():
+                _v3_route_count("gdn_v3_fallback")
+                _note_demotion(
+                    "qwen4_kernel_capability_fallback",
+                    f"v3_gdn_tree_verify declined Hv={self.num_v_heads}, "
+                    f"Hk={self.num_k_heads}, Dv={self.head_v_dim}, "
+                    f"Dk={self.head_k_dim}, W={W}",
+                )
+            decay, beta = gdn_compute_decay_beta(a, b, self.A_log, self.dt_bias)
+            # Exact ancestor-wise recurrence reference (CPU or declined GPU shape).
+            repeat = self.num_v_heads // self.num_k_heads
+            q_exp = mx.repeat(q.astype(mx.float32), repeat, axis=2) if repeat > 1 else q.astype(mx.float32)
+            k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
+            v_f32 = v.astype(mx.float32)
+            node_states: list[mx.array] = []
+            node_outs: list[mx.array] = []
+            for w in range(W):
+                p = parents[w]
+                s_prev = delta_state.astype(mx.float32) if p < 0 else node_states[p]
+                s_dec = s_prev * decay[:, w, :, None, None]
+                k_w = k_exp[:, w, :, None, :]
+                kv_mem = (s_dec * k_w).sum(axis=-1)
+                delta_w = (v_f32[:, w] - kv_mem) * beta[:, w, :, None]
+                s_new = s_dec + delta_w[..., None] * k_w
+                q_w = q_exp[:, w, :, None, :]
+                y_w = (s_new * q_w).sum(axis=-1)
+                node_states.append(s_new)
+                node_outs.append(y_w)
+            y_all = mx.stack(node_outs, axis=1)
+            gated = self.norm(y_all.astype(z.dtype), z)
+
+        out = _linear(self.out_proj, gated.reshape(B, W, -1))
+        payload = {
+            "qkv": qkv,
+            "k": k,
+            "v": v,
+            "decay": decay,
+            "beta": beta,
+            "conv_state": conv_state,
+            "delta_state": delta_state,
+            "parent_idx": parents,
+        }
+        return out, payload
+
+    def commit_tree_path(
+        self,
+        commit_payload: dict[str, Any],
+        accepted_row_ids: Sequence[int] | mx.array,
+        *,
+        cache: Optional[Any] = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Advance GDN ``(conv_state, delta_state)`` strictly along ``accepted_row_ids``.
+
+        Guarantees zero rejected-branch bleed: when no rows are accepted
+        (empty or all ``-1``), returns the exact pre-verify ``(conv_state,
+        delta_state)`` bit-identically.
+        """
+        from mtplx.kernels.v3_gdn_tree import gdn_commit_path, gdn_tree_supported
+
+        qkv = commit_payload["qkv"]
+        k = commit_payload["k"]
+        v = commit_payload["v"]
+        decay = commit_payload["decay"]
+        beta = commit_payload["beta"]
+        conv_pre = commit_payload["conv_state"]
+        s_base = commit_payload["delta_state"]
+        B, W = int(qkv.shape[0]), int(qkv.shape[1])
+
+        if isinstance(accepted_row_ids, mx.array):
+            raw_ids = [int(x) for x in accepted_row_ids.reshape(-1).tolist()]
+        else:
+            raw_ids = [int(x) for x in accepted_row_ids]
+        valid_ids = [idx for idx in raw_ids if idx >= 0]
+        n_acc = len(valid_ids)
+        for idx in valid_ids:
+            if idx >= W:
+                raise IndexError(
+                    f"accepted_row_id {idx} out of bounds for tree width W={W}"
+                )
+
+        if n_acc == 0:
+            conv_tail = conv_pre
+            s_out = s_base
+        else:
+            idx_arr = mx.array(valid_ids, dtype=mx.int32)
+            sel_qkv = mx.take(qkv, idx_arr, axis=1)
+            conv_stream = mx.concatenate([conv_pre, sel_qkv], axis=1)
+            conv_tail = mx.contiguous(conv_stream[:, -(self.conv_kernel_size - 1) :, :])
+
+            use_v3 = (
+                _v3_gdn_tree_enabled()
+                and not self.training
+                and _is_gpu_metal_context()
+                and gdn_tree_supported(
+                    num_heads=self.num_v_heads,
+                    num_k_heads=self.num_k_heads,
+                    dv=self.head_v_dim,
+                    dk=self.head_k_dim,
+                    num_nodes=W,
+                )
+            )
+            if use_v3:
+                _v3_route_count("gdn_v3_commit_path")
+                acc_batch = [valid_ids for _ in range(B)]
+                s_out = gdn_commit_path(
+                    s_base,
+                    k,
+                    v,
+                    decay,
+                    beta,
+                    acc_batch,
+                    n_acc,
+                )
+            else:
+                if _is_gpu_metal_context():
+                    _v3_route_count("gdn_v3_fallback")
+                    _note_demotion(
+                        "qwen4_kernel_capability_fallback",
+                        f"v3_gdn_commit_path declined Hv={self.num_v_heads}, "
+                        f"Hk={self.num_k_heads}, Dv={self.head_v_dim}, "
+                        f"Dk={self.head_k_dim}, W={W}",
+                    )
+                repeat = self.num_v_heads // self.num_k_heads
+                k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
+                v_f32 = v.astype(mx.float32)
+                s_cur = s_base.astype(mx.float32)
+                for row_id in valid_ids:
+                    s_dec = s_cur * decay[:, row_id, :, None, None]
+                    k_w = k_exp[:, row_id, :, None, :]
+                    kv_mem = (s_dec * k_w).sum(axis=-1)
+                    delta_w = (v_f32[:, row_id] - kv_mem) * beta[:, row_id, :, None]
+                    s_cur = s_dec + delta_w[..., None] * k_w
+                s_out = s_cur
+
+        if cache is not None:
+            cache[0] = conv_tail
+            cache[1] = s_out
+            if n_acc > 0:
+                cache.advance(n_acc)
+        return conv_tail, s_out
+
 
 @mx.compile
 def _verify_inject(logits: mx.array, hc_count: int) -> mx.array:
@@ -1554,6 +1946,120 @@ class GatedResidual(nn.Module):
         else:
             inject = 2.0 * mx.sigmoid(logits / self.hc_count)
         return mixed_input, hyper_input, inject
+
+    def pre_mix_v3(
+        self,
+        hyper_input: mx.array,
+        w_pre: mx.array,
+        norm_weight: Optional[mx.array] = None,
+        *,
+        split_h: Optional[int] = None,
+        return_inv_rms: bool = False,
+    ) -> mx.array | tuple[mx.array, mx.array]:
+        """Pure-Metal parameterized HC Launch 1 (stream contraction + RMSNorm).
+
+        Supports arbitrary ``hc_count`` (4, 8, ...) and ``hidden_size``
+        (2048, 2560, 4096, 5120, any multiple of 32) with lock-free ``split_h``
+        dual-die scaling and zero closed-set fences.
+        """
+        from mtplx.kernels.v3_hc_decode import hc_decode_supported, hc_pre_mix
+
+        lead = hyper_input.shape[:-1]
+        if int(hyper_input.shape[-1]) == self.hc_count * self.hidden_size:
+            x_streams = hyper_input.reshape(*lead, self.hc_count, self.hidden_size)
+        else:
+            x_streams = hyper_input
+        nw = (
+            self.hc_norm.weight[: self.hidden_size]
+            if norm_weight is None
+            else norm_weight
+        )
+        if (
+            _v3_hc_decode_enabled()
+            and _is_gpu_metal_context()
+            and hc_decode_supported(self.hc_count, self.hidden_size, x_streams.dtype)
+            and nw.dtype == x_streams.dtype
+        ):
+            _v3_route_count("hc_v3_pre_mix")
+            return hc_pre_mix(
+                x_streams,
+                w_pre,
+                nw,
+                rms_eps=self.hc_norm.eps,
+                split_h=split_h,
+                return_inv_rms=return_inv_rms,
+            )
+        if _is_gpu_metal_context():
+            _v3_route_count("hc_v3_fallback")
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"v3_hc_pre_mix declined hc={self.hc_count}, H={self.hidden_size}, "
+                f"dtype={x_streams.dtype}",
+            )
+        wp = w_pre.astype(mx.float32)
+        if wp.ndim == 1:
+            wp = wp.reshape((1,) * len(x_streams.shape[:-2]) + (self.hc_count, 1))
+        else:
+            wp = wp[..., None]
+        h_f32 = (x_streams.astype(mx.float32) * wp).sum(axis=-2)
+        inv_rms = mx.rsqrt(mx.mean(h_f32 * h_f32, axis=-1, keepdims=True) + self.hc_norm.eps)
+        branch_in = (h_f32 * inv_rms * nw.astype(mx.float32)).astype(x_streams.dtype)
+        if return_inv_rms:
+            return branch_in, inv_rms[..., 0]
+        return branch_in
+
+    def post_mix_v3(
+        self,
+        hyper_input: mx.array,
+        branch_out: mx.array,
+        w_post: mx.array,
+        w_res: Optional[mx.array] = None,
+        *,
+        force_simd: Optional[bool] = None,
+    ) -> mx.array:
+        """Pure-Metal parameterized HC Launch 2 (residual stream mix + writeback)."""
+        from mtplx.kernels.v3_hc_decode import hc_decode_supported, hc_post_mix
+
+        flat_in = int(hyper_input.shape[-1]) == self.hc_count * self.hidden_size
+        lead = hyper_input.shape[:-1] if flat_in else hyper_input.shape[:-2]
+        x_streams = (
+            hyper_input.reshape(*lead, self.hc_count, self.hidden_size)
+            if flat_in
+            else hyper_input
+        )
+        wr = mx.eye(self.hc_count, dtype=mx.float32) if w_res is None else w_res
+        if (
+            _v3_hc_decode_enabled()
+            and _is_gpu_metal_context()
+            and hc_decode_supported(self.hc_count, self.hidden_size, x_streams.dtype)
+            and branch_out.dtype == x_streams.dtype
+        ):
+            _v3_route_count("hc_v3_post_mix")
+            out_streams = hc_post_mix(
+                x_streams, branch_out, wr, w_post, force_simd=force_simd
+            )
+            return out_streams.reshape(hyper_input.shape) if flat_in else out_streams
+        if _is_gpu_metal_context():
+            _v3_route_count("hc_v3_fallback")
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"v3_hc_post_mix declined hc={self.hc_count}, H={self.hidden_size}, "
+                f"dtype={x_streams.dtype}",
+            )
+        wr_f32 = wr.astype(mx.float32)
+        wp_f32 = w_post.astype(mx.float32)
+        x_f32 = x_streams.astype(mx.float32)
+        b_f32 = branch_out.astype(mx.float32)
+        if wr_f32.ndim == 2:
+            mixed = mx.matmul(wr_f32, x_f32)
+        else:
+            mixed = mx.matmul(wr_f32, x_f32)
+        if wp_f32.ndim == 1:
+            wp_b = wp_f32.reshape((1,) * len(lead) + (self.hc_count, 1))
+        else:
+            wp_b = wp_f32[..., None]
+        out_streams = (mixed + wp_b * b_f32[..., None, :]).astype(x_streams.dtype)
+        return out_streams.reshape(hyper_input.shape) if flat_in else out_streams
 
 
 
@@ -3983,6 +4489,16 @@ class QSACache:
                 self.position_ids[:, start:end] = self._positions3_for_span(start, length, vrope)
 
     def write_pooled(self, blocks: mx.array, nb_start: int, nb_total: int) -> None:
+        if self._spec_stack and self.pooled is not None:
+            snap = self._spec_stack[-1]
+            overlap_end = min(int(nb_total), int(snap["base_pooled_len"]))
+            if int(nb_start) < overlap_end:
+                saved_p = snap.setdefault("overwritten_pooled", {})
+                if int(nb_start) not in saved_p:
+                    saved_p[int(nb_start)] = (
+                        overlap_end,
+                        mx.array(self.pooled[:, int(nb_start) : overlap_end, :]),
+                    )
         if self.pooled is None or nb_total > self.pooled.shape[1]:
             current = 0 if self.pooled is None else self.pooled.shape[1]
             cap = self._growth_rows(
@@ -4125,6 +4641,8 @@ class QSACache:
                 "tail_pos": tail_pos,
                 "boundary_pooled": boundary_pooled,
                 "overwritten_raw": {},
+                "overwritten_pooled": {},
+                "had_position_ids": self.position_ids is not None,
             }
         )
         return base_offset
@@ -4165,6 +4683,13 @@ class QSACache:
                 self.raw_keys[:, ov_start:ov_end, :] = saved_raw
             if self.position_ids is not None and saved_pos is not None:
                 self.position_ids[:, ov_start:ov_end] = saved_pos
+        for ov_b_start, (ov_b_end, saved_pooled) in snap.get("overwritten_pooled", {}).items():
+            if self.pooled is not None:
+                self.pooled[:, ov_b_start:ov_b_end, :] = saved_pooled
+                if self.pooled_f32_t is not None:
+                    self.pooled_f32_t[..., ov_b_start:ov_b_end] = mx.swapaxes(
+                        saved_pooled.astype(mx.float32), 1, 2
+                    )[:, None]
 
         tail_start = int(snap["tail_start"])
         if snap["tail_raw"] is not None and self.raw_keys is not None:
@@ -4197,6 +4722,9 @@ class QSACache:
             target_pooled = min(target_pooled, base_pooled)
         self.pooled_len = target_pooled
         self._clear_rejected_tail(target_offset, target_pooled)
+        if keep_tokens == 0 and target_offset == 0 and not snap.get("had_position_ids", True):
+            self.position_ids = None
+        _v3_route_count("qsa_atomic_mrope_rollback")
         return trim_n
 
     def commit_speculative_path(
@@ -4212,7 +4740,9 @@ class QSACache:
         """Atomically commit only the accepted tree-verify path into this cache.
 
         Ignores any negative padding sentinels (e.g. ``-1``) in
-        ``accepted_tree_indices``. Updates KV, raw indexer keys, 3-axis M-RoPE
+        ``accepted_tree_indices``. Validates every index BEFORE mutating any
+        buffer, reconciles any open speculative bookmark so rejected sibling
+        writes cannot bleed, and updates KV, raw indexer keys, 3-axis M-RoPE
         positions, and newly completed pooled blocks in lockstep.
         """
         if isinstance(accepted_tree_indices, mx.array):
@@ -4220,8 +4750,25 @@ class QSACache:
         else:
             raw_ids = [int(x) for x in accepted_tree_indices]
         valid_ids = [idx for idx in raw_ids if idx >= 0]
+        tree_len = min(
+            int(tree_k.shape[2]),
+            int(tree_v.shape[2]),
+            int(tree_raw_keys.shape[1]),
+        )
+        if tree_positions3 is not None:
+            tree_len = min(tree_len, int(tree_positions3.shape[-1]))
+        for idx in valid_ids:
+            if idx >= tree_len:
+                raise IndexError(
+                    f"accepted tree index {idx} out of bounds for tree_len={tree_len}"
+                )
         if not valid_ids:
+            if self._spec_stack:
+                self.rollback_speculative_round(keep_tokens=0)
+            _v3_route_count("qsa_atomic_path_commit")
             return 0
+        if self._spec_stack:
+            self.rollback_speculative_round(keep_tokens=0)
         idx_arr = mx.array(valid_ids, dtype=mx.int32)
         sel_k = mx.take(tree_k, idx_arr, axis=2)
         sel_v = mx.take(tree_v, idx_arr, axis=2)
@@ -4229,12 +4776,13 @@ class QSACache:
         sel_pos3 = (
             None
             if tree_positions3 is None
-            else mx.take(tree_positions3, idx_arr, axis=1)
+            else mx.take(tree_positions3, idx_arr, axis=-1)
         )
         self.write_raw(sel_raw, positions3=sel_pos3)
         self.kv.update_and_fetch(sel_k, sel_v)
         if indexer is not None:
             indexer._extend_pooled(self, int(self.kv.offset))
+        _v3_route_count("qsa_atomic_path_commit")
         return len(valid_ids)
 
     def is_trimmable(self) -> bool:
@@ -4244,7 +4792,7 @@ class QSACache:
         trimmed = self.kv.trim(n)
         target_offset = int(self.kv.offset)
         # If trimming crosses an active speculative bookmark, restore the saved
-        # pre-round tail & M-RoPE positions before truncating.
+        # pre-round tail, overwritten pooled blocks & M-RoPE positions before truncating.
         while self._spec_stack and target_offset <= int(self._spec_stack[-1]["base_offset"]):
             snap = self._spec_stack.pop()
             for ov_start, (ov_end, saved_raw, saved_pos) in snap["overwritten_raw"].items():
@@ -4258,6 +4806,28 @@ class QSACache:
                         self.position_ids[:, ov_start:end_keep] = saved_pos[
                             :, : end_keep - ov_start
                         ]
+            target_pooled_cap = target_offset // self.ratio
+            for ov_b_start, (ov_b_end, saved_pooled) in snap.get("overwritten_pooled", {}).items():
+                end_b = min(ov_b_end, target_pooled_cap)
+                if end_b > ov_b_start and self.pooled is not None:
+                    sliced = saved_pooled[:, : end_b - ov_b_start, :]
+                    self.pooled[:, ov_b_start:end_b, :] = sliced
+                    if self.pooled_f32_t is not None:
+                        self.pooled_f32_t[..., ov_b_start:end_b] = mx.swapaxes(
+                            sliced.astype(mx.float32), 1, 2
+                        )[:, None]
+            base_pooled = int(snap["base_pooled_len"])
+            if (
+                snap["boundary_pooled"] is not None
+                and self.pooled is not None
+                and base_pooled > 0
+                and target_offset >= base_pooled * self.ratio
+            ):
+                self.pooled[:, base_pooled - 1 : base_pooled, :] = snap["boundary_pooled"]
+                if self.pooled_f32_t is not None:
+                    self.pooled_f32_t[..., base_pooled - 1 : base_pooled] = mx.swapaxes(
+                        snap["boundary_pooled"].astype(mx.float32), 1, 2
+                    )[:, None]
             tail_start = int(snap["tail_start"])
             restore_end = min(int(snap["base_offset"]), target_offset)
             if snap["tail_raw"] is not None and self.raw_keys is not None and restore_end > tail_start:
@@ -4575,19 +5145,67 @@ class QSAIndexer(nn.Module):
                 else mx.concatenate(blocks_list, axis=1)
             )
             # Score query u [1, 1, H, D] against all_pooled [1, branch_nb, D].
-            qu = q[:, u : u + 1, :, :].astype(mx.float32)  # [1, 1, H, D]
-            pt = mx.swapaxes(all_pooled.astype(mx.float32), 1, 2)[:, None]  # [1, 1, D, branch_nb]
-            sc = mx.matmul(qu, pt)
-            sc = mx.maximum(sc, 0.0).sum(axis=2)[0, 0] / divisor  # [branch_nb]
-            blk_ids = mx.arange(branch_nb, dtype=mx.float32)
-            sc = sc - blk_ids * 1e-12
-            k_eff = min(self.block_topk, branch_nb)
-            top = mx.argpartition(sc, kth=branch_nb - k_eff)[branch_nb - k_eff :]
-            mx.eval(top)
-            for bid in top.tolist():
-                b_start = int(bid) * ratio
-                for off in range(ratio):
-                    mask_np[u, branch_cols[b_start + off]] = True
+            qu_raw = q[:, u : u + 1, :, :]
+            use_v3_tree = False
+            if _v3_qsa_index_enabled() and _is_gpu_metal_context():
+                from mtplx.kernels.v3_qsa_index import (
+                    qsa_index_select,
+                    qsa_v3_supported,
+                )
+
+                ap_match = (
+                    all_pooled
+                    if all_pooled.dtype == qu_raw.dtype
+                    else all_pooled.astype(qu_raw.dtype)
+                )
+                if qsa_v3_supported(
+                    qu_raw,
+                    ap_match,
+                    block_topk=self.block_topk,
+                    compress_ratio=ratio,
+                ):
+                    use_v3_tree = True
+                    _v3_route_count("qsa_v3_tree_select")
+                    block_ids_u, block_valid_u, _ = qsa_index_select(
+                        qu_raw,
+                        ap_match,
+                        pos_start=branch_total - 1,
+                        total_tokens=branch_total,
+                        block_topk=self.block_topk,
+                        compress_ratio=ratio,
+                        logical_blocks=branch_nb,
+                        mode="blocks",
+                    )
+                    mx.eval(block_ids_u, block_valid_u)
+                    for bid, is_val in zip(
+                        block_ids_u[0].tolist(), block_valid_u[0].tolist()
+                    ):
+                        if not is_val:
+                            continue
+                        b_start = int(bid) * ratio
+                        for off in range(ratio):
+                            mask_np[u, branch_cols[b_start + off]] = True
+                else:
+                    _v3_route_count("qsa_v3_fallback")
+                    _note_demotion(
+                        "qwen4_kernel_capability_fallback",
+                        f"v3_qsa_tree_select declined H={self.n_heads}, D={self.head_dim}, "
+                        f"K={self.block_topk}, r={ratio}, dtype={qu_raw.dtype}",
+                    )
+            if not use_v3_tree:
+                qu = qu_raw.astype(mx.float32)  # [1, 1, H, D]
+                pt = mx.swapaxes(all_pooled.astype(mx.float32), 1, 2)[:, None]  # [1, 1, D, branch_nb]
+                sc = mx.matmul(qu, pt)
+                sc = mx.maximum(sc, 0.0).sum(axis=2)[0, 0] / divisor  # [branch_nb]
+                blk_ids = mx.arange(branch_nb, dtype=mx.float32)
+                sc = sc - blk_ids * 1e-12
+                k_eff = min(self.block_topk, branch_nb)
+                top = mx.argpartition(sc, kth=branch_nb - k_eff)[branch_nb - k_eff :]
+                mx.eval(top)
+                for bid in top.tolist():
+                    b_start = int(bid) * ratio
+                    for off in range(ratio):
+                        mask_np[u, branch_cols[b_start + off]] = True
             # Always include this branch's incomplete tail tokens [branch_nb*ratio .. branch_total-1].
             for pos in range(branch_nb * ratio, branch_total):
                 mask_np[u, branch_cols[pos]] = True
@@ -5812,6 +6430,108 @@ class QSAIndexer(nn.Module):
                 )
             return ("flash_prefill", block_ids, block_valid)
 
+        # V3 clean-room tiled pure-Metal QSA pooled-key scorer + lock-free
+        # split-blocks top-k selector (Class C). Covers ALL legal (H_idx,
+        # D_idx, compress_ratio, indexer_budget) including Qwen4 Dense 16x256,
+        # Qwen4 MoE 4x256, and Flash-Next 4x128 with zero closed-set fences.
+        if (
+            _v3_qsa_index_enabled()
+            and _is_gpu_metal_context()
+            and pooled is not None
+            and nb_total > 0
+            and not (decode and _qsa_gather_decode_enabled())
+        ):
+            from mtplx.kernels.v3_qsa_index import (
+                qsa_index_select,
+                qsa_v3_supported,
+            )
+
+            pooled_v3 = pooled if pooled.dtype == q.dtype else pooled.astype(q.dtype)
+            if qsa_v3_supported(
+                q,
+                pooled_v3,
+                block_topk=self.block_topk,
+                compress_ratio=self.ratio,
+            ):
+                _v3_route_count("qsa_v3_score_select")
+                if large_prefill:
+                    block_ids, block_valid, _ = qsa_index_select(
+                        q,
+                        pooled_v3,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        block_topk=self.block_topk,
+                        compress_ratio=self.ratio,
+                        logical_blocks=nb_total,
+                        mode="blocks",
+                    )
+                    _qsa_prefill_count("v3_metal_selector")
+                    return ("flash_prefill", block_ids, block_valid)
+                if decode and _qsa_flash_enabled():
+                    block_ids, _, _ = qsa_index_select(
+                        q,
+                        pooled_v3,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        block_topk=self.block_topk,
+                        compress_ratio=self.ratio,
+                        logical_blocks=nb_total,
+                        mode="blocks",
+                    )
+                    tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                    return ("flash", block_ids[0], tail_start)
+                if (
+                    decode
+                    and _QSA_DRAFT_ROWS.get()
+                    and not _qsa_flash_enabled()
+                    and not _qsa_gather_decode_enabled()
+                ):
+                    block_ids, _, _ = qsa_index_select(
+                        q,
+                        pooled_v3,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        block_topk=self.block_topk,
+                        compress_ratio=self.ratio,
+                        logical_blocks=nb_total,
+                        mode="blocks",
+                    )
+                    tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                    return ("draft_rows", block_ids[0], tail_start)
+                if (
+                    not decode
+                    and _qsa_gather_enabled()
+                    and S <= _qsa_gather_max_rows()
+                    and T >= _qsa_gather_min_context()
+                ):
+                    token_idx, token_ok = qsa_index_select(
+                        q,
+                        pooled_v3,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        block_topk=self.block_topk,
+                        compress_ratio=self.ratio,
+                        logical_blocks=nb_total,
+                        mode="row_tokens",
+                    )
+                    return ("gather_rows", token_idx, token_ok)
+                return qsa_index_select(
+                    q,
+                    pooled_v3,
+                    pos_start=pos_start,
+                    total_tokens=T,
+                    block_topk=self.block_topk,
+                    compress_ratio=self.ratio,
+                    logical_blocks=nb_total,
+                    mode="dense_mask",
+                )
+            _v3_route_count("qsa_v3_fallback")
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"v3_qsa_index declined H={self.n_heads}, D={self.head_dim}, "
+                f"K={self.block_topk}, r={self.ratio}, dtype={q.dtype}",
+            )
+
         # The original custom selector scores a row serially inside one
         # threadgroup.  Keep it for decode/small verify only; large-S prefill
         # either takes the tiled scorer above or the stock vectorized oracle.
@@ -6681,8 +7401,56 @@ class NGramTable(nn.Module):
             self.weight = mx.zeros((max(rows, 1), dim))
         self._sidecar = None
 
-    def attach_sidecar(self, path: Path):
+    def attach_sidecar(
+        self,
+        path: Union[Path, Sequence[Path]],
+        *,
+        layer_idx: int = 0,
+        max_segment_bytes: Optional[int] = None,
+        budget_manager: Optional[Any] = None,
+        requested_lease_bytes: Optional[int] = None,
+        min_lease_bytes: int = 0,
+        verify_revision_on_gather: bool = False,
+    ):
         self.pop("weight", None)
+        if isinstance(path, (list, tuple)):
+            shard_paths = [Path(p) for p in path]
+            if not shard_paths:
+                raise ValueError("attach_sidecar received an empty shard list")
+            shard_specs = []
+            bits = 4
+            group_size = 32
+            for s_idx, spath in enumerate(shard_paths):
+                header, data_start = _read_safetensors_header(spath)
+                meta = header.get("__metadata__", {})
+                if s_idx == 0:
+                    bits = int(meta.get("ngram_bits", 4))
+                    group_size = int(meta.get("ngram_group_size", 32))
+                names = ("weight",) if bits == 0 else ("weight", "scales", "biases")
+                s_entries = {name: (header[f"ngram.{name}"], data_start) for name in names}
+                shard_specs.append(
+                    {
+                        "shard_idx": s_idx,
+                        "path": spath,
+                        "entries": s_entries,
+                    }
+                )
+            self._sidecar = _SidecarGather(
+                shard_paths[0],
+                shard_specs[0]["entries"],
+                bits=bits,
+                group_size=group_size,
+                layer_idx=layer_idx,
+                shard_specs=shard_specs,
+                max_segment_bytes=max_segment_bytes,
+                budget_manager=budget_manager,
+                requested_lease_bytes=requested_lease_bytes,
+                min_lease_bytes=min_lease_bytes,
+                verify_revision_on_gather=verify_revision_on_gather,
+            )
+            return
+
+        path = Path(path)
         header, data_start = _read_safetensors_header(path)
         meta = header.get("__metadata__", {})
         entries = {}
@@ -6695,7 +7463,26 @@ class NGramTable(nn.Module):
             entries,
             bits=int(meta.get("ngram_bits", 4)),
             group_size=int(meta.get("ngram_group_size", 32)),
+            layer_idx=layer_idx,
+            max_segment_bytes=max_segment_bytes,
+            budget_manager=budget_manager,
+            requested_lease_bytes=requested_lease_bytes,
+            min_lease_bytes=min_lease_bytes,
+            verify_revision_on_gather=verify_revision_on_gather,
         )
+
+    def verify_sidecar_revisions(self, *, check_header_digest: bool = False) -> None:
+        if self._sidecar is not None:
+            self._sidecar.verify_revisions(check_header_digest=check_header_digest)
+
+    def sidecar_receipt(self) -> Optional[dict]:
+        if self._sidecar is None:
+            return None
+        return self._sidecar.receipt()
+
+    def close(self) -> None:
+        if self._sidecar is not None:
+            self._sidecar.close()
 
     def __call__(self, ids: mx.array) -> mx.array:
         if self._sidecar is not None:
@@ -6727,14 +7514,28 @@ class _SidecarGather:
     # memmap path (which still warms the page cache for later decode).
     _HOT_PATH_MAX_ROWS = 4096
 
-    def __init__(self, path: Path, entries, bits: int, group_size: int):
+    def __init__(self, path: Path, entries, bits: int, group_size: int, *,
+        layer_idx: int = 0,
+        shard_specs: Optional[list[dict]] = None,
+        max_segment_bytes: Optional[int] = None,
+        budget_manager: Optional[Any] = None,
+        requested_lease_bytes: Optional[int] = None,
+        min_lease_bytes: int = 0,
+        verify_revision_on_gather: bool = False,
+    ):
         import numpy as np
         from collections import OrderedDict
 
-        from mtplx.ple_row_gather import madvise_choice, prefill_warm_choice
+        from mtplx.ple_row_gather import (
+            SegmentedPLETable,
+            default_ple_budget_manager,
+            madvise_choice,
+            prefill_warm_choice,
+        )
 
         self.bits = bits
         self.group_size = group_size
+        self.layer_idx = int(layer_idx)
         self._maps = {}
         self._row_meta = []
         self.vectorized_gathers = 0
@@ -6742,48 +7543,121 @@ class _SidecarGather:
         self.advised_gathers = 0
         self.prefill_warm = prefill_warm_choice()
         self.madvise_applied, _advice_value = madvise_choice()
-        self._fd = os.open(str(path), os.O_RDONLY)
-        for name, (info, data_start) in entries.items():
-            dtype = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16}[info["dtype"]]
-            shape = tuple(info["shape"])
-            offset = data_start + info["data_offsets"][0]
-            mm = np.memmap(path, mode="r", dtype=dtype, offset=offset, shape=shape)
-            try:
-                # Default (flag off): MADV_RANDOM -- row ids are
-                # hash-scattered, so readahead around a mapping fault is
-                # wasted IO.  Under MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY the
-                # mapping faults are the ascending pre-touch and the
-                # vectorised gather's residual misses instead, which readahead
-                # helps, so `madvise_choice` flips it; MTPLX_QWEN4_NGRAM_MADVISE
-                # overrides either way.  (pread(2) never consulted this advice
-                # at all, so the pread pool's behaviour is unchanged.)
-                mm._mmap.madvise(_advice_value)
-            except (AttributeError, OSError, ValueError):
-                self.madvise_applied = "unavailable"
-            self._maps[name] = (mm, info["dtype"])
-            itemsize = 4 if info["dtype"] == "U32" else 2
-            self._row_meta.append((offset, int(shape[1]) * itemsize))
-        self.row_layout = "planar"
-        row_file = os.environ.get("MTPLX_NGRAM_ROW_FILE")
-        if row_file:
-            from mtplx.ngram_row_layout import open_rows
+        self._verify_revision_on_gather = bool(verify_revision_on_gather)
+        self._segmented_table = None
+        self._use_segmented_gather = False
+        self._fd = None
 
-            row_path = Path(row_file).expanduser()
-            try:
-                maps, record = open_rows(row_path, path, entries)
-                row_fd = os.open(str(row_path), os.O_RDONLY)
-            except Exception:
+        multi_shard = shard_specs is not None and len(shard_specs) > 1
+        try:
+            hot_mb = int(os.environ.get("MTPLX_NGRAM_HOT_MB", "1024"))
+        except ValueError:
+            hot_mb = 1024
+
+        if multi_shard:
+            # Multi-shard segmented PLE table: SegmentedPLETable owns all shard
+            # mmaps, file revisions, and (layer_idx, shard_idx) isolation.
+            for name, (info, _data_start) in entries.items():
+                self._maps[name] = (None, info["dtype"])
+                itemsize = 4 if info["dtype"] == "U32" else 2
+                self._row_meta.append((0, int(info["shape"][1]) * itemsize))
+            self.row_layout = "segmented_sharded"
+        else:
+            self._fd = os.open(str(path), os.O_RDONLY)
+            for name, (info, data_start) in entries.items():
+                dtype = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16}[info["dtype"]]
+                shape = tuple(info["shape"])
+                offset = data_start + info["data_offsets"][0]
+                mm = np.memmap(path, mode="r", dtype=dtype, offset=offset, shape=shape)
+                try:
+                    # Default (flag off): MADV_RANDOM -- row ids are
+                    # hash-scattered, so readahead around a mapping fault is
+                    # wasted IO.  Under MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY the
+                    # mapping faults are the ascending pre-touch and the
+                    # vectorised gather's residual misses instead, which readahead
+                    # helps, so `madvise_choice` flips it; MTPLX_QWEN4_NGRAM_MADVISE
+                    # overrides either way.  (pread(2) never consulted this advice
+                    # at all, so the pread pool's behaviour is unchanged.)
+                    mm._mmap.madvise(_advice_value)
+                except (AttributeError, OSError, ValueError):
+                    self.madvise_applied = "unavailable"
+                self._maps[name] = (mm, info["dtype"])
+                itemsize = 4 if info["dtype"] == "U32" else 2
+                self._row_meta.append((offset, int(shape[1]) * itemsize))
+            self.row_layout = "planar"
+            row_file = os.environ.get("MTPLX_NGRAM_ROW_FILE")
+            if row_file:
+                from mtplx.ngram_row_layout import open_rows
+
+                row_path = Path(row_file).expanduser()
+                try:
+                    maps, record = open_rows(row_path, path, entries)
+                    row_fd = os.open(str(row_path), os.O_RDONLY)
+                except Exception:
+                    os.close(self._fd)
+                    raise
                 os.close(self._fd)
-                raise
-            os.close(self._fd)
-            self._fd, self._maps, self._row_meta = row_fd, maps, [record]
-            path = row_path
-            self.row_layout = "interleaved"
-            print(f"[qwen4_exp] ngram row layout: interleaved ({record[1]} bytes/row)", flush=True)
+                self._fd, self._maps, self._row_meta = row_fd, maps, [record]
+                path = row_path
+                self.row_layout = "interleaved"
+                print(f"[qwen4_exp] ngram row layout: interleaved ({record[1]} bytes/row)", flush=True)
+
+        if multi_shard or (_v3_ple_segmented_enabled() and self.row_layout != "interleaved"):
+            # Build SegmentedPLETable for maxBufferLength-safe segmentation,
+            # (size + mtime_ns + inode + header_digest) revision tracking,
+            # per-table budget leasing, and (layer_idx, shard_idx) isolation.
+            table_bytes = 0
+            specs_for_size = shard_specs if shard_specs is not None else [{"entries": entries}]
+            for sp in specs_for_size:
+                for _nm, (inf, _ds) in sp["entries"].items():
+                    table_bytes += int(inf["data_offsets"][1]) - int(inf["data_offsets"][0])
+            hot_budget = max(0, hot_mb) * 2**20
+            eff_req_lease = (
+                int(requested_lease_bytes)
+                if requested_lease_bytes is not None
+                else min(hot_budget, table_bytes)
+            )
+            eff_mgr = (
+                budget_manager
+                if budget_manager is not None
+                else (default_ple_budget_manager() if eff_req_lease > 0 else None)
+            )
+            eff_min_lease = int(min_lease_bytes) if budget_manager is not None else 0
+            if shard_specs is not None:
+                self._segmented_table = SegmentedPLETable.from_shards(
+                    shard_specs,
+                    layer_idx=self.layer_idx,
+                    table_name=f"ngram_l{self.layer_idx}",
+                    max_segment_bytes=max_segment_bytes,
+                    madvise_value=_advice_value,
+                    budget_manager=eff_mgr,
+                    requested_lease_bytes=eff_req_lease,
+                    min_lease_bytes=eff_min_lease,
+                )
+            else:
+                self._segmented_table = SegmentedPLETable.from_safetensors(
+                    path,
+                    entries,
+                    layer_idx=self.layer_idx,
+                    shard_idx=0,
+                    table_name=f"ngram_l{self.layer_idx}",
+                    max_segment_bytes=max_segment_bytes,
+                    madvise_value=_advice_value,
+                    budget_manager=eff_mgr,
+                    requested_lease_bytes=eff_req_lease,
+                    min_lease_bytes=eff_min_lease,
+                )
+            self._use_segmented_gather = bool(
+                multi_shard
+                or self._segmented_table.segment_count() > len(self._segmented_table.segments_by_map)
+                or self._verify_revision_on_gather
+            )
+            _v3_route_count("ple_segmented_attach")
+
         self._pool = None
         self.prefetch_batches = 0
         self.lookahead_batches = 0
-        if os.environ.get("MTPLX_NGRAM_PREFETCH", "1") != "0":
+        if not multi_shard and os.environ.get("MTPLX_NGRAM_PREFETCH", "1") != "0":
             from concurrent.futures import ThreadPoolExecutor
 
             self._pool = ThreadPoolExecutor(
@@ -6800,14 +7674,45 @@ class _SidecarGather:
         # (default 1024; 0 disables).
         self._hot = OrderedDict()
         self._hot_row_bytes = max(1, sum(rb for _, rb in self._row_meta))
-        try:
-            hot_mb = int(os.environ.get("MTPLX_NGRAM_HOT_MB", "1024"))
-        except ValueError:
-            hot_mb = 1024
         self._hot_cap_rows = (max(0, hot_mb) * 2**20) // self._hot_row_bytes
         self.hot_hits = 0
         self.hot_misses = 0
         self.prewarm_at_load = self._prewarm_table(path)
+
+    def verify_revisions(self, *, check_header_digest: bool = False) -> None:
+        if self._segmented_table is not None:
+            self._segmented_table.verify_revisions(
+                check_header_digest=check_header_digest
+            )
+            _v3_route_count("ple_revision_verified")
+
+    def receipt(self) -> dict:
+        base = {
+            "layer_idx": self.layer_idx,
+            "row_layout": self.row_layout,
+            "use_segmented_gather": self._use_segmented_gather,
+            "vectorized_gathers": self.vectorized_gathers,
+            "pread_gathers": self.pread_gathers,
+            "advised_gathers": self.advised_gathers,
+            "hot_hits": self.hot_hits,
+            "hot_misses": self.hot_misses,
+        }
+        if self._segmented_table is not None:
+            base["segmented"] = self._segmented_table.receipt()
+        return base
+
+    def close(self) -> None:
+        if self._segmented_table is not None:
+            self._segmented_table.close()
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
 
     def _prewarm_table(self, path: Path) -> dict:
         """Pre-read as much of the table as the budget allows (MTPLX_NGRAM_PREWARM).
@@ -6834,6 +7739,9 @@ class _SidecarGather:
             record_prewarm,
             run_prewarm,
         )
+
+        if self._fd is None:
+            return {"mode": "segmented", "budget_bytes": 0, "bytes_read": 0}
 
         receipt = run_prewarm(
             table_path=path,
@@ -6958,6 +7866,19 @@ class _SidecarGather:
         )
 
         uniq, inverse = np.unique(flat, return_inverse=True)
+        if self._use_segmented_gather and self._segmented_table is not None:
+            _v3_route_count("ple_segmented_gather")
+            mats = self._segmented_table.gather_rows(
+                flat,
+                names=names,
+                verify_revision=self._verify_revision_on_gather,
+                warm_mode=warm or self.prefill_warm,
+            )
+            if record is not None:
+                record["path"] = "segmented"
+                record["rows"] = int(len(uniq))
+                record["resident_fraction"] = None
+            return (int(len(uniq)), mats)
         if 0 < len(uniq) <= self._HOT_PATH_MAX_ROWS and self._hot_cap_rows:
             return None
         maps = {name: self._maps[name][0] for name in names}
@@ -7020,6 +7941,14 @@ class _SidecarGather:
         Values are identical either way: the cache stores the same raw row
         bytes the maps would return."""
         import numpy as np
+
+        if self._use_segmented_gather and self._segmented_table is not None:
+            _v3_route_count("ple_segmented_gather")
+            return self._segmented_table.gather_rows(
+                flat,
+                names=names,
+                verify_revision=self._verify_revision_on_gather,
+            )
 
         uniq, inverse = np.unique(flat, return_inverse=True)
         if not (0 < len(uniq) <= self._HOT_PATH_MAX_ROWS and self._hot_cap_rows):
@@ -8436,6 +9365,49 @@ class Qwen4ExpTextModel(nn.Module):
             )
             if replayed is not None:
                 return replayed
+            if _v3_gdn_tree_enabled() and not gdn.training and _is_gpu_metal_context():
+                from mtplx.kernels.v3_gdn_tree import (
+                    gdn_commit_path,
+                    gdn_compute_decay_beta,
+                    gdn_tree_supported,
+                )
+
+                if gdn_tree_supported(
+                    num_heads=gdn.num_v_heads,
+                    num_k_heads=gdn.num_k_heads,
+                    dv=gdn.head_v_dim,
+                    dk=gdn.head_k_dim,
+                    num_nodes=keep_tokens,
+                ):
+                    _v3_route_count("gdn_v3_commit_path")
+                    decay_k, beta_k = gdn_compute_decay_beta(
+                        a[:, :keep_tokens],
+                        b[:, :keep_tokens],
+                        gdn.A_log,
+                        gdn.dt_bias,
+                    )
+                    acc_ids = [list(range(keep_tokens)) for _ in range(int(qkv.shape[0]))]
+                    new_state = gdn_commit_path(
+                        pre[1],
+                        k[:, :keep_tokens],
+                        v[:, :keep_tokens],
+                        decay_k,
+                        beta_k,
+                        acc_ids,
+                        keep_tokens,
+                    )
+                    conv_input = mx.concatenate([conv_pre, qkv[:, :keep_tokens]], axis=1)
+                    return (
+                        mx.contiguous(conv_input[:, -(gdn.conv_kernel_size - 1) :, :]),
+                        new_state,
+                    )
+                _v3_route_count("gdn_v3_fallback")
+                _note_demotion(
+                    "qwen4_kernel_capability_fallback",
+                    f"v3_gdn_commit_path declined Hv={gdn.num_v_heads}, "
+                    f"Hk={gdn.num_k_heads}, Dv={gdn.head_v_dim}, "
+                    f"Dk={gdn.head_k_dim}, keep_tokens={keep_tokens}",
+                )
             _, new_state = gated_delta_update(
                 q[:, :keep_tokens],
                 k[:, :keep_tokens],
@@ -8516,6 +9488,58 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 entry._mtplx_verify_ple = None
         return True
+
+    def commit_speculative_tree_path(
+        self,
+        cache,
+        accepted_row_ids: Sequence[int] | mx.array,
+        *,
+        gdn_payloads: dict[int, dict[str, Any]],
+        qsa_payloads: Optional[dict[int, dict[str, Any]]] = None,
+    ) -> int:
+        """Atomically commit a speculative tree-verify path across GDN and QSA layers.
+
+        Validates every layer payload before mutating any cache entry so zero
+        rejected-branch state can ever bleed into either GDN recurrent states
+        or QSA KV / raw-key / M-RoPE / pooled caches.
+        """
+        if isinstance(accepted_row_ids, mx.array):
+            raw_ids = [int(x) for x in accepted_row_ids.reshape(-1).tolist()]
+        else:
+            raw_ids = [int(x) for x in accepted_row_ids]
+        valid_ids = [idx for idx in raw_ids if idx >= 0]
+        qsa_map = qsa_payloads or {}
+
+        # Validate all indices up front for atomicity.
+        for idx, payload in gdn_payloads.items():
+            w = int(payload["qkv"].shape[1])
+            for rid in valid_ids:
+                if rid >= w:
+                    raise IndexError(f"GDN layer {idx} row id {rid} >= W={w}")
+        for idx, payload in qsa_map.items():
+            tlen = min(
+                int(payload["tree_k"].shape[2]),
+                int(payload["tree_v"].shape[2]),
+                int(payload["tree_raw_keys"].shape[1]),
+            )
+            for rid in valid_ids:
+                if rid >= tlen:
+                    raise IndexError(f"QSA layer {idx} row id {rid} >= tree_len={tlen}")
+
+        for idx, payload in gdn_payloads.items():
+            self.layers[idx].linear_attn.commit_tree_path(
+                payload, valid_ids, cache=cache[idx]
+            )
+        for idx, payload in qsa_map.items():
+            cache[idx].commit_speculative_path(
+                valid_ids,
+                tree_k=payload["tree_k"],
+                tree_v=payload["tree_v"],
+                tree_raw_keys=payload["tree_raw_keys"],
+                tree_positions3=payload.get("tree_positions3"),
+                indexer=payload.get("indexer"),
+            )
+        return len(valid_ids)
 
 
 class TextModel(nn.Module):
@@ -9110,29 +10134,50 @@ class Model(nn.Module):
     def post_weight_load(self, model_path) -> None:
         """Attach SSD-resident n-gram sidecar(s) after weights load.
 
-        Supports per-layer sidecars (``ngram-table-layer-{idx}.safetensors``)
-        for multi-PLE models as well as the legacy single
-        ``ngram-table.safetensors``.
+        Supports per-layer sharded sidecars
+        (``ngram-table-layer-{idx}-shard-*.safetensors``), per-layer single
+        sidecars (``ngram-table-layer-{idx}.safetensors``), shared sharded
+        sidecars (``ngram-table-shard-*.safetensors``), and the legacy single
+        ``ngram-table.safetensors`` with strict ``(layer_idx, shard_idx)``
+        isolation.
         """
         root = Path(model_path)
         default_path = root / "ngram-table.safetensors"
+        shared_shards = sorted(root.glob("ngram-table-shard-*.safetensors"))
         sidecar = None
         for idx, layer in enumerate(self.layers):
             if "ple" not in layer:
                 continue
+            per_layer_shards = sorted(
+                root.glob(f"ngram-table-layer-{idx}-shard-*.safetensors")
+            )
             per_layer = root / f"ngram-table-layer-{idx}.safetensors"
-            target = per_layer if per_layer.exists() else default_path
-            if not target.exists():
+            if per_layer_shards:
+                target: Union[Path, List[Path]] = per_layer_shards
+            elif per_layer.exists():
+                target = per_layer
+            elif shared_shards:
+                target = shared_shards
+            elif default_path.exists():
+                target = default_path
+            else:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
-            table.attach_sidecar(target)
+            table.attach_sidecar(target, layer_idx=idx)
             sidecar = table._sidecar
         if sidecar is not None:
             hot_mb = (sidecar._hot_cap_rows * sidecar._hot_row_bytes) // 2**20
+            seg_info = ""
+            if sidecar._segmented_table is not None:
+                rc = sidecar._segmented_table.receipt()
+                seg_info = (
+                    f", segmented shards={rc['shards']} "
+                    f"segs={sum(rc['segments'].values())}"
+                )
             print(
                 "[qwen4_exp] ngram table: streamed from SSD (file-backed "
                 f"pages, hot cache {hot_mb}M, prefetch "
-                f"{'on' if sidecar._pool is not None else 'off'})",
+                f"{'on' if sidecar._pool is not None else 'off'}{seg_info})",
                 flush=True,
             )
 
