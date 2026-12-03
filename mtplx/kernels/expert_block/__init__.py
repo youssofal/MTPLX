@@ -57,9 +57,10 @@ from mlx.utils import tree_flatten
 
 from mtplx.kernels import launch_cuts, library_source
 from mtplx.kernels.first_use import Incomplete, Mismatch, ProofCache, gpu_minima
-from mtplx.kernels.expert_block import cohort, ending, front, geometry, products, routed, routing, tables, tail
+from mtplx.kernels.expert_block import cohort, ending, front, geometry, products, routed, routing, tables, tail, v3_panel
 from mtplx.kernels.expert_block.geometry import Geometry, NotRouted, Unfit
 from mtplx.kernels.expert_block.tables import COMPILED, EAGER
+from mtplx.kernels.expert_block.v3_panel import forward_v3_panel
 
 CUT = "expert_block"
 WIDE = "verify_expert_widths"
@@ -651,10 +652,12 @@ __all__ = [
     "WIDTHS",
     "engagement",
     "forward",
+    "forward_v3_panel",
     "install",
     "layer_output",
     "prove",
     "reset_state",
     "stock",
+    "v3_panel",
     "widths",
 ]
