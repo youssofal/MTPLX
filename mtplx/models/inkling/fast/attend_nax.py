@@ -41,11 +41,18 @@ from typing import Any
 
 import mlx.core as mx
 
+from mtplx import nax_detect
 from mtplx.nax_detect import nax_available
 from .. import launch_limits
+from .routes import count as _count_route
 
 ENV_SWITCH = "MTPLX_INKLING_ATTEND_NAX"
+EXP_21ROW_ENV = "MTPLX_INKLING_EXP_21ROW_ATTEND"
+EXP_BFLOAT_MMA_ENV = "MTPLX_INKLING_EXP_BFLOAT_MMA"
+BFLOAT_MMA_ACCUM_POLICY = "fp32"
+MAX_ROWS_21ROW = 32
 _OFF_VALUES = ("0", "off", "false", "no")
+_ON_VALUES = ("1", "on", "true", "yes")
 
 HEADS = 24
 KV_HEADS = 8
@@ -1325,18 +1332,1346 @@ def attend_nax_multi_slot(
     )
 
 
+# ---------------------------------------------------------------------------
+# W2-4 Toggleable Experiments (Astra P2-4):
+#   1) Strike 2E / 21-row Relative Attention (63 -> 64 packed NAX scheduling)
+#   2) Native bfloat MMA Path (Metal 4.0 MPP / Metal 3.1 simdgroup_bfloat8x8 / M1-M2 FP32 fallback)
+# All experiments are independently toggleable (OFF by default) and counted via routes.count.
+# Existing W8 paths above remain the untouched B1 bit-parity oracle.
+# ---------------------------------------------------------------------------
+
+
+def exp_21row_enabled() -> bool:
+    """Whether Strike 2E / 21-row packed NAX relative attention is opted in (default OFF)."""
+    return os.environ.get(EXP_21ROW_ENV, "0").strip().lower() in _ON_VALUES
+
+
+def exp_bfloat_mma_enabled() -> bool:
+    """Whether the native bfloat MMA experiment is opted in (default OFF)."""
+    return os.environ.get(EXP_BFLOAT_MMA_ENV, "0").strip().lower() in _ON_VALUES
+
+
+def _gpu_gen_number() -> int:
+    arch = (nax_detect.gpu_architecture() or "").strip().lower()
+    digits = ""
+    for ch in arch:
+        if ch.isdigit():
+            digits += ch
+        elif digits:
+            break
+    try:
+        return int(digits[-2:]) if len(digits) >= 2 else (int(digits) if digits else 0)
+    except ValueError:
+        return 0
+
+
+def bfloat_mma_capability(*, force_m1_fallback: bool = False) -> dict[str, Any]:
+    """Explicit Metal capability probe for native bfloat MMA with FP32 accumulator policy.
+
+    Tiers:
+      - ``nax_mpp_bfloat``: Metal 4.0 NAX (M5+, ``nax_available()``) — ``mpp::tensor_ops::matmul2d``
+        with native ``bfloat`` operands and FP32 ``cooperative_tensor<float>`` accumulator.
+      - ``simdgroup_bfloat8x8``: Metal 3.1+ Apple9+ (M3/M4, or M5 under rehearsal) —
+        ``simdgroup_bfloat8x8 x simdgroup_bfloat8x8 -> simdgroup_float8x8`` (FP32 accumulator).
+      - ``simdgroup_float8x8_fallback``: M1/M2 (no hardware bfloat MMA) or forced fallback —
+        exact BF16->FP32 bit-shift unpack into ``simdgroup_float8x8`` (FP32 accumulator).
+    """
+    on_gpu = (mx.default_device() == mx.gpu) and bool(mx.metal.is_available())
+    if not on_gpu:
+        return {
+            "tier": "cpu_fallback",
+            "metal_bfloat_mma": False,
+            "mpp_nax_bfloat": False,
+            "simdgroup_bfloat8x8": False,
+            "accum_policy": BFLOAT_MMA_ACCUM_POLICY,
+            "fallback_reason": "no_metal_gpu",
+        }
+    if force_m1_fallback:
+        return {
+            "tier": "simdgroup_float8x8_fallback",
+            "metal_bfloat_mma": False,
+            "mpp_nax_bfloat": False,
+            "simdgroup_bfloat8x8": False,
+            "accum_policy": BFLOAT_MMA_ACCUM_POLICY,
+            "fallback_reason": "forced_m1_m2_fallback",
+        }
+    if available():
+        return {
+            "tier": "nax_mpp_bfloat",
+            "metal_bfloat_mma": True,
+            "mpp_nax_bfloat": True,
+            "simdgroup_bfloat8x8": True,
+            "accum_policy": BFLOAT_MMA_ACCUM_POLICY,
+            "fallback_reason": None,
+        }
+    gen = _gpu_gen_number()
+    if gen >= 15:
+        return {
+            "tier": "simdgroup_bfloat8x8",
+            "metal_bfloat_mma": True,
+            "mpp_nax_bfloat": False,
+            "simdgroup_bfloat8x8": True,
+            "accum_policy": BFLOAT_MMA_ACCUM_POLICY,
+            "fallback_reason": "nax_unavailable_using_simdgroup_bfloat8x8",
+        }
+    return {
+        "tier": "simdgroup_float8x8_fallback",
+        "metal_bfloat_mma": False,
+        "mpp_nax_bfloat": False,
+        "simdgroup_bfloat8x8": False,
+        "accum_policy": BFLOAT_MMA_ACCUM_POLICY,
+        "fallback_reason": f"gpu_gen_{gen}_lacks_bfloat_mma",
+    }
+
+
+def bfloat_mma_supported(*, force_m1_fallback: bool = False) -> bool:
+    """True when the active Metal GPU supports hardware bfloat MMA (NAX MPP or simdgroup_bfloat8x8)."""
+    return bool(bfloat_mma_capability(force_m1_fallback=force_m1_fallback)["metal_bfloat_mma"])
+
+
+def eligible_21row(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    *,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
+    profiles: mx.array | None = None,
+    max_rows: int = MAX_ROWS_21ROW,
+    max_slots: int = MAX_SLOTS,
+    check_available: bool = True,
+) -> bool:
+    """Eligibility check for Strike 2E / 21-row packed NAX attention (``W in 1..32``)."""
+    return eligible(
+        q, kc, vc, kr, vr,
+        rel=rel,
+        rel_basis=rel_basis,
+        profiles=profiles,
+        min_rows=1,
+        max_rows=max_rows,
+        max_slots=max_slots,
+        check_available=check_available,
+    )
+
+
+# Strike 2E / 21-row packed NAX relative attention:
+# Packs all G * W queries sharing one KV head into M = 16 NAX blocks (for Inkling's G=3, W=21:
+# 63 queries -> 64 slots = 4 simdgroups sharing one KV head in L1 at 98.4% NAX utilization!).
+# Preserves exact logical token count valid_count, per-(b, row, qhead) sink, causal/tree masks,
+# global log-scaling tau, ring split/wrap segments, ragged child-relative positions, and strict
+# padded-slot guards (slot >= G * W never writes OUT/PART/ML -> zero WAW hazard!).
+_NAX_21ROW_CORE = r"""
+    constexpr int BK_TILE = 32;
+    constexpr int M_TOTAL = G * W;
+    constexpr int Q_BLOCKS = (M_TOTAL + 15) / 16;
+    constexpr int Z_GROUPS = (Q_BLOCKS + NSG - 1) / NSG;
+
+    const int split = int(threadgroup_position_in_grid.x);
+    const int kv_head = int(threadgroup_position_in_grid.y);
+    const int bz = int(threadgroup_position_in_grid.z);
+    const int b = bz / Z_GROUPS;
+    const int zg = bz - b * Z_GROUPS;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+
+    const int qb = zg * NSG + sg;
+    const int m_base = qb * 16;
+
+    const short fm = short(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+    const short fn = short((((lane >> 2) & 2u) | (lane & 1u)) * 4u);
+    const int ra = int(fm);
+    const int rb = int(fm) + 8;
+    const int ma = m_base + ra;
+    const int mb = m_base + rb;
+    const bool oka = (ma < M_TOTAL);
+    const bool okb = (mb < M_TOTAL);
+
+    const int qhead_a = kv_head * G + (oka ? (ma / W) : 0);
+    const int qhead_b = kv_head * G + (okb ? (mb / W) : 0);
+    const int row_a = oka ? (ma % W) : 0;
+    const int row_b = okb ? (mb % W) : 0;
+
+    int ctx_len = 0;
+    int valid_count = 0;
+    int newest = 0;
+    int win = 0;
+    if constexpr (PACKED_PARAMS) {
+        (void)pos_in;
+        (void)cnt_in;
+        (void)nw_in;
+        (void)WINDOW_SIZE;
+        const int pbase = b * PARAM_STRIDE;
+        ctx_len = int(params[pbase + 0]);
+        valid_count = int(params[pbase + 1]);
+        newest = int(params[pbase + 2]);
+        win = int(params[pbase + 3]);
+    } else {
+        (void)params;
+        (void)PARAM_STRIDE;
+        ctx_len = int(pos_in[0]);
+        valid_count = int(cnt_in[0]);
+        newest = int(nw_in[0]);
+        win = WINDOW_SIZE;
+    }
+
+    const int cap = int(kc_shape[2]);
+    valid_count = metal::min(valid_count, cap);
+    if (valid_count < 0) valid_count = 0;
+
+    const float base_scale_log2 = as_type<float>(uint(SCALE_LOG2));
+    const float log2e = as_type<float>(uint(LOG2E_BITS));
+    if constexpr (!(APPLY_TAU && GLOBAL)) {
+        (void)ctx_len;
+        (void)LOG_FLOOR;
+        (void)LOG_ALPHA;
+    }
+    if constexpr (!TREE) {
+        (void)anc_masks;
+    }
+    if constexpr (!(TREE || HAS_CHILD_POS)) {
+        (void)depths;
+    }
+
+    int dep[2] = {0, 0};
+    uint amask[2] = {0u, 0u};
+    if constexpr (TREE) {
+        if (oka) { dep[0] = int(depths[b * W + row_a]); amask[0] = anc_masks[b * W + row_a]; }
+        if (okb) { dep[1] = int(depths[b * W + row_b]); amask[1] = anc_masks[b * W + row_b]; }
+    } else if constexpr (HAS_CHILD_POS) {
+        dep[0] = oka ? int(depths[b * W + row_a]) : 0;
+        dep[1] = okb ? int(depths[b * W + row_b]) : 0;
+    } else {
+        dep[0] = oka ? row_a : 0;
+        dep[1] = okb ? row_b : 0;
+    }
+
+    float qk_scale[2] = {base_scale_log2, base_scale_log2};
+    float b_scale[2] = {log2e, log2e};
+    if constexpr (APPLY_TAU && GLOBAL) {
+        const float log_floor = as_type<float>(uint(LOG_FLOOR));
+        const float log_alpha = as_type<float>(uint(LOG_ALPHA));
+        if (oka) {
+            const float tau0 = mtplx_nax_depth_tau(ctx_len + dep[0] + 1, log_floor, log_alpha);
+            qk_scale[0] = base_scale_log2 * tau0;
+            b_scale[0] = log2e * tau0;
+        }
+        if (okb) {
+            const float tau1 = mtplx_nax_depth_tau(ctx_len + dep[1] + 1, log_floor, log_alpha);
+            qk_scale[1] = base_scale_log2 * tau1;
+            b_scale[1] = log2e * tau1;
+        }
+    }
+
+    float m[2] = {-1e30f, -1e30f};
+    float den[2] = {0.0f, 0.0f};
+    if (split == 0) {
+        if (oka) {
+            m[0] = static_cast<float>(
+                sink[int64_t(b) * sink_strides[0] + int64_t(row_a) * sink_strides[1] + int64_t(qhead_a) * sink_strides[2]]
+            ) * log2e;
+            den[0] = 1.0f;
+        }
+        if (okb) {
+            m[1] = static_cast<float>(
+                sink[int64_t(b) * sink_strides[0] + int64_t(row_b) * sink_strides[1] + int64_t(qhead_b) * sink_strides[2]]
+            ) * log2e;
+            den[1] = 1.0f;
+        }
+    }
+
+    // Stage packed 16 x D queries once per simdgroup (NSG <= 4 -> <= 16 KiB total TG memory!).
+    threadgroup T q_tg[NSG][16 * D];
+    for (int idx = int(lane); idx < 16 * D; idx += 32) {
+        const int r_loc = idx / D;
+        const int d_loc = idx - r_loc * D;
+        const int m_idx = m_base + r_loc;
+        T qv = T(0);
+        if (m_idx < M_TOTAL) {
+            const int qh = kv_head * G + (m_idx / W);
+            const int qr = m_idx % W;
+            qv = q[int64_t(b) * q_strides[0]
+                 + int64_t(qr) * q_strides[1]
+                 + int64_t(qh) * q_strides[2]
+                 + int64_t(d_loc) * q_strides[3]];
+        }
+        q_tg[sg][idx] = qv;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    using ext2 = metal::dextents<int32_t, 2>;
+    using str2 = metal::array<int32_t, 2>;
+    using dtensor = metal::tensor<device T, ext2, metal::tensor_inline>;
+    using ttensor = metal::tensor<threadgroup T, ext2, metal::tensor_inline>;
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        16, BK_TILE, D, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, D, BK_TILE, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+
+    ttensor tQ_tg(q_tg[sg], ext2{D, 16}, str2{1, D});
+    auto Qc = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
+    Qc.load(tQ_tg.template slice<D, 16>(0, 0));
+
+    using qct_t = metal::remove_addrspace_t<decltype(Qc)>;
+    using kslice_t = decltype(dtensor(const_cast<device T*>(kc), ext2{D, BK_TILE}, str2{1, D})
+                              .template slice<D, BK_TILE>(0, 0));
+    using pct_t = decltype(pv_op.template get_left_input_cooperative_tensor<T, T, float>(
+        metal::declval<thread decltype(qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>())&>()));
+    auto Oc = pv_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<pct_t>, kslice_t, float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) {
+        Oc[i] = 0.0f;
+    }
+
+    const int ring_start = (!GLOBAL && cap > 0 && valid_count > 0)
+        ? (((newest + 1 - valid_count) % cap + cap) % cap)
+        : 0;
+    const int seg1_len = (valid_count > 0)
+        ? (GLOBAL ? valid_count : metal::min(valid_count, cap - ring_start))
+        : 0;
+    const int seg2_len = valid_count - seg1_len;
+
+    const int raw_chunk = (valid_count + NSPLITS - 1) / NSPLITS;
+    const int chunk_c = (raw_chunk > 0) ? (((raw_chunk + BK_TILE - 1) / BK_TILE) * BK_TILE) : 0;
+    const int kbeg = split * chunk_c;
+    const int kend = metal::min(kbeg + chunk_c, valid_count);
+
+    const device T* k_head = kc + int64_t(b) * kc_strides[0] + int64_t(kv_head) * kc_strides[1];
+    const device T* v_head = vc + int64_t(b) * vc_strides[0] + int64_t(kv_head) * vc_strides[1];
+    const int32_t k_s2 = int32_t(kc_strides[2]);
+    const int32_t k_s3 = int32_t(kc_strides[3]);
+    const int32_t v_s2 = int32_t(vc_strides[2]);
+    const int32_t v_s3 = int32_t(vc_strides[3]);
+
+    // 1A. Bias-free far-plain loop on global layers.
+    int seg0_off = 0;
+    if constexpr (GLOBAL) {
+        const int s_beg = kbeg;
+        const int s_end = metal::min(kend, seg1_len);
+        const int seg_len = s_end - s_beg;
+        if (seg_len > 0) {
+            const int plain_keys = metal::min(seg_len, metal::max(0, (valid_count - EXTENT + 1) - s_beg));
+            const int plain_end = (plain_keys / BK_TILE) * BK_TILE;
+            if (plain_end > 0) {
+                dtensor tK(const_cast<device T*>(k_head + int64_t(s_beg) * int64_t(k_s2)),
+                           ext2{D, seg_len}, str2{k_s3, k_s2});
+                dtensor tV(const_cast<device T*>(v_head + int64_t(s_beg) * int64_t(v_s2)),
+                           ext2{D, seg_len}, str2{v_s3, v_s2});
+                for (; seg0_off < plain_end; seg0_off += BK_TILE) {
+                    auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+                    {
+                        auto ks = tK.template slice<D, BK_TILE>(0, seg0_off);
+                        qk_op.run(Qc, ks, Sc);
+                    }
+                    float mx_[2] = {m[0], m[1]};
+                    float f[2];
+                    float sum[2] = {0.0f, 0.0f};
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < BK_TILE / 2; ++i) {
+                        const int h = (i >> 2) & 1;
+                        const bool okr = (h != 0) ? okb : oka;
+                        const float e = okr ? (Sc[i] * qk_scale[h]) : -INFINITY;
+                        Sc[i] = e;
+                        mx_[h] = metal::max(mx_[h], e);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 2; ++r) {
+                        mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                        mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                        f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                        m[r] = mx_[r];
+                    }
+                    auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < BK_TILE / 2; ++i) {
+                        const int h = (i >> 2) & 1;
+                        const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                        Ph[i] = T(p);
+                        sum[h] += p;
+                    }
+                    #pragma clang loop unroll(full)
+                    for (int r = 0; r < 2; ++r) {
+                        sum[r] += simd_shuffle_xor(sum[r], 1);
+                        sum[r] += simd_shuffle_xor(sum[r], 8);
+                        den[r] = metal::fma(den[r], f[r], sum[r]);
+                    }
+                    if (!simd_all((f[0] == 1.0f) && (f[1] == 1.0f))) {
+                        #pragma clang loop unroll(full)
+                        for (int i = 0; i < D / 2; ++i) {
+                            Oc[i] *= f[(i >> 2) & 1];
+                        }
+                    }
+                    auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+                    {
+                        auto vs = tV.template slice<D, BK_TILE>(0, seg0_off);
+                        pv_op.run(Pc, vs, Oc);
+                    }
+                }
+            }
+        }
+    }
+
+    const bool has_near_seg0 = (metal::min(kend, seg1_len) - kbeg) > seg0_off;
+    const bool has_near_seg1 = (!GLOBAL) && (seg2_len > 0) && (metal::min(kend, valid_count) > metal::max(kbeg, seg1_len));
+    const bool has_own_rows = (split == NSPLITS - 1);
+
+    if (has_near_seg0 || has_near_seg1 || has_own_rows) {
+        const int64_t rop_s0 = rel_or_prof_strides[0];
+        const int64_t rop_s1 = rel_or_prof_strides[1];
+        const int64_t rop_s2 = rel_or_prof_strides[2];
+        const int64_t rop_s3 = rel_or_prof_strides[3];
+        const device T* rop_a = rel_or_prof
+            + int64_t(b) * rop_s0 + int64_t(row_a) * rop_s1 + int64_t(qhead_a) * rop_s2;
+        const device T* rop_b = rel_or_prof
+            + int64_t(b) * rop_s0 + int64_t(row_b) * rop_s1 + int64_t(qhead_b) * rop_s2;
+
+        float rel_a[USE_REL_ONFLY ? RD : 1];
+        float rel_b[USE_REL_ONFLY ? RD : 1];
+        if constexpr (USE_REL_ONFLY) {
+            #pragma clang loop unroll(full)
+            for (int rd = 0; rd < RD; ++rd) {
+                rel_a[rd] = oka ? static_cast<float>(rop_a[int64_t(rd) * rop_s3]) : 0.0f;
+                rel_b[rd] = okb ? static_cast<float>(rop_b[int64_t(rd) * rop_s3]) : 0.0f;
+            }
+        } else {
+            (void)rel_a;
+            (void)rel_b;
+            (void)rel_basis;
+            (void)rel_basis_strides;
+            (void)REL_BASIS_T;
+        }
+
+        auto eval_rel_bias = [&](int h, int dist) -> float {
+            if (dist < 0 || dist >= EXTENT) return 0.0f;
+            if constexpr (USE_REL_ONFLY) {
+                const int64_t rb_s_rd = REL_BASIS_T ? rel_basis_strides[1] : rel_basis_strides[0];
+                const int64_t rb_s_dist = REL_BASIS_T ? rel_basis_strides[0] : rel_basis_strides[1];
+                const device TB* rbc = rel_basis + int64_t(dist) * rb_s_dist;
+                float b_acc = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int rd = 0; rd < RD; ++rd) {
+                    const float rv = (h != 0) ? rel_b[rd] : rel_a[rd];
+                    b_acc = metal::fma(rv, static_cast<float>(rbc[int64_t(rd) * rb_s_rd]), b_acc);
+                }
+                return b_acc;
+            } else {
+                const device T* pr = (h != 0) ? rop_b : rop_a;
+                return static_cast<float>(pr[int64_t(dist) * rop_s3]);
+            }
+        };
+
+        constexpr int N_SEGS = GLOBAL ? 1 : 2;
+        for (int seg_id = 0; seg_id < N_SEGS; ++seg_id) {
+            if (seg_id == 1 && seg2_len <= 0) break;
+            const int s_beg = (seg_id == 0) ? kbeg : metal::max(kbeg, seg1_len);
+            const int s_end = (seg_id == 0) ? metal::min(kend, seg1_len) : metal::min(kend, valid_count);
+            const int seg_len = s_end - s_beg;
+            int off = (seg_id == 0) ? seg0_off : 0;
+            if (off >= seg_len) continue;
+
+            const int phys_start = (seg_id == 0) ? (ring_start + s_beg) : (s_beg - seg1_len);
+            dtensor tK(const_cast<device T*>(k_head + int64_t(phys_start) * int64_t(k_s2)),
+                       ext2{D, seg_len}, str2{k_s3, k_s2});
+            dtensor tV(const_cast<device T*>(v_head + int64_t(phys_start) * int64_t(v_s2)),
+                       ext2{D, seg_len}, str2{v_s3, v_s2});
+
+            for (; off < seg_len; off += BK_TILE) {
+                const bool full = (off + BK_TILE <= seg_len);
+                const int tile_len = full ? BK_TILE : (seg_len - off);
+                const int log_k0 = s_beg + off;
+                auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+                if (full) {
+                    auto ks = tK.template slice<D, BK_TILE>(0, off);
+                    qk_op.run(Qc, ks, Sc);
+                } else {
+                    auto ks = tK.slice(0, off);
+                    qk_op.run(Qc, ks, Sc);
+                }
+
+                float mx_[2] = {m[0], m[1]};
+                float f[2];
+                float sum[2] = {0.0f, 0.0f};
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < BK_TILE / 2; ++i) {
+                    const int h = (i >> 2) & 1;
+                    const bool okr = (h != 0) ? okb : oka;
+                    const int k_local = (i >> 3) * 16 + int(fn) + (i & 3);
+                    float e = -INFINITY;
+                    if (okr && (full || k_local < tile_len)) {
+                        const int dist = (valid_count - (log_k0 + k_local)) + dep[h];
+                        if (GLOBAL || (dist >= 0 && dist < win)) {
+                            const float bias = eval_rel_bias(h, dist);
+                            e = metal::fma(Sc[i], qk_scale[h], bias * b_scale[h]);
+                        }
+                    }
+                    Sc[i] = e;
+                    mx_[h] = metal::max(mx_[h], e);
+                }
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 2; ++r) {
+                    mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                    mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                    f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                    m[r] = mx_[r];
+                }
+                auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < BK_TILE / 2; ++i) {
+                    const int h = (i >> 2) & 1;
+                    const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                    Ph[i] = T(p);
+                    sum[h] += p;
+                }
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 2; ++r) {
+                    sum[r] += simd_shuffle_xor(sum[r], 1);
+                    sum[r] += simd_shuffle_xor(sum[r], 8);
+                    den[r] = metal::fma(den[r], f[r], sum[r]);
+                }
+                if (!simd_all((f[0] == 1.0f) && (f[1] == 1.0f))) {
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < D / 2; ++i) {
+                        Oc[i] *= f[(i >> 2) & 1];
+                    }
+                }
+                auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+                if (full) {
+                    auto vs = tV.template slice<D, BK_TILE>(0, off);
+                    pv_op.run(Pc, vs, Oc);
+                } else {
+                    auto vs = tV.slice(0, off);
+                    pv_op.run(Pc, vs, Oc);
+                }
+            }
+        }
+
+        // 2. Own / Tree rows [0 .. W - 1] (W <= 32 == BK_TILE fits in one NAX tile!).
+        if (has_own_rows) {
+            const device T* kr_head = kr + int64_t(b) * kr_strides[0] + int64_t(kv_head) * kr_strides[1];
+            const device T* vr_head = vr + int64_t(b) * vr_strides[0] + int64_t(kv_head) * vr_strides[1];
+            dtensor tKR(const_cast<device T*>(kr_head),
+                        ext2{D, W}, str2{int32_t(kr_strides[3]), int32_t(kr_strides[2])});
+            dtensor tVR(const_cast<device T*>(vr_head),
+                        ext2{D, W}, str2{int32_t(vr_strides[3]), int32_t(vr_strides[2])});
+            auto Sc = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, float>();
+            if constexpr (W == BK_TILE) {
+                auto ks = tKR.template slice<D, BK_TILE>(0, 0);
+                qk_op.run(Qc, ks, Sc);
+            } else {
+                auto ks = tKR.slice(0, 0);
+                qk_op.run(Qc, ks, Sc);
+            }
+
+            float mx_[2] = {m[0], m[1]};
+            float f[2];
+            float sum[2] = {0.0f, 0.0f};
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < BK_TILE / 2; ++i) {
+                const int h = (i >> 2) & 1;
+                const bool okr = (h != 0) ? okb : oka;
+                const int kc_idx = (i >> 3) * 16 + int(fn) + (i & 3);
+                float e = -INFINITY;
+                if (okr && kc_idx < W) {
+                    bool vis = false;
+                    int dist = 0;
+                    if constexpr (TREE) {
+                        vis = (((amask[h] >> uint(kc_idx)) & 1u) != 0u);
+                        if (vis) {
+                            dist = dep[h] - int(depths[b * W + kc_idx]);
+                            if (!GLOBAL && (dist < 0 || dist >= win)) vis = false;
+                        }
+                    } else if constexpr (HAS_CHILD_POS) {
+                        dist = dep[h] - int(depths[b * W + kc_idx]);
+                        vis = (kc_idx <= ((h != 0) ? row_b : row_a)) && (dist >= 0) && (GLOBAL || dist < win);
+                    } else {
+                        dist = dep[h] - kc_idx;
+                        vis = (dist >= 0) && (GLOBAL || dist < win);
+                    }
+                    if (vis) {
+                        const float bias = eval_rel_bias(h, dist);
+                        e = metal::fma(Sc[i], qk_scale[h], bias * b_scale[h]);
+                    }
+                }
+                Sc[i] = e;
+                mx_[h] = metal::max(mx_[h], e);
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 2; ++r) {
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 1));
+                mx_[r] = metal::max(mx_[r], simd_shuffle_xor(mx_[r], 8));
+                f[r] = metal::fast::exp2(m[r] - mx_[r]);
+                m[r] = mx_[r];
+            }
+            auto Ph = qk_op.template get_destination_cooperative_tensor<qct_t, kslice_t, T>();
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < BK_TILE / 2; ++i) {
+                const int h = (i >> 2) & 1;
+                const float p = metal::fast::exp2(Sc[i] - mx_[h]);
+                Ph[i] = T(p);
+                sum[h] += p;
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 2; ++r) {
+                sum[r] += simd_shuffle_xor(sum[r], 1);
+                sum[r] += simd_shuffle_xor(sum[r], 8);
+                den[r] = metal::fma(den[r], f[r], sum[r]);
+            }
+            if (!simd_all((f[0] == 1.0f) && (f[1] == 1.0f))) {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < D / 2; ++i) {
+                    Oc[i] *= f[(i >> 2) & 1];
+                }
+            }
+            auto Pc = pv_op.template get_left_input_cooperative_tensor<T, T, float>(Ph);
+            if constexpr (W == BK_TILE) {
+                auto vs = tVR.template slice<D, BK_TILE>(0, 0);
+                pv_op.run(Pc, vs, Oc);
+            } else {
+                auto vs = tVR.slice(0, 0);
+                pv_op.run(Pc, vs, Oc);
+            }
+        }
+    }
+"""
+
+_NAX_21ROW_EPILOGUE_DIRECT = r"""
+    // Direct epilogue: strictly guarded by oka/okb so padded slot (e.g. slot 63 in 63->64)
+    // never touches OUT (zero padded-row WAW!).
+    const float inv[2] = {
+        (den[0] > 0.0f) ? (1.0f / den[0]) : 0.0f,
+        (den[1] > 0.0f) ? (1.0f / den[1]) : 0.0f,
+    };
+    if constexpr (!HAS_GATE) {
+        (void)gate;
+        (void)gate_strides;
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; ++i) {
+        const int h = (i >> 2) & 1;
+        const bool okr = (h != 0) ? okb : oka;
+        if (okr) {
+            const int qr = (h != 0) ? row_b : row_a;
+            const int qh = (h != 0) ? qhead_b : qhead_a;
+            const int col = (i >> 3) * 16 + int(fn) + (i & 3);
+            const size_t at = (size_t(b) * size_t(W) + size_t(qr)) * size_t(QH * D)
+                            + size_t(qh) * size_t(D) + size_t(col);
+            const float val = Oc[i] * inv[h];
+            if constexpr (HAS_GATE) {
+                const float hv = static_cast<float>(static_cast<T>(val));
+                const float gx = static_cast<float>(
+                    gate[int64_t(b) * gate_strides[0]
+                       + int64_t(qr) * gate_strides[1]
+                       + int64_t(qh * D + col) * gate_strides[2]]
+                );
+                out[at] = static_cast<T>(hv * mtplx_nax_precise_sigmoid(gx));
+            } else {
+                out[at] = static_cast<T>(val);
+            }
+        }
+    }
+"""
+
+_NAX_21ROW_EPILOGUE_SPLIT = r"""
+    // Split-K epilogue: strictly guarded by oka/okb (zero padded-row WAW!).
+    const size_t split_base = (size_t(b) * size_t(NSPLITS) + size_t(split)) * size_t(W);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; ++i) {
+        const int h = (i >> 2) & 1;
+        const bool okr = (h != 0) ? okb : oka;
+        if (okr) {
+            const int qr = (h != 0) ? row_b : row_a;
+            const int qh = (h != 0) ? qhead_b : qhead_a;
+            const int col = (i >> 3) * 16 + int(fn) + (i & 3);
+            const size_t at = ((split_base + size_t(qr)) * size_t(QH) + size_t(qh)) * size_t(D)
+                            + size_t(col);
+            part[at] = Oc[i];
+        }
+    }
+    if (fn == 0) {
+        if (oka) {
+            const size_t idx0 = (split_base + size_t(row_a)) * size_t(QH) + size_t(qhead_a);
+            *reinterpret_cast<device float2*>(ml + idx0 * 2u) =
+                float2((den[0] > 0.0f) ? m[0] : -INFINITY, den[0]);
+        }
+        if (okb) {
+            const size_t idx1 = (split_base + size_t(row_b)) * size_t(QH) + size_t(qhead_b);
+            *reinterpret_cast<device float2*>(ml + idx1 * 2u) =
+                float2((den[1] > 0.0f) ? m[1] : -INFINITY, den[1]);
+        }
+    }
+"""
+
+_NAX_21ROW_DIRECT_SOURCE = _NAX_21ROW_CORE + _NAX_21ROW_EPILOGUE_DIRECT
+_NAX_21ROW_SPLIT_SOURCE = _NAX_21ROW_CORE + _NAX_21ROW_EPILOGUE_SPLIT
+
+
+@lru_cache(maxsize=1)
+def _attend_nax_21row_direct_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_attend_nax_21row_direct",
+        input_names=[
+            "q", "kc", "vc", "kr", "vr",
+            "rel_or_prof", "rel_basis", "sink", "gate",
+            "anc_masks", "depths", "params", "pos_in", "cnt_in", "nw_in",
+        ],
+        output_names=["out"],
+        header=_NAX_HEADER,
+        source=_NAX_21ROW_DIRECT_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _attend_nax_21row_split_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_attend_nax_21row_split",
+        input_names=[
+            "q", "kc", "vc", "kr", "vr",
+            "rel_or_prof", "rel_basis", "sink",
+            "anc_masks", "depths", "params", "pos_in", "cnt_in", "nw_in",
+        ],
+        output_names=["part", "ml"],
+        header=_NAX_HEADER,
+        source=_NAX_21ROW_SPLIT_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def attend_nax_21row(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    sink: mx.array,
+    *,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
+    profiles: mx.array | None = None,
+    gate_logits: mx.array | None = None,
+    tree: bool = False,
+    global_visit: bool = False,
+    apply_tau: bool = False,
+    ctx_len: int | None = None,
+    valid_count: int | None = None,
+    newest: int | None = None,
+    window: int = 0,
+    anc_masks_mx: mx.array | None = None,
+    depths_mx: mx.array | None = None,
+    child_rel_pos_mx: mx.array | None = None,
+    params_mx: mx.array | None = None,
+    pos_mx: mx.array | None = None,
+    count_mx: mx.array | None = None,
+    newest_mx: mx.array | None = None,
+    n_splits: int | None = None,
+    log_floor: float = _DEFAULT_LOG_FLOOR,
+    log_alpha: float = _DEFAULT_LOG_ALPHA,
+    require_switch: bool = False,
+) -> mx.array:
+    """Strike 2E / 21-row packed NAX relative attention (``W in 1..32``, ``63 -> 64`` packing).
+
+    Preserves exact logical token count, attention sink, causal/tree masks, global ``tau``,
+    split/wrap circular rings, and ragged child-relative positions. Falls back cleanly to
+    the FP32 reference on M1-M4 or when NAX is unavailable (counted via ``routes.count``).
+    """
+    if require_switch and not exp_21row_enabled():
+        _count_route("exp.inkling.21row_attend.declined.switch_off")
+        return reference_attend_21row(
+            q, kc, vc, kr, vr, sink,
+            rel=rel, rel_basis=rel_basis, profiles=profiles, gate_logits=gate_logits,
+            tree=tree, global_visit=global_visit, apply_tau=apply_tau,
+            ctx_len=ctx_len, valid_count=valid_count, newest=newest, window=window,
+            anc_masks_mx=anc_masks_mx, depths_mx=depths_mx, child_rel_pos_mx=child_rel_pos_mx,
+            params_mx=params_mx, log_floor=log_floor, log_alpha=log_alpha,
+        )
+
+    if not eligible_21row(q, kc, vc, kr, vr, rel=rel, rel_basis=rel_basis, profiles=profiles, check_available=True):
+        _count_route("exp.inkling.21row_attend.fallback.unavailable_or_shape")
+        return reference_attend_21row(
+            q, kc, vc, kr, vr, sink,
+            rel=rel, rel_basis=rel_basis, profiles=profiles, gate_logits=gate_logits,
+            tree=tree, global_visit=global_visit, apply_tau=apply_tau,
+            ctx_len=ctx_len, valid_count=valid_count, newest=newest, window=window,
+            anc_masks_mx=anc_masks_mx, depths_mx=depths_mx, child_rel_pos_mx=child_rel_pos_mx,
+            params_mx=params_mx, log_floor=log_floor, log_alpha=log_alpha,
+        )
+
+    bsz, rows, qh, hd = (int(x) for x in q.shape)
+    kh = int(kr.shape[1])
+    group = qh // kh
+    dtype = q.dtype
+    cap = int(kc.shape[2])
+
+    use_rel_onfly = rel is not None and rel_basis is not None
+    if use_rel_onfly:
+        rd = int(rel.shape[3])
+        rb0, rb1 = int(rel_basis.shape[0]), int(rel_basis.shape[1])
+        if rb0 == rd:
+            rel_basis_t, extent = False, rb1
+        elif rb1 == rd:
+            rel_basis_t, extent = True, rb0
+        else:
+            raise ValueError(f"rel_basis shape {tuple(rel_basis.shape)} incompatible with rel_dim={rd}")
+        rel_or_prof, basis_in, basis_dtype = rel, rel_basis, rel_basis.dtype
+    else:
+        if profiles is None:
+            raise ValueError("attend_nax_21row requires (rel, rel_basis) or profiles")
+        rd, rel_basis_t, extent = REL_DIM, False, int(profiles.shape[3])
+        rel_or_prof, basis_in, basis_dtype = profiles, sink, dtype
+
+    has_gate = gate_logits is not None
+    gate_in = sink if gate_logits is None else gate_logits
+
+    if n_splits is not None and int(n_splits) > 0:
+        ns = int(n_splits)
+    elif global_visit:
+        ref_n = int(ctx_len) if ctx_len is not None else cap
+        ns = global_n_splits(ref_n)
+    else:
+        ref_v = int(valid_count) if valid_count is not None else cap
+        ns = window_n_splits(ref_v)
+
+    if params_mx is None and (pos_mx is None or count_mx is None or newest_mx is None):
+        c_len = 0 if ctx_len is None else int(ctx_len)
+        v_cnt = c_len if valid_count is None else int(valid_count)
+        nw = 0 if newest is None else int(newest)
+        win_sz = 0 if global_visit else (int(window) if int(window) > 0 else cap)
+        params_mx = mx.broadcast_to(
+            mx.array([c_len, v_cnt, nw, win_sz, ns], dtype=mx.uint32)[None, :], (bsz, 5)
+        )
+        params_mx = mx.contiguous(params_mx)
+
+    packed_params = params_mx is not None
+    if packed_params:
+        params_in = params_mx if params_mx.dtype == mx.uint32 else params_mx.astype(mx.uint32)
+        if params_in.ndim == 1:
+            params_in = mx.contiguous(mx.broadcast_to(params_in[None, :], (bsz, int(params_in.size))))
+        param_stride = int(params_in.shape[-1])
+        pos_in = cnt_in = nw_in = params_in
+    else:
+        pos_in = _u32_scalar_arr(pos_mx)
+        cnt_in = _u32_scalar_arr(count_mx)
+        nw_in = _u32_scalar_arr(newest_mx)
+        params_in = pos_in
+        param_stride = 4
+
+    has_child_pos = (not tree) and (child_rel_pos_mx is not None)
+    anc_in = (
+        params_in
+        if (not tree or anc_masks_mx is None)
+        else mx.contiguous(anc_masks_mx.astype(mx.uint32))
+    )
+    if tree and depths_mx is not None:
+        dep_in = mx.contiguous(depths_mx.astype(mx.int32))
+    elif has_child_pos:
+        dep_in = mx.contiguous(child_rel_pos_mx.astype(mx.int32))
+    else:
+        dep_in = params_in
+
+    win_tpl = 0 if global_visit else (int(window) if int(window) > 0 else cap)
+    q_blocks = (group * rows + 15) // 16
+    nsg = min(q_blocks, 4)
+    z_groups = (q_blocks + nsg - 1) // nsg
+    tg_threads = 32 * nsg
+    scale_log2_bits = _f32_bits((hd ** -0.5) * LOG2E)
+
+    _count_route(f"exp.inkling.21row_attend.dispatched.w{rows}")
+    base_template: list[tuple[str, Any]] = [
+        ("T", dtype),
+        ("TB", basis_dtype),
+        ("TD", dep_in.dtype),
+        ("W", rows),
+        ("QH", qh),
+        ("G", group),
+        ("NSG", nsg),
+        ("D", hd),
+        ("RD", rd),
+        ("EXTENT", extent),
+        ("TREE", bool(tree)),
+        ("HAS_CHILD_POS", bool(has_child_pos)),
+        ("GLOBAL", bool(global_visit)),
+        ("APPLY_TAU", bool(apply_tau)),
+        ("USE_REL_ONFLY", bool(use_rel_onfly)),
+        ("REL_BASIS_T", bool(rel_basis_t)),
+        ("PACKED_PARAMS", bool(packed_params)),
+        ("PARAM_STRIDE", int(param_stride)),
+        ("WINDOW_SIZE", int(win_tpl)),
+        ("NSPLITS", ns),
+        ("SCALE_LOG2", scale_log2_bits),
+        ("LOG2E_BITS", LOG2E_BITS),
+        ("LOG_FLOOR", _f32_bits(log_floor)),
+        ("LOG_ALPHA", _f32_bits(log_alpha)),
+    ]
+
+    if ns == 1:
+        (out,) = _attend_nax_21row_direct_kernel()(
+            inputs=[
+                q, kc, vc, kr, vr,
+                rel_or_prof, basis_in, sink, gate_in,
+                anc_in, dep_in, params_in, pos_in, cnt_in, nw_in,
+            ],
+            template=[*base_template, ("HAS_GATE", bool(has_gate))],
+            grid=(tg_threads, kh, bsz * z_groups),
+            threadgroup=(tg_threads, 1, 1),
+            output_shapes=[(bsz, rows, qh * hd)],
+            output_dtypes=[dtype],
+        )
+        return out
+
+    part_shape = (ns, rows, qh, hd) if bsz == 1 else (bsz, ns, rows, qh, hd)
+    ml_shape = (ns, rows, qh, 2) if bsz == 1 else (bsz, ns, rows, qh, 2)
+    part, ml = _attend_nax_21row_split_kernel()(
+        inputs=[
+            q, kc, vc, kr, vr,
+            rel_or_prof, basis_in, sink,
+            anc_in, dep_in, params_in, pos_in, cnt_in, nw_in,
+        ],
+        template=base_template,
+        grid=(tg_threads * ns, kh, bsz * z_groups),
+        threadgroup=(tg_threads, 1, 1),
+        output_shapes=[part_shape, ml_shape],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    (out,) = _attend_nax_merge_kernel()(
+        inputs=[part, ml, gate_in],
+        template=[
+            ("T", dtype),
+            ("W", rows),
+            ("QH", qh),
+            ("D", hd),
+            ("NSPLITS", ns),
+            ("HAS_GATE", bool(has_gate)),
+        ],
+        grid=(hd * qh, rows, bsz),
+        threadgroup=(hd, 1, 1),
+        output_shapes=[(bsz, rows, qh * hd)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+def reference_attend_21row(
+    q: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    kr: mx.array,
+    vr: mx.array,
+    sink: mx.array,
+    *,
+    rel: mx.array | None = None,
+    rel_basis: mx.array | None = None,
+    profiles: mx.array | None = None,
+    gate_logits: mx.array | None = None,
+    tree: bool = False,
+    global_visit: bool = False,
+    apply_tau: bool = False,
+    ctx_len: int | None = None,
+    valid_count: int | None = None,
+    newest: int | None = None,
+    window: int = 0,
+    anc_masks_mx: mx.array | None = None,
+    depths_mx: mx.array | None = None,
+    child_rel_pos_mx: mx.array | None = None,
+    params_mx: mx.array | None = None,
+    log_floor: float = _DEFAULT_LOG_FLOOR,
+    log_alpha: float = _DEFAULT_LOG_ALPHA,
+) -> mx.array:
+    """Exact FP32 MLX reference oracle for Strike 2E / 21-row relative attention."""
+    bsz, rows, qh, hd = (int(x) for x in q.shape)
+    kh = int(kr.shape[1])
+    group = qh // kh
+    cap = int(kc.shape[2])
+    scale = hd ** -0.5
+
+    if profiles is None:
+        if rel is None or rel_basis is None:
+            raise ValueError("reference_attend_21row requires (rel, rel_basis) or profiles")
+        rd = int(rel.shape[-1])
+        basis_2d = rel_basis.astype(mx.float32)
+        if int(basis_2d.shape[0]) != rd:
+            basis_2d = basis_2d.T
+        prof_f32 = rel.astype(mx.float32) @ basis_2d
+    else:
+        prof_f32 = profiles.astype(mx.float32)
+    extent = int(prof_f32.shape[-1])
+
+    p_rows: list[tuple[int, int, int, int]] = []
+    if params_mx is not None:
+        p_np = params_mx.reshape(bsz, -1).tolist()
+        for b in range(bsz):
+            p_rows.append((int(p_np[b][0]), int(p_np[b][1]), int(p_np[b][2]), int(p_np[b][3])))
+    else:
+        c0 = 0 if ctx_len is None else int(ctx_len)
+        v0 = c0 if valid_count is None else int(valid_count)
+        n0 = 0 if newest is None else int(newest)
+        w0 = 0 if global_visit else (int(window) if int(window) > 0 else cap)
+        p_rows = [(c0, v0, n0, w0)] * bsz
+
+    outs: list[mx.array] = []
+    for b in range(bsz):
+        c_len, v_cnt, nw, win = p_rows[b]
+        v_cnt = max(0, min(v_cnt, cap))
+        ring_start, seg1_phys0, seg1_len, seg2_len = ring_segments(v_cnt, nw, cap, is_global=global_visit)
+
+        k_parts, v_parts = [], []
+        if seg1_len > 0:
+            k_parts.append(kc[b, :, seg1_phys0 : seg1_phys0 + seg1_len, :])
+            v_parts.append(vc[b, :, seg1_phys0 : seg1_phys0 + seg1_len, :])
+        if seg2_len > 0:
+            k_parts.append(kc[b, :, :seg2_len, :])
+            v_parts.append(vc[b, :, :seg2_len, :])
+        k_parts.append(kr[b])
+        v_parts.append(vr[b])
+        k_all = mx.repeat(mx.concatenate(k_parts, axis=1), group, axis=0).astype(mx.float32)  # (QH, v+W, D)
+        v_all = mx.repeat(mx.concatenate(v_parts, axis=1), group, axis=0).astype(mx.float32)  # (QH, v+W, D)
+        qb = q[b].transpose(1, 0, 2).astype(mx.float32)  # (QH, W, D)
+
+        if tree and depths_mx is not None:
+            deps = [int(x) for x in depths_mx.reshape(bsz, rows)[b].tolist()]
+            amasks = [int(x) for x in anc_masks_mx.reshape(bsz, rows)[b].tolist()]
+        elif child_rel_pos_mx is not None:
+            deps = [int(x) for x in child_rel_pos_mx.reshape(bsz, rows)[b].tolist()]
+            amasks = None
+        else:
+            deps = list(range(rows))
+            amasks = None
+
+        total_k = v_cnt + rows
+        scores = (qb @ k_all.transpose(0, 2, 1)) * scale  # (QH, W, total_k)
+        row_outs = []
+        for r in range(rows):
+            tau = 1.0
+            if apply_tau and global_visit:
+                d_val = (c_len + deps[r] + 1) / float(log_floor)
+                tau = 1.0 + float(log_alpha) * math.log(max(d_val, 1.0))
+            dists = []
+            vis = []
+            for j in range(v_cnt):
+                dist = (v_cnt - j) + deps[r]
+                dists.append(dist)
+                vis.append(global_visit or (0 <= dist < win))
+            for c_idx in range(rows):
+                if tree and amasks is not None:
+                    ok = bool((amasks[r] >> c_idx) & 1)
+                    dist = deps[r] - deps[c_idx]
+                    ok = ok and (global_visit or (0 <= dist < win))
+                else:
+                    dist = deps[r] - deps[c_idx]
+                    ok = (c_idx <= r) and (dist >= 0) and (global_visit or dist < win)
+                dists.append(dist)
+                vis.append(ok)
+
+            sc_r = scores[:, r, :] * tau  # (QH, total_k)
+            bias_cols = []
+            for idx_k, (dist, ok) in enumerate(zip(dists, vis)):
+                if ok and 0 <= dist < extent:
+                    bias_cols.append(prof_f32[b, r, :, dist] * tau)
+                else:
+                    bias_cols.append(mx.zeros((qh,), dtype=mx.float32))
+            bias_mat = mx.stack(bias_cols, axis=1)  # (QH, total_k)
+            vis_arr = mx.array(vis, dtype=mx.bool_)[None, :]
+            logits = mx.where(vis_arr, sc_r + bias_mat, mx.array(-1e30, dtype=mx.float32))
+            sink_r = sink[b, r, :].astype(mx.float32)[:, None]  # (QH, 1)
+            logits_with_sink = mx.concatenate([logits, sink_r], axis=1)
+            probs = mx.softmax(logits_with_sink, axis=1, precise=True)[:, :total_k]
+            o_r = (probs[:, None, :] @ v_all)[:, 0, :]  # (QH, D)
+            row_outs.append(o_r.reshape(qh * hd))
+        out_b = mx.stack(row_outs, axis=0).astype(q.dtype)  # (W, QH*D)
+        if gate_logits is not None:
+            g = gate_logits[b].astype(mx.float32)
+            sig = mx.where(g < 0, 1.0 / (1.0 + mx.exp(mx.abs(g))), 1.0 - 1.0 / (1.0 + mx.exp(mx.abs(g))))
+            out_b = (out_b.astype(mx.float32) * sig).astype(q.dtype)
+        outs.append(out_b)
+    return mx.stack(outs, axis=0)
+
+
+# ---------------------------------------------------------------------------
+# Experiment 2: Native bfloat MMA Kernels (Metal 4.0 MPP / Metal 3.1 simdgroup_bfloat8x8
+# / M1-M2 Portable FP32-Unpacked simdgroup_float8x8 Fallback) — Strict FP32 Accumulator Policy
+# ---------------------------------------------------------------------------
+
+_BFLOAT_MMA_NAX_SOURCE = r"""
+    // Metal 4.0 NAX/MPP native bfloat x bfloat -> float matmul (reduced_precision=false: FP32 accum).
+    // C[M, N] = A[M, K] @ B[N, K]^T, tiled 16 x 32 per simdgroup.
+    const int n_tile = int(threadgroup_position_in_grid.x);
+    const int m_tile = int(threadgroup_position_in_grid.y);
+    const int m0 = m_tile * 16;
+    const int n0 = n_tile * 32;
+    const int M_len = int(a_shape[0]);
+    const int K_len = int(a_shape[1]);
+    const int N_len = int(b_shape[0]);
+    if (m0 >= M_len || n0 >= N_len) return;
+
+    using ext2 = metal::dextents<int32_t, 2>;
+    using str2 = metal::array<int32_t, 2>;
+    using btensor = metal::tensor<device bfloat16_t, ext2, metal::tensor_inline>;
+    using ftensor = metal::tensor<device float, ext2, metal::tensor_inline>;
+
+    constexpr auto mm_desc = matmul2d_descriptor(
+        16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mm_desc, metal::execution_simdgroup> mm_op;
+
+    const int m_rem = metal::min(16, M_len - m0);
+    const int n_rem = metal::min(32, N_len - n0);
+    btensor tA(const_cast<device bfloat16_t*>(a + size_t(m0) * size_t(K_len)),
+               ext2{K_len, m_rem}, str2{1, K_len});
+    btensor tB(const_cast<device bfloat16_t*>(b + size_t(n0) * size_t(K_len)),
+               ext2{K_len, n_rem}, str2{1, K_len});
+
+    using aslice_t = decltype(tA.template slice<32, 16>(0, 0));
+    using bslice_t = decltype(tB.template slice<32, 32>(0, 0));
+    auto Cc = mm_op.template get_destination_cooperative_tensor<aslice_t, bslice_t, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < Cc.get_capacity(); ++i) {
+        Cc[i] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < K_len; k0 += 32) {
+        if (m_rem == 16 && n_rem == 32 && k0 + 32 <= K_len) {
+            auto as = tA.template slice<32, 16>(k0, 0);
+            auto bs = tB.template slice<32, 32>(k0, 0);
+            mm_op.run(as, bs, Cc);
+        } else {
+            auto as = tA.slice(k0, 0);
+            auto bs = tB.slice(k0, 0);
+            mm_op.run(as, bs, Cc);
+        }
+    }
+
+    ftensor tO(out + size_t(m0) * size_t(N_len) + size_t(n0),
+               ext2{n_rem, m_rem}, str2{1, N_len});
+    if (m_rem == 16 && n_rem == 32) {
+        auto os = tO.template slice<32, 16>(0, 0);
+        Cc.store(os);
+    } else {
+        auto os = tO.slice(0, 0);
+        Cc.store(os);
+    }
+"""
+
+_BFLOAT_MMA_SG_HEADER = r"""
+#include <metal_simdgroup_matrix>
+"""
+
+_BFLOAT_MMA_SG_SOURCE = r"""
+    // Metal 3.1+ Apple9+ (M3/M4/M5) native simdgroup_bfloat8x8 -> simdgroup_float8x8 (FP32 accum).
+    // C[M, N] = A[M, K] @ B[N, K]^T, tiled 8 x 8 per simdgroup.
+    const int n0 = int(threadgroup_position_in_grid.x) * 8;
+    const int m0 = int(threadgroup_position_in_grid.y) * 8;
+    const uint lane = thread_index_in_simdgroup;
+    const int M_len = int(a_shape[0]);
+    const int K_len = int(a_shape[1]);
+    const int N_len = int(b_shape[0]);
+    if (m0 >= M_len || n0 >= N_len) return;
+
+    threadgroup bfloat16_t a_tg[64];
+    threadgroup bfloat16_t b_tg[64];
+    threadgroup float c_tg[64];
+
+    simdgroup_float8x8 acc(0.0f);
+    for (int k0 = 0; k0 < K_len; k0 += 8) {
+        for (int idx = int(lane); idx < 64; idx += 32) {
+            const int r = idx >> 3;
+            const int c = idx & 7;
+            a_tg[idx] = (m0 + r < M_len && k0 + c < K_len)
+                ? a[size_t(m0 + r) * size_t(K_len) + size_t(k0 + c)]
+                : bfloat16_t(0.0f);
+            // Store B[n0 + c, k0 + r] directly transposed as [K=8, N=8] in b_tg.
+            b_tg[idx] = (n0 + c < N_len && k0 + r < K_len)
+                ? b[size_t(n0 + c) * size_t(K_len) + size_t(k0 + r)]
+                : bfloat16_t(0.0f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_bfloat8x8 ma, mb;
+        simdgroup_load(ma, a_tg, 8);
+        simdgroup_load(mb, b_tg, 8);
+        simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc, c_tg, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(lane); idx < 64; idx += 32) {
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        if (m0 + r < M_len && n0 + c < N_len) {
+            out[size_t(m0 + r) * size_t(N_len) + size_t(n0 + c)] = c_tg[idx];
+        }
+    }
+"""
+
+_BFLOAT_MMA_FP32_FALLBACK_SOURCE = r"""
+    // M1/M2 portable fallback: exact BF16->FP32 bit-shift unpack into simdgroup_float8x8 (FP32 accum).
+    const int n0 = int(threadgroup_position_in_grid.x) * 8;
+    const int m0 = int(threadgroup_position_in_grid.y) * 8;
+    const uint lane = thread_index_in_simdgroup;
+    const int M_len = int(a_shape[0]);
+    const int K_len = int(a_shape[1]);
+    const int N_len = int(b_shape[0]);
+    if (m0 >= M_len || n0 >= N_len) return;
+
+    const device uint16_t* a_u16 = reinterpret_cast<const device uint16_t*>(a);
+    const device uint16_t* b_u16 = reinterpret_cast<const device uint16_t*>(b);
+
+    threadgroup float a_tg[64];
+    threadgroup float b_tg[64];
+    threadgroup float c_tg[64];
+
+    simdgroup_float8x8 acc(0.0f);
+    for (int k0 = 0; k0 < K_len; k0 += 8) {
+        for (int idx = int(lane); idx < 64; idx += 32) {
+            const int r = idx >> 3;
+            const int c = idx & 7;
+            a_tg[idx] = (m0 + r < M_len && k0 + c < K_len)
+                ? as_type<float>(uint32_t(a_u16[size_t(m0 + r) * size_t(K_len) + size_t(k0 + c)]) << 16)
+                : 0.0f;
+            b_tg[idx] = (n0 + c < N_len && k0 + r < K_len)
+                ? as_type<float>(uint32_t(b_u16[size_t(n0 + c) * size_t(K_len) + size_t(k0 + r)]) << 16)
+                : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 ma, mb;
+        simdgroup_load(ma, a_tg, 8);
+        simdgroup_load(mb, b_tg, 8);
+        simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc, c_tg, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(lane); idx < 64; idx += 32) {
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        if (m0 + r < M_len && n0 + c < N_len) {
+            out[size_t(m0 + r) * size_t(N_len) + size_t(n0 + c)] = c_tg[idx];
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _bfloat_mma_nax_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_bfloat_mma_nax",
+        input_names=["a", "b"],
+        output_names=["out"],
+        header=_NAX_HEADER,
+        source=_BFLOAT_MMA_NAX_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _bfloat_mma_sg_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_bfloat_mma_sg",
+        input_names=["a", "b"],
+        output_names=["out"],
+        header=_BFLOAT_MMA_SG_HEADER,
+        source=_BFLOAT_MMA_SG_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _bfloat_mma_fp32_fallback_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_bfloat_mma_fp32_fallback",
+        input_names=["a", "b"],
+        output_names=["out"],
+        header=_BFLOAT_MMA_SG_HEADER,
+        source=_BFLOAT_MMA_FP32_FALLBACK_SOURCE,
+    )
+
+
+def bfloat_mma_matmul(
+    a: mx.array,
+    b: mx.array,
+    *,
+    out_dtype: Any = mx.bfloat16,
+    backend: str = "auto",
+    force_m1_fallback: bool = False,
+) -> mx.array:
+    """Compute ``A[M, K] @ B[N, K]^T`` via native bfloat MMA with strict FP32 accumulator policy.
+
+    Automatically dispatches across:
+      1. ``nax_mpp_bfloat`` (Metal 4.0 NAX/MPP ``matmul2d`` with ``bfloat -> float``)
+      2. ``simdgroup_bfloat8x8`` (Metal 3.1+ Apple9+ M3/M4 ``simdgroup_bfloat8x8 -> float8x8``)
+      3. ``simdgroup_float8x8_fallback`` (M1/M2 portable BF16->FP32 unpack + ``simdgroup_float8x8``)
+    """
+    if a.ndim != 2 or b.ndim != 2 or int(a.shape[1]) != int(b.shape[1]):
+        raise ValueError(f"Expected 2D (M, K) and (N, K), got {tuple(a.shape)} and {tuple(b.shape)}")
+    if a.dtype != mx.bfloat16 or b.dtype != mx.bfloat16:
+        _count_route("exp.inkling.bfloat_mma.fallback.non_bf16_dtype")
+        res = a.astype(mx.float32) @ b.astype(mx.float32).T
+        return res.astype(out_dtype)
+
+    cap = bfloat_mma_capability(force_m1_fallback=force_m1_fallback)
+    tier = cap["tier"] if backend == "auto" else str(backend)
+    if tier == "cpu_fallback":
+        _count_route("exp.inkling.bfloat_mma.fallback.cpu")
+        res = a.astype(mx.float32) @ b.astype(mx.float32).T
+        return res.astype(out_dtype)
+
+    m_len, _k_len = int(a.shape[0]), int(a.shape[1])
+    n_len = int(b.shape[0])
+    a_c = mx.contiguous(a)
+    b_c = mx.contiguous(b)
+
+    if tier == "nax_mpp_bfloat":
+        _count_route("exp.inkling.bfloat_mma.nax_mpp")
+        (out_f32,) = _bfloat_mma_nax_kernel()(
+            inputs=[a_c, b_c],
+            grid=(32 * ((n_len + 31) // 32), (m_len + 15) // 16, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(m_len, n_len)],
+            output_dtypes=[mx.float32],
+        )
+    elif tier == "simdgroup_bfloat8x8":
+        _count_route("exp.inkling.bfloat_mma.simdgroup_bf8x8")
+        (out_f32,) = _bfloat_mma_sg_kernel()(
+            inputs=[a_c, b_c],
+            grid=(32 * ((n_len + 7) // 8), (m_len + 7) // 8, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(m_len, n_len)],
+            output_dtypes=[mx.float32],
+        )
+    else:
+        _count_route("exp.inkling.bfloat_mma.fp32_fallback")
+        (out_f32,) = _bfloat_mma_fp32_fallback_kernel()(
+            inputs=[a_c, b_c],
+            grid=(32 * ((n_len + 7) // 8), (m_len + 7) // 8, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(m_len, n_len)],
+            output_dtypes=[mx.float32],
+        )
+    return out_f32 if out_dtype == mx.float32 else out_f32.astype(out_dtype)
+
+
 def attend_nax_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
     """Return ``{name: (header, body)}`` for offline Metal 4.0/3.1 compiler verification."""
     return {
         "attend_nax_direct": (_NAX_HEADER, _NAX_DIRECT_SOURCE),
         "attend_nax_split": (_NAX_HEADER, _NAX_SPLIT_SOURCE),
         "attend_nax_merge": (_NAX_MERGE_HEADER, _NAX_MERGE_SOURCE),
+        "attend_nax_21row_direct": (_NAX_HEADER, _NAX_21ROW_DIRECT_SOURCE),
+        "attend_nax_21row_split": (_NAX_HEADER, _NAX_21ROW_SPLIT_SOURCE),
+        "bfloat_mma_nax": (_NAX_HEADER, _BFLOAT_MMA_NAX_SOURCE),
+        "bfloat_mma_sg": (_BFLOAT_MMA_SG_HEADER, _BFLOAT_MMA_SG_SOURCE),
+        "bfloat_mma_fp32_fallback": (_BFLOAT_MMA_SG_HEADER, _BFLOAT_MMA_FP32_FALLBACK_SOURCE),
     }
 
 
 __all__ = [
+    "BFLOAT_MMA_ACCUM_POLICY",
     "BK",
     "ENV_SWITCH",
+    "EXP_21ROW_ENV",
+    "EXP_BFLOAT_MMA_ENV",
     "EXTENT",
     "GROUP",
     "HEADS",
@@ -1345,20 +2680,29 @@ __all__ = [
     "LOG2E",
     "LOG2E_BITS",
     "MAX_ROWS",
+    "MAX_ROWS_21ROW",
     "MAX_SLOTS",
     "MIN_ROWS",
     "REL_DIM",
     "SCALE_128_BITS",
     "SCALE_LOG2_128_BITS",
     "SPLIT_BANDS",
+    "attend_nax_21row",
     "attend_nax_metal_sources_for_syntax_check",
     "attend_nax_multi_slot",
     "attend_nax_single",
     "available",
+    "bfloat_mma_capability",
+    "bfloat_mma_matmul",
+    "bfloat_mma_supported",
     "eligible",
+    "eligible_21row",
     "enabled",
+    "exp_21row_enabled",
+    "exp_bfloat_mma_enabled",
     "global_n_splits",
     "is_plain_far_tile",
+    "reference_attend_21row",
     "ring_segments",
     "split_key_range",
     "split_segment_slices",

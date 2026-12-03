@@ -581,6 +581,48 @@ class DepthTableCheck:
         }
 
 
+SHORT_CONV_8ROW_M5_OVERRIDE_ENV = "MTPLX_INKLING_ALLOW_SHORT_CONV_8ROW_M5"
+SHORT_CONV_8ROW_M5_REGRESSION_ROWS = 8
+
+
+def short_conv_8row_guard(rows: int, *, is_m5: bool | None = None, record: bool = True) -> tuple[bool, str | None]:
+    """Explicitly guard W8's documented 8-row short-conv M5 regression.
+
+    On M5 Max, the vectorized 8-row prompt short-conv path measured +1.2..2.7 ms/chunk slower
+    than existing ``short_conv.convolve`` (see ``prompt_glue.short_conv_enabled``). Block it
+    by default on M5/NAX hardware at ``rows == 8`` unless explicitly opted in via
+    ``MTPLX_INKLING_ALLOW_SHORT_CONV_8ROW_M5=1``.
+    """
+    from mtplx import nax_detect
+
+    on_m5 = nax_detect.nax_hardware_available() if is_m5 is None else bool(is_m5)
+    override = os.environ.get(SHORT_CONV_8ROW_M5_OVERRIDE_ENV, "0").strip().lower() in (
+        "1", "on", "true", "yes"
+    )
+    if on_m5 and int(rows) == SHORT_CONV_8ROW_M5_REGRESSION_ROWS and not override:
+        if record:
+            count("guard.inkling.short_conv_8row_m5_blocked")
+        return False, "w8_m5_8row_short_conv_regression_guarded"
+    return True, None
+
+
+def inkling_experiment_flags() -> dict:
+    """Status of all W2-4 independently toggleable Inkling experiments and regression guards."""
+    from . import attend_nax, draft_ring, prompt_glue, round_program
+
+    sc_allowed, sc_reason = short_conv_8row_guard(SHORT_CONV_8ROW_M5_REGRESSION_ROWS, record=False)
+    return {
+        "exp_21row_attend": attend_nax.exp_21row_enabled(),
+        "exp_draft_ring_split_wrap": draft_ring.split_wrap_enabled(),
+        "exp_bfloat_mma": attend_nax.exp_bfloat_mma_enabled(),
+        "bfloat_mma_capability": attend_nax.bfloat_mma_capability(),
+        "exp_cached_residual_mix": round_program.cached_residual_mix_enabled(),
+        "short_conv_8row_m5_guarded": not sc_allowed,
+        "short_conv_8row_guard_reason": sc_reason,
+        "prompt_short_conv_enabled": prompt_glue.short_conv_enabled(),
+    }
+
+
 @contextmanager
 def fast_request_scope(rt=None):
     """The request-local fast-path counters for the block, or None inside a request that has them."""
@@ -605,8 +647,13 @@ def observe_fast_request(fn, rt, *args, **kwargs):
 
 
 def fast_health(rt=None):
-    report = {"mode": fast_mode(), "stages": stage_spec() or "reference", "process": fast_route_counts(),
-              "engine": engine_site.health()}
+    report = {
+        "mode": fast_mode(),
+        "stages": stage_spec() or "reference",
+        "process": fast_route_counts(),
+        "engine": engine_site.health(),
+        "experiments": inkling_experiment_flags(),
+    }
     if rt is not None:
         from . import proofs
 
@@ -619,6 +666,24 @@ def fast_health(rt=None):
     return report
 
 
-__all__ = ["CommittedPending", "DECLINED", "DEPTH_TABLE_ENV", "DepthTableCheck", "FastDecoder", "FastPending",
-           "fast_enabled", "fast_health", "fast_mode", "fit_round_costs", "measure_round_costs",
-           "observe_fast_request", "pinned_round_costs", "round_commit_enabled", "round_costs"]
+__all__ = [
+    "CommittedPending",
+    "DECLINED",
+    "DEPTH_TABLE_ENV",
+    "DepthTableCheck",
+    "FastDecoder",
+    "FastPending",
+    "SHORT_CONV_8ROW_M5_OVERRIDE_ENV",
+    "SHORT_CONV_8ROW_M5_REGRESSION_ROWS",
+    "fast_enabled",
+    "fast_health",
+    "fast_mode",
+    "fit_round_costs",
+    "inkling_experiment_flags",
+    "measure_round_costs",
+    "observe_fast_request",
+    "pinned_round_costs",
+    "round_commit_enabled",
+    "round_costs",
+    "short_conv_8row_guard",
+]
