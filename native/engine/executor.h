@@ -14,7 +14,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "mlx/allocator.h"
 #include "mlx/array.h"
@@ -275,11 +277,16 @@ class Engine {
 
   std::string init();
 
-  // Pins: long-lived arrays bound where MLX holds them.
+  // Pins: long-lived arrays bound where MLX holds them. Model-scoped pins can
+  // be retired cleanly on model unload/reload (A -> B -> A) without leaking.
   int pin(const mx::array& array);
+  int pin_for_model(const std::string& model_id, const mx::array& array);
+  size_t retire_model_pins(const std::string& model_id);
+  size_t retire_all_pins();
   int pin_slot_for(const void* buffer) const;
   size_t pin_count() const {
-    return pins_.size();
+    std::lock_guard lock(mutex_);
+    return live_pin_count_;
   }
 
   std::shared_ptr<Program> seal(ProgramSpec&& spec, std::string* error);
@@ -491,9 +498,45 @@ class Engine {
       size_t* fence_index,
       RunStats* stats);
 
+  // Keeps MLX buffer owners, binding snapshots, and unconsumed outputs alive
+  // through the last GPU consumer even if a flight is abandoned or given up.
+  struct FlightRetention {
+    std::mutex mutex;
+    bool released = false;
+    std::shared_ptr<Program> program;
+    std::vector<mx::array> held_inputs;
+    std::vector<mx::allocator::Buffer> fresh_outputs;
+    std::vector<__unsafe_unretained id<MTLBuffer>> table_snapshot;
+    std::vector<int64_t> delta_snapshot;
+
+    void release_all() {
+      std::lock_guard lock(mutex);
+      if (released) {
+        return;
+      }
+      released = true;
+      for (auto& buf : fresh_outputs) {
+        if (buf.ptr() != nullptr) {
+          mx::allocator::free(buf);
+          buf = mx::allocator::Buffer{nullptr};
+        }
+      }
+      fresh_outputs.clear();
+      held_inputs.clear();
+      table_snapshot.clear();
+      delta_snapshot.clear();
+      program.reset();
+    }
+
+    ~FlightRetention() {
+      release_all();
+    }
+  };
+
   // A replay that has been committed and not collected yet.
   struct Flight {
     std::shared_ptr<Program> program;
+    std::shared_ptr<FlightRetention> retention;
     id<MTLCommandBuffer> first = nil;
     id<MTLCommandBuffer> last = nil;
     NSMutableArray<id<MTLCommandBuffer>>* all = nil;  // split runs only
@@ -545,7 +588,10 @@ class Engine {
   // Commits `buffer` and sleeps until it completes or `bound_ns` passes.
   bool commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns);
   uint64_t wait_bound(const Program& program) const;
-  void abandon(id<MTLCommandBuffer> buffer, Program& program);
+  void abandon(
+      id<MTLCommandBuffer> buffer,
+      Program& program,
+      std::shared_ptr<FlightRetention> retention = nullptr);
   bool recovered();
 
   id<MTLDevice> device_ = nil;
@@ -561,8 +607,14 @@ class Engine {
   std::vector<std::shared_ptr<Program>> parked_programs_;
   std::vector<mx::allocator::Buffer> parked_fresh_;
   mutable std::mutex mutex_;
-  std::vector<mx::array> pins_;
+  std::vector<std::optional<mx::array>> pins_;
+  std::vector<const void*> pin_keys_;
+  std::vector<bool> pin_global_;
+  std::vector<std::unordered_set<std::string>> pin_models_;
+  std::vector<int> free_pin_slots_;
+  std::unordered_map<std::string, std::vector<int>> model_pin_slots_;
   std::unordered_map<const void*, int> pin_by_buffer_;
+  size_t live_pin_count_ = 0;
   std::vector<PoolSlot> pool_;
   // Health may sample these while a different thread runs a program.
   std::atomic<uint64_t> pool_bytes_{0};
