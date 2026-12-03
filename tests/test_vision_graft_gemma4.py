@@ -296,9 +296,10 @@ def test_graft_gemma4_pair_root_normalizes_prefixes_and_validates(tmp_path):
     assert val["embed_vision_tensors"] == 1
     assert val["dtypes"] == {"BF16": 31}
 
-    # Safety: vision_spec_for_model_dir must stay None until Gemma 4 runtime adapter lands
-    # so mtplx/server/openai.py never tries to load Gemma 4 weights into Qwen3VLVisionTower.
-    assert vision_spec_for_model_dir(target) is None
+    # Clean-room Gemma 4 runtime adapter landed in V3 W2-8: grafted target resolves cleanly.
+    spec = vision_spec_for_model_dir(target)
+    assert spec is not None
+    assert spec.model_type == "gemma4"
 
     # Idempotent second call
     second = graft_vision_tower(source, pair_root, verify_load=True)

@@ -89,6 +89,25 @@ _LAZY_SYMBOLS: dict[str, tuple[str, str]] = {
 }
 
 
+def create_smode_runtime(
+    compute_mode: Any,
+    *,
+    model_type: str = "qwen3_5",
+) -> dict[str, Any] | None:
+    """Pure-Python load-time S-Mode runtime context for server wiring (zero MLX import)."""
+    mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.LOSSLESS:
+        return None
+    profile = build_smode_profile(mode, model_type=model_type)
+    return {
+        "compute_mode": mode.wire_name,
+        "module_loaded": True,
+        "profile": profile,
+        "profile_digest": profile.profile_digest,
+        "schema_version": SMODE_SCHEMA_VERSION,
+    }
+
+
 def __getattr__(name: str) -> Any:
     if name in _LAZY_SUBMODULES:
         return importlib.import_module(f"mtplx.smode.{name}")
@@ -124,6 +143,7 @@ __all__ = [
     "assert_smode_zero_leak",
     "build_smode_profile",
     "build_smode_profile_from_execution_profile",
+    "create_smode_runtime",
     "detect_chip_tier_and_dual_die",
     "evaluate_relaxed_speculative_acceptance",
     "kl_divergence_from_logits",

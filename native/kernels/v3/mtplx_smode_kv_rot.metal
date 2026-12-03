@@ -568,10 +568,11 @@ kernel void mtplx_smode_kv_rot_int8(
         }
       }
 
+      const uint32_t any_tail_nan = simd_or(has_nan);
       if (lane == 0u) {
         tg.row_m[local_m] = m_cur;
         tg.row_l[local_m] = l_cur;
-        if (simd_or(has_nan) != 0u) {
+        if (any_tail_nan != 0u) {
           tg.row_nan[local_m] = 1u;
         }
       }
