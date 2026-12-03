@@ -1,9 +1,18 @@
-"""Compatibility keys for AR batches and future MTP verify cohorts."""
+"""Compatibility keys for AR batches, MTP verify cohorts, and V3 unified cohorts."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+from ..engine.contracts import (
+    BANK_SCHEMA_VERSION,
+    ComputeMode,
+    ExecutionProfile,
+    KvLayout,
+    parse_compute_mode,
+    parse_kv_layout,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,71 @@ class MTPBatchKey:
                 self.mtp_history_policy,
                 self.cache_kind,
                 self.verify_core,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class V3CohortKey:
+    """Strict compatibility key for V3 runtime-width continuous batching cohorts.
+
+    Groups ONLY slots that share identical model weights/profile digest, bank
+    schema, immutable compute mode (Lossless vs S-Mode Standard/Extreme), KV
+    storage layout, and verification core. Runtime batch size ``B`` and per-slot
+    verify width ``W_i`` are deliberately EXCLUDED so ragged runtime cohorts
+    ``B = 1..16`` never fragment into fixed padding buckets.
+    """
+
+    model_id: str
+    execution_profile_digest: str
+    bank_schema_version: int = BANK_SCHEMA_VERSION
+    compute_mode: ComputeMode = ComputeMode.LOSSLESS
+    kv_layout: KvLayout = KvLayout.TOKEN_MAJOR
+    verify_core: str = "native_v3"
+    draft_topology: str = "none"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model_id", str(self.model_id))
+        object.__setattr__(
+            self,
+            "execution_profile_digest",
+            str(self.execution_profile_digest),
+        )
+        object.__setattr__(self, "bank_schema_version", int(self.bank_schema_version))
+        object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
+        object.__setattr__(self, "kv_layout", parse_kv_layout(self.kv_layout))
+        object.__setattr__(self, "verify_core", str(self.verify_core))
+        object.__setattr__(self, "draft_topology", str(self.draft_topology))
+
+    @classmethod
+    def from_execution_profile(
+        cls,
+        profile: ExecutionProfile,
+        *,
+        model_id: str | None = None,
+        verify_core: str = "native_v3",
+    ) -> "V3CohortKey":
+        return cls(
+            model_id=str(model_id or profile.model_type),
+            execution_profile_digest=profile.profile_digest,
+            bank_schema_version=profile.schema_version,
+            compute_mode=profile.compute_mode,
+            kv_layout=profile.kv_layout,
+            verify_core=verify_core,
+            draft_topology=profile.draft_topology,
+        )
+
+    def as_batch_key(self) -> str:
+        return "|".join(
+            (
+                "v3",
+                self.model_id,
+                self.execution_profile_digest,
+                str(self.bank_schema_version),
+                self.compute_mode.wire_name,
+                self.kv_layout.wire_name,
+                self.verify_core,
+                self.draft_topology,
             )
         )
 

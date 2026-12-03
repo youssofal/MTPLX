@@ -111,6 +111,7 @@ class StreamJob:
     opened: bool = False
     waits: int = 0
     wait_receipt: dict[str, Any] | None = None
+    blocked_at_leaves: int | None = None
     reserve: Callable[[], int] | None = None
     rounds: int = 0
     shared_rounds: int = 0
@@ -207,7 +208,8 @@ class StreamHub:
         self._max_wait_during_reads_s = 0.0
         self._decoders_waiting_on_read = False
         self._leaves = 0
-        self._blocked_at_leaves: int | None = None
+        self._scan_limit = 32
+        self._hol_bypasses = 0
         # Counters for /health.
         self._submitted = 0
         self._finished = 0
@@ -321,6 +323,7 @@ class StreamHub:
             "failed": self._failed,
             "cancelled_waiting": self._cancelled_waiting,
             "admission_waits": self._admission_waits,
+            "hol_bypasses": self._hol_bypasses,
             "handbacks": self._handbacks,
             "pumps": self._pumps,
             "streams_per_round": {str(k): v for k, v in sorted(histogram.items())},
@@ -474,8 +477,23 @@ class StreamHub:
                     job.cancel_error() if job.cancel_error is not None else RuntimeError("request cancelled")
                 )
 
+    def _job_blocked_locked(self, job: StreamJob) -> bool:
+        return (
+            job.blocked_at_leaves is not None
+            and job.blocked_at_leaves == self._leaves
+            and bool(self._running)
+        )
+
     def _blocked_locked(self) -> bool:
-        return self._blocked_at_leaves is not None and self._blocked_at_leaves == self._leaves and bool(self._running)
+        if self._inbox:
+            return False
+        if not self._waiting or not self._running:
+            return False
+        limit = min(len(self._waiting), self._scan_limit)
+        for idx in range(limit):
+            if not self._job_blocked_locked(self._waiting[idx]):
+                return False
+        return True
 
     def _blocked(self) -> bool:
         with self._condition:
@@ -512,14 +530,29 @@ class StreamHub:
         return self._phase_rounds_s + self._round_estimate_s(len(ready)) <= self.read_share * own
 
     def _start_next(self) -> bool:
-        """Open the head of the queue if a slot is free: its body runs to its first round (admission, the prompt
-        read with the decoding streams' rounds between its chunks, the first token)."""
+        """Open the first eligible queued job if a slot is free (non-HOL bounded scan).
+
+        A large job held on ``StreamAdmissionWait`` at the current ``_leaves``
+        epoch does NOT block smaller admissible jobs behind it; the held job
+        stays near the head and retries as soon as any running stream leaves.
+        """
 
         with self._condition:
-            if not self._waiting or len(self._running) >= self.cap or self._blocked_locked():
+            if not self._waiting or len(self._running) >= self.cap:
                 return False
-            job = self._waiting.popleft()
-            self._blocked_at_leaves = None
+            limit = min(len(self._waiting), self._scan_limit)
+            picked_idx: int | None = None
+            for idx in range(limit):
+                if not self._job_blocked_locked(self._waiting[idx]):
+                    picked_idx = idx
+                    break
+            if picked_idx is None:
+                return False
+            job = self._waiting[picked_idx]
+            del self._waiting[picked_idx]
+            if picked_idx > 0:
+                self._hol_bypasses += 1
+            job.blocked_at_leaves = None
             self._running.append(job)
             self._peak_open = max(self._peak_open, len(self._running))
         if job.started_s is None:
@@ -599,9 +632,10 @@ class StreamHub:
             job.waits += 1
             job.wait_receipt = dict(wait.receipt) or None
             self._admission_waits += 1
+            # Mark ONLY this job held at the current leaves epoch so smaller
+            # admissible jobs behind it can still open (eliminating HOL block).
+            job.blocked_at_leaves = self._leaves if self._running else None
             self._waiting.appendleft(job)
-            # Retried when a stream leaves; with nobody left it runs alone and the admission decides as it always did.
-            self._blocked_at_leaves = self._leaves if self._running else None
 
     def _leave(self, job: StreamJob, *, failed: bool = False) -> None:
         job.finished_s = self.clock()
