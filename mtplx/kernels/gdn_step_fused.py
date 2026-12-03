@@ -40,17 +40,14 @@ using namespace metal;
 """
 
 _SRC = """
-    constexpr int C = 10240;                 // conv channels
-    constexpr int QK = 2048;                 // q width == k width
-    constexpr int HD = 128;                  // head dim (Dk == Dv)
-    constexpr int HV_PER_HK = 3;             // 48 v heads / 16 k heads
-    constexpr float INV_SCALE = 0.08838834764831845f;  // 128^-0.5
+    constexpr int ELEMS_PER_LANE = HD / 32;
+    const float inv_scale = metal::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
     const uint hv = threadgroup_position_in_grid.z;
-    const uint hk = hv / HV_PER_HK;
+    const uint hk = hv / uint(HV_PER_HK);
 
     threadgroup float qn[HD];
     threadgroup float kn[HD];
@@ -58,62 +55,68 @@ _SRC = """
     threadgroup float outv[HD];
     threadgroup float part[8];
 
-    // ---- phase 1: conv + silu over this head's 384 channels ----
-    for (uint i = tid; i < 384; i += 256) {
+    // ---- phase 1: conv + silu over this head's 3*HD channels ----
+    for (uint i = tid; i < uint(3 * HD); i += 256u) {
       uint g;
-      if (i < HD) {
-        g = hk * HD + i;                       // q section
-      } else if (i < 2 * HD) {
-        g = QK + hk * HD + (i - HD);           // k section
+      if (i < uint(HD)) {
+        g = hk * uint(HD) + i;                         // q section
+      } else if (i < uint(2 * HD)) {
+        g = uint(QK) + hk * uint(HD) + (i - uint(HD)); // k section
       } else {
-        g = 2 * QK + hv * HD + (i - 2 * HD);   // v section
+        g = uint(2 * QK) + hv * uint(HD) + (i - uint(2 * HD)); // v section
       }
-      const float acc =
-          (float)cw[g * 4 + 0] * (float)state[0 * C + g] +
-          (float)cw[g * 4 + 1] * (float)state[1 * C + g] +
-          (float)cw[g * 4 + 2] * (float)state[2 * C + g] +
-          (float)cw[g * 4 + 3] * (float)xnew[g];
+      float acc = 0.0f;
+      for (int t = 0; t < KSIZE - 1; ++t) {
+        acc += (float)cw[g * uint(KSIZE) + uint(t)] * (float)state[uint(t) * uint(C) + g];
+      }
+      acc += (float)cw[g * uint(KSIZE) + uint(KSIZE - 1)] * (float)xnew[g];
       const float sv = acc / (1.0f + metal::exp(-acc));
 
       // rolled conv state: v channels owned uniquely; q/k written by the
-      // hv%3==0 sibling so each channel has exactly one writer.
-      if (i >= 2 * HD || (hv % HV_PER_HK) == 0) {
-        state_out[0 * C + g] = state[1 * C + g];
-        state_out[1 * C + g] = state[2 * C + g];
-        state_out[2 * C + g] = xnew[g];
+      // hv%HV_PER_HK==0 sibling so each channel has exactly one writer.
+      if (i >= uint(2 * HD) || (hv % uint(HV_PER_HK)) == 0u) {
+        for (int t = 0; t < KSIZE - 2; ++t) {
+          state_out[uint(t) * uint(C) + g] = state[uint(t + 1) * uint(C) + g];
+        }
+        state_out[uint(KSIZE - 2) * uint(C) + g] = xnew[g];
       }
 
-      if (i < HD) {
+      if (i < uint(HD)) {
         qn[i] = sv;
-      } else if (i < 2 * HD) {
-        kn[i - HD] = sv;
+      } else if (i < uint(2 * HD)) {
+        kn[i - uint(HD)] = sv;
       } else {
         // stock path rounds v to T at the conv-kernel boundary
-        vraw[i - 2 * HD] = (float)(T)sv;
+        vraw[i - uint(2 * HD)] = (float)(T)sv;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- phase 1b: per-head l2norm (fp32, eps on sum of squares) ----
     {
-      float p = 0.0f;
-      if (tid < HD) {
-        p = qn[tid] * qn[tid];
-      } else if (tid < 2 * HD) {
-        p = kn[tid - HD] * kn[tid - HD];
+      float pq = 0.0f;
+      float pk = 0.0f;
+      for (uint i = tid; i < uint(HD); i += 256u) {
+        pq += qn[i] * qn[i];
+        pk += kn[i] * kn[i];
       }
-      p = simd_sum(p);
-      if (lane == 0) part[sg] = p;
+      pq = simd_sum(pq);
+      if (lane == 0) part[sg] = pq;
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float qsum = part[0] + part[1] + part[2] + part[3];
-      const float ksum = part[4] + part[5] + part[6] + part[7];
-      const float qinv = metal::rsqrt(qsum + 1e-6f) * INV_SCALE;
+      const float qsum = part[0] + part[1] + part[2] + part[3]
+                       + part[4] + part[5] + part[6] + part[7];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      pk = simd_sum(pk);
+      if (lane == 0) part[sg] = pk;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float ksum = part[0] + part[1] + part[2] + part[3]
+                       + part[4] + part[5] + part[6] + part[7];
+      const float qinv = metal::rsqrt(qsum + 1e-6f) * inv_scale;
       const float kinv = metal::rsqrt(ksum + 1e-6f);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid < HD) {
-        qn[tid] = (float)(T)(qn[tid] * qinv);
-      } else if (tid < 2 * HD) {
-        kn[tid - HD] = (float)(T)(kn[tid - HD] * kinv);
+      for (uint i = tid; i < uint(HD); i += 256u) {
+        qn[i] = (float)(T)(qn[i] * qinv);
+        kn[i] = (float)(T)(kn[i] * kinv);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -128,30 +131,25 @@ _SRC = """
     const float beta = 1.0f / (1.0f + metal::exp(-b_v));
 
     // ---- phase 2: delta recurrence, one simdgroup per row, stride 8 ----
-    for (uint dv = sg; dv < HD; dv += 8) {
-      const uint srow = (hv * HD + dv) * HD;
-      float s0 = (float)dstate[srow + 4 * lane + 0] * g_dec;
-      float s1 = (float)dstate[srow + 4 * lane + 1] * g_dec;
-      float s2 = (float)dstate[srow + 4 * lane + 2] * g_dec;
-      float s3 = (float)dstate[srow + 4 * lane + 3] * g_dec;
-      const float k0 = kn[4 * lane + 0];
-      const float k1 = kn[4 * lane + 1];
-      const float k2 = kn[4 * lane + 2];
-      const float k3 = kn[4 * lane + 3];
-      float kv_mem = s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3;
+    for (uint dv = sg; dv < uint(HD); dv += 8u) {
+      const uint srow = (hv * uint(HD) + dv) * uint(HD);
+      float s[ELEMS_PER_LANE];
+      float kv_mem = 0.0f;
+      for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+        const uint kidx = uint(ELEMS_PER_LANE) * lane + uint(e);
+        s[e] = (float)dstate[srow + kidx] * g_dec;
+        kv_mem += s[e] * kn[kidx];
+      }
       kv_mem = simd_sum(kv_mem);
       const float delta = (vraw[dv] - kv_mem) * beta;
-      s0 += k0 * delta;
-      s1 += k1 * delta;
-      s2 += k2 * delta;
-      s3 += k3 * delta;
-      float out = s0 * qn[4 * lane + 0] + s1 * qn[4 * lane + 1]
-                + s2 * qn[4 * lane + 2] + s3 * qn[4 * lane + 3];
+      float out = 0.0f;
+      for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+        const uint kidx = uint(ELEMS_PER_LANE) * lane + uint(e);
+        s[e] += kn[kidx] * delta;
+        out += s[e] * qn[kidx];
+        dstate_out[srow + kidx] = (StT)s[e];
+      }
       out = simd_sum(out);
-      dstate_out[srow + 4 * lane + 0] = (StT)s0;
-      dstate_out[srow + 4 * lane + 1] = (StT)s1;
-      dstate_out[srow + 4 * lane + 2] = (StT)s2;
-      dstate_out[srow + 4 * lane + 3] = (StT)s3;
       if (lane == 0) {
         // the stock kernel emits InT here; keep that rounding
         outv[dv] = (float)(T)out;
@@ -159,23 +157,57 @@ _SRC = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // ---- phase 3: SigmoidRMSNormGated epilogue ----
+    // ---- phase 3: SigmoidRMSNormGated / SiLURMSNormGated epilogue ----
     {
       float e = 0.0f;
-      if (tid < HD) e = outv[tid] * outv[tid];
+      for (uint i = tid; i < uint(HD); i += 256u) {
+        e += outv[i] * outv[i];
+      }
       e = simd_sum(e);
-      if (lane == 0 && sg < 4) part[sg] = e;
+      if (lane == 0) part[sg] = e;
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float mean = (part[0] + part[1] + part[2] + part[3]) / (float)HD;
+      const float total_e = part[0] + part[1] + part[2] + part[3]
+                          + part[4] + part[5] + part[6] + part[7];
+      const float mean = total_e / float(HD);
       const float rinv = metal::rsqrt(mean + 1e-6f);
-      if (tid < HD) {
-        const float normed = (float)(T)(outv[tid] * rinv * (float)norm_w[tid]);
-        const float zf = (float)z_row[hv * HD + tid];
-        const float gate = 1.0f / (1.0f + metal::exp(-zf));
-        y[hv * HD + tid] = (T)(gate * normed);
+      for (uint i = tid; i < uint(HD); i += 256u) {
+        const float normed = (float)(T)(outv[i] * rinv * (float)norm_w[i]);
+        const float zf = (float)z_row[hv * uint(HD) + i];
+        const float gate = GATE_SILU
+            ? (zf / (1.0f + metal::exp(-zf)))
+            : (1.0f / (1.0f + metal::exp(-zf)));
+        y[hv * uint(HD) + i] = (T)(gate * normed);
       }
     }
 """
+
+
+def gdn_step_supported(
+    conv_dim: int,
+    key_dim: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_dim: int,
+    kernel_size: int = 4,
+    *,
+    output_gate_type: str = "sigmoid",
+) -> bool:
+    """Hardware capability gate for the one-dispatch GDN decode step."""
+
+    c = int(conv_dim)
+    qk = int(key_dim)
+    hk = int(num_k_heads)
+    hv = int(num_v_heads)
+    hd = int(head_dim)
+    ks = int(kernel_size)
+    if output_gate_type not in ("sigmoid", "silu"):
+        return False
+    if c <= 0 or qk <= 0 or hk <= 0 or hv <= 0 or ks < 2 or ks > 16:
+        return False
+    if hv % hk != 0 or qk != hk * hd or c != 2 * qk + hv * hd:
+        return False
+    # Per-head TG buffers: 4 * HD floats + 8 floats <= 32 KiB; lane tile HD/32 <= 8.
+    return hd > 0 and hd % 32 == 0 and hd <= 256 and (4 * hd + 8) * 4 <= 32768
 
 
 @lru_cache(maxsize=None)
@@ -213,12 +245,34 @@ def fused_gdn_step(
     dt_bias: mx.array,
     delta_state: mx.array,
     norm_w: mx.array,
+    *,
+    num_k_heads: int | None = None,
+    output_gate_type: str = "sigmoid",
 ):
-    """qkv_row [10240] (post in_proj, pre conv); z_row [6144]; a_row/b_row
-    [48]; conv_state [3, 10240]; conv_w [10240, 4(, 1)]; delta_state
-    [48, 128, 128] (fp32); norm_w [128]. Returns (y [6144] gated+normed,
-    new conv_state [3, 10240], new delta_state [48, 128, 128])."""
-    cw = conv_w.reshape(10240, 4)
+    """One-dispatch GDN decode step supporting both sigmoid and silu output gates."""
+
+    conv_dim = int(qkv_row.shape[-1])
+    ksize = int(conv_state.shape[0]) + 1
+    num_v_heads = int(a_row.shape[-1])
+    head_dim = int(norm_w.shape[-1])
+    val_dim = num_v_heads * head_dim
+    key_dim = (conv_dim - val_dim) // 2
+    hk = int(num_k_heads) if num_k_heads is not None else key_dim // head_dim
+    if not gdn_step_supported(
+        conv_dim,
+        key_dim,
+        hk,
+        num_v_heads,
+        head_dim,
+        ksize,
+        output_gate_type=output_gate_type,
+    ):
+        raise ValueError(
+            f"unsupported gdn_step_fused geometry: C={conv_dim}, QK={key_dim}, "
+            f"Hk={hk}, Hv={num_v_heads}, HD={head_dim}, K={ksize}, gate={output_gate_type!r}"
+        )
+    hv_per_hk = num_v_heads // hk
+    cw = conv_w.reshape(conv_dim, ksize)
     kern = _kernel(qkv_row.dtype, delta_state.dtype)
     y, ns, nds = kern(
         inputs=[
@@ -233,10 +287,19 @@ def fused_gdn_step(
             delta_state.reshape(-1),
             norm_w,
         ],
-        template=[("T", qkv_row.dtype), ("StT", delta_state.dtype)],
-        grid=(256, 1, 48),
+        template=[
+            ("T", qkv_row.dtype),
+            ("StT", delta_state.dtype),
+            ("C", conv_dim),
+            ("QK", key_dim),
+            ("HD", head_dim),
+            ("HV_PER_HK", hv_per_hk),
+            ("KSIZE", ksize),
+            ("GATE_SILU", 1 if output_gate_type == "silu" else 0),
+        ],
+        grid=(256, 1, num_v_heads),
         threadgroup=(256, 1, 1),
-        output_shapes=[(6144,), (3, 10240), (48, 128, 128)],
+        output_shapes=[(val_dim,), (ksize - 1, conv_dim), (num_v_heads, head_dim, head_dim)],
         output_dtypes=[qkv_row.dtype, qkv_row.dtype, delta_state.dtype],
     )
     return y, ns, nds

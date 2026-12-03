@@ -71,8 +71,8 @@ def test_both_sources_are_one_m16_n32_tensorops_simdgroup_per_row_and_kv_head():
     assert "qsa_nax_coord" in header
     for name in SOURCES:
         source = _literal(name)
-        assert "constexpr int TILE_BLOCKS = 8" in source, name
-        assert "constexpr int TOKENS_PER_TILE = TILE_BLOCKS * BLOCK_TOKENS" in source
+        assert "constexpr int TOKENS_PER_TILE = 32" in source, name
+        assert "constexpr int TILE_BLOCKS = TOKENS_PER_TILE / BLOCK_TOKENS" in source
         assert "uint local_active_slots = 0u" in source
         assert "const uint active_blocks = simd_max(local_active_slots)" in source
         assert "block_id >= 0 && block_id < complete_blocks" in source
@@ -149,11 +149,11 @@ def test_direct_source_reads_the_cache_in_place_without_threadgroup_memory():
 def test_staged_source_is_the_2_11_3_kernel_kept_as_the_rollback():
     source = _literal("_STAGED_SOURCE")
     assert "constexpr int M_ROWS = 16" in source
-    assert "constexpr int MAX_SELECTED_TILES = TOP_K_BLOCKS / TILE_BLOCKS" in source
+    assert "(TOP_K_BLOCKS + TILE_BLOCKS - 1) / TILE_BLOCKS" in source
     assert "mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup>" in source
     assert source.count("mm.run(ct_a, ct_b, ct_c)") == 2
 
-    # Exactly one 32x256 T tile exists. It is K row-major first and then the
+    # Exactly one 32xHEAD_DIM T tile exists. It is K row-major first and then the
     # same allocation is overwritten as V^T for PV.
     assert source.count("threadgroup T tg_tile[TOKENS_PER_TILE * HEAD_DIM]") == 1
     assert "threadgroup T tile_k" not in source
@@ -165,15 +165,15 @@ def test_staged_source_is_the_2_11_3_kernel_kept_as_the_rollback():
     assert source.index(k_store) < source.index(vt_store)
     assert "simdgroup_barrier(mem_flags::mem_threadgroup)" in source
 
-    assert "if (k_strides[3] == 1)" in source
-    assert "if (v_strides[3] == 1)" in source
+    assert "if (k_strides[3] == 1 && (HEAD_DIM % 256) == 0)" in source
+    assert "if (v_strides[3] == 1 && (HEAD_DIM % 256) == 0)" in source
     assert "struct alignas(sizeof(T)) QSAReadVector8" in source
     assert "uchar bytes[sizeof(T) * 8]" in source
     assert "threadgroup QSAReadVector8" in source
     assert "thread QSAReadVector8" in source
     assert source.count("const device QSAReadVector8") == 2
     assert "const device vec<T, 4>" not in source
-    assert "const int dim0 = int(lane) * 8" in source
+    assert "int dim0 = int(lane) * 8" in source
     assert "for (int dim = int(lane); dim < HEAD_DIM; dim += 32)" in source
     assert source.index("block_id < complete_blocks") < source.index("k[k_at]")
 
@@ -252,11 +252,16 @@ def test_the_source_switch_defaults_to_direct_and_keeps_the_staged_rollback():
 
 def test_wrapper_launch_and_output_contract_match_one_tg_per_row_and_kv_head():
     implementation = _function_source("qsa_prefill_flash")
-    assert "grid=(rows * _KV_HEADS * _THREADS, 1, 1)" in implementation
+    assert "grid=(rows * kv_heads * _THREADS, 1, 1)" in implementation
     assert "threadgroup=(_THREADS, 1, 1)" in implementation
-    assert "output_shapes=[(_BATCH, _Q_HEADS, rows, _HEAD_DIM)]" in implementation
+    assert "output_shapes=[(batch, query_heads, rows, head_dim)]" in implementation
     assert "output_dtypes=[queries.dtype]" in implementation
-    assert 'template=[("T", queries.dtype)]' in implementation
+    assert '("T", queries.dtype)' in implementation
+    assert '("HEAD_DIM", head_dim)' in implementation
+    assert '("KV_HEADS", kv_heads)' in implementation
+    assert '("GQA", gqa)' in implementation
+    assert '("BLOCK_TOKENS", ratio)' in implementation
+    assert '("TOP_K_BLOCKS", top_k_blocks)' in implementation
     assert ".reshape(" not in implementation
 
 
@@ -267,19 +272,21 @@ def test_validator_and_entry_point_fail_closed_outside_the_contract():
         "qsa_indexer_select_nax_available()",
         "queries.ndim != 4",
         "block_ids.ndim != 2",
-        "(_BATCH, _Q_HEADS, _HEAD_DIM)",
-        "(_BATCH, _KV_HEADS, _HEAD_DIM)",
+        "head_dim % 32 != 0",
+        "1 <= gqa <= _M_ROWS",
         "queries.dtype not in _SUPPORTED_DTYPES",
         "block_ids.dtype != mx.int32",
         "block_valid.dtype != mx.bool_",
-        "(rows, _TOP_K_BLOCKS)",
+        "(rows, top_k_blocks)",
         "operator.index(pos_start)",
         "operator.index(total_tokens)",
+        "operator.index(compress_ratio)",
+        "32 % ratio_i != 0",
         "pos_start_i + rows != total_tokens_i",
         "total_tokens_i > capacity",
         "total_tokens_i > _MAX_CONTEXT",
-        "total_tokens_i // _COMPRESS_RATIO <= _TOP_K_BLOCKS",
-        "scale_f != _EXPECTED_SCALE",
+        "total_tokens_i // ratio_i <= top_k_blocks",
+        "scale_f <= 0.0",
     )
     for guard in required_guards:
         assert guard in validator

@@ -10,6 +10,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from .backends import qwen4_defaults as _q4d
 from .models.qwen4_exp import (
     _ngram_rows_np,
     compiled_verify_ple_scope,
@@ -21,57 +22,20 @@ _PLE_ROW_NAMES = ("ple_hidden", "ple_ids")
 
 
 def is_qwen4_fixed_verify_config(config: dict[str, Any]) -> bool:
-    """Identify the one measured Flash-Next fixed-M4 model geometry."""
+    """Identify any legal Qwen4 hybrid (GDN + QSA) config eligible for fixed-M4 verify."""
 
-    text = config.get("text_config")
-    if not isinstance(text, dict):
+    if not isinstance(config, dict) or not _q4d.is_qwen4_config(config):
         return False
-    observed = (
-        config.get("model_type"),
-        text.get("model_type"),
-        text.get("hidden_size"),
-        text.get("num_hidden_layers"),
-        text.get("hc_count"),
-        text.get("hc_lowrank"),
-        text.get("indexer_compress_ratio"),
-        text.get("linear_num_key_heads"),
-        text.get("linear_num_value_heads"),
-        text.get("linear_key_head_dim"),
-        text.get("linear_value_head_dim"),
-        text.get("ple_layer_ids"),
-        text.get("ngram_size"),
-        text.get("ngram_vocab_size_base"),
-        text.get("heads_per_ngram"),
-        text.get("ple_embed_dim"),
-        text.get("ngram_sidecar"),
-        text.get("num_experts"),
-        text.get("num_experts_per_tok"),
-        text.get("moe_intermediate_size"),
-        text.get("vocab_size"),
-    )
-    return observed == (
-        "qwen4_exp",
-        "qwen4_exp_text",
-        2560,
-        48,
-        4,
-        320,
-        4,
-        16,
-        48,
-        128,
-        128,
-        [2],
-        3,
-        20_000_000,
-        8,
-        2560,
-        True,
-        512,
-        10,
-        640,
-        248_320,
-    )
+    variant = _q4d.qwen4_variant(config)
+    text = _q4d.resolve_qwen4_text_config(config, variant=variant)
+    try:
+        _q4d.validate_qwen4_architecture(text, variant=variant)
+    except ValueError:
+        return False
+    layer_types = text.get("layer_types") or ()
+    has_linear = any(lt == "linear_attention" for lt in layer_types)
+    has_qsa = any(lt in ("full_attention", "indexed_attention") for lt in layer_types)
+    return has_linear and has_qsa
 
 
 def qwen4_fixed_verify_enabled() -> bool:
@@ -87,11 +51,14 @@ def _inner(runtime: Any):
     return _text_model(runtime).model
 
 
-def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
-    """Materialize the one host-backed PLE embedding before graph dispatch."""
+def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array | None:
+    """Materialize the host-backed PLE embedding before graph dispatch (if present)."""
 
     inner = _inner(self)
-    layer_index = int(inner._ple_stage_idx)
+    stage_idx = getattr(inner, "_ple_stage_idx", None)
+    if stage_idx is None:
+        return None
+    layer_index = int(stage_idx)
     ple = inner.layers[layer_index].ple
     entry = cache[layer_index]
     previous = entry[ple.NGRAM_IDX]
@@ -180,69 +147,79 @@ def _fixed_m4_previous_tokens(
 
 
 def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
-    """Validate and bind the production sidecar gather once after prefill."""
+    """Validate and bind the sidecar gather once after prefill (any Qwen4 geometry)."""
 
     inner = _inner(self)
-    layer_index = int(inner._ple_stage_idx)
+    stage_idx = getattr(inner, "_ple_stage_idx", None)
+    if stage_idx is None:
+        return None
+    layer_index = int(stage_idx)
     ple = inner.layers[layer_index].ple
     embedding = ple.ple_embedding
     sidecar = embedding.ngram_embedding._sidecar
     entry = cache[layer_index]
     previous = entry[ple.NGRAM_IDX]
+    ngram_size = int(embedding.ngram_size)
+    context_len = int(embedding.context_len)
+    heads_per_ngram = int(embedding.heads_per_ngram)
+    ple_embed_dim = int(inner.args.ple_embed_dim)
     observed = (
-        int(embedding.context_len),
-        int(embedding.ngram_size),
-        int(embedding.heads_per_ngram),
+        context_len,
+        ngram_size,
+        heads_per_ngram,
         tuple(previous.shape),
         previous.dtype,
-        int(inner.args.ple_embed_dim),
+        ple_embed_dim,
     )
-    production = int(inner.args.hidden_size) == 2560
-    exact = observed == (2, 3, 8, (1, 2), mx.int64, 2560)
     internally_consistent = (
-        observed[0:2] == (2, 3)
-        and observed[2] > 0
-        and observed[3] == (1, 2)
-        and observed[4] == mx.int64
-        and observed[5] == int(inner.args.hidden_size)
+        context_len == ngram_size - 1
+        and ngram_size == 3
+        and heads_per_ngram > 0
+        and tuple(previous.shape) == (1, context_len)
+        and previous.dtype == mx.int64
+        and ple_embed_dim > 0
+        and ple_embed_dim == int(inner.args.hidden_size)
     )
-    if sidecar is None or (not exact if production else not internally_consistent):
+    if sidecar is None or not internally_consistent:
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary geometry mismatch: {observed}"
         )
     mult, sizes, offs = embedding._np_consts()
     const_shapes = tuple(tuple(value.shape) for value in (mult, sizes, offs))
-    if const_shapes != ((3,), (2 * observed[2],), (2 * observed[2],)):
+    expected_tables = (ngram_size - 1) * heads_per_ngram
+    if const_shapes != ((ngram_size,), (expected_tables,), (expected_tables,)):
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary constants mismatch: {const_shapes}"
         )
-    if production:
-        storage = (
-            int(sidecar.bits),
-            int(sidecar.group_size),
-            tuple(
-                (name, tuple(sidecar._maps[name][0].shape[1:]), sidecar._maps[name][1])
-                for name in ("weight", "scales", "biases")
-            ),
-        )
-        # The 16-bit metadata type is BF16, or F16 on the FP16 packs (M1/M2); the
-        # sidecar decodes both (``_maps`` dtype), scales and biases share it.
-        meta_dtype = sidecar._maps["scales"][1]
-        if meta_dtype not in ("BF16", "F16"):
-            meta_dtype = "BF16"
-        expected_storage = (
-            4,
-            32,
-            (
-                ("weight", (20,), "U32"),
-                ("scales", (5,), meta_dtype),
-                ("biases", (5,), meta_dtype),
-            ),
-        )
-        if storage != expected_storage:
-            raise ValueError(
-                f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}"
+    bits = int(sidecar.bits)
+    group_size = int(sidecar.group_size)
+    if bits > 0 and group_size > 0 and ple_embed_dim % expected_tables == 0:
+        row_dim = ple_embed_dim // expected_tables
+        if row_dim % group_size == 0 and (row_dim * bits) % 32 == 0:
+            meta_dtype = sidecar._maps["scales"][1]
+            if meta_dtype not in ("BF16", "F16"):
+                meta_dtype = "BF16"
+            storage = (
+                bits,
+                group_size,
+                tuple(
+                    (name, tuple(sidecar._maps[name][0].shape[1:]), sidecar._maps[name][1])
+                    for name in ("weight", "scales", "biases")
+                ),
             )
+            expected_storage = (
+                bits,
+                group_size,
+                (
+                    ("weight", ((row_dim * bits) // 32,), "U32"),
+                    ("scales", (row_dim // group_size,), meta_dtype),
+                    ("biases", (row_dim // group_size,), meta_dtype),
+                ),
+            )
+            if storage != expected_storage:
+                raise ValueError(
+                    f"qwen4 fixed-M4 sidecar auxiliary storage mismatch: {storage}"
+                )
     prompt_tail = tuple(
         [int(embedding.eos_id), int(embedding.eos_id)]
         + [int(token) for token in prompt_ids[-2:]]
@@ -346,35 +323,27 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     ple = tuple(
         index for index, layer in enumerate(layers) if getattr(layer, "ple", None)
     )
-    if not linear or not qsa or len(ple) != 1 or not layers[ple[0]].is_linear:
-        raise ValueError("qwen4 fixed-M4 verifier requires mixed QSA/GDN and one PLE")
-
-    args = inner.args
-    if int(args.hidden_size) == 2560:
-        observed = (
-            len(layers),
-            len(linear),
-            len(qsa),
-            int(args.hc_count),
-            int(args.indexer_compress_ratio),
+    if not linear or not qsa or any(not layers[idx].is_linear for idx in ple):
+        raise ValueError(
+            "qwen4 fixed-M4 verifier requires mixed QSA/GDN layers and PLE only on linear layers"
         )
-        if observed != (48, 36, 12, 4, 4):
-            raise ValueError(f"qwen4 fixed-M4 production geometry mismatch: {observed}")
 
+    ple_set = set(ple)
     extra = []
     for index in linear:
-        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ple[0] else ())
+        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index in ple_set else ())
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
     runtime.prepare_compiled_verify_aux = MethodType(
         _prepare_compiled_verify_aux, runtime
     )
-    ple_embedding = layers[ple[0]].ple.ple_embedding
-    if ple_embedding.ngram_embedding._sidecar is not None:
-        runtime.build_fixed_m4_compiled_verify_aux = MethodType(
-            _build_fixed_m4_compiled_verify_aux, runtime
-        )
+    if len(ple) == 1:
+        ple_embedding = layers[ple[0]].ple.ple_embedding
+        if ple_embedding.ngram_embedding._sidecar is not None:
+            runtime.build_fixed_m4_compiled_verify_aux = MethodType(
+                _build_fixed_m4_compiled_verify_aux, runtime
+            )
     runtime.commit_compiled_verify_captures = MethodType(
         _commit_compiled_verify_captures, runtime
     )

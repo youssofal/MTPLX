@@ -20,7 +20,8 @@ from mtplx.chat_encoding import (
 
 QWEN_THINK_OPEN = "<think>"
 QWEN_THINK_CLOSE = "</think>"
-QWEN_STYLE_REASONING_PARSERS = {"qwen3", "step3p5", "poolside_v1"}
+QWEN4_TOOL_CALL_OPEN = "<tool_call>"
+QWEN_STYLE_REASONING_PARSERS = {"qwen3", "qwen4", "step3p5", "poolside_v1"}
 QWEN_STYLE_REASONING_TAG_NAMES = (
     "think",
     "thinks",
@@ -51,6 +52,12 @@ QWEN_STYLE_REASONING_BLOCK_RE = re.compile(
     rf"<\s*(?:{_QWEN_STYLE_TAG_NAME_PATTERN})\b[^>\n]*>"
     rf".*?</\s*(?:{_QWEN_STYLE_TAG_NAME_PATTERN})\b[^>\n]*>",
     re.IGNORECASE | re.DOTALL,
+)
+QWEN4_TOOL_CALL_OPEN_RE = re.compile(r"<\s*tool_call\b[^>]*>", re.IGNORECASE)
+QWEN4_CLOSE_OR_TOOL_RE = re.compile(
+    rf"(?P<close></\s*(?:{_QWEN_STYLE_TAG_NAME_PATTERN})\b[^>\n]*>)"
+    r"|(?P<tool><\s*tool_call\b[^>]*>)",
+    re.IGNORECASE,
 )
 
 # Streaming holdback: never emit the tail of the pending buffer while it could
@@ -258,6 +265,81 @@ def _format_qwen_reasoning_history(parts: ReasoningTextParts) -> str:
     return "\n\n".join(pieces)
 
 
+def split_qwen4_reasoning_text(
+    text: str,
+    *,
+    thinking_enabled: bool,
+    prefilled_open: bool = False,
+) -> ReasoningTextParts:
+    """Split compact Qwen4 ``<think>...</think>content`` text cleanly.
+
+    Qwen4 uses compact tags with no mandatory newlines around ``<think>`` or
+    ``</think>``, and treats ``<tool_call>`` as an implicit close of an active
+    thought span (keeping the ``<tool_call>`` markup in visible/tool content).
+    """
+
+    raw = str(text or "")
+    if not thinking_enabled:
+        return ReasoningTextParts("", strip_qwen_style_reasoning_from_content(raw))
+
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    pos = 0
+    inside_thinking = bool(prefilled_open)
+    if not inside_thinking:
+        # Also detect an unclosed prefilled close marker (model emitted
+        # "thoughts</think>answer" after template prefill).
+        first_close = QWEN4_CLOSE_OR_TOOL_RE.search(raw)
+        first_open = QWEN_STYLE_REASONING_OPEN_RE.search(raw)
+        if first_close is not None and (
+            first_open is None or first_close.start() < first_open.start()
+        ):
+            if first_close.group("close") is not None:
+                inside_thinking = True
+
+    while pos < len(raw):
+        if inside_thinking:
+            match = QWEN4_CLOSE_OR_TOOL_RE.search(raw, pos)
+            if match is None:
+                seg = strip_qwen_style_reasoning_control_markup(raw[pos:])
+                if seg:
+                    reasoning_parts.append(seg)
+                break
+            seg = strip_qwen_style_reasoning_control_markup(raw[pos : match.start()])
+            if seg:
+                reasoning_parts.append(seg)
+            if match.group("tool") is not None:
+                # Implicit close on <tool_call>: preserve <tool_call> in content.
+                pos = match.start()
+            else:
+                pos = match.end()
+            inside_thinking = False
+            continue
+
+        open_match = QWEN_STYLE_REASONING_OPEN_RE.search(raw, pos)
+        if open_match is None:
+            seg = strip_qwen_style_reasoning_control_markup(raw[pos:])
+            if seg:
+                content_parts.append(seg)
+            break
+        seg = strip_qwen_style_reasoning_control_markup(raw[pos : open_match.start()])
+        if seg:
+            content_parts.append(seg)
+        pos = open_match.end()
+        inside_thinking = True
+
+    return ReasoningTextParts(
+        "\n".join(part.strip() for part in reasoning_parts if part.strip()).strip(),
+        "".join(content_parts).strip(),
+    )
+
+
+def _format_qwen4_compact_reasoning_history(parts: ReasoningTextParts) -> str:
+    if parts.reasoning:
+        return f"{QWEN_THINK_OPEN}{parts.reasoning}{QWEN_THINK_CLOSE}{parts.content}"
+    return parts.content
+
+
 def normalize_qwen_thinking_tags(text: str, *, thinking_enabled: bool) -> str:
     """Return Qwen-compatible history text for a Qwen generation."""
 
@@ -292,6 +374,15 @@ def normalize_reasoning_tags(
         if not thinking_enabled:
             return parts.content
         return _format_qwen_reasoning_history(parts)
+    if parser_id == "qwen4":
+        parts = split_qwen4_reasoning_text(
+            text,
+            thinking_enabled=thinking_enabled,
+            prefilled_open=True,
+        )
+        if not thinking_enabled:
+            return parts.content
+        return _format_qwen4_compact_reasoning_history(parts)
     if parser_id in QWEN_STYLE_REASONING_PARSERS:
         return normalize_qwen_thinking_tags(
             text,
@@ -309,6 +400,8 @@ def split_reasoning_text(
     parser_id = str(parser or "none").lower()
     if parser_id == "gemma4":
         return split_gemma4_reasoning_text(text, thinking_enabled=thinking_enabled)
+    if parser_id == "qwen4":
+        return split_qwen4_reasoning_text(text, thinking_enabled=thinking_enabled)
     if parser_id == "lfm2":
         return split_qwen_reasoning_text(text, thinking_enabled=thinking_enabled)
     if parser_id in QWEN_STYLE_REASONING_PARSERS:
@@ -542,6 +635,63 @@ class QwenThinkingContentStreamSplitter(ReasoningContentStreamSplitter):
         return chunks
 
 
+class Qwen4ThinkingContentStreamSplitter(QwenThinkingContentStreamSplitter):
+    """Streaming splitter for Qwen4's compact ``<think>...</think>`` format.
+
+    Closes an active thought block on either ``</think>`` (consuming the tag)
+    or ``<tool_call>`` (keeping ``<tool_call>`` in the visible/tool channel).
+    """
+
+    def _drain(self, *, final: bool) -> list[tuple[str, str]]:
+        chunks: list[tuple[str, str]] = []
+        keep = STREAM_TAG_HOLDBACK
+        while self._pending:
+            if self._inside_thinking:
+                match = QWEN4_CLOSE_OR_TOOL_RE.search(self._pending)
+                if match is None:
+                    emit_len = (
+                        len(self._pending)
+                        if final
+                        else max(0, len(self._pending) - keep)
+                    )
+                    if emit_len <= 0:
+                        break
+                    self._append_chunk(
+                        chunks,
+                        "reasoning_content",
+                        self._pending[:emit_len],
+                    )
+                    self._pending = self._pending[emit_len:]
+                    break
+                self._append_chunk(
+                    chunks,
+                    "reasoning_content",
+                    self._pending[: match.start()],
+                )
+                if match.group("tool") is not None:
+                    self._pending = self._pending[match.start() :]
+                else:
+                    self._pending = self._pending[match.end() :]
+                self._inside_thinking = False
+                continue
+
+            open_match = QWEN_STYLE_REASONING_OPEN_RE.search(self._pending)
+            if open_match is None:
+                emit_len = (
+                    len(self._pending) if final else max(0, len(self._pending) - keep)
+                )
+                if emit_len <= 0:
+                    break
+                self._append_chunk(chunks, "content", self._pending[:emit_len])
+                self._pending = self._pending[emit_len:]
+                break
+            self._append_chunk(chunks, "content", self._pending[: open_match.start()])
+            self._pending = self._pending[open_match.end() :]
+            self._inside_thinking = True
+            self._reentry_count += 1
+        return chunks
+
+
 class Lfm2ThinkingContentStreamSplitter(QwenThinkingContentStreamSplitter):
     """Think-tag splitter for templates that do not prefill the open tag.
 
@@ -690,6 +840,8 @@ def stream_splitter_for_parser(
         return Gemma4ThinkingContentStreamSplitter(
             thinking_enabled=thinking_enabled,
         )
+    if parser_id == "qwen4":
+        return Qwen4ThinkingContentStreamSplitter(thinking_enabled=thinking_enabled)
     if parser_id == "lfm2":
         return Lfm2ThinkingContentStreamSplitter(thinking_enabled=thinking_enabled)
     if parser_id in QWEN_STYLE_REASONING_PARSERS:

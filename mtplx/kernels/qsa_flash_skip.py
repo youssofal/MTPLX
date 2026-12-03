@@ -27,8 +27,7 @@ using namespace metal;
 """
 
 _SRC = """
-    constexpr int HD = 256;
-    constexpr int BLK = 4;                    // indexer compress ratio
+    constexpr int ELEMS_PER_LANE = HD / 32;
 
     const uint hq = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
@@ -41,7 +40,9 @@ _SRC = """
     const int cap = params[3];                // kv allocation stride (dim2)
 
     threadgroup float q_s[HD];
-    if (tid < (uint)HD) q_s[tid] = (float)q[hq * HD + tid] * scale[0];
+    for (uint d = tid; d < (uint)HD; d += 256u) {
+        q_s[d] = (float)q[hq * HD + d] * scale[0];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint hkv = hq / GQA;
@@ -50,8 +51,9 @@ _SRC = """
 
     float m = -3.0e38f;
     float l = 0.0f;
-    float o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const uint dbase = lane * 8;
+    float o[ELEMS_PER_LANE];
+    for (int d = 0; d < ELEMS_PER_LANE; ++d) o[d] = 0.0f;
+    const uint dbase = lane * ELEMS_PER_LANE;
 
     // selected complete blocks, striped across the 8 simdgroups
     for (int bi = (int)sg; bi < nsel; bi += 8) {
@@ -60,14 +62,14 @@ _SRC = """
             const size_t t = (size_t)(t0 + j);
             float part = 0.0f;
             device const T* kr = kh + t * HD + dbase;
-            for (int d = 0; d < 8; ++d) part += q_s[dbase + d] * (float)kr[d];
+            for (int d = 0; d < ELEMS_PER_LANE; ++d) part += q_s[dbase + d] * (float)kr[d];
             const float s = simd_sum(part);
             const float mn = metal::max(m, s);
             const float c = metal::exp(m - mn);
             const float p = metal::exp(s - mn);
             l = l * c + p;
             device const T* vr = vh + t * HD + dbase;
-            for (int d = 0; d < 8; ++d) o[d] = o[d] * c + p * (float)vr[d];
+            for (int d = 0; d < ELEMS_PER_LANE; ++d) o[d] = o[d] * c + p * (float)vr[d];
             m = mn;
         }
     }
@@ -75,14 +77,14 @@ _SRC = """
     for (int t = tail_start + (int)sg; t < t_total; t += 8) {
         float part = 0.0f;
         device const T* kr = kh + (size_t)t * HD + dbase;
-        for (int d = 0; d < 8; ++d) part += q_s[dbase + d] * (float)kr[d];
+        for (int d = 0; d < ELEMS_PER_LANE; ++d) part += q_s[dbase + d] * (float)kr[d];
         const float s = simd_sum(part);
         const float mn = metal::max(m, s);
         const float c = metal::exp(m - mn);
         const float p = metal::exp(s - mn);
         l = l * c + p;
         device const T* vr = vh + (size_t)t * HD + dbase;
-        for (int d = 0; d < 8; ++d) o[d] = o[d] * c + p * (float)vr[d];
+        for (int d = 0; d < ELEMS_PER_LANE; ++d) o[d] = o[d] * c + p * (float)vr[d];
         m = mn;
     }
 
@@ -91,21 +93,46 @@ _SRC = """
     threadgroup float l_tg[8];
     threadgroup float o_tg[8 * HD];
     if (lane == 0) { m_tg[sg] = m; l_tg[sg] = l; }
-    for (int d = 0; d < 8; ++d) o_tg[sg * HD + dbase + d] = o[d];
+    for (int d = 0; d < ELEMS_PER_LANE; ++d) o_tg[sg * HD + dbase + d] = o[d];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // each of the 256 threads owns one output dim
+    // 256 threads stride output dims (1 pass for HD <= 256, 2 for 512)
     float M = m_tg[0];
     for (int s2 = 1; s2 < 8; ++s2) M = metal::max(M, m_tg[s2]);
-    float L = 0.0f;
-    float acc = 0.0f;
-    for (int s2 = 0; s2 < 8; ++s2) {
-        const float w = metal::exp(m_tg[s2] - M);
-        L += l_tg[s2] * w;
-        acc += o_tg[s2 * HD + tid] * w;
+    for (uint d = tid; d < (uint)HD; d += 256u) {
+        float L = 0.0f;
+        float acc = 0.0f;
+        for (int s2 = 0; s2 < 8; ++s2) {
+            const float w = metal::exp(m_tg[s2] - M);
+            L += l_tg[s2] * w;
+            acc += o_tg[s2 * HD + d] * w;
+        }
+        out[hq * HD + d] = (T)(acc / L);
     }
-    out[hq * HD + tid] = (T)(acc / L);
 """
+
+
+def qsa_flash_skip_supported(
+    q_row,
+    k_backing,
+    v_backing,
+    *,
+    compress_ratio: int = 4,
+) -> bool:
+    """Hardware capability check: HD multiple of 32 and TG memory <= 32 KiB."""
+
+    if q_row.ndim != 2 or k_backing.ndim != 4 or v_backing.ndim != 4:
+        return False
+    hq, hd = int(q_row.shape[0]), int(q_row.shape[1])
+    hkv = int(k_backing.shape[1])
+    if hq <= 0 or hkv <= 0 or hq % hkv != 0:
+        return False
+    if int(k_backing.shape[3]) != hd or int(v_backing.shape[3]) != hd:
+        return False
+    if int(compress_ratio) <= 0:
+        return False
+    # TG memory: q_s[HD] + o_tg[8*HD] + m_tg[8] + l_tg[8] = (9*HD + 16)*4 bytes <= 32768
+    return hd > 0 and hd % 32 == 0 and (9 * hd + 16) * 4 <= 32768
 
 
 @lru_cache(maxsize=4)
@@ -119,14 +146,31 @@ def _kernel():
     )
 
 
-def qsa_flash_skip(q_row, k_backing, v_backing, blocks, t_total, tail_start, scale):
-    """q_row [Hq, 256] (post-norm, post-rope); k/v_backing the FULL cache
-    arrays [1, Hkv, cap, 256] (read in place — no slicing copies); blocks
+def qsa_flash_skip(
+    q_row,
+    k_backing,
+    v_backing,
+    blocks,
+    t_total,
+    tail_start,
+    scale,
+    *,
+    compress_ratio: int = 4,
+):
+    """q_row [Hq, HD] (post-norm, post-rope); k/v_backing the FULL cache
+    arrays [1, Hkv, cap, HD] (read in place — no slicing copies); blocks
     [nsel] int32 sorted selected block ids; t_total the valid kv length;
-    tail_start the first tail token (host int). Returns out [Hq, 256]."""
+    tail_start the first tail token (host int). Returns out [Hq, HD]."""
     hq = int(q_row.shape[0])
+    hd = int(q_row.shape[1])
     hkv = int(k_backing.shape[1])
     cap = int(k_backing.shape[2])
+    blk = int(compress_ratio)
+    if not qsa_flash_skip_supported(q_row, k_backing, v_backing, compress_ratio=blk):
+        raise ValueError(
+            f"unsupported qsa_flash_skip geometry: q={tuple(q_row.shape)}, "
+            f"k={tuple(k_backing.shape)}, compress_ratio={blk}"
+        )
     params = mx.array([int(t_total), int(tail_start), int(blocks.shape[0]), cap], dtype=mx.int32)
     k = _kernel()
     (out,) = k(
@@ -138,10 +182,10 @@ def qsa_flash_skip(q_row, k_backing, v_backing, blocks, t_total, tail_start, sca
             params,
             mx.array([float(scale)], dtype=mx.float32),
         ],
-        template=[("T", q_row.dtype), ("GQA", hq // hkv)],
+        template=[("T", q_row.dtype), ("GQA", hq // hkv), ("HD", hd), ("BLK", blk)],
         grid=(hq * 256, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(hq, 256)],
+        output_shapes=[(hq, hd)],
         output_dtypes=[q_row.dtype],
     )
     return out

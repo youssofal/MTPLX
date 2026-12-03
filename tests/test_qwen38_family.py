@@ -714,6 +714,7 @@ def test_reasoning_effort_vocabulary_covers_every_family() -> None:
     # them a default. Widening the shared vocabulary to them is the first item after 2.13 (release list line 23,
     # decided 21 November); this exception goes with it.
     inkling_per_request_only = {"none", "minimal", "max"}
+    qwen4_off_level = {"off"}
     for codec in codecs:
         declared = set(codec.effort_levels)
         if codec.default_effort is not None:
@@ -722,6 +723,9 @@ def test_reasoning_effort_vocabulary_covers_every_family() -> None:
         if codec is descriptors.INKLING_DESCRIPTOR.reasoning_codec:
             assert inkling_per_request_only <= declared, "the exception names a level Inkling no longer declares"
             allowed |= inkling_per_request_only
+        if codec is descriptors.QWEN4_REASONING_CODEC:
+            assert qwen4_off_level <= declared
+            allowed |= qwen4_off_level
         assert declared <= allowed, codec
 
 

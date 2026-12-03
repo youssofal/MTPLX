@@ -27,13 +27,23 @@ import mlx.core as mx
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 _SIMD = 32
 _RMS_READS = 4
-_MAX_EXACT_HEAD_DIM = _SIMD * _RMS_READS
+_SIMD_SPAN = _SIMD * _RMS_READS
+# Hardware capability ceiling: threadgroup float rounded_means[HEAD_DIM] uses
+# 4 * HEAD_DIM bytes (2 KiB at 512, well within Apple Silicon's 32 KiB TG limit).
+_MAX_EXACT_HEAD_DIM = 512
 
 __all__ = [
     "qsa_indexer_pool_keys_metal",
+    "qsa_indexer_prepare_head_dim_supported",
     "qsa_indexer_prepare_queries_metal",
     "qsa_indexer_prepare_supported",
 ]
+
+
+def qsa_indexer_prepare_head_dim_supported(head_dim: int) -> bool:
+    """Return whether ``head_dim`` fits the preparation kernel's TG capability."""
+
+    return 0 < int(head_dim) <= _MAX_EXACT_HEAD_DIM
 
 
 def _require_metal() -> None:
@@ -180,16 +190,18 @@ def _prepare_queries_kernel(
             ((size_t)row * HEADS + head) * HEAD_DIM;
 
         // MLX rms_single_row uses 32 lanes and four contiguous values per
-        // lane for every axis up through 128.  Reproduce that reduction and
-        // its cast-before-weight ordering exactly.
+        // lane for every axis up through 128; looping by 128-dim chunks
+        // preserves that exact reduction for D<=128 while supporting D=256..512.
         float square_sum = 0.0f;
-        const uint lane_base = lane * 4u;
-        for (uint i = 0; i < 4u; ++i) {
-            const uint dim = lane_base + i;
-            if (dim < HEAD_DIM) {
-                const float value = float(raw_q[
-                    src_base + (size_t)dim * raw_q_strides[3]]);
-                square_sum += value * value;
+        for (uint chunk_base = 0u; chunk_base < HEAD_DIM; chunk_base += 128u) {
+            const uint lane_base = chunk_base + lane * 4u;
+            for (uint i = 0; i < 4u; ++i) {
+                const uint dim = lane_base + i;
+                if (dim < HEAD_DIM) {
+                    const float value = float(raw_q[
+                        src_base + (size_t)dim * raw_q_strides[3]]);
+                    square_sum += value * value;
+                }
             }
         }
         square_sum = simd_sum(square_sum);
@@ -328,26 +340,28 @@ def _pool_keys_kernel(
     source = r"""
         const uint block = threadgroup_position_in_grid.x;
         const uint lane = thread_index_in_simdgroup;
-        const uint lane_base = lane * 4u;
         threadgroup float rounded_means[HEAD_DIM];
 
         // The stock path reduces raw keys in float32, divides by the block
         // width, then casts back to the raw-key dtype before RMSNorm.
         float square_sum = 0.0f;
-        for (uint i = 0; i < 4u; ++i) {
-            const uint dim = lane_base + i;
-            if (dim < HEAD_DIM) {
-                float sum = 0.0f;
-                for (uint within = 0; within < RATIO; ++within) {
-                    const uint token = block * RATIO + within;
-                    sum += float(raw_keys[
-                        (size_t)token * raw_keys_strides[1] +
-                        (size_t)dim * raw_keys_strides[2]]);
+        for (uint chunk_base = 0u; chunk_base < HEAD_DIM; chunk_base += 128u) {
+            const uint lane_base = chunk_base + lane * 4u;
+            for (uint i = 0; i < 4u; ++i) {
+                const uint dim = lane_base + i;
+                if (dim < HEAD_DIM) {
+                    float sum = 0.0f;
+                    for (uint within = 0; within < RATIO; ++within) {
+                        const uint token = block * RATIO + within;
+                        sum += float(raw_keys[
+                            (size_t)token * raw_keys_strides[1] +
+                            (size_t)dim * raw_keys_strides[2]]);
+                    }
+                    const T rounded = static_cast<T>(sum / float(RATIO));
+                    const float mean_value = float(rounded);
+                    rounded_means[dim] = mean_value;
+                    square_sum += mean_value * mean_value;
                 }
-                const T rounded = static_cast<T>(sum / float(RATIO));
-                const float mean_value = float(rounded);
-                rounded_means[dim] = mean_value;
-                square_sum += mean_value * mean_value;
             }
         }
         square_sum = simd_sum(square_sum);

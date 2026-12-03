@@ -46,6 +46,7 @@ TRANSFER_MARKER_FILE = ".mtplx-transfer.json"
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _TOKENIZER_FILENAMES = (
     "tokenizer.json",
+    "tokenizer-compat/tokenizer.json",
     "tokenizer_config.json",
     "tokenizer.model",
     "spiece.model",
@@ -1248,7 +1249,15 @@ def _mtp_sidecar_exists(path: Path, contract: dict[str, Any] | None = None) -> b
 
 
 def validate_mtplx_model_files(path: Path) -> dict[str, Any]:
-    missing = [name for name in REQUIRED_MTPLX_MODEL_FILES if not _is_nonzero_file(path / name)]
+    from mtplx.tokenizers.qwen4_encoder import resolve_tokenizer_json_path
+
+    missing = []
+    for name in REQUIRED_MTPLX_MODEL_FILES:
+        if name == "tokenizer.json":
+            if resolve_tokenizer_json_path(path) is None:
+                missing.append(name)
+        elif not _is_nonzero_file(path / name):
+            missing.append(name)
     contract: dict[str, Any] | None = None
     contract_error: str | None = None
     contract_path = path / "mtplx_runtime.json"

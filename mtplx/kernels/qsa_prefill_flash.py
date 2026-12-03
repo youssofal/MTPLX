@@ -90,15 +90,11 @@ inline short2 qsa_nax_coord(ushort lane) {
 
 
 _STAGED_SOURCE = r"""
-    constexpr int HEAD_DIM = 256;
-    constexpr int KV_HEADS = 2;
-    constexpr int GQA = 12;
-    constexpr int BLOCK_TOKENS = 4;
-    constexpr int TOP_K_BLOCKS = 512;
     constexpr int M_ROWS = 16;
-    constexpr int TILE_BLOCKS = 8;
-    constexpr int TOKENS_PER_TILE = TILE_BLOCKS * BLOCK_TOKENS;
-    constexpr int MAX_SELECTED_TILES = TOP_K_BLOCKS / TILE_BLOCKS;
+    constexpr int TOKENS_PER_TILE = 32;
+    constexpr int TILE_BLOCKS = TOKENS_PER_TILE / BLOCK_TOKENS;
+    constexpr int MAX_SELECTED_TILES =
+        (TOP_K_BLOCKS + TILE_BLOCKS - 1) / TILE_BLOCKS;
     constexpr int D_FRAGS = HEAD_DIM / 16;
     constexpr int OUT_GROUPS = HEAD_DIM / 32;
 
@@ -192,34 +188,36 @@ _STAGED_SOURCE = r"""
                 const int local_block = token_slot / BLOCK_TOKENS;
                 const int within = token_slot - local_block * BLOCK_TOKENS;
                 const int block_slot = block_base + local_block;
-                const size_t id_at = size_t(row) * block_ids_strides[0] +
-                    size_t(block_slot) * block_ids_strides[1];
-                const size_t valid_at = size_t(row) * block_valid_strides[0] +
-                    size_t(block_slot) * block_valid_strides[1];
-                const int block_id = int(block_ids[id_at]);
-                token_valid = bool(block_valid[valid_at]) &&
-                    block_id >= 0 && block_id < complete_blocks;
-                token = token_valid ? block_id * BLOCK_TOKENS + within : 0;
+                if (block_slot < TOP_K_BLOCKS) {
+                    const size_t id_at = size_t(row) * block_ids_strides[0] +
+                        size_t(block_slot) * block_ids_strides[1];
+                    const size_t valid_at = size_t(row) * block_valid_strides[0] +
+                        size_t(block_slot) * block_valid_strides[1];
+                    const int block_id = int(block_ids[id_at]);
+                    token_valid = bool(block_valid[valid_at]) &&
+                        block_id >= 0 && block_id < complete_blocks;
+                    token = token_valid ? block_id * BLOCK_TOKENS + within : 0;
+                }
             }
-            if (k_strides[3] == 1) {
-                // Each lane exposes one compiler-visible 16-byte copy. Across
-                // the simdgroup the full 256-wide cache row is contiguous.
-                const int dim0 = int(lane) * 8;
-                const int destination = token_slot * HEAD_DIM + dim0;
-                if (token_valid) {
-                    const size_t k_at = size_t(kv_head) * k_strides[1] +
-                        size_t(token) * k_strides[2] + size_t(dim0);
-                    *reinterpret_cast<threadgroup QSAReadVector8*>(
-                        &tg_tile[destination]) =
-                        *reinterpret_cast<const device QSAReadVector8*>(&k[k_at]);
-                } else {
-                    for (short elem = 0; elem < 8; ++elem) {
-                        tg_tile[destination + int(elem)] = T(0);
+            if (k_strides[3] == 1 && (HEAD_DIM % 256) == 0) {
+                // Each lane exposes one compiler-visible 16-byte copy per
+                // 256-wide stripe.
+                for (int dim0 = int(lane) * 8; dim0 < HEAD_DIM; dim0 += 256) {
+                    const int destination = token_slot * HEAD_DIM + dim0;
+                    if (token_valid) {
+                        const size_t k_at = size_t(kv_head) * k_strides[1] +
+                            size_t(token) * k_strides[2] + size_t(dim0);
+                        *reinterpret_cast<threadgroup QSAReadVector8*>(
+                            &tg_tile[destination]) =
+                            *reinterpret_cast<const device QSAReadVector8*>(&k[k_at]);
+                    } else {
+                        for (short elem = 0; elem < 8; ++elem) {
+                            tg_tile[destination + int(elem)] = T(0);
+                        }
                     }
                 }
             } else {
-                // Fail-correct for unusual cache views whose feature axis is
-                // not contiguous; the production backing takes the wide-copy lane.
+                // Fail-correct for non-256-multiple head dims or strided views.
                 for (int dim = int(lane); dim < HEAD_DIM; dim += 32) {
                     const size_t k_at = size_t(kv_head) * k_strides[1] +
                         size_t(token) * k_strides[2] +
@@ -286,13 +284,15 @@ _STAGED_SOURCE = r"""
                     } else {
                         const int local_block = token_slot / BLOCK_TOKENS;
                         const int block_slot = block_base + local_block;
-                        const size_t id_at = size_t(row) * block_ids_strides[0] +
-                            size_t(block_slot) * block_ids_strides[1];
-                        const size_t valid_at = size_t(row) * block_valid_strides[0] +
-                            size_t(block_slot) * block_valid_strides[1];
-                        const int block_id = int(block_ids[id_at]);
-                        token_valid = bool(block_valid[valid_at]) &&
-                            block_id >= 0 && block_id < complete_blocks;
+                        if (block_slot < TOP_K_BLOCKS) {
+                            const size_t id_at = size_t(row) * block_ids_strides[0] +
+                                size_t(block_slot) * block_ids_strides[1];
+                            const size_t valid_at = size_t(row) * block_valid_strides[0] +
+                                size_t(block_slot) * block_valid_strides[1];
+                            const int block_id = int(block_ids[id_at]);
+                            token_valid = bool(block_valid[valid_at]) &&
+                                block_id >= 0 && block_id < complete_blocks;
+                        }
                     }
                     const short at = row_part * QSA_ELEM_COLS + col;
                     const float score = live_row && token_valid
@@ -348,31 +348,34 @@ _STAGED_SOURCE = r"""
                 const int local_block = token_slot / BLOCK_TOKENS;
                 const int within = token_slot - local_block * BLOCK_TOKENS;
                 const int block_slot = block_base + local_block;
-                const size_t id_at = size_t(row) * block_ids_strides[0] +
-                    size_t(block_slot) * block_ids_strides[1];
-                const size_t valid_at = size_t(row) * block_valid_strides[0] +
-                    size_t(block_slot) * block_valid_strides[1];
-                const int block_id = int(block_ids[id_at]);
-                token_valid = bool(block_valid[valid_at]) &&
-                    block_id >= 0 && block_id < complete_blocks;
-                token = token_valid ? block_id * BLOCK_TOKENS + within : 0;
-            }
-            if (v_strides[3] == 1) {
-                const int dim0 = int(lane) * 8;
-                thread T v_lane[8];
-                if (token_valid) {
-                    const size_t v_at = size_t(kv_head) * v_strides[1] +
-                        size_t(token) * v_strides[2] + size_t(dim0);
-                    *reinterpret_cast<thread QSAReadVector8*>(&v_lane[0]) =
-                        *reinterpret_cast<const device QSAReadVector8*>(&v[v_at]);
-                } else {
-                    for (short elem = 0; elem < 8; ++elem) {
-                        v_lane[elem] = T(0);
-                    }
+                if (block_slot < TOP_K_BLOCKS) {
+                    const size_t id_at = size_t(row) * block_ids_strides[0] +
+                        size_t(block_slot) * block_ids_strides[1];
+                    const size_t valid_at = size_t(row) * block_valid_strides[0] +
+                        size_t(block_slot) * block_valid_strides[1];
+                    const int block_id = int(block_ids[id_at]);
+                    token_valid = bool(block_valid[valid_at]) &&
+                        block_id >= 0 && block_id < complete_blocks;
+                    token = token_valid ? block_id * BLOCK_TOKENS + within : 0;
                 }
-                for (short elem = 0; elem < 8; ++elem) {
-                    tg_tile[(dim0 + int(elem)) * TOKENS_PER_TILE + token_slot] =
-                        v_lane[elem];
+            }
+            if (v_strides[3] == 1 && (HEAD_DIM % 256) == 0) {
+                for (int dim0 = int(lane) * 8; dim0 < HEAD_DIM; dim0 += 256) {
+                    thread T v_lane[8];
+                    if (token_valid) {
+                        const size_t v_at = size_t(kv_head) * v_strides[1] +
+                            size_t(token) * v_strides[2] + size_t(dim0);
+                        *reinterpret_cast<thread QSAReadVector8*>(&v_lane[0]) =
+                            *reinterpret_cast<const device QSAReadVector8*>(&v[v_at]);
+                    } else {
+                        for (short elem = 0; elem < 8; ++elem) {
+                            v_lane[elem] = T(0);
+                        }
+                    }
+                    for (short elem = 0; elem < 8; ++elem) {
+                        tg_tile[(dim0 + int(elem)) * TOKENS_PER_TILE + token_slot] =
+                            v_lane[elem];
+                    }
                 }
             } else {
                 for (int dim = int(lane); dim < HEAD_DIM; dim += 32) {
@@ -447,13 +450,8 @@ _STAGED_SOURCE = r"""
 
 
 _SOURCE = r"""
-    constexpr int HEAD_DIM = 256;
-    constexpr int KV_HEADS = 2;
-    constexpr int GQA = 12;
-    constexpr int BLOCK_TOKENS = 4;
-    constexpr int TOP_K_BLOCKS = 512;
-    constexpr int TILE_BLOCKS = 8;
-    constexpr int TOKENS_PER_TILE = TILE_BLOCKS * BLOCK_TOKENS;
+    constexpr int TOKENS_PER_TILE = 32;
+    constexpr int TILE_BLOCKS = TOKENS_PER_TILE / BLOCK_TOKENS;
     constexpr int D_FRAGS = HEAD_DIM / 16;
     constexpr int OUT_GROUPS = HEAD_DIM / 32;
 
@@ -553,21 +551,25 @@ _SOURCE = r"""
             tail_count > 0 && tile_index == active_selected_tiles;
         const int block_base = tile_index * TILE_BLOCKS;
 
-        // First token of each of the tile's eight blocks, or -1.
+        // First token of each of the tile's blocks, or -1.
         int block_token[TILE_BLOCKS];
         for (int local_block = 0; local_block < TILE_BLOCKS; ++local_block) {
             if (tail_tile) {
                 block_token[local_block] = -1;
             } else {
                 const int block_slot = block_base + local_block;
-                const size_t id_at = size_t(row) * block_ids_strides[0] +
-                    size_t(block_slot) * block_ids_strides[1];
-                const size_t valid_at = size_t(row) * block_valid_strides[0] +
-                    size_t(block_slot) * block_valid_strides[1];
-                const int block_id = int(block_ids[id_at]);
-                const bool ok = bool(block_valid[valid_at]) &&
-                    block_id >= 0 && block_id < complete_blocks;
-                block_token[local_block] = ok ? block_id * BLOCK_TOKENS : -1;
+                if (block_slot < TOP_K_BLOCKS) {
+                    const size_t id_at = size_t(row) * block_ids_strides[0] +
+                        size_t(block_slot) * block_ids_strides[1];
+                    const size_t valid_at = size_t(row) * block_valid_strides[0] +
+                        size_t(block_slot) * block_valid_strides[1];
+                    const int block_id = int(block_ids[id_at]);
+                    const bool ok = bool(block_valid[valid_at]) &&
+                        block_id >= 0 && block_id < complete_blocks;
+                    block_token[local_block] = ok ? block_id * BLOCK_TOKENS : -1;
+                } else {
+                    block_token[local_block] = -1;
+                }
             }
         }
 
@@ -624,29 +626,24 @@ _SOURCE = r"""
         }
 
         // Mask, scale and exponentiate this lane's score fragment.
+        // Resolve validity per column so any BLOCK_TOKENS dividing 32
+        // (including compress_ratio=2 where 4 adjacent columns span 2 blocks)
+        // masks every token slot accurately.
         float probabilities[2][QSA_ELEMS_PER_FRAG];
         float correction[2];
-        bool column_valid[2];
-        for (short n_half = 0; n_half < 2; ++n_half) {
-            // Columns n_half * 16 + sc.x .. + 3 are exactly one block.
-            const int token_slot = int(n_half) * 16 + int(sc.x);
-            if (tail_tile) {
-                column_valid[n_half] = false;  // resolved per column below
-            } else {
-                column_valid[n_half] = block_token[token_slot / BLOCK_TOKENS] >= 0;
-            }
-        }
         for (short row_part = 0; row_part < 2; ++row_part) {
             const int m_row = int(sc.y) + int(row_part) * QSA_ELEM_ROWS_JUMP;
             const bool live_row = m_row < GQA;
             float tile_max = -1.0e38f;
             for (short n_half = 0; n_half < 2; ++n_half) {
                 for (short col = 0; col < QSA_ELEM_COLS; ++col) {
-                    bool token_valid = column_valid[n_half];
+                    const int token_slot = int(n_half) * 16 + int(sc.x) + int(col);
+                    bool token_valid = false;
                     if (tail_tile) {
-                        const int token_slot = int(n_half) * 16 + int(sc.x) + int(col);
                         token_valid = token_slot < tail_count &&
                             tail_start + token_slot < total_tokens;
+                    } else {
+                        token_valid = block_token[token_slot / BLOCK_TOKENS] >= 0;
                     }
                     const short at = row_part * QSA_ELEM_COLS + col;
                     const float score = live_row && token_valid
@@ -770,6 +767,7 @@ def _unsupported_reason(
     pos_start: int,
     total_tokens: int,
     scale: float,
+    compress_ratio: int = _COMPRESS_RATIO,
 ) -> str | None:
     if not _on_metal_device():
         return "the active MLX device is not an available Metal GPU"
@@ -784,14 +782,21 @@ def _unsupported_reason(
         return "block ids and validity must be rank two"
 
     batch, query_heads, rows, head_dim = (int(x) for x in queries.shape)
-    if (batch, query_heads, head_dim) != (_BATCH, _Q_HEADS, _HEAD_DIM):
-        return "Q must have production shape [1, 24, S, 256]"
+    if batch != _BATCH:
+        return "Q batch size must be 1"
     if rows <= 1:
         return "the prefill kernel requires at least two query rows"
+    if head_dim <= 0 or head_dim % 32 != 0 or (32 * head_dim * 2) > 32768:
+        return "head_dim must be a multiple of 32 fitting the 32 KiB TG tile budget"
 
     key_batch, kv_heads, capacity, key_dim = (int(x) for x in keys.shape)
-    if (key_batch, kv_heads, key_dim) != (_BATCH, _KV_HEADS, _HEAD_DIM):
-        return "K must have production shape [1, 2, capacity, 256]"
+    if key_batch != _BATCH or key_dim != head_dim or kv_heads <= 0:
+        return "K must match Q batch/head_dim with positive kv_heads"
+    if query_heads <= 0 or query_heads % kv_heads != 0:
+        return "query_heads must be a positive multiple of kv_heads"
+    gqa = query_heads // kv_heads
+    if not (1 <= gqa <= _M_ROWS):
+        return f"GQA ratio must fit the M={_M_ROWS} TensorOp tile, got {gqa}"
     if tuple(int(x) for x in values.shape) != tuple(int(x) for x in keys.shape):
         return "V must have the same full-backing shape as K"
 
@@ -801,10 +806,11 @@ def _unsupported_reason(
         return "Q, K, and V dtypes must match"
     if block_ids.dtype != mx.int32 or block_valid.dtype != mx.bool_:
         return "block ids must be int32 and validity must be bool"
-    if tuple(int(x) for x in block_ids.shape) != (rows, _TOP_K_BLOCKS):
-        return "block ids must have shape [S, 512]"
-    if tuple(int(x) for x in block_valid.shape) != (rows, _TOP_K_BLOCKS):
-        return "block validity must have shape [S, 512]"
+    top_k_blocks = int(block_ids.shape[1])
+    if top_k_blocks <= 0 or tuple(int(x) for x in block_ids.shape) != (rows, top_k_blocks):
+        return "block ids must have shape [S, top_k_blocks] with positive top_k_blocks"
+    if tuple(int(x) for x in block_valid.shape) != (rows, top_k_blocks):
+        return "block validity shape must match block ids"
 
     # Tensor scalars would make the host comparisons below synchronize a
     # traced value.  This isolated lane accepts only the static suffix contract
@@ -814,13 +820,20 @@ def _unsupported_reason(
         return "pos_start and total_tokens must be host integers"
     if isinstance(scale, mx.array):
         return "scale must be a host float"
-    if isinstance(pos_start, bool) or isinstance(total_tokens, bool):
-        return "pos_start and total_tokens cannot be bool"
+    if (
+        isinstance(pos_start, bool)
+        or isinstance(total_tokens, bool)
+        or isinstance(compress_ratio, bool)
+    ):
+        return "pos_start, total_tokens, and compress_ratio cannot be bool"
     try:
         pos_start_i = operator.index(pos_start)
         total_tokens_i = operator.index(total_tokens)
+        ratio_i = operator.index(compress_ratio)
     except TypeError:
-        return "pos_start and total_tokens must be exact host integers"
+        return "pos_start, total_tokens, and compress_ratio must be exact host integers"
+    if ratio_i <= 0 or 32 % ratio_i != 0:
+        return f"compress_ratio must divide the 32-token tile width, got {ratio_i}"
     if isinstance(scale, bool) or not isinstance(scale, (int, float)):
         return "scale must be a numeric host scalar"
     scale_f = float(scale)
@@ -833,10 +846,10 @@ def _unsupported_reason(
         return "the logical token count exceeds the full K/V backing capacity"
     if total_tokens_i > _MAX_CONTEXT:
         return "the logical token count exceeds the production context limit"
-    if total_tokens_i // _COMPRESS_RATIO <= _TOP_K_BLOCKS:
+    if total_tokens_i // ratio_i <= top_k_blocks:
         return "the context has not crossed the dense/sparse boundary"
-    if not math.isfinite(scale_f) or scale_f != _EXPECTED_SCALE:
-        return "scale must equal the production 1/sqrt(256) value"
+    if not math.isfinite(scale_f) or scale_f <= 0.0:
+        return "scale must be finite and positive"
     return None
 
 
@@ -850,8 +863,9 @@ def qsa_prefill_flash_supported(
     pos_start: int,
     total_tokens: int,
     scale: float,
+    compress_ratio: int = _COMPRESS_RATIO,
 ) -> bool:
-    """Return whether the exact production-only kernel contract is met."""
+    """Return whether the parameterized MPP sparse-prefill contract is met."""
 
     return (
         _unsupported_reason(
@@ -863,6 +877,7 @@ def qsa_prefill_flash_supported(
             pos_start=pos_start,
             total_tokens=total_tokens,
             scale=scale,
+            compress_ratio=compress_ratio,
         )
         is None
     )
@@ -883,7 +898,7 @@ def _kernel(variant: str = "direct"):
     staged = variant == "staged"
     return mx.fast.metal_kernel(
         name=(
-            "mtplx_qsa_prefill_flash_nax_m16_n32_h24_kv2_d256_b4_k512"
+            "mtplx_qsa_prefill_flash_nax_m16_n32_general"
             + ("" if staged else "_direct")
         ),
         input_names=[
@@ -915,13 +930,14 @@ def qsa_prefill_flash(
     pos_start: int,
     total_tokens: int,
     scale: float,
+    compress_ratio: int = _COMPRESS_RATIO,
 ) -> mx.array:
     """Compute sparse-plus-tail QSA prefill attention as one Metal dispatch.
 
-    ``queries`` is ``[1,24,S,256]``. ``keys`` and ``values`` are the unsliced
-    full cache backings ``[1,2,capacity,256]``.  Selection arrays are
-    ``[S,512]`` and belong to each query row.  The output is
-    ``[1,24,S,256]`` in the Q/K/V dtype.
+    ``queries`` is ``[1,Hq,S,D]``. ``keys`` and ``values`` are the unsliced
+    full cache backings ``[1,Hkv,capacity,D]``.  Selection arrays are
+    ``[S,K]`` and belong to each query row.  The output is ``[1,Hq,S,D]``
+    in the Q/K/V dtype.
 
     Unsupported calls raise.  This function does not allocate a gathered K/V
     tensor and does not provide a dense-attention fallback.
@@ -936,11 +952,16 @@ def qsa_prefill_flash(
         pos_start=pos_start,
         total_tokens=total_tokens,
         scale=scale,
+        compress_ratio=compress_ratio,
     )
     if reason is not None:
         raise ValueError(f"unsupported QSA prefill flash call: {reason}")
 
-    rows = int(queries.shape[2])
+    batch, query_heads, rows, head_dim = (int(x) for x in queries.shape)
+    kv_heads = int(keys.shape[1])
+    gqa = query_heads // kv_heads
+    top_k_blocks = int(block_ids.shape[1])
+    ratio = int(compress_ratio)
     params = mx.array([int(pos_start), int(total_tokens), rows], dtype=mx.int32)
     scale_arg = mx.array([float(scale)], dtype=mx.float32)
     kernel = _kernel(_kernel_variant())
@@ -954,10 +975,17 @@ def qsa_prefill_flash(
             params,
             scale_arg,
         ],
-        template=[("T", queries.dtype)],
-        grid=(rows * _KV_HEADS * _THREADS, 1, 1),
+        template=[
+            ("T", queries.dtype),
+            ("HEAD_DIM", head_dim),
+            ("KV_HEADS", kv_heads),
+            ("GQA", gqa),
+            ("BLOCK_TOKENS", ratio),
+            ("TOP_K_BLOCKS", top_k_blocks),
+        ],
+        grid=(rows * kv_heads * _THREADS, 1, 1),
         threadgroup=(_THREADS, 1, 1),
-        output_shapes=[(_BATCH, _Q_HEADS, rows, _HEAD_DIM)],
+        output_shapes=[(batch, query_heads, rows, head_dim)],
         output_dtypes=[queries.dtype],
     )
     return out

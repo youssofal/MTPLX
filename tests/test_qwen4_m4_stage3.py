@@ -448,7 +448,7 @@ def test_m4_residual_report_records_all_48_exact_layers() -> None:
 @pytest.mark.parametrize(
     ("mutate", "match"),
     [
-        (lambda block: setattr(block, "top_k", 9), "top-k"),
+        (lambda block: setattr(block, "top_k", 0), "top-k"),
         (lambda block: setattr(block, "sharding_group", object()), "sharding"),
         (
             lambda block: setattr(block.switch_mlp, "group_size", 64),

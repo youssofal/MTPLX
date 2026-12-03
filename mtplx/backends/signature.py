@@ -22,6 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from . import qwen4_defaults as q4d
+
 #: Hyper-connection trunk: Flash-Next and what follows it (``mtplx.models.qwen4_exp``).
 QWEN4 = "qwen4_exp"
 #: Hybrid trunk with ordinary residuals and a dense MLP (mlx-lm ``qwen3_5``).
@@ -109,9 +111,10 @@ class _Schema:
 
 _SCHEMAS: dict[str, _Schema] = {
     QWEN4: _Schema(
-        names=frozenset({"qwen4_exp", "qwen4_exp_text"}),
+        names=q4d.QWEN4_ALL_MODEL_TYPES,
         read=_SHARED_READ_KEYS
         | {
+            "hidden_act",
             "output_gate_type",
             "hc_count",
             "hc_lowrank",
@@ -140,7 +143,7 @@ _SCHEMAS: dict[str, _Schema] = {
             "hidden_act": ("silu",),
             "mamba_ssm_dtype": ("float32",),
             "mtp_use_dedicated_embeddings": (False, None),
-            "output_gate_type": ("sigmoid", "swish"),
+            "output_gate_type": ("sigmoid", "silu", "swish", None),
         },
     ),
 }
@@ -202,12 +205,14 @@ class Signature:
     named: bool
     #: Keys no model class reads and values no code implements, as sentences.
     unread: tuple[str, ...] = ()
+    #: Explicit architecture/value incompatibilities that fail closed even on named configs.
+    invalid: tuple[str, ...] = ()
 
     @property
     def servable(self) -> bool:
-        """A named config is the family's own; an unnamed one must be read in full."""
+        """A named config is servable unless invalid; an unnamed one must be read in full."""
 
-        return self.named or not self.unread
+        return not self.invalid and (self.named or not self.unread)
 
     def has(self, block: str) -> bool:
         return block in self.blocks
@@ -233,19 +238,29 @@ def read(config: Mapping[str, Any] | None) -> Signature | None:
     family = named or _family_of_blocks(text)
     if family is None:
         return None
+    block_source = text
+    if family == QWEN4 and named is not None:
+        block_source = q4d.resolve_qwen4_text_config(config or text)
+    invalid = tuple(_architecture_problems(config or text, text, family, named=named is not None))
+    unread_list = _unread(text, family, named=named is not None)
+    for msg in invalid:
+        if msg not in unread_list:
+            unread_list.append(msg)
     return Signature(
         family=family,
-        blocks=_blocks(text) | _IMPLIED_BLOCKS[family],
+        blocks=_blocks(block_source) | _IMPLIED_BLOCKS[family],
         named=named is not None,
-        unread=tuple(_unread(text, family)),
+        unread=tuple(unread_list),
+        invalid=invalid,
     )
 
 
 def family(config: Mapping[str, Any] | None) -> str | None:
     """The family a loader may build ``config`` as, or None.
 
-    The family's own names always qualify.  A config under another name
-    qualifies when every key in it is read or known inert.
+    The family's own names always qualify unless they declare explicit
+    incompatible values.  A config under another name qualifies when every
+    key in it is read or known inert and passes architecture validation.
     """
 
     signature = read(config)
@@ -255,25 +270,30 @@ def family(config: Mapping[str, Any] | None) -> str | None:
 
 
 def is_qwen4(config: Mapping[str, Any] | None) -> bool:
-    """Whether ``config`` loads as the hyper-connection trunk (Flash-Next's family)."""
+    """Whether ``config`` loads as the hyper-connection trunk (Flash-Next / Qwen4 family)."""
 
     return family(config) == QWEN4
 
 
 def explicit_blocks(text: Mapping[str, Any]) -> dict[str, Any]:
-    """A hyper-connection text config with every block it leaves out said to be absent.
+    """Resolve a hyper-connection text config with explicit per-variant defaults.
 
-    The trunk's model class defaults to Flash-Next's blocks.  Under
-    Flash-Next's own names that stands: its packs may leave a default out.
-    Under any other name a block the config does not mention is a block the
-    model does not have, and Flash-Next's built in its place would be another
-    model.  The loader and ``Geometry`` both read a config through this, so
-    they cannot disagree about what is there.
+    * Recognized Qwen4 variants (``qwen4_exp``, ``qwen4``, ``qwen4_moe`` and
+      their ``*_text`` forms) get their own HF-class-matched defaults from
+      ``qwen4_defaults`` — dense ``qwen4`` gets ``num_experts=0`` and
+      ``indexer_n_heads=16, indexer_head_dim=256`` instead of Flash-Next's
+      512 experts and 4x128 indexer.
+    * Unnamed hyper-connection configs (unknown ``model_type``) treat omitted
+      optional blocks as absent (``num_experts=0``, ``indexer_n_heads=None``).
+    * Text configs with no ``model_type`` at all keep legacy Flash-Next
+      behavior for existing callers.
     """
 
+    variant = q4d.qwen4_variant(text)
+    if variant is not None:
+        return q4d.resolve_qwen4_text_config(text, variant=variant)
     explicit = dict(text)
     name = str(text.get("model_type") or "").lower()
-    # A text config that states no name at all is read as it always was.
     if name and name not in _SCHEMAS[QWEN4].names:
         explicit.setdefault("num_experts", 0)
         explicit.setdefault("indexer_n_heads", None)
@@ -365,13 +385,38 @@ def _positive(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _unread(text: Mapping[str, Any], family: str) -> list[str]:
+def _architecture_problems(
+    config: Mapping[str, Any],
+    text: Mapping[str, Any],
+    family: str,
+    *,
+    named: bool,
+) -> list[str]:
+    problems: list[str] = []
+    schema = _SCHEMAS[family]
+    problems += _unimplemented(text, schema.implemented, prefix="")
+    if family == QWEN4:
+        variant = q4d.qwen4_variant(config) or q4d.qwen4_variant(text)
+        # Validate explicit architecture constraints on both named and unnamed
+        # Qwen4 configs (for unnamed configs, only once required sizes exist so
+        # _unstated_sizes keeps its own clear message for missing sizes).
+        if named or not _unstated_sizes(text):
+            resolved = q4d.resolve_qwen4_text_config(config, variant=variant)
+            try:
+                q4d.validate_qwen4_architecture(resolved, variant=variant)
+            except ValueError as exc:
+                problems.append(str(exc))
+    return problems
+
+
+def _unread(text: Mapping[str, Any], family: str, *, named: bool = False) -> list[str]:
     schema = _SCHEMAS[family]
     known = schema.read | _INERT_KEYS | frozenset(schema.implemented)
     problems = [f"key {key!r} is not read by any model class" for key in sorted(set(text) - known)]
     problems += _unimplemented(text, schema.implemented, prefix="")
     if family == QWEN4:
-        problems += _unstated_sizes(text)
+        if not named:
+            problems += _unstated_sizes(text)
     else:
         problems += _layer_pattern_problems(text)
     head = text.get("mtp")
@@ -423,7 +468,7 @@ def _head_problems(head: Mapping[str, Any]) -> list[str]:
     problems = [f"key 'mtp.{key}' is not read by any model class" for key in sorted(set(head) - known)]
     problems += _unimplemented(head, _MTP_IMPLEMENTED, prefix="mtp.")
     kinds = head.get("layer_types")
-    if isinstance(kinds, list) and any(kind != "full_attention" for kind in kinds):
+    if isinstance(kinds, list) and any(kind not in q4d.QWEN4_ATTENTION_LAYER_TYPES for kind in kinds):
         problems.append(f"mtp.layer_types is {kinds!r}; the draft head is built from attention layers")
     return problems
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from . import qwen4_defaults as q4d
 from . import signature
 from .signature import text_section
 
@@ -163,7 +164,7 @@ class Geometry:
         float_type = _float_type(config, text)
         found = signature.read(config)
         if found is not None and found.family == signature.QWEN4:
-            text = _with_hyper_trunk_defaults(text)
+            text = _with_hyper_trunk_defaults(text, config=config)
         layers = int(text["num_hidden_layers"])
         return cls(
             width=int(text["hidden_size"]),
@@ -279,7 +280,15 @@ def _float_type(config: Mapping[str, Any], text: Mapping[str, Any]) -> str:
     return "bfloat16"
 
 
-def _with_hyper_trunk_defaults(text: Mapping[str, Any]) -> dict[str, Any]:
+def _with_hyper_trunk_defaults(
+    text: Mapping[str, Any],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    variant = q4d.qwen4_variant(config) if config is not None else None
+    variant = variant or q4d.qwen4_variant(text)
+    if variant is not None:
+        return q4d.resolve_qwen4_text_config(config if config is not None else text, variant=variant)
     return {**_HYPER_TRUNK_DEFAULTS, **signature.explicit_blocks(text)}
 
 

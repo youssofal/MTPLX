@@ -455,8 +455,9 @@ def test_contract_accepts_the_shipped_pack(toy_block):
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     (
-        ("num_experts", 128, "512 experts"),
-        ("top_k", 8, "top-k 10"),
+        ("num_experts", 64, "unsupported routing geometry"),
+        ("num_experts", 128, r"mlp\.gate\.weight shape"),
+        ("top_k", 0, "unsupported routing geometry"),
         ("norm_topk_prob", False, "normalization"),
     ),
 )
@@ -468,11 +469,16 @@ def test_contract_refuses_a_wrong_block_shape(toy_block, field, value, match):
         route_kernel.check_contract(block, index=3)
 
 
+def test_contract_accepts_generalized_qwen4_moe_geometry():
+    block = _ToyBlock(experts=256, top_k=8)
+    assert route_kernel.check_contract(block, index=0) == (HIDDEN, 256, 8, 64)
+
+
 @pytest.mark.parametrize(
     ("attr", "value", "match"),
     (
         ("bits", 4, "bits=4"),
-        ("group_size", 32, "group_size=32"),
+        ("group_size", 12, "group_size=12"),
         ("mode", "mxfp4", "mode="),
     ),
 )

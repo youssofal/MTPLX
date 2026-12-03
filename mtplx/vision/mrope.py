@@ -44,13 +44,22 @@ def build_mrope_positions(
     image_grids: Sequence[tuple[int, int, int]],
     spatial_merge_size: int,
     video_token_id: int | None = None,
+    video_grids: Sequence[tuple[int, int, int]] | None = None,
+    second_per_grid_ts: Sequence[float] | None = None,
+    tokens_per_second: float = 2.0,
+    start_pos: int = 0,
 ) -> tuple[np.ndarray, int] | None:
     """Return (positions [3, len] int32, rope_delta) or None when unbuildable.
 
-    ``image_grids`` are raw (t, h, w) patch grids in prompt order; the LLM
-    sees h//merge x w//merge tokens per frame. Returns None (caller falls
-    back to plain sequential rope) when a video pad is present or the pad
-    layout disagrees with the grids — never a wrong table.
+    ``image_grids`` and optional ``video_grids`` are raw ``(t, h, w)`` patch
+    grids in prompt order; the LLM sees ``h//merge x w//merge`` tokens per
+    frame. Interleaved image and video pads are supported when matching grids
+    are supplied. Returns ``None`` (caller falls back to plain sequential rope)
+    when a video pad is present without matching ``video_grids`` or any pad
+    layout disagrees with the supplied grids — never a wrong table.
+
+    ``start_pos`` anchors the initial 3-axis coordinate for incremental
+    multi-turn media appended after a cached prefix.
     """
 
     # The list's own scans (count, index, slices) do the per-id work: a
@@ -58,24 +67,62 @@ def build_mrope_positions(
     # image request builds this table more than once.
     ids = input_ids if type(input_ids) is list else list(map(int, input_ids))
     n = len(ids)
-    if video_token_id is not None and ids.count(int(video_token_id)):
+    vid_id = int(video_token_id) if video_token_id is not None else None
+    vid_grids = list(video_grids) if video_grids is not None else []
+    img_grids = list(image_grids)
+
+    has_video_pads = vid_id is not None and ids.count(vid_id) > 0
+    if has_video_pads and not vid_grids:
+        return None
+    if vid_grids and vid_id is None:
         return None
 
     merge = max(1, int(spatial_merge_size))
-    pad_id = int(image_token_id)
+    img_id = int(image_token_id)
     chunks: list[np.ndarray] = []
     st = 0
-    next_pos = 0
-    for t, h, w in image_grids:
-        try:
-            ed = ids.index(pad_id, st)
-        except ValueError:
-            return None
+    next_pos = int(start_pos)
+    img_idx = 0
+    vid_idx = 0
+
+    while img_idx < len(img_grids) or vid_idx < len(vid_grids):
+        next_img = n
+        if img_idx < len(img_grids):
+            try:
+                next_img = ids.index(img_id, st)
+            except ValueError:
+                return None
+        next_vid = n
+        if vid_idx < len(vid_grids) and vid_id is not None:
+            try:
+                next_vid = ids.index(vid_id, st)
+            except ValueError:
+                return None
+
+        if next_img <= next_vid and img_idx < len(img_grids):
+            is_video = False
+            ed = next_img
+            pad_id = img_id
+            t, h, w = img_grids[img_idx]
+            img_idx += 1
+            sec_per_grid = None
+        else:
+            is_video = True
+            ed = next_vid
+            pad_id = int(vid_id)  # type: ignore[arg-type]
+            t, h, w = vid_grids[vid_idx]
+            sec_per_grid = (
+                float(second_per_grid_ts[vid_idx])
+                if second_per_grid_ts is not None and vid_idx < len(second_per_grid_ts)
+                else None
+            )
+            vid_idx += 1
+
         llm_t = int(t)
         llm_h = int(h) // merge
         llm_w = int(w) // merge
         block = llm_t * llm_h * llm_w
-        if ed + block > n or ids[ed : ed + block] != [pad_id] * block:
+        if block <= 0 or ed + block > n or ids[ed : ed + block] != [pad_id] * block:
             return None
 
         text_len = ed - st
@@ -84,17 +131,30 @@ def build_mrope_positions(
             chunks.append(np.broadcast_to(text, (3, text_len)).copy())
             next_pos += text_len
 
-        t_idx = np.repeat(np.arange(llm_t, dtype=np.int32), llm_h * llm_w)
+        if is_video and sec_per_grid is not None:
+            frame_ts = np.round(
+                np.arange(llm_t, dtype=np.float64)
+                * sec_per_grid
+                * float(tokens_per_second)
+            ).astype(np.int32)
+            t_idx = np.repeat(frame_ts, llm_h * llm_w)
+            t_span = int(frame_ts[-1]) + 1 if llm_t > 0 else 0
+        else:
+            t_idx = np.repeat(np.arange(llm_t, dtype=np.int32), llm_h * llm_w)
+            t_span = llm_t
         h_idx = np.tile(
             np.repeat(np.arange(llm_h, dtype=np.int32), llm_w), llm_t
         )
         w_idx = np.tile(np.arange(llm_w, dtype=np.int32), llm_t * llm_h)
         chunks.append(np.stack([t_idx, h_idx, w_idx]) + next_pos)
-        next_pos += max(llm_t, llm_h, llm_w)
+        next_pos += max(t_span, llm_h, llm_w)
         st = ed + block
 
-    if pad_id in ids[st:]:
-        # More pads than grids: layout mismatch, refuse rather than mis-rope.
+    if img_id in ids[st:]:
+        # More image pads than grids: layout mismatch, refuse rather than mis-rope.
+        return None
+    if vid_id is not None and vid_id in ids[st:]:
+        # More video pads than grids: layout mismatch, refuse rather than mis-rope.
         return None
     tail = n - st
     if tail:
@@ -107,5 +167,45 @@ def build_mrope_positions(
     table = np.concatenate(chunks, axis=1).astype(np.int32)
     if table.shape != (3, n):
         return None
-    delta = int(next_pos - n)
+    delta = int(next_pos - (int(start_pos) + n))
     return table, delta
+
+
+def build_mrope_positions_incremental(
+    new_input_ids: Sequence[int],
+    *,
+    prior_seq_len: int,
+    prior_rope_delta: int = 0,
+    image_token_id: int,
+    image_grids: Sequence[tuple[int, int, int]] = (),
+    spatial_merge_size: int = 2,
+    video_token_id: int | None = None,
+    video_grids: Sequence[tuple[int, int, int]] | None = None,
+    second_per_grid_ts: Sequence[float] | None = None,
+    tokens_per_second: float = 2.0,
+) -> tuple[np.ndarray, int] | None:
+    """Compute M-RoPE positions for newly appended tokens after a cached prefix.
+
+    When a later conversation turn adds new image/video media after cached
+    turns (which already hold ``prior_seq_len`` tokens with cumulative
+    ``prior_rope_delta``), the new suffix starts at
+    ``start_pos = prior_seq_len + prior_rope_delta`` and updates the cumulative
+    delta to ``prior_rope_delta + suffix_delta``.
+    """
+
+    start_pos = int(prior_seq_len) + int(prior_rope_delta)
+    built = build_mrope_positions(
+        new_input_ids,
+        image_token_id=image_token_id,
+        image_grids=image_grids,
+        spatial_merge_size=spatial_merge_size,
+        video_token_id=video_token_id,
+        video_grids=video_grids,
+        second_per_grid_ts=second_per_grid_ts,
+        tokens_per_second=tokens_per_second,
+        start_pos=start_pos,
+    )
+    if built is None:
+        return None
+    table, step_delta = built
+    return table, int(prior_rope_delta) + int(step_delta)

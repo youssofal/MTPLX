@@ -503,6 +503,8 @@ BONSAI2_REASONING_CODEC = replace(
 # an explicitly chosen Laguna lane (caught 2026-08-28).
 REASONING_FAMILY_OVERRIDE_LANES: dict[str, frozenset[str]] = {
     "qwen3_8": frozenset({"qwen3_next"}),
+    "qwen4": frozenset({"qwen4_exp", "native_mtp"}),
+    "qwen4_moe": frozenset({"qwen4_exp", "native_mtp"}),
     "qwen4_exp": frozenset({"qwen4_exp", "native_mtp"}),
     "lfm2": frozenset({"mlx_lm_ar"}),
 }
@@ -513,6 +515,19 @@ def reasoning_family_override_applies(
 ) -> bool:
     lanes = REASONING_FAMILY_OVERRIDE_LANES.get(str(family or ""))
     return lanes is not None and str(backend_id or "") in lanes
+
+# Released Qwen4 / Qwen4 MoE reasoning codec: compact <think>...</think>
+# (no mandatory newlines, <tool_call> closes think), and the four-level effort
+# ladder {xhigh, high, low, off} defaulting to high (medium maps to high with a
+# logged note via mtplx.reasoning_effort.resolve_qwen4_reasoning_effort).
+QWEN4_REASONING_CODEC = ReasoningCodec(
+    parser="qwen4",
+    display_name="Qwen4 compact think tags",
+    default_mode="auto",
+    effort_levels=("xhigh", "high", "low", "off"),
+    default_effort="high",
+    default_agent_effort="high",
+)
 
 # Flash-Next ships a byte-identical Qwen think-tag chat template to the dense
 # 27B (diff-verified 2026-08-28), including the template-enforced effort
@@ -569,7 +584,7 @@ def sampler_defaults_for_model(
     )
     if family == "qwen3_8":
         return QWEN3_8_SAMPLER_DEFAULTS
-    if family == "qwen4_exp":
+    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
         return QWEN4_EXP_SAMPLER_DEFAULTS
     return resolved.sampler_defaults
 
@@ -613,7 +628,7 @@ def draft_semantics_for_model(
     )
     if family == "qwen3_8":
         return QWEN3_8_DRAFT_SEMANTICS
-    if family == "qwen4_exp":
+    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
         return QWEN4_EXP_DRAFT_SEMANTICS
     return resolved.draft_semantics
 
@@ -1174,6 +1189,9 @@ _QWEN3_8_MARKER = re.compile(r"qwen3[._-]?8(?!\d*b)")
 # contract must not claim them by name. They resolve to the generic default
 # descriptor until a dedicated qwen4 contract exists.
 _QWEN4_PREVIEW_MARKER = re.compile(r"flash[._-]?next|qwen[._-]?4")
+_QWEN4_EXP_ONLY_MARKER = re.compile(r"flash[._-]?next|qwen[._-]?4[._-]?exp")
+_QWEN4_MOE_MARKER = re.compile(r"qwen[._-]?4[._-]?moe")
+_QWEN4_RELEASED_MARKER = re.compile(r"qwen[._-]?4(?![._-]?exp)")
 _BONSAI2_MARKERS = ("bonsai-2-27b", "bonsai-3.8-27b", "bonsai-38-27b")
 # The MiMo V2.6 Qwen 9B catalog pack (repo and folder names, catalog and served
 # ids) is Xiaomi's Qwen3.5-9B fine-tune. Its names carry no Qwen version token,
@@ -1278,6 +1296,17 @@ def model_family_from_inspection(
     )
     if backend_id == "inkling2_loop" or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE):
         return "inkling2"
+    from mtplx.backends import qwen4_defaults as _q4d
+
+    structured_qwen4 = _q4d.qwen4_variant(_inspection_dict(inspection))
+    if structured_qwen4 is not None:
+        return structured_qwen4
+    if _QWEN4_EXP_ONLY_MARKER.search(text):
+        return "qwen4_exp"
+    if _QWEN4_MOE_MARKER.search(text):
+        return "qwen4_moe"
+    if _QWEN4_RELEASED_MARKER.search(text):
+        return "qwen4"
     if backend_id == "qwen4_exp" or _QWEN4_PREVIEW_MARKER.search(text):
         # Qwen4-generation preview (Qwen3.8-Flash-Next). Own family key so
         # sampler/draft/reasoning policy never rides the dense-27B qwen3_8
@@ -1341,10 +1370,9 @@ def tune_policy_for_model(
         return GEMMA4_ASSISTANT_DESCRIPTOR.tune_policy
     if family == "step":
         return STEP3P5_MTP_DESCRIPTOR.tune_policy
-    if family == "qwen4_exp":
-        # Qwen 3.8 Flash-Next: backend qwen4_exp, can_run_verified=True, packs
-        # record mtp_depth_max 3. The allowlist stopped at qwen3_8, so tune
-        # called the model unsupported.
+    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
+        # Qwen4 / Qwen4 MoE / Qwen 3.8 Flash-Next: backend qwen4_exp,
+        # can_run_verified=True.
         return TunePolicy(
             supported=True,
             candidates=("AR", "D1", "D2", "D3"),
@@ -1381,7 +1409,7 @@ def kv_quant_policy_for_model(
         return GLM_MTP_DESCRIPTOR.kv_quant_policy
     if family == "deepseek":
         return DEEPSEEK_MTP_DESCRIPTOR.kv_quant_policy
-    if family == "qwen4_exp":
+    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
         return QWEN4_EXP_KV_QUANT_POLICY
     return KVQuantPolicy(supported=False)
 
@@ -1452,6 +1480,8 @@ def reasoning_policy_for_model(
         if any(marker in text for marker in _BONSAI2_MARKERS):
             return BONSAI2_REASONING_CODEC
         return QWEN3_8_REASONING_CODEC
+    if family in {"qwen4", "qwen4_moe"}:
+        return QWEN4_REASONING_CODEC
     if family == "qwen4_exp":
         return QWEN4_EXP_REASONING_CODEC
     if family in {"qwen3_5", "qwen3_6"}:
@@ -1547,7 +1577,7 @@ def descriptor_for_model(
         model_ref=model_ref,
         descriptor=descriptor,
     )
-    if family not in {"qwen3_8", "qwen4_exp"}:
+    if family not in {"qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp"}:
         return descriptor
     return replace(
         descriptor,

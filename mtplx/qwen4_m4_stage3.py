@@ -166,10 +166,10 @@ def _text_model(runtime: Any):
 
 
 def _m4_forward(block: SparseMoeBlock, x: mx.array, stage3) -> mx.array:
+    hidden = int(x.shape[-1])
+    top_k = int(block.top_k)
     gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-    expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
-        ..., -block.top_k :
-    ]
+    expert_ids = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
     route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
     if block.norm_topk_prob:
         route_scores = route_scores / route_scores.sum(axis=-1, keepdims=True)
@@ -182,11 +182,15 @@ def _m4_forward(block: SparseMoeBlock, x: mx.array, stage3) -> mx.array:
         sorted_indices=False,
     )
     routed_h = nn.silu(routed_gate) * routed_up
-    routed_down = routed.down_proj(
-        routed_h,
-        expert_ids,
-        sorted_indices=False,
-    ).squeeze(-2).reshape(4, 10, 2560)
+    routed_down = (
+        routed.down_proj(
+            routed_h,
+            expert_ids,
+            sorted_indices=False,
+        )
+        .squeeze(-2)
+        .reshape(4, top_k, hidden)
+    )
 
     shared = block.shared_expert
     shared_gu = mx.quantized_matmul(
@@ -201,13 +205,13 @@ def _m4_forward(block: SparseMoeBlock, x: mx.array, stage3) -> mx.array:
     )
     shared_gate, shared_up = mx.split(shared_gu, 2, axis=-1)
     shared_h = nn.silu(shared_gate) * shared_up
-    shared_down = shared.down_proj(shared_h).reshape(4, 2560)
+    shared_down = shared.down_proj(shared_h).reshape(4, hidden)
     shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(4)
 
     output = stage3(
         routed_down,
         shared_down,
-        route_scores.reshape(4, 10).astype(x.dtype),
+        route_scores.reshape(4, top_k).astype(x.dtype),
         shared_factor.astype(x.dtype),
     )
     return output.reshape(x.shape).astype(x.dtype)
@@ -218,10 +222,10 @@ def _m4_routed_down_reduce_forward(
     x: mx.array,
     routed_down_reduce,
 ) -> mx.array:
+    hidden = int(x.shape[-1])
+    top_k = int(block.top_k)
     gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-    expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
-        ..., -block.top_k :
-    ]
+    expert_ids = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
     route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
     if block.norm_topk_prob:
         route_scores = route_scores / route_scores.sum(axis=-1, keepdims=True)
@@ -233,7 +237,8 @@ def _m4_routed_down_reduce_forward(
         expert_ids,
         sorted_indices=False,
     )
-    routed_h = (nn.silu(routed_gate) * routed_up).reshape(4, 10, 640)
+    inter = int(routed_gate.shape[-1])
+    routed_h = (nn.silu(routed_gate) * routed_up).reshape(4, top_k, inter)
 
     shared = block.shared_expert
     shared_gu = mx.quantized_matmul(
@@ -248,16 +253,21 @@ def _m4_routed_down_reduce_forward(
     )
     shared_gate, shared_up = mx.split(shared_gu, 2, axis=-1)
     shared_h = nn.silu(shared_gate) * shared_up
-    shared_down = shared.down_proj(shared_h).reshape(4, 2560)
+    shared_down = shared.down_proj(shared_h).reshape(4, hidden)
     shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(4)
 
+    scores_2d = (
+        route_scores.reshape(4, 10).astype(x.dtype)
+        if top_k == 10
+        else route_scores.reshape(4, top_k).astype(x.dtype)
+    )
     output = routed_down_reduce(
         routed_h,
         routed.down_proj.weight,
         routed.down_proj.scales,
         routed.down_proj.biases,
-        expert_ids.reshape(4, 10),
-        route_scores.reshape(4, 10).astype(x.dtype),
+        expert_ids.reshape(4, top_k),
+        scores_2d,
         shared_down,
         shared_factor.astype(x.dtype),
     )
@@ -271,10 +281,10 @@ def _m4_routed_down_residual_tail_forward(
     hyper: mx.array,
     inject: mx.array,
 ) -> mx.array:
+    hidden = int(x.shape[-1])
+    top_k = int(block.top_k)
     gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-    expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
-        ..., -block.top_k :
-    ]
+    expert_ids = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
     route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
     if block.norm_topk_prob:
         route_scores = route_scores / route_scores.sum(axis=-1, keepdims=True)
@@ -286,7 +296,8 @@ def _m4_routed_down_residual_tail_forward(
         expert_ids,
         sorted_indices=False,
     )
-    routed_h = (nn.silu(routed_gate) * routed_up).reshape(4, 10, 640)
+    inter = int(routed_gate.shape[-1])
+    routed_h = (nn.silu(routed_gate) * routed_up).reshape(4, top_k, inter)
 
     shared = block.shared_expert
     shared_gu = mx.quantized_matmul(
@@ -301,7 +312,7 @@ def _m4_routed_down_residual_tail_forward(
     )
     shared_gate, shared_up = mx.split(shared_gu, 2, axis=-1)
     shared_h = nn.silu(shared_gate) * shared_up
-    shared_down = shared.down_proj(shared_h).reshape(4, 2560)
+    shared_down = shared.down_proj(shared_h).reshape(4, hidden)
     shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(4)
 
     return routed_down_residual_tail(
@@ -309,8 +320,8 @@ def _m4_routed_down_residual_tail_forward(
         routed.down_proj.weight,
         routed.down_proj.scales,
         routed.down_proj.biases,
-        expert_ids.reshape(4, 10),
-        route_scores.reshape(4, 10).astype(x.dtype),
+        expert_ids.reshape(4, top_k),
+        route_scores.reshape(4, top_k).astype(x.dtype),
         shared_down,
         shared_factor.astype(x.dtype),
         hyper,
@@ -327,29 +338,22 @@ def _m4_paired_routed_glu_residual_tail_forward(
     inject: mx.array,
     route=None,
 ) -> mx.array:
-    """Paired routed GLU producer plus the fused residual tail.
+    """Paired routed GLU producer plus the fused residual tail."""
 
-    Both routed gathers on this lane happen inside Metal kernels (the paired
-    GLU kernel resolves ``expert = expert_ids[selected]`` and walks the fused
-    pack itself; the routed-down kernel does the same over its fixed
-    ``SLOT_ORDER`` reduction tree), so the expert ids handed to them must keep
-    the order the kernels were validated against.
-    """
-
+    hidden = int(x.shape[-1])
+    top_k = int(block.top_k)
     # One metadata-only view, shared by the route head and the routed GLU.
-    rows = x.reshape(4, 2560)
+    rows = x.reshape(4, hidden)
     if route is None:
         gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-        expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
-            ..., -block.top_k :
-        ]
+        expert_ids = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
         route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
         if block.norm_topk_prob:
             route_scores = route_scores / route_scores.sum(
                 axis=-1, keepdims=True
             )
-        expert_ids = expert_ids.reshape(4, 10)
-        route_scores = route_scores.reshape(4, 10)
+        expert_ids = expert_ids.reshape(4, top_k)
+        route_scores = route_scores.reshape(4, top_k)
         shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(4)
     else:
         # MTPLX_QWEN4_ROUTE_KERNEL: the same ten dispatches in two, emitting
@@ -386,7 +390,7 @@ def _m4_paired_routed_glu_residual_tail_forward(
     )
     shared_gate, shared_up = mx.split(shared_gu, 2, axis=-1)
     shared_h = nn.silu(shared_gate) * shared_up
-    shared_down = shared.down_proj(shared_h).reshape(4, 2560)
+    shared_down = shared.down_proj(shared_h).reshape(4, hidden)
 
     return routed_down_residual_tail(
         routed_h,
@@ -630,14 +634,21 @@ def _validate_layer_owner(layer: Any, *, index: int) -> None:
         raise ValueError(f"qwen4 M4 stage3 layer {index} has wrong decoder owner")
 
 
-def _validate_block_contract(block: Any, *, index: int) -> None:
+def _validate_block_contract(block: Any, *, index: int) -> tuple[int, int, int, int]:
+    """Validate MoE block quantization & geometry dynamically; returns ``(hidden, num_experts, top_k, inter)``."""
+
+    from .kernels.qwen4_m4_routed_down import routed_down_supported
+    from .kernels.qwen4_m4_routed_glu import routed_glu_supported
+
     label = f"qwen4 M4 stage3 layer {index}"
     if type(block) is not SparseMoeBlock:
         raise ValueError(f"{label} has wrong MoE owner")
-    if int(block.num_experts) != 512:
-        raise ValueError(f"{label} requires 512 experts")
-    if int(block.top_k) != 10:
-        raise ValueError(f"{label} requires exact top-k 10")
+    num_experts = int(block.num_experts)
+    top_k = int(block.top_k)
+    if num_experts <= 0:
+        raise ValueError(f"{label} requires positive num_experts, got {num_experts}")
+    if top_k <= 0 or top_k > num_experts:
+        raise ValueError(f"{label} requires valid top-k in [1, {num_experts}], got {top_k}")
     if not bool(block.norm_topk_prob):
         raise ValueError(f"{label} requires top-k probability normalization")
     if block.sharding_group is not None:
@@ -649,26 +660,119 @@ def _validate_block_contract(block: Any, *, index: int) -> None:
         raise ValueError(f"{label} lacks exact routed fused GU owner")
     if type(block.shared_expert) is not _FusedGateUpMLP:
         raise ValueError(f"{label} lacks exact shared fused GU owner")
-    if _projection_contract(block.gate) != _contract_for(_ROUTER_CONTRACT, dtype):
-        raise ValueError(f"{label} router mismatch")
-    if _projection_contract(block.shared_expert_gate) != _contract_for(_SHARED_GATE_CONTRACT, dtype):
-        raise ValueError(f"{label} shared gate mismatch")
-    if _fused_gu_contract(block.switch_mlp) != _contract_for(_ROUTED_GU_CONTRACT, dtype):
+
+    routed_gu_shape = tuple(block.switch_mlp.gu_weight.shape)
+    if len(routed_gu_shape) != 3 or routed_gu_shape[0] != num_experts or routed_gu_shape[1] % 2 != 0:
         raise ValueError(f"{label} routed fused GU mismatch")
-    if _fused_gu_contract(block.shared_expert) != _contract_for(_SHARED_GU_CONTRACT, dtype):
+    inter = int(routed_gu_shape[1]) // 2
+    hidden = int(routed_gu_shape[2]) * 8
+    shared_gu_shape = tuple(block.shared_expert.gu_weight.shape)
+    if len(shared_gu_shape) != 2 or shared_gu_shape[0] % 2 != 0:
         raise ValueError(f"{label} shared fused GU mismatch")
-    if _projection_contract(block.switch_mlp.down_proj) != _contract_for(_ROUTED_DOWN_CONTRACT, dtype):
+    shared_inter = int(shared_gu_shape[0]) // 2
+
+    if not routed_glu_supported(hidden, inter, top_k, group_size=32, bits=4):
+        raise ValueError(f"{label} routed fused GU mismatch")
+    if not routed_down_supported(hidden, inter, top_k, group_size=32, bits=4):
         raise ValueError(f"{label} routed down mismatch")
-    if _projection_contract(block.shared_expert.down_proj) != _contract_for(_SHARED_DOWN_CONTRACT, dtype):
+    if hidden % 64 != 0 or shared_inter % 64 != 0:
         raise ValueError(f"{label} shared down mismatch")
+
+    router_contract = (
+        8,
+        64,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (num_experts, hidden // 4),
+        (num_experts, hidden // 64),
+        (num_experts, hidden // 64),
+    )
+    shared_gate_contract = (
+        8,
+        64,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (1, hidden // 4),
+        (1, hidden // 64),
+        (1, hidden // 64),
+    )
+    routed_gu_contract = (
+        4,
+        32,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (num_experts, 2 * inter, hidden // 8),
+        (num_experts, 2 * inter, hidden // 32),
+        (num_experts, 2 * inter, hidden // 32),
+    )
+    shared_gu_contract = (
+        8,
+        64,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (2 * shared_inter, hidden // 4),
+        (2 * shared_inter, hidden // 64),
+        (2 * shared_inter, hidden // 64),
+    )
+    routed_down_contract = (
+        4,
+        32,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (num_experts, hidden, inter // 8),
+        (num_experts, hidden, inter // 32),
+        (num_experts, hidden, inter // 32),
+    )
+    shared_down_contract = (
+        8,
+        64,
+        "affine",
+        mx.uint32,
+        dtype,
+        dtype,
+        (hidden, shared_inter // 4),
+        (hidden, shared_inter // 64),
+        (hidden, shared_inter // 64),
+    )
+    if _projection_contract(block.gate) != router_contract:
+        raise ValueError(f"{label} router mismatch")
+    if _projection_contract(block.shared_expert_gate) != shared_gate_contract:
+        raise ValueError(f"{label} shared gate mismatch")
+    if _fused_gu_contract(block.switch_mlp) != routed_gu_contract:
+        raise ValueError(f"{label} routed fused GU mismatch")
+    if _fused_gu_contract(block.shared_expert) != shared_gu_contract:
+        raise ValueError(f"{label} shared fused GU mismatch")
+    if _projection_contract(block.switch_mlp.down_proj) != routed_down_contract:
+        raise ValueError(f"{label} routed down mismatch")
+    if _projection_contract(block.shared_expert.down_proj) != shared_down_contract:
+        raise ValueError(f"{label} shared down mismatch")
+    return hidden, num_experts, top_k, inter
 
 
 def _validate_input_contract(layer: Any, *, index: int) -> None:
-    norm = getattr(getattr(layer, "mlp_hyper_connection", None), "hc_norm", None)
+    connection = getattr(layer, "mlp_hyper_connection", None)
+    norm = getattr(connection, "hc_norm", None)
     weight = getattr(norm, "weight", None)
+    hc_count = getattr(connection, "hc_count", None)
+    hidden_size = getattr(connection, "hidden_size", None)
+    expected_shape = (
+        (int(hc_count) * int(hidden_size),)
+        if hc_count is not None and hidden_size is not None
+        else (4 * 2560,)
+    )
     if (
         weight is None
-        or tuple(weight.shape) != (4 * 2560,)
+        or tuple(weight.shape) != expected_shape
         or weight.dtype not in _STREAM_DTYPES
     ):
         raise ValueError(
@@ -676,34 +780,35 @@ def _validate_input_contract(layer: Any, *, index: int) -> None:
         )
 
 
-def _validate_residual_tail_contract(layer: Any, *, index: int) -> None:
-    """Admit only the exact BF16 hyper geometry consumed by the fused store."""
+def _validate_residual_tail_contract(layer: Any, *, index: int) -> tuple[int, int]:
+    """Admit any aligned 16-bit hyper geometry consumed by the fused store."""
 
     label = f"qwen4 M4 residual tail layer {index}"
     connection = getattr(layer, "mlp_hyper_connection", None)
-    if (
-        connection is None
-        or int(getattr(connection, "hc_count", -1)) != 4
-        or int(getattr(connection, "hidden_size", -1)) != 2560
-    ):
-        raise ValueError(f"{label} requires exactly four hyper streams")
+    hc_count = int(getattr(connection, "hc_count", -1)) if connection is not None else -1
+    hidden_size = int(getattr(connection, "hidden_size", -1)) if connection is not None else -1
+    if connection is None or hc_count < 1 or hidden_size <= 0:
+        raise ValueError(f"{label} requires positive hyper streams and hidden_size")
     inject_projection = getattr(connection, "block_inject_weight", None)
     inject_weight = getattr(inject_projection, "weight", None)
     if (
         inject_weight is None
-        or tuple(inject_weight.shape) != (4, 4 * 2560)
+        or tuple(inject_weight.shape) != (hc_count, hc_count * hidden_size)
         or inject_weight.dtype not in _STREAM_DTYPES
     ):
         raise ValueError(f"{label} requires BF16 inject ownership (FP16 on FP16 packs)")
+    return hc_count, hidden_size
 
 
 def bind_qwen4_m4_residual_tail(layer: Any, *, index: int):
     """Validate and bind the optional M4 residual tail at construction."""
 
     _validate_input_contract(layer, index=index)
-    _validate_residual_tail_contract(layer, index=index)
-    _validate_block_contract(layer.mlp, index=index)
-    return bind_residual_tail()
+    hc_count, _ = _validate_residual_tail_contract(layer, index=index)
+    hidden, _num_experts, top_k, inter = _validate_block_contract(layer.mlp, index=index)
+    if (hidden, top_k, inter, hc_count) == (2560, 10, 640, 4):
+        return bind_residual_tail()
+    return bind_residual_tail(hidden=hidden, top_k=top_k, k=inter, hc_count=hc_count)
 
 
 def _build_install_plans(
@@ -830,8 +935,8 @@ def install_qwen4_m4_stage3(
 
     text = _text_model(runtime)
     layers = tuple(text.model.layers)
-    if len(layers) != 48:
-        raise ValueError(f"qwen4 M4 stage3 requires 48 layers, got {len(layers)}")
+    if not layers:
+        raise ValueError("qwen4 M4 stage3 requires at least 1 layer")
 
     route_kernel_enabled = qwen4_route_kernel_enabled()
     route_kernel_vec_lanes = (
@@ -849,26 +954,59 @@ def install_qwen4_m4_stage3(
         routed_down_reduce=None,
         routed_down_residual_tail_enabled=routed_down_residual_tail_enabled,
     )
+    first_layer, first_block, _, _ = validated_plans[0]
+    hidden = int(first_block.switch_mlp.gu_weight.shape[2]) * 8
+    num_experts = int(first_block.num_experts)
+    top_k = int(first_block.top_k)
+    inter = int(first_block.switch_mlp.gu_weight.shape[1]) // 2
+    hc_count = int(getattr(getattr(first_layer, "mlp_hyper_connection", None), "hc_count", 4))
+    is_default = (hidden, num_experts, top_k, inter, hc_count) == (2560, 512, 10, 640, 4)
+
     if route_kernel_enabled:
         # Construction-bound: every pack the two kernels hardcode is checked
         # before anything is bound, with the offending field named. Runs after
         # _build_install_plans so an owner-type problem reports as one.
         for index, (_, block, _, _) in enumerate(validated_plans):
             _route_kernel.check_contract(block, index=index)
-    stage3 = bind()
-    routed_down_reduce = (
-        bind_residual_tail()
-        if routed_down_residual_tail_enabled
-        else bind_routed_down_reduce()
-        if routed_down_reduce_enabled
-        else None
-    )
-    routed_glu = bind_routed_glu() if routed_glu_enabled else None
-    route = (
-        _route_kernel.bind(vec_lanes=route_kernel_vec_lanes)
-        if route_kernel_enabled
-        else None
-    )
+    if is_default:
+        stage3 = bind()
+        routed_down_reduce = (
+            bind_residual_tail()
+            if routed_down_residual_tail_enabled
+            else bind_routed_down_reduce()
+            if routed_down_reduce_enabled
+            else None
+        )
+        routed_glu = bind_routed_glu() if routed_glu_enabled else None
+        route = (
+            _route_kernel.bind(vec_lanes=route_kernel_vec_lanes)
+            if route_kernel_enabled
+            else None
+        )
+    else:
+        stage3 = bind(hidden=hidden, top_k=top_k)
+        routed_down_reduce = (
+            bind_residual_tail(hidden=hidden, top_k=top_k, k=inter, hc_count=hc_count)
+            if routed_down_residual_tail_enabled
+            else bind_routed_down_reduce(hidden=hidden, top_k=top_k, k=inter)
+            if routed_down_reduce_enabled
+            else None
+        )
+        routed_glu = (
+            bind_routed_glu(hidden=hidden, top_k=top_k, intermediate=inter)
+            if routed_glu_enabled
+            else None
+        )
+        route = (
+            _route_kernel.bind(
+                vec_lanes=route_kernel_vec_lanes,
+                hidden=hidden,
+                num_experts=num_experts,
+                top_k=top_k,
+            )
+            if route_kernel_enabled
+            else None
+        )
     plans = tuple(
         (layer, block, stage3, routed_down_reduce)
         for layer, block, _, _ in validated_plans
@@ -900,18 +1038,18 @@ def install_qwen4_m4_stage3(
                         f"qwen4 M4 residual tail layer {index} inject dtype "
                         f"{inject_dtype} does not match pack stream dtype ({stream_dtype})"
                     )
-    sample = mx.sin(mx.arange(4 * 2560, dtype=mx.float32) * 0.0009765625)
-    sample = sample.reshape(1, 4, 2560).astype(stream_dtype)
+    sample = mx.sin(mx.arange(4 * hidden, dtype=mx.float32) * 0.0009765625)
+    sample = sample.reshape(1, 4, hidden).astype(stream_dtype)
     max_delta = 0.0
     for index, (layer, block, stage3, routed_down_reduce) in enumerate(plans):
         if route is not None:
             # The route head decides WHICH experts run. A near-tie that flips
             # is not a rounding-class difference, so this gate compares all
             # three emitted tensors bit for bit, no tolerance, no fallback.
-            _route_kernel.check_input(sample.reshape(4, 2560))
+            _route_kernel.check_input(sample.reshape(4, hidden), hidden=hidden)
             reference_route = _route_kernel.stock_route(block, sample)
             candidate_route = route(
-                sample.reshape(4, 2560),
+                sample.reshape(4, hidden),
                 block.gate.weight,
                 block.gate.scales,
                 block.gate.biases,
@@ -935,11 +1073,11 @@ def install_qwen4_m4_stage3(
         reference = _m4_forward(block, sample, stage3)
         if routed_down_residual_tail_enabled:
             hyper = mx.sin(
-                mx.arange(4 * 4 * 2560, dtype=mx.float32) * 0.000244140625
-            ).reshape(1, 4, 4 * 2560).astype(stream_dtype)
+                mx.arange(4 * hc_count * hidden, dtype=mx.float32) * 0.000244140625
+            ).reshape(1, 4, hc_count * hidden).astype(stream_dtype)
             inject = mx.cos(
-                mx.arange(4 * 4, dtype=mx.float32) * 0.0625
-            ).reshape(1, 4, 4).astype(stream_dtype)
+                mx.arange(4 * hc_count, dtype=mx.float32) * 0.0625
+            ).reshape(1, 4, hc_count).astype(stream_dtype)
             candidate = (
                 _m4_paired_routed_glu_residual_tail_forward(
                     block,

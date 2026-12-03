@@ -144,6 +144,10 @@ _COPY_LANE_27B = {
 # the engine defaults keep reading the 27B dictionaries above.
 _EV_PRIORS_FLASH_NEXT = dict(_EV_PRIORS_27B)
 _COPY_LANE_FLASH_NEXT = dict(_COPY_LANE_27B)
+_EV_PRIORS_QWEN4 = dict(_EV_PRIORS_27B)
+_COPY_LANE_QWEN4 = dict(_COPY_LANE_27B)
+_EV_PRIORS_QWEN4_MOE = dict(_EV_PRIORS_27B)
+_COPY_LANE_QWEN4_MOE = dict(_COPY_LANE_27B)
 
 
 # --- Qwen3.8-Flash-Next (qwen4_exp) -----------------------------------------
@@ -414,7 +418,156 @@ QWEN3_8_SETTINGS: dict[str, ModelTunedSetting] = _block(
 )
 
 
+def _qwen4_released_block(
+    *,
+    label: str,
+    ev_priors: dict[str, Any],
+    copy_lane: dict[str, Any],
+    kv_receipt: str,
+    prewarm_receipt: str,
+) -> dict[str, ModelTunedSetting]:
+    return _block(
+        ModelTunedSetting(
+            key="prefill_chunk_tokens",
+            value=2048,
+            source=INHERITED,
+            receipt=(
+                f"{label}: starts from the shared 2,048 chunk width until "
+                "dedicated day-zero chunk sweeps are measured"
+            ),
+            env=("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"),
+            engine_default=2048,
+        ),
+        ModelTunedSetting(
+            key="prefill_wide_chunk_tokens",
+            value=None,
+            source=INHERITED,
+            receipt=(
+                f"{label}: no wide-chunk measurement yet; keeps the 2,048 "
+                "base chunk plan until measured on release weights"
+            ),
+        ),
+        ModelTunedSetting(
+            key="qsa_prefill_compile_rows",
+            value=_FOLLOWS_CHUNK,
+            source=INHERITED,
+            receipt=(
+                f"{label}: QSA prefill compile width follows prefill_chunk_tokens "
+                "until release-weight width calibration completes"
+            ),
+            env=("MTPLX_QSA_PREFILL_COMPILE_ROWS",),
+            engine_default=2048,
+        ),
+        ModelTunedSetting(
+            key="qsa_prefill_wide_min_context",
+            value=None,
+            source=INHERITED,
+            receipt=(
+                f"{label}: keeps the default QSA sparse crossover until "
+                "wide-context crossover sweeps run on release weights"
+            ),
+        ),
+        ModelTunedSetting(
+            key="qsa_prefill_score_mb",
+            value=128,
+            source=INHERITED,
+            receipt=f"{label}: 128 MB conservative QSA score-tile cap pending calibration",
+            env=("MTPLX_QSA_PREFILL_SCORE_MB",),
+            engine_default=128,
+        ),
+        ModelTunedSetting(
+            key="prefill_cleanup_every",
+            value="auto",
+            source=INHERITED,
+            receipt=(
+                f"{label}: inherits auto chunk-cache cleanup cadence "
+                "(every 4 chunks dense, 2 repage) pending release sweep"
+            ),
+            env=("MTPLX_PREFILL_CHUNK_CACHE_CLEANUP_EVERY",),
+            engine_default="auto",
+        ),
+        ModelTunedSetting(
+            key="decode_clear_every",
+            value=1024,
+            source=INHERITED,
+            receipt=f"{label}: inherits 1,024-token long-context cache clear cadence",
+            env=("MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT",),
+            engine_default=1024,
+        ),
+        ModelTunedSetting(
+            key="decode_clear_context_threshold",
+            value=16384,
+            source=INHERITED,
+            receipt=f"{label}: engages long-context decode clear from 16,384 live tokens",
+            env=("MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD",),
+            engine_default=16384,
+        ),
+        ModelTunedSetting(
+            key="kv_bytes_per_token",
+            value=DERIVED,
+            source=DERIVED,
+            receipt=kv_receipt,
+        ),
+        ModelTunedSetting(
+            key="prewarm_geometry",
+            value=DERIVED,
+            source=DERIVED,
+            receipt=prewarm_receipt,
+        ),
+        ModelTunedSetting(
+            key="depth_policy_priors",
+            value=ev_priors,
+            source=INHERITED,
+            receipt=f"{label}: starts from conservative EV priors until release MTP acceptance is measured",
+        ),
+        ModelTunedSetting(
+            key="copy_lane",
+            value=copy_lane,
+            source=INHERITED,
+            receipt=f"{label}: inherits conservative 6-gram context-copy lane parameters pending calibration",
+            env_by_field=_COPY_LANE_ENV,
+            engine_default=_COPY_LANE_27B,
+        ),
+        ModelTunedSetting(
+            key="first_verify_reserve_tokens",
+            value=1024,
+            source=INHERITED,
+            receipt=f"{label}: inherits 1,024-token initial verify reserve from the Qwen4 trunk family",
+            env=("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE",),
+            engine_default=1024,
+        ),
+        ModelTunedSetting(
+            key="compiled_verify_depths",
+            value=None,
+            source=INHERITED,
+            receipt=(
+                f"{label}: no single-depth compiled lock; verify depths follow "
+                "the runtime capability path until release-weight calibration"
+            ),
+        ),
+    )
+
+
+QWEN4_SETTINGS: dict[str, ModelTunedSetting] = _qwen4_released_block(
+    label="Qwen4 Dense (qwen4)",
+    ev_priors=_EV_PRIORS_QWEN4,
+    copy_lane=_COPY_LANE_QWEN4,
+    kv_receipt="derived from qwen4 config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
+    prewarm_receipt="derived from qwen4 config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
+)
+
+QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _qwen4_released_block(
+    label="Qwen4 MoE (qwen4_moe)",
+    ev_priors=_EV_PRIORS_QWEN4_MOE,
+    copy_lane=_COPY_LANE_QWEN4_MOE,
+    kv_receipt="derived from qwen4_moe config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
+    prewarm_receipt="derived from qwen4_moe config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
+)
+
+
 FAMILY_SETTINGS: dict[str, dict[str, ModelTunedSetting]] = {
+    "qwen4": QWEN4_SETTINGS,
+    "qwen4_moe": QWEN4_MOE_SETTINGS,
     "qwen4_exp": QWEN4_EXP_SETTINGS,
     "qwen3_8": QWEN3_8_SETTINGS,
 }
@@ -486,12 +639,19 @@ def family_env_stamp(
 def derived_geometry(config: dict | None) -> dict[str, Any]:
     """KV bytes per token and the prewarm head geometry, from config.json."""
 
+    from mtplx.backends import qwen4_defaults as q4d
     from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
 
+    resolved_config = config
     text: dict[str, Any] = {}
     if isinstance(config, dict):
-        nested = config.get("text_config")
-        text = nested if isinstance(nested, dict) else config
+        if q4d.is_qwen4_config(config):
+            text = q4d.resolve_qwen4_text_config(config)
+            resolved_config = dict(config)
+            resolved_config["text_config"] = text
+        else:
+            nested = config.get("text_config")
+            text = nested if isinstance(nested, dict) else config
     kv_heads = text.get("num_key_value_heads")
     query_heads = text.get("num_attention_heads")
     head_dim = text.get("head_dim")
@@ -502,8 +662,14 @@ def derived_geometry(config: dict | None) -> dict[str, Any]:
         and query_heads > 0
     ):
         head_dim = text["hidden_size"] // query_heads
+    kv_bytes = dense_kv_bytes_per_token_from_config(resolved_config)
+    if not kv_bytes and isinstance(config, dict) and q4d.is_qwen4_config(config):
+        layer_types = text.get("layer_types") or ()
+        attn_layers = sum(1 for kind in layer_types if kind != "linear_attention")
+        if attn_layers and isinstance(kv_heads, int) and isinstance(head_dim, int):
+            kv_bytes = attn_layers * 2 * kv_heads * head_dim * 2
     return {
-        "kv_bytes_per_token": dense_kv_bytes_per_token_from_config(config),
+        "kv_bytes_per_token": kv_bytes,
         "kv_heads": kv_heads if isinstance(kv_heads, int) else None,
         "query_heads": query_heads if isinstance(query_heads, int) else None,
         "head_dim": head_dim if isinstance(head_dim, int) else None,

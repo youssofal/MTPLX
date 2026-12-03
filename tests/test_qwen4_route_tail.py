@@ -58,10 +58,14 @@ def test_check_tail_contract_accepts_fp16_and_bf16_and_rejects_mismatches():
         _fake_block(scale_dtype=mx.float16, quantized=False), index=0
     ) == mx.float16
 
-    with pytest.raises(ValueError, match="requires 512 experts"):
+    assert route_kernel.check_tail_contract(
+        _fake_block(num_experts=256, top_k=8, scale_dtype=mx.bfloat16), index=0
+    ) == mx.bfloat16
+
+    with pytest.raises(ValueError, match="unsupported routing geometry"):
         route_kernel.check_tail_contract(_fake_block(num_experts=64), index=0)
-    with pytest.raises(ValueError, match="requires exact top-k 10"):
-        route_kernel.check_tail_contract(_fake_block(top_k=8), index=0)
+    with pytest.raises(ValueError, match="unsupported routing geometry"):
+        route_kernel.check_tail_contract(_fake_block(top_k=0), index=0)
     with pytest.raises(ValueError, match="top-k probability normalization"):
         route_kernel.check_tail_contract(_fake_block(norm_topk_prob=False), index=0)
     with pytest.raises(ValueError, match="stream dtype"):

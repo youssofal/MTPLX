@@ -169,31 +169,101 @@ _SOURCE = """
 """
 
 
-def source() -> str:
+def routed_glu_supported(
+    hidden: int,
+    intermediate: int,
+    top_k: int,
+    *,
+    rows: int = ROWS,
+    group_size: int = 32,
+    bits: int = 4,
+) -> bool:
+    """Hardware capability gate for the paired q4/g32 routed gate/up producer."""
+
+    h = int(hidden)
+    ni = int(intermediate)
+    tk = int(top_k)
+    r = int(rows)
+    if int(bits) != 4 or int(group_size) != 32:
+        return False
+    if r <= 0 or tk <= 0 or h <= 0 or ni <= 0:
+        return False
+    # BLOCK_SIZE = 16 * 32 = 512; OUTPUTS_PER_THREADGROUP = 8.
+    return h % 512 == 0 and ni % OUTPUTS_PER_THREADGROUP == 0
+
+
+def _header_for(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+) -> str:
+    if (rows, top_k, hidden, intermediate) == (ROWS, TOP_K, HIDDEN, INTERMEDIATE):
+        return _HEADER
+    return (
+        _HEADER.replace(f"ROWS = {ROWS};", f"ROWS = {int(rows)};", 1)
+        .replace(f"TOP_K = {TOP_K};", f"TOP_K = {int(top_k)};", 1)
+        .replace(f"HIDDEN = {HIDDEN};", f"HIDDEN = {int(hidden)};", 1)
+        .replace(f"INTERMEDIATE = {INTERMEDIATE};", f"INTERMEDIATE = {int(intermediate)};", 1)
+    )
+
+
+def source(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+) -> str:
     """Return the exact paired q4 QMV and BF16 GLU source."""
 
-    return _HEADER + _SOURCE
+    return _header_for(
+        rows=rows, top_k=top_k, hidden=hidden, intermediate=intermediate
+    ) + _SOURCE
 
 
-def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Return the fixed 3,200-threadgroup physical-M4 geometry."""
+def launch_geometry(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return the paired routed-GLU grid/threadgroup geometry."""
 
     return (
-        (INTERMEDIATE // OUTPUTS_PER_THREADGROUP * THREADS, ROWS * TOP_K, 1),
+        (int(intermediate) // OUTPUTS_PER_THREADGROUP * THREADS, int(rows) * int(top_k), 1),
         (THREADS, 1, 1),
     )
 
 
-def bind() -> Callable[..., mx.array]:
+def bind(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+) -> Callable[..., mx.array]:
     """Bind the construction-validated paired routed-GU producer."""
 
-    grid, threadgroup = launch_geometry()
+    rows_i, topk_i, hidden_i, inter_i = int(rows), int(top_k), int(hidden), int(intermediate)
+    if not routed_glu_supported(hidden_i, inter_i, topk_i, rows=rows_i):
+        raise ValueError(
+            f"unsupported paired routed_glu geometry: rows={rows_i}, top_k={topk_i}, "
+            f"hidden={hidden_i}, intermediate={inter_i}"
+        )
+    grid, threadgroup = launch_geometry(rows=rows_i, top_k=topk_i, intermediate=inter_i)
+    geom = (rows_i, topk_i, hidden_i, inter_i)
+    is_default = geom == (ROWS, TOP_K, HIDDEN, INTERMEDIATE)
+    tag = "" if is_default else f"_r{rows_i}_k{topk_i}_h{hidden_i}_i{inter_i}"
+    hdr = _header_for(rows=rows_i, top_k=topk_i, hidden=hidden_i, intermediate=inter_i)
 
     def _kernel(dtype):
-        kernel = _KERNELS.get(dtype)
+        key = dtype if is_default else (dtype, geom)
+        kernel = _KERNELS.get(key)
         if kernel is None:
             kernel = mx.fast.metal_kernel(
-                name="mtplx_qwen4_m4_paired_routed_glu" + kernel_suffix(dtype),
+                name="mtplx_qwen4_m4_paired_routed_glu" + tag + kernel_suffix(dtype),
                 input_names=[
                     "value",
                     "weights",
@@ -202,11 +272,11 @@ def bind() -> Callable[..., mx.array]:
                     "expert_ids",
                 ],
                 output_names=["routed_h"],
-                header=specialize(_HEADER, dtype),
+                header=specialize(hdr, dtype),
                 source=specialize(_SOURCE, dtype),
                 ensure_row_contiguous=True,
             )
-            _KERNELS[dtype] = kernel
+            _KERNELS[key] = kernel
         return kernel
 
     def routed_glu(value, weights, scales, biases, expert_ids):
@@ -214,7 +284,7 @@ def bind() -> Callable[..., mx.array]:
             inputs=[value, weights, scales, biases, expert_ids],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, TOP_K, INTERMEDIATE)],
+            output_shapes=[(rows_i, topk_i, inter_i)],
             output_dtypes=[value.dtype],
         )
         return routed_h
@@ -222,4 +292,4 @@ def bind() -> Callable[..., mx.array]:
     return routed_glu
 
 
-__all__ = ["bind", "launch_geometry", "source"]
+__all__ = ["bind", "launch_geometry", "routed_glu_supported", "source"]

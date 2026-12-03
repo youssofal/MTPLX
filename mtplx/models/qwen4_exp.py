@@ -46,7 +46,7 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import mlx.core as mx
 
@@ -56,6 +56,7 @@ from mlx_lm.models.base import BaseModelArgs, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 from mtplx.attention_context import vision_rope_state
+from mtplx.backends import qwen4_defaults as _q4d
 from mtplx.demotions import note as _note_demotion
 from mlx_lm.models.qwen3_5 import GatedDeltaNet as _Qwen3_5GatedDeltaNet
 from mlx_lm.models.qwen3_next import (
@@ -93,14 +94,18 @@ class TextArgs(BaseModelArgs):
     linear_key_head_dim: int = 128
     linear_value_head_dim: int = 128
     linear_conv_kernel_dim: int = 4
-    output_gate_type: str = "sigmoid"
+    hidden_act: str = "silu"
+    output_gate_type: Optional[str] = "sigmoid"
 
-    # MoE (names shared with qwen3_next's SparseMoeBlock)
+    # Dense MLP (used when num_experts == 0) and MoE (names shared with qwen3_next's SparseMoeBlock)
+    intermediate_size: Optional[int] = None
     num_experts: int = 512
     num_experts_per_tok: int = 10
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
+    output_router_logits: bool = False
+    router_aux_loss_coef: float = 0.001
     decoder_sparse_step: int = 1
 
     # Gated Residual / hyper-connections
@@ -123,10 +128,13 @@ class TextArgs(BaseModelArgs):
     ngram_vocab_size_base: int = 20_000_000
     make_ngram_vocab_size_divisible_by: int = 128
     seed: int = 1234
+    split_ngram_parts: int = 512
     eos_token_id: Union[int, List[int], None] = None
     # True in MTPLX packs: the table ships as ngram-table.safetensors and is
     # gathered lazily from SSD — no weight parameter is ever constructed.
     ngram_sidecar: bool = False
+    # Optional explicit packed-expert orientation override ("hf_linear" or "bmm_transposed").
+    expert_layout: Optional[str] = None
 
     # Rope
     rope_parameters: Optional[Dict[str, Any]] = None
@@ -139,7 +147,24 @@ class TextArgs(BaseModelArgs):
     mrope_section: Optional[list] = None
     mrope_interleaved: bool = False
 
+    @classmethod
+    def from_dict(cls, params: Dict[str, Any]) -> "TextArgs":
+        raw = dict(params or {})
+        variant = _q4d.qwen4_variant(raw)
+        if variant is not None:
+            resolved = _q4d.resolve_qwen4_text_config(raw, variant=variant)
+            _q4d.validate_qwen4_architecture(resolved, variant=variant)
+            return super().from_dict(resolved)
+        # Unknown/unnamed hyper-connection configs use explicit_blocks semantics
+        # so absent optional blocks are not silently filled with Flash-Next's.
+        mt = str(raw.get("model_type") or "").lower()
+        if mt and not _q4d.is_qwen4_model_type(mt):
+            raw.setdefault("num_experts", 0)
+            raw.setdefault("indexer_n_heads", None)
+        return super().from_dict(raw)
+
     def __post_init__(self):
+        variant = _q4d.qwen4_variant(self.model_type)
         if self.rope_parameters:
             self.partial_rotary_factor = self.rope_parameters.get(
                 "partial_rotary_factor", self.partial_rotary_factor
@@ -151,18 +176,27 @@ class TextArgs(BaseModelArgs):
             self.mrope_interleaved = bool(
                 self.rope_parameters.get("mrope_interleaved", self.mrope_interleaved)
             )
-        if self.layer_types is None:
-            self.layer_types = [
-                "linear_attention"
-                if (i + 1) % self.full_attention_interval
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
-        # The shipped config says "full_attention"; those layers carry the
-        # indexer whenever the QSA fields are set.
+        self.output_gate_type = _q4d.resolve_output_gate_type(
+            self.output_gate_type,
+            hidden_act=self.hidden_act,
+            variant=variant,
+            explicitly_provided=True,
+        )
+        self.layer_types = _q4d.normalize_qwen4_layer_types(
+            self.layer_types,
+            num_hidden_layers=self.num_hidden_layers,
+            full_attention_interval=self.full_attention_interval,
+            variant=variant,
+        )
+        # Both "full_attention" and "indexed_attention" layers carry the QSA
+        # indexer whenever indexer_n_heads is set.
         self.ple_layer_ids = sorted(set(self.ple_layer_ids or []))
         if self.ple_embed_dim is None:
             self.ple_embed_dim = self.hidden_size
+        if not self.num_experts and self.intermediate_size is None:
+            self.intermediate_size = int(
+                _q4d.QWEN4_DENSE_TEXT_DEFAULTS["intermediate_size"]
+            )
 
     @property
     def rotary_dim(self) -> int:
@@ -311,13 +345,19 @@ def _yarn_amplitude(table: mx.array, attention_scaling: float) -> mx.array:
     return table * float32_operand(attention_scaling)
 
 
-def _build_mrope_axes(section: list, interleaved: bool) -> list[int]:
+def _build_mrope_axes(
+    section: list,
+    interleaved: bool,
+    rotary_pairs: Optional[int] = None,
+) -> list[int]:
     """Per-frequency axis assignment (0=t, 1=h, 2=w) over the rotary pairs.
 
     Interleaved layout is round-robin t,h,w while each axis has budget left
-    (Qwen3.8-Flash-Next [11,11,10] -> t@0,3..30, h@1,4..31, w@2,5..29);
-    non-interleaved is contiguous section blocks. Matches the reference
-    Qwen-VL family layout (mlx-vlm / transformers).
+    ([11,11,10] -> t@0,3..30, h@1,4..31, w@2,5..29); non-interleaved is
+    contiguous section blocks. When ``rotary_pairs`` exceeds ``sum(section)``
+    (e.g. ``partial_rotary_factor=1.0, head_dim=256`` -> 128 pairs with
+    32-pair ``mrope_section=[11,11,10]``), the remaining frequency pairs keep
+    axis 0 (temporal), matching upstream ``recomposition_frequencies``.
     """
     remaining = [int(x) for x in section]
     axes: list[int] = []
@@ -331,6 +371,8 @@ def _build_mrope_axes(section: list, interleaved: bool) -> list[int]:
     else:
         for axis, count in enumerate(remaining):
             axes.extend([axis] * count)
+    if rotary_pairs is not None and int(rotary_pairs) > len(axes):
+        axes.extend([0] * (int(rotary_pairs) - len(axes)))
     return axes
 
 
@@ -694,8 +736,8 @@ class GroupedRMSNorm(nn.Module):
 
 
 class SigmoidRMSNormGated(nn.Module):
-    """GDN output norm with a sigmoid (not silu) gate — output_gate_type of
-    this family. Stored one-centered; NOT +1-shifted in sanitize."""
+    """GDN output norm with a sigmoid gate (``output_gate_type='sigmoid'``).
+    Stored one-centered; NOT +1-shifted in sanitize."""
 
     def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
@@ -713,6 +755,28 @@ class SigmoidRMSNormGated(nn.Module):
 
             return sigmoid_gate(x, gate)
         g = mx.sigmoid(gate.astype(mx.float32))
+        return (g * x.astype(mx.float32)).astype(hidden_states.dtype)
+
+
+class SiLURMSNormGated(nn.Module):
+    """GDN output norm with a SiLU gate (released Qwen4 default when
+    ``output_gate_type`` is ``None`` / ``'silu'`` / ``'swish'``).
+    Stored one-centered; NOT +1-shifted in sanitize."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = mx.ones((hidden_size,))
+        self.eps = eps
+
+    def __call__(self, hidden_states: mx.array, gate: Optional[mx.array] = None):
+        x = mx.fast.rms_norm(hidden_states, self.weight, self.eps)
+        if gate is None:
+            return x.astype(hidden_states.dtype)
+        if _gdn_gated_norm_fused_applies(hidden_states, x, gate):
+            from mtplx.kernels.gdn_gated_norm import silu_gate
+
+            return silu_gate(x, gate)
+        g = nn.silu(gate.astype(mx.float32))
         return (g * x.astype(mx.float32)).astype(hidden_states.dtype)
 
 
@@ -769,8 +833,19 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
 
     def __init__(self, args: TextArgs):
         super().__init__(args)
-        if getattr(args, "output_gate_type", "sigmoid") == "sigmoid":
+        gate_type = _q4d.resolve_output_gate_type(
+            getattr(args, "output_gate_type", None),
+            hidden_act=getattr(args, "hidden_act", "silu"),
+            variant=_q4d.qwen4_variant(getattr(args, "model_type", None)),
+            explicitly_provided=True,
+        )
+        self.output_gate_type = gate_type
+        if gate_type == "sigmoid":
             self.norm = SigmoidRMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
+        elif gate_type == "silu":
+            self.norm = SiLURMSNormGated(self.head_v_dim, eps=self.layer_norm_epsilon)
+        else:
+            raise ValueError(f"Unsupported GatedDeltaNet output_gate_type: {gate_type!r}")
 
     def __call__(
         self,
@@ -825,6 +900,8 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 self.dt_bias,
                 cache[1],
                 self.norm.weight,
+                num_k_heads=self.num_k_heads,
+                output_gate_type=self.output_gate_type,
             )
             cache[0] = new_conv.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
             cache[1] = new_delta.reshape(
@@ -839,6 +916,8 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 qkv.reshape(-1),
                 conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
                 self.conv1d.weight,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
             )
             cache[0] = new_state.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
             q = q_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
@@ -852,6 +931,8 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 qkv.reshape(S, -1),
                 conv_state.reshape(self.conv_kernel_size - 1, self.conv_dim),
                 self.conv1d.weight,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
             )
             cache[0] = new_state.reshape(B, self.conv_kernel_size - 1, self.conv_dim)
             q = q_f.reshape(B, S, self.num_k_heads, self.head_k_dim)
@@ -866,7 +947,12 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             from mtplx.kernels.gdn_prefill_prework import gdn_prefill_prework
 
             q, k, v = gdn_prefill_prework(
-                qkv, conv_state, self.conv1d.weight, self.head_k_dim**-0.5
+                qkv,
+                conv_state,
+                self.conv1d.weight,
+                self.head_k_dim**-0.5,
+                key_dim=self.key_dim,
+                head_dim=self.head_k_dim,
             )
             if cache is not None:
                 # The last kernel - 1 rows of [conv_state, qkv].
@@ -983,6 +1069,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 proj.scales,
                 proj.biases,
                 group_size=int(proj.group_size),
+                output_gate_type=self.output_gate_type,
             )
             return y.reshape(B, S, -1)
 
@@ -990,37 +1077,31 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         return _linear(self.out_proj, out.reshape(B, S, -1))
 
     def _fused_conv_norm_applies(self, B, S, mask, cache) -> bool:
-        # Fused conv+silu+l2norm (MTPLX_FUSED_GDN_CONVNORM): the decode-row
-        # chain between the input GEMV and gated_delta_update. Family
-        # geometry only (conv_dim 10240 / key_dim 2048 / heads of 128 — the
-        # kernel's TG alignment depends on 2*key_dim being a threadgroup
-        # multiple), dense rows, no conv bias, no ragged lengths. bf16
-        # rounding happens after the norm instead of before (tolerance
-        # class, same as the fallback re-forward's own noise).
         if B != 1 or S != 1 or mask is not None or cache is None:
             return False
         if not _fused_gdn_conv_norm_enabled() or self.training:
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
-            return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
-        from mtplx.kernels.gdn_conv_norm import device_supports_gdn_conv_norm
+        from mtplx.kernels.gdn_conv_norm import (
+            device_supports_gdn_conv_norm,
+            gdn_conv_norm_supported,
+        )
 
-        # G14-class GPUs cap this 1024-thread pipeline below 1024 and the
-        # dispatch raises — pack contracts arm the env, so the device gate
-        # must sit here (issue #400). Cached one-shot probe.
+        if self.head_k_dim != self.head_v_dim or not gdn_conv_norm_supported(
+            self.conv_dim, self.key_dim, self.head_k_dim, self.conv_kernel_size
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"gdn_conv_norm declined C={self.conv_dim}, QK={self.key_dim}, "
+                f"Dk={self.head_k_dim}, Dv={self.head_v_dim}, K={self.conv_kernel_size}",
+            )
+            return False
         return device_supports_gdn_conv_norm()
 
     def _prefill_prework_applies(self, B, S, mask, cache, qkv, conv_state) -> bool:
-        # Prefill-width conv+silu+l2norm (MTPLX_QWEN4_GDN_PREFILL_PREWORK,
-        # default on): family geometry, dense rows, no conv bias, no ragged
-        # lengths, outside the verify capture scope.  Bit-identical to the
-        # staged chain, so the gate only has to keep other shapes off it.
         if B != 1 or S < _GDN_PREFILL_PREWORK_MIN_ROWS or mask is not None:
             return False
         if self.training or not _gdn_prefill_prework_enabled():
@@ -1029,49 +1110,56 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if cache is not None and getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048 or self.conv_kernel_size != 4:
-            return False
-        if self.head_k_dim != 128 or self.head_v_dim != 128:
-            return False
-        if self.num_k_heads != 16 or self.num_v_heads != 48:
-            return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
-        from mtplx.kernels.gdn_prefill_prework import prework_eligible
+        from mtplx.kernels.gdn_prefill_prework import (
+            prework_eligible,
+            prework_geometry_supported,
+        )
 
-        return prework_eligible(qkv, conv_state, self.conv1d.weight)
+        if self.head_k_dim != self.head_v_dim or not prework_geometry_supported(
+            self.conv_dim, self.key_dim, self.head_k_dim, self.conv_kernel_size
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"gdn_prefill_prework declined C={self.conv_dim}, QK={self.key_dim}, "
+                f"Dk={self.head_k_dim}, Dv={self.head_v_dim}, K={self.conv_kernel_size}",
+            )
+            return False
+        return prework_eligible(
+            qkv,
+            conv_state,
+            self.conv1d.weight,
+            key_dim=self.key_dim,
+            head_dim=self.head_k_dim,
+        )
 
     def _fused_conv_norm_rows_applies(self, B, S, mask, cache) -> bool:
-        # Verify-width conv+silu+l2norm (MTPLX_FUSED_CONVNORM_VERIFY): the
-        # same chain the S=1 kernel replaces, for speculative verify blocks
-        # of 2..6 sequential rows. Deliberately ALLOWED under the capture
-        # scope — the kernel produces exactly the q/k/v rows the
-        # capture-commit stash retains, in the S=1 kernel's tolerance class.
-        # The recurrence stays in the library gated_delta_update dispatch.
         if B != 1 or S < 2 or S > 6 or mask is not None or cache is None:
             return False
         if not _fused_conv_norm_rows_enabled() or self.training:
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
-            return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
         from mtplx.kernels.gdn_conv_norm import (
             device_supports_gdn_conv_norm_rows,
+            gdn_conv_norm_supported,
         )
 
-        # Same G14 device gate as the S=1 kernel (issue #400).
+        if self.head_k_dim != self.head_v_dim or not gdn_conv_norm_supported(
+            self.conv_dim, self.key_dim, self.head_k_dim, self.conv_kernel_size
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"gdn_conv_norm_rows declined C={self.conv_dim}, QK={self.key_dim}, "
+                f"Dk={self.head_k_dim}, Dv={self.head_v_dim}, K={self.conv_kernel_size}",
+            )
+            return False
         return device_supports_gdn_conv_norm_rows()
 
     def _fused_step_applies(self, B, S, mask, cache) -> bool:
-        # One-dispatch GDN step (MTPLX_FUSED_GDN_STEP): decode rows only,
-        # family geometry, sigmoid-gated norm, live fp32 delta state. Mirrors
-        # _fused_conv_norm_applies plus the recurrence/epilogue requirements;
-        # anything else runs the staged chain.
         if B != 1 or S != 1 or mask is not None or cache is None:
             return False
         if not _fused_gdn_step_enabled() or self.training:
@@ -1080,40 +1168,60 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             return False
         if getattr(cache, "lengths", None) is not None:
             return False
-        if cache[1] is None:
-            return False
-        if self.conv_dim != 10240 or self.key_dim != 2048:
-            return False
-        if self.conv_kernel_size != 4 or self.head_k_dim != 128:
-            return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128 or self.num_k_heads != 16:
+        if cache[1] is None or cache[1].dtype != mx.float32:
             return False
         if getattr(self.conv1d, "bias", None) is not None:
             return False
-        if not isinstance(self.norm, SigmoidRMSNormGated):
+        if not isinstance(self.norm, (SigmoidRMSNormGated, SiLURMSNormGated)):
             return False
-        return cache[1].dtype == mx.float32
+        from mtplx.kernels.gdn_step_fused import gdn_step_supported
+
+        if self.head_k_dim != self.head_v_dim or not gdn_step_supported(
+            self.conv_dim,
+            self.key_dim,
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_k_dim,
+            self.conv_kernel_size,
+            output_gate_type=self.output_gate_type,
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"gdn_step_fused declined C={self.conv_dim}, Hk={self.num_k_heads}, "
+                f"Hv={self.num_v_heads}, Dk={self.head_k_dim}, Dv={self.head_v_dim}, "
+                f"gate={self.output_gate_type}",
+            )
+            return False
+        return True
 
     def _fused_out_applies(self, B: int, S: int) -> bool:
-        # Fused norm+gate+out_proj (MTPLX_FUSED_GDN_OUT): decode rows only,
-        # family geometry (48x128 values -> 2560), 4-bit affine out_proj at a
-        # shipped forge group size, sigmoid-gated norm. Anything else runs
-        # the stock chain. The capture-commit stash is upstream of this
-        # boundary (it retains the gated_delta_update INPUTS), so the fused
-        # output path is invisible to replay.
         if B * S != 1 or not _fused_gdn_out_enabled():
             return False
-        if self.num_v_heads != 48 or self.head_v_dim != 128:
-            return False
-        if not isinstance(self.norm, SigmoidRMSNormGated):
+        if not isinstance(self.norm, (SigmoidRMSNormGated, SiLURMSNormGated)):
             return False
         proj = self.out_proj
-        return (
-            getattr(proj, "bits", None) == 4
-            and getattr(proj, "group_size", None) in (32, 64)
-            and getattr(proj, "weight", None) is not None
-            and proj.weight.dtype == mx.uint32
-        )
+        bits = getattr(proj, "bits", None)
+        gs = getattr(proj, "group_size", None)
+        weight = getattr(proj, "weight", None)
+        if bits != 4 or gs is None or weight is None or weight.dtype != mx.uint32:
+            return False
+        from mtplx.kernels.gdn_out_fused import gdn_out_supported
+
+        if not gdn_out_supported(
+            self.num_v_heads,
+            self.head_v_dim,
+            int(weight.shape[0]),
+            group_size=int(gs),
+            bits=4,
+            output_gate_type=self.output_gate_type,
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"gdn_out_fused declined Hv={self.num_v_heads}, Dv={self.head_v_dim}, "
+                f"Dmodel={int(weight.shape[0])}, gs={int(gs)}, gate={self.output_gate_type}",
+            )
+            return False
+        return True
 
 
 @mx.compile
@@ -1142,30 +1250,33 @@ class GatedResidual(nn.Module):
             self.block_inject_weight = nn.Linear(hc_hidden, self.hc_count, bias=False)
 
     def _fused_read_applies(self, hyper_input: mx.array) -> bool:
-        # The fused kernel hardcodes the family geometry and reads bf16
-        # module weights directly; anything else (quantized hc mixes, other
-        # dims, prefill widths) stays on the eager chain.
         if not _fused_hc_enabled():
-            return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
-            return False
-        down = self.input_mix_weight_down
-        if hasattr(down, "scales") or down.weight.shape[0] != 320:
-            return False
-        if down.weight.dtype != hyper_input.dtype:
             return False
         rows = 1
         for s in hyper_input.shape[:-1]:
             rows *= s
-        return 1 <= rows <= 8
+        if not (1 <= rows <= 8):
+            return False
+        down = self.input_mix_weight_down
+        if hasattr(down, "scales") or down.weight.dtype != hyper_input.dtype:
+            return False
+        from mtplx.kernels.hyper_connection import hyper_read_supported
+
+        elem_bytes = 2 if hyper_input.dtype in (mx.bfloat16, mx.float16) else 4
+        lowrank = int(down.weight.shape[0])
+        if not hyper_read_supported(
+            self.hc_count, self.hidden_size, lowrank, elem_bytes=elem_bytes
+        ):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"hyper_connection declined hc={self.hc_count}, D={self.hidden_size}, "
+                f"R={lowrank}, elem_bytes={elem_bytes}",
+            )
+            return False
+        return True
 
     def _v3_read_applies(self, hyper_input: mx.array) -> bool:
-        # v3 (two-dispatch, kernel-private 8-bit pack): single-row decode
-        # reads on the combine variant with bf16 module weights. Verify
-        # widths (rows 2..8) and prefill stay on the eager chain.
         if not _fused_hc_v3_enabled():
-            return False
-        if self.hc_count != 4 or self.hidden_size != 2560:
             return False
         if "block_inject_weight" not in self:
             return False
@@ -1178,9 +1289,18 @@ class GatedResidual(nn.Module):
             return False
         from mtplx.kernels.hyper_connection_v3 import (
             device_supports_hyper_v3,
+            hyper_v3_supported,
             prepare_v3_pack,
         )
 
+        lowrank = int(self.input_mix_weight_down.weight.shape[0])
+        if not hyper_v3_supported(self.hc_count, self.hidden_size, lowrank):
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"hyper_connection_v3 declined hc={self.hc_count}, D={self.hidden_size}, "
+                f"R={lowrank}",
+            )
+            return False
         # G14 device gate before paying for the pack (issue #400).
         if not device_supports_hyper_v3():
             return False
@@ -1265,7 +1385,12 @@ class GatedResidual(nn.Module):
 
             x2 = hyper_input.reshape(-1)
             mixed, inject = fused_hyper_read_v3(
-                x2, self.hc_norm.weight, self._v3_pack
+                x2,
+                self.hc_norm.weight,
+                self._v3_pack,
+                hc=self.hc_count,
+                hidden=self.hidden_size,
+                lowrank=int(self.input_mix_weight_down.weight.shape[0]),
             )
             mixed = mixed.reshape(*hyper_input.shape[:-1], self.hidden_size)
             inject = inject.reshape(*hyper_input.shape[:-1], self.hc_count)
@@ -1281,6 +1406,8 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_down.weight,
                 self.input_mix_weight_up.weight,
                 self.block_inject_weight.weight if combine else None,
+                hc=self.hc_count,
+                hidden=self.hidden_size,
             )
             mixed = mixed.reshape(*hyper_input.shape[:-1], self.hidden_size)
             if not combine:
@@ -1328,6 +1455,26 @@ def _named_gated_residuals(owner: Any):
             yield name, value
 
 
+class DenseMLP(nn.Module):
+    """Plain SwiGLU MLP for dense Qwen4 (``model_type='qwen4'`` / ``num_experts=0``)."""
+
+    def __init__(self, args: TextArgs):
+        super().__init__()
+        inter = int(
+            args.intermediate_size
+            or _q4d.QWEN4_DENSE_TEXT_DEFAULTS["intermediate_size"]
+        )
+        self.gate_proj = nn.Linear(args.hidden_size, inter, bias=False)
+        self.up_proj = nn.Linear(args.hidden_size, inter, bias=False)
+        self.down_proj = nn.Linear(inter, args.hidden_size, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return _linear(
+            self.down_proj,
+            nn.silu(_linear(self.gate_proj, x)) * _linear(self.up_proj, x),
+        )
+
+
 class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
     def __call__(self, x: mx.array) -> mx.array:
         # Fused decode path (MTPLX_FUSED_MOE_DECODE=1 + sanitize-fused gu
@@ -1342,77 +1489,85 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             and _fused_moe_decode_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
-            and sw.group_size in (32, 64)
             and getattr(sw.down_proj, "bits", None) == 4
-            and getattr(sw.down_proj, "group_size", None) in (32, 64)
+            and getattr(sw.down_proj, "group_size", None) is not None
         ):
-            from mtplx.kernels.moe_glu_decode import moe_glu_decode
+            from mtplx.kernels.moe_glu_decode import moe_glu_decode, moe_glu_supported
 
-            flat = x.reshape(-1)
-            # Routing math mirrors the parent exactly: softmax over ALL
-            # experts first, then top-k of the probabilities.
-            gates = mx.softmax(self.gate(x), axis=-1, precise=True)
-            idx = mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
-            w = mx.take_along_axis(gates, idx, axis=-1)
-            if self.norm_topk_prob:
-                w = w / w.sum(axis=-1, keepdims=True)
-            dn = sw.down_proj
-            y = moe_glu_decode(
-                flat,
-                sw.gu_weight,
-                sw.gu_scales,
-                sw.gu_biases,
-                dn.weight,
-                dn.scales,
-                dn.biases,
-                idx.reshape(-1).astype(mx.uint32),
-                w.reshape(-1).astype(mx.float32),
-                gu_group_size=int(sw.group_size),
-                dn_group_size=int(dn.group_size),
-            ).reshape(x.shape)
-            shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
-            return (y + shared).astype(x.dtype)
+            k_dim = int(x.shape[-1])
+            n_inter = int(sw.gu_weight.shape[1]) // 2
+            gu_gs = int(sw.group_size)
+            dn_gs = int(sw.down_proj.group_size)
+            if moe_glu_supported(k_dim, n_inter, gu_group_size=gu_gs, dn_group_size=dn_gs):
+                flat = x.reshape(-1)
+                gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+                idx = mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
+                w = mx.take_along_axis(gates, idx, axis=-1)
+                if self.norm_topk_prob:
+                    w = w / w.sum(axis=-1, keepdims=True)
+                dn = sw.down_proj
+                y = moe_glu_decode(
+                    flat,
+                    sw.gu_weight,
+                    sw.gu_scales,
+                    sw.gu_biases,
+                    dn.weight,
+                    dn.scales,
+                    dn.biases,
+                    idx.reshape(-1).astype(mx.uint32),
+                    w.reshape(-1).astype(mx.float32),
+                    gu_group_size=gu_gs,
+                    dn_group_size=dn_gs,
+                ).reshape(x.shape)
+                shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
+                return (y + shared).astype(x.dtype)
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"moe_glu_decode declined K={k_dim}, n_inter={n_inter}, gu_gs={gu_gs}, dn_gs={dn_gs}",
+            )
         if (
-            # Fused verify path (MTPLX_FUSED_MOE_VERIFY=1, dark): the M=2..4
-            # MTP verify forward pays the same per-layer dependency-gap
-            # serialization the M=1 pair removed from AR decode, inside the
-            # 23 ms verify_hidden_eval wall (round anatomy 2026-08-31). Same
-            # kernels, M-batched grid: each token's rows are bit-identical
-            # to the M=1 kernel on that row alone.
             x.ndim >= 2
             and 2 <= x.shape[-2] <= 4
             and x.size == x.shape[-2] * x.shape[-1]  # B == 1
             and _fused_moe_verify_enabled()
             and isinstance(sw, _FusedGateUpSwitchGLU)
             and sw.bits == 4
-            and sw.group_size in (32, 64)
             and getattr(sw.down_proj, "bits", None) == 4
-            and getattr(sw.down_proj, "group_size", None) in (32, 64)
+            and getattr(sw.down_proj, "group_size", None) is not None
         ):
-            from mtplx.kernels.moe_glu_decode import moe_glu_verify
+            from mtplx.kernels.moe_glu_decode import moe_glu_supported, moe_glu_verify
 
-            x2 = x.reshape(-1, x.shape[-1])
-            gates = mx.softmax(self.gate(x), axis=-1, precise=True)
-            idx = mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
-            w = mx.take_along_axis(gates, idx, axis=-1)
-            if self.norm_topk_prob:
-                w = w / w.sum(axis=-1, keepdims=True)
-            dn = sw.down_proj
-            y = moe_glu_verify(
-                x2,
-                sw.gu_weight,
-                sw.gu_scales,
-                sw.gu_biases,
-                dn.weight,
-                dn.scales,
-                dn.biases,
-                idx.reshape(-1).astype(mx.uint32),
-                w.reshape(-1).astype(mx.float32),
-                gu_group_size=int(sw.group_size),
-                dn_group_size=int(dn.group_size),
-            ).reshape(x.shape)
-            shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
-            return (y + shared).astype(x.dtype)
+            k_dim = int(x.shape[-1])
+            n_inter = int(sw.gu_weight.shape[1]) // 2
+            gu_gs = int(sw.group_size)
+            dn_gs = int(sw.down_proj.group_size)
+            if moe_glu_supported(k_dim, n_inter, gu_group_size=gu_gs, dn_group_size=dn_gs):
+                x2 = x.reshape(-1, k_dim)
+                gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+                idx = mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
+                w = mx.take_along_axis(gates, idx, axis=-1)
+                if self.norm_topk_prob:
+                    w = w / w.sum(axis=-1, keepdims=True)
+                dn = sw.down_proj
+                y = moe_glu_verify(
+                    x2,
+                    sw.gu_weight,
+                    sw.gu_scales,
+                    sw.gu_biases,
+                    dn.weight,
+                    dn.scales,
+                    dn.biases,
+                    idx.reshape(-1).astype(mx.uint32),
+                    w.reshape(-1).astype(mx.float32),
+                    gu_group_size=gu_gs,
+                    dn_group_size=dn_gs,
+                ).reshape(x.shape)
+                shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
+                return (y + shared).astype(x.dtype)
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"moe_glu_verify declined K={k_dim}, n_inter={n_inter}, gu_gs={gu_gs}, dn_gs={dn_gs}",
+            )
         if _moe_prefill_combine_applies(self, x):
             return self._prefill_call(x)
         if (
@@ -1867,7 +2022,9 @@ def _fuse_gdn_in_proj_sanitize(model, out: dict) -> dict:
         if any(w.shape[-1] != k_words or s.shape[-1] != n_groups for w, s, _ in parts):
             continue  # mixed packing: stay stock
         gdn = model.layers[idx].linear_attn
-        k_in = 2560  # in_proj input dim = hidden (same contract as gate_up)
+        k_in = int(model.language_model.args.hidden_size)
+        if k_in % n_groups != 0:
+            continue
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -1957,7 +2114,9 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         attn = model.layers[idx].self_attn
         if getattr(attn, "indexer", None) is None:
             continue
-        k_in = 2560  # attention input dim = hidden (same contract as gate_up)
+        k_in = int(model.language_model.args.hidden_size)
+        if k_in % n_groups != 0:
+            continue
         group_size = k_in // n_groups
         bits = (k_words * 32) // k_in
         if bits not in (4, 8):
@@ -2727,7 +2886,9 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
                 continue  # bf16/tiny checkpoints: stock path
             if (gb is None) != (ub is None):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
+            k_in = int(model.language_model.args.hidden_size)
+            if k_in % gs.shape[-1] != 0:
+                continue
             group_size = k_in // gs.shape[-1]
             bits = (gw.shape[-1] * 32) // k_in
             if gb is None:
@@ -3159,6 +3320,16 @@ class QSACache:
         self.raw_keys: Optional[mx.array] = None  # [1, cap, index_head_dim]
         self.pooled: Optional[mx.array] = None  # [1, cap_blocks, index_head_dim]
         self.pooled_len = 0  # valid pooled blocks
+        # Exact 3-axis M-RoPE coordinates [3, cap] int32 for every raw key row
+        # when vision/M-RoPE is active (None for plain text sequential rope).
+        # Preserved across speculative rollback and overwritten-group restore
+        # so re-pooling an incomplete group after rejection uses each block's
+        # original group-start (t, h, w) coordinates.
+        self.position_ids: Optional[mx.array] = None
+        # Bounded speculative-round boundary snapshots (O(ratio) tail state per
+        # open round) so rollback across group boundaries or crop-to-0 restores
+        # exact raw keys, M-RoPE positions, and pooled blocks.
+        self._spec_stack: list[dict[str, Any]] = []
         # fp32-transposed mirror of ``pooled`` [1, 1, D, cap_blocks], kept in
         # lockstep by write_pooled. The indexer used to upcast + transpose the
         # ENTIRE pooled table on every forward of every QSA layer — 33.5 MB
@@ -3203,14 +3374,64 @@ class QSACache:
             return max(target, reserved)
         return max(self._grown_cap(end, current, self.step), reserved)
 
-    def write_raw(self, keys: mx.array) -> None:
-        """Store this forward's indexer keys at their absolute positions.
+    def _ensure_position_ids_capacity(self, end: int) -> None:
+        if self.position_ids is None or end > int(self.position_ids.shape[1]):
+            current = 0 if self.position_ids is None else int(self.position_ids.shape[1])
+            cap = self._growth_rows(end, current, self._reserved_raw_capacity)
+            grown = mx.zeros((3, cap), mx.int32)
+            if self.position_ids is not None:
+                grown[:, :current] = self.position_ids
+            self.position_ids = grown
+
+    @staticmethod
+    def _positions3_for_span(
+        start: int,
+        length: int,
+        vrope: Optional[tuple[Optional[mx.array], int]] = None,
+    ) -> mx.array:
+        positions = mx.arange(start, start + length, dtype=mx.int32)
+        if vrope is None:
+            return mx.broadcast_to(positions[None, :], (3, length))
+        table, delta = vrope
+        shifted = mx.broadcast_to((positions + int(delta))[None, :], (3, length))
+        if table is not None and int(table.shape[1]) > 0:
+            tlen = int(table.shape[1])
+            prompt_pos = mx.take(table, mx.clip(positions, 0, tlen - 1), axis=1)
+            return mx.where((positions < tlen)[None, :], prompt_pos, shifted).astype(mx.int32)
+        return shifted.astype(mx.int32)
+
+    def write_raw(
+        self,
+        keys: mx.array,
+        positions3: Optional[mx.array] = None,
+        *,
+        start_override: Optional[int] = None,
+    ) -> None:
+        """Store this forward's indexer keys (and optional 3-axis M-RoPE
+        positions) at their absolute positions.
 
         Called before ``kv.update_and_fetch`` advances the offset, so
         ``kv.offset`` IS the absolute position of ``keys[:, 0]``. After a
-        trim the same positions are simply overwritten."""
-        start = self.kv.offset
-        end = start + keys.shape[1]
+        trim or speculative rollback the same positions are overwritten cleanly
+        without losing pre-round tail keys or spatial M-RoPE coordinates."""
+        start = self.kv.offset if start_override is None else int(start_override)
+        length = int(keys.shape[1])
+        end = start + length
+        # If an active speculative round has a caller overwriting tokens inside
+        # the pre-round committed region, preserve those exact pre-round rows.
+        if self._spec_stack and self.raw_keys is not None:
+            snap = self._spec_stack[-1]
+            overlap_end = min(end, int(snap["base_offset"]))
+            if start < overlap_end:
+                saved = snap["overwritten_raw"]
+                if start not in saved:
+                    saved[start] = (
+                        overlap_end,
+                        mx.array(self.raw_keys[:, start:overlap_end, :]),
+                        None
+                        if self.position_ids is None
+                        else mx.array(self.position_ids[:, start:overlap_end]),
+                    )
         if self.raw_keys is None or end > self.raw_keys.shape[1]:
             current = 0 if self.raw_keys is None else self.raw_keys.shape[1]
             cap = self._growth_rows(end, current, self._reserved_raw_capacity)
@@ -3219,6 +3440,24 @@ class QSACache:
                 grown[:, : self.raw_keys.shape[1], :] = self.raw_keys
             self.raw_keys = grown
         self.raw_keys[:, start:end, :] = keys
+
+        # Maintain 3-axis M-RoPE positions whenever vision/M-RoPE is active
+        # or already tracked on this cache.
+        vrope = vision_rope_state() if positions3 is None else None
+        if positions3 is not None or vrope is not None or self.position_ids is not None:
+            if self.position_ids is None and start > 0:
+                # Backfill any earlier sequential prefix before the first media span.
+                self._ensure_position_ids_capacity(end)
+                self.position_ids[:, :start] = self._positions3_for_span(0, start, vrope)
+            else:
+                self._ensure_position_ids_capacity(end)
+            if positions3 is not None:
+                pos_arr = positions3.astype(mx.int32)
+                if pos_arr.ndim == 3:
+                    pos_arr = pos_arr[:, 0, :]
+                self.position_ids[:, start:end] = pos_arr
+            else:
+                self.position_ids[:, start:end] = self._positions3_for_span(start, length, vrope)
 
     def write_pooled(self, blocks: mx.array, nb_start: int, nb_total: int) -> None:
         if self.pooled is None or nb_total > self.pooled.shape[1]:
@@ -3328,15 +3567,186 @@ class QSACache:
             grown[:, :pooled_existing, :] = self.pooled
             self.pooled = grown
 
+    def begin_speculative_round(self) -> int:
+        """Bookmark the committed QSA frontier before a speculative round.
+
+        Captures O(ratio) tail state (incomplete group raw keys, 3-axis M-RoPE
+        positions, and the boundary pooled block) so rolling back across a
+        group boundary, rolling back multiple rounds, or cropping to 0 leaves
+        zero residual state from rejected tokens.
+        """
+        base_offset = int(self.kv.offset)
+        base_pooled = min(int(self.pooled_len), base_offset // self.ratio)
+        tail_start = base_pooled * self.ratio
+        tail_raw = (
+            None
+            if self.raw_keys is None or base_offset <= tail_start
+            else mx.array(self.raw_keys[:, tail_start:base_offset, :])
+        )
+        tail_pos = (
+            None
+            if self.position_ids is None or base_offset <= tail_start
+            else mx.array(self.position_ids[:, tail_start:base_offset])
+        )
+        boundary_pooled = (
+            None
+            if self.pooled is None or base_pooled == 0
+            else mx.array(self.pooled[:, base_pooled - 1 : base_pooled, :])
+        )
+        self._spec_stack.append(
+            {
+                "base_offset": base_offset,
+                "base_pooled_len": base_pooled,
+                "tail_start": tail_start,
+                "tail_raw": tail_raw,
+                "tail_pos": tail_pos,
+                "boundary_pooled": boundary_pooled,
+                "overwritten_raw": {},
+            }
+        )
+        return base_offset
+
+    def _clear_rejected_tail(self, target_offset: int, target_pooled: int) -> None:
+        if self.raw_keys is not None and target_offset < int(self.raw_keys.shape[1]):
+            cap = int(self.raw_keys.shape[1])
+            self.raw_keys[:, target_offset:cap, :] = 0
+        if self.position_ids is not None and target_offset < int(self.position_ids.shape[1]):
+            cap = int(self.position_ids.shape[1])
+            self.position_ids[:, target_offset:cap] = 0
+        if self.pooled is not None and target_pooled < int(self.pooled.shape[1]):
+            cap_b = int(self.pooled.shape[1])
+            self.pooled[:, target_pooled:cap_b, :] = 0
+            if self.pooled_f32_t is not None:
+                self.pooled_f32_t[..., target_pooled:cap_b] = 0
+
+    def rollback_speculative_round(self, keep_tokens: int = 0) -> int:
+        """Roll back the most recent speculative round, keeping ``keep_tokens``.
+
+        Restores exact pre-round tail raw keys, exact M-RoPE positions, and
+        clears all rejected raw/pooled slots beyond ``base_offset + keep_tokens``.
+        Returns the number of trimmed tokens.
+        """
+        if not self._spec_stack:
+            return 0
+        snap = self._spec_stack.pop()
+        base_offset = int(snap["base_offset"])
+        base_pooled = int(snap["base_pooled_len"])
+        target_offset = max(0, base_offset + max(0, int(keep_tokens)))
+        trim_n = max(0, int(self.kv.offset) - target_offset)
+        if trim_n > 0:
+            self.kv.trim(trim_n)
+
+        # Restore any pre-round committed rows that were overwritten during the round.
+        for ov_start, (ov_end, saved_raw, saved_pos) in snap["overwritten_raw"].items():
+            if self.raw_keys is not None:
+                self.raw_keys[:, ov_start:ov_end, :] = saved_raw
+            if self.position_ids is not None and saved_pos is not None:
+                self.position_ids[:, ov_start:ov_end] = saved_pos
+
+        tail_start = int(snap["tail_start"])
+        if snap["tail_raw"] is not None and self.raw_keys is not None:
+            restore_end = min(base_offset, target_offset)
+            if restore_end > tail_start:
+                self.raw_keys[:, tail_start:restore_end, :] = snap["tail_raw"][
+                    :, : restore_end - tail_start, :
+                ]
+        if snap["tail_pos"] is not None and self.position_ids is not None:
+            restore_end = min(base_offset, target_offset)
+            if restore_end > tail_start:
+                self.position_ids[:, tail_start:restore_end] = snap["tail_pos"][
+                    :, : restore_end - tail_start
+                ]
+        if (
+            snap["boundary_pooled"] is not None
+            and self.pooled is not None
+            and base_pooled > 0
+            and target_offset >= base_pooled * self.ratio
+        ):
+            self.pooled[:, base_pooled - 1 : base_pooled, :] = snap["boundary_pooled"]
+            if self.pooled_f32_t is not None:
+                self.pooled_f32_t[..., base_pooled - 1 : base_pooled] = mx.swapaxes(
+                    snap["boundary_pooled"].astype(mx.float32), 1, 2
+                )[:, None]
+
+        # Kept speculative tokens may have completed new blocks beyond base_pooled.
+        target_pooled = min(int(self.pooled_len), target_offset // self.ratio)
+        if keep_tokens == 0:
+            target_pooled = min(target_pooled, base_pooled)
+        self.pooled_len = target_pooled
+        self._clear_rejected_tail(target_offset, target_pooled)
+        return trim_n
+
+    def commit_speculative_path(
+        self,
+        accepted_tree_indices: Sequence[int] | mx.array,
+        *,
+        tree_k: mx.array,
+        tree_v: mx.array,
+        tree_raw_keys: mx.array,
+        tree_positions3: Optional[mx.array] = None,
+        indexer: Optional["QSAIndexer"] = None,
+    ) -> int:
+        """Atomically commit only the accepted tree-verify path into this cache.
+
+        Ignores any negative padding sentinels (e.g. ``-1``) in
+        ``accepted_tree_indices``. Updates KV, raw indexer keys, 3-axis M-RoPE
+        positions, and newly completed pooled blocks in lockstep.
+        """
+        if isinstance(accepted_tree_indices, mx.array):
+            raw_ids = [int(x) for x in accepted_tree_indices.reshape(-1).tolist()]
+        else:
+            raw_ids = [int(x) for x in accepted_tree_indices]
+        valid_ids = [idx for idx in raw_ids if idx >= 0]
+        if not valid_ids:
+            return 0
+        idx_arr = mx.array(valid_ids, dtype=mx.int32)
+        sel_k = mx.take(tree_k, idx_arr, axis=2)
+        sel_v = mx.take(tree_v, idx_arr, axis=2)
+        sel_raw = mx.take(tree_raw_keys, idx_arr, axis=1)
+        sel_pos3 = (
+            None
+            if tree_positions3 is None
+            else mx.take(tree_positions3, idx_arr, axis=1)
+        )
+        self.write_raw(sel_raw, positions3=sel_pos3)
+        self.kv.update_and_fetch(sel_k, sel_v)
+        if indexer is not None:
+            indexer._extend_pooled(self, int(self.kv.offset))
+        return len(valid_ids)
+
     def is_trimmable(self) -> bool:
         return True
 
     def trim(self, n: int) -> int:
         trimmed = self.kv.trim(n)
-        # Pooled blocks past the new frontier were built from now-rejected
-        # rows. The raw buffer needs no touch: future writes land at the same
-        # absolute positions and overwrite.
-        self.pooled_len = min(self.pooled_len, self.kv.offset // self.ratio)
+        target_offset = int(self.kv.offset)
+        # If trimming crosses an active speculative bookmark, restore the saved
+        # pre-round tail & M-RoPE positions before truncating.
+        while self._spec_stack and target_offset <= int(self._spec_stack[-1]["base_offset"]):
+            snap = self._spec_stack.pop()
+            for ov_start, (ov_end, saved_raw, saved_pos) in snap["overwritten_raw"].items():
+                end_keep = min(ov_end, target_offset)
+                if end_keep > ov_start:
+                    if self.raw_keys is not None:
+                        self.raw_keys[:, ov_start:end_keep, :] = saved_raw[
+                            :, : end_keep - ov_start, :
+                        ]
+                    if self.position_ids is not None and saved_pos is not None:
+                        self.position_ids[:, ov_start:end_keep] = saved_pos[
+                            :, : end_keep - ov_start
+                        ]
+            tail_start = int(snap["tail_start"])
+            restore_end = min(int(snap["base_offset"]), target_offset)
+            if snap["tail_raw"] is not None and self.raw_keys is not None and restore_end > tail_start:
+                self.raw_keys[:, tail_start:restore_end, :] = snap["tail_raw"][
+                    :, : restore_end - tail_start, :
+                ]
+            if snap["tail_pos"] is not None and self.position_ids is not None and restore_end > tail_start:
+                self.position_ids[:, tail_start:restore_end] = snap["tail_pos"][
+                    :, : restore_end - tail_start
+                ]
+        self.pooled_len = min(self.pooled_len, target_offset // self.ratio)
+        self._clear_rejected_tail(target_offset, self.pooled_len)
         return trimmed
 
     @property
@@ -3380,6 +3790,8 @@ class QSACache:
         # Derived mirror: rebuilt lazily on the first pooled_f32_view read.
         # Restored snapshots stay 4-leaf — the state contract is unchanged.
         self.pooled_f32_t = None
+        self.position_ids = None
+        self._spec_stack = []
         self._reserved_raw_capacity = 0 if raw is None else int(raw.shape[1])
         self._reserved_pooled_capacity = 0 if pooled is None else int(pooled.shape[1])
 
@@ -3420,9 +3832,17 @@ class QSAIndexer(nn.Module):
         # and sanitize-time projection fusion have finalized every weight.
         object.__setattr__(self, "_compiled_indexer_core", None)
         object.__setattr__(self, "_compiled_indexer_parameter_signature", None)
+        rotary_pairs = int(args.rotary_dim) // 2
         self._mrope_axes = (
-            mx.array(_build_mrope_axes(args.mrope_section, args.mrope_interleaved), dtype=mx.int32)
-            if args.mrope_section and sum(args.mrope_section) == int(args.rotary_dim) // 2
+            mx.array(
+                _build_mrope_axes(
+                    args.mrope_section,
+                    args.mrope_interleaved,
+                    rotary_pairs=rotary_pairs,
+                ),
+                dtype=mx.int32,
+            )
+            if args.mrope_section and sum(args.mrope_section) <= rotary_pairs
             else None
         )
 
@@ -3449,6 +3869,8 @@ class QSAIndexer(nn.Module):
         fresh: mx.array,
         nb_old: int,
         nb_total: int,
+        *,
+        cache: Optional[QSACache] = None,
     ) -> mx.array:
         """Stock completed-block preparation kept as the numeric oracle."""
 
@@ -3456,13 +3878,198 @@ class QSAIndexer(nn.Module):
         pooled = mx.mean(fresh.astype(mx.float32), axis=2).astype(fresh.dtype)
         pooled = self.k_layernorm(pooled)
         starts = mx.arange(nb_old, nb_total, dtype=mx.int32) * self.ratio
-        if self._uses_vision_positions():
+        if (
+            cache is not None
+            and cache.position_ids is not None
+            and self._mrope_axes is not None
+            and vision_qsa_enabled()
+        ):
+            pos3 = mx.take(cache.position_ids, starts, axis=1)
+            cos, sin = _mrope_cos_sin(pos3, self._inv_freq, self._mrope_axes)
+            cos = _yarn_amplitude(cos, self._rope_attention_scaling)
+            sin = _yarn_amplitude(sin, self._rope_attention_scaling)
+        elif self._uses_vision_positions():
             cos, sin = _vision_position_cos_sin(
                 starts, self._inv_freq, self._mrope_axes, self._rope_attention_scaling,
             )
         else:
             cos, sin = _rope_cos_sin(starts, self._inv_freq, self._rope_attention_scaling)
         return _apply_partial_rope(pooled[:, :, None, :], cos, sin)[:, :, 0, :]
+
+    def select_tree_mask(
+        self,
+        q: mx.array,
+        tree_raw_keys: mx.array,
+        cache: QSACache,
+        *,
+        parent_ids: Sequence[int] | mx.array,
+        tree_positions3: Optional[mx.array] = None,
+        valid_mask: Optional[Sequence[bool] | mx.array] = None,
+    ) -> mx.array:
+        """Exact per-branch QSA selection for speculative tree verification (#51651).
+
+        When divergent sibling branches complete the same QSA group (for
+        example committed tail ``[A, B, C]`` plus siblings ``D1`` and ``D2``
+        with ``ratio=4``), each branch pools its own newly completed blocks
+        using the exact group-start M-RoPE ``(t, h, w)`` coordinate, scores
+        committed + branch-local pooled blocks, and masks invalid or ``-1``
+        padded nodes without ever indexing at ``-1``.
+
+        Returns a boolean attention mask ``[1, 1, M, base_offset + M]`` over
+        ``[committed_0..base_offset-1, tree_0..M-1]``.
+        """
+        import numpy as np
+
+        M = int(q.shape[1])
+        base_offset = int(cache.offset)
+        total_cols = base_offset + M
+        ratio = self.ratio
+        base_nb = base_offset // ratio
+        tail_start = base_nb * ratio
+        tail_len = base_offset - tail_start
+
+        if isinstance(parent_ids, mx.array):
+            parents = [int(x) for x in parent_ids.reshape(-1).tolist()]
+        else:
+            parents = [int(x) for x in parent_ids]
+        if valid_mask is None:
+            valid_nodes = [p >= -1 for p in parents]
+        elif isinstance(valid_mask, mx.array):
+            valid_nodes = [bool(x) for x in valid_mask.reshape(-1).tolist()]
+        else:
+            valid_nodes = [bool(x) for x in valid_mask]
+
+        # Prepare committed complete pooled blocks [base_nb, D] in fp32.
+        committed_pooled = None
+        if base_nb > 0:
+            committed_pooled = self._extend_pooled(cache, base_offset)
+        committed_raw_tail = (
+            None
+            if tail_len == 0 or cache.raw_keys is None
+            else cache.raw_keys[:, tail_start:base_offset, :]
+        )
+        committed_pos_tail = None
+        if tail_len > 0:
+            if cache.position_ids is not None:
+                committed_pos_tail = cache.position_ids[:, tail_start:base_offset]
+            else:
+                committed_pos_tail = QSACache._positions3_for_span(
+                    tail_start, tail_len, vision_rope_state() if self._uses_vision_positions() else None
+                )
+
+        # Normalize optional tree_positions3 [3, M].
+        if tree_positions3 is not None:
+            tpos3 = tree_positions3.astype(mx.int32)
+            if tpos3.ndim == 3:
+                tpos3 = tpos3[:, 0, :]
+        else:
+            tpos3 = None
+
+        mask_np = np.zeros((M, total_cols), dtype=bool)
+        divisor = float(math.sqrt(self.head_dim))
+
+        for u in range(M):
+            if not valid_nodes[u]:
+                continue
+            # Walk ancestor chain safely (never indexing negative sentinels).
+            path: list[int] = []
+            cur = u
+            seen: set[int] = set()
+            while 0 <= cur < M and cur not in seen:
+                seen.add(cur)
+                path.append(cur)
+                p = parents[cur]
+                if p == -1:
+                    break
+                cur = p
+            path.reverse()
+            path_len = len(path)
+            branch_total = base_offset + path_len
+            branch_nb = branch_total // ratio
+            new_nb = branch_nb - base_nb
+
+            # Map each logical branch position [0..branch_total-1] to column in [0..base_offset+M-1].
+            # Logical idx < base_offset -> same col; logical base_offset + j -> base_offset + path[j].
+            branch_cols = list(range(base_offset)) + [base_offset + nid for nid in path]
+
+            if branch_nb <= self.block_topk:
+                # Every token on this branch fits inside the budget.
+                mask_np[u, branch_cols] = True
+                continue
+
+            # Assemble pooled blocks for this branch: committed + branch-newly-completed.
+            blocks_list: list[mx.array] = []
+            if committed_pooled is not None and base_nb > 0:
+                blocks_list.append(committed_pooled[:, :base_nb, :])
+            if new_nb > 0:
+                path_idx = mx.array(path, dtype=mx.int32)
+                branch_raw = mx.take(tree_raw_keys, path_idx, axis=1)
+                if committed_raw_tail is not None:
+                    combined_raw = mx.concatenate([committed_raw_tail, branch_raw], axis=1)
+                else:
+                    combined_raw = branch_raw
+                fresh_blocks = combined_raw[:, : new_nb * ratio, :].reshape(
+                    1, new_nb, ratio, self.head_dim
+                )
+                pooled_new = mx.mean(fresh_blocks.astype(mx.float32), axis=2).astype(
+                    fresh_blocks.dtype
+                )
+                pooled_new = self.k_layernorm(pooled_new)
+
+                # Group-start M-RoPE coordinates for each newly completed block.
+                if tpos3 is not None:
+                    branch_pos = mx.take(tpos3, path_idx, axis=1)
+                else:
+                    # Sequential positions along this branch's depth.
+                    depth_pos = mx.arange(base_offset, base_offset + path_len, dtype=mx.int32)
+                    branch_pos = mx.broadcast_to(depth_pos[None, :], (3, path_len))
+                if committed_pos_tail is not None:
+                    combined_pos = mx.concatenate([committed_pos_tail, branch_pos], axis=1)
+                else:
+                    combined_pos = branch_pos
+                start_rel = mx.arange(new_nb, dtype=mx.int32) * ratio
+                blk_pos3 = mx.take(combined_pos, start_rel, axis=1)
+                if self._mrope_axes is not None and (
+                    cache.position_ids is not None
+                    or tpos3 is not None
+                    or self._uses_vision_positions()
+                ):
+                    cos, sin = _mrope_cos_sin(blk_pos3, self._inv_freq, self._mrope_axes)
+                    cos = _yarn_amplitude(cos, self._rope_attention_scaling)
+                    sin = _yarn_amplitude(sin, self._rope_attention_scaling)
+                else:
+                    cos, sin = _rope_cos_sin(
+                        blk_pos3[0], self._inv_freq, self._rope_attention_scaling
+                    )
+                pooled_new = _apply_partial_rope(pooled_new[:, :, None, :], cos, sin)[
+                    :, :, 0, :
+                ]
+                blocks_list.append(pooled_new)
+
+            all_pooled = (
+                blocks_list[0]
+                if len(blocks_list) == 1
+                else mx.concatenate(blocks_list, axis=1)
+            )
+            # Score query u [1, 1, H, D] against all_pooled [1, branch_nb, D].
+            qu = q[:, u : u + 1, :, :].astype(mx.float32)  # [1, 1, H, D]
+            pt = mx.swapaxes(all_pooled.astype(mx.float32), 1, 2)[:, None]  # [1, 1, D, branch_nb]
+            sc = mx.matmul(qu, pt)
+            sc = mx.maximum(sc, 0.0).sum(axis=2)[0, 0] / divisor  # [branch_nb]
+            blk_ids = mx.arange(branch_nb, dtype=mx.float32)
+            sc = sc - blk_ids * 1e-12
+            k_eff = min(self.block_topk, branch_nb)
+            top = mx.argpartition(sc, kth=branch_nb - k_eff)[branch_nb - k_eff :]
+            mx.eval(top)
+            for bid in top.tolist():
+                b_start = int(bid) * ratio
+                for off in range(ratio):
+                    mask_np[u, branch_cols[b_start + off]] = True
+            # Always include this branch's incomplete tail tokens [branch_nb*ratio .. branch_total-1].
+            for pos in range(branch_nb * ratio, branch_total):
+                mask_np[u, branch_cols[pos]] = True
+
+        return mx.array(mask_np)[None, None]
 
     def _prepare_kernel_supported(
         self,
@@ -3491,10 +4098,13 @@ class QSAIndexer(nn.Module):
         nb_old = min(cache.pooled_len, nb_total)
         if nb_total > nb_old:
             fresh = cache.raw_keys[:, nb_old * self.ratio : nb_total * self.ratio, :]
-            if self._prepare_kernel_supported(
-                fresh,
-                self.k_layernorm.weight,
-                expected_ndim=3,
+            if (
+                cache.position_ids is None
+                and self._prepare_kernel_supported(
+                    fresh,
+                    self.k_layernorm.weight,
+                    expected_ndim=3,
+                )
             ):
                 from mtplx.kernels.qsa_indexer_prepare import (
                     qsa_indexer_pool_keys_metal,
@@ -3510,7 +4120,7 @@ class QSAIndexer(nn.Module):
                     attention_scaling=self._rope_attention_scaling,
                 )
             else:
-                pooled = self._pool_keys_eager(fresh, nb_old, nb_total)
+                pooled = self._pool_keys_eager(fresh, nb_old, nb_total, cache=cache)
             cache.write_pooled(pooled, nb_old, nb_total)
         if nb_total == 0:
             return None
@@ -3974,7 +4584,7 @@ class QSAIndexer(nn.Module):
             return False
         if int(pooled.shape[1]) <= 0 or int(pooled.shape[2]) != int(q.shape[3]):
             return False
-        return 1 <= self.block_topk <= 512 and self.ratio > 0
+        return 1 <= self.block_topk <= 1024 and self.ratio > 0
 
     def _fused_query_chunk_rows(self, rows: int, backing_blocks: int) -> int:
         scratch_per_row = max(1, int(backing_blocks)) * 4
@@ -4259,7 +4869,11 @@ class QSAIndexer(nn.Module):
         supported_dtypes = (mx.float16, mx.bfloat16, mx.float32)
         if source.dtype not in supported_dtypes:
             return False
-        if not (0 < self.head_dim <= 128):
+        from mtplx.kernels.qsa_indexer_prepare import (
+            qsa_indexer_prepare_head_dim_supported,
+        )
+
+        if not qsa_indexer_prepare_head_dim_supported(self.head_dim):
             return False
         rotary_dim = 2 * int(self._inv_freq.shape[0])
         if (
@@ -4270,7 +4884,8 @@ class QSAIndexer(nn.Module):
             or rotary_dim % 2
         ):
             return False
-        if not (1 <= self.block_topk <= 512) or self.ratio <= 0:
+        max_topk = 1024 if mode == "prefill_blocks" else 512
+        if not (1 <= self.block_topk <= max_topk) or self.ratio <= 0:
             return False
         if self.q_layernorm.weight.dtype != source.dtype:
             return False
@@ -4916,13 +5531,17 @@ class Attention(nn.Module):
         self._inv_freq, self._rope_attention_scaling = (
             _rope_inv_freq_and_scaling_for(args)
         )
+        rotary_pairs = int(args.rotary_dim) // 2
         self._mrope_axes = (
             mx.array(
-                _build_mrope_axes(args.mrope_section, args.mrope_interleaved),
+                _build_mrope_axes(
+                    args.mrope_section,
+                    args.mrope_interleaved,
+                    rotary_pairs=rotary_pairs,
+                ),
                 dtype=mx.int32,
             )
-            if args.mrope_section
-            and sum(args.mrope_section) == int(args.rotary_dim) // 2
+            if args.mrope_section and sum(args.mrope_section) <= rotary_pairs
             else None
         )
 
@@ -5069,26 +5688,43 @@ class Attention(nn.Module):
             # set. Reads the cache BACKING arrays in place at their
             # allocation stride — the :T slice above is non-contiguous, and
             # forcing it contiguous would copy the entire KV.
-            from mtplx.kernels.qsa_flash_skip import qsa_flash_skip
+            from mtplx.kernels.qsa_flash_skip import (
+                qsa_flash_skip,
+                qsa_flash_skip_supported,
+            )
 
             _, blk_idx, tail_start = sel_mask
-            out = qsa_flash_skip(
-                q.reshape(self.n_heads, self.head_dim),
+            q_row = q.reshape(self.n_heads, self.head_dim)
+            if qsa_flash_skip_supported(
+                q_row,
                 cache.kv.keys,
                 cache.kv.values,
-                blk_idx,
-                T,
-                tail_start,
-                self.scale,
+                compress_ratio=self.indexer.ratio,
+            ):
+                out = qsa_flash_skip(
+                    q_row,
+                    cache.kv.keys,
+                    cache.kv.values,
+                    blk_idx,
+                    T,
+                    tail_start,
+                    self.scale,
+                    compress_ratio=self.indexer.ratio,
+                )
+                out = out.reshape(B, S, -1)
+                return self.o_proj(attention_gate(out, gate))
+            _note_demotion(
+                "qwen4_kernel_capability_fallback",
+                f"qsa_flash_skip declined Hq={self.n_heads}, Hkv={self.n_kv_heads}, "
+                f"HD={self.head_dim}, ratio={self.indexer.ratio}",
             )
-            out = out.reshape(B, S, -1)
-            return self.o_proj(attention_gate(out, gate))
+            sel_mask = None
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash_prefill":
             # Large-S prefill consumes compact per-row block selections
             # directly from the full cache backing.  This is the point of the
             # prefill port: no [S,T] selection expansion and no per-row K/V
-            # gather on the supported production geometry.
+            # gather on the supported hardware geometry.
             from mtplx.kernels.qsa_prefill_flash import (
                 qsa_prefill_flash,
                 qsa_prefill_flash_supported,
@@ -5109,6 +5745,7 @@ class Attention(nn.Module):
                         pos_start=pos_start,
                         total_tokens=T,
                         scale=self.scale,
+                        compress_ratio=self.indexer.ratio,
                     )
                 )
 
@@ -5122,6 +5759,7 @@ class Attention(nn.Module):
                     pos_start=pos_start,
                     total_tokens=T,
                     scale=self.scale,
+                    compress_ratio=self.indexer.ratio,
                 )
 
             def _qsa_direct_supported() -> bool:
@@ -6358,18 +6996,21 @@ class PLELayer(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, args: TextArgs, layer_idx: int):
+    def __init__(self, args: TextArgs, layer_idx: int, *, force_attention: bool = False):
         super().__init__()
-        self.layer_type = args.layer_types[layer_idx]
+        if force_attention:
+            self.layer_type = "indexed_attention" if _q4d.is_released_qwen4_config({"model_type": args.model_type}) else "full_attention"
+        else:
+            self.layer_type = args.layer_types[layer_idx]
         self.is_linear = self.layer_type == "linear_attention"
         if self.is_linear:
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args)
-        self.mlp = SparseMoeBlock(args)
+        self.mlp = SparseMoeBlock(args) if args.num_experts else DenseMLP(args)
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
-        if (layer_idx + 1) in args.ple_layer_ids:
+        if not force_attention and (layer_idx + 1) in args.ple_layer_ids:
             self.ple = PLELayer(args, args.ple_layer_ids.index(layer_idx + 1))
         self._hc = args.hc_count
 
@@ -6404,10 +7045,10 @@ class Qwen4ExpTextModel(nn.Module):
             if "linear_attention" in args.layer_types
             else 0
         )
-        self._ple_stage_idx = next(
-            (i for i, l in enumerate(self.layers) if getattr(l, "ple", None) is not None),
-            None,
-        )
+        self._ple_stage_idxs = [
+            i for i, l in enumerate(self.layers) if getattr(l, "ple", None) is not None
+        ]
+        self._ple_stage_idx = self._ple_stage_idxs[0] if self._ple_stage_idxs else None
         self.fa_idx = next(
             (i for i, t in enumerate(args.layer_types) if t != "linear_attention"),
             self.ssm_idx,
@@ -6571,9 +7212,10 @@ class Qwen4ExpTextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
         ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
-        if self._ple_stage_idx is not None and _COMPILED_VERIFY_PLE.get() is None:
-            ple = self.layers[self._ple_stage_idx].ple
-            ple.ple_embedding.stage(inputs, cache[self._ple_stage_idx], ple.NGRAM_IDX)
+        if self._ple_stage_idxs and _COMPILED_VERIFY_PLE.get() is None:
+            for ple_idx in self._ple_stage_idxs:
+                ple = self.layers[ple_idx].ple
+                ple.ple_embedding.stage(inputs, cache[ple_idx], ple.NGRAM_IDX)
         h = mx.tile(h, (1, 1, self.args.hc_count))
         if (
             # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
@@ -7002,10 +7644,17 @@ class Qwen4ExpMTP(nn.Module):
         self.fc_embedding = nn.Linear(d, d, bias=False)
         self.fc_hidden = nn.Linear(d, d, bias=False)
         fa_idx = next(
-            i for i, t in enumerate(args.layer_types)
-            if t != "linear_attention" and (i + 1) not in args.ple_layer_ids
+            (
+                i
+                for i, t in enumerate(args.layer_types)
+                if t != "linear_attention" and (i + 1) not in args.ple_layer_ids
+            ),
+            None,
         )
-        self.layers = [DecoderLayer(args, fa_idx)]
+        if fa_idx is None:
+            self.layers = [DecoderLayer(args, 0, force_attention=True)]
+        else:
+            self.layers = [DecoderLayer(args, fa_idx)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self._hc = args.hc_count
         object.__setattr__(self, "_mtp_prepare_inputs_impl", self._prepare_inputs_eager)
@@ -7100,12 +7749,18 @@ class Qwen4ExpMTP(nn.Module):
 class ModelArgs(BaseModelArgs):
     model_type: str = "qwen4_exp"
     text_config: dict = field(default_factory=dict)
+    eos_token_id: Union[int, List[int], None] = None
 
     @classmethod
     def from_dict(cls, params):
-        if "text_config" not in params:
-            return cls(model_type=params.get("model_type", "qwen4_exp"), text_config=params)
-        return super().from_dict(params)
+        raw = dict(params or {})
+        if "text_config" not in raw:
+            return cls(
+                model_type=raw.get("model_type", "qwen4_exp"),
+                text_config=raw,
+                eos_token_id=raw.get("eos_token_id"),
+            )
+        return super().from_dict(raw)
 
 
 class Model(nn.Module):
@@ -7124,9 +7779,10 @@ class Model(nn.Module):
         self.args = args
         self.model_type = args.model_type
         text_config = dict(args.text_config)
-        # NOTE: no top-level->text_config merge happens here; the shipped
-        # packs carry eos_token_id inside text_config, which is what
-        # TextArgs reads.
+        if "model_type" not in text_config and args.model_type:
+            text_config["model_type"] = args.model_type
+        if "eos_token_id" not in text_config and args.eos_token_id is not None:
+            text_config["eos_token_id"] = args.eos_token_id
         self.language_model = TextModel(TextArgs.from_dict(text_config))
 
     def __call__(
@@ -7159,33 +7815,205 @@ class Model(nn.Module):
     def make_cache(self):
         return self.language_model.make_cache()
 
+    @staticmethod
+    def _resolve_packed_expert_layout(
+        gate_up: Optional[mx.array],
+        down: Optional[mx.array],
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        explicit_layout: Optional[str] = None,
+    ) -> str:
+        """Disambiguate HF Linear vs BMM-transposed packed expert orientation.
+
+        * ``hf_linear``: ``gate_up_proj`` is ``[E, 2I, H]``, ``down_proj`` is ``[E, H, I]``.
+        * ``bmm_transposed``: ``gate_up_proj`` is ``[E, H, 2I]``, ``down_proj`` is ``[E, I, H]``.
+
+        Because ``2I != I`` for any ``I > 0``, ``H`` can never equal both
+        ``2I`` and ``I`` simultaneously, so inspecting the pair together
+        resolves every square-matrix case (``H == 2I`` or ``H == I``) with
+        zero ambiguity.
+        """
+        if explicit_layout in {"hf_linear", "bmm_transposed"}:
+            return explicit_layout
+
+        hid = int(hidden_size)
+        inter = int(intermediate_size)
+        votes: set[str] = set()
+
+        if gate_up is not None and gate_up.ndim == 3:
+            d1, d2 = int(gate_up.shape[1]), int(gate_up.shape[2])
+            if d1 != d2:
+                if d1 == 2 * inter and d2 == hid:
+                    votes.add("hf_linear")
+                elif d1 == hid and d2 == 2 * inter:
+                    votes.add("bmm_transposed")
+                elif d2 == hid:
+                    votes.add("hf_linear")
+                elif d1 == hid:
+                    votes.add("bmm_transposed")
+
+        if down is not None and down.ndim == 3:
+            d1, d2 = int(down.shape[1]), int(down.shape[2])
+            if d1 != d2:
+                if d1 == hid and d2 == inter:
+                    votes.add("hf_linear")
+                elif d1 == inter and d2 == hid:
+                    votes.add("bmm_transposed")
+                elif d1 == hid:
+                    votes.add("hf_linear")
+                elif d2 == hid:
+                    votes.add("bmm_transposed")
+
+        if len(votes) > 1:
+            raise ValueError(
+                "Contradictory packed expert tensor orientations between "
+                f"gate_up_proj ({None if gate_up is None else tuple(gate_up.shape)}) "
+                f"and down_proj ({None if down is None else tuple(down.shape)}) "
+                f"for hidden_size={hid}, moe_intermediate_size={inter}."
+            )
+        if len(votes) == 1:
+            return next(iter(votes))
+        # Single-tensor fallback when only a square tensor is passed in isolation:
+        # transformers save_pretrained writes bmm orientation.
+        return "bmm_transposed"
+
+    @staticmethod
+    def _load_mtp_raw_tensors(model_path: Path) -> Optional[dict[str, mx.array]]:
+        """Load MTP tensors from external sidecars or embedded model shards."""
+        for rel in ("mtp.safetensors", "mtp/weights.safetensors", "model-mtp.safetensors"):
+            candidate = model_path / rel
+            if candidate.is_file():
+                return dict(mx.load(str(candidate)))
+
+        # Embedded MTP tensors inside model.safetensors.index.json shards.
+        index_path = model_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            try:
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                wmap = index.get("weight_map") if isinstance(index, dict) else None
+            except (OSError, ValueError, UnicodeDecodeError):
+                wmap = None
+            if isinstance(wmap, dict):
+                mtp_shards = sorted(
+                    {
+                        shard
+                        for key, shard in wmap.items()
+                        if isinstance(key, str)
+                        and key.startswith(("mtp.", "language_model.mtp.", "model.mtp."))
+                    }
+                )
+                if mtp_shards:
+                    found: dict[str, mx.array] = {}
+                    for shard in mtp_shards:
+                        shard_path = model_path / shard
+                        if not shard_path.is_file():
+                            continue
+                        for k, v in mx.load(str(shard_path)).items():
+                            if k.startswith(("mtp.", "language_model.mtp.", "model.mtp.")):
+                                found[k] = v
+                    return found or None
+
+        # Single-file embedded safetensors checkpoint.
+        single = model_path / "model.safetensors"
+        if single.is_file():
+            header, _ = _read_safetensors_header(single)
+            if any(
+                k.startswith(("mtp.", "language_model.mtp.", "model.mtp."))
+                for k in header
+                if k != "__metadata__"
+            ):
+                loaded = mx.load(str(single))
+                found = {
+                    k: v
+                    for k, v in loaded.items()
+                    if k.startswith(("mtp.", "language_model.mtp.", "model.mtp."))
+                }
+                return found or None
+        return None
+
     # ---- MTP attach -------------------------------------------------------
 
     def attach_mtp(self, model_path) -> bool:
-        """Build + load the MTP head from mtp.safetensors. Per-module quant
-        recipes are inferred from the packed tensor shapes (bits from the
-        u32 column count vs the module's in_features, group from the scales
-        columns) — the sidecar is self-describing."""
-        path = Path(model_path) / "mtp.safetensors"
-        if not path.exists():
+        """Build + load the MTP head from an external sidecar or embedded shards.
+
+        Supports dense (``num_experts=0``) and MoE (``num_experts>0``) Qwen4
+        checkpoints, external sidecars (``mtp.safetensors``,
+        ``mtp/weights.safetensors``, ``model-mtp.safetensors``), embedded
+        ``mtp.*`` / ``language_model.mtp.*`` tensors, and returns ``False``
+        cleanly when no MTP weights are present.
+        """
+        raw = Model._load_mtp_raw_tensors(Path(model_path))
+        if not raw:
             return False
-        raw = mx.load(str(path))
         args = self.language_model.args
         mtp = Qwen4ExpMTP(args)
 
-        flat = dict(raw)
-        stripped = {}
-        for name, v in flat.items():
-            if not name.startswith("mtp."):
-                continue
-            stripped[name[len("mtp."):]] = v
+        stripped: dict[str, mx.array] = {}
+        for name, v in raw.items():
+            for pref in ("language_model.mtp.", "model.mtp.", "mtp."):
+                if name.startswith(pref):
+                    stripped[name[len(pref) :]] = v
+                    break
+        if not stripped:
+            return False
+
+        # Detect raw HF packed experts inside embedded/raw MTP weights.
+        has_raw_experts = any(
+            ".mlp.experts.gate_up_proj" in k or ".mlp.experts.down_proj" in k
+            for k in stripped
+        )
+        if has_raw_experts:
+            prefixes = sorted(
+                {
+                    k.split(".mlp.experts.", 1)[0]
+                    for k in stripped
+                    if ".mlp.experts." in k
+                }
+            )
+            for pref in prefixes:
+                gu_k = f"{pref}.mlp.experts.gate_up_proj"
+                dn_k = f"{pref}.mlp.experts.down_proj"
+                gu = stripped.pop(gu_k, None)
+                dn = stripped.pop(dn_k, None)
+                layout = Model._resolve_packed_expert_layout(
+                    gu,
+                    dn,
+                    hidden_size=args.hidden_size,
+                    intermediate_size=args.moe_intermediate_size,
+                    explicit_layout=getattr(args, "expert_layout", None),
+                )
+                if gu is not None:
+                    if layout == "bmm_transposed":
+                        gate, up = mx.split(gu, 2, axis=-1)
+                        gate = gate.swapaxes(1, 2)
+                        up = up.swapaxes(1, 2)
+                    else:
+                        gate, up = mx.split(gu, 2, axis=1)
+                    stripped[f"{pref}.mlp.switch_mlp.gate_proj.weight"] = gate
+                    stripped[f"{pref}.mlp.switch_mlp.up_proj.weight"] = up
+                if dn is not None:
+                    if layout == "bmm_transposed":
+                        dn = dn.swapaxes(1, 2)
+                    stripped[f"{pref}.mlp.switch_mlp.down_proj.weight"] = dn
+
         # The converter's +1 norm shift covers the trunk-suffix norms only;
         # the head's pre_fc norms ship raw zero-centered ((1+w) convention).
+        # For raw embedded HF MTP weights (signalled by raw packed experts or
+        # language_model.mtp.* / model.mtp.* keys), also shift layer RMSNorms.
+        is_raw_embedded = has_raw_experts or any(
+            k.startswith(("language_model.mtp.", "model.mtp.")) for k in raw
+        )
         for n in ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"):
             if n in stripped and stripped[n].ndim == 1:
                 stripped[n] = (stripped[n].astype(mx.float32) + 1.0).astype(
                     stripped[n].dtype
                 )
+        if is_raw_embedded:
+            for k in list(stripped):
+                v = stripped[k]
+                if v.ndim == 1 and any(k.endswith(s) for s in Model._HF_NORM_SHIFT_SUFFIXES):
+                    stripped[k] = (v.astype(mx.float32) + 1.0).astype(v.dtype)
 
         from mlx.utils import tree_flatten as _tf
 
@@ -7240,18 +8068,25 @@ class Model(nn.Module):
         return lm._head_logits(lm.mtp(widened, tok_emb, cache))
 
     def post_weight_load(self, model_path) -> None:
-        """Attach the SSD-resident n-gram sidecar after weights load.
-        (Gate+up fusion happens earlier, at sanitize time — see
-        _fuse_gate_up_sanitize.)"""
-        path = Path(model_path) / "ngram-table.safetensors"
-        if not path.exists():
-            return
+        """Attach SSD-resident n-gram sidecar(s) after weights load.
+
+        Supports per-layer sidecars (``ngram-table-layer-{idx}.safetensors``)
+        for multi-PLE models as well as the legacy single
+        ``ngram-table.safetensors``.
+        """
+        root = Path(model_path)
+        default_path = root / "ngram-table.safetensors"
         sidecar = None
-        for layer in self.layers:
-            if "ple" in layer:
-                table = layer.ple.ple_embedding.ngram_embedding
-                table.attach_sidecar(path)
-                sidecar = table._sidecar
+        for idx, layer in enumerate(self.layers):
+            if "ple" not in layer:
+                continue
+            per_layer = root / f"ngram-table-layer-{idx}.safetensors"
+            target = per_layer if per_layer.exists() else default_path
+            if not target.exists():
+                continue
+            table = layer.ple.ple_embedding.ngram_embedding
+            table.attach_sidecar(target)
+            sidecar = table._sidecar
         if sidecar is not None:
             hot_mb = (sidecar._hot_cap_rows * sidecar._hot_row_bytes) // 2**20
             print(
@@ -7301,10 +8136,11 @@ class Model(nn.Module):
 
         out = {}
         stacked: dict[str, dict[int, mx.array]] = {}
+        packed_experts: dict[str, dict[str, mx.array]] = {}
         for k, v in weights.items():
             if k.startswith("model.visual.") or k.startswith("vision_tower."):
                 continue
-            if k.startswith("mtp."):
+            if k.startswith(("mtp.", "language_model.mtp.", "model.mtp.")):
                 continue
             if k.startswith("model.language_model."):
                 k = k.replace("model.language_model.", "language_model.model.", 1)
@@ -7323,28 +8159,12 @@ class Model(nn.Module):
                     stacked.setdefault(dest, {})[int(idx_s)] = v
                     continue
                 if ".mlp.experts.gate_up_proj" in k or ".mlp.experts.down_proj" in k:
-                    # Two packed layouts exist. transformers save_pretrained
-                    # writes the runtime bmm orientation (gate_up [E, hidden,
-                    # 2*inter], down [E, inter, hidden]); the hub bf16 repo
-                    # ships Linear [out, in] halves (gate_up [E, 2*inter,
-                    # hidden], down [E, hidden, inter]). Keyed on which axis
-                    # equals hidden; square (test-config) tensors resolve to
-                    # the transformers branch, which parity validated.
+                    # Collect (gate_up_proj, down_proj) pairs per layer so the
+                    # non-square member uniquely determines orientation even
+                    # when H == 2*I or H == I makes one member square.
                     prefix = k.split(".mlp.experts.", 1)[0]
-                    hid = self.language_model.args.hidden_size
-                    if k.endswith("gate_up_proj"):
-                        if v.shape[1] == hid:
-                            gate, up = mx.split(v, 2, axis=-1)
-                            gate = gate.swapaxes(1, 2)
-                            up = up.swapaxes(1, 2)
-                        else:
-                            gate, up = mx.split(v, 2, axis=1)
-                        out[f"{prefix}.mlp.switch_mlp.gate_proj.weight"] = gate
-                        out[f"{prefix}.mlp.switch_mlp.up_proj.weight"] = up
-                    else:
-                        if v.shape[2] == hid:
-                            v = v.swapaxes(1, 2)
-                        out[f"{prefix}.mlp.switch_mlp.down_proj.weight"] = v
+                    kind = "gate_up" if k.endswith("gate_up_proj") else "down"
+                    packed_experts.setdefault(prefix, {})[kind] = v
                     continue
                 if k.endswith("ple.conv1d.weight"):
                     out[k.replace("ple.conv1d.weight", "ple.conv_weight")] = v.moveaxis(2, 1)
@@ -7359,6 +8179,31 @@ class Model(nn.Module):
 
             out[k] = v
 
+        args = self.language_model.args
+        for prefix, pair in packed_experts.items():
+            gu = pair.get("gate_up")
+            dn = pair.get("down")
+            layout = self._resolve_packed_expert_layout(
+                gu,
+                dn,
+                hidden_size=args.hidden_size,
+                intermediate_size=args.moe_intermediate_size,
+                explicit_layout=getattr(args, "expert_layout", None),
+            )
+            if gu is not None:
+                if layout == "bmm_transposed":
+                    gate, up = mx.split(gu, 2, axis=-1)
+                    gate = gate.swapaxes(1, 2)
+                    up = up.swapaxes(1, 2)
+                else:
+                    gate, up = mx.split(gu, 2, axis=1)
+                out[f"{prefix}.mlp.switch_mlp.gate_proj.weight"] = gate
+                out[f"{prefix}.mlp.switch_mlp.up_proj.weight"] = up
+            if dn is not None:
+                if layout == "bmm_transposed":
+                    dn = dn.swapaxes(1, 2)
+                out[f"{prefix}.mlp.switch_mlp.down_proj.weight"] = dn
+
         for dest, parts in stacked.items():
             out[dest] = mx.stack([parts[i] for i in range(len(parts))])
 
@@ -7368,30 +8213,41 @@ class Model(nn.Module):
 
         # The 51B table never loads as a parameter; sidecar rows are gathered
         # lazily. Materialized shard concat is only accepted for tiny test
-        # configs (parity harnesses) where the table actually fits.
+        # configs (parity harnesses) where the table actually fits. Group by
+        # exact per-layer target prefix so multi-PLE models never collide on
+        # shard_0..shard_N across layers.
         table_keys = [k for k in out if ".ngram_embedding.shard_" in k]
         if table_keys:
-            shards = {}
+            tree_param_keys = set(_tree_keys(self))
+            per_target: dict[str, dict[int, mx.array]] = {}
             for k in table_keys:
-                idx = int(k.rsplit("shard_", 1)[1].split(".")[0])
-                shards[idx] = out.pop(k)
-            table = mx.concatenate([shards[i] for i in range(len(shards))], axis=0)
-            key = next(
-                (
-                    k
-                    for k in _tree_keys(self)
-                    if k.endswith("ple.ple_embedding.ngram_embedding.weight")
-                ),
-                None,
-            )
-            if key is not None:
-                want = _tree_get(self, key).shape[0]
+                base, rest = k.rsplit(".shard_", 1)
+                idx = int(rest.split(".", 1)[0])
+                target_key = f"{base}.weight"
+                per_target.setdefault(target_key, {})[idx] = out.pop(k)
+            for target_key, shards in per_target.items():
+                table = mx.concatenate([shards[i] for i in sorted(shards)], axis=0)
+                if target_key not in tree_param_keys:
+                    # Fallback for legacy single-PLE key prefixes.
+                    fallback = next(
+                        (
+                            tk
+                            for tk in tree_param_keys
+                            if tk.endswith("ple.ple_embedding.ngram_embedding.weight")
+                            and tk not in out
+                        ),
+                        None,
+                    )
+                    if fallback is None:
+                        continue
+                    target_key = fallback
+                want = _tree_get(self, target_key).shape[0]
                 if table.shape[0] < want:
                     pad = mx.zeros(
                         (want - table.shape[0], table.shape[1]), dtype=table.dtype
                     )
                     table = mx.concatenate([table, pad], axis=0)
-                out[key] = table
+                out[target_key] = table
 
         return out
 
@@ -7459,19 +8315,12 @@ def _tree_get(module: nn.Module, dotted: str):
 
 
 def is_qwen4_exp_mtp_config(config: dict) -> bool:
-    """Does this artifact belong to the Flash-Next family?
+    """Does this artifact belong to the Qwen4 / Qwen4 MoE / Flash-Next family?
 
-    The family always exports its draft head as an ``mtp.safetensors``
-    sidecar and the shipped configs carry no usable declaration field
-    (``mtp``/``mtp_num_hidden_layers`` arrive null), so weight presence is
-    decided by :meth:`Model.attach_mtp` at inject time — mirroring the
-    DeepSeek-V4 "weight presence is decided later" convention.
+    Weight presence (external sidecar or embedded ``mtp.*`` tensors) is
+    decided by :meth:`Model.attach_mtp` at inject time.
     """
-    cfg = config or {}
-    mt = str(cfg.get("model_type") or "").lower()
-    tc = cfg.get("text_config") or {}
-    tmt = str(tc.get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    return _q4d.is_qwen4_config(config)
 
 
 def inject_qwen4_exp_mtp_support(

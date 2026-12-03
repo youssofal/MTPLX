@@ -48,7 +48,9 @@ CLIENTS: tuple[str, ...] = (
 # official thinking-mode sampler 1.0 / 0.95 / 20; Inkling 2 Mini: its
 # generation_config's temperature 1.0 over the whole distribution): a client
 # table never overrides it.
-SAMPLER_OWNING_FAMILIES = frozenset({"qwen3_8", "qwen4_exp", "inkling2"})
+SAMPLER_OWNING_FAMILIES = frozenset(
+    {"qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp", "inkling2"}
+)
 SEATS_GIB: tuple[int, ...] = (16, 24, 36, 48, 64, 96, 128)
 # The families the parity matrix covers: the app, `mtplx start` and bare
 # `mtplx serve` must resolve the same lane for each (Inkling 2 Mini from 2.13).

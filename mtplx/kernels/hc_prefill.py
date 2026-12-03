@@ -59,26 +59,59 @@ _NORM_SOURCE = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     threadgroup float partial[32];
     threadgroup float inverse;
-    float values[4], total = 0;
-    for (uint i = 0; i < 4; ++i) {
-        values[i] = float(x[size_t(row) * H + t * 4 + i]);
-        total += values[i] * values[i];
-    }
-    total = simd_sum(total);
-    if (sg == 0) partial[lane] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) partial[sg] = total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        total = simd_sum(partial[lane]);
-        if (lane == 0) inverse = metal::precise::rsqrt(total / float(H) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < 4; ++i) {
-        // rms_norm(None) materializes BF16 before the grouped weight multiply.
-        const T normalized = T(values[i] * inverse);
-        out[size_t(row) * H + t * 4 + i] =
-            T(float(normalized) * float(w[h * H + t * 4 + i]));
+    float total = 0;
+    if (H <= TG_THREADS * 4u) {
+        float values[4];
+        const uint base = t * 4u;
+        if (base < H) {
+            for (uint i = 0; i < 4u; ++i) {
+                values[i] = float(x[size_t(row) * H + base + i]);
+                total += values[i] * values[i];
+            }
+        }
+        total = simd_sum(total);
+        if (sg == 0) partial[lane] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) partial[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            total = simd_sum(partial[lane]);
+            if (lane == 0) inverse = metal::precise::rsqrt(total / float(H) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (base < H) {
+            for (uint i = 0; i < 4u; ++i) {
+                // rms_norm(None) materializes BF16 before the grouped weight multiply.
+                const T normalized = T(values[i] * inverse);
+                out[size_t(row) * H + base + i] =
+                    T(float(normalized) * float(w[h * H + base + i]));
+            }
+        }
+    } else {
+        for (uint base = t * 4u; base < H; base += TG_THREADS * 4u) {
+            for (uint i = 0; i < 4u; ++i) {
+                const float v = float(x[size_t(row) * H + base + i]);
+                total += v * v;
+            }
+        }
+        total = simd_sum(total);
+        if (sg == 0) partial[lane] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) partial[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            total = simd_sum(partial[lane]);
+            if (lane == 0) inverse = metal::precise::rsqrt(total / float(H) + eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = t * 4u; base < H; base += TG_THREADS * 4u) {
+            for (uint i = 0; i < 4u; ++i) {
+                const float v = float(x[size_t(row) * H + base + i]);
+                const T normalized = T(v * inverse);
+                out[size_t(row) * H + base + i] =
+                    T(float(normalized) * float(w[h * H + base + i]));
+            }
+        }
     }
 """
 
@@ -122,12 +155,27 @@ def enabled() -> bool:
     return switched_on() and not lane_disabled(LANE)
 
 
+def _norm_tg_threads(hidden_size: int) -> int:
+    """Threadgroup size for grouped RMS norm: multiple of 32, <= 1024."""
+
+    n4 = int(hidden_size) // 4
+    if n4 <= 0:
+        raise ValueError(f"hidden_size must be a positive multiple of 4, got {hidden_size}")
+    if n4 <= 1024:
+        return ((n4 + 31) // 32) * 32
+    return 1024
+
+
 def _geometry(shape, hc_count, hidden_size):
-    """Admit actual prefill sequence widths, never wide batches of decode."""
-    if len(shape) != 3 or hc_count != _HC or hidden_size != _HIDDEN:
+    """Admit actual prefill sequence widths for any aligned HC geometry."""
+    if len(shape) != 3:
+        return None
+    hc = int(hc_count)
+    hidden = int(hidden_size)
+    if hc < 2 or hidden <= 0 or hidden % 4 != 0:
         return None
     batch, sequence, width = shape
-    if batch not in (1, 2) or sequence < 32 or width != _WIDTH:
+    if batch not in (1, 2) or sequence < 32 or width != hc * hidden:
         return None
     rows = batch * sequence
     return rows if rows <= _MAX_ROWS else None
@@ -168,11 +216,12 @@ def _normalize(x, weight, eps, *, hc=_HC, hidden=_HIDDEN):
     import mlx.core as mx
 
     groups = x.size // hidden
+    tg = _norm_tg_threads(hidden)
     return _kernels()[0](
         inputs=[x, weight, eps],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden)],
-        grid=(groups * (hidden // 4), 1, 1),
-        threadgroup=(hidden // 4, 1, 1),
+        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("TG_THREADS", tg)],
+        grid=(groups * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[x.shape],
         output_dtypes=[mx.bfloat16],
     )[0]
@@ -203,22 +252,29 @@ def hc_prefill_read(owner, hyper_input):
     import mlx.core as mx
     import mlx.nn as nn
 
+    hc = int(owner.hc_count)
+    hidden = int(owner.hidden_size)
+    width = hc * hidden
     if (
         hyper_input.dtype != mx.bfloat16
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
         or owner.hc_norm.weight.dtype != mx.bfloat16
-        or owner.hc_norm.weight.shape != (_WIDTH,)
-        or owner.hc_norm.group_size != _HIDDEN
+        or owner.hc_norm.weight.shape != (width,)
+        or owner.hc_norm.group_size != hidden
     ):
         return None
+    down_shape = tuple(owner.input_mix_weight_down.weight.shape)
+    if len(down_shape) != 2 or down_shape[0] <= 0 or down_shape[1] != width:
+        return None
+    lowrank = int(down_shape[0])
     projections = [
-        (owner.input_mix_weight_down, (320, _WIDTH)),
-        (owner.input_mix_weight_up, (_WIDTH, 320)),
+        (owner.input_mix_weight_down, (lowrank, width)),
+        (owner.input_mix_weight_up, (width, lowrank)),
     ]
     combine = "block_inject_weight" in owner
     if combine:
-        projections.append((owner.block_inject_weight, (_HC, _WIDTH)))
+        projections.append((owner.block_inject_weight, (hc, width)))
     if any(
         hasattr(proj, "scales")
         or proj.weight.dtype != mx.bfloat16
@@ -227,10 +283,12 @@ def hc_prefill_read(owner, hyper_input):
         for proj, shape in projections
     ):
         return None
-    normed = _normalize(hyper_input, owner.hc_norm.weight, owner.hc_norm.eps)
+    normed = _normalize(
+        hyper_input, owner.hc_norm.weight, owner.hc_norm.eps, hc=hc, hidden=hidden
+    )
     mix = nn.silu(owner.input_mix_weight_down(normed) / owner.hc_count)
     up = owner.input_mix_weight_up(mix)
-    mixed_input = _mix(up, normed)
+    mixed_input = _mix(up, normed, hc=hc, hidden=hidden)
     if not combine:
         return mixed_input
     inject = 2.0 * mx.sigmoid(owner.block_inject_weight(normed) / owner.hc_count)

@@ -32,7 +32,7 @@ using namespace metal;
 # One simdgroup per (expert, inter-row): dots gate row j and up row N+j over
 # K, groups strided lane -> lane+32. BITS=4 hardcoded; GS is a template.
 _SRC_A = """
-    constexpr int K = 2560;
+    constexpr int K = K_C;
     constexpr int GS = GS_GU;                 // quant group size (32/64 forges)
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // uint32 words per group (8 nibbles/word)
@@ -146,7 +146,7 @@ _SRC_B = """
 # simdgroups vs N=640 gathers).
 
 _SRC_A_M = """
-    constexpr int K = 2560;
+    constexpr int K = K_C;
     constexpr int GS = GS_GU;                 // quant group size (32/64 forges)
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // uint32 words per group (8 nibbles/word)
@@ -286,20 +286,44 @@ def _kernel_b():
     )
 
 
+def moe_glu_supported(
+    hidden: int,
+    n_inter: int,
+    *,
+    gu_group_size: int,
+    dn_group_size: int,
+    bits: int = 4,
+) -> bool:
+    """Hardware capability gate for 4-bit affine fused MoE GLU decode/verify."""
+
+    h = int(hidden)
+    ni = int(n_inter)
+    g_gu = int(gu_group_size)
+    g_dn = int(dn_group_size)
+    if int(bits) != 4 or h <= 0 or ni <= 0:
+        return False
+    if g_gu <= 0 or g_gu % 8 != 0 or g_dn <= 0 or g_dn % 8 != 0:
+        return False
+    return h % g_gu == 0 and ni % g_dn == 0
+
+
 def moe_glu_decode(
     x, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, experts, route_w,
     *, gu_group_size=32, dn_group_size=32,
 ):
-    """x [2560] bf16; gu pack [E, 2*Ni, ...]; down pack [E, 2560, ...];
-    experts uint32 [topk]; route_w float32 [topk]. Returns y [2560].
-    Group sizes travel with the pack (32/64 forges); bits stay 4."""
-    n_inter = gu_w.shape[1] // 2
-    topk = experts.shape[0]
-    dmodel = dn_w.shape[1]
-    if 2560 % gu_group_size or n_inter % dn_group_size:
+    """x [K] bf16/fp16; gu pack [E, 2*Ni, ...]; down pack [E, D, ...];
+    experts uint32 [topk]; route_w float32 [topk]. Returns y [D].
+    Group sizes travel with the pack; bits stay 4."""
+    k_dim = int(x.shape[-1])
+    n_inter = int(gu_w.shape[1]) // 2
+    topk = int(experts.shape[0])
+    dmodel = int(dn_w.shape[1])
+    if not moe_glu_supported(
+        k_dim, n_inter, gu_group_size=gu_group_size, dn_group_size=dn_group_size
+    ):
         raise ValueError(
-            f"group sizes must divide the dot lengths (gu {gu_group_size}, "
-            f"dn {dn_group_size} over n_inter {n_inter})"
+            f"group sizes must divide the dot lengths (gu {gu_group_size} over "
+            f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
     ka = _kernel_a()
     rows = topk * n_inter
@@ -308,6 +332,7 @@ def moe_glu_decode(
         inputs=[x, gu_w, gu_s, gu_b, experts],
         template=[
             ("T", x.dtype),
+            ("K_C", k_dim),
             ("n_inter_c", n_inter),
             ("topk_c", topk),
             ("GS_GU", int(gu_group_size)),
@@ -342,19 +367,22 @@ def moe_glu_verify(
 ):
     """M-batched fused MoE GLU for the verify widths.
 
-    x2 [M, 2560] bf16 (M = 2..4); experts uint32 [M*topk] (token-major);
-    route_w float32 [M*topk]. Returns y [M, 2560]. Each token's rows are
+    x2 [M, K] bf16/fp16 (M = 2..4); experts uint32 [M*topk] (token-major);
+    route_w float32 [M*topk]. Returns y [M, D]. Each token's rows are
     computed with the exact per-row math of moe_glu_decode, so a token's
     output is bit-identical to running the M=1 kernel on its row alone.
     """
     m_rows = int(x2.shape[0])
-    n_inter = gu_w.shape[1] // 2
-    topk = experts.shape[0] // m_rows
-    dmodel = dn_w.shape[1]
-    if 2560 % gu_group_size or n_inter % dn_group_size:
+    k_dim = int(x2.shape[-1])
+    n_inter = int(gu_w.shape[1]) // 2
+    topk = int(experts.shape[0]) // m_rows
+    dmodel = int(dn_w.shape[1])
+    if not moe_glu_supported(
+        k_dim, n_inter, gu_group_size=gu_group_size, dn_group_size=dn_group_size
+    ):
         raise ValueError(
-            f"group sizes must divide the dot lengths (gu {gu_group_size}, "
-            f"dn {dn_group_size} over n_inter {n_inter})"
+            f"group sizes must divide the dot lengths (gu {gu_group_size} over "
+            f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
     ka = _kernel_a_m()
     rows = m_rows * topk * n_inter
@@ -363,6 +391,7 @@ def moe_glu_verify(
         inputs=[x2, gu_w, gu_s, gu_b, experts],
         template=[
             ("T", x2.dtype),
+            ("K_C", k_dim),
             ("n_inter_c", n_inter),
             ("topk_c", topk),
             ("m_rows_c", m_rows),

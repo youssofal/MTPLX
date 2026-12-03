@@ -1065,6 +1065,10 @@ def load(
         qwen_row_owned_router_report=router_report,
     )
     if str((config or {}).get("model_type") or "").lower() in {
+        "qwen4",
+        "qwen4_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
         "qwen4_exp",
         "qwen4_exp_text",
     }:
@@ -1214,6 +1218,10 @@ def _prism_hadamard_qwen35_model_classes() -> tuple[type, type]:
 # geometry-gated special case below because its match is not model_type-keyed.
 _INTREE_MODEL_CLASS_LOADERS: dict[str, Callable[[], tuple[type, type]]] = {
     "deepseek_v4": _deepseek_v4_model_classes,
+    "qwen4": _qwen4_exp_model_classes,
+    "qwen4_text": _qwen4_exp_model_classes,
+    "qwen4_moe": _qwen4_exp_model_classes,
+    "qwen4_moe_text": _qwen4_exp_model_classes,
     "qwen4_exp": _qwen4_exp_model_classes,
     # Text-config spelling of the same family: inspection prefers the nested
     # text_config.model_type for multimodal checkpoints, and text-only
@@ -1480,11 +1488,13 @@ def restore_qwen3_pretokenizer(
     """
 
     try:
+        from .tokenizers.qwen4_encoder import resolve_tokenizer_json_path
+
         backend = _fast_tokenizer_backend(tokenizer)
         if backend is None:
             return None
-        tokenizer_json = Path(model_path) / "tokenizer.json"
-        if not tokenizer_json.exists():
+        tokenizer_json = resolve_tokenizer_json_path(model_path)
+        if tokenizer_json is None:
             return None
         file_pre = json.loads(tokenizer_json.read_text(encoding="utf-8")).get("pre_tokenizer")
         file_pattern = _pretokenizer_split_pattern(file_pre)
@@ -1536,6 +1546,10 @@ def restore_qwen3_pretokenizer(
 
 def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     from mlx_lm.utils import load_tokenizer
+    from .tokenizers.qwen4_encoder import (
+        assert_ignore_merges_preserved,
+        resolve_tokenizer_json_path,
+    )
 
     try:
         tokenizer = load_tokenizer(model_path)
@@ -1547,11 +1561,17 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     else:
         _repair_included_chat_template(tokenizer, model_path)
         restore_qwen3_pretokenizer(tokenizer, model_path, config)
+        assert_ignore_merges_preserved(tokenizer, model_path, config)
         return tokenizer
 
     from mlx_lm.tokenizer_utils import TokenizerWrapper
     from transformers import PreTrainedTokenizerFast
 
+    tokenizer_json_path = resolve_tokenizer_json_path(model_path)
+    if tokenizer_json_path is None:
+        raise FileNotFoundError(
+            f"No tokenizer.json or tokenizer-compat/tokenizer.json found under {model_path}"
+        )
     tcfg_path = model_path / "tokenizer_config.json"
     tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.exists() else {}
     passthrough = {
@@ -1560,7 +1580,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
         if key in tcfg
     }
     hf_tokenizer = PreTrainedTokenizerFast(
-        tokenizer_file=str(model_path / "tokenizer.json"),
+        tokenizer_file=str(tokenizer_json_path),
         **passthrough,
     )
     chat_template = tcfg.get("chat_template")
@@ -1589,6 +1609,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
         chat_template=None,
     )
     restore_qwen3_pretokenizer(wrapped, model_path, config)
+    assert_ignore_merges_preserved(wrapped, model_path, config)
     return wrapped
 
 

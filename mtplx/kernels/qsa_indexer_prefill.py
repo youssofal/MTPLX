@@ -49,11 +49,12 @@ QSAPrefillMode = Literal["blocks", "dense_mask", "row_tokens"]
 QSAPrefillScoreProducer = Literal["mpp", "mlx"]
 
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
-_MAX_TOPK = 512
+_MAX_TOPK = 1024
 _MAX_WIDTH = 1024
 _MIN_SELECTOR_WIDTH = 256
 _RADIX_BINS = 2048
 _FINAL_CANDIDATES = 2048
+_FINAL_CANDIDATES_WIDE = 1024
 _INSERTION_CANDIDATES = 64
 
 # This bounds score-stage planes, not every live allocation in an enclosing
@@ -197,21 +198,27 @@ def _mpp_score_geometry_supported(
     q_shape: tuple[int, ...],
     pooled_shape: tuple[int, ...],
 ) -> bool:
-    """Pure static geometry gate for the production score tile.
+    """Pure static hardware-capability gate for the MPP score tile.
 
-    The MPP tile treats four QSA heads for four query rows as its sixteen M
-    rows.  MLX 0.32 does not expose an array ``strides`` or contiguity property
-    to Python.  Custom Metal kernels do receive each input's real C++ strides,
-    however, and this kernel gathers source fragments through those injected
-    strides.  Layout is therefore a runtime kernel concern rather than a host
-    eligibility guess.
+    Each 16x32x16 MPP tile processes 4 QSA heads for 4 query rows; arbitrary
+    multiples of 4 heads loop over ``heads // 4`` head groups while reusing the
+    shared ``[32, head_dim]`` pooled-key threadgroup tile.  ``head_dim`` must
+    align to the 16-wide K fragment and fit inside Apple Silicon's 32 KiB
+    threadgroup memory budget (``32 * head_dim * 2 <= 32768``, i.e. up to
+    ``head_dim == 512``, covering 64, 128, 256, and 512).
     """
 
     if len(q_shape) != 4 or len(pooled_shape) != 3:
         return False
-    if q_shape[0] != 1 or q_shape[1] <= 0 or q_shape[2:] != (4, 128):
+    if q_shape[0] != 1 or q_shape[1] <= 0:
         return False
-    return pooled_shape[0] == 1 and pooled_shape[1] > 0 and pooled_shape[2] == 128
+    heads = int(q_shape[2])
+    head_dim = int(q_shape[3])
+    if heads <= 0 or heads % 4 != 0:
+        return False
+    if head_dim <= 0 or head_dim % 16 != 0 or (32 * head_dim * 2) > 32768:
+        return False
+    return pooled_shape[0] == 1 and pooled_shape[1] > 0 and pooled_shape[2] == head_dim
 
 
 def qsa_indexer_prefill_scores_mpp_supported(
@@ -286,15 +293,11 @@ _MPP_SCORE_HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
-constant constexpr uint QSA_SCORE_HEADS = 4;
-constant constexpr uint QSA_SCORE_HEAD_DIM = 128;
 constant constexpr uint QSA_SCORE_QUERY_TILE = 16;
 constant constexpr uint QSA_SCORE_KEY_TILE = 32;
 constant constexpr uint QSA_SCORE_QUERIES_PER_SIMDGROUP = 4;
 constant constexpr uint QSA_SCORE_SIMDGROUPS = 4;
 constant constexpr uint QSA_SCORE_THREADS = 128;
-constant constexpr uint QSA_SCORE_K_FRAGMENTS = 8;
-constant constexpr float QSA_SCORE_SQRT_HEAD_DIM = 11.313708498984761f;
 
 // Metal 4's 16x32x16 cooperative fragment maps each lane to two rows eight
 // apart and four adjacent columns. This is the same proven map used by MLX's
@@ -311,6 +314,12 @@ inline short2 qsa_score_nax_coord(ushort lane) {
 
 
 _MPP_SCORE_SOURCE = r"""
+    constexpr uint QSA_SCORE_HEADS = uint(HEADS);
+    constexpr uint QSA_SCORE_HEAD_DIM = uint(HEAD_DIM);
+    constexpr uint QSA_SCORE_HEAD_GROUPS = QSA_SCORE_HEADS / 4u;
+    constexpr uint QSA_SCORE_K_FRAGMENTS = QSA_SCORE_HEAD_DIM / 16u;
+    const float QSA_SCORE_SQRT_HEAD_DIM = metal::sqrt(float(QSA_SCORE_HEAD_DIM));
+
     const uint tid = thread_position_in_threadgroup.x;
     const uint simdgroup = tid >> 5;
     const ushort lane = ushort(tid & 31u);
@@ -326,9 +335,9 @@ _MPP_SCORE_SOURCE = r"""
         simdgroup * QSA_SCORE_QUERIES_PER_SIMDGROUP;
     const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
 
-    // Four simdgroups share one [32,128] pooled-key tile (8 KiB for fp16 or
-    // bf16). Each key is therefore fetched once per sixteen output query rows,
-    // rather than once per head or per query row.
+    // Four simdgroups share one [32, HEAD_DIM] pooled-key tile (8 KiB at D=128,
+    // 16 KiB at D=256 for fp16/bf16). Each key is fetched once per sixteen
+    // output query rows and reused across every 4-head group.
     threadgroup InT pooled_tile[QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
     constexpr uint VECTORS_PER_KEY = QSA_SCORE_HEAD_DIM / 4u;
     constexpr uint TILE_VECTORS = QSA_SCORE_KEY_TILE * VECTORS_PER_KEY;
@@ -375,87 +384,107 @@ _MPP_SCORE_SOURCE = r"""
     constexpr short ELEMENT_COLUMNS = 4;
     constexpr short ELEMENT_ROW_JUMP = 8;
     const short2 coordinate = qsa_score_nax_coord(lane);
-    for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
-        accumulator[item] = 0.0f;
-    }
 
-    // A's sixteen rows are head-major [h0:q0..q3, h1:q0..q3, ...].
-    // This layout makes lane^16 pair the h0/h2 carrier with h1/h3 for the
-    // same query and output columns after the TensorOp completes.
-    for (uint k_frag = 0u;
-         k_frag < QSA_SCORE_K_FRAGMENTS;
-         ++k_frag) {
-        for (short row_part = 0; row_part < 2; ++row_part) {
-            const uint matrix_row =
-                uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
-            const uint head = matrix_row / QSA_SCORE_QUERIES_PER_SIMDGROUP;
-            const uint query_local =
-                matrix_row - head * QSA_SCORE_QUERIES_PER_SIMDGROUP;
-            const uint query = query0 + query_local;
-            vec<InT, 4> values = vec<InT, 4>(InT(0));
-            if (query < rows) {
-                const int64_t source =
-                    int64_t(query) * q_strides[1] +
-                    int64_t(head) * q_strides[2] +
-                    int64_t(k_frag * 16u + uint(coordinate.x)) *
-                        q_strides[3];
-                for (uint elem = 0u; elem < 4u; ++elem) {
-                    values[elem] = q[
-                        source + int64_t(elem) * q_strides[3]];
-                }
-            }
-            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                left[row_part * ELEMENT_COLUMNS + elem] = values[elem];
-            }
-        }
-
-        for (short key_half = 0; key_half < 2; ++key_half) {
-            for (short row_part = 0; row_part < 2; ++row_part) {
-                const uint key_local = uint(
-                    key_half * 16 + coordinate.y +
-                    row_part * ELEMENT_ROW_JUMP);
-                const uint source =
-                    key_local * QSA_SCORE_HEAD_DIM +
-                    k_frag * 16u + uint(coordinate.x);
-                const threadgroup vec<InT, 4>* source4 =
-                    reinterpret_cast<const threadgroup vec<InT, 4>*>(
-                        pooled_tile + source);
-                const vec<InT, 4> values = source4[0];
-                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                    right[
-                        key_half * ELEMENTS_PER_FRAGMENT +
-                        row_part * ELEMENT_COLUMNS + elem] = values[elem];
-                }
-            }
-        }
-        matmul.run(left, right, accumulator);
-    }
-
-    // For a lane with bit 4 clear, row_part 0 carries h0 and row_part 1
-    // carries h2. lane^16 carries h1 and h3 for exactly the same query and
-    // four output columns. Apply ReLU before the strictly h0,h1,h2,h3-ordered
-    // float32 sum, matching the eager expression's reduction contract.
+    float group_acc[2][ELEMENT_COLUMNS];
     for (short key_half = 0; key_half < 2; ++key_half) {
         for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-            const float head0_or_1 = metal::max(
-                accumulator[key_half * ELEMENTS_PER_FRAGMENT + elem], 0.0f);
-            const float head2_or_3 = metal::max(
-                accumulator[
-                    key_half * ELEMENTS_PER_FRAGMENT +
-                    ELEMENT_COLUMNS + elem],
-                0.0f);
-            const float paired_head1_or_0 =
-                simd_shuffle_xor(head0_or_1, ushort(16));
-            const float paired_head3_or_2 =
-                simd_shuffle_xor(head2_or_3, ushort(16));
-            if ((lane & 16u) == 0u) {
+            group_acc[key_half][elem] = 0.0f;
+        }
+    }
+
+    // A's sixteen rows are head-major [h0:q0..q3, h1:q0..q3, ...] within each
+    // 4-head group.  This layout makes lane^16 pair the h0/h2 carrier with
+    // h1/h3 for the same query and output columns after the TensorOp completes.
+    for (uint head_group = 0u; head_group < QSA_SCORE_HEAD_GROUPS; ++head_group) {
+        for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+            accumulator[item] = 0.0f;
+        }
+        for (uint k_frag = 0u;
+             k_frag < QSA_SCORE_K_FRAGMENTS;
+             ++k_frag) {
+            for (short row_part = 0; row_part < 2; ++row_part) {
+                const uint matrix_row =
+                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
+                const uint head_local =
+                    matrix_row / QSA_SCORE_QUERIES_PER_SIMDGROUP;
+                const uint head = head_group * 4u + head_local;
+                const uint query_local =
+                    matrix_row - head_local * QSA_SCORE_QUERIES_PER_SIMDGROUP;
+                const uint query = query0 + query_local;
+                vec<InT, 4> values = vec<InT, 4>(InT(0));
+                if (query < rows) {
+                    const int64_t source =
+                        int64_t(query) * q_strides[1] +
+                        int64_t(head) * q_strides[2] +
+                        int64_t(k_frag * 16u + uint(coordinate.x)) *
+                            q_strides[3];
+                    for (uint elem = 0u; elem < 4u; ++elem) {
+                        values[elem] = q[
+                            source + int64_t(elem) * q_strides[3]];
+                    }
+                }
+                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                    left[row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                }
+            }
+
+            for (short key_half = 0; key_half < 2; ++key_half) {
+                for (short row_part = 0; row_part < 2; ++row_part) {
+                    const uint key_local = uint(
+                        key_half * 16 + coordinate.y +
+                        row_part * ELEMENT_ROW_JUMP);
+                    const uint source =
+                        key_local * QSA_SCORE_HEAD_DIM +
+                        k_frag * 16u + uint(coordinate.x);
+                    const threadgroup vec<InT, 4>* source4 =
+                        reinterpret_cast<const threadgroup vec<InT, 4>*>(
+                            pooled_tile + source);
+                    const vec<InT, 4> values = source4[0];
+                    for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                        right[
+                            key_half * ELEMENTS_PER_FRAGMENT +
+                            row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                    }
+                }
+            }
+            matmul.run(left, right, accumulator);
+        }
+
+        // For a lane with bit 4 clear, row_part 0 carries h0 and row_part 1
+        // carries h2. lane^16 carries h1 and h3 for exactly the same query and
+        // four output columns. Apply ReLU before the strictly h0,h1,h2,h3-ordered
+        // float32 sum, matching the eager expression's reduction contract.
+        for (short key_half = 0; key_half < 2; ++key_half) {
+            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                const float head0_or_1 = metal::max(
+                    accumulator[key_half * ELEMENTS_PER_FRAGMENT + elem], 0.0f);
+                const float head2_or_3 = metal::max(
+                    accumulator[
+                        key_half * ELEMENTS_PER_FRAGMENT +
+                        ELEMENT_COLUMNS + elem],
+                    0.0f);
+                const float paired_head1_or_0 =
+                    simd_shuffle_xor(head0_or_1, ushort(16));
+                const float paired_head3_or_2 =
+                    simd_shuffle_xor(head2_or_3, ushort(16));
+                if ((lane & 16u) == 0u) {
+                    const float group_sum =
+                        ((head0_or_1 + paired_head1_or_0) + head2_or_3) +
+                        paired_head3_or_2;
+                    group_acc[key_half][elem] += group_sum;
+                }
+            }
+        }
+    }
+
+    if ((lane & 16u) == 0u) {
+        for (short key_half = 0; key_half < 2; ++key_half) {
+            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
                 const uint query = query0 + uint(coordinate.y);
                 const uint block =
                     block0 + uint(key_half * 16 + coordinate.x + elem);
                 if (query < rows && block < blocks) {
-                    const float head_sum =
-                        ((head0_or_1 + paired_head1_or_0) + head2_or_3) +
-                        paired_head3_or_2;
+                    const float head_sum = group_acc[key_half][elem];
                     scores[size_t(query) * blocks + block] =
                         head_sum / QSA_SCORE_SQRT_HEAD_DIM;
                 }
@@ -468,7 +497,7 @@ _MPP_SCORE_SOURCE = r"""
 @lru_cache(maxsize=1)
 def _prefill_mpp_score_kernel():
     return mx.fast.metal_kernel(
-        name="mtplx_qsa_prefill_mpp_scores_h4d128",
+        name="mtplx_qsa_prefill_mpp_scores_general",
         input_names=["q", "pooled"],
         output_names=["scores"],
         header=_MPP_SCORE_HEADER,
@@ -483,7 +512,7 @@ def qsa_indexer_prefill_scores_mpp(
     q_chunk: mx.array,
     pooled: mx.array,
 ) -> mx.array:
-    """Emit fused production scores for the exact supported signature.
+    """Emit fused MPP scores for any hardware-supported QSA indexer geometry.
 
     Unsupported signatures are a caller routing decision.  Once this helper
     is selected, construction and dispatch errors propagate; silently taking
@@ -494,12 +523,18 @@ def qsa_indexer_prefill_scores_mpp(
         raise ValueError("QSA MPP prefill scores called for an unsupported signature")
     kernel = _prefill_mpp_score_kernel()
     rows = int(q_chunk.shape[1])
+    heads = int(q_chunk.shape[2])
+    head_dim = int(q_chunk.shape[3])
     blocks = int(pooled.shape[1])
     query_tiles = (rows + 15) // 16
     key_tiles = (blocks + 31) // 32
     (scores,) = kernel(
         inputs=[q_chunk, pooled],
-        template=[("InT", q_chunk.dtype)],
+        template=[
+            ("InT", q_chunk.dtype),
+            ("HEADS", heads),
+            ("HEAD_DIM", head_dim),
+        ],
         grid=(query_tiles * key_tiles * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, blocks)],
@@ -600,6 +635,9 @@ def _prefill_topk_kernel(
     static_blocks: int = 0,
 ):
     output_names, epilogue = _epilogue(mode)
+    # Keep total TG bytes <= 32 KiB: 9*width + 4*RADIX_BINS + 8*final_candidates.
+    # For width=512: 4.5 + 8 + 16 = 28.5 KiB; for width=1024: 9 + 8 + 8 = 25 KiB.
+    final_candidates = _FINAL_CANDIDATES_WIDE if width > 512 else _FINAL_CANDIDATES
     header = (
         _SELECT_HEADER
         + f"""
@@ -608,7 +646,7 @@ constant constexpr uint TOP_K = {topk};
 constant constexpr uint RATIO = {ratio};
 constant constexpr uint WIDTH = {width};
 constant constexpr uint RADIX_BINS = {_RADIX_BINS};
-constant constexpr uint FINAL_CANDIDATES = {_FINAL_CANDIDATES};
+constant constexpr uint FINAL_CANDIDATES = {final_candidates};
 constant constexpr uint INSERTION_CANDIDATES = {_INSERTION_CANDIDATES};
 constant constexpr uint RADIX_PASSES = 6;
 constant constexpr uint OUTPUT_TOKENS = {output_tokens};
