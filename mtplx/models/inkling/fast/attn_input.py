@@ -885,6 +885,58 @@ def _project_kernel():
     )
 
 
+def _rewrite_once(text, pairs):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise AssertionError(f"expected one {old!r} in the kernel text")
+        text = text.replace(old, new)
+    return text
+
+
+#: The launch for several streams' panels side by side (``fast.shared``): the same text with two changes that
+#: move no value of a row. A row's position is its own (``pos`` holds one per row: its stream's committed tokens
+#: plus its place in that stream's panel), and a key or value convolution takes its three earlier inputs from its
+#: own stream's panel rows or, before them, its own stream's committed tail (``seg`` holds a row's stream in the
+#: high half and its place in that stream's panel in the low half; the tails come stacked, one stream after
+#: another). With one stream this is the text above, statement for statement.
+_PROJECT_STREAMS = _rewrite_once(_PROJECT, [
+    ("const float p = static_cast<float>(int(pos[0]) + int(r) + 1);",
+     "const float p = static_cast<float>(int(pos[r]) + 1);"),
+    ("""                float hh[4];
+                for (uint t = 0; t < 4; ++t) {
+                    const uint i = r + t;
+                    if (i < 3) hh[t] = HAS_TAIL ? tail[i * KN + ch] : 0.0f;
+                    else hh[t] = outs[(i - 3) * OK + c];
+                }""",
+     """                float hh[4];
+                const uint seg_word = seg[r];
+                const uint seg_row = seg_word & 0xFFFFu;
+                const uint seg_first = r - seg_row;
+                const device float* seg_tail = tail + size_t(seg_word >> 16) * 3 * KN;
+                for (uint t = 0; t < 4; ++t) {
+                    const uint i = seg_row + t;
+                    if (i < 3) hh[t] = HAS_TAIL ? seg_tail[i * KN + ch] : 0.0f;
+                    else hh[t] = outs[(seg_first + i - 3) * OK + c];
+                }"""),
+])
+
+
+@lru_cache(maxsize=1)
+def _project_streams_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_project_streams",
+        # 22 inputs and 8 outputs of the 31 buffers a launch may bind.
+        input_names=[
+            "xin", "parts", "g0", "g1", "g2",
+            "wq", "wr", "wsink", "wg", "wk", "wv", "wkt", "wvt", "sb",
+            "q_scale", "r_scale", "k_conv", "v_conv", "k_tail", "v_tail", "pos", "seg",
+        ],
+        output_names=["q", "rel", "sink", "gate", "k_rows", "v_rows", "k_conv_in", "v_conv_in"],
+        header=_HEADER,
+        source=_PROJECT_STREAMS,
+    )
+
+
 class Projected(NamedTuple):
     q: mx.array
     rel: mx.array
@@ -897,7 +949,8 @@ class Projected(NamedTuple):
 
 
 def project(layer, sources, k_tail, v_tail, pos, *, raw=None, form="float", threads=None, gate_rows=None,
-            stage=None, rch=None, affsum=None, stage2=None, norm_first=None, spread=None, dtype=mx.bfloat16):
+            stage=None, rch=None, affsum=None, stage2=None, norm_first=None, spread=None, dtype=mx.bfloat16,
+            segments=None):
     """Every projection of one visit and its epilogues, for a panel, in one launch.
 
     ``dtype``: the stream's 16-bit type (bf16, or float16 on the FP16 packs): the layer's 16-bit
@@ -909,6 +962,9 @@ def project(layer, sources, k_tail, v_tail, pos, *, raw=None, form="float", thre
     runs here, as MLX writes it).
     ``k_tail``/``v_tail``: ``(1, 3, KN)`` float32 committed convolution inputs or ``None``.
     ``pos``: uint32 array, committed tokens. ``form``: short_conv's proven static form.
+    ``segments`` (several streams' panels side by side, ``fast.shared``): ``pos`` then holds each row's
+    position, ``k_tail``/``v_tail`` every stream's tail stacked ``(S, 3, KN)``, and ``segments`` is the
+    ``(W,)`` uint32 row map (stream << 16 | place in its panel); each row's bits are its stream's alone.
     """
     cfg = layer.cfg
     threads = threads or _THREADS
@@ -1007,13 +1063,15 @@ def project(layer, sources, k_tail, v_tail, pos, *, raw=None, form="float", thre
     # Chunks hold whole 256-column blocks when an affine matrix reads them.
     unit = 256 if affine else 128
     kc = max(unit, min(width, ((31 * 1024 - out_bytes) // (chunk * 2)) // unit * unit))
-    outputs = _project_kernel()(
+    kernel = _project_kernel() if segments is None else _project_streams_kernel()
+    outputs = kernel(
         inputs=[
             xin, parts, *gain_list,
             mq.data, mr.data, layer.sink, mg.data, mk.data, mv.data, wkt, wvt,
             sb if sb is not None else stand_16,
             layer.q_scale, layer.r_scale, k_conv, v_conv,
             k_tail if has_tail else stand_in, v_tail if has_tail else stand_in, pos,
+            *(() if segments is None else (segments,)),
         ],
         template=[
             ("T16", dtype), ("W", rows), ("NS", ns), ("RAW", raw is not None), ("PARTS_IN", parts_in),
@@ -1059,7 +1117,7 @@ def _static_form(width, size, dtype=mx.bfloat16):
 
 
 def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, message_queries=None, *,
-                    rows=None):
+                    rows=None, segments=None):
     """Stage A of one visit for a panel of ``W`` rows (``lanes/SIGNATURES.md`` section 3A).
 
     ``x`` ``(1, W, D)`` in the stream's 16-bit type (bf16, float16 on the FP16 packs); ``closed``
@@ -1097,7 +1155,7 @@ def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, messag
     if layer.sliding and not loop:
         (normed,) = read(x2, closed2, layer.attn_query, layer.eps, mode=0, gains=[layer.qkv_norm[0]],
                          f32_stand_in=layer.mlp_query)
-        return project(layer, normed, k_tail, v_tail, pos, form=form, dtype=dtype)
+        return project(layer, normed, k_tail, v_tail, pos, form=form, dtype=dtype, segments=segments)
     exact = None
     if not layer.sliding:
         # RC6's three-query read: keys here, products on MLX's own kernels (see read.depth_read).
@@ -1105,7 +1163,7 @@ def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, messag
         exact = depth_read(layer.attn_query, keys).reshape(count, 3, width)
         if not loop:
             return project(layer, None, k_tail, v_tail, pos, raw=(exact, None, list(layer.qkv_norm)),
-                           form=form, dtype=dtype)
+                           form=form, dtype=dtype, segments=segments)
     if rows is None:
         rows = message_rows(messages, message_queries)
     controllers = layer.controllers[:3]
@@ -1126,7 +1184,8 @@ def attention_input(layer, x, closed, k_tail, v_tail, pos, messages=None, messag
                          downs=[c.down for c in controllers], msg_base=0, controllers=3)
     h, parts = mix(state, xs, ms, [c.forget for c in controllers], [c.gain for c in controllers],
                    parts=True)
-    return project(layer, None, k_tail, v_tail, pos, raw=(h, parts, gains), form=form, dtype=dtype)
+    return project(layer, None, k_tail, v_tail, pos, raw=(h, parts, gains), form=form, dtype=dtype,
+                   segments=segments)
 
 
 def stage_attention_input(layer, x, closed, message, state, visit, panel):

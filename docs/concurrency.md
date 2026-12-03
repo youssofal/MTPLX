@@ -14,7 +14,7 @@ random-number state, stop state, and logical KV ownership.
 
 | Value | Behavior |
 |---|---|
-| `serial` | Run one request at a time on the backend's normal generation route; this is the default |
+| `serial` | The default. Run each request on the backend's normal generation route; one at a time, except on a backend with a stream route (Inkling 2 Mini), where requests that arrive together share rounds and a lone request runs exactly the solo route |
 | `cooperative` | Interleave independently owned request work where the backend supports it |
 | `ar_batch` | Batch target-only autoregressive decode on a compatible backend |
 | `mtp_batch` | Batch native-MTP decode using a model-specific installed MTP lane |
@@ -90,6 +90,7 @@ contract, batch geometry, numerical choices, limitations, and benchmark
 receipts for each installed lane:
 
 - [Qwen3.6 35B A3B fixed B8/K1 MTP lane](concurrency/qwen35b-mtp-batch.md)
+- [Inkling 2 Mini: many requests at once, on by default](concurrency/inkling2-streams.md)
 
 This list describes available implementations. It does not redefine the
 generic concurrency modes or imply that future MTP lanes must use the same

@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import nullcontext
+from contextvars import ContextVar
 import hashlib
 import os
 import secrets
@@ -41,6 +42,7 @@ from .fast.state import MAX_PANEL
 from .fast.routes import count
 from .fast import round as fast_round
 from .fast import round_program
+from .fast import shared_round
 from .protocol import completion_text
 from .runtime import observe_dflash2_prefill
 from .sampling import NativeDrawsAhead, draw_native, is_native_sampler
@@ -105,6 +107,159 @@ def checked_device_draw(row_logits, *, position, seed, temperature, controls=Non
         return None, False
 
 
+class Boundary:
+    """What the body yields between two rounds (a driver may run other streams' rounds before it resumes):
+    live references to the stream's generated tokens and its cache, for the driver to read, never write."""
+
+    __slots__ = ("tokens", "cache", "prompt_tokens")
+
+    def __init__(self, tokens, cache, prompt_tokens):
+        self.tokens, self.cache, self.prompt_tokens = tokens, cache, prompt_tokens
+
+
+class RoundRequest:
+    """A round the body asks its driver to serve: ``round_program.serve`` with these arguments. Alone
+    (``run_alone``) the driver serves it at once, exactly as the body used to call it; a driver of several
+    streams (``streams.run_round``) may serve the requests of every stream at the boundary in one shared
+    round, each stream getting the ``Round`` its solo call would have returned."""
+
+    __slots__ = ("rt", "anchor", "cache", "proposals", "position", "seed", "temperature", "draft_temperature",
+                 "commit", "stops", "remaining", "flexible", "rate", "asked",
+                 "filters", "draft_filters", "rewind_possible")
+
+    def __init__(self, rt, anchor, cache, proposals, *, position, seed, temperature, draft_temperature, commit,
+                 stops, remaining, flexible=False, rate=None, filters=None, draft_filters=None,
+                 rewind_possible=True):
+        self.rt, self.anchor, self.cache, self.proposals = rt, anchor, cache, proposals
+        self.position, self.seed = position, seed
+        self.temperature, self.draft_temperature = temperature, draft_temperature
+        self.commit, self.stops, self.remaining = commit, stops, remaining
+        # ``flexible``: the stream's tokens do not depend on its proposal count (a greedy target: every token is
+        # the target's argmax after the committed history, and every verify row is the one-row step's), so a
+        # driver of several streams may serve this round with fewer proposals, down to none (a plain step).
+        # ``rate`` is the stream's measured acceptance (its depth controller's), ``asked`` its own choice.
+        self.flexible, self.rate, self.asked = flexible, rate, proposals
+        self.filters, self.draft_filters, self.rewind_possible = filters, draft_filters, bool(rewind_possible)
+
+    def serve(self):
+        return round_program.serve(
+            self.rt, self.anchor, self.cache, self.proposals, position=self.position,
+            seed=self.seed, temperature=self.temperature,
+            draft_temperature=self.draft_temperature,
+            filters=self.filters, draft_filters=self.draft_filters,
+            **(
+                {"stops": self.stops, "remaining": self.remaining, "rewind_possible": self.rewind_possible}
+                if self.commit
+                else {}
+            ),
+        )
+
+
+class VerifyRequest:
+    """A verify the body asks its driver to serve: ``rt.verify(block, cache)`` for a copy-lane round (its proposals
+    are the prompt's own tokens, so there is no drafter and no decision to share). Alone (``run_alone``) the driver
+    serves it at once, exactly as the body used to call it; a driver of several streams may verify its block inside
+    a shared step beside the other streams' rows, the stream getting the ``(rows, features, pending)`` its own verify
+    would have returned (the body then decides and commits the round as it always does)."""
+
+    __slots__ = ("rt", "block", "cache", "proposals", "asked", "flexible", "rate", "commit")
+
+    def __init__(self, rt, block, cache):
+        self.rt, self.block, self.cache = rt, block, cache
+        self.proposals = self.asked = len(block) - 1
+        self.flexible, self.rate, self.commit = False, None, False
+
+    def serve(self):
+        return self.rt.verify(self.block, self.cache)
+
+
+class CommitRequest:
+    """A commit the body asks its driver to serve, for a round whose verify ran inside a shared step (its pending
+    carries ``panel``): ``rt.commit(cache, features, pending, kept, total)``. Alone the driver serves it at once,
+    exactly as the body used to call it; a driver of several streams may write every such stream's rows together
+    (``fast.shared_commit``: each visit's kept rows of up to 8 streams in one launch, the same bytes), then runs
+    each stream's ``finish`` in that stream's own context (its counters, its drafter's observe)."""
+
+    __slots__ = ("rt", "cache", "features", "pending", "kept", "total", "proposals", "asked", "flexible", "rate",
+                 "commit")
+
+    def __init__(self, rt, cache, features, pending, kept, total):
+        self.rt, self.cache, self.features, self.pending = rt, cache, features, pending
+        self.kept, self.total = kept, total
+        # No verify rows: the drivers' row counts (proposals + 1) add nothing for it.
+        self.proposals = self.asked = -1
+        self.flexible, self.rate, self.commit = False, None, False
+
+    def serve(self):
+        return self.rt.commit(self.cache, self.features, self.pending, self.kept, self.total)
+
+    def finish(self):
+        """What ``FastDecoder.commit`` does after the trunk's writes, once the driver wrote them."""
+        return self.rt.fast.finish_commit(self.cache, self.features, self.pending, self.kept)
+
+
+def shared_commit_enabled():
+    """Whether a round verified inside a shared step asks its driver to commit it (``CommitRequest``), so a driver
+    of several streams can write their rows together. On unless ``MTPLX_INKLING_SHARED_COMMIT=0``; alone it is the
+    same call."""
+    return os.environ.get("MTPLX_INKLING_SHARED_COMMIT", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
+#: What a body may ask its driver to serve between two boundaries.
+PROGRAM_REQUESTS = (RoundRequest, VerifyRequest, CommitRequest)
+
+
+#: Whether the stream's driver advances other live streams around this one's rounds (``streams.run_round`` sets it in
+#: each stream's own context every call). A round's wall time in company carries the other streams' turns or rows,
+#: so it prices no depth of this stream (``DepthTableCheck`` reads rounds alone only).
+_IN_COMPANY: ContextVar = ContextVar("inkling_round_in_company", default=False)
+
+
+def set_round_company(value):
+    _IN_COMPANY.set(bool(value))
+
+
+def round_in_company():
+    return _IN_COMPANY.get()
+
+
+def copy_rounds_shared():
+    """Whether a copy-lane round's verify is asked of the driver (``VerifyRequest``: it may ride a shared step in
+    company) rather than run inline. On unless ``MTPLX_INKLING_SHARED_COPY=0``; alone it is the same call."""
+    return os.environ.get("MTPLX_INKLING_SHARED_COPY", "on").strip().lower() not in ("0", "off", "false", "no")
+
+
+def flexible_kind_of(target_temperature, auto_depth, seed_explicit):
+    """Which rounds a driver of several streams may cut to fewer proposals (``RoundRequest.flexible``): a greedy
+    target's, "greedy" (its tokens are the argmax chain after its committed history whatever the count: class A),
+    and behind ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` a sampled target's whose seed the server drew, "unseeded" (the same
+    output law, other tokens: class B). None for an explicit depth (always kept) and for every other request."""
+    if not auto_depth:
+        return None
+    if not target_temperature or target_temperature <= 0:
+        return "greedy"
+    if not seed_explicit and shared_round.unseeded_flexible_enabled():
+        return "unseeded"
+    return None
+
+
+def run_alone(body):
+    """Drive one ``stream_body`` to its end, serving each round it asks for at once (one request alone).
+    A round that raises raises inside the body, where it asked for it, as when the body called it."""
+    reply, error = None, None
+    while True:
+        try:
+            message = body.throw(error) if error is not None else body.send(reply)
+        except StopIteration as done:
+            return done.value
+        reply, error = None, None
+        if isinstance(message, PROGRAM_REQUESTS):
+            try:
+                reply = message.serve()
+            except BaseException as exc:  # noqa: BLE001 - handed back to the body, which raises it
+                error = exc
+
+
 def generate(
     rt,
     prompt_ids,
@@ -133,7 +288,58 @@ def generate(
     repetition_stop=False,
     verify_strategy=None,
     thinking_guard=None,
+    seed_explicit=True,
 ):
+    """One request alone: ``stream_body``'s rounds back to back, every program round served as it asks."""
+    return run_alone(stream_body(
+        rt, prompt_ids, max_tokens=max_tokens, sampler=sampler, depth=depth, seed=seed,
+        stop_token_ids=stop_token_ids, token_callback=token_callback, prefill_callback=prefill_callback,
+        session_bank=session_bank, session_id=session_id, session_restore_mode=session_restore_mode,
+        session_template_hash=session_template_hash, session_draft_head_identity=session_draft_head_identity,
+        session_policy_fingerprint=session_policy_fingerprint, capture_final_state=capture_final_state,
+        commit_prompt_state_to_bank=commit_prompt_state_to_bank, vision_splice=vision_splice,
+        constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
+        store_prefix_snapshot=store_prefix_snapshot, draft_sampler=draft_sampler,
+        repetition_stop=repetition_stop, verify_strategy=verify_strategy,
+        thinking_guard=thinking_guard, seed_explicit=seed_explicit,
+    ))
+
+
+def stream_body(
+    rt,
+    prompt_ids,
+    *,
+    max_tokens,
+    sampler,
+    depth,
+    seed,
+    stop_token_ids,
+    token_callback,
+    prefill_callback,
+    session_bank,
+    session_id,
+    session_restore_mode,
+    session_template_hash,
+    session_draft_head_identity,
+    session_policy_fingerprint,
+    capture_final_state,
+    commit_prompt_state_to_bank,
+    vision_splice,
+    constraint,
+    abort_check,
+    first_token_logprobs_top_k,
+    store_prefix_snapshot,
+    draft_sampler=None,
+    repetition_stop=False,
+    verify_strategy=None,
+    thinking_guard=None,
+    seed_explicit=True,
+):
+    """One request's loop as a resumable body (see ``Boundary``, ``RoundRequest``, ``run_alone``).
+
+    ``seed_explicit``: the client (or the operator) chose the seed. False only when the server drew it itself:
+    then no solo run exists that anyone could compare with, and with ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` a sampled
+    round in company may take fewer proposals than its own choice (same output law, other tokens: class B)."""
     dflash2 = getattr(rt, "dflash2", None)
     if rt.drafter is None and dflash2 is None:
         raise RuntimeError("DSpark requires the Inkling draft weights")
@@ -425,6 +631,7 @@ def generate(
         depth_control.follow(prompt_ids)
         if tokens:
             depth_control.follow(tokens)
+    flexible_kind = flexible_kind_of(target_temperature, depth_control is not None, seed_explicit)
     copy_verify_rows = (
         dflash2.max_tree_width
         if use_dflash2
@@ -532,6 +739,7 @@ def generate(
     decode_start = perf_counter() - first_tok_s
     _buffer_limits.decode_enter()
     pending = bool(tokens)
+    boundary = Boundary(tokens, cache, len(prompt_ids))
     with attention_phase("decode_verify"):
         if use_dflash2:
             while (
@@ -540,6 +748,7 @@ def generate(
                 and len(tokens) < max_tokens
                 and tokens[-1] not in stop
             ):
+                yield boundary
                 if abort_check and abort_check():
                     break
                 anchor = tokens[-1]
@@ -647,6 +856,8 @@ def generate(
             and tokens[-1] not in stop
             and not (constraint and constraint.stopped)
         ):
+            # The round boundary: a driver of several streams runs the others' rounds here.
+            yield boundary
             if abort_check and abort_check():
                 break
             anchor = tokens[-1]
@@ -695,7 +906,7 @@ def generate(
             elif copied is None and use_device and round_program_on:
                 # The whole round (proposals, verify and decision) as one native program where one
                 # is live (lane L7); otherwise the same round from the pieces below, same law.
-                served = round_program.serve(
+                served = yield RoundRequest(
                     rt,
                     anchor,
                     cache,
@@ -704,18 +915,15 @@ def generate(
                     seed=round_seed,
                     temperature=target_temperature,
                     draft_temperature=draft_temperature,
+                    commit=round_commit_on,
+                    stops=stop,
+                    remaining=remaining,
+                    flexible=flexible_kind,
+                    rate=depth_control.rate() if depth_control is not None else None,
                     filters=filters,
                     draft_filters=draft_filters,
-                    **(
-                        {
-                            "stops": stop,
-                            "remaining": remaining,
-                            "rewind_possible": bool(
-                                abort_check is not None or guard is not None or repetition is not None
-                            ),
-                        }
-                        if round_commit_on
-                        else {}
+                    rewind_possible=bool(
+                        abort_check is not None or guard is not None or repetition is not None
                     ),
                 )
             if served is not None:
@@ -754,6 +962,13 @@ def generate(
             verify_sync = False
             if served is not None:
                 rows, features, tapes = served.rows, served.features, served.pending
+            elif copied is not None and copy_rounds_shared():
+                proposal_s = max(0.0, t_after_propose - round_started)
+                # A copy round's verify: the driver serves it (alone: this very call; in company: maybe inside a
+                # shared step, the same rows).
+                rows, features, tapes = yield VerifyRequest(rt, block, cache)
+                verify_forward_done = perf_counter()
+                verify_sync = engine_site.last_route().get("route") in ("native", "recording", "verifying")
             else:
                 proposal_s = max(0.0, t_after_propose - round_started)
                 rows, features, tapes = rt.verify(block, cache)
@@ -914,7 +1129,13 @@ def generate(
                 # A cut the device cannot see (a cancellation, the opt-in repetition guard): the
                 # round's writes are undone and the stock commit writes the loop's count (counted).
                 served.rewind(kept)
-            commit(cache, features, tapes, kept, len(block), done=committed_in_round)
+            by_driver = (not committed_in_round and getattr(tapes, "panel", None) is not None
+                         and shared_commit_enabled())
+            if by_driver:
+                # Verified inside a shared step: the driver commits every such stream's rows together (alone, it
+                # serves this very call).
+                yield CommitRequest(rt, cache, features, tapes, kept, len(block))
+            commit(cache, features, tapes, kept, len(block), done=committed_in_round or by_driver)
             logits = verified_rows[kept - 1][None, None]
             if capture_final_state and not pending:
                 hidden = mx.concatenate([h[:, kept - 1 : kept] for h in features], axis=-1)
@@ -926,7 +1147,10 @@ def generate(
                     depth_control.observe(len(block) - 1, kept - 1, emitted)
                     # The table's price for this round against what it took (DepthTableCheck).
                     table_check = getattr(rt, "depth_table_check", None)
-                    if table_check is not None:
+                    # A round in company (shared, or served in turn beside other streams) carries the other streams'
+                    # rows or turns in its wall time: it prices no depth of this one.
+                    if (table_check is not None and getattr(served, "route", None) != "shared"
+                            and not _IN_COMPANY.get()):
                         table_check.observe(len(block) - 1, round_s)
                 else:
                     depth_control.observe(0, 0, emitted)  # copy rounds only move the channel

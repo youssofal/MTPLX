@@ -753,6 +753,25 @@ NB_MODULE(_engine, m) {
       },
       "target"_a,
       "values"_a);
+  // Several streams' rows of one shared panel into their own histories, one launch (at most 8):
+  // plan holds one (offset, start, count, ring) tuple a history.
+  m.def(
+      "write_history_rows_many",
+      [](nb::list histories, nb::handle panel, nb::list plan) {
+        std::vector<mx::array> banks;
+        for (nb::handle h : histories) banks.push_back(*as_array(h));
+        std::vector<std::array<uint32_t, 4>> rows;
+        for (nb::handle item : plan) {
+          nb::tuple t = nb::cast<nb::tuple>(item);
+          if (t.size() != 4) throw nb::value_error("a plan row is (offset, start, count, ring)");
+          rows.push_back({nb::cast<uint32_t>(t[0]), nb::cast<uint32_t>(t[1]), nb::cast<uint32_t>(t[2]),
+                          nb::cast<uint32_t>(t[3])});
+        }
+        nb::list out;
+        for (auto& a : write_history_rows_many(banks, *as_array(panel), rows)) out.append(nb::cast(std::move(a)));
+        return out;
+      },
+      "histories"_a, "panel"_a, "plan"_a);
   // Makes `target` (an existing array object) be `source`, in place.
   m.def(
       "overwrite_descriptor",

@@ -149,6 +149,10 @@ def build_explain_report(
     limits = payload.get("inkling_launch_limits")
     if isinstance(limits, dict):
         report["inkling_launch_limits"] = limits
+    fast = payload.get("inkling_fast")
+    book = fast.get("shared_proofs") if isinstance(fast, dict) else None
+    if isinstance(book, dict):
+        report["inkling_shared_proofs"] = book
     return report
 
 
@@ -240,6 +244,43 @@ def render_explain_lines(report: dict[str, Any]) -> list[str]:
     else:
         lines.append(f"demotions: {report.get('demotions_note')}")
     lines.extend(_launch_limit_lines(report.get("inkling_launch_limits")))
+    lines.extend(_shared_proof_lines(report.get("inkling_shared_proofs")))
+    return lines
+
+
+def _shared_proof_lines(book: Any) -> list[str]:
+    """The Inkling shared round's first-use proofs: how many verdicts this launch read from the pack's
+    proof book on disk and how many proofs it ran; nothing when the server does not report them."""
+
+    if not isinstance(book, dict) or book.get("state") in (None, "not_opened"):
+        return []
+
+    def total(counts: Any) -> int:
+        return sum(int(v or 0) for v in counts.values()) if isinstance(counts, dict) else 0
+
+    read, proved = total(book.get("read")), total(book.get("proved_this_launch"))
+    refused = total(book.get("refused_this_launch"))
+    counts = f"{read} read from disk, {proved} proved this launch"
+    if refused:
+        counts += f", {refused} refused this launch"
+    state, why = book.get("state"), book.get("why")
+    if state == "memory":
+        where = (
+            "off (MTPLX_INKLING_PROOF_BOOK=0): every launch proves every shape"
+            if why == "off"
+            else f"kept in memory only ({why}): every launch proves every shape"
+        )
+    elif state == "set_aside":
+        where = f"the book on disk was set aside ({why}), every shape proved again: {book.get('path')}"
+    else:
+        where = f"book {book.get('path')}"
+    lines = [f"inkling shared-round proofs: {counts}; {where}"]
+    if book.get("write_failures"):
+        lines.append(
+            f"  {book['write_failures']} writes of the book failed: this launch keeps its proofs in memory"
+        )
+    if book.get("switches_changed"):
+        lines.append("  a switch changed after the book opened: proofs under the new switches stay in memory")
     return lines
 
 

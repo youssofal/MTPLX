@@ -4815,7 +4815,11 @@ class ServerState:
                 _startup_line(
                     f"[5/6] Scheduler: --scheduler-mode {scheduler_config.mode.value} "
                     f"requested but {self.ar_batch_unavailable_reason}; "
-                    "concurrent requests serve one at a time on the solo lane"
+                    + (
+                        "concurrent requests ride the stream route instead (the Streams line)"
+                        if getattr(self.runtime, "backend_id", None) == "inkling2_loop"
+                        else "concurrent requests serve one at a time on the solo lane"
+                    )
                 )
         self.mtp_batch_service = (
             MTPBatchGenerationService(
@@ -4859,6 +4863,11 @@ class ServerState:
                     "[5/6] Scheduler: Inkling batched speculative decoding enabled "
                     f"(decode_batch_max={inkling_batch_max})"
                 )
+        # Many requests at once on a backend that generates round by round (Inkling 2 Mini): on by default,
+        # the stream cap computed from this Mac's memory plan, the reason when it is off.
+        self.inkling_streams, self.inkling_streams_off_reason = _install_inkling_streams(
+            self, scheduler_config
+        )
         self.warmup_status = _run_startup_warmup(self)
 
     def _smart_fan_activity_probe(self) -> bool:
@@ -22124,13 +22133,40 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         telemetry.update(mtp_batch_stats)
     elif config.mode == SchedulerMode.HYPER:
         telemetry.update(hyper_stats)
+    streams_payload: dict[str, Any] | None = None
+    stream_hub = getattr(state, "inkling_streams", None)
+    policy_label = "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
+    if stream_hub is not None:
+        # The stream route: every request a stream, one round for all the open ones.
+        try:
+            streams_payload = {"on": True, **stream_hub.snapshot()}
+        except Exception as exc:  # noqa: BLE001
+            streams_payload = {"on": True, "error": str(exc)}
+        try:
+            # The engine's own counters since load (rounds by route and width, rows, streams opened and finished).
+            counts = getattr(_inkling_stream_calls(), "route_counts", None)
+            if callable(counts):
+                streams_payload["engine_counts"] = dict(counts())
+        except Exception:  # noqa: BLE001 - telemetry never fails /health
+            pass
+        policy_label = "inkling_streams"
+        if int(streams_payload.get("open") or 0) > 1:
+            active_lane = "inkling_streams"
+            mtp_disabled_reason = None
+    elif getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
+        streams_payload = {
+            "on": False,
+            "reason": getattr(state, "inkling_streams_off_reason", None),
+        }
     return {
         "config": config.to_dict(),
         "mode": config.mode.value,
         "preset": config.preset.value,
+        "streams": streams_payload,
         "scheduler_policy": (
-            "native_ragged_cohort" if getattr(mtp_batch_lane, "native_programs", ())
-            else "serial_b1_exact" if b1_exact_serial else _scheduler_policy_label(config)
+            "native_ragged_cohort"
+            if stream_hub is None and getattr(mtp_batch_lane, "native_programs", ())
+            else policy_label
         ),
         "active_lane": active_lane,
         "active_requests": active_requests,
@@ -25058,7 +25094,7 @@ def _answer_room(
     stats = _mlx_memory_stats_live()
     if _allocator_reading_failure(stats) is not None:
         return None
-    engine = int(stats.get("active_memory_bytes") or 0)
+    engine = int(stats.get("active_memory_bytes") or 0) + _stream_reserved_bytes(state)
     line = int(limit * _PREFILL_ADMISSION_PRESSURE_FRACTION)
     after_prefill = engine + int(growth.get("decode_start_bytes") or 0)
     reclaimable = 0
@@ -26201,13 +26237,22 @@ def _run_prefill_admission(
         live, fields = _footprint_floor(
             state, limit=limit, allocator_bytes=active + cache
         )
+        # What the other open streams may still grow by (0 with none open):
+        # their answers are already admitted, so this one is priced beside
+        # their whole answers, never into their room. With company this
+        # request's own answer is priced whole too: alone, the memory plan's
+        # window already guarantees one conversation's growth, as in 2.13.0.
+        reserved = _stream_reserved_bytes(state) + _stream_own_growth_bytes(
+            state, prompt_tokens=prompt_tokens, max_new_tokens=max_new_tokens
+        )
         return {
             "active": active,
             "cache": cache,
-            "live": int(live),
-            "engine": int(live) - cache,
+            "live": int(live) + reserved,
+            "engine": int(live) + reserved - cache,
             "fields": fields,
             "system": _read_system_memory(),
+            "reserved_for_streams": reserved,
         }
 
     early_temps_reclaimed = 0
@@ -26397,7 +26442,9 @@ def _run_prefill_admission(
 
     def system_short(snapshot: Mapping[str, Any], growth_bytes: int, floor: str) -> int:
         return _system_admission_shortfall_bytes(
-            snapshot["system"], growth_bytes=growth_bytes, floor=floor
+            snapshot["system"],
+            growth_bytes=growth_bytes + int(snapshot.get("reserved_for_streams") or 0),
+            floor=floor,
         )
 
     def shed_deficit(snapshot: Mapping[str, Any], model: Mapping[str, Any]) -> int:
@@ -26816,6 +26863,11 @@ def _run_prefill_admission(
         "active_bytes": int(now["active"]),
         "cache_bytes": int(now["cache"]),
         **now["fields"],
+        **(
+            {"reserved_for_streams_bytes": int(now["reserved_for_streams"])}
+            if now.get("reserved_for_streams")
+            else {}
+        ),
         "prefill_chunk_requested": widths[0],
         "growth_by_chunk": {str(w): int(m["growth_bytes"]) for w, m in models.items()},
         "growth": dict(models[widths[0]]),
@@ -35845,6 +35897,328 @@ async def _prompt_scoring_response(
     return JSONResponse(payload)
 
 
+# --------------------------------------------------------------------------- the stream route (Inkling 2 Mini)
+
+
+def _generate_mtpk_kwargs(**kwargs: Any) -> dict[str, Any]:
+    """One generation's keyword arguments for ``generate_mtpk``, checked against its signature here: the blocking
+    route calls it with them, and the stream route hands the engine the same mapping (``_inkling_generate_kwargs``).
+    A name ``generate_mtpk`` does not declare fails at once (TypeError), never later inside a round."""
+
+    inspect.signature(generate_mtpk).bind_partial(**kwargs)
+    return kwargs
+
+
+def _inkling_stream_calls() -> Any:
+    """The engine's stream calls (``open_stream``, ``run_round``, ``finish_stream``); a seam for tests."""
+
+    from mtplx.models.inkling import streams
+
+    return streams
+
+
+def _inkling_generate_kwargs(kw: Mapping[str, Any]) -> dict[str, Any]:
+    """``generate_mtpk``'s keyword arguments as its Inkling branch hands them to the engine, with its defaults.
+
+    The stream route opens the stream with exactly what the blocking route would have generated with
+    (``tests/test_inkling_streams_server.py`` pins the two against each other)."""
+
+    return {
+        "max_tokens": kw["max_tokens"],
+        "sampler": kw["sampler"],
+        "depth": kw.get("speculative_depth"),
+        "draft_sampler": kw.get("draft_sampler"),
+        "repetition_stop": kw.get("repetition_stop", False),
+        "seed": kw.get("seed", 0),
+        "stop_token_ids": kw.get("stop_token_ids"),
+        "token_callback": kw.get("token_callback"),
+        "prefill_callback": kw.get("prefill_callback"),
+        "session_bank": kw.get("session_bank"),
+        "session_id": kw.get("session_id"),
+        "session_restore_mode": kw.get("session_restore_mode", "clone"),
+        "session_template_hash": kw.get("session_template_hash"),
+        "session_draft_head_identity": kw.get("session_draft_head_identity"),
+        "session_policy_fingerprint": kw.get("session_policy_fingerprint"),
+        "capture_final_state": kw.get("capture_final_state", False),
+        "commit_prompt_state_to_bank": kw.get("commit_prompt_state_to_bank", False),
+        "vision_splice": kw.get("vision_splice"),
+        "constraint": kw.get("constraint"),
+        "abort_check": kw.get("abort_check"),
+        "first_token_logprobs_top_k": kw.get("first_token_logprobs_top_k"),
+        "store_prefix_snapshot": kw.get("store_prefix_snapshot"),
+        "verify_strategy": kw.get("verify_strategy", "batched"),
+    }
+
+
+def _inkling_body_takes(name: str) -> bool:
+    """Whether this build's Inkling stream body takes the keyword ``name`` (an engine without it ignores nothing:
+    it is simply not passed)."""
+
+    try:
+        from mtplx.models.inkling.generation import stream_body
+    except ImportError:
+        return False
+    try:
+        return name in inspect.signature(stream_body).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _inkling_stream_steps(
+    state: Any, prompt_ids: list[int], mtpk_kwargs: Mapping[str, Any], *, seed_explicit: bool = True
+) -> Any:
+    """One request's generation as a stream of the hub: open (the prompt read or the restore, the first token),
+    one yield a round until it stops, one yield before it finalizes, then its output.
+
+    ``seed_explicit``: the request (or the server's ``--seed``) named its seed; False when the server drew a fresh
+    one. Handed to an engine whose stream body takes it, which may then serve an unseeded sampled request on a route
+    that does not reproduce a solo run's tokens for that seed (nobody can ask for them), and never a seeded one."""
+
+    from mtplx.server.inkling_streams import StreamFinish, StreamRound, current_job
+
+    runtime = state.runtime
+    if not getattr(runtime, "mtp_enabled", False):
+        raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
+    calls = _inkling_stream_calls()
+    hub = getattr(state, "inkling_streams", None)
+    kwargs = _inkling_generate_kwargs(mtpk_kwargs)
+    if _inkling_body_takes("seed_explicit"):
+        kwargs["seed_explicit"] = bool(seed_explicit)
+    reader_callback = kwargs.get("prefill_callback")
+
+    def prefill_callback(payload: dict[str, Any]) -> None:
+        if reader_callback is not None:
+            reader_callback(payload)
+        if hub is not None and isinstance(payload, dict) and payload.get("phase") == "chunk":
+            # The streams already decoding take one round between two chunks of this read.
+            hub.between_chunks()
+
+    kwargs["prefill_callback"] = prefill_callback
+    from mtplx.generation import prefill_boundary_hook
+
+    # A cold read reports no chunks to its callback; it calls this hook between its spans instead (same spans).
+    with prefill_boundary_hook(hub.between_chunks if hub is not None else None):
+        stream = calls.open_stream(runtime, prompt_ids, **kwargs)
+    job = current_job()
+    if job is not None:
+        window = int(getattr(state, "context_window", 0) or 0) or None
+        reserve = getattr(stream, "reserve_bytes", None)
+        if callable(reserve):
+            job.reserve = lambda: 0 if stream.done else int(reserve(window=window) or 0)
+    finishing = False
+    try:
+        while not stream.done:
+            yield StreamRound(stream)
+        yield StreamFinish(stream)
+        finishing = True
+        return calls.finish_stream(runtime, stream)
+    finally:
+        if not finishing:
+            # Abandoned before its finish (the hub shut down, its round's call failed): unwind its scopes.
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
+
+def _stream_has_company(state: Any, receipt: Mapping[str, Any] | None = None) -> bool:
+    """Whether another stream is open beside the running stream body. An admission shortfall with company waits for
+    a stream to leave (never a 507, never a shortened answer because of company); alone, the admission decides as it
+    always has. A finished stream with company keeps the allocator's pool for the others' rounds."""
+
+    from mtplx.server.inkling_streams import current_job
+
+    hub = getattr(state, "inkling_streams", None)
+    job = current_job()
+    return bool(hub is not None and job is not None and hub.has_company(job))
+
+
+def _stream_admission_wait(receipt: Mapping[str, Any] | None) -> BaseException:
+    from mtplx.server.inkling_streams import StreamAdmissionWait
+
+    keys = ("refusal_reason", "retry_when", "projected_bytes_after", "limit_bytes", "need_bytes", "room_bytes",
+            "answer_token_cap", "prompt_tokens")
+    return StreamAdmissionWait({key: receipt.get(key) for key in keys if receipt and key in receipt})
+
+
+def _kv_scoped_steps(steps: Any) -> Any:
+    """A stream body with a KV attention record of its own (issue #526), as every owner item gets one."""
+
+    from mtplx.attention_context import kv_attention_request_scope
+
+    with kv_attention_request_scope():
+        return (yield from steps)
+
+
+def _stream_route_for(state: Any, kwargs: Mapping[str, Any], effective_mode: str) -> Any | None:
+    """The hub that serves this request, or None when it runs alone as in 2.13.0 (no hub on this server, an AR
+    request, or a background request, which must never wait in line with foreground streams)."""
+
+    hub = getattr(state, "inkling_streams", None)
+    if hub is None or effective_mode != "mtp" or kwargs.get("background_request"):
+        return None
+    return hub
+
+
+def _stream_own_growth_bytes(state: Any, *, prompt_tokens: int, max_new_tokens: int) -> int:
+    """What a newcomer's own answer may grow its global banks by, priced before its stream opens, when another stream
+    is open beside it (0 alone, or off the stream route). The read allocates the banks at the prompt's rows in whole
+    bank steps; the answer reaches ``max_new_tokens`` and one verify panel more (inside the window), in whole steps:
+    the same rule as an open stream's own reserve (``InklingStream.reserve_bytes``), before its cache exists."""
+
+    if not _stream_has_company(state):
+        return 0
+    runtime = getattr(state, "runtime", None)
+    try:
+        from mtplx.models.inkling.fast.state import BANK_STEP, MAX_PANEL, round_up
+    except ImportError:
+        return 0
+    per_token = sum(
+        int(getattr(part, "full_bytes_per_token", 0) or 0)
+        for part in (getattr(runtime, "target_footprint", None), getattr(runtime, "draft_footprint", None))
+        if part is not None
+    )
+    if per_token <= 0:
+        return 0
+    prompt = max(1, int(prompt_tokens))
+    reach = prompt + max(0, int(max_new_tokens)) + MAX_PANEL
+    window = int(getattr(state, "context_window", 0) or 0)
+    if window > 0:
+        reach = min(reach, window + MAX_PANEL)
+    rows = round_up(max(reach, 1), BANK_STEP) - round_up(prompt, BANK_STEP)
+    return max(0, int(rows)) * per_token
+
+
+def _stream_reserved_bytes(state: Any) -> int:
+    """What the open streams other than the one asking may still grow by (0 without the stream route)."""
+
+    hub = getattr(state, "inkling_streams", None)
+    if hub is None:
+        return 0
+    from mtplx.server.inkling_streams import current_job
+
+    try:
+        return int(hub.reserved_growth_bytes(exclude=current_job()))
+    except Exception:  # noqa: BLE001 - a reserve that cannot answer reserves nothing extra
+        return 0
+
+
+def _stream_cancel_error() -> BaseException:
+    return _StreamCancelled("request cancelled before its stream opened")
+
+
+def _stream_module_slots_get() -> tuple[Any, Any]:
+    from mtplx import generation as _generation
+    from mtplx import route_tape as _route_tape
+
+    return (_generation._LIVE_DECODE_SINK, _route_tape._ROUTE_TAPE_SINK)
+
+
+def _stream_module_slots_set(saved: tuple[Any, Any]) -> None:
+    from mtplx import generation as _generation
+    from mtplx import route_tape as _route_tape
+
+    _generation._LIVE_DECODE_SINK, _route_tape._ROUTE_TAPE_SINK = saved
+
+
+def _install_inkling_streams(state: Any, scheduler_config: Any) -> tuple[Any | None, str | None]:
+    """The stream hub for this server, or (None, the reason in one sentence) when requests run one at a time.
+
+    On for Inkling 2 Mini under every scheduler mode a surface passes by default (``serial`` from the app's presets,
+    ``mtplx start`` and bare ``mtplx serve``; the agent presets' ``ar_batch``, whose cache probe refuses this
+    backend): a lone request is the one-stream case of the same rounds, a second one shares them. Off under
+    ``hyper`` (one admission by definition), for AR generation, and with ``MTPLX_INKLING_STREAMS=0``.
+    ``--max-active-requests`` lowers the cap the memory plan gives; it never raises it."""
+
+    runtime = getattr(state, "runtime", None)
+    if getattr(runtime, "backend_id", None) != "inkling2_loop":
+        return None, None
+    from mtplx.server.inkling_streams import StreamHub, stream_cap, stream_route_disabled_reason
+
+    off = stream_route_disabled_reason()
+    if off == "MTPLX_INKLING_STREAMS=0":
+        off += "; set MTPLX_INKLING_STREAMS=1 to serve requests together"
+    if off is None and scheduler_config.mode == SchedulerMode.HYPER:
+        off = (
+            "--scheduler-mode hyper admits one request at a time by definition; "
+            "the default mode serves requests together"
+        )
+    if off is None and not (
+        bool(getattr(runtime, "mtp_enabled", False))
+        and str(getattr(state.args, "generation_mode", "mtp") or "mtp") == "mtp"
+    ):
+        off = (
+            "the drafter is off (AR generation) and the stream route serves drafted rounds; "
+            "the default generation mode turns it on"
+        )
+    calls = None
+    if off is None:
+        try:
+            calls = _inkling_stream_calls()
+            for name in ("open_stream", "run_round", "finish_stream"):
+                getattr(calls, name)
+        except (ImportError, AttributeError) as exc:
+            off = (
+                f"this build's engine has no stream calls ({type(exc).__name__}: {exc}); "
+                "a build with mtplx.models.inkling.streams turns it on"
+            )
+    if off is not None:
+        _startup_line(f"[5/6] Streams: off, one request at a time ({off})")
+        return None, off
+    plan = getattr(state, "memory_plan", None)
+    explicit = getattr(state.args, "max_active_requests", None)
+    if plan is None or not getattr(plan, "available", False):
+        cap, receipt = 1, {"cap": 1, "reason": "the memory plan is unavailable, so one stream at a time"}
+    else:
+        few = bool(runtime.keeps_few_checkpoints(plan))
+        tight = bool(getattr(plan, "tight_machine", False))
+        stream_fixed = (
+            int(runtime.ring_bytes())
+            + int(runtime.bank_rounding_bytes())
+            + int(runtime.checkpoints_kept(few, tight)) * int(runtime.checkpoint_record_bytes())
+        )
+        per_token = sum(
+            int(part.full_bytes_per_token)
+            for part in (runtime.target_footprint, runtime.draft_footprint)
+            if part is not None
+        )
+        reserved = (
+            int(getattr(plan, "runtime_transients_bytes", 0) or 0)
+            + int(getattr(plan, "bank_floor_bytes", 0) or 0)
+            + int(runtime.fast_fixed_bytes())
+        )
+        cap, receipt = stream_cap(
+            usable_bytes=int(plan.usable_bytes),
+            weights_bytes=int(plan.model_weights_bytes),
+            reserved_bytes=reserved,
+            stream_fixed_bytes=stream_fixed,
+            bytes_per_token=per_token,
+            explicit_cap=int(explicit) if explicit else None,
+        )
+    hub = StreamHub(
+        scheduler=state.model_scheduler,
+        run_round=lambda streams: calls.run_round(runtime, streams),
+        cap=cap,
+        cap_receipt=receipt,
+        lock=state.lock,
+        module_slots=(_stream_module_slots_get, _stream_module_slots_set),
+    )
+    gib = float(1024**3)
+    detail = (
+        f"{receipt.get('room_bytes', 0) / gib:.1f} GiB beside the weights, "
+        f"{receipt.get('per_stream_floor_bytes', 0) / gib:.2f} GiB a stream at "
+        f"{receipt.get('floor_tokens', 0):,} tokens"
+        if "room_bytes" in receipt
+        else ""
+    )
+    reason = f"{receipt.get('reason')}" + (f"; {detail}" if detail else "")
+    _startup_line(
+        f"[5/6] Streams: up to {cap} requests at once ({reason}); each is admitted on its own prompt and answer"
+        if cap > 1
+        else f"[5/6] Streams: one stream at a time ({reason}); a second request waits for the first to finish"
+    )
+    return hub, None
+
+
 def _run_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -36075,6 +36449,35 @@ def _run_generation_dispatched(
         # — chat completions on non-mtp_batch schedulers crash otherwise.
         kwargs.pop("mtp_batch_finalize_ownership", None)
         return _run_generation(state, prompt_ids, **kwargs)
+
+    stream_hub = (
+        _stream_route_for(state, kwargs, effective_mode)
+        if getattr(state, "hyper_gate", None) is None
+        else None
+    )
+    if stream_hub is not None:
+        # The stream route (Inkling 2 Mini): this request becomes one stream of the hub. Alone, its rounds are
+        # one-stream rounds; with company, every open stream advances in each round.
+        kwargs.pop("mtp_batch_finalize_ownership", None)
+        owner = getattr(state, "model_scheduler", None)
+        if owner is not None and hasattr(owner, "is_owner_thread") and owner.is_owner_thread():
+            # An owner-thread caller cannot wait for the hub: it runs alone, here, as in 2.13.0.
+            return _run_generation(state, prompt_ids, **kwargs)
+        request_observability_for_lane["scheduler_lane"] = "inkling_streams"
+
+        def stream_body() -> Any:
+            return _kv_scoped_steps(
+                _run_generation_steps(state, prompt_ids, stream_mode=True, **kwargs)
+            )
+
+        return stream_hub.submit(
+            stream_body,
+            request_id=str(
+                response_id or request_observability_for_lane.get("request_id") or ""
+            ),
+            cancel_event=kwargs.get("cancel_event"),
+            cancel_error=_stream_cancel_error,
+        ).result()
 
     # scheduler_mode=hyper (H0 singleton chassis): the SAME `run` closure and
     # the SAME FIFO submission as serial — the gate only wraps admission
@@ -36326,7 +36729,29 @@ def _inkling_auto_depth(
     )
 
 
-def _run_generation(
+def _run_generation(state: ServerState, prompt_ids: list[int], **kwargs: Any) -> dict[str, Any]:
+    """One generation, run to its end on the calling (owner) thread.
+
+    The body is ``_run_generation_steps``. Outside the stream route it never yields; a body that does (a stream
+    driven here, by an owner-thread caller that cannot wait for the hub) has its rounds run here, alone."""
+
+    return _drive_generation_steps(state, _run_generation_steps(state, prompt_ids, **kwargs))
+
+
+def _drive_generation_steps(state: Any, steps: Any) -> dict[str, Any]:
+    from mtplx.server.inkling_streams import StreamRound
+
+    try:
+        item = next(steps)
+        while True:
+            if isinstance(item, StreamRound):
+                _inkling_stream_calls().run_round(state.runtime, [item.stream])
+            item = steps.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
+def _run_generation_steps(
     state: ServerState,
     prompt_ids: list[int],
     *,
@@ -36363,7 +36788,15 @@ def _run_generation(
     constraint_spec: Any | None = None,
     prefill_chunk_tokens: int | None = None,
     first_token_logprobs_top_k: int | None = None,
-) -> dict[str, Any]:
+    stream_mode: bool = False,
+) -> Any:
+    """The body of one generation (``_run_generation`` drives it; a generator).
+
+    ``stream_mode``: this body is a stream of the hub (``mtplx/server/inkling_streams.py``): it yields at every
+    round and before it finalizes, the hub holds the model lock for it, and an admission refusal that only the live
+    streams cause becomes a wait in the hub's queue. Off, nothing in it yields."""
+    if False:  # noqa: SIM108 - makes this a generator in every mode; a body yields only on the stream route
+        yield None
     response_max, sampler, generation_limits = _generation_params(
         state,
         prompt_token_count=len(prompt_ids),
@@ -36557,7 +36990,9 @@ def _run_generation(
                 request_observability=request_observability,
             )
             state.begin_foreground()
-            state.lock.acquire()
+            if not stream_mode:
+                # A stream's lock is the hub's, held while its streams run.
+                state.lock.acquire()
         lock_wait_time_s += time.perf_counter() - lock_started
         if ttft_clock is not None:
             ttft_clock.mark("lock_wait")
@@ -36630,6 +37065,8 @@ def _run_generation(
             if admission_shed is not None and request_observability is not None:
                 request_observability["prefill_admission_shed"] = admission_shed
             if admission_shed is not None and admission_shed.get("refused"):
+                if stream_mode and _stream_has_company(state, admission_shed):
+                    raise _stream_admission_wait(admission_shed)
                 raise _prefill_admission_refusal(state, admission_shed)
             if wide_prefill_rungs:
                 # The width the admission settled on after reclamation (or,
@@ -36683,6 +37120,10 @@ def _run_generation(
             if answer_room is not None:
                 if request_observability is not None:
                     request_observability["answer_room"] = answer_room
+                if stream_mode and _stream_has_company(state, None):
+                    # A shorter answer (or none) only because the live streams hold the room: wait for one to
+                    # leave instead of capping this answer or refusing it.
+                    raise _stream_admission_wait(answer_room)
                 if answer_room.get("refused"):
                     raise _answer_room_refusal(answer_room)
                 response_max = min(int(response_max), int(answer_room["answer_token_cap"]))
@@ -36774,7 +37215,7 @@ def _run_generation(
             if ttft_clock is not None:
                 ttft_clock.mark("admission")
             with (
-                _temporary_env(request_env),
+                (_temporary_env(request_env) if not stream_mode else nullcontext()),
                 prefill_chunk_size_override(prefill_chunk_tokens),
                 _owner_preemption_guard(
                     state,
@@ -36847,9 +37288,7 @@ def _run_generation(
                         # Retries and tool-loop redispatches replay the
                         # full prompt, so the image rows must rewind.
                         vision_splice.reset()
-                    out = generate_mtpk(
-                        state.runtime,
-                        prompt_ids,
+                    mtpk_kwargs = _generate_mtpk_kwargs(
                         constraint=constraint,
                         vision_splice=vision_splice,
                         first_token_logprobs_top_k=first_token_logprobs_top_k,
@@ -36926,6 +37365,14 @@ def _run_generation(
                         ),
                         store_prefix_snapshot=store_prefix_snapshot,
                     )
+                    if stream_mode:
+                        # One stream of the hub: the prompt read here (the decoding
+                        # streams' rounds between its chunks), then one yield a round.
+                        out = yield from _inkling_stream_steps(
+                            state, prompt_ids, mtpk_kwargs, seed_explicit=seed_is_explicit
+                        )
+                    else:
+                        out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
         except PostcommitAbort as _prefill_abort:
             # abort_check tripped inside the prefill. Three arms share it: a
             # client disconnect reuses the exact cancellation path decode
@@ -36955,7 +37402,8 @@ def _run_generation(
 
             set_live_decode_sink(None)
             set_route_tape_sink(None)
-            state.lock.release()
+            if not stream_mode:
+                state.lock.release()
             if not background_request:
                 state.end_foreground()
                 _end_smart_fan_request(state, smart_fan_lease)
@@ -37075,6 +37523,14 @@ def _run_generation(
         envelope["dynamic_paged_kv"] = {
             key: value for key, value in dynamic_kv_reservation.items() if key != "env"
         }
+        if stream_mode:
+            from mtplx.server.inkling_streams import current_job as _current_stream_job
+
+            _stream_job = _current_stream_job()
+            if _stream_job is not None:
+                # How many streams shared this request's rounds and what they took (the request log, `mtplx trace`).
+                envelope["inkling_streams"] = _stream_job.receipt()
+                envelope["scheduler_lane"] = "inkling_streams"
         for key in (
             "paged_kv_capacity_tokens",
             "paged_kv_num_blocks",
@@ -37174,11 +37630,16 @@ def _run_generation(
             for key in [k for k in envelope if k.startswith("draft_sampler")]:
                 del envelope[key]
         request_spans.publish(ttft_clock, envelope, stats=stats)
-        cleanup = _auto_clear_mlx_cache_after_completed_request(
-            state,
-            session_id=session_id,
-            request_observability=request_observability,
-        )
+        if stream_mode and _stream_has_company(state):
+            # The other open streams reuse the pool round after round; the
+            # owner thread returns it to macOS once it has nothing to run.
+            cleanup = {"skipped": "other_streams_open"}
+        else:
+            cleanup = _auto_clear_mlx_cache_after_completed_request(
+                state,
+                session_id=session_id,
+                request_observability=request_observability,
+            )
         if cleanup is not None:
             envelope["mlx_cache_cleanup"] = cleanup
         envelope.update(_mlx_allocator_public_stats())
@@ -42230,6 +42691,9 @@ def create_app(state: ServerState) -> FastAPI:
                 await asyncio.to_thread(_shutdown_flush_cold_writes, state)
             except Exception:
                 pass
+            stream_hub = getattr(state, "inkling_streams", None)
+            if stream_hub is not None:
+                stream_hub.shutdown()
             mtp_batch_service = getattr(state, "mtp_batch_service", None)
             if mtp_batch_service is not None:
                 mtp_batch_service.shutdown()
@@ -50792,7 +51256,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Generation scheduler mode. Default serial keeps every request "
             "on the solo MTP oracle (measured 2026-07-05: serialized MTP "
             "beats the batched-AR lane end to end on prefill-heavy "
-            "concurrent loads); ar_batch opts concurrency into the batched "
+            "concurrent loads); on Inkling 2 Mini, serial (and ar_batch) "
+            "serve requests that arrive together as streams sharing rounds, "
+            "a lone request on the solo route "
+            "(docs/concurrency/inkling2-streams.md); ar_batch opts concurrency into the batched "
             "AR decode lane, which wins on decode-heavy many-client loads. "
             "hyper admits ONE request at a time (simultaneous requests "
             "queue FIFO exactly like serial) and reserves batch width for "
@@ -50812,7 +51279,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="throughput",
         help="Qwen MTP route: fast B8, balanced B8, or serial B1-exact.",
     )
-    parser.add_argument("--max-active-requests", type=int)
+    parser.add_argument(
+        "--max-active-requests",
+        type=int,
+        help=(
+            "Most requests served at once. On Inkling 2 Mini it lowers the "
+            "number of streams the memory plan gives this Mac (never raises "
+            "it); 1 serves one request at a time."
+        ),
+    )
     parser.add_argument("--decode-batch-max", type=int)
     parser.add_argument("--batch-wait-ms", type=float)
     parser.add_argument("--prefill-chunk-tokens", type=int)

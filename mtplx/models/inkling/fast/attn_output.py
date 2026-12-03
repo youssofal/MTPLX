@@ -161,13 +161,69 @@ def _kernel():
     )
 
 
-def attention_output(hg, out_weight, conv_weight, tail, x, *, boundary):
+def _rewrite_once(text, pairs):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise AssertionError(f"expected one {old!r} in the kernel text")
+        text = text.replace(old, new)
+    return text
+
+
+#: Several streams' panels side by side (``fast.shared``): the same text, with each row's convolution taking
+#: its three earlier inputs from its own stream's panel rows or, before them, its own stream's committed tail
+#: (``seg``: a row's stream in the high half, its place in that stream's panel in the low half; the tails come
+#: stacked ``(S, 3, 2304)``). The same statements on the same values, so each row's bits are its stream's alone.
+_SOURCE_STREAMS = _rewrite_once(_SOURCE, [
+    ("""                for (int w = 0; w < cnt; ++w) {
+                    const size_t at = size_t(r0 + w) * size_t(width) + size_t(c);
+                    rows[at] = hist[3 + w];
+                    float acc = 0.0f;
+                    acc += hist[w + 0] * w0;
+                    acc += hist[w + 1] * w1;
+                    acc += hist[w + 2] * w2;
+                    acc += hist[w + 3] * w3;
+                    const float total = hist[w + 3] + acc;""",
+     """                for (int w = 0; w < cnt; ++w) {
+                    const size_t at = size_t(r0 + w) * size_t(width) + size_t(c);
+                    rows[at] = hist[3 + w];
+                    const uint seg_word = seg[r0 + w];
+                    const int seg_row = int(seg_word & 0xFFFFu);
+                    const size_t seg_tail = size_t(seg_word >> 16) * tail_strides[0];
+                    float h4[4];
+                    for (int t = 0; t < 4; ++t) {
+                        const int back = seg_row - 3 + t;
+                        h4[t] = back >= 0 ? hist[w + t]
+                                          : tail[seg_tail + size_t(3 + back) * tail_strides[1] + c * tail_strides[2]];
+                    }
+                    float acc = 0.0f;
+                    acc += h4[0] * w0;
+                    acc += h4[1] * w1;
+                    acc += h4[2] * w2;
+                    acc += h4[3] * w3;
+                    const float total = h4[3] + acc;"""),
+])
+
+
+@lru_cache(maxsize=1)
+def _streams_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_attn_output_streams",
+        input_names=["hg", "wo", "cw", "tail", "x", "seg"],
+        output_names=["partial", "rows"],
+        source=_SOURCE_STREAMS,
+        ensure_row_contiguous=False,
+    )
+
+
+def attention_output(hg, out_weight, conv_weight, tail, x, *, boundary, segments=None):
     """``(partial, conv_rows)``, both ``(1, W, 2304)`` float32. See the module docstring.
 
     ``out_weight (2304, 3072)`` bf16 is ``layer.out``; ``conv_weight (4, 2304)`` float32 is
     ``layer.convs[2].weight`` (read through its strides, no copy); ``tail (1, 3, 2304)``
     float32 is the committed attention-convolution tail, oldest first; ``x (1, W, 2304)``
-    is the visit input.
+    is the visit input. ``segments`` (several streams' panels side by side, ``fast.shared``): ``tail`` is
+    every stream's tail stacked ``(S, 3, 2304)`` and ``segments`` the ``(W,)`` uint32 row map
+    (stream << 16 | place in its panel).
     """
     rows = hg.shape[1]
     if not 1 <= rows <= MAX_ROWS:
@@ -175,8 +231,9 @@ def attention_output(hg, out_weight, conv_weight, tail, x, *, boundary):
     out_size, in_size = out_weight.shape
     if out_size % 16 or in_size % 128 or conv_weight.shape != (4, out_size):
         raise ValueError("attention_output serves the 2304 x 3072 projection with four taps")
-    partial, conv_rows = _kernel()(
-        inputs=[hg, out_weight, conv_weight, tail, x],
+    kernel = _kernel() if segments is None else _streams_kernel()
+    partial, conv_rows = kernel(
+        inputs=[hg, out_weight, conv_weight, tail, x, *(() if segments is None else (segments,))],
         template=[("T", hg.dtype), ("W", rows), ("RCH", max(1, min(rows, 8))), ("BOUNDARY", bool(boundary)), ("DIVISOR", DIVISOR_BITS)],
         grid=((out_size // 16) * 128, 1, 1),
         threadgroup=(128, 1, 1),

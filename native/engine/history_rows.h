@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -49,5 +50,14 @@ std::vector<mlx::core::array> launch_atomic(
     const uint64_t group[3],
     bool dispatch_threads,
     bool pass_meta);
+
+// Several streams' rows of one shared panel, each into its own history, in one launch (at most
+// kMaxManyStreams). plan[s] = {offset, start, count, ring}: the panel's rows [start, start + count)
+// go to history s's rows offset + i, modulo ring when ring > 0 (a window ring) and as they come when
+// ring = 0 (a bank whose caller reserved the rows). The same bytes as one write_history_rows a stream.
+inline constexpr size_t kMaxManyStreams = 8;
+std::vector<mlx::core::array> write_history_rows_many(
+    const std::vector<mlx::core::array>& histories, const mlx::core::array& panel,
+    const std::vector<std::array<uint32_t, 4>>& plan);
 
 } // namespace mtplx_engine

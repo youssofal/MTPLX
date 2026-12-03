@@ -1625,6 +1625,13 @@ def _turn_row(turn: dict) -> dict:
         "postcommit_wait": {k: pcw.get(k) for k in ("outcome", "elapsed_s", "job_stored", "job_mode", "job_reason") if k in pcw} or None,
         "canon": {k: canon.get(k) for k in ("applied", "cp_raw", "cp_canon", "committed_len", "turns_substituted") if k in canon} or None,
         "request_id": receipt.get("request_id"),
+        # Rounds this request shared with other requests on the stream route, and the widest one.
+        "streams": (
+            {k: (receipt.get("inkling_streams") or {}).get(k)
+             for k in ("rounds", "shared_rounds", "mean_streams_per_round", "max_streams_per_round",
+                       "round_ms_mean", "routes", "queue_wait_s")}
+            if isinstance(receipt.get("inkling_streams"), dict) else None
+        ),
         "tps_sparkline": _sparkline([float(s["tps"]) for s in samples
                                     if isinstance(s.get("tps"), (int, float))], width=24) or None,
         "receipt_missing": not receipt,
@@ -1798,6 +1805,9 @@ _RECEIPT_GROUPS: list[tuple[str, list[str]]] = [
         "request_priority", "x_mtplx_priority", "active_priority",
         "prefill_preemptions", "prefill_preemption_wait_s",
     ]),
+    # The stream route (Inkling 2 Mini): how many streams shared this request's rounds, what they took, how long it
+    # waited for a slot or for memory.
+    ("streams", ["scheduler_lane", "inkling_streams"]),
     ("memory", ["peak_memory_bytes", "active_memory_bytes", "cache_memory_bytes"]),
 ]
 

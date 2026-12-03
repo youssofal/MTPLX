@@ -877,6 +877,36 @@ COMBINE_ROWS = """
 """
 
 
+def _rewrite_once(text, pairs):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise AssertionError(f"expected one {old!r} in the kernel text")
+        text = text.replace(old, new)
+    return text
+
+
+#: Several streams' panels side by side (``fast.shared``): COMBINE_ROWS with each row's convolution taking its
+#: three earlier inputs from its own stream's panel rows or, before them, its own stream's committed tail
+#: (``seg``: a row's stream in the high half, its place in its stream's panel in the low half; the tails stacked
+#: ``(S * 3, 2304)``). The same statements on the same values, so each row's bits are its stream's alone.
+COMBINE_ROWS_STREAMS = _rewrite_once(COMBINE_ROWS, [
+    ("""    float h[3];
+    for (int d = 0; d < 3; ++d) {
+        const int pr = int(r) - 3 + d;
+        h[d] = pr >= 0 ? xrow[uint(pr) * COLS + cl] : tail[uint(3 + pr) * tail_strides[0] + c * tail_strides[1]];
+    }""",
+     """    float h[3];
+    const uint seg_word = seg[r];
+    const int seg_row = int(seg_word & 0xFFFFu);
+    const uint seg_tail = (seg_word >> 16) * 3u;
+    for (int d = 0; d < 3; ++d) {
+        const int back = seg_row - 3 + d;
+        h[d] = back >= 0 ? xrow[uint(int(r) - 3 + d) * COLS + cl]
+                         : tail[(seg_tail + uint(3 + back)) * tail_strides[0] + c * tail_strides[1]];
+    }"""),
+])
+
+
 # Panels of 2 to 8 rows: each distinct expert of the panel read once. A route launch writes
 # RC6's routing and a plan (distinct experts ascending; each one's member rows and pairs in row
 # order); each product threadgroup takes one (distinct expert, tile of output rows) and computes
@@ -1225,6 +1255,11 @@ def _kernel(stage, fp4, defines=()):
         "combine_rows": (
             ["raw", *fp4_only("mid_outer"), "experts", "prob", *fp4_only("expert_outer"), "conv_w", "tail", "partial"],
             ["out", "rows"], COMBINE_ROWS, False,
+        ),
+        "combine_rows_streams": (
+            ["raw", *fp4_only("mid_outer"), "experts", "prob", *fp4_only("expert_outer"), "conv_w", "tail", "partial",
+             "seg"],
+            ["out", "rows"], COMBINE_ROWS_STREAMS, False,
         ),
     }[stage]
     extra = f"#define FP4 {int(fp4)}\n" + "".join(f"#define {k} {v}\n" for k, v in defines)

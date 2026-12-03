@@ -569,6 +569,63 @@ def _output_kernel():
     )
 
 
+def _rewrite_once(text, pairs):
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise AssertionError(f"expected one {old!r} in the kernel text")
+        text = text.replace(old, new)
+    return text
+
+
+#: Several streams' panels side by side (``fast.shared``): the same text, with each row's convolution taking
+#: its three earlier inputs from its own stream's rows this lane wrote (``attn``) or, before them, its own
+#: stream's committed tail (``seg``: a row's stream in the high half, its place in its stream's panel in the low
+#: half; the tails stacked ``(S, 3, N)``). The same values in the same statements, so each row's bits are its
+#: stream's alone.
+_OUTPUT_STREAMS = _rewrite_once(_OUTPUT, [
+    ("""            for (uint r = 0; r < RCH; ++r) {
+                if (rc + r >= uint(W)) break;
+                float conv = 0.0f;
+                for (uint j = 0; j < 4; ++j) {
+                    const float w = cw[c * 4 + j];      // the stored (channels, taps) layout
+                    if (FORM == 0) conv += seq[r + j] * w;
+                    else conv = metal::fma(seq[r + j], w, conv);
+                }
+                const float total = seq[r + 3] + conv;""",
+     """            for (uint r = 0; r < RCH; ++r) {
+                if (rc + r >= uint(W)) break;
+                const uint row = rc + r;
+                const uint seg_word = seg[row];
+                const int seg_row = int(seg_word & 0xFFFFu);
+                const size_t seg_tail = size_t(seg_word >> 16) * 3 * N;
+                float h4[4];
+                for (uint j = 0; j < 4; ++j) {
+                    const int back = seg_row - 3 + int(j);
+                    h4[j] = j == 3 ? seq[r + 3]
+                          : back >= 0 ? attn[size_t(int(row) - 3 + int(j)) * N + c]
+                          : (HAS_TAIL ? tail[seg_tail + size_t(back + 3) * N + c] : 0.0f);
+                }
+                float conv = 0.0f;
+                for (uint j = 0; j < 4; ++j) {
+                    const float w = cw[c * 4 + j];      // the stored (channels, taps) layout
+                    if (FORM == 0) conv += h4[j] * w;
+                    else conv = metal::fma(h4[j], w, conv);
+                }
+                const float total = h4[3] + conv;"""),
+])
+
+
+@lru_cache(maxsize=1)
+def _output_streams_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_fast_qoutput_streams",
+        input_names=["hg", "codes", "scales", "biases", "cw", "tail", "x", "seg"],
+        output_names=["partial", "attn"],
+        source=_OUTPUT_STREAMS,
+        header=AFFINE_LANE,
+    )
+
+
 _output_verdicts: dict = {}
 #: Panels of at most this many rows (by bits) take the narrow order (the chunk's inputs first, one output
 #: channel's codes live at a time, four channels a simdgroup); wider panels share each channel's unpacked
@@ -592,7 +649,7 @@ _OUTPUT_SUMS = False
 
 
 def affine_output(hg, weight, conv, tail, x, boundary, *, form, prove=True, narrow=None, threads=None, sums=None,
-                  rch=None, nr=None):
+                  rch=None, nr=None, segments=None):
     """The step's stage C on a stored-code output projection (``fast.step.output_projection``) in
     one launch: ``(partial (1, W, N) float32, attn (1, W, N) float32)``, every bit as the step's
     three launches give it (the product, the short convolution, the residual add).
@@ -602,7 +659,10 @@ def affine_output(hg, weight, conv, tail, x, boundary, *, form, prove=True, narr
     static ``Convolution`` (size 4); ``tail`` its committed ``(1, 3, N)`` float32 rows or ``None``;
     ``x`` the stage input ``(1, W, N)`` of the stream's type (unused on a boundary layer); ``form`` the
     static convolution's proven form for this width and type (``attn_input._static_form``). Raises
-    ``RuntimeError`` (counted) for a form it does not serve or when this Mac's first use disagrees."""
+    ``RuntimeError`` (counted) for a form it does not serve or when this Mac's first use disagrees.
+    ``segments`` (several streams' panels side by side, ``fast.shared``): ``tail`` is every stream's tail
+    stacked ``(S, 3, N)``, ``segments`` the ``(W,)`` uint32 row map (stream << 16 | place in its panel); its
+    proof is the shared step's own (against each stream's step alone), so ``prove`` does not apply."""
     from .attn_input import count_route, f32_bits
 
     if conv.dynamic is not None or conv.size != 4 or form not in ("float", "fused"):
@@ -629,9 +689,10 @@ def affine_output(hg, weight, conv, tail, x, boundary, *, form, prove=True, narr
     rch = min(rows, rch or (rows if narrow else _RCH_SMALL))
     nb = k // (c["VPT"] * 32)
     sums = (_OUTPUT_SUMS and rows * nb * 32 * 4 <= 24 * 1024) if sums is None else bool(sums)
-    partial, attn = _output_kernel()(
+    kernel = _output_kernel() if segments is None else _output_streams_kernel()
+    partial, attn = kernel(
         inputs=[hg2, weight.codes, weight.scales, weight.biases, conv.weight.T,
-                tail if tail is not None else conv.weight.T, x2],
+                tail if tail is not None else conv.weight.T, x2, *(() if segments is None else (segments,))],
         template=[("T", hg.dtype), ("W", rows), ("K", k), ("N", n), ("BITS", c["BITS"]), ("G", c["GROUP"]),
                   ("VPT", c["VPT"]),
                   ("THREADS", threads), ("NR", nr), ("RCH", rch), ("SUMS", sums), ("NARROW", narrow),
@@ -643,7 +704,7 @@ def affine_output(hg, weight, conv, tail, x, boundary, *, form, prove=True, narr
         output_dtypes=[mx.float32, mx.float32],
     )
     partial, attn = partial.reshape(1, rows, n), attn.reshape(1, rows, n)
-    if prove:
+    if prove and segments is None:
         # The layout is part of the key: each is proven on its own (a channel's arithmetic does not depend on
         # it, and the proof is what says so on this Mac).
         key = (n, k, c["BITS"], c["GROUP"], rows, tail is not None, bool(boundary), form, str(hg.dtype), nr, narrow,
