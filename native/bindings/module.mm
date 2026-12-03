@@ -38,7 +38,7 @@ using namespace mtplx_engine;
 namespace {
 
 // Bumped whenever the Python side has to change with this file.
-constexpr int kNativeApi = 1;
+constexpr int kNativeApi = 2;
 
 struct PyTrace {
   std::unique_ptr<Trace> trace;

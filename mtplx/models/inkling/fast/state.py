@@ -78,14 +78,14 @@ def _row_writer(sample):
 
         if not engine_runtime.available():
             return None
-        return getattr(engine_runtime.native_module(), "write_history_rows", None)
+        return engine_runtime.native_module().write_history_rows
     except Exception:  # noqa: BLE001 - no engine module: the slice updates serve
         return None
 
 
 def _many_writer():
     """The native engine's ``write_history_rows_many`` (several streams' rows of one shared panel in one launch),
-    or None: no engine module, an engine built before it, a CPU run, or ``MTPLX_INKLING_SHARED_COMMIT=0``."""
+    or None: no engine module, a CPU run, or ``MTPLX_INKLING_SHARED_COMMIT=0``."""
     import os
 
     if os.environ.get("MTPLX_INKLING_SHARED_COMMIT", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -97,7 +97,7 @@ def _many_writer():
 
         if not engine_runtime.available():
             return None
-        return getattr(engine_runtime.native_module(), "write_history_rows_many", None)
+        return engine_runtime.native_module().write_history_rows_many
     except Exception:  # noqa: BLE001 - no engine module: each stream commits alone
         return None
 

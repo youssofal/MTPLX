@@ -4324,6 +4324,19 @@ class ServerState:
                 "[mtp head] "
                 + ", ".join(f"{count} at {form}" for form, count in self.draft_head_formats.items())
             )
+        self.native_engine_status = _native_engine_status_fields()
+        if self.native_engine_status.get("native_engine_active"):
+            _startup_line(
+                f"[5/6] Native engine: active "
+                f"(v{self.native_engine_status.get('native_engine_version') or '?'}, "
+                f"API {self.native_engine_status.get('native_engine_api')})"
+            )
+        else:
+            _startup_line(
+                "[5/6] WARNING: Native Metal engine UNAVAILABLE/INACTIVE "
+                f"(reason={self.native_engine_status.get('native_engine_reason')}; "
+                "serving via slower MLX fallback)"
+            )
         scheduler_config = _scheduler_config_from_args(args)
         self.mtp_batch_lane = None
         self.mtp_batch_lanes: dict[int, Any] = {}
@@ -20036,6 +20049,7 @@ def _metrics_envelope(
         **({"demotions": stats["demotions"]} if stats.get("demotions") else {}),
         **({"compiled_verify": stats["graphbank"]["compiled_verify"]}
            if (stats.get("graphbank") or {}).get("compiled_verify") else {}),
+        **_native_engine_status_fields(),
         **_maintenance_timing_stats(stats),
         "session_cache_hit": bool(session_cache_hit),
         "cache_miss_reason": cache_miss_reason,
@@ -28482,6 +28496,22 @@ def _precision_health(state: Any) -> dict[str, Any]:
     }
 
 
+def _native_engine_status_fields() -> dict[str, Any]:
+    """Top-level native engine status fields for startup banner, /health, and receipts."""
+
+    try:
+        from mtplx.engine import runtime as _engine_runtime
+
+        return _engine_runtime.status_summary()
+    except Exception as exc:  # noqa: BLE001 - /health and receipts must answer
+        return {
+            "native_engine_active": False,
+            "native_engine_version": None,
+            "native_engine_api": None,
+            "native_engine_reason": f"status_error: {exc!r}"[:200],
+        }
+
+
 def _native_engine_health() -> dict[str, Any]:
     """The native executor's switch, availability and per-site totals, for /health.
 
@@ -29349,6 +29379,10 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "capture_commit_time_s",
     "rollback_time_s",
     "graphbank",
+    "native_engine_active",
+    "native_engine_version",
+    "native_engine_api",
+    "native_engine_reason",
     "repair_time_by_reject_depth_s",
     *MAINTENANCE_TIMING_STATS_KEYS,
     "session_cache_hit",
@@ -35947,6 +35981,7 @@ def _inkling_generate_kwargs(kw: Mapping[str, Any]) -> dict[str, Any]:
         "first_token_logprobs_top_k": kw.get("first_token_logprobs_top_k"),
         "store_prefix_snapshot": kw.get("store_prefix_snapshot"),
         "verify_strategy": kw.get("verify_strategy", "batched"),
+        "thinking_guard": kw.get("thinking_guard"),
     }
 
 
@@ -43053,6 +43088,7 @@ def create_app(state: ServerState) -> FastAPI:
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
             "native_engine": _native_engine_health(),
+            **_native_engine_status_fields(),
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (

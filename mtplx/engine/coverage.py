@@ -37,13 +37,23 @@ def status() -> dict[str, Any]:
     mode = _runtime.mode()
     if mode != "auto":
         reason = "switched off (MTPLX_NATIVE_ENGINE=0)" if mode == "0" else "shadow mode compares, never serves"
-        return {"mode": mode, "available": None if mode == "0" else _runtime.available(), "serves": [], "reason": reason}
+        avail = None if mode == "0" else _runtime.available()
+        return {
+            "mode": mode,
+            "active": False,
+            "available": avail,
+            "api": _runtime.module_api() if avail else None,
+            "serves": [],
+            "reason": reason,
+        }
     available = _runtime.available()
     from ..backends.fences import DENSE_VERIFY_SHAPES
 
     return {
         "mode": mode,
+        "active": bool(available),
         "available": available,
+        "api": _runtime.module_api() if available else None,
         "serves": list(SERVED_BACKENDS) if available else [],
         "reason": "" if available else _runtime.unavailable(),
         "module_version": _runtime.module_version(),

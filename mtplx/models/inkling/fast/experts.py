@@ -1966,10 +1966,11 @@ def _panel_indirect_kernel(product, fp4, fold, s_val, wide=False, xh=False, lut=
 
 
 def _native_launch_atomic():
-    from mtplx.engine.runtime import native_module
+    from mtplx.engine import runtime as engine_runtime
 
-    native = native_module()
-    return getattr(native, "launch_atomic", None) if native is not None else None
+    if not engine_runtime.available():
+        return None
+    return engine_runtime.native_module().launch_atomic
 
 
 def _collapsed_panel_visit(block, norm_weight, src, fp4, rows, eps, layouts, dtype):

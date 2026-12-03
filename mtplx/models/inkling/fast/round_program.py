@@ -223,11 +223,8 @@ def zero_undo_commit_enabled() -> bool:
         "1", "on", "true", "yes"
     ):
         return False
-    try:
-        native = engine_site._native_module()
-    except Exception:
-        native = None
-    return native is not None and hasattr(native, "commit_kv_pair")
+    # commit_kv_pair is part of REQUIRED_NATIVE_SYMBOLS (NATIVE_API >= 2).
+    return engine_runtime.available()
 
 
 def _default_spin_lead_us() -> int:
@@ -240,13 +237,13 @@ def _default_spin_lead_us() -> int:
 
 def _ensure_spin_lead(engine: Any) -> None:
     native = getattr(engine, "_native", None)
-    if native is None or not hasattr(native, "set_spin_lead_us"):
+    if native is None:
         return
     if getattr(engine, "_mtplx_spin_configured", False):
         return
     us = _default_spin_lead_us() if engine_site.fast_step_enabled() else 0
     try:
-        if hasattr(native, "spin_lead_us") and int(native.spin_lead_us()) == 0 and us > 0:
+        if int(native.spin_lead_us()) == 0 and us > 0:
             native.set_spin_lead_us(us)
         engine._mtplx_spin_configured = True
     except Exception:
@@ -373,11 +370,10 @@ def draft_inputs(drafter, dcache, length: int, *, scalar_cache: dict | None = No
                 return None, "draft_ring_skew"
             newest, rows = slot, min(length, block.window)
     offset = newest_a = count_a = length_a = None
-    if scalar_cache is not None and engine_site.fast_step_enabled():
-        native = engine_site._native_module()
-        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+    if scalar_cache is not None and engine_site.fast_step_enabled() and engine_runtime.available():
+        writer = engine_site._native_module().write_scalar_inplace
         cached = scalar_cache.get("draft_scalars")
-        if writer is not None and cached is not None:
+        if cached is not None:
             o0, n0, c0, l0 = cached
             if (writer(o0, (length,)) and writer(n0, (newest,))
                     and writer(c0, (rows,)) and writer(l0, (length,))):
@@ -1720,9 +1716,10 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
     if engine is None:
         return None
     native = getattr(engine, "_native", None)
-    step_fn = getattr(native, "step_round", None) if native is not None else None
-    if step_fn is None:
+    if native is None:
         return None
+    # Engine.step_round is part of REQUIRED_ENGINE_METHODS (NATIVE_API >= 2).
+    step_fn = native.step_round
     entries = getattr(replay, "_entries", None)
     if not isinstance(entries, dict):
         return None
@@ -1920,11 +1917,10 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
             view, draft_in = draft_inputs(drafter, dcache, state.length, scalar_cache=scalar_cache)
     seed_lo, seed_hi = fast_round.seed_pair(seed) if seed is not None else fast_round.seed_pair(0)
     anchor_a = position_a = seed_a = None
-    if scalar_cache is not None and seed is not None:
-        native = engine_site._native_module()
-        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+    if scalar_cache is not None and seed is not None and engine_runtime.available():
+        writer = engine_site._native_module().write_scalar_inplace
         cached_h = scalar_cache.get("head_scalars")
-        if writer is not None and cached_h is not None:
+        if cached_h is not None:
             a0, p0, s0 = cached_h
             if writer(a0, (int(anchor),)) and writer(p0, (int(position),)) and writer(s0, (seed_lo, seed_hi)):
                 anchor_a, position_a, seed_a = a0, p0, s0
@@ -1949,11 +1945,10 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     stops_a = remaining_a = None
     if commit:
         padded_stops = stop_ids + [-2] * (MAX_STOPS - len(stop_ids))
-        if scalar_cache is not None:
-            native = engine_site._native_module()
-            writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+        if scalar_cache is not None and engine_runtime.available():
+            writer = engine_site._native_module().write_scalar_inplace
             cached_c = scalar_cache.get("commit_scalars")
-            if writer is not None and cached_c is not None:
+            if cached_c is not None:
                 st0, rm0, last_stops = cached_c
                 ok_s = (last_stops == padded_stops) or writer(st0, padded_stops)
                 if ok_s and writer(rm0, (int(remaining),)):

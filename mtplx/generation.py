@@ -12009,12 +12009,6 @@ def generate_mtpk(
             abort_check=abort_check,
         )
 
-    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
-    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
-    # the shortlist. They are remapped to full-vocab ids at the single draft
-    # convergence point below, width-guarded on the logits row so an
-    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
-    _frspec_legacy_ids, _frspec_legacy_full = _installed_proposal_vocabulary(rt.model)
     if not rt.mtp_enabled:
         raise RuntimeError("generate_mtpk requires an MTP-enabled runtime")
     if getattr(rt, "backend_id", None) == "inkling2_loop":
@@ -12031,6 +12025,12 @@ def generate_mtpk(
                         constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
                         store_prefix_snapshot=store_prefix_snapshot, verify_strategy=verify_strategy,
                         thinking_guard=thinking_guard)
+    # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
+    # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
+    # the shortlist. They are remapped to full-vocab ids at the single draft
+    # convergence point below, width-guarded on the logits row so an
+    # unswapped graph degrades to exact full-vocab drafting, never a mismap.
+    _frspec_legacy_ids, _frspec_legacy_full = _installed_proposal_vocabulary(rt.model)
     from .engine import sites_qwen35
     routed_verify = sites_qwen35.serves(rt)
     if verify_strategy is None:

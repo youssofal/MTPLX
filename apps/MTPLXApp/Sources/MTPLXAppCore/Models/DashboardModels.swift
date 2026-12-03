@@ -1445,6 +1445,11 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// The Metal memory limit the engine configured: the line its memory
     /// guard measures against (`/health` `metal_memory_caps`).
     public var metalMemoryCaps: MetalMemoryCaps?
+    /// Native Metal engine live state (`/health` `native_engine_*`).
+    public var nativeEngineActive: Bool?
+    public var nativeEngineVersion: String?
+    public var nativeEngineAPI: Int?
+    public var nativeEngineReason: String?
 
     public struct VisionCapability: Codable, Equatable, Sendable {
         public var enabled: Bool
@@ -1491,6 +1496,10 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case thermalPressure = "thermal_pressure"
         case vision
         case metalMemoryCaps = "metal_memory_caps"
+        case nativeEngineActive = "native_engine_active"
+        case nativeEngineVersion = "native_engine_version"
+        case nativeEngineAPI = "native_engine_api"
+        case nativeEngineReason = "native_engine_reason"
     }
 }
 

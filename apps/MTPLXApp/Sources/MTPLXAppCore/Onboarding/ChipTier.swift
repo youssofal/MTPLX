@@ -64,6 +64,9 @@ public struct DetectedHardware: Equatable, Sendable {
     /// CLI was not reached.
     public var nativeEngineArchitectures: [String]
     public var nativeEngineDenseShapes: [[Int]]
+    /// True only when the native Metal engine loaded, passed its API/symbol
+    /// checks, and is actively serving (not switched off or in shadow mode).
+    public var nativeEngineActive: Bool
 
     public init(
         chipName: String,
@@ -73,7 +76,8 @@ public struct DetectedHardware: Equatable, Sendable {
         gpuCoreCount: Int? = nil,
         cpuCoreCount: Int? = nil,
         nativeEngineArchitectures: [String] = [],
-        nativeEngineDenseShapes: [[Int]] = []
+        nativeEngineDenseShapes: [[Int]] = [],
+        nativeEngineActive: Bool? = nil
     ) {
         self.chipName = chipName
         self.appleSiliconGeneration = appleSiliconGeneration
@@ -83,13 +87,16 @@ public struct DetectedHardware: Equatable, Sendable {
         self.cpuCoreCount = cpuCoreCount
         self.nativeEngineArchitectures = nativeEngineArchitectures
         self.nativeEngineDenseShapes = nativeEngineDenseShapes
+        self.nativeEngineActive = nativeEngineActive ?? !nativeEngineArchitectures.isEmpty
     }
 
     /// Whether the Metal engine serves `option` on this Mac: the V3 badge.
-    /// Compared by the checkpoint's architecture, the key the engine's sites
-    /// use: a family name (`qwen3_6`) or a backend id (`qwen3_next`) is
-    /// shared by dense and mixture-of-experts packs alike.
+    /// Gated on `nativeEngineActive` so an unavailable or disabled engine
+    /// never displays a V3 badge. Compared by the checkpoint's architecture,
+    /// the key the engine's sites use: a family name (`qwen3_6`) or a backend
+    /// id (`qwen3_next`) is shared by dense and mixture-of-experts packs alike.
     public func nativeEngineServes(_ option: MTPLXModelOption) -> Bool {
+        guard nativeEngineActive else { return false }
         guard let architecture = option.checkpointArchitecture else { return false }
         if architecture == "qwen3_5" {
             guard let shape = option.denseVerifyShape else { return false }

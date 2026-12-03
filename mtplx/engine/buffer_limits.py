@@ -64,7 +64,7 @@ def _native() -> Any | None:
 
         if not _runtime.available():
             return None
-        return getattr(_runtime.native_module(), "command_buffer_limits", None)
+        return _runtime.native_module().command_buffer_limits
     except Exception:  # noqa: BLE001 - a missing module leaves MLX's rule alone
         return None
 

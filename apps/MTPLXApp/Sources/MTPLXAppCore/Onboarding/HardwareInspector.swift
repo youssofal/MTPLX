@@ -84,6 +84,14 @@ public struct HardwareInspector: Sendable {
             ?? raw["logical_cpu_cores"] as? Int
             ?? raw["physical_cpu_cores"] as? Int
         let nativeEngine = raw["native_engine"] as? [String: Any]
+        let nativeActive: Bool = {
+            if let explicit = nativeEngine?["active"] as? Bool {
+                return explicit
+            }
+            let mode = (nativeEngine?["mode"] as? String) ?? "auto"
+            let avail = (nativeEngine?["available"] as? Bool) ?? false
+            return mode == "auto" && avail
+        }()
         return DetectedHardware(
             chipName: chipName,
             appleSiliconGeneration: appleSiliconGeneration,
@@ -93,8 +101,9 @@ public struct HardwareInspector: Sendable {
                 : Int64(ProcessInfo.processInfo.physicalMemory),
             gpuCoreCount: gpuCoreCount,
             cpuCoreCount: cpuCoreCount,
-            nativeEngineArchitectures: nativeEngine?["serves"] as? [String] ?? [],
-            nativeEngineDenseShapes: nativeEngine?["dense_shapes"] as? [[Int]] ?? []
+            nativeEngineArchitectures: nativeActive ? (nativeEngine?["serves"] as? [String] ?? []) : [],
+            nativeEngineDenseShapes: nativeActive ? (nativeEngine?["dense_shapes"] as? [[Int]] ?? []) : [],
+            nativeEngineActive: nativeActive
         )
     }
 

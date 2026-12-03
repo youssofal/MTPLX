@@ -43,6 +43,19 @@ final class NativeEngineBadgeTests: XCTestCase {
         XCTAssertFalse(mac(serving: []).nativeEngineServes(try card("flash-next-optimized-speed")))
     }
 
+    func testInactiveNativeEngineHidesBadgeEvenWhenArchitecturesAreListed() throws {
+        let inactive = DetectedHardware(
+            chipName: "Apple M5 Max",
+            unifiedMemoryBytes: Int64(128) << 30,
+            nativeEngineArchitectures: ["qwen4_exp", "qwen3_5_moe", "qwen3_5", "inkling2_loop"],
+            nativeEngineDenseShapes: [[2560, 9216], [4096, 12288]],
+            nativeEngineActive: false
+        )
+        XCTAssertFalse(inactive.nativeEngineServes(try card("flash-next-optimized-speed")))
+        XCTAssertFalse(inactive.nativeEngineServes(try card("qwen36-35b-a3b-optimized-speed")))
+        XCTAssertFalse(inactive.nativeEngineServes(try card("qwen35-9b-optimized-speed")))
+    }
+
     func testDenseVerifyCardsFollowTheAvailableDenseSite() throws {
         let dense = mac(serving: ["qwen3_5"])
         for id in ["qwen35-4b-optimized-speed", "qwen35-4b-optimized-quality", "qwen35-9b-optimized-speed",

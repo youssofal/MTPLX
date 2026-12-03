@@ -12,10 +12,13 @@ def test_the_engine_serves_its_backends_only_where_it_loads(monkeypatch):
     monkeypatch.delenv(engine_runtime.SWITCH_ENV, raising=False)
     monkeypatch.setattr(engine_runtime, "available", lambda: True)
     monkeypatch.setattr(engine_runtime, "module_version", lambda: "1.2")
+    monkeypatch.setattr(engine_runtime, "module_api", lambda: 2)
     assert coverage.status() == {
         "mode": "auto",
+        "active": True,
         "available": True,
-        "serves": ["qwen4_exp", "qwen3_5_moe", "qwen3_5"],
+        "api": 2,
+        "serves": ["inkling2_loop", "qwen4_exp", "qwen3_5_moe", "qwen3_5"],
         "reason": "",
         "module_version": "1.2",
         "dense_shapes": [[2560, 9216], [4096, 12288]],
@@ -23,7 +26,7 @@ def test_the_engine_serves_its_backends_only_where_it_loads(monkeypatch):
     monkeypatch.setattr(engine_runtime, "available", lambda: False)
     monkeypatch.setattr(engine_runtime, "unavailable", lambda: "module_missing")
     missing = coverage.status()
-    assert missing["serves"] == [] and missing["reason"] == "module_missing"
+    assert missing["active"] is False and missing["serves"] == [] and missing["reason"] == "module_missing"
 
 
 def test_switched_off_or_shadow_serves_nothing(monkeypatch):

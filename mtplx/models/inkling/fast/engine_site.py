@@ -185,11 +185,10 @@ def state_inputs(state, *, scalar_cache: dict | None = None):
     newest_val = 0 if newest is None else newest
     count_val = min(length, window)
     pos = newest_a = count_a = None
-    if scalar_cache is not None and fast_step_enabled():
-        native = _native_module()
-        writer = getattr(native, "write_scalar_inplace", None) if native is not None else None
+    if scalar_cache is not None and fast_step_enabled() and engine_runtime.available():
+        writer = _native_module().write_scalar_inplace
         cached = scalar_cache.get("target_scalars")
-        if writer is not None and cached is not None:
+        if cached is not None:
             p0, n0, c0 = cached
             if writer(p0, (length,)) and writer(n0, (newest_val,)) and writer(c0, (count_val,)):
                 pos, newest_a, count_a = p0, n0, c0

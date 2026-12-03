@@ -181,13 +181,23 @@ def process_report() -> dict[str, Any]:
     if _runtime.mode() == "0":
         # Off never loads the compiled module.
         report["available"] = None
+        report["active"] = False
+        report["api"] = None
+        report["reason"] = "switched off (MTPLX_NATIVE_ENGINE=0)"
         return report
     report["available"] = _runtime.available()
     reason = _runtime.unavailable()
     if reason:
         report["unavailable"] = reason
+        report["active"] = False
+        report["api"] = None
+        report["reason"] = reason
     else:
         report["module_version"] = _runtime.module_version()
+        report["api"] = _runtime.module_api()
+        is_shadow = _runtime.mode() == "shadow"
+        report["active"] = not is_shadow
+        report["reason"] = "shadow mode compares, never serves" if is_shadow else None
         dump = _runtime.dump_dir()
         if dump is not None:
             report["dump_dir"] = str(dump)

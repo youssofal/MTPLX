@@ -344,12 +344,13 @@ struct ModelPickerOverlay: View, Equatable {
         let removalReference = row.installedPath.flatMap {
             backend.cachedModelReference(forInstalledPath: $0)
         }
+        let liveEngineActive = backend.daemonState != .running || (backend.health?.nativeEngineActive ?? true)
         ModelRowView(
             displayName: row.displayName,
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
-            servedByNativeEngine: detectedHardware?.nativeEngineServes(row.option) ?? false,
+            servedByNativeEngine: liveEngineActive && (detectedHardware?.nativeEngineServes(row.option) ?? false),
             selected: row.selected,
             applying: applyingModelID == row.id,
             removing: removingModelID == row.id,

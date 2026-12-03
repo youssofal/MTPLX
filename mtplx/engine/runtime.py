@@ -29,8 +29,50 @@ MODULE_ENV = "MTPLX_NATIVE_ENGINE_MODULE"  # developer override: path to a built
 TEST_FAIL_START_ENV = "MTPLX_NATIVE_ENGINE_TEST_FAIL_START"
 
 # What this file expects from the compiled module.  A module that reports a
-# different number is refused, so a stale build can never serve.
-NATIVE_API = 1
+# different number or lacks any required symbol is refused at load time, so
+# a stale build can never serve or silently degrade behind getattr(..., None).
+NATIVE_API = 2
+
+# Load-time contract verified by `_check_module` for every NATIVE_API == 2 module.
+REQUIRED_NATIVE_SYMBOLS: tuple[str, ...] = (
+    "NATIVE_API",
+    "__version__",
+    "BUILT_AGAINST_MLX",
+    "self_check",
+    "abi_probe",
+    "Engine",
+    "command_buffer_limits",
+    "write_history_rows",
+    "write_history_rows_many",
+    "commit_kv_pair",
+    "launch_atomic",
+    "read_packet_fast",
+    "read_u32_pair",
+    "write_scalar_inplace",
+    "overwrite_descriptor",
+    "is_donatable",
+)
+
+REQUIRED_ENGINE_METHODS: tuple[str, ...] = (
+    "record_begin",
+    "record_mark",
+    "record_end",
+    "seal",
+    "can_run",
+    "run",
+    "submit",
+    "collect",
+    "step_round",
+    "set_spin_lead_us",
+    "spin_lead_us",
+    "release_idle_temporaries",
+    "mark_tail",
+    "tail_intact",
+    "relax_input",
+    "last_short_detail",
+    "layout_key",
+    "clone_layout",
+)
 
 _OFF = {"0", "off", "false", "no", "none", "disable", "disabled"}
 _SHADOW = {"shadow"}
@@ -153,6 +195,14 @@ def _check_module(module: Any) -> str:
     """Everything that must hold before the module may serve; "" when it does."""
 
     try:
+        missing = [name for name in REQUIRED_NATIVE_SYMBOLS if not hasattr(module, name)]
+        engine_cls = getattr(module, "Engine", None)
+        if engine_cls is not None:
+            for method in REQUIRED_ENGINE_METHODS:
+                if not hasattr(engine_cls, method):
+                    missing.append(f"Engine.{method}")
+        if missing:
+            return f"missing required native symbols (API {NATIVE_API}): {', '.join(missing)}"
         import mlx.core as mx
 
         built = str(getattr(module, "BUILT_AGAINST_MLX", ""))
@@ -199,6 +249,52 @@ def native_module() -> Any:
 def module_version() -> str:
     _load()
     return str(getattr(_NATIVE, "__version__", "")) if _NATIVE is not None else ""
+
+
+def module_api() -> int | None:
+    _load()
+    if _NATIVE is None:
+        return None
+    val = getattr(_NATIVE, "NATIVE_API", None)
+    return int(val) if isinstance(val, int) else None
+
+
+def status_summary() -> dict[str, Any]:
+    """First-class native engine status for startup banners, /health, and request receipts.
+
+    Never loads the compiled module when ``MTPLX_NATIVE_ENGINE=0`` explicitly disables it.
+    """
+
+    current_mode = mode()
+    if current_mode == "0":
+        return {
+            "native_engine_active": False,
+            "native_engine_version": None,
+            "native_engine_api": None,
+            "native_engine_reason": "switched off (MTPLX_NATIVE_ENGINE=0)",
+        }
+    if not available():
+        return {
+            "native_engine_active": False,
+            "native_engine_version": None,
+            "native_engine_api": None,
+            "native_engine_reason": unavailable() or "module_missing",
+        }
+    ver = module_version() or None
+    api = module_api()
+    if current_mode == "shadow":
+        return {
+            "native_engine_active": False,
+            "native_engine_version": ver,
+            "native_engine_api": api,
+            "native_engine_reason": "shadow mode compares, never serves",
+        }
+    return {
+        "native_engine_active": True,
+        "native_engine_version": ver,
+        "native_engine_api": api,
+        "native_engine_reason": None,
+    }
 
 
 def engine() -> "Engine":

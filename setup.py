@@ -20,13 +20,24 @@ class NativeExecutor(build_ext):
             subprocess.run([str(root / "native/build.sh"), sys.executable, "--stage", str(stage), "--no-selftest"],
                            check=True)
         except (OSError, subprocess.CalledProcessError) as exc:
-            # A source install on a Mac without the build tools still installs and runs:
-            # the engine reports itself unavailable (``mtplx.engine.runtime.unavailable()``,
-            # /health) and every replay site serves from MLX. Release builds set
-            # MTPLX_REQUIRE_NATIVE=1 so a missing executor fails the build instead.
+            # Release and CI builds set MTPLX_REQUIRE_NATIVE=1 so any native
+            # build failure aborts the install immediately. Source installs on
+            # machines without Apple build tools still install, but fail loudly
+            # on stderr so a broken native build is never silently masked.
             if os.environ.get("MTPLX_REQUIRE_NATIVE") == "1":
                 raise
-            print(f"warning: mtplx native executor not built ({exc}); MTPLX runs without it", file=sys.stderr)
+            banner = (
+                "\n"
+                "========================================================================\n"
+                "ERROR: MTPLX native Metal executor (mtplx._engine) FAILED TO BUILD.\n"
+                f"Cause: {exc}\n"
+                "MTPLX will install WITHOUT the V3 native Metal engine and will fall back\n"
+                "to slower MLX execution (reported loudly at startup and on /health).\n"
+                "Run `native/build.sh` to diagnose, or set MTPLX_REQUIRE_NATIVE=1 to\n"
+                "treat native build failures as fatal.\n"
+                "========================================================================\n"
+            )
+            print(banner, file=sys.stderr)
             # Nothing was built, so nothing may be expected: an editable install copies every
             # listed extension's output and would otherwise fail where the normal install succeeds.
             self.extensions = [other for other in self.extensions if other is not ext]
