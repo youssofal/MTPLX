@@ -29,10 +29,9 @@ large score/top-k operation:
   partial non-interleaved RoPE.
 
 Each public helper below expresses its complete chain as one Metal dispatch.
-They deliberately accept already-projected rows.  This is the same boundary as
-vLLM's fused indexer-Q kernel and, importantly for MTPLX, also works when the
-indexer projection is packed into the attention layer's shared quantized QKV
-projection.
+They deliberately accept already-projected rows, keeping a clean post-projection
+boundary that also works when the indexer projection is packed into the
+attention layer's shared quantized QKV projection.
 
 There is no silent eager fallback in this module.  The model owns the fail-
 closed eligibility check and keeps its stock MLX implementation as the oracle.

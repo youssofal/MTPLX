@@ -1725,7 +1725,7 @@ def test_deepseek_v4_routes_to_supported_ar_backend(tmp_path):
 
 
 def test_deepseek_v4_mtp_split_stays_backend_pending(tmp_path):
-    # An MTP-split V4 checkpoint (vLLM layout) still has no runnable MTP backend;
+    # An MTP-split V4 checkpoint still has no runnable MTP backend;
     # it must keep detecting as the pending deepseek-v4-mtp arch, not get captured
     # by the AR "deepseek-v4" entry (the substring-alias hazard).
     (tmp_path / "config.json").write_text(

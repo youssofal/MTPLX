@@ -25,6 +25,17 @@ def test_check_copies_are_charged_against_the_shed_floor(monkeypatch):
     assert site_module._room_for_relocated_banks is site_module.room_for_check_copies
 
 
+def test_a_mac_whose_memory_cannot_be_read_declines_the_check(monkeypatch):
+    # Review r3, S-R3-3: a check is optional work, so no reading means no check.
+    monkeypatch.setattr(system_memory, "read_system_memory", lambda: None)
+    monkeypatch.setenv("MTPLX_SYSTEM_MEMORY_GUARD", "1")
+    assert not site_module.room_for_check_copies(64 << 20)
+    assert not site_module.room_for_check_copies(0)
+    # With the guard switched off nothing is read, and the check runs as before.
+    monkeypatch.setenv("MTPLX_SYSTEM_MEMORY_GUARD", "0")
+    assert site_module.room_for_check_copies(64 << 20)
+
+
 def _bank(capacity_plan):
     begun = []
     site = SimpleNamespace(plan=lambda geometry, quiet, family: True, quiet_start=lambda count, family: False,

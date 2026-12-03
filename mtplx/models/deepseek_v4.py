@@ -132,7 +132,7 @@ Status:
   * ``deepseek-v4`` is registered in ``mtplx/backends/registry.py`` so ``mtplx serve``
     resolves the load path.  That arch_id is what BOTH the AR-only mlx-community
     conversions and an MTP-bearing merged directory detect as; the separate
-    ``deepseek-v4-mtp`` entry describes vLLM's *split* checkpoint layout, which is a
+    ``deepseek-v4-mtp`` entry describes the *split* checkpoint layout, which is a
     different artifact shape MTPLX still has no loader for.
 
 Decode-path bytes (tests/test_deepseek_v4_o_lora.py, tests/test_deepseek_v4_dtypes.py):

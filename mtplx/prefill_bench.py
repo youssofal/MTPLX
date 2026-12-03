@@ -607,7 +607,7 @@ def _sync_and_clear_cache_between_contexts() -> float:
     """Drain MLX work and clear reusable buffers between ladder rows.
 
     This is deliberately benchmark-harness hygiene, not timed model work. It
-    mirrors oMLX's safety rule: synchronize first, then clear, so we do not
+    enforces the Metal buffer safety rule: synchronize first, then clear, so we do not
     release buffers still referenced by in-flight Metal command buffers.
     """
     started = time.perf_counter()

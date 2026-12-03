@@ -102,9 +102,9 @@ def test_stock_size_refs_stay_in_the_stock_lane(ref: str) -> None:
 
 
 def test_stock_size_ref_keeps_stock_sampler_defaults() -> None:
-    # The published-benchmark blame vector: stock Qwen3-8B served with the
-    # 3.8 thinking sampler (temp 1.0) looks noisy next to llama.cpp on the
-    # identical model. Stock refs must keep the stock lane defaults.
+    # Stock Qwen3-8B served with the 3.8 thinking sampler (temp 1.0) looks
+    # noisy compared to its stock temp 0.6 sampler on the identical model.
+    # Stock refs must keep the stock lane defaults.
     sampler = sampler_defaults_for_model(
         "Qwen/Qwen3-8B", None, QWEN3_NEXT_DESCRIPTOR
     )

@@ -344,7 +344,7 @@ def inject_qwen3_5_mtp_support(
                 layer_cache = layer_cache[0] if layer_cache else None
             e = self.mtp.pre_fc_norm_embedding(self.model.embed_tokens(next_token_ids))
             h = self.mtp.pre_fc_norm_hidden(hidden_states)
-            # vLLM/DeepSeek reference concat order is [embedding, hidden].
+            # Upstream DeepSeek/Qwen MTP concat order is [embedding, hidden].
             mixed = self.mtp.fc(mx.concatenate([e, h], axis=-1))
             mask = create_attention_mask(mixed, layer_cache)
             hidden = self.mtp.layers[0](mixed, mask=mask, cache=layer_cache)

@@ -248,7 +248,7 @@ def expected_gemma4_vision_keys(
 ) -> set[str]:
     """Return the exact set of vision + multimodal-embedder keys expected for Gemma 4.
 
-    Mirrors ``google/gemma-4-31B-it`` and ``mlx_vlm.models.gemma4``:
+    Mirrors ``google/gemma-4-31B-it`` and the normalized MTPLX Gemma 4 vision layout:
     - ``patch_embedder.input_proj.weight``
     - ``patch_embedder.position_embedding_table``
     - ``std_bias`` and ``std_scale`` when ``vision_config.standardize`` is True

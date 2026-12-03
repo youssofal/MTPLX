@@ -54,8 +54,5 @@ class Step3p5MTPBackend(MTPBackend):
                 "MTP consumes the trunk pre-final-norm hidden; norms are "
                 "zero-centered (Gemma-style)."
             ),
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/step3p5_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/step3p5.py",
-            ],
+            "references": [],
         }

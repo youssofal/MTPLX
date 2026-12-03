@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 # A busy GPU may vary both arms while still pricing every replay of one below the other.
 _RACE_MARGIN_PERCENT = 5
 _OVERLAP_RETRY_SECONDS = 24 * 60 * 60
+_OVERLAP_VISITS = 3
 _RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
 
 
@@ -259,8 +260,10 @@ class ProofCache:
     def decide(self, name, shape, prove, *, race=None):
         """Return (plan, reason). prove() returns that pair. Optional race(plan) returns two GPU minima in ns.
 
-        Completed prices survive a reload. Overlapping samples can be retried once a day.
-        A first probe or timer that fails without a measurement is retried on the next install.
+        Completed prices survive a reload. Overlapping samples are retried once a day, on at
+        most _OVERLAP_VISITS visits in a row. A first probe or timer that fails without a
+        measurement is retried on the next install. A saved result comes back exactly as
+        it was served when proved.
         """
         with self._lock:
             return self._decide(name, shape, prove, race)
@@ -315,12 +318,19 @@ class ProofCache:
                 timing = {"shape": shape, "stock_gpu_ns": stock, "candidate_gpu_ns": candidate,
                           "decision": decision, "confirmed": decision != "inconclusive", "measured_s": elapsed, **details}
                 if decision == "inconclusive":
-                    timing["retry_after"] = time.time() + _OVERLAP_RETRY_SECONDS
+                    # Overlapping visits are counted in a row. A Mac that is always busy
+                    # stops paying for the daily retry; the next install races afresh.
+                    previous = expired_race if (expired_race or {}).get("decision") == "inconclusive" else None
+                    timing["overlaps"] = int(previous.get("overlaps", 1)) + 1 if previous else 1
+                    if timing["overlaps"] < _OVERLAP_VISITS:
+                        timing["retry_after"] = time.time() + _OVERLAP_RETRY_SECONDS
                 self._races.setdefault(name, {})[key] = {**timing, "from_cache": False}
                 if decision != "win":
                     stock_price, candidate_price = map(min, arms)
                     metric = "encode plus GPU" if details.get("price_metric") == "encode_plus_gpu" else "GPU"
                     plan, reason = None, f"{metric} minimum {candidate_price} ns vs stock {stock_price} ns ({decision})"
+                    if decision == "inconclusive" and "retry_after" not in timing:
+                        reason += f"; ranges overlapped on {timing['overlaps']} visits in a row, not retried on this install"
         except Exception as exc:  # GPU or compiler failure is a verdict for this load only
             plan, reason = None, f"{name} first-use check raised {type(exc).__name__}: {exc}"
             persist = False
@@ -330,6 +340,16 @@ class ProofCache:
             timing = {**expired_race, "retry_after": time.time() + _OVERLAP_RETRY_SECONDS, "retry_error": str(reason)}
             self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
             persist = True
+        if persist:
+            # Later loads read this result back as JSON. This load gets the same lists,
+            # string keys, key order and plain strings, so a cut's consumer sees one
+            # plan whether its proof ran now or came from the cache.
+            try:
+                # Keys become strings first, then sort as the saved file sorts them.
+                plan, reason = json.loads(json.dumps(json.loads(json.dumps([plan, reason])), sort_keys=True))
+            except (TypeError, ValueError) as exc:
+                log.warning("Serving %s's proof for this load only: its result is not JSON: %s", name, exc)
+                persist = False
         self._memo[key] = (plan, reason)
         if persist and path is not None:
             result = [plan, reason]

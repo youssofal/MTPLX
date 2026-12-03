@@ -1,6 +1,6 @@
-"""Intra-forward async dispatch rungs for chunked prefill (Speed War 2 row 5-C4).
+"""Intra-forward async dispatch rungs for chunked prefill.
 
-Mechanism (mlxfast arena receipt, prefill 939->972 on the M5-class ranked box):
+Mechanism:
 MLX builds a whole prefill-chunk forward lazily and dispatches only at the
 end-of-chunk eval, so the GPU idles while the host walks 64 layers of graph
 construction. Dispatching ``mx.async_eval`` on the hidden stream at layer 0

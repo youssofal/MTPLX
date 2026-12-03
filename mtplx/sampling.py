@@ -13,7 +13,7 @@ import numpy as np
 
 from .attention_context import kv_attention_failure_line
 
-# OpenAI/vLLM valid range for presence_penalty / frequency_penalty.
+# OpenAI valid range for presence_penalty / frequency_penalty.
 PENALTY_MIN = -2.0
 PENALTY_MAX = 2.0
 
@@ -309,7 +309,7 @@ def apply_penalties(
 
         logit[j] -= frequency_penalty * count[j] + presence_penalty * (count[j] > 0)
 
-    Matches OpenAI's published formula and vLLM (``model_executor/layers/utils.py``):
+    Matches OpenAI's published formula:
     a positive penalty lowers the logit of reused tokens. ``token_counts`` maps a
     token id to how many times it has appeared **in the completion so far** (the
     caller scopes this to output tokens; the prompt is excluded). Penalties are

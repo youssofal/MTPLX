@@ -150,8 +150,8 @@ _KNOWN_PUBLIC_MODEL_ALIASES = {
 }
 
 
-# Checkpoint prefixes the vision tower tensors live under (mlx-vlm layout and
-# the Hugging Face Qwen3.5 MoE layout); mirrors mtplx.vision.qwen3_vl_tower.
+# Checkpoint prefixes the vision tower tensors live under (normalized vision
+# layout and the Hugging Face Qwen3.5 MoE layout); mirrors mtplx.vision.qwen3_vl_tower.
 _VISION_TENSOR_PREFIXES = ("vision_tower.", "model.visual.", "visual.")
 _PAIR_TOKENIZER_FILENAMES = (
     "tokenizer.json",

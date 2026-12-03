@@ -1,9 +1,8 @@
 """Shape-stable QSA replay metadata for speculative MTP cycles.
 
-SGLang's DSA multi-step backend computes request/page-table metadata once and
-copies it into each CUDA-graph backend.  Qwen4Exp in MTPLX has no page table
-and no per-draft-step backend: it serves one sequence through one positional
-``QSACache``.  The metadata worth staging here is consequently smaller:
+Qwen4Exp in MTPLX has no page table and no per-draft-step backend: it serves
+one sequence through one positional ``QSACache``. Staging compact replay
+metadata ahead of graph capture keeps the speculative loop shape-stable:
 
 * the raw/pooled backing capacities needed by a captured draft or verify
   window, and

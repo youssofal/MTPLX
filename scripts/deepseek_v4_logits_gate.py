@@ -12,8 +12,8 @@ running it is the coordinator's guarded GPU window, not CI. Component correctnes
 tests/test_deepseek_v4_new_math.py and tests/test_deepseek_v4_loader.py.
 
 Reference note: the authoritative HF reference (inference/model.py) needs
-CUDA/tilelang and 284B params — it does not run on this box, and llama.cpp has no
-deepseek_v4 arch, so no local numerical oracle exists for the *assembled* logits.
+CUDA/tilelang and 284B params — it does not run on this box, so no local
+numerical oracle exists for the *assembled* logits.
 This harness therefore (a) proves the full stack runs end-to-end and yields finite,
 non-degenerate logits with a sensible argmax, and (b) accepts --ref <logits.npy>
 to do the exact "logits match ref on a fixed prompt" diff once such a dump is

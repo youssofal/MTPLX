@@ -1,6 +1,6 @@
-"""Packed projection concats at small S (Speed War 2 row 27).
+"""Packed projection concats at small S.
 
-Mechanism (mlxfast arena crown overlay, 2026-08-19 re-scrape §3.4.5): several
+Mechanism: several
 projections of one layer read the SAME input activation; concatenating their
 weight rows at load time turns N quantized-matmul launches into one, then the
 output is split.

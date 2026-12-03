@@ -7,7 +7,7 @@ artifact resolved to "unknown" and ``tune_policy_for_model`` refused it.
 and calibrate.
 
 Depth is capped at D1: ``mimo_mtp_patch.mtp_forward`` raises on ``mtp_depth``
-above 1, and vLLM's proposer is single-token as well, so offering D2+ would
+above 1 (single-token proposer only), so offering D2+ would
 advertise depths the backend refuses.  Measured on a forged MiMo-7B-RL pack on
 an M3 Max: AR 69.69 tok/s, D1 91.38 tok/s (1.311x) at 69.2% acceptance.
 """

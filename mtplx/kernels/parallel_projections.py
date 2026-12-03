@@ -104,5 +104,7 @@ def select(first, last, shapes, rows, context, proofs, *, cut, names, kind, pric
             stock, joined = mx.compile(stock), mx.compile(joined)
         return gpu_minima(stock, joined, [x], pinned=[leaf for layer in first for leaf in pack(layer)])
 
-    return proofs.decide(cut, key, lambda: prove(first, shapes, rows, context, names=names, kind=kind, last=last),
-                         race=race if price else None)
+    forms, why = proofs.decide(cut, key, lambda: prove(first, shapes, rows, context, names=names, kind=kind, last=last),
+                               race=race if price else None)
+    # A proof result is kept as JSON; the kernel cache keys on the forms as a tuple.
+    return (tuple(forms) if forms is not None else None), why

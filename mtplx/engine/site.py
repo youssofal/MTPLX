@@ -784,12 +784,17 @@ def room_for_check_copies(need: int) -> bool:
     A check is optional work, so its copies are charged against the shed floor
     (as the draft step's are), not the abort floor a request's own growth may
     reach: on an 8 or 16 GB Mac a copy the size of several KV banks must not
-    take the room the conversation needs to grow. A Mac the guard cannot read
-    reports no shortfall, as for every request."""
+    take the room the conversation needs to grow. A Mac whose memory cannot be
+    read declines the check (review r3, S-R3-3): a request is admitted without a
+    reading, optional work is not. With the memory guard switched off nothing is
+    read, and checks run as they did before the guard charged them."""
 
-    from ..system_memory import admission_shortfall_bytes, read_system_memory
+    from ..system_memory import admission_shortfall_bytes, read_system_memory, system_memory_guard_enabled
 
-    return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="shed") == 0
+    reading = read_system_memory()
+    if reading is None:
+        return not system_memory_guard_enabled()
+    return admission_shortfall_bytes(reading, growth_bytes=int(need), floor="shed") == 0
 
 
 _room_for_relocated_banks = room_for_check_copies

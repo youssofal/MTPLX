@@ -1,4 +1,4 @@
-"""Parity gate for the blocked-sequential GDN prefill kernel (omlx port).
+"""Parity gate for the blocked-sequential GDN prefill kernel.
 
 The kernel must match the stock mlx-lm gated-delta path on the real
 Qwen3.6 GDN shapes before it can route any traffic: same y (within input

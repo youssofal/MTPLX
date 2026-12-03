@@ -142,8 +142,8 @@ SUPPORTED_RESPONSE_FORMAT_TYPES = ("text", "json_object", "json_schema")
 # JSON value, so the generic grammar pins the top-level type.
 _JSON_OBJECT_SCHEMA: dict[str, Any] = {"type": "object"}
 
-# Whitespace the JSON grammars admit wherever JSON allows it: the `space` rule
-# of llama.cpp's json-schema-to-grammar (`| " " | "\n"{1,2} [ \t]{0,20}`), i.e.
+# Whitespace the JSON grammars admit wherever JSON allows it: a bounded
+# `space` rule (`| " " | "\n"{1,2} [ \t]{0,20}`), i.e.
 # one space, or one or two newlines followed by at most 20 spaces or tabs.
 # llguidance's default is `[\x20\x0A\x0D\x09]+` at every such point: unbounded,
 # CR included. Whitespace leaves the grammar exactly where it was, so once a
@@ -581,8 +581,7 @@ def _think_prelude_max_chars() -> int:
 
     Bounding the prelude regex makes the grammar itself force the close. Because the
     bound is carried by the sampling-time token mask rather than by scheduler state,
-    it cannot go stale under speculative decoding -- the failure mode that silently
-    disabled vLLM's thinking budget whenever MTP was on, fixed only in vLLM 0.21.0.
+    it cannot go stale under speculative decoding.
 
     ``MTPLX_THINK_PRELUDE_MAX_CHARS=0`` restores the previous unbounded behaviour.
     """

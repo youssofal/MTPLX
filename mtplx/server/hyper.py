@@ -17,7 +17,7 @@ stage H0, before any width machinery exists:
 2. **Singleton passthrough.** At width 1 the request rides the UNTOUCHED
    serial B1 path — solo MTP oracle, paged KV cache, custom Metal fast paths,
    CompiledVerifyBank, all intact. No padded batch object is ever built at
-   width 1 and no gather/wait window is ever held (the oMLX lesson: a width-1
+   width 1 and no gather/wait window is ever held (a width-1
    ride through a batched driver eats the ~380-vs-137 ms eager-verify tax and
    loses the parity gate). Width-1 must therefore never route through any
    batched driver — dense batched-MTP drivers force-disable paged KV + custom

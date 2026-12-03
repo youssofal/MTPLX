@@ -928,7 +928,7 @@ def _small_m_qmm4_kernel(group_size: int, dtype: mx.Dtype):
 
 
 def small_m_qmm4_matmul(x: mx.array, module: nn.QuantizedLinear) -> mx.array:
-    """Compute ``module(x)`` with a BM=8 dflash-style qmm prototype."""
+    """Compute ``module(x)`` with a small-M BM=8 4-bit qmm prototype."""
     def fallback() -> mx.array:
         return module(x)
     if not is_small_m_qmm4_eligible(x, module):
