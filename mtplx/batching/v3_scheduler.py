@@ -1,0 +1,2722 @@
+"""Unified Non-HOL Continuous Batching Scheduler (B = 1..16) for MTPLX v3.
+
+Implements Wave 2-6 deliverables addressing Astra H9 / B8 / A3 and Fable P2-4 / P2-5:
+- **Planner-priced lane cap (B = 1..16):** Derived from
+  ``memory_plan.recommended_max_lanes(ram_gb, model_profile, context_len)`` and
+  ``plan_unified_admission(...)`` so constrained Macs stay at ``B = 1`` while
+  high-RAM Macs scale cleanly up to ``B = 16``.
+- **Exact runtime batch width (ZERO fixed padding buckets):** Executes exact
+  runtime cohorts ``B = 1, 2, 3, 5, ..., 16`` with zero wasteful power-of-two
+  padding buckets.
+- **Row-budget microbatching (sum(W_i) <= 64) + device-throughput-scaled CB
+  work caps:** Automatically partitions active verify/decode cohorts whose
+  aggregate rows exceed 64 (e.g. ``B = 16 x W = 16 = 256`` rows -> 4x 64-row
+  microbatches on M5 Max, or tighter CB slices on 8-core M1/M2 to stay smooth
+  and clear of GPU watchdog #422). Never uses a hardcoded M5 250M constant.
+- **Zero HOL blocking:** Bounded non-HOL scan across the waiting queue (per-slot
+  hold epoch, never a global queue stall), anti-starvation reservation, chunked
+  prefill preemption with Shortest-Remaining-Prefill (SRPT) + Deficit
+  Round-Robin (DRR) fairness, and bounded decode-pause interleaving.
+- **Per-slot / context-local ``RoundContext``:** Carries ``prefill_len``,
+  request-local ``request_width`` (so S-Mode precision NEVER depends on
+  concurrent batch ``M``), ``profile_digest``, counter-based ``RngCounter``,
+  and cancellation token via ``contextvars.ContextVar`` — zero mutable
+  process-wide environment variables.
+- **Integrated COW Prefix + ``mtplx_prefix_waiter``:** Coalesces concurrent
+  requests sharing an uncached prompt prefix behind a single leader with
+  deadlock-free leader-cancel promotion, zero-budget follower clean refusal,
+  and immutable read-only shared prefix pages with COW private tails.
+- **Self-contained server adapter (``V3ServerSchedulerAdapter``):** Clean
+  call-site bridge for W2-8 wiring into ``mtplx/server/openai.py`` producing
+  frozen Contract C2 (``RoundSlotInput``), C5 (``StorageAdmission``), and C6
+  (``RuntimeReceipt``) records.
+
+Pure standard library (zero MLX import at module load).
+"""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from concurrent.futures import Future
+import contextlib
+import contextvars
+import ctypes
+import ctypes.util
+from dataclasses import dataclass, field
+import math
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
+
+from ..engine.contracts import (
+    BANK_SCHEMA_VERSION,
+    ChipTier,
+    ComputeMode,
+    DecisionCommit,
+    EnergySource,
+    ExecutionProfile,
+    KvLayout,
+    NATIVE_API_VERSION,
+    RngCounter,
+    RoundSlotInput,
+    RuntimeReceipt,
+    StopReason,
+    StorageAdmission,
+    parse_compute_mode,
+    parse_kv_layout,
+)
+from ..memory_plan import (
+    GIB,
+    MAX_CONCURRENT_LANES,
+    UnifiedAdmissionBudget,
+    plan_unified_admission,
+    recommended_max_lanes,
+)
+from .buckets import V3CohortKey
+from .cow_prefix import (
+    CowPrefixStore,
+    CowSlotView,
+    compute_token_prefix_hash,
+)
+from .prefix_waiter import (
+    MtplxPrefixWaiter,
+    PrefixWaitKey,
+    PrefixWaitRefusal,
+    PrefixWaitRole,
+    PrefixWaitStatus,
+    PrefixWaitTicket,
+    ZeroBudgetRefusalError,
+)
+from .state import RequestPhase, RequestPriority
+
+#: Hard linear-kernel microbatch row ceiling (M <= 64 class; Astra H9).
+MAX_MICROBATCH_ROWS: int = 64
+#: Default minimum shared prefix length eligible for leader/follower coalescing.
+DEFAULT_MIN_COALESCE_PREFIX_TOKENS: int = 64
+#: Default per-CB target duration (ms) for interactive watchdog safety (#422).
+DEFAULT_TARGET_CB_MS: float = 8.0
+#: Default maximum decode pause before decoding preempts prefill chunks.
+DEFAULT_MAX_DECODE_PAUSE_S: float = 0.25
+#: Default short-prefill fast-track threshold (tokens).
+DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 2048
+
+
+# ----------------------------------------- Device-throughput-scaled CB caps
+
+
+@dataclass(frozen=True)
+class DeviceWorkProfile:
+    """Device-throughput-scaled command-buffer work budget (Fable P2-5, Astra H8).
+
+    Scales per-CB work units, prefill chunk width, and decode microbatch row
+    limits with actual GPU core count, chip tier, and memory bandwidth so
+    8-core M1/M2 stay responsive and clear of macOS watchdog #422 while
+    M5 Max / M5 Ultra saturate their wide fabrics without a hardcoded constant.
+    """
+
+    chip_name: str
+    chip_tier: ChipTier
+    gpu_cores: int
+    memory_bandwidth_gbps: float
+    die_count: int = 1
+    target_cb_ms: float = DEFAULT_TARGET_CB_MS
+    max_work_units_per_cb: int = 0
+    max_prefill_chunk_tokens: int = 2048
+    min_prefill_chunk_tokens: int = 128
+    max_decode_rows_per_cb: int = MAX_MICROBATCH_ROWS
+    min_target_threadgroups: int = 32
+
+    def __post_init__(self) -> None:
+        cores = max(1, int(self.gpu_cores))
+        dies = max(1, int(self.die_count))
+        cb_ms = max(1.0, float(self.target_cb_ms))
+        if self.max_work_units_per_cb <= 0:
+            tier_mult = {
+                ChipTier.UNKNOWN: 1.0,
+                ChipTier.M1_M2: 1.0,
+                ChipTier.M3_M4: 1.8,
+                ChipTier.M5_NAX: 3.2,
+            }.get(self.chip_tier, 1.0)
+            work_cap = int(round(cores * tier_mult * 1_500_000.0 * (cb_ms / 8.0)))
+            object.__setattr__(self, "max_work_units_per_cb", max(4_000_000, work_cap))
+        if self.min_target_threadgroups <= 0:
+            object.__setattr__(self, "min_target_threadgroups", max(16, cores * 2))
+        object.__setattr__(self, "die_count", dies)
+
+    def prefill_chunk_tokens_for_context(
+        self,
+        context_tokens: int,
+        *,
+        kv_len: int = 0,
+        requested_chunk_cap: int | None = None,
+    ) -> int:
+        """Compute a CB-safe prefill chunk size given current KV depth and chip throughput."""
+        upper = self.max_prefill_chunk_tokens
+        if requested_chunk_cap is not None and int(requested_chunk_cap) > 0:
+            upper = min(upper, int(requested_chunk_cap))
+        lower = min(self.min_prefill_chunk_tokens, upper)
+        # Approximate attention + projection work units per chunk token:
+        # proportional to (kv_len + 1024) scaled conservatively.
+        effective_depth = max(1024, int(kv_len) + 1024)
+        work_per_token = max(1, effective_depth * 2)
+        budget_tokens = max(lower, int(self.max_work_units_per_cb // work_per_token))
+        # Align down to multiples of 64 tokens for clean tile alignment when >= 128.
+        if budget_tokens >= 128:
+            budget_tokens = (budget_tokens // 64) * 64
+        clamped = max(lower, min(upper, budget_tokens))
+        if context_tokens > 0:
+            return min(int(context_tokens), clamped)
+        return clamped
+
+    def effective_decode_row_cap(
+        self,
+        *,
+        max_context_tokens: int = 0,
+        hard_row_limit: int = MAX_MICROBATCH_ROWS,
+    ) -> int:
+        """Compute bounded verify/decode rows per CB, never exceeding ``hard_row_limit``."""
+        cap = min(max(1, int(hard_row_limit)), max(1, int(self.max_decode_rows_per_cb)))
+        # At very long context (>= 32K) on low-core M1/M2 devices, tighten decode
+        # CB row cap further so a single CB never stalls interactive responsiveness.
+        if max_context_tokens >= 32_768 and self.chip_tier == ChipTier.M1_M2 and self.gpu_cores <= 16:
+            cap = min(cap, max(8, cap // 2))
+        elif max_context_tokens >= 65_536 and self.chip_tier == ChipTier.M3_M4 and self.gpu_cores <= 20:
+            cap = min(cap, max(16, cap // 2))
+        return max(1, cap)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chip_name": self.chip_name,
+            "chip_tier": self.chip_tier.wire_name,
+            "gpu_cores": self.gpu_cores,
+            "memory_bandwidth_gbps": self.memory_bandwidth_gbps,
+            "die_count": self.die_count,
+            "target_cb_ms": self.target_cb_ms,
+            "max_work_units_per_cb": self.max_work_units_per_cb,
+            "max_prefill_chunk_tokens": self.max_prefill_chunk_tokens,
+            "min_prefill_chunk_tokens": self.min_prefill_chunk_tokens,
+            "max_decode_rows_per_cb": self.max_decode_rows_per_cb,
+            "min_target_threadgroups": self.min_target_threadgroups,
+        }
+
+
+_KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
+    "m1": DeviceWorkProfile(
+        chip_name="Apple M1",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=8,
+        memory_bandwidth_gbps=68.25,
+        die_count=1,
+        max_prefill_chunk_tokens=512,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=16,
+        min_target_threadgroups=16,
+    ),
+    "m1_pro": DeviceWorkProfile(
+        chip_name="Apple M1 Pro",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=16,
+        memory_bandwidth_gbps=200.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1024,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=24,
+        min_target_threadgroups=32,
+    ),
+    "m1_max": DeviceWorkProfile(
+        chip_name="Apple M1 Max",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=32,
+        memory_bandwidth_gbps=400.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1024,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=32,
+        min_target_threadgroups=64,
+    ),
+    "m2": DeviceWorkProfile(
+        chip_name="Apple M2",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=10,
+        memory_bandwidth_gbps=100.0,
+        die_count=1,
+        max_prefill_chunk_tokens=512,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=16,
+        min_target_threadgroups=20,
+    ),
+    "m2_max": DeviceWorkProfile(
+        chip_name="Apple M2 Max",
+        chip_tier=ChipTier.M1_M2,
+        gpu_cores=38,
+        memory_bandwidth_gbps=400.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1536,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=40,
+        min_target_threadgroups=76,
+    ),
+    "m3_max": DeviceWorkProfile(
+        chip_name="Apple M3 Max",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=40,
+        memory_bandwidth_gbps=400.0,
+        die_count=1,
+        max_prefill_chunk_tokens=2048,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=48,
+        min_target_threadgroups=80,
+    ),
+    "m4": DeviceWorkProfile(
+        chip_name="Apple M4",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=10,
+        memory_bandwidth_gbps=120.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1024,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=32,
+        min_target_threadgroups=24,
+    ),
+    "m4_pro": DeviceWorkProfile(
+        chip_name="Apple M4 Pro",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=20,
+        memory_bandwidth_gbps=273.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1536,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=48,
+        min_target_threadgroups=40,
+    ),
+    "m4_max": DeviceWorkProfile(
+        chip_name="Apple M4 Max",
+        chip_tier=ChipTier.M3_M4,
+        gpu_cores=40,
+        memory_bandwidth_gbps=546.0,
+        die_count=1,
+        max_prefill_chunk_tokens=2048,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=80,
+    ),
+    "m5": DeviceWorkProfile(
+        chip_name="Apple M5",
+        chip_tier=ChipTier.M5_NAX,
+        gpu_cores=10,
+        memory_bandwidth_gbps=153.0,
+        die_count=1,
+        max_prefill_chunk_tokens=1536,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=48,
+        min_target_threadgroups=32,
+    ),
+    "m5_max": DeviceWorkProfile(
+        chip_name="Apple M5 Max",
+        chip_tier=ChipTier.M5_NAX,
+        gpu_cores=40,
+        memory_bandwidth_gbps=614.0,
+        die_count=1,
+        max_prefill_chunk_tokens=2048,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=80,
+    ),
+    "m5_ultra": DeviceWorkProfile(
+        chip_name="Apple M5 Ultra",
+        chip_tier=ChipTier.M5_NAX,
+        gpu_cores=80,
+        memory_bandwidth_gbps=1228.0,
+        die_count=2,
+        max_prefill_chunk_tokens=4096,
+        min_prefill_chunk_tokens=128,
+        max_decode_rows_per_cb=64,
+        min_target_threadgroups=160,
+    ),
+}
+
+
+def device_work_profile_for_chip(
+    chip: str,
+    *,
+    target_cb_ms: float = DEFAULT_TARGET_CB_MS,
+) -> DeviceWorkProfile:
+    """Resolve a calibrated ``DeviceWorkProfile`` for an Apple Silicon chip name."""
+    norm = str(chip or "").strip().lower().replace("apple ", "").replace("-", "_").replace(" ", "_")
+    base = _KNOWN_CHIP_PROFILES.get(norm)
+    if base is None:
+        # Substring matching for full brand strings like "Apple M5 Max".
+        for key in sorted(_KNOWN_CHIP_PROFILES.keys(), key=len, reverse=True):
+            if key in norm:
+                base = _KNOWN_CHIP_PROFILES[key]
+                break
+    if base is None:
+        # Conservative safe fallback for unrecognized hardware.
+        base = _KNOWN_CHIP_PROFILES["m1"]
+    if abs(float(target_cb_ms) - base.target_cb_ms) < 1e-9:
+        return base
+    return DeviceWorkProfile(
+        chip_name=base.chip_name,
+        chip_tier=base.chip_tier,
+        gpu_cores=base.gpu_cores,
+        memory_bandwidth_gbps=base.memory_bandwidth_gbps,
+        die_count=base.die_count,
+        target_cb_ms=float(target_cb_ms),
+        max_work_units_per_cb=0,  # Recompute scaled by target_cb_ms
+        max_prefill_chunk_tokens=base.max_prefill_chunk_tokens,
+        min_prefill_chunk_tokens=base.min_prefill_chunk_tokens,
+        max_decode_rows_per_cb=base.max_decode_rows_per_cb,
+        min_target_threadgroups=base.min_target_threadgroups,
+    )
+
+
+def _sysctl_string(name: bytes) -> str:
+    if sys.platform != "darwin":
+        return ""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        size = ctypes.c_size_t(0)
+        if libc.sysctlbyname(name, None, ctypes.byref(size), None, 0) != 0 or size.value == 0:
+            return ""
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctlbyname(name, buf, ctypes.byref(size), None, 0) != 0:
+            return ""
+        return buf.value.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def detect_device_work_profile(*, target_cb_ms: float = DEFAULT_TARGET_CB_MS) -> DeviceWorkProfile:
+    """Detect the host Apple Silicon chip via PATH-immune ``sysctlbyname``."""
+    brand = _sysctl_string(b"machdep.cpu.brand_string")
+    if brand:
+        return device_work_profile_for_chip(brand, target_cb_ms=target_cb_ms)
+    return device_work_profile_for_chip("m1", target_cb_ms=target_cb_ms)
+
+
+# ----------------------------------------- Per-slot RoundContext (Zero env var)
+
+
+@dataclass(frozen=True)
+class RoundContext:
+    """Per-slot / context-local execution descriptor eliminating global env-var hazards (H9).
+
+    Replaces mutable process-wide ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS`` and
+    guarantees S-Mode precision choices depend strictly on ``request_width``
+    (never on concurrent batch ``M = microbatch_rows``; Fable P1-7).
+    """
+
+    slot_id: int
+    generation: int
+    request_id: str
+    phase: str
+    prefill_len: int
+    prefill_done: int
+    request_width: int
+    batch_size: int = 1
+    microbatch_index: int = 0
+    microbatch_count: int = 1
+    microbatch_rows: int = 1
+    profile_digest: str = ""
+    compute_mode: ComputeMode = ComputeMode.LOSSLESS
+    bank_schema_version: int = BANK_SCHEMA_VERSION
+    kv_layout: KvLayout = KvLayout.TOKEN_MAJOR
+    rng: RngCounter = field(default_factory=RngCounter)
+    cancel_event: threading.Event = field(default_factory=threading.Event, compare=False)
+    cb_work_cap: int = 0
+    slot_input: RoundSlotInput | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
+        object.__setattr__(self, "kv_layout", parse_kv_layout(self.kv_layout))
+
+    @property
+    def remaining_prefill_tokens(self) -> int:
+        return max(0, int(self.prefill_len) - int(self.prefill_done))
+
+    def smode_precision_width(self) -> int:
+        """Authoritative width for S-Mode activation precision: request-local ONLY."""
+        return int(self.request_width)
+
+    def should_use_smode_int8_prefill(self, *, min_width: int = 32) -> bool:
+        """True iff S-Mode prefill-only INT8 activations are legal for this slot.
+
+        Strictly OFF in Lossless mode, strictly OFF in decode/verify, and keyed
+        strictly by request-local ``request_width`` (never concurrent batch ``M``).
+        """
+        if self.compute_mode == ComputeMode.LOSSLESS:
+            return False
+        if self.phase != "prefill":
+            return False
+        return self.smode_precision_width() >= max(1, int(min_width))
+
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+
+_CURRENT_ROUND_CONTEXT: contextvars.ContextVar[RoundContext | None] = contextvars.ContextVar(
+    "mtplx_v3_round_context", default=None
+)
+_CURRENT_BATCH_CONTEXTS: contextvars.ContextVar[tuple[RoundContext, ...]] = contextvars.ContextVar(
+    "mtplx_v3_batch_round_contexts", default=()
+)
+
+
+@contextlib.contextmanager
+def round_context_scope(ctx: RoundContext) -> Iterator[RoundContext]:
+    """Bind one slot's ``RoundContext`` cleanly in thread/context-local storage."""
+    tok_single = _CURRENT_ROUND_CONTEXT.set(ctx)
+    tok_batch = _CURRENT_BATCH_CONTEXTS.set((ctx,))
+    try:
+        yield ctx
+    finally:
+        _CURRENT_BATCH_CONTEXTS.reset(tok_batch)
+        _CURRENT_ROUND_CONTEXT.reset(tok_single)
+
+
+@contextlib.contextmanager
+def batch_round_context_scope(
+    contexts: Sequence[RoundContext],
+) -> Iterator[tuple[RoundContext, ...]]:
+    """Bind a microbatch's per-slot ``RoundContext`` tuple in context-local storage."""
+    frozen = tuple(contexts)
+    tok_batch = _CURRENT_BATCH_CONTEXTS.set(frozen)
+    tok_single = _CURRENT_ROUND_CONTEXT.set(frozen[0] if len(frozen) == 1 else None)
+    try:
+        yield frozen
+    finally:
+        _CURRENT_ROUND_CONTEXT.reset(tok_single)
+        _CURRENT_BATCH_CONTEXTS.reset(tok_batch)
+
+
+def current_round_context() -> RoundContext | None:
+    return _CURRENT_ROUND_CONTEXT.get()
+
+
+def current_batch_contexts() -> tuple[RoundContext, ...]:
+    return _CURRENT_BATCH_CONTEXTS.get()
+
+
+def current_prefill_len(default: int = 0) -> int:
+    ctx = _CURRENT_ROUND_CONTEXT.get()
+    return ctx.prefill_len if ctx is not None else int(default)
+
+
+def current_request_width(default: int = 1) -> int:
+    ctx = _CURRENT_ROUND_CONTEXT.get()
+    return ctx.request_width if ctx is not None else int(default)
+
+
+# ------------------------------------------- Slot, Hooks, Config & Microbatch
+
+
+class V3AdmissionRefusalError(RuntimeError):
+    """Structured admission refusal (zero budget, over-capacity, or shutdown)."""
+
+    def __init__(self, reason: str, detail: Mapping[str, Any] | None = None) -> None:
+        self.reason = str(reason)
+        self.detail = dict(detail or {})
+        super().__init__(f"v3 scheduler admission refused ({self.reason}): {self.detail}")
+
+
+@dataclass(frozen=True)
+class V3PrefillStepResult:
+    tokens_consumed: int
+    done_prefill: bool
+    first_token_emitted: bool = False
+    prefix_page_payloads: Sequence[Any] | None = None
+    prefix_aux_snapshot: Mapping[str, Any] | None = None
+    finished: bool = False
+    stop_reason: StopReason = StopReason.NONE
+
+
+@dataclass(frozen=True)
+class V3DecodeStepResult:
+    slot_id: int
+    generated_tokens: int = 1
+    accepted_draft_tokens: int = 0
+    finished: bool = False
+    stop_reason: StopReason = StopReason.NONE
+    commit: DecisionCommit | None = None
+    emitted_token_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class MicrobatchPlan:
+    """One bounded verify/decode microbatch with exact runtime width (zero padding)."""
+
+    cohort_key: V3CohortKey
+    microbatch_index: int
+    microbatch_count: int
+    slots: tuple["V3Slot", ...]
+    slot_inputs: tuple[RoundSlotInput, ...]
+    contexts: tuple[RoundContext, ...]
+    total_rows: int
+    row_budget_cap: int
+    cb_work_cap: int
+
+    @property
+    def batch_size(self) -> int:
+        return len(self.slots)
+
+
+class V3SchedulerHooks(Protocol):
+    def prefill_chunk(
+        self,
+        slot: "V3Slot",
+        *,
+        token_budget: int,
+        context: RoundContext,
+    ) -> V3PrefillStepResult:
+        ...
+
+    def decode_microbatch(
+        self,
+        microbatch: MicrobatchPlan,
+        *,
+        contexts: tuple[RoundContext, ...],
+    ) -> list[V3DecodeStepResult]:
+        ...
+
+    def postcommit(self, slot: "V3Slot", *, context: RoundContext) -> None:
+        ...
+
+
+@dataclass(frozen=True)
+class V3RequestSpec:
+    """Input request descriptor submitted to ``V3ContinuousScheduler``."""
+
+    request_id: str
+    prompt_ids: Sequence[int]
+    max_tokens: int = 128
+    verify_width: int = 1
+    priority: RequestPriority = RequestPriority.NORMAL
+    seed: int = 0
+    sampled: bool = False
+    has_grammar: bool = False
+    has_image_history: bool = False
+    has_stop_strings: bool = False
+    logprobs_enabled: bool = False
+    steering_enabled: bool = False
+    lookup_copy_active: bool = False
+    media_fingerprints: tuple[str, ...] = ()
+    shared_prefix_tokens: int | None = None
+    cohort_key: V3CohortKey | None = None
+    execution_profile_digest: str | None = None
+    compute_mode: ComputeMode | str | None = None
+    kv_layout: KvLayout | str | None = None
+    bank_schema_version: int | None = None
+    explicit_memory_bytes: int | None = None
+    remaining_budget_override: int | None = None
+    cancel_event: threading.Event | None = None
+    on_complete: Callable[["V3Slot"], None] | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class V3Slot:
+    """Mutable per-slot scheduling & isolation state owned by ``V3ContinuousScheduler``."""
+
+    request_id: str
+    prompt_ids: tuple[int, ...]
+    max_tokens: int
+    verify_width: int
+    priority: RequestPriority
+    cohort_key: V3CohortKey
+    execution_profile_digest: str
+    compute_mode: ComputeMode
+    kv_layout: KvLayout
+    bank_schema_version: int
+    rng: RngCounter
+    cancel_event: threading.Event
+    submitted_s: float
+    media_fingerprints: tuple[str, ...] = ()
+    shared_prefix_tokens: int = 0
+    explicit_memory_bytes: int | None = None
+    remaining_budget_override: int | None = None
+    on_complete: Callable[["V3Slot"], None] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    # Feature flags mirrored onto Contract C2 RoundSlotInput
+    sampled: bool = False
+    has_grammar: bool = False
+    has_image_history: bool = False
+    has_stop_strings: bool = False
+    logprobs_enabled: bool = False
+    steering_enabled: bool = False
+    lookup_copy_active: bool = False
+
+    # Dynamic runtime state
+    slot_id: int = 0
+    generation: int = 0
+    phase: RequestPhase = RequestPhase.QUEUED
+    prompt_tokens_done: int = 0
+    tokens_generated: int = 0
+    accepted_draft_tokens: int = 0
+    emitted_tokens: list[int] = field(default_factory=list)
+    reserved_bytes: int = 0
+    rope_delta: int = 0
+    committed_base_offset: int = 0
+
+    # Prefix coalescing & COW state
+    prefix_key: PrefixWaitKey | None = None
+    prefix_ticket: PrefixWaitTicket | None = None
+    is_prefix_leader: bool = False
+    prefix_published: bool = False
+    prefix_matched_tokens: int = 0
+    prefix_restored_tokens: int = 0
+    cow_view: CowSlotView | None = None
+
+    # Non-HOL / fairness counters
+    held_at_release_epoch: int | None = None
+    hol_bypass_count: int = 0
+    admission_waits: int = 0
+    prefill_deficit_tokens: int = 0
+    prefill_chunks_run: int = 0
+    decode_rounds_run: int = 0
+
+    # Timestamps & terminal status
+    admitted_s: float | None = None
+    first_token_s: float | None = None
+    last_decode_s: float | None = None
+    finished_s: float | None = None
+    stop_reason: StopReason = StopReason.NONE
+    refusal: PrefixWaitRefusal | None = None
+    error: BaseException | None = None
+    future: Future | None = None
+
+    @property
+    def prompt_len(self) -> int:
+        return len(self.prompt_ids)
+
+    @property
+    def remaining_prefill_tokens(self) -> int:
+        return max(0, len(self.prompt_ids) - self.prompt_tokens_done)
+
+    @property
+    def total_context_tokens(self) -> int:
+        return self.prompt_tokens_done + self.tokens_generated
+
+    @property
+    def ttft_s(self) -> float | None:
+        if self.first_token_s is None:
+            return None
+        return max(0.0, self.first_token_s - self.submitted_s)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.phase in {
+            RequestPhase.FINISHED,
+            RequestPhase.CANCELLED,
+            RequestPhase.FAILED,
+        }
+
+    def estimated_required_bytes(
+        self,
+        *,
+        kv_bytes_per_token: int,
+        fixed_slot_bytes: int,
+    ) -> int:
+        if self.explicit_memory_bytes is not None:
+            return max(0, int(self.explicit_memory_bytes))
+        private_prompt = max(0, len(self.prompt_ids) - self.prefix_matched_tokens)
+        return max(0, int(fixed_slot_bytes)) + (private_prompt + max(0, self.max_tokens)) * max(
+            0, int(kv_bytes_per_token)
+        )
+
+    def build_round_slot_input(
+        self,
+        *,
+        batch_size: int,
+        page_size_tokens: int = 256,
+        row_id: int = 0,
+        parent_id: int = -1,
+        depth: int = 0,
+    ) -> RoundSlotInput:
+        page_len = len(self.cow_view.page_table()) if self.cow_view is not None else 0
+        capacity = max(
+            self.prompt_len + self.max_tokens,
+            page_len * page_size_tokens,
+        )
+        return RoundSlotInput(
+            slot_id=self.slot_id,
+            generation=self.generation,
+            row_id=row_id,
+            parent_id=parent_id,
+            depth=depth,
+            committed_base_offset=self.committed_base_offset,
+            width=max(1, self.verify_width),
+            kept_count=self.accepted_draft_tokens,
+            capacity=capacity,
+            offset=self.total_context_tokens,
+            rope_delta=self.rope_delta,
+            batch_size=max(1, int(batch_size)),
+            page_map_len=page_len,
+            page_size_tokens=page_size_tokens,
+            rng=self.rng,
+            max_output_tokens=self.max_tokens,
+            emitted_tokens=self.tokens_generated,
+            sampled=self.sampled,
+            has_grammar=self.has_grammar,
+            has_image_history=self.has_image_history,
+            has_stop_strings=self.has_stop_strings,
+            logprobs_enabled=self.logprobs_enabled,
+            steering_enabled=self.steering_enabled,
+            lookup_copy_active=self.lookup_copy_active,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "slot_id": self.slot_id,
+            "generation": self.generation,
+            "phase": self.phase.value,
+            "priority": int(self.priority),
+            "prompt_len": self.prompt_len,
+            "prompt_tokens_done": self.prompt_tokens_done,
+            "tokens_generated": self.tokens_generated,
+            "verify_width": self.verify_width,
+            "compute_mode": self.compute_mode.wire_name,
+            "kv_layout": self.kv_layout.wire_name,
+            "bank_schema_version": self.bank_schema_version,
+            "reserved_bytes": self.reserved_bytes,
+            "prefix_matched_tokens": self.prefix_matched_tokens,
+            "prefix_restored_tokens": self.prefix_restored_tokens,
+            "ttft_s": None if self.ttft_s is None else round(self.ttft_s, 6),
+            "stop_reason": self.stop_reason.name.lower(),
+            "refusal": self.refusal.to_dict() if self.refusal is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class V3SchedulerConfig:
+    """Configuration for ``V3ContinuousScheduler``, normally planner-derived."""
+
+    max_lanes: int = 1
+    max_rows_per_microbatch: int = MAX_MICROBATCH_ROWS
+    device_profile: DeviceWorkProfile = field(default_factory=detect_device_work_profile)
+    prefill_chunk_tokens: int = 2048
+    short_prefill_fast_track_tokens: int = DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS
+    prefill_drr_quantum_tokens: int = 2048
+    max_decode_pause_s: float = DEFAULT_MAX_DECODE_PAUSE_S
+    prefill_time_share: float = 0.5
+    admission_scan_limit: int = 32
+    max_hol_bypass_count: int = 8
+    starvation_threshold_s: float = 5.0
+    total_kv_budget_bytes: int | None = None
+    kv_bytes_per_token: int = 0
+    fixed_slot_bytes: int = 0
+    page_size_tokens: int = 256
+    min_coalesce_prefix_tokens: int = DEFAULT_MIN_COALESCE_PREFIX_TOKENS
+    enable_prefix_coalescing: bool = True
+    enable_cow_prefix: bool = True
+    model_id: str = "mtplx_v3"
+    execution_profile: ExecutionProfile | None = None
+    profile_digest: str = "default-lossless-v3"
+    compute_mode: ComputeMode = ComputeMode.LOSSLESS
+    kv_layout: KvLayout = KvLayout.TOKEN_MAJOR
+    bank_schema_version: int = BANK_SCHEMA_VERSION
+    verify_core: str = "native_v3"
+    draft_topology: str = "none"
+    planner_recommended_lanes: int = 1
+    storage_admission: StorageAdmission | None = None
+    admission_budget: UnifiedAdmissionBudget | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "max_lanes", max(1, min(MAX_CONCURRENT_LANES, int(self.max_lanes))))
+        object.__setattr__(
+            self,
+            "max_rows_per_microbatch",
+            max(1, min(MAX_MICROBATCH_ROWS, int(self.max_rows_per_microbatch))),
+        )
+        object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
+        object.__setattr__(self, "kv_layout", parse_kv_layout(self.kv_layout))
+        if self.execution_profile is not None:
+            object.__setattr__(self, "profile_digest", self.execution_profile.profile_digest)
+            object.__setattr__(self, "compute_mode", self.execution_profile.compute_mode)
+            object.__setattr__(self, "kv_layout", self.execution_profile.kv_layout)
+            object.__setattr__(self, "bank_schema_version", self.execution_profile.schema_version)
+            object.__setattr__(self, "page_size_tokens", self.execution_profile.kv_page_size)
+            object.__setattr__(self, "draft_topology", self.execution_profile.draft_topology)
+
+    @property
+    def default_cohort_key(self) -> V3CohortKey:
+        return V3CohortKey(
+            model_id=self.model_id,
+            execution_profile_digest=self.profile_digest,
+            bank_schema_version=self.bank_schema_version,
+            compute_mode=self.compute_mode,
+            kv_layout=self.kv_layout,
+            verify_core=self.verify_core,
+            draft_topology=self.draft_topology,
+        )
+
+    @classmethod
+    def from_memory_plan(
+        cls,
+        *,
+        ram_gb: int | float,
+        model_profile: Any,
+        context_len: int,
+        model_weights_bytes: int | None = None,
+        compute_mode: Any = None,
+        device_profile: DeviceWorkProfile | None = None,
+        max_lanes_override: int | None = None,
+        execution_profile: ExecutionProfile | None = None,
+        model_id: str = "mtplx_v3",
+        verify_core: str = "native_v3",
+        **planner_kwargs: Any,
+    ) -> "V3SchedulerConfig":
+        """Build a planner-priced scheduler config using ``recommended_max_lanes``."""
+        dev = device_profile or detect_device_work_profile()
+        eff_mode = (
+            execution_profile.compute_mode
+            if (execution_profile is not None and compute_mode is None)
+            else compute_mode
+        )
+        recommended = recommended_max_lanes(
+            ram_gb,
+            model_profile,
+            context_len,
+            model_weights_bytes=model_weights_bytes,
+            compute_mode=eff_mode,
+            max_lanes_cap=MAX_CONCURRENT_LANES,
+            **planner_kwargs,
+        )
+        effective_lanes = max(1, recommended)
+        if max_lanes_override is not None and int(max_lanes_override) > 0:
+            # Explicit override may ONLY lower the planner cap, never exceed physical fit.
+            effective_lanes = min(effective_lanes, int(max_lanes_override))
+
+        budget = plan_unified_admission(
+            total_ram_bytes=int(float(ram_gb) * GIB),
+            model_profile=model_profile,
+            context_len=context_len,
+            lanes=effective_lanes,
+            model_weights_bytes=model_weights_bytes,
+            compute_mode=eff_mode,
+            **planner_kwargs,
+        )
+        storage_adm = budget.to_storage_admission()
+        # Total live dynamic budget across slots = usable - static weights - coarse vocab - transient peak
+        # (floored at 0 if the model does not fit).
+        live_kv_budget = max(
+            0,
+            budget.usable_engine_bytes
+            - budget.resident_weights_bytes
+            - budget.coarse_draft_vocab_bytes
+            - budget.transient_peak_bytes,
+        )
+        if not budget.admitted and recommended == 0:
+            live_kv_budget = 0
+
+        kv_pt = (
+            budget.kv_bytes_per_token_effective
+            + budget.qsa_aux_bytes_per_token
+            + budget.mtp_history_bytes_per_token
+        )
+        per_slot_fixed = 0
+        if budget.lanes > 0:
+            per_slot_fixed = (
+                budget.committed_gdn_bytes
+                + budget.gdn_undo_snapshot_bytes
+                + budget.cow_tail_bytes
+            ) // budget.lanes
+
+        profile_digest = (
+            execution_profile.profile_digest
+            if execution_profile is not None
+            else (budget.profile_digest or f"{model_id}-{budget.compute_mode}-{budget.kv_layout}")
+        )
+        return cls(
+            max_lanes=effective_lanes,
+            max_rows_per_microbatch=min(MAX_MICROBATCH_ROWS, dev.max_decode_rows_per_cb),
+            device_profile=dev,
+            prefill_chunk_tokens=dev.max_prefill_chunk_tokens,
+            total_kv_budget_bytes=live_kv_budget,
+            kv_bytes_per_token=kv_pt,
+            fixed_slot_bytes=per_slot_fixed,
+            page_size_tokens=budget.page_size_tokens,
+            model_id=model_id,
+            execution_profile=execution_profile,
+            profile_digest=profile_digest,
+            compute_mode=parse_compute_mode(budget.compute_mode),
+            kv_layout=parse_kv_layout(budget.kv_layout),
+            bank_schema_version=BANK_SCHEMA_VERSION,
+            verify_core=verify_core,
+            planner_recommended_lanes=recommended,
+            storage_admission=storage_adm,
+            admission_budget=budget,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_lanes": self.max_lanes,
+            "planner_recommended_lanes": self.planner_recommended_lanes,
+            "max_rows_per_microbatch": self.max_rows_per_microbatch,
+            "device_profile": self.device_profile.to_dict(),
+            "prefill_chunk_tokens": self.prefill_chunk_tokens,
+            "short_prefill_fast_track_tokens": self.short_prefill_fast_track_tokens,
+            "prefill_drr_quantum_tokens": self.prefill_drr_quantum_tokens,
+            "max_decode_pause_s": self.max_decode_pause_s,
+            "admission_scan_limit": self.admission_scan_limit,
+            "total_kv_budget_bytes": self.total_kv_budget_bytes,
+            "kv_bytes_per_token": self.kv_bytes_per_token,
+            "fixed_slot_bytes": self.fixed_slot_bytes,
+            "page_size_tokens": self.page_size_tokens,
+            "compute_mode": self.compute_mode.wire_name,
+            "kv_layout": self.kv_layout.wire_name,
+            "bank_schema_version": self.bank_schema_version,
+            "profile_digest": self.profile_digest,
+            "enable_prefix_coalescing": self.enable_prefix_coalescing,
+            "enable_cow_prefix": self.enable_cow_prefix,
+        }
+
+
+# -------------------------------------------- Row-budget microbatch planner
+
+
+def partition_row_microbatches(
+    slots: Sequence[V3Slot],
+    *,
+    max_rows: int = MAX_MICROBATCH_ROWS,
+    device_profile: DeviceWorkProfile | None = None,
+    page_size_tokens: int = 256,
+) -> list[MicrobatchPlan]:
+    """Partition active decode/verify slots into compatible, row-bounded microbatches.
+
+    Guarantees:
+    - Exact runtime batch size ``B`` per microbatch (ZERO fixed ``{1,2,4,8,16}``
+      padding buckets!).
+    - Incompatible ``V3CohortKey`` groups (e.g., ``lossless`` vs ``smode_std``)
+      NEVER mix in the same microbatch.
+    - Every microbatch satisfies ``sum(W_i) <= effective_row_cap`` (except if a
+      single slot itself specifies ``W_i > effective_row_cap``, in which case
+      it runs isolated in its own singleton microbatch).
+    """
+    if not slots:
+        return []
+
+    hard_cap = max(1, min(MAX_MICROBATCH_ROWS, int(max_rows)))
+    # Group preserving arrival/priority order without mixing incompatible cohorts.
+    grouped: dict[V3CohortKey, list[V3Slot]] = {}
+    for slot in slots:
+        grouped.setdefault(slot.cohort_key, []).append(slot)
+
+    raw_batches: list[tuple[V3CohortKey, list[V3Slot], int, int]] = []
+    for cohort_key, members in grouped.items():
+        max_ctx = max((m.total_context_tokens for m in members), default=0)
+        if device_profile is not None:
+            row_cap = device_profile.effective_decode_row_cap(
+                max_context_tokens=max_ctx,
+                hard_row_limit=hard_cap,
+            )
+            cb_cap = device_profile.max_work_units_per_cb
+        else:
+            row_cap = hard_cap
+            cb_cap = 0
+
+        # Order higher-priority slots first while maintaining stability within a tier.
+        ordered = sorted(members, key=lambda s: (-int(s.priority), s.submitted_s, s.slot_id))
+        current: list[V3Slot] = []
+        current_rows = 0
+        for slot in ordered:
+            w = max(1, int(slot.verify_width))
+            if current and current_rows + w > row_cap:
+                raw_batches.append((cohort_key, current, row_cap, cb_cap))
+                current = [slot]
+                current_rows = w
+            else:
+                current.append(slot)
+                current_rows += w
+        if current:
+            raw_batches.append((cohort_key, current, row_cap, cb_cap))
+
+    mb_count = len(raw_batches)
+    plans: list[MicrobatchPlan] = []
+    for mb_idx, (cohort_key, mb_slots, row_cap, cb_cap) in enumerate(raw_batches):
+        mb_tuple = tuple(mb_slots)
+        b = len(mb_tuple)
+        total_rows = sum(max(1, int(s.verify_width)) for s in mb_tuple)
+        slot_inputs: list[RoundSlotInput] = []
+        contexts: list[RoundContext] = []
+        for idx, slot in enumerate(mb_tuple):
+            rsi = slot.build_round_slot_input(
+                batch_size=b,
+                page_size_tokens=page_size_tokens,
+                row_id=idx,
+            )
+            slot_inputs.append(rsi)
+            contexts.append(
+                RoundContext(
+                    slot_id=slot.slot_id,
+                    generation=slot.generation,
+                    request_id=slot.request_id,
+                    phase="decode",
+                    prefill_len=slot.prompt_len,
+                    prefill_done=slot.prompt_tokens_done,
+                    request_width=max(1, int(slot.verify_width)),
+                    batch_size=b,
+                    microbatch_index=mb_idx,
+                    microbatch_count=mb_count,
+                    microbatch_rows=total_rows,
+                    profile_digest=slot.execution_profile_digest,
+                    compute_mode=slot.compute_mode,
+                    bank_schema_version=slot.bank_schema_version,
+                    kv_layout=slot.kv_layout,
+                    rng=slot.rng,
+                    cancel_event=slot.cancel_event,
+                    cb_work_cap=cb_cap,
+                    slot_input=rsi,
+                )
+            )
+        plans.append(
+            MicrobatchPlan(
+                cohort_key=cohort_key,
+                microbatch_index=mb_idx,
+                microbatch_count=mb_count,
+                slots=mb_tuple,
+                slot_inputs=tuple(slot_inputs),
+                contexts=tuple(contexts),
+                total_rows=total_rows,
+                row_budget_cap=row_cap,
+                cb_work_cap=cb_cap,
+            )
+        )
+    return plans
+
+
+# ----------------------------------------- Stats & Unified V3 Scheduler
+
+
+@dataclass
+class V3SchedulerStats:
+    started_at_s: float = field(default_factory=time.monotonic)
+    steps: int = 0
+    submitted: int = 0
+    admitted: int = 0
+    completed: int = 0
+    cancelled: int = 0
+    failed: int = 0
+    refused: int = 0
+    zero_budget_refusals: int = 0
+    hol_bypasses: int = 0
+    prefill_preemptions: int = 0
+    prefill_chunks: int = 0
+    decode_rounds: int = 0
+    microbatches_executed: int = 0
+    microbatch_splits: int = 0
+    peak_active_lanes: int = 0
+    peak_microbatch_rows: int = 0
+    max_decode_pause_observed_s: float = 0.0
+    prefix_matched_tokens: int = 0
+    prefix_restored_tokens: int = 0
+    prefix_recomputed_tokens: int = 0
+    # Exact runtime batch-width histogram (e.g., {"1": ..., "3": ..., "5": ..., "16": ...})
+    batch_histogram: Counter[int] = field(default_factory=Counter)
+    # Cohort-width histogram before row-budget microbatch splitting
+    cohort_histogram: Counter[int] = field(default_factory=Counter)
+    ttft_samples_s: list[float] = field(default_factory=list)
+
+    def record_ttft(self, ttft_s: float) -> None:
+        self.ttft_samples_s.append(max(0.0, float(ttft_s)))
+        if len(self.ttft_samples_s) > 4096:
+            del self.ttft_samples_s[:2048]
+
+    def ttft_summary_ms(self) -> dict[str, float | None]:
+        if not self.ttft_samples_s:
+            return {"p50_ms": None, "p95_ms": None, "max_ms": None}
+        ordered = sorted(self.ttft_samples_s)
+        n = len(ordered)
+        p50 = ordered[(n - 1) // 2]
+        p95 = ordered[min(n - 1, int(math.ceil(0.95 * n)) - 1)]
+        return {
+            "p50_ms": round(p50 * 1e3, 3),
+            "p95_ms": round(p95 * 1e3, 3),
+            "max_ms": round(ordered[-1] * 1e3, 3),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "steps": self.steps,
+            "submitted": self.submitted,
+            "admitted": self.admitted,
+            "completed": self.completed,
+            "cancelled": self.cancelled,
+            "failed": self.failed,
+            "refused": self.refused,
+            "zero_budget_refusals": self.zero_budget_refusals,
+            "hol_bypasses": self.hol_bypasses,
+            "prefill_preemptions": self.prefill_preemptions,
+            "prefill_chunks": self.prefill_chunks,
+            "decode_rounds": self.decode_rounds,
+            "microbatches_executed": self.microbatches_executed,
+            "microbatch_splits": self.microbatch_splits,
+            "peak_active_lanes": self.peak_active_lanes,
+            "peak_microbatch_rows": self.peak_microbatch_rows,
+            "max_decode_pause_observed_s": round(self.max_decode_pause_observed_s, 6),
+            "prefix_matched_tokens": self.prefix_matched_tokens,
+            "prefix_restored_tokens": self.prefix_restored_tokens,
+            "prefix_recomputed_tokens": self.prefix_recomputed_tokens,
+            "batch_histogram": {
+                str(k): v for k, v in sorted(self.batch_histogram.items())
+            },
+            "cohort_histogram": {
+                str(k): v for k, v in sorted(self.cohort_histogram.items())
+            },
+            "ttft": self.ttft_summary_ms(),
+        }
+
+
+_DEFAULT_MAX_FINISHED_RETAINED = 4096
+
+
+class V3ContinuousScheduler:
+    """Unified Non-HOL Continuous Batching Scheduler (B = 1..16) with COW Prefixes."""
+
+    def __init__(
+        self,
+        *,
+        config: V3SchedulerConfig,
+        hooks: V3SchedulerHooks,
+        cow_store: CowPrefixStore | None = None,
+        prefix_waiter: MtplxPrefixWaiter | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.config = config
+        self.hooks = hooks
+        self.clock = clock
+        self.cow_store = cow_store if cow_store is not None else CowPrefixStore(clock=clock)
+        self.prefix_waiter = (
+            prefix_waiter
+            if prefix_waiter is not None
+            else MtplxPrefixWaiter(cow_store=self.cow_store, clock=clock)
+        )
+
+        self._lock = threading.RLock()
+        self._next_slot_id = 1
+        self._generation_counter = 1
+        self._release_epoch = 0
+        self._visibility_epoch = 1
+        self._reserved_bytes = 0
+        self._last_prefill_slot_id: int | None = None
+        self._phase_prefill_time_s = 0.0
+        self._phase_decode_time_s = 0.0
+        self._last_phase: str = ""
+        self._shutdown = False
+
+        # Multi-queue non-HOL state
+        self._waiting: deque[V3Slot] = deque()
+        self._prefix_waiting: dict[str, V3Slot] = {}
+        self._active: dict[str, V3Slot] = {}
+        self._prefill: list[V3Slot] = []
+        self._decode_ready: list[V3Slot] = []
+        self._postcommit: deque[V3Slot] = deque()
+        self._finished: dict[str, V3Slot] = {}
+        self._finished_total = 0
+        self.max_finished_retained = _DEFAULT_MAX_FINISHED_RETAINED
+        self.stats = V3SchedulerStats(started_at_s=clock())
+
+    # -------------------------------------------------------- Budget & Submit
+
+    def remaining_budget_bytes(self) -> int | None:
+        """Remaining dynamic physical bytes available for new slot admission."""
+        with self._lock:
+            if self.config.total_kv_budget_bytes is None:
+                return None
+            return max(0, int(self.config.total_kv_budget_bytes) - int(self._reserved_bytes))
+
+    def _resolve_slot_prefix_key(
+        self,
+        *,
+        prompt_ids: tuple[int, ...],
+        shared_prefix_tokens: int | None,
+        media_fingerprints: tuple[str, ...],
+        execution_profile_digest: str,
+        bank_schema_version: int,
+        compute_mode: ComputeMode,
+        kv_layout: KvLayout,
+    ) -> tuple[PrefixWaitKey | None, int]:
+        if not self.config.enable_prefix_coalescing:
+            return None, 0
+        if shared_prefix_tokens is not None:
+            plen = min(len(prompt_ids), max(0, int(shared_prefix_tokens)))
+        else:
+            plen = len(prompt_ids)
+        if plen < self.config.min_coalesce_prefix_tokens or plen <= 0:
+            return None, 0
+        prefix_slice = prompt_ids[:plen]
+        key = PrefixWaitKey(
+            token_prefix_hash=compute_token_prefix_hash(
+                prefix_slice,
+                media_fingerprints=media_fingerprints,
+            ),
+            execution_profile_digest=execution_profile_digest,
+            bank_schema_version=bank_schema_version,
+            compute_mode=compute_mode,
+            kv_layout=kv_layout,
+            prefix_tokens=plen,
+        )
+        return key, plen
+
+    def submit(
+        self,
+        spec: V3RequestSpec,
+        *,
+        future: Future | None = None,
+    ) -> V3Slot:
+        """Enqueue a new request spec into the unified scheduler (thread-safe)."""
+        now = self.clock()
+        prompt = tuple(int(t) for t in spec.prompt_ids)
+        ev = spec.cancel_event if spec.cancel_event is not None else threading.Event()
+        mode = (
+            parse_compute_mode(spec.compute_mode)
+            if spec.compute_mode is not None
+            else self.config.compute_mode
+        )
+        layout = (
+            parse_kv_layout(spec.kv_layout)
+            if spec.kv_layout is not None
+            else self.config.kv_layout
+        )
+        schema_ver = (
+            int(spec.bank_schema_version)
+            if spec.bank_schema_version is not None
+            else self.config.bank_schema_version
+        )
+        if spec.execution_profile_digest is not None:
+            digest = str(spec.execution_profile_digest)
+        elif mode == self.config.compute_mode and layout == self.config.kv_layout and schema_ver == self.config.bank_schema_version:
+            digest = self.config.profile_digest
+        else:
+            digest = f"{self.config.profile_digest}:{mode.wire_name}:{layout.wire_name}:v{schema_ver}"
+
+        cohort_key = spec.cohort_key or V3CohortKey(
+            model_id=self.config.model_id,
+            execution_profile_digest=digest,
+            bank_schema_version=schema_ver,
+            compute_mode=mode,
+            kv_layout=layout,
+            verify_core=self.config.verify_core,
+            draft_topology=self.config.draft_topology,
+        )
+        prefix_key, shared_plen = self._resolve_slot_prefix_key(
+            prompt_ids=prompt,
+            shared_prefix_tokens=spec.shared_prefix_tokens,
+            media_fingerprints=tuple(spec.media_fingerprints),
+            execution_profile_digest=digest,
+            bank_schema_version=schema_ver,
+            compute_mode=mode,
+            kv_layout=layout,
+        )
+        slot = V3Slot(
+            request_id=str(spec.request_id),
+            prompt_ids=prompt,
+            max_tokens=max(0, int(spec.max_tokens)),
+            verify_width=max(1, int(spec.verify_width)),
+            priority=spec.priority,
+            cohort_key=cohort_key,
+            execution_profile_digest=digest,
+            compute_mode=mode,
+            kv_layout=layout,
+            bank_schema_version=schema_ver,
+            rng=RngCounter(seed=int(spec.seed), position=len(prompt), draw=0),
+            cancel_event=ev,
+            submitted_s=now,
+            media_fingerprints=tuple(spec.media_fingerprints),
+            shared_prefix_tokens=shared_plen,
+            explicit_memory_bytes=spec.explicit_memory_bytes,
+            remaining_budget_override=spec.remaining_budget_override,
+            on_complete=spec.on_complete,
+            metadata=dict(spec.metadata),
+            sampled=bool(spec.sampled),
+            has_grammar=bool(spec.has_grammar),
+            has_image_history=bool(spec.has_image_history),
+            has_stop_strings=bool(spec.has_stop_strings),
+            logprobs_enabled=bool(spec.logprobs_enabled),
+            steering_enabled=bool(spec.steering_enabled),
+            lookup_copy_active=bool(spec.lookup_copy_active),
+            prefix_key=prefix_key,
+            future=future,
+        )
+        deliver_immediately = False
+        with self._lock:
+            self.stats.submitted += 1
+            if self._shutdown:
+                slot.phase = RequestPhase.FAILED
+                slot.stop_reason = StopReason.CANCELLED
+                slot.refusal = PrefixWaitRefusal(reason="shutting_down", request_id=slot.request_id)
+                slot.error = V3AdmissionRefusalError("shutting_down", slot.refusal.to_dict())
+                slot.finished_s = now
+                self.stats.refused += 1
+                self._record_finished_locked(slot)
+                deliver_immediately = True
+            else:
+                self._waiting.append(slot)
+        if deliver_immediately:
+            self._notify_terminals([slot])
+        return slot
+
+    def cancel(self, request_id: str) -> bool:
+        """Cancel a queued, prefix-waiting, or active request cleanly."""
+        target: V3Slot | None = None
+        leader_ticket: PrefixWaitTicket | None = None
+        follower_ticket: PrefixWaitTicket | None = None
+        now = self.clock()
+
+        with self._lock:
+            # 1. Check waiting queue
+            for idx, item in enumerate(self._waiting):
+                if item.request_id == request_id:
+                    target = item
+                    del self._waiting[idx]
+                    target.cancel_event.set()
+                    target.phase = RequestPhase.CANCELLED
+                    target.stop_reason = StopReason.CANCELLED
+                    target.finished_s = now
+                    self.stats.cancelled += 1
+                    self._record_finished_locked(target)
+                    break
+
+            # 2. Check prefix-waiting followers
+            if target is None and request_id in self._prefix_waiting:
+                target = self._prefix_waiting.pop(request_id)
+                target.cancel_event.set()
+                follower_ticket = target.prefix_ticket
+                target.phase = RequestPhase.CANCELLED
+                target.stop_reason = StopReason.CANCELLED
+                target.finished_s = now
+                self.stats.cancelled += 1
+                self._record_finished_locked(target)
+
+            # 3. Check active slots
+            if target is None and request_id in self._active:
+                target = self._active[request_id]
+                target.cancel_event.set()
+                if (
+                    target.is_prefix_leader
+                    and not target.prefix_published
+                    and target.prefix_ticket is not None
+                ):
+                    leader_ticket = target.prefix_ticket
+                self._release_active_slot_locked(
+                    target,
+                    phase=RequestPhase.CANCELLED,
+                    stop_reason=StopReason.CANCELLED,
+                    now=now,
+                )
+
+        if target is None:
+            return False
+
+        # Trigger prefix waiter handoffs and notifications strictly outside self._lock!
+        if follower_ticket is not None:
+            self.prefix_waiter.cancel_follower(follower_ticket)
+        if leader_ticket is not None:
+            self.prefix_waiter.cancel_leader(leader_ticket, reason="leader_cancelled")
+        self._notify_terminals([target])
+        return True
+
+    def get_slot(self, request_id: str) -> V3Slot | None:
+        with self._lock:
+            if request_id in self._active:
+                return self._active[request_id]
+            if request_id in self._prefix_waiting:
+                return self._prefix_waiting[request_id]
+            for s in self._waiting:
+                if s.request_id == request_id:
+                    return s
+            return self._finished.get(request_id)
+
+    # ---------------------------------------------------- Main Step Loop
+
+    def step(self) -> bool:
+        """Advance the unified scheduler by one cooperative scheduling quantum."""
+        self.stats.steps += 1
+        did_work = False
+
+        if self._drain_cancelled():
+            did_work = True
+        if self._wake_prefix_followers():
+            did_work = True
+        if self._admit_waiting():
+            did_work = True
+
+        # Drain postcommit first if nothing is ready to compute, or piggyback cleanly
+        action = self._choose_next_action()
+        if action == "prefill":
+            if self._run_one_prefill_chunk():
+                did_work = True
+        elif action == "decode":
+            if self._run_decode_round():
+                did_work = True
+        elif action == "postcommit":
+            if self._run_one_postcommit():
+                did_work = True
+
+        # Always wake any followers unblocked by a leader chunk right away
+        if self._wake_prefix_followers():
+            did_work = True
+        if self._postcommit:
+            if self._run_one_postcommit():
+                did_work = True
+
+        return did_work
+
+    def run_until_idle(self, *, max_steps: int = 100_000) -> int:
+        steps = 0
+        for _ in range(max_steps):
+            steps += 1
+            moved = self.step()
+            if not moved:
+                if not self.has_pending_work():
+                    return steps
+                # No slot could move despite pending work -> prevent infinite loop.
+                raise RuntimeError("V3ContinuousScheduler stalled with pending work")
+        raise RuntimeError(f"V3ContinuousScheduler did not become idle in {max_steps} steps")
+
+    def has_pending_work(self) -> bool:
+        with self._lock:
+            return bool(
+                self._active
+                or self._waiting
+                or self._prefix_waiting
+                or self._prefill
+                or self._decode_ready
+                or self._postcommit
+            )
+
+    def shutdown(self) -> None:
+        terminals: list[V3Slot] = []
+        now = self.clock()
+        with self._lock:
+            self._shutdown = True
+            for s in list(self._waiting):
+                s.phase = RequestPhase.CANCELLED
+                s.stop_reason = StopReason.CANCELLED
+                s.finished_s = now
+                self.stats.cancelled += 1
+                self._record_finished_locked(s)
+                terminals.append(s)
+            self._waiting.clear()
+            for s in list(self._prefix_waiting.values()):
+                s.phase = RequestPhase.CANCELLED
+                s.stop_reason = StopReason.CANCELLED
+                s.finished_s = now
+                self.stats.cancelled += 1
+                self._record_finished_locked(s)
+                terminals.append(s)
+            self._prefix_waiting.clear()
+            for s in list(self._active.values()):
+                self._release_active_slot_locked(
+                    s,
+                    phase=RequestPhase.CANCELLED,
+                    stop_reason=StopReason.CANCELLED,
+                    now=now,
+                )
+                terminals.append(s)
+        self.prefix_waiter.shutdown()
+        self._notify_terminals(terminals)
+
+    # ---------------------------------------------- Internal Lifecycle Phases
+
+    def _drain_cancelled(self) -> bool:
+        terminals: list[V3Slot] = []
+        leader_cancels: list[PrefixWaitTicket] = []
+        follower_cancels: list[PrefixWaitTicket] = []
+        now = self.clock()
+
+        with self._lock:
+            if self._waiting:
+                kept: deque[V3Slot] = deque()
+                for s in self._waiting:
+                    if s.cancel_event.is_set():
+                        s.phase = RequestPhase.CANCELLED
+                        s.stop_reason = StopReason.CANCELLED
+                        s.finished_s = now
+                        self.stats.cancelled += 1
+                        self._record_finished_locked(s)
+                        terminals.append(s)
+                    else:
+                        kept.append(s)
+                self._waiting = kept
+
+            for req_id, s in list(self._prefix_waiting.items()):
+                if s.cancel_event.is_set():
+                    del self._prefix_waiting[req_id]
+                    if s.prefix_ticket is not None:
+                        follower_cancels.append(s.prefix_ticket)
+                    s.phase = RequestPhase.CANCELLED
+                    s.stop_reason = StopReason.CANCELLED
+                    s.finished_s = now
+                    self.stats.cancelled += 1
+                    self._record_finished_locked(s)
+                    terminals.append(s)
+
+            for s in list(self._active.values()):
+                if s.cancel_event.is_set() and not s.is_terminal:
+                    if (
+                        s.is_prefix_leader
+                        and not s.prefix_published
+                        and s.prefix_ticket is not None
+                    ):
+                        leader_cancels.append(s.prefix_ticket)
+                    self._release_active_slot_locked(
+                        s,
+                        phase=RequestPhase.CANCELLED,
+                        stop_reason=StopReason.CANCELLED,
+                        now=now,
+                    )
+                    terminals.append(s)
+
+        for ft in follower_cancels:
+            self.prefix_waiter.cancel_follower(ft)
+        for lt in leader_cancels:
+            self.prefix_waiter.cancel_leader(lt, reason="leader_cancelled")
+        if terminals:
+            self._notify_terminals(terminals)
+        return bool(terminals)
+
+    def _wake_prefix_followers(self) -> bool:
+        """Promote or re-enqueue any prefix followers whose leader finished or cancelled."""
+        woke = False
+        terminals: list[V3Slot] = []
+        now = self.clock()
+
+        with self._lock:
+            items = list(self._prefix_waiting.items())
+
+        for req_id, slot in items:
+            ticket = slot.prefix_ticket
+            if ticket is None:
+                continue
+            outcome = ticket.poll_outcome()
+            if outcome is None:
+                continue
+            woke = True
+            with self._lock:
+                if req_id not in self._prefix_waiting:
+                    outcome.release_lease()
+                    continue
+                del self._prefix_waiting[req_id]
+
+                if outcome.status in (PrefixWaitStatus.COMPLETED, PrefixWaitStatus.CACHE_HIT):
+                    slot.prefix_matched_tokens = outcome.matched_prefix_tokens
+                    slot.prefix_restored_tokens = outcome.matched_prefix_tokens
+                    slot.prompt_tokens_done = min(slot.prompt_len, outcome.matched_prefix_tokens)
+                    slot.committed_base_offset = slot.prompt_tokens_done
+                    self.stats.prefix_matched_tokens += outcome.matched_prefix_tokens
+                    self.stats.prefix_restored_tokens += outcome.matched_prefix_tokens
+                    if outcome.lease is not None and self.config.enable_cow_prefix:
+                        slot.cow_view = CowSlotView(
+                            slot_id=slot.slot_id,
+                            generation=slot.generation,
+                            execution_profile_digest=slot.execution_profile_digest,
+                            bank_schema_version=slot.bank_schema_version,
+                            compute_mode=slot.compute_mode,
+                            kv_layout=slot.kv_layout,
+                            page_size_tokens=self.config.page_size_tokens,
+                            lease=outcome.lease,
+                            page_id_allocator=self.cow_store.allocate_private_page_id,
+                        )
+                    slot.prefix_ticket = None
+                    slot.held_at_release_epoch = None
+                    # Re-insert at front so followers that already waited finish suffix fast!
+                    self._waiting.appendleft(slot)
+
+                elif outcome.status == PrefixWaitStatus.PROMOTED_TO_LEADER:
+                    slot.is_prefix_leader = True
+                    slot.prefix_ticket = outcome.promoted_ticket
+                    slot.held_at_release_epoch = None
+                    self._waiting.appendleft(slot)
+
+                elif outcome.status == PrefixWaitStatus.REFUSED:
+                    slot.phase = RequestPhase.FAILED
+                    slot.stop_reason = StopReason.ERROR
+                    slot.refusal = outcome.refusal
+                    slot.error = ZeroBudgetRefusalError(
+                        outcome.refusal
+                        or PrefixWaitRefusal(reason="zero_admission_budget", request_id=slot.request_id)
+                    )
+                    slot.finished_s = now
+                    self.stats.refused += 1
+                    if outcome.refusal and outcome.refusal.reason == "zero_admission_budget":
+                        self.stats.zero_budget_refusals += 1
+                    self._record_finished_locked(slot)
+                    terminals.append(slot)
+
+                elif outcome.status == PrefixWaitStatus.CANCELLED:
+                    slot.phase = RequestPhase.CANCELLED
+                    slot.stop_reason = StopReason.CANCELLED
+                    slot.finished_s = now
+                    self.stats.cancelled += 1
+                    self._record_finished_locked(slot)
+                    terminals.append(slot)
+
+                elif outcome.status == PrefixWaitStatus.FAILED:
+                    slot.phase = RequestPhase.FAILED
+                    slot.stop_reason = StopReason.ERROR
+                    slot.error = outcome.error or RuntimeError("prefix leader failed")
+                    slot.finished_s = now
+                    self.stats.failed += 1
+                    self._record_finished_locked(slot)
+                    terminals.append(slot)
+
+                else:
+                    # MISSED_BOUNDARY or TIMEOUT: cleanly fall back to independent prefill.
+                    slot.prefix_ticket = None
+                    slot.prefix_key = None
+                    slot.held_at_release_epoch = None
+                    self._waiting.appendleft(slot)
+
+        if terminals:
+            self._notify_terminals(terminals)
+        return woke
+
+    def _admit_waiting(self) -> bool:
+        """Non-HOL bounded-scan admission across the waiting queue (Astra H9)."""
+        admitted_any = False
+        terminals: list[V3Slot] = []
+        now = self.clock()
+
+        with self._lock:
+            while len(self._active) < self.config.max_lanes and self._waiting:
+                scanned = 0
+                admitted_this_pass = False
+                scan_limit = min(len(self._waiting), max(1, int(self.config.admission_scan_limit)))
+
+                # Check if an older held job has reached its anti-starvation threshold.
+                starving_slot: V3Slot | None = None
+                for candidate in self._waiting:
+                    if candidate.held_at_release_epoch is not None and (
+                        candidate.hol_bypass_count >= self.config.max_hol_bypass_count
+                        or (now - candidate.submitted_s) >= self.config.starvation_threshold_s
+                    ):
+                        starving_slot = candidate
+                        break
+
+                skipped_earlier_held = False
+                idx = 0
+                while idx < len(self._waiting) and scanned < scan_limit:
+                    slot = self._waiting[idx]
+                    scanned += 1
+
+                    if slot.cancel_event.is_set():
+                        del self._waiting[idx]
+                        slot.phase = RequestPhase.CANCELLED
+                        slot.stop_reason = StopReason.CANCELLED
+                        slot.finished_s = now
+                        self.stats.cancelled += 1
+                        self._record_finished_locked(slot)
+                        terminals.append(slot)
+                        continue
+
+                    if (
+                        slot.held_at_release_epoch is not None
+                        and slot.held_at_release_epoch == self._release_epoch
+                        and bool(self._active)
+                    ):
+                        # Already evaluated at this release epoch; scan past it (NO HOL stall!).
+                        skipped_earlier_held = True
+                        idx += 1
+                        continue
+
+                    # Respect anti-starvation for a long-held large request unless this candidate
+                    # IS the starving request itself or a higher-priority foreground/tool request.
+                    if (
+                        starving_slot is not None
+                        and slot is not starving_slot
+                        and slot.priority <= starving_slot.priority
+                    ):
+                        idx += 1
+                        continue
+
+                    # Step 1: Prefix-waiter coalescing & cache probe BEFORE allocating a lane.
+                    # Use allow_create_leader=False here so an unadmitted/held waiting slot
+                    # NEVER holds a leader lock while sitting in _waiting.
+                    def _budget_probe(s: V3Slot = slot) -> int:
+                        if s.remaining_budget_override is not None:
+                            return int(s.remaining_budget_override)
+                        rem = self.remaining_budget_bytes()
+                        return (1 << 60) if rem is None else int(rem)
+
+                    tentative_lease_attached = False
+                    if (
+                        self.config.enable_prefix_coalescing
+                        and slot.prefix_key is not None
+                        and not slot.is_prefix_leader
+                        and slot.cow_view is None
+                        and slot.prefix_matched_tokens == 0
+                    ):
+                        rem_budget = (
+                            slot.remaining_budget_override
+                            if slot.remaining_budget_override is not None
+                            else self.remaining_budget_bytes()
+                        )
+                        suffix_private_req = (
+                            max(0, slot.prompt_len - slot.shared_prefix_tokens) + slot.max_tokens
+                        ) * max(0, self.config.kv_bytes_per_token) + max(0, self.config.fixed_slot_bytes)
+                        if slot.explicit_memory_bytes is not None:
+                            suffix_private_req = min(slot.explicit_memory_bytes, suffix_private_req)
+
+                        ticket = self.prefix_waiter.acquire(
+                            slot.prefix_key,
+                            request_id=slot.request_id,
+                            slot_id=self._next_slot_id,
+                            generation=self._generation_counter,
+                            remaining_budget_bytes=rem_budget,
+                            required_private_bytes=(
+                                suffix_private_req if rem_budget is not None else 0
+                            ),
+                            budget_provider=_budget_probe if rem_budget is not None else None,
+                            cancel_event=slot.cancel_event,
+                            allow_create_leader=False,
+                        )
+                        if ticket is not None and ticket.role == PrefixWaitRole.REFUSED:
+                            del self._waiting[idx]
+                            slot.phase = RequestPhase.FAILED
+                            slot.stop_reason = StopReason.ERROR
+                            slot.refusal = ticket.refusal
+                            slot.error = ZeroBudgetRefusalError(
+                                ticket.refusal
+                                or PrefixWaitRefusal(
+                                    reason="zero_admission_budget",
+                                    request_id=slot.request_id,
+                                )
+                            )
+                            slot.finished_s = now
+                            self.stats.refused += 1
+                            if ticket.refusal and ticket.refusal.reason == "zero_admission_budget":
+                                self.stats.zero_budget_refusals += 1
+                            self._record_finished_locked(slot)
+                            terminals.append(slot)
+                            continue
+
+                        if ticket is not None and ticket.role == PrefixWaitRole.FOLLOWER:
+                            # Follower parks WITHOUT holding a lane or KV reservation!
+                            del self._waiting[idx]
+                            slot.prefix_ticket = ticket
+                            self._prefix_waiting[slot.request_id] = slot
+                            admitted_this_pass = True
+                            admitted_any = True
+                            continue
+
+                        if ticket is not None and ticket.role == PrefixWaitRole.CACHE_HIT:
+                            matched = (
+                                ticket.lease.checkpoint.prefix_tokens
+                                if ticket.lease is not None
+                                else slot.shared_prefix_tokens
+                            )
+                            slot.prefix_matched_tokens = matched
+                            slot.prefix_restored_tokens = matched
+                            slot.prompt_tokens_done = min(slot.prompt_len, matched)
+                            slot.committed_base_offset = slot.prompt_tokens_done
+                            if ticket.lease is not None and self.config.enable_cow_prefix:
+                                slot.cow_view = CowSlotView(
+                                    slot_id=self._next_slot_id,
+                                    generation=self._generation_counter,
+                                    execution_profile_digest=slot.execution_profile_digest,
+                                    bank_schema_version=slot.bank_schema_version,
+                                    compute_mode=slot.compute_mode,
+                                    kv_layout=slot.kv_layout,
+                                    page_size_tokens=self.config.page_size_tokens,
+                                    lease=ticket.lease,
+                                    page_id_allocator=self.cow_store.allocate_private_page_id,
+                                )
+                                tentative_lease_attached = True
+
+                    # Step 2: Physical memory admission check.
+                    req_bytes = slot.estimated_required_bytes(
+                        kv_bytes_per_token=self.config.kv_bytes_per_token,
+                        fixed_slot_bytes=self.config.fixed_slot_bytes,
+                    )
+                    rem_budget = (
+                        slot.remaining_budget_override
+                        if slot.remaining_budget_override is not None
+                        else self.remaining_budget_bytes()
+                    )
+                    if rem_budget is not None and req_bytes > rem_budget:
+                        if tentative_lease_attached:
+                            if slot.cow_view is not None:
+                                slot.cow_view.close()
+                                slot.cow_view = None
+                            slot.prefix_matched_tokens = 0
+                            slot.prefix_restored_tokens = 0
+                            slot.prompt_tokens_done = 0
+                            slot.committed_base_offset = 0
+                        if not self._active and (
+                            self.config.total_kv_budget_bytes is None
+                            or req_bytes > self.config.total_kv_budget_bytes
+                            or rem_budget <= 0
+                        ):
+                            # Cannot fit even alone on an empty machine -> structured refusal!
+                            del self._waiting[idx]
+                            leader_tkt = slot.prefix_ticket if slot.is_prefix_leader else None
+                            if slot.cow_view is not None:
+                                slot.cow_view.close()
+                                slot.cow_view = None
+                            reason = "zero_admission_budget" if rem_budget <= 0 else "exceeds_total_budget"
+                            slot.phase = RequestPhase.FAILED
+                            slot.stop_reason = StopReason.ERROR
+                            slot.refusal = PrefixWaitRefusal(
+                                reason=reason,
+                                request_id=slot.request_id,
+                                remaining_budget_bytes=rem_budget,
+                                required_bytes=req_bytes,
+                            )
+                            slot.error = V3AdmissionRefusalError(reason, slot.refusal.to_dict())
+                            slot.finished_s = now
+                            self.stats.refused += 1
+                            if rem_budget <= 0:
+                                self.stats.zero_budget_refusals += 1
+                            self._record_finished_locked(slot)
+                            terminals.append(slot)
+                            if leader_tkt is not None:
+                                self.prefix_waiter.cancel_leader(leader_tkt, reason=reason)
+                            continue
+
+                        # Cannot fit alongside active slots -> hold at this epoch and CONTINUE SCANNING!
+                        slot.held_at_release_epoch = self._release_epoch
+                        slot.admission_waits += 1
+                        skipped_earlier_held = True
+                        idx += 1
+                        continue
+
+                    if tentative_lease_attached:
+                        self.stats.prefix_matched_tokens += slot.prefix_matched_tokens
+                        self.stats.prefix_restored_tokens += slot.prefix_restored_tokens
+
+                    # Step 3: Now that physical memory is confirmed, register as prefix LEADER
+                    # if this slot carries an uncached coalescing prefix.
+                    if (
+                        self.config.enable_prefix_coalescing
+                        and slot.prefix_key is not None
+                        and not slot.is_prefix_leader
+                        and slot.cow_view is None
+                        and slot.prefix_matched_tokens == 0
+                    ):
+                        leader_ticket = self.prefix_waiter.acquire(
+                            slot.prefix_key,
+                            request_id=slot.request_id,
+                            slot_id=self._next_slot_id,
+                            generation=self._generation_counter,
+                            remaining_budget_bytes=rem_budget,
+                            required_private_bytes=0,
+                            budget_provider=_budget_probe if rem_budget is not None else None,
+                            cancel_event=slot.cancel_event,
+                            allow_create_leader=True,
+                        )
+                        if leader_ticket is not None and leader_ticket.role == PrefixWaitRole.LEADER:
+                            slot.is_prefix_leader = True
+                            slot.prefix_ticket = leader_ticket
+                        elif leader_ticket is not None and leader_ticket.role == PrefixWaitRole.FOLLOWER:
+                            del self._waiting[idx]
+                            slot.prefix_ticket = leader_ticket
+                            self._prefix_waiting[slot.request_id] = slot
+                            admitted_this_pass = True
+                            admitted_any = True
+                            continue
+                        elif leader_ticket is not None and leader_ticket.role == PrefixWaitRole.CACHE_HIT:
+                            matched = (
+                                leader_ticket.lease.checkpoint.prefix_tokens
+                                if leader_ticket.lease is not None
+                                else slot.shared_prefix_tokens
+                            )
+                            slot.prefix_matched_tokens = matched
+                            slot.prefix_restored_tokens = matched
+                            slot.prompt_tokens_done = min(slot.prompt_len, matched)
+                            slot.committed_base_offset = slot.prompt_tokens_done
+                            self.stats.prefix_matched_tokens += matched
+                            self.stats.prefix_restored_tokens += matched
+                            if leader_ticket.lease is not None and self.config.enable_cow_prefix:
+                                slot.cow_view = CowSlotView(
+                                    slot_id=self._next_slot_id,
+                                    generation=self._generation_counter,
+                                    execution_profile_digest=slot.execution_profile_digest,
+                                    bank_schema_version=slot.bank_schema_version,
+                                    compute_mode=slot.compute_mode,
+                                    kv_layout=slot.kv_layout,
+                                    page_size_tokens=self.config.page_size_tokens,
+                                    lease=leader_ticket.lease,
+                                    page_id_allocator=self.cow_store.allocate_private_page_id,
+                                )
+
+                    # Step 4: Admit slot!
+                    del self._waiting[idx]
+                    if skipped_earlier_held:
+                        self.stats.hol_bypasses += 1
+                        for held in self._waiting:
+                            if held.held_at_release_epoch is not None:
+                                held.hol_bypass_count += 1
+
+                    slot.slot_id = self._next_slot_id
+                    self._next_slot_id += 1
+                    slot.generation = self._generation_counter
+                    self._generation_counter += 1
+                    slot.reserved_bytes = req_bytes
+                    self._reserved_bytes += req_bytes
+                    slot.admitted_s = now
+                    slot.held_at_release_epoch = None
+                    if slot.cow_view is None and self.config.enable_cow_prefix:
+                        slot.cow_view = CowSlotView(
+                            slot_id=slot.slot_id,
+                            generation=slot.generation,
+                            execution_profile_digest=slot.execution_profile_digest,
+                            bank_schema_version=slot.bank_schema_version,
+                            compute_mode=slot.compute_mode,
+                            kv_layout=slot.kv_layout,
+                            page_size_tokens=self.config.page_size_tokens,
+                            page_id_allocator=self.cow_store.allocate_private_page_id,
+                        )
+                    elif slot.cow_view is not None:
+                        slot.cow_view.slot_id = slot.slot_id
+                        slot.cow_view.generation = slot.generation
+
+                    self._active[slot.request_id] = slot
+                    self.stats.admitted += 1
+                    self.stats.peak_active_lanes = max(
+                        self.stats.peak_active_lanes,
+                        len(self._active),
+                    )
+                    if slot.remaining_prefill_tokens == 0:
+                        slot.phase = RequestPhase.DECODE_READY
+                        slot.last_decode_s = now
+                        self._decode_ready.append(slot)
+                    else:
+                        slot.phase = RequestPhase.PREFILLING
+                        self._prefill.append(slot)
+                    admitted_this_pass = True
+                    admitted_any = True
+                    break
+
+                if not admitted_this_pass:
+                    break
+
+        if terminals:
+            self._notify_terminals(terminals)
+        return admitted_any
+
+    def _choose_next_action(self) -> str:
+        """Choose between prefill chunk, decode microbatch, or postcommit (non-HOL)."""
+        with self._lock:
+            has_prefill = bool(self._prefill)
+            has_decode = bool(self._decode_ready)
+            has_post = bool(self._postcommit)
+            if not has_prefill:
+                # Reset admission-phase timing counters once prefill queue drains
+                # so earlier prefills never penalize later arrivals.
+                self._phase_prefill_time_s = 0.0
+                self._phase_decode_time_s = 0.0
+            if not has_prefill and not has_decode:
+                return "postcommit" if has_post else "idle"
+            if has_prefill and not has_decode:
+                return "prefill"
+            if has_decode and not has_prefill:
+                return "decode"
+
+            now = self.clock()
+            oldest_decode = min(
+                (s.last_decode_s if s.last_decode_s is not None else s.submitted_s)
+                for s in self._decode_ready
+            )
+            decode_wait_s = max(0.0, now - oldest_decode)
+            if decode_wait_s >= self.config.max_decode_pause_s:
+                return "decode"
+
+            # Fast-track short interactive prefills (or foreground/tool prefills)
+            # within the decode pause bound so short requests get sub-second TTFT
+            # and bursts of short prompts coalesce into exact runtime B cohorts.
+            has_short_prefill = any(
+                s.remaining_prefill_tokens <= self.config.short_prefill_fast_track_tokens
+                or s.priority >= RequestPriority.FOREGROUND
+                for s in self._prefill
+            )
+            if has_short_prefill:
+                return "prefill"
+
+            # Long prefills interleave cleanly with active decoders so neither
+            # decoding latency nor long-prefill progress stalls.
+            if self._last_phase == "prefill":
+                return "decode"
+            if self._phase_prefill_time_s <= (
+                self.config.prefill_time_share * max(1e-9, self._phase_decode_time_s)
+            ):
+                return "prefill"
+            if self._last_phase == "decode":
+                return "prefill"
+            return "decode"
+
+    def _select_prefill_slot_locked(self) -> V3Slot | None:
+        """SRPT + Priority + Prefix-Leader boost + DRR anti-starvation selector."""
+        if not self._prefill:
+            return None
+        drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
+
+        def _score(slot: V3Slot) -> tuple[int, int, int, int, float]:
+            # 1. Anti-starvation DRR override for long prefills repeatedly preempted
+            starving = 0 if slot.prefill_deficit_tokens >= drr_threshold else 1
+            # 2. Request priority tier (higher priority = smaller sort key)
+            prio = -int(slot.priority)
+            # 3. Prefix leader with waiting followers unblocks multiple requests at once
+            waiters = (
+                self.prefix_waiter.follower_count(slot.prefix_key)
+                if (slot.is_prefix_leader and not slot.prefix_published and slot.prefix_key is not None)
+                else 0
+            )
+            leader_boost = 0 if waiters > 0 else 1
+            # 4. Shortest Remaining Prefill Time (SRPT)
+            rem = slot.remaining_prefill_tokens
+            # 5. FIFO tie-breaker
+            return (starving, prio, leader_boost, rem, slot.submitted_s)
+
+        chosen = min(self._prefill, key=_score)
+        if self._last_prefill_slot_id is not None and chosen.slot_id != self._last_prefill_slot_id:
+            # Record preemption if the previous prefill slot is still incomplete.
+            prev_still_prefilling = any(
+                s.slot_id == self._last_prefill_slot_id for s in self._prefill
+            )
+            if prev_still_prefilling:
+                self.stats.prefill_preemptions += 1
+        # Credit deficit to any other incomplete prefills waiting behind chosen
+        # so long prompts make guaranteed DRR progress and never starve!
+        for other in self._prefill:
+            if other is chosen:
+                other.prefill_deficit_tokens = max(
+                    0,
+                    other.prefill_deficit_tokens - self.config.prefill_drr_quantum_tokens,
+                )
+            else:
+                other.prefill_deficit_tokens += self.config.prefill_drr_quantum_tokens
+        self._last_prefill_slot_id = chosen.slot_id
+        return chosen
+
+    def _run_one_prefill_chunk(self) -> bool:
+        with self._lock:
+            slot = self._select_prefill_slot_locked()
+            if slot is None:
+                return False
+            if slot.cancel_event.is_set():
+                return self._drain_cancelled()
+            remaining = slot.remaining_prefill_tokens
+            cb_chunk = self.config.device_profile.prefill_chunk_tokens_for_context(
+                remaining,
+                kv_len=slot.prompt_tokens_done,
+                requested_chunk_cap=self.config.prefill_chunk_tokens,
+            )
+            token_budget = min(remaining, max(1, cb_chunk))
+            # If this slot is a prefix leader and hasn't reached the shared prefix
+            # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
+            # coalesced followers wake up immediately!
+            if (
+                slot.is_prefix_leader
+                and not slot.prefix_published
+                and slot.shared_prefix_tokens > slot.prompt_tokens_done
+            ):
+                to_boundary = slot.shared_prefix_tokens - slot.prompt_tokens_done
+                token_budget = min(token_budget, to_boundary)
+
+            rsi = slot.build_round_slot_input(
+                batch_size=1,
+                page_size_tokens=self.config.page_size_tokens,
+            )
+            ctx = RoundContext(
+                slot_id=slot.slot_id,
+                generation=slot.generation,
+                request_id=slot.request_id,
+                phase="prefill",
+                prefill_len=slot.prompt_len,
+                prefill_done=slot.prompt_tokens_done,
+                request_width=token_budget,
+                batch_size=1,
+                microbatch_index=0,
+                microbatch_count=1,
+                microbatch_rows=token_budget,
+                profile_digest=slot.execution_profile_digest,
+                compute_mode=slot.compute_mode,
+                bank_schema_version=slot.bank_schema_version,
+                kv_layout=slot.kv_layout,
+                rng=slot.rng,
+                cancel_event=slot.cancel_event,
+                cb_work_cap=self.config.device_profile.max_work_units_per_cb,
+                slot_input=rsi,
+            )
+
+        started = self.clock()
+        try:
+            with round_context_scope(ctx):
+                res = self.hooks.prefill_chunk(slot, token_budget=token_budget, context=ctx)
+        except BaseException as exc:
+            leader_ticket = None
+            with self._lock:
+                if (
+                    slot.is_prefix_leader
+                    and not slot.prefix_published
+                    and slot.prefix_ticket is not None
+                ):
+                    leader_ticket = slot.prefix_ticket
+                slot.error = exc
+                self._release_active_slot_locked(
+                    slot,
+                    phase=RequestPhase.FAILED,
+                    stop_reason=StopReason.ERROR,
+                    now=self.clock(),
+                )
+            if leader_ticket is not None:
+                self.prefix_waiter.fail_leader(leader_ticket, exc, promote_next=True)
+            self._notify_terminals([slot])
+            return True
+
+        ended = self.clock()
+        self._phase_prefill_time_s += max(1e-6, ended - started)
+        self._last_phase = "prefill"
+
+        publish_leader_args: tuple[PrefixWaitTicket, Sequence[Any], Mapping[str, Any] | None, int] | None = None
+        terminals: list[V3Slot] = []
+
+        with self._lock:
+            consumed = max(0, int(res.tokens_consumed))
+            slot.prompt_tokens_done = min(slot.prompt_len, slot.prompt_tokens_done + consumed)
+            slot.prefill_chunks_run += 1
+            self.stats.prefill_chunks += 1
+            self.stats.prefix_recomputed_tokens += consumed
+            if slot.cow_view is not None and consumed > 0:
+                slot.cow_view.append_tail_tokens(consumed)
+
+            if res.first_token_emitted and slot.first_token_s is None:
+                slot.first_token_s = ended
+                self.stats.record_ttft(slot.ttft_s or 0.0)
+
+            # Publish immutable shared checkpoint as soon as leader reaches boundary!
+            if (
+                slot.is_prefix_leader
+                and not slot.prefix_published
+                and slot.prefix_ticket is not None
+                and slot.prompt_tokens_done >= slot.shared_prefix_tokens
+            ):
+                slot.prefix_published = True
+                page_size = self.config.page_size_tokens
+                n_pages = (
+                    (slot.shared_prefix_tokens + page_size - 1) // page_size
+                    if slot.shared_prefix_tokens > 0
+                    else 0
+                )
+                if res.prefix_page_payloads is not None:
+                    payloads: Sequence[Any] = res.prefix_page_payloads
+                elif slot.cow_view is not None:
+                    payloads = [
+                        slot.cow_view.read_page(i)
+                        if i < slot.cow_view.total_page_count
+                        else bytes(page_size)
+                        for i in range(n_pages)
+                    ]
+                else:
+                    payloads = [bytes(page_size) for _ in range(n_pages)]
+                vis_epoch = self._visibility_epoch
+                self._visibility_epoch += 1
+                publish_leader_args = (
+                    slot.prefix_ticket,
+                    payloads,
+                    res.prefix_aux_snapshot,
+                    vis_epoch,
+                )
+
+            if res.finished:
+                slot.stop_reason = res.stop_reason
+                self._remove_from_phase_queues_locked(slot)
+                slot.phase = RequestPhase.POSTCOMMIT
+                self._postcommit.append(slot)
+            elif res.done_prefill or slot.remaining_prefill_tokens == 0:
+                self._remove_from_phase_queues_locked(slot)
+                slot.phase = RequestPhase.DECODE_READY
+                slot.last_decode_s = ended
+                self._decode_ready.append(slot)
+
+        # Complete prefix leader strictly OUTSIDE self._lock (Astra H9).
+        if publish_leader_args is not None:
+            leader_ticket, payloads, aux_snap, vis_epoch = publish_leader_args
+            self.prefix_waiter.complete_leader(
+                leader_ticket,
+                page_payloads=payloads,
+                page_size_tokens=self.config.page_size_tokens,
+                aux_snapshot=aux_snap,
+                visibility_epoch=vis_epoch,
+            )
+
+        if terminals:
+            self._notify_terminals(terminals)
+        return True
+
+    def _run_decode_round(self) -> bool:
+        with self._lock:
+            ready = [s for s in self._decode_ready if not s.cancel_event.is_set() and not s.is_terminal]
+            if not ready:
+                return self._drain_cancelled()
+            # Cap total cohort to planner max_lanes; exact runtime width (ZERO padding!).
+            cohort = ready[: self.config.max_lanes]
+            microbatches = partition_row_microbatches(
+                cohort,
+                max_rows=self.config.max_rows_per_microbatch,
+                device_profile=self.config.device_profile,
+                page_size_tokens=self.config.page_size_tokens,
+            )
+            self.stats.cohort_histogram[len(cohort)] += 1
+            if len(microbatches) > 1:
+                self.stats.microbatch_splits += 1
+
+        now_start = self.clock()
+        with self._lock:
+            for s in cohort:
+                if s.last_decode_s is not None:
+                    pause = max(0.0, now_start - s.last_decode_s)
+                    if pause > self.stats.max_decode_pause_observed_s:
+                        self.stats.max_decode_pause_observed_s = pause
+
+        round_elapsed_s = 0.0
+        terminals: list[V3Slot] = []
+
+        for mb in microbatches:
+            mb_start = self.clock()
+            with self._lock:
+                for s in mb.slots:
+                    s.phase = RequestPhase.DECODING
+            try:
+                with batch_round_context_scope(mb.contexts):
+                    results = self.hooks.decode_microbatch(mb, contexts=mb.contexts)
+            except BaseException as exc:
+                mb_end = self.clock()
+                with self._lock:
+                    for s in mb.slots:
+                        s.error = exc
+                        self._release_active_slot_locked(
+                            s,
+                            phase=RequestPhase.FAILED,
+                            stop_reason=StopReason.ERROR,
+                            now=mb_end,
+                        )
+                        terminals.append(s)
+                continue
+
+            mb_end = self.clock()
+            round_elapsed_s += max(1e-6, mb_end - mb_start)
+            by_slot = {r.slot_id: r for r in results}
+
+            with self._lock:
+                self.stats.microbatches_executed += 1
+                self.stats.batch_histogram[mb.batch_size] += 1
+                self.stats.peak_microbatch_rows = max(
+                    self.stats.peak_microbatch_rows,
+                    mb.total_rows,
+                )
+                for idx, s in enumerate(mb.slots):
+                    if s.is_terminal:
+                        continue
+                    res = by_slot.get(s.slot_id)
+                    if res is None and idx < len(results):
+                        res = results[idx]
+                    if res is None:
+                        res = V3DecodeStepResult(slot_id=s.slot_id, generated_tokens=0)
+                    gen = max(0, int(res.generated_tokens))
+                    s.tokens_generated += gen
+                    s.accepted_draft_tokens += max(0, int(res.accepted_draft_tokens))
+                    if res.emitted_token_ids:
+                        s.emitted_tokens.extend(res.emitted_token_ids)
+                    s.decode_rounds_run += 1
+                    s.last_decode_s = mb_end
+                    s.rng = RngCounter(
+                        seed=s.rng.seed,
+                        position=s.prompt_len + s.tokens_generated,
+                        draw=s.rng.draw + max(1, gen),
+                    )
+                    if s.cow_view is not None and gen > 0:
+                        s.cow_view.append_tail_tokens(gen)
+                    if gen > 0 and s.first_token_s is None:
+                        s.first_token_s = mb_end
+                        self.stats.record_ttft(s.ttft_s or 0.0)
+                    reached_max = s.max_tokens > 0 and s.tokens_generated >= s.max_tokens
+                    if res.finished or reached_max or s.cancel_event.is_set():
+                        self._remove_from_phase_queues_locked(s)
+                        if s.cancel_event.is_set():
+                            self._release_active_slot_locked(
+                                s,
+                                phase=RequestPhase.CANCELLED,
+                                stop_reason=StopReason.CANCELLED,
+                                now=mb_end,
+                            )
+                            terminals.append(s)
+                        else:
+                            s.stop_reason = (
+                                res.stop_reason
+                                if res.stop_reason != StopReason.NONE
+                                else StopReason.MAX_TOKENS
+                            )
+                            s.phase = RequestPhase.POSTCOMMIT
+                            self._postcommit.append(s)
+                    else:
+                        s.phase = RequestPhase.DECODE_READY
+
+        with self._lock:
+            self.stats.decode_rounds += 1
+            self._phase_decode_time_s += round_elapsed_s
+            self._last_phase = "decode"
+
+        if terminals:
+            self._notify_terminals(terminals)
+        return True
+
+    def _run_one_postcommit(self) -> bool:
+        with self._lock:
+            if not self._postcommit:
+                return False
+            slot = self._postcommit.popleft()
+            if slot.is_terminal:
+                return True
+            ctx = RoundContext(
+                slot_id=slot.slot_id,
+                generation=slot.generation,
+                request_id=slot.request_id,
+                phase="postcommit",
+                prefill_len=slot.prompt_len,
+                prefill_done=slot.prompt_tokens_done,
+                request_width=1,
+                batch_size=1,
+                profile_digest=slot.execution_profile_digest,
+                compute_mode=slot.compute_mode,
+                bank_schema_version=slot.bank_schema_version,
+                kv_layout=slot.kv_layout,
+                rng=slot.rng,
+                cancel_event=slot.cancel_event,
+                cb_work_cap=self.config.device_profile.max_work_units_per_cb,
+            )
+
+        err: BaseException | None = None
+        try:
+            with round_context_scope(ctx):
+                self.hooks.postcommit(slot, context=ctx)
+        except BaseException as exc:
+            err = exc
+
+        now = self.clock()
+        with self._lock:
+            if err is not None:
+                slot.error = err
+                self._release_active_slot_locked(
+                    slot,
+                    phase=RequestPhase.FAILED,
+                    stop_reason=StopReason.ERROR,
+                    now=now,
+                )
+            else:
+                self._release_active_slot_locked(
+                    slot,
+                    phase=RequestPhase.FINISHED,
+                    stop_reason=(
+                        slot.stop_reason
+                        if slot.stop_reason != StopReason.NONE
+                        else StopReason.EOS
+                    ),
+                    now=now,
+                )
+
+        self._notify_terminals([slot])
+        return True
+
+    def _remove_from_phase_queues_locked(self, slot: V3Slot) -> None:
+        self._prefill = [s for s in self._prefill if s is not slot]
+        self._decode_ready = [s for s in self._decode_ready if s is not slot]
+        self._postcommit = deque(s for s in self._postcommit if s is not slot)
+
+    def _release_active_slot_locked(
+        self,
+        slot: V3Slot,
+        *,
+        phase: RequestPhase,
+        stop_reason: StopReason,
+        now: float,
+    ) -> None:
+        self._active.pop(slot.request_id, None)
+        self._remove_from_phase_queues_locked(slot)
+        self._reserved_bytes = max(0, self._reserved_bytes - slot.reserved_bytes)
+        slot.reserved_bytes = 0
+        if slot.cow_view is not None:
+            slot.cow_view.close()
+            slot.cow_view = None
+        slot.phase = phase
+        slot.stop_reason = stop_reason
+        slot.finished_s = now
+        self._release_epoch += 1
+        if phase == RequestPhase.CANCELLED:
+            self.stats.cancelled += 1
+        elif phase == RequestPhase.FAILED:
+            self.stats.failed += 1
+        else:
+            self.stats.completed += 1
+        self._record_finished_locked(slot)
+
+    def _record_finished_locked(self, slot: V3Slot) -> None:
+        if slot.request_id in self._finished:
+            return
+        self._finished_total += 1
+        self._finished[slot.request_id] = slot
+        while len(self._finished) > self.max_finished_retained:
+            oldest = next(iter(self._finished))
+            del self._finished[oldest]
+
+    def _notify_terminals(self, slots: Sequence[V3Slot]) -> None:
+        """Deliver terminal futures & callbacks strictly outside scheduler locks (Astra H9)."""
+        for slot in slots:
+            if slot.future is not None and not slot.future.done():
+                if slot.error is not None:
+                    slot.future.set_exception(slot.error)
+                elif slot.phase == RequestPhase.CANCELLED:
+                    slot.future.set_exception(RuntimeError(f"request {slot.request_id} cancelled"))
+                else:
+                    slot.future.set_result(slot)
+            if slot.on_complete is not None:
+                slot.on_complete(slot)
+
+    # ------------------------------------------------- Telemetry & Receipts
+
+    def build_runtime_receipt(
+        self,
+        *,
+        engine_active: bool = True,
+        engine_version: str = "0.7.0",
+        native_rounds: int | None = None,
+        decline_counters: Mapping[str, int] | None = None,
+        actual_peak_bytes: int = 0,
+        energy_source: EnergySource = EnergySource.UNAVAILABLE,
+        energy_joules: float | None = None,
+    ) -> RuntimeReceipt:
+        """Populate Contract C6 ``RuntimeReceipt`` for /health, CLI, and App HUD."""
+        with self._lock:
+            total_rounds = self.stats.decode_rounds
+            admitted_bytes = (
+                self.config.storage_admission.total_projected_peak_bytes
+                if self.config.storage_admission is not None
+                else int(self.config.total_kv_budget_bytes or 0)
+            )
+            return RuntimeReceipt(
+                engine_active=engine_active,
+                engine_version=engine_version,
+                engine_api_version=NATIVE_API_VERSION,
+                compute_mode=self.config.compute_mode,
+                chip_tier=self.config.device_profile.chip_tier,
+                profile_digest=self.config.profile_digest,
+                total_rounds=total_rounds,
+                native_rounds=total_rounds if native_rounds is None else int(native_rounds),
+                decline_counters=dict(decline_counters or {}),
+                admitted_bytes=admitted_bytes,
+                actual_peak_bytes=max(0, int(actual_peak_bytes)),
+                prefix_matched_tokens=self.stats.prefix_matched_tokens,
+                prefix_restored_tokens=self.stats.prefix_restored_tokens,
+                prefix_recomputed_tokens=self.stats.prefix_recomputed_tokens,
+                energy_source=energy_source,
+                energy_joules=energy_joules,
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "config": self.config.to_dict(),
+                "stats": self.stats.to_dict(),
+                "waiting": len(self._waiting),
+                "prefix_waiting": len(self._prefix_waiting),
+                "active": len(self._active),
+                "prefill": len(self._prefill),
+                "decode_ready": len(self._decode_ready),
+                "postcommit": len(self._postcommit),
+                "finished": self._finished_total,
+                "finished_retained": len(self._finished),
+                "reserved_bytes": self._reserved_bytes,
+                "remaining_budget_bytes": self.remaining_budget_bytes(),
+                "release_epoch": self._release_epoch,
+                "prefix_waiter": self.prefix_waiter.stats(),
+                "cow_prefix_store": self.cow_store.stats(),
+                "active_slots": [s.to_dict() for s in self._active.values()],
+            }
+
+
+# ------------------------------------ W2-8 Self-Contained Server Call-Site API
+
+
+class V3ServerSchedulerAdapter:
+    """Clean, self-contained call-site adapter for W2-8 integration into ``openai.py``.
+
+    Encapsulates planner-priced lane sizing, COW prefix store, prefix-waiter
+    coalescing, non-HOL continuous batching, C2/C5/C6 contract generation, and
+    thread-safe ``Future`` submission so ``openai.py`` needs only thin glue.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: V3SchedulerConfig,
+        hooks: V3SchedulerHooks,
+        model_scheduler: Any | None = None,
+        cow_max_bytes: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.config = config
+        self.model_scheduler = model_scheduler
+        self.cow_store = CowPrefixStore(max_bytes=cow_max_bytes, clock=clock)
+        self.prefix_waiter = MtplxPrefixWaiter(cow_store=self.cow_store, clock=clock)
+        self.scheduler = V3ContinuousScheduler(
+            config=config,
+            hooks=hooks,
+            cow_store=self.cow_store,
+            prefix_waiter=self.prefix_waiter,
+            clock=clock,
+        )
+        self._pump_lock = threading.Lock()
+        self._pump_scheduled = False
+
+    @classmethod
+    def from_memory_plan(
+        cls,
+        *,
+        ram_gb: int | float,
+        model_profile: Any,
+        context_len: int,
+        hooks: V3SchedulerHooks,
+        model_weights_bytes: int | None = None,
+        compute_mode: Any = None,
+        device_profile: DeviceWorkProfile | None = None,
+        max_lanes_override: int | None = None,
+        execution_profile: ExecutionProfile | None = None,
+        model_scheduler: Any | None = None,
+        model_id: str = "mtplx_v3",
+        verify_core: str = "native_v3",
+        clock: Callable[[], float] = time.monotonic,
+        **planner_kwargs: Any,
+    ) -> "V3ServerSchedulerAdapter":
+        cfg = V3SchedulerConfig.from_memory_plan(
+            ram_gb=ram_gb,
+            model_profile=model_profile,
+            context_len=context_len,
+            model_weights_bytes=model_weights_bytes,
+            compute_mode=compute_mode,
+            device_profile=device_profile,
+            max_lanes_override=max_lanes_override,
+            execution_profile=execution_profile,
+            model_id=model_id,
+            verify_core=verify_core,
+            **planner_kwargs,
+        )
+        cow_max = (
+            cfg.admission_budget.bank_budget_bytes
+            if cfg.admission_budget is not None and cfg.admission_budget.bank_budget_bytes > 0
+            else None
+        )
+        return cls(
+            config=cfg,
+            hooks=hooks,
+            model_scheduler=model_scheduler,
+            cow_max_bytes=cow_max,
+            clock=clock,
+        )
+
+    @property
+    def max_lanes(self) -> int:
+        return self.config.max_lanes
+
+    @property
+    def storage_admission(self) -> StorageAdmission | None:
+        return self.config.storage_admission
+
+    @property
+    def device_profile(self) -> DeviceWorkProfile:
+        return self.config.device_profile
+
+    def submit_request(self, spec: V3RequestSpec) -> Future:
+        """Submit a request from any server thread; resolves with terminal ``V3Slot``."""
+        fut: Future = Future()
+        slot = self.scheduler.submit(spec, future=fut)
+        if not slot.is_terminal:
+            self._maybe_schedule_owner_pump()
+        return fut
+
+    def cancel_request(self, request_id: str) -> bool:
+        return self.scheduler.cancel(request_id)
+
+    def pump_step(self) -> bool:
+        return self.scheduler.step()
+
+    def run_until_idle(self, *, max_steps: int = 100_000) -> int:
+        return self.scheduler.run_until_idle(max_steps=max_steps)
+
+    def _maybe_schedule_owner_pump(self) -> None:
+        if self.model_scheduler is None:
+            return
+        submit_fg = getattr(self.model_scheduler, "submit_foreground", None)
+        if not callable(submit_fg):
+            return
+        with self._pump_lock:
+            if self._pump_scheduled:
+                return
+            self._pump_scheduled = True
+        submit_fg(self._owner_pump, batch_key="v3.scheduler")
+
+    def _owner_pump(self) -> None:
+        try:
+            while self.scheduler.step():
+                pending = getattr(self.model_scheduler, "foreground_pending", None)
+                if callable(pending) and int(pending()) > 0:
+                    break
+        finally:
+            reschedule = False
+            with self._pump_lock:
+                if self.scheduler.has_pending_work():
+                    reschedule = True
+                else:
+                    self._pump_scheduled = False
+            if reschedule:
+                submit_fg = getattr(self.model_scheduler, "submit_foreground", None)
+                if callable(submit_fg):
+                    submit_fg(self._owner_pump, batch_key="v3.scheduler")
+
+    def build_runtime_receipt(self, **kwargs: Any) -> RuntimeReceipt:
+        return self.scheduler.build_runtime_receipt(**kwargs)
+
+    def health_snapshot(self) -> dict[str, Any]:
+        snap = self.scheduler.snapshot()
+        snap["storage_admission"] = (
+            self.config.storage_admission.to_dict()
+            if self.config.storage_admission is not None
+            else None
+        )
+        return snap
+
+    def shutdown(self) -> None:
+        self.scheduler.shutdown()
+
+
+__all__ = [
+    "DEFAULT_MAX_DECODE_PAUSE_S",
+    "DEFAULT_MIN_COALESCE_PREFIX_TOKENS",
+    "DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS",
+    "DEFAULT_TARGET_CB_MS",
+    "DeviceWorkProfile",
+    "MAX_MICROBATCH_ROWS",
+    "MicrobatchPlan",
+    "RoundContext",
+    "V3AdmissionRefusalError",
+    "V3ContinuousScheduler",
+    "V3DecodeStepResult",
+    "V3PrefillStepResult",
+    "V3RequestSpec",
+    "V3SchedulerConfig",
+    "V3SchedulerHooks",
+    "V3SchedulerStats",
+    "V3ServerSchedulerAdapter",
+    "V3Slot",
+    "batch_round_context_scope",
+    "current_batch_contexts",
+    "current_prefill_len",
+    "current_request_width",
+    "current_round_context",
+    "detect_device_work_profile",
+    "device_work_profile_for_chip",
+    "partition_row_microbatches",
+    "round_context_scope",
+]
