@@ -290,13 +290,35 @@ def _sort_scatter_kernel():
 
 
 def available_simd():
-    """(True, None) where the portable simdgroup_float8x8 sorted MoE prefill kernel can run
+    """(True, None) where the portable simdgroup sorted MoE prefill kernel can run
     (any Apple Silicon Metal GPU, M1–M5, with zero external tile headers required)."""
     if os.environ.get("MTPLX_INKLING_PROMPT_EXPERTS_SIMD", "1").strip().lower() in ("0", "off", "false", "no"):
         return False, "disabled"
     if not (mx.default_device() == mx.gpu and mx.metal.is_available()):
         return False, "cpu"
     return True, None
+
+
+SIMD_HALF_STAGE_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_SIMD_HALF_STAGE"
+SIMD_HALF_MMA_ENV = "MTPLX_INKLING_PROMPT_EXPERTS_SIMD_HALF_MMA"
+
+
+def simd_half_stage_enabled() -> bool:
+    """Whether FP16 NVFP4 ``simd_product`` stages tiles as ``half`` in threadgroup memory
+    (8.0 KiB unioned vs 15.5 KiB float staging, default ON; ``=0`` restores float staging)."""
+    return os.environ.get(SIMD_HALF_STAGE_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def simd_half_mma_enabled() -> bool:
+    """Whether ``PRODUCT_SIMD_HALF_STAGE`` uses mixed ``simdgroup_half8x8 x half8x8 -> float8x8``
+    MMA instead of widening staged halves into ``simdgroup_float8x8`` (default OFF until M1-M4
+    contributor A/B measurements qualify it)."""
+    return os.environ.get(SIMD_HALF_MMA_ENV, "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+def _simd_use_half_stage(x_dtype, fp4: bool) -> bool:
+    """Return True when ``simd_product`` should select the halved-TG-staging FP16 NVFP4 kernel."""
+    return bool(fp4 and x_dtype == mx.float16 and simd_half_stage_enabled())
 
 
 def sort_pairs_plan(pairs, n_experts):
@@ -912,6 +934,155 @@ PRODUCT_SIMD = """
         const int c = int(idx & 63u);
         const size_t at = size_t(first_row + r) * N + size_t(first_col + c);
         const float val = ws[idx];
+#if SIMD_ROUNDED
+#if ROUNDED_SCALED
+#if PROMPT_ROWMAP
+        const float scale = outer[rowmap[first_row + r]] * expert_outer[expert];
+#else
+        const float scale = outer[first_row + r] * expert_outer[expert];
+#endif
+        y[at] = static_cast<O>(val * scale);
+#else
+        y[at] = static_cast<O>(val);
+#endif
+#else
+        y[at] = val;
+#endif
+    }
+"""
+
+#: Halved-threadgroup-staging FP16 NVFP4 sorted MoE prefill product for non-NAX GPUs (M1-M4):
+#: BM=32 rows x BN=64 cols x BK=32 deep, 4 simdgroups (128 threads), pure public MSL
+#: (<metal_simdgroup_matrix>, zero private MLX headers).
+#: Stages A (32 x 40 half = 2.5 KiB) and decoded NVFP4 B (64 x 40 half = 5.0 KiB, exact because
+#: E2M1 x E4M3 fits in IEEE FP16 with <= 6 mantissa bits and max magnitude 2,688) unioned with
+#: the float output staging buffer (32 x 64 float = 8.0 KiB total vs 15.5 KiB for float staging),
+#: using coalesced uint4 A loads, uint2 NVFP4 loads, and fused outer-scale + cast epilogue.
+#: By default (SIMD_HALF_MMA=0), staged halves widen into simdgroup_float8x8 operands matching
+#: float-accumulator MMA semantics; SIMD_HALF_MMA=1 is an opt-in experiment to benchmark
+#: simdgroup_half8x8 x half8x8 -> float8x8 on real M1-M4 hardware.
+PRODUCT_SIMD_HALF_STAGE = """
+    enum : short { BMS = 32, BNS = 64, BKS = 32, STRIDE_H = 40 };
+    threadgroup union {
+        struct {
+            half xs[BMS * STRIDE_H];
+            half ws[BNS * STRIDE_H];
+        } stage;
+        float out_stage[BMS * BNS];
+        uint4 _align16;
+    } tg;
+
+    const int tile = int(threadgroup_position_in_grid.y);
+    if (tile >= tiles[E])
+        return;
+    int lo = 0;
+    int hi = E - 1;
+    while (lo < hi) {
+        const int probe = (lo + hi + 1) >> 1;
+        if (tiles[probe] <= tile)
+            lo = probe;
+        else
+            hi = probe - 1;
+    }
+    const int expert = lo;
+    const int first_row = starts[expert] + (tile - tiles[expert]) * BMS;
+    const int live = min(int(BMS), starts[expert + 1] - first_row);
+    const int first_col = int(threadgroup_position_in_grid.x) * BNS;
+    const uint me = thread_position_in_threadgroup.x;
+    const ushort sg = ushort(simdgroup_index_in_threadgroup);
+    const short own_row = 16 * short(sg >> 1);
+    const short own_col = 32 * short(sg & 1);
+
+    const uint xr = me >> 2;
+    const uint xc = (me & 3u) * 8u;
+    const bool x_live = int(xr) < live;
+#if PROMPT_ROWMAP
+    const uint x_row = x_live ? rowmap[first_row + int(xr)] : 0u;
+#else
+    const uint x_row = x_live ? uint(first_row + int(xr)) : 0u;
+#endif
+    const device uint4* a_src = reinterpret_cast<const device uint4*>(x + size_t(x_row) * size_t(K) + xc);
+    threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(tg.stage.xs + xr * STRIDE_H + xc);
+
+    const uint wc = me >> 1;
+    const uint half_k = me & 1u;
+    const size_t weight_row = size_t(expert) * size_t(N) + size_t(first_col) + wc;
+    const device uint2* w_src = reinterpret_cast<const device uint2*>(
+        (const device uint8_t*)w + weight_row * size_t(K / 2) + half_k * 8u);
+    const device uint8_t* s_src = s + weight_row * size_t(K / 16) + half_k;
+    threadgroup half4* b_dst = reinterpret_cast<threadgroup half4*>(tg.stage.ws + wc * STRIDE_H + half_k * 16u);
+
+    simdgroup_float8x8 acc[2][4];
+    for (short m = 0; m < 2; ++m)
+        for (short n = 0; n < 4; ++n)
+            acc[m][n] = simdgroup_float8x8(0.0f);
+
+    constexpr int steps = K / BKS;
+    for (int step = 0; step < steps; ++step) {
+        const uint4 av = x_live ? a_src[step * 4] : uint4(0u);
+        const uint2 words = w_src[step * 2];
+        const float sc = mtplx_e4m3(s_src[step * 2]);
+        const half4 b0(half(mtplx_e2m1(words.x) * sc),
+                       half(mtplx_e2m1(words.x >> 4) * sc),
+                       half(mtplx_e2m1(words.x >> 8) * sc),
+                       half(mtplx_e2m1(words.x >> 12) * sc));
+        const half4 b1(half(mtplx_e2m1(words.x >> 16) * sc),
+                       half(mtplx_e2m1(words.x >> 20) * sc),
+                       half(mtplx_e2m1(words.x >> 24) * sc),
+                       half(mtplx_e2m1(words.x >> 28) * sc));
+        const half4 b2(half(mtplx_e2m1(words.y) * sc),
+                       half(mtplx_e2m1(words.y >> 4) * sc),
+                       half(mtplx_e2m1(words.y >> 8) * sc),
+                       half(mtplx_e2m1(words.y >> 12) * sc));
+        const half4 b3(half(mtplx_e2m1(words.y >> 16) * sc),
+                       half(mtplx_e2m1(words.y >> 20) * sc),
+                       half(mtplx_e2m1(words.y >> 24) * sc),
+                       half(mtplx_e2m1(words.y >> 28) * sc));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        *a_dst = av;
+        b_dst[0] = b0;
+        b_dst[1] = b1;
+        b_dst[2] = b2;
+        b_dst[3] = b3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short kk = 0; kk < BKS; kk += 8) {
+            simdgroup_half8x8 ah[2], bh[4];
+            for (short m = 0; m < 2; ++m)
+                simdgroup_load(ah[m], tg.stage.xs + (own_row + m * 8) * STRIDE_H + kk, STRIDE_H, ulong2(0, 0), false);
+            for (short n = 0; n < 4; ++n)
+                simdgroup_load(bh[n], tg.stage.ws + (own_col + n * 8) * STRIDE_H + kk, STRIDE_H, ulong2(0, 0), true);
+#if SIMD_HALF_MMA
+            for (short m = 0; m < 2; ++m)
+                for (short n = 0; n < 4; ++n)
+                    simdgroup_multiply_accumulate(acc[m][n], ah[m], bh[n], acc[m][n]);
+#else
+            simdgroup_float8x8 af[2], bf[4];
+            for (short m = 0; m < 2; ++m) {
+                af[m].thread_elements()[0] = float(ah[m].thread_elements()[0]);
+                af[m].thread_elements()[1] = float(ah[m].thread_elements()[1]);
+            }
+            for (short n = 0; n < 4; ++n) {
+                bf[n].thread_elements()[0] = float(bh[n].thread_elements()[0]);
+                bf[n].thread_elements()[1] = float(bh[n].thread_elements()[1]);
+            }
+            for (short m = 0; m < 2; ++m)
+                for (short n = 0; n < 4; ++n)
+                    simdgroup_multiply_accumulate(acc[m][n], af[m], bf[n], acc[m][n]);
+#endif
+        }
+    }
+
+    // Barrier before reusing the unioned threadgroup buffer for coalesced output stores.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short m = 0; m < 2; ++m)
+        for (short n = 0; n < 4; ++n)
+            simdgroup_store(acc[m][n], tg.out_stage + (own_row + m * 8) * BNS + (own_col + n * 8), BNS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = me; idx < uint(live) * uint(BNS); idx += 128u) {
+        const int r = int(idx >> 6);
+        const int c = int(idx & 63u);
+        const size_t at = size_t(first_row + r) * size_t(N) + size_t(first_col + c);
+        const float val = tg.out_stage[idx];
 #if SIMD_ROUNDED
 #if ROUNDED_SCALED
 #if PROMPT_ROWMAP
@@ -1737,16 +1908,50 @@ def _simd_product_kernel(mapped, rounded=None):
     )
 
 
+@lru_cache(maxsize=None)
+def _simd_half_product_kernel(mapped, rounded=None, half_mma=False):
+    inputs = (["x", "rowmap"] if mapped else ["x"]) + ["w", "s", "tiles", "starts"]
+    if rounded == "scaled":
+        inputs += ["outer", "expert_outer"]
+    header = (
+        "#include <metal_simdgroup_matrix>\n"
+        + DECODE
+        + f"#define PROMPT_ROWMAP {int(mapped)}\n"
+        + f"#define SIMD_ROUNDED {int(rounded is not None)}\n"
+        + f"#define ROUNDED_SCALED {int(rounded == 'scaled')}\n"
+        + f"#define SIMD_HALF_MMA {int(bool(half_mma))}\n"
+    )
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_expert_simd_half"
+        + ("_mma" if half_mma else "")
+        + ("_mapped" if mapped else "")
+        + (f"_{rounded}" if rounded else ""),
+        input_names=inputs,
+        output_names=["y"],
+        source=PRODUCT_SIMD_HALF_STAGE,
+        header=header,
+    )
+
+
 def simd_product(x, packed, tiles, starts, pairs, rowmap=None, rounded=None):
-    """Portable simdgroup_float8x8 sorted MoE product (M1–M4 non-NAX and M5): BM=32, BN=64, BK=32,
-    128 threads, exact 256-entry NVFP4 threadgroup LUT, direct ``rowmap`` reads, and optional fused
-    outer-scale + cast epilogue ``rounded=(dtype, outer, expert_outer)``."""
+    """Portable simdgroup sorted MoE product (M1–M4 non-NAX and M5): BM=32, BN=64, BK=32,
+    128 threads, direct ``rowmap`` reads, and optional fused outer-scale + cast epilogue
+    ``rounded=(dtype, outer, expert_outer)``.
+
+    For FP16 NVFP4 streams (default ON via ``MTPLX_INKLING_PROMPT_EXPERTS_SIMD_HALF_STAGE=1``),
+    uses ``PRODUCT_SIMD_HALF_STAGE`` (halved 8.0 KiB ``half`` threadgroup staging + vectorized
+    loads + float-operand MMA by default, or opt-in mixed half MMA with
+    ``MTPLX_INKLING_PROMPT_EXPERTS_SIMD_HALF_MMA=1``). All other dtypes/formats use
+    ``PRODUCT_SIMD`` (15.5 KiB float staging + 256-entry NVFP4 LUT)."""
     fp4 = packed.mode == "nvfp4"
     n_experts, n_out, words = packed.codes.shape
     depth = words * (8 if fp4 else 4)
     if depth % BK_SIMD or n_out % BN_SIMD or x.shape[-1] != depth:
         raise ValueError(f"prompt expert simd product: shape {x.shape} against {packed.codes.shape}")
-    _count(f"{packed.mode}.simd.{'mapped' if rowmap is not None else 'sorted'}.{str(x.dtype).split('.')[-1]}")
+    use_half_stage = _simd_use_half_stage(x.dtype, fp4)
+    use_half_mma = use_half_stage and simd_half_mma_enabled()
+    route_tag = "simd_half_mma" if use_half_mma else ("simd_half" if use_half_stage else "simd")
+    _count(f"{packed.mode}.{route_tag}.{'mapped' if rowmap is not None else 'sorted'}.{str(x.dtype).split('.')[-1]}")
     tiles_bound = -(-pairs // BM_SIMD) + n_experts
     inputs = [x.reshape(-1, depth)] + ([rowmap] if rowmap is not None else [])
     template = [("T", x.dtype), ("FP4", fp4), ("K", depth), ("N", n_out), ("E", n_experts)]
@@ -1757,9 +1962,15 @@ def simd_product(x, packed, tiles, starts, pairs, rowmap=None, rounded=None):
         template += [("O", out_dtype)]
         if outer is not None:
             extra = [outer.reshape(-1), expert_outer.reshape(-1)]
-    (y,) = _simd_product_kernel(rowmap is not None, form)(
+    if use_half_stage:
+        kern = _simd_half_product_kernel(rowmap is not None, form, half_mma=use_half_mma)
+        template_use = [item for item in template if item[0] not in ("T", "FP4")]
+    else:
+        kern = _simd_product_kernel(rowmap is not None, form)
+        template_use = template
+    (y,) = kern(
         inputs=inputs + [packed.codes.view(mx.uint8), packed.scales, tiles, starts] + extra,
-        template=template,
+        template=template_use,
         grid=((n_out // BN_SIMD) * PRODUCT_THREADS, tiles_bound, 1),
         threadgroup=(PRODUCT_THREADS, 1, 1),
         output_shapes=[(pairs, n_out)],

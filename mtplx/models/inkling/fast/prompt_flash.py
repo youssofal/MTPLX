@@ -748,6 +748,15 @@ def simd_text():
 #: first use on the real M4 (X1, macOS 15.7.3, both streams), level with plain mlx-lm on that path (P1's
 #: ``lanes/p1/m4-table.md``). ``MTPLX_INKLING_PROMPT_FLASH_SIMD=0`` keeps those Macs on the stock attention.
 SIMD_ENV = "MTPLX_INKLING_PROMPT_FLASH_SIMD"
+#: Cooperative threadgroup KV staging for M1-M4 SIMD prompt attention (pure public MSL
+#: ``<metal_simdgroup_matrix>``, zero private MLX headers, inline output gate supported).
+#: Default ON for group == 3; ``MTPLX_INKLING_PROMPT_FLASH_TG_KV=0`` restores legacy per-simdgroup loads.
+SIMD_TG_KV_ENV = "MTPLX_INKLING_PROMPT_FLASH_TG_KV"
+
+
+def simd_tg_kv_enabled() -> bool:
+    """Whether portable cooperative threadgroup KV staging is enabled for SIMD prompt attention."""
+    return os.environ.get(SIMD_TG_KV_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
 
 
 def _plain_form_off():
@@ -758,13 +767,15 @@ def _plain_form_off():
 def form():
     """Which form of the launch this Mac runs, chosen from its GPU family: ``"tensor"`` (the tensor units, M5) or
     ``"simd"`` (8 x 8 simdgroup matrices, M1 to M4; ``SIMD_ENV=0`` keeps those Macs on the stock attention), or
-    None (no GPU, the plain form switched off, or the installed MLX lacks the headers the form needs)."""
+    None (no GPU, the plain form switched off, or required headers unavailable)."""
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
     if tensor_units():
         return "tensor" if library_text()[0] is not None else None
     if _plain_form_off():
         return None
+    if simd_tg_kv_enabled():
+        return "simd"
     return "simd" if simd_text()[0] is not None else None
 
 
@@ -1336,6 +1347,538 @@ def _kernel_simd_partial():
     )
 
 
+# ----------------------------------------------------------------------------------------
+# Portable cooperative threadgroup KV staging for M1-M4 SIMD prompt attention (PR #732):
+# - 100% public MSL (<metal_simdgroup>, <metal_simdgroup_matrix>), ZERO private MLX headers,
+#   and ZERO hardware-specific fragment lane-coordinate assumptions;
+# - Shares one 32 x 136 threadgroup K/V tile across TG_M = 6 simdgroups (2 query-row blocks
+#   of 16 rows x 3 query heads per KV head = 192 threads, 23.5 KiB total TG memory <= 32 KiB);
+# - Supports inline sigmoid output gate on single-pass and outer-pass paths (fixing W8 gated
+#   prefill rejection) as well as #422 key-split partial reduction.
+# ----------------------------------------------------------------------------------------
+
+_HEADER_SIMD_TG = """
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+
+template <typename E>
+inline E ink_tg_gate_apply(float val, float gx) {
+    const E hv = static_cast<E>(val);
+    const float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gx)));
+    return static_cast<E>(float(hv) * (gx < 0.0f ? tail : 1.0f - tail));
+}
+"""
+
+
+def _build_simd_tg_source(*, mode: str, gated: bool) -> str:
+    """Build portable public-MSL cooperative TG-KV SIMD flash attention body.
+
+    ``mode`` is ``"single"`` (one-pass normalized output), ``"partial"`` (key-slice
+    unnormalized accumulators for #422 split reduction), or ``"pass"`` (carry-state
+    8192-key SLC outer passes with template ``PASS_MODE in {0, 1, 2}``).
+    """
+    if mode not in ("single", "partial", "pass"):
+        raise ValueError(f"unknown simd tg mode: {mode}")
+
+    extra_params = ""
+    if mode == "partial":
+        extra_params = (
+            "    const int t_lo = int(params[2]);\n"
+            "    const int t_hi = int(params[3]);\n"
+            "    const bool include_sink = int(params[4]) != 0;\n"
+        )
+    elif mode == "pass":
+        extra_params = (
+            "    const int t_lo = int(params[2]);\n"
+            "    const int t_hi = int(params[3]);\n"
+        )
+
+    if mode == "single":
+        init_state = """
+    const int safe_row = live ? qrow : 0;
+    float run_max = live
+        ? float(sink[size_t(safe_row) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E
+        : -INFINITY;
+    float run_sum = live ? 1.0f : 0.0f;
+"""
+    elif mode == "partial":
+        init_state = """
+    const int safe_row = live ? qrow : 0;
+    float run_max = (live && include_sink)
+        ? float(sink[size_t(safe_row) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E
+        : -INFINITY;
+    float run_sum = (live && include_sink) ? 1.0f : 0.0f;
+"""
+    else:
+        init_state = """
+    const int safe_row = live ? qrow : 0;
+    float run_max = -INFINITY;
+    float run_sum = 0.0f;
+    if (PASS_MODE == 0) {
+        if (live) {
+            run_max = float(sink[size_t(safe_row) * size_t(sink_strides[1]) + size_t(head) * size_t(sink_strides[2])]) * LOG2E;
+            run_sum = 1.0f;
+        }
+        (void)in_acc;
+        (void)in_max;
+        (void)in_sum;
+    } else {
+        const size_t stat_at = size_t(safe_row) * size_t(HQ) + size_t(head);
+        if (live) {
+            run_max = in_max[stat_at];
+            run_sum = in_sum[stat_at];
+        }
+        for (int c_blk = 0; c_blk < 4; ++c_blk) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const size_t base_d = size_t(c_blk * 32) + size_t(half_k * 16u);
+            if (live) {
+                const device float* src_a = in_acc + stat_at * size_t(D) + base_d;
+                for (int i = 0; i < 16; ++i) {
+                    s_tile[sg][r_loc * 32 + int(half_k * 16u) + i] = src_a[i];
+                }
+            } else {
+                for (int i = 0; i < 16; ++i) {
+                    s_tile[sg][r_loc * 32 + int(half_k * 16u) + i] = 0.0f;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (short rb = 0; rb < 2; ++rb) {
+                for (short j = 0; j < 4; ++j) {
+                    simdgroup_load(acc[rb][c_blk * 4 + j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+                }
+            }
+        }
+    }
+"""
+
+    if mode == "single":
+        range_code = """
+    const int t_end = pos_hi / 32 + 1;
+    int t_begin = 0;
+    int t_near = 0;
+    if (WINDOW > 0) {
+        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;
+        t_near = t_begin;
+    } else {
+        const int clear = pos_lo - EXTENT + 1;
+        t_near = clear > 0 ? min(clear / 32, t_end) : 0;
+    }
+"""
+    else:
+        range_code = """
+    const int t_end_all = pos_hi / 32 + 1;
+    int t_begin = 0;
+    int t_near = 0;
+    if (WINDOW > 0) {
+        t_begin = max(0, pos_lo - (WINDOW - 1)) / 32;
+        t_near = t_begin;
+    } else {
+        const int clear = pos_lo - EXTENT + 1;
+        t_near = clear > 0 ? min(clear / 32, t_end_all) : 0;
+    }
+    t_begin = max(t_begin, t_lo);
+    const int t_end = min(t_end_all, t_hi);
+"""
+
+    write_norm_inner = (
+        """
+                const device T* gp = gate + stat_at * size_t(D) + size_t(d_off);
+                for (int i = 0; i < 16; ++i) {
+                    o[i] = ink_tg_gate_apply<T>(s_tile[sg][r_loc * 32 + int(half_k * 16u) + i] * inv, float(gp[i]));
+                }
+"""
+        if gated
+        else """
+                for (int i = 0; i < 16; ++i) {
+                    o[i] = static_cast<T>(s_tile[sg][r_loc * 32 + int(half_k * 16u) + i] * inv);
+                }
+"""
+    )
+
+    if mode == "single":
+        epilogue = f"""
+    // Store normalized output (with optional inline sigmoid gate) via s_tile.
+    for (int c_blk = 0; c_blk < 4; ++c_blk) {{
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (short rb = 0; rb < 2; ++rb) {{
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_store(acc[rb][c_blk * 4 + j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+            }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {{
+            const size_t stat_at = size_t(qrow) * size_t(HQ) + size_t(head);
+            const int d_off = c_blk * 32 + int(half_k * 16u);
+            const float inv = 1.0f / run_sum;
+            device T* o = out + stat_at * size_t(D) + size_t(d_off);
+{write_norm_inner}
+        }}
+    }}
+"""
+    elif mode == "partial":
+        epilogue = """
+    // Store unnormalized float32 accumulators and online-softmax stats per row/head.
+    for (int c_blk = 0; c_blk < 4; ++c_blk) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (short rb = 0; rb < 2; ++rb) {
+            for (short j = 0; j < 4; ++j) {
+                simdgroup_store(acc[rb][c_blk * 4 + j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {
+            const size_t stat_at = size_t(qrow) * size_t(HQ) + size_t(head);
+            const int d_off = c_blk * 32 + int(half_k * 16u);
+            device float* oa = out_acc + stat_at * size_t(D) + size_t(d_off);
+            for (int i = 0; i < 16; ++i) {
+                oa[i] = s_tile[sg][r_loc * 32 + int(half_k * 16u) + i];
+            }
+            if (c_blk == 0 && half_k == 0u) {
+                out_max[stat_at] = run_max;
+                out_sum[stat_at] = run_sum;
+            }
+        }
+    }
+"""
+    else:
+        unused_gate_in_nonfinal = "        (void)gate;\n" if gated else ""
+        epilogue = f"""
+    // Store final normalized output (PASS_MODE == 2) or carry-state (PASS_MODE in {{0, 1}}).
+    if (PASS_MODE == 2) {{
+        (void)out_acc;
+        (void)out_max;
+        (void)out_sum;
+    }} else {{
+        (void)out;
+{unused_gate_in_nonfinal}    }}
+    for (int c_blk = 0; c_blk < 4; ++c_blk) {{
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (short rb = 0; rb < 2; ++rb) {{
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_store(acc[rb][c_blk * 4 + j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+            }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {{
+            const size_t stat_at = size_t(qrow) * size_t(HQ) + size_t(head);
+            const int d_off = c_blk * 32 + int(half_k * 16u);
+            if (PASS_MODE == 2) {{
+                const float inv = 1.0f / run_sum;
+                device T* o = out + stat_at * size_t(D) + size_t(d_off);
+{write_norm_inner}
+            }} else {{
+                device float* oa = out_acc + stat_at * size_t(D) + size_t(d_off);
+                for (int i = 0; i < 16; ++i) {{
+                    oa[i] = s_tile[sg][r_loc * 32 + int(half_k * 16u) + i];
+                }}
+                if (c_blk == 0 && half_k == 0u) {{
+                    out_max[stat_at] = run_max;
+                    out_sum[stat_at] = run_sum;
+                }}
+            }}
+        }}
+    }}
+"""
+
+    return f"""
+    constexpr int D = 128;
+    constexpr int K_STRIDE = 136;
+    constexpr int TG_ROWS = (TG_M / G) * 16;
+    const float scale_log2 = as_type<float>(uint(SCALE)) * 1.4426950408889634f;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    threadgroup union {{
+        T raw[32 * K_STRIDE];
+        uint4 _align16;
+    }} kv_buf;
+    threadgroup T* kv_tile = kv_buf.raw;
+    threadgroup float s_tile[TG_M][16 * 32];
+    threadgroup float f_tile[TG_M][16 * 8];
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const int sg = int(tid >> 5);
+    const uint lane = tid & 31u;
+    const int r_loc = int(lane >> 1);
+    const uint half_k = lane & 1u;
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const int rows = int(params[0]);
+    const int total = int(params[1]);
+    const int hist = total - rows;
+{extra_params}
+    // Schedule deepest causal query tiles first to eliminate tail-wave stragglers.
+    const int n_qtiles = (rows + TG_ROWS - 1) / TG_ROWS;
+    const int qtile = (n_qtiles - 1) - int(threadgroup_position_in_grid.x);
+    const int tg_row0 = qtile * TG_ROWS;
+    const int tg_row_last = min(tg_row0 + TG_ROWS, rows) - 1;
+    const int blk_row0 = tg_row0 + (sg / G) * 16;
+    const int head = kvh * G + sg % G;
+
+    const int qrow = blk_row0 + r_loc;
+    const bool live = qrow < rows;
+    const int pos = hist + qrow;
+
+    const uint q_dim = uint(q_strides[3]);
+    const uint k_dim = uint(k_strides[3]);
+    const uint v_dim = uint(v_strides[3]);
+    const uint tg_threads = uint(TG_M) * 32u;
+
+    // Stage each simdgroup's 16 x 128 query block once through kv_tile into simdgroup_matrix registers.
+    const bool q_vec_stride = (q_dim == 1u) && ((uint(q_strides[2]) & 7u) == 0u) && ((uint(q_strides[1]) & 7u) == 0u);
+    simdgroup_matrix<T, 8, 8> qm[2][16];
+    for (int s2 = 0; s2 < TG_M; ++s2) {{
+        const int s2_row0 = tg_row0 + (s2 / G) * 16;
+        const int s2_head = kvh * G + s2 % G;
+        const device T* q_hbase = q + size_t(s2_head) * size_t(q_strides[1]);
+        const bool q_vec = q_vec_stride && ((reinterpret_cast<ulong>(const_cast<device T*>(q_hbase)) & 15ul) == 0ul);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 256u; idx += tg_threads) {{
+            const uint qr = idx >> 4;
+            const uint qd = (idx & 15u) << 3;
+            const int grow = s2_row0 + int(qr);
+            threadgroup T* dst = kv_tile + qr * K_STRIDE + qd;
+            if (grow < rows) {{
+                const device T* qp = q_hbase + size_t(grow) * size_t(q_strides[2]) + size_t(qd) * size_t(q_dim);
+                if (q_vec) {{
+                    *reinterpret_cast<threadgroup uint4*>(dst) = *reinterpret_cast<const device uint4*>(qp);
+                }} else {{
+                    *reinterpret_cast<threadgroup vec<T, 4>*>(dst) =
+                        vec<T, 4>(qp[0], qp[q_dim], qp[2u * q_dim], qp[3u * q_dim]);
+                    *reinterpret_cast<threadgroup vec<T, 4>*>(dst + 4) =
+                        vec<T, 4>(qp[4u * q_dim], qp[5u * q_dim], qp[6u * q_dim], qp[7u * q_dim]);
+                }}
+            }} else {{
+                *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == s2) {{
+            for (short rb = 0; rb < 2; ++rb) {{
+                for (short kb = 0; kb < 16; ++kb) {{
+                    simdgroup_load(qm[rb][kb], kv_tile + (rb * 8) * K_STRIDE + kb * 8, K_STRIDE, ulong2(0, 0), false);
+                }}
+            }}
+        }}
+    }}
+
+    simdgroup_matrix<float, 8, 8> acc[2][16];
+    for (short rb = 0; rb < 2; ++rb) {{
+        for (short db = 0; db < 16; ++db) {{
+            acc[rb][db] = simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+    }}
+{init_state}
+    const device T* prof_row = prof + (size_t(safe_row) * size_t(prof_strides[1]) + size_t(head) * size_t(prof_strides[2]));
+    const uint prof_step = uint(prof_strides[3]);
+
+    const device T* k_base = k + size_t(kvh) * size_t(k_strides[1]);
+    const device T* v_base = v + size_t(kvh) * size_t(v_strides[1]);
+    const uint k_row = uint(k_strides[2]);
+    const uint v_row = uint(v_strides[2]);
+    const bool k_vec = (k_dim == 1u) && ((k_row & 7u) == 0u)
+        && ((reinterpret_cast<ulong>(const_cast<device T*>(k_base)) & 15ul) == 0ul);
+    const bool v_vec = (v_dim == 1u) && ((v_row & 7u) == 0u)
+        && ((reinterpret_cast<ulong>(const_cast<device T*>(v_base)) & 15ul) == 0ul);
+
+    const int pos_lo = hist + tg_row0;
+    const int pos_hi = hist + tg_row_last;
+{range_code}
+    for (int t = t_begin; t < t_end; ++t) {{
+        const int base = t * 32;
+        const bool near = t >= t_near;
+
+        // Cooperative 32 x 128 K load shared across all TG_M simdgroups.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 512u; idx += tg_threads) {{
+            const uint kr = idx >> 4;
+            const uint kd = (idx & 15u) << 3;
+            int gkey = base + int(kr);
+            gkey = gkey < total ? gkey : 0;
+            const device T* kp = k_base + size_t(gkey) * size_t(k_row) + size_t(kd) * size_t(k_dim);
+            threadgroup T* dst = kv_tile + kr * K_STRIDE + kd;
+            if (k_vec) {{
+                *reinterpret_cast<threadgroup uint4*>(dst) = *reinterpret_cast<const device uint4*>(kp);
+            }} else {{
+                *reinterpret_cast<threadgroup vec<T, 4>*>(dst) =
+                    vec<T, 4>(kp[0], kp[k_dim], kp[2u * k_dim], kp[3u * k_dim]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(dst + 4) =
+                    vec<T, 4>(kp[4u * k_dim], kp[5u * k_dim], kp[6u * k_dim], kp[7u * k_dim]);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Scores: Q (16 x 128) * K^T (128 x 32) -> s_tile[sg] (16 x 32).
+        simdgroup_matrix<float, 8, 8> sc[2][4];
+        for (short rb = 0; rb < 2; ++rb) {{
+            for (short j = 0; j < 4; ++j) {{
+                sc[rb][j] = simdgroup_matrix<float, 8, 8>(0.0f);
+            }}
+        }}
+        for (short kb = 0; kb < 16; ++kb) {{
+            simdgroup_matrix<T, 8, 8> km[4];
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_load(km[j], kv_tile + (j * 8) * K_STRIDE + kb * 8, K_STRIDE, ulong2(0, 0), true);
+            }}
+            for (short rb = 0; rb < 2; ++rb) {{
+                for (short j = 0; j < 4; ++j) {{
+                    simdgroup_multiply_accumulate(sc[rb][j], qm[rb][kb], km[j], sc[rb][j]);
+                }}
+            }}
+        }}
+        for (short rb = 0; rb < 2; ++rb) {{
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_store(sc[rb][j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+            }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax over 32 keys per row (2 lanes per row, 16 keys per lane).
+        float sv[16];
+        float m = -INFINITY;
+        const int k_off = int(half_k * 16u);
+        for (int i = 0; i < 16; ++i) {{
+            float x = s_tile[sg][r_loc * 32 + k_off + i] * scale_log2;
+            if (near) {{
+                const int key = base + k_off + i;
+                const int d = pos - key;
+                const bool seen = live && d >= 0 && (WINDOW == 0 || d < WINDOW);
+                if (!seen) {{
+                    x = -INFINITY;
+                }} else if (d < EXTENT) {{
+                    x = fma(float(prof_row[uint(d) * prof_step]), LOG2E, x);
+                }}
+            }} else if (!live) {{
+                x = -INFINITY;
+            }}
+            sv[i] = x;
+            m = max(m, x);
+        }}
+        m = max(m, simd_shuffle_xor(m, ushort(1)));
+        const float nm = max(run_max, m);
+        float corr = 1.0f;
+        if (nm > -INFINITY) {{
+            corr = (run_max > -INFINITY) ? fast::exp2(run_max - nm) : 0.0f;
+            float sum = 0.0f;
+            for (int i = 0; i < 16; ++i) {{
+                const float w = fast::exp2(sv[i] - nm);
+                s_tile[sg][r_loc * 32 + k_off + i] = w;
+                sum += w;
+            }}
+            sum += simd_shuffle_xor(sum, ushort(1));
+            run_sum = run_sum * corr + sum;
+            run_max = nm;
+        }} else {{
+            for (int i = 0; i < 16; ++i) {{
+                s_tile[sg][r_loc * 32 + k_off + i] = 0.0f;
+            }}
+        }}
+
+        // Rescale accumulators via constant-row 8 x 8 matrices (zero fragment layout assumptions).
+        if (simd_any(corr != 1.0f)) {{
+            const int f_col0 = int(half_k * 4u);
+            for (int c = 0; c < 4; ++c) {{
+                f_tile[sg][r_loc * 8 + f_col0 + c] = corr;
+            }}
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_matrix<float, 8, 8> fr0, fr1;
+            simdgroup_load(fr0, f_tile[sg], 8);
+            simdgroup_load(fr1, f_tile[sg] + 64, 8);
+            for (short db = 0; db < 16; ++db) {{
+                acc[0][db].thread_elements()[0] *= fr0.thread_elements()[0];
+                acc[0][db].thread_elements()[1] *= fr0.thread_elements()[1];
+                acc[1][db].thread_elements()[0] *= fr1.thread_elements()[0];
+                acc[1][db].thread_elements()[1] *= fr1.thread_elements()[1];
+            }}
+        }}
+
+        // Cooperative 32 x 128 V load shared across all TG_M simdgroups.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 512u; idx += tg_threads) {{
+            const uint vr = idx >> 4;
+            const uint vd = (idx & 15u) << 3;
+            int gkey = base + int(vr);
+            gkey = gkey < total ? gkey : 0;
+            const device T* vp = v_base + size_t(gkey) * size_t(v_row) + size_t(vd) * size_t(v_dim);
+            threadgroup T* dst = kv_tile + vr * K_STRIDE + vd;
+            if (v_vec) {{
+                *reinterpret_cast<threadgroup uint4*>(dst) = *reinterpret_cast<const device uint4*>(vp);
+            }} else {{
+                *reinterpret_cast<threadgroup vec<T, 4>*>(dst) =
+                    vec<T, 4>(vp[0], vp[v_dim], vp[2u * v_dim], vp[3u * v_dim]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(dst + 4) =
+                    vec<T, 4>(vp[4u * v_dim], vp[5u * v_dim], vp[6u * v_dim], vp[7u * v_dim]);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Weighted value sum: P (16 x 32) * V (32 x 128) -> acc (16 x 128).
+        simdgroup_matrix<float, 8, 8> pm[2][4];
+        for (short rb = 0; rb < 2; ++rb) {{
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_load(pm[rb][j], s_tile[sg] + (rb * 8) * 32 + j * 8, 32);
+            }}
+        }}
+        for (short db = 0; db < 16; ++db) {{
+            for (short j = 0; j < 4; ++j) {{
+                simdgroup_matrix<T, 8, 8> vm;
+                simdgroup_load(vm, kv_tile + (j * 8) * K_STRIDE + db * 8, K_STRIDE);
+                simdgroup_multiply_accumulate(acc[0][db], pm[0][j], vm, acc[0][db]);
+                simdgroup_multiply_accumulate(acc[1][db], pm[1][j], vm, acc[1][db]);
+            }}
+        }}
+    }}
+{epilogue}
+"""
+
+
+_SOURCE_SIMD_TG = _build_simd_tg_source(mode="single", gated=False)
+_SOURCE_SIMD_TG_GATED = _build_simd_tg_source(mode="single", gated=True)
+_SOURCE_SIMD_TG_PARTIAL = _build_simd_tg_source(mode="partial", gated=False)
+_SOURCE_SIMD_TG_PASS = _build_simd_tg_source(mode="pass", gated=False)
+_SOURCE_SIMD_TG_PASS_GATED = _build_simd_tg_source(mode="pass", gated=True)
+
+
+@lru_cache(maxsize=None)
+def _kernel_simd_tg(gated: bool = False):
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_simd_tg" + ("_gated" if gated else ""),
+        input_names=["q", "k", "v", "prof", "sink", "params"] + (["gate"] if gated else []),
+        output_names=["out"],
+        header=_HEADER_SIMD_TG,
+        source=_SOURCE_SIMD_TG_GATED if gated else _SOURCE_SIMD_TG,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_simd_tg_partial():
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_simd_tg_partial",
+        input_names=["q", "k", "v", "prof", "sink", "params"],
+        output_names=["out_acc", "out_max", "out_sum"],
+        header=_HEADER_SIMD_TG,
+        source=_SOURCE_SIMD_TG_PARTIAL,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=None)
+def _kernel_simd_tg_pass(gated: bool = False):
+    return launch_limits.kernel(
+        name="mtplx_inkling_prompt_flash_simd_tg_pass" + ("_gated" if gated else ""),
+        input_names=["q", "k", "v", "prof", "sink", "params", "in_acc", "in_max", "in_sum"]
+        + (["gate"] if gated else []),
+        output_names=["out", "out_acc", "out_max", "out_sum"],
+        header=_HEADER_SIMD_TG,
+        source=_SOURCE_SIMD_TG_PASS_GATED if gated else _SOURCE_SIMD_TG_PASS,
+        ensure_row_contiguous=False,
+    )
+
+
+_DEFAULT_KERNEL_SIMD = _kernel_simd
+_DEFAULT_KERNEL_SIMD_PARTIAL = _kernel_simd_partial
+_DEFAULT_KERNEL_PASS = _kernel_pass
+
+
 @lru_cache(maxsize=None)
 def _kernel(gated=False):
     text, why = library_text()
@@ -1417,6 +1960,9 @@ def decline(query, key, value, profiles, sink, window):
         return "geometry"
     if heads // kv_heads > 16 or TG_M % (heads // kv_heads):
         return "geometry"
+    if not tensor_units() and simd_text()[0] is None:
+        if not _use_tg_kv("simd", heads // kv_heads, settings()[1], None, None):
+            return "library_headers"
     split_reason = split_budget_decline(rows, keys, window)
     if split_reason is not None:
         return split_reason
@@ -1612,6 +2158,22 @@ def merge_online_softmax(acc_a, max_a, sum_a, acc_b, max_b, sum_b):
     return new_acc, new_max, new_sum
 
 
+def _use_tg_kv(launch_form, group, tgbar, gate, tg_m_arg):
+    """Whether SIMD prompt attention uses cooperative threadgroup KV staging (PR #732).
+
+    Enabled by default for ``group == 3`` on non-tensor GPUs for both gated and ungated
+    prefill calls (fixing the original PR #732 inline-gate rejection on W8).
+    """
+    _ = gate  # inline sigmoid gate is natively supported across single-pass, split, and pass modes
+    if not simd_tg_kv_enabled() or launch_form != "simd" or not tgbar or group != 3:
+        return False
+    env_tgm = os.environ.get("MTPLX_INKLING_PROMPT_FLASH_TGM", "").strip()
+    if tg_m_arg is None and not env_tgm:
+        return True
+    effective_tgm = int(env_tgm) if tg_m_arg is None else int(tg_m_arg)
+    return effective_tgm == 6
+
+
 def _flash_attention_split(
     query,
     key,
@@ -1624,12 +2186,25 @@ def _flash_attention_split(
     tg_m,
     tgbar,
     gate=None,
+    tg_kv=False,
 ):
     _, heads, rows, _ = query.shape
     kv_heads, keys = key.shape[1], key.shape[2]
     group = heads // kv_heads
     tg_rows = (tg_m // group) * 16
-    kernel = _kernel_simd_partial()
+    use_tg_partial = tg_kv and _kernel_simd_partial is _DEFAULT_KERNEL_SIMD_PARTIAL
+    kernel = _kernel_simd_tg_partial() if use_tg_partial else _kernel_simd_partial()
+    tpl = [
+        ("T", query.dtype),
+        ("G", group),
+        ("TG_M", tg_m),
+        ("HQ", heads),
+        ("WINDOW", int(window)),
+        ("EXTENT", int(profiles.shape[3])),
+        ("SCALE", SCALE_BITS),
+    ]
+    if not use_tg_partial:
+        tpl.append(("TGBAR", bool(tgbar)))
     acc = run_max = run_sum = None
     for idx, (t_lo, t_hi) in enumerate(splits):
         include_sink = 1 if idx == 0 else 0
@@ -1642,16 +2217,7 @@ def _flash_attention_split(
                 sink,
                 mx.array([rows, keys, int(t_lo), int(t_hi), include_sink], mx.int32),
             ],
-            template=[
-                ("T", query.dtype),
-                ("G", group),
-                ("TG_M", tg_m),
-                ("HQ", heads),
-                ("WINDOW", int(window)),
-                ("EXTENT", int(profiles.shape[3])),
-                ("SCALE", SCALE_BITS),
-                ("TGBAR", bool(tgbar)),
-            ],
+            template=tpl,
             grid=(-(-rows // tg_rows) * tg_m * 32, kv_heads, 1),
             threadgroup=(tg_m * 32, 1, 1),
             output_shapes=[(1, rows, heads, HEAD_DIM), (1, rows, heads), (1, rows, heads)],
@@ -1779,6 +2345,7 @@ def _flash_attention_passes(
     tg_m: int,
     tgbar: bool,
     gate=None,
+    tg_kv: bool = False,
 ):
     """Run ``PASS_KEYS = 8192`` carry-state outer key passes on global layers (NAX or SIMD)."""
     _, heads, rows, _ = query.shape
@@ -1786,7 +2353,8 @@ def _flash_attention_passes(
     group = heads // kv_heads
     tg_rows = (tg_m // group) * 16
     gated = gate is not None
-    kern = _kernel_pass(launch_form, gated)
+    use_tg_pass = tg_kv and launch_form == "simd" and _kernel_pass is _DEFAULT_KERNEL_PASS
+    kern = _kernel_simd_tg_pass(gated) if use_tg_pass else _kernel_pass(launch_form, gated)
     grid = (-(-rows // tg_rows) * tg_m * 32, kv_heads, 1)
     threadgroup = (tg_m * 32, 1, 1)
     dummy_acc = mx.zeros((1,), mx.float32)
@@ -1803,6 +2371,13 @@ def _flash_attention_passes(
             (1,) if is_final else (1, rows, heads),
             (1,) if is_final else (1, rows, heads),
         ]
+        tpl = [
+            ("T", query.dtype), ("G", group), ("TG_M", tg_m), ("HQ", heads),
+            ("WINDOW", int(window)), ("EXTENT", int(profiles.shape[3])),
+            ("SCALE", SCALE_BITS), ("PASS_MODE", pass_mode),
+        ]
+        if not use_tg_pass:
+            tpl.append(("TGBAR", bool(tgbar)))
         res = kern(
             inputs=[
                 query, key, value, profiles, sink,
@@ -1810,11 +2385,7 @@ def _flash_attention_passes(
                 acc, rmax, rsum,
                 *([gate] if gated else []),
             ],
-            template=[
-                ("T", query.dtype), ("G", group), ("TG_M", tg_m), ("HQ", heads),
-                ("WINDOW", int(window)), ("EXTENT", int(profiles.shape[3])),
-                ("SCALE", SCALE_BITS), ("TGBAR", bool(tgbar)), ("PASS_MODE", pass_mode),
-            ],
+            template=tpl,
             grid=grid,
             threadgroup=threadgroup,
             output_shapes=out_shapes,
@@ -1837,6 +2408,7 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     gated result ``(1, rows, heads * 128)`` the output projection reads. Call only where
     :func:`decline` returned None."""
     d = settings()
+    tg_m_arg = tg_m
     tgbar = d[1] if tgbar is None else tgbar
     if gate is not None:
         gate = mx.contiguous(gate)
@@ -1844,7 +2416,10 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
     kv_heads, keys = key.shape[1], key.shape[2]
     group = heads // kv_heads
     launch_form = form()
-    if tg_m is None:
+    tg_kv = _use_tg_kv(launch_form, group, tgbar, gate, tg_m_arg)
+    if tg_kv:
+        tg_m = 6
+    elif tg_m is None:
         tg_m = default_tg_m(rows, group, launch_form=launch_form, window=int(window), keys=int(keys))
     if tg_m % group:
         raise ValueError("a threadgroup holds whole sets of the heads a key/value head serves")
@@ -1867,6 +2442,7 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
             tg_m=tg_m,
             tgbar=tgbar,
             gate=gate,
+            tg_kv=tg_kv,
         )
     if key_splits is None and int(window) == 0:
         passes = outer_pass_plan(keys, window)
@@ -1883,7 +2459,29 @@ def flash_attention(query, key, value, profiles, sink, window, *, tg_m=None, tgb
                 tg_m=tg_m,
                 tgbar=tgbar,
                 gate=gate,
+                tg_kv=tg_kv,
             )
+    if tg_kv and _kernel_simd is _DEFAULT_KERNEL_SIMD:
+        (out,) = _kernel_simd_tg(gate is not None)(
+            inputs=[query, key, value, profiles, sink, mx.array([rows, keys], mx.int32)]
+            + ([gate] if gate is not None else []),
+            template=[
+                ("T", query.dtype),
+                ("G", group),
+                ("TG_M", tg_m),
+                ("HQ", heads),
+                ("WINDOW", int(window)),
+                ("EXTENT", int(profiles.shape[3])),
+                ("SCALE", SCALE_BITS),
+            ],
+            grid=(-(-rows // tg_rows) * tg_m * 32, kv_heads, 1),
+            threadgroup=(tg_m * 32, 1, 1),
+            output_shapes=[(1, rows, heads, HEAD_DIM)],
+            output_dtypes=[query.dtype],
+        )
+        if gate is not None:
+            return out.reshape(1, rows, heads * HEAD_DIM)
+        return out.transpose(0, 2, 1, 3)
     build = _kernel if launch_form == "tensor" else _kernel_simd
     (out,) = build(gate is not None)(
         inputs=[query, key, value, profiles, sink, mx.array([rows, keys], mx.int32)] + ([gate] if gate is not None else []),
