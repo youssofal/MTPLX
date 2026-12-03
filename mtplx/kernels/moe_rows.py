@@ -222,8 +222,7 @@ def _logits_kernel(rows: int, shared_bits: int = 8):
 
 
 def _tail(logits, shared_logits, rows: int):
-    _route.bind()  # builds the shipped tail kernel once
-    return _route._TAIL_KERNEL(
+    return _route.tail_kernel(logits.dtype)(
         inputs=[logits, shared_logits],
         grid=(_route.TAIL_THREADS * rows, 1, 1),
         threadgroup=(_route.TAIL_THREADS, 1, 1),

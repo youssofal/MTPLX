@@ -945,6 +945,43 @@ def bind(
     return route
 
 
+def tail_kernel(dtype: Any = mx.bfloat16):
+    """Return the compiled default-geometry route tail kernel for ``dtype``."""
+
+    key = (8, dtype)
+    kernels = _KERNELS.get(key)
+    if kernels is None:
+        l_src = logits_source(8)
+        t_src = tail_source()
+        logits_k = mx.fast.metal_kernel(
+            name=logits_kernel_name(8) + kernel_suffix(dtype),
+            input_names=[
+                "x",
+                "router_weights",
+                "router_scales",
+                "router_biases",
+                "gate_weights",
+                "gate_scales",
+                "gate_biases",
+            ],
+            output_names=["logits", "shared_logits"],
+            header=specialize(_LOGITS_HEADER, dtype),
+            source=specialize(l_src[len(_LOGITS_HEADER) :], dtype),
+            ensure_row_contiguous=True,
+        )
+        tail_k = mx.fast.metal_kernel(
+            name="mtplx_qwen4_m4_route_tail" + kernel_suffix(dtype),
+            input_names=["logits", "shared_logits"],
+            output_names=["expert_ids", "route_scores", "shared_factor"],
+            header=specialize(_TAIL_HEADER, dtype),
+            source=specialize(t_src[len(_TAIL_HEADER) :], dtype),
+            ensure_row_contiguous=True,
+        )
+        kernels = (logits_k, tail_k)
+        _KERNELS[key] = kernels
+    return kernels[1]
+
+
 def tail_only_source(
     dtype: Any = mx.float16,
     *,

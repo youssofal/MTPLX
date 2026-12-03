@@ -286,14 +286,22 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
 # and the next block read.
 _PENDING_EDITS = (
     (
-        "    for (int i = tid; i < K; i += 1024) {\n"
-        "        const float xv = (float)x[i];\n",
+        "    // Cooperative x^2 group sums over arbitrary (HC, GROUP).\n"
+        "    for (int g = 0; g < HC; ++g) {\n"
+        "        float part = 0.0f;\n"
+        "        for (int d = (int)tid; d < GROUP; d += 1024) {\n"
+        "            const float xv = (float)x[g * GROUP + d];\n",
         "    device T* xw = written_all + (size_t)threadgroup_position_in_grid.x * K;\n"
-        "    for (int i = tid; i < K; i += 1024) {\n"
-        "        const T product = block_out[i % GROUP] * inject_in[i / GROUP];\n"
-        "        const T value = x[i] + product;\n"
-        "        xw[i] = value;\n"
-        "        const float xv = (float)value;\n",
+        "    // Cooperative x^2 group sums over arbitrary (HC, GROUP) with fused residual write.\n"
+        "    for (int g = 0; g < HC; ++g) {\n"
+        "        const T inj = inject_in[g];\n"
+        "        float part = 0.0f;\n"
+        "        for (int d = (int)tid; d < GROUP; d += 1024) {\n"
+        "            const int idx = g * GROUP + d;\n"
+        "            const T product = block_out[d] * inj;\n"
+        "            const T value = x[idx] + product;\n"
+        "            xw[idx] = value;\n"
+        "            const float xv = (float)value;\n",
     ),
     (
         "    if (n >= (uint)N_TOTAL) return;\n",
@@ -330,32 +338,57 @@ def _kernel_r1_pending():
     )
 
 
-def fused_hyper_read_v3_pending(x_row, wn, pack, block_out, inject_in):
+def fused_hyper_read_v3_pending(
+    x_row, wn, pack, block_out, inject_in, *, hc=None, hidden=None, lowrank=None
+):
     """One read of ``x_row + block_out * inject_in`` (the stream as it is after the pending write).
 
-    ``x_row [10240]``, ``block_out [2560]``, ``inject_in [4]``, all in the
-    stream's element type.  Returns ``(mixed [2560], inject [4], written
-    [10240])``: two launches where the write and the read were three.
+    ``x_row [HC*D]``, ``block_out [D]``, ``inject_in [HC]``, all in the
+    stream's element type.  Returns ``(mixed [D], inject [HC], written
+    [HC*D])``: two launches where the write and the read were three.
     """
 
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
     dtype = x_row.dtype
+    qgs = 64
+    lowrank_i = int(lowrank) if lowrank is not None else int(w2_q.shape[1]) * 4
+    hc_i = int(hc) if hc is not None else int(w1_q.shape[0]) - lowrank_i
+    total_width = int(x_row.shape[0])
+    hidden_i = int(hidden) if hidden is not None else total_width // hc_i
+    if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=qgs):
+        raise ValueError(
+            f"hyper_v3_pending unsupported geometry: hc={hc_i}, hidden={hidden_i}, lowrank={lowrank_i}"
+        )
+    n_tgs = (lowrank_i + hc_i + 31) // 32
     mix, inject, rms, written_all = _kernel_r1_pending()(
         inputs=[x_row, wn, w1_q, w1_s, w1_b, block_out, inject_in],
-        template=[("T", dtype)],
-        grid=(_R1_GROUPS * 1024, 1, 1),
+        template=[
+            ("T", dtype),
+            ("HC", hc_i),
+            ("GROUP", hidden_i),
+            ("N_DOWN", lowrank_i),
+            ("QGS", qgs),
+        ],
+        grid=(n_tgs * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(320,), (4,), (4,), (_R1_GROUPS, 10240)],
+        output_shapes=[(lowrank_i,), (hc_i,), (hc_i,), (n_tgs, total_width)],
         output_dtypes=[dtype, dtype, mx.float32, dtype],
     )
     # Threadgroup 0's copy, as a view (an integer index would be a gather launch).
-    written = written_all[:1].reshape(10240)
+    written = written_all[:1].reshape(total_width)
+    d_tgs = (hidden_i + 31) // 32
     (mixed,) = _kernel_r2()(
         inputs=[written, wn, mix, rms, w2_q, w2_s, w2_b],
-        template=[("T", dtype)],
-        grid=(((2560 + 31) // 32) * 1024, 1, 1),
+        template=[
+            ("T", dtype),
+            ("HC", hc_i),
+            ("GROUP", hidden_i),
+            ("KUP", lowrank_i),
+            ("QGS", qgs),
+        ],
+        grid=(d_tgs * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(2560,)],
+        output_shapes=[(hidden_i,)],
         output_dtypes=[dtype],
     )
     return mixed, inject, written

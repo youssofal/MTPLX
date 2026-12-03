@@ -339,9 +339,8 @@ def route_shared(x, router, gate, gu, table, *, vec_lanes: int, shared_bits: int
         output_shapes=[(ROWS, _route.NUM_EXPERTS), (ROWS,), (ROWS, INTERMEDIATE)],
         output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
     )
-    _route.bind(vec_lanes=vec_lanes)  # builds the shipped tail kernel once
     tail_grid, tail_threadgroup = _route.tail_geometry()
-    expert_ids, route_scores, shared_factor = _route._TAIL_KERNEL(
+    expert_ids, route_scores, shared_factor = _route.tail_kernel(logits.dtype)(
         inputs=[logits, shared_logits],
         grid=tail_grid,
         threadgroup=tail_threadgroup,
