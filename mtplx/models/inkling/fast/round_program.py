@@ -236,13 +236,14 @@ def _default_spin_lead_us() -> int:
 
 
 def _ensure_spin_lead(engine: Any) -> None:
-    native = getattr(engine, "_native", None)
+    native = engine._native if hasattr(engine, "_native") else None
     if native is None:
         return
     if getattr(engine, "_mtplx_spin_configured", False):
         return
     us = _default_spin_lead_us() if engine_site.fast_step_enabled() else 0
     try:
+        # spin_lead_us / set_spin_lead_us are part of REQUIRED_ENGINE_METHODS (NATIVE_API >= 2).
         if int(native.spin_lead_us()) == 0 and us > 0:
             native.set_spin_lead_us(us)
         engine._mtplx_spin_configured = True
@@ -930,6 +931,332 @@ _MERGE_LONG = """
 """
 
 
+# Experimental W2-4 native bfloat MMA long-global drafter attention (OFF by default;
+# MTPLX_INKLING_EXP_BFLOAT_MMA=1 opts in on GPUs passing attend_nax.bfloat_mma_supported()).
+# Uses simdgroup_bfloat8x8 x simdgroup_bfloat8x8 -> simdgroup_float8x8 (strict FP32 accumulators),
+# halving K/V TG staging from 8 KiB to 4 KiB and removing FP32 bit-shift unpacks.
+_ATTEND_LONG_BF16_MMA = r"""
+    const uint c = threadgroup_position_in_grid.x;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint zg = threadgroup_position_in_grid.z;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    constexpr uint NTHREADS = 32u * uint(QB);
+    constexpr uint QV = uint(G) * uint(R);
+    const uint S = uint(hk_shape[2]);
+    const uint NHIST = (S + uint(CHUNK) - 1u) / uint(CHUNK);
+    const uint C = NHIST + 1u;
+    const uint qb = uint(QB) * zg + sgi;
+    const bool block_live = (8u * qb) < QV;
+
+    const uint valid_cnt = metal::min(cnt[0], S);
+    const bool own = (c == NHIST);
+    const uint start = own ? 0u : c * uint(CHUNK);
+    const uint end = own ? uint(R) : metal::min(start + uint(CHUNK), valid_cnt);
+    if (!own && start >= end) {
+        return;
+    }
+
+    // Halved TG footprint vs _ATTEND_LONG: 4 KiB for K/V bfloat16 staging (zero unpack!).
+    threadgroup bfloat16_t ks[8 * 128];
+    threadgroup bfloat16_t vs[8 * 128];
+    threadgroup float tile_all[QB][64];
+    threadgroup bfloat16_t prob_all[QB][64];
+    threadgroup float fac_all[QB][64];
+    threadgroup float* tl = tile_all[sgi];
+    threadgroup bfloat16_t* pt = prob_all[sgi];
+    threadgroup float* fc = fac_all[sgi];
+
+    const float scale = as_type<float>(uint(SCALE));
+
+    simdgroup_bfloat8x8 qt[16];
+    for (uint s2 = 0u; s2 < uint(QB); ++s2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint qb2 = uint(QB) * zg + s2;
+        for (uint i = tid; i < 8u * 128u; i += NTHREADS) {
+            const uint qi2 = i >> 7;
+            const uint d = i & 127u;
+            const uint qv2 = 8u * qb2 + qi2;
+            ks[i] = (qv2 < QV)
+                ? bfloat16_t(scale * float(q[((size_t(h) * uint(G) + (qv2 / uint(R))) * uint(R) + (qv2 % uint(R))) * 128u + d]))
+                : bfloat16_t(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s2 == sgi) {
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_load(qt[b], ks + 8u * b, 128, ulong2(0, 0), true);
+            }
+        }
+    }
+
+    // Strictly FP32 accumulator policy!
+    simdgroup_float8x8 acc_o[16];
+    for (uint b = 0u; b < 16u; ++b) {
+        acc_o[b] = simdgroup_float8x8(0.0f);
+    }
+    const uint qi = lane >> 2;
+    const uint kp2 = 2u * (lane & 3u);
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    constexpr uint PIECES = 256u;
+    constexpr uint PER = (PIECES + NTHREADS - 1u) / NTHREADS;
+    uint4 pre[PER];
+
+    if (!own) {
+        const device bfloat16_t* kg = hk + size_t(h) * size_t(S) * 128u;
+        const device bfloat16_t* vg = hv + size_t(h) * size_t(S) * 128u;
+        const uint full_end = start + ((end - start) & ~7u);
+
+        for (uint u = 0u; u < PER; ++u) {
+            const uint piece = tid + u * NTHREADS;
+            pre[u] = uint4(0);
+            if (piece < PIECES) {
+                const uint is_v = piece >> 7;
+                const uint key = (piece >> 4) & 7u;
+                const uint part = piece & 15u;
+                const uint j = start + key;
+                if (j < end) {
+                    const device bfloat16_t* src = (is_v ? vg : kg) + size_t(j) * 128u;
+                    pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                }
+            }
+        }
+
+        for (uint t0 = start; t0 < full_end; t0 += 8u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    threadgroup bfloat16_t* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    *reinterpret_cast<threadgroup uint4*>(dst) = pre[u];
+                }
+            }
+            const uint next_t0 = t0 + 8u;
+            if (next_t0 < full_end) {
+                for (uint u = 0u; u < PER; ++u) {
+                    const uint piece = tid + u * NTHREADS;
+                    if (piece < PIECES) {
+                        const uint is_v = piece >> 7;
+                        const uint key = (piece >> 4) & 7u;
+                        const uint part = piece & 15u;
+                        const device bfloat16_t* src = (is_v ? vg : kg) + size_t(next_t0 + key) * 128u;
+                        pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                    }
+                }
+            } else if (next_t0 < end) {
+                for (uint u = 0u; u < PER; ++u) {
+                    const uint piece = tid + u * NTHREADS;
+                    pre[u] = uint4(0);
+                    if (piece < PIECES) {
+                        const uint is_v = piece >> 7;
+                        const uint key = (piece >> 4) & 7u;
+                        const uint part = piece & 15u;
+                        const uint j = next_t0 + key;
+                        if (j < end) {
+                            const device bfloat16_t* src = (is_v ? vg : kg) + size_t(j) * 128u;
+                            pre[u] = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!block_live) continue;
+
+            simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_bfloat8x8 kb;
+                simdgroup_load(kb, ks + 8u * b, 128);
+                simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+            }
+            simdgroup_store(s_t, tl, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float e0 = tl[kp2 * 8u + qi];
+            float e1 = tl[(kp2 + 1u) * 8u + qi];
+            float tile_max = metal::max(e0, e1);
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+            const float m_new = metal::max(m_run, tile_max);
+            const float alpha = (m_run == -INFINITY) ? 0.0f
+                              : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+            e0 = (m_new == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+            e1 = (m_new == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+            float part_sum = e0 + e1;
+            part_sum += simd_shuffle_xor(part_sum, ushort(1));
+            part_sum += simd_shuffle_xor(part_sum, ushort(2));
+            l_run = l_run * alpha + part_sum;
+            m_run = m_new;
+            pt[qi * 8u + kp2] = bfloat16_t(e0);
+            pt[qi * 8u + kp2 + 1u] = bfloat16_t(e1);
+            const bool skip_scale = simd_all(alpha == 1.0f);
+            if (!skip_scale) {
+                fc[qi * 8u + kp2] = alpha;
+                fc[qi * 8u + kp2 + 1u] = alpha;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_bfloat8x8 p8;
+            simdgroup_load(p8, pt, 8);
+            if (skip_scale) {
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_bfloat8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            } else {
+                simdgroup_float8x8 f8;
+                simdgroup_load(f8, fc, 8);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_bfloat8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                    acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            }
+        }
+
+        if (full_end < end) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    threadgroup bfloat16_t* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    *reinterpret_cast<threadgroup uint4*>(dst) = pre[u];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (block_live) {
+                simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_bfloat8x8 kb;
+                    simdgroup_load(kb, ks + 8u * b, 128);
+                    simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+                }
+                simdgroup_store(s_t, tl, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint rem = end - full_end;
+                float e0 = (kp2 < rem) ? tl[kp2 * 8u + qi] : -INFINITY;
+                float e1 = (kp2 + 1u < rem) ? tl[(kp2 + 1u) * 8u + qi] : -INFINITY;
+                float tile_max = metal::max(e0, e1);
+                tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+                tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+                const float m_new = metal::max(m_run, tile_max);
+                const float alpha = (m_run == -INFINITY) ? 0.0f
+                                  : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+                e0 = (e0 == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+                e1 = (e1 == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+                float part_sum = e0 + e1;
+                part_sum += simd_shuffle_xor(part_sum, ushort(1));
+                part_sum += simd_shuffle_xor(part_sum, ushort(2));
+                l_run = l_run * alpha + part_sum;
+                m_run = m_new;
+                pt[qi * 8u + kp2] = bfloat16_t(e0);
+                pt[qi * 8u + kp2 + 1u] = bfloat16_t(e1);
+                fc[qi * 8u + kp2] = alpha;
+                fc[qi * 8u + kp2 + 1u] = alpha;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_bfloat8x8 p8;
+                simdgroup_float8x8 f8;
+                simdgroup_load(p8, pt, 8);
+                simdgroup_load(f8, fc, 8);
+                for (uint b = 0u; b < 16u; ++b) {
+                    simdgroup_bfloat8x8 vb;
+                    simdgroup_load(vb, vs + 8u * b, 128);
+                    acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                    acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                    simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+                }
+            }
+        }
+    } else {
+        for (uint t0 = 0u; t0 < uint(R); t0 += 8u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0u; u < PER; ++u) {
+                const uint piece = tid + u * NTHREADS;
+                if (piece < PIECES) {
+                    const uint is_v = piece >> 7;
+                    const uint key = (piece >> 4) & 7u;
+                    const uint part = piece & 15u;
+                    const uint j = t0 + key;
+                    uint4 w = uint4(0);
+                    if (j < uint(R)) {
+                        const device bfloat16_t* src = is_v
+                            ? (OV_ROWS ? (ov + (size_t(j) * uint(HK) + size_t(h)) * 128u)
+                                       : (ov + (size_t(h) * uint(R) + size_t(j)) * 128u))
+                            : (ok + (size_t(h) * uint(R) + size_t(j)) * 128u);
+                        w = *reinterpret_cast<const device uint4*>(src + 8u * part);
+                    }
+                    threadgroup bfloat16_t* dst = (is_v ? vs : ks) + key * 128u + 8u * part;
+                    *reinterpret_cast<threadgroup uint4*>(dst) = w;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!block_live) continue;
+            simdgroup_float8x8 s_t = simdgroup_float8x8(0.0f);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_bfloat8x8 kb;
+                simdgroup_load(kb, ks + 8u * b, 128);
+                simdgroup_multiply_accumulate(s_t, kb, qt[b], s_t);
+            }
+            simdgroup_store(s_t, tl, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint rem = metal::min(8u, uint(R) - t0);
+            float e0 = (kp2 < rem) ? tl[kp2 * 8u + qi] : -INFINITY;
+            float e1 = (kp2 + 1u < rem) ? tl[(kp2 + 1u) * 8u + qi] : -INFINITY;
+            float tile_max = metal::max(e0, e1);
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
+            tile_max = metal::max(tile_max, simd_shuffle_xor(tile_max, ushort(2)));
+            const float m_new = metal::max(m_run, tile_max);
+            const float alpha = (m_run == -INFINITY) ? 0.0f
+                              : ((m_run == m_new) ? 1.0f : metal::fast::exp(m_run - m_new));
+            e0 = (e0 == -INFINITY) ? 0.0f : metal::fast::exp(e0 - m_new);
+            e1 = (e1 == -INFINITY) ? 0.0f : metal::fast::exp(e1 - m_new);
+            float part_sum = e0 + e1;
+            part_sum += simd_shuffle_xor(part_sum, ushort(1));
+            part_sum += simd_shuffle_xor(part_sum, ushort(2));
+            l_run = l_run * alpha + part_sum;
+            m_run = m_new;
+            pt[qi * 8u + kp2] = bfloat16_t(e0);
+            pt[qi * 8u + kp2 + 1u] = bfloat16_t(e1);
+            fc[qi * 8u + kp2] = alpha;
+            fc[qi * 8u + kp2 + 1u] = alpha;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_bfloat8x8 p8;
+            simdgroup_float8x8 f8;
+            simdgroup_load(p8, pt, 8);
+            simdgroup_load(f8, fc, 8);
+            for (uint b = 0u; b < 16u; ++b) {
+                simdgroup_bfloat8x8 vb;
+                simdgroup_load(vb, vs + 8u * b, 128);
+                acc_o[b].thread_elements()[0] *= f8.thread_elements()[0];
+                acc_o[b].thread_elements()[1] *= f8.thread_elements()[1];
+                simdgroup_multiply_accumulate(acc_o[b], p8, vb, acc_o[b]);
+            }
+        }
+    }
+
+    if (!block_live) return;
+    const size_t row0 = (size_t(h) * size_t(C) + size_t(c)) * size_t(QV) + size_t(8u * qb);
+    for (uint b = 0u; b < 16u; ++b) {
+        simdgroup_store(acc_o[b], pacc + row0 * 128u + 8u * b, 128);
+    }
+    if ((lane & 3u) == 0u) {
+        pm[row0 + qi] = m_run;
+        pl[row0 + qi] = l_run;
+    }
+"""
+
+
 @lru_cache(maxsize=None)
 def _attend_long_kernels():
     partials = launch_limits.kernel(
@@ -948,6 +1275,17 @@ def _attend_long_kernels():
     return partials, merge
 
 
+@lru_cache(maxsize=None)
+def _attend_long_bf16_mma_kernel():
+    return launch_limits.kernel(
+        name="mtplx_inkling_exp_draft_attend_long_bf16",
+        input_names=["q", "hk", "hv", "ok", "ov", "cnt"],
+        output_names=["pm", "pl", "pacc"],
+        source=_ATTEND_LONG_BF16_MMA,
+        header="#include <metal_simdgroup_matrix>\n",
+    )
+
+
 def draft_attention_long(q, keys, values, own_k, own_v, count, *,
                          ov_rows: bool = False, out_rows: bool = False,
                          chunk: int | None = None):
@@ -957,7 +1295,12 @@ def draft_attention_long(q, keys, values, own_k, own_v, count, *,
     prefetch and computes ``S^T = K . Q^T`` and ``O += P . V`` on 8x8 simdgroup matrices.
     Grid and output shapes depend ONLY on ``slots`` (never on ``count``), and ``S`` is read at
     runtime from ``hk_shape[2]`` so Metal compiles once per ``CHUNK`` rather than per bank bucket.
+    When ``MTPLX_INKLING_EXP_BFLOAT_MMA=1`` on a GPU passing ``attend_nax.bfloat_mma_supported()``
+    with BF16 streams, dispatches the native ``simdgroup_bfloat8x8 -> float8x8`` experiment.
     """
+    from . import attend_nax
+    from .routes import count as _count_route
+
     _, hq, rows, dim = q.shape
     hk, slots = keys.shape[1], keys.shape[2]
     group = hq // hk
@@ -975,18 +1318,41 @@ def draft_attention_long(q, keys, values, own_k, own_v, count, *,
     z_groups = -(-qblocks // qb)
     cnt_a = count.astype(mx.uint32).reshape(1) if isinstance(count, mx.array) else mx.array([int(count)], mx.uint32)
     partials, merge = _attend_long_kernels()
-    pm, pl, pacc = partials(
-        inputs=[q, keys, values, own_k if own_k.dtype == keys.dtype else own_k.astype(keys.dtype),
-                own_v if own_v.dtype == values.dtype else own_v.astype(values.dtype), cnt_a],
-        template=[
-            ("T", q.dtype), ("G", group), ("R", rows), ("HK", hk),
-            ("CHUNK", chunk), ("QB", qb), ("OV_ROWS", bool(ov_rows)), ("SCALE", _SCALE_128_BITS),
-        ],
-        grid=(32 * qb * chunks, hk, z_groups),
-        threadgroup=(32 * qb, 1, 1),
-        output_shapes=[(hk, chunks, qv), (hk, chunks, qv), (hk, chunks, qv, 128)],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
-    )
+
+    use_bf16_mma = False
+    if attend_nax.exp_bfloat_mma_enabled():
+        if q.dtype == mx.bfloat16 and attend_nax.bfloat_mma_supported():
+            use_bf16_mma = True
+            _count_route("exp.inkling.bfloat_mma.draft_long_attend")
+        else:
+            _count_route("exp.inkling.bfloat_mma.draft_long_attend.fallback")
+
+    if use_bf16_mma:
+        pm, pl, pacc = _attend_long_bf16_mma_kernel()(
+            inputs=[q, keys, values, own_k if own_k.dtype == keys.dtype else own_k.astype(keys.dtype),
+                    own_v if own_v.dtype == values.dtype else own_v.astype(values.dtype), cnt_a],
+            template=[
+                ("G", group), ("R", rows), ("HK", hk),
+                ("CHUNK", chunk), ("QB", qb), ("OV_ROWS", bool(ov_rows)), ("SCALE", _SCALE_128_BITS),
+            ],
+            grid=(32 * qb * chunks, hk, z_groups),
+            threadgroup=(32 * qb, 1, 1),
+            output_shapes=[(hk, chunks, qv), (hk, chunks, qv), (hk, chunks, qv, 128)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+    else:
+        pm, pl, pacc = partials(
+            inputs=[q, keys, values, own_k if own_k.dtype == keys.dtype else own_k.astype(keys.dtype),
+                    own_v if own_v.dtype == values.dtype else own_v.astype(values.dtype), cnt_a],
+            template=[
+                ("T", q.dtype), ("G", group), ("R", rows), ("HK", hk),
+                ("CHUNK", chunk), ("QB", qb), ("OV_ROWS", bool(ov_rows)), ("SCALE", _SCALE_128_BITS),
+            ],
+            grid=(32 * qb * chunks, hk, z_groups),
+            threadgroup=(32 * qb, 1, 1),
+            output_shapes=[(hk, chunks, qv), (hk, chunks, qv), (hk, chunks, qv, 128)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
     out_shape = (1, rows, hq * dim) if out_rows else q.shape
     (out,) = merge(
         inputs=[pm, pl, pacc, cnt_a],
@@ -1367,6 +1733,270 @@ def _commit_target(st, deltas, kept, rows: int):
     return new, undo
 
 
+# ---------------------------------------------------------------------------
+# W2-4 Toggleable Experiment (Astra P2-4): Cached Residual Mix
+# Single-pass multi-output residual blend + RMSNorm with explicit TG scratch vs
+# occupancy checks and strict padded-row WAW safety. W8 `_mix` stays untouched
+# as the B1 bit-parity oracle.
+# ---------------------------------------------------------------------------
+
+CACHED_RESIDUAL_MIX_ENV = "MTPLX_INKLING_EXP_CACHED_RESIDUAL_MIX"
+CACHED_RESIDUAL_MIX_MAX_TG_BYTES = 16 * 1024
+CACHED_RESIDUAL_MIX_MAX_SOURCES = 8
+CACHED_RESIDUAL_MIX_MAX_OUTPUTS = 8
+CACHED_RESIDUAL_MIX_MAX_REGS_PER_THREAD = 64
+
+
+def cached_residual_mix_enabled() -> bool:
+    """Whether the single-pass cached residual mix experiment is opted in (default OFF)."""
+    return os.environ.get(CACHED_RESIDUAL_MIX_ENV, "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+def cached_residual_mix_tg_bytes(n_outputs: int, n_simdgroups: int = 8) -> int:
+    """Exact threadgroup scratch bytes for ``cached_residual_mix`` (``sg_sq + inv_rms``)."""
+    return int(n_outputs) * (int(n_simdgroups) + 1) * 4
+
+
+def cached_residual_mix_occupancy_ok(n_sources: int, n_outputs: int, hidden_dim: int) -> tuple[bool, str | None]:
+    """Verify TG scratch & per-thread register footprint stay within high-occupancy bounds."""
+    ns = int(n_sources)
+    no = int(n_outputs)
+    d = int(hidden_dim)
+    if not (1 <= ns <= CACHED_RESIDUAL_MIX_MAX_SOURCES):
+        return False, "sources_bound"
+    if not (1 <= no <= CACHED_RESIDUAL_MIX_MAX_OUTPUTS):
+        return False, "outputs_bound"
+    tg_bytes = cached_residual_mix_tg_bytes(no, 8)
+    if tg_bytes > CACHED_RESIDUAL_MIX_MAX_TG_BYTES:
+        return False, "tg_scratch_exceeded"
+    elems_per_thread = (d + 255) // 256
+    if no * elems_per_thread > CACHED_RESIDUAL_MIX_MAX_REGS_PER_THREAD:
+        return False, "register_pressure"
+    return True, None
+
+
+def _cached_residual_mix_source(n_sources: int) -> str:
+    pick_lines = []
+    for i in range(n_sources):
+        cond = "if" if i == 0 else "else if"
+        pick_lines.append(f"            {cond} (s == {i}u) sv = float(s{i}[row_in + c]);")
+    pick_body = "\n".join(pick_lines)
+    return f"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    constexpr uint ELEMS = (uint(D) + 255u) / 256u;
+
+    if (!HAS_ROW_MAP) {{
+        (void)row_map;
+    }}
+    if (r >= uint(LOGICAL_ROWS)) {{
+        // Padded row past logical_rows: zero-fill only when unmapped (exclusive row ownership);
+        // when HAS_ROW_MAP is active, never write anything (zero WAW hazard!).
+        if (!HAS_ROW_MAP) {{
+            if (r < uint(OUT_ROWS)) {{
+                for (uint o = 0u; o < uint(R_OUT); ++o) {{
+                    const size_t row_off = (size_t(o) * size_t(OUT_ROWS) + size_t(r)) * size_t(D);
+                    for (uint k = 0u; k < ELEMS; ++k) {{
+                        const uint c = tid + k * 256u;
+                        if (c < uint(D)) out[row_off + size_t(c)] = T(0);
+                    }}
+                }}
+            }}
+        }}
+        return;
+    }}
+    const int dst_r = HAS_ROW_MAP ? int(row_map[r]) : int(r);
+    if (dst_r < 0 || dst_r >= OUT_ROWS) {{
+        return;
+    }}
+
+    float acc[R_OUT][ELEMS];
+    #pragma clang loop unroll(full)
+    for (uint o = 0u; o < uint(R_OUT); ++o) {{
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < ELEMS; ++k) acc[o][k] = 0.0f;
+    }}
+
+    const size_t row_in = size_t(r) * size_t(D);
+    // Single DRAM pass over each source s0..s(S-1), reused across all R_OUT outputs in registers.
+    for (uint s = 0u; s < uint(S); ++s) {{
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < ELEMS; ++k) {{
+            const uint c = tid + k * 256u;
+            if (c < uint(D)) {{
+                float sv = 0.0f;
+{pick_body}
+                #pragma clang loop unroll(full)
+                for (uint o = 0u; o < uint(R_OUT); ++o) {{
+                    acc[o][k] = metal::fma(sv, float(blend[o * uint(S) + s]), acc[o][k]);
+                }}
+            }}
+        }}
+    }}
+
+    threadgroup float sg_sq[R_OUT][8];
+    threadgroup float inv_rms[R_OUT];
+    const float eps = as_type<float>(uint(EPS_BITS));
+    for (uint o = 0u; o < uint(R_OUT); ++o) {{
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < ELEMS; ++k) {{
+            const uint c = tid + k * 256u;
+            if (c < uint(D)) sq = metal::fma(acc[o][k], acc[o][k], sq);
+        }}
+        sq = simd_sum(sq);
+        if (lane == 0u) sg_sq[o][sg] = sq;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        for (uint o = 0u; o < uint(R_OUT); ++o) {{
+            float total = (lane < 8u) ? sg_sq[o][lane] : 0.0f;
+            total = simd_sum(total);
+            if (lane == 0u) inv_rms[o] = metal::precise::rsqrt(total / float(D) + eps);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint o = 0u; o < uint(R_OUT); ++o) {{
+        const float scale = inv_rms[o];
+        const size_t row_off = (size_t(o) * size_t(OUT_ROWS) + size_t(dst_r)) * size_t(D);
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < ELEMS; ++k) {{
+            const uint c = tid + k * 256u;
+            if (c < uint(D)) {{
+                const float w = float(weights[size_t(o) * size_t(D) + size_t(c)]);
+                out[row_off + size_t(c)] = static_cast<T>(acc[o][k] * scale * w);
+            }}
+        }}
+    }}
+"""
+
+
+@lru_cache(maxsize=None)
+def _cached_residual_mix_kernel(n_sources: int):
+    src_names = [f"s{i}" for i in range(n_sources)]
+    return launch_limits.kernel(
+        name=f"mtplx_inkling_exp_cached_residual_mix_s{n_sources}",
+        input_names=[*src_names, "blend", "weights", "row_map"],
+        output_names=["out"],
+        source=_cached_residual_mix_source(n_sources),
+    )
+
+
+def cached_residual_mix(
+    sources: list[mx.array] | tuple[mx.array, ...],
+    blend: mx.array,
+    weights: list[mx.array] | tuple[mx.array, ...] | mx.array,
+    eps: float,
+    *,
+    logical_rows: int | None = None,
+    out_row_map: mx.array | list[int] | None = None,
+    out_rows: int | None = None,
+) -> mx.array:
+    """Single-launch multi-output residual blend + RMSNorm reading each source once from DRAM.
+
+    Args:
+        sources: sequence of ``S`` tensors of shape ``(1, W_pad, D)`` (all matching shape/dtype).
+        blend: ``(R_out, S)`` blend coefficients.
+        weights: sequence of ``R_out`` norm weight vectors ``(D,)`` or stacked ``(R_out, D)``.
+        eps: RMSNorm epsilon.
+        logical_rows: active logical rows ``<= W_pad`` (padded rows past this never cause WAW).
+        out_row_map: optional ``(W_pad,)`` ``int32`` destination map (``< 0`` = padded/skip;
+            all non-negative destinations MUST be unique to guarantee zero WAW races!).
+        out_rows: destination row count (default ``W_pad`` when unmapped, else ``max(map) + 1``).
+
+    Returns:
+        ``(R_out, out_rows, D)`` in ``sources[0].dtype``.
+    """
+    n_sources = len(sources)
+    if n_sources == 0:
+        raise ValueError("cached_residual_mix requires at least one source tensor")
+    dtype = sources[0].dtype
+    w_pad = int(sources[0].shape[1])
+    dim = int(sources[0].shape[2])
+    if any(tuple(s.shape) != (1, w_pad, dim) or s.dtype != dtype for s in sources):
+        raise ValueError("cached_residual_mix: all sources must share shape (1, W_pad, D) and dtype")
+    w_stack = (
+        mx.contiguous(weights)
+        if isinstance(weights, mx.array)
+        else mx.contiguous(mx.stack([w.reshape(dim) for w in weights], axis=0))
+    )
+    n_outputs = int(w_stack.shape[0])
+    blend_f32 = mx.contiguous(blend.astype(mx.float32).reshape(n_outputs, n_sources))
+    l_rows = w_pad if logical_rows is None else max(0, min(int(logical_rows), w_pad))
+
+    has_row_map = out_row_map is not None
+    if has_row_map:
+        rm_list = (
+            [int(x) for x in out_row_map.reshape(-1).tolist()]
+            if isinstance(out_row_map, mx.array)
+            else [int(x) for x in out_row_map]
+        )
+        if len(rm_list) != w_pad:
+            raise ValueError(f"out_row_map length {len(rm_list)} != W_pad {w_pad}")
+        active_dsts = [d for d in rm_list[:l_rows] if d >= 0]
+        if len(active_dsts) != len(set(active_dsts)):
+            count("exp.inkling.cached_residual_mix.declined.waw_duplicate_row")
+            raise ValueError(f"cached_residual_mix detected duplicate non-negative out_row_map targets: {active_dsts}")
+        dest_rows = int(out_rows) if out_rows is not None else (max(active_dsts) + 1 if active_dsts else 0)
+        row_map_arr = mx.array(rm_list, dtype=mx.int32)
+    else:
+        dest_rows = int(out_rows) if out_rows is not None else w_pad
+        row_map_arr = mx.zeros((1,), dtype=mx.int32)
+
+    if dest_rows == 0:
+        return mx.zeros((n_outputs, 0, dim), dtype=dtype)
+
+    ok_occ, occ_reason = cached_residual_mix_occupancy_ok(n_sources, n_outputs, dim)
+    if (not ok_occ) or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        count(f"exp.inkling.cached_residual_mix.fallback.{occ_reason or 'cpu'}")
+        out_list = []
+        for o in range(n_outputs):
+            acc = mx.zeros((1, w_pad, dim), dtype=mx.float32)
+            for i, s in enumerate(sources):
+                acc = acc + s.astype(mx.float32) * blend_f32[o, i]
+            normed = mx.fast.rms_norm(acc, w_stack[o], float(eps)).astype(dtype)[0]  # (W_pad, D)
+            if has_row_map:
+                out_o = mx.zeros((dest_rows, dim), dtype=dtype)
+                for r_i in range(l_rows):
+                    d_r = rm_list[r_i]
+                    if 0 <= d_r < dest_rows:
+                        out_o[d_r] = normed[r_i]
+                out_list.append(out_o)
+            else:
+                if l_rows < dest_rows:
+                    out_o = mx.concatenate(
+                        [normed[:l_rows], mx.zeros((dest_rows - l_rows, dim), dtype=dtype)], axis=0
+                    )
+                else:
+                    out_o = normed[:dest_rows]
+                out_list.append(out_o)
+        return mx.stack(out_list, axis=0)
+
+    count(f"exp.inkling.cached_residual_mix.dispatched.s{n_sources}_o{n_outputs}")
+    eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+    (out,) = _cached_residual_mix_kernel(n_sources)(
+        inputs=[*[mx.contiguous(s) for s in sources], blend_f32, w_stack, row_map_arr],
+        template=[
+            ("T", dtype),
+            ("S", n_sources),
+            ("R_OUT", n_outputs),
+            ("D", dim),
+            ("LOGICAL_ROWS", l_rows),
+            ("OUT_ROWS", dest_rows),
+            ("HAS_ROW_MAP", bool(has_row_map)),
+            ("EPS_BITS", eps_bits),
+        ],
+        grid=(256, w_pad, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n_outputs, dest_rows, dim)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
 def _mix(drafter, features, row, weight):
     """``Drafter.mix`` with its sum started from a kept 0.0 (``sum()`` starts from a Python 0, a
     fresh host scalar each call); the same operations in the same order, so the same bits."""
@@ -1390,9 +2020,19 @@ def _observe_draft(drafter, view, captures, kept, rows: int):
     kept_u = kept.astype(mx.uint32)
     at = _ring_slots(view.newest, max((w for w in view.windows if w), default=1), rows)
     start = view.length.astype(mx.int32).reshape(1)
+    cached_all = None
+    if cached_residual_mix_enabled() and mx.default_device() == mx.gpu and mx.metal.is_available():
+        block_ws = [b.w["dflare_norm.weight"] for b in drafter.blocks] + [drafter.markov["dflare_norm.weight"]]
+        n_b = len(drafter.blocks)
+        blend_rows = mx.stack([drafter.blend[i] for i in range(n_b)] + [drafter.blend[-1]], axis=0)
+        cached_all = cached_residual_mix(captures, blend_rows, block_ws, drafter.cfg["rms_norm_eps"])
     new, undo = [], []
     for index, block in enumerate(drafter.blocks):
-        features = _mix(drafter, captures, index, block.w["dflare_norm.weight"])
+        features = (
+            cached_all[index : index + 1]
+            if cached_all is not None
+            else _mix(drafter, captures, index, block.w["dflare_norm.weight"])
+        )
         k_heads, values = block.project_kv_ctx(features)
         keys = block.rotate(block.normalize(k_heads, "self_attn.k_norm_ctx"), view.offset)
         ring_k, ring_v = view.keys[index], view.values[index]
@@ -1404,7 +2044,11 @@ def _observe_draft(drafter, view, captures, kept, rows: int):
             ring_k = mx.slice_update(ring_k, keys.astype(ring_k.dtype), start, axes=(2,))
             ring_v = mx.slice_update(ring_v, values.astype(ring_v.dtype), start, axes=(2,))
         new += [ring_k, ring_v]
-    mixed = _mix(drafter, captures, -1, drafter.markov["dflare_norm.weight"])
+    mixed = (
+        cached_all[-1:]
+        if cached_all is not None
+        else _mix(drafter, captures, -1, drafter.markov["dflare_norm.weight"])
+    )
     last_row = mx.maximum(kept.astype(mx.int32), fast_round._const(1, mx.int32)) - fast_round._const(1, mx.int32)
     last = mx.take(mixed, last_row.reshape(1), axis=1)
     last = mx.where(kept > fast_round._const(0, kept.dtype), last, view.last)
@@ -1483,6 +2127,7 @@ def _observe_draft_inplace(drafter, view, captures, kept, max_keep, rows: int):
     """Zero-undo in-place drafter observation inside the single round command buffer.
 
     Uses fused 1-launch ``commit_launches.mix_norm`` (4 launches instead of ~64),
+    or single-launch ``cached_residual_mix`` when ``MTPLX_INKLING_EXP_CACHED_RESIDUAL_MIX=1``,
     1-launch ``commit_kv_pair`` per block (3 launches instead of 8, zero undo), and
     1-launch ``commit_launches.select_last_row`` (1 launch instead of 5).
     """
@@ -1493,16 +2138,25 @@ def _observe_draft_inplace(drafter, view, captures, kept, max_keep, rows: int):
     newest_u = view.newest.astype(mx.uint32).reshape(1)
     start_u = view.length.astype(mx.uint32).reshape(1)
     eps = drafter.cfg["rms_norm_eps"]
+    cached_all = None
+    if cached_residual_mix_enabled() and mx.default_device() == mx.gpu and mx.metal.is_available():
+        block_ws = [b.w["dflare_norm.weight"] for b in drafter.blocks] + [drafter.markov["dflare_norm.weight"]]
+        n_b = len(drafter.blocks)
+        blend_rows = mx.stack([drafter.blend[i] for i in range(n_b)] + [drafter.blend[-1]], axis=0)
+        cached_all = cached_residual_mix(captures, blend_rows, block_ws, eps)
     new = []
     for index, block in enumerate(drafter.blocks):
         w_norm = block.w["dflare_norm.weight"]
-        features = (
-            commit_launches.mix_norm(captures, drafter.blend, index, w_norm, eps)
-            if mx.default_device() == mx.gpu and mx.metal.is_available()
-            else None
-        )
-        if features is None:
-            features = _mix(drafter, captures, index, w_norm)
+        if cached_all is not None:
+            features = cached_all[index : index + 1]
+        else:
+            features = (
+                commit_launches.mix_norm(captures, drafter.blend, index, w_norm, eps)
+                if mx.default_device() == mx.gpu and mx.metal.is_available()
+                else None
+            )
+            if features is None:
+                features = _mix(drafter, captures, index, w_norm)
         k_heads, values = block.project_kv_ctx(features)
         keys = block.rotate(block.normalize(k_heads, "self_attn.k_norm_ctx"), view.offset)
         ring_k, ring_v = view.keys[index], view.values[index]
@@ -1512,13 +2166,16 @@ def _observe_draft_inplace(drafter, view, captures, kept, max_keep, rows: int):
         )
         new += [ring_k, ring_v]
     markov_w = drafter.markov["dflare_norm.weight"]
-    mixed = (
-        commit_launches.mix_norm(captures, drafter.blend, -1, markov_w, eps)
-        if mx.default_device() == mx.gpu and mx.metal.is_available()
-        else None
-    )
-    if mixed is None:
-        mixed = _mix(drafter, captures, -1, markov_w)
+    if cached_all is not None:
+        mixed = cached_all[-1:]
+    else:
+        mixed = (
+            commit_launches.mix_norm(captures, drafter.blend, -1, markov_w, eps)
+            if mx.default_device() == mx.gpu and mx.metal.is_available()
+            else None
+        )
+        if mixed is None:
+            mixed = _mix(drafter, captures, -1, markov_w)
     last = commit_launches.select_last_row(mixed, view.last, kept_u)
     return new, last
 
@@ -1610,33 +2267,31 @@ def _grow_bank(entry, need: int) -> None:
     entry.keys, entry.values = keys, values
 
 
-def _state_cap_key(state: Any, drafter: Any, dcache: list) -> tuple[int, ...]:
-    """Capacity fingerprint of the target & drafter global KV banks for exact scalar-cache gating."""
-    caps: list[int] = []
-    for visit, local in enumerate(state.local):
-        if not local:
-            kv = state.cache[2 * visit]
-            caps.append(int(kv.keys.shape[2]) if getattr(kv, "keys", None) is not None else 0)
-            break
-    for i, block in enumerate(drafter.blocks):
-        if not block.window:
-            entry = dcache[i]
-            caps.append(int(entry.keys.shape[2]) if getattr(entry, "keys", None) is not None else 0)
-            break
-    return tuple(caps)
-
-
-def _has_live_entry(replay: Any, geometry: tuple, cap_key: tuple[int, ...] | None = None) -> bool:
-    if cap_key is not None:
-        live_caps = getattr(replay, "_mtplx_live_caps", None)
-        return isinstance(live_caps, set) and (geometry, cap_key) in live_caps
+def _has_live_entry(replay: Any, geometry: tuple) -> bool:
+    """True when ``replay`` already holds a live compiled program for ``geometry`` (capacity-agnostic)."""
     entries = getattr(replay, "_entries", None)
     if not isinstance(entries, dict):
         return False
     for (geom, _layout), entry in entries.items():
-        if geom == geometry and getattr(entry, "state", None) == "live" and getattr(entry, "program", None) is not None:
+        if geom == geometry and entry.state == "live" and entry.program is not None:
             return True
     return False
+
+
+def experiment_geometry_tags() -> tuple[tuple[str, Any], ...]:
+    """Active W2-4 toggleable experiment tags for program-key isolation (empty when all OFF)."""
+    from . import attend_nax, draft_ring
+
+    tags: list[tuple[str, Any]] = []
+    if attend_nax.exp_21row_enabled():
+        tags.append(("exp_21row_attend", True))
+    if attend_nax.exp_bfloat_mma_enabled():
+        tags.append(("exp_bfloat_mma", True))
+    if draft_ring.split_wrap_enabled():
+        tags.append(("exp_draft_ring_sw", True))
+    if cached_residual_mix_enabled():
+        tags.append(("exp_cached_residual_mix", True))
+    return tuple(tags)
 
 
 def _save_ring_slice(arr, newest: int, save_rows: int):
@@ -1788,12 +2443,9 @@ def _try_fast_step(replay: Any, geometry: tuple, inputs: list, rows: int, commit
 def _read_kept_emitted(arr, commit_tuple=None) -> tuple[int, int]:
     if commit_tuple is not None:
         return int(commit_tuple[0]), int(commit_tuple[1])
-    try:
-        native = engine_site._native_module()
-    except Exception:
-        native = None
-    if native is not None and hasattr(native, "read_u32_pair"):
-        k, e = native.read_u32_pair(arr)
+    if engine_runtime.available():
+        # read_u32_pair is part of REQUIRED_NATIVE_SYMBOLS (NATIVE_API >= 2).
+        k, e = engine_site._native_module().read_u32_pair(arr)
         return int(k), int(e)
     import numpy as np
 
@@ -1862,12 +2514,16 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     dcache = cache[rt.trunk_entries :]
     rows = k + 1
     if commit:
-        # Room for the round's rows in every global bank before the round (the stock commit
-        # grows after it): a growth is a new capacity step, so a new program, as for the step.
+        # Ensure room for the round's rows in BOTH target and drafter global banks up front,
+        # before building state/draft inputs or evaluating live replay status.
         for visit, local in enumerate(state.local):
             kv = state.cache[2 * visit]
             if not local and state.length + rows > kv.keys.shape[2]:
                 state._grow(kv, state.length + rows)
+        for i, block in enumerate(drafter.blocks):
+            entry = dcache[i]
+            if (not block.window) and entry.keys is not None and state.length + rows > entry.keys.shape[2]:
+                _grow_bank(entry, state.length + rows)
     t_target, t_draft = float(temperature or 0.0), float(draft_temperature or 0.0)
     greedy, draft_greedy = t_target <= 0, t_draft <= 0
     geometry = ("round", k, "greedy" if greedy else "sampled", "greedy" if draft_greedy else "sampled",
@@ -1884,17 +2540,18 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
         geometry += (("draft_quant", int(draft_quant)),)
     if not draft_long_attend_enabled():
         geometry += (("draft_long_attend", False),)
+    exp_tags = experiment_geometry_tags()
+    if exp_tags:
+        geometry += exp_tags
     reference = os.environ.get("MTPLX_INKLING_ROUND_REFERENCE", "").strip() == "1"
-    cap_key = _state_cap_key(state, drafter, dcache)
-    # Only reuse sole-owned scalar buffers on steady-state live replays at this exact capacity
-    # (never during record/verify/shadow or on a newly grown global KV bank capacity, which would
-    # trigger const_changed refusals on 4-byte uint32 scalar buffers).
+    # Reuse sole-owned scalar buffers on steady-state live replays without baking bank capacity
+    # into program identity (ReplaySite._layout_key already resolves exact buffer layouts).
     scalar_cache = None
     if (
         not reference
         and engine_runtime.mode() != "shadow"
         and engine_site.fast_step_enabled()
-        and _has_live_entry(replay, geometry, cap_key)
+        and _has_live_entry(replay, geometry)
     ):
         scalar_cache = getattr(replay, "_mtplx_round_scalars", None)
         if scalar_cache is None:
@@ -1906,15 +2563,6 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
     view, draft_in = draft_inputs(drafter, dcache, state.length, scalar_cache=scalar_cache)
     if view is None:
         return _decline(draft_in, k)
-    if commit:
-        grown = False
-        for i, block in enumerate(drafter.blocks):
-            entry = dcache[i]
-            if not block.window and state.length + rows > entry.keys.shape[2]:
-                _grow_bank(entry, state.length + rows)
-                grown = True
-        if grown:
-            view, draft_in = draft_inputs(drafter, dcache, state.length, scalar_cache=scalar_cache)
     seed_lo, seed_hi = fast_round.seed_pair(seed) if seed is not None else fast_round.seed_pair(0)
     anchor_a = position_a = seed_a = None
     if scalar_cache is not None and seed is not None and engine_runtime.available():
@@ -2104,11 +2752,6 @@ def serve(rt, anchor, cache, proposals: int, *, position, seed, temperature, dra
                 inputs = None
             ticket.finish(outputs)
             native, route = True, ("native", None)
-            live_caps = getattr(replay, "_mtplx_live_caps", None)
-            if live_caps is None:
-                live_caps = set()
-                replay._mtplx_live_caps = live_caps
-            live_caps.add((geometry, cap_key))
             for name, n in _PATHS.get(geometry, {}).items():
                 count(name, n)
         else:
@@ -2501,7 +3144,40 @@ def _seconds(value: float) -> float:
     return float(f"{value:.3f}")
 
 
-__all__ = ["DRAFT_LONG_ATTEND_FROM", "DraftView", "MAX_PROPOSALS", "NAME", "Round",
-           "draft_attention_long", "draft_inputs", "draft_long_attend_enabled", "last_route",
-           "propose", "round_function", "serve", "site", "stage_shares", "warm",
-           "zero_undo_commit_enabled"]
+def round_program_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
+    """Return experimental W2-4 round_program Metal sources for offline compiler checks."""
+    return {
+        "draft_attend_long_bf16_mma": ("#include <metal_simdgroup_matrix>\n", _ATTEND_LONG_BF16_MMA),
+        "cached_residual_mix_s4": ("", _cached_residual_mix_source(4)),
+    }
+
+
+__all__ = [
+    "CACHED_RESIDUAL_MIX_ENV",
+    "CACHED_RESIDUAL_MIX_MAX_OUTPUTS",
+    "CACHED_RESIDUAL_MIX_MAX_REGS_PER_THREAD",
+    "CACHED_RESIDUAL_MIX_MAX_SOURCES",
+    "CACHED_RESIDUAL_MIX_MAX_TG_BYTES",
+    "DRAFT_LONG_ATTEND_FROM",
+    "DraftView",
+    "MAX_PROPOSALS",
+    "NAME",
+    "Round",
+    "cached_residual_mix",
+    "cached_residual_mix_enabled",
+    "cached_residual_mix_occupancy_ok",
+    "cached_residual_mix_tg_bytes",
+    "draft_attention_long",
+    "draft_inputs",
+    "draft_long_attend_enabled",
+    "experiment_geometry_tags",
+    "last_route",
+    "propose",
+    "round_function",
+    "round_program_metal_sources_for_syntax_check",
+    "serve",
+    "site",
+    "stage_shares",
+    "warm",
+    "zero_undo_commit_enabled",
+]

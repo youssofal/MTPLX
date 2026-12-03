@@ -1,19 +1,24 @@
-"""Run the exact vector attention reduction to the logical end of a dense KV bank."""
+"""Run the exact vector attention reduction to the logical end of a dense KV bank,
+and integrate MTPLX v3 clean-room pure-Metal paged GQA attention (Class C)."""
 
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+from threading import Lock
 
 import mlx.core as mx
 
 from mtplx import nax_detect
+from mtplx.engine.contracts import KvLayout, parse_kv_layout
 from mtplx.float32_operand import float32_operand
 
-from . import launch_cuts, qsa_draft_rows
+from . import launch_cuts, qsa_draft_rows, v3_gqa_paged_attend
 from .expert_block import products
 from .first_use import gpu_minima
 
 CUT = "dense_causal_attention"
+V3_PAGED_CUT = v3_gqa_paged_attend.CUT
 # The long-turn comparison starts here. At shorter contexts the ordinary
 # compiled attention uses its existing reduction and needs no calibration.
 MIN_ROWS = 32769
@@ -25,6 +30,31 @@ MIN_ROWS = 32769
 # serves it as the parent did.
 LONG_ROWS = 65536
 _current = ContextVar("mtplx_dense_causal_read", default=None)
+
+_V3_LOCK = Lock()
+_V3_COUNTS: Counter[str] = Counter()
+
+
+def _count_v3(name: str, n: int = 1) -> None:
+    with _V3_LOCK:
+        _V3_COUNTS[name] += n
+
+
+def v3_route_counts() -> dict[str, int]:
+    """Combined route counters for dense v3 paged attention integration and backend dispatches."""
+    with _V3_LOCK:
+        dense_counts = dict(_V3_COUNTS)
+    return {
+        "dense": dense_counts,
+        "kernel": v3_gqa_paged_attend.route_counts(),
+    }
+
+
+def reset_v3_route_counts() -> None:
+    """Reset dense v3 route counters and underlying paged GQA kernel counters."""
+    with _V3_LOCK:
+        _V3_COUNTS.clear()
+    v3_gqa_paged_attend.reset_route_counts()
 
 
 def secondary_long_width(bound: int, rows: int, primary: int | None) -> bool:
@@ -107,6 +137,30 @@ def read(q, keys, values, scale, mask):
     if scope is None or mask is None or scope[1] is not mask:
         return None
     plan, _, end = scope
+    if len(plan) >= 7 and plan[6] == "v3_paged":
+        heads, kv_heads, dim, rows, split_kv, dtype, _tag = plan[:7]
+        layout = plan[7] if len(plan) > 7 else KvLayout.TOKEN_MAJOR
+        backend = plan[8] if len(plan) > 8 else "auto"
+        kv_layout = parse_kv_layout(layout)
+        dim_major_v = kv_layout == KvLayout.DIM_MAJOR_V
+        v_ok = (
+            values.shape == (1, kv_heads, dim, keys.shape[2])
+            if dim_major_v
+            else values.shape == keys.shape
+        )
+        if (q.shape != (1, heads, rows, dim) or not v_ok
+                or keys.shape[1] != kv_heads or keys.shape[-1] != dim or str(q.dtype) != dtype
+                or keys.dtype != q.dtype or values.dtype != q.dtype or mask.shape[-1] > keys.shape[2]):
+            _count_v3("declined.shape_mismatch")
+            launch_cuts.declined(V3_PAGED_CUT, "layer differs from the proved v3 paged attention shape")
+            return None
+        return read_dense_v3(
+            q, keys, values, scale, end,
+            layout=kv_layout,
+            split_kv=split_kv,
+            backend=backend,
+            named_override=launch_cuts.named(V3_PAGED_CUT),
+        )
     heads, kv_heads, dim, rows, blocks, dtype = plan
     if (q.shape != (1, heads, rows, dim) or keys.shape != values.shape
             or keys.shape[1] != kv_heads or keys.shape[-1] != dim or str(q.dtype) != dtype
@@ -115,6 +169,178 @@ def read(q, keys, values, scale, mask):
         return None
     launch_cuts.engaged(CUT)
     return _attention(q, keys, values, end, scale, blocks)
+
+
+def read_v3_paged(
+    q,
+    k_pages,
+    v_pages,
+    page_table,
+    seq_lens,
+    scale,
+    *,
+    layout: KvLayout | str = KvLayout.DIM_MAJOR_V,
+    tree_mask=None,
+    split_kv: int | None = None,
+    backend: str = "auto",
+    model_family: str | None = None,
+    named_override: bool = False,
+    verify_oracle: bool = False,
+    kl_bound: float = v3_gqa_paged_attend.DEFAULT_KL_BOUND,
+    max_abs_bound: float = v3_gqa_paged_attend.DEFAULT_MAX_ABS_BOUND,
+    max_seq_len_hint: int | None = None,
+):
+    """Dispatch paged GQA attention through ``v3_gqa_paged_attend`` with fences, counters, and optional oracle."""
+    if not v3_gqa_paged_attend.enabled() and not named_override:
+        _count_v3("declined.disabled")
+        launch_cuts.declined(V3_PAGED_CUT, "disabled by environment switch")
+        return None
+    if q.ndim != 4 or k_pages.ndim != 4 or v_pages.ndim != 4:
+        _count_v3("declined.rank")
+        launch_cuts.declined(V3_PAGED_CUT, "expected 4D query and paged KV tensors")
+        return None
+
+    _, heads, rows, dim = (int(x) for x in q.shape)
+    kv_heads = int(k_pages.shape[1])
+    seq_arr = seq_lens.astype(mx.int32).reshape(-1) if isinstance(seq_lens, mx.array) else mx.array(seq_lens, mx.int32).reshape(-1)
+    max_len = int(max_seq_len_hint) if max_seq_len_hint is not None else int(mx.max(seq_arr).item())
+    admitted, reason = v3_gqa_paged_attend.capability_fence(
+        heads, kv_heads, dim, rows, q.dtype, max_len,
+        model_family=model_family,
+        named_override=named_override,
+    )
+    if not admitted:
+        _count_v3(f"declined.{reason}")
+        launch_cuts.declined(V3_PAGED_CUT, reason or "capability_fence")
+        return None
+
+    kv_layout = parse_kv_layout(layout)
+    out = v3_gqa_paged_attend.paged_gqa_attention(
+        q, k_pages, v_pages, page_table, seq_arr,
+        scale=scale,
+        layout=kv_layout,
+        tree_mask=tree_mask,
+        split_kv=split_kv,
+        backend=backend,
+        model_family=model_family,
+        named_override=named_override,
+        max_seq_len_hint=max_len,
+    )
+    if verify_oracle:
+        ref = v3_gqa_paged_attend.reference_paged_gqa_attention(
+            q, k_pages, v_pages, page_table, seq_arr,
+            scale=scale,
+            layout=kv_layout,
+            tree_mask=tree_mask,
+        )
+        mx.eval(out, ref)
+        report = v3_gqa_paged_attend.verify_paged_gqa_parity(
+            out, ref, max_abs_bound=max_abs_bound, kl_bound=kl_bound
+        )
+        _count_v3("oracle.passed" if report["passed"] else "oracle.failed")
+        if not report["passed"]:
+            launch_cuts.declined(
+                V3_PAGED_CUT,
+                f"oracle mismatch max_abs={report['max_abs_err']:.4g} kl={report['kl']:.4g}",
+            )
+            return None
+    _count_v3(f"engaged.{kv_layout.wire_name}")
+    launch_cuts.engaged(V3_PAGED_CUT)
+    return out
+
+
+def read_dense_v3(
+    q,
+    keys,
+    values,
+    scale,
+    valid_len,
+    *,
+    layout: KvLayout | str = KvLayout.TOKEN_MAJOR,
+    tree_mask=None,
+    split_kv: int | None = None,
+    backend: str = "auto",
+    model_family: str | None = None,
+    named_override: bool = False,
+    verify_oracle: bool = False,
+):
+    """Zero-copy dense contiguous KV bridge into ``v3_gqa_paged_attend``."""
+    kv_layout = parse_kv_layout(layout)
+    k_pages, v_pages, page_table, seq_lens = v3_gqa_paged_attend.contiguous_as_paged(
+        keys, values, valid_len, layout=kv_layout
+    )
+    hint = int(keys.shape[2]) if isinstance(valid_len, mx.array) else int(valid_len)
+    return read_v3_paged(
+        q, k_pages, v_pages, page_table, seq_lens, scale,
+        layout=kv_layout,
+        tree_mask=tree_mask,
+        split_kv=split_kv,
+        backend=backend,
+        model_family=model_family,
+        named_override=named_override,
+        verify_oracle=verify_oracle,
+        max_seq_len_hint=hint,
+    )
+
+
+def verify_v3_dense_parity(
+    q,
+    keys,
+    values,
+    scale,
+    valid_len: int,
+    *,
+    layout: KvLayout | str = KvLayout.DIM_MAJOR_V,
+    page_size: int = 64,
+    tree_mask=None,
+    split_kv: int | None = None,
+    backend: str = "auto",
+    kl_bound: float = v3_gqa_paged_attend.DEFAULT_KL_BOUND,
+    max_abs_bound: float = v3_gqa_paged_attend.DEFAULT_MAX_ABS_BOUND,
+) -> dict:
+    """Bit/KL parity oracle comparing ``v3_gqa_paged_attend`` against FP32 MLX and stock SDPA."""
+    kv_layout = parse_kv_layout(layout)
+    k_pages, v_pages, page_table, seq_lens = v3_gqa_paged_attend.pack_kv_pages(
+        keys, values, page_size=page_size, layout=kv_layout, seq_lens=[int(valid_len)] * int(q.shape[0])
+    )
+    resolved = v3_gqa_paged_attend.resolve_backend(backend)
+    got = v3_gqa_paged_attend.paged_gqa_attention(
+        q, k_pages, v_pages, page_table, seq_lens,
+        scale=scale,
+        layout=kv_layout,
+        tree_mask=tree_mask,
+        split_kv=split_kv,
+        backend=resolved,
+        named_override=True,
+    )
+    ref_fp32 = v3_gqa_paged_attend.reference_paged_gqa_attention(
+        q, k_pages, v_pages, page_table, seq_lens,
+        scale=scale,
+        layout=kv_layout,
+        tree_mask=tree_mask,
+    )
+    mx.eval(got, ref_fp32)
+    report = v3_gqa_paged_attend.verify_paged_gqa_parity(
+        got, ref_fp32, max_abs_bound=max_abs_bound, kl_bound=kl_bound
+    )
+    if tree_mask is None:
+        stock = mx.fast.scaled_dot_product_attention(
+            q, keys[:, :, :valid_len], values[:, :, :valid_len], scale=scale, mask="causal"
+        )
+        mx.eval(stock)
+        stock_diff = mx.abs(got.astype(mx.float32) - stock.astype(mx.float32))
+        report["stock_max_abs_err"] = float(mx.max(stock_diff).item())
+        report["stock_kl"] = v3_gqa_paged_attend.attention_kl_divergence(got, stock)
+    report["backend"] = resolved
+    report["layout"] = kv_layout.wire_name
+    report["split_kv"] = (
+        int(split_kv)
+        if split_kv is not None
+        else v3_gqa_paged_attend.choose_split_kv(
+            valid_len, int(q.shape[0]), int(q.shape[1]), int(keys.shape[1]), int(q.shape[2]), backend=resolved
+        )
+    )
+    return report
 
 
 def _proof(shape, keys, values, valid, bound, *, price):
@@ -151,7 +377,73 @@ def _probe():
     return _proof((heads, 1, dim, rows, blocks), keys, values, length-2, length, price=False)
 
 
+def _probe_v3_paged():
+    length, heads, kv_heads, rows, dim = 197, 8, 2, 4, 128
+    q = (mx.random.normal((1, heads, rows, dim), key=mx.random.key(61)) * 0.5).astype(mx.bfloat16)
+    keys = (mx.random.normal((1, kv_heads, length, dim), key=mx.random.key(62)) * 0.5).astype(mx.bfloat16)
+    values = (mx.random.normal((1, kv_heads, length, dim), key=mx.random.key(63)) * 0.5).astype(mx.bfloat16)
+    for layout in (KvLayout.DIM_MAJOR_V, KvLayout.TOKEN_MAJOR):
+        rep = verify_v3_dense_parity(
+            q, keys, values, dim ** -0.5, length,
+            layout=layout, page_size=64, split_kv=2,
+        )
+        if not rep["passed"]:
+            return (
+                f"v3_gqa_paged_attend {layout.wire_name} parity failed: "
+                f"max_abs={rep['max_abs_err']:.4g} kl={rep['kl']:.4g}"
+            )
+    return None
+
+
 launch_cuts.register(CUT, "A", "verify long causal attention using the live KV length in two dispatches", _probe)
+launch_cuts.register(
+    V3_PAGED_CUT,
+    "C",
+    "clean-room pure-Metal paged causal/tree GQA attention (dim-major V and token-major, NAX + SIMD)",
+    _probe_v3_paged,
+    replay_markers=(
+        "mtplx_v3_gqa_paged_nax_",
+        "mtplx_v3_gqa_paged_simd_",
+        "mtplx_v3_gqa_paged_merge",
+    ),
+)
+
+
+def prepare_v3_paged(
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    rows: int,
+    dtype,
+    bound: int,
+    *,
+    layout: KvLayout | str = KvLayout.DIM_MAJOR_V,
+    backend: str = "auto",
+    split_kv: int | None = None,
+    model_family: str | None = None,
+):
+    """Build a qualified V3 paged attention trace plan or return None (counted) on fence decline."""
+    named = launch_cuts.named(V3_PAGED_CUT)
+    if not (v3_gqa_paged_attend.enabled() or named):
+        _count_v3("declined.disabled")
+        return None
+    admitted, reason = v3_gqa_paged_attend.capability_fence(
+        heads, kv_heads, dim, rows, dtype, bound,
+        model_family=model_family,
+        named_override=named,
+    )
+    if not admitted:
+        _count_v3(f"declined.{reason}")
+        launch_cuts.declined(V3_PAGED_CUT, reason or "capability_fence")
+        return None
+    kv_layout = parse_kv_layout(layout)
+    resolved = v3_gqa_paged_attend.resolve_backend(backend)
+    ns = (
+        int(split_kv)
+        if split_kv is not None
+        else v3_gqa_paged_attend.choose_split_kv(bound, 1, heads, kv_heads, rows, backend=resolved)
+    )
+    return (int(heads), int(kv_heads), int(dim), int(rows), ns, str(dtype), "v3_paged", kv_layout, resolved)
 
 
 def prepare(bank, entries, rows):
