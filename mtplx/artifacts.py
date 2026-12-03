@@ -254,6 +254,8 @@ def _expected_vision_tower_keys(
             "qwen3_5_moe",
             "qwen3_6",
             "qwen3_8",
+            "qwen4",
+            "qwen4_moe",
             "qwen4_exp",
             "prism_hadamard_qwen35",
             "qwen3_vl",
@@ -606,6 +608,10 @@ _EXPECTED_QWEN4_EXP_MTP_BASE_KEYS: tuple[str, ...] = (
 
 
 def _is_qwen4_exp_mtp_layout(config: dict[str, Any], normalized_keys: set[str]) -> bool:
+    from .backends import qwen4_defaults as q4d
+
+    if q4d.is_qwen4_config(config):
+        return True
     tcfg = text_config(config)
     markers = (
         str(config.get("model_type") or ""),
@@ -613,7 +619,7 @@ def _is_qwen4_exp_mtp_layout(config: dict[str, Any], normalized_keys: set[str]) 
         " ".join(str(item) for item in (config.get("architectures") or [])),
         " ".join(str(item) for item in (tcfg.get("architectures") or [])),
     )
-    if any("qwen4_exp" in marker.lower() or "qwen4exp" in marker.lower() for marker in markers):
+    if any("qwen4" in marker.lower() for marker in markers):
         return True
     return any(
         key.startswith("mtp.hyper_connection_mixer.")

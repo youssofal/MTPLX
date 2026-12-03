@@ -37,7 +37,13 @@ def _plain(name: str) -> dict:
 
 
 def _hyper(name: str) -> dict:
-    text = dict(geometry._HYPER_TRUNK_DEFAULTS, model_type=f"{name}_text", ple_layer_ids=[2], ple_embed_dim=64)
+    text = dict(
+        geometry._HYPER_TRUNK_DEFAULTS,
+        model_type=f"{name}_text",
+        partial_rotary_factor=0.25,
+        ple_layer_ids=[2],
+        ple_embed_dim=64,
+    )
     return {"model_type": name, "text_config": text}
 
 
@@ -59,7 +65,11 @@ def _day(out, *kinds: str) -> day_zero.Day:
 
 
 def test_a_family_is_recognised_by_its_name_and_by_its_contents():
-    for name, named in (("qwen4_exp", True), ("qwen4", False)):
+    for name, named in (
+        ("qwen4_exp", True),
+        ("qwen4_moe", True),
+        ("qwen4_future_unnamed", False),
+    ):
         found = signature.read(_hyper(name))
         assert (found.family, found.named) == (signature.QWEN4, named)
         assert signature.HYPER_CONNECTIONS in found.blocks and not found.unread
@@ -73,7 +83,7 @@ def test_only_a_plain_trunk_is_written_under_the_familys_name():
     assert renamed["model_type"] == signature.QWEN3_5
     assert "a_new_name" in renamed[signature.UPSTREAM_NAMES_KEY]
     assert signature.renamed_plain_trunk(_plain("qwen3_5")) is None
-    assert signature.under_own_name(_hyper("qwen4"))["model_type"] == "qwen4"
+    assert signature.under_own_name(_hyper("qwen4_future_unnamed"))["model_type"] == "qwen4_future_unnamed"
 
 
 def test_geometry_reads_the_sizes_a_config_states():
@@ -89,7 +99,8 @@ def test_geometry_reads_the_sizes_a_config_states():
 
 def test_the_census_stops_on_a_new_name_this_build_cannot_load():
     assert not _read(_hyper("qwen4_exp")).stops
-    stops = _read(_hyper("qwen4")).stops
+    assert not _read(_hyper("qwen4_moe")).stops
+    stops = _read(_hyper("qwen4_future_unnamed")).stops
     assert len(stops) == 1 and "hyper-connection trunk" in stops[0] and "would not load" in stops[0]
     # A plain trunk under a new name is built under the family's own name, which this build loads.
     assert not _read(_plain("a_new_name")).stops

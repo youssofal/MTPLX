@@ -543,64 +543,255 @@ def kernel_name(base: str, group_size: int = 32) -> str:
     return base if int(group_size) == 32 else f"{base}_g{int(group_size)}"
 
 
-def parallel_source(group_size: int = 32) -> str:
-    """The one-dispatch routed reduction plus shared-add tail."""
+def routed_down_supported(
+    hidden: int,
+    k: int,
+    top_k: int,
+    *,
+    rows: int = ROWS,
+    hc_count: int = 4,
+    group_size: int = 32,
+    bits: int = 4,
+) -> bool:
+    """Hardware capability gate for the q4 routed-down reduction kernels."""
 
-    return header(group_size) + _PARALLEL_SHARED_SOURCE
+    h = int(hidden)
+    ki = int(k)
+    tk = int(top_k)
+    r = int(rows)
+    hc = int(hc_count)
+    gs = int(group_size)
+    if int(bits) != 4 or gs not in GROUP_SIZES:
+        return False
+    if r <= 0 or h <= 0 or ki <= 0 or tk <= 0 or hc < 1:
+        return False
+    return h % OUTPUTS_PER_THREADGROUP == 0 and ki % gs == 0
 
 
-def parallel_residual_source(group_size: int = 32) -> str:
-    """The one-dispatch routed reduction plus residual tail."""
+def _parallel_simdgroups(top_k: int) -> int:
+    tk = int(top_k)
+    for sg in (5, 4, 2, 1):
+        if tk % sg == 0:
+            return sg
+    return 1
 
-    return header(group_size) + _PARALLEL_RESIDUAL_SOURCE
 
-
-def parallel_launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """640 threadgroups of four outputs per row, five simdgroups each."""
-
+def _header_for(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+    group_size: int = 32,
+) -> str:
+    base = header(group_size)
+    if (rows, top_k, k, hidden) == (ROWS, TOP_K, K, HIDDEN):
+        return base
+    slot_order = (
+        "{0, 8, 1, 9, 2, 3, 4, 5, 6, 7}"
+        if int(top_k) == 10
+        else "{" + ", ".join(str(i) for i in range(int(top_k))) + "}"
+    )
     return (
-        (HIDDEN // 4 * PARALLEL_THREADS, ROWS, 1),
-        (PARALLEL_THREADS, 1, 1),
+        base.replace(f"ROWS = {ROWS};", f"ROWS = {int(rows)};", 1)
+        .replace(f"TOP_K = {TOP_K};", f"TOP_K = {int(top_k)};", 1)
+        .replace(f"K = {K};", f"K = {int(k)};", 1)
+        .replace(f"HIDDEN = {HIDDEN};", f"HIDDEN = {int(hidden)};", 1)
+        .replace(
+            "{0, 8, 1, 9, 2, 3, 4, 5, 6, 7}",
+            slot_order,
+            1,
+        )
     )
 
 
-def source(group_size: int = 32) -> str:
-    """Return the exact fixed-shape q4 QMV plus routed-reduction source."""
+def _specialize_parallel_body(
+    body: str,
+    *,
+    top_k: int = TOP_K,
+    hc_count: int = 4,
+) -> str:
+    if int(top_k) == TOP_K and int(hc_count) == 4:
+        return body
+    psg = _parallel_simdgroups(top_k)
+    out = body.replace("TOP_K / 5", f"TOP_K / {psg}").replace(
+        "pass * 5", f"pass * {psg}"
+    )
+    if int(top_k) != 10:
+        old_fold = """    bfloat pending = bfloat(0.0f);
+    bfloat routed_value = bfloat(0.0f);
+    for (uint order_index = 0; order_index < TOP_K; ++order_index) {
+        const uint slot = SLOT_ORDER[order_index];
+        bfloat down_value = bfloat(dots[slot][out]);
+        bfloat product = bfloat(
+            float(down_value) * float(route_scores[row * TOP_K + slot]));
+        if (order_index == 0 || order_index == 2) {
+            pending = product;
+        } else if (order_index == 1) {
+            routed_value = bfloat(float(pending) + float(product));
+        } else if (order_index == 3) {
+            bfloat second = bfloat(float(pending) + float(product));
+            routed_value = bfloat(float(second) + float(routed_value));
+        } else {
+            routed_value = bfloat(float(product) + float(routed_value));
+        }
+    }"""
+        new_fold = """    bfloat routed_value = bfloat(0.0f);
+    for (uint order_index = 0; order_index < TOP_K; ++order_index) {
+        const uint slot = SLOT_ORDER[order_index];
+        bfloat down_value = bfloat(dots[slot][out]);
+        bfloat product = bfloat(
+            float(down_value) * float(route_scores[row * TOP_K + slot]));
+        routed_value = (order_index == 0)
+            ? product
+            : bfloat(float(product) + float(routed_value));
+    }"""
+        out = out.replace(old_fold, new_fold, 1)
+    if int(hc_count) != 4:
+        out = (
+            out.replace("stream < 4;", f"stream < {int(hc_count)};")
+            .replace("row * 4 * HIDDEN", f"row * {int(hc_count)} * HIDDEN")
+            .replace("inject[row * 4 + stream]", f"inject[row * {int(hc_count)} + stream]")
+        )
+    return out
 
-    return header(group_size) + _ROUTED_SOURCE
+
+def parallel_source(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+) -> str:
+    """The one-dispatch routed reduction plus shared-branch addition tail."""
+
+    return _header_for(
+        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size
+    ) + _specialize_parallel_body(_PARALLEL_SHARED_SOURCE, top_k=top_k)
 
 
-def tail_source() -> str:
+def parallel_residual_source(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+) -> str:
+    """The one-dispatch routed reduction plus residual tail."""
+
+    return _header_for(
+        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size
+    ) + _specialize_parallel_body(
+        _PARALLEL_RESIDUAL_SOURCE, top_k=top_k, hc_count=hc_count
+    )
+
+
+def parallel_launch_geometry(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Threadgroups of four outputs per row across parallel simdgroups."""
+
+    pthreads = 32 * _parallel_simdgroups(top_k)
+    return (
+        (int(hidden) // 4 * pthreads, int(rows), 1),
+        (pthreads, 1, 1),
+    )
+
+
+def source(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+) -> str:
+    """Return the exact q4 QMV plus routed-reduction source."""
+
+    return _header_for(
+        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size
+    ) + _ROUTED_SOURCE
+
+
+def tail_source(*, rows: int = ROWS, hidden: int = HIDDEN) -> str:
     """Return the separate exact shared-branch addition tail."""
 
-    return _TAIL_SOURCE
+    if (rows, hidden) == (ROWS, HIDDEN):
+        return _TAIL_SOURCE
+    return (
+        _TAIL_SOURCE.replace(f"ROWS = {ROWS};", f"ROWS = {int(rows)};", 1)
+        .replace(f"HIDDEN = {HIDDEN};", f"HIDDEN = {int(hidden)};", 1)
+    )
 
 
-def residual_tail_source() -> str:
+def residual_tail_source(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+) -> str:
     """Return the exact shared-add plus hyper-residual tail source."""
 
-    return _RESIDUAL_TAIL_SOURCE
-
-
-def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    if (rows, hidden, hc_count) == (ROWS, HIDDEN, 4):
+        return _RESIDUAL_TAIL_SOURCE
     return (
-        (HIDDEN // OUTPUTS_PER_THREADGROUP * THREADS, ROWS, 1),
+        _RESIDUAL_TAIL_SOURCE.replace(f"ROWS = {ROWS};", f"ROWS = {int(rows)};", 1)
+        .replace(f"HIDDEN = {HIDDEN};", f"HIDDEN = {int(hidden)};", 1)
+        .replace("HYPER_STREAMS = 4;", f"HYPER_STREAMS = {int(hc_count)};", 1)
+    )
+
+
+def launch_geometry(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    return (
+        (int(hidden) // OUTPUTS_PER_THREADGROUP * THREADS, int(rows), 1),
         (THREADS, 1, 1),
     )
 
 
-def bind(group_size: int = 32) -> Callable[..., mx.array]:
+def bind(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+) -> Callable[..., mx.array]:
     """Bind the routed reduction and shared-add tail in one parallel dispatch.
 
-    One dispatch (_PARALLEL_SHARED_SOURCE): five simdgroups own two slots each
-    and emit the exact same bits as ``bind_two_dispatch()`` without the
+    One dispatch (_PARALLEL_SHARED_SOURCE): parallel simdgroups own slots and
+    emit the exact same bits as ``bind_two_dispatch()`` without the
     intermediate ``routed_down`` buffer or second launch.
     """
 
-    group_size = int(group_size)
-    hdr = header(group_size)
-    kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_shared_tail", group_size)
-    grid, threadgroup = parallel_launch_geometry()
+    group_size_i = int(group_size)
+    rows_i, topk_i, k_i, hidden_i = int(rows), int(top_k), int(k), int(hidden)
+    if not routed_down_supported(
+        hidden_i, k_i, topk_i, rows=rows_i, group_size=group_size_i
+    ):
+        raise ValueError(
+            f"unsupported routed_down geometry: rows={rows_i}, top_k={topk_i}, "
+            f"k={k_i}, hidden={hidden_i}, group_size={group_size_i}"
+        )
+    grid, threadgroup = parallel_launch_geometry(
+        rows=rows_i, hidden=hidden_i, top_k=topk_i
+    )
+    is_default = (rows_i, topk_i, k_i, hidden_i) == (ROWS, TOP_K, K, HIDDEN)
+    tag = "" if is_default else f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}"
+    kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_shared_tail", group_size_i) + tag
+    hdr = _header_for(
+        rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i, group_size=group_size_i
+    )
+    src = _specialize_parallel_body(_PARALLEL_SHARED_SOURCE, top_k=topk_i)
 
     def routed_down_reduce(
         routed_h,
@@ -628,7 +819,7 @@ def bind(group_size: int = 32) -> Callable[..., mx.array]:
             ],
             output_names=["output"],
             header=hdr,
-            source=_PARALLEL_SHARED_SOURCE,
+            source=src,
         )
         (output,) = kernel(
             inputs=[
@@ -643,7 +834,7 @@ def bind(group_size: int = 32) -> Callable[..., mx.array]:
             ],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, HIDDEN)],
+            output_shapes=[(rows_i, hidden_i)],
             output_dtypes=[dtype],
         )
         return output
@@ -722,18 +913,50 @@ def bind_two_dispatch(group_size: int = 32) -> Callable[..., mx.array]:
     return routed_down_reduce
 
 
-def bind_residual_tail(group_size: int = 32) -> Callable[..., mx.array]:
+def bind_residual_tail(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    k: int = K,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+) -> Callable[..., mx.array]:
     """Bind the routed reduction and the combined shared and residual tail.
 
     One dispatch (_PARALLEL_RESIDUAL_SOURCE): the two-kernel spelling below it
-    in the file computes the same bits with a second launch and ten serial
-    slot passes per simdgroup.
+    in the file computes the same bits with a second launch and serial slot
+    passes per simdgroup.
     """
 
-    group_size = int(group_size)
-    hdr = header(group_size)
-    kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_residual_tail", group_size)
-    grid, threadgroup = parallel_launch_geometry()
+    group_size_i = int(group_size)
+    rows_i, topk_i, k_i, hidden_i, hc_i = (
+        int(rows),
+        int(top_k),
+        int(k),
+        int(hidden),
+        int(hc_count),
+    )
+    if not routed_down_supported(
+        hidden_i, k_i, topk_i, rows=rows_i, hc_count=hc_i, group_size=group_size_i
+    ):
+        raise ValueError(
+            f"unsupported routed_down_residual_tail geometry: rows={rows_i}, "
+            f"top_k={topk_i}, k={k_i}, hidden={hidden_i}, hc_count={hc_i}, "
+            f"group_size={group_size_i}"
+        )
+    grid, threadgroup = parallel_launch_geometry(
+        rows=rows_i, hidden=hidden_i, top_k=topk_i
+    )
+    is_default = (rows_i, topk_i, k_i, hidden_i, hc_i) == (ROWS, TOP_K, K, HIDDEN, 4)
+    tag = "" if is_default else f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}_hc{hc_i}"
+    kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_residual_tail", group_size_i) + tag
+    hdr = _header_for(
+        rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i, group_size=group_size_i
+    )
+    src = _specialize_parallel_body(
+        _PARALLEL_RESIDUAL_SOURCE, top_k=topk_i, hc_count=hc_i
+    )
 
     def routed_down_residual_tail(
         routed_h,
@@ -765,7 +988,7 @@ def bind_residual_tail(group_size: int = 32) -> Callable[..., mx.array]:
             ],
             output_names=["output"],
             header=hdr,
-            source=_PARALLEL_RESIDUAL_SOURCE,
+            source=src,
         )
         (output,) = kernel(
             inputs=[
@@ -782,7 +1005,7 @@ def bind_residual_tail(group_size: int = 32) -> Callable[..., mx.array]:
             ],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, 4 * HIDDEN)],
+            output_shapes=[(rows_i, hc_i * hidden_i)],
             output_dtypes=[dtype],
         )
         return output.reshape(*hyper.shape)
@@ -878,6 +1101,7 @@ __all__ = [
     "parallel_residual_source",
     "parallel_source",
     "residual_tail_source",
+    "routed_down_supported",
     "source",
     "tail_source",
 ]

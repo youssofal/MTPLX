@@ -76,49 +76,51 @@ _HEADS = _CONV_DIM // _HEAD  # 16 q + 16 k + 48 v
 _QK_HEADS = 2 * _KEY_DIM // _HEAD
 
 _SOURCE = """
-    // One simdgroup per (row, head); lane i owns channels 4i..4i+3 of the head.
+    // One simdgroup per (row, head); lane i owns ELEMS_PER_LANE channels of the head.
+    constexpr uint ELEMS_PER_LANE = uint(HEAD_DIM) / 32u;
     const uint head = threadgroup_position_in_grid.x;
     const uint row = threadgroup_position_in_grid.y;
     const uint lane = thread_position_in_threadgroup.x;
-    const uint c0 = head * 128 + lane * 4;
+    const uint c0 = head * uint(HEAD_DIM) + lane * ELEMS_PER_LANE;
     const size_t qkv_row_stride = size_t(qkv_strides[0]);
     const size_t qkv_col_stride = size_t(qkv_strides[1]);
+    const int state_rows = KERNEL_SIZE - 1;
 
-    float vals[4];
-    for (int j = 0; j < 4; ++j) {
+    float vals[ELEMS_PER_LANE];
+    for (uint j = 0u; j < ELEMS_PER_LANE; ++j) {
         const uint c = c0 + j;
         float acc = 0.0f;
-        for (int t = 0; t < 4; ++t) {
-            // conv_input row (row + t) of [conv_state (3 rows), qkv (S rows)]
-            const int src = int(row) + t - 3;
+        for (int t = 0; t < KERNEL_SIZE; ++t) {
+            // conv_input row (row + t) of [conv_state (K-1 rows), qkv (S rows)]
+            const int src = int(row) + t - state_rows;
             const float x = (src < 0)
-                ? float(conv_state[size_t(src + 3) * 10240 + c])
+                ? float(conv_state[size_t(src + state_rows) * size_t(CONV_DIM) + c])
                 : float(qkv[size_t(src) * qkv_row_stride + size_t(c) * qkv_col_stride]);
-            acc += x * float(conv_w[c * 4 + t]);
+            acc += x * float(conv_w[size_t(c) * size_t(KERNEL_SIZE) + t]);
         }
         const T conv = T(acc);
         vals[j] = float(silu_table[as_type<ushort>(conv)]);
     }
 
-    if (head >= QK_HEADS) {
-        device T* dst = v_out + size_t(row) * 6144 + (c0 - 4096);
-        for (int j = 0; j < 4; ++j) dst[j] = T(vals[j]);
+    if (head >= uint(QK_HEADS)) {
+        device T* dst = v_out + size_t(row) * size_t(VAL_DIM) + (c0 - uint(2 * KEY_DIM));
+        for (uint j = 0u; j < ELEMS_PER_LANE; ++j) dst[j] = T(vals[j]);
         return;
     }
     float part = 0.0f;
-    for (int j = 0; j < 4; ++j) {
+    for (uint j = 0u; j < ELEMS_PER_LANE; ++j) {
         const float sq = vals[j] * vals[j];
         part = sq + part;
     }
     const float total = simd_sum(part);
     const float inv = metal::precise::rsqrt(total + 1e-6f);
-    if (head < QK_HEADS / 2) {
+    if (head < uint(QK_HEADS) / 2u) {
         const T scale = T(inv_scale);
-        device T* dst = q_out + size_t(row) * 2048 + c0;
-        for (int j = 0; j < 4; ++j) dst[j] = scale * T(vals[j] * inv);
+        device T* dst = q_out + size_t(row) * size_t(KEY_DIM) + c0;
+        for (uint j = 0u; j < ELEMS_PER_LANE; ++j) dst[j] = scale * T(vals[j] * inv);
     } else {
-        device T* dst = k_out + size_t(row) * 2048 + (c0 - 2048);
-        for (int j = 0; j < 4; ++j) dst[j] = T(vals[j] * inv);
+        device T* dst = k_out + size_t(row) * size_t(KEY_DIM) + (c0 - uint(KEY_DIM));
+        for (uint j = 0u; j < ELEMS_PER_LANE; ++j) dst[j] = T(vals[j] * inv);
     }
 """
 
@@ -164,16 +166,52 @@ def silu_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
     return table
 
 
-def prework_eligible(qkv, conv_state, conv_w) -> bool:
-    """Metadata-only checks for the family geometry; anything else stays eager."""
+def prework_geometry_supported(
+    conv_dim: int,
+    key_dim: int,
+    head_dim: int,
+    kernel_size: int = _KERNEL,
+) -> bool:
+    """Hardware capability gate for fused GDN prefill prework."""
 
-    if qkv.ndim != 3 or qkv.shape[0] != 1 or qkv.shape[-1] != _CONV_DIM:
+    c = int(conv_dim)
+    kd = int(key_dim)
+    hd = int(head_dim)
+    ks = int(kernel_size)
+    val_dim = c - 2 * kd
+    if c <= 0 or kd <= 0 or val_dim <= 0 or ks < 2:
+        return False
+    # One simdgroup per head (32 lanes), register tile vals[HD/32] <= 16 floats.
+    if hd <= 0 or hd % 32 != 0 or hd > 512:
+        return False
+    return kd % hd == 0 and val_dim % hd == 0
+
+
+def prework_eligible(
+    qkv,
+    conv_state,
+    conv_w,
+    *,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+) -> bool:
+    """Metadata-only capability checks; unsupported geometries stay eager."""
+
+    if qkv.ndim != 3 or int(qkv.shape[0]) != 1:
+        return False
+    conv_dim = int(qkv.shape[-1])
+    if conv_state.ndim != 3 or int(conv_state.shape[0]) != 1:
+        return False
+    kernel_size = int(conv_state.shape[1]) + 1
+    kd = int(key_dim) if key_dim is not None else _KEY_DIM
+    hd = int(head_dim) if head_dim is not None else _HEAD
+    if not prework_geometry_supported(conv_dim, kd, hd, kernel_size):
         return False
     if qkv.dtype not in _DTYPES or conv_state.dtype != qkv.dtype:
         return False
-    if tuple(int(d) for d in conv_state.shape) != (1, _KERNEL - 1, _CONV_DIM):
+    if tuple(int(d) for d in conv_state.shape) != (1, kernel_size - 1, conv_dim):
         return False
-    if conv_w.dtype != qkv.dtype or conv_w.size != _CONV_DIM * _KERNEL:
+    if conv_w.dtype != qkv.dtype or int(conv_w.size) != conv_dim * kernel_size:
         return False
     if not mx.metal.is_available():
         return False
@@ -183,17 +221,31 @@ def prework_eligible(qkv, conv_state, conv_w) -> bool:
         return False
 
 
-def gdn_prefill_prework(qkv, conv_state, conv_w, inv_scale: float):
-    """``(q, k, v)`` as ``[1, S, heads, 128]`` in ``qkv.dtype`` (bf16/fp16),
-    bit-identical to the eager chain.
-
-    ``qkv`` is the ``[1, S, 10240]`` q|k|v slice of the in_proj output (a view
-    with any row stride), ``conv_state`` the ``[1, 3, 10240]`` tail before
-    this forward, ``conv_w`` the depthwise weight.  The conv-state update is
-    the caller's (the last three rows of ``[conv_state, qkv]``).
-    """
+def gdn_prefill_prework(
+    qkv,
+    conv_state,
+    conv_w,
+    inv_scale: float,
+    *,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+):
+    """``(q, k, v)`` as ``[1, S, heads, head_dim]`` in ``qkv.dtype`` (bf16/fp16),
+    bit-identical to the eager chain."""
 
     S = int(qkv.shape[1])
+    conv_dim = int(qkv.shape[-1])
+    kernel_size = int(conv_state.shape[1]) + 1
+    kd = int(key_dim) if key_dim is not None else _KEY_DIM
+    hd = int(head_dim) if head_dim is not None else _HEAD
+    val_dim = conv_dim - 2 * kd
+    if not prework_geometry_supported(conv_dim, kd, hd, kernel_size):
+        raise ValueError(
+            f"unsupported gdn_prefill_prework geometry: conv_dim={conv_dim}, "
+            f"key_dim={kd}, head_dim={hd}, kernel_size={kernel_size}"
+        )
+    heads = conv_dim // hd
+    qk_heads = (2 * kd) // hd
     dtype = qkv.dtype
     q, k, v = _kernel()(
         inputs=[
@@ -203,14 +255,22 @@ def gdn_prefill_prework(qkv, conv_state, conv_w, inv_scale: float):
             silu_table(dtype),
             float(inv_scale),
         ],
-        template=[("T", dtype), ("QK_HEADS", _QK_HEADS)],
-        grid=(_HEADS * 32, S, 1),
+        template=[
+            ("T", dtype),
+            ("CONV_DIM", conv_dim),
+            ("KEY_DIM", kd),
+            ("VAL_DIM", val_dim),
+            ("HEAD_DIM", hd),
+            ("KERNEL_SIZE", kernel_size),
+            ("QK_HEADS", qk_heads),
+        ],
+        grid=(heads * 32, S, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(S, _KEY_DIM), (S, _KEY_DIM), (S, _CONV_DIM - 2 * _KEY_DIM)],
+        output_shapes=[(S, kd), (S, kd), (S, val_dim)],
         output_dtypes=[dtype, dtype, dtype],
     )
     return (
-        q.reshape(1, S, _KEY_DIM // _HEAD, _HEAD),
-        k.reshape(1, S, _KEY_DIM // _HEAD, _HEAD),
-        v.reshape(1, S, (_CONV_DIM - 2 * _KEY_DIM) // _HEAD, _HEAD),
+        q.reshape(1, S, kd // hd, hd),
+        k.reshape(1, S, kd // hd, hd),
+        v.reshape(1, S, val_dim // hd, hd),
     )

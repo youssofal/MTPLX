@@ -38,13 +38,10 @@ TG_SIMDGROUPS = 16
 TG_THREADS = TG_SIMDGROUPS * 32
 
 _SRC = """
-    constexpr int NH = 48;                    // value heads
-    constexpr int HD = 128;                   // head dim
-    constexpr int K = NH * HD;                // 6144
+    constexpr int K = NH * HD;
     constexpr int GS = GS_C;                  // quant group size
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // u32 words per group
-    constexpr int DMODEL = 2560;
     constexpr int NSG = 16;                   // simdgroups per threadgroup
     constexpr int TG = NSG * 32;              // 512 threads
 
@@ -55,7 +52,7 @@ _SRC = """
     threadgroup float tg_rms[NH];
     threadgroup T tg_v[K];
 
-    // Phase 1a: per-head sum of squares (48 heads / 16 simdgroups = 3 heads/SG).
+    // Phase 1a: per-head sum of squares.
     for (uint h = sg; h < (uint)NH; h += NSG) {
         float part = 0.0f;
         for (uint d = lane; d < (uint)HD; d += 32) {
@@ -69,12 +66,15 @@ _SRC = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 1b: gated-normed values, cast through T.
+    // Phase 1b: gated-normed values, cast through T (supports sigmoid or silu).
     for (uint i = tid; i < (uint)K; i += TG) {
         const uint h = i / HD;
         const uint d = i % HD;
         const float normed = (float)x[i] * tg_rms[h] * (float)wn[d];
-        const float g = 1.0f / (1.0f + metal::exp(-(float)z[i]));
+        const float zf = (float)z[i];
+        const float g = GATE_SILU
+            ? (zf / (1.0f + metal::exp(-zf)))
+            : (1.0f / (1.0f + metal::exp(-zf)));
         tg_v[i] = (T)(g * normed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -114,6 +114,35 @@ _SRC = """
 """
 
 
+def gdn_out_supported(
+    num_v_heads: int,
+    head_dim: int,
+    dmodel: int,
+    *,
+    group_size: int,
+    bits: int = 4,
+    elem_bytes: int = 2,
+    output_gate_type: str = "sigmoid",
+) -> bool:
+    """Hardware capability gate for fused GDN norm+gate+out_proj."""
+
+    nh = int(num_v_heads)
+    hd = int(head_dim)
+    dm = int(dmodel)
+    gs = int(group_size)
+    if output_gate_type not in ("sigmoid", "silu"):
+        return False
+    if int(bits) != 4 or nh <= 0 or hd <= 0 or dm <= 0:
+        return False
+    if gs <= 0 or gs % 8 != 0:
+        return False
+    k = nh * hd
+    if k % gs != 0:
+        return False
+    tg_bytes = nh * 4 + k * int(elem_bytes)
+    return tg_bytes <= 32768
+
+
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
@@ -125,20 +154,55 @@ def _kernel():
     )
 
 
-def fused_gdn_out(x_row, z_row, norm_w, qw, qs, qb, *, group_size=64):
-    """x_row, z_row: [6144] (48 heads x 128) in bf16/fp16; norm_w [128];
-    out_proj 4-bit affine pack qw [2560, 768] u32, qs/qb [2560, 6144/gs].
-    Returns y [2560] in x dtype."""
-    if 6144 % group_size:
-        raise ValueError(f"group size {group_size} must divide 6144")
+def fused_gdn_out(
+    x_row,
+    z_row,
+    norm_w,
+    qw,
+    qs,
+    qb,
+    *,
+    group_size=64,
+    output_gate_type: str = "sigmoid",
+):
+    """x_row, z_row: [NH*HD] in bf16/fp16/fp32; norm_w [HD];
+    out_proj 4-bit affine pack qw [DMODEL, K/8] u32, qs/qb [DMODEL, K/gs].
+    Returns y [DMODEL] in x dtype."""
+    k_dim = int(x_row.shape[-1])
+    head_dim = int(norm_w.shape[-1])
+    if head_dim <= 0 or k_dim % head_dim != 0:
+        raise ValueError(f"x width {k_dim} is not divisible by head_dim {head_dim}")
+    num_v_heads = k_dim // head_dim
+    dmodel = int(qw.shape[0])
+    elem_bytes = 2 if x_row.dtype in (mx.bfloat16, mx.float16) else 4
+    if not gdn_out_supported(
+        num_v_heads,
+        head_dim,
+        dmodel,
+        group_size=int(group_size),
+        bits=4,
+        elem_bytes=elem_bytes,
+        output_gate_type=output_gate_type,
+    ):
+        raise ValueError(
+            f"unsupported gdn_out_fused geometry: nh={num_v_heads}, hd={head_dim}, "
+            f"dmodel={dmodel}, group_size={group_size}, gate={output_gate_type!r}"
+        )
     k = _kernel()
-    tgs = (2560 + TG_SIMDGROUPS - 1) // TG_SIMDGROUPS
+    tgs = (dmodel + TG_SIMDGROUPS - 1) // TG_SIMDGROUPS
     (y,) = k(
         inputs=[x_row, z_row, norm_w, qw, qs, qb],
-        template=[("T", x_row.dtype), ("GS_C", int(group_size))],
+        template=[
+            ("T", x_row.dtype),
+            ("GS_C", int(group_size)),
+            ("NH", num_v_heads),
+            ("HD", head_dim),
+            ("DMODEL", dmodel),
+            ("GATE_SILU", 1 if output_gate_type == "silu" else 0),
+        ],
         grid=(tgs * TG_THREADS, 1, 1),
         threadgroup=(TG_THREADS, 1, 1),
-        output_shapes=[(2560,)],
+        output_shapes=[(dmodel,)],
         output_dtypes=[x_row.dtype],
     )
     return y

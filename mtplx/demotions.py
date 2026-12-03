@@ -173,6 +173,10 @@ KINDS: dict[str, str] = {
         "origin during an image request and kept the stock positions (a "
         "compiled route the admission never handed the image delta)."
     ),
+    "qwen4_kernel_capability_fallback": (
+        "A Qwen4 fused kernel declined a shape/alignment outside its hardware "
+        "capability bounds and stepped aside to the exact generic MLX path."
+    ),
 }
 
 _COUNTS: dict[str, int] = dict.fromkeys(KINDS, 0)

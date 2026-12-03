@@ -54,6 +54,20 @@ def sigmoid_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
     return table
 
 
+@lru_cache(maxsize=2)
+def silu_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
+    """``silu(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
+
+    if dtype not in _GATE_DTYPES:
+        raise ValueError(f"silu_table supports bf16 and fp16, got {dtype}")
+    import mlx.nn as nn
+
+    bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
+    table = nn.silu(bits.view(dtype).astype(mx.float32))
+    mx.eval(table)
+    return table
+
+
 @lru_cache(maxsize=4)
 def _kernel():
     return mx.fast.metal_kernel(
@@ -96,6 +110,21 @@ def sigmoid_gate(x: mx.array, gate: mx.array) -> mx.array:
     out_dtype = gate.dtype
     (out,) = _kernel()(
         inputs=[x, gate, sigmoid_table(out_dtype)],
+        template=[("T", x.dtype), ("OutT", out_dtype)],
+        grid=(x.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[out_dtype],
+    )
+    return out
+
+
+def silu_gate(x: mx.array, gate: mx.array) -> mx.array:
+    """``(silu(gate.astype(f32)) * x.astype(f32)).astype(gate.dtype)`` in one pass."""
+
+    out_dtype = gate.dtype
+    (out,) = _kernel()(
+        inputs=[x, gate, silu_table(out_dtype)],
         template=[("T", x.dtype), ("OutT", out_dtype)],
         grid=(x.size, 1, 1),
         threadgroup=(256, 1, 1),

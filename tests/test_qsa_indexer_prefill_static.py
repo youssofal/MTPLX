@@ -211,9 +211,16 @@ def test_score_oracle_is_one_vectorized_mlx_matmul_without_head_dispatch_loop():
     [
         ((1, 96, 4, 128), (1, 65_536, 128), True),
         ((1, 17, 4, 128), (1, 33, 128), True),
+        # Generalized Qwen4 Dense (H=16, D=256), Qwen4 MoE (H=4, D=256), and D=64/512
+        ((1, 96, 16, 256), (1, 65_536, 256), True),
+        ((1, 96, 4, 256), (1, 65_536, 256), True),
+        ((1, 96, 4, 64), (1, 65_536, 64), True),
+        ((1, 96, 8, 512), (1, 65_536, 512), True),
+        # Hardware-capability rejections (batch != 1, H % 4 != 0, D % 16 != 0, TG > 32 KiB, zero rows/blocks)
         ((2, 96, 4, 128), (1, 65_536, 128), False),
         ((1, 96, 3, 128), (1, 65_536, 128), False),
-        ((1, 96, 4, 64), (1, 65_536, 64), False),
+        ((1, 96, 4, 24), (1, 65_536, 24), False),
+        ((1, 96, 4, 528), (1, 65_536, 528), False),
         ((1, 0, 4, 128), (1, 65_536, 128), False),
         ((1, 96, 4, 128), (1, 0, 128), False),
     ],

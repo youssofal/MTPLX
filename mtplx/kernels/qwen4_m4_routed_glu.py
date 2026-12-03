@@ -215,33 +215,118 @@ def kernel_name(group_size: int = 32) -> str:
     return base if int(group_size) == 32 else f"{base}_g{int(group_size)}"
 
 
-def source(group_size: int = 32) -> str:
+def routed_glu_supported(
+    hidden: int,
+    intermediate: int,
+    top_k: int,
+    *,
+    rows: int = ROWS,
+    group_size: int = 32,
+    bits: int = 4,
+) -> bool:
+    """Hardware capability gate for the paired q4 routed gate/up producer."""
+
+    h = int(hidden)
+    ni = int(intermediate)
+    tk = int(top_k)
+    r = int(rows)
+    if int(bits) != 4 or int(group_size) not in GROUP_SIZES:
+        return False
+    if r <= 0 or tk <= 0 or h <= 0 or ni <= 0:
+        return False
+    # BLOCK_SIZE = 16 * 32 = 512; OUTPUTS_PER_THREADGROUP = 8.
+    return h % 512 == 0 and ni % OUTPUTS_PER_THREADGROUP == 0
+
+
+def _header_for(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+    group_size: int = 32,
+) -> str:
+    base = header(group_size)
+    if (rows, top_k, hidden, intermediate) == (ROWS, TOP_K, HIDDEN, INTERMEDIATE):
+        return base
+    return (
+        base.replace(f"ROWS = {ROWS};", f"ROWS = {int(rows)};", 1)
+        .replace(f"TOP_K = {TOP_K};", f"TOP_K = {int(top_k)};", 1)
+        .replace(f"HIDDEN = {HIDDEN};", f"HIDDEN = {int(hidden)};", 1)
+        .replace(f"INTERMEDIATE = {INTERMEDIATE};", f"INTERMEDIATE = {int(intermediate)};", 1)
+    )
+
+
+def source(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+) -> str:
     """Return the exact paired q4 QMV and BF16 GLU source."""
 
-    return header(group_size) + _SOURCE
+    return _header_for(
+        rows=rows,
+        top_k=top_k,
+        hidden=hidden,
+        intermediate=intermediate,
+        group_size=group_size,
+    ) + _SOURCE
 
 
-def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Return the fixed 3,200-threadgroup physical-M4 geometry."""
+def launch_geometry(
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return the paired routed-GLU grid/threadgroup geometry."""
 
     return (
-        (INTERMEDIATE // OUTPUTS_PER_THREADGROUP * THREADS, ROWS * TOP_K, 1),
+        (int(intermediate) // OUTPUTS_PER_THREADGROUP * THREADS, int(rows) * int(top_k), 1),
         (THREADS, 1, 1),
     )
 
 
-def bind(group_size: int = 32) -> Callable[..., mx.array]:
+def bind(
+    group_size: int = 32,
+    *,
+    rows: int = ROWS,
+    top_k: int = TOP_K,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+) -> Callable[..., mx.array]:
     """Bind the construction-validated paired routed-GU producer."""
 
-    group_size = int(group_size)
-    grid, threadgroup = launch_geometry()
+    group_size_i = int(group_size)
+    rows_i, topk_i, hidden_i, inter_i = int(rows), int(top_k), int(hidden), int(intermediate)
+    if not routed_glu_supported(
+        hidden_i, inter_i, topk_i, rows=rows_i, group_size=group_size_i
+    ):
+        raise ValueError(
+            f"unsupported paired routed_glu geometry: rows={rows_i}, top_k={topk_i}, "
+            f"hidden={hidden_i}, intermediate={inter_i}, group_size={group_size_i}"
+        )
+    grid, threadgroup = launch_geometry(rows=rows_i, top_k=topk_i, intermediate=inter_i)
+    geom = (rows_i, topk_i, hidden_i, inter_i)
+    is_default = geom == (ROWS, TOP_K, HIDDEN, INTERMEDIATE)
+    tag = "" if is_default else f"_r{rows_i}_k{topk_i}_h{hidden_i}_i{inter_i}"
+    hdr = _header_for(
+        rows=rows_i,
+        top_k=topk_i,
+        hidden=hidden_i,
+        intermediate=inter_i,
+        group_size=group_size_i,
+    )
 
     def _kernel(dtype):
-        key = (group_size, dtype)
+        key = (group_size_i, dtype) if is_default else (group_size_i, dtype, geom)
         kernel = _KERNELS.get(key)
         if kernel is None:
             kernel = mx.fast.metal_kernel(
-                name=kernel_name(group_size) + kernel_suffix(dtype),
+                name=kernel_name(group_size_i) + tag + kernel_suffix(dtype),
                 input_names=[
                     "value",
                     "weights",
@@ -250,7 +335,7 @@ def bind(group_size: int = 32) -> Callable[..., mx.array]:
                     "expert_ids",
                 ],
                 output_names=["routed_h"],
-                header=specialize(header(group_size), dtype),
+                header=specialize(hdr, dtype),
                 source=specialize(_SOURCE, dtype),
                 ensure_row_contiguous=True,
             )
@@ -262,7 +347,7 @@ def bind(group_size: int = 32) -> Callable[..., mx.array]:
             inputs=[value, weights, scales, biases, expert_ids],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, TOP_K, INTERMEDIATE)],
+            output_shapes=[(rows_i, topk_i, inter_i)],
             output_dtypes=[value.dtype],
         )
         return routed_h
@@ -270,4 +355,12 @@ def bind(group_size: int = 32) -> Callable[..., mx.array]:
     return routed_glu
 
 
-__all__ = ["GROUP_SIZES", "bind", "header", "kernel_name", "launch_geometry", "source"]
+__all__ = [
+    "GROUP_SIZES",
+    "bind",
+    "header",
+    "kernel_name",
+    "launch_geometry",
+    "routed_glu_supported",
+    "source",
+]

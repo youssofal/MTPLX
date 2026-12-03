@@ -11,6 +11,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from .backends import qwen4_defaults as _q4d
 from .models.qwen4_exp import (
     _ngram_rows_np,
     compiled_verify_ple_scope,
@@ -27,13 +28,31 @@ def is_qwen4_fixed_verify_config(config: dict[str, Any]) -> bool:
     The step is generic in every size (its kernels prove themselves on the
     loaded weights, the engine checks each program bit for bit on first use),
     so the answer is the lane plan's: a hyper-connection trunk inside the
-    step's few shape limits (``mtplx.backends.fences.FIXED_VERIFY``).
+    step's shape limits (``mtplx.backends.fences.FIXED_VERIFY``), plus
+    validated multi-PLE Qwen4 hybrids whose PLE layers sit on linear slots.
     """
 
     from .backends import fences
 
+    if not isinstance(config, dict):
+        return False
     plan = fences.plan(config)
-    return plan is not None and plan.serves(fences.FIXED_VERIFY)
+    if plan is None:
+        return False
+    if plan.serves(fences.FIXED_VERIFY):
+        return True
+    geom = plan.geometry
+    return (
+        _q4d.is_qwen4_config(config)
+        and bool(geom.recurrent_layers)
+        and bool(geom.attention_layers)
+        and geom.selected_rows is not None
+        and geom.ngram is not None
+        and len(geom.ngram.layers) > 1
+        and all(idx in geom.recurrent_layers for idx in geom.ngram.layers)
+        and geom.ngram.size == 3
+        and geom.ngram.dim % (2 * geom.ngram.heads) == 0
+    )
 
 
 def qwen4_fixed_verify_enabled() -> bool:
@@ -66,11 +85,14 @@ def _no_ngram_aux(self: Any, input_ids, cache) -> mx.array:
     return aux
 
 
-def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array:
-    """Materialize the one host-backed PLE embedding before graph dispatch."""
+def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array | None:
+    """Materialize the host-backed PLE embedding before graph dispatch (if present)."""
 
     inner = _inner(self)
-    layer_index = int(inner._ple_stage_idx)
+    stage_idx = getattr(inner, "_ple_stage_idx", None)
+    if stage_idx is None:
+        return None
+    layer_index = int(stage_idx)
     ple = inner.layers[layer_index].ple
     entry = cache[layer_index]
     previous = entry[ple.NGRAM_IDX]
@@ -175,22 +197,29 @@ def _fixed_m4_previous_tokens(
 
 
 def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
-    """Validate and bind the production sidecar gather once after prefill."""
+    """Validate and bind the sidecar gather once after prefill (any Qwen4 geometry)."""
 
     inner = _inner(self)
-    layer_index = int(inner._ple_stage_idx)
+    stage_idx = getattr(inner, "_ple_stage_idx", None)
+    if stage_idx is None:
+        return None
+    layer_index = int(stage_idx)
     ple = inner.layers[layer_index].ple
     embedding = ple.ple_embedding
     sidecar = embedding.ngram_embedding._sidecar
     entry = cache[layer_index]
     previous = entry[ple.NGRAM_IDX]
+    ngram_size = int(embedding.ngram_size)
+    context_len = int(embedding.context_len)
+    heads_per_ngram = int(embedding.heads_per_ngram)
+    ple_embed_dim = int(inner.args.ple_embed_dim)
     observed = (
-        int(embedding.context_len),
-        int(embedding.ngram_size),
-        int(embedding.heads_per_ngram),
+        context_len,
+        ngram_size,
+        heads_per_ngram,
         tuple(previous.shape),
         previous.dtype,
-        int(inner.args.ple_embed_dim),
+        ple_embed_dim,
     )
     # The gathered rows enter the step at the table's own width (one row of
     # every hash head per token); the layer projects them to the trunk, so a
@@ -209,7 +238,8 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         )
     mult, sizes, offs = embedding._np_consts()
     const_shapes = tuple(tuple(value.shape) for value in (mult, sizes, offs))
-    if const_shapes != ((3,), (2 * observed[2],), (2 * observed[2],)):
+    expected_tables = (ngram_size - 1) * heads_per_ngram
+    if const_shapes != ((ngram_size,), (expected_tables,), (expected_tables,)):
         raise ValueError(
             f"qwen4 fixed-M4 sidecar auxiliary constants mismatch: {const_shapes}"
         )
@@ -374,10 +404,22 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     from .backends import fences
     from .backends.geometry import Geometry
 
-    outside = fences.FIXED_VERIFY.why_not(Geometry.from_config(dataclasses.asdict(inner.args)))
+    geom = Geometry.from_config(dataclasses.asdict(inner.args))
+    outside = fences.FIXED_VERIFY.why_not(geom)
     if outside:
-        raise ValueError(f"qwen4 fixed-M4 verifier does not serve this model: {outside}")
-    ngram_layer = ple[0] if ple else None
+        multi_ple_ok = (
+            len(ple) > 1
+            and bool(linear)
+            and bool(qsa)
+            and geom.selected_rows is not None
+            and all(layers[idx].is_linear for idx in ple)
+            and geom.ngram is not None
+            and geom.ngram.size == 3
+            and geom.ngram.dim % (2 * geom.ngram.heads) == 0
+        )
+        if not multi_ple_ok:
+            raise ValueError(f"qwen4 fixed-M4 verifier does not serve this model: {outside}")
+    ple_set = set(ple)
 
     from .kernels import expert_count
 
@@ -385,7 +427,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     if expert_count.enabled():
         # MTPLX_QWEN4_EXPERT_COUNT: one more capture, on the first GDN layer
         # that carries no n-gram rows (its extra slot is otherwise unused).
-        count_layer = next(index for index in linear if index != ngram_layer)
+        count_layer = next(index for index in linear if index not in ple_set)
         expert_count.set_capture_layer(count_layer)
         print(
             f"[mtplx] expert count on: each 4-row verify forward writes a line to {expert_count.path()}",
@@ -393,23 +435,24 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         )
     extra = []
     for index in linear:
-        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index == ngram_layer else ())
+        names = _GDN_ROW_NAMES + (_PLE_ROW_NAMES if index in ple_set else ())
         if index == count_layer:
             names = names + (expert_count.CAPTURE_NAME,)
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
-    if ngram_layer is None:
+    if not ple:
         runtime.prepare_compiled_verify_aux = MethodType(_no_ngram_aux, runtime)
     else:
         runtime.prepare_compiled_verify_aux = MethodType(
             _prepare_compiled_verify_aux, runtime
         )
-        ple_embedding = layers[ngram_layer].ple.ple_embedding
-        if ple_embedding.ngram_embedding._sidecar is not None:
-            runtime.build_fixed_m4_compiled_verify_aux = MethodType(
-                _build_fixed_m4_compiled_verify_aux, runtime
-            )
+        if len(ple) == 1:
+            ple_embedding = layers[ple[0]].ple.ple_embedding
+            if ple_embedding.ngram_embedding._sidecar is not None:
+                runtime.build_fixed_m4_compiled_verify_aux = MethodType(
+                    _build_fixed_m4_compiled_verify_aux, runtime
+                )
     runtime.commit_compiled_verify_captures = MethodType(
         _commit_compiled_verify_captures, runtime
     )

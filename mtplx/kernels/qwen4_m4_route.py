@@ -566,20 +566,95 @@ def logits_kernel_name(shared_gate_bits: int = 8) -> str:
     return base if _check_shared_gate_bits(shared_gate_bits) == 8 else f"{base}_sg{int(shared_gate_bits)}"
 
 
-def logits_source(shared_gate_bits: int = 8) -> str:
-    """Return the exact folded router/shared-gate GEMV source."""
+def route_tail_supported(
+    num_experts: int,
+    top_k: int,
+    *,
+    rows: int = ROWS,
+) -> bool:
+    """Hardware capability gate for the fused softmax + top-k + renormalise tail."""
 
-    return _LOGITS_HEADER + logits_body(shared_gate_bits)
+    e = int(num_experts)
+    k = int(top_k)
+    r = int(rows)
+    if r <= 0 or e <= 0 or k <= 0 or k > e:
+        return False
+    # softmax_single_row tiles 4 elements per thread across 32-lane simdgroups.
+    if e % (SOFTMAX_N_READS * 32) != 0:
+        return False
+    threads = e // SOFTMAX_N_READS
+    if threads <= 0 or threads > 1024:
+        return False
+    nsg = threads // 32
+    # TG memory: local_max[32] + local_norm[32] + keys[E] + gate_values[E] + partial[nsg] + selected[K]
+    tg_bytes = (32 + 32) * 4 + e * 4 + e * 2 + nsg * 4 + k * 4
+    return tg_bytes <= 32768
 
 
-def tail_source() -> str:
-    """Return the exact softmax/top-10/renormalise/sigmoid tail source."""
+def route_geometry_supported(
+    rows: int,
+    hidden: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    group_size: int = GROUP_SIZE,
+    bits: int = BITS,
+) -> bool:
+    """Hardware capability gate for the full two-dispatch Q8 MoE route head."""
 
-    return _TAIL_HEADER + _TAIL_SOURCE
+    r = int(rows)
+    h = int(hidden)
+    gs = int(group_size)
+    if r not in (1, 2, 4) or int(bits) != 8:
+        return False
+    if gs <= 0 or gs % 8 != 0 or h <= 0 or h % gs != 0:
+        return False
+    return route_tail_supported(num_experts, top_k, rows=r)
+
+
+def logits_source(
+    shared_gate_bits: int = 8,
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    num_experts: int = NUM_EXPERTS,
+    group_size: int = GROUP_SIZE,
+) -> str:
+    """Return the folded router/shared-gate GEMV source for the given geometry."""
+
+    body = logits_body(shared_gate_bits)
+    if (rows, hidden, num_experts, group_size) != (ROWS, HIDDEN, NUM_EXPERTS, GROUP_SIZE):
+        body = (
+            body.replace("constexpr int RK = 2560;", f"constexpr int RK = {int(hidden)};", 1)
+            .replace("constexpr int RGS = 64;", f"constexpr int RGS = {int(group_size)};", 1)
+            .replace("constexpr int RNEXP = 512;", f"constexpr int RNEXP = {int(num_experts)};", 1)
+            .replace("constexpr int RVECS = 4;", f"constexpr int RVECS = {int(rows)};", 1)
+        )
+    return _LOGITS_HEADER + body
+
+
+def tail_source(
+    *,
+    num_experts: int = NUM_EXPERTS,
+    top_k: int = TOP_K,
+) -> str:
+    """Return the softmax/top-k/renormalise/sigmoid tail source for the given geometry."""
+
+    body = _TAIL_SOURCE
+    if (num_experts, top_k) != (NUM_EXPERTS, TOP_K):
+        tnt = int(num_experts) // SOFTMAX_N_READS
+        body = (
+            body.replace("constexpr int TNEXP = 512;", f"constexpr int TNEXP = {int(num_experts)};", 1)
+            .replace("constexpr int TTOPK = 10;", f"constexpr int TTOPK = {int(top_k)};", 1)
+            .replace("constexpr int TNT = 128;", f"constexpr int TNT = {tnt};", 1)
+        )
+    return _TAIL_HEADER + body
 
 
 def logits_geometry(
     vec_lanes: int = DEFAULT_VEC_LANES,
+    *,
+    num_experts: int = NUM_EXPERTS,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Return ``(grid, threadgroup)`` in THREADS for K1."""
 
@@ -588,14 +663,20 @@ def logits_geometry(
             f"route kernel vec_lanes={vec_lanes}: want one of {VEC_LANES_CHOICES}"
         )
     threads = ROWS_PER_TG * K_LANES * vec_lanes
-    blocks = (NTOT + ROWS_PER_TG - 1) // ROWS_PER_TG
+    ntot = int(num_experts) + 1
+    blocks = (ntot + ROWS_PER_TG - 1) // ROWS_PER_TG
     return ((threads * blocks, 1, 1), (threads, 1, 1))
 
 
-def tail_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+def tail_geometry(
+    *,
+    rows: int = ROWS,
+    num_experts: int = NUM_EXPERTS,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Return ``(grid, threadgroup)`` in THREADS for K2."""
 
-    return ((TAIL_THREADS * ROWS, 1, 1), (TAIL_THREADS, 1, 1))
+    tail_threads = int(num_experts) // SOFTMAX_N_READS
+    return ((tail_threads * int(rows), 1, 1), (tail_threads, 1, 1))
 
 
 def _projection_fields(projection: Any, name: str) -> tuple[Any, Any, Any]:
@@ -610,47 +691,70 @@ def _projection_fields(projection: Any, name: str) -> tuple[Any, Any, Any]:
     return weight, scales, biases
 
 
-def _check_routing(block: Any, label: str) -> None:
-    if int(getattr(block, "num_experts", -1)) != NUM_EXPERTS:
+def _check_routing(block: Any, label: str) -> tuple[int, int]:
+    num_experts = int(getattr(block, "num_experts", -1))
+    top_k = int(getattr(block, "top_k", -1))
+    if not route_tail_supported(num_experts, top_k, rows=ROWS):
         raise ValueError(
-            f"{label}: requires {NUM_EXPERTS} experts, got "
-            f"{getattr(block, 'num_experts', None)}"
-        )
-    if int(getattr(block, "top_k", -1)) != TOP_K:
-        raise ValueError(
-            f"{label}: requires exact top-k {TOP_K}, got "
-            f"{getattr(block, 'top_k', None)}"
+            f"{label}: unsupported routing geometry (num_experts={num_experts}, "
+            f"top_k={top_k}); requires num_experts divisible by 128 within TG budget "
+            "and 1 <= top_k <= num_experts"
         )
     if not bool(getattr(block, "norm_topk_prob", False)):
         raise ValueError(
             f"{label}: requires top-k probability normalization; the kernel "
             "always renormalises"
         )
-def check_contract(block: Any, *, index: int) -> None:
-    """Validate the router and shared-gate packs. Raises -- never returns False.
+    return num_experts, top_k
 
-    Everything the two kernels hardcode is checked here: expert count, top-k,
-    the ``norm_topk_prob`` renormalise, and both group-64 packs down to dtype
-    and shape. An armed flag on a pack the kernel cannot serve fails at model
-    build with the offending field named, never mid-forward and never by
-    silently reverting to the ten-dispatch scaffold.
+
+def check_contract(block: Any, *, index: int) -> tuple[int, int, int, int]:
+    """Validate the router and shared-gate packs dynamically. Raises on mismatch.
+
+    Returns ``(hidden, num_experts, top_k, group_size)`` when valid.
     """
 
     label = f"MTPLX_QWEN4_ROUTE_KERNEL layer {index}"
-    _check_routing(block, label)
+    num_experts, top_k = _check_routing(block, label)
+    gate = block.gate
+    group_size = int(getattr(gate, "group_size", -1))
+    if int(getattr(gate, "bits", -1)) != BITS:
+        raise ValueError(
+            f"{label}: mlp.gate bits={getattr(gate, 'bits', None)} (want {BITS})"
+        )
+    if group_size <= 0 or group_size % 8 != 0:
+        raise ValueError(
+            f"{label}: mlp.gate group_size={getattr(gate, 'group_size', None)} "
+            "(want positive multiple of 8)"
+        )
+    gate_w, _, _ = _projection_fields(gate, f"{label}: mlp.gate")
+    if gate_w.ndim != 2 or int(gate_w.shape[0]) != num_experts:
+        raise ValueError(
+            f"{label}: mlp.gate.weight shape {tuple(gate_w.shape)} "
+            f"(want ({num_experts}, hidden // 4))"
+        )
+    hidden = int(gate_w.shape[1]) * 4
+    if not route_geometry_supported(
+        ROWS, hidden, num_experts, top_k, group_size=group_size, bits=BITS
+    ):
+        raise ValueError(
+            f"{label}: unsupported geometry hidden={hidden}, num_experts={num_experts}, "
+            f"top_k={top_k}, group_size={group_size}"
+        )
     shared_gate_bits = int(getattr(block.shared_expert_gate, "bits", -1))
     if shared_gate_bits not in SHARED_GATE_BITS:
         raise ValueError(
             f"{label}: mlp.shared_expert_gate bits={shared_gate_bits} "
             f"(want one of {SHARED_GATE_BITS})"
         )
+    groups_per_row = hidden // group_size
     specs = (
-        ("mlp.gate", block.gate, BITS, (NUM_EXPERTS, BYTES_PER_ROW // 4)),
+        ("mlp.gate", block.gate, BITS, (num_experts, hidden // 4)),
         (
             "mlp.shared_expert_gate",
             block.shared_expert_gate,
             shared_gate_bits,
-            (1, HIDDEN * shared_gate_bits // 32),
+            (1, hidden * shared_gate_bits // 32),
         ),
     )
     expected_stream_dtype = None
@@ -660,10 +764,10 @@ def check_contract(block: Any, *, index: int) -> None:
                 f"{label}: {name} bits={getattr(projection, 'bits', None)} "
                 f"(want {bits})"
             )
-        if int(getattr(projection, "group_size", -1)) != GROUP_SIZE:
+        if int(getattr(projection, "group_size", -1)) != group_size:
             raise ValueError(
                 f"{label}: {name} group_size="
-                f"{getattr(projection, 'group_size', None)} (want {GROUP_SIZE})"
+                f"{getattr(projection, 'group_size', None)} (want {group_size})"
             )
         if str(getattr(projection, "mode", "")) != "affine":
             raise ValueError(
@@ -671,7 +775,7 @@ def check_contract(block: Any, *, index: int) -> None:
                 "(want 'affine')"
             )
         weight, scales, biases = _projection_fields(projection, f"{label}: {name}")
-        meta_shape = (weight_shape[0], GROUPS_PER_ROW)
+        meta_shape = (weight_shape[0], groups_per_row)
         for field, arr, want in (
             ("weight", weight, weight_shape),
             ("scales", scales, meta_shape),
@@ -701,17 +805,18 @@ def check_contract(block: Any, *, index: int) -> None:
                     f"{label}: {name}.{field} dtype {arr.dtype} "
                     f"(want {expected_stream_dtype})"
                 )
+    return hidden, num_experts, top_k, group_size
 
 
-def check_input(x: mx.array) -> None:
+def check_input(x: mx.array, *, rows: int = ROWS, hidden: int = HIDDEN) -> None:
     """Validate the hidden-state view handed to the route kernel."""
 
-    rows = 1
+    actual_rows = 1
     for s in x.shape[:-1]:
-        rows *= int(s)
-    if x.shape[-1] != HIDDEN or rows != ROWS:
+        actual_rows *= int(s)
+    if int(x.shape[-1]) != int(hidden) or actual_rows != int(rows):
         raise ValueError(
-            f"MTPLX_QWEN4_ROUTE_KERNEL is wired for exactly [{ROWS}, {HIDDEN}]; "
+            f"MTPLX_QWEN4_ROUTE_KERNEL is wired for exactly [{rows}, {hidden}]; "
             f"got {tuple(x.shape)}"
         )
     if x.dtype not in SUPPORTED_STREAM_DTYPES:
@@ -721,13 +826,22 @@ def check_input(x: mx.array) -> None:
         )
 
 
-def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Callable[..., tuple]:
-    """Bind the two-dispatch route head.
+def bind(
+    vec_lanes: int = DEFAULT_VEC_LANES,
+    shared_gate_bits: int = 8,
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    num_experts: int = NUM_EXPERTS,
+    top_k: int = TOP_K,
+    group_size: int = GROUP_SIZE,
+) -> Callable[..., tuple]:
+    """Bind the two-dispatch route head for any supported geometry.
 
     The returned callable takes the MoE block's own hidden view and the two
     quantized packs and returns the tuple the retained kernels consume:
-    ``(expert_ids [4,10] uint32, route_scores [4,10] bf16,
-    shared_factor [4] bf16)``.  ``shared_gate_bits`` is the width of the
+    ``(expert_ids [rows,top_k] uint32, route_scores [rows,top_k] bf16,
+    shared_factor [rows] bf16)``.  ``shared_gate_bits`` is the width of the
     shared-expert gate's pack (``SHARED_GATE_BITS``).
     """
 
@@ -736,16 +850,36 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Calla
             f"route kernel vec_lanes={vec_lanes}: want one of {VEC_LANES_CHOICES}"
         )
     shared_gate_bits = _check_shared_gate_bits(shared_gate_bits)
+    if not route_geometry_supported(
+        rows, hidden, num_experts, top_k, group_size=group_size, bits=BITS
+    ):
+        raise ValueError(
+            f"route kernel unsupported geometry: rows={rows}, hidden={hidden}, "
+            f"num_experts={num_experts}, top_k={top_k}, group_size={group_size}"
+        )
 
-    logits_grid, logits_threadgroup = logits_geometry(vec_lanes)
-    tail_grid, tail_threadgroup = tail_geometry()
+    logits_grid, logits_threadgroup = logits_geometry(
+        vec_lanes, num_experts=num_experts
+    )
+    tail_grid, tail_threadgroup = tail_geometry(rows=rows, num_experts=num_experts)
+    geom_key = (int(rows), int(hidden), int(num_experts), int(top_k), int(group_size))
+    is_default = geom_key == (ROWS, HIDDEN, NUM_EXPERTS, TOP_K, GROUP_SIZE)
+    geom_tag = "" if is_default else f"_r{rows}_h{hidden}_e{num_experts}_k{top_k}_g{group_size}"
 
     def _kernels(dtype):
-        key = (shared_gate_bits, dtype)
+        key = (shared_gate_bits, dtype) if is_default else (shared_gate_bits, dtype, geom_key)
         kernels = _KERNELS.get(key)
         if kernels is None:
+            l_src = logits_source(
+                shared_gate_bits,
+                rows=rows,
+                hidden=hidden,
+                num_experts=num_experts,
+                group_size=group_size,
+            )
+            t_src = tail_source(num_experts=num_experts, top_k=top_k)
             logits_kernel = mx.fast.metal_kernel(
-                name=logits_kernel_name(shared_gate_bits) + kernel_suffix(dtype),
+                name=logits_kernel_name(shared_gate_bits) + geom_tag + kernel_suffix(dtype),
                 input_names=[
                     "x",
                     "router_weights",
@@ -757,15 +891,15 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Calla
                 ],
                 output_names=["logits", "shared_logits"],
                 header=specialize(_LOGITS_HEADER, dtype),
-                source=specialize(logits_body(shared_gate_bits), dtype),
+                source=specialize(l_src[len(_LOGITS_HEADER) :], dtype),
                 ensure_row_contiguous=True,
             )
             tail_kernel = mx.fast.metal_kernel(
-                name="mtplx_qwen4_m4_route_tail" + kernel_suffix(dtype),
+                name="mtplx_qwen4_m4_route_tail" + geom_tag + kernel_suffix(dtype),
                 input_names=["logits", "shared_logits"],
                 output_names=["expert_ids", "route_scores", "shared_factor"],
                 header=specialize(_TAIL_HEADER, dtype),
-                source=specialize(_TAIL_SOURCE, dtype),
+                source=specialize(t_src[len(_TAIL_HEADER) :], dtype),
                 ensure_row_contiguous=True,
             )
             kernels = (logits_kernel, tail_kernel)
@@ -796,14 +930,14 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Calla
             template=[("VEC_LANES", vec_lanes)],
             grid=logits_grid,
             threadgroup=logits_threadgroup,
-            output_shapes=[(ROWS, NUM_EXPERTS), (ROWS,)],
+            output_shapes=[(rows, num_experts), (rows,)],
             output_dtypes=[dtype, dtype],
         )
         expert_ids, route_scores, shared_factor = tail_kernel(
             inputs=[logits, shared_logits],
             grid=tail_grid,
             threadgroup=tail_threadgroup,
-            output_shapes=[(ROWS, TOP_K), (ROWS, TOP_K), (ROWS,)],
+            output_shapes=[(rows, top_k), (rows, top_k), (rows,)],
             output_dtypes=[mx.uint32, dtype, dtype],
         )
         return expert_ids, route_scores, shared_factor
@@ -811,11 +945,17 @@ def bind(vec_lanes: int = DEFAULT_VEC_LANES, shared_gate_bits: int = 8) -> Calla
     return route
 
 
-def tail_only_source(dtype: Any = mx.float16) -> tuple[str, str]:
+def tail_only_source(
+    dtype: Any = mx.float16,
+    *,
+    num_experts: int = NUM_EXPERTS,
+    top_k: int = TOP_K,
+) -> tuple[str, str]:
     """Return ``(header, source)`` for the standalone ROUTE_TAIL_ONLY kernel."""
 
     header = "#define ROUTE_TAIL_ONLY\n" + specialize(_TAIL_HEADER, dtype)
-    source = specialize(_TAIL_SOURCE, dtype)
+    raw = tail_source(num_experts=num_experts, top_k=top_k)[len(_TAIL_HEADER) :]
+    source = specialize(raw, dtype)
     return header, source
 
 
@@ -847,36 +987,46 @@ def check_tail_contract(
     return dtype
 
 
-def _bind_tail_only(dtype: Any) -> Callable[[mx.array], tuple[mx.array, mx.array]]:
-    kernel = _TAIL_ONLY_KERNELS.get(dtype)
+def _bind_tail_only(
+    dtype: Any,
+    *,
+    num_experts: int = NUM_EXPERTS,
+    top_k: int = TOP_K,
+    rows: int = ROWS,
+) -> Callable[[mx.array], tuple[mx.array, mx.array]]:
+    geom = (int(num_experts), int(top_k), int(rows))
+    is_default = geom == (NUM_EXPERTS, TOP_K, ROWS)
+    key = dtype if is_default else (dtype, geom)
+    kernel = _TAIL_ONLY_KERNELS.get(key)
     if kernel is None:
-        header, source = tail_only_source(dtype)
+        header, source = tail_only_source(dtype, num_experts=num_experts, top_k=top_k)
+        tag = "" if is_default else f"_e{num_experts}_k{top_k}_r{rows}"
         kernel = mx.fast.metal_kernel(
-            name="mtplx_qwen4_m4_route_tail_only" + kernel_suffix(dtype),
+            name="mtplx_qwen4_m4_route_tail_only" + tag + kernel_suffix(dtype),
             input_names=["logits"],
             output_names=["expert_ids", "route_scores"],
             header=header,
             source=source,
             ensure_row_contiguous=True,
         )
-        _TAIL_ONLY_KERNELS[dtype] = kernel
-    tail_grid, tail_threadgroup = tail_geometry()
+        _TAIL_ONLY_KERNELS[key] = kernel
+    tail_grid, tail_threadgroup = tail_geometry(rows=rows, num_experts=num_experts)
 
     def tail(logits: mx.array) -> tuple[mx.array, mx.array]:
         return kernel(
             inputs=[logits],
             grid=tail_grid,
             threadgroup=tail_threadgroup,
-            output_shapes=[(ROWS, TOP_K), (ROWS, TOP_K)],
+            output_shapes=[(rows, top_k), (rows, top_k)],
             output_dtypes=[mx.uint32, dtype],
         )
 
     return tail
 
 
-def _stock_tail_only(logits: mx.array) -> tuple[mx.array, mx.array]:
+def _stock_tail_only(logits: mx.array, *, top_k: int = TOP_K) -> tuple[mx.array, mx.array]:
     gates = mx.softmax(logits, axis=-1, precise=True)
-    inds = mx.argpartition(gates, kth=-TOP_K, axis=-1)[..., -TOP_K:]
+    inds = mx.argpartition(gates, kth=-int(top_k), axis=-1)[..., -int(top_k) :]
     scores = mx.take_along_axis(gates, inds, axis=-1)
     scores = scores / scores.sum(axis=-1, keepdims=True)
     return inds.astype(mx.uint32), scores.astype(logits.dtype)
@@ -888,6 +1038,8 @@ def _probe_tail_only_exact(
     dtype: Any,
     representative_block: Any | None = None,
     hidden_size: int | None = None,
+    num_experts: int = NUM_EXPERTS,
+    top_k: int = TOP_K,
 ) -> tuple[bool, str | None]:
     """Prove bit-exact parity of the standalone routing-tail kernel on this GPU."""
 
@@ -895,15 +1047,20 @@ def _probe_tail_only_exact(
     from mtplx.qwen4_m4_stage3 import _same_bits
 
     # Probe logits directly (covers normal scale, near-ties, tiny scale, and all-zeros ties).
-    base = mx.sin(mx.arange(ROWS * NUM_EXPERTS, dtype=mx.float32) * 0.0009765625).reshape(
-        ROWS, NUM_EXPERTS
-    )
-    noise = mx.random.normal((ROWS, NUM_EXPERTS), key=mx.random.key(0))
+    base = mx.sin(
+        mx.arange(ROWS * num_experts, dtype=mx.float32) * 0.0009765625
+    ).reshape(ROWS, num_experts)
+    noise = mx.random.normal((ROWS, num_experts), key=mx.random.key(0))
     logit_probes = [
         rows.astype(dtype)
-        for rows in (base, noise, noise * 0.001, mx.zeros((ROWS, NUM_EXPERTS), dtype=mx.float32))
+        for rows in (
+            base,
+            noise,
+            noise * 0.001,
+            mx.zeros((ROWS, num_experts), dtype=mx.float32),
+        )
     ]
-    stock_fn = mx.compile(_stock_tail_only)
+    stock_fn = mx.compile(lambda l: _stock_tail_only(l, top_k=top_k))
     fused_fn = mx.compile(tail)
     for idx, probe in enumerate(logit_probes):
         with compiled_step_body():
@@ -947,10 +1104,9 @@ def _probe_tail_only_exact(
 def install_route_tail(inner: Any) -> dict[str, Any]:
     """Install the bit-exact standalone routing-tail kernel on eligible Qwen4 MoE blocks.
 
-    Speeds up compiled fixed-M4 verify on non-stage-3 packs (such as Bare-Speed
-    Q4/g64 and Q2 packs on M1/M2) where the full stage-3 routed kernels do not
-    engage. Safe by construction: non-matching configs, non-Metal environments,
-    or any failed GPU bit-exactness probe leave stock routing untouched.
+    Supports any MoE routing geometry that satisfies :func:`route_tail_supported`.
+    Safe by construction: non-matching configs, non-Metal environments, or any
+    failed GPU bit-exactness probe leave stock routing untouched.
     """
 
     if not mx.metal.is_available():
@@ -962,25 +1118,46 @@ def install_route_tail(inner: Any) -> dict[str, Any]:
         return {"installed": False, "reason": "no_eligible_blocks"}
 
     stream_dtype: Any | None = None
+    expected_geom: tuple[int, int] | None = None
     for index, block in enumerate(blocks):
         try:
             dtype = check_tail_contract(block, index=index)
         except ValueError as exc:
             return {"installed": False, "reason": f"contract_mismatch:{exc}"}
+        geom = (int(block.num_experts), int(block.top_k))
+        if expected_geom is None:
+            expected_geom = geom
+        elif geom != expected_geom:
+            return {"installed": False, "reason": "mixed_routing_geometry"}
         if stream_dtype is None:
             stream_dtype = dtype
         elif dtype != stream_dtype:
             return {"installed": False, "reason": "mixed_stream_dtypes"}
 
-    tail = _bind_tail_only(stream_dtype)
+    assert expected_geom is not None
+    num_experts, top_k = expected_geom
+    if (num_experts, top_k) == (NUM_EXPERTS, TOP_K):
+        tail = _bind_tail_only(stream_dtype)
+    else:
+        tail = _bind_tail_only(stream_dtype, num_experts=num_experts, top_k=top_k)
     hidden_size = int(getattr(getattr(inner, "args", None), "hidden_size", 0) or 0)
     try:
-        ok, mismatch = _probe_tail_only_exact(
-            tail,
-            dtype=stream_dtype,
-            representative_block=blocks[0],
-            hidden_size=hidden_size or None,
-        )
+        if (num_experts, top_k) == (NUM_EXPERTS, TOP_K):
+            ok, mismatch = _probe_tail_only_exact(
+                tail,
+                dtype=stream_dtype,
+                representative_block=blocks[0],
+                hidden_size=hidden_size or None,
+            )
+        else:
+            ok, mismatch = _probe_tail_only_exact(
+                tail,
+                dtype=stream_dtype,
+                representative_block=blocks[0],
+                hidden_size=hidden_size or None,
+                num_experts=num_experts,
+                top_k=top_k,
+            )
     except Exception as exc:
         return {"installed": False, "reason": f"probe_error:{type(exc).__name__}"}
     if not ok:
@@ -992,6 +1169,8 @@ def install_route_tail(inner: Any) -> dict[str, Any]:
         "installed": True,
         "layers": len(blocks),
         "dtype": str(stream_dtype),
+        "num_experts": num_experts,
+        "top_k": top_k,
     }
 
 
@@ -1001,13 +1180,20 @@ def install_tail_fp16(inner: Any) -> None:
     blocks = [layer.mlp for layer in inner.layers]
     for index, block in enumerate(blocks):
         check_tail_contract(block, index=index, allowed_dtypes=(mx.float16,))
-    tail = _bind_tail_only(mx.float16)
+    num_experts = int(blocks[0].num_experts) if blocks else NUM_EXPERTS
+    top_k = int(blocks[0].top_k) if blocks else TOP_K
+    if (num_experts, top_k) == (NUM_EXPERTS, TOP_K):
+        tail = _bind_tail_only(mx.float16)
+    else:
+        tail = _bind_tail_only(mx.float16, num_experts=num_experts, top_k=top_k)
     hidden_size = int(inner.args.hidden_size)
     ok, mismatch = _probe_tail_only_exact(
         tail,
         dtype=mx.float16,
         representative_block=blocks[0] if blocks else None,
         hidden_size=hidden_size,
+        num_experts=num_experts,
+        top_k=top_k,
     )
     if not ok:
         raise ValueError(
@@ -1019,47 +1205,37 @@ def install_tail_fp16(inner: Any) -> None:
 
 
 def stock_route(block: Any, x: mx.array) -> tuple:
-    """The ten-dispatch scaffold, isolated, as the kernel's reference.
+    """The ten-dispatch scaffold, isolated, as the kernel's reference."""
 
-    Byte-for-byte the head of ``_m4_paired_routed_glu_residual_tail_forward``
-    (``qwen4_m4_stage3.py:89-97``, ``:127``). Kept here so the install-time
-    self-check and the microbench compare against ONE definition.
-    """
-
+    rows = int(x.size // x.shape[-1])
+    top_k = int(block.top_k)
     gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-    expert_ids = mx.argpartition(gates, kth=-block.top_k, axis=-1)[
-        ..., -block.top_k :
-    ]
+    expert_ids = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
     route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
     if block.norm_topk_prob:
         route_scores = route_scores / route_scores.sum(axis=-1, keepdims=True)
-    shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(ROWS)
+    shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(rows)
     return (
-        expert_ids.reshape(ROWS, TOP_K),
-        route_scores.reshape(ROWS, TOP_K).astype(x.dtype),
+        expert_ids.reshape(rows, top_k),
+        route_scores.reshape(rows, top_k).astype(x.dtype),
         shared_factor.astype(x.dtype),
     )
 
 
 def metal_order_reference(block: Any, x: mx.array) -> tuple:
-    """``stock_route`` with ``argsort`` in place of ``argpartition``.
+    """``stock_route`` with ``argsort`` in place of ``argpartition``."""
 
-    On Metal the two are the SAME kernel (``carg_block_sort``), so this is
-    identical to ``stock_route`` there. On the CPU stream it is not:
-    ``argpartition`` is an unstable partial selection, so only this form
-    reproduces the slot order the retained gather kernels are validated
-    against. Tests compare the kernel's semantics against this.
-    """
-
+    rows = int(x.size // x.shape[-1])
+    top_k = int(block.top_k)
     gates = mx.softmax(block.gate(x), axis=-1, precise=True)
-    expert_ids = mx.argsort(gates, axis=-1)[..., -block.top_k :]
+    expert_ids = mx.argsort(gates, axis=-1)[..., -top_k:]
     route_scores = mx.take_along_axis(gates, expert_ids, axis=-1)
     if block.norm_topk_prob:
         route_scores = route_scores / route_scores.sum(axis=-1, keepdims=True)
-    shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(ROWS)
+    shared_factor = mx.sigmoid(block.shared_expert_gate(x)).reshape(rows)
     return (
-        expert_ids.reshape(ROWS, TOP_K).astype(mx.uint32),
-        route_scores.reshape(ROWS, TOP_K).astype(x.dtype),
+        expert_ids.reshape(rows, top_k).astype(mx.uint32),
+        route_scores.reshape(rows, top_k).astype(x.dtype),
         shared_factor.astype(x.dtype),
     )
 
@@ -1085,6 +1261,8 @@ __all__ = [
     "logits_kernel_name",
     "logits_source",
     "metal_order_reference",
+    "route_geometry_supported",
+    "route_tail_supported",
     "router_bytes_per_layer",
     "stock_route",
     "tail_geometry",

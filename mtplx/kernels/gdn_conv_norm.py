@@ -32,11 +32,9 @@ using namespace metal;
 """
 
 _SRC = """
-    constexpr int C = 10240;                  // conv channels
-    constexpr int QK = 2048;                  // q width == k width
-    constexpr int HD = 128;                   // head dim
-    constexpr int TG = 256;                   // 2 aligned heads of 128 (8 simdgroups)
-    constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
+    constexpr int TG = 256;                   // aligned heads (8 simdgroups, <= G14 cap)
+    constexpr int HEAD_SG = HD / 32;
+    const float inv_scale = metal::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -47,37 +45,39 @@ _SRC = """
     threadgroup float tg_vals[TG];
     threadgroup float tg_partial[TG / 32];
 
-    // depthwise conv over [state0, state1, state2, new] + silu
-    const float acc =
-        (float)cw[c * 4 + 0] * (float)state[0 * C + c] +
-        (float)cw[c * 4 + 1] * (float)state[1 * C + c] +
-        (float)cw[c * 4 + 2] * (float)state[2 * C + c] +
-        (float)cw[c * 4 + 3] * (float)xnew[c];
+    // depthwise conv over [state(0..KSIZE-2), new] + silu
+    float acc = 0.0f;
+    for (int t = 0; t < KSIZE - 1; ++t) {
+        acc += (float)cw[c * KSIZE + t] * (float)state[t * C + c];
+    }
+    acc += (float)cw[c * KSIZE + (KSIZE - 1)] * (float)xnew[c];
     const float sv = acc / (1.0f + metal::exp(-acc));
 
     // rolled conv state
-    state_out[0 * C + c] = state[1 * C + c];
-    state_out[1 * C + c] = state[2 * C + c];
-    state_out[2 * C + c] = xnew[c];
+    for (int t = 0; t < KSIZE - 2; ++t) {
+        state_out[t * C + c] = state[(t + 1) * C + c];
+    }
+    state_out[(KSIZE - 2) * C + c] = xnew[c];
 
     if (c >= (uint)(2 * QK)) {
         v_out[c - 2 * QK] = (T)sv;
         return;
     }
 
-    // q/k: per-head l2norm. This TG holds 2 aligned heads of 128 channels;
-    // 4 consecutive simdgroups own one head.
+    // q/k: per-head l2norm. HEAD_SG consecutive simdgroups own one head.
     tg_vals[tid] = sv;
     float part = simd_sum(sv * sv);
     if (lane == 0) tg_partial[sg] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint head_sg0 = (sg / 4) * 4;
-    const float ssum = tg_partial[head_sg0] + tg_partial[head_sg0 + 1]
-                     + tg_partial[head_sg0 + 2] + tg_partial[head_sg0 + 3];
+    const uint head_sg0 = (sg / uint(HEAD_SG)) * uint(HEAD_SG);
+    float ssum = 0.0f;
+    for (uint hsg = 0u; hsg < uint(HEAD_SG); ++hsg) {
+        ssum += tg_partial[head_sg0 + hsg];
+    }
     const float inv = metal::rsqrt(ssum + 1e-6f);
     const float normed = tg_vals[tid] * inv;
     if (c < (uint)QK) {
-        q_out[c] = (T)(normed * INV_SCALE);
+        q_out[c] = (T)(normed * inv_scale);
     } else {
         k_out[c - QK] = (T)normed;
     }
@@ -95,21 +95,10 @@ def _kernel():
     )
 
 
-# Verify-width variant (2026-08-27): the same conv+silu+l2norm chain for a
-# block of S sequential rows (speculative verify windows, S<=6). The conv
-# window slides inside the block — token s reads stream[s..s+3] where
-# stream = [state0, state1, state2, x0, ..., x_{S-1}] — so one dispatch
-# replaces the eager concat/conv1d/silu/split/l2norm chain that verify rows
-# otherwise run per GDN layer per round. The recurrence itself stays in the
-# library gated_delta_update kernel (already a single dispatch at S>1).
-# Barrier uniformity: v-channel threadgroups (TGs 16..39) contain only v
-# channels and take the barrier-free path every iteration; q/k threadgroups
-# (0..15) keep all 256 threads in the barrier path.
 _SRC_ROWS = """
-    constexpr int C = 10240;                  // conv channels
-    constexpr int QK = 2048;                  // q width == k width
-    constexpr int TG = 256;                   // 2 aligned heads of 128 (8 simdgroups)
-    constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
+    constexpr int TG = 256;                   // aligned heads (8 simdgroups, <= G14 cap)
+    constexpr int HEAD_SG = HD / 32;
+    const float inv_scale = metal::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -120,19 +109,22 @@ _SRC_ROWS = """
     threadgroup float tg_vals[TG];
     threadgroup float tg_partial[TG / 32];
 
-    const float w0 = (float)cw[c * 4 + 0];
-    const float w1 = (float)cw[c * 4 + 1];
-    const float w2 = (float)cw[c * 4 + 2];
-    const float w3 = (float)cw[c * 4 + 3];
+    float w[KSIZE];
+    for (int t = 0; t < KSIZE; ++t) {
+        w[t] = (float)cw[c * KSIZE + t];
+    }
 
-    // stream(t): t<3 -> conv state row t, else xnew row t-3
-    #define STREAM(t) ((t) < 3 ? (float)state[(t) * C + c] : (float)xnew[((t) - 3) * C + c])
+    // stream(t): t < KSIZE-1 -> conv state row t, else xnew row t-(KSIZE-1)
+    const int st_rows = KSIZE - 1;
+    #define STREAM(t) ((t) < st_rows ? (float)state[(t) * C + c] : (float)xnew[((t) - st_rows) * C + c])
 
     const bool is_v = (c >= (uint)(2 * QK));
 
     for (int s = 0; s < S; ++s) {
-        const float acc = w0 * STREAM(s) + w1 * STREAM(s + 1)
-                        + w2 * STREAM(s + 2) + w3 * STREAM(s + 3);
+        float acc = 0.0f;
+        for (int t = 0; t < KSIZE; ++t) {
+            acc += w[t] * STREAM(s + t);
+        }
         const float sv = acc / (1.0f + metal::exp(-acc));
         if (is_v) {
             v_out[s * (C - 2 * QK) + (c - 2 * QK)] = (T)sv;
@@ -142,25 +134,49 @@ _SRC_ROWS = """
         float part = simd_sum(sv * sv);
         if (lane == 0) tg_partial[sg] = part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint head_sg0 = (sg / 4) * 4;
-        const float ssum = tg_partial[head_sg0] + tg_partial[head_sg0 + 1]
-                         + tg_partial[head_sg0 + 2] + tg_partial[head_sg0 + 3];
+        const uint head_sg0 = (sg / uint(HEAD_SG)) * uint(HEAD_SG);
+        float ssum = 0.0f;
+        for (uint hsg = 0u; hsg < uint(HEAD_SG); ++hsg) {
+            ssum += tg_partial[head_sg0 + hsg];
+        }
         const float inv = metal::rsqrt(ssum + 1e-6f);
         const float normed = tg_vals[tid] * inv;
         if (c < (uint)QK) {
-            q_out[s * QK + c] = (T)(normed * INV_SCALE);
+            q_out[s * QK + c] = (T)(normed * inv_scale);
         } else {
             k_out[s * QK + (c - QK)] = (T)normed;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // rolled conv state: last 3 rows of the stream
-    state_out[0 * C + c] = (T)STREAM(S + 0);
-    state_out[1 * C + c] = (T)STREAM(S + 1);
-    state_out[2 * C + c] = (T)STREAM(S + 2);
+    // rolled conv state: last KSIZE-1 rows of the stream
+    for (int t = 0; t < st_rows; ++t) {
+        state_out[t * C + c] = (T)STREAM(S + t);
+    }
     #undef STREAM
 """
+
+
+def gdn_conv_norm_supported(
+    conv_dim: int,
+    key_dim: int,
+    head_dim: int,
+    kernel_size: int = 4,
+) -> bool:
+    """Hardware capability gate for fused GDN conv+silu+l2norm."""
+
+    c = int(conv_dim)
+    qk = int(key_dim)
+    hd = int(head_dim)
+    ks = int(kernel_size)
+    val_dim = c - 2 * qk
+    if c <= 0 or qk <= 0 or val_dim <= 0 or ks < 2 or ks > 16:
+        return False
+    # Barrier uniformity requires 2*QK aligned to TG_THREADS so every TG is
+    # purely Q/K or purely V, and HD must divide TG_THREADS (32/64/128/256).
+    if hd not in (32, 64, 128, 256):
+        return False
+    return (2 * qk) % TG_THREADS == 0 and qk % hd == 0 and val_dim % hd == 0
 
 
 @lru_cache(maxsize=8)
@@ -174,32 +190,67 @@ def _rows_kernel():
     )
 
 
-def fused_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w, *, in_place: bool = False):
-    """qkv_rows [S, 10240] (post in_proj, pre conv, S<=6); conv_state
-    [3, 10240]; conv_w [10240, 4] (or [10240, 4, 1]). Returns
-    (q [S, 2048] normed+scaled, k [S, 2048] normed, v [S, 6144] silu,
-    new_state [3, 10240]).
+def fused_gdn_conv_norm_rows(
+    qkv_rows,
+    conv_state,
+    conv_w,
+    *,
+    in_place: bool = False,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+):
+    """qkv_rows [S, C] (post in_proj, pre conv); conv_state [K-1, C];
+    conv_w [C, K(, 1)]. Returns (q [S, QK], k [S, QK], v [S, C-2*QK],
+    new_state [K-1, C]).
 
     This is the one function the model's rows branch calls.  ``in_place``
     (launch cut ``gdn_qkv_view``, proven by the caller) reads the rows where
     the projection wrote them instead of flattening them first; the default is
     the shipped call."""
     if in_place:
-        return fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w)
-    return _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w)
+        return fused_gdn_conv_norm_rows_view(
+            qkv_rows, conv_state, conv_w, key_dim=key_dim, head_dim=head_dim
+        )
+    return _flattened_gdn_conv_norm_rows(
+        qkv_rows, conv_state, conv_w, key_dim=key_dim, head_dim=head_dim
+    )
 
 
-def _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
+def _flattened_gdn_conv_norm_rows(
+    qkv_rows,
+    conv_state,
+    conv_w,
+    *,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+):
     """The shipped rows kernel on flattened rows (also the cut's reference)."""
     s_rows = int(qkv_rows.shape[0])
-    cw = conv_w.reshape(10240, 4)
+    conv_dim = int(qkv_rows.shape[-1])
+    ksize = int(conv_state.shape[0]) + 1
+    qk = int(key_dim) if key_dim is not None else 2048
+    hd = int(head_dim) if head_dim is not None else 128
+    val_dim = conv_dim - 2 * qk
+    if not gdn_conv_norm_supported(conv_dim, qk, hd, ksize):
+        raise ValueError(
+            f"unsupported gdn_conv_norm_rows geometry: C={conv_dim}, QK={qk}, HD={hd}, K={ksize}"
+        )
+    cw = conv_w.reshape(conv_dim, ksize)
+    num_tgs = (conv_dim + TG_THREADS - 1) // TG_THREADS
     k = _rows_kernel()
     q, kk, v, ns = k(
         inputs=[qkv_rows.reshape(-1), conv_state.reshape(-1), cw.reshape(-1)],
-        template=[("T", qkv_rows.dtype), ("S", s_rows)],
-        grid=(NUM_THREADGROUPS * TG_THREADS, 1, 1),
+        template=[
+            ("T", qkv_rows.dtype),
+            ("S", s_rows),
+            ("C", conv_dim),
+            ("QK", qk),
+            ("HD", hd),
+            ("KSIZE", ksize),
+        ],
+        grid=(num_tgs * TG_THREADS, 1, 1),
         threadgroup=(TG_THREADS, 1, 1),
-        output_shapes=[(s_rows, 2048), (s_rows, 2048), (s_rows, 6144), (3, 10240)],
+        output_shapes=[(s_rows, qk), (s_rows, qk), (s_rows, val_dim), (ksize - 1, conv_dim)],
         output_dtypes=[qkv_rows.dtype] * 4,
     )
     return q, kk, v, ns
@@ -207,14 +258,14 @@ def _flattened_gdn_conv_norm_rows(qkv_rows, conv_state, conv_w):
 
 # Launch cut ``gdn_qkv_view`` (class A): the same kernel, reading its rows where
 # the fused input projection wrote them.  At more than one row the q|k|v slice
-# of that projection's output is not contiguous (its rows are 16,480 apart,
-# 10,240 wide), so ``reshape(-1)`` above copies it, one extra launch per GDN
-# layer per verify forward.  Here the rows are bound as they are and the kernel
-# steps by the row stride MLX hands it; the conv state likewise, at its flat
-# step (1 for every state a layer writes).  The arithmetic text is unchanged.
+# of that projection's output is not contiguous (its rows are wider than C),
+# so ``reshape(-1)`` above copies it, one extra launch per GDN layer per verify
+# forward.  Here the rows are bound as they are and the kernel steps by the row
+# stride MLX hands it; the conv state likewise, at its flat step (1 for every
+# state a layer writes).  The arithmetic text is unchanged.
 _SRC_ROWS_VIEW = _SRC_ROWS.replace(
-    "(float)xnew[((t) - 3) * C + c]",
-    "(float)xnew[((t) - 3) * XS + c]",
+    "(float)xnew[((t) - st_rows) * C + c]",
+    "(float)xnew[((t) - st_rows) * XS + c]",
 ).replace(
     "(float)state[(t) * C + c]",
     "(float)state[((t) * C + c) * SS]",
@@ -239,10 +290,17 @@ def _rows_view_kernel():
     )
 
 
-def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
+def fused_gdn_conv_norm_rows_view(
+    qkv_rows,
+    conv_state,
+    conv_w,
+    *,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+):
     """``fused_gdn_conv_norm_rows`` without the flattening copy of ``qkv_rows``.
 
-    ``qkv_rows`` is ``[S, 10240]``, contiguous or a column slice of a wider
+    ``qkv_rows`` is ``[S, C]``, contiguous or a column slice of a wider
     row-major array (any row stride).  The conv state is read at the step of
     its flat reshape, never through ``mx.contiguous``, which also copies a
     state whose recycled buffer is 16 KB larger than the state (round to round
@@ -250,7 +308,17 @@ def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
     contiguous if they are not.
     """
     s_rows = int(qkv_rows.shape[0])
-    cw = conv_w.reshape(10240, 4)
+    conv_dim = int(qkv_rows.shape[-1])
+    ksize = int(conv_state.shape[0]) + 1
+    qk = int(key_dim) if key_dim is not None else 2048
+    hd = int(head_dim) if head_dim is not None else 128
+    val_dim = conv_dim - 2 * qk
+    if not gdn_conv_norm_supported(conv_dim, qk, hd, ksize):
+        raise ValueError(
+            f"unsupported gdn_conv_norm_rows_view geometry: C={conv_dim}, QK={qk}, HD={hd}, K={ksize}"
+        )
+    cw = conv_w.reshape(conv_dim, ksize)
+    num_tgs = (conv_dim + TG_THREADS - 1) // TG_THREADS
     k = _rows_view_kernel()
     q, kk, v, ns = k(
         inputs=[
@@ -258,10 +326,17 @@ def fused_gdn_conv_norm_rows_view(qkv_rows, conv_state, conv_w):
             conv_state.reshape(-1),
             mx.contiguous(cw.reshape(-1)),
         ],
-        template=[("T", qkv_rows.dtype), ("S", s_rows)],
-        grid=(10 * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
-        output_shapes=[(s_rows, 2048), (s_rows, 2048), (s_rows, 6144), (3, 10240)],
+        template=[
+            ("T", qkv_rows.dtype),
+            ("S", s_rows),
+            ("C", conv_dim),
+            ("QK", qk),
+            ("HD", hd),
+            ("KSIZE", ksize),
+        ],
+        grid=(num_tgs * TG_THREADS, 1, 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(s_rows, qk), (s_rows, qk), (s_rows, val_dim), (ksize - 1, conv_dim)],
         output_dtypes=[qkv_rows.dtype] * 4,
     )
     return q, kk, v, ns
@@ -307,18 +382,40 @@ def _register_cuts() -> None:
 _register_cuts()
 
 
-def fused_gdn_conv_norm(qkv_row, conv_state, conv_w):
-    """qkv_row [10240] (post in_proj, pre conv); conv_state [3, 10240];
-    conv_w [10240, 4] (or [10240, 4, 1]). Returns (q [2048] normed+scaled,
-    k [2048] normed, v [6144] silu, new_state [3, 10240])."""
-    cw = conv_w.reshape(10240, 4)
+def fused_gdn_conv_norm(
+    qkv_row,
+    conv_state,
+    conv_w,
+    *,
+    key_dim: int | None = None,
+    head_dim: int | None = None,
+):
+    """qkv_row [C] (post in_proj, pre conv); conv_state [K-1, C];
+    conv_w [C, K(, 1)]. Returns (q [QK], k [QK], v [C-2*QK], new_state [K-1, C])."""
+    conv_dim = int(qkv_row.shape[-1])
+    ksize = int(conv_state.shape[0]) + 1
+    qk = int(key_dim) if key_dim is not None else 2048
+    hd = int(head_dim) if head_dim is not None else 128
+    val_dim = conv_dim - 2 * qk
+    if not gdn_conv_norm_supported(conv_dim, qk, hd, ksize):
+        raise ValueError(
+            f"unsupported gdn_conv_norm geometry: C={conv_dim}, QK={qk}, HD={hd}, K={ksize}"
+        )
+    cw = conv_w.reshape(conv_dim, ksize)
+    num_tgs = (conv_dim + TG_THREADS - 1) // TG_THREADS
     k = _kernel()
     q, kk, v, ns = k(
         inputs=[qkv_row, conv_state.reshape(-1), cw.reshape(-1)],
-        template=[("T", qkv_row.dtype)],
-        grid=(NUM_THREADGROUPS * TG_THREADS, 1, 1),
+        template=[
+            ("T", qkv_row.dtype),
+            ("C", conv_dim),
+            ("QK", qk),
+            ("HD", hd),
+            ("KSIZE", ksize),
+        ],
+        grid=(num_tgs * TG_THREADS, 1, 1),
         threadgroup=(TG_THREADS, 1, 1),
-        output_shapes=[(2048,), (2048,), (6144,), (3, 10240)],
+        output_shapes=[(qk,), (qk,), (val_dim,), (ksize - 1, conv_dim)],
         output_dtypes=[qkv_row.dtype] * 4,
     )
     return q, kk, v, ns

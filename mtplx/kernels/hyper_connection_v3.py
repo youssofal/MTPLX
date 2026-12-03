@@ -35,43 +35,40 @@ using namespace metal;
 # (shared over its 32 simdgroups), then each simdgroup dots its row against
 # normed(x) = x * w_norm * rms[g].
 _SRC_R1 = """
-    constexpr int K = 10240;
-    constexpr int GROUP = 2560;          // hc group width
-    constexpr int QGS = 64;              // quant group size
-    constexpr int NGROUPS = K / QGS;     // 160 quant groups per row
-    constexpr int N_DOWN = 320;
-    constexpr int N_TOTAL = 324;
+    constexpr int K = HC * GROUP;
+    constexpr int NGROUPS = K / QGS;
+    constexpr int N_TOTAL = N_DOWN + HC;
+    constexpr float INV_HC = 1.0f / float(HC);
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
     const uint n = threadgroup_position_in_grid.x * 32 + sg;
 
-    threadgroup float tg_sums[4];
+    threadgroup float tg_sums[HC];
     threadgroup float tg_partial[32];
 
-    // Cooperative x^2 group sums (all 1024 threads, 10 elems each).
-    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = tid; i < K; i += 1024) {
-        const float xv = (float)x[i];
-        part[i / GROUP] += xv * xv;
-    }
-    for (int g = 0; g < 4; ++g) {
-        float v = simd_sum(part[g]);
+    // Cooperative x^2 group sums over arbitrary (HC, GROUP).
+    for (int g = 0; g < HC; ++g) {
+        float part = 0.0f;
+        for (int d = (int)tid; d < GROUP; d += 1024) {
+            const float xv = (float)x[g * GROUP + d];
+            part += xv * xv;
+        }
+        float v = simd_sum(part);
         if (lane == 0) tg_partial[sg] = v;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
-            float acc = (lane < 32) ? tg_partial[lane] : 0.0f;
-            acc = simd_sum(acc);
+            float acc = simd_sum(tg_partial[lane]);
             if (lane == 0) tg_sums[g] = acc;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float rms[4];
-    for (int g = 0; g < 4; ++g) {
+    float rms[HC];
+    for (int g = 0; g < HC; ++g) {
         rms[g] = metal::rsqrt(tg_sums[g] / (float)GROUP + 1e-6f);
     }
-    if (threadgroup_position_in_grid.x == 0 && tid < 4) {
+    if (threadgroup_position_in_grid.x == 0 && tid < (uint)HC) {
         rms_out[tid] = rms[tid];
     }
     if (n >= (uint)N_TOTAL) return;
@@ -80,7 +77,7 @@ _SRC_R1 = """
     const device T* srow = qs + (size_t)n * NGROUPS;
     const device T* brow = qb + (size_t)n * NGROUPS;
     float acc = 0.0f;
-    for (int g = lane; g < NGROUPS; g += 32) {
+    for (int g = (int)lane; g < NGROUPS; g += 32) {
         const float s = (float)srow[g];
         const float b = (float)brow[g];
         const device uint32_t* wg = wrow + g * (QGS / 4);
@@ -102,22 +99,20 @@ _SRC_R1 = """
     acc = simd_sum(acc);
     if (lane == 0) {
         if (n < (uint)N_DOWN) {
-            const float v = acc * 0.25f;               // / hc_count
-            mix_out[n] = (T)(v / (1.0f + metal::exp(-v)));   // silu
+            const float v = acc * INV_HC;                  // / hc_count
+            mix_out[n] = (T)(v / (1.0f + metal::exp(-v))); // silu
         } else {
-            const float v = acc * 0.25f;
+            const float v = acc * INV_HC;
             inject_out[n - N_DOWN] = (T)(2.0f / (1.0f + metal::exp(-v)));
         }
     }
 """
 
-# One simdgroup per output dim d: four K=320 up-rows (d, 2560+d, ...),
+# One simdgroup per output dim d: HC up-rows (d, GROUP+d, ...),
 # sigmoid each, hc-mean of sigmoid * normed.
 _SRC_R2 = """
-    constexpr int KUP = 320;
-    constexpr int GROUP = 2560;
-    constexpr int QGS = 64;
-    constexpr int NG = KUP / QGS;        // 5 quant groups per up row
+    constexpr int NG = KUP / QGS;
+    constexpr float INV_HC = 1.0f / float(HC);
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -126,7 +121,7 @@ _SRC_R2 = """
     if (d >= (uint)GROUP) return;
 
     float acc_mix = 0.0f;
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < HC; ++h) {
         const uint row = (uint)h * GROUP + d;
         const device uint32_t* wrow = qw + (size_t)row * (KUP / 4);
         const device T* srow = qs + (size_t)row * NG;
@@ -157,9 +152,29 @@ _SRC_R2 = """
         acc_mix += m * normed;
     }
     if (lane == 0) {
-        y[d] = (T)(acc_mix * 0.25f);
+        y[d] = (T)(acc_mix * INV_HC);
     }
 """
+
+
+def hyper_v3_supported(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    *,
+    group_size: int = 64,
+) -> bool:
+    """Hardware capability gate for the 8-bit wide hyper-connection v3 read."""
+
+    hc_i = int(hc)
+    d_i = int(hidden)
+    r_i = int(lowrank)
+    gs_i = int(group_size)
+    if hc_i < 2 or hc_i > 32 or d_i <= 0 or r_i <= 0:
+        return False
+    if gs_i <= 0 or gs_i % 4 != 0:
+        return False
+    return (hc_i * d_i) % gs_i == 0 and r_i % gs_i == 0
 
 
 @lru_cache(maxsize=1)
@@ -191,10 +206,17 @@ def prepare_v3_pack(module):
     under the down rows in W1. bf16 module weights stay untouched (prefill
     and the >8-row path keep the eager chain).
     """
-    down = module.input_mix_weight_down.weight  # [320, 10240]
-    up = module.input_mix_weight_up.weight  # [10240, 320]
-    inject = module.block_inject_weight.weight  # [4, 10240]
-    w1 = mx.concatenate([down, inject], axis=0)  # [324, 10240]
+    down = module.input_mix_weight_down.weight  # [R, HC*D]
+    up = module.input_mix_weight_up.weight  # [HC*D, R]
+    inject = module.block_inject_weight.weight  # [HC, HC*D]
+    hc = int(inject.shape[0])
+    lowrank = int(down.shape[0])
+    hidden = int(down.shape[1]) // hc
+    if not hyper_v3_supported(hc, hidden, lowrank, group_size=64):
+        raise ValueError(
+            f"hyper_v3 pack unsupported for hc={hc}, hidden={hidden}, lowrank={lowrank}"
+        )
+    w1 = mx.concatenate([down, inject], axis=0)  # [R+HC, HC*D]
     w1_q, w1_s, w1_b = mx.quantize(w1, group_size=64, bits=8)
     w2_q, w2_s, w2_b = mx.quantize(up, group_size=64, bits=8)
     pack = tuple(mx.contiguous(t) for t in (w1_q, w1_s, w1_b, w2_q, w2_s, w2_b))
@@ -202,30 +224,52 @@ def prepare_v3_pack(module):
     return pack
 
 
-def fused_hyper_read_v3(x_row, wn, pack):
-    """One hyper read for a single row. x_row [10240], wn [10240] bf16.
+def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
+    """One hyper read for a single row. x_row [HC*D], wn [HC*D] bf16.
 
-    Returns (mixed [2560], inject [4]). eps is the family's 1e-6,
+    Returns (mixed [D], inject [HC]). eps is the family's 1e-6,
     baked into the kernel."""
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    qgs = 64
+    lowrank_i = int(lowrank) if lowrank is not None else int(w2_q.shape[1]) * 4
+    hc_i = int(hc) if hc is not None else int(w1_q.shape[0]) - lowrank_i
+    total_width = int(x_row.shape[0])
+    hidden_i = int(hidden) if hidden is not None else total_width // hc_i
+    if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=qgs):
+        raise ValueError(
+            f"hyper_v3 unsupported geometry: hc={hc_i}, hidden={hidden_i}, lowrank={lowrank_i}"
+        )
     r1 = _kernel_r1()
-    n_tgs = (324 + 31) // 32
+    n_total = lowrank_i + hc_i
+    n_tgs = (n_total + 31) // 32
     mix, inject, rms = r1(
         inputs=[x_row, wn, w1_q, w1_s, w1_b],
-        template=[("T", x_row.dtype)],
+        template=[
+            ("T", x_row.dtype),
+            ("HC", hc_i),
+            ("GROUP", hidden_i),
+            ("N_DOWN", lowrank_i),
+            ("QGS", qgs),
+        ],
         grid=(n_tgs * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(320,), (4,), (4,)],
+        output_shapes=[(lowrank_i,), (hc_i,), (hc_i,)],
         output_dtypes=[x_row.dtype, x_row.dtype, mx.float32],
     )
     r2 = _kernel_r2()
-    d_tgs = (2560 + 31) // 32
+    d_tgs = (hidden_i + 31) // 32
     (mixed,) = r2(
         inputs=[x_row, wn, mix, rms, w2_q, w2_s, w2_b],
-        template=[("T", x_row.dtype)],
+        template=[
+            ("T", x_row.dtype),
+            ("HC", hc_i),
+            ("GROUP", hidden_i),
+            ("KUP", lowrank_i),
+            ("QGS", qgs),
+        ],
         grid=(d_tgs * 1024, 1, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(2560,)],
+        output_shapes=[(hidden_i,)],
         output_dtypes=[x_row.dtype],
     )
     return mixed, inject

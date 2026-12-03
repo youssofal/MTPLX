@@ -54,12 +54,38 @@ def _kernel(name: str, dtype, *, input_names, source_text):
     return kernel
 
 
-def source() -> str:
+def source(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+) -> str:
+    rows_i = int(rows)
+    hidden_i = int(hidden)
+    topk_i = int(top_k)
+    if topk_i == 10:
+        reduce_block = """        // Match MLX col_reduce_small for a ten-row BF16 strided reduction:
+        // lanes 0 and 1 first fold rows 8 and 9, then lane 0 folds 1..7.
+        bfloat routed_value = bfloat(
+            float(routed_products[0]) + float(routed_products[8]));
+        bfloat second = bfloat(
+            float(routed_products[1]) + float(routed_products[9]));
+        routed_value = bfloat(float(second) + float(routed_value));
+        for (uint slot = 2; slot < 8; ++slot) {
+            routed_value = bfloat(
+                float(routed_products[slot]) + float(routed_value));
+        }"""
+    else:
+        reduce_block = """        bfloat routed_value = routed_products[0];
+        for (uint slot = 1; slot < TOP_K; ++slot) {
+            routed_value = bfloat(
+                float(routed_products[slot]) + float(routed_value));
+        }"""
     return f"""
         using namespace metal;
-        constexpr uint ROWS = {ROWS};
-        constexpr uint HIDDEN = {HIDDEN};
-        constexpr uint TOP_K = {TOP_K};
+        constexpr uint ROWS = {rows_i};
+        constexpr uint HIDDEN = {hidden_i};
+        constexpr uint TOP_K = {topk_i};
 
         uint index = thread_position_in_grid.x;
         if (index >= ROWS * HIDDEN) {{
@@ -76,17 +102,7 @@ def source() -> str:
                 float(down_value) * float(route_scores[row * TOP_K + slot]));
         }}
 
-        // Match MLX col_reduce_small for a ten-row BF16 strided reduction:
-        // lanes 0 and 1 first fold rows 8 and 9, then lane 0 folds 1..7.
-        bfloat routed_value = bfloat(
-            float(routed_products[0]) + float(routed_products[8]));
-        bfloat second = bfloat(
-            float(routed_products[1]) + float(routed_products[9]));
-        routed_value = bfloat(float(second) + float(routed_value));
-        for (uint slot = 2; slot < 8; ++slot) {{
-            routed_value = bfloat(
-                float(routed_products[slot]) + float(routed_value));
-        }}
+{reduce_block}
 
         bfloat gated_shared = bfloat(
             float(shared_factor[row])
@@ -95,46 +111,68 @@ def source() -> str:
     """
 
 
-def residual_source() -> str:
+def residual_source(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    hc_count: int = 4,
+) -> str:
     """Return the exact combine tail with the decoder residual store fused."""
 
+    hc_i = int(hc_count)
+    base = source(rows=rows, hidden=hidden, top_k=top_k)
     stock_store = (
         "output[index] = bfloat(float(routed_value) + float(gated_shared));"
     )
-    residual_store = """bfloat block_out = bfloat(
+    residual_store = f"""bfloat block_out = bfloat(
             float(routed_value) + float(gated_shared));
-        for (uint stream = 0; stream < 4; ++stream) {
+        for (uint stream = 0; stream < {hc_i}; ++stream) {{
             uint hidden_index =
-                (row * 4 + stream) * HIDDEN + column;
-            bfloat inject_value = inject[row * 4 + stream];
+                (row * {hc_i} + stream) * HIDDEN + column;
+            bfloat inject_value = inject[row * {hc_i} + stream];
             bfloat product = bfloat(
                 float(block_out) * float(inject_value));
             output[hidden_index] = bfloat(
                 float(hyper[hidden_index]) + float(product));
-        }"""
-    fused = source().replace(stock_store, residual_store)
-    if fused == source():
+        }}"""
+    fused = base.replace(stock_store, residual_store)
+    if fused == base:
         raise RuntimeError("Qwen4 M4 residual-tail store substitution failed")
     return fused
 
 
-def launch_geometry() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    return ((ROWS * HIDDEN, 1, 1), (THREADS, 1, 1))
+def launch_geometry(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    return ((int(rows) * int(hidden), 1, 1), (THREADS, 1, 1))
 
 
-def residual_launch_geometry() -> tuple[
-    tuple[int, int, int], tuple[int, int, int]
-]:
-    return launch_geometry()
+def residual_launch_geometry(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    return launch_geometry(rows=rows, hidden=hidden)
 
 
-def bind() -> Callable[[Any, Any, Any, Any], mx.array]:
-    grid, threadgroup = launch_geometry()
+def bind(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+) -> Callable[[Any, Any, Any, Any], mx.array]:
+    rows_i, hidden_i, topk_i = int(rows), int(hidden), int(top_k)
+    grid, threadgroup = launch_geometry(rows=rows_i, hidden=hidden_i)
+    is_default = (rows_i, hidden_i, topk_i) == (ROWS, HIDDEN, TOP_K)
+    tag = "" if is_default else f"_r{rows_i}_h{hidden_i}_k{topk_i}"
 
     def combine(routed_down, shared_down, route_scores, shared_factor):
         dtype = routed_down.dtype
         kernel = _kernel(
-            "mtplx_qwen4_m4_combine_tail",
+            "mtplx_qwen4_m4_combine_tail" + tag,
             dtype,
             input_names=[
                 "routed_down",
@@ -142,13 +180,13 @@ def bind() -> Callable[[Any, Any, Any, Any], mx.array]:
                 "route_scores",
                 "shared_factor",
             ],
-            source_text=source(),
+            source_text=source(rows=rows_i, hidden=hidden_i, top_k=topk_i),
         )
         (output,) = kernel(
             inputs=[routed_down, shared_down, route_scores, shared_factor],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, HIDDEN)],
+            output_shapes=[(rows_i, hidden_i)],
             output_dtypes=[dtype],
         )
         return output
@@ -156,10 +194,19 @@ def bind() -> Callable[[Any, Any, Any, Any], mx.array]:
     return combine
 
 
-def bind_residual_tail() -> Callable[[Any, Any, Any, Any, Any, Any], mx.array]:
+def bind_residual_tail(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    hc_count: int = 4,
+) -> Callable[[Any, Any, Any, Any, Any, Any], mx.array]:
     """Bind the physical-M4 combine plus exact decoder residual store (BF16 or FP16 stream)."""
 
-    grid, threadgroup = residual_launch_geometry()
+    rows_i, hidden_i, topk_i, hc_i = int(rows), int(hidden), int(top_k), int(hc_count)
+    grid, threadgroup = residual_launch_geometry(rows=rows_i, hidden=hidden_i)
+    is_default = (rows_i, hidden_i, topk_i, hc_i) == (ROWS, HIDDEN, TOP_K, 4)
+    tag = "" if is_default else f"_r{rows_i}_h{hidden_i}_k{topk_i}_hc{hc_i}"
 
     def residual_tail(
         routed_down,
@@ -171,7 +218,7 @@ def bind_residual_tail() -> Callable[[Any, Any, Any, Any, Any, Any], mx.array]:
     ):
         dtype = hyper.dtype
         kernel = _kernel(
-            "mtplx_qwen4_m4_combine_residual_tail",
+            "mtplx_qwen4_m4_combine_residual_tail" + tag,
             dtype,
             input_names=[
                 "routed_down",
@@ -181,7 +228,9 @@ def bind_residual_tail() -> Callable[[Any, Any, Any, Any, Any, Any], mx.array]:
                 "hyper",
                 "inject",
             ],
-            source_text=residual_source(),
+            source_text=residual_source(
+                rows=rows_i, hidden=hidden_i, top_k=topk_i, hc_count=hc_i
+            ),
         )
         (output,) = kernel(
             inputs=[
@@ -194,7 +243,7 @@ def bind_residual_tail() -> Callable[[Any, Any, Any, Any, Any, Any], mx.array]:
             ],
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(ROWS, 4 * HIDDEN)],
+            output_shapes=[(rows_i, hc_i * hidden_i)],
             output_dtypes=[dtype],
         )
         return output.reshape(*hyper.shape)

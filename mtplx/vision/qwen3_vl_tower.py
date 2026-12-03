@@ -124,12 +124,54 @@ class Qwen3VLVisionConfig:
     temporal_patch_size: int = 2
     in_channels: int = 3
     num_position_embeddings: int = 2304
+    rope_theta: float = 10000.0
     deepstack_visual_indexes: list[int] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, params: dict) -> "Qwen3VLVisionConfig":
+    def from_dict(
+        cls,
+        params: dict,
+        *,
+        parent_config: dict | None = None,
+    ) -> "Qwen3VLVisionConfig":
+        from mtplx.backends import qwen4_defaults as q4d
+
+        data = dict(params or {})
+        raw_mt = str(data.get("model_type") or "").strip().lower()
+        # Old checkpoint compatibility: map bare qwen4 / qwen4_moe vision
+        # model_type to its explicit *_vision type.
+        if raw_mt == "qwen4":
+            data["model_type"] = "qwen4_vision"
+            raw_mt = "qwen4_vision"
+        elif raw_mt == "qwen4_moe":
+            data["model_type"] = "qwen4_moe_vision"
+            raw_mt = "qwen4_moe_vision"
+        elif raw_mt == "qwen4_exp":
+            data["model_type"] = "qwen4_exp_vision"
+            raw_mt = "qwen4_exp_vision"
+
+        is_q4_vision = (
+            raw_mt in q4d.QWEN4_VISION_MODEL_TYPES
+            or raw_mt.startswith("qwen4")
+            or (parent_config is not None and q4d.is_qwen4_config(parent_config))
+        )
+        if is_q4_vision and data.get("out_hidden_size") is None:
+            vdefaults = q4d.vision_defaults_for(parent_config or raw_mt)
+            data["out_hidden_size"] = int(vdefaults["out_hidden_size"])
+
+        # Normalize list/tuple patch_size & temporal_patch_size (HF list forms).
+        for key in ("patch_size", "temporal_patch_size", "spatial_merge_size"):
+            val = data.get(key)
+            if isinstance(val, (list, tuple)) and val:
+                data[key] = int(val[0])
+
+        rope_params = data.get("rope_parameters")
+        if data.get("rope_theta") is None and isinstance(rope_params, dict):
+            if rope_params.get("rope_theta") is not None:
+                data["rope_theta"] = float(rope_params["rope_theta"])
+
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in params.items() if k in known})
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def _sdpa_heads_mode() -> str:
@@ -528,7 +570,9 @@ class Qwen3VLVisionTower(nn.Module):
         )
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = VisionRotaryEmbedding(head_dim // 2)
+        self.rotary_pos_emb = VisionRotaryEmbedding(
+            head_dim // 2, theta=float(config.rope_theta)
+        )
 
         self.pos_embed = nn.Embedding(
             config.num_position_embeddings, config.hidden_size
@@ -552,7 +596,9 @@ class Qwen3VLVisionTower(nn.Module):
         if not isinstance(vision_config, dict):
             raise ValueError(f"{model_dir} has no vision_config in config.json")
 
-        tower = cls(Qwen3VLVisionConfig.from_dict(vision_config))
+        tower = cls(
+            Qwen3VLVisionConfig.from_dict(vision_config, parent_config=config)
+        )
 
         weight_map = checkpoint_weight_map(model_dir)
         if weight_map is None:

@@ -65,7 +65,19 @@ def _read_json(path: Path) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+def _scalar_int(value: object, default: int) -> int:
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return int(default)
+        value = value[0]
+    if value is None:
+        return int(default)
+    return int(value)
+
+
 def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
+    from mtplx.backends import qwen4_defaults as q4d
+
     model_dir = Path(path)
 
     config = _read_json(model_dir / "config.json")
@@ -96,6 +108,11 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
                           spatial_merge_size=vision_config["adapter_merge_size"], patch_size=vision_config["native_patch_size"],
                           temporal_patch_size=vision_config["temporal_patch_size"],
                           out_hidden_size=text_config["hidden_size"], model_type="inkling2_loop")
+
+    is_q4 = q4d.is_qwen4_config(config)
+    q4_token_ids = q4d.vision_token_ids_for(config) if is_q4 else None
+    q4_vdefaults = q4d.vision_defaults_for(config) if is_q4 else None
+
     rope_parameters = (
         text_config.get("rope_parameters") if isinstance(text_config, dict) else None
     )
@@ -106,21 +123,46 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
         if isinstance(raw_section, (list, tuple)) and raw_section:
             mrope_section = tuple(int(x) for x in raw_section)
         mrope_interleaved = bool(rope_parameters.get("mrope_interleaved", False))
+    if is_q4 and mrope_section is None:
+        resolved_text = q4d.resolve_qwen4_text_config(config)
+        sec = resolved_text.get("mrope_section")
+        if isinstance(sec, (list, tuple)) and sec:
+            mrope_section = tuple(int(x) for x in sec)
+        if not (isinstance(rope_parameters, dict) and "mrope_interleaved" in rope_parameters):
+            mrope_interleaved = bool(resolved_text.get("mrope_interleaved", False))
+
+    default_image_id = q4_token_ids["image_token_id"] if q4_token_ids else _DEFAULT_IMAGE_TOKEN_ID
+    default_video_id = q4_token_ids["video_token_id"] if q4_token_ids else _DEFAULT_VIDEO_TOKEN_ID
+    default_vstart_id = (
+        q4_token_ids["vision_start_token_id"]
+        if q4_token_ids
+        else _DEFAULT_VISION_START_TOKEN_ID
+    )
+    default_vend_id = (
+        q4_token_ids["vision_end_token_id"]
+        if q4_token_ids
+        else _DEFAULT_VISION_END_TOKEN_ID
+    )
+    default_out_hidden = (
+        int(q4_vdefaults["out_hidden_size"])
+        if q4_vdefaults is not None
+        else 5120
+    )
 
     return VisionSpec(
         model_dir=str(model_dir),
-        image_token_id=int(config.get("image_token_id", _DEFAULT_IMAGE_TOKEN_ID)),
-        video_token_id=int(config.get("video_token_id", _DEFAULT_VIDEO_TOKEN_ID)),
+        image_token_id=int(config.get("image_token_id", default_image_id)),
+        video_token_id=int(config.get("video_token_id", default_video_id)),
         vision_start_token_id=int(
-            config.get("vision_start_token_id", _DEFAULT_VISION_START_TOKEN_ID)
+            config.get("vision_start_token_id", default_vstart_id)
         ),
         vision_end_token_id=int(
-            config.get("vision_end_token_id", _DEFAULT_VISION_END_TOKEN_ID)
+            config.get("vision_end_token_id", default_vend_id)
         ),
-        spatial_merge_size=int(vision_config.get("spatial_merge_size", 2)),
-        patch_size=int(vision_config.get("patch_size", 16)),
-        temporal_patch_size=int(vision_config.get("temporal_patch_size", 2)),
-        out_hidden_size=int(vision_config.get("out_hidden_size", 5120)),
+        spatial_merge_size=_scalar_int(vision_config.get("spatial_merge_size"), 2),
+        patch_size=_scalar_int(vision_config.get("patch_size"), 16),
+        temporal_patch_size=_scalar_int(vision_config.get("temporal_patch_size"), 2),
+        out_hidden_size=_scalar_int(vision_config.get("out_hidden_size"), default_out_hidden),
         # Only a hyper-connection trunk takes its family's name (its rope is chosen by it); every other pack
         # keeps its config's own string (a Prism pack is "prism_hadamard_qwen35", not the family it signs as).
         model_type=signature.QWEN4 if signature.is_qwen4(config) else str(config.get("model_type", "")),
