@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "O MTP escreve vários tokens por passo, e é daí que vem a velocidade do MTPLX. O Baseline escreve um token por vez: a mesma qualidade, mais lento. Use para comparar.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Desligado, a cabeça de rascunho não é carregada e o modelo roda como Baseline, seja qual for o modo de geração: mais lento. Deixe ligado.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Depois de uma mudança, cada conversa que você continuar lê o prompt inteiro de novo uma vez: os prompts salvos ficam guardados por posição.";
+"S-Mode" = "Modo S";
+"Off (Lossless)" = "Desativado (Sem perda)";
+"S-Mode Standard" = "Modo S Padrão";
+"S-Mode Extreme" = "Modo S Extremo";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "Modo de computação aproximada opcional para decodificação mais rápida em contextos longos. Desativado por padrão (sem perda). Alterar reinicia o MTPLX.";
+"S-Mode Standard active (lossy)" = "Modo S Padrão ativo (aproximado)";
+"S-Mode Extreme active (lossy)" = "Modo S Extremo ativo (aproximado)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "O modo de computação aproximada permanece ativo após reiniciar. A saída pode diferir da qualidade sem perda.";
+"Switch to Lossless" = "Voltar para Sem perda";
+"Runtime Receipt" = "Recibo de Execução";
+"Native Rounds" = "Rodadas Nativas";
+"Compute Mode" = "Modo de Computação";
+"GPU Energy" = "Energia da GPU";
+"MLX Fallback" = "Fallback MLX";

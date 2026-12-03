@@ -1,4 +1,4 @@
-"""Self-contained Qwen3-VL vision support for qwen3_5 / qwen3_6 checkpoints."""
+"""Self-contained vision support for Qwen3-VL, Inkling, and Gemma 4 checkpoints."""
 
 from __future__ import annotations
 
@@ -7,6 +7,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mtplx.backends import signature
+from mtplx.vision.gemma4_vision_tower import (
+    GEMMA4_DEFAULT_BOI_TOKEN_ID,
+    GEMMA4_DEFAULT_EOI_TOKEN_ID,
+    GEMMA4_DEFAULT_IMAGE_TOKEN_ID,
+    GEMMA4_DEFAULT_VIDEO_TOKEN_ID,
+    Gemma4VisionConfig,
+    Gemma4VisionTower,
+    load_gemma4_image_processor_config,
+    preprocess_gemma4_image,
+    resolve_gemma4_model_dir,
+    resolve_gemma4_vision_prefixes,
+)
 from mtplx.vision.qwen3_vl_tower import (
     Qwen3VLVisionConfig,
     Qwen3VLVisionTower,
@@ -15,17 +27,23 @@ from mtplx.vision.qwen3_vl_tower import (
 )
 
 __all__ = [
+    "Gemma4VisionConfig",
+    "Gemma4VisionTower",
     "Qwen3VLVisionConfig",
     "Qwen3VLVisionTower",
     "VisionSpec",
     "checkpoint_weight_map",
+    "load_gemma4_image_processor_config",
     "load_vision_tower",
+    "preprocess_gemma4_image",
+    "resolve_gemma4_model_dir",
+    "resolve_gemma4_vision_prefixes",
     "resolve_vision_prefix",
     "vision_spec_for_model_dir",
 ]
 
-# Family defaults from mlx-vlm's qwen3_5 ModelConfig; real checkpoints carry
-# explicit values in config.json which always win.
+# Family defaults for Qwen3-VL checkpoints; real checkpoints carry explicit
+# values in config.json which always win.
 _DEFAULT_IMAGE_TOKEN_ID = 248056
 _DEFAULT_VIDEO_TOKEN_ID = 248057
 _DEFAULT_VISION_START_TOKEN_ID = 248045
@@ -78,7 +96,7 @@ def _scalar_int(value: object, default: int) -> int:
 def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
     from mtplx.backends import qwen4_defaults as q4d
 
-    model_dir = Path(path)
+    model_dir = resolve_gemma4_model_dir(path)
 
     config = _read_json(model_dir / "config.json")
     if config is None:
@@ -87,21 +105,38 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
     if not isinstance(vision_config, dict):
         return None
 
-    # Gemma 4 vision packs carry SigLIP/encoder weights under vision_tower.* +
-    # embed_vision.* and require a dedicated Gemma 4 vision adapter plus
-    # bidirectional vision attention masks in gemma4_assistant.py. Never route
-    # them into Qwen3VLVisionTower until that runtime adapter lands.
-    if (
+    is_gemma4 = (
         str(config.get("model_type") or "").strip().lower() == "gemma4"
         or str(vision_config.get("model_type") or "").strip().lower() == "gemma4_vision"
-    ):
-        return None
-
+    )
     weight_map = checkpoint_weight_map(model_dir)
-    if weight_map is None or resolve_vision_prefix(weight_map) is None:
+    if weight_map is None:
         return None
 
     text_config = config.get("text_config")
+    if is_gemma4:
+        if resolve_gemma4_vision_prefixes(weight_map) is None:
+            return None
+        text_hidden = (
+            _scalar_int(text_config.get("hidden_size"), 5376)
+            if isinstance(text_config, dict)
+            else _scalar_int(config.get("hidden_size"), 5376)
+        )
+        return VisionSpec(
+            model_dir=str(model_dir),
+            image_token_id=int(config.get("image_token_id", GEMMA4_DEFAULT_IMAGE_TOKEN_ID)),
+            video_token_id=int(config.get("video_token_id", GEMMA4_DEFAULT_VIDEO_TOKEN_ID)),
+            vision_start_token_id=int(config.get("boi_token_id", GEMMA4_DEFAULT_BOI_TOKEN_ID)),
+            vision_end_token_id=int(config.get("eoi_token_id", GEMMA4_DEFAULT_EOI_TOKEN_ID)),
+            spatial_merge_size=_scalar_int(vision_config.get("pooling_kernel_size"), 3),
+            patch_size=_scalar_int(vision_config.get("patch_size"), 16),
+            temporal_patch_size=1,
+            out_hidden_size=text_hidden,
+            model_type="gemma4",
+        )
+
+    if resolve_vision_prefix(weight_map) is None:
+        return None
     if config.get("model_type") == "inkling2_loop":
         return VisionSpec(model_dir=str(model_dir), image_token_id=200054, video_token_id=-1,
                           vision_start_token_id=200005, vision_end_token_id=200010,
@@ -171,13 +206,18 @@ def vision_spec_for_model_dir(path: str | Path) -> VisionSpec | None:
     )
 
 
-_TOWER_CACHE: dict[str, Qwen3VLVisionTower] = {}
+_TOWER_CACHE: dict[str, Qwen3VLVisionTower | Gemma4VisionTower] = {}
 
 
-def load_vision_tower(path: str | Path) -> Qwen3VLVisionTower:
-    key = str(Path(path).resolve())
+def load_vision_tower(path: str | Path) -> Qwen3VLVisionTower | Gemma4VisionTower:
+    resolved_dir = resolve_gemma4_model_dir(path)
+    key = str(resolved_dir.resolve())
     tower = _TOWER_CACHE.get(key)
     if tower is None:
-        tower = Qwen3VLVisionTower.from_model_dir(key)
+        spec = vision_spec_for_model_dir(resolved_dir)
+        if spec is not None and spec.model_type == "gemma4":
+            tower = Gemma4VisionTower.from_model_dir(key)
+        else:
+            tower = Qwen3VLVisionTower.from_model_dir(key)
         _TOWER_CACHE[key] = tower
     return tower

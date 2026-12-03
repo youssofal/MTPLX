@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP menulis beberapa token per langkah, dari situlah kecepatan MTPLX. Baseline menulis satu token setiap kali: kualitas sama, lebih lambat. Gunakan untuk membandingkan.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Jika mati, draft head tidak dimuat, jadi model berjalan sebagai Baseline apa pun mode generasinya: lebih lambat. Biarkan menyala.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Setelah perubahan, setiap percakapan yang Anda lanjutkan membaca ulang seluruh prompt-nya sekali: prompt tersimpan dipisahkan per posisi.";
+"S-Mode" = "Mode S";
+"Off (Lossless)" = "Nonaktif (Lossless)";
+"S-Mode Standard" = "Mode S Standar";
+"S-Mode Extreme" = "Mode S Ekstrem";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "Mode komputasi aproksimasi opsional untuk dekode konteks panjang yang lebih cepat. Nonaktif secara bawaan (lossless). Mengubah ini akan memulai ulang MTPLX.";
+"S-Mode Standard active (lossy)" = "Mode S Standar aktif (aproksimasi)";
+"S-Mode Extreme active (lossy)" = "Mode S Ekstrem aktif (aproksimasi)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "Mode komputasi aproksimasi tetap aktif setelah mulai ulang. Hasil dapat berbeda dari kualitas lossless.";
+"Switch to Lossless" = "Kembali ke Lossless";
+"Runtime Receipt" = "Ringkasan Runtime";
+"Native Rounds" = "Putaran Native";
+"Compute Mode" = "Mode Komputasi";
+"GPU Energy" = "Energi GPU";
+"MLX Fallback" = "Cadangan MLX";

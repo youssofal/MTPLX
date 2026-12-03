@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP пишет несколько токенов за шаг, отсюда скорость MTPLX. Baseline пишет по одному токену: то же качество, но медленнее. Используйте для сравнения.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Если выключить, черновая голова не загружается, и модель работает как Baseline, что бы ни стояло в режиме генерации: медленнее. Оставьте включённым.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "После изменения каждый продолжаемый разговор один раз заново читает весь свой промпт: сохранённые промпты хранятся отдельно для каждого положения.";
+"S-Mode" = "Режим S";
+"Off (Lossless)" = "Выкл. (Без потерь)";
+"S-Mode Standard" = "Режим S Стандарт";
+"S-Mode Extreme" = "Режим S Экстрим";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "Опциональный приближённый режим вычислений для ускорения длинного контекста. По умолчанию выключен (без потерь). Изменение перезапускает MTPLX.";
+"S-Mode Standard active (lossy)" = "Активен Режим S Стандарт (с потерями)";
+"S-Mode Extreme active (lossy)" = "Активен Режим S Экстрим (с потерями)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "Приближённый режим сохраняется после перезапуска. Ответы могут отличаться от режима без потерь.";
+"Switch to Lossless" = "Переключить на Без потерь";
+"Runtime Receipt" = "Отчёт рантайма";
+"Native Rounds" = "Нативные раунды";
+"Compute Mode" = "Режим вычислений";
+"GPU Energy" = "Энергия GPU";
+"MLX Fallback" = "Резервный путь MLX";

@@ -124,7 +124,7 @@ public enum RuntimeSetupEvent: Equatable, Sendable {
 // - Terminal CLI: the user's terminal always ends up with a current
 //   `mtplx` — never a suggestion to fix it themselves. No CLI →
 //   install the shim (`~/.mtplx/bin/mtplx` wrapper around the app engine
-//   plus a PATH line in `~/.zshrc`, no sudo, LM Studio-style). Stale
+//   plus a PATH line in `~/.zshrc`, no sudo, user-local shim). Stale
 //   Homebrew → upgraded through brew; if brew fails, the shim
 //   shadows it. Stale anything else (pip, custom, unreadable) → the
 //   shim shadows it in place; their file is never touched. The one

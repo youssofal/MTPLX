@@ -1,8 +1,7 @@
 """Gemma 4 31B assistant-backed MTP scaffold.
 
-This module is intentionally local to MTPLX and keeps MLX imports lazy.  The
-implementation is based on the official Google Gemma 4 assistant config shape
-and the MLX drafter mechanics demonstrated in Blaizzy/mlx-vlm PR #1112. Gemma
+This module is intentionally local to MTPLX and keeps MLX imports lazy. The
+implementation follows the official Google Gemma 4 assistant configuration and
 uses target-sampled prefix verification rather than Qwen-style p/q residual
 correction.
 """
@@ -137,10 +136,10 @@ def _gemma4_draft_position(kv_offset: Any) -> Any:
 def _sample_token_ids_from_logits_mlx(logits: Any, sampler: SamplerConfig):
     """Sample token ids on-device from target/drafter logits.
 
-    Gemma's MTP path follows the MLX-VLM target-prefix verifier: both drafter
-    and target verifier rows are sampled directly, and proposal tokens are
-    accepted only while they match the target samples. No p/q or residual
-    distribution is needed for this backend.
+    Gemma's MTP path uses a target-prefix verifier: both drafter and target
+    verifier rows are sampled directly, and proposal tokens are accepted only
+    while they match the target samples. No p/q or residual distribution is
+    needed for this backend.
     """
 
     mx = _require_mlx_core()
@@ -921,6 +920,164 @@ def gemma4_prefill_spans(rows: int, width: int | None) -> list[tuple[int, int]]:
     return list(pairwise(edges))
 
 
+def _gemma4_image_token_runs(
+    token_ids: Sequence[int], image_token_id: int
+) -> list[tuple[int, int]]:
+    """Return contiguous ``[start, end)`` spans of ``image_token_id`` in ``token_ids``."""
+    runs: list[tuple[int, int]] = []
+    start: int | None = None
+    target = int(image_token_id)
+    for idx, tok in enumerate(token_ids):
+        if int(tok) == target:
+            if start is None:
+                start = idx
+        elif start is not None:
+            runs.append((start, idx))
+            start = None
+    if start is not None:
+        runs.append((start, len(token_ids)))
+    return runs
+
+
+def gemma4_vision_prefill_spans(
+    prompt_ids: Sequence[int],
+    width: int | None,
+    *,
+    image_token_id: int | None,
+) -> list[tuple[int, int]]:
+    """Chunk spans for Gemma 4 prefill that never split a contiguous image block.
+
+    Splitting an image block across prefill chunks would break intra-image
+    bidirectional visibility under ``use_bidirectional_attention == "vision"``.
+    """
+    n = len(prompt_ids)
+    base = gemma4_prefill_spans(n, width)
+    if len(base) <= 1 or image_token_id is None:
+        return base
+    runs = _gemma4_image_token_runs(prompt_ids, int(image_token_id))
+    if not runs:
+        return base
+
+    adjusted: list[tuple[int, int]] = []
+    cursor = 0
+    step = max(GEMMA4_MIN_PREFILL_CHUNK, int(width or n))
+    while cursor < n:
+        end = min(n, cursor + step)
+        if end < n:
+            for run_start, run_end in runs:
+                if run_start < end < run_end:
+                    # Prefer keeping the entire image block in the next chunk;
+                    # if it starts at/before cursor, extend to finish it whole.
+                    end = run_start if run_start > cursor else run_end
+                    break
+        if end <= cursor:
+            end = min(n, cursor + step)
+        adjusted.append((cursor, end))
+        cursor = end
+    return adjusted
+
+
+def build_gemma4_bidirectional_vision_mask(
+    token_ids: Sequence[int] | Any,
+    *,
+    cache: Any = None,
+    cache_offset: int = 0,
+    image_token_id: int,
+    window_size: int | None = None,
+) -> Any:
+    """Build a boolean attention mask with bidirectional intra-image visibility.
+
+    Every token attends causally to all preceding tokens (bounded by
+    ``window_size`` on sliding-window layers), AND tokens belonging to the same
+    contiguous ``image_token_id`` span attend bidirectionally to each other.
+    """
+    mx = _require_mlx_core()
+    if hasattr(token_ids, "tolist"):
+        raw = token_ids.tolist()
+        if raw and isinstance(raw[0], list):
+            ids = [int(t) for t in raw[0]]
+        else:
+            ids = [int(t) for t in raw]
+    else:
+        ids = [int(t) for t in token_ids]
+    n = len(ids)
+    if n <= 0:
+        return None
+
+    # Build base causal / sliding-window boolean mask.
+    base_mask = None
+    if cache is not None and hasattr(cache, "make_mask"):
+        try:
+            candidate = cache.make_mask(n, return_array=True, window_size=window_size)
+            if isinstance(candidate, mx.array):
+                base_mask = candidate.astype(mx.bool_)
+        except Exception:
+            base_mask = None
+
+    if base_mask is None:
+        offset = max(0, int(cache_offset))
+        kv_len = offset + n
+        q_pos = mx.arange(offset, offset + n, dtype=mx.int32)[:, None]
+        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
+        base_mask = k_pos <= q_pos
+        if window_size is not None and int(window_size) > 0:
+            base_mask = base_mask & (q_pos < (k_pos + int(window_size)))
+
+    runs = _gemma4_image_token_runs(ids, int(image_token_id))
+    if not runs:
+        return base_mask
+
+    block_ids = np.zeros(n, dtype=np.int32)
+    for block_num, (start, end) in enumerate(runs, start=1):
+        block_ids[start:end] = block_num
+    same_block_np = (block_ids[:, None] > 0) & (block_ids[:, None] == block_ids[None, :])
+    if window_size is not None and int(window_size) > 0:
+        local_idx = np.arange(n, dtype=np.int32)
+        same_block_np = same_block_np & (
+            np.abs(local_idx[:, None] - local_idx[None, :]) < int(window_size)
+        )
+    same_block = mx.array(same_block_np, dtype=mx.bool_)
+    while same_block.ndim < base_mask.ndim:
+        same_block = mx.expand_dims(same_block, axis=0)
+
+    kv_len = int(base_mask.shape[-1])
+    if kv_len == n:
+        return base_mask | same_block
+    if kv_len > n:
+        prefix = base_mask[..., :, : kv_len - n]
+        tail = base_mask[..., :, kv_len - n :] | same_block
+        return mx.concatenate([prefix, tail], axis=-1)
+    # Sliding cache truncated to shorter than n: align with the last kv_len keys.
+    return base_mask | same_block[..., :, n - kv_len :]
+
+
+def _splice_gemma4_vision_embeddings(
+    scaled_hidden: Any,
+    inputs: Any,
+    vision_splice: Any,
+) -> Any:
+    """Splice projected Gemma 4 vision embeddings AFTER text ``embed_scale``.
+
+    Projected vision embeddings are already in language-model scale; applying
+    ``embed_scale`` again would inflate them by ``sqrt(hidden_size)``.
+    """
+    from mtplx.vision.splice import _splice_rows_into_embedded
+
+    pad_id = int(vision_splice.image_pad_token_id)
+    mask = inputs == pad_id
+    pad_count = int(mask.sum().item())
+    if pad_count == 0:
+        return scaled_hidden
+    if vision_splice.remaining() < pad_count:
+        raise ValueError(
+            "Gemma 4 vision splice underflow: prompt has more image tokens "
+            f"({vision_splice.cursor + pad_count}) than vision rows ({vision_splice.total_rows})"
+        )
+    rows = vision_splice.embeddings[vision_splice.cursor : vision_splice.cursor + pad_count]
+    vision_splice.cursor += pad_count
+    return _splice_rows_into_embedded(scaled_hidden, mask, rows)
+
+
 class Gemma4TargetAdapter:
     """Wrap the loaded MLX-LM Gemma 4 target and expose shared-KV hooks."""
 
@@ -1003,6 +1160,61 @@ class Gemma4TargetAdapter:
             if item is not None and getattr(item, "max_size", None) is not None
         }
 
+    def _make_vision_aware_masks(
+        self,
+        inputs: Any,
+        h: Any,
+        cache: list[Any],
+        *,
+        vision_splice: Any | None = None,
+    ) -> list[Any]:
+        config = getattr(self.text_model, "config", None)
+        bidir_mode = getattr(config, "use_bidirectional_attention", None)
+        use_vision_bidir = bidir_mode == "vision" or bidir_mode is True
+        q_len = _shape_dim(inputs, 1, fallback=1)
+        if not use_vision_bidir or q_len <= 1:
+            return self.text_model._make_masks(h, cache)
+
+        image_token_id = (
+            int(vision_splice.image_pad_token_id)
+            if vision_splice is not None
+            else int(getattr(config, "image_token_id", 258880) or 258880)
+        )
+        has_image_tokens = int((inputs == image_token_id).sum().item()) > 0
+        if not has_image_tokens:
+            return self.text_model._make_masks(h, cache)
+
+        layers = list(getattr(self.text_model, "layers"))
+        sliding_window = getattr(
+            self.text_model,
+            "window_size",
+            getattr(config, "sliding_window", None),
+        )
+        mask_by_type: dict[str, Any] = {}
+        masks: list[Any] = []
+        for layer, layer_cache in zip(layers, cache):
+            layer_type = str(getattr(layer, "layer_type", "full_attention"))
+            if layer_type not in mask_by_type:
+                win = (
+                    int(sliding_window)
+                    if layer_type == "sliding_attention" and sliding_window is not None
+                    else None
+                )
+                offset = (
+                    _offset_to_int(getattr(layer_cache, "offset", 0))
+                    if layer_cache is not None
+                    else 0
+                )
+                mask_by_type[layer_type] = build_gemma4_bidirectional_vision_mask(
+                    inputs,
+                    cache=layer_cache,
+                    cache_offset=offset,
+                    image_token_id=image_token_id,
+                    window_size=win,
+                )
+            masks.append(mask_by_type[layer_type])
+        return masks
+
     def forward_with_state(
         self,
         inputs: Any,
@@ -1013,6 +1225,7 @@ class Gemma4TargetAdapter:
         long_context_policy: Gemma4LongContextPolicy | None = None,
         compute_logits: bool = True,
         include_cache_offset: bool = True,
+        vision_splice: Any | None = None,
     ) -> Gemma4TargetOutput:
         phase = _normalize_attention_phase(phase)
         q_len = _shape_dim(inputs, 1, fallback=1)
@@ -1025,6 +1238,10 @@ class Gemma4TargetAdapter:
 
         input_embeddings = self.text_model.embed_tokens(inputs)
         h = input_embeddings * float(getattr(self.text_model, "embed_scale", 1.0))
+        if vision_splice is not None:
+            # Post-embed_scale splice: projected vision rows must not be scaled
+            # a second time by sqrt(hidden_size).
+            h = _splice_gemma4_vision_embeddings(h, inputs, vision_splice)
         if getattr(self.text_model, "hidden_size_per_layer_input", 0):
             raise Gemma4AssistantUnsupported("per-layer Gemma inputs are not scaffolded")
 
@@ -1035,7 +1252,9 @@ class Gemma4TargetAdapter:
         else:
             cache = list(cache) + [None] * (len(layers) - len(cache))
 
-        masks = self.text_model._make_masks(h, cache)
+        masks = self._make_vision_aware_masks(
+            inputs, h, cache, vision_splice=vision_splice
+        )
         shared_kv_states: dict[str, Any] = {}
         intermediates = [(None, None)] * len(layers)
         for idx, (layer, layer_cache, mask, previous_idx) in enumerate(
@@ -1829,6 +2048,7 @@ class Gemma4AssistantRuntime:
         cache: Any = None,
         phase: str = "unknown",
         compute_logits: bool = True,
+        vision_splice: Any | None = None,
     ) -> Gemma4TargetOutput:
         return self.target.forward_with_state(
             input_ids,
@@ -1837,6 +2057,7 @@ class Gemma4AssistantRuntime:
             telemetry=self.telemetry,
             long_context_policy=self.config.long_context_policy,
             compute_logits=compute_logits,
+            vision_splice=vision_splice,
         )
 
     def propose_block(
@@ -2878,6 +3099,7 @@ def _gemma4_prefill_prompt(
     cache: Any,
     phase: str,
     abort_check: Any | None = None,
+    vision_splice: Any | None = None,
 ) -> tuple[Gemma4TargetOutput, float]:
     """Forward the uncached rows of a prompt; return the last row's logits
     and hidden, the drafter's shared KV and the cache offset.
@@ -2897,7 +3119,15 @@ def _gemma4_prefill_prompt(
     mx = _require_mlx_core()
     started = time.perf_counter()
     width = gemma4_prefill_chunk_tokens(runtime.target.cache_offset(cache) + len(prompt_ids))
-    spans = gemma4_prefill_spans(len(prompt_ids), width)
+    spans = (
+        gemma4_vision_prefill_spans(
+            prompt_ids,
+            width,
+            image_token_id=int(vision_splice.image_pad_token_id),
+        )
+        if vision_splice is not None
+        else gemma4_prefill_spans(len(prompt_ids), width)
+    )
     if len(spans) > 1:
         output = _gemma4_prefill_chunks(
             runtime,
@@ -2906,6 +3136,7 @@ def _gemma4_prefill_prompt(
             cache=cache,
             phase=phase,
             abort_check=abort_check,
+            vision_splice=vision_splice,
         )
         return output, time.perf_counter() - started
     output = runtime.forward_target(
@@ -2913,6 +3144,7 @@ def _gemma4_prefill_prompt(
         cache=cache,
         phase=phase,
         compute_logits=False,
+        vision_splice=vision_splice,
     )
     last_hidden = output.hidden[:, -1:, :]
     last_logits = runtime.target.logits_from_hidden(last_hidden)
@@ -2965,6 +3197,7 @@ def _gemma4_prefill_chunks(
     cache: Any,
     phase: str,
     abort_check: Any | None,
+    vision_splice: Any | None = None,
 ) -> Gemma4TargetOutput:
     """``_gemma4_prefill_prompt`` over more than one span.
 
@@ -2994,6 +3227,7 @@ def _gemma4_prefill_chunks(
                 cache=cache,
                 phase=phase,
                 compute_logits=False,
+                vision_splice=vision_splice,
             )
             for kind in windowed:
                 keys, values = output.shared_kv_states[kind]
@@ -3108,18 +3342,46 @@ def _restore_or_prefill_gemma4_prompt(
     session_policy_fingerprint: str | None = None,
     require_shared_kv: bool,
     abort_check: Any | None = None,
+    vision_splice: Any | None = None,
 ) -> Gemma4PromptState:
     if not prompt_ids:
         raise ValueError("prompt_ids must not be empty for Gemma 4 generation")
     from mtplx.generation import _check_postcommit_abort
 
-    def forward(tokens: list[int], cache: Any) -> tuple[Gemma4TargetOutput, float]:
+    bank_match_ids: list[int] = list(prompt_ids)
+    if vision_splice is not None:
+        from mtplx.vision.splice import (
+            image_safe_restore_len,
+            vision_bank_key_ids,
+        )
+
+        keyed = vision_bank_key_ids(prompt_ids, vision_splice)
+        if keyed is None:
+            session_bank = None
+        else:
+            bank_match_ids = keyed
+
+    def _advance_vision_cursor(prefix_len: int) -> None:
+        if vision_splice is None:
+            return
+        pad_id = int(vision_splice.image_pad_token_id)
+        vision_splice.cursor = sum(
+            1 for tok in prompt_ids[: max(0, int(prefix_len))] if int(tok) == pad_id
+        )
+
+    def forward(tokens: list[int], cache: Any, *, prefix_len: int = 0) -> tuple[Gemma4TargetOutput, float]:
         # The request's abort site (the per-chunk memory check, the
         # sustained-pressure abort, a client disconnect): asked before the
         # prefill allocates, between its chunks, and before decode starts.
         _check_postcommit_abort(abort_check)
+        _advance_vision_cursor(prefix_len)
         result = _gemma4_prefill_prompt(
-            runtime, tokens, cache=cache, phase="prefill", abort_check=abort_check
+            runtime,
+            tokens,
+            cache=cache,
+            phase="prefill",
+            abort_check=abort_check,
+            vision_splice=vision_splice,
         )
         _check_postcommit_abort(abort_check)
         return result
@@ -3128,7 +3390,7 @@ def _restore_or_prefill_gemma4_prompt(
 
     def cold_prefill(reason: str | None = None) -> Gemma4PromptState:
         cache = runtime.make_cache()
-        output, elapsed = forward(list(prompt_ids), cache)
+        output, elapsed = forward(list(prompt_ids), cache, prefix_len=0)
         return Gemma4PromptState(
             cache=cache,
             logits=output.logits[:, -1, :],
@@ -3145,12 +3407,12 @@ def _restore_or_prefill_gemma4_prompt(
         )
 
     if session_bank is None:
-        return cold_prefill()
+        return cold_prefill("vision_no_bank_key" if vision_splice is not None else None)
 
     started = time.perf_counter()
     restored = session_bank.restore(
         runtime,
-        prompt_ids,
+        bank_match_ids,
         mode=session_restore_mode,
         hidden_variant="gemma4_pre_norm",
         template_hash=session_template_hash,
@@ -3177,7 +3439,7 @@ def _restore_or_prefill_gemma4_prompt(
             # prefill below; the untried rest go before that forward too.
             pending = list(
                 candidates(
-                    prompt_ids,
+                    bank_match_ids,
                     model_path=str(runtime.model_path),
                     mtp_enabled=bool(runtime.mtp_enabled),
                     hidden_variant="gemma4_pre_norm",
@@ -3190,6 +3452,10 @@ def _restore_or_prefill_gemma4_prompt(
             while pending:
                 entry, matched = pending.pop(0)
                 matched = int(matched)
+                if vision_splice is not None:
+                    matched = image_safe_restore_len(
+                        bank_match_ids, matched, reforwards_last_token=True
+                    )
                 if (
                     matched < 2
                     or matched >= int(getattr(entry, "prefix_len", 0) or 0)
@@ -3245,7 +3511,7 @@ def _restore_or_prefill_gemma4_prompt(
                     else entry
                 )
                 entry = None
-                output, _suffix_elapsed = forward(list(prompt_ids[seed:]), cache)
+                output, _suffix_elapsed = forward(list(prompt_ids[seed:]), cache, prefix_len=seed)
                 if banked is not None:
                     banked.hits += 1
                     banked.last_access_s = time.time()
@@ -3267,7 +3533,11 @@ def _restore_or_prefill_gemma4_prompt(
 
     suffix = list(prompt_ids[restored.entry.prefix_len :])
     if suffix:
-        output, suffix_elapsed = forward(suffix, restored.cache)
+        output, suffix_elapsed = forward(
+            suffix,
+            restored.cache,
+            prefix_len=int(restored.entry.prefix_len),
+        )
         return Gemma4PromptState(
             cache=restored.cache,
             logits=output.logits[:, -1, :],
@@ -3327,6 +3597,7 @@ def generate_gemma4_ar(
     capture_final_state: bool = False,
     first_token_logprobs_top_k: int | None = None,
     abort_check: Any | None = None,
+    vision_splice: Any | None = None,
 ):
     """Generate with the Gemma target only, using the local target adapter."""
 
@@ -3378,6 +3649,7 @@ def generate_gemma4_ar(
         session_policy_fingerprint=session_policy_fingerprint,
         require_shared_kv=False,
         abort_check=abort_check,
+        vision_splice=vision_splice,
     )
     if prefill_callback is not None:
         try:
@@ -3590,6 +3862,7 @@ def generate_gemma4_assistant(
     requested_speculative_depth: int | None = None,
     first_token_logprobs_top_k: int | None = None,
     abort_check: Any | None = None,
+    vision_splice: Any | None = None,
 ):
     """Generate with the external Gemma assistant using target-prefix exactness."""
 
@@ -3647,6 +3920,7 @@ def generate_gemma4_assistant(
         session_policy_fingerprint=session_policy_fingerprint,
         require_shared_kv=True,
         abort_check=abort_check,
+        vision_splice=vision_splice,
     )
     if prefill_callback is not None:
         try:

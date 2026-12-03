@@ -569,6 +569,16 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "mtplx-gemma4-optimized-speed",
             "mtplx-gemma4-31b-assistant-mtp",
         ),
+        # Law 1 flip condition: clean-room Gemma 4 vision serving is wired in
+        # mtplx/vision/gemma4_vision_tower.py + mtplx/backends/gemma4_assistant.py.
+        # Keep vision_required=False until BOTH live HF Gemma 4 assistant-pair
+        # repos (Youssofal/Gemma4-MTPLX-Optimized-Speed and
+        # Youssofal/Gemma4-MTPLX-Optimized-Quality) have their target/ dirs
+        # grafted with the 356 BF16 vision tensors, vision_config, and
+        # processor_config.json and pass golden image + cached multi-turn
+        # parity; then flip vision_required=True with expected_vision_tensors=356
+        # and expected_vision_dtypes=_VISION_BF16 (and sync MTPLXModelOption.swift).
+        vision_required=False,
     ),
     CatalogModel(
         id="optimized-quality",

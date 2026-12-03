@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "يكتب MTP عدة رموز في كل خطوة، ومن هنا تأتي سرعة MTPLX. يكتب الوضع الأساسي (Baseline) رمزًا واحدًا في كل مرة: الجودة نفسها، لكن أبطأ. استخدمه للمقارنة.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "عند الإيقاف لا يُحمَّل رأس المسودة، فيعمل النموذج بالوضع الأساسي (Baseline) مهما كان وضع التوليد: أبطأ. اتركه مفعّلًا.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "بعد أي تغيير، تقرأ كل محادثة تتابعها موجّهها كاملًا مرة أخرى مرة واحدة: تُحفظ الموجّهات لكل وضع على حدة.";
+"S-Mode" = "وضع S";
+"Off (Lossless)" = "متوقف (بلا فقدان)";
+"S-Mode Standard" = "وضع S القياسي";
+"S-Mode Extreme" = "وضع S الفائق";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "وضع حوسبة اختياري تقريبي لتسريع فك التشفير في السياقات الطويلة. متوقف افتراضيًا (بلا فقدان). تغييره يعيد تشغيل MTPLX.";
+"S-Mode Standard active (lossy)" = "وضع S القياسي نشط (تقريبي)";
+"S-Mode Extreme active (lossy)" = "وضع S الفائق نشط (تقريبي)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "يبقى وضع الحوسبة التقريبي نشطًا بعد إعادة التشغيل. قد تختلف النتائج عن الجودة بلا فقدان.";
+"Switch to Lossless" = "التبديل إلى بلا فقدان";
+"Runtime Receipt" = "إيصال التشغيل";
+"Native Rounds" = "الجولات الأصلية";
+"Compute Mode" = "وضع الحوسبة";
+"GPU Energy" = "طاقة معالج الرسوميات";
+"MLX Fallback" = "مسار MLX الاحتياطي";

@@ -4325,6 +4325,37 @@ class ServerState:
                 + ", ".join(f"{count} at {form}" for form, count in self.draft_head_formats.items())
             )
         self.native_engine_status = _native_engine_status_fields()
+        self.compute_mode = _resolve_server_compute_mode(args)
+        self.execution_profile_digest = _compute_server_profile_digest(
+            model_path=str(getattr(self.runtime, "model_path", None) or getattr(args, "model", "")),
+            backend_id=str(getattr(self.runtime, "backend_id", "") or ""),
+            compute_mode=self.compute_mode,
+            paged_kv_quantization=_effective_paged_kv_quantization(),
+            precision=str(getattr(args, "precision", None) or "quality"),
+        )
+        _set_active_process_compute_profile(
+            self.compute_mode, self.execution_profile_digest
+        )
+        _bank = getattr(getattr(self, "sessions", None), "bank", None)
+        if _bank is not None and hasattr(_bank, "execution_profile_digest"):
+            try:
+                _bank.execution_profile_digest = self.execution_profile_digest
+            except Exception:
+                pass
+        # Optional Wave 2 hooks (clean lazy imports; standalone-safe pre-merge).
+        # Lossless mode MUST NEVER import mtplx.smode (zero S-Mode pipelines/allocs).
+        self.smode_runtime_context = _load_optional_smode_hook(self.compute_mode)
+        self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
+        if self.compute_mode.wire_name != "lossless":
+            _startup_line(
+                "========================================================================\n"
+                f"[5/6] WARNING: S-MODE ACTIVE ({self.compute_mode.wire_name}) — "
+                "OPT-IN LOSSY COMPUTE MODE!\n"
+                "      Output distribution differs from lossless quality.\n"
+                "      Compute mode is IMMUTABLE for this server load; restart without "
+                "--s-mode to return to lossless.\n"
+                "========================================================================"
+            )
         if self.native_engine_status.get("native_engine_active"):
             _startup_line(
                 f"[5/6] Native engine: active "
@@ -6511,7 +6542,17 @@ def _server_vision_spec(state: Any) -> Any | None:
     try:
         from mtplx.vision import vision_spec_for_model_dir
 
-        spec = vision_spec_for_model_dir(str(state.args.model))
+        args_model = getattr(getattr(state, "args", None), "model", None)
+        if args_model:
+            spec = vision_spec_for_model_dir(str(args_model))
+        if spec is None:
+            runtime = getattr(state, "runtime", None)
+            for attr in ("target_model_path", "model_path"):
+                candidate = getattr(runtime, attr, None)
+                if candidate:
+                    spec = vision_spec_for_model_dir(str(candidate))
+                    if spec is not None:
+                        break
     except Exception:
         spec = None
     state._vision_spec_cache = spec
@@ -6538,12 +6579,119 @@ def _image_bytes_from_url(url: str) -> bytes:
     return raw
 
 
+def _gemma4_vision_control_tokens(state: Any) -> tuple[str, str, str]:
+    """Resolve Gemma 4 ``(boi, image_pad, eoi)`` control strings from tokenizer or defaults."""
+    spec = _server_vision_spec(state)
+    boi_id = int(getattr(spec, "vision_start_token_id", 255999) or 255999)
+    img_id = int(getattr(spec, "image_token_id", 258880) or 258880)
+    eoi_id = int(getattr(spec, "vision_end_token_id", 258882) or 258882)
+    tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
+    defaults = ("<|image|>", "<|image_soft_token|>", "<|/image|>")
+    if tokenizer is None:
+        return defaults
+    convert = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if not callable(convert):
+        inner = getattr(tokenizer, "_tokenizer", None)
+        convert = getattr(inner, "convert_ids_to_tokens", None) if inner is not None else None
+    if callable(convert):
+        ids = [boi_id, img_id, eoi_id]
+        tokens = None
+        try:
+            tokens = convert(ids)
+        except Exception:
+            try:
+                tokens = [convert(tid) for tid in ids]
+            except Exception:
+                tokens = None
+        if isinstance(tokens, (list, tuple)) and len(tokens) == 3:
+            resolved = tuple(
+                str(tok) if isinstance(tok, str) and tok else fallback
+                for tok, fallback in zip(tokens, defaults)
+            )
+            return resolved[0], resolved[1], resolved[2]
+    return defaults
+
+
+def _escape_gemma4_vision_control_text(text: str, controls: tuple[str, str, str]) -> str:
+    escaped = text
+    for token in controls:
+        if token and token in escaped:
+            if token.startswith("<|"):
+                escaped = escaped.replace(token, "< |" + token[2:])
+            elif token.startswith("<"):
+                escaped = escaped.replace(token, "< " + token[1:])
+            else:
+                escaped = escaped.replace(token, " " + token)
+    return escaped
+
+
+def _gemma4_extract_and_flatten(
+    state: Any,
+    messages: list[Any],
+) -> tuple[list[Any], list[bytes]]:
+    """Extract image parts for Gemma 4 using ``boi + image_pad + eoi`` markers."""
+    controls = _gemma4_vision_control_tokens(state)
+    placeholder = "".join(controls)
+    images: list[bytes] = []
+    flattened: list[Any] = []
+    for message in messages:
+        is_mapping = isinstance(message, dict)
+        content = (
+            message.get("content") if is_mapping else getattr(message, "content", None)
+        )
+        if not isinstance(content, list):
+            if isinstance(content, str):
+                text = _escape_gemma4_vision_control_text(content, controls)
+                if text != content:
+                    updated = (
+                        dict(message, content=text)
+                        if is_mapping
+                        else message.model_copy(update={"content": text})
+                    )
+                    flattened.append(updated)
+                    continue
+            flattened.append(message)
+            continue
+        parts: list[str] = []
+        text_parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                text_parts.append(item)
+                continue
+            if not isinstance(item, dict):
+                text_parts.append(str(item))
+                continue
+            item_type = str(item.get("type") or "")
+            if item_type in {"image_url", "input_image"} or "image_url" in item:
+                image_url = item.get("image_url")
+                url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                images.append(_image_bytes_from_url(str(url or "")))
+                parts.append(_escape_gemma4_vision_control_text("".join(text_parts), controls))
+                text_parts.clear()
+                parts.append(placeholder)
+            elif item_type in {"text", "input_text"} or "text" in item:
+                text_parts.append(str(item.get("text", "")))
+        parts.append(_escape_gemma4_vision_control_text("".join(text_parts), controls))
+        text = "".join(parts)
+        if is_mapping:
+            updated = dict(message)
+            updated["content"] = text
+        else:
+            updated = message.model_copy(update={"content": text})
+        flattened.append(updated)
+    return flattened, images
+
+
 def _prepare_chat_image_parts(state, messages):
-    if getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
+    backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
+    if backend_id == "inkling2_loop":
         from mtplx.models.inkling.protocol import prepare_message
 
         images = []
         return [prepare_message(message, images, _image_bytes_from_url) for message in messages], images
+    spec = _server_vision_spec(state)
+    if backend_id == "gemma4_assistant" or getattr(spec, "model_type", "") == "gemma4":
+        return _gemma4_extract_and_flatten(state, messages)
     return _vision_extract_and_flatten(messages)
 
 
@@ -7012,8 +7160,12 @@ def _vision_rows_for_image(
             return hit
     tower_started = time.perf_counter()
     runtime = getattr(state, "runtime", None)
+    spec = _server_vision_spec(state)
     if getattr(runtime, "backend_id", None) == "inkling2_loop":
         rows, pad_count, grid = runtime.vision_tower.encode(decode_image(raw, preserve_alpha=True), preprocessor_config)
+    elif getattr(spec, "model_type", "") == "gemma4":
+        tower = load_vision_tower(str(model_dir))
+        rows, pad_count, grid = tower.encode_image(decode_image(raw), preprocessor_config)
     else:
         pixel_values, grids = preprocess_images([decode_image(raw)], preprocessor_config)
         pad_count = image_pad_token_count(grids[0])
@@ -7085,9 +7237,13 @@ def _materialize_vision_splice(
     spec = _server_vision_spec(state)
     if spec is None:
         raise ValueError("model has no vision tower")
-    model_dir = _Path(str(state.args.model))
+    model_dir = _Path(str(getattr(spec, "model_dir", None) or state.args.model))
     if getattr(spec, "model_type", "") == "inkling2_loop":
         preprocessor_config = _json.loads((model_dir / "processor_config.json").read_text())["image_processor"]
+    elif getattr(spec, "model_type", "") == "gemma4":
+        from mtplx.vision.gemma4_vision_tower import load_gemma4_image_processor_config
+
+        preprocessor_config = load_gemma4_image_processor_config(model_dir)
     else:
         preprocessor_config = _json.loads((model_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     digests: list[int] = [_image_content_digest(raw) for raw in images]
@@ -20050,6 +20206,12 @@ def _metrics_envelope(
         **({"compiled_verify": stats["graphbank"]["compiled_verify"]}
            if (stats.get("graphbank") or {}).get("compiled_verify") else {}),
         **_native_engine_status_fields(),
+        **_request_runtime_receipt_fields(
+            stats=stats,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            new_prefill_tokens=new_prefill_tokens,
+        ),
         **_maintenance_timing_stats(stats),
         "session_cache_hit": bool(session_cache_hit),
         "cache_miss_reason": cache_miss_reason,
@@ -20803,6 +20965,9 @@ DASHBOARD_RESTART_REQUIRED_KEYS: tuple[str, ...] = (
     "paged_kv_quantization",
     "context_window",
     "api_key",
+    "compute_mode",
+    "s_mode",
+    "smode",
 )
 DASHBOARD_API_VERSION = 1
 DASHBOARD_SNAPSHOT_INTERVAL_DEFAULT_MS = 200
@@ -20934,6 +21099,9 @@ def _mtplx_app_capabilities() -> dict[str, Any]:
             "parse_tools_at_completion": True,
             "early_tool_cancel_default": False,
             "hidden_generation_repair_default": False,
+            "s_mode_toggle": True,
+            "compute_mode_immutable": True,
+            "runtime_receipt_c6": True,
         },
         "openai_bridge": {
             "mode": "omlx_style",
@@ -28512,6 +28680,441 @@ def _native_engine_status_fields() -> dict[str, Any]:
         }
 
 
+_ACTIVE_PROCESS_COMPUTE_MODE: Any = None
+_ACTIVE_PROCESS_PROFILE_DIGEST: str = ""
+_IOREPORT_PROBE_CACHE: tuple[bool, bool] | None = None  # (probed, available)
+
+
+def _set_active_process_compute_profile(compute_mode: Any, profile_digest: str) -> None:
+    global _ACTIVE_PROCESS_COMPUTE_MODE, _ACTIVE_PROCESS_PROFILE_DIGEST
+    _ACTIVE_PROCESS_COMPUTE_MODE = compute_mode
+    _ACTIVE_PROCESS_PROFILE_DIGEST = str(profile_digest or "")
+
+
+def _parse_s_mode_flag_value(raw: Any) -> Any:
+    """Parse ``--s-mode`` / ``--s-mode=extreme`` into a ``ComputeMode`` enum."""
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    if raw is None or raw is False or raw == "":
+        return ComputeMode.LOSSLESS
+    if raw is True:
+        return ComputeMode.SMODE_STANDARD
+    return parse_compute_mode(raw)
+
+
+def _resolve_server_compute_mode(args: Any) -> Any:
+    """Resolve load-time immutable ComputeMode (strictly LOSSLESS by default)."""
+    from mtplx.engine.contracts import ComputeMode
+
+    cli_val = getattr(args, "s_mode", None)
+    if cli_val is not None:
+        return _parse_s_mode_flag_value(cli_val)
+    env_val = os.environ.get("MTPLX_COMPUTE_MODE")
+    if env_val is not None and str(env_val).strip():
+        return _parse_s_mode_flag_value(env_val)
+    return ComputeMode.LOSSLESS
+
+
+def _compute_server_profile_digest(
+    *,
+    model_path: str,
+    backend_id: str,
+    compute_mode: Any,
+    paged_kv_quantization: str = "off",
+    precision: str = "quality",
+) -> str:
+    """Deterministic SHA-256 profile digest binding model + immutable compute mode."""
+    from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    payload = {
+        "abi_version": ABI_VERSION,
+        "bank_schema_version": BANK_SCHEMA_VERSION,
+        "backend_id": str(backend_id or ""),
+        "compute_mode": mode.wire_name,
+        "model_path": str(model_path or ""),
+        "paged_kv_quantization": str(paged_kv_quantization or "off"),
+        "precision": str(precision or "quality"),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _detect_chip_tier() -> Any:
+    from mtplx.engine.contracts import ChipTier
+
+    try:
+        from mtplx.nax_detect import nax_available
+
+        if nax_available():
+            return ChipTier.M5_NAX
+    except Exception:
+        pass
+    try:
+        info = _machine_info()
+        chip = str(info.get("chip") or "").upper()
+        if "M5" in chip:
+            return ChipTier.M5_NAX
+        if "M4" in chip or "M3" in chip:
+            return ChipTier.M3_M4
+        if "M2" in chip or "M1" in chip:
+            return ChipTier.M1_M2
+    except Exception:
+        pass
+    return ChipTier.UNKNOWN
+
+
+def detect_energy_telemetry() -> tuple[Any, float | None]:
+    """Detect user-space Apple Silicon ``IOReport`` energy telemetry without sudo.
+
+    Returns ``(EnergySource.IOREPORT, joules_or_none)`` when user-space
+    ``libIOReport.dylib`` Energy Model channels resolve cleanly, or
+    ``(EnergySource.UNAVAILABLE, None)`` explicitly when unavailable.
+    """
+    global _IOREPORT_PROBE_CACHE
+    from mtplx.engine.contracts import EnergySource
+
+    if sys.platform != "darwin":
+        return EnergySource.UNAVAILABLE, None
+    if _IOREPORT_PROBE_CACHE is not None:
+        _, available = _IOREPORT_PROBE_CACHE
+        return (EnergySource.IOREPORT if available else EnergySource.UNAVAILABLE), None
+
+    available = False
+    try:
+        import ctypes
+        import ctypes.util
+
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        ior_path = ctypes.util.find_library("IOReport") or "/usr/lib/libIOReport.dylib"
+        ior = ctypes.CDLL(ior_path)
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        ior.IOReportCopyChannelsInGroup.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        ior.IOReportCopyChannelsInGroup.restype = ctypes.c_void_p
+        if hasattr(ior, "IOReportCreateSubscription"):
+            group_str = cf.CFStringCreateWithCString(None, b"Energy Model", 0x08000100)
+            if group_str:
+                try:
+                    channels = ior.IOReportCopyChannelsInGroup(group_str, None, 0, 0, 0)
+                    if channels:
+                        available = True
+                        cf.CFRelease(channels)
+                finally:
+                    cf.CFRelease(group_str)
+    except Exception:
+        available = False
+    _IOREPORT_PROBE_CACHE = (True, available)
+    return (EnergySource.IOREPORT if available else EnergySource.UNAVAILABLE), None
+
+
+def _pipelines_created_while_serving_count() -> int:
+    try:
+        from mtplx.engine import verdict_table as _vt
+
+        guard = getattr(_vt, "_ACTIVE_SERVING_GUARD", None)
+        if guard is not None:
+            return int(getattr(guard, "pipelines_created_while_serving", 0) or 0)
+        getter = getattr(_vt, "serving_pipelines_created_count", None)
+        if callable(getter):
+            return int(getter() or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _aggregate_native_round_counts(
+    native_health: dict[str, Any] | None,
+    *,
+    stats: dict[str, Any] | None = None,
+) -> tuple[int, int, dict[str, int]]:
+    """Collect ``(total_rounds, native_rounds, decline_counters)`` from request or process state."""
+    if isinstance(stats, dict):
+        nr = _native_rounds(stats)
+        if isinstance(nr, dict):
+            total = int(nr.get("rounds") or 0)
+            native = int(nr.get("native") or 0)
+            reasons = {
+                str(k): int(v)
+                for k, v in (nr.get("mlx_reasons") or {}).items()
+                if int(v or 0) > 0
+            }
+            return total, native, reasons
+
+    total_rounds = 0
+    native_rounds = 0
+    declines: dict[str, int] = {}
+    if isinstance(native_health, dict):
+        sites = native_health.get("sites")
+        if isinstance(sites, dict):
+            for site_data in sites.values():
+                if not isinstance(site_data, dict):
+                    continue
+                n_cnt = int(site_data.get("native") or 0)
+                native_rounds += n_cnt
+                total_rounds += n_cnt
+                for reason, cnt in (site_data.get("fallback") or {}).items():
+                    c = int(cnt or 0)
+                    if c > 0:
+                        total_rounds += c
+                        declines[str(reason)] = declines.get(str(reason), 0) + c
+    return total_rounds, native_rounds, declines
+
+
+def build_runtime_receipt(
+    state: Any | None = None,
+    *,
+    stats: dict[str, Any] | None = None,
+    compute_mode: Any | None = None,
+    profile_digest: str | None = None,
+    prompt_tokens: int = 0,
+    cached_tokens: int = 0,
+    new_prefill_tokens: int = 0,
+) -> Any:
+    """Build an authoritative C6 ``RuntimeReceipt`` for /health, logs, and CLI."""
+    from mtplx.engine.contracts import (
+        NATIVE_API_VERSION,
+        ComputeMode,
+        RuntimeReceipt,
+        parse_compute_mode,
+    )
+
+    status = _native_engine_status_fields()
+    engine_active = bool(status.get("native_engine_active"))
+    engine_version = str(status.get("native_engine_version") or "0.0.0")
+    engine_api = int(status.get("native_engine_api") or NATIVE_API_VERSION)
+
+    if compute_mode is not None:
+        resolved_mode = parse_compute_mode(compute_mode)
+    elif state is not None and hasattr(state, "compute_mode"):
+        resolved_mode = parse_compute_mode(state.compute_mode)
+    elif _ACTIVE_PROCESS_COMPUTE_MODE is not None:
+        resolved_mode = parse_compute_mode(_ACTIVE_PROCESS_COMPUTE_MODE)
+    else:
+        env_mode = os.environ.get("MTPLX_COMPUTE_MODE")
+        resolved_mode = (
+            _parse_s_mode_flag_value(env_mode) if env_mode else ComputeMode.LOSSLESS
+        )
+
+    resolved_digest = str(
+        profile_digest
+        if profile_digest is not None
+        else (
+            getattr(state, "execution_profile_digest", "")
+            if state is not None
+            else _ACTIVE_PROCESS_PROFILE_DIGEST
+        )
+        or ""
+    )
+    if not resolved_digest:
+        resolved_digest = _compute_server_profile_digest(
+            model_path=str(
+                getattr(getattr(state, "runtime", None), "model_path", "")
+                or getattr(getattr(state, "args", None), "model", "")
+            ),
+            backend_id=str(getattr(getattr(state, "runtime", None), "backend_id", "") or ""),
+            compute_mode=resolved_mode,
+        )
+
+    native_health = _native_engine_health() if stats is None else None
+    total_rounds, native_rounds, declines = _aggregate_native_round_counts(
+        native_health, stats=stats
+    )
+    if not engine_active and not declines:
+        reason = str(status.get("native_engine_reason") or "engine_inactive")
+        declines = {reason[:23]: max(1, total_rounds - native_rounds)}
+
+    energy_source, energy_joules = detect_energy_telemetry()
+    actual_peak = int((stats or {}).get("peak_memory_bytes") or 0)
+    admitted_bytes = 0
+    if state is not None:
+        caps = getattr(state, "metal_memory_caps", None)
+        if isinstance(caps, dict):
+            admitted_bytes = int(caps.get("memory_limit_bytes") or 0)
+
+    return RuntimeReceipt(
+        engine_active=engine_active,
+        engine_version=engine_version,
+        engine_api_version=engine_api,
+        compute_mode=resolved_mode,
+        chip_tier=_detect_chip_tier(),
+        profile_digest=resolved_digest,
+        total_rounds=total_rounds,
+        native_rounds=native_rounds,
+        decline_counters=declines,
+        admitted_bytes=admitted_bytes,
+        actual_peak_bytes=actual_peak,
+        prefix_matched_tokens=int(cached_tokens),
+        prefix_restored_tokens=int(cached_tokens),
+        prefix_recomputed_tokens=max(0, int(new_prefill_tokens)),
+        pipelines_created_while_serving=_pipelines_created_while_serving_count(),
+        energy_source=energy_source,
+        energy_joules=energy_joules,
+    )
+
+
+def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
+    receipt = build_runtime_receipt(state)
+    payload = receipt.to_dict()
+    return {
+        "runtime_receipt": payload,
+        "compute_mode": payload["compute_mode"],
+        "profile_digest": payload["profile_digest"],
+        "native_round_pct": payload["native_round_pct"],
+        "top_decline_reason": payload["top_decline_reason"],
+        "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
+        "energy_source": payload["energy_source"],
+        "energy_joules": payload["energy_joules"],
+    }
+
+
+def _request_runtime_receipt_fields(
+    *,
+    stats: dict[str, Any],
+    prompt_tokens: int,
+    cached_tokens: int,
+    new_prefill_tokens: int,
+) -> dict[str, Any]:
+    receipt = build_runtime_receipt(
+        None,
+        stats=stats,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        new_prefill_tokens=new_prefill_tokens,
+    )
+    payload = receipt.to_dict()
+    return {
+        "runtime_receipt": payload,
+        "compute_mode": payload["compute_mode"],
+        "profile_digest": payload["profile_digest"],
+        "native_round_pct": payload["native_round_pct"],
+        "top_decline_reason": payload["top_decline_reason"],
+        "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
+        "energy_source": payload["energy_source"],
+        "energy_joules": payload["energy_joules"],
+    }
+
+
+def _reject_per_request_compute_mode_mutation(
+    state: Any,
+    request_obj: Any,
+) -> None:
+    """Enforce load-time immutability of ``compute_mode`` / ``s_mode`` per request.
+
+    Compute mode is bound at model load because S-Mode changes KV layouts and
+    quantized operator state across shared weights. Attempting to switch modes
+    per-request is rejected with HTTP 400.
+    """
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    loaded_mode = parse_compute_mode(getattr(state, "compute_mode", ComputeMode.LOSSLESS))
+    raw_candidates: list[tuple[str, Any]] = []
+    if isinstance(request_obj, Mapping):
+        for key in ("compute_mode", "s_mode", "smode"):
+            if key in request_obj and request_obj[key] is not None:
+                raw_candidates.append((key, request_obj[key]))
+    else:
+        extras = getattr(request_obj, "model_extra", None) or {}
+        for key in ("compute_mode", "s_mode", "smode"):
+            val = getattr(request_obj, key, None)
+            if val is None and isinstance(extras, Mapping):
+                val = extras.get(key)
+            if val is not None:
+                raw_candidates.append((key, val))
+
+    if not raw_candidates:
+        return
+
+    for key, raw_val in raw_candidates:
+        try:
+            requested_mode = _parse_s_mode_flag_value(raw_val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_compute_mode",
+                    "field": key,
+                    "message": str(exc),
+                },
+            ) from exc
+        if requested_mode != loaded_mode:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "compute_mode_immutable",
+                    "field": key,
+                    "loaded_compute_mode": loaded_mode.wire_name,
+                    "requested_compute_mode": requested_mode.wire_name,
+                    "message": (
+                        f"compute_mode is immutable for the lifetime of this server load "
+                        f"(loaded={loaded_mode.wire_name}, requested={requested_mode.wire_name}). "
+                        "Cannot mutate compute mode per-request on shared weights; restart the "
+                        "server with --s-mode / --s-mode=extreme (or without --s-mode for lossless)."
+                    ),
+                },
+            )
+        print(
+            f"[mtplx] warning: ignoring redundant per-request '{key}={requested_mode.wire_name}' "
+            f"(compute_mode is immutable at load: {loaded_mode.wire_name})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _load_optional_v3_scheduler_hook() -> Any | None:
+    """Clean lazy hook for Wave 2's ``V3ContinuousScheduler`` (standalone-safe)."""
+    import importlib
+
+    for module_name in ("mtplx.batching.v3_scheduler", "mtplx.batching.scheduler"):
+        try:
+            mod = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        cls = getattr(mod, "V3ContinuousScheduler", None)
+        if cls is not None:
+            return cls
+    return None
+
+
+def _load_optional_smode_hook(compute_mode: Any) -> Any | None:
+    """Clean lazy hook for Wave 2's ``mtplx.smode`` — NEVER imported when LOSSLESS."""
+    import importlib
+
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.LOSSLESS:
+        return None
+    try:
+        smode_mod = importlib.import_module("mtplx.smode")
+    except ImportError:
+        return {"compute_mode": mode.wire_name, "module_loaded": False}
+    factory = getattr(smode_mod, "create_smode_runtime", None) or getattr(
+        smode_mod, "get_smode_context", None
+    )
+    if callable(factory):
+        try:
+            return factory(mode)
+        except TypeError:
+            return factory(compute_mode=mode)
+    return {"compute_mode": mode.wire_name, "module_loaded": True, "module": smode_mod}
+
+
 def _native_engine_health() -> dict[str, Any]:
     """The native executor's switch, availability and per-site totals, for /health.
 
@@ -29383,6 +29986,14 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "native_engine_version",
     "native_engine_api",
     "native_engine_reason",
+    "runtime_receipt",
+    "compute_mode",
+    "profile_digest",
+    "native_round_pct",
+    "top_decline_reason",
+    "pipelines_created_while_serving",
+    "energy_source",
+    "energy_joules",
     "repair_time_by_reject_depth_s",
     *MAINTENANCE_TIMING_STATS_KEYS,
     "session_cache_hit",
@@ -42532,6 +43143,13 @@ def _server_settings_payload(state: ServerState) -> dict[str, Any]:
         "generation_mode": state.args.generation_mode,
         "depth": state.args.depth,
         "model": state.model_id,
+        "compute_mode": (
+            state.compute_mode.wire_name
+            if hasattr(getattr(state, "compute_mode", None), "wire_name")
+            else str(getattr(state, "compute_mode", "lossless") or "lossless")
+        ),
+        "compute_mode_immutable": True,
+        "profile_digest": str(getattr(state, "execution_profile_digest", "") or ""),
         "metal_memory_caps": getattr(
             state,
             "metal_memory_caps",
@@ -43089,6 +43707,7 @@ def create_app(state: ServerState) -> FastAPI:
             "qwen4_install_reports": _qwen4_install_reports(state),
             "native_engine": _native_engine_health(),
             **_native_engine_status_fields(),
+            **_runtime_receipt_health_fields(state),
             "profile_env": state.profile_env_status,
             "diagnostic_env_ablation": bool(state.args.diagnostic_env_ablation),
             "mtp_history_materialize_every": (
@@ -44510,6 +45129,7 @@ def create_app(state: ServerState) -> FastAPI:
             request_received_monotonic_s = _arrival_s
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
+        _reject_per_request_compute_mode_mutation(state, request)
         first_token_logprobs_top_k = _chat_first_token_logprobs_top_k(request)
         if first_token_logprobs_top_k is not None:
             _reject_unservable_first_token_logprobs(
@@ -49601,6 +50221,7 @@ def create_app(state: ServerState) -> FastAPI:
         """
 
         try:
+            _reject_per_request_compute_mode_mutation(state, request)
             conversion = responses_api.translate_request(request)
         except responses_api.ResponsesProtocolError as exc:
             raise HTTPException(
@@ -49711,6 +50332,7 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
+        _reject_per_request_compute_mode_mutation(state, request)
         chat_request = _anthropic_to_chat_request(
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
@@ -49758,6 +50380,7 @@ def create_app(state: ServerState) -> FastAPI:
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
+        _reject_per_request_compute_mode_mutation(state, request)
         chat_request = _anthropic_to_chat_request(
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
@@ -49813,6 +50436,7 @@ def create_app(state: ServerState) -> FastAPI:
             # surface as a 500 with a Python exception string — external
             # endpoint-discovery probes printed it as "python errors".
             raise HTTPException(status_code=400, detail="prompt must not be empty")
+        _reject_per_request_compute_mode_mutation(state, request)
         _reject_prompt_over_context(state, len(prompt_ids))
         # Same admission-time yield as chat: a completions request holds no
         # session, so every pending idle commit is a stranger's — none can
@@ -51388,6 +52012,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "speed (also 8-bit wide matrix operands where the Mac and model have "
             "one). It sets --kv-quant for this model; a lossy position is part of "
             "a conversation's cache identity."
+        ),
+    )
+    def _s_mode_cli_arg(value: str) -> str:
+        try:
+            return _parse_s_mode_flag_value(value).wire_name
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    parser.add_argument(
+        "--s-mode",
+        dest="s_mode",
+        nargs="?",
+        const="smode_std",
+        default=None,
+        type=_s_mode_cli_arg,
+        metavar="{standard,extreme,off}",
+        help=(
+            "Opt-in lossy compute mode (OFF / lossless by default). "
+            "Pass --s-mode for S-Mode Standard (smode_std) or --s-mode=extreme "
+            "for S-Mode Extreme (smode_extreme). Immutable for the server lifetime; "
+            "changing mode requires restarting the server."
         ),
     )
     parser.add_argument(

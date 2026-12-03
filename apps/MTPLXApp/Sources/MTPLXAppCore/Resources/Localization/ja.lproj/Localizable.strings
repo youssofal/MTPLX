@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP は 1 ステップで複数のトークンを書きます。これが MTPLX の速さの源です。Baseline は 1 トークンずつ書きます。品質は同じで、より遅くなります。比較用に使ってください。";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "オフにするとドラフトヘッドを読み込まず、生成モードの設定に関係なく Baseline で動きます。より遅くなります。オンのままにしてください。";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "変更すると、続ける会話はそれぞれプロンプト全体を一度だけ読み直します。保存されたプロンプトは設定位置ごとに分けて保持されます。";
+"S-Mode" = "Sモード";
+"Off (Lossless)" = "オフ（ロスレス）";
+"S-Mode Standard" = "Sモード 標準";
+"S-Mode Extreme" = "Sモード 極限";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "長文デコードを高速化するオプトインの非可逆演算モードです。デフォルトはオフ（ロスレス）です。変更すると MTPLX が再起動します。";
+"S-Mode Standard active (lossy)" = "Sモード 標準が有効（非可逆）";
+"S-Mode Extreme active (lossy)" = "Sモード 極限が有効（非可逆）";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "近似演算モードは再起動後も維持されます。出力はロスレス品質と異なる場合があります。";
+"Switch to Lossless" = "ロスレスに戻す";
+"Runtime Receipt" = "ランタイムレシート";
+"Native Rounds" = "ネイティブラウンド";
+"Compute Mode" = "演算モード";
+"GPU Energy" = "GPUエネルギー";
+"MLX Fallback" = "MLXフォールバック";

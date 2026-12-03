@@ -1355,10 +1355,387 @@ def cmd_chat_public(args: argparse.Namespace) -> int:
     return handler(args)
 
 
+def _s_mode_cli_arg(value: str) -> str:
+    """Parse ``--s-mode`` / ``--s-mode=extreme`` into a canonical ComputeMode wire name."""
+    from .engine.contracts import parse_compute_mode
+
+    try:
+        return parse_compute_mode(value).wire_name
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+_S_MODE_VALUE_LITERALS = frozenset(
+    {
+        "lossless",
+        "off",
+        "exact",
+        "standard",
+        "std",
+        "smode",
+        "s-mode",
+        "smode_std",
+        "smode_standard",
+        "extreme",
+        "smode_extreme",
+    }
+)
+
+
+def _normalize_s_mode_argv(raw_args: list[str]) -> list[str]:
+    """Rewrite bare ``--s-mode`` before positional args so argparse never consumes a target/prompt."""
+    out: list[str] = []
+    idx = 0
+    total = len(raw_args)
+    while idx < total:
+        token = raw_args[idx]
+        if token == "--s-mode":
+            if idx + 1 < total and raw_args[idx + 1].strip().lower() in _S_MODE_VALUE_LITERALS:
+                out.append(f"--s-mode={raw_args[idx + 1]}")
+                idx += 2
+                continue
+            out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        out.append(token)
+        idx += 1
+    return out
+
+
+def _add_compute_mode_args(
+    target: Any,
+    *,
+    advanced: bool = False,
+    include_compare: bool = True,
+) -> None:
+    """Register opt-in immutable S-Mode flags (OFF / lossless by default)."""
+    s_mode_help = (
+        "Opt-in lossy compute mode (OFF / lossless by default). "
+        "Pass --s-mode for S-Mode Standard or --s-mode=extreme for S-Mode Extreme. "
+        "Immutable for the server lifetime."
+    )
+    compare_help = (
+        "Run a sequential Lossless vs S-Mode comparison (never two concurrent model processes)."
+    )
+    if advanced:
+        _add_advanced_argument(
+            target,
+            "--s-mode",
+            dest="s_mode",
+            nargs="?",
+            const="smode_std",
+            default=None,
+            type=_s_mode_cli_arg,
+            metavar="{standard,extreme,off}",
+            advanced_help=s_mode_help,
+        )
+    else:
+        target.add_argument(
+            "--s-mode",
+            dest="s_mode",
+            nargs="?",
+            const="smode_std",
+            default=None,
+            type=_s_mode_cli_arg,
+            metavar="{standard,extreme,off}",
+            help=s_mode_help,
+        )
+    if include_compare:
+        if advanced:
+            _add_advanced_argument(
+                target,
+                "--compare-s-mode",
+                dest="compare_s_mode",
+                action="store_true",
+                default=False,
+                advanced_help=compare_help,
+            )
+        else:
+            target.add_argument(
+                "--compare-s-mode",
+                dest="compare_s_mode",
+                action="store_true",
+                default=False,
+                help=compare_help,
+            )
+
+
+def _resolve_cli_compute_mode(args: argparse.Namespace) -> Any:
+    from .engine.contracts import ComputeMode, parse_compute_mode
+
+    raw = getattr(args, "s_mode", None)
+    if raw is None:
+        return ComputeMode.LOSSLESS
+    return parse_compute_mode(raw)
+
+
+def _cli_s_mode_argv_tokens(compute_mode: Any) -> list[str]:
+    from .engine.contracts import ComputeMode, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.SMODE_STANDARD:
+        return ["--s-mode"]
+    if mode == ComputeMode.SMODE_EXTREME:
+        return ["--s-mode=extreme"]
+    return []
+
+
+def _build_cli_runtime_receipt_fields(
+    *,
+    compute_mode: Any,
+    model: str = "",
+    paged_kv_quantization: str = "off",
+    precision: str = "quality",
+) -> dict[str, Any]:
+    from .engine.contracts import parse_compute_mode
+    from .server.openai import (
+        _compute_server_profile_digest,
+        _native_engine_status_fields,
+        build_runtime_receipt,
+    )
+
+    mode = parse_compute_mode(compute_mode)
+    digest = _compute_server_profile_digest(
+        model_path=str(model or ""),
+        backend_id="",
+        compute_mode=mode,
+        paged_kv_quantization=str(paged_kv_quantization or "off"),
+        precision=str(precision or "quality"),
+    )
+    receipt = build_runtime_receipt(
+        None,
+        compute_mode=mode,
+        profile_digest=digest,
+    )
+    receipt_dict = receipt.to_dict()
+    native_fields = _native_engine_status_fields()
+    return {
+        "compute_mode": receipt_dict["compute_mode"],
+        "compute_mode_immutable": True,
+        "profile_digest": receipt_dict["profile_digest"],
+        "native_engine_active": bool(native_fields.get("native_engine_active")),
+        "native_engine_version": native_fields.get("native_engine_version"),
+        "native_round_pct": receipt_dict["native_round_pct"],
+        "top_decline_reason": receipt_dict["top_decline_reason"],
+        "pipelines_created_while_serving": receipt_dict["pipelines_created_while_serving"],
+        "energy_source": receipt_dict["energy_source"],
+        "energy_joules": receipt_dict["energy_joules"],
+        "runtime_receipt": receipt_dict,
+    }
+
+
+def _enrich_dry_run_payload_with_receipt(
+    payload: dict[str, Any],
+    *,
+    compute_mode: Any,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    from .engine.contracts import ComputeMode, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    s_mode_flags = _cli_s_mode_argv_tokens(mode)
+    if s_mode_flags:
+        argv = payload.get("argv")
+        if isinstance(argv, list) and not any(
+            str(tok).startswith("--s-mode") for tok in argv
+        ):
+            argv = [*argv, *s_mode_flags]
+            payload["argv"] = argv
+            payload["server_command"] = shlex.join(str(tok) for tok in argv)
+        elif isinstance(payload.get("server_command"), str) and "--s-mode" not in payload["server_command"]:
+            payload["server_command"] = f"{payload['server_command']} {' '.join(s_mode_flags)}"
+        env_delta = payload.get("env")
+        if isinstance(env_delta, dict):
+            env_delta["MTPLX_COMPUTE_MODE"] = mode.wire_name
+        for nested_key in ("openwebui", "opencode", "pi", "hermes"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict):
+                cmd_str = nested.get("server_command")
+                if isinstance(cmd_str, str) and "--s-mode" not in cmd_str:
+                    nested["server_command"] = f"{cmd_str} {' '.join(s_mode_flags)}"
+    receipt_fields = _build_cli_runtime_receipt_fields(
+        compute_mode=mode,
+        model=str(payload.get("model") or getattr(args, "model", "") or ""),
+        paged_kv_quantization=str(
+            getattr(args, "paged_kv_quantization", "off") or "off"
+        ),
+        precision=str(getattr(args, "precision", None) or "quality"),
+    )
+    payload.update(receipt_fields)
+    if bool(getattr(args, "compare_s_mode", False)):
+        smode_arm = (
+            mode if mode != ComputeMode.LOSSLESS else ComputeMode.SMODE_STANDARD
+        )
+        payload["compare_s_mode"] = {
+            "enabled": True,
+            "sequential": True,
+            "max_concurrent_model_processes": 1,
+            "arms": [
+                {
+                    "arm": "lossless",
+                    "compute_mode": ComputeMode.LOSSLESS.wire_name,
+                    "s_mode_flags": [],
+                },
+                {
+                    "arm": "smode",
+                    "compute_mode": smode_arm.wire_name,
+                    "s_mode_flags": _cli_s_mode_argv_tokens(smode_arm),
+                },
+            ],
+        }
+    return payload
+
+
+def _invoke_with_compute_mode_env(
+    args: argparse.Namespace,
+    handler: Any,
+    *,
+    enrich_dry_run_json: bool = False,
+) -> int:
+    import contextlib
+    import io
+
+    from .engine.contracts import ComputeMode
+
+    mode = _resolve_cli_compute_mode(args)
+    prior_env = os.environ.get("MTPLX_COMPUTE_MODE")
+    os.environ["MTPLX_COMPUTE_MODE"] = mode.wire_name
+    try:
+        if mode != ComputeMode.LOSSLESS and not (
+            bool(getattr(args, "dry_run", False)) and bool(getattr(args, "json", False))
+        ):
+            print(
+                f"[mtplx] WARNING: S-Mode active ({mode.wire_name}) — opt-in lossy compute mode "
+                "(immutable for this load; omit --s-mode for lossless).",
+                file=sys.stderr,
+                flush=True,
+            )
+        if (
+            enrich_dry_run_json
+            and bool(getattr(args, "dry_run", False))
+            and bool(getattr(args, "json", False))
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = int(handler(args))
+            raw_out = buf.getvalue().strip()
+            if rc == 0 and raw_out:
+                preamble = ""
+                json_text = raw_out
+                if not raw_out.startswith("{"):
+                    brace_idx = raw_out.find("\n{")
+                    if brace_idx >= 0:
+                        preamble = raw_out[:brace_idx].strip()
+                        json_text = raw_out[brace_idx + 1 :].strip()
+                try:
+                    parsed = json.loads(json_text)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    if preamble:
+                        print(preamble, file=sys.stderr)
+                    _enrich_dry_run_payload_with_receipt(
+                        parsed, compute_mode=mode, args=args
+                    )
+                    print(json.dumps(parsed, indent=2, sort_keys=True))
+                    return rc
+            if raw_out:
+                print(raw_out)
+            return rc
+        return int(handler(args))
+    finally:
+        if prior_env is None:
+            os.environ.pop("MTPLX_COMPUTE_MODE", None)
+        else:
+            os.environ["MTPLX_COMPUTE_MODE"] = prior_env
+
+
+def _run_compare_s_mode(args: argparse.Namespace, handler: Any) -> int:
+    """Execute Lossless then S-Mode strictly sequentially (Law 5: 1 model process at a time)."""
+    import contextlib
+    import copy
+    import io
+
+    from .engine.contracts import ComputeMode
+
+    requested_mode = _resolve_cli_compute_mode(args)
+    smode_arm = (
+        requested_mode
+        if requested_mode != ComputeMode.LOSSLESS
+        else ComputeMode.SMODE_STANDARD
+    )
+    if bool(getattr(args, "dry_run", False)):
+        receipt_fields = _build_cli_runtime_receipt_fields(
+            compute_mode=ComputeMode.LOSSLESS,
+            model=str(getattr(args, "model", "") or ""),
+        )
+        preview = {
+            "dry_run": True,
+            "compare_s_mode": True,
+            "sequential": True,
+            "max_concurrent_model_processes": 1,
+            "arms": [
+                {"arm": "lossless", "compute_mode": ComputeMode.LOSSLESS.wire_name},
+                {"arm": "smode", "compute_mode": smode_arm.wire_name},
+            ],
+            **receipt_fields,
+        }
+        print(json.dumps(preview, indent=2, sort_keys=True))
+        return 0
+
+    arm_results: list[dict[str, Any]] = []
+    for arm_name, arm_mode in (("lossless", ComputeMode.LOSSLESS), ("smode", smode_arm)):
+        arm_args = copy.copy(args)
+        arm_args.s_mode = arm_mode.wire_name
+        arm_args.compare_s_mode = False
+        arm_args.json = True
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _invoke_with_compute_mode_env(arm_args, handler)
+        raw = buf.getvalue().strip()
+        parsed: Any = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"raw_output": raw}
+        arm_results.append(
+            {
+                "arm": arm_name,
+                "compute_mode": arm_mode.wire_name,
+                "exit_code": int(rc),
+                "result": parsed,
+                "runtime_receipt": _build_cli_runtime_receipt_fields(
+                    compute_mode=arm_mode,
+                    model=str(getattr(args, "model", "") or ""),
+                )["runtime_receipt"],
+            }
+        )
+        if rc != 0:
+            break
+
+    summary = {
+        "compare_s_mode": True,
+        "sequential": True,
+        "max_concurrent_model_processes": 1,
+        "arms": arm_results,
+    }
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print("MTPLX sequential Lossless vs S-Mode comparison")
+        for item in arm_results:
+            print(
+                f"  arm={item['arm']} compute_mode={item['compute_mode']} "
+                f"exit_code={item['exit_code']}"
+            )
+    return max((int(item["exit_code"]) for item in arm_results), default=0)
+
+
 def cmd_quickstart_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_quickstart_public as handler
 
-    return handler(args)
+    return _invoke_with_compute_mode_env(args, handler, enrich_dry_run_json=True)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1368,9 +1745,54 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_inspect_model_public(args: argparse.Namespace) -> int:
+    import contextlib
+    import io
+
     from .commands.public import cmd_inspect_model_public as handler
 
-    return handler(args)
+    mode = _resolve_cli_compute_mode(args)
+    model_args = list(getattr(args, "model_args", []) or [])
+    if model_args and model_args[0] == "model":
+        model_args = model_args[1:]
+    model_ref = str(
+        getattr(args, "model", None)
+        or getattr(args, "model_arg", None)
+        or (model_args[0] if model_args else "")
+        or ""
+    )
+    receipt_fields = _build_cli_runtime_receipt_fields(
+        compute_mode=mode,
+        model=model_ref,
+    )
+    if bool(getattr(args, "json", False)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = int(handler(args))
+        raw = buf.getvalue().strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                parsed.update(receipt_fields)
+                print(json.dumps(parsed, indent=2, sort_keys=True))
+                return rc
+            print(raw)
+        return rc
+    rc = int(handler(args))
+    r = receipt_fields["runtime_receipt"]
+    print(f"compute_mode: {r['compute_mode']}")
+    print(f"profile_digest: {r['profile_digest']}")
+    print(
+        f"native_engine_active: {str(bool(r['engine_active'])).lower()} "
+        f"(v{r['engine_version']}, round_pct={r['native_round_pct']:.1f}%)"
+    )
+    if r.get("top_decline_reason"):
+        print(f"top_decline_reason: {r['top_decline_reason']}")
+    print(f"pipelines_created_while_serving: {r['pipelines_created_while_serving']}")
+    print(f"energy_source: {r['energy_source']}")
+    return rc
 
 
 def cmd_profile_public(args: argparse.Namespace) -> int:
@@ -1412,7 +1834,9 @@ def cmd_clients_public(args: argparse.Namespace) -> int:
 def cmd_run_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_run_public as handler
 
-    return handler(args)
+    if bool(getattr(args, "compare_s_mode", False)):
+        return _run_compare_s_mode(args, handler)
+    return _invoke_with_compute_mode_env(args, handler)
 
 
 def cmd_qa_public(args: argparse.Namespace) -> int:
@@ -1424,7 +1848,7 @@ def cmd_qa_public(args: argparse.Namespace) -> int:
 def cmd_serve_public(args: argparse.Namespace) -> int:
     from .commands.public import cmd_serve_public as handler
 
-    return handler(args)
+    return _invoke_with_compute_mode_env(args, handler, enrich_dry_run_json=True)
 
 
 def cmd_thermal_public(args: argparse.Namespace) -> int:
@@ -2932,6 +3356,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ngram_prewarm_args(start_memory_group, advanced=True)
     _add_ssd_session_cache_args(start_memory_group, advanced=True)
     _add_paged_kv_quant_args(start_memory_group, concise=True)
+    _add_compute_mode_args(start_memory_group, advanced=False, include_compare=True)
 
     start_sampling_group = start_flow_p.add_argument_group("Sampling & Reasoning")
     start_sampling_group.add_argument(
@@ -3400,6 +3825,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(quickstart_server_p)
     _add_ssd_session_cache_args(quickstart_server_p)
     _add_paged_kv_quant_args(quickstart_server_p)
+    _add_compute_mode_args(quickstart_server_p, advanced=False, include_compare=True)
     _add_adaptive_args(quickstart_server_p)
     quickstart_server_p.add_argument(
         "--max-tokens",
@@ -4373,6 +4799,12 @@ def build_parser() -> argparse.ArgumentParser:
         run_p,
         max_help="Compatibility alias for --fan-mode max for this run",
     )
+    _add_compute_mode_args(run_p, advanced=False, include_compare=True)
+    run_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview run configuration without loading MLX",
+    )
     run_p.set_defaults(func=cmd_run_public)
 
     chat_p = sub.add_parser("chat", help="Run one native-MTP chat smoke generation")
@@ -4710,6 +5142,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ngram_prewarm_args(serve_memory_group, advanced=True)
     _add_ssd_session_cache_args(serve_memory_group, advanced=True)
     _add_paged_kv_quant_args(serve_memory_group, concise=True)
+    _add_compute_mode_args(serve_memory_group, advanced=False, include_compare=True)
 
     serve_sampling_group = serve_p.add_argument_group("Sampling & Reasoning")
     serve_sampling_group.add_argument(
@@ -6216,6 +6649,7 @@ def main(argv: list[str] | None = None) -> int:
     command_names = _parser_command_names(parser)
     if raw_args[0] not in command_names and not raw_args[0].startswith("-"):
         return _print_unknown_command(raw_args[0], command_names)
+    raw_args = _normalize_s_mode_argv(raw_args)
     args = parser.parse_args(raw_args)
     from .config import apply_user_config
 

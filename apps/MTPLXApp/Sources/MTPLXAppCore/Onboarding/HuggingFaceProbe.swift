@@ -552,7 +552,7 @@ public struct HuggingFaceProbe: Sendable {
 
     /// Decides what a config.json 404 actually means by asking the
     /// repo metadata endpoint. Three honest outcomes instead of one
-    /// wrong one: the repo is GGUF (llama.cpp format we cannot run),
+    /// wrong one: the repo is GGUF (unsupported binary format),
     /// the repo exists but is unreadable, or the repo truly is not
     /// there.
     private func classifyMissingConfig(repo: String) async -> OtherModelProbe {

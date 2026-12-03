@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position.";
+"S-Mode" = "S-Mode";
+"Off (Lossless)" = "Off (Lossless)";
+"S-Mode Standard" = "S-Mode Standard";
+"S-Mode Extreme" = "S-Mode Extreme";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX.";
+"S-Mode Standard active (lossy)" = "S-Mode Standard active (lossy)";
+"S-Mode Extreme active (lossy)" = "S-Mode Extreme active (lossy)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "Approximate compute mode stays active across restarts. Output can differ from lossless quality.";
+"Switch to Lossless" = "Switch to Lossless";
+"Runtime Receipt" = "Runtime Receipt";
+"Native Rounds" = "Native Rounds";
+"Compute Mode" = "Compute Mode";
+"GPU Energy" = "GPU Energy";
+"MLX Fallback" = "MLX Fallback";

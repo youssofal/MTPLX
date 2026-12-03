@@ -134,7 +134,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case about
     // Model
     case model, profile, generationMode, loadMTP, contextWindow
-    case precision, precisionParts
+    case precision, precisionParts, computeMode
     case modelFolders
     case downloadMirror
     // Performance
@@ -177,7 +177,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
         case .model, .profile, .generationMode, .loadMTP, .contextWindow: return .modelIdentity
-        case .precision, .precisionParts: return .speedQuality
+        case .precision, .precisionParts, .computeMode: return .speedQuality
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
         case .schedulingMode, .concurrencyCap: return .requests
@@ -218,6 +218,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .contextWindow: return tr("Context window")
         case .precision: return tr("Speed and quality")
         case .precisionParts: return tr("What it sets")
+        case .computeMode: return tr("S-Mode")
         case .modelFolders: return tr("Folders")
         case .downloadMirror: return tr("HF download mirror")
         case .schedulingMode: return tr("Mode")
@@ -280,6 +281,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
         case .precision: return tr("Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts.")
         case .precisionParts: return nil
+        case .computeMode: return tr("Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX.")
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
         case .schedulingMode: return tr("Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup.")
@@ -341,6 +343,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .loadMTP: return ["mtp", "speculation", "draft"]
         case .contextWindow: return ["context", "tokens", "length"]
         case .precision, .precisionParts: return ["precision", "quality", "balanced", "speed", "quant", "kv", "fp8", "bf16"]
+        case .computeMode: return ["s-mode", "smode", "compute", "lossless", "standard", "extreme", "lossy"]
         case .modelFolders: return ["folder", "ssd", "drive", "external", "directory", "library"]
         case .downloadMirror: return ["hf", "huggingface", "endpoint", "mirror"]
         case .schedulingMode: return ["scheduler", "latency", "throughput", "agent"]
