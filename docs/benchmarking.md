@@ -86,8 +86,8 @@ row.
 {"prompt": "...", "echo": true, "logprobs": 64, "max_tokens": 0, "temperature": 0}
 ```
 
-The response follows the OpenAI echo+logprobs alignment (the shape
-llama.cpp emits and KL harnesses consume). In `choices[0].logprobs`, the
+The response follows the OpenAI echo+logprobs alignment (the standard
+KL-harness alignment). In `choices[0].logprobs`, the
 arrays `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`, and
 `token_ids` all have length n (the prompt token count), with index `i`
 describing prompt token `i`. `token_logprobs[0]` and `top_logprobs[0]`

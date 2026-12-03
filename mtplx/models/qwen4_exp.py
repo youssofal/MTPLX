@@ -3434,9 +3434,8 @@ def _qsa_prefill_direct_min_context() -> int:
     """Crossover for the vendored Steel sparse-GQA consumer (M3 lane).
 
     Defaults to the flash consumer's 32768 so the two direct consumers share
-    one story until an operator turns the knob. oMLX measured +11.7% prefill
-    on M3 already at 16K; an M3 Ultra 256GB sequential A/B of this port
-    (2026-09-01) saw the 32k TTFT win with
+    one story until an operator turns the knob. An M3 Ultra 256GB sequential
+    A/B of this consumer (2026-09-01) saw the 32k TTFT win with
     ``MTPLX_QSA_PREFILL_DIRECT_MIN_CONTEXT=2049``.
     """
 
@@ -3728,7 +3727,7 @@ def _qsa_prefill_gather_enabled() -> bool:
     Serves the same compact per-row block selections as the NAX flash kernel,
     on any Metal device, by gathering the bounded visible set (top-k blocks +
     causal tail, <= budget + ratio - 1 rows per query) and running a bounded
-    fp32 softmax over it — the oMLX PR #3244 portable-lane approach. Without
+    fp32 softmax over it. Without
     this tier a non-NAX machine that armed MTPLX_QSA_PREFILL would fall back
     to reconstructing the dense [S, T] mask, paying the whale the lane exists
     to remove."""
@@ -6358,9 +6357,9 @@ class QSAIndexer(nn.Module):
                 )
 
         # qk_rows: the layer's fused shared-input GEMV already produced this
-        # projection (MTPLX_FUSED_QSA_QKV) — same rows bit-exactly.  Keeping
-        # projection outside the Metal preparation kernel is also the vLLM
-        # boundary and preserves packed/quantized Linear dispatches.
+        # projection (MTPLX_FUSED_QSA_QKV) — same rows bit-exactly. Keeping
+        # projection outside the Metal preparation kernel keeps the prepare
+        # boundary clean and preserves packed/quantized Linear dispatches.
         qk = self.index_qk_proj(hidden) if qk_rows is None else qk_rows
         q, k = mx.split(qk, [self.n_heads * self.head_dim], axis=-1)
         q = q.reshape(B, S, self.n_heads, self.head_dim)
@@ -6694,8 +6693,8 @@ def _qsa_prefill_gather_attention(
     """Portable bounded attention over the flash_prefill block contract.
 
     The universal tier between the NAX flash kernel and the dense-mask
-    reconstruction (approach from oMLX PR #3244's portable lane, Apache-2.0,
-    reimplemented on our block/validity contract): each query row attends to
+    reconstruction, implemented directly on our block/validity contract:
+    each query row attends to
     its selected complete blocks plus its visible tail — a constant
     ``topk*ratio + ratio`` token width — instead of the full [S, T] masked
     context. Row tiles bound the gathered K/V working set; a per-tile eval

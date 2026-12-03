@@ -374,7 +374,7 @@ def test_seam_default_is_singleton_passthrough():
 
 
 def test_seam_width_one_bypasses_the_executor_entirely():
-    """The oMLX lesson, as an executable contract: width 1 never builds a
+    """Executable width-1 passthrough contract: width 1 never builds a
     cohort — the singleton closure is called directly."""
 
     gate = HyperAdmissionGate()

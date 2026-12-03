@@ -1,9 +1,8 @@
 """Protected-terminal eviction order (MTPLX_SESSION_BANK_PROTECTED_TERMINAL).
 
-Port of oMLX PR #3330's ``exact_resident.py`` rule: when the shorter
-input-prompt fallback and the longer matching terminal compete under one byte
-ceiling, publishing the fallback must not be what evicts the terminal that
-extends it.
+When the shorter input-prompt fallback and the longer matching terminal compete
+under one byte ceiling, publishing the fallback must not be what evicts the
+terminal that extends it.
 
 Pure host tests -- synthetic entries, ``cache=[]`` plus ``nbytes_override``, no
 MLX, no model, no Metal. Every test builds the bank AFTER setting the env,

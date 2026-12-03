@@ -39,8 +39,5 @@ class MiMoMTPBackend(MTPBackend):
             "support_level": "experimental-native-contract-gated",
             "contract_required": True,
             "supported_model_types": ["mimo"],
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/mimo_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/mimo.py",
-            ],
+            "references": [],
         }

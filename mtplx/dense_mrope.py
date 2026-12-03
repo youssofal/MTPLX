@@ -3,7 +3,7 @@
 The dense packs (mlx-lm ``qwen3_5`` text model, and the Bonsai loader that
 subclasses it) declare ``mrope_section`` in their config, but mlx-lm builds a
 plain ``nn.RoPE`` for them, so image tokens were roped at their sequence index.
-The reference (transformers / mlx-vlm ``qwen3_5``) ropes an image token at its
+The upstream transformers ``qwen3_5`` reference ropes an image token at its
 (t, h, w) grid position, splits the rotary frequencies between the three axes
 (interleaved: t, h, w, t, h, w, ...), and continues the text after an image at
 ``max(grid position) + 1``. Every position after the prompt is therefore the
@@ -179,7 +179,7 @@ def _strict() -> bool:
 def mrope_axes(section: Sequence[int], interleaved: bool, freq_dim: int) -> list[int]:
     """Position axis (0 = t, 1 = h, 2 = w) of each rotary frequency.
 
-    Interleaved is the transformers / mlx-vlm Qwen3.5 layout: h owns
+    Interleaved is the upstream transformers Qwen3.5 layout: h owns
     frequencies 1, 4, 7, ... below ``3 * section[1]``, w owns 2, 5, 8, ...
     below ``3 * section[2]``, t owns the rest. Chunked is contiguous blocks.
     """

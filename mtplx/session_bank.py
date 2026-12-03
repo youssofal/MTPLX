@@ -367,19 +367,18 @@ SESSION_BANK_PROTECTED_TERMINAL_ENV = "MTPLX_SESSION_BANK_PROTECTED_TERMINAL"
 
 
 def _protected_terminal_enabled() -> bool:
-    """Protected-terminal eviction order (oMLX PR #3330, exact_resident.py).
+    """Protected-terminal eviction order.
 
-    Ported policy, in oMLX's words: two candidates compete under one byte
-    ceiling -- the longer *matching terminal* (a banked turn that strictly
-    extends the incoming prompt) and the shorter *input-prompt fallback* (the
-    prompt itself, being published now). Publishing the fallback must never be
-    what evicts the terminal that extends it: the terminal can serve every
-    restore the fallback can (exact hits trim; boundary-true restores pick a
-    boundary <= the matched point) plus the tail the fallback cannot, so
-    trading it for the fallback strictly loses coverage. oMLX keeps the NEWEST
-    such terminal, deliberately not letting length override insertion recency
-    (`_newest_extending_entry`, exact_resident.py:87-103), and counts the
-    deflections (`protected_rejections`, exact_resident.py:189-215).
+    Two candidates compete under one byte ceiling -- the longer *matching
+    terminal* (a banked turn that strictly extends the incoming prompt) and the
+    shorter *input-prompt fallback* (the prompt itself, being published now).
+    Publishing the fallback must never be what evicts the terminal that extends
+    it: the terminal can serve every restore the fallback can (exact hits trim;
+    boundary-true restores pick a boundary <= the matched point) plus the tail
+    the fallback cannot, so trading it for the fallback strictly loses coverage.
+    Keep the NEWEST such terminal, deliberately not letting length override
+    insertion recency (``_newest_extending_entry``), and count the deflections
+    (``protected_rejections``).
 
     This is an eviction ORDER change and nothing else. It adds no byte ceiling
     (effective_max_bytes() and the per-session cap already exist and are
@@ -1787,7 +1786,7 @@ class SessionBank:
         self.protect_newest_extending: bool = _protected_terminal_enabled()
         # Deflections: how many times publishing a shorter input-prompt
         # fallback would have evicted the newest terminal extending it and
-        # took another victim instead. oMLX's `protected_rejections`.
+        # took another victim instead.
         self.protected_rejections: int = 0
         # MTPLX_SESSION_BANK_SHED_BOUNDARIES, resolved ONCE here (see the gate's
         # docstring for the 2026-09-01 15.79 s receipt this exists to fix).
@@ -5722,11 +5721,10 @@ class SessionBank:
     ) -> SessionBankEntry | None:
         """The newest banked entry that STRICTLY extends ``tokens``.
 
-        Port of oMLX ``_newest_extending_entry`` (exact_resident.py:87-103):
-        insertion recency wins, deliberately NOT length -- a longer but older
+        Insertion recency wins, deliberately NOT length -- a longer but older
         branch of a diverged transcript is not the branch the client is on.
-        ``self._entries`` is a plain dict, so ``reversed()`` is newest-first by
-        insertion for exactly the same reason oMLX's is.
+        ``self._entries`` is an insertion-ordered dict, so ``reversed()`` walks
+        newest-first.
 
         Returns None when the gate is off, so the whole rule costs one boolean
         read on the default path.

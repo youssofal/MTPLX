@@ -5,7 +5,7 @@ threadgroup to one query row and performs the score dot products inside that
 threadgroup.  That is an appropriate shape for ``S == 1``, but a large prefill
 would make every row load the same pooled-key history independently.
 
-This module follows vLLM's prefill split instead:
+This module uses a two-stage tiled prefill split instead:
 
 1. The production ``B=1,H=4,D=128`` lane uses a Metal 4 TensorOps kernel to
    compute a 16-query by 32-key tile, fuse the per-head ReLU and head reduction,
@@ -1135,9 +1135,9 @@ inline uint qsa_prefill_radix_bits(uint pass) {{
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // vLLM's prefill selector uses insertion for the common small-row
-            // regime and radix work for the long-row regime. Make the same
-            // choice from the actual threshold-bucket cardinality: insertion
+            // Adaptive prefill selector: use insertion for the common small-row
+            // regime and radix work for the long-row regime, chosen directly
+            // from the actual threshold-bucket cardinality: insertion
             // is capped at 64 candidates (at most 4096 key comparisons), while
             // a larger bucket finishes the remaining 64-bit radix digits over
             // at most 2048 resident keys. This avoids both an O(2048^2) tail

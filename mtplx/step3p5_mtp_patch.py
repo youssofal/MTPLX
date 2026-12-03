@@ -8,8 +8,7 @@ checkpoint).
 
 This module exists instead of routing Step through the generic DeepSeek injector
 because Step has two correctness requirements the generic path gets wrong, and
-either one alone collapses acceptance to the ~3% "donkey" band documented in
-vLLM issue #38339:
+either one alone collapses acceptance to the ~3% band:
 
 1. **Pre-norm hidden.** The MTP consumes the trunk's hidden state *before* the
    final norm. mlx-lm's ``Step3p5Model.__call__`` returns the *post*-norm hidden
@@ -69,7 +68,7 @@ def is_step3p5_mtp_config(config: dict[str, Any]) -> bool:
 
 
 def _hidden_variant_from_config(config: dict[str, Any], contract: Any | None) -> str:
-    # The verified Step contract is pre-norm (matches the vLLM/StepFun reference).
+    # The verified Step contract is pre-norm (matches the upstream StepFun specification).
     # An explicit runtime contract or config override can still flip it for the
     # hidden-variant sweep, but pre-norm is the default that produces acceptance.
     override = config.get("mtplx_mtp_hidden_variant")
@@ -261,13 +260,13 @@ def _make_step_mtp_module(args: Any, num_mtp_layers: int, start_layer: int):
         def __call__(self, input_ids, previous_hidden_states, *, embed_tokens, cache=None):
             e = self.enorm(embed_tokens(input_ids))
             h = self.hnorm(previous_hidden_states)
-            # vLLM concat order is [embedding, hidden].
+            # Upstream concat order is [embedding, hidden].
             mixed = self.eh_proj(mx.concatenate([e, h], axis=-1))
             mask = create_attention_mask(mixed, cache)
             hidden = self.mtp_block(mixed, mask=mask, cache=cache)
             logits = self.shared_head_head(self.shared_head_norm(hidden))
             # The chained hidden for the next depth is the block output (pre
-            # shared-head norm), matching the vLLM Step3p5MTP predictor.
+            # shared-head norm), matching the upstream StepFun Step3p5MTP predictor.
             return logits, hidden
 
     class _StepMTP(nn.Module):

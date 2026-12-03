@@ -44,10 +44,5 @@ class GLMMTPBackend(MTPBackend):
             "support_level": "experimental-native-contract-gated",
             "contract_required": True,
             "supported_model_types": ["glm4_moe", "glm4_moe_lite"],
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/glm4_moe_mtp.py",
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/glm4_moe_lite_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/glm4_moe.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/glm4_moe_lite.py",
-            ],
+            "references": [],
         }

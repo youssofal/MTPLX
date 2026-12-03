@@ -826,7 +826,7 @@ def load(
     # A checkpoint whose model_type has no mlx-lm module may still declare the
     # implementing class in ``architectures`` — new Qwen generations reuse the
     # qwen3_5 schema under fresh model_type strings (Qwen3.6 shipped as
-    # qwen3_5; vLLM loads Qwen3.8-Max FP8 through the same classes). Honor the
+    # qwen3_5; Qwen3.8-Max FP8 reuses the same classes). Honor the
     # checkpoint's own declaration instead of hard-failing the load.
     _install_architectures_declared_module_alias(config)
 
@@ -1854,7 +1854,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
 def _mtp_alias_load_path(path: Path, config: dict[str, Any] | None) -> Path:
     """Loadable path for `*_mtp`-typed checkpoints (issue #147).
 
-    vLLM-convention MTP checkpoints ship config.json with model_type like
+    Upstream MTP checkpoints may ship config.json with model_type like
     ``qwen3_5_mtp``: the trunk is the plain base architecture plus an
     embedded MTP head. mlx_lm's class table has no ``*_mtp`` modules, so
     handing it the raw dir fails with "Model type ... not supported" even

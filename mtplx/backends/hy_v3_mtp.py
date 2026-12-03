@@ -62,8 +62,5 @@ class HyV3MTPBackend(MTPBackend):
                 "generation.py; the MLX reference (mlx-lm hy_v3 MTP revision) "
                 "verifies greedily and is temp-0 exact."
             ),
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/hy_v3_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/hy_v3.py",
-            ],
+            "references": [],
         }

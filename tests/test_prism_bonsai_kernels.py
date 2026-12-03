@@ -114,7 +114,7 @@ def test_ternary_gemv_matches_stock_within_float32_rounding(monkeypatch, rows, n
         return float(mx.sqrt(mx.mean(e * e)).item())
 
     # Same numerical class as stock: no worse RMS or worst-case error against
-    # the float32 reference (the bar mlx-serve's qmv2 test sets), and at the
+    # the float32 reference, and at the
     # verify widths (M >= 2, stock's qmv_wide order) the same float16 bits on
     # almost every output. At M = 1 stock's qmv_fast order is the less
     # accurate one, so only the error bound applies.

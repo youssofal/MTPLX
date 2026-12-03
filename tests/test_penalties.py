@@ -1,6 +1,6 @@
 """Production-parity presence/frequency penalty tests.
 
-Encodes the OpenAI/vLLM-faithful semantics (see the implementation spec):
+Encodes the OpenAI-faithful semantics (see the implementation spec):
 additive on raw logits before temperature, completion-token counts only,
 clamped to [-2, 2], default 0.0 = exact no-op (preserves MTP exactness).
 
@@ -66,7 +66,7 @@ def test_zero_penalties_are_byte_identical_to_baseline():
 
 
 def test_penalties_clamped_to_openai_range():
-    # Out-of-range penalties clamp to [-2, 2] (OpenAI/vLLM range). With clamping,
+    # Out-of-range penalties clamp to [-2, 2] (OpenAI range). With clamping,
     # presence_penalty=100 becomes 2.0: token 0 (5.0) -> 3.0, still > token 1 (2.0),
     # so token 0 keeps winning. Without clamping it would crater to -95 and flip.
     logits = np.array([5.0, 2.0])
@@ -131,7 +131,7 @@ def test_generate_mtpk_zero_penalty_is_unchanged():
 def test_generate_mtpk_matches_generate_ar_with_penalty_per_position():
     # SC7: native-MTP decode with per-position penalties is token-for-token
     # identical to sequential AR decode with the same penalty + seed. This is the
-    # definition of "per-position / identical-to-sequential-decode" (vLLM-exact).
+    # definition of "per-position / identical-to-sequential-decode".
     cfg = SamplerConfig(temperature=0.0, top_p=1.0, top_k=20, presence_penalty=1.5)
     mtp = _mtpk(AcceptingTinyMTPModel(), max_tokens=6, sampler=cfg)
     ar = generate_ar(

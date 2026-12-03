@@ -3,7 +3,7 @@
 The shipped packs carry mrope_section [11, 11, 10] with mrope_interleaved
 true; before this work the fields were silently dropped and image tokens got
 plain 1-D rope — numerically wrong positions for a vision request. These
-tests pin the reference semantics (mlx-vlm / transformers Qwen-VL family):
+tests pin the upstream transformers Qwen-VL reference semantics:
 
 - interleaved axis layout t@0,3..30 / h@1,4..31 / w@2,5..29
 - position contraction (an image occupies max(t, h/2, w/2) positions)

@@ -975,7 +975,7 @@ GEMMA4_TARGET_DISTRIBUTION_POLICY = TargetDistributionPolicy(
             product=True,
             status="product_candidate",
             notes=(
-                "MLX-VLM-style target-sampled prefix verification. The target "
+                "Target-sampled prefix verification. The target "
                 "model samples the verifier rows; assistant tokens are accepted "
                 "only while they match those target samples."
             ),
@@ -1384,9 +1384,8 @@ def tune_policy_for_model(
             candidates=("AR", "D1", "D2", "D3"),
         )
     if family == "mimo":
-        # D1 only: mimo_mtp_patch.mtp_forward raises on mtp_depth > 1, and
-        # vLLM's proposer is single-token too, so offering D2+ would advertise
-        # depths the backend refuses.
+        # D1 only: mimo_mtp_patch.mtp_forward raises on mtp_depth > 1 (single-token
+        # proposer only), so offering D2+ would advertise depths the backend refuses.
         return TunePolicy(supported=True, candidates=("AR", "D1"))
     return TunePolicy(
         supported=False,

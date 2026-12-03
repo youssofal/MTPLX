@@ -40,8 +40,5 @@ class NemotronHMTPBackend(MTPBackend):
             "contract_required": True,
             "supported_model_types": ["nemotron_h", "nemotron_h_puzzle"],
             "limits": {"num_nextn_predict_layers": 1, "mtp_pattern_chars": ["*", "E"]},
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/nemotron_h_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/nemotron_h.py",
-            ],
+            "references": [],
         }

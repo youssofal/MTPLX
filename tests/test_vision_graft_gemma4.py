@@ -273,7 +273,7 @@ def test_graft_gemma4_pair_root_normalizes_prefixes_and_validates(tmp_path):
     assert (target / VISION_FILE).is_file()
     assert (target / "processor_config.json").is_file()
 
-    # Check index keys normalized to mlx-vlm layout (vision_tower.* + embed_vision.*)
+    # Check index keys normalized to MTPLX vision layout (vision_tower.* + embed_vision.*)
     idx = json.loads((target / "model.safetensors.index.json").read_text())
     wm = idx["weight_map"]
     assert wm["embed_vision.embedding_projection.weight"] == VISION_FILE

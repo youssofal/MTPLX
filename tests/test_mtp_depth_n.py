@@ -2,7 +2,7 @@
 
 The named expected-key sets in ``mtplx.constants`` are canonical depth-1
 templates. Checkpoints may declare ``mtp_num_hidden_layers > 1`` (the config
-key is N-generic in the vLLM reference contract); the weight layout then
+key is N-generic across upstream MTP configs); the weight layout then
 replicates the per-layer template at each index. These tests pin that the
 tensor gate, the contract detector, and the live injector/forward all honor
 the declared layer count — and that the depth-1 behavior is unchanged.

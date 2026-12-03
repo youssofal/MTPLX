@@ -32,7 +32,7 @@ Default URL: <http://127.0.0.1:8000/dashboard>.
   forward / logits / hidden / target-distribution / unattributed /
   accept / repair / snapshot / capture-commit / rollback, drafted/verify
   ratio, correction-vs-bonus tile, decode-vs-request tok/s, and the
-  vs-vLLM oracle panel (only renders when Qwen3.6-27B is loaded).
+  reference oracle panel (only renders when Qwen3.6-27B is loaded).
 - **Cache** — 24-slot SessionBank grid with per-slot session-id, prefix
   len, hits, bytes, age, and a one-click evict button; eviction-reason
   histogram with `CacheMissReason`-aware tooltips (POLICY_MISMATCH,

@@ -45,10 +45,6 @@ class DeepSeekMTPBackend(MTPBackend):
             "support_level": "experimental-native-contract-gated",
             "contract_required": True,
             "supported_model_types": ["deepseek_v3", "deepseek_v32", "glm_moe_dsa"],
-            "references": [
-                "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/deepseek_mtp.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/deepseek_v3.py",
-                "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/deepseek_v32.py",
-            ],
+            "references": [],
         }
 

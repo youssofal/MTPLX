@@ -171,7 +171,6 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         family_gate="mlx-lm-loader-plus-trunk-weights",
         references=(
             "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-MLX-8bit",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/lfm2_moe.py",
         ),
         notes=(
             "Hybrid ShortConv+GQA MoE without an MTP head; loads through the "
@@ -214,7 +213,6 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         references=(
             "https://huggingface.co/ai9stars/G9v3-3B",
             "https://huggingface.co/openbmb/MiniCPM5-1B",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/llama.py",
         ),
         notes=(
             "Plain Llama-architecture checkpoints without an MTP head (G9v3, "
@@ -233,12 +231,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("qwen3_5_mtp", "qwen3_6_mtp", "qwen3-next", "qwen3_5"),
         family_gate="qwen-mtp-sidecar-or-embedded",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/qwen3_next_mtp.py",
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/qwen3_5_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/qwen3_next.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/qwen3_5.py",
-        ),
+        references=(),
         notes="Product-verified default backend; this remains the only promoted shipping runtime.",
     ),
     "qwen4-next": ArchitectureSupport(
@@ -290,12 +283,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("deepseek_mtp", "deepseek_v3", "deepseek_v32"),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/config/speculative.py",
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/deepseek_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/deepseek_v3.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/deepseek_v32.py",
-        ),
+        references=(),
         notes="Experimental native backend is present for verified-contract models; exactness and performance still need per-model QA before promotion.",
     ),
     "glm-moe-dsa-mtp": ArchitectureSupport(
@@ -308,11 +296,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("glm_moe_dsa", "glm_moe_dsa_mtp"),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/glm_moe_dsa.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/deepseek_v32.py",
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/deepseek_mtp.py",
-        ),
+        references=(),
         notes=(
             "GLM MoE DSA is an mlx-lm DeepSeek V3.2-derived architecture; "
             "MTPLX routes verified-contract artifacts through the DeepSeek MTP backend."
@@ -337,7 +321,6 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         references=(
             "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash",
             "https://huggingface.co/mlx-community/DeepSeek-V4-Flash-4bit",
-            "REFERENCES:TOOLS/DeepSeek-V4-Flash/inference/model.py",
         ),
         notes=(
             "Native MLX loader (mtplx.models.deepseek_v4) for DeepSeek-V4-Flash. "
@@ -363,14 +346,12 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("deepseek_v4_mtp",),
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/deepseek_v4_mtp.py",
-        ),
+        references=(),
         notes=(
-            "vLLM's SPLIT V4 MTP layout: a standalone checkpoint carrying only "
+            "Split V4 MTP layout: a standalone checkpoint carrying only "
             "the draft module (model_type deepseek_v4_mtp / "
-            "DeepseekV4MTPForCausalLM), which vLLM separated out from DeepSeek "
-            "V3. MTPLX now has a real V4 draft-head runtime, but it is not this "
+            "DeepseekV4MTPForCausalLM), separated out from the base trunk. "
+            "MTPLX now has a real V4 draft-head runtime, but it is not this "
             "artifact shape -- it loads a MERGED directory whose ordinary shards "
             "carry mtp.0.* beside the trunk, which detects as arch_id "
             "'deepseek-v4'. This entry stays pending because MTPLX has no loader "
@@ -388,10 +369,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("glm4_moe_mtp", "glm4_moe"),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/glm4_moe_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/glm4_moe.py",
-        ),
+        references=(),
         notes="Experimental native backend is present for verified-contract GLM-4 MoE MTP artifacts; real-checkpoint exactness/performance QA is still required before promotion.",
     ),
     "glm4-moe-lite-mtp": ArchitectureSupport(
@@ -404,10 +382,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("glm4_moe_lite_mtp", "glm4_moe_lite"),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/glm4_moe_lite_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/glm4_moe_lite.py",
-        ),
+        references=(),
         notes="Experimental native backend is present for verified-contract GLM-4 MoE Lite MTP artifacts; the Lite MLA cache/key rewrite is handled separately from plain GLM-4 MoE.",
     ),
     "glm-ocr-mtp": ArchitectureSupport(
@@ -418,9 +393,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("glm_ocr_mtp", "glm_ocr"),
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/glm_ocr_mtp.py",
-        ),
+        references=(),
         notes="Recognized for compatibility reporting; not a target runtime backend yet.",
     ),
     "minimax-m2-mtp": ArchitectureSupport(
@@ -441,14 +414,10 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
             "MiniMaxM26ForCausalLM",
         ),
         config_markers=("num_mtp_modules", "num_nextn_predict_layers", "mtp_num_hidden_layers"),
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/minimax_m2.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/minimax.py",
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/llama_eagle3.py",
-        ),
+        references=(),
         notes=(
-            "MiniMax M2-family speculative support in vLLM is EAGLE3-style "
-            "auxiliary-hidden drafting, not the native MTP proposer contract MTPLX "
+            "MiniMax M2-family speculative checkpoints use auxiliary-hidden "
+            "drafting rather than the native MTP proposer contract MTPLX "
             "uses for Qwen/DeepSeek/GLM/MiMo/Nemotron-H."
         ),
     ),
@@ -462,11 +431,8 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("mimo_mtp", "MiMoForCausalLM", "mimo"),
         family_gate="mimo-layer0-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/mimo_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/mimo.py",
-        ),
-        notes="Experimental native backend is present for verified-contract MiMo artifacts; vLLM's proposer only supports one-token draft depth today.",
+        references=(),
+        notes="Experimental native backend is present for verified-contract MiMo artifacts; the proposer supports one-token draft depth today.",
     ),
     "gemma-mtp": ArchitectureSupport(
         arch_id="gemma-mtp",
@@ -476,10 +442,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("gemma3", "gemma4", "gemma_mtp"),
-        references=(
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/gemma4.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/gemma3.py",
-        ),
+        references=(),
         notes="Mainline Gemma configs are no-MTP unless an explicit MTP marker is present.",
     ),
     "gemma4-assistant-mtp": ArchitectureSupport(
@@ -495,7 +458,6 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         family_gate="target-assistant-bundle",
         references=(
             "https://blog.google/innovation-and-ai/technology/developers-tools/multi-token-prediction-gemma-4/",
-            "https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/speculative/drafters/gemma4_assistant",
             "https://huggingface.co/google/gemma-4-31B-it-assistant",
         ),
         notes=(
@@ -512,7 +474,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("ernie_mtp", "ernie4_5_moe"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/ernie_mtp.py",),
+        references=(),
     ),
     "nemotron-h-mtp": ArchitectureSupport(
         arch_id="nemotron-h-mtp",
@@ -524,12 +486,9 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("nemotron_h_mtp", "nemotron_h", "nemotron_h_puzzle"),
         family_gate="nemotron-h-pattern-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/nemotron_h_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/nemotron_h.py",
-        ),
+        references=(),
         notes=(
-            "Experimental native backend for vLLM-style Nemotron-H MTP predictor "
+            "Experimental native backend for Nemotron-H MTP predictor "
             "artifacts. Supports the one-step MTP path whose pattern contains "
             "attention/MoE blocks only."
         ),
@@ -542,7 +501,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("exaone_moe_mtp", "exaone_moe"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/exaone_moe_mtp.py",),
+        references=(),
     ),
     "exaone4-5-mtp": ArchitectureSupport(
         arch_id="exaone4-5-mtp",
@@ -552,7 +511,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("exaone4_5_mtp", "exaone4_5"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/exaone4_5_mtp.py",),
+        references=(),
     ),
     "longcat-flash-mtp": ArchitectureSupport(
         arch_id="longcat-flash-mtp",
@@ -562,7 +521,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("longcat_flash_mtp", "longcat_flash"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/longcat_flash_mtp.py",),
+        references=(),
     ),
     "pangu-ultra-moe-mtp": ArchitectureSupport(
         arch_id="pangu-ultra-moe-mtp",
@@ -572,7 +531,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("pangu_ultra_moe_mtp", "pangu_ultra_moe", "openpangu_mtp", "openpangu"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/openpangu_mtp.py",),
+        references=(),
     ),
     "step3p5-mtp": ArchitectureSupport(
         arch_id="step3p5-mtp",
@@ -591,11 +550,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
             "step3p5forcausallm",
         ),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/step3p5_mtp.py",
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/step3p5.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/step3p5.py",
-        ),
+        references=(),
         notes=(
             "Step ships 3 distinct appended NextN layers with dense MLP, GQA, "
             "zero-centered norms, and shared heads. MTPLX routes verified-contract "
@@ -613,10 +568,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         aliases=("hy_v3_mtp", "hy_v3"),
         family_gate="appended-layer-mtp-markers",
-        references=(
-            "REFERENCES:TOOLS/vllm-official-main/vllm/model_executor/models/hy_v3_mtp.py",
-            "REFERENCES:TOOLS/mlx-lm/mlx_lm/models/hy_v3.py",
-        ),
+        references=(),
         notes=(
             "Hy3 ships one appended NextN layer with its own 192-expert MoE, "
             "eh_proj over concat[enorm(embedding), hnorm(hidden)], and shared "
@@ -635,7 +587,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         support_level="recognized-backend-pending",
         runtime_compatibility="recognized-backend-pending",
         aliases=("mtp", "nextn"),
-        references=("REFERENCES:TOOLS/vllm-official-main/vllm/config/speculative.py",),
+        references=(),
         notes="Fallback for explicit MTP/nextn configs whose family is not mapped yet.",
     ),
 }

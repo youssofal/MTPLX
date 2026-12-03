@@ -264,8 +264,8 @@ def _scan_for_models(
             if name in _SKIP_DIRS:
                 continue
             # Hidden directories below the root are noise (``.DS_Store``,
-            # ``.huggingface``). The root itself is allowed to be hidden — that
-            # is how ``~/.lmstudio/models`` works.
+            # ``.huggingface``). The root itself is allowed to be hidden so
+            # external or shared dot-directory caches still scan cleanly.
             if name.startswith(".") and depth >= 0:
                 continue
             if _is_model_dir(child):
@@ -1127,7 +1127,7 @@ def _screen_model_choice(
     rows.append(
         (
             "Local folder",
-            "e.g. ~/models/your-model  ·  or a parent like ~/.lmstudio/models",
+            "e.g. ~/models/your-model  ·  or a shared local model cache directory",
             "__local__",
         )
     )

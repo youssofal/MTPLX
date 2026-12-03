@@ -192,8 +192,8 @@ def expand_mtp_layer_keys(keys: tuple[str, ...] | set[str], n_layers: int) -> se
 
     Every expected-key set in this module describes the canonical
     single-layer (``mtp.layers.0.*``) head. Upstream checkpoints may declare
-    ``mtp_num_hidden_layers > 1`` (the config key is N-generic in the vLLM
-    reference contract); their weight layout replicates the per-layer
+    ``mtp_num_hidden_layers > 1`` (the config key is N-generic across upstream
+    MTP configs); their weight layout replicates the per-layer
     template at each index. Identity for ``n_layers <= 1``.
     """
     n = max(int(n_layers), 1)
