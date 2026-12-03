@@ -865,6 +865,26 @@ public final class MTPLXBackendStore: ObservableObject {
         return result
     }
 
+    /// Active compute mode: live server mode when running, falling back to the
+    /// persisted launch setting so an opt-in lossy S-Mode warning remains
+    /// visible across app relaunches.
+    public var activeComputeMode: MTPLXComputeMode {
+        if case .running = daemonState, let health {
+            let live = health.effectiveComputeMode
+            if live.isSMode || health.runtimeReceipt != nil || health.computeMode != nil {
+                return live
+            }
+        }
+        return MTPLXComputeMode.normalized(configuration.computeMode)
+    }
+
+    /// Persist a new immutable compute mode and restart the daemon when running.
+    public func setComputeMode(_ mode: MTPLXComputeMode) async throws {
+        var next = configuration
+        next.computeMode = mode.rawValue
+        try await applyConfiguration(next, restartIfRunning: true)
+    }
+
     public func applyConfiguration(
         _ next: MTPLXAppConfiguration,
         restartIfRunning: Bool = true

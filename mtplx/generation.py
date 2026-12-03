@@ -5164,7 +5164,7 @@ def _prefill_restored_prompt_suffix(
     hidden capture and logits enabled. In OpenCode sessions that made a stale
     postcommit suffix behave like a full long-context prefill and, worse, it
     could not observe abort requests until the huge Metal graph completed. This
-    mirrors the oMLX-style prefill shape: cache-only or hidden-only chunks for
+    uses a chunked cache-only prefill shape: cache-only or hidden-only chunks for
     the body, then a single final-token logits/hidden pass for decode startup.
     """
 
@@ -6637,6 +6637,92 @@ def _capture_gdn_boundary(
         pass
 
 
+def _ensure_post_image_prompt_end_boundary(
+    boundaries: Any,
+    *,
+    runtime: Any,
+    trunk_cache: Any,
+    hidden: Any,
+    prompt_len: int,
+    image_spans: Sequence[tuple[int, int]],
+    session_bank: Any,
+    cuts_forwards: bool,
+    keep_checkpoints: bool,
+    restore_point: int | None = None,
+    stable_prefix_len: int | None = None,
+    system_end: int | None = None,
+    turn_start: int | None = None,
+) -> list[Any]:
+    """Synthesize a clean post-image prompt-end boundary on hybrid copying stores.
+
+    When ``one_copy_store(runtime)`` is False and ``cuts_forwards`` is False
+    (image turns do not inject extra chunk cuts into prefill), a short caption
+    or an image ending near ``prompt_len`` can finish without any chunk
+    boundary landing in ``[last_image_end, prompt_len]``. Without a boundary at
+    or past ``last_image_end``, multi-turn image sessions lose their post-image
+    prefix cache on the next turn. Synthesizing one prompt-end boundary from
+    the already-evaluated final prefill state closes that gap without cutting
+    any prefill forward.
+    """
+    existing = list(boundaries or ())
+    prompt_len = int(prompt_len)
+    if (
+        not keep_checkpoints
+        or cuts_forwards
+        or prompt_len <= 0
+        or not image_spans
+        or one_copy_store(runtime)
+        or not _cache_has_recurrent_entries(trunk_cache)
+    ):
+        return existing
+
+    normalized_spans = tuple((int(s), int(e)) for s, e in image_spans)
+    last_image_end = max(end for _start, end in normalized_spans)
+    if last_image_end > prompt_len:
+        return existing
+    if any(last_image_end <= int(record[0]) <= prompt_len for record in existing):
+        return existing
+
+    try:
+        hidden_leaf = None
+        if hidden is not None:
+            hidden_slice = (
+                hidden[:, -1:, :]
+                if getattr(hidden, "ndim", 0) == 3 and int(hidden.shape[1]) > 1
+                else hidden
+            )
+            hidden_leaf = detach_array_leaf(hidden_slice, mode="contiguous_eval")
+        record = (prompt_len, snapshot_untrimmable_cache(trunk_cache), hidden_leaf)
+        prompt_end_pos = max(0, prompt_len - 1)
+        tail_backoff = _gdn_boundary_tail_backoff()
+        if prompt_end_pos - tail_backoff < last_image_end <= prompt_len:
+            prompt_end_pos = prompt_len
+            tail_backoff = 0
+        plan = AnchorPlan(
+            budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+            prompt_end=prompt_end_pos,
+            tail_backoff=tail_backoff,
+            restore_point=None if restore_point is None else int(restore_point),
+            stable_prefix=(
+                None if stable_prefix_len is None else int(stable_prefix_len)
+            ),
+            image_spans=normalized_spans,
+            system_end=None if system_end is None else int(system_end),
+            turn_start=None if turn_start is None else int(turn_start),
+        )
+        retained = retain_checkpoints([*existing, record], plan)
+        if any(kept is record for kept in retained) and any(
+            bool(getattr(entry, "materialize_checkpoints", False))
+            for entry in (trunk_cache or ())
+        ):
+            arrays = _tree_mx_arrays(getattr(record[1], "states", None))
+            if arrays:
+                mx.eval(*arrays)
+        return retained
+    except Exception:
+        return existing
+
+
 def _gdn_boundary_tail_layout() -> str:
     """``geometric`` (default) or ``dense`` (the layout through 2.11.3).
 
@@ -7733,6 +7819,26 @@ def restore_or_prefill_prompt_state(
         one_copy_note_anchor(rt, state.trunk_cache)
         state.prefill_forwards = _prefill_forwards()
         if session_bank is not None:
+            sink_cuts_forwards = (
+                _sink_cuts_forwards(state.gdn_boundaries)
+                if isinstance(state.gdn_boundaries, CheckpointSink)
+                else (vision_splice is None)
+            )
+            state.gdn_boundaries = _ensure_post_image_prompt_end_boundary(
+                state.gdn_boundaries,
+                runtime=rt,
+                trunk_cache=state.trunk_cache,
+                hidden=state.hidden,
+                prompt_len=len(prompt_ids),
+                image_spans=checkpoint_image_spans,
+                session_bank=session_bank,
+                cuts_forwards=sink_cuts_forwards,
+                keep_checkpoints=keep_checkpoints,
+                restore_point=int(state.cached_tokens) if state.cached_tokens else None,
+                stable_prefix_len=stable_prefix_len,
+                system_end=_system_prompt_end(rt, prompt_ids),
+                turn_start=_user_turn_start(rt, prompt_ids),
+            )
             state.checkpoint_coverage = checkpoint_coverage(
                 state.gdn_boundaries,
                 budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
@@ -10422,8 +10528,8 @@ def score_prompt_logprobs(
     logits tensor was the 32k memory-balloon root cause and must never come
     back. Position ``i`` of the result describes the model's distribution
     AFTER prefix ``prompt_ids[:i+1]`` (i.e. it predicts token ``i+1``): the
-    alignment Ivan's kl_capture consumes and llama.cpp's echo+logprobs
-    emits. Zero decode-hot-path cost: nothing here touches generation.
+    standard echo+logprobs alignment that KL capture tools consume. Zero
+    decode-hot-path cost: nothing here touches generation.
     """
 
     import numpy as np
@@ -10639,9 +10745,14 @@ def generate_ar(
             raise ValueError(
                 "constrained decoding is not supported on the gemma4_assistant backend"
             )
-        from .backends.gemma4_assistant import generate_gemma4_ar
+        def _dispatch_gemma4_ar(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
+            from .backends.gemma4_assistant import generate_gemma4_ar
 
-        return generate_gemma4_ar(
+            if vision_splice is not None:
+                kwargs["vision_splice"] = vision_splice
+            return generate_gemma4_ar(*args, **kwargs)
+
+        return _dispatch_gemma4_ar(
             rt,
             prompt_ids,
             max_tokens=max_tokens,
@@ -10653,8 +10764,15 @@ def generate_ar(
             trace_metadata=trace_metadata,
             prefill_callback=prefill_callback,
             repetition_stop=repetition_stop,
+            session_bank=session_bank,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            capture_final_state=capture_final_state,
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
+            vision_splice=vision_splice,
         )
     counter_start = _runtime_counter_snapshot(rt)
     first_logprobs: FirstTokenLogprobs | None = None
@@ -11975,7 +12093,12 @@ def generate_mtpk(
     the hybrid GDN/attention cache contract exact while we measure depth.
     """
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
-        from .backends.gemma4_assistant import generate_gemma4_assistant
+        def _dispatch_gemma4_assistant(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
+            from .backends.gemma4_assistant import generate_gemma4_assistant
+
+            if vision_splice is not None:
+                kwargs["vision_splice"] = vision_splice
+            return generate_gemma4_assistant(*args, **kwargs)
 
         runtime_block_size = int(getattr(getattr(rt, "config", None), "draft_block_size", 0) or 0)
         requested_block_size = int(speculative_depth or 0)
@@ -11984,7 +12107,7 @@ def generate_mtpk(
             if requested_block_size in {0, 3} and runtime_block_size > 0
             else requested_block_size
         )
-        return generate_gemma4_assistant(
+        return _dispatch_gemma4_assistant(
             rt,
             prompt_ids,
             max_tokens=max_tokens,
@@ -12007,6 +12130,7 @@ def generate_mtpk(
             requested_speculative_depth=requested_block_size,
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
+            vision_splice=vision_splice,
         )
 
     if not rt.mtp_enabled:
@@ -12902,8 +13026,8 @@ def generate_mtpk(
     constraint_synced_tokens = 0
     # OpenAI-style presence/frequency penalties. When active, each token is
     # penalized by the counts of the completion-so-far (prompt excluded), and
-    # every verified MTP position by its growing in-block prefix (per-position /
-    # vLLM-exact). Counts are rebuilt from `tokens` at each sample point — simple
+    # every verified MTP position by its growing in-block prefix (exact
+    # per-position semantics). Counts are rebuilt from `tokens` at each sample point — simple
     # and drift-proof; an incremental counter is a documented perf follow-up.
     _penalties_active = bool(sampler.presence_penalty) or bool(sampler.frequency_penalty)
     # Loop Guard: loop-armed DRY-style steering (see mtplx/loop_guard.py).
@@ -17436,7 +17560,7 @@ def generate_mtpk(
             else:
                 _row_guard_overlay = None
             if _penalties_active:
-                # Per-position (vLLM-exact) prefix counts: committed completion
+                # Exact per-position prefix counts: committed completion
                 # (incl. this step's primary, already in `tokens`) + the in-block
                 # draft tokens *before* this position. Rebuilt per position so it
                 # cannot drift; an incremental counter is a perf follow-up.

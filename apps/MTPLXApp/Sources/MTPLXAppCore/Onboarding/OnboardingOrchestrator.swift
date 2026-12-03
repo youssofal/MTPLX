@@ -211,7 +211,7 @@ public final class OnboardingOrchestrator: ObservableObject {
     ///
     /// Uses `FileManager.fileExists` (which follows symlinks) so
     /// research setups where weight shards are symlinked from another
-    /// model directory (e.g. `~/.lmstudio/models/...`) pass cleanly.
+    /// local model directory (e.g. an external or shared cache) pass cleanly.
     /// A naive byte-size check would falsely fail those because
     /// `enumerator(at:)` only sums the symlink inode size (~80 B),
     /// not the resolved target — leaving 15 GB symlinked installs

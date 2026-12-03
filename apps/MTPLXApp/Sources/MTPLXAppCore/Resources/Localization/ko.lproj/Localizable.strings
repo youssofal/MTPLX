@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP는 한 단계에 여러 토큰을 씁니다. MTPLX의 속도가 여기서 나옵니다. Baseline은 한 번에 한 토큰씩 씁니다. 품질은 같고 더 느립니다. 비교할 때 사용하세요.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "끄면 드래프트 헤드를 불러오지 않아 생성 모드와 상관없이 Baseline으로 실행됩니다. 더 느립니다. 켜 두세요.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "변경한 뒤에는 이어 가는 대화마다 전체 프롬프트를 한 번 다시 읽습니다. 저장된 프롬프트는 단계별로 따로 보관됩니다.";
+"S-Mode" = "S-모드";
+"Off (Lossless)" = "끄기 (무손실)";
+"S-Mode Standard" = "S-모드 표준";
+"S-Mode Extreme" = "S-모드 익스트림";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "긴 컨텍스트 디코딩 속도를 높이는 선택형 근사 연산 모드입니다. 기본값은 끄기(무손실)이며, 변경 시 MTPLX가 재시작됩니다.";
+"S-Mode Standard active (lossy)" = "S-모드 표준 활성 (근사)";
+"S-Mode Extreme active (lossy)" = "S-모드 익스트림 활성 (근사)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "근사 연산 모드는 재시작 후에도 유지됩니다. 출력이 무손실 품질과 다를 수 있습니다.";
+"Switch to Lossless" = "무손실로 전환";
+"Runtime Receipt" = "런타임 영수증";
+"Native Rounds" = "네이티브 라운드";
+"Compute Mode" = "연산 모드";
+"GPU Energy" = "GPU 에너지";
+"MLX Fallback" = "MLX 폴백";

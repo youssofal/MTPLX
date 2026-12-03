@@ -1450,6 +1450,171 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var nativeEngineVersion: String?
     public var nativeEngineAPI: Int?
     public var nativeEngineReason: String?
+    /// C6 RuntimeReceipt (`/health` `runtime_receipt` + top-level summary fields).
+    public var runtimeReceipt: RuntimeReceiptPayload?
+    public var computeMode: String?
+    public var profileDigest: String?
+    public var nativeRoundPct: Double?
+    public var topDeclineReason: String?
+    public var pipelinesCreatedWhileServing: Int?
+    public var energySource: String?
+    public var energyJoules: Double?
+
+    /// Authoritative C6 RuntimeReceipt payload mirrored from `mtplx/engine/contracts.py`.
+    public struct RuntimeReceiptPayload: Codable, Equatable, Sendable {
+        public var abiVersion: Int?
+        public var engineActive: Bool
+        public var engineVersion: String?
+        public var engineApiVersion: Int?
+        public var computeMode: String?
+        public var chipTier: String?
+        public var profileDigest: String?
+        public var nativeRoundPct: Double?
+        public var totalRounds: Int?
+        public var nativeRounds: Int?
+        public var declineCount: Int?
+        public var topDeclineReason: String?
+        public var topDeclineReasonCount: Int?
+        public var admittedBytes: Int?
+        public var actualPeakBytes: Int?
+        public var prefixMatchedTokens: Int?
+        public var prefixRestoredTokens: Int?
+        public var prefixRecomputedTokens: Int?
+        public var compileCount: Int?
+        public var rerecordCount: Int?
+        public var pipelinesCreatedWhileServing: Int?
+        public var energySource: String?
+        public var energyJoules: Double?
+
+        public init(
+            abiVersion: Int? = 1,
+            engineActive: Bool,
+            engineVersion: String? = nil,
+            engineApiVersion: Int? = nil,
+            computeMode: String? = nil,
+            chipTier: String? = nil,
+            profileDigest: String? = nil,
+            nativeRoundPct: Double? = nil,
+            totalRounds: Int? = nil,
+            nativeRounds: Int? = nil,
+            declineCount: Int? = nil,
+            topDeclineReason: String? = nil,
+            topDeclineReasonCount: Int? = nil,
+            admittedBytes: Int? = nil,
+            actualPeakBytes: Int? = nil,
+            prefixMatchedTokens: Int? = nil,
+            prefixRestoredTokens: Int? = nil,
+            prefixRecomputedTokens: Int? = nil,
+            compileCount: Int? = nil,
+            rerecordCount: Int? = nil,
+            pipelinesCreatedWhileServing: Int? = nil,
+            energySource: String? = nil,
+            energyJoules: Double? = nil
+        ) {
+            self.abiVersion = abiVersion
+            self.engineActive = engineActive
+            self.engineVersion = engineVersion
+            self.engineApiVersion = engineApiVersion
+            self.computeMode = computeMode
+            self.chipTier = chipTier
+            self.profileDigest = profileDigest
+            self.nativeRoundPct = nativeRoundPct
+            self.totalRounds = totalRounds
+            self.nativeRounds = nativeRounds
+            self.declineCount = declineCount
+            self.topDeclineReason = topDeclineReason
+            self.topDeclineReasonCount = topDeclineReasonCount
+            self.admittedBytes = admittedBytes
+            self.actualPeakBytes = actualPeakBytes
+            self.prefixMatchedTokens = prefixMatchedTokens
+            self.prefixRestoredTokens = prefixRestoredTokens
+            self.prefixRecomputedTokens = prefixRecomputedTokens
+            self.compileCount = compileCount
+            self.rerecordCount = rerecordCount
+            self.pipelinesCreatedWhileServing = pipelinesCreatedWhileServing
+            self.energySource = energySource
+            self.energyJoules = energyJoules
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case abiVersion = "abi_version"
+            case engineActive = "engine_active"
+            case engineVersion = "engine_version"
+            case engineApiVersion = "engine_api_version"
+            case computeMode = "compute_mode"
+            case chipTier = "chip_tier"
+            case profileDigest = "profile_digest"
+            case nativeRoundPct = "native_round_pct"
+            case totalRounds = "total_rounds"
+            case nativeRounds = "native_rounds"
+            case declineCount = "decline_count"
+            case topDeclineReason = "top_decline_reason"
+            case topDeclineReasonCount = "top_decline_reason_count"
+            case admittedBytes = "admitted_bytes"
+            case actualPeakBytes = "actual_peak_bytes"
+            case prefixMatchedTokens = "prefix_matched_tokens"
+            case prefixRestoredTokens = "prefix_restored_tokens"
+            case prefixRecomputedTokens = "prefix_recomputed_tokens"
+            case compileCount = "compile_count"
+            case rerecordCount = "rerecord_count"
+            case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
+            case energySource = "energy_source"
+            case energyJoules = "energy_joules"
+        }
+    }
+
+    /// Resolved live compute mode from `/health` (`runtime_receipt` or top-level).
+    public var effectiveComputeMode: MTPLXComputeMode {
+        MTPLXComputeMode.normalized(runtimeReceipt?.computeMode ?? computeMode)
+    }
+
+    /// Whether the native Metal V3 engine is live and active on this daemon.
+    public var effectiveNativeEngineActive: Bool {
+        if let active = runtimeReceipt?.engineActive {
+            return active
+        }
+        return nativeEngineActive ?? false
+    }
+
+    /// Percentage of rounds executed natively on the Metal engine.
+    public var effectiveNativeRoundPct: Double? {
+        runtimeReceipt?.nativeRoundPct ?? nativeRoundPct
+    }
+
+    /// Top decline reason reported by the native engine, if any.
+    public var effectiveTopDeclineReason: String? {
+        let raw = runtimeReceipt?.topDeclineReason ?? topDeclineReason
+        guard let raw, !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    /// Resolved energy telemetry source (`ioreport`, `powermetrics`, or `unavailable`).
+    public var effectiveEnergySource: String {
+        let raw = (runtimeReceipt?.energySource ?? energySource ?? "unavailable")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw.isEmpty ? "unavailable" : raw
+    }
+
+    /// Resolved GPU energy in joules, or `nil` when unavailable.
+    public var effectiveEnergyJoules: Double? {
+        guard effectiveEnergySource != "unavailable" else { return nil }
+        guard let joules = runtimeReceipt?.energyJoules ?? energyJoules, joules.isFinite else {
+            return nil
+        }
+        return joules
+    }
+
+    /// Formatted energy readout with explicit `"Unavailable"` fallback when telemetry is absent.
+    public var formattedEnergyReadout: String {
+        guard effectiveEnergySource != "unavailable" else {
+            return "Unavailable"
+        }
+        if let joules = effectiveEnergyJoules {
+            return String(format: "%.2f J (%@)", joules, effectiveEnergySource.uppercased())
+        }
+        return "Unavailable"
+    }
 
     public struct VisionCapability: Codable, Equatable, Sendable {
         public var enabled: Bool
@@ -1500,6 +1665,14 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case nativeEngineVersion = "native_engine_version"
         case nativeEngineAPI = "native_engine_api"
         case nativeEngineReason = "native_engine_reason"
+        case runtimeReceipt = "runtime_receipt"
+        case computeMode = "compute_mode"
+        case profileDigest = "profile_digest"
+        case nativeRoundPct = "native_round_pct"
+        case topDeclineReason = "top_decline_reason"
+        case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
+        case energySource = "energy_source"
+        case energyJoules = "energy_joules"
     }
 }
 

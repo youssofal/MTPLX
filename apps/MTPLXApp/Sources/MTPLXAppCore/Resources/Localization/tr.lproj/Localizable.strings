@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP her adımda birkaç token yazar; MTPLX'in hızı buradan gelir. Baseline her seferinde bir token yazar: aynı kalite, daha yavaş. Karşılaştırmak için kullanın.";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "Kapalıyken taslak başlığı yüklenmez; model, üretim modu ne derse desin Baseline olarak çalışır: daha yavaş. Açık bırakın.";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "Bir değişiklikten sonra sürdürdüğünüz her konuşma tüm istemini bir kez yeniden okur: kayıtlı istemler her konum için ayrı tutulur.";
+"S-Mode" = "S-Modu";
+"Off (Lossless)" = "Kapalı (Kayıpsız)";
+"S-Mode Standard" = "S-Modu Standart";
+"S-Mode Extreme" = "S-Modu Ekstrem";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "Uzun bağlam çözmeyi hızlandıran isteğe bağlı yaklaşık hesaplama modu. Varsayılan olarak kapalıdır (kayıpsız). Değiştirmek MTPLX'i yeniden başlatır.";
+"S-Mode Standard active (lossy)" = "S-Modu Standart etkin (kayıplı)";
+"S-Mode Extreme active (lossy)" = "S-Modu Ekstrem etkin (kayıplı)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "Yaklaşık hesaplama modu yeniden başlatmalarda etkin kalır. Çıktı kayıpsız kaliteden farklı olabilir.";
+"Switch to Lossless" = "Kayıpsız Moda Geç";
+"Runtime Receipt" = "Çalışma Özeti";
+"Native Rounds" = "Yerel Turlar";
+"Compute Mode" = "Hesaplama Modu";
+"GPU Energy" = "GPU Enerjisi";
+"MLX Fallback" = "MLX Yedek Yolu";

@@ -389,6 +389,7 @@ private struct SettingsTabContent: View {
             || draft.loadMTP != saved.loadMTP
             || draft.contextWindow != saved.contextWindow
             || MTPLXPrecision.normalized(draft.precision) != MTPLXPrecision.normalized(saved.precision)
+            || MTPLXComputeMode.normalized(draft.computeMode) != MTPLXComputeMode.normalized(saved.computeMode)
             || draft.primaryModelDirectory != saved.primaryModelDirectory
             || draft.additionalModelDirectories != saved.additionalModelDirectories
             || draft.hfEndpoint != saved.hfEndpoint {
@@ -580,6 +581,28 @@ private struct SettingsTabContent: View {
 
         SettingsGroup(group: .speedQuality) {
             PrecisionDialRows(model: draftConfig.model, selection: $drafts.draft.precision)
+            SettingsRow(item: .computeMode) {
+                Picker(
+                    tr("S-Mode"),
+                    selection: Binding(
+                        get: { MTPLXComputeMode.normalized(draftConfig.computeMode).rawValue },
+                        set: { drafts.draft.computeMode = MTPLXComputeMode.normalized($0).rawValue }
+                    )
+                ) {
+                    Text(tr("Off (Lossless)")).tag(MTPLXComputeMode.lossless.rawValue)
+                    Text(tr("S-Mode Standard")).tag(MTPLXComputeMode.smodeStandard.rawValue)
+                    Text(tr("S-Mode Extreme")).tag(MTPLXComputeMode.smodeExtreme.rawValue)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            if MTPLXComputeMode.normalized(draftConfig.computeMode).isSMode {
+                SModeWarningBanner(
+                    mode: MTPLXComputeMode.normalized(draftConfig.computeMode)
+                )
+                .padding(.top, 4)
+            }
         }
 
         // Model folders. APPFX hands over a self-contained view for this

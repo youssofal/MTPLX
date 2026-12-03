@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP हर चरण में कई टोकन लिखता है, MTPLX की गति यहीं से आती है। Baseline एक बार में एक टोकन लिखता है: वही गुणवत्ता, पर धीमा। इसे तुलना के लिए इस्तेमाल करें।";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "बंद करने पर ड्राफ़्ट हेड लोड नहीं होता, इसलिए जनरेशन मोड कुछ भी कहे, मॉडल Baseline की तरह चलता है: धीमा। इसे चालू रखें।";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "बदलाव के बाद, आप जो भी बातचीत जारी रखते हैं वह अपना पूरा प्रॉम्प्ट एक बार फिर पढ़ती है: सहेजे गए प्रॉम्प्ट हर स्थिति के लिए अलग रखे जाते हैं।";
+"S-Mode" = "S-मोड";
+"Off (Lossless)" = "बंद (लॉसलेस)";
+"S-Mode Standard" = "S-मोड मानक";
+"S-Mode Extreme" = "S-मोड एक्सट्रीम";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "लंबे संदर्भ में तेज़ डिकोडिंग के लिए वैकल्पिक अनुमानित गणना मोड। डिफ़ॉल्ट रूप से बंद (लॉसलेस) रहता है। इसे बदलने पर MTPLX पुनः प्रारंभ होता है।";
+"S-Mode Standard active (lossy)" = "S-मोड मानक सक्रिय (अनुमानित)";
+"S-Mode Extreme active (lossy)" = "S-मोड एक्सट्रीम सक्रिय (अनुमानित)";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "अनुमानित गणना मोड पुनः प्रारंभ करने पर भी सक्रिय रहता है। आउटपुट लॉसलेस गुणवत्ता से भिन्न हो सकता है।";
+"Switch to Lossless" = "लॉसलेस पर लौटें";
+"Runtime Receipt" = "रनटाइम रसीद";
+"Native Rounds" = "नेटिव राउंड";
+"Compute Mode" = "गणना मोड";
+"GPU Energy" = "GPU ऊर्जा";
+"MLX Fallback" = "MLX फ़ॉलबैक";

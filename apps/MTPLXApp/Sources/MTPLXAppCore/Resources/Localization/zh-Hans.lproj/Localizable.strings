@@ -1923,3 +1923,17 @@
 "MTP writes several tokens per step, which is where MTPLX's speed comes from. Baseline writes one token at a time: the same quality, slower. Use it to compare." = "MTP 每步写出多个 token，这正是 MTPLX 速度的来源。Baseline 每次只写一个 token：质量相同，但更慢。用于对比。";
 "Off skips the draft head, so the model runs as Baseline whatever Generation mode says: slower. Leave it on." = "关闭后不加载草稿头，无论生成模式如何设置，模型都以 Baseline 运行：更慢。请保持开启。";
 "After a change, each conversation you continue reads its whole prompt again once: saved prompts are kept per position." = "更改后，你继续的每个对话都会重新读取一次完整提示：已保存的提示按档位分别保存。";
+"S-Mode" = "S 模式";
+"Off (Lossless)" = "关闭（无损）";
+"S-Mode Standard" = "S 模式标准版";
+"S-Mode Extreme" = "S 模式极限版";
+"Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX." = "可选的有损近似计算模式，用于加速长上下文解码。默认严格关闭（无损）。更改后将重启 MTPLX。";
+"S-Mode Standard active (lossy)" = "S 模式标准版已启用（有损）";
+"S-Mode Extreme active (lossy)" = "S 模式极限版已启用（有损）";
+"Approximate compute mode stays active across restarts. Output can differ from lossless quality." = "近似计算模式在重启后仍保持启用，输出结果可能与无损质量有所差异。";
+"Switch to Lossless" = "切换回无损模式";
+"Runtime Receipt" = "运行回执";
+"Native Rounds" = "原生轮次";
+"Compute Mode" = "计算模式";
+"GPU Energy" = "GPU 能耗";
+"MLX Fallback" = "MLX 回退";

@@ -3069,7 +3069,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     private static func appendCustom(_ custom: MTPLXModelOption, to rows: inout [MTPLXModelOption]) {
         if let official = option(matching: custom.hfModelID) {
             // A chosen folder that carries a catalog model's folder name is
-            // that model at a non-standard location (LM Studio's org/repo
+            // that model at a non-standard location (a nested org/repo
             // layout, an external drive). The catalog row learns the folder
             // as an install location so selecting the row launches it: a
             // second row would duplicate the model, and the row's HF id on

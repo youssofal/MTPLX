@@ -314,6 +314,12 @@ public struct MTPLXCommandBuilder: Sendable {
         if precision != .quality {
             arguments.append(contentsOf: ["--precision", precision.rawValue])
         }
+        // Opt-in S-Mode compute mode. Strictly lossless by default; only
+        // opt-in lossy modes pass --s-mode or --s-mode=extreme at launch.
+        let computeMode = MTPLXComputeMode.normalized(configuration.computeMode)
+        if computeMode.isSMode {
+            arguments.append(contentsOf: computeMode.cliArguments)
+        }
         // Issue #448: the stall watchdog deadline is a setting, not a shell
         // export the GUI-launched daemon can never see. Only a changed value
         // rides on argv so the daemon's own default stays authoritative.

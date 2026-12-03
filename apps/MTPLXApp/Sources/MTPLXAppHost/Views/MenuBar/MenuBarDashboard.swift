@@ -21,6 +21,15 @@ struct MenuBarDashboard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if backend.activeComputeMode.isSMode {
+                SModeWarningBanner(
+                    mode: backend.activeComputeMode,
+                    compact: true,
+                    onSwitchToLossless: {
+                        Task { try? await backend.setComputeMode(.lossless) }
+                    }
+                )
+            }
             MenuBarSpeedometer(reading: dialReading)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
@@ -46,6 +55,9 @@ struct MenuBarDashboard: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
                 WordmarkView(height: 15, fallbackTracking: true)
+                if backend.health?.effectiveNativeEngineActive == true {
+                    V3Badge()
+                }
                 Spacer()
                 MenuBarStatus(daemonState: backend.daemonState, connectionState: backend.connectionState)
             }
@@ -130,6 +142,21 @@ struct MenuBarDashboard: View {
                     label: tr("ACCEPTANCE"),
                     value: hasRealRequest ? Format.percent(backend.smoothedMetrics.meanAcceptance) : "—"
                 )
+            }
+            if let health = backend.health {
+                GridRow {
+                    MenuBarTile(
+                        label: tr("Native Rounds"),
+                        value: health.effectiveNativeRoundPct.map { String(format: "%.0f%%", $0) }
+                            ?? (health.effectiveNativeEngineActive ? "100%" : "0%")
+                    )
+                    MenuBarTile(
+                        label: tr("GPU Energy"),
+                        value: health.effectiveEnergyJoules.map {
+                            String(format: "%.1f J", $0)
+                        } ?? tr("Unavailable")
+                    )
+                }
             }
         }
     }
