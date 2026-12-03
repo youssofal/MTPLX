@@ -844,7 +844,9 @@ def prove_at_load():
     if tensor_units() or not runs_here():
         return None
     dtype = _model_dtype["dtype"] or mx.bfloat16
-    return all(A._flash_first_use(dtype, window) is None for window in (True, False))
+    window = A._flash_first_use(dtype, True)
+    full = A._flash_first_use(dtype, False)
+    return window is None and full is None
 
 
 @lru_cache(maxsize=None)

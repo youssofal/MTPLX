@@ -641,7 +641,7 @@ def _int_or_none(value: Any) -> int | None:
         return None
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -709,9 +709,8 @@ def fan_summary() -> dict[str, Any]:
             rpm_int = actual_int if actual_int is not None else target_int
             if rpm_int is None:
                 rpm_int = fallback_int
-            if rpm_int is None:
-                continue
-            rpms.append(rpm_int)
+            if rpm_int is not None:
+                rpms.append(rpm_int)
             if actual_int is not None:
                 actual_rpms.append(actual_int)
             if target_int is not None:

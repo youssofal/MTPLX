@@ -509,7 +509,7 @@ def test_model_forward_flushes_sync_on_m1_m2_and_async_on_m5(monkeypatch):
         config={"attn_res_normalize_values": False},
         final_query=mx.zeros((1, 1, 8), mx.float32),
         final_norm=mx.ones((8,), mx.float32),
-        layers=[lambda x, *_a: x + 1.0 for _ in range(5)],
+        layers=[lambda x, *_a, **_kw: x + 1.0 for _ in range(5)],
     )
 
     monkeypatch.setattr(
@@ -764,3 +764,18 @@ def test_flash_first_use_and_explicit_splits_respect_tight_watchdog_budget(monke
         slice_keys = (t_hi - t_lo) * F.TILE_KEYS
         assert slice_keys <= 64
         assert 200 * slice_keys <= 12800
+
+
+def test_prove_at_load_checks_both_window_and_full_even_when_window_fails(monkeypatch):
+    from mtplx.models.inkling import attention as A
+
+    seen: list[bool] = []
+    monkeypatch.setattr(F, "tensor_units", lambda: False)
+    monkeypatch.setattr(F, "runs_here", lambda: True)
+    monkeypatch.setattr(
+        A,
+        "_flash_first_use",
+        lambda _dtype, window: (seen.append(bool(window)), "failed" if window else None)[1],
+    )
+    assert F.prove_at_load() is False
+    assert seen == [True, False]

@@ -1078,6 +1078,25 @@ def test_fan_summary_handles_no_tool(monkeypatch):
     thermal.detect_thermal_control.cache_clear()
 
 
+def test_a_partially_unreadable_fan_list_cannot_verify_a_manual_write(monkeypatch):
+    assert thermal._int_or_none(float("inf")) is None
+    assert thermal._int_or_none(float("-inf")) is None
+    monkeypatch.setattr(
+        thermal,
+        "thermal_status",
+        lambda: {
+            "ok": True,
+            "status": {"stdout": '{"fans":[{"mode":"manual","target_rpm":5000},{"index":1}]}'},
+        },
+    )
+    summary = thermal.fan_summary()
+    assert summary["ok"] is True
+    assert len(summary["fans"]) == 2
+    assert not thermal._verify_rpm_target(summary, 5000)
+    assert not thermal._summary_indicates_max(summary)
+    assert not thermal._summary_indicates_auto(summary)
+
+
 def test_set_thermal_profile_verified_succeeds_when_daemon_commands_max(monkeypatch):
     """Happy path: ``thermalforge max`` is accepted and the daemon flips
     target_rpm + mode immediately. We must succeed even though actual_rpm

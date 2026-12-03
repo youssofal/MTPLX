@@ -249,6 +249,81 @@ def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, m
     assert settled.decide("tile", 1, lambda: pytest.fail("settled win retried"), race=lambda _: overlap) == (True, None)
 
 
+def test_overlapping_races_stop_after_three_daily_visits_in_a_row(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    overlap = first_use.GpuRace((100, 120), (50, 60), 20, (0, 0), (0, 40))
+    now = 1000
+    monkeypatch.setattr(first_use.time, "time", lambda: now)
+    raced = []
+
+    def race(_):
+        raced.append(now)
+        return overlap
+
+    def interrupted(_):
+        raise RuntimeError("timestamp unavailable")
+
+    for visit in (1, 2, 3):
+        cache = ProofCache("device", tmp_path)
+        plan, why = cache.decide("tile", 1, lambda: (True, None), race=race)
+        receipt, = cache.race_report("tile")
+        assert plan is None and receipt["overlaps"] == visit and receipt["decision"] == "inconclusive"
+        now += 86400
+        if visit == 1:
+            # A refresh that fails without a measurement neither counts nor resets.
+            failed = ProofCache("device", tmp_path)
+            assert "timestamp unavailable" in failed.decide("tile", 1, lambda: (True, None), race=interrupted)[1]
+            assert failed.race_report("tile")[0]["overlaps"] == 1
+            now += 86400
+    assert "retry_after" not in receipt
+    assert "overlapped on 3 visits in a row, not retried on this install" in why
+    for _ in range(3):
+        cache = ProofCache("device", tmp_path)
+        assert cache.decide("tile", 1, lambda: pytest.fail("a stopped race ran again"), race=race) == (plan, why)
+        assert cache.race_report("tile") == [{**receipt, "from_cache": True}]
+        now += 7 * 86400
+    assert len(raced) == 3
+    # A new install has a new identity and races again.
+    assert ProofCache("next install", tmp_path).decide("tile", 1, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
+
+
+def _types(value):
+    if isinstance(value, dict):
+        return "dict", [(type(k).__name__, k, _types(v)) for k, v in value.items()]
+    if isinstance(value, (list, tuple)):
+        return type(value).__name__, [_types(v) for v in value]
+    return type(value).__name__
+
+
+def test_a_cached_result_comes_back_exactly_as_it_was_served_when_proved(tmp_path):
+    """A cut's consumer sees the same plan, in type and key order as well as value,
+    whether its proof ran on this load or came from a saved result."""
+    results = {
+        "forms": (("tiled", "rows"), None),
+        "plan": ({"rows": 64, "kernels": ("front", "tail"), "tail": True}, None),
+        "widths": ({16: ["a", 1.5], 8: ("b", None)}, None),
+        "mixed keys": ({"rows": 64, 8: "eight", 16: {"b": 1, "a": 2}}, None),
+        "refuted": (None, Mismatch("products differ")),
+    }
+    for shape, result in results.items():
+        cold = ProofCache("device", tmp_path).decide("cut", shape, lambda: result)
+        warm = ProofCache("device", tmp_path).decide("cut", shape, lambda: pytest.fail("a saved result was proved again"))
+        memory = ProofCache(None, None).decide("cut", shape, lambda: result)
+        assert cold == warm == memory
+        assert _types(cold) == _types(warm) == _types(memory)
+    # A result JSON cannot hold serves this load only and is proved again on the next.
+    calls = []
+
+    def unsaved():
+        calls.append(1)
+        return {"rows": {64}}, None
+
+    for _ in range(2):
+        assert ProofCache("device", tmp_path).decide("cut", "unsaved", unsaved) == ({"rows": {64}}, None)
+    assert len(calls) == 2
+
+
 def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
     import mlx.core as mx
     from mtplx.engine.runtime import available
