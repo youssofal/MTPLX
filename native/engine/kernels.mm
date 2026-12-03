@@ -277,4 +277,18 @@ uint64_t pipelines_seen() {
   return g_pipelines_seen.load(std::memory_order_relaxed);
 }
 
+id<MTLComputePipelineState> create_unhooked_pipeline(
+    id<MTLDevice> device,
+    id<MTLFunction> fn,
+    NSError* __autoreleasing* error) {
+  if (device == nil || fn == nil) {
+    return nil;
+  }
+  if (g_orig_with_function != nullptr && object_getClass(device) == g_device_class) {
+    return g_orig_with_function(
+        device, @selector(newComputePipelineStateWithFunction:error:), fn, error);
+  }
+  return [device newComputePipelineStateWithFunction:fn error:error];
+}
+
 }  // namespace mtplx_engine

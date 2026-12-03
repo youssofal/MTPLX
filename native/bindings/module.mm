@@ -10,6 +10,8 @@
 
 #import "../engine/executor.h"
 #include "../engine/history_rows.h"
+#import "../engine/v3_metal_registry.h"
+#import "../engine/v3_round_builder.h"
 
 #include <mach-o/dyld.h>
 #include <cstdlib>
@@ -59,6 +61,217 @@ struct PyEngine {
   std::string label;
   bool validate = false;
 };
+
+struct PyV3Registry {
+  std::shared_ptr<V3MetalRegistry> registry;
+};
+
+struct PyV3RoundBuilder {
+  std::unique_ptr<V3RoundBuilder> builder;
+};
+
+V3CompileSpec parse_v3_compile_spec(
+    const std::string& function_name,
+    nb::list constants,
+    const std::string& model_id,
+    bool fast_math,
+    nb::dict extra_defines,
+    int chip_tier_override) {
+  V3CompileSpec spec;
+  spec.function_name = function_name;
+  spec.model_id = model_id;
+  spec.fast_math = fast_math;
+  if (chip_tier_override >= 0 && chip_tier_override <= 3) {
+    spec.chip_tier_override = static_cast<mtplx::v3_abi::ChipTier>(chip_tier_override);
+  }
+  for (nb::handle item : constants) {
+    nb::tuple t = nb::cast<nb::tuple>(item);
+    if (nb::len(t) != 3) {
+      throw nb::value_error("constant entry must be (index, type_str, value)");
+    }
+    const uint32_t idx = nb::cast<uint32_t>(t[0]);
+    const std::string kind = nb::cast<std::string>(t[1]);
+    if (kind == "bool") {
+      spec.constants.push_back(V3FunctionConstant::make_bool(idx, nb::cast<bool>(t[2])));
+    } else if (kind == "u32" || kind == "uint32" || kind == "uint") {
+      spec.constants.push_back(V3FunctionConstant::make_u32(idx, nb::cast<uint32_t>(t[2])));
+    } else if (kind == "i32" || kind == "int32" || kind == "int") {
+      spec.constants.push_back(V3FunctionConstant::make_i32(idx, nb::cast<int32_t>(t[2])));
+    } else if (kind == "f32" || kind == "float" || kind == "float32") {
+      spec.constants.push_back(V3FunctionConstant::make_f32(idx, nb::cast<float>(t[2])));
+    } else if (kind == "u16" || kind == "uint16" || kind == "ushort") {
+      spec.constants.push_back(V3FunctionConstant::make_u16(idx, nb::cast<uint16_t>(t[2])));
+    } else {
+      throw nb::value_error(("unknown function constant type: " + kind).c_str());
+    }
+  }
+  for (auto [k, v] : extra_defines) {
+    spec.extra_defines.emplace(nb::cast<std::string>(k), nb::cast<std::string>(nb::str(v)));
+  }
+  return spec;
+}
+
+nb::dict pipeline_handle_dict(const V3PipelineHandle& h) {
+  nb::dict out;
+  out["cache_key"] = h.cache_key;
+  out["library_key"] = h.library_key;
+  out["source_hash"] = h.source_hash;
+  out["spec_key"] = h.spec_key;
+  out["function_name"] = h.function_name;
+  out["chip_tier"] = static_cast<uint32_t>(h.chip_tier);
+  out["max_threads_per_tg"] = h.max_total_threads_per_threadgroup;
+  out["thread_execution_width"] = h.thread_execution_width;
+  out["static_tg_bytes"] = h.static_threadgroup_memory_length;
+  out["cache_hit"] = h.cache_hit;
+  return out;
+}
+
+nb::dict caps_dict(const V3DeviceCapabilities& c) {
+  nb::dict out;
+  out["device_name"] = c.device_name;
+  out["gpu_arch"] = c.gpu_arch;
+  out["os_build"] = c.os_build;
+  out["chip_tier"] = static_cast<uint32_t>(c.chip_tier);
+  out["supports_metal4"] = c.supports_metal4;
+  out["supports_bfloat"] = c.supports_bfloat;
+  out["gpu_cores"] = c.gpu_cores;
+  out["recommended_min_tgs"] = c.recommended_min_tgs;
+  out["max_buffer_length"] = c.max_buffer_length;
+  out["max_threadgroup_memory_length"] = c.max_threadgroup_memory_length;
+  return out;
+}
+
+nb::dict timing_dict(const V3RoundTiming& t) {
+  nb::dict out;
+  out["cb0_encode_ns"] = t.cb0_encode_ns;
+  out["cb1_encode_ns"] = t.cb1_encode_ns;
+  out["overlap_encode_ns"] = t.overlap_encode_ns;
+  out["cb0_gpu_ns"] = t.cb0_gpu_ns;
+  out["cb1_gpu_ns"] = t.cb1_gpu_ns;
+  out["cb_gap_ns"] = t.cb_gap_ns;
+  out["wall_ns"] = t.wall_ns;
+  out["cb0_epoch"] = t.cb0_epoch;
+  out["cb1_epoch"] = t.cb1_epoch;
+  out["dispatches_cb0"] = t.dispatches_cb0;
+  out["dispatches_cb1"] = t.dispatches_cb1;
+  out["grammar_rows_masked"] = t.grammar_rows_masked;
+  return out;
+}
+
+nb::dict receipt_to_dict(const mtplx::v3_abi::RuntimeReceiptABI& r) {
+  nb::dict out;
+  out["abi_version"] = r.abi_version;
+  out["engine_api_version"] = r.engine_api_version;
+  out["engine_active"] = (r.engine_active != 0);
+  out["compute_mode"] = (uint32_t)r.compute_mode;
+  out["chip_tier"] = (uint32_t)r.chip_tier;
+  out["energy_source"] = (uint32_t)r.energy_source;
+  out["engine_version"] = std::to_string(r.engine_version_major) + "." +
+      std::to_string(r.engine_version_minor) + "." + std::to_string(r.engine_version_patch);
+  out["native_round_pct"] = r.native_round_pct;
+  out["total_rounds"] = r.total_rounds;
+  out["native_rounds"] = r.native_rounds;
+  out["decline_count"] = r.decline_count;
+  out["top_decline_reason_code"] = r.top_decline_reason_code;
+  out["top_decline_reason_count"] = r.top_decline_reason_count;
+  out["compile_count"] = r.compile_count;
+  out["rerecord_count"] = r.rerecord_count;
+  out["pipelines_created_while_serving"] = r.pipelines_created_while_serving;
+  out["custom_metal_dispatches"] = r.custom_metal_dispatches;
+  out["mlx_recorded_dispatches"] = r.mlx_recorded_dispatches;
+  out["python_crossings"] = r.python_crossings;
+  out["top_decline_reason"] = std::string(r.top_decline_reason);
+  return out;
+}
+
+nb::dict grid_plan_dict(const V3GridPlan& p) {
+  nb::dict out;
+  out["split_factor"] = p.split_factor;
+  out["primary_grid"] = nb::make_tuple(p.primary_grid[0], p.primary_grid[1], p.primary_grid[2]);
+  out["primary_group"] = nb::make_tuple(p.primary_group[0], p.primary_group[1], p.primary_group[2]);
+  out["needs_reduce"] = p.needs_reduce;
+  out["reduce_grid"] = nb::make_tuple(p.reduce_grid[0], p.reduce_grid[1], p.reduce_grid[2]);
+  out["reduce_group"] = nb::make_tuple(p.reduce_group[0], p.reduce_group[1], p.reduce_group[2]);
+  out["total_threadgroups"] = p.total_threadgroups;
+  out["target_min_tgs"] = p.target_min_tgs;
+  return out;
+}
+
+const mx::array* as_array(nb::handle handle);
+
+V3DispatchStep parse_v3_dispatch_step(nb::dict d) {
+  V3DispatchStep step;
+  if (!d.contains("pso_key")) {
+    throw nb::value_error("dispatch step requires 'pso_key'");
+  }
+  step.pso_key = nb::cast<std::string>(d["pso_key"]);
+  if (d.contains("buffers")) {
+    for (nb::handle item : nb::cast<nb::list>(d["buffers"])) {
+      nb::tuple t = nb::cast<nb::tuple>(item);
+      if (nb::len(t) < 2) {
+        throw nb::value_error("buffer binding must be (index, array[, offset[, access_kind]])");
+      }
+      V3BufferBinding bb;
+      bb.index = nb::cast<uint32_t>(t[0]);
+      bb.array = *as_array(t[1]);
+      bb.has_array = true;
+      bb.offset = nb::len(t) > 2 ? nb::cast<uint64_t>(t[2]) : 0u;
+      bb.access = nb::len(t) > 3
+          ? static_cast<mtplx::v3_abi::AccessKind>(nb::cast<uint8_t>(t[3]))
+          : mtplx::v3_abi::AccessKind::kReadWrite;
+      step.buffers.push_back(std::move(bb));
+    }
+  }
+  if (d.contains("inlines")) {
+    for (nb::handle item : nb::cast<nb::list>(d["inlines"])) {
+      nb::tuple t = nb::cast<nb::tuple>(item);
+      if (nb::len(t) != 2) {
+        throw nb::value_error("inline binding must be (index, bytes)");
+      }
+      V3InlineBinding inl;
+      inl.index = nb::cast<uint32_t>(t[0]);
+      nb::bytes raw = nb::cast<nb::bytes>(t[1]);
+      const auto* ptr = reinterpret_cast<const uint8_t*>(raw.c_str());
+      inl.bytes.assign(ptr, ptr + raw.size());
+      step.inlines.push_back(std::move(inl));
+    }
+  }
+  if (d.contains("tg_memory")) {
+    for (nb::handle item : nb::cast<nb::list>(d["tg_memory"])) {
+      nb::tuple t = nb::cast<nb::tuple>(item);
+      if (nb::len(t) != 2) {
+        throw nb::value_error("tg_memory binding must be (index, length)");
+      }
+      step.tg_memory.push_back(
+          V3TgMemoryBinding{nb::cast<uint32_t>(t[0]), nb::cast<uint64_t>(t[1])});
+    }
+  }
+  if (d.contains("grid")) {
+    nb::tuple g = nb::cast<nb::tuple>(d["grid"]);
+    if (nb::len(g) != 3) {
+      throw nb::value_error("grid must be a 3-tuple");
+    }
+    step.grid[0] = nb::cast<uint64_t>(g[0]);
+    step.grid[1] = nb::cast<uint64_t>(g[1]);
+    step.grid[2] = nb::cast<uint64_t>(g[2]);
+  }
+  if (d.contains("group")) {
+    nb::tuple tg = nb::cast<nb::tuple>(d["group"]);
+    if (nb::len(tg) != 3) {
+      throw nb::value_error("group must be a 3-tuple");
+    }
+    step.group[0] = nb::cast<uint32_t>(tg[0]);
+    step.group[1] = nb::cast<uint32_t>(tg[1]);
+    step.group[2] = nb::cast<uint32_t>(tg[2]);
+  }
+  if (d.contains("dispatch_threads")) {
+    step.dispatch_threads = nb::cast<bool>(d["dispatch_threads"]);
+  }
+  if (d.contains("barrier_before")) {
+    step.barrier_before = nb::cast<bool>(d["barrier_before"]);
+  }
+  return step;
+}
 
 const mx::array* as_array(nb::handle handle) {
   if (!nb::isinstance<mx::array>(handle)) {
@@ -487,6 +700,21 @@ NB_MODULE(_engine, m) {
   m.attr("SUPPORTS_COMMIT_KV_PAIR") = true;
   m.attr("SUPPORTS_LAUNCH_ATOMIC") = true;
   m.attr("SUPPORTS_STEP_ROUND") = true;
+  m.attr("SUPPORTS_V3_ROUND_ENGINE") = true;
+  m.attr("SUPPORTS_V3_METAL_REGISTRY") = true;
+  m.attr("SUPPORTS_V3_TREE_COMMIT") = true;
+  m.attr("V3_ABI_VERSION") = mtplx::v3_abi::kAbiVersion;
+  {
+    nb::dict abi_sizes;
+    abi_sizes["ExecutionProfileABI"] = sizeof(mtplx::v3_abi::ExecutionProfileABI);
+    abi_sizes["RoundSlotInputABI"] = sizeof(mtplx::v3_abi::RoundSlotInputABI);
+    abi_sizes["BufferExtentABI"] = sizeof(mtplx::v3_abi::BufferExtentABI);
+    abi_sizes["DispatchFlightABI"] = sizeof(mtplx::v3_abi::DispatchFlightABI);
+    abi_sizes["DecisionCommitABI"] = sizeof(mtplx::v3_abi::DecisionCommitABI);
+    abi_sizes["StorageAdmissionABI"] = sizeof(mtplx::v3_abi::StorageAdmissionABI);
+    abi_sizes["RuntimeReceiptABI"] = sizeof(mtplx::v3_abi::RuntimeReceiptABI);
+    m.attr("V3_ABI_SIZES") = abi_sizes;
+  }
   m.attr("__version__") = MTPLX_ENGINE_VERSION;
   m.attr("BUILT_AGAINST_MLX") = MTPLX_ENGINE_MLX_VERSION;
   m.attr("BUILT_AGAINST_NANOBIND") = MTPLX_ENGINE_NANOBIND_VERSION;
@@ -797,6 +1025,8 @@ NB_MODULE(_engine, m) {
   m.def("hooks_installed", []() { return hooks_installed(); });
   m.def("kernel_count", []() { return kernel_count(); });
   m.def("pipelines_seen", []() { return pipelines_seen(); });
+  m.def("own_queue_count", []() { return own_queue_count(); });
+  m.def("external_in_flight_count", []() { return external_in_flight_count(); });
   m.def("kernel", [](int kernel_id) -> nb::object {
     KernelInfo* kernel = kernel_by_id(kernel_id);
     if (kernel == nullptr) {
@@ -1049,6 +1279,37 @@ NB_MODULE(_engine, m) {
           },
           "pointer"_a)
       .def("pin_count", [](PyEngine& self) { return self.engine->pin_count(); })
+      .def(
+          "pin_for_model",
+          [](PyEngine& self, const std::string& model_id, nb::list arrays) {
+            nb::list slots;
+            for (nb::handle item : arrays) {
+              const mx::array* array = as_array(item);
+              if (array->status() == mx::array::Status::unscheduled) {
+                slots.append(-2);
+                continue;
+              }
+              if (array->buffer().ptr() == nullptr) {
+                slots.append(-1);
+                continue;
+              }
+              slots.append(self.engine->pin_for_model(model_id, *array));
+            }
+            return slots;
+          },
+          "model_id"_a,
+          "arrays"_a)
+      .def(
+          "retire_model_pins",
+          [](PyEngine& self, const std::string& model_id) {
+            nb::gil_scoped_release release;
+            return self.engine->retire_model_pins(model_id);
+          },
+          "model_id"_a)
+      .def("retire_all_pins", [](PyEngine& self) {
+        nb::gil_scoped_release release;
+        return self.engine->retire_all_pins();
+      })
       .def(
           "seal",
           [](PyEngine& self, nb::tuple spec) {
@@ -1487,4 +1748,512 @@ NB_MODULE(_engine, m) {
         nb::gil_scoped_release release;
         self.engine->synchronize();
       });
+
+  // --------------------------------------------------- V3 Pure-Metal Registry
+  nb::class_<PyV3Registry>(m, "V3MetalRegistry")
+      .def(
+          "__init__",
+          [](PyV3Registry* self,
+             const std::string& kernel_dir,
+             size_t max_pipelines,
+             size_t max_libraries,
+             int force_chip_tier) {
+            const auto tier = (force_chip_tier >= 0 && force_chip_tier <= 3)
+                ? static_cast<mtplx::v3_abi::ChipTier>(force_chip_tier)
+                : mtplx::v3_abi::ChipTier::kUnknown;
+            auto reg = std::make_shared<V3MetalRegistry>(
+                kernel_dir, max_pipelines, max_libraries, tier);
+            std::string err = reg->init(nil);
+            if (!err.empty()) {
+              throw std::runtime_error("V3MetalRegistry: " + err);
+            }
+            new (self) PyV3Registry();
+            self->registry = std::move(reg);
+          },
+          "kernel_dir"_a = "",
+          "max_pipelines"_a = 512,
+          "max_libraries"_a = 64,
+          "force_chip_tier"_a = 0)
+      .def("device_info", [](PyV3Registry& self) {
+        return caps_dict(self.registry->capabilities());
+      })
+      .def(
+          "set_kernel_dir",
+          [](PyV3Registry& self, const std::string& dir) { self.registry->set_kernel_dir(dir); },
+          "kernel_dir"_a)
+      .def(
+          "compile_file",
+          [](PyV3Registry& self,
+             const std::string& filename,
+             const std::string& function_name,
+             nb::list constants,
+             const std::string& model_id,
+             bool fast_math,
+             nb::dict extra_defines,
+             int chip_tier_override) {
+            V3CompileSpec spec = parse_v3_compile_spec(
+                function_name, constants, model_id, fast_math, extra_defines, chip_tier_override);
+            V3PipelineHandle handle;
+            std::string err;
+            {
+              nb::gil_scoped_release release;
+              err = self.registry->compile_file(filename, spec, &handle);
+            }
+            if (!err.empty()) {
+              throw std::runtime_error("V3MetalRegistry.compile_file: " + err);
+            }
+            return pipeline_handle_dict(handle);
+          },
+          "filename"_a,
+          "function_name"_a,
+          "constants"_a = nb::list(),
+          "model_id"_a = "",
+          "fast_math"_a = false,
+          "extra_defines"_a = nb::dict(),
+          "chip_tier_override"_a = 0)
+      .def(
+          "compile_source",
+          [](PyV3Registry& self,
+             const std::string& source_name,
+             const std::string& source,
+             const std::string& function_name,
+             nb::list constants,
+             const std::string& model_id,
+             bool fast_math,
+             nb::dict extra_defines,
+             const std::string& include_dir,
+             int chip_tier_override) {
+            V3CompileSpec spec = parse_v3_compile_spec(
+                function_name, constants, model_id, fast_math, extra_defines, chip_tier_override);
+            V3PipelineHandle handle;
+            std::string err;
+            {
+              nb::gil_scoped_release release;
+              err = self.registry->compile_source(source_name, source, spec, &handle, include_dir);
+            }
+            if (!err.empty()) {
+              throw std::runtime_error("V3MetalRegistry.compile_source: " + err);
+            }
+            return pipeline_handle_dict(handle);
+          },
+          "source_name"_a,
+          "source"_a,
+          "function_name"_a,
+          "constants"_a = nb::list(),
+          "model_id"_a = "",
+          "fast_math"_a = false,
+          "extra_defines"_a = nb::dict(),
+          "include_dir"_a = "",
+          "chip_tier_override"_a = 0)
+      .def(
+          "has_pipeline",
+          [](PyV3Registry& self, const std::string& cache_key) {
+            return self.registry->has_pipeline(cache_key);
+          },
+          "cache_key"_a)
+      .def(
+          "set_serving_mode",
+          [](PyV3Registry& self, bool serving) { self.registry->set_serving_mode(serving); },
+          "serving"_a)
+      .def("serving_mode", [](PyV3Registry& self) { return self.registry->serving_mode(); })
+      .def("pipelines_created_while_serving", [](PyV3Registry& self) {
+        return self.registry->pipelines_created_while_serving();
+      })
+      .def("reset_serving_counters", [](PyV3Registry& self) {
+        self.registry->reset_serving_counters();
+      })
+      .def(
+          "pin_buffer_for_model",
+          [](PyV3Registry& self, const std::string& model_id, nb::handle array_h) {
+            const mx::array* arr = as_array(array_h);
+            return self.registry->pin_buffer_for_model(model_id, *arr);
+          },
+          "model_id"_a,
+          "array"_a)
+      .def(
+          "retire_model_pins",
+          [](PyV3Registry& self, const std::string& model_id) {
+            V3RetireResult r;
+            {
+              nb::gil_scoped_release release;
+              r = self.registry->retire_model_pins(model_id);
+            }
+            nb::dict out;
+            out["evicted_pipelines"] = r.evicted_pipelines;
+            out["evicted_libraries"] = r.evicted_libraries;
+            out["retired_buffer_pins"] = r.retired_buffer_pins;
+            return out;
+          },
+          "model_id"_a)
+      .def("clear_all", [](PyV3Registry& self) {
+        V3RetireResult r;
+        {
+          nb::gil_scoped_release release;
+          r = self.registry->clear_all();
+        }
+        nb::dict out;
+        out["evicted_pipelines"] = r.evicted_pipelines;
+        out["evicted_libraries"] = r.evicted_libraries;
+        out["retired_buffer_pins"] = r.retired_buffer_pins;
+        return out;
+      })
+      .def("stats", [](PyV3Registry& self) {
+        V3RegistryStats s = self.registry->stats();
+        nb::dict out;
+        out["cached_pipelines"] = s.cached_pipelines;
+        out["cached_libraries"] = s.cached_libraries;
+        out["pinned_buffers"] = s.pinned_buffers;
+        out["max_pipelines"] = s.max_pipelines;
+        out["max_libraries"] = s.max_libraries;
+        out["compile_count"] = s.compile_count;
+        out["library_compile_count"] = s.library_compile_count;
+        out["cache_hits"] = s.cache_hits;
+        out["evictions"] = s.evictions;
+        out["pipelines_created_while_serving"] = s.pipelines_created_while_serving;
+        out["serving_mode"] = s.serving_mode;
+        out["device_name"] = s.caps.device_name;
+        out["gpu_arch"] = s.caps.gpu_arch;
+        out["os_build"] = s.caps.os_build;
+        out["chip_tier"] = static_cast<uint32_t>(s.caps.chip_tier);
+        out["supports_metal4"] = s.caps.supports_metal4;
+        out["gpu_cores"] = s.caps.gpu_cores;
+        out["recommended_min_tgs"] = s.caps.recommended_min_tgs;
+        return out;
+      });
+
+  // --------------------------------------------------- V3 Direct Round Builder
+  nb::class_<PyV3RoundBuilder>(m, "V3RoundBuilder")
+      .def(
+          "__init__",
+          [](PyV3RoundBuilder* self, PyV3Registry& registry, nb::bytes profile_bytes) {
+            mtplx::v3_abi::ExecutionProfileABI prof{};
+            prof.abi_version = mtplx::v3_abi::kAbiVersion;
+            if (profile_bytes.size() > 0) {
+              if (profile_bytes.size() != sizeof(prof)) {
+                throw nb::value_error("profile_bytes size mismatch for ExecutionProfileABI (176 B)");
+              }
+              std::memcpy(&prof, profile_bytes.c_str(), sizeof(prof));
+            }
+            auto builder = std::make_unique<V3RoundBuilder>(registry.registry, prof);
+            std::string err = builder->init();
+            if (!err.empty()) {
+              throw std::runtime_error("V3RoundBuilder: " + err);
+            }
+            new (self) PyV3RoundBuilder();
+            self->builder = std::move(builder);
+          },
+          "registry"_a,
+          "profile_bytes"_a = nb::bytes("", 0))
+      .def("close", [](PyV3RoundBuilder& self) {
+        nb::gil_scoped_release release;
+        self.builder->close();
+      })
+      .def("is_open", [](PyV3RoundBuilder& self) { return self.builder->is_open(); })
+      .def(
+          "set_profile",
+          [](PyV3RoundBuilder& self, nb::bytes profile_bytes) {
+            mtplx::v3_abi::ExecutionProfileABI prof{};
+            if (profile_bytes.size() != sizeof(prof)) {
+              throw nb::value_error("profile_bytes size mismatch for ExecutionProfileABI (176 B)");
+            }
+            std::memcpy(&prof, profile_bytes.c_str(), sizeof(prof));
+            self.builder->set_profile(prof);
+          },
+          "profile_bytes"_a)
+      .def("get_profile", [](PyV3RoundBuilder& self) {
+        const auto& prof = self.builder->profile();
+        return nb::bytes(reinterpret_cast<const char*>(&prof), sizeof(prof));
+      })
+      .def(
+          "warm_builtin_kernels",
+          [](PyV3RoundBuilder& self, const std::string& model_id) {
+            std::string err;
+            {
+              nb::gil_scoped_release release;
+              err = self.builder->warm_builtin_kernels(model_id);
+            }
+            if (!err.empty()) {
+              throw std::runtime_error("warm_builtin_kernels: " + err);
+            }
+          },
+          "model_id"_a = "")
+      .def(
+          "set_grammar_row_masks",
+          [](PyV3RoundBuilder& self, nb::list row_masks) {
+            std::vector<std::vector<uint32_t>> masks;
+            masks.reserve(nb::len(row_masks));
+            for (nb::handle row : row_masks) {
+              std::vector<uint32_t> words;
+              for (nb::handle w : nb::cast<nb::sequence>(row)) {
+                words.push_back(nb::cast<uint32_t>(w));
+              }
+              masks.push_back(std::move(words));
+            }
+            self.builder->set_grammar_row_masks(std::move(masks));
+          },
+          "row_masks"_a)
+      .def(
+          "set_grammar_callback_ptr",
+          [](PyV3RoundBuilder& self, uint64_t fn_ptr, uint64_t user_ctx) {
+            auto fn = reinterpret_cast<V3GrammarMaskCallback>((uintptr_t)fn_ptr);
+            self.builder->set_grammar_callback(fn, reinterpret_cast<void*>((uintptr_t)user_ctx));
+          },
+          "fn_ptr"_a,
+          "user_ctx"_a = 0)
+      .def("clear_grammar_callback", [](PyV3RoundBuilder& self) {
+        self.builder->clear_grammar_callback();
+      })
+      .def(
+          "dispatch_kernel",
+          [](PyV3RoundBuilder& self,
+             const std::string& pso_key,
+             nb::list buffers,
+             nb::list inlines,
+             nb::tuple grid,
+             nb::tuple group,
+             bool dispatch_threads,
+             nb::list tg_memory,
+             uint64_t timeout_ms) {
+            nb::dict d;
+            d["pso_key"] = pso_key;
+            d["buffers"] = buffers;
+            d["inlines"] = inlines;
+            d["grid"] = grid;
+            d["group"] = group;
+            d["dispatch_threads"] = dispatch_threads;
+            d["tg_memory"] = tg_memory;
+            V3DispatchStep step = parse_v3_dispatch_step(d);
+            V3RoundTiming timing;
+            std::string err;
+            {
+              nb::gil_scoped_release release;
+              err = self.builder->dispatch_single(step, timeout_ms * 1'000'000ull, &timing);
+            }
+            if (!err.empty()) {
+              throw std::runtime_error("dispatch_kernel: " + err);
+            }
+            return timing_dict(timing);
+          },
+          "pso_key"_a,
+          "buffers"_a,
+          "inlines"_a = nb::list(),
+          "grid"_a = nb::make_tuple(1, 1, 1),
+          "group"_a = nb::make_tuple(1, 1, 1),
+          "dispatch_threads"_a = false,
+          "tg_memory"_a = nb::list(),
+          "timeout_ms"_a = 2000)
+      .def(
+          "execute_two_cb_round",
+          [](PyV3RoundBuilder& self,
+             nb::bytes slot_bytes,
+             nb::bytes commit_bytes,
+             nb::list cb0_steps_py,
+             nb::list cb1_steps_py,
+             nb::object grammar_py,
+             nb::object kv_commit_py,
+             nb::object gdn_commit_py,
+             bool cancel_after_cb0,
+             uint64_t timeout_ms) {
+            mtplx::v3_abi::RoundSlotInputABI slot{};
+            if (slot_bytes.size() != sizeof(slot)) {
+              throw nb::value_error("slot_bytes size mismatch for RoundSlotInputABI (168 B)");
+            }
+            std::memcpy(&slot, slot_bytes.c_str(), sizeof(slot));
+
+            mtplx::v3_abi::DecisionCommitABI commit{};
+            if (commit_bytes.size() != sizeof(commit)) {
+              throw nb::value_error("commit_bytes size mismatch for DecisionCommitABI (192 B)");
+            }
+            std::memcpy(&commit, commit_bytes.c_str(), sizeof(commit));
+
+            std::vector<V3DispatchStep> cb0_steps;
+            cb0_steps.reserve(nb::len(cb0_steps_py));
+            for (nb::handle item : cb0_steps_py) {
+              cb0_steps.push_back(parse_v3_dispatch_step(nb::cast<nb::dict>(item)));
+            }
+            std::vector<V3DispatchStep> cb1_steps;
+            cb1_steps.reserve(nb::len(cb1_steps_py));
+            for (nb::handle item : cb1_steps_py) {
+              cb1_steps.push_back(parse_v3_dispatch_step(nb::cast<nb::dict>(item)));
+            }
+
+            V3GrammarMaskSpec gspec;
+            if (!grammar_py.is_none()) {
+              nb::dict gd = nb::cast<nb::dict>(grammar_py);
+              gspec.enabled = true;
+              gspec.logits = *as_array(gd["logits"]);
+              gspec.vocab_size = nb::cast<uint32_t>(gd["vocab_size"]);
+              gspec.dtype_code =
+                  gd.contains("dtype_code") ? nb::cast<uint32_t>(gd["dtype_code"]) : 2u;
+            }
+
+            V3KvTreeCommitSpec kvspec;
+            if (!kv_commit_py.is_none()) {
+              nb::dict kd = nb::cast<nb::dict>(kv_commit_py);
+              kvspec.enabled = true;
+              kvspec.keys = *as_array(kd["keys"]);
+              kvspec.values = *as_array(kd["values"]);
+              kvspec.new_k = *as_array(kd["new_k"]);
+              kvspec.new_v = *as_array(kd["new_v"]);
+              if (kd.contains("page_map") && !kd["page_map"].is_none()) {
+                kvspec.has_page_map = true;
+                kvspec.page_map = *as_array(kd["page_map"]);
+              }
+              kvspec.is_ring = kd.contains("is_ring") ? nb::cast<bool>(kd["is_ring"]) : false;
+              kvspec.page_size_tokens = kd.contains("page_size_tokens")
+                  ? nb::cast<uint32_t>(kd["page_size_tokens"])
+                  : 0u;
+              kvspec.elem_bytes =
+                  kd.contains("elem_bytes") ? nb::cast<uint32_t>(kd["elem_bytes"]) : 2u;
+            }
+
+            V3GdnTreeCommitSpec gdnspec;
+            if (!gdn_commit_py.is_none()) {
+              nb::dict dd = nb::cast<nb::dict>(gdn_commit_py);
+              gdnspec.enabled = true;
+              gdnspec.commit_pso_key = nb::cast<std::string>(dd["commit_pso_key"]);
+              gdnspec.s_state = *as_array(dd["s_state"]);
+              gdnspec.k_buf = *as_array(dd["k_buf"]);
+              gdnspec.v_buf = *as_array(dd["v_buf"]);
+              gdnspec.decay_buf = *as_array(dd["decay_buf"]);
+              gdnspec.beta_buf = *as_array(dd["beta_buf"]);
+              nb::bytes desc_raw = nb::cast<nb::bytes>(dd["desc_bytes"]);
+              if (desc_raw.size() != sizeof(MtplxGdnTreeDescHost)) {
+                throw nb::value_error("gdn_commit desc_bytes size mismatch (48 B)");
+              }
+              std::memcpy(&gdnspec.desc, desc_raw.c_str(), sizeof(gdnspec.desc));
+            }
+
+            V3RoundExecutionResult res;
+            {
+              nb::gil_scoped_release release;
+              res = self.builder->execute_two_cb_round(
+                  slot,
+                  commit,
+                  cb0_steps,
+                  cb1_steps,
+                  gspec,
+                  kvspec,
+                  gdnspec,
+                  cancel_after_cb0,
+                  timeout_ms * 1'000'000ull);
+            }
+
+            nb::dict out;
+            out["error"] = res.error;
+            out["status"] = static_cast<uint32_t>(res.status);
+            out["flight_abi"] = nb::bytes(
+                reinterpret_cast<const char*>(&res.flight_abi), sizeof(res.flight_abi));
+            out["commit_abi"] = nb::bytes(
+                reinterpret_cast<const char*>(&res.commit_abi), sizeof(res.commit_abi));
+            out["receipt_abi"] = nb::bytes(
+                reinterpret_cast<const char*>(&res.receipt_abi), sizeof(res.receipt_abi));
+            out["timing"] = timing_dict(res.timing);
+            out["receipt"] = receipt_to_dict(res.receipt_abi);
+            return out;
+          },
+          "slot_bytes"_a,
+          "commit_bytes"_a,
+          "cb0_steps"_a = nb::list(),
+          "cb1_steps"_a = nb::list(),
+          "grammar"_a = nb::none(),
+          "kv_commit"_a = nb::none(),
+          "gdn_commit"_a = nb::none(),
+          "cancel_after_cb0"_a = false,
+          "timeout_ms"_a = 2000)
+      .def(
+          "plan_grid",
+          [](PyV3RoundBuilder& self,
+             const std::string& kernel_kind,
+             nb::dict params,
+             uint32_t override_cores) {
+            auto get_u32 = [&](const char* key, uint32_t def) -> uint32_t {
+              return params.contains(key) ? nb::cast<uint32_t>(params[key]) : def;
+            };
+            if (kernel_kind == "moe_affine_panel" || kernel_kind == "moe_affine_decode_gemv") {
+              MtplxMoeAffineDescHost desc;
+              desc.num_rows = get_u32("num_rows", 1);
+              desc.num_experts = get_u32("num_experts", 256);
+              desc.top_k = get_u32("top_k", 8);
+              desc.hidden_dim = get_u32("hidden_dim", 2048);
+              desc.intermediate_dim = get_u32("intermediate_dim", 512);
+              desc.bits = get_u32("bits", 4);
+              desc.group_size = get_u32("group_size", 64);
+              desc.split_k = get_u32("split_k", 0);
+              const bool is_gemv = (kernel_kind == "moe_affine_decode_gemv");
+              const uint32_t max_m_tiles = get_u32("max_m_tiles", 1);
+              return grid_plan_dict(
+                  self.builder->plan_moe_affine_grid(desc, is_gemv, max_m_tiles, override_cores));
+            }
+            if (kernel_kind == "gdn_tree_step") {
+              MtplxGdnTreeDescHost desc;
+              desc.batch_size = get_u32("batch_size", 1);
+              desc.num_heads = get_u32("num_heads", 32);
+              desc.num_k_heads = get_u32("num_k_heads", 16);
+              desc.dv = get_u32("dv", 128);
+              desc.dk = get_u32("dk", 128);
+              desc.num_nodes = get_u32("num_nodes", 4);
+              desc.split_k = get_u32("split_k", 0);
+              return grid_plan_dict(self.builder->plan_gdn_tree_grid(desc, override_cores));
+            }
+            if (kernel_kind == "hc_pre_mix") {
+              MtplxHcDecodeDescHost desc;
+              desc.num_rows = get_u32("num_rows", 1);
+              desc.hc_count = get_u32("hc_count", 4);
+              desc.hidden_dim = get_u32("hidden_dim", 5120);
+              desc.split_h = get_u32("split_h", 0);
+              return grid_plan_dict(self.builder->plan_hc_pre_mix_grid(desc, override_cores));
+            }
+            if (kernel_kind == "smode_kv_rot") {
+              MtplxSmodeKvRotDescHost desc;
+              desc.num_q_heads = get_u32("num_q_heads", 32);
+              desc.num_kv_heads = get_u32("num_kv_heads", 4);
+              desc.head_dim = get_u32("head_dim", 128);
+              desc.quant_len = get_u32("quant_len", 4096);
+              desc.q_len = get_u32("q_len", 1);
+              desc.num_splits = get_u32("num_splits", 0);
+              return grid_plan_dict(self.builder->plan_smode_kv_rot_grid(desc, override_cores));
+            }
+            throw nb::value_error(("unknown kernel_kind for plan_grid: " + kernel_kind).c_str());
+          },
+          "kernel_kind"_a,
+          "params"_a,
+          "override_cores"_a = 0)
+      .def(
+          "run_cross_queue_order_probe",
+          [](PyV3RoundBuilder& self, uint64_t wait_timeout_ms) {
+            V3CrossQueueProbeResult r;
+            {
+              nb::gil_scoped_release release;
+              r = self.builder->run_cross_queue_order_probe(wait_timeout_ms);
+            }
+            nb::dict out;
+            out["passed"] = r.passed;
+            out["detail"] = r.detail;
+            out["fast_q2_completed_first"] = r.fast_q2_completed_first;
+            out["wait_timed_out_while_q1_in_flight"] = r.wait_timed_out_while_q1_in_flight;
+            out["q1_still_zero_at_timeout"] = r.q1_still_zero_at_timeout;
+            out["wait_succeeded_after_q1_released"] = r.wait_succeeded_after_q1_released;
+            out["q1_written_value"] = r.q1_written_value;
+            out["q2_written_value"] = r.q2_written_value;
+            out["own_queue_copied_value"] = r.own_queue_copied_value;
+            out["own_queues_during"] = r.own_queues_during;
+            out["external_in_flight_at_timeout"] = r.external_in_flight_at_timeout;
+            return out;
+          },
+          "wait_timeout_ms"_a = 10)
+      .def("receipt_bytes", [](PyV3RoundBuilder& self) {
+        auto r = self.builder->receipt();
+        return nb::bytes(reinterpret_cast<const char*>(&r), sizeof(r));
+      })
+      .def("receipt_dict", [](PyV3RoundBuilder& self) {
+        return receipt_to_dict(self.builder->receipt());
+      })
+      .def(
+          "record_decline",
+          [](PyV3RoundBuilder& self, uint32_t reason_code, const std::string& reason_label) {
+            self.builder->record_decline(reason_code, reason_label);
+          },
+          "reason_code"_a,
+          "reason_label"_a);
 }

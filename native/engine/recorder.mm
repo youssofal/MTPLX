@@ -372,14 +372,38 @@ void h_end_encoding(id obj, SEL sel) {
   o_end_encoding(obj, sel);
 }
 
-// MLX's committed and completed command buffers, counted.  Never destroyed: a
-// completion handler may run while the process exits.
+// Per-queue tracking of committed and in-flight non-engine command buffers.
+// Never destroyed: a completion handler may run while the process exits.
+//
+// Fixes the cross-queue completion race: each non-engine command buffer gets a
+// unique monotonic cb_id kept in `active_cbs` until its own completion handler
+// finishes, plus a per-queue device-local MTLEvent signaled in FIFO enqueue
+// order for sub-microsecond GPU-side cross-queue handoff without host stalls
+// (avoiding MTLSharedEvent's ~125us CPU-visible firmware interrupt overhead).
+// Own queues are ref-counted and removed on Engine / V3RoundBuilder destruction
+// so recycled queue pointers can never be misclassified across model reloads.
+struct ExternalQueueState {
+  uint64_t committed = 0;
+  uint64_t completed = 0;
+  uint64_t in_flight = 0;
+  uint64_t event_serial = 0;
+  bool has_pre_enqueued = false;
+  id<MTLEvent> gpu_event = nil;
+  void* device_ptr = nullptr;
+  std::vector<uint64_t> pending_serials;
+};
+
 struct MlxFlight {
   std::mutex mutex;
   std::condition_variable done;
-  uint64_t committed = 0;
-  uint64_t completed = 0;
-  std::vector<void*> own_queues;
+  uint64_t next_cb_id = 0;
+  std::vector<uint64_t> active_cbs;
+  std::unordered_map<void*, ExternalQueueState> external_queues;
+  std::unordered_map<void*, uint32_t> own_queues;
+
+  MlxFlight() {
+    active_cbs.reserve(32);
+  }
 };
 
 MlxFlight& mlx_flight() {
@@ -392,32 +416,102 @@ void h_commit(id obj, SEL sel) {
     r->trace->calls[kCommit]++;
     r->trace->mlx_command_buffers++;
   }
-  id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)obj;
-  void* queue = (__bridge void*)buffer.commandQueue;
-  MlxFlight& flight = mlx_flight();
-  bool own = false;
-  uint64_t serial = 0;
-  {
-    std::lock_guard lock(flight.mutex);
-    for (void* mine : flight.own_queues) {
-      own = own || mine == queue;
-    }
-    if (!own) {
-      serial = ++flight.committed;
-    }
-  }
-  if (!own) {
-    // A queue completes its buffers in the order they were committed.
-    [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-      MlxFlight& state = mlx_flight();
-      {
-        std::lock_guard lock(state.mutex);
-        if (serial > state.completed) {
-          state.completed = serial;
+  @autoreleasepool {
+    id<MTLCommandBuffer> buffer = (id<MTLCommandBuffer>)obj;
+    void* queue = (__bridge void*)buffer.commandQueue;
+    MlxFlight& flight = mlx_flight();
+    bool own = false;
+    uint64_t cb_id = 0;
+    uint64_t q_serial = 0;
+    id<MTLEvent> keep_event = nil;
+    {
+      std::lock_guard lock(flight.mutex);
+      own = (queue != nullptr) && (flight.own_queues.find(queue) != flight.own_queues.end());
+      if (!own) {
+        cb_id = ++flight.next_cb_id;
+        flight.active_cbs.push_back(cb_id);
+        ExternalQueueState& qs = flight.external_queues[queue];
+        q_serial = ++qs.committed;
+        qs.in_flight += 1;
+        qs.pending_serials.push_back(q_serial);
+
+        id<MTLDevice> dev = buffer.device;
+        void* dev_ptr = (__bridge void*)dev;
+        if (dev != nil && buffer.status == MTLCommandBufferStatusNotEnqueued) {
+          if (qs.gpu_event == nil || qs.device_ptr != dev_ptr) {
+            qs.gpu_event = [dev newEvent];
+            qs.device_ptr = dev_ptr;
+            qs.event_serial = 0;
+          }
+          if (qs.gpu_event != nil) {
+            const uint64_t ev_val = ++qs.event_serial;
+            // Signal and enqueue inside the lock so FIFO queue order matches
+            // strictly increasing event values across concurrent callers.
+            [buffer encodeSignalEvent:qs.gpu_event value:ev_val];
+            [buffer enqueue];
+            keep_event = qs.gpu_event;
+          } else {
+            qs.has_pre_enqueued = true;
+          }
+        } else {
+          // Already enqueued prior to commit (or no device): host drain is
+          // required for exact cross-queue ordering while this buffer runs.
+          qs.has_pre_enqueued = true;
+          keep_event = qs.gpu_event;
         }
       }
-      state.done.notify_all();
-    }];
+    }
+    if (!own) {
+      [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+        @autoreleasepool {
+          // Keeps qs.shared_event alive past GPU completion even on command
+          // buffers created with commandBufferWithUnretainedReferences.
+          (void)keep_event;
+          MlxFlight& state = mlx_flight();
+          {
+            std::lock_guard lock(state.mutex);
+            for (size_t i = 0; i < state.active_cbs.size(); ++i) {
+              if (state.active_cbs[i] == cb_id) {
+                state.active_cbs[i] = state.active_cbs.back();
+                state.active_cbs.pop_back();
+                break;
+              }
+            }
+            auto it = state.external_queues.find(queue);
+            if (it != state.external_queues.end()) {
+              ExternalQueueState& qs = it->second;
+              for (size_t i = 0; i < qs.pending_serials.size(); ++i) {
+                if (qs.pending_serials[i] == q_serial) {
+                  qs.pending_serials.erase(qs.pending_serials.begin() + (ptrdiff_t)i);
+                  break;
+                }
+              }
+              if (qs.in_flight > 0) {
+                --qs.in_flight;
+              }
+              if (qs.pending_serials.empty()) {
+                qs.completed = qs.committed;
+              } else {
+                qs.completed = qs.pending_serials.front() - 1;
+              }
+              if (qs.in_flight == 0) {
+                qs.has_pre_enqueued = false;
+                if (state.external_queues.size() > 64) {
+                  for (auto pit = state.external_queues.begin(); pit != state.external_queues.end();) {
+                    if (pit->second.in_flight == 0 && pit->first != queue) {
+                      pit = state.external_queues.erase(pit);
+                    } else {
+                      ++pit;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          state.done.notify_all();
+        }
+      }];
+    }
   }
   o_commit(obj, sel);
 }
@@ -721,19 +815,97 @@ std::string record_end(std::unique_ptr<Trace>* out) {
 bool wait_for_mlx(uint64_t timeout_ns) {
   MlxFlight& flight = mlx_flight();
   std::unique_lock lock(flight.mutex);
-  const uint64_t target = flight.committed;
-  if (flight.completed >= target) {
+  if (flight.active_cbs.empty()) {
     return true;
   }
-  return flight.done.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [&flight, target] {
-    return flight.completed >= target;
-  });
+  const uint64_t target = flight.next_cb_id;
+  auto all_done = [&flight, target]() {
+    for (uint64_t active_id : flight.active_cbs) {
+      if (active_id <= target) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (all_done()) {
+    return true;
+  }
+  return flight.done.wait_for(lock, std::chrono::nanoseconds(timeout_ns), all_done);
+}
+
+bool encode_wait_for_mlx(id<MTLCommandBuffer> cb, uint64_t timeout_ns) {
+  if (cb == nil) {
+    return wait_for_mlx(timeout_ns);
+  }
+  @autoreleasepool {
+    MlxFlight& flight = mlx_flight();
+    std::vector<std::pair<id<MTLEvent>, uint64_t>> waits;
+    bool need_host_drain = false;
+    void* cb_dev = (__bridge void*)cb.device;
+    {
+      std::lock_guard lock(flight.mutex);
+      if (flight.active_cbs.empty()) {
+        return true;
+      }
+      for (const auto& [q_ptr, qs] : flight.external_queues) {
+        (void)q_ptr;
+        if (qs.in_flight == 0) {
+          continue;
+        }
+        if (qs.has_pre_enqueued || qs.gpu_event == nil || qs.device_ptr != cb_dev ||
+            qs.event_serial == 0) {
+          need_host_drain = true;
+          break;
+        }
+        waits.emplace_back(qs.gpu_event, qs.event_serial);
+      }
+    }
+    if (need_host_drain) {
+      return wait_for_mlx(timeout_ns);
+    }
+    for (const auto& [ev, val] : waits) {
+      [cb encodeWaitForEvent:ev value:val];
+    }
+    return true;
+  }
 }
 
 void register_own_queue(void* queue) {
+  if (queue == nullptr) {
+    return;
+  }
   MlxFlight& flight = mlx_flight();
   std::lock_guard lock(flight.mutex);
-  flight.own_queues.push_back(queue);
+  flight.own_queues[queue] += 1;
+}
+
+void unregister_own_queue(void* queue) {
+  if (queue == nullptr) {
+    return;
+  }
+  MlxFlight& flight = mlx_flight();
+  std::lock_guard lock(flight.mutex);
+  auto it = flight.own_queues.find(queue);
+  if (it == flight.own_queues.end()) {
+    return;
+  }
+  if (it->second <= 1) {
+    flight.own_queues.erase(it);
+  } else {
+    --it->second;
+  }
+}
+
+size_t own_queue_count() {
+  MlxFlight& flight = mlx_flight();
+  std::lock_guard lock(flight.mutex);
+  return flight.own_queues.size();
+}
+
+size_t external_in_flight_count() {
+  MlxFlight& flight = mlx_flight();
+  std::lock_guard lock(flight.mutex);
+  return flight.active_cbs.size();
 }
 
 bool recording_on_this_thread() {

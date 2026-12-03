@@ -215,21 +215,37 @@ Program::~Program() {
 Engine::Engine() = default;
 
 Engine::~Engine() {
-  // Releasing the queue makes Metal purge its resource pool, which
-  // autoreleases.  An engine can end on a thread with no pool of its own (the
-  // module's self-check, the interpreter's exit), so the Metal objects are
-  // let go of inside one.
+  // Wait for any active replay before freeing shared temporaries or
+  // unregistering our command queue (fixes cross-reload queue leak).
   @autoreleasepool {
+    if (flight_.active && flight_.done != nil) {
+      flight_left_gpu(wait_floor_ns_);
+    }
+    if (flight_.retention) {
+      flight_.retention->release_all();
+    }
     for (auto& slot : pool_) {
       if (slot.buffer.ptr() != nullptr) {
         mx::allocator::free(slot.buffer);
       }
     }
+    pool_.clear();
+    pins_.clear();
+    pin_keys_.clear();
+    pin_global_.clear();
+    pin_models_.clear();
+    free_pin_slots_.clear();
+    model_pin_slots_.clear();
+    pin_by_buffer_.clear();
+    live_pin_count_ = 0;
     flight_ = Flight();
     stuck_buffer_ = nil;
     fences_.clear();
     null_encoder_ = nil;
-    queue_ = nil;
+    if (queue_ != nil) {
+      unregister_own_queue((__bridge void*)queue_);
+      queue_ = nil;
+    }
   }
 }
 
@@ -273,15 +289,121 @@ int Engine::pin(const mx::array& array) {
   const void* key = array.buffer().ptr();
   auto found = pin_by_buffer_.find(key);
   if (found != pin_by_buffer_.end()) {
+    pin_global_[(size_t)found->second] = true;
     return found->second;
   }
-  int slot = (int)pins_.size();
-  pins_.push_back(array);
+  int slot = -1;
+  if (!free_pin_slots_.empty()) {
+    slot = free_pin_slots_.back();
+    free_pin_slots_.pop_back();
+    pins_[(size_t)slot].emplace(array);
+    pin_keys_[(size_t)slot] = key;
+    pin_global_[(size_t)slot] = true;
+    pin_models_[(size_t)slot].clear();
+  } else {
+    slot = (int)pins_.size();
+    pins_.emplace_back(array);
+    pin_keys_.push_back(key);
+    pin_global_.push_back(true);
+    pin_models_.emplace_back();
+  }
   pin_by_buffer_.emplace(key, slot);
+  live_pin_count_ += 1;
   return slot;
 }
 
+int Engine::pin_for_model(const std::string& model_id, const mx::array& array) {
+  if (model_id.empty()) {
+    return pin(array);
+  }
+  std::lock_guard lock(mutex_);
+  const void* key = array.buffer().ptr();
+  auto found = pin_by_buffer_.find(key);
+  int slot = -1;
+  if (found != pin_by_buffer_.end()) {
+    slot = found->second;
+  } else if (!free_pin_slots_.empty()) {
+    slot = free_pin_slots_.back();
+    free_pin_slots_.pop_back();
+    pins_[(size_t)slot].emplace(array);
+    pin_keys_[(size_t)slot] = key;
+    pin_global_[(size_t)slot] = false;
+    pin_models_[(size_t)slot].clear();
+    pin_by_buffer_.emplace(key, slot);
+    live_pin_count_ += 1;
+  } else {
+    slot = (int)pins_.size();
+    pins_.emplace_back(array);
+    pin_keys_.push_back(key);
+    pin_global_.push_back(false);
+    pin_models_.emplace_back();
+    pin_by_buffer_.emplace(key, slot);
+    live_pin_count_ += 1;
+  }
+  if (pin_models_[(size_t)slot].insert(model_id).second) {
+    model_pin_slots_[model_id].push_back(slot);
+  }
+  return slot;
+}
+
+size_t Engine::retire_model_pins(const std::string& model_id) {
+  std::lock_guard lock(mutex_);
+  if (flight_.active && flight_.done != nil) {
+    flight_left_gpu(wait_floor_ns_);
+  }
+  auto mit = model_pin_slots_.find(model_id);
+  if (mit == model_pin_slots_.end()) {
+    return 0;
+  }
+  size_t retired = 0;
+  @autoreleasepool {
+    for (int slot : mit->second) {
+      if (slot < 0 || (size_t)slot >= pins_.size() || !pins_[(size_t)slot].has_value()) {
+        continue;
+      }
+      auto& owners = pin_models_[(size_t)slot];
+      owners.erase(model_id);
+      if (owners.empty() && !pin_global_[(size_t)slot]) {
+        const void* key = pin_keys_[(size_t)slot];
+        auto bit = pin_by_buffer_.find(key);
+        if (bit != pin_by_buffer_.end() && bit->second == slot) {
+          pin_by_buffer_.erase(bit);
+        }
+        pins_[(size_t)slot].reset();
+        pin_keys_[(size_t)slot] = nullptr;
+        free_pin_slots_.push_back(slot);
+        if (live_pin_count_ > 0) {
+          live_pin_count_ -= 1;
+        }
+        retired += 1;
+      }
+    }
+    model_pin_slots_.erase(mit);
+  }
+  return retired;
+}
+
+size_t Engine::retire_all_pins() {
+  std::lock_guard lock(mutex_);
+  if (flight_.active && flight_.done != nil) {
+    flight_left_gpu(wait_floor_ns_);
+  }
+  const size_t count = live_pin_count_;
+  @autoreleasepool {
+    pins_.clear();
+    pin_keys_.clear();
+    pin_global_.clear();
+    pin_models_.clear();
+    free_pin_slots_.clear();
+    model_pin_slots_.clear();
+    pin_by_buffer_.clear();
+    live_pin_count_ = 0;
+  }
+  return count;
+}
+
 int Engine::pin_slot_for(const void* buffer) const {
+  std::lock_guard lock(mutex_);
   auto found = pin_by_buffer_.find(buffer);
   return found == pin_by_buffer_.end() ? -1 : found->second;
 }
@@ -426,11 +548,12 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
           }
           break;
         case Role::Pinned: {
-          if (buffer.index < 0 || (size_t)buffer.index >= pins_.size()) {
+          if (buffer.index < 0 || (size_t)buffer.index >= pins_.size() ||
+              !pins_[(size_t)buffer.index].has_value()) {
             *error = "pin_slot_unknown";
             return nullptr;
           }
-          const mx::array& pinned = pins_[(size_t)buffer.index];
+          const mx::array& pinned = *pins_[(size_t)buffer.index];
           program->pinned.push_back(pinned);
           program->table[b] = metal_buffer(pinned.buffer());
           break;
@@ -1363,16 +1486,25 @@ void Engine::commit_run(
   flight->all = options.split > 0 || hold_back ? [NSMutableArray array] : nil;
   flight->done = dispatch_semaphore_create(0);
   flight->handled = std::make_shared<std::atomic<uint64_t>>(0);
+  flight->retention = std::make_shared<FlightRetention>();
+  flight->retention->table_snapshot = program.table;
+  flight->retention->delta_snapshot = program.delta;
   dispatch_semaphore_t done = flight->done;
   std::shared_ptr<std::atomic<uint64_t>> handled = flight->handled;
+  std::shared_ptr<FlightRetention> retention = flight->retention;
   for (size_t s = 0; s < n_steps; s += chunk) {
     const size_t end = std::min(n_steps, s + chunk);
     id<MTLCommandBuffer> buffer = [queue_ commandBufferWithUnretainedReferences];
     encode_passes(program, buffer, s, end, options, &fence_index, stats);
     if (end == n_steps) {
       [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-        handled->store(now_ns(), std::memory_order_release);
-        dispatch_semaphore_signal(done);
+        @autoreleasepool {
+          handled->store(now_ns(), std::memory_order_release);
+          // Any arrays/buffers parked into retention on abandon() stay alive
+          // until this last GPU consumer completes, then release cleanly.
+          retention->release_all();
+          dispatch_semaphore_signal(done);
+        }
       }];
     }
     if (!hold_back) {
@@ -1563,6 +1695,7 @@ std::string Engine::run(
   }
   const uint64_t bound = wait_bound(program);
   id<MTLCommandBuffer> timed_out = nil;
+  std::shared_ptr<FlightRetention> timed_out_retention;
   stats.prepare_ns = now_ns() - wall_start;
   stats.grown = grown_now_;
   stats.grown_bytes = grown_now_bytes_;
@@ -1635,6 +1768,7 @@ std::string Engine::run(
         if (!completed) {
           // Nothing of this run may be read.
           timed_out = flight.last;
+          timed_out_retention = flight.retention;
           failure = "failed:timeout: no completion within " +
               std::to_string(bound / 1'000'000ull) + " ms";
         } else {
@@ -1651,7 +1785,7 @@ std::string Engine::run(
   if (timed_out != nil) {
     // The GPU may still be writing this run's buffers: nothing is freed or
     // reused until the command buffer has left it.
-    abandon(timed_out, program);
+    abandon(timed_out, program, timed_out_retention);
   }
   release_run(program);
 
@@ -1894,10 +2028,24 @@ uint64_t Engine::wait_bound(const Program& program) const {
   return std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
 }
 
-void Engine::abandon(id<MTLCommandBuffer> buffer, Program& program) {
+void Engine::abandon(
+    id<MTLCommandBuffer> buffer,
+    Program& program,
+    std::shared_ptr<FlightRetention> retention) {
   stuck_ = true;
   stuck_buffer_ = buffer;
-  parked_programs_.push_back(program.shared_from_this());
+  auto prog_ref = program.shared_from_this();
+  parked_programs_.push_back(prog_ref);
+  std::shared_ptr<FlightRetention> keep = retention ? std::move(retention) : flight_.retention;
+  if (keep) {
+    std::lock_guard rlock(keep->mutex);
+    if (!keep->released) {
+      keep->program = prog_ref;
+      for (const auto& array : held_) {
+        keep->held_inputs.push_back(array);
+      }
+    }
+  }
   for (auto& array : held_) {
     parked_held_.push_back(std::move(array));
   }

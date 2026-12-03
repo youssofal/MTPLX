@@ -83,7 +83,9 @@ nanobind_add_module(
   ${CMAKE_CURRENT_LIST_DIR}/engine/kernels.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/recorder.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/executor.mm
-  ${CMAKE_CURRENT_LIST_DIR}/engine/limits.mm)
+  ${CMAKE_CURRENT_LIST_DIR}/engine/limits.mm
+  ${CMAKE_CURRENT_LIST_DIR}/engine/v3_metal_registry.mm
+  ${CMAKE_CURRENT_LIST_DIR}/engine/v3_round_builder.mm)
 
 target_compile_options(_engine PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(
@@ -91,7 +93,13 @@ target_compile_definitions(
   PRIVATE MTPLX_ENGINE_VERSION="${MTPLX_ENGINE_VERSION}"
           MTPLX_ENGINE_MLX_VERSION="${MTPLX_ENGINE_MLX_VERSION}"
           MTPLX_ENGINE_NANOBIND_VERSION="${MTPLX_ENGINE_NANOBIND_VERSION}")
-target_link_libraries(_engine PRIVATE mlx "-framework Metal" "-framework Foundation")
+target_link_libraries(
+  _engine
+  PRIVATE mlx
+          "-framework Metal"
+          "-framework Foundation"
+          "-framework IOKit"
+          "-framework CoreFoundation")
 
 if(MTPLX_ENGINE_ASAN)
   target_compile_options(_engine PRIVATE -fsanitize=address -fno-omit-frame-pointer -g)

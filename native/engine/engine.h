@@ -50,15 +50,32 @@ struct KernelInfo {
 std::string install_hooks(id<MTLDevice> device);
 
 // MLX's own command queue and ours are not ordered against each other.  Every
-// command buffer MLX commits is counted, and this waits until all of them have
-// completed (or the bound passes: false).  It costs one comparison when MLX
-// has nothing in flight.
+// command buffer committed on a non-engine queue is tracked per queue and by
+// exact in-flight buffer id, so a faster secondary queue completing a higher
+// serial can never satisfy wait_for_mlx while an earlier producer buffer is
+// still running.
 bool wait_for_mlx(uint64_t timeout_ns);
-// A command queue of ours: its buffers are not MLX's work.
+// GPU-side ordered MTLSharedEvent handoff from all active non-engine queues
+// into `cb` (falls back to wait_for_mlx only if an active queue holds a
+// pre-enqueued buffer without a tracked event signal).
+bool encode_wait_for_mlx(id<MTLCommandBuffer> cb, uint64_t timeout_ns);
+// A command queue of ours: its buffers are not MLX's work. Reference-counted
+// and explicitly unregistered on engine / round-builder destruction.
 void register_own_queue(void* queue);
+void unregister_own_queue(void* queue);
+size_t own_queue_count();
+size_t external_in_flight_count();
 bool hooks_installed();
 std::string encoder_class_name();
 std::string device_class_name();
+
+// Creates a compute pipeline directly through the original (unhooked) device
+// implementation so V3MetalRegistry owns its PSO lifetime without retaining
+// permanent entries in the legacy recorder table.
+id<MTLComputePipelineState> create_unhooked_pipeline(
+    id<MTLDevice> device,
+    id<MTLFunction> fn,
+    NSError* __autoreleasing* error);
 
 // Never null.  A pipeline created before the hooks comes back with
 // reflected == false (macOS 26 can still describe some of them).
