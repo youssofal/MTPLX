@@ -43,7 +43,9 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -54,10 +56,14 @@ _STATUS_OK = "ok"
 _STATUS_FALLBACK = "fallback"
 _STATUS_SKIPPED = "skipped"
 
+_SELFCHECK_LOCK = threading.RLock()
+
 # lane -> status ("ok" | "fallback" | "skipped"); empty until a run happens.
 _LANE_STATUS: dict[str, str] = {}
 _DISABLED_LANES: set[str] = set()
 _LAST_REPORT: dict[str, Any] = {}
+_DEFERRED_PENDING_LANES: set[str] = set()
+_DEFERRED_VERIFIER: Any = None
 
 # Max |kernel - stock| tolerated per lane family at the fixture scales below
 # (x ~ N(0, 0.5), w ~ N(0, 0.02), K = 1024). The qmm lanes' fp32-accumulate /
@@ -117,31 +123,122 @@ def selfcheck_enabled(*, prism_ternary: bool = False, flash_next: bool = False, 
     )
 
 
+def selfcheck_mode() -> str:
+    """Return ``"deferred"`` when bit-parity probes run off the load path, else ``"sync"``."""
+    raw = str(os.environ.get("MTPLX_KERNEL_SELFCHECK_MODE", "")).strip().lower()
+    if raw in {"deferred", "async", "background", "post_ready"}:
+        return "deferred"
+    return "sync"
+
+
+def _resolve_verdict_table_path() -> Path:
+    from .engine.selfcheck_cache import CACHE_PATH_ENV_VAR
+    from .engine.verdict_table import (
+        VERDICT_TABLE_PATH_ENV_VAR,
+        default_verdict_table_path,
+    )
+
+    explicit = str(os.environ.get(VERDICT_TABLE_PATH_ENV_VAR) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    # Keep test/user isolation when MTPLX_KERNEL_SELFCHECK_CACHE_PATH is redirected.
+    legacy_override = str(os.environ.get(CACHE_PATH_ENV_VAR) or "").strip()
+    if legacy_override:
+        return Path(legacy_override).expanduser().with_name("kernel_verdicts.json")
+    return default_verdict_table_path()
+
+
+def _disable_lane_from_deferred(lane: str, dmax_val: float, err: Exception | None) -> None:
+    with _SELFCHECK_LOCK:
+        _DEFERRED_PENDING_LANES.discard(lane)
+        _LANE_STATUS[lane] = _STATUS_FALLBACK
+        _DISABLED_LANES.add(lane)
+        if _LAST_REPORT:
+            lanes_map = _LAST_REPORT.get("lanes")
+            if isinstance(lanes_map, dict):
+                lanes_map[lane] = _STATUS_FALLBACK
+            dmax_map = _LAST_REPORT.get("dmax")
+            if isinstance(dmax_map, dict):
+                dmax_map[lane] = float(dmax_val)
+    logger.warning(
+        "[mtplx] deferred kernel parity check failed for %s (dmax=%s, err=%s) — "
+        "disabling lane and falling back to stock",
+        lane,
+        dmax_val,
+        err,
+    )
+
+
+def _complete_lane_from_deferred(lane: str, dmax_val: float) -> None:
+    with _SELFCHECK_LOCK:
+        _DEFERRED_PENDING_LANES.discard(lane)
+        if lane not in _DISABLED_LANES:
+            _LANE_STATUS[lane] = _STATUS_OK
+            if _LAST_REPORT:
+                dmax_map = _LAST_REPORT.get("dmax")
+                if isinstance(dmax_map, dict):
+                    dmax_map[lane] = float(dmax_val)
+
+
+def drain_deferred_selfchecks(timeout_s: float = 5.0) -> bool:
+    """Wait for any off-load-path parity checks to complete."""
+    with _SELFCHECK_LOCK:
+        verifier = _DEFERRED_VERIFIER
+    if verifier is None:
+        return True
+    return bool(verifier.wait_all(timeout_s=timeout_s))
+
+
 def lane_disabled(lane: str) -> bool:
-    return lane in _DISABLED_LANES
+    with _SELFCHECK_LOCK:
+        return lane in _DISABLED_LANES
 
 
 def report_for_health() -> dict[str, Any]:
     """JSON-primitive-only payload for the ``/health`` endpoint."""
-    payload: dict[str, Any] = {
-        "ran": bool(_LAST_REPORT),
-    }
-    if _LAST_REPORT:
-        payload["elapsed_ms"] = float(_LAST_REPORT.get("elapsed_ms", 0.0))
-        payload["dtype"] = str(_LAST_REPORT.get("dtype", ""))
-        payload["bits"] = int(_LAST_REPORT.get("bits", 0) or 0)
-        cache_hits = _LAST_REPORT.get("cache_hits")
-        if isinstance(cache_hits, list):
-            payload["cache_hits"] = len(cache_hits)
-    for lane, status in sorted(_LANE_STATUS.items()):
-        payload[lane] = status
-    return payload
+    with _SELFCHECK_LOCK:
+        payload: dict[str, Any] = {
+            "ran": bool(_LAST_REPORT),
+        }
+        if _LAST_REPORT:
+            from .engine.verdict_table import pipelines_created_while_serving
+
+            payload["elapsed_ms"] = float(_LAST_REPORT.get("elapsed_ms", 0.0))
+            payload["dtype"] = str(_LAST_REPORT.get("dtype", ""))
+            payload["bits"] = int(_LAST_REPORT.get("bits", 0) or 0)
+            cache_hits = _LAST_REPORT.get("cache_hits")
+            if isinstance(cache_hits, list):
+                payload["cache_hits"] = len(cache_hits)
+            verdict_hits = _LAST_REPORT.get("verdict_table_hits")
+            if isinstance(verdict_hits, list):
+                payload["verdict_table_hits"] = len(verdict_hits)
+            payload["timing_races_run"] = int(
+                _LAST_REPORT.get("timing_races_run", 0) or 0
+            )
+            payload["deferred_pending"] = len(_DEFERRED_PENDING_LANES)
+            payload["pipelines_created_while_serving"] = int(
+                pipelines_created_while_serving()
+            )
+        for lane, status in sorted(_LANE_STATUS.items()):
+            payload[lane] = status
+        return payload
 
 
 def _reset_for_tests() -> None:
-    _LANE_STATUS.clear()
-    _DISABLED_LANES.clear()
-    _LAST_REPORT.clear()
+    global _DEFERRED_VERIFIER
+    with _SELFCHECK_LOCK:
+        verifier = _DEFERRED_VERIFIER
+        _DEFERRED_VERIFIER = None
+    if verifier is not None:
+        try:
+            verifier.shutdown(wait=True)
+        except Exception:
+            pass
+    with _SELFCHECK_LOCK:
+        _LANE_STATUS.clear()
+        _DISABLED_LANES.clear()
+        _LAST_REPORT.clear()
+        _DEFERRED_PENDING_LANES.clear()
 
 
 def _quantized_fixture(mx, K: int, N: int, bits: int, group_size: int, dtype):
@@ -723,6 +820,8 @@ def run_kernel_selfcheck(
     attention_dtype=None,
     packed_verify: bool | None = None,
     proofs=None,
+    deferred: bool | None = None,
+    verdict_table: Any = None,
 ) -> dict[str, Any]:
     """Probe every turbo lane that can engage for this model configuration.
 
@@ -732,12 +831,18 @@ def run_kernel_selfcheck(
     read affine weights (scales and biases) only, so for any other layout
     (mxfp8, mxfp4, nvfp4) they stay off without a probe, under one log line
     that names the layout (#677: four "raised" lines read like a kernel bug).
+    ``deferred`` (or ``MTPLX_KERNEL_SELFCHECK_MODE=deferred``) resolves
+    variants in O(1) from the persistent versioned ``KernelVerdictTable`` /
+    shipped pre-qualified table with zero boot-time timing races, and moves
+    cold bit-parity probes off the interactive model load path onto
+    ``DeferredParityVerifier``.
 
     Returns ``{"lanes": {lane: status}, "dmax": {lane: float}, ...}`` and
     updates the process-wide disable registry: lanes reported ``fallback``
     stop engaging (their call sites route the stock path) until the process
     restarts. Idempotent — each run rebuilds the registry from scratch.
     """
+    global _DEFERRED_VERIFIER
     import mlx.core as mx
 
     from . import nax_verify
@@ -758,16 +863,62 @@ def run_kernel_selfcheck(
         make_fingerprint,
         selfcheck_cache_enabled,
     )
+    from .engine.verdict_table import (
+        DeferredParityVerifier,
+        EXACTNESS_CLASS_A,
+        EXACTNESS_CLASS_B,
+        KernelVerdictTable,
+        VerdictKey,
+        chip_tier_from_gpu_family,
+        detect_native_api_version,
+        detect_os_build,
+        pipelines_created_while_serving,
+        prequalified_variant_for,
+        verdict_table_enabled,
+    )
 
+    use_deferred = (
+        bool(deferred) if deferred is not None else (selfcheck_mode() == "deferred")
+    )
     cache_on = selfcheck_cache_enabled()
     disk_cache = KernelSelfCheckCache() if cache_on else None
     cached_entries = disk_cache.load_snapshot() if disk_cache is not None else {}
-    mtplx_ver = detect_mtplx_version() if cache_on else ""
-    mlx_ver = detect_mlx_version() if cache_on else ""
-    macos_ver = detect_macos_version() if cache_on else ""
-    gpu_arch = detect_gpu_arch_or_chip() if cache_on else ""
+
+    vtable_on = verdict_table is not None or verdict_table_enabled()
+    active_vtable = (
+        verdict_table
+        if verdict_table is not None
+        else (
+            KernelVerdictTable(_resolve_verdict_table_path())
+            if vtable_on
+            else None
+        )
+    )
+    vtable_entries = (
+        active_vtable.load_snapshot() if active_vtable is not None else {}
+    )
+
+    need_env_meta = cache_on or vtable_on or use_deferred
+    mtplx_ver = detect_mtplx_version() if need_env_meta else ""
+    mlx_ver = detect_mlx_version() if need_env_meta else ""
+    macos_ver = detect_macos_version() if need_env_meta else ""
+    os_build = detect_os_build() if need_env_meta else ""
+    gpu_arch = detect_gpu_arch_or_chip() if need_env_meta else ""
+    native_api_ver = detect_native_api_version() if need_env_meta else 2
+    chip_tier = chip_tier_from_gpu_family(
+        gpu_arch,
+        force_non_nax=not nax_verify.nax_available(),
+    )
+
     pending_cache_passes: list[tuple[Any, float, float, str]] = []
+    pending_verdict_passes: list[tuple[VerdictKey, str, float, float, str, str]] = []
+    pending_deferred_jobs: list[
+        tuple[str, VerdictKey, Any, float, str, str, Any]
+    ] = []
     cache_hits: list[str] = []
+    verdict_table_hits: list[str] = []
+    deferred_lanes: list[str] = []
+    chosen_variants: dict[str, str] = {}
 
     lanes: dict[str, str] = {}
     dmax: dict[str, float] = {}
@@ -800,40 +951,125 @@ def run_kernel_selfcheck(
         extra_sig: str = "",
     ) -> None:
         fingerprint = None
-        if (
-            cache_on
-            and disk_cache is not None
-            and modules
+        vkey: VerdictKey | None = None
+        dtype_sig = _lane_dtype_sig(tolerance, env_keys, extra_sig)
+        default_variant, default_exactness = prequalified_variant_for(
+            lane, chip_tier=chip_tier
+        )
+        if tolerance == 0.0:
+            default_exactness = EXACTNESS_CLASS_A
+        else:
+            default_exactness = default_exactness or EXACTNESS_CLASS_B
+        chosen_variants[lane] = default_variant
+
+        is_cacheable = bool(
+            modules
             and callables
             and all(callable_is_cacheable(fn) for fn in callables)
-        ):
+        )
+        can_use_vtable = active_vtable is not None and (
+            is_cacheable or verdict_table is not None
+        )
+
+        src_sha: str | None = None
+        if (cache_on and is_cacheable) or can_use_vtable or use_deferred:
             try:
                 src_sha = compute_kernel_source_sha256(
                     module_names=modules,
                     callables=callables,
+                    extra_texts=(lane,) if not modules else (),
                 )
+            except Exception:
+                src_sha = None
+
+        if src_sha is not None and (can_use_vtable or use_deferred):
+            vkey = VerdictKey(
+                gpu_family=gpu_arch,
+                os_build=os_build,
+                mlx_version=mlx_ver,
+                kernel_source_hash=src_sha,
+                native_api_version=native_api_ver,
+                kernel_id=lane,
+                profile_sig=dtype_sig,
+            )
+
+        if src_sha is not None and cache_on and disk_cache is not None and is_cacheable:
+            try:
                 fingerprint = make_fingerprint(
                     check_id=lane,
-                    dtype_sig=_lane_dtype_sig(tolerance, env_keys, extra_sig),
+                    dtype_sig=dtype_sig,
                     kernel_source_sha256=src_sha,
                     mtplx_version=mtplx_ver,
                     mlx_version=mlx_ver,
                     macos_version=macos_ver,
                     gpu_arch_or_chip=gpu_arch,
                 )
+            except Exception:
+                fingerprint = None
+
+        # 1) Fast-path O(1) lookup in the versioned v3 KernelVerdictTable.
+        if vkey is not None and active_vtable is not None and can_use_vtable:
+            try:
+                vhit = active_vtable.lookup(
+                    vkey,
+                    max_dmax=tolerance,
+                    entries=vtable_entries,
+                )
+            except Exception:
+                vhit = None
+            if vhit is not None:
+                lanes[lane] = _STATUS_OK
+                dmax[lane] = vhit.dmax
+                chosen_variants[lane] = vhit.chosen_variant
+                verdict_table_hits.append(lane)
+                cache_hits.append(lane)
+                return
+
+        # 2) Fallback O(1) lookup in the legacy KernelSelfCheckCache (and backfill v3 table).
+        if fingerprint is not None and disk_cache is not None:
+            try:
                 hit = disk_cache.lookup(
                     fingerprint,
                     max_dmax=tolerance,
                     entries=cached_entries,
                 )
             except Exception:
-                fingerprint = None
                 hit = None
             if hit is not None:
                 lanes[lane] = _STATUS_OK
                 dmax[lane] = hit.dmax
                 cache_hits.append(lane)
+                if vkey is not None and can_use_vtable:
+                    pending_verdict_passes.append(
+                        (
+                            vkey,
+                            default_variant,
+                            hit.dmax,
+                            tolerance,
+                            default_exactness,
+                            _STATUS_OK,
+                        )
+                    )
                 return
+
+        # 3) Deferred off-load-path parity mode: resolve pre-qualified variant now
+        #    with zero boot-time timing races and validate parity off the load path.
+        if use_deferred and vkey is not None:
+            lanes[lane] = _STATUS_OK
+            dmax[lane] = 0.0
+            deferred_lanes.append(lane)
+            pending_deferred_jobs.append(
+                (
+                    lane,
+                    vkey,
+                    probe,
+                    tolerance,
+                    default_variant,
+                    default_exactness,
+                    fingerprint,
+                )
+            )
+            return
 
         try:
             value = float(probe())
@@ -851,6 +1087,17 @@ def run_kernel_selfcheck(
             lanes[lane] = _STATUS_OK
             if fingerprint is not None:
                 pending_cache_passes.append((fingerprint, value, tolerance, _STATUS_OK))
+            if vkey is not None and can_use_vtable:
+                pending_verdict_passes.append(
+                    (
+                        vkey,
+                        default_variant,
+                        value,
+                        tolerance,
+                        default_exactness,
+                        _STATUS_OK,
+                    )
+                )
         else:
             logger.warning(
                 "[mtplx] kernel selfcheck: %s mismatched (dmax=%.4g) — "
@@ -1501,15 +1748,11 @@ def run_kernel_selfcheck(
 
     if disk_cache is not None and pending_cache_passes:
         disk_cache.store_passes(pending_cache_passes)
+    if active_vtable is not None and pending_verdict_passes:
+        active_vtable.store_passes(pending_verdict_passes)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-    _LANE_STATUS.clear()
-    _LANE_STATUS.update(lanes)
-    _DISABLED_LANES.clear()
-    _DISABLED_LANES.update(
-        lane for lane, status in lanes.items() if status == _STATUS_FALLBACK
-    )
     report = {
         "lanes": dict(lanes),
         "dmax": {lane: float(value) for lane, value in dmax.items()},
@@ -1518,9 +1761,79 @@ def run_kernel_selfcheck(
         "group_size": group_size,
         "elapsed_ms": elapsed_ms,
         "cache_hits": sorted(cache_hits),
+        "verdict_table_hits": sorted(verdict_table_hits),
+        "deferred_lanes": sorted(deferred_lanes),
+        "chosen_variants": dict(chosen_variants),
+        "timing_races_run": 0,
+        "pipelines_created_while_serving": int(pipelines_created_while_serving()),
     }
-    _LAST_REPORT.clear()
-    _LAST_REPORT.update(report)
+    with _SELFCHECK_LOCK:
+        _LANE_STATUS.clear()
+        _LANE_STATUS.update(lanes)
+        _DISABLED_LANES.clear()
+        _DISABLED_LANES.update(
+            lane for lane, status in lanes.items() if status == _STATUS_FALLBACK
+        )
+        _DEFERRED_PENDING_LANES.clear()
+        _DEFERRED_PENDING_LANES.update(deferred_lanes)
+        _LAST_REPORT.clear()
+        _LAST_REPORT.update(report)
+
+    if pending_deferred_jobs:
+        target_table = (
+            active_vtable
+            if active_vtable is not None
+            else KernelVerdictTable(_resolve_verdict_table_path())
+        )
+        with _SELFCHECK_LOCK:
+            if _DEFERRED_VERIFIER is None or _DEFERRED_VERIFIER.table is not target_table:
+                if _DEFERRED_VERIFIER is not None:
+                    try:
+                        _DEFERRED_VERIFIER.shutdown(wait=False)
+                    except Exception:
+                        pass
+                _DEFERRED_VERIFIER = DeferredParityVerifier(target_table)
+            verifier = _DEFERRED_VERIFIER
+
+        for (
+            lane_name,
+            job_key,
+            job_probe,
+            job_tol,
+            job_variant,
+            job_exactness,
+            job_fp,
+        ) in pending_deferred_jobs:
+            def _make_on_pass(
+                _lane: str = lane_name,
+                _fp: Any = job_fp,
+                _tol: float = job_tol,
+            ):
+                def _cb(_key: VerdictKey, dmax_val: float) -> None:
+                    if disk_cache is not None and _fp is not None:
+                        disk_cache.store_pass(
+                            _fp, dmax=dmax_val, tolerance=_tol, status=_STATUS_OK
+                        )
+                    _complete_lane_from_deferred(_lane, dmax_val)
+
+                return _cb
+
+            def _make_on_fail(_lane: str = lane_name):
+                def _cb(_key: VerdictKey, dmax_val: float, err: Exception | None) -> None:
+                    _disable_lane_from_deferred(_lane, dmax_val, err)
+
+                return _cb
+
+            verifier.submit(
+                job_key,
+                job_probe,
+                tolerance=job_tol,
+                chosen_variant=job_variant,
+                exactness_class=job_exactness,
+                on_pass=_make_on_pass(),
+                on_fail=_make_on_fail(),
+            )
+
     return report
 
 
@@ -1683,7 +1996,14 @@ def _flash_next_model(model: Any) -> bool:
     return isinstance(model_class, type) and isinstance(model, model_class)
 
 
-def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attention_budget=None) -> dict[str, Any] | None:
+def maybe_run_model_selfcheck(
+    model: Any,
+    *,
+    geometry=None,
+    proofs=None,
+    attention_budget=None,
+    deferred: bool | None = None,
+) -> dict[str, Any] | None:
     """Run the selfcheck for a freshly loaded model if turbo lanes are active.
 
     Called once from ``runtime.load()`` before the runtime is returned; any
@@ -1749,6 +2069,10 @@ def maybe_run_model_selfcheck(model: Any, *, geometry=None, proofs=None, attenti
                 attention_dtype=getattr(model_shapes, "dtype", dtype),
                 packed_verify=packed_verify,
             )
+        if deferred is not None:
+            run_kwargs["deferred"] = bool(deferred)
+        elif selfcheck_mode() == "deferred":
+            run_kwargs["deferred"] = True
         report = run_kernel_selfcheck(
             dtype,
             bits,

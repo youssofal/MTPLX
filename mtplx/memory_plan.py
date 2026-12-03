@@ -120,6 +120,222 @@ DEFAULT_DENSE_KV_BYTES_PER_TOKEN = 65536
 # fits/doesn't verdict optimistically.
 KV_QUANT_BYTE_FACTOR = {"off": 1.0, "q8": 0.55, "q4": 0.30}
 
+# Immutable ComputeMode KV scaling factors (C1 / P1-15 / H7):
+# - lossless: full BF16/FP16 KV (1.0x)
+# - smode_std: tiered rotated INT8 KV + scale metadata + recent BF16 tail (0.55x)
+# - smode_extreme: tiered rotated sub-8-bit KV (312 B / 1024 B = 0.305x +
+#   page/tail overhead -> 0.34x conservative)
+COMPUTE_MODE_KV_FACTOR: dict[str, float] = {
+    "lossless": 1.0,
+    "smode_std": 0.55,
+    "smode_extreme": 0.34,
+}
+
+# Safe OS/driver headroom floors for physical admission (Astra B6):
+# NEVER compute ceiling as ``total_ram - total_ram / 16`` (which leaves only
+# 1 GiB on a 16 GiB Mac or 0.5 GiB on an 8 GiB Mac).
+OS_HEADROOM_FLOOR_8G_BYTES = 2 * GIB
+OS_HEADROOM_FLOOR_16G_BYTES = 4 * GIB
+OS_HEADROOM_FLOOR_32G_BYTES = 4 * GIB
+
+# Default page size for ordinary pre-reserved paged KV buffers (macOS 14-27 baseline).
+DEFAULT_KV_PAGE_SIZE_TOKENS = 256
+MAX_CONCURRENT_LANES = 16
+
+# Per-model_type explicit defaults for Qwen4 / Qwen4-MoE / Flash-Next
+# (Fable P0-7 Trap 15, Astra B1/B6). HF ``save_pretrained`` omits fields equal
+# to class defaults; pricing QSA without these defaults would omit both
+# indexer aux state and QSA prefill transients on released Qwen4 checkpoints.
+_QWEN4_FAMILY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "qwen4_exp": {
+        "hidden_size": 2560,
+        "num_hidden_layers": 48,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": True,
+    },
+    "qwen4_exp_text": {
+        "hidden_size": 2560,
+        "num_hidden_layers": 48,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": True,
+    },
+    "qwen4": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 16,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 256,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": False,
+    },
+    "qwen4_text": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 16,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 256,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": False,
+    },
+    "qwen4_moe": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 256,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": False,
+    },
+    "qwen4_moe_text": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "vocab_size": 248_320,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 256,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+        "has_mtp_default": False,
+    },
+}
+
+
+def normalize_compute_mode(compute_mode: Any) -> str:
+    """Normalize a ComputeMode enum or wire string to lossless/smode_std/smode_extreme."""
+    if compute_mode is None:
+        return "lossless"
+    wire = getattr(compute_mode, "wire_name", None)
+    if isinstance(wire, str) and wire in COMPUTE_MODE_KV_FACTOR:
+        return wire
+    raw = str(compute_mode).strip().lower().replace("-", "_")
+    aliases = {
+        "lossless": "lossless",
+        "off": "lossless",
+        "exact": "lossless",
+        "smode_std": "smode_std",
+        "smode_standard": "smode_std",
+        "standard": "smode_std",
+        "smode": "smode_std",
+        "smode_extreme": "smode_extreme",
+        "extreme": "smode_extreme",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    return "lossless"
+
+
+def kv_byte_factor_for_mode(
+    compute_mode: Any = "lossless", *, kv_quantization: str = "off"
+) -> float:
+    """Resolve effective KV byte factor for a ComputeMode and optional legacy kv_quantization."""
+    mode = normalize_compute_mode(compute_mode)
+    if mode != "lossless":
+        return COMPUTE_MODE_KV_FACTOR[mode]
+    quant = str(kv_quantization or "off").strip().lower() or "off"
+    return KV_QUANT_BYTE_FACTOR.get(quant, 1.0)
+
+
+def _model_type_from_config(config: dict | None) -> str:
+    if not isinstance(config, dict):
+        return ""
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    for src in (text, config):
+        mt = src.get("model_type")
+        if isinstance(mt, str) and mt.strip():
+            return mt.strip().lower()
+    return ""
+
+
+def _resolved_text_config(config: dict | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return ``(effective_text_dict, family_defaults)`` filling omitted Qwen4 HF defaults."""
+    if not isinstance(config, dict):
+        return {}, None
+    raw_text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    model_type = _model_type_from_config(config)
+    defaults = _QWEN4_FAMILY_DEFAULTS.get(model_type)
+    if defaults is None:
+        return dict(raw_text), None
+    merged = dict(defaults)
+    for key, value in raw_text.items():
+        if value is not None:
+            merged[key] = value
+        elif key in ("indexer_n_heads", "mtp", "mtp_num_hidden_layers"):
+            # Explicit null clears optional blocks only if not an omitted default;
+            # indexer_n_heads=None on Qwen4 falls back to class default, while 0 disables.
+            if key != "indexer_n_heads":
+                merged[key] = value
+    return merged, defaults
+
 
 def dense_kv_bytes_per_token_from_config(config: dict | None) -> int | None:
     """Derive dense-attention KV bytes/token from a model config.
@@ -127,19 +343,21 @@ def dense_kv_bytes_per_token_from_config(config: dict | None) -> int | None:
     n_full_attention_layers x (K+V) x kv_heads x head_dim x 2 bytes (bf16).
     Reproduces the flagship constant exactly (16 x 2 x 4 x 256 x 2 = 65,536)
     and generalizes to hybrids with different attention geometry — e.g.
-    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576, which the flat default would
-    over-plan 2.7x. Returns None when the config doesn't say enough.
+    qwen4_exp's 12 x 2 x 2 x 256 x 2 = 24,576, and Qwen4 Dense/MoE even when
+    HF ``save_pretrained`` omits class defaults. Returns None when the config
+    doesn't say enough.
     """
     if not isinstance(config, dict):
         return None
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    raw_text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     if config.get("model_type") == "inkling2_loop":
         from .models.inkling.layout import cache_footprint
 
         try:
-            return cache_footprint(text).full_bytes_per_token
+            return cache_footprint(raw_text).full_bytes_per_token
         except (KeyError, TypeError, ValueError):
             return None
+    text, _defaults = _resolved_text_config(config)
     layer_types = text.get("layer_types")
     n_full: int | None = None
     if isinstance(layer_types, list) and layer_types:
@@ -185,18 +403,30 @@ QSA_TRANSIENT_LIVE_LAYERS = 4
 
 def _qsa_geometry(config: dict | None) -> tuple[int, int, int, int, int] | None:
     """(n_qsa_layers, indexer_head_dim, compress_ratio, kv_heads, head_dim)
-    for QSA hybrids (qwen4_exp), else None."""
+    for QSA hybrids (qwen4_exp, qwen4, qwen4_moe), else None.
+
+    Applies explicit HF class defaults for ``qwen4``, ``qwen4_moe``, and
+    ``qwen4_exp`` so checkpoints serialized via ``save_pretrained`` (which
+    omits fields matching class defaults) never silently skip QSA pricing.
+    Non-QSA dense/MoE configs return None.
+    """
     if not isinstance(config, dict):
         return None
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    text, defaults = _resolved_text_config(config)
     idx_heads = text.get("indexer_n_heads")
     if not (isinstance(idx_heads, int) and idx_heads > 0):
         return None
     layer_types = text.get("layer_types")
-    if not (isinstance(layer_types, list) and layer_types):
-        return None
-    n_qsa = sum(1 for t in layer_types if t != "linear_attention")
-    idx_dim = int(text.get("indexer_head_dim") or 128)
+    n_qsa = 0
+    if isinstance(layer_types, list) and layer_types:
+        n_qsa = sum(1 for t in layer_types if t != "linear_attention")
+    else:
+        n_layers = text.get("num_hidden_layers")
+        interval = text.get("full_attention_interval")
+        if isinstance(n_layers, int) and isinstance(interval, int) and interval > 0:
+            n_qsa = n_layers // interval
+    default_idx_dim = int(defaults["indexer_head_dim"]) if defaults else 128
+    idx_dim = int(text.get("indexer_head_dim") or default_idx_dim)
     ratio = max(1, int(text.get("indexer_compress_ratio") or 4))
     kv_heads = int(text.get("num_key_value_heads") or 0)
     head_dim = int(text.get("head_dim") or 0)
@@ -205,24 +435,70 @@ def _qsa_geometry(config: dict | None) -> tuple[int, int, int, int, int] | None:
     return n_qsa, idx_dim, ratio, kv_heads, head_dim
 
 
-def qsa_aux_bytes_per_token_from_config(config: dict | None) -> int:
+def _qsa_mtp_head_layers(config: dict, *, has_mtp: bool | None = None) -> int:
+    """Number of QSA MTP head layers active for ``config`` (0 when absent)."""
+    if has_mtp is False:
+        return 0
+    raw_text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    _, defaults = _resolved_text_config(config)
+    mtp_cfg = raw_text.get("mtp") if "mtp" in raw_text else config.get("mtp")
+    if mtp_cfg is False:
+        return 0
+    if isinstance(mtp_cfg, dict):
+        try:
+            layers = int(mtp_cfg.get("num_hidden_layers") or 1)
+            return max(0, layers)
+        except (TypeError, ValueError):
+            return 1
+    explicit_layers = (
+        raw_text.get("mtp_num_hidden_layers")
+        if "mtp_num_hidden_layers" in raw_text
+        else config.get("mtp_num_hidden_layers")
+    )
+    if explicit_layers is not None:
+        try:
+            return max(0, int(explicit_layers))
+        except (TypeError, ValueError):
+            return 0
+    if has_mtp is True:
+        return 1
+    if defaults is not None:
+        return 1 if defaults.get("has_mtp_default", False) else 0
+    # Generic legacy QSA dicts without model_type keep the #393 1-layer MTP assumption.
+    return 1
+
+
+def qsa_aux_bytes_per_token_from_config(
+    config: dict | None,
+    *,
+    has_mtp: bool | None = None,
+    compute_mode: Any = "lossless",
+) -> int:
     """Per-token QSA bookkeeping the KV term does not cover (issue #393).
 
-    Per QSA layer: raw indexer keys (idx_dim x bf16) + pooled block keys
-    (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
-    (idx_dim x fp32 / ratio). One more QSA cache serves each layer of the MTP
-    head (one layer in Flash-Next), whose full-length KV (2 x kv_heads x
-    head_dim x bf16) the layer_types-derived KV term also misses. Zero for
-    non-QSA families.
+    Per QSA layer in Lossless: raw indexer keys (idx_dim x bf16) + pooled block
+    keys (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
+    (idx_dim x fp32 / ratio). In S-Mode (``smode_std`` / ``smode_extreme``),
+    the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale.
+    Charges MTP-head QSA/KV ONLY when an MTP head is active (Astra B6).
+    Zero for non-QSA families.
     """
     geo = _qsa_geometry(config)
-    if geo is None:
+    if geo is None or not isinstance(config, dict):
         return 0
     n_qsa, idx_dim, ratio, kv_heads, head_dim = geo
-    per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
-    mtp_head_kv = 2 * kv_heads * head_dim * 2
-    head_layers = _draft_head_layers(config)
-    return (n_qsa + head_layers) * per_layer + head_layers * mtp_head_kv
+    mode = normalize_compute_mode(compute_mode)
+    if mode == "lossless":
+        per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
+        kv_factor = 1.0
+    else:
+        # Raw tail stays BF16; pooled-key mirror uses INT8 + block-32 FP16 scales.
+        scale_bytes = max(2, (idx_dim // 32) * 2)
+        per_layer = idx_dim * 2 + (idx_dim + scale_bytes) // ratio
+        kv_factor = COMPUTE_MODE_KV_FACTOR[mode]
+    mtp_layers = _qsa_mtp_head_layers(config, has_mtp=has_mtp)
+    mtp_head_kv = int(2 * kv_heads * head_dim * 2 * kv_factor) if mtp_layers > 0 else 0
+    return (n_qsa + mtp_layers) * per_layer + mtp_layers * mtp_head_kv
 
 
 def _draft_head_layers(config: dict) -> int:
@@ -236,13 +512,15 @@ def _draft_head_layers(config: dict) -> int:
         return 1
 
 
-def mtp_history_bytes_per_token_from_config(config: dict | None) -> int:
+def mtp_history_bytes_per_token_from_config(
+    config: dict | None, *, compute_mode: Any = "lossless"
+) -> int:
     """KV the MTP head keeps per committed token under the ``committed``
     MTP-history policy, for families whose aux term does not already count
     it: the Qwen 3.5/3.6/3.8 hybrids' MTP layers are full attention with the
-    trunk's KV heads and head size, bf16. 4,096 B a token on the 27B and the
-    4B (one layer, 4 KV heads x 256). Zero for QSA hybrids (their aux term
-    counts the MTP head) and for configs that do not declare
+    trunk's KV heads and head size, bf16 (scaled in S-Mode). 4,096 B a token
+    on the 27B and the 4B (one layer, 4 KV heads x 256). Zero for QSA hybrids
+    (their aux term counts the MTP head) and for configs that do not declare
     ``mtp_num_hidden_layers``."""
 
     if not isinstance(config, dict) or _qsa_geometry(config) is not None:
@@ -256,7 +534,8 @@ def mtp_history_bytes_per_token_from_config(config: dict | None) -> int:
         return 0
     if layers <= 0 or kv_heads <= 0 or head_dim <= 0:
         return 0
-    return layers * 2 * kv_heads * head_dim * 2
+    factor = kv_byte_factor_for_mode(compute_mode)
+    return int(layers * 2 * kv_heads * head_dim * 2 * factor)
 
 
 def qsa_prefill_transient_bytes_per_token_from_config(
@@ -266,14 +545,211 @@ def qsa_prefill_transient_bytes_per_token_from_config(
 
     Linear in context because the last chunk's indexer intermediates scale
     with the full token count; see QSA_INDEXER_TRANSIENT_BYTES_PER_ELEM.
+    Scales the fp32 score + ReLU twin term (8 B/elem at ``H=4, ratio=4``)
+    by ``indexer_n_heads / ratio`` so Qwen4 Dense's 16-head indexer prices
+    its larger score matrix while Flash-Next / Qwen4 MoE (``H=4, ratio=4``)
+    reproduce ``QSA_INDEXER_TRANSIENT_BYTES_PER_ELEM = 12.75`` identically.
+    NEVER non-zero for dense or non-QSA models (Astra B6).
     """
-    if _qsa_geometry(config) is None:
+    geo = _qsa_geometry(config)
+    if geo is None:
         return 0
+    _n_qsa, _idx_dim, ratio, _kv_heads, _head_dim = geo
+    text, defaults = _resolved_text_config(config)
+    default_heads = int(defaults["indexer_n_heads"]) if defaults else 4
+    idx_heads = max(1, int(text.get("indexer_n_heads") or default_heads))
+    # 8.0 * (H / ratio) + 4.75 == 12.75 at H=4, ratio=4 (exact #393 identity).
+    bytes_per_elem = 8.0 * (float(idx_heads) / float(max(1, ratio))) + 4.75
     return int(
-        QSA_INDEXER_TRANSIENT_BYTES_PER_ELEM
+        bytes_per_elem
         * max(1, int(chunk_size))
         * QSA_TRANSIENT_LIVE_LAYERS
     )
+
+
+def gdn_state_bytes_from_config(
+    config: dict | None, *, compute_mode: Any = "lossless"
+) -> int:
+    """Per-slot GDN recurrent matrix + short-conv state bytes (0 for non-GDN models).
+
+    In Lossless, state ``S[Hv, Dv, Dk]`` stays FP32 (4 B/elem) and conv tail
+    ``[kernel - 1, 2*Hk*Dk + Hv*Dv]`` stays BF16/FP16 (2 B/elem). In S-Mode,
+    ``D_v``-axis block-32 state quantization holds 32 INT8 codes + 2-byte FP16
+    scale per block (34 bytes per 32 elements).
+    """
+    if not isinstance(config, dict):
+        return 0
+    text, _ = _resolved_text_config(config)
+    v_heads = int(text.get("linear_num_value_heads") or 0)
+    k_heads = int(text.get("linear_num_key_heads") or 0)
+    k_dim = int(text.get("linear_key_head_dim") or 0)
+    v_dim = int(text.get("linear_value_head_dim") or 0)
+    if v_heads <= 0 or k_heads <= 0 or k_dim <= 0 or v_dim <= 0:
+        return 0
+    layer_types = text.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        n_rec = sum(1 for t in layer_types if t == "linear_attention")
+    else:
+        n_layers = int(text.get("num_hidden_layers") or 0)
+        interval = int(text.get("full_attention_interval") or 4)
+        n_rec = n_layers - (n_layers // interval) if n_layers > 0 and interval > 0 else 0
+    if n_rec <= 0:
+        return 0
+    conv_k = max(1, int(text.get("linear_conv_kernel_dim") or 4))
+    conv_width = 2 * k_heads * k_dim + v_heads * v_dim
+    conv_bytes = max(0, conv_k - 1) * conv_width * 2
+    mode = normalize_compute_mode(compute_mode)
+    if mode == "lossless":
+        state_bytes = v_heads * v_dim * k_dim * 4
+    else:
+        # Block-32 along D_v: 34 bytes per 32 elements (32 int8 + 1 fp16 scale).
+        blocks_v = (v_dim + 31) // 32
+        state_bytes = v_heads * blocks_v * k_dim * 34
+    return n_rec * (state_bytes + conv_bytes)
+
+
+def gdn_undo_snapshot_bytes_from_config(
+    config: dict | None, *, compute_mode: Any = "lossless", speculative: bool = True
+) -> int:
+    """Per-slot pre-round GDN undo snapshot bytes for speculative/pipelined rollback (P2-10)."""
+    if not speculative:
+        return 0
+    return gdn_state_bytes_from_config(config, compute_mode=compute_mode)
+
+
+def coarse_draft_vocab_bytes_from_config(
+    config: dict | None,
+    *,
+    bits: int = 3,
+    group_size: int = 64,
+    enabled: bool = True,
+) -> int:
+    """Shared one-time bytes for the coarse 2/3-bit full-vocabulary draft table (P2-10).
+
+    Charged ONCE across concurrent lanes. For a 248,320 x 2,048 head:
+    - 2-bit/g64: ~159 MB (~152 MiB)
+    - 3-bit/g64: ~222 MB (~212 MiB)
+    """
+    if not enabled or not isinstance(config, dict):
+        return 0
+    text, _ = _resolved_text_config(config)
+    vocab = int(text.get("vocab_size") or 0)
+    hidden = int(text.get("hidden_size") or 0)
+    if vocab <= 0 or hidden <= 0:
+        return 0
+    b = max(1, int(bits))
+    gs = max(1, int(group_size))
+    packed_row = (hidden * b + 7) // 8
+    meta_row = ((hidden + gs - 1) // gs) * 4  # scale + bias (fp16/bf16 each)
+    return vocab * (packed_row + meta_row)
+
+
+def os_headroom_floor_bytes(
+    total_ram_bytes: int, *, headless_max: bool = False
+) -> int:
+    """Minimum OS/driver headroom kept outside the physical admission ceiling (Astra B6).
+
+    Guarantees small Macs are never starved (NEVER ``total - total/16`` leaving
+    only 1 GiB on 16 GiB):
+    - <= 8 GiB:  2 GiB OS headroom (ceiling <= 6 GiB)
+    - <= 16 GiB: 4 GiB OS headroom (ceiling <= 12 GiB)
+    - <= 32 GiB: 4 GiB OS headroom
+    - 48-96 GiB: system_reserve_bytes (8-12 GiB)
+    - >= 128 GiB: 38 GiB desktop headroom (16 GiB when headless_max=True)
+    """
+    total = max(0, int(total_ram_bytes))
+    if total <= 8 * GIB:
+        return min(total, OS_HEADROOM_FLOOR_8G_BYTES)
+    if total <= 16 * GIB:
+        return min(total, OS_HEADROOM_FLOOR_16G_BYTES)
+    if total <= 32 * GIB:
+        return min(total, OS_HEADROOM_FLOOR_32G_BYTES)
+    if total < DESKTOP_HEADROOM_MIN_RAM_BYTES:
+        return system_reserve_bytes(total)
+    if headless_max:
+        return system_reserve_bytes(total)
+    return min(total, DESKTOP_HEADROOM_BYTES)
+
+
+def admission_envelope_bytes(
+    total_ram_bytes: int,
+    *,
+    resident_floor_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    headless_max: bool = False,
+) -> int:
+    """Physical admission ceiling enforcing ``os_headroom_floor_bytes`` on every tier."""
+    total = max(0, int(total_ram_bytes))
+    if total == 0:
+        return 0
+    floor_headroom = os_headroom_floor_bytes(total, headless_max=headless_max)
+    max_safe = max(0, total - floor_headroom)
+    if headless_max:
+        raw = max_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+    else:
+        raw = engine_envelope_bytes(
+            total,
+            resident_floor_bytes=resident_floor_bytes,
+            wired_limit_bytes=wired_limit_bytes,
+        )
+    return min(raw, max_safe)
+
+
+def family_transient_peak_bytes(
+    config: dict | None,
+    *,
+    model_weights_bytes: int,
+    context_tokens: int,
+    chunk_size: int = 2048,
+    lanes: int = 1,
+    fused_qsa_sparse_flash: bool = False,
+) -> int:
+    """Actual per-family kernel transient peak (Astra B6).
+
+    * Dense / non-QSA models: bounded chunk-width activations + split-attention
+      partials + runtime workspace, NEVER charged QSA's per-context coefficient.
+    * QSA hybrids: includes context-proportional indexer transient (unless a
+      fused tiled sparse flash kernel avoids dense [S, T] mask materialization).
+    """
+    weights = max(0, int(model_weights_bytes))
+    ctx = max(0, int(context_tokens))
+    chunk = max(1, int(chunk_size))
+    n_lanes = max(1, int(lanes))
+
+    # Scale static runtime workspace realistically for small packs (e.g., 4B on 8 GB)
+    # while preserving the 3 GiB flagship anchor on large models.
+    if weights <= 4_500_000_000:
+        base_runtime = int(1.0 * GIB)
+    elif weights <= TIGHT_MACHINE_MAX_WEIGHTS_BYTES:
+        base_runtime = int(2.0 * GIB)
+    else:
+        base_runtime = RUNTIME_TRANSIENTS_BYTES
+
+    # Small per-active-lane verify scratch (~32 MiB/lane beyond lane 1).
+    multi_lane_scratch = max(0, n_lanes - 1) * (32 * 1024 * 1024)
+
+    qsa_geo = _qsa_geometry(config)
+    if qsa_geo is None:
+        # Dense / non-QSA: chunk-local attention split partials only (independent of ctx).
+        text = (
+            config.get("text_config")
+            if isinstance(config, dict) and isinstance(config.get("text_config"), dict)
+            else (config if isinstance(config, dict) else {})
+        )
+        attn_heads = int(text.get("num_attention_heads") or 16)
+        head_dim = int(text.get("head_dim") or 128)
+        # Double-buffered FP32 split partials for one chunk (e.g. 2048 x 24 x 128 x 4 x 2 = 48 MiB).
+        chunk_partials = chunk * attn_heads * head_dim * 4 * 2
+        return base_runtime + chunk_partials + multi_lane_scratch
+
+    # QSA hybrid: linear-in-context indexer transient on dense-mask lane.
+    if fused_qsa_sparse_flash:
+        n_qsa, idx_dim, _ratio, _kvh, _hd = qsa_geo
+        # Tiled sparse flash keeps only active block-score tiles in scratch.
+        tiled_scratch = min(4, n_qsa) * chunk * idx_dim * 4 * 4
+        return base_runtime + tiled_scratch + multi_lane_scratch
+    qsa_pt = qsa_prefill_transient_bytes_per_token_from_config(config, chunk_size=chunk)
+    return base_runtime + ctx * qsa_pt + multi_lane_scratch
 
 
 def detect_total_ram_bytes() -> int | None:
@@ -604,6 +1080,13 @@ class MemoryPlan:
     # One active forward's temporary copy of historical K/V, independent
     # of query width. Decode's persistent KV and idle bank do not own it.
     attention_kv_copy_bytes_per_token: int = field(default=0, kw_only=True)
+    # V3 unified admission metadata (ComputeMode, concurrency lanes, shared
+    # coarse vocab table, per-slot pre-round GDN undo snapshot, OS headroom).
+    compute_mode: str = field(default="lossless", kw_only=True)
+    lanes: int = field(default=1, kw_only=True)
+    coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
+    gdn_undo_snapshot_bytes: int = field(default=0, kw_only=True)
+    os_headroom_bytes: int = field(default=0, kw_only=True)
     notes: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
@@ -621,6 +1104,8 @@ class MemoryPlan:
             "ngram_table_streamed_bytes": int(self.ngram_table_streamed_bytes),
             "kv_bytes_per_token": int(self.kv_bytes_per_token),
             "kv_quantization": self.kv_quantization,
+            "compute_mode": self.compute_mode,
+            "lanes": int(self.lanes),
             "kv_bytes_per_token_effective": int(self.kv_bytes_per_token_effective),
             "aux_bytes_per_token": int(self.aux_bytes_per_token),
             "fixed_cache_bytes": int(self.fixed_cache_bytes),
@@ -630,6 +1115,11 @@ class MemoryPlan:
             **({"attention_kv_copy_bytes_per_token": self.attention_kv_copy_bytes_per_token}
                if self.attention_kv_copy_bytes_per_token else {}),
             "mtp_history_bytes_per_token": int(self.mtp_history_bytes_per_token),
+            **({"coarse_draft_vocab_bytes": int(self.coarse_draft_vocab_bytes)}
+               if self.coarse_draft_vocab_bytes else {}),
+            **({"gdn_undo_snapshot_bytes": int(self.gdn_undo_snapshot_bytes)}
+               if self.gdn_undo_snapshot_bytes else {}),
+            "os_headroom_bytes": int(self.os_headroom_bytes),
             "model_fits": self.model_fits,
             "context_window_fit": int(self.context_window_fit),
             "context_window_resolved": int(self.context_window_resolved),
@@ -657,6 +1147,7 @@ def plan_memory(
     model_weights_bytes: int | None,
     kv_bytes_per_token: int = DEFAULT_DENSE_KV_BYTES_PER_TOKEN,
     kv_quantization: str = "off",
+    compute_mode: Any = "lossless",
     model_max_context: int | None = None,
     requested_context: int | None = None,
     dense_decode_ceiling: int | None = None,
@@ -677,6 +1168,11 @@ def plan_memory(
     turn_reserve_bytes: int = 0,
     tight_turn_reserve_bytes: int | None = None,
     wired_limit_bytes: int | None = None,
+    lanes: int = 1,
+    coarse_draft_vocab_bytes: int = 0,
+    gdn_undo_snapshot_bytes: int = 0,
+    include_mtp_history_in_fit: bool = False,
+    enforce_os_headroom_floor: bool = False,
 ) -> MemoryPlan:
     """Solve the machine's memory geometry.
 
@@ -733,8 +1229,12 @@ def plan_memory(
         return _unavailable("model_weights_unknown")
     kv_per_token = max(1, int(kv_bytes_per_token))
     quant = str(kv_quantization or "off").strip().lower() or "off"
-    factor = KV_QUANT_BYTE_FACTOR.get(quant, 1.0)
+    mode = normalize_compute_mode(compute_mode)
+    factor = kv_byte_factor_for_mode(mode, kv_quantization=quant)
     kv_effective = max(1, int(kv_per_token * factor))
+    n_lanes = max(1, int(lanes))
+    coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
+    gdn_undo = max(0, int(gdn_undo_snapshot_bytes))
 
     total_ram = int(total_ram_bytes)
     budget = None if memory_budget_bytes is None else int(memory_budget_bytes)
@@ -780,6 +1280,10 @@ def plan_memory(
             resident_floor_bytes=resident_floor_bytes,
             wired_limit_bytes=effective_wired,
         )
+    if enforce_os_headroom_floor:
+        os_floor = os_headroom_floor_bytes(planning_ram)
+        usable = min(usable, max(0, planning_ram - os_floor))
+    os_headroom = max(0, planning_ram - usable)
     if usable_source == "formula":
         base_usable = usable_engine_bytes(
             planning_ram, wired_limit_bytes=effective_wired
@@ -798,12 +1302,26 @@ def plan_memory(
     # flat legacy constant (#393: 262K admitted with 2.4x phantom headroom
     # because the transient was priced at 3 GiB while the indexer's dense
     # lane peaks at ~27 GB there).
+    # Weights + coarse draft vocab are charged ONCE across concurrent lanes;
+    # per-slot KV, aux, MTP history (when unified fit enabled), fixed cache,
+    # and GDN undo snapshots scale with ``n_lanes``.
     aux_pt = max(0, int(aux_bytes_per_token))
+    mtp_hist_pt = max(0, int(mtp_history_bytes_per_token))
+    mtp_fit_pt = mtp_hist_pt if include_mtp_history_in_fit else 0
     transient_pt = max(0, int(prefill_transient_bytes_per_token))
     kv_copy_pt = max(0, int(attention_kv_copy_bytes_per_token))
-    per_token = kv_effective + aux_pt + transient_pt + kv_copy_pt
+    per_slot_committed_pt = kv_effective + aux_pt + mtp_fit_pt
+    per_token = n_lanes * per_slot_committed_pt + transient_pt + kv_copy_pt
     fixed_cache = max(0, int(fixed_cache_bytes))
-    kv_budget = usable - weights - fixed_cache - runtime_transients - BANK_FLOOR_BYTES
+    shared_resident = weights + coarse_vocab
+    per_slot_fixed_total = n_lanes * (fixed_cache + gdn_undo)
+    kv_budget = (
+        usable
+        - shared_resident
+        - per_slot_fixed_total
+        - runtime_transients
+        - BANK_FLOOR_BYTES
+    )
     fit_raw = _align_down(max(0, kv_budget) // per_token)
     # The next turn of a conversation that fills the window must be admitted
     # too (``turn_reserve_bytes``): where its bill is more than the bank floor
@@ -812,7 +1330,14 @@ def plan_memory(
     turn_bound = False
     if turn_reserve:
         turn_fit = _align_down(
-            max(0, usable - weights - fixed_cache - runtime_transients - turn_reserve)
+            max(
+                0,
+                usable
+                - shared_resident
+                - per_slot_fixed_total
+                - runtime_transients
+                - turn_reserve,
+            )
             // per_token
         )
         if turn_fit < fit_raw:
@@ -822,37 +1347,22 @@ def plan_memory(
     transients = runtime_transients
     bank_floor = BANK_FLOOR_BYTES
     tight_machine = False
-    if tight_machine_measured or weights <= TIGHT_MACHINE_MAX_WEIGHTS_BYTES:
-        # Tight machine: the resident session bank yields. The refusal
-        # above charges the 1 GiB bank floor as if it were a physical need;
-        # it is a clamp on the warm cache, and a machine that cannot fund
-        # it can still run the model. Measured 2026-09-21 (Bonsai 2 27B,
-        # 8.23 GiB weights, 16 GiB class at the 12 GiB budget): the peak
-        # with no resident bank is weights + dense KV + 3.06 to 3.08 GiB
-        # (4K 11.55 GiB, 8K 11.78 to 11.80 GiB under the budget; 16K 12.11
-        # GiB over it). The q8 KV setting did not lower that peak (below
-        # the paged ceiling the dense lane holds KV at full width: the 16K
-        # peaks were byte-identical for off and q8), so this fit counts KV
-        # at its dense width. Admit with the bank floor at zero and the
-        # measured margin; the SSD tier keeps restores working.
-        #
-        # A pack the floor refuses is short of one block of KV with it, so
-        # the most this rule grants is that block plus the floor net of the
-        # margin, at the dense rate (``tight_ceiling``). A lighter pack whose
-        # floor leaves it less than that yields its floor as well and takes
-        # that window; otherwise a heavier pack plans more context than a
-        # lighter one (2026-09-22: a 7.53 GiB MiMo build planned 12,288
-        # tokens on 16 GiB while the 8.08 GiB Qwen3.5-9B planned 20,480).
-        # Stopping at the ceiling keeps the window monotonic in pack size,
-        # and a pack whose floor-funded window reaches it keeps its floor.
+    if (
+        n_lanes == 1
+        and (tight_machine_measured or weights <= TIGHT_MACHINE_MAX_WEIGHTS_BYTES)
+    ):
         tight_reserve = (
             runtime_transients
             if tight_runtime_transients_bytes is None
             else max(0, int(tight_runtime_transients_bytes))
         )
         tight_transients = tight_reserve + TIGHT_MACHINE_MARGIN_BYTES
-        tight_per_token = kv_per_token + aux_pt + transient_pt + kv_copy_pt
-        tight_budget = usable - weights - fixed_cache - tight_transients
+        # In Lossless mode, legacy q8 paged KV did not lower tight-machine peak
+        # below the paged ceiling, so keep dense kv_per_token; explicit S-Mode
+        # tiered KV actively quantizes pages and retains kv_effective.
+        tight_kv_rate = kv_effective if mode != "lossless" else kv_per_token
+        tight_per_token = tight_kv_rate + aux_pt + mtp_fit_pt + transient_pt + kv_copy_pt
+        tight_budget = usable - shared_resident - per_slot_fixed_total - tight_transients
         tight_ceiling = _align_down(
             (
                 CONTEXT_FLOOR_TOKENS * per_token
@@ -875,7 +1385,14 @@ def plan_memory(
         tight_turn_bound = False
         if tight_turn:
             turn_own = _align_down(
-                max(0, usable - weights - fixed_cache - tight_reserve - tight_turn)
+                max(
+                    0,
+                    usable
+                    - shared_resident
+                    - per_slot_fixed_total
+                    - tight_reserve
+                    - tight_turn,
+                )
                 // tight_per_token
             )
             tight_turn_bound = turn_own < min(tight_own, tight_ceiling)
@@ -893,12 +1410,17 @@ def plan_memory(
             transients = tight_transients
             bank_floor = 0
             # The reserve and the server's admission arithmetic read this
-            # rate; under the paged ceiling the measured KV is dense.
-            kv_effective = kv_per_token
+            # rate; under the paged ceiling the measured Lossless KV is dense.
+            kv_effective = tight_kv_rate
             notes.append(
                 "tight machine: the session bank has no floor (the warm "
                 "cache yields fully to live KV; restores come from SSD) and "
-                f"KV is counted at its dense width; weights {weights / GIB:.1f}"
+                + (
+                    f"KV is priced for {mode}; "
+                    if mode != "lossless"
+                    else "KV is counted at its dense width; "
+                )
+                + f"weights {weights / GIB:.1f}"
                 f" GiB + runtime {tight_transients / GIB:.2f} GiB leave "
                 f"{tight_budget / GIB:.2f} GiB for KV under the "
                 f"{usable / GIB:.1f} GiB engine budget"
@@ -918,7 +1440,7 @@ def plan_memory(
     if not model_fits:
         notes.append(
             "model does not fit: weights + minimum runtime need "
-            f"{(weights + fixed_cache + runtime_transients + BANK_FLOOR_BYTES + per_token * CONTEXT_FLOOR_TOKENS) / GIB:.1f}"
+            f"{(shared_resident + per_slot_fixed_total + runtime_transients + BANK_FLOOR_BYTES + per_token * CONTEXT_FLOOR_TOKENS) / GIB:.1f}"
             f" GiB but the engine budget is {usable / GIB:.1f} GiB"
             + (
                 ""
@@ -963,12 +1485,12 @@ def plan_memory(
     # ceiling holds the same tokens. The runtime ceiling
     # (bank_dynamic_ceiling) still reads the live working set.
     reserve_tokens = int(resolved)
-    kv_reserve = fixed_cache + reserve_tokens * (kv_effective + aux_pt)
-    bank_idle = usable - weights - transients
+    kv_reserve = per_slot_fixed_total + n_lanes * reserve_tokens * (kv_effective + aux_pt + mtp_fit_pt)
+    bank_idle = usable - shared_resident - transients
     bank_idle = max(bank_floor, min(BANK_CAP_BYTES, bank_idle))
-    bank_steady = usable - weights - transients - kv_reserve
+    bank_steady = usable - shared_resident - transients - kv_reserve
     bank_steady = max(bank_floor, min(BANK_CAP_BYTES, bank_steady))
-    headroom = max(0, usable - weights - transients - kv_reserve - bank_steady)
+    headroom = max(0, usable - shared_resident - transients - kv_reserve - bank_steady)
 
     return MemoryPlan(
         available=True,
@@ -984,7 +1506,12 @@ def plan_memory(
         fixed_cache_bytes=fixed_cache,
         prefill_transient_bytes_per_token=transient_pt,
         attention_kv_copy_bytes_per_token=kv_copy_pt,
-        mtp_history_bytes_per_token=max(0, int(mtp_history_bytes_per_token)),
+        mtp_history_bytes_per_token=mtp_hist_pt,
+        compute_mode=mode,
+        lanes=n_lanes,
+        coarse_draft_vocab_bytes=coarse_vocab,
+        gdn_undo_snapshot_bytes=gdn_undo,
+        os_headroom_bytes=os_headroom,
         model_fits=model_fits,
         context_window_fit=context_fit,
         context_window_resolved=resolved,
@@ -1117,3 +1644,533 @@ def describe_plan(plan: MemoryPlan) -> str:
     if not plan.model_fits:
         line += " — MODEL DOES NOT FIT"
     return line
+
+
+# ---------------------------------------------------------------------------
+# V3 Unified Physical Admission Budget & Concurrency Lane Planner (B6, P2-10, T8)
+
+
+@dataclass(frozen=True)
+class ModelMemoryProfile:
+    """Model memory descriptor feeding ``plan_unified_admission`` and ``recommended_max_lanes``."""
+
+    model_weights_bytes: int
+    config: dict[str, Any] = field(default_factory=dict)
+    compute_mode: Any = "lossless"
+    kv_layout: str = "token_major"
+    profile_digest: str = ""
+    has_mtp: bool | None = None
+    has_coarse_draft_vocab: bool = False
+    coarse_draft_vocab_bits: int = 3
+    coarse_draft_vocab_group_size: int = 64
+    has_gdn_undo_snapshot: bool = True
+    model_max_context: int | None = None
+    page_size_tokens: int = DEFAULT_KV_PAGE_SIZE_TOKENS
+    cow_tail_pages: int = 1
+    fused_qsa_sparse_flash: bool = False
+    kv_bytes_per_token_override: int | None = None
+    fixed_cache_bytes_override: int | None = None
+
+
+def _profile_to_config_and_meta(
+    model_profile: Any,
+    *,
+    model_weights_bytes: int | None = None,
+    compute_mode: Any = None,
+) -> tuple[dict[str, Any], int, dict[str, Any]]:
+    """Normalize ``ExecutionProfile``, ``ModelMemoryProfile``, or HF config dict."""
+    if isinstance(model_profile, ModelMemoryProfile):
+        weights = (
+            int(model_weights_bytes)
+            if model_weights_bytes is not None
+            else int(model_profile.model_weights_bytes)
+        )
+        mode = normalize_compute_mode(
+            model_profile.compute_mode if compute_mode is None else compute_mode
+        )
+        meta = {
+            "compute_mode": mode,
+            "kv_layout": model_profile.kv_layout,
+            "profile_digest": model_profile.profile_digest,
+            "has_mtp": model_profile.has_mtp,
+            "has_coarse_draft_vocab": model_profile.has_coarse_draft_vocab,
+            "coarse_draft_vocab_bits": model_profile.coarse_draft_vocab_bits,
+            "coarse_draft_vocab_group_size": model_profile.coarse_draft_vocab_group_size,
+            "has_gdn_undo_snapshot": model_profile.has_gdn_undo_snapshot,
+            "model_max_context": model_profile.model_max_context,
+            "page_size_tokens": model_profile.page_size_tokens,
+            "cow_tail_pages": model_profile.cow_tail_pages,
+            "fused_qsa_sparse_flash": model_profile.fused_qsa_sparse_flash,
+            "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
+            "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
+        }
+        return dict(model_profile.config), weights, meta
+
+    if isinstance(model_profile, dict):
+        weights = int(
+            model_weights_bytes
+            if model_weights_bytes is not None
+            else (
+                model_profile.get("model_weights_bytes")
+                or model_profile.get("weights_bytes")
+                or 0
+            )
+        )
+        mode = normalize_compute_mode(
+            model_profile.get("compute_mode", "lossless")
+            if compute_mode is None
+            else compute_mode
+        )
+        meta = {
+            "compute_mode": mode,
+            "kv_layout": str(model_profile.get("kv_layout") or "token_major"),
+            "profile_digest": str(model_profile.get("profile_digest") or ""),
+            "has_mtp": model_profile.get("has_mtp"),
+            "has_coarse_draft_vocab": bool(model_profile.get("has_coarse_draft_vocab", False)),
+            "coarse_draft_vocab_bits": int(model_profile.get("coarse_draft_vocab_bits", 3)),
+            "coarse_draft_vocab_group_size": int(
+                model_profile.get("coarse_draft_vocab_group_size", 64)
+            ),
+            "has_gdn_undo_snapshot": bool(model_profile.get("has_gdn_undo_snapshot", True)),
+            "model_max_context": model_profile.get("model_max_context"),
+            "page_size_tokens": int(
+                model_profile.get("page_size_tokens", DEFAULT_KV_PAGE_SIZE_TOKENS)
+            ),
+            "cow_tail_pages": int(model_profile.get("cow_tail_pages", 1)),
+            "fused_qsa_sparse_flash": bool(model_profile.get("fused_qsa_sparse_flash", False)),
+            "kv_bytes_per_token_override": model_profile.get("kv_bytes_per_token_override"),
+            "fixed_cache_bytes_override": model_profile.get("fixed_cache_bytes_override"),
+        }
+        return dict(model_profile), weights, meta
+
+    # Duck-type C1 ExecutionProfile without creating a hard import cycle.
+    if hasattr(model_profile, "model_type") and hasattr(model_profile, "hidden_size"):
+        n_attn = int(getattr(model_profile, "num_attention_layers", 0))
+        n_rec = int(getattr(model_profile, "num_recurrent_layers", 0))
+        layer_types = ["linear_attention"] * n_rec + ["full_attention"] * n_attn
+        cfg: dict[str, Any] = {
+            "model_type": str(getattr(model_profile, "model_type")),
+            "hidden_size": int(getattr(model_profile, "hidden_size")),
+            "num_hidden_layers": int(getattr(model_profile, "num_layers", len(layer_types))),
+            "layer_types": layer_types,
+            "num_attention_heads": int(getattr(model_profile, "num_attention_heads", 0)),
+            "num_key_value_heads": int(getattr(model_profile, "num_kv_heads", 0)),
+            "head_dim": int(getattr(model_profile, "head_dim", 0)),
+            "vocab_size": int(getattr(model_profile, "vocab_size", 0)),
+            "linear_num_key_heads": int(getattr(model_profile, "linear_key_heads", 0)),
+            "linear_num_value_heads": int(getattr(model_profile, "linear_value_heads", 0)),
+            "linear_key_head_dim": int(getattr(model_profile, "linear_key_dim", 0)),
+            "linear_value_head_dim": int(getattr(model_profile, "linear_value_dim", 0)),
+            "linear_conv_kernel_dim": int(getattr(model_profile, "conv_kernel_dim", 0)),
+            "indexer_n_heads": int(getattr(model_profile, "indexer_n_heads", 0)),
+            "indexer_kv_heads": int(getattr(model_profile, "indexer_kv_heads", 0)),
+            "indexer_head_dim": int(getattr(model_profile, "indexer_head_dim", 0)),
+            "indexer_budget": int(getattr(model_profile, "indexer_budget", 0)),
+            "indexer_compress_ratio": int(getattr(model_profile, "indexer_compress_ratio", 0)),
+            "mtp_num_hidden_layers": int(getattr(model_profile, "mtp_layers", 0)),
+        }
+        weights = int(
+            model_weights_bytes
+            if model_weights_bytes is not None
+            else getattr(model_profile, "model_weights_bytes", 0)
+        )
+        mode = normalize_compute_mode(
+            getattr(model_profile, "compute_mode", "lossless")
+            if compute_mode is None
+            else compute_mode
+        )
+        kv_layout_attr = getattr(model_profile, "kv_layout", "token_major")
+        kv_layout_str = (
+            kv_layout_attr.wire_name
+            if hasattr(kv_layout_attr, "wire_name")
+            else str(kv_layout_attr)
+        )
+        meta = {
+            "compute_mode": mode,
+            "kv_layout": kv_layout_str,
+            "profile_digest": str(getattr(model_profile, "profile_digest", "")),
+            "has_mtp": int(getattr(model_profile, "mtp_layers", 0)) > 0,
+            "has_coarse_draft_vocab": bool(getattr(model_profile, "coarse_draft_vocab", False)),
+            "coarse_draft_vocab_bits": 3,
+            "coarse_draft_vocab_group_size": 64,
+            "has_gdn_undo_snapshot": n_rec > 0,
+            "model_max_context": None,
+            "page_size_tokens": int(
+                getattr(model_profile, "kv_page_size", DEFAULT_KV_PAGE_SIZE_TOKENS)
+            ),
+            "cow_tail_pages": 1,
+            "fused_qsa_sparse_flash": False,
+            "kv_bytes_per_token_override": None,
+            "fixed_cache_bytes_override": None,
+        }
+        return cfg, weights, meta
+
+    raise TypeError(
+        "model_profile must be a ModelMemoryProfile, ExecutionProfile, or config dict"
+    )
+
+
+@dataclass(frozen=True)
+class UnifiedAdmissionBudget:
+    """Single coherent physical byte budget for startup, admission, and concurrency (B6).
+
+    Invariants:
+    * Immutable resident weights + coarse draft vocab are charged ONCE across lanes.
+    * Per-slot KV, GDN recurrent state, QSA raw/pooled-key mirror, committed draft
+      history, pre-round GDN undo snapshot, and COW tail scale with ``lanes``.
+    * Actual per-family kernel transient peak NEVER applies QSA's per-context
+      coefficient to dense/non-QSA models.
+    * OS/driver headroom floor is strictly enforced on 8 GB and 16 GB Macs.
+    """
+
+    admitted: bool
+    total_ram_bytes: int
+    usable_engine_bytes: int
+    os_headroom_bytes: int
+    lanes: int
+    context_tokens: int
+    compute_mode: str
+    kv_layout: str
+    profile_digest: str
+
+    # Charged ONCE across all lanes
+    resident_weights_bytes: int
+    coarse_draft_vocab_bytes: int
+
+    # Charged per slot (totals across all ``lanes``)
+    committed_kv_bytes: int
+    committed_gdn_bytes: int
+    committed_qsa_aux_bytes: int
+    committed_mtp_history_bytes: int
+    gdn_undo_snapshot_bytes: int
+    cow_tail_bytes: int
+
+    # Transient peak + remaining bank/headroom
+    transient_peak_bytes: int
+    bank_budget_bytes: int
+    remaining_headroom_bytes: int
+
+    # Per-token & paging details
+    kv_bytes_per_token_effective: int
+    qsa_aux_bytes_per_token: int
+    mtp_history_bytes_per_token: int
+    per_slot_bytes: int
+    page_size_tokens: int
+    pre_reserved_pages: int
+    cow_tail_pages: int
+    is_qsa: bool
+
+    @property
+    def committed_aux_bytes(self) -> int:
+        return (
+            self.committed_gdn_bytes
+            + self.committed_qsa_aux_bytes
+            + self.committed_mtp_history_bytes
+        )
+
+    @property
+    def total_projected_peak_bytes(self) -> int:
+        return (
+            self.resident_weights_bytes
+            + self.coarse_draft_vocab_bytes
+            + self.committed_kv_bytes
+            + self.committed_aux_bytes
+            + self.gdn_undo_snapshot_bytes
+            + self.cow_tail_bytes
+            + self.transient_peak_bytes
+        )
+
+    def to_storage_admission(self, *, visibility_epoch: int = 0) -> Any:
+        """Convert to frozen Contract C5 ``StorageAdmission``."""
+        from .engine.contracts import (
+            BANK_SCHEMA_VERSION,
+            StorageAdmission,
+            StorageBackend,
+            parse_compute_mode,
+            parse_kv_layout,
+        )
+
+        return StorageAdmission(
+            profile_digest=self.profile_digest,
+            bank_schema_version=BANK_SCHEMA_VERSION,
+            storage_backend=StorageBackend.ORDINARY_PAGED,
+            compute_mode=parse_compute_mode(self.compute_mode),
+            kv_layout=parse_kv_layout(self.kv_layout),
+            admitted=self.admitted,
+            granted_lanes=self.lanes if self.admitted else 0,
+            granted_context_tokens=self.context_tokens if self.admitted else 0,
+            pre_reserved_pages=self.pre_reserved_pages if self.admitted else 0,
+            cow_tail_pages=self.cow_tail_pages,
+            page_size_tokens=self.page_size_tokens,
+            total_ram_bytes=self.total_ram_bytes,
+            usable_engine_bytes=self.usable_engine_bytes,
+            resident_weights_bytes=self.resident_weights_bytes,
+            committed_kv_bytes=self.committed_kv_bytes,
+            committed_aux_bytes=self.committed_aux_bytes,
+            transient_peak_bytes=self.transient_peak_bytes,
+            os_headroom_bytes=self.os_headroom_bytes,
+            bank_budget_bytes=self.bank_budget_bytes,
+            visibility_epoch=visibility_epoch,
+            cow_tail_bytes=self.cow_tail_bytes,
+            coarse_draft_vocab_bytes=self.coarse_draft_vocab_bytes,
+            gdn_undo_snapshot_bytes=self.gdn_undo_snapshot_bytes,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "admitted": self.admitted,
+            "total_ram_bytes": self.total_ram_bytes,
+            "usable_engine_bytes": self.usable_engine_bytes,
+            "os_headroom_bytes": self.os_headroom_bytes,
+            "lanes": self.lanes,
+            "context_tokens": self.context_tokens,
+            "compute_mode": self.compute_mode,
+            "kv_layout": self.kv_layout,
+            "profile_digest": self.profile_digest,
+            "resident_weights_bytes": self.resident_weights_bytes,
+            "coarse_draft_vocab_bytes": self.coarse_draft_vocab_bytes,
+            "committed_kv_bytes": self.committed_kv_bytes,
+            "committed_gdn_bytes": self.committed_gdn_bytes,
+            "committed_qsa_aux_bytes": self.committed_qsa_aux_bytes,
+            "committed_mtp_history_bytes": self.committed_mtp_history_bytes,
+            "gdn_undo_snapshot_bytes": self.gdn_undo_snapshot_bytes,
+            "cow_tail_bytes": self.cow_tail_bytes,
+            "transient_peak_bytes": self.transient_peak_bytes,
+            "total_projected_peak_bytes": self.total_projected_peak_bytes,
+            "bank_budget_bytes": self.bank_budget_bytes,
+            "remaining_headroom_bytes": self.remaining_headroom_bytes,
+            "kv_bytes_per_token_effective": self.kv_bytes_per_token_effective,
+            "qsa_aux_bytes_per_token": self.qsa_aux_bytes_per_token,
+            "mtp_history_bytes_per_token": self.mtp_history_bytes_per_token,
+            "per_slot_bytes": self.per_slot_bytes,
+            "page_size_tokens": self.page_size_tokens,
+            "pre_reserved_pages": self.pre_reserved_pages,
+            "cow_tail_pages": self.cow_tail_pages,
+            "is_qsa": self.is_qsa,
+        }
+
+
+def plan_unified_admission(
+    *,
+    total_ram_bytes: int,
+    model_profile: Any,
+    context_len: int,
+    lanes: int = 1,
+    model_weights_bytes: int | None = None,
+    compute_mode: Any = None,
+    chunk_size: int = 2048,
+    wired_limit_bytes: int | None = None,
+    resident_floor_bytes: int | None = None,
+    headless_max: bool = False,
+    include_coarse_draft_vocab: bool | None = None,
+    coarse_draft_vocab_bits: int | None = None,
+    include_gdn_undo_snapshot: bool | None = None,
+    fused_qsa_sparse_flash: bool | None = None,
+) -> UnifiedAdmissionBudget:
+    """Compute one unified physical byte budget for startup, admission, and lanes."""
+    config, weights, meta = _profile_to_config_and_meta(
+        model_profile,
+        model_weights_bytes=model_weights_bytes,
+        compute_mode=compute_mode,
+    )
+    total_ram = max(0, int(total_ram_bytes))
+    n_lanes = max(1, int(lanes))
+    ctx = max(0, int(context_len))
+    mode = meta["compute_mode"]
+
+    usable = admission_envelope_bytes(
+        total_ram,
+        resident_floor_bytes=resident_floor_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+        headless_max=headless_max,
+    )
+    os_headroom = max(0, total_ram - usable)
+
+    kv_raw = (
+        int(meta["kv_bytes_per_token_override"])
+        if meta["kv_bytes_per_token_override"] is not None
+        else (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN)
+    )
+    kv_effective = max(1, int(kv_raw * kv_byte_factor_for_mode(mode)))
+    is_qsa = _qsa_geometry(config) is not None
+    qsa_aux_pt = qsa_aux_bytes_per_token_from_config(
+        config,
+        has_mtp=meta["has_mtp"],
+        compute_mode=mode,
+    )
+    mtp_hist_pt = mtp_history_bytes_per_token_from_config(config, compute_mode=mode)
+
+    per_slot_gdn = (
+        int(meta["fixed_cache_bytes_override"])
+        if meta["fixed_cache_bytes_override"] is not None
+        else gdn_state_bytes_from_config(config, compute_mode=mode)
+    )
+    use_undo = (
+        meta["has_gdn_undo_snapshot"]
+        if include_gdn_undo_snapshot is None
+        else bool(include_gdn_undo_snapshot)
+    )
+    per_slot_gdn_undo = (
+        per_slot_gdn
+        if (use_undo and per_slot_gdn > 0)
+        else gdn_undo_snapshot_bytes_from_config(config, compute_mode=mode, speculative=use_undo)
+    )
+
+    use_coarse = (
+        meta["has_coarse_draft_vocab"]
+        if include_coarse_draft_vocab is None
+        else bool(include_coarse_draft_vocab)
+    )
+    coarse_bits = (
+        int(meta["coarse_draft_vocab_bits"])
+        if coarse_draft_vocab_bits is None
+        else int(coarse_draft_vocab_bits)
+    )
+    coarse_vocab_bytes = coarse_draft_vocab_bytes_from_config(
+        config,
+        bits=coarse_bits,
+        group_size=int(meta["coarse_draft_vocab_group_size"]),
+        enabled=use_coarse,
+    )
+
+    page_size = max(1, int(meta["page_size_tokens"]))
+    cow_pages = max(0, int(meta["cow_tail_pages"]))
+    pages_per_slot = (ctx + page_size - 1) // page_size if ctx > 0 else 0
+    pre_reserved_pages = n_lanes * pages_per_slot
+
+    per_slot_kv = ctx * kv_effective
+    per_slot_qsa = ctx * qsa_aux_pt
+    per_slot_mtp = ctx * mtp_hist_pt
+    per_slot_cow = cow_pages * page_size * (kv_effective + qsa_aux_pt + mtp_hist_pt)
+    per_slot_total = (
+        per_slot_kv
+        + per_slot_gdn
+        + per_slot_qsa
+        + per_slot_mtp
+        + per_slot_gdn_undo
+        + per_slot_cow
+    )
+
+    use_fused_qsa = (
+        bool(meta["fused_qsa_sparse_flash"])
+        if fused_qsa_sparse_flash is None
+        else bool(fused_qsa_sparse_flash)
+    )
+    transient_peak = family_transient_peak_bytes(
+        config,
+        model_weights_bytes=weights,
+        context_tokens=ctx,
+        chunk_size=chunk_size,
+        lanes=n_lanes,
+        fused_qsa_sparse_flash=use_fused_qsa,
+    )
+
+    total_kv = n_lanes * per_slot_kv
+    total_gdn = n_lanes * per_slot_gdn
+    total_qsa = n_lanes * per_slot_qsa
+    total_mtp = n_lanes * per_slot_mtp
+    total_undo = n_lanes * per_slot_gdn_undo
+    total_cow = n_lanes * per_slot_cow
+
+    projected_peak = (
+        weights
+        + coarse_vocab_bytes
+        + total_kv
+        + total_gdn
+        + total_qsa
+        + total_mtp
+        + total_undo
+        + total_cow
+        + transient_peak
+    )
+    admitted = (
+        weights > 0
+        and usable > 0
+        and projected_peak <= usable
+        and os_headroom >= os_headroom_floor_bytes(total_ram, headless_max=headless_max)
+    )
+    surplus = max(0, usable - projected_peak)
+    bank_budget = min(BANK_CAP_BYTES, surplus) if admitted else 0
+    remaining_headroom = max(0, surplus - bank_budget)
+
+    return UnifiedAdmissionBudget(
+        admitted=admitted,
+        total_ram_bytes=total_ram,
+        usable_engine_bytes=usable,
+        os_headroom_bytes=os_headroom,
+        lanes=n_lanes,
+        context_tokens=ctx,
+        compute_mode=mode,
+        kv_layout=meta["kv_layout"],
+        profile_digest=meta["profile_digest"],
+        resident_weights_bytes=weights,
+        coarse_draft_vocab_bytes=coarse_vocab_bytes,
+        committed_kv_bytes=total_kv,
+        committed_gdn_bytes=total_gdn,
+        committed_qsa_aux_bytes=total_qsa,
+        committed_mtp_history_bytes=total_mtp,
+        gdn_undo_snapshot_bytes=total_undo,
+        cow_tail_bytes=total_cow,
+        transient_peak_bytes=transient_peak,
+        bank_budget_bytes=bank_budget,
+        remaining_headroom_bytes=remaining_headroom,
+        kv_bytes_per_token_effective=kv_effective,
+        qsa_aux_bytes_per_token=qsa_aux_pt,
+        mtp_history_bytes_per_token=mtp_hist_pt,
+        per_slot_bytes=per_slot_total,
+        page_size_tokens=page_size,
+        pre_reserved_pages=pre_reserved_pages,
+        cow_tail_pages=cow_pages,
+        is_qsa=is_qsa,
+    )
+
+
+def recommended_max_lanes(
+    ram_gb: int | float,
+    model_profile: Any,
+    context_len: int,
+    *,
+    model_weights_bytes: int | None = None,
+    compute_mode: Any = None,
+    max_lanes_cap: int = MAX_CONCURRENT_LANES,
+    chunk_size: int = 2048,
+    wired_limit_bytes: int | None = None,
+    resident_floor_bytes: int | None = None,
+    headless_max: bool = False,
+    include_coarse_draft_vocab: bool | None = None,
+    coarse_draft_vocab_bits: int | None = None,
+    include_gdn_undo_snapshot: bool | None = None,
+    fused_qsa_sparse_flash: bool | None = None,
+) -> int:
+    """Planner-priced maximum concurrent lanes for Wave 2 batching (T8).
+
+    Charges immutable resident weights and coarse draft vocab ONCE, scales
+    per-slot KV + GDN + QSA + MTP history + GDN undo snapshot + COW tail across
+    lanes, enforces the OS/driver headroom floor, and returns the largest lane
+    count in ``[0, max_lanes_cap]`` whose projected peak fits ``usable_engine_bytes``.
+    Returns ``0`` when even a single lane does not fit.
+    """
+    total_ram = int(float(ram_gb) * GIB)
+    cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap)))
+    best = 0
+    for lanes in range(1, cap + 1):
+        budget = plan_unified_admission(
+            total_ram_bytes=total_ram,
+            model_profile=model_profile,
+            context_len=context_len,
+            lanes=lanes,
+            model_weights_bytes=model_weights_bytes,
+            compute_mode=compute_mode,
+            chunk_size=chunk_size,
+            wired_limit_bytes=wired_limit_bytes,
+            resident_floor_bytes=resident_floor_bytes,
+            headless_max=headless_max,
+            include_coarse_draft_vocab=include_coarse_draft_vocab,
+            coarse_draft_vocab_bits=coarse_draft_vocab_bits,
+            include_gdn_undo_snapshot=include_gdn_undo_snapshot,
+            fused_qsa_sparse_flash=fused_qsa_sparse_flash,
+        )
+        if not budget.admitted:
+            break
+        best = lanes
+    return best
