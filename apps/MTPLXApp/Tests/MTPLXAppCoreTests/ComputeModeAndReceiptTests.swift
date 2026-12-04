@@ -24,6 +24,61 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(MTPLXComputeMode.smodeExtreme.cliArguments, ["--s-mode=extreme"])
     }
 
+    func testSModeRedDialDetentMappingDefaultOffAndFlagSerialization() {
+        // Law 2: strictly OFF (lossless) by default.
+        XCTAssertEqual(MTPLXComputeMode.defaultMode, .lossless)
+        XCTAssertFalse(MTPLXComputeMode.defaultMode.isSMode)
+        XCTAssertEqual(MTPLXComputeMode.defaultMode.detentIndex, 0)
+        XCTAssertEqual(MTPLXComputeMode.defaultMode.detentAngleDegrees, 0.0, accuracy: 1e-9)
+        XCTAssertNil(MTPLXComputeMode.defaultMode.cliFlagDisplay)
+        XCTAssertEqual(MTPLXComputeMode.defaultMode.cliArguments, [])
+
+        // Exact 3 detents: Left (0°), Center (+45°), Right (+90°).
+        XCTAssertEqual(MTPLXComputeMode.allCases, [.lossless, .smodeStandard, .smodeExtreme])
+        XCTAssertEqual(MTPLXComputeMode.lossless.detentIndex, 0)
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.detentIndex, 1)
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.detentIndex, 2)
+        XCTAssertEqual(MTPLXComputeMode.lossless.detentAngleDegrees, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.detentAngleDegrees, 45.0, accuracy: 1e-9)
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.detentAngleDegrees, 90.0, accuracy: 1e-9)
+
+        // Flag serialization strings.
+        XCTAssertNil(MTPLXComputeMode.lossless.cliFlagDisplay)
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.cliFlagDisplay, "--s-mode")
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.cliFlagDisplay, "--s-mode=extreme")
+
+        // Continuous angle snapping thresholds (22.5° and 67.5°).
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(-15.0), .lossless)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(0.0), .lossless)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(22.4), .lossless)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(22.5), .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(45.0), .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(67.4), .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(67.5), .smodeExtreme)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(90.0), .smodeExtreme)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(135.0), .smodeExtreme)
+
+        // Radial drag-point polar angle mapping around 12 o'clock top crown.
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: -10, deltaY: -10), 0.0, accuracy: 0.01)
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 0, deltaY: -10), 45.0, accuracy: 0.01)
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 10, deltaY: -10), 90.0, accuracy: 0.01)
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: -10, deltaY: 0), 0.0, accuracy: 0.01)
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 10, deltaY: 0), 90.0, accuracy: 0.01)
+        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 0, deltaY: 0), 45.0, accuracy: 0.01)
+
+        // Clamped keyboard/VoiceOver stepping & direct-tap cycling.
+        XCTAssertEqual(MTPLXComputeMode.lossless.stepped(by: -1), .lossless)
+        XCTAssertEqual(MTPLXComputeMode.lossless.stepped(by: 1), .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.stepped(by: 1), .smodeExtreme)
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.stepped(by: 1), .smodeExtreme)
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.stepped(by: -1), .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.lossless.nextCycled, .smodeStandard)
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.nextCycled, .smodeExtreme)
+        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.nextCycled, .lossless)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentIndex(-4), .lossless)
+        XCTAssertEqual(MTPLXComputeMode.fromDetentIndex(99), .smodeExtreme)
+    }
+
     func testConfigurationDefaultsToLosslessAndRoundTripsComputeMode() throws {
         let defaults = MTPLXAppConfiguration()
         XCTAssertEqual(defaults.computeMode, "lossless")

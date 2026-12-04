@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "Резервный путь MLX";
 "Active Routes" = "Активные маршруты";
 "None" = "Нет";
+"S-Mode Red Dial" = "Красный регулятор Режима S";
+"Lossless" = "Без потерь";
+"Extreme" = "Экстрим";
+"Max Danger" = "Макс. риск";
+"Exact lossless output. Default — no approximation." = "Точный вывод без потерь. По умолчанию — без приближений.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "Повёрнутый INT8 KV + QSA. Быстрее на длинном контексте и в ~2× меньше KV RAM, с небольшим приближением.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "Максимальная скорость и минимум KV RAM. Сильнейшее приближение — проверяйте критичные ответы.";
+"Default (no flag)" = "По умолчанию (без флага)";
+"Restarting…" = "Перезапуск…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Поверните по часовой стрелке для Режима S или Режима S Экстрим. По умолчанию строго выключен (без потерь).";

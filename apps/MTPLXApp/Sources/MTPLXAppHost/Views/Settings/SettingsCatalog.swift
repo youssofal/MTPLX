@@ -343,7 +343,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .loadMTP: return ["mtp", "speculation", "draft"]
         case .contextWindow: return ["context", "tokens", "length"]
         case .precision, .precisionParts: return ["precision", "quality", "balanced", "speed", "quant", "kv", "fp8", "bf16"]
-        case .computeMode: return ["s-mode", "smode", "compute", "lossless", "standard", "extreme", "lossy"]
+        case .computeMode: return ["s-mode", "smode", "compute", "lossless", "standard", "extreme", "lossy", "red", "dial", "turbo", "int8", "qsa"]
         case .modelFolders: return ["folder", "ssd", "drive", "external", "directory", "library"]
         case .downloadMirror: return ["hf", "huggingface", "endpoint", "mirror"]
         case .schedulingMode: return ["scheduler", "latency", "throughput", "agent"]

@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX फ़ॉलबैक";
 "Active Routes" = "सक्रिय रूट्स";
 "None" = "कोई नहीं";
+"S-Mode Red Dial" = "S-मोड लाल डायल";
+"Lossless" = "लॉसलेस";
+"Extreme" = "एक्सट्रीम";
+"Max Danger" = "अधिकतम जोखिम";
+"Exact lossless output. Default — no approximation." = "सटीक लॉसलेस आउटपुट। डिफ़ॉल्ट — कोई अनुमान नहीं।";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "रोटेटेड INT8 KV + QSA। तेज़ लंबा संदर्भ और ~2× कम KV RAM, हल्के अनुमान के साथ।";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "अधिकतम गति और न्यूनतम KV RAM। सर्वाधिक अनुमान — महत्वपूर्ण आउटपुट सत्यापित करें।";
+"Default (no flag)" = "डिफ़ॉल्ट (कोई फ़्लैग नहीं)";
+"Restarting…" = "पुनः प्रारंभ हो रहा है…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "S-मोड या S-मोड एक्सट्रीम के लिए दक्षिणावर्त घुमाएँ। डिफ़ॉल्ट रूप से बंद (लॉसलेस) रहता है।";

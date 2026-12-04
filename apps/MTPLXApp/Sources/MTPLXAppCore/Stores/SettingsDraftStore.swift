@@ -74,6 +74,24 @@ public final class SettingsDraftStore: ObservableObject {
         }
     }
 
+    /// Commit an immediate-apply S-Mode selection (from the Live dashboard dial,
+    /// Model Controls popover, or S-Mode warning banner) into both halves of the
+    /// draft store so Settings reflects the live mode without false dirty state
+    /// or reverting unrelated pending edits.
+    public func commitImmediateComputeMode(_ mode: MTPLXComputeMode) {
+        let canonical = mode.rawValue
+        if draft.computeMode != canonical {
+            var nextDraft = draft
+            nextDraft.computeMode = canonical
+            draft = nextDraft
+        }
+        if lastSynced.computeMode != canonical {
+            var nextSynced = lastSynced
+            nextSynced.computeMode = canonical
+            lastSynced = nextSynced
+        }
+    }
+
     /// Synchronize fields that are not edited via the Settings tab's draft/save
     /// bar (immediate-apply controls like Fan Mode & Scheduling Mode, live
     /// inference/reasoning settings from Model Controls, and app metadata) into

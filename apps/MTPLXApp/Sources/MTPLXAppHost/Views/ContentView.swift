@@ -118,6 +118,7 @@ struct ContentView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var languageStore: LanguageStore
+    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     @MainActor
     init(backend: MTPLXBackendStore) {
@@ -244,7 +245,10 @@ struct ContentView: View {
                         SModeWarningBanner(
                             mode: snapshot.activeComputeMode,
                             onSwitchToLossless: {
-                                Task { try? await backend.setComputeMode(.lossless) }
+                                Task {
+                                    try? await backend.setComputeMode(.lossless)
+                                    settingsDrafts.commitImmediateComputeMode(.lossless)
+                                }
                             }
                         )
                         .padding(.horizontal, 16)

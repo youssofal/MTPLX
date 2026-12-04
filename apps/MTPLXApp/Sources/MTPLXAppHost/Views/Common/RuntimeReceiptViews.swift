@@ -9,19 +9,30 @@ struct SModeWarningBanner: View {
     var compact: Bool = false
     var onSwitchToLossless: (() -> Void)? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        let title = mode == .smodeExtreme
+        let palette = SModeDialPalette.current(for: colorScheme)
+        let isExtreme = mode == .smodeExtreme
+        let accent = palette.accentColor(for: isExtreme ? .smodeExtreme : .smodeStandard)
+        let iconName = isExtreme ? "flame.fill" : "exclamationmark.triangle.fill"
+        let title = isExtreme
             ? tr("S-Mode Extreme active (lossy)")
             : tr("S-Mode Standard active (lossy)")
+        let fillOpacity: Double = isExtreme
+            ? (colorScheme == .dark ? 0.18 : 0.10)
+            : (colorScheme == .dark ? 0.14 : 0.08)
+        let borderOpacity: Double = isExtreme ? 0.85 : 0.65
+
         if compact {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: iconName)
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Brand.warning)
+                        .foregroundStyle(accent)
                     Text(title)
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Brand.warning)
+                        .foregroundStyle(accent)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
@@ -36,18 +47,18 @@ struct SModeWarningBanner: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Brand.warning.opacity(0.14))
+                    .fill(accent.opacity(fillOpacity))
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Brand.warning.opacity(0.65), lineWidth: 1)
+                            .strokeBorder(accent.opacity(borderOpacity), lineWidth: isExtreme ? 1.25 : 1.0)
                     )
             )
             .accessibilityElement(children: .contain)
         } else {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: iconName)
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Brand.warning)
+                    .foregroundStyle(accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.system(size: 13, weight: .bold))
@@ -61,7 +72,7 @@ struct SModeWarningBanner: View {
                 if let onSwitchToLossless {
                     Button(tr("Switch to Lossless"), action: onSwitchToLossless)
                         .buttonStyle(.borderedProminent)
-                        .tint(Brand.warning)
+                        .tint(accent)
                         .controlSize(.small)
                 }
             }
@@ -69,10 +80,10 @@ struct SModeWarningBanner: View {
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                    .fill(Brand.warning.opacity(0.13))
+                    .fill(accent.opacity(fillOpacity))
                     .overlay(
                         RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                            .strokeBorder(Brand.warning.opacity(0.75), lineWidth: 1.5)
+                            .strokeBorder(accent.opacity(borderOpacity), lineWidth: isExtreme ? 1.75 : 1.25)
                     )
             )
             .accessibilityElement(children: .contain)
@@ -178,8 +189,8 @@ struct RuntimeReceiptHUD: View {
             metricCell(
                 label: tr("Compute Mode"),
                 value: modeText,
-                caption: nil,
-                tint: activeComputeMode.isSMode ? Brand.warning : Brand.typeHi
+                caption: activeComputeMode.cliFlagDisplay,
+                tint: activeComputeMode.isSMode ? Brand.nativeEngineBadge : Brand.typeHi
             )
 
             Divider().frame(height: 26)

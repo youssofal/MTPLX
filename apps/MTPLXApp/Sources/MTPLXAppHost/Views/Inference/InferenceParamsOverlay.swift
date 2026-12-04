@@ -55,6 +55,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let healthContextWindow: Int?
     let dashboardContextWindow: Int?
     let currentFanMode: String?
+    let activeComputeMode: MTPLXComputeMode
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -67,6 +68,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         healthContextWindow = backend.health?.contextWindow
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
+        activeComputeMode = backend.activeComputeMode
     }
 }
 
@@ -93,6 +95,7 @@ struct InferenceParamsOverlay: View, Equatable {
     let backend: MTPLXBackendStore
     let snapshot: InferenceParamsSnapshot
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     @Binding var presented: Bool
     private let presentedValue: Bool
@@ -155,6 +158,8 @@ struct InferenceParamsOverlay: View, Equatable {
 
     @State private var kvQuantization: String = "off"
     @State private var kvDirty: Bool = false
+    @State private var sMode: MTPLXComputeMode = .lossless
+    @State private var sModeDirty: Bool = false
     @State private var applying: Bool = false
 
     private struct PopoverRenderKey: Equatable, Sendable {
@@ -179,6 +184,8 @@ struct InferenceParamsOverlay: View, Equatable {
         let contextWindowDirty: Bool
         let kvQuantization: String
         let kvDirty: Bool
+        let sMode: MTPLXComputeMode
+        let sModeDirty: Bool
         let applying: Bool
         let reduceMotion: Bool
     }
@@ -225,6 +232,10 @@ struct InferenceParamsOverlay: View, Equatable {
             guard presented else { return }
             seedDraftsFromCurrentState()
         }
+        .onChange(of: snapshot.activeComputeMode) { _, mode in
+            guard presented, !sModeDirty else { return }
+            sMode = mode
+        }
     }
 
     private var popoverRenderKey: PopoverRenderKey {
@@ -250,6 +261,8 @@ struct InferenceParamsOverlay: View, Equatable {
             contextWindowDirty: contextWindowDirty,
             kvQuantization: kvQuantization,
             kvDirty: kvDirty,
+            sMode: sMode,
+            sModeDirty: sModeDirty,
             applying: applying,
             reduceMotion: themeStore.reduceMotionPreference
         )
@@ -317,17 +330,19 @@ struct InferenceParamsOverlay: View, Equatable {
                     contextWindowSection
                     sectionDivider(precedesRow: 8)
                     kvQuantizationSection
+                    sectionDivider(precedesRow: 9)
+                    sModeSection
                 }
                 .padding(.bottom, 6)
             }
             .frame(maxHeight: scrollAreaMaxHeight)
             .scrollIndicators(.automatic)
-            // Apply bar pinned at the bottom for the *only* two changes
-            // that need a daemon restart. Live-mutable sliders
-            // (temperature/topP/topK/depth/prefill) commit silently on
+            // Apply bar pinned at the bottom for the restart-required
+            // settings (context window, KV quantization, S-Mode). Live-mutable
+            // sliders (temperature/topP/topK/depth/prefill) commit silently on
             // release — surfacing a "click Apply" call-to-action for
             // them would be a lie about what's actually pending.
-            if kvDirty || contextWindowDirty {
+            if kvDirty || contextWindowDirty || sModeDirty {
                 applyBar
             }
             allSettingsFooter
@@ -1282,6 +1297,23 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     @ViewBuilder
+    private var sModeSection: some View {
+        InferenceSection(visible: rowsVisibleCount > 8) {
+            sectionHeader(tr("S-Mode").uppercased(), hint: "restart")
+            SModeRedDialView(
+                selection: sMode,
+                style: .compact,
+                motionEnabled: motionEnabled,
+                onSelect: { mode in
+                    sMode = mode
+                    sModeDirty = mode != currentComputeMode
+                }
+            )
+            .controlHoverLift(motionEnabled: motionEnabled)
+        }
+    }
+
+    @ViewBuilder
     private var applyBar: some View {
         Divider().overlay(Brand.separator)
         HStack(spacing: 8) {
@@ -1294,6 +1326,8 @@ struct InferenceParamsOverlay: View, Equatable {
                 kvDirty = false
                 contextWindow = currentContextWindow
                 contextWindowDirty = false
+                sMode = currentComputeMode
+                sModeDirty = false
             }
             .buttonStyle(.borderless)
             .disabled(applying)
@@ -1302,7 +1336,7 @@ struct InferenceParamsOverlay: View, Equatable {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .tint(Brand.accentChrome)
+            .tint(sModeDirty && sMode.isSMode ? Brand.nativeEngineBadge : Brand.accentChrome)
             .disabled(applying)
         }
         .padding(.horizontal, 14)
@@ -1310,15 +1344,18 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     /// Apply bar only ever surfaces restart-required settings (KV
-    /// quantization + context window). Prefill is live-mutable and
+    /// quantization, context window, and S-Mode). Prefill is live-mutable and
     /// commits silently on slider release, so we don't lie to the user
     /// about it needing an Apply step.
     private var applyBarMessage: String {
         let restartParts: [String] = [
             kvDirty ? tr("KV quantization") : nil,
             contextWindowDirty ? tr("context window") : nil,
+            sModeDirty ? tr("S-Mode") : nil,
         ].compactMap { $0 }
-        let joined = restartParts.joined(separator: " and ")
+        let joined: String = restartParts.count <= 2
+            ? restartParts.joined(separator: " and ")
+            : restartParts.joined(separator: ", ")
         return tr("Applying %@ restarts the engine.", joined)
     }
 
@@ -1518,10 +1555,14 @@ struct InferenceParamsOverlay: View, Equatable {
             config.contextWindow = contextWindow > 0 ? contextWindow : nil
             config.contextWindowModelFamily = selectedModelFamily
         }
+        if sModeDirty {
+            config.computeMode = sMode.rawValue
+        }
         // Apply bar only fires for restart-required changes. KV
-        // quantization and context window both bake into the daemon
+        // quantization, context window, and S-Mode all bake into the daemon
         // launch args, so we always restart when one of them is dirty.
-        let needsRestart = kvDirty || contextWindowDirty
+        let needsRestart = kvDirty || contextWindowDirty || sModeDirty
+        let committedSMode = sModeDirty ? sMode : nil
         Task {
             var success = false
             do {
@@ -1531,8 +1572,12 @@ struct InferenceParamsOverlay: View, Equatable {
                 // Keep the dirty state visible so the user can retry.
             }
             await MainActor.run {
+                if success, let committedSMode {
+                    settingsDrafts.commitImmediateComputeMode(committedSMode)
+                }
                 kvDirty = !success && kvDirty
                 contextWindowDirty = !success && contextWindowDirty
+                sModeDirty = !success && sModeDirty
                 applying = false
             }
         }
@@ -1547,12 +1592,12 @@ struct InferenceParamsOverlay: View, Equatable {
     private func runEnterChoreography() {
         seedDraftsFromCurrentState()
 
-        // Nine: the sections' eight reveal steps (0 to 7) plus the divider
-        // above KV QUANTIZATION (`sectionDivider(precedesRow: 8)` shows only
-        // past eight), which a count of eight left out on every open.
+        // Ten: the sections' nine reveal steps (0 to 8) plus the divider
+        // above S-Mode (`sectionDivider(precedesRow: 9)` shows only
+        // past nine).
         OverlayChoreography.runEnter(
             motionEnabled: motionEnabled,
-            rowCount: 9,
+            rowCount: 10,
             borderProgress: $borderProgress,
             headerVisible: $headerVisible,
             rowsVisibleCount: $rowsVisibleCount
@@ -1607,6 +1652,8 @@ struct InferenceParamsOverlay: View, Equatable {
         contextWindowDirty = false
         kvQuantization = kvQuantSupported ? currentKVQuantization : "off"
         kvDirty = false
+        sMode = currentComputeMode
+        sModeDirty = false
     }
 
     private func clampTopK(_ value: Int) -> Int {
@@ -1672,6 +1719,10 @@ struct InferenceParamsOverlay: View, Equatable {
     /// width the server runs (Settings > Model > Speed and quality).
     private var kvSetByPrecisionDial: Bool {
         MTPLXPrecision.normalized(snapshot.configuration.precision) != .quality
+    }
+
+    private var currentComputeMode: MTPLXComputeMode {
+        snapshot.activeComputeMode
     }
 
     private var currentKVQuantization: String {

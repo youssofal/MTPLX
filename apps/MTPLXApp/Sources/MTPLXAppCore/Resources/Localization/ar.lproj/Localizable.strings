@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "مسار MLX الاحتياطي";
 "Active Routes" = "المسارات النشطة";
 "None" = "لا يوجد";
+"S-Mode Red Dial" = "قرص وضع S الأحمر";
+"Lossless" = "بلا فقدان";
+"Extreme" = "فائق";
+"Max Danger" = "خطر أقصى";
+"Exact lossless output. Default — no approximation." = "مخرجات دقيقة بلا فقدان. الافتراضي — دون تقريب.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "ذاكرة KV بترميز INT8 مدوّر + QSA. سياق طويل أسرع ونحو نصف ذاكرة KV مع تقريب طفيف.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "أقصى سرعة وأقل استهلاك لذاكرة KV. أعلى درجة تقريب — تحقّق من المخرجات الحساسة.";
+"Default (no flag)" = "افتراضي (بلا خيار)";
+"Restarting…" = "جارٍ إعادة التشغيل…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "أدر باتجاه عقارب الساعة لتفعيل وضع S أو وضع S الفائق. متوقف افتراضيًا (بلا فقدان).";

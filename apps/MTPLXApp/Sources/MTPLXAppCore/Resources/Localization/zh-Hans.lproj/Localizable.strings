@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX 回退";
 "Active Routes" = "活跃路由";
 "None" = "无";
+"S-Mode Red Dial" = "S 模式红色旋钮";
+"Lossless" = "无损";
+"Extreme" = "极限";
+"Max Danger" = "极高风险";
+"Exact lossless output. Default — no approximation." = "精确无损输出。默认模式——无近似。";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "旋转 INT8 KV + QSA。长上下文更快且 KV 内存约减半，含轻微近似。";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "极限速度与最低 KV 内存占用。近似程度最高——请核验关键输出。";
+"Default (no flag)" = "默认（无参数）";
+"Restarting…" = "正在重启…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "顺时针旋转可切换至 S 模式或 S 模式极限版。默认严格关闭（无损）。";

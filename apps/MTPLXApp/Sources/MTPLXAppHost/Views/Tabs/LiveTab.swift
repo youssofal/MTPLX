@@ -10,6 +10,10 @@ import MTPLXAppCore
 struct LiveTab: View {
     @EnvironmentObject private var backend: MTPLXBackendStore
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
+
+    @State private var optimisticComputeMode: MTPLXComputeMode?
+    @State private var computeModePending: Bool = false
 
     var body: some View {
         GeometryReader { geo in
@@ -56,6 +60,14 @@ struct LiveTab: View {
 
                     heroSection(availableWidth: contentWidth)
                     TileRow(availableWidth: contentWidth)
+                    SModeRedDialView(
+                        selection: optimisticComputeMode ?? backend.activeComputeMode,
+                        style: .dashboard,
+                        availableWidth: contentWidth,
+                        pending: computeModePending,
+                        motionEnabled: motionEnabled,
+                        onSelect: applyComputeMode
+                    )
                     if let health = backend.health {
                         RuntimeReceiptHUD(
                             health: health,
@@ -391,6 +403,25 @@ struct LiveTab: View {
 
     private var motionEnabled: Bool {
         !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
+    }
+
+    private func applyComputeMode(_ next: MTPLXComputeMode) {
+        guard !computeModePending else { return }
+        let current = optimisticComputeMode ?? backend.activeComputeMode
+        guard next != current else { return }
+        optimisticComputeMode = next
+        let willRestart = backend.daemonState.kind == .running || backend.daemonState.kind == .warming
+        computeModePending = willRestart
+        Task { @MainActor in
+            defer {
+                optimisticComputeMode = nil
+                computeModePending = false
+            }
+            try? await backend.setComputeMode(next)
+            settingsDrafts.commitImmediateComputeMode(
+                MTPLXComputeMode.normalized(backend.configuration.computeMode)
+            )
+        }
     }
 }
 

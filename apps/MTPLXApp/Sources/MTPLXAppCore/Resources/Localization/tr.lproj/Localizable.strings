@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX Yedek Yolu";
 "Active Routes" = "Etkin Rotalar";
 "None" = "Yok";
+"S-Mode Red Dial" = "S-Modu Kırmızı Kadran";
+"Lossless" = "Kayıpsız";
+"Extreme" = "Ekstrem";
+"Max Danger" = "Maks. Risk";
+"Exact lossless output. Default — no approximation." = "Tam kayıpsız çıktı. Varsayılan — yaklaştırma yok.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "Döndürülmüş INT8 KV + QSA. Daha hızlı uzun bağlam ve ~2× daha az KV RAM, hafif yaklaştırma ile.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "Maksimum hız ve en düşük KV RAM. En yüksek yaklaştırma — kritik çıktıları doğrulayın.";
+"Default (no flag)" = "Varsayılan (bayraksız)";
+"Restarting…" = "Yeniden başlatılıyor…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "S-Modu veya S-Modu Ekstrem için saat yönünde çevirin. Varsayılan olarak kesinlikle kapalıdır (kayıpsız).";

@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX-Fallback";
 "Active Routes" = "Aktive Routen";
 "None" = "Keine";
+"S-Mode Red Dial" = "Roter S-Modus-Drehregler";
+"Lossless" = "Verlustfrei";
+"Extreme" = "Extrem";
+"Max Danger" = "Maximales Risiko";
+"Exact lossless output. Default — no approximation." = "Exakte verlustfreie Ausgabe. Standard — keine Näherung.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "Rotierter INT8-KV + QSA. Schnellerer langer Kontext und ~2× weniger KV-RAM, mit leichter Näherung.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "Maximale Geschwindigkeit und geringster KV-RAM. Stärkste Näherung — kritische Ausgaben prüfen.";
+"Default (no flag)" = "Standard (kein Flag)";
+"Restarting…" = "Wird neu gestartet…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Im Uhrzeigersinn für S-Modus oder S-Modus Extrem drehen. Standardmäßig streng aus (verlustfrei).";

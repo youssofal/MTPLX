@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX Fallback";
 "Active Routes" = "Active Routes";
 "None" = "None";
+"S-Mode Red Dial" = "S-Mode Red Dial";
+"Lossless" = "Lossless";
+"Extreme" = "Extreme";
+"Max Danger" = "Max Danger";
+"Exact lossless output. Default — no approximation." = "Exact lossless output. Default — no approximation.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "Maximum speed and lowest KV RAM. Highest approximation — verify critical output.";
+"Default (no flag)" = "Default (no flag)";
+"Restarting…" = "Restarting…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default.";

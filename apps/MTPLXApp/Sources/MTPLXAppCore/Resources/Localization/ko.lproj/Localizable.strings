@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLX 폴백";
 "Active Routes" = "활성 경로";
 "None" = "없음";
+"S-Mode Red Dial" = "S-모드 레드 다이얼";
+"Lossless" = "무손실";
+"Extreme" = "익스트림";
+"Max Danger" = "최대 위험";
+"Exact lossless output. Default — no approximation." = "정확한 무손실 출력. 기본값 — 근사 없음.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "회전 INT8 KV + QSA. 더 빠른 긴 컨텍스트와 약 2배 적은 KV RAM, 약간의 근사 포함.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "최고 속도와 최소 KV RAM. 가장 큰 근사 — 중요한 출력은 확인하세요.";
+"Default (no flag)" = "기본값 (플래그 없음)";
+"Restarting…" = "재시작 중…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "시계 방향으로 돌려 S-모드 또는 S-모드 익스트림을 선택하세요. 기본값은 끄기(무손실)입니다.";

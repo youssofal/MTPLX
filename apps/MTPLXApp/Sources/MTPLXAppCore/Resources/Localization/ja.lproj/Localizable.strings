@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "MLXフォールバック";
 "Active Routes" = "有効ルート";
 "None" = "なし";
+"S-Mode Red Dial" = "Sモード 赤ダイヤル";
+"Lossless" = "ロスレス";
+"Extreme" = "極限";
+"Max Danger" = "最大危険";
+"Exact lossless output. Default — no approximation." = "完全なロスレス出力。デフォルト — 近似なし。";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "回転 INT8 KV + QSA。長文コンテキストを高速化し KV RAM を約半分に削減、わずかな近似あり。";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "最高速度と最小 KV RAM。最も強い近似 — 重要な出力は確認してください。";
+"Default (no flag)" = "デフォルト（フラグなし）";
+"Restarting…" = "再起動中…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "時計回りに回すと Sモード または Sモード 極限になります。デフォルトは厳格にオフ（ロスレス）です。";

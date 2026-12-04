@@ -1941,3 +1941,13 @@
 "MLX Fallback" = "Cadangan MLX";
 "Active Routes" = "Rute Aktif";
 "None" = "Tidak ada";
+"S-Mode Red Dial" = "Dial Merah Mode S";
+"Lossless" = "Tanpa rugi";
+"Extreme" = "Ekstrem";
+"Max Danger" = "Risiko Maks";
+"Exact lossless output. Default — no approximation." = "Keluaran tepat tanpa rugi. Bawaan — tanpa aproksimasi.";
+"Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation." = "KV INT8 terotasi + QSA. Konteks panjang lebih cepat dan ~2× lebih hemat RAM KV, dengan sedikit aproksimasi.";
+"Maximum speed and lowest KV RAM. Highest approximation — verify critical output." = "Kecepatan maksimum dan RAM KV terendah. Aproksimasi tertinggi — periksa keluaran penting.";
+"Default (no flag)" = "Bawaan (tanpa flag)";
+"Restarting…" = "Memulai ulang…";
+"Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Putar searah jarum jam untuk Mode S atau Mode S Ekstrem. Nonaktif secara bawaan (tanpa rugi).";
