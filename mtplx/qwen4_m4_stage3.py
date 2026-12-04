@@ -877,6 +877,27 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
     def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
         rows = int(hidden.size // hidden.shape[-1])
         if rows == 4:
+            # In opt-in S-Mode, prefer moe_grouped_verify when installed so M=4
+            # uses 4-bit shared expert packs + 4 launches/layer instead of the
+            # 8-bit 7-launch stage-3 paired kernel; Lossless stays Class-A exact.
+            use_smode_grouped = False
+            if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+                from .kernels.nax_verify_qmm import smode_nax_verify_active
+
+                if smode_nax_verify_active():
+                    from .kernels import moe_grouped_verify
+
+                    if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
+                        use_smode_grouped = True
+            if use_smode_grouped:
+                return _moe_grouped_verify_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
+                    tap_prev_out=tap_prev_out,
+                )
             return _m4_paired_routed_glu_residual_tail_layer_forward(
                 self,
                 hidden,

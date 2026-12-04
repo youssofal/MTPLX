@@ -1488,3 +1488,216 @@ def test_qwen4_stage3_decoder_subclasses_forward_tap_prev_out(tmp_path):
         finally:
             for layer, ocls in zip(inner.layers, orig):
                 layer.__class__ = ocls
+
+
+def test_fused_round_single_cb_widened_qwen4_text_and_vision_bit_exact(tmp_path, monkeypatch):
+    """Single-CB block_draft.round fuses observe+propose+greedy+verify, matches AR bit-for-bit,
+    wraps the circular ring cleanly past window, and shares one live native program across text & vision."""
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("native ReplaySite single-CB test requires Metal GPU")
+
+    import mtplx.models.qwen4_exp as qwen4_exp
+    from mtplx.block_draft.serve_loop import _ROUND_SITE_ATTR
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+
+    mx.random.seed(317)
+    args = qwen4_exp.TextArgs(
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=VOCAB,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=4,
+        hc_lowrank=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=64,
+        indexer_compress_ratio=2,
+        ple_layer_ids=[],
+        tie_word_embeddings=False,
+        partial_rotary_factor=1.0,
+        mrope_section=[6, 5, 5],
+    )
+    model = qwen4_exp.TextModel(args)
+    params = [
+        (k, v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
+        for k, v in tree_flatten(model.parameters())
+    ]
+    model.update(tree_unflatten(params))
+    for layer in model.model.layers:
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            gdn.A_log = gdn.A_log.astype(mx.float32)
+            projs = [gdn.in_proj_qkv, gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a]
+            q_parts = [mx.quantize(p.weight, group_size=64, bits=4, mode="affine") for p in projs]
+            rows = [int(w.shape[0]) for w, _, _ in q_parts]
+            splits = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]]
+            f_w = mx.concatenate([w for w, _, _ in q_parts], axis=0)
+            f_s = mx.concatenate([s for _, s, _ in q_parts], axis=0)
+            f_b = mx.concatenate([b for _, _, b in q_parts], axis=0)
+            gdn.in_proj_fused = qwen4_exp._FusedGDNInProj(f_w, f_s, f_b, 64, 4, "affine", splits)
+            for sub in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+                gdn.pop(sub, None)
+    model.eval()
+    mx.eval(model.parameters())
+
+    rt = SimpleNamespace(
+        model=model,
+        tokenizer=None,
+        model_path=tmp_path,
+        make_cache=model.make_cache,
+    )
+    drafter = _make_drafter(
+        "pairwise",
+        seed=319,
+        dtype=mx.bfloat16,
+        hidden_size=128,
+        intermediate_size=256,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=32,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=8,
+        window=12,
+        is_causal=True,
+        candidates=4,
+    )
+    drafter_rt = FastBlockDrafterRuntime(drafter, TargetHead(rt.model))
+
+    prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+    max_tokens = 24  # wraps past window=12 with headroom=8 (ring_cap=20)
+    ar_text = _greedy_ar_reference(model, prompt, max_tokens)
+
+    res_text = generate_block_draft(
+        rt,
+        prompt,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=max_tokens,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+    )
+    assert res_text.tokens == ar_text
+    assert res_text.rounds > 0
+    assert res_text.extra["fused_round_rounds"] == res_text.rounds
+    assert res_text.extra["fused_round_native_rounds"] > 0
+
+    round_sites = getattr(rt, _ROUND_SITE_ATTR, {})
+    site = round_sites[id(drafter_rt)]
+    rep = site.report()
+    assert rep["programs_live"] >= 1
+    assert rep["programs_refused"] == {}
+    assert rep["command_buffers_per_run"] == 1.0
+    assert rep["checks_in_place"] >= 1
+    assert rep.get("relocated_bank_checks", 0) == 0
+
+    # Vision request with mrope_delta != 0 must hit the EXACT same sealed live program
+    # (zero compiled rounds) and still match eager AR vision bit-for-bit!
+    pad_id = 101
+    vis_prompt = [5, pad_id, pad_id, pad_id, pad_id, 12, 19, 25, 33, 41]
+    mx.random.seed(323)
+    vis_emb = (mx.random.normal((4, 128)) * 0.2).astype(mx.bfloat16)
+    mx.eval(vis_emb)
+    mrope_table = mx.array(
+        [
+            [0, 1, 1, 1, 1, 2, 3, 4, 5, 6],
+            [0, 1, 1, 2, 2, 2, 3, 4, 5, 6],
+            [0, 1, 2, 1, 2, 2, 3, 4, 5, 6],
+        ],
+        dtype=mx.int32,
+    )
+    splice = VisionSplice(
+        image_pad_token_id=pad_id,
+        embeddings=vis_emb,
+        mrope_table=mrope_table,
+        mrope_delta=-3,
+    )
+    ar_vis = _greedy_ar_reference(model, vis_prompt, 12, vision_splice=splice)
+    res_vis = generate_block_draft(
+        rt,
+        vis_prompt,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=12,
+        seed=0,
+        stop_token_ids=frozenset(),
+        vision_splice=splice,
+        verify_quiet=False,
+    )
+    assert res_vis.tokens == ar_vis
+    assert res_vis.vision_active is True
+    assert res_vis.rope_delta == -3
+    assert res_vis.compiled_verify_rounds == 0
+    assert res_vis.extra["fused_round_native_rounds"] == res_vis.rounds > 0
+
+
+def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
+    """4-bit >=65536-row frspec draft head auto-enables with zero extra RAM and honors opt-out."""
+
+    monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", raising=False)
+    rt = _build_dense_runtime(tmp_path, seed=141)
+    drafter_dir = tmp_path / "auto_compact_drafter"
+    drafter = _make_drafter(
+        "pairwise",
+        seed=143,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=4,
+        window=12,
+        is_causal=False,
+        candidates=4,
+    )
+    save_block_drafter(drafter, drafter_dir)
+
+    class _Fake4BitHead:
+        def __init__(self, n_rows: int):
+            self.bits = 4
+            self.group_size = 64
+            self.mode = "affine"
+            self.weight = mx.zeros((n_rows, 8), dtype=mx.uint32)
+            self.scales = mx.ones((n_rows, 1), dtype=mx.bfloat16)
+            self.biases = mx.zeros((n_rows, 1), dtype=mx.bfloat16)
+
+    class _Wrapper:
+        def __init__(self, inner):
+            self.head = inner
+
+    fake_inner = _Fake4BitHead(65536)
+    fake_ids = mx.arange(65536, dtype=mx.int32)
+    mx.eval(fake_inner.weight, fake_inner.scales, fake_inner.biases, fake_ids)
+    rt.model._mtplx_frspec_draft_head = _Wrapper(fake_inner)
+    rt.model._mtplx_frspec_ids = fake_ids
+
+    loaded_auto = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
+    assert loaded_auto._compact_head is fake_inner
+    assert loaded_auto._compact_ids is fake_ids
+
+    loaded_off = load_or_cached_block_drafter(
+        rt, drafter_dir, quant_bits=4, use_compact_head=False
+    )
+    assert loaded_off._compact_head is None
+    assert loaded_off._compact_ids is None
+
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", "0")
+    loaded_env_off = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
+    assert loaded_env_off._compact_head is None
+    assert loaded_env_off._compact_ids is None

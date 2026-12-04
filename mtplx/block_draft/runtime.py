@@ -151,12 +151,18 @@ class StaticContextRing:
         capacity: int,
         bounded: bool,
         dtype: mx.Dtype,
+        window: int | None = None,
     ) -> None:
         self.num_layers = int(num_layers)
         self.num_kv_heads = int(num_kv_heads)
         self.head_dim = int(head_dim)
         self.capacity = max(1, int(capacity))
         self.bounded = bool(bounded)
+        self.window: int | None = (
+            max(1, int(window))
+            if window is not None
+            else (self.capacity if self.bounded else None)
+        )
         self.dtype = dtype
         self.start = 0
         self.end = 0
@@ -370,6 +376,12 @@ class FastBlockDrafterRuntime:
         _engine_sites.SITES.add(site)
         return site
 
+    def pinned_arrays(self) -> list[mx.array]:
+        return self._all_pins()
+
+    def live_pinned_arrays(self) -> list[mx.array]:
+        return self._live_pins()
+
     @property
     def site(self) -> ReplaySite | None:
         return self._site
@@ -413,14 +425,17 @@ class FastBlockDrafterRuntime:
         *,
         initial_capacity: int | None = None,
         dtype: mx.Dtype | None = None,
+        headroom: int = 0,
     ) -> StaticContextRing:
         """Allocate a fixed-capacity ``StaticContextRing`` for one conversation."""
 
         window = self.spec.context_window
         bounded = window is not None
         if bounded:
-            cap = int(window)
+            win = int(window)
+            cap = win + max(0, int(headroom))
         else:
+            win = None
             req = int(initial_capacity or _DEFAULT_UNBOUNDED_MIN_CAP)
             cap = _next_pow2(max(req, _DEFAULT_UNBOUNDED_MIN_CAP))
         ring_dtype = self._default_ring_dtype() if dtype is None else dtype
@@ -431,6 +446,7 @@ class FastBlockDrafterRuntime:
             capacity=cap,
             bounded=bounded,
             dtype=ring_dtype,
+            window=win,
         )
 
     def _infer_kv_dtype(self, taps_dtype: mx.Dtype) -> mx.Dtype:
@@ -526,11 +542,12 @@ class FastBlockDrafterRuntime:
             raise ValueError(
                 f"context ring holds positions up to {ring.end}, got rows at {pos}"
             )
-        if ring.bounded and n_rows > ring.capacity:
-            drop = n_rows - ring.capacity
+        limit = ring.window if (ring.bounded and ring.window is not None) else ring.capacity
+        if ring.bounded and n_rows > limit:
+            drop = n_rows - limit
             taps_3d = taps_3d[:, drop:, :]
             pos += drop
-            n_rows = ring.capacity
+            n_rows = limit
         if not ring.bounded:
             start_pos = ring.start if ring.initialized else pos
             needed = (pos + n_rows) - start_pos
@@ -588,8 +605,8 @@ class FastBlockDrafterRuntime:
             ring.start = pos
             ring.initialized = True
         ring.end = pos + n_rows
-        if ring.bounded and (ring.end - ring.start) > ring.capacity:
-            ring.start = ring.end - ring.capacity
+        if ring.bounded and (ring.end - ring.start) > limit:
+            ring.start = ring.end - limit
         self.observe_ms_total += 1000.0 * (time.perf_counter() - started)
 
     def observe_path(
@@ -917,7 +934,7 @@ class FastBlockDrafterRuntime:
                 return ids, vals
 
             if compact_head is not None and compact_ids is not None:
-                logits = compact_head(rows)
+                logits = _call_draft_proj(compact_head, rows)
                 if int(logits.shape[-1]) != int(compact_ids.shape[0]):
                     raise ValueError(
                         f"compact_head output width {int(logits.shape[-1])} does not match "
@@ -956,6 +973,101 @@ class FastBlockDrafterRuntime:
             return candidate_ids.astype(mx.int32), table.astype(mx.float32)
 
         return propose_step
+
+    def build_fused_observe_propose_greedy_callable(
+        self,
+        *,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+    ):
+        """Pure-MLX fused ``observe(block_size rows) + propose + greedy chain walk``.
+
+        Designed to be composed with target verify inside one single-CB
+        ``ReplaySite("block_draft.round")`` program. Requires
+        ``ring_cap >= window + block_size`` so writing all ``block_size`` rows
+        at ``prev_pos .. prev_pos + block_size - 1`` never collides with the
+        valid committed range ``[ring_start, ring_end)``.
+        """
+
+        spec = self.spec
+        drafter = self.drafter
+        n_layers = int(spec.num_layers)
+        block_size = int(spec.block_size)
+        drafts_per_block = int(spec.drafts_per_block)
+
+        row_offsets = mx.arange(block_size, dtype=mx.int32)
+        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
+        zero_i32 = mx.array(0, dtype=mx.int32)
+        self._register_pins([row_offsets, cap_arr, zero_i32])
+
+        propose_step = self._build_propose_callable(ring_cap, width, ring_dtype)
+
+        def observe_propose_greedy(
+            prev_taps_3d: mx.array,
+            prev_pos_arr: mx.array,
+            anchor_id_arr: mx.array,
+            pos_arr: mx.array,
+            ring_start_arr: mx.array,
+            ring_end_arr: mx.array,
+            *flat_ring_kv: mx.array,
+        ) -> tuple[mx.array, ...]:
+            fc_mod = drafter.fc
+            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
+                fc_out = mx.quantized_matmul(
+                    prev_taps_3d,
+                    fc_mod.weight,
+                    fc_mod.scales,
+                    getattr(fc_mod, "biases", None),
+                    transpose=True,
+                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
+                    bits=int(getattr(fc_mod, "bits", 4) or 4),
+                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
+                )
+            else:
+                fc_out = fc_mod(prev_taps_3d)
+            context = drafter.hidden_norm(fc_out)
+            slots = mx.remainder(prev_pos_arr + row_offsets, cap_arr)
+            updated_kv: list[mx.array] = []
+            for idx in range(n_layers):
+                k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
+                k_buf = flat_ring_kv[2 * idx]
+                v_buf = flat_ring_kv[2 * idx + 1]
+                if k_new.dtype != ring_dtype:
+                    k_new = k_new.astype(ring_dtype)
+                if v_new.dtype != ring_dtype:
+                    v_new = v_new.astype(ring_dtype)
+                k_buf[:, :, slots, :] = k_new
+                v_buf[:, :, slots, :] = v_new
+                updated_kv.append(k_buf)
+                updated_kv.append(v_buf)
+
+            candidate_ids, table = propose_step(
+                anchor_id_arr,
+                pos_arr,
+                ring_start_arr,
+                ring_end_arr,
+                *updated_kv,
+            )
+
+            if spec.head is ProposalHead.INDEPENDENT:
+                picks = mx.argmax(table[:, 0, :], axis=-1).astype(mx.int32)
+                drafts = mx.take_along_axis(candidate_ids, picks[:, None], axis=-1)[:, 0]
+            else:
+                draft_toks: list[mx.array] = []
+                sender = zero_i32
+                for row in range(drafts_per_block):
+                    table_row = table[row]
+                    cand_row = candidate_ids[row]
+                    row_logits = table_row[0] if row == 0 else table_row[sender]
+                    pick = mx.argmax(row_logits, axis=-1).astype(mx.int32)
+                    draft_toks.append(cand_row[pick])
+                    sender = pick
+                drafts = mx.stack(draft_toks, axis=0)
+            block_ids = mx.concatenate([anchor_id_arr, drafts[None, :]], axis=1)
+            return (block_ids.astype(mx.int32), *updated_kv)
+
+        return observe_propose_greedy
 
     def _get_propose_fn(
         self,
