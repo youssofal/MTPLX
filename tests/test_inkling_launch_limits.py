@@ -229,6 +229,8 @@ def test_window_panels_in_row_groups_give_the_one_group_bits(history, rows, rot,
 
     if decline_reason(dtype, reduction_plan()) is not None:
         pytest.skip(f"the fused attention declines {dtype} on this Mac")
+    # Pin legacy attend partials kernel directly so TEST_LIMIT_ENV steps down mtplx_inkling_fast_attend_partials.
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_NAX", "0")
     args, parts = _panel(history, rows, rot, dtype, seed=history * 5 + rows)
     one_group = attend(*args, window=True, grouped=False)
     grouped = attend(*args, window=True, grouped=True)

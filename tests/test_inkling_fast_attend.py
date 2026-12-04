@@ -126,7 +126,9 @@ CASES = [
 
 
 @pytest.mark.parametrize("window,boundary,history,rows,rot", CASES)
-def test_bits_against_rc6_and_row_stability(window, boundary, history, rows, rot):
+def test_bits_against_rc6_and_row_stability(window, boundary, history, rows, rot, monkeypatch):
+    # Class-A bit-exactness tests pin the scalar/tile attend.py path (attend_nax is Class-C, tested below).
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_NAX", "0")
     k, v, inputs, weights = _setup(history + rows, rows, seed=history * 31 + rows)
     hg, partial, conv_rows = _fast(k, v, history, inputs, weights, window, boundary, rot)
     ref_hg, ref_partial, ref_rows = _rc6(k, v, history, inputs, weights, window, boundary)
@@ -268,6 +270,9 @@ def test_class_c_switch_takes_long_global_banks_only(monkeypatch):
     more takes attend_c; a shorter bank and every window visit keep the class A path; =0 rolls back."""
     from mtplx.models.inkling.fast import attend as fast_attend
 
+    # Disable NAX intercept (W=2..16) so the ATTEND_C switch is directly exercised.
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_NAX", "0")
+
     history, rows = 600, 4
     k, v, inputs, weights = _setup(history + rows, rows, seed=99)
     q, rel, sink, gate, x, tail = inputs
@@ -297,8 +302,9 @@ def test_class_c_switch_takes_long_global_banks_only(monkeypatch):
 
 
 @pytest.mark.parametrize("history,rows,rot", [(300, 1, 0), (1021, 3, 700), (1500, 8, 1023)])
-def test_one_launch_window_equals_the_default_path(history, rows, rot):
+def test_one_launch_window_equals_the_default_path(history, rows, rot, monkeypatch):
     """The one-launch window kernel (3 launches a visit) gives the default path's bits."""
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_NAX", "0")
     k, v, inputs, weights = _setup(history + rows, rows, seed=history + rows)
     q, rel, sink, gate, x, tail = inputs
     kc, vc, count, newest = _committed(k, v, history, True, rot)
@@ -335,10 +341,11 @@ def test_long_history_order_equals_mlx_order_and_rc6(history, rows, order):
 
 
 @pytest.mark.parametrize("history,rows", [(4142, 9), (2100, 16), (8190, 25), (4142, 32), (20000, 25), (300, 12)])
-def test_copy_panels_take_the_tile_order_in_row_groups(history, rows):
+def test_copy_panels_take_the_tile_order_in_row_groups(history, rows, monkeypatch):
     """Global visits of 9 to 32 rows (a copy round's verify) in row groups: the tile order, the
     per-key order in one threadgroup (the route they replace) and RC6's attention give the same
     bits, and every row equals its one-row call."""
+    monkeypatch.setenv("MTPLX_INKLING_ATTEND_NAX", "0")
     k, v, inputs, weights = _setup(history + rows, rows, seed=history * 7 + rows)
     q, rel, sink, gate, x, tail = inputs
     kc, vc, count, newest = _committed(k, v, history, False, 0)
@@ -358,3 +365,20 @@ def test_copy_panels_take_the_tile_order_in_row_groups(history, rows):
                     k[:, :, history + r:history + r + 1], v[:, :, history + r:history + r + 1],
                     kc1, vc1, c1, n1, history + r, weights[0], window=False)
         assert _same(h1, grouped[:, r:r + 1]), f"row {r} of {rows} differs from its one-row call"
+
+
+@pytest.mark.parametrize("history,rows", [(0, 9), (0, 12), (0, 15), (0, 16), (300, 12), (1021, 16)])
+@pytest.mark.parametrize("window", [True, False])
+def test_attend_nax_gated_dynamic_widths_match_rc6(history, rows, window, monkeypatch):
+    """Regression guard for attend_nax direct epilogue (NSPLITS=1, W in 9..15, bfloat16, HAS_GATE=True):
+    verifies both direct (history<=256) and split-K (history>256) paths match RC6 tightly."""
+    from mtplx.models.inkling.fast import attend_nax
+
+    monkeypatch.delenv("MTPLX_INKLING_ATTEND_NAX", raising=False)
+    if not attend_nax.available():
+        pytest.skip("attend_nax requires Metal 4.0 NAX GPU")
+    k, v, inputs, weights = _setup(history + rows, rows, seed=history * 13 + rows + int(window))
+    hg, _, _ = _fast(k, v, history, inputs, weights, window, False, 0)
+    ref_hg, _, _ = _rc6(k, v, history, inputs, weights, window, False)
+    diff = mx.abs(hg.astype(mx.float32) - ref_hg.astype(mx.float32))
+    assert float(mx.max(diff).item()) <= 0.03 and float(mx.mean(diff).item()) <= 1e-3

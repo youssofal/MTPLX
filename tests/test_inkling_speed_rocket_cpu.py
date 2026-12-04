@@ -148,7 +148,8 @@ def test_controller_and_prefill_kernel_source_contracts():
     from mtplx.models.inkling.fast import commit_launches, prompt_flash, prompt_gemm, prompt_glue, prompt_loop, read
 
     assert "const device WT* mat" in read._MIX
-    assert "static_cast<float>(mat[" in read._MIX
+    assert "const device vec<WT, 4>*>(" in read._MIX
+    assert "static_cast<float>(wv[0])" in read._MIX
     assert "simdgroup_float8x8" in prompt_loop.CONTROLLER_FG_MIX
     assert "metal::precise::tanh" in prompt_loop.CONTROLLER_FG_MIX
     assert "metal::precise::exp" in prompt_flash._RESULT_GATED
@@ -459,13 +460,21 @@ def test_q8_drafter_and_slc_markov_fold_save_ram_preserve_accuracy_and_pin_weigh
     assert cos_sim > 0.999
     assert float(np.mean(np.abs(g_np - w_np))) < 0.02
 
-    # End-to-end CPU propose on both Drafter.propose and fast_draft.propose
+    # End-to-end CPU propose on both Drafter.propose and fast_draft.propose (zero Metal launches on mx.cpu!)
+    from mtplx.models.inkling.fast import round as fast_round
+
+    monkeypatch.setattr(
+        fast_round,
+        "_kernel",
+        lambda name: (_ for _ in ()).throw(AssertionError(f"unexpected Metal kernel on CPU: {name}")),
+    )
     cache = q8_drafter.make_cache()
     q8_drafter.observe(captures, cache)
     p1 = q8_drafter.propose(target, anchor=3, cache=cache, count=3)
     ids, law = fast_draft.propose(q8_drafter, target, anchor=3, cache=cache, count=3, position=4, seed=9, temperature=0.0)
     mx.eval(p1, ids, law.rows)
     assert p1.shape == (3,) and ids.shape == (3,)
+    assert p1.tolist() == ids.tolist()
     # Target weights 100% untouched!
     assert np.array_equal(np.asarray(target.unembed.view(mx.uint16)), unembed_before)
 

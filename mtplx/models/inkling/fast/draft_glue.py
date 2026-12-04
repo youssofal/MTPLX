@@ -254,7 +254,8 @@ def gate_act(gate, up):
     def stock():
         return (nn.silu(gate.astype(mx.float32)) * up.astype(mx.float32)).astype(gate.dtype)
 
-    if gate.dtype not in _TYPES or up.dtype != gate.dtype or up.shape != gate.shape or _library()[0] is None:
+    if (gate.dtype not in _TYPES or up.dtype != gate.dtype or up.shape != gate.shape or _library()[0] is None
+            or not mx.metal.is_available() or mx.default_device() != mx.gpu):
         count("fallback.draft_glue.gate_shape")
         return stock()
     n = gate.size
@@ -315,7 +316,8 @@ def markov_input(state, table, prev):
         return mx.concatenate([state, table[prev]], axis=-1).astype(mx.float32)
 
     if (state.dtype not in _TYPES or table.dtype != state.dtype or state.shape != (1, rank) or table.ndim != 2
-            or table.shape[1] != rank or prev.dtype != mx.int32 or prev.size != 1 or _library()[0] is None):
+            or table.shape[1] != rank or prev.dtype != mx.int32 or prev.size != 1 or _library()[0] is None
+            or not mx.metal.is_available() or mx.default_device() != mx.gpu):
         count("fallback.draft_glue.markov_input_shape")
         return stock()
 
@@ -352,7 +354,7 @@ def markov_update(mv, cond, state, one):
 
     if (state.dtype not in _TYPES or state.shape != (1, rank) or mv.dtype != mx.float32 or cond.dtype != mx.float32
             or mv.size != 3 * rank or cond.size != 3 * rank or one is not fast_round._const(1.0, state.dtype)
-            or _library()[0] is None):
+            or _library()[0] is None or not mx.metal.is_available() or mx.default_device() != mx.gpu):
         count("fallback.draft_glue.markov_update_shape")
         return stock()
 
@@ -744,7 +746,8 @@ def attention(q, keys, values, own_k, own_v_rows, count_rows, newest, *, ring: b
     if (kernels is None or count_rows.dtype != mx.uint32 or newest.dtype != mx.uint32 or count_rows.size != 1
             or newest.size != 1 or own_v_rows.shape != (1, rows, hk, dim) or own_k.shape != (1, hk, rows, dim)
             or group * rows % 8 or dim % 32 or q.dtype not in _TYPES or keys.dtype != q.dtype
-            or values.dtype != q.dtype or own_k.dtype != q.dtype or own_v_rows.dtype != q.dtype):
+            or values.dtype != q.dtype or own_k.dtype != q.dtype or own_v_rows.dtype != q.dtype
+            or not mx.metal.is_available() or mx.default_device() != mx.gpu):
         count("fallback.draft_glue.attention_shape")
         return stock()
     chunk = rp._chunk(slots, ring)
