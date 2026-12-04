@@ -42,6 +42,51 @@ from mtplx.smode.profile import (
 QSA_ROT8_GROUP_SIZE: int = 32
 QSA_ROT8_KEYS_PER_SG: int = 32
 QSA_ROT8_KEYS_PER_TG: int = 128  # 4 simdgroups x 32 keys/sg
+QSA_ROT8_MAX_GRID_TGS: int = 65535  # Apple Silicon per-axis threadgroup grid bound
+QSA_ROT8_MIRROR_GRID_X_CAP: int = 32768  # <= 65535; tiles 262K-1M+ pooled blocks in 2D
+
+
+def qsa_rot8_mirror_grid(
+    num_blocks: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int], int]:
+    """Return ``(grid, threadgroup, grid_stride_x)`` for mirror quantization.
+
+    Tiles large pooled-key counts (e.g. ``262_144`` blocks at 1M context with
+    ``compress_ratio=4``, or ``1_048_576`` at ``ratio=1``) across a 2D Metal
+    threadgroup grid so EVERY threadgroup dimension stays ``<= 65535``.
+    """
+    n = int(num_blocks)
+    if n <= 0:
+        raise ValueError(f"num_blocks must be positive, got {n}")
+    tgs_x = min(n, QSA_ROT8_MIRROR_GRID_X_CAP)
+    tgs_y = (n + tgs_x - 1) // tgs_x
+    if tgs_y > QSA_ROT8_MAX_GRID_TGS:
+        raise ValueError(
+            f"num_blocks={n} exceeds 2D Metal grid capacity "
+            f"({QSA_ROT8_MIRROR_GRID_X_CAP * QSA_ROT8_MAX_GRID_TGS})"
+        )
+    return (tgs_x * 32, tgs_y, 1), (32, 1, 1), tgs_x
+
+
+def qsa_rot8_score_grid(
+    num_blocks: int,
+    num_queries: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return ``(grid, threadgroup)`` for rotated INT8 QSA scoring (every TG axis <= 65535)."""
+    n = int(num_blocks)
+    s = int(num_queries)
+    if n <= 0 or s <= 0:
+        raise ValueError(f"num_blocks ({n}) and num_queries ({s}) must be positive")
+    num_key_tiles = (n + QSA_ROT8_KEYS_PER_TG - 1) // QSA_ROT8_KEYS_PER_TG
+    if num_key_tiles > QSA_ROT8_MAX_GRID_TGS:
+        raise ValueError(
+            f"num_blocks={n} requires {num_key_tiles} key tiles (> {QSA_ROT8_MAX_GRID_TGS})"
+        )
+    if s > QSA_ROT8_MAX_GRID_TGS:
+        raise ValueError(
+            f"num_queries={s} exceeds Metal threadgroup grid Y limit ({QSA_ROT8_MAX_GRID_TGS})"
+        )
+    return (num_key_tiles * 128, s, 1), (128, 1, 1)
 
 
 # -------------------------------------------- Metal GPU Kernels (Clean-Room)
@@ -51,8 +96,10 @@ _QSA_MIRROR_QUANT_ROT8_SOURCE = r"""
   const uint32_t N = meta_u32[0];
   const uint32_t D = meta_u32[1];
   const uint32_t in_dtype = meta_u32[2];  // 0=f32, 1=bf16, 2=f16
+  const uint32_t grid_stride = (meta_u32[3] > 0u) ? meta_u32[3] : N;
 
-  const uint32_t key_idx = threadgroup_position_in_grid.x;
+  const uint32_t key_idx =
+      threadgroup_position_in_grid.y * grid_stride + threadgroup_position_in_grid.x;
   const ushort lane = ushort(thread_index_in_simdgroup);
   if (key_idx >= N || (D != 128u && D != 256u)) {
     return;
@@ -561,13 +608,14 @@ class QsaRot8Mirror:
         dummies = _dummy_buffers()
         p_f32 = keys_2d if dtype_c == 0 else dummies["f32"]
         p_u16 = keys_2d.view(mx.uint16) if dtype_c != 0 else dummies["u16"]
-        meta = _pack_u32_meta((n_new, d_dim, dtype_c))
+        grid, threadgroup, grid_stride = qsa_rot8_mirror_grid(n_new)
+        meta = _pack_u32_meta((n_new, d_dim, dtype_c, grid_stride))
 
         kernel = _qsa_mirror_quant_kernel()
         ki8, ksc = kernel(
             inputs=[p_f32, p_u16, meta],
-            grid=(n_new * 32, 1, 1),
-            threadgroup=(32, 1, 1),
+            grid=grid,
+            threadgroup=threadgroup,
             output_shapes=[(n_new, d_dim), (n_new, self.num_groups)],
             output_dtypes=[mx.int8, mx.float16],
         )
@@ -637,7 +685,7 @@ class QsaRot8Mirror:
                 1 if apply_tie_break else 0,
             )
         )
-        num_key_tiles = (n_blocks + QSA_ROT8_KEYS_PER_TG - 1) // QSA_ROT8_KEYS_PER_TG
+        grid, threadgroup = qsa_rot8_score_grid(n_blocks, s_len)
 
         max_h_chunk = 4 if h_idx <= 4 else 16
         kernel = _qsa_score_rot8_kernel(d_dim, max_h_chunk=max_h_chunk)
@@ -651,8 +699,8 @@ class QsaRot8Mirror:
                 score_meta,
             ],
             template=[("HEAD_DIM", d_dim), ("MAX_H_CHUNK", max_h_chunk)],
-            grid=(num_key_tiles * 128, s_len, 1),
-            threadgroup=(128, 1, 1),
+            grid=grid,
+            threadgroup=threadgroup,
             output_shapes=[(s_len, n_blocks)],
             output_dtypes=[mx.float32],
         )[0]
@@ -768,9 +816,13 @@ __all__ = [
     "QSA_ROT8_GROUP_SIZE",
     "QSA_ROT8_KEYS_PER_SG",
     "QSA_ROT8_KEYS_PER_TG",
+    "QSA_ROT8_MAX_GRID_TGS",
+    "QSA_ROT8_MIRROR_GRID_X_CAP",
     "QsaRot8Mirror",
     "QsaRot8QualityReceipt",
     "measure_qsa_rot8_quality",
     "qsa_fp32_reference_scores",
+    "qsa_rot8_mirror_grid",
+    "qsa_rot8_score_grid",
     "reset_qsa_rot8_caches",
 ]

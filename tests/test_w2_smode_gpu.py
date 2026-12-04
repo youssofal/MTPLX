@@ -250,21 +250,32 @@ def test_smode_profile_immutability_family_matrix_law1_and_t4_hook() -> None:
         with pytest.raises(FrozenInstanceError):
             p_std.compute_mode = ComputeMode.LOSSLESS  # type: ignore[misc]
 
-    # QSA family (Flash-Next, Qwen4 Dense & MoE)
+    # QSA family (Flash-Next, Qwen4 Dense & MoE): S-Mode enables BOTH INT8 rotated
+    # QSA index mirror AND compressed tiered rotated KV storage (Standard: rot_int8,
+    # Extreme: rot_k5v4) while LOSSLESS stays strictly untouched.
     for mt in ("qwen4_exp", "qwen4", "qwen4_moe"):
+        q_off = build_smode_profile(ComputeMode.LOSSLESS, model_type=mt)
         q_std = build_smode_profile(ComputeMode.SMODE_STANDARD, model_type=mt)
         q_ext = build_smode_profile(
             ComputeMode.SMODE_EXTREME, model_type=mt, vision_is_fp16_sibling=True
         )
+        assert q_off.model_family == MODEL_FAMILY_QSA_SPARSE
+        assert q_off.qsa_index_mode == QSA_INDEX_MODE_OFF
+        assert q_off.kv_mode == KV_MODE_LOSSLESS
+        assert q_off.kv_layout == KvLayout.TOKEN_MAJOR
+
         assert q_std.model_family == MODEL_FAMILY_QSA_SPARSE
         assert q_std.qsa_index_mode == QSA_INDEX_MODE_ROT_INT8
-        assert q_std.kv_mode == KV_MODE_LOSSLESS
+        assert q_std.kv_mode == KV_MODE_ROT_INT8
+        assert q_std.kv_layout == KvLayout.TIERED_ROT8
         assert q_std.prefill_w4a8_enabled
         assert q_std.gdn_state_bits == 8
         assert not q_std.relaxed_spec_accept_enabled
         assert q_std.vision_precision == VISION_PRECISION_BF16_UNTOUCHED
 
         assert q_ext.qsa_index_mode == QSA_INDEX_MODE_ROT_INT8
+        assert q_ext.kv_mode == KV_MODE_ROT_K5V4
+        assert q_ext.kv_layout == KvLayout.TIERED_ROT_K5V4
         assert q_ext.prefill_w4a8_enabled
         assert q_ext.gdn_state_bits == 4
         assert q_ext.relaxed_spec_accept_enabled
@@ -295,6 +306,8 @@ def test_smode_profile_immutability_family_matrix_law1_and_t4_hook() -> None:
     bridged = build_smode_profile_from_execution_profile(exec_qwen4)
     assert bridged.model_family == MODEL_FAMILY_QSA_SPARSE
     assert bridged.qsa_index_mode == QSA_INDEX_MODE_ROT_INT8
+    assert bridged.kv_mode == KV_MODE_ROT_K5V4
+    assert bridged.kv_layout == KvLayout.TIERED_ROT_K5V4
     assert bridged.gdn_state_bits == 4
     assert bridged.relaxed_spec_accept_enabled
 

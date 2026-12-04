@@ -122,13 +122,21 @@ KV_QUANT_BYTE_FACTOR = {"off": 1.0, "q8": 0.55, "q4": 0.30}
 
 # Immutable ComputeMode KV scaling factors (C1 / P1-15 / H7):
 # - lossless: full BF16/FP16 KV (1.0x)
-# - smode_std: tiered rotated INT8 KV + scale metadata + recent BF16 tail (0.55x)
-# - smode_extreme: tiered rotated sub-8-bit KV (312 B / 1024 B = 0.305x +
+# - smode_std / rot_int8: tiered rotated INT8 KV + scale metadata + recent BF16 tail (0.55x)
+# - smode_extreme / rot_k5v4: tiered rotated sub-8-bit KV (312 B / 1024 B = 0.305x +
 #   page/tail overhead -> 0.34x conservative)
 COMPUTE_MODE_KV_FACTOR: dict[str, float] = {
     "lossless": 1.0,
     "smode_std": 0.55,
     "smode_extreme": 0.34,
+}
+
+# Direct S-Mode KV storage mode byte factors (shared by Dense/Full-KV and QSA
+# sparse-attention families under S-Mode compressed KV storage).
+KV_MODE_BYTE_FACTOR: dict[str, float] = {
+    "lossless": 1.0,
+    "rot_int8": COMPUTE_MODE_KV_FACTOR["smode_std"],
+    "rot_k5v4": COMPUTE_MODE_KV_FACTOR["smode_extreme"],
 }
 
 # Safe OS/driver headroom floors for physical admission (Astra B6):
@@ -271,9 +279,12 @@ _QWEN4_FAMILY_DEFAULTS: dict[str, dict[str, Any]] = {
 
 
 def normalize_compute_mode(compute_mode: Any) -> str:
-    """Normalize a ComputeMode enum or wire string to lossless/smode_std/smode_extreme."""
+    """Normalize a ComputeMode enum, SModeProfile, or wire string to lossless/smode_std/smode_extreme."""
     if compute_mode is None:
         return "lossless"
+    nested = getattr(compute_mode, "compute_mode", None)
+    if nested is not None and nested is not compute_mode:
+        return normalize_compute_mode(nested)
     wire = getattr(compute_mode, "wire_name", None)
     if isinstance(wire, str) and wire in COMPUTE_MODE_KV_FACTOR:
         return wire
@@ -294,12 +305,68 @@ def normalize_compute_mode(compute_mode: Any) -> str:
     return "lossless"
 
 
-def kv_byte_factor_for_mode(
-    compute_mode: Any = "lossless", *, kv_quantization: str = "off"
-) -> float:
-    """Resolve effective KV byte factor for a ComputeMode and optional legacy kv_quantization."""
+def normalize_kv_mode(kv_mode: Any) -> str | None:
+    """Normalize an S-Mode kv_mode, KvLayout, or SModeProfile to lossless/rot_int8/rot_k5v4, or None."""
+    if kv_mode is None:
+        return None
+    nested = getattr(kv_mode, "kv_mode", None)
+    if nested is not None and nested is not kv_mode:
+        return normalize_kv_mode(nested)
+    wire = getattr(kv_mode, "wire_name", None)
+    raw = (
+        wire if isinstance(wire, str) else str(kv_mode)
+    ).strip().lower().replace("-", "_")
+    aliases = {
+        "lossless": "lossless",
+        "off": "lossless",
+        "token_major": "lossless",
+        "dim_major_v": "lossless",
+        "rot_int8": "rot_int8",
+        "tiered_rot8": "rot_int8",
+        "rot8": "rot_int8",
+        "rot_k5v4": "rot_k5v4",
+        "tiered_rot_k5v4": "rot_k5v4",
+        "k5v4": "rot_k5v4",
+    }
+    return aliases.get(raw)
+
+
+def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
+    """Resolve the effective KV storage mode from ``compute_mode`` and optional ``kv_mode``."""
+    explicit_kv = (
+        normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+        if kv_mode is None and hasattr(compute_mode, "kv_mode")
+        else normalize_kv_mode(kv_mode)
+    )
+    if explicit_kv is not None:
+        return explicit_kv
     mode = normalize_compute_mode(compute_mode)
-    if mode != "lossless":
+    if mode == "smode_std":
+        return "rot_int8"
+    if mode == "smode_extreme":
+        return "rot_k5v4"
+    return "lossless"
+
+
+def kv_byte_factor_for_mode(
+    compute_mode: Any = "lossless",
+    *,
+    kv_quantization: str = "off",
+    kv_mode: Any = None,
+) -> float:
+    """Resolve effective KV byte factor for a ComputeMode, S-Mode kv_mode, and legacy kv_quantization."""
+    explicit_kv = (
+        normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+        if kv_mode is None and hasattr(compute_mode, "kv_mode")
+        else normalize_kv_mode(kv_mode)
+    )
+    mode = normalize_compute_mode(compute_mode)
+    if explicit_kv is not None:
+        if explicit_kv != "lossless":
+            return KV_MODE_BYTE_FACTOR[explicit_kv]
+        if mode != "lossless":
+            return 1.0
+    elif mode != "lossless":
         return COMPUTE_MODE_KV_FACTOR[mode]
     quant = str(kv_quantization or "off").strip().lower() or "off"
     return KV_QUANT_BYTE_FACTOR.get(quant, 1.0)
@@ -473,13 +540,15 @@ def qsa_aux_bytes_per_token_from_config(
     *,
     has_mtp: bool | None = None,
     compute_mode: Any = "lossless",
+    kv_mode: Any = None,
 ) -> int:
     """Per-token QSA bookkeeping the KV term does not cover (issue #393).
 
     Per QSA layer in Lossless: raw indexer keys (idx_dim x bf16) + pooled block
     keys (idx_dim x bf16 / ratio) + the fp32-transposed pooled mirror
     (idx_dim x fp32 / ratio). In S-Mode (``smode_std`` / ``smode_extreme``),
-    the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale.
+    the pooled-key mirror compresses to rotated INT8 + per-32 FP16 scale and
+    MTP-head KV scales with the S-Mode KV mode (``rot_int8`` / ``rot_k5v4``).
     Charges MTP-head QSA/KV ONLY when an MTP head is active (Astra B6).
     Zero for non-QSA families.
     """
@@ -488,14 +557,15 @@ def qsa_aux_bytes_per_token_from_config(
         return 0
     n_qsa, idx_dim, ratio, kv_heads, head_dim = geo
     mode = normalize_compute_mode(compute_mode)
-    if mode == "lossless":
+    resolved_kv = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
+    if mode == "lossless" and resolved_kv == "lossless":
         per_layer = idx_dim * 2 + (idx_dim * 2) // ratio + (idx_dim * 4) // ratio
         kv_factor = 1.0
     else:
         # Raw tail stays BF16; pooled-key mirror uses INT8 + block-32 FP16 scales.
         scale_bytes = max(2, (idx_dim // 32) * 2)
         per_layer = idx_dim * 2 + (idx_dim + scale_bytes) // ratio
-        kv_factor = COMPUTE_MODE_KV_FACTOR[mode]
+        kv_factor = kv_byte_factor_for_mode(compute_mode, kv_mode=kv_mode)
     mtp_layers = _qsa_mtp_head_layers(config, has_mtp=has_mtp)
     mtp_head_kv = int(2 * kv_heads * head_dim * 2 * kv_factor) if mtp_layers > 0 else 0
     return (n_qsa + mtp_layers) * per_layer + mtp_layers * mtp_head_kv
@@ -513,7 +583,10 @@ def _draft_head_layers(config: dict) -> int:
 
 
 def mtp_history_bytes_per_token_from_config(
-    config: dict | None, *, compute_mode: Any = "lossless"
+    config: dict | None,
+    *,
+    compute_mode: Any = "lossless",
+    kv_mode: Any = None,
 ) -> int:
     """KV the MTP head keeps per committed token under the ``committed``
     MTP-history policy, for families whose aux term does not already count
@@ -534,7 +607,7 @@ def mtp_history_bytes_per_token_from_config(
         return 0
     if layers <= 0 or kv_heads <= 0 or head_dim <= 0:
         return 0
-    factor = kv_byte_factor_for_mode(compute_mode)
+    factor = kv_byte_factor_for_mode(compute_mode, kv_mode=kv_mode)
     return int(layers * 2 * kv_heads * head_dim * 2 * factor)
 
 
@@ -1080,9 +1153,11 @@ class MemoryPlan:
     # One active forward's temporary copy of historical K/V, independent
     # of query width. Decode's persistent KV and idle bank do not own it.
     attention_kv_copy_bytes_per_token: int = field(default=0, kw_only=True)
-    # V3 unified admission metadata (ComputeMode, concurrency lanes, shared
-    # coarse vocab table, per-slot pre-round GDN undo snapshot, OS headroom).
+    # V3 unified admission metadata (ComputeMode, KV storage mode, concurrency
+    # lanes, shared coarse vocab table, per-slot pre-round GDN undo snapshot,
+    # OS headroom).
     compute_mode: str = field(default="lossless", kw_only=True)
+    kv_mode: str = field(default="lossless", kw_only=True)
     lanes: int = field(default=1, kw_only=True)
     coarse_draft_vocab_bytes: int = field(default=0, kw_only=True)
     gdn_undo_snapshot_bytes: int = field(default=0, kw_only=True)
@@ -1105,6 +1180,7 @@ class MemoryPlan:
             "kv_bytes_per_token": int(self.kv_bytes_per_token),
             "kv_quantization": self.kv_quantization,
             "compute_mode": self.compute_mode,
+            "kv_mode": self.kv_mode,
             "lanes": int(self.lanes),
             "kv_bytes_per_token_effective": int(self.kv_bytes_per_token_effective),
             "aux_bytes_per_token": int(self.aux_bytes_per_token),
@@ -1148,6 +1224,7 @@ def plan_memory(
     kv_bytes_per_token: int = DEFAULT_DENSE_KV_BYTES_PER_TOKEN,
     kv_quantization: str = "off",
     compute_mode: Any = "lossless",
+    kv_mode: Any = None,
     model_max_context: int | None = None,
     requested_context: int | None = None,
     dense_decode_ceiling: int | None = None,
@@ -1230,7 +1307,8 @@ def plan_memory(
     kv_per_token = max(1, int(kv_bytes_per_token))
     quant = str(kv_quantization or "off").strip().lower() or "off"
     mode = normalize_compute_mode(compute_mode)
-    factor = kv_byte_factor_for_mode(mode, kv_quantization=quant)
+    resolved_kv_mode = _resolve_effective_kv_mode(compute_mode, kv_mode=kv_mode)
+    factor = kv_byte_factor_for_mode(compute_mode, kv_quantization=quant, kv_mode=kv_mode)
     kv_effective = max(1, int(kv_per_token * factor))
     n_lanes = max(1, int(lanes))
     coarse_vocab = max(0, int(coarse_draft_vocab_bytes))
@@ -1360,7 +1438,11 @@ def plan_memory(
         # In Lossless mode, legacy q8 paged KV did not lower tight-machine peak
         # below the paged ceiling, so keep dense kv_per_token; explicit S-Mode
         # tiered KV actively quantizes pages and retains kv_effective.
-        tight_kv_rate = kv_effective if mode != "lossless" else kv_per_token
+        tight_kv_rate = (
+            kv_effective
+            if (mode != "lossless" or resolved_kv_mode != "lossless")
+            else kv_per_token
+        )
         tight_per_token = tight_kv_rate + aux_pt + mtp_fit_pt + transient_pt + kv_copy_pt
         tight_budget = usable - shared_resident - per_slot_fixed_total - tight_transients
         tight_ceiling = _align_down(
@@ -1508,6 +1590,7 @@ def plan_memory(
         attention_kv_copy_bytes_per_token=kv_copy_pt,
         mtp_history_bytes_per_token=mtp_hist_pt,
         compute_mode=mode,
+        kv_mode=resolved_kv_mode,
         lanes=n_lanes,
         coarse_draft_vocab_bytes=coarse_vocab,
         gdn_undo_snapshot_bytes=gdn_undo,
@@ -1657,6 +1740,7 @@ class ModelMemoryProfile:
     model_weights_bytes: int
     config: dict[str, Any] = field(default_factory=dict)
     compute_mode: Any = "lossless"
+    kv_mode: Any = None
     kv_layout: str = "token_major"
     profile_digest: str = ""
     has_mtp: bool | None = None
@@ -1677,6 +1761,7 @@ def _profile_to_config_and_meta(
     *,
     model_weights_bytes: int | None = None,
     compute_mode: Any = None,
+    kv_mode: Any = None,
 ) -> tuple[dict[str, Any], int, dict[str, Any]]:
     """Normalize ``ExecutionProfile``, ``ModelMemoryProfile``, or HF config dict."""
     if isinstance(model_profile, ModelMemoryProfile):
@@ -1685,11 +1770,15 @@ def _profile_to_config_and_meta(
             if model_weights_bytes is not None
             else int(model_profile.model_weights_bytes)
         )
-        mode = normalize_compute_mode(
-            model_profile.compute_mode if compute_mode is None else compute_mode
+        raw_mode = model_profile.compute_mode if compute_mode is None else compute_mode
+        mode = normalize_compute_mode(raw_mode)
+        resolved_kv = _resolve_effective_kv_mode(
+            raw_mode,
+            kv_mode=model_profile.kv_mode if kv_mode is None else kv_mode,
         )
         meta = {
             "compute_mode": mode,
+            "kv_mode": resolved_kv,
             "kv_layout": model_profile.kv_layout,
             "profile_digest": model_profile.profile_digest,
             "has_mtp": model_profile.has_mtp,
@@ -1716,13 +1805,19 @@ def _profile_to_config_and_meta(
                 or 0
             )
         )
-        mode = normalize_compute_mode(
+        raw_mode = (
             model_profile.get("compute_mode", "lossless")
             if compute_mode is None
             else compute_mode
         )
+        mode = normalize_compute_mode(raw_mode)
+        resolved_kv = _resolve_effective_kv_mode(
+            raw_mode,
+            kv_mode=model_profile.get("kv_mode") if kv_mode is None else kv_mode,
+        )
         meta = {
             "compute_mode": mode,
+            "kv_mode": resolved_kv,
             "kv_layout": str(model_profile.get("kv_layout") or "token_major"),
             "profile_digest": str(model_profile.get("profile_digest") or ""),
             "has_mtp": model_profile.get("has_mtp"),
@@ -1774,19 +1869,25 @@ def _profile_to_config_and_meta(
             if model_weights_bytes is not None
             else getattr(model_profile, "model_weights_bytes", 0)
         )
-        mode = normalize_compute_mode(
+        raw_mode = (
             getattr(model_profile, "compute_mode", "lossless")
             if compute_mode is None
             else compute_mode
         )
+        mode = normalize_compute_mode(raw_mode)
         kv_layout_attr = getattr(model_profile, "kv_layout", "token_major")
         kv_layout_str = (
             kv_layout_attr.wire_name
             if hasattr(kv_layout_attr, "wire_name")
             else str(kv_layout_attr)
         )
+        resolved_kv = _resolve_effective_kv_mode(
+            raw_mode,
+            kv_mode=getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode,
+        )
         meta = {
             "compute_mode": mode,
+            "kv_mode": resolved_kv,
             "kv_layout": kv_layout_str,
             "profile_digest": str(getattr(model_profile, "profile_digest", "")),
             "has_mtp": int(getattr(model_profile, "mtp_layers", 0)) > 0,
@@ -1958,6 +2059,7 @@ def plan_unified_admission(
     lanes: int = 1,
     model_weights_bytes: int | None = None,
     compute_mode: Any = None,
+    kv_mode: Any = None,
     chunk_size: int = 2048,
     wired_limit_bytes: int | None = None,
     resident_floor_bytes: int | None = None,
@@ -1972,11 +2074,13 @@ def plan_unified_admission(
         model_profile,
         model_weights_bytes=model_weights_bytes,
         compute_mode=compute_mode,
+        kv_mode=kv_mode,
     )
     total_ram = max(0, int(total_ram_bytes))
     n_lanes = max(1, int(lanes))
     ctx = max(0, int(context_len))
     mode = meta["compute_mode"]
+    resolved_kv_mode = meta["kv_mode"]
 
     usable = admission_envelope_bytes(
         total_ram,
@@ -1991,14 +2095,22 @@ def plan_unified_admission(
         if meta["kv_bytes_per_token_override"] is not None
         else (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN)
     )
-    kv_effective = max(1, int(kv_raw * kv_byte_factor_for_mode(mode)))
+    kv_effective = max(
+        1,
+        int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=resolved_kv_mode)),
+    )
     is_qsa = _qsa_geometry(config) is not None
     qsa_aux_pt = qsa_aux_bytes_per_token_from_config(
         config,
         has_mtp=meta["has_mtp"],
         compute_mode=mode,
+        kv_mode=resolved_kv_mode,
     )
-    mtp_hist_pt = mtp_history_bytes_per_token_from_config(config, compute_mode=mode)
+    mtp_hist_pt = mtp_history_bytes_per_token_from_config(
+        config,
+        compute_mode=mode,
+        kv_mode=resolved_kv_mode,
+    )
 
     per_slot_gdn = (
         int(meta["fixed_cache_bytes_override"])
@@ -2132,6 +2244,7 @@ def recommended_max_lanes(
     *,
     model_weights_bytes: int | None = None,
     compute_mode: Any = None,
+    kv_mode: Any = None,
     max_lanes_cap: int = MAX_CONCURRENT_LANES,
     chunk_size: int = 2048,
     wired_limit_bytes: int | None = None,
@@ -2161,6 +2274,7 @@ def recommended_max_lanes(
             lanes=lanes,
             model_weights_bytes=model_weights_bytes,
             compute_mode=compute_mode,
+            kv_mode=kv_mode,
             chunk_size=chunk_size,
             wired_limit_bytes=wired_limit_bytes,
             resident_floor_bytes=resident_floor_bytes,

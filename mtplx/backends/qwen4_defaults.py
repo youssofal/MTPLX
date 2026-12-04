@@ -339,15 +339,55 @@ def text_defaults_for(
     return out
 
 
+def _derived_text_hidden_size(config: Mapping[str, Any]) -> int | None:
+    """Return positive text-trunk ``hidden_size`` from a Qwen4 config mapping, or None.
+
+    Checks ``text_config.hidden_size`` first, then top-level ``hidden_size``.
+    Standalone ``*_vision`` config dicts carry the ViT encoder width (e.g. 1152),
+    never the text trunk width, so their top-level ``hidden_size`` is skipped.
+    """
+
+    nested_text = config.get("text_config")
+    if isinstance(nested_text, Mapping):
+        raw = nested_text.get("hidden_size")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return int(raw)
+    if _lower_str(config.get("model_type")) in QWEN4_VISION_MODEL_TYPES:
+        return None
+    raw = config.get("hidden_size")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    return None
+
+
 def vision_defaults_for(
     config_or_model_type: Mapping[str, Any] | str | None,
 ) -> dict[str, Any]:
-    """Fresh copy of Qwen4 vision defaults (``out_hidden_size=2048`` etc.)."""
+    """Fresh copy of Qwen4 vision defaults with text-trunk ``out_hidden_size`` derivation.
+
+    When a mapping config carries ``text_config.hidden_size`` (or top-level
+    ``hidden_size`` on a non-vision config), ``out_hidden_size`` derives from
+    that text trunk width (e.g. ``5120`` on Qwen4-27B, ``2560`` on Qwen4-4B,
+    ``2048`` on Qwen4-35B-A3B). Falls back to ``2560`` for ``qwen4_exp`` and
+    ``2048`` for ``qwen4`` / ``qwen4_moe`` when only a string model_type or an
+    omitted-hidden-size config is passed.
+    """
 
     variant = qwen4_variant(config_or_model_type)
     defaults = dict(QWEN4_VISION_DEFAULTS)
-    if variant == QWEN4_EXP_VARIANT:
+    is_exp_vision = (
+        isinstance(config_or_model_type, str)
+        and _lower_str(config_or_model_type) == "qwen4_exp_vision"
+    ) or (
+        isinstance(config_or_model_type, Mapping)
+        and _lower_str(config_or_model_type.get("model_type")) == "qwen4_exp_vision"
+    )
+    if variant == QWEN4_EXP_VARIANT or is_exp_vision:
         defaults["out_hidden_size"] = 2560
+    if isinstance(config_or_model_type, Mapping):
+        derived_hidden = _derived_text_hidden_size(config_or_model_type)
+        if derived_hidden is not None:
+            defaults["out_hidden_size"] = derived_hidden
     return defaults
 
 
