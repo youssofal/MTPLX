@@ -78,7 +78,11 @@ def count_decline(fence: str, why: str) -> None:
 
 def _first_mismatch(built_for: Mapping[str, Any], sizes: Mapping[str, Any]) -> str:
     for name, wanted in built_for.items():
-        if sizes[name] != wanted:
+        if isinstance(wanted, tuple):
+            if sizes[name] not in wanted:
+                choices = " or ".join(_plain(item) for item in wanted)
+                return f"{name.replace('_', ' ')} is {_plain(sizes[name])}, built for {choices}"
+        elif sizes[name] != wanted:
             return f"{name.replace('_', ' ')} is {_plain(sizes[name])}, built for {_plain(wanted)}"
     return ""
 
@@ -121,18 +125,53 @@ FIXED_VERIFY = Fence(
     check=_fixed_verify_limits,
 )
 
+def _expert_lane_limits(geometry: Geometry) -> str:
+    """Routed-expert kernels of the four-row verify forward and the draft rows.
+
+    Admits Flash-Next (width=2560, experts=512, top_k=10, expert_width=640),
+    Qwen4-35B-A3B (width=2048, experts=256, top_k=8, expert_width=512), and any
+    other MoE geometry matching the route, routed-GLU, routed-down, and
+    shared-expert kernel alignment contracts.
+    """
+
+    experts = geometry.experts
+    if experts is None:
+        return "no routed experts"
+    if geometry.streams != 4:
+        return f"streams is {geometry.streams}, built for 4"
+    if geometry.width <= 0 or geometry.width % 512 != 0:
+        return f"width is {geometry.width}, built for a multiple of 512"
+    if experts.count <= 0 or experts.count % 128 != 0 or experts.count > 4096:
+        return f"experts is {experts.count}, built for a multiple of 128 (up to 4096)"
+    if not (1 <= experts.per_token <= experts.count):
+        return f"experts per token is {experts.per_token}, built for 1..{experts.count}"
+    if experts.width <= 0 or experts.width % 8 != 0 or experts.width % 64 != 0:
+        return f"expert width is {experts.width}, built for a multiple of 64"
+    if experts.shared_width != experts.width:
+        return (
+            f"shared expert width is {experts.shared_width}, "
+            f"built to match expert width {experts.width}"
+        )
+    tg_bytes = (
+        (32 + 32) * 4
+        + experts.count * 4
+        + experts.count * 2
+        + (experts.count // 128) * 4
+        + experts.per_token * 4
+    )
+    if tg_bytes > 32768:
+        return (
+            f"experts {experts.count} / top-{experts.per_token} route tail "
+            f"exceeds 32 KiB threadgroup memory ({tg_bytes} bytes)"
+        )
+    return ""
+
+
 #: Routed-expert kernels of the four-row verify forward and the draft rows.
 EXPERT_LANE = Fence(
     name="expert_lane",
     without="routed experts run MLX's gather products: more launches and bytes in every expert block",
-    built_for={
-        "width": 2560,
-        "streams": 4,
-        "experts": 512,
-        "experts_per_token": 10,
-        "expert_width": 640,
-        "shared_expert_width": 640,
-    },
+    check=_expert_lane_limits,
 )
 
 #: One-row and prefill reads of the hyper-connection streams.  The read at
@@ -143,7 +182,7 @@ STREAM_KERNELS = Fence(
     name="stream_kernels",
     without="the hyper-connection read runs its stock chain in prefill, and at one row "
     "wherever the verify-width read has not proved itself for one row on this pack",
-    built_for={"width": 2560, "streams": 4, "stream_rank": 320},
+    built_for={"width": (2048, 2560), "streams": 4, "stream_rank": (256, 320)},
 )
 
 #: Fused steps of a recurrent layer; they live in the layer's own head space
@@ -152,12 +191,12 @@ RECURRENT_KERNELS = Fence(
     name="recurrent_kernels",
     without="each recurrent layer runs its convolution, norm and state update as separate launches",
     built_for={
-        "conv_width": 10_240,
+        "conv_width": (8192, 10_240),
         "key_width": 2048,
         "conv_kernel": 4,
         "key_head_dim": 128,
         "key_heads": 16,
-        "value_heads": 48,
+        "value_heads": (32, 48),
         "value_head_dim": 128,
     },
 )
@@ -166,7 +205,7 @@ RECURRENT_KERNELS = Fence(
 RECURRENT_OUTPUT_KERNEL = Fence(
     name="recurrent_output_kernel",
     without="the recurrent layer's gated norm and output projection stay two launches",
-    built_for={"value_heads": 48, "value_head_dim": 128, "width": 2560},
+    built_for={"value_heads": (32, 48), "value_head_dim": 128, "width": (2048, 2560)},
 )
 
 def _selected_row_gather_limits(geometry: Geometry) -> str:
