@@ -575,10 +575,22 @@ def _install_draft_lm_head(rt: Any, *, bits: int, group_size: int, mode: str) ->
     if automatic or explicit:
         report = dict(report)
         proofs = getattr(rt, "kernel_proofs", None) if getattr(rt, "routed_moe_lane", False) else None
+        frspec_packing: tuple[int, int, str] | None = None
+        raw_pack_bits = os.environ.get("MTPLX_FRSPEC_PACK_BITS", "").strip()
+        raw_requant = os.environ.get("MTPLX_FRSPEC_REQUANT", "").strip().lower()
+        if raw_pack_bits in ("3", "4"):
+            frspec_packing = (int(raw_pack_bits), int(group_size), str(mode))
+        elif raw_requant in ("1", "true", "yes", "on") and int(bits) < 8:
+            frspec_packing = (int(bits), int(group_size), str(mode))
         try:
             report["frspec"] = install_frspec_draft_head(
                 text, default_vocab=vocabulary, proofs=proofs,
-                indexed=bool(getattr(rt, "dense_verify_default", False) and report.get("reused_existing_quantization")),
+                packing=frspec_packing,
+                indexed=bool(
+                    frspec_packing is None
+                    and getattr(rt, "dense_verify_default", False)
+                    and report.get("reused_existing_quantization")
+                ),
             )
         except (MemoryError, RuntimeError, TypeError, ValueError, OSError) as exc:
             if not automatic or proofs is None:

@@ -33,6 +33,7 @@ This module provides:
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 import threading
 from typing import Any
@@ -530,9 +531,30 @@ def row_stable_quantized_matmul(
         )
 
     x2 = x.reshape(rows, k)
-    out = _launch_row_stable_qmv(
-        x2, w, scales, biases, rows, n, k, eff_bits, eff_group, vpt
+    use_qproduct = (
+        os.environ.get("MTPLX_ROW_STABLE_QPRODUCT", "1").strip().lower() not in ("0", "false", "no", "off")
+        and 2 <= rows <= 16
+        and eff_bits in (4, 8)
+        and scales.dtype in (mx.bfloat16, mx.float16)
+        and x2.dtype in (scales.dtype, mx.float32)
     )
+    if use_qproduct:
+        from .kernels.qwen4_qproduct import qproduct_matmul
+
+        out = qproduct_matmul(
+            x2,
+            w,
+            scales,
+            biases,
+            bits=eff_bits,
+            group_size=eff_group,
+            mode="affine",
+            fenced=False,
+        )
+    else:
+        out = _launch_row_stable_qmv(
+            x2, w, scales, biases, rows, n, k, eff_bits, eff_group, vpt
+        )
 
     if verdict is None and not (in_compiled_step_body() or compile_trace_active()):
         picks = list(range(rows)) if rows <= 8 else sorted({0, rows // 2, rows - 1})

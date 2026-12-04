@@ -301,7 +301,7 @@ def install_frspec_draft_head(
     full_head = _full_vocab_head(pruned, ids_arr, vocab_rows)
     mx.eval(full_head.parameters())
 
-    if proofs is not None:
+    if proofs is not None and packing is None:
         from .kernels import launch_cuts
         from .kernels.first_use import Mismatch
 

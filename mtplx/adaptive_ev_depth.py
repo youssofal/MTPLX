@@ -927,6 +927,7 @@ class AdaptiveEVDepthController:
         sampler_kind: str = "greedy",
         seed_cache: ProcessEVSeedCache | None = None,
         lookup_gate: LookupEscalationGate | None = None,
+        is_moe: bool = False,
     ) -> None:
         if not 0.0 < float(beta) <= 1.0:
             raise ValueError("beta must be in (0, 1]")
@@ -960,7 +961,23 @@ class AdaptiveEVDepthController:
         self.cusum_up_threshold: float = float(cusum_up_threshold)
         self.min_rounds_to_commit: int = max(1, int(min_rounds_to_commit))
 
-        self.cost_prior: HardwareCostPrior = hardware_cost_prior(chip_generation)
+        base_prior = hardware_cost_prior(chip_generation)
+        self.is_moe: bool = bool(is_moe)
+        if self.is_moe:
+            # Routed MoE models activate ~7-8 additional unique experts per extra verify
+            # row plus an extra full MTP draft step (~2.5-4.5x steeper marginal width cost
+            # than dense models). Live measurements immediately replace this prior.
+            self.cost_prior = HardwareCostPrior(
+                generation=base_prior.generation,
+                verify_fixed_ms=base_prior.verify_fixed_ms,
+                verify_row_ms=base_prior.verify_row_ms * 4.5,
+                draft_step_ms=base_prior.draft_step_ms * 2.5,
+                verify_kv_per_1k_ms=base_prior.verify_kv_per_1k_ms,
+                verify_kv_row_per_1k_ms=base_prior.verify_kv_row_per_1k_ms,
+                draft_kv_per_1k_ms=base_prior.draft_kv_per_1k_ms,
+            )
+        else:
+            self.cost_prior = base_prior
         self.chip_generation: str = self.cost_prior.generation
         self.model_id: str | None = str(model_id) if model_id is not None else None
         self.sampler_kind: str = str(sampler_kind)
@@ -1207,6 +1224,21 @@ class AdaptiveEVDepthController:
                     key=lambda d: (abs(d - last_attempted), d),
                 )
                 reason = "hold_untested_after_reject"
+
+        # For MoE models, calibrate unmeasured narrower widths (d=1, d=2) early so
+        # the controller compares real measured T(1), T(2), T(3) instead of relying
+        # solely on analytical priors.
+        if (
+            self.is_moe
+            and allow_probe
+            and self._cycles_observed >= 2
+            and self._cycles_observed <= 12
+        ):
+            for narrow_d in (1, 2):
+                if narrow_d in self.candidate_depths:
+                    ent = self._costs.get((narrow_d, b))
+                    if ent is None or ent.samples < 2:
+                        return narrow_d, "moe_width_calibrate"
 
         # Periodic d_lo + 1 (next-wider candidate) probe when confidence is stale
         # so phase transitions (thinking -> code -> boilerplate) are caught promptly.

@@ -14543,6 +14543,7 @@ def generate_mtpk(
             ),
             candidate_depths=_ev_candidates,
             initial_kv_len=len(prompt_ids),
+            is_moe=bool(getattr(rt, "routed_moe_lane", False)),
         )
     if adaptive_policy is not None and getattr(adaptive_policy, "max_depth", 0) > speculative_depth:
         speculative_depth = int(adaptive_policy.max_depth)

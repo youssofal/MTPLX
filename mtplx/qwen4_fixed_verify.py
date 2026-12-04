@@ -511,9 +511,55 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # verify DRAM traffic in half while keeping BF16 weights untouched for
     # prefill). Pre-packs every eligible GatedResidual once at load time so
     # compiled and native replay graphs take static evaluated weight buffers.
+    # Optional 4-bit packed multi-row HC verify read (opt-in via
+    # MTPLX_QWEN4_HC_VERIFY_Q4=1; cuts 81x HC verify DRAM traffic 4x vs BF16,
+    # 2x vs Q8, while keeping BF16 weights untouched for prefill).
     from mtplx.runtime_options import env_bool as _hc_q8_env_bool
 
-    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False):
+    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False):
+        from mtplx.kernels.hc_verify_read_q4 import (
+            hc_verify_q4_group_size,
+            hc_verify_q4_supported,
+            prepare_q4_verify_pack,
+        )
+
+        q4_gs = hc_verify_q4_group_size()
+        q4_packed = 0
+        q4_eval_arrays = []
+        hc_modules = []
+        for layer in layers:
+            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+                mod = getattr(layer, attr, None)
+                if mod is not None:
+                    hc_modules.append(mod)
+        final_mixer = getattr(inner, "hyper_connection_mixer", None)
+        if final_mixer is not None:
+            hc_modules.append(final_mixer)
+        for mod in hc_modules:
+            down = getattr(mod, "input_mix_weight_down", None)
+            if down is None or hasattr(down, "scales"):
+                continue
+            lowrank = int(down.weight.shape[0])
+            if not hc_verify_q4_supported(
+                int(mod.hc_count), int(mod.hidden_size), lowrank, 4, down.weight.dtype, group_size=q4_gs
+            ):
+                continue
+            pack = prepare_q4_verify_pack(mod, group_size=q4_gs)
+            mod._q4_verify_pack = pack
+            mod._q4_verify_group_size = q4_gs
+            q4_eval_arrays.extend(pack)
+            q4_packed += 1
+        if q4_eval_arrays:
+            mx.eval(*q4_eval_arrays)
+        runtime._mtplx_hc_verify_read_q4 = {"installed": q4_packed > 0, "modules": q4_packed, "group_size": q4_gs}
+        if q4_packed > 0:
+            print(
+                f"[mtplx] hyper-connection verify read Q4 (g={q4_gs}) enabled on {q4_packed} module(s) "
+                "(MTPLX_QWEN4_HC_VERIFY_Q4=1)",
+                flush=True,
+            )
+
+    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False) and not _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False):
         from mtplx.kernels.hc_verify_read_q8 import (
             hc_verify_q8_supported,
             prepare_q8_verify_pack,
