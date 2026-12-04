@@ -1379,7 +1379,7 @@ def load(
                 )
                 coalesced_report = moe_grouped_verify.install(
                     layers_m,
-                    rows=(2, 3, 4, 5, 6, 7, 8, 9, 13, 16),
+                    rows=(2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 16),
                     down_mode=down_mode,
                 )
                 runtime.qwen4_moe_coalesced_report = coalesced_report

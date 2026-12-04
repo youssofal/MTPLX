@@ -92,6 +92,8 @@ from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
+from . import qwen4_mtp_advance as _qwen4_mtp_advance
+from . import adaptive_ev_depth as _adaptive_ev_depth
 from .qwen4_block_verify import (
     build_verifier as _qwen4_build_block_verifier,
     is_enabled as _qwen4_block_verify_enabled,
@@ -14289,6 +14291,24 @@ def generate_mtpk(
     accepted = rejected = drafted = 0
     bonus_tokens = correction_tokens = verify_calls = 0
     stop_origin: str | None = None
+    if adaptive_policy is None and _adaptive_ev_depth.adaptive_ev_depth_enabled():
+        _ev_candidates = _adaptive_ev_depth.parse_candidate_depths(
+            os.environ.get("MTPLX_ADAPTIVE_EV_CANDIDATES"),
+            max_verify_rows=15 if not (sampler.temperature <= 0 and row_stable_verify_enabled()) else 8,
+        )
+        adaptive_policy = _adaptive_ev_depth.AdaptiveEVDepthController.from_seed_cache(
+            model_id=str(
+                getattr(rt, "model_id", "")
+                or getattr(getattr(rt, "model", None), "model_type", "unknown")
+            ),
+            sampler_kind=_adaptive_ev_depth.sampler_kind_key(
+                sampler.temperature, top_p=sampler.top_p, top_k=sampler.top_k
+            ),
+            candidate_depths=_ev_candidates,
+            initial_kv_len=len(prompt_ids),
+        )
+    if adaptive_policy is not None and getattr(adaptive_policy, "max_depth", 0) > speculative_depth:
+        speculative_depth = int(adaptive_policy.max_depth)
     accepted_by_depth = [0 for _ in range(speculative_depth)]
     drafted_by_depth = [0 for _ in range(speculative_depth)]
     accept_probability_sum_by_depth = [0.0 for _ in range(speculative_depth)]
@@ -14921,6 +14941,32 @@ def generate_mtpk(
             mtp_history_append_settle_time_s += settled
         return settled
 
+    def flush_pending_mtp_advance(target_cache, *, after_decode: bool = False) -> float:
+        nonlocal _pending_mtp_advance, mtp_history_live_appended
+        pending = _pending_mtp_advance
+        if pending is None or target_cache is None:
+            return 0.0
+        _pending_mtp_advance = None
+        if (
+            _qwen4_mtp_adv_prog is not None
+            and mtp_position_offset_for_cache(target_cache) is None
+        ):
+            t0 = time.perf_counter()
+            res = _qwen4_mtp_adv_prog.advance(
+                pending.hidden,
+                pending.tokens,
+                target_cache,
+                committed=len(tokens),
+                rope_delta=fixed_m4_rope_delta,
+            )
+            if res is not None:
+                if target_cache is mtp_history_cache:
+                    mtp_history_live_appended += res.rows
+                return time.perf_counter() - t0
+        return append_mtp_history(
+            target_cache, pending.hidden, list(pending.tokens), after_decode=after_decode
+        )
+
     def append_mtp_history(
         mtp_cache,
         hidden_states: mx.array,
@@ -14939,9 +14985,32 @@ def generate_mtpk(
         nonlocal mtp_history_tokens_since_materialize, mtp_history_materialize_events
         nonlocal trace_mtp_history_append_nbytes, trace_accounting_time_s
         nonlocal mtp_history_live_appended
-        settled = settle_before_history_commit(mtp_cache, after_decode=after_decode)
+        flushed = (
+            flush_pending_mtp_advance(mtp_cache, after_decode=after_decode)
+            if (mtp_cache is mtp_history_cache and _pending_mtp_advance is not None)
+            else 0.0
+        )
+        settled = flushed + settle_before_history_commit(mtp_cache, after_decode=after_decode)
         if not token_ids:
             return settled
+        if (
+            _qwen4_mtp_adv_prog is not None
+            and 1 <= len(token_ids) <= _qwen4_mtp_advance.MAX_WINDOW
+            and mtp_position_offset_for_cache(mtp_cache) is None
+            and not trace.enabled
+        ):
+            t0 = time.perf_counter()
+            adv_res = _qwen4_mtp_adv_prog.advance(
+                hidden_states,
+                token_ids,
+                mtp_cache,
+                committed=len(tokens),
+                rope_delta=fixed_m4_rope_delta,
+            )
+            if adv_res is not None:
+                if mtp_cache is mtp_history_cache:
+                    mtp_history_live_appended += adv_res.rows
+                return settled + (time.perf_counter() - t0)
         if mtp_cache is mtp_history_cache:
             mtp_history_live_appended += len(token_ids)
         if trace.enabled:
@@ -15065,7 +15134,7 @@ def generate_mtpk(
         nonlocal target_time, draft_time
         nonlocal state_rebase_tokens_since, state_rebase_observed_tokens
         nonlocal state_rebase_events, state_rebase_time_s
-        nonlocal _batched_target_tokens
+        nonlocal _batched_target_tokens, _pending_mtp_advance
         if state_rebase_every <= 0 or current_tokens <= 0:
             return
         if current_tokens < state_rebase_observed_tokens:
@@ -15110,6 +15179,7 @@ def generate_mtpk(
         # single point of invalidation (#315 port — the authored PR carried
         # exactly this bug on both its bonus-row and known-primary paths).
         _batched_target_tokens = None
+        _pending_mtp_advance = None
         mtp_history_cache = rebased.committed_mtp_cache
         trace_current_mtp_cache = mtp_history_cache
         target_time += max(
@@ -15575,7 +15645,7 @@ def generate_mtpk(
         # incompatible with the one-sync chain; an explicitly set threshold
         # must win over the default lane (dead-switch scar, #314).
         and _draft_conf_width_threshold is None
-        and adaptive_policy is None
+        and (adaptive_policy is None or not getattr(adaptive_policy, "wants_draft_metrics", True))
         and adaptive_width_policy is None
         and mtp_corrector is None
         and mtp_topk_reranker is None
@@ -15716,6 +15786,8 @@ def generate_mtpk(
     _sampled_chain_gate_table = None
     _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
     _qwen4_draft_prog_cache: dict[tuple[int, int], Any] = {}
+    _qwen4_mtp_adv_prog = _qwen4_mtp_advance.for_runtime(rt)
+    _pending_mtp_advance: _qwen4_mtp_advance.PendingMtpAdvance | None = None
     _round_reads_before = _round_reads_totals()
     if _qwen4_sampled_chain.is_enabled(
         default=bool(
@@ -16065,6 +16137,15 @@ def generate_mtpk(
             _lc_disabled_reason = "target_prefix_lane"
         elif _penalty_bearing_request:
             _lc_disabled_reason = "penalties_active"
+    _lookup_esc_gate = (
+        adaptive_policy.lookup_gate
+        if isinstance(adaptive_policy, _adaptive_ev_depth.AdaptiveEVDepthController)
+        else (
+            _adaptive_ev_depth.LookupEscalationGate()
+            if _adaptive_ev_depth.lookup_escalation_enabled()
+            else None
+        )
+    )
 
     _round_lane = None
     _round_lane_admission: dict[str, Any] = {}
@@ -16423,8 +16504,10 @@ def generate_mtpk(
                 # bound: reset and regrow. The base keeps append positions
                 # continuous.
                 mtp_history_position_base += (
-                    _mtp_cache_offset(mtp_history_cache) or 0
+                    (_mtp_cache_offset(mtp_history_cache) or 0)
+                    + (0 if _pending_mtp_advance is None else _pending_mtp_advance.rows)
                 )
+                _pending_mtp_advance = None
                 mtp_history_cache = rt.make_mtp_cache()
                 mtp_history_live_resets += 1
                 mtp_history_live_appended = 0
@@ -16433,11 +16516,13 @@ def generate_mtpk(
                 # stock rope is exactly the image-request rope. Not counted.
                 _dense_mrope_release_draft_head(_dense_mrope_request, None)
             mtp_cache = mtp_history_cache
-            cycle_mtp_offset = _mtp_cache_offset(mtp_cache)
+            _pending_rows = 0 if _pending_mtp_advance is None else _pending_mtp_advance.rows
+            cycle_mtp_offset = (_mtp_cache_offset(mtp_cache) or 0) + _pending_rows
         else:
             mtp_cache = (
                 rt.make_mtp_cache() if mtp_cache_policy == "persistent" else None
             )
+            _pending_rows = 0
             cycle_mtp_offset = None
         trace_current_mtp_cache = (
             mtp_cache if mtp_cache is not None else mtp_history_cache
@@ -16446,7 +16531,7 @@ def generate_mtpk(
             started_indexer_stage = time.perf_counter()
             mtp_indexer_plans = precompute_and_stage_qsa_replay_caches(
                 mtp_cache,
-                window_tokens=cycle_depth,
+                window_tokens=cycle_depth + _pending_rows,
             )
             if mtp_indexer_plans:
                 elapsed_indexer_stage = time.perf_counter() - started_indexer_stage
@@ -17237,7 +17322,15 @@ def generate_mtpk(
             _lc_cap = max(1, min(_lc_max_draft, max_tokens - len(tokens)))
             if sampler.temperature <= 0 and row_stable_verify_enabled():
                 _lc_cap = min(_lc_cap, 7)
+            if _lookup_esc_gate is not None:
+                _lc_row_cap = 8 if (sampler.temperature <= 0 and row_stable_verify_enabled()) else 15
+                _lc_cap = _lookup_esc_gate.plan_block_k(
+                    remaining_tokens=max_tokens - len(tokens),
+                    row_stable_max_rows=_lc_row_cap,
+                )
             _lc_prop = _lookup_slot.propose(max_draft_len=_lc_cap)
+            if _lookup_esc_gate is not None and (_lc_prop is None or not _lc_prop.tokens):
+                _lookup_esc_gate.observe_probe_miss()
             _lc_plan = _v3_select_proposal_strategy(
                 has_lookup_hit=_lc_prop is not None and bool(_lc_prop.tokens),
                 has_mtp=True,
@@ -17283,6 +17376,8 @@ def generate_mtpk(
                         and not (_vocab_guard is not None and _vocab_guard.full)
                         and 1 <= len(_lc_block) <= min(4, _round_program.MAX_ROUND_DEPTH)
                     ):
+                        if _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
+                            draft_time += flush_pending_mtp_advance(mtp_cache)
                         _rl_lc_rotary = _mtp_position_offset(
                             _mtp_cache_offset(mtp_cache) or 0,
                             mode=mtp_position_mode,
@@ -17742,6 +17837,8 @@ def generate_mtpk(
             # from that head, so it serves the round.
             and not (_vocab_guard is not None and _vocab_guard.full)
         ):
+            if _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
+                draft_time += flush_pending_mtp_advance(mtp_cache)
             _rl_rotary = _mtp_position_offset(
                 _mtp_cache_offset(mtp_cache) or 0,
                 mode=mtp_position_mode,
@@ -18030,6 +18127,8 @@ def generate_mtpk(
                 )
             )
             if device_core_eligible:
+                if _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
+                    draft_time += flush_pending_mtp_advance(mtp_cache)
                 try:
                     live_signature = _device_core_state_signature(mtp_cache)
                     core_current = (
@@ -18231,6 +18330,18 @@ def generate_mtpk(
                             completion_tokens=tokens,
                             committed_count=len(tokens) - 1,
                         )
+                    _adv_pending = _pending_mtp_advance
+                    _adv_toks = None if _adv_pending is None else _adv_pending.tokens
+                    _adv_win = (
+                        _adv_pending.full_window
+                        if (_adv_pending is not None and not live_output_detach_enabled)
+                        else None
+                    )
+                    _adv_hid = (
+                        None
+                        if (_adv_pending is None or _adv_win is not None)
+                        else _adv_pending.hidden
+                    )
                     _dp_res = _dp_prog.run_chain(
                         _sc_hidden,
                         int(next_token),
@@ -18238,8 +18349,14 @@ def generate_mtpk(
                         uniforms=_sc_uniforms,
                         committed=len(tokens),
                         rope_delta=fixed_m4_rope_delta,
+                        advance_hidden=_adv_hid,
+                        advance_tokens=_adv_toks,
+                        hidden_window=_adv_win,
                     )
                     if _dp_res is not None:
+                        _pending_mtp_advance = None
+                        if mtp_cache is mtp_history_cache:
+                            mtp_history_live_appended += _dp_res.advanced_rows
                         _sc_used_native_prog = True
                         _dp_label = (
                             "qwen4-draft-native"
@@ -18288,6 +18405,8 @@ def generate_mtpk(
                         _sc_hidden = draft_hidden
                         if _dp_res.cut_at is not None:
                             _sc_cut = True
+            if not _sc_used_native_prog and _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
+                draft_time += flush_pending_mtp_advance(mtp_cache)
             if (
                 not _sc_used_native_prog
                 and _sc_issue_to == cycle_depth
@@ -18546,14 +18665,32 @@ def generate_mtpk(
                         mtp_position_offset_for_cache(mtp_cache, j)
                         for j in range(cycle_depth)
                     ]
+                    _adv_gpending = _pending_mtp_advance
+                    _adv_gtoks = None if _adv_gpending is None else _adv_gpending.tokens
+                    _adv_gwin = (
+                        _adv_gpending.full_window
+                        if (_adv_gpending is not None and not live_output_detach_enabled)
+                        else None
+                    )
+                    _adv_ghid = (
+                        None
+                        if (_adv_gpending is None or _adv_gwin is not None)
+                        else _adv_gpending.hidden
+                    )
                     _dp_gres = _dp_gprog.run_chain(
                         draft_hidden,
                         int(next_token),
                         mtp_cache,
                         committed=len(tokens),
                         rope_delta=fixed_m4_rope_delta,
+                        advance_hidden=_adv_ghid,
+                        advance_tokens=_adv_gtoks,
+                        hidden_window=_adv_gwin,
                     )
                     if _dp_gres is not None:
+                        _pending_mtp_advance = None
+                        if mtp_cache is mtp_history_cache:
+                            mtp_history_live_appended += _dp_gres.advanced_rows
                         _chain_elapsed = time.perf_counter() - _chain_started
                         draft_time += _chain_elapsed
                         _dp_glabel = (
@@ -18602,6 +18739,8 @@ def generate_mtpk(
             and not _steer_active
             and mtp_cache is not None
         ):
+            if _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
+                draft_time += flush_pending_mtp_advance(mtp_cache)
             _chain_started = time.perf_counter()
             _chain_tok = mx.array([[int(next_token)]])
             _chain_hidden = draft_hidden
@@ -18713,6 +18852,14 @@ def generate_mtpk(
             draft_hidden = _chain_hidden
             next_token = _chain_tokens[-1]
             _greedy_chain_used = True
+        if (
+            not used_device_core
+            and not _greedy_chain_used
+            and cycle_depth > 0
+            and _pending_mtp_advance is not None
+            and mtp_cache is mtp_history_cache
+        ):
+            draft_time += flush_pending_mtp_advance(mtp_cache)
         for depth_index in range(
             0 if (used_device_core or _greedy_chain_used) else cycle_depth
         ):
@@ -20206,11 +20353,13 @@ def generate_mtpk(
                 _forkev.errors += 1
         if adaptive_policy is not None:
             _policy_now = time.perf_counter()
-            _policy_kwargs: dict[str, float] = {}
+            _policy_kwargs: dict[str, float | int] = {}
             if (
                 getattr(adaptive_policy, "accepts_verify_cost", False)
-                and compiled_verify_bank is not None
-                and compiled_verify_bank.stats["traces"] == _policy_traces_before
+                and (
+                    compiled_verify_bank is None
+                    or compiled_verify_bank.stats["traces"] == _policy_traces_before
+                )
             ):
                 # Compilation is paid once per shape; it remains in wall time
                 # but must not masquerade as the recurring cost of this depth.
@@ -20222,6 +20371,8 @@ def generate_mtpk(
                 _policy_kwargs["cycle_ms"] = (
                     _policy_now - _policy_cycle_started
                 ) * 1000.0
+            if getattr(adaptive_policy, "accepts_kv_len", False):
+                _policy_kwargs["kv_len"] = len(prompt_ids) + len(tokens)
             _policy_cycle_started = _policy_now
             event["policy"] = adaptive_policy.observe(
                 attempted_depth=max(1, len(draft_tokens)),
@@ -20323,15 +20474,35 @@ def generate_mtpk(
             if _mtp_history_uses_committed_cache(mtp_history_policy):
                 assert mtp_cache is not None and cycle_mtp_offset is not None
                 if qsa_mtp_precompute_active:
-                    draft_time += reconcile_mtp_indexer_history(
-                        mtp_cache,
-                        cycle_offset=cycle_mtp_offset,
-                        committed_tokens=committed,
-                        primary_hidden=hidden,
-                        authoritative_after_primary=verify_hidden[
-                            :, : max(0, len(committed) - 1), :
-                        ],
-                    )
+                    if (
+                        _qwen4_draft_prog_enabled
+                        and _qwen4_mtp_adv_prog is not None
+                        and not lazy_bonus_verify
+                        and mtp_position_offset_for_cache(mtp_cache) is None
+                        and not trace.enabled
+                    ):
+                        _rec_t0 = time.perf_counter()
+                        _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=committed,
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[
+                                :, : max(0, len(committed) - 1), :
+                            ],
+                            next_hidden_contiguous_source=verify_hidden,
+                        )
+                        draft_time += time.perf_counter() - _rec_t0
+                    else:
+                        draft_time += reconcile_mtp_indexer_history(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=committed,
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[
+                                :, : max(0, len(committed) - 1), :
+                            ],
+                        )
                 else:
                     _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
                     draft_time += append_mtp_history(
@@ -20564,13 +20735,30 @@ def generate_mtpk(
             event["pending_primary"] = int(rejection_correction)
             if _mtp_history_uses_committed_cache(mtp_history_policy):
                 if qsa_mtp_precompute_active:
-                    draft_time += reconcile_mtp_indexer_history(
-                        mtp_cache,
-                        cycle_offset=cycle_mtp_offset,
-                        committed_tokens=[primary, rejection_correction],
-                        primary_hidden=hidden,
-                        authoritative_after_primary=verify_hidden[:, 0:1, :],
-                    )
+                    if (
+                        _qwen4_draft_prog_enabled
+                        and _qwen4_mtp_adv_prog is not None
+                        and mtp_position_offset_for_cache(mtp_cache) is None
+                        and not trace.enabled
+                    ):
+                        _rec_t0 = time.perf_counter()
+                        _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=[primary, rejection_correction],
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[:, 0:1, :],
+                            next_hidden_contiguous_source=verify_hidden,
+                        )
+                        draft_time += time.perf_counter() - _rec_t0
+                    else:
+                        draft_time += reconcile_mtp_indexer_history(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=[primary, rejection_correction],
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[:, 0:1, :],
+                        )
                 else:
                     _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
                     draft_time += append_mtp_history(
@@ -20861,13 +21049,40 @@ def generate_mtpk(
                     authoritative_history = verify_hidden[
                         :, : max(0, committed_prefix_len - 1), :
                     ]
-                draft_time += reconcile_mtp_indexer_history(
-                    mtp_cache,
-                    cycle_offset=cycle_mtp_offset,
-                    committed_tokens=history_committed,
-                    primary_hidden=hidden,
-                    authoritative_after_primary=authoritative_history,
-                )
+                if (
+                    _qwen4_draft_prog_enabled
+                    and _qwen4_mtp_adv_prog is not None
+                    and mtp_position_offset_for_cache(mtp_cache) is None
+                    and not trace.enabled
+                ):
+                    _rec_t0 = time.perf_counter()
+                    _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                        mtp_cache,
+                        cycle_offset=cycle_mtp_offset,
+                        committed_tokens=history_committed,
+                        primary_hidden=hidden,
+                        authoritative_after_primary=authoritative_history,
+                        next_hidden_contiguous_source=(
+                            verify_hidden
+                            if (
+                                (committed_from_capture or committed_from_trim)
+                                and not (
+                                    committed_from_capture
+                                    and rejection_correction is not None
+                                )
+                            )
+                            else None
+                        ),
+                    )
+                    draft_time += time.perf_counter() - _rec_t0
+                else:
+                    draft_time += reconcile_mtp_indexer_history(
+                        mtp_cache,
+                        cycle_offset=cycle_mtp_offset,
+                        committed_tokens=history_committed,
+                        primary_hidden=hidden,
+                        authoritative_after_primary=authoritative_history,
+                    )
             else:
                 _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
                 history_tokens = committed[1:]
@@ -21036,11 +21251,15 @@ def generate_mtpk(
                 file=sys.stderr,
             )
     if mtp_history_cache is not None:
+        if _pending_mtp_advance is not None:
+            commit_time += flush_pending_mtp_advance(mtp_history_cache, after_decode=True)
         # The generation's last writes have no draft after them, and a rebase
         # may have installed a cache with a lazy prefill append; the session
         # bank snapshots this cache next and a warm turn resumes it.
         mtp_history_final_settle_time_s += settle_mtp_history(mtp_history_cache)
 
+    if isinstance(adaptive_policy, _adaptive_ev_depth.AdaptiveEVDepthController):
+        adaptive_policy.commit_to_seed_cache()
     emit_trace(force=True, final=True)
     compiled_verify_report: dict[str, Any] | None = None
     if a3b_target_prefix_route is not None:

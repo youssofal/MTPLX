@@ -1359,6 +1359,9 @@ def _served_model_family(args: argparse.Namespace) -> str:
     """The served model's family key for the family settings blocks."""
 
     if _served_model_type_is_qwen4_exp(args):
+        cfg = _served_model_config(args) or {}
+        if str(cfg.get("model_type") or "").strip().lower() == "qwen4_moe":
+            return "qwen4_moe"
         return "qwen4_exp"
     try:
         from mtplx.backends.descriptors import model_family_from_inspection

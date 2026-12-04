@@ -462,7 +462,11 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
-    if not ple:
+    all_gpu_ple = bool(ple) and all(
+        getattr(layers[idx].ple.ple_embedding, "_gpu_ple_table", None) is not None
+        for idx in ple
+    )
+    if not ple or all_gpu_ple:
         runtime.prepare_compiled_verify_aux = MethodType(_no_ngram_aux, runtime)
     else:
         runtime.prepare_compiled_verify_aux = MethodType(

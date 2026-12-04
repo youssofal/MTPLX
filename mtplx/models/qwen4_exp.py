@@ -9134,6 +9134,8 @@ class NGramEmbedding(nn.Module):
     def _stage_body(self, input_ids, cache, state_idx):
         import numpy as np
 
+        if getattr(self, "_gpu_ple_table", None) is not None:
+            return
         sidecar = self.ngram_embedding._sidecar
         if sidecar is None or os.environ.get("MTPLX_NGRAM_STAGE", "1") == "0":
             return
@@ -9180,6 +9182,9 @@ class NGramEmbedding(nn.Module):
             self._staged = None
 
     def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache], state_idx: int):
+        gpu_table = getattr(self, "_gpu_ple_table", None)
+        if gpu_table is not None:
+            return gpu_table.forward_cache(input_ids, cache, state_idx)
         compiled = _COMPILED_VERIFY_PLE.get()
         if compiled is not None:
             ids = input_ids.astype(mx.int64)
@@ -10726,6 +10731,15 @@ class Model(nn.Module):
         root = Path(model_path)
         default_path = root / "ngram-table.safetensors"
         shared_shards = sorted(root.glob("ngram-table-shard-*.safetensors"))
+        weights_bytes = sum(
+            f.stat().st_size
+            for f in root.glob("*.safetensors")
+            if not f.name.startswith("ngram-table")
+        )
+        from mtplx.kernels.ple_gpu_resident import (
+            GpuResidentPLETable,
+            gpu_ple_admission_decision,
+        )
         sidecar = None
         for idx, layer in enumerate(self.layers):
             if "ple" not in layer:
@@ -10744,7 +10758,20 @@ class Model(nn.Module):
                 target = default_path
             else:
                 continue
-            table = layer.ple.ple_embedding.ngram_embedding
+            ple_emb = layer.ple.ple_embedding
+            table = ple_emb.ngram_embedding
+            admission = gpu_ple_admission_decision(target, weights_bytes)
+            if admission.admitted:
+                gpu_table = GpuResidentPLETable.from_safetensors(target, ple_emb)
+                ple_emb._gpu_ple_table = gpu_table
+                ple_emb._v3_pack = gpu_table.pin_arrays()
+                print(
+                    f"[qwen4_exp] ngram table: GPU-resident ({gpu_table.table_bytes / 2**30:.2f} GiB, "
+                    f"bits={gpu_table.bits} g{gpu_table.group_size}, mode={admission.mode}, "
+                    f"reason={admission.reason}, pins={len(gpu_table.pin_arrays())})",
+                    flush=True,
+                )
+                continue
             table.attach_sidecar(target, layer_idx=idx)
             sidecar = table._sidecar
         if sidecar is not None:
