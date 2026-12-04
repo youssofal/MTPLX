@@ -132,7 +132,11 @@ def _run_cmd(
         return -1, "", f"{type(exc).__name__}: {exc}"
 
 
-def collect_host_identity(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+def collect_host_identity(
+    repo_root: Path = REPO_ROOT,
+    *,
+    venv_python: Path | None = None,
+) -> dict[str, Any]:
     """Collect host identity without initializing MLX or loading any model."""
     _, chip, _ = _run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
     _, mem_str, _ = _run_cmd(["sysctl", "-n", "hw.memsize"])
@@ -143,6 +147,17 @@ def collect_host_identity(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         mlx_ver = importlib.metadata.version("mlx")
     except importlib.metadata.PackageNotFoundError:
         mlx_ver = "unknown"
+    if mlx_ver == "unknown" and venv_python is not None and Path(venv_python).is_file():
+        rc_mlx, out_mlx, _ = _run_cmd(
+            [
+                str(venv_python),
+                "-c",
+                "import importlib.metadata as m; print(m.version('mlx'))",
+            ],
+            timeout_s=5.0,
+        )
+        if rc_mlx == 0 and out_mlx:
+            mlx_ver = out_mlx.splitlines()[-1].strip()
     git_rc, git_sha, _ = _run_cmd(["git", "rev-parse", "--short=9", "HEAD"], cwd=repo_root)
     return {
         "chip": chip or platform.processor() or platform.machine(),
@@ -1888,6 +1903,95 @@ def build_case_request_payload(
 # ---------------------------------------------------------------------------
 
 
+MODEL_PACK_ORG_PREFIX: str = "Youssofal--"
+
+
+def resolve_model_pack_path(model_pack: str, models_dir: Path) -> Path:
+    """Resolve ``model_pack`` inside ``models_dir`` with ``Youssofal--`` prefix fallback.
+
+    Prefers the first candidate directory that exists AND has a readable
+    ``config.json`` (so dangling symlinks or incomplete mirrors fall through).
+    """
+    raw = str(model_pack).strip()
+    direct = Path(raw).expanduser()
+    if direct.is_absolute():
+        return direct
+
+    base = Path(models_dir).expanduser()
+    candidates: list[Path] = [base / raw]
+    if raw.startswith(MODEL_PACK_ORG_PREFIX):
+        candidates.append(base / raw[len(MODEL_PACK_ORG_PREFIX) :])
+    else:
+        candidates.append(base / f"{MODEL_PACK_ORG_PREFIX}{raw}")
+
+    for cand in candidates:
+        if cand.is_dir() and (cand / "config.json").is_file():
+            return cand
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
+
+
+def validate_model_pack_dir(path: Path) -> dict[str, Any]:
+    """Read-only readiness audit for one resolved model pack directory."""
+    resolved = Path(path)
+    exists = resolved.is_dir()
+    config_ok = (resolved / "config.json").is_file() if exists else False
+    broken_symlinks: list[str] = []
+    has_mtp = False
+    if exists:
+        try:
+            for entry in sorted(resolved.iterdir()):
+                if entry.is_symlink() and not entry.exists():
+                    broken_symlinks.append(entry.name)
+            has_mtp = (resolved / "mtp.safetensors").is_file() or (resolved / "mtp").is_dir()
+        except OSError:
+            pass
+    return {
+        "resolved_path": str(resolved),
+        "exists": exists,
+        "config_readable": config_ok,
+        "has_mtp": has_mtp,
+        "broken_symlinks": broken_symlinks,
+        "ok": bool(exists and config_ok and not broken_symlinks),
+    }
+
+
+def _extract_served_model_name(health: Mapping[str, Any] | None, fallback: str) -> str:
+    """Resolve the API model ID from ``/health`` or OpenAI ``/v1/models`` responses."""
+    if isinstance(health, Mapping):
+        for key in ("model", "model_id", "served_model_name"):
+            val = health.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        data = health.get("data")
+        if isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, Mapping):
+                    mid = entry.get("id")
+                    if isinstance(mid, str) and mid.strip():
+                        return mid.strip()
+    return fallback
+
+
+def _extract_verify_ms_per_round(phases: Mapping[str, Any]) -> float | None:
+    """Extract verify ms/round from ``round_phases_ms`` (handles verify_forward + verify_eval)."""
+    direct = phases.get("verify")
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and math.isfinite(float(direct)):
+        return float(direct)
+    vf = phases.get("verify_forward")
+    ve = phases.get("verify_eval")
+    parts = [
+        float(v)
+        for v in (vf, ve)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    ]
+    if parts:
+        return round(sum(parts), 3)
+    return None
+
+
 def _build_arm_launch_command(
     arm: ArmSpec,
     *,
@@ -1898,7 +2002,7 @@ def _build_arm_launch_command(
     ssd_cache_dir: Path,
     context_window: int,
 ) -> tuple[list[str], dict[str, str]]:
-    model_path = models_dir / model_pack
+    model_path = resolve_model_pack_path(model_pack, models_dir)
     resolved_model = str(model_path if model_path.exists() else model_pack)
     env = dict(os.environ)
     env.update(arm.extra_env)
@@ -1917,6 +2021,12 @@ def _build_arm_launch_command(
         return cmd, env
 
     py_bin = arm.venv_python or sys.executable
+    # Request JSONL path is configured via MTPLX_REQUEST_LOG_JSONL (supported by
+    # both baseline release v2.13.3 and v3/integration; mtplx.cli serve has no
+    # --request-log-jsonl CLI flag).
+    env["MTPLX_REQUEST_LOG_JSONL"] = str(request_log_path)
+    # Hermetic Regression Gate #1 isolation: never let CWD shadow the arm's own worktree.
+    env["PYTHONSAFEPATH"] = "1"
     cmd = [
         py_bin,
         "-m",
@@ -1928,8 +2038,9 @@ def _build_arm_launch_command(
         "127.0.0.1",
         "--port",
         str(port),
-        "--request-log-jsonl",
-        str(request_log_path),
+        "--no-auth",
+        "--context-window",
+        str(int(context_window)),
         "--ssd-session-cache-dir",
         str(ssd_cache_dir),
         *arm.extra_serve_args,
@@ -2261,9 +2372,15 @@ def _execute_live_boot_group(
     watchdog: MemoryWatchdog | None = None
     rows: list[rs.QualificationRow] = []
 
+    launch_cwd = (
+        arm.worktree_path
+        if (not arm.is_external and arm.worktree_path and Path(arm.worktree_path).is_dir())
+        else None
+    )
     with server_log.open("a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
             cmd,
+            cwd=launch_cwd,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             env=env,
@@ -2285,16 +2402,18 @@ def _execute_live_boot_group(
         if not isinstance(receipt, dict):
             receipt = {}
 
-        model_name = str(health.get("model") or first_step.model_pack)
-        native_active = (
-            None
-            if arm.is_external
-            else bool(
-                receipt.get("engine_active")
-                if "engine_active" in receipt
-                else health.get("native_engine_active", False)
-            )
-        )
+        model_name = _extract_served_model_name(health, first_step.model_pack)
+        if arm.is_external:
+            native_active: bool | None = None
+        elif "engine_active" in receipt:
+            native_active = bool(receipt["engine_active"])
+        elif "native_engine_active" in health:
+            native_active = bool(health["native_engine_active"])
+        elif arm.arm_role == rs.ROLE_BASELINE_RELEASE:
+            # Baseline release v2.13.3 predates /health runtime_receipt reporting.
+            native_active = None
+        else:
+            native_active = False
         native_ver = (
             ""
             if arm.is_external
@@ -2476,11 +2595,19 @@ def _execute_live_boot_group(
                 wall_clock_s=client_res.get("wall_clock_s"),
                 tok_per_round=tok_per_round,
                 draft_ms_per_round=phases.get("draft"),
-                verify_ms_per_round=phases.get("verify"),
+                verify_ms_per_round=_extract_verify_ms_per_round(phases),
                 round_ms=round_ms_val,
+                launches_per_round=log_row.get("launches_per_round"),
                 gpu_busy_pct=energy_sample.gpu_busy_pct,
-                native_round_pct=req_receipt.get("native_round_pct"),
-                top_decline_reason=req_receipt.get("top_decline_reason"),
+                native_round_pct=(
+                    req_receipt.get("native_round_pct")
+                    if "native_round_pct" in req_receipt
+                    else log_row.get("native_round_pct")
+                ),
+                top_decline_reason=(
+                    req_receipt.get("top_decline_reason")
+                    or log_row.get("top_decline_reason")
+                ),
                 cache_hit_rate=cache_hit_rate,
                 rounds=verify_calls if verify_calls > 0 else None,
                 drafted_tokens=log_row.get("drafted_tokens") or ext_log_metrics.get("drafted"),
@@ -2586,7 +2713,13 @@ def run_qualification(
     rival_md_path = run_dir / "rival_sheet.md"
     summary_json_path = run_dir / "summary.json"
 
-    host_info = collect_host_identity()
+    cand_arm = next(
+        (a for a in arms if not a.is_external and a.arm_role == rs.ROLE_CANDIDATE_LOSSLESS),
+        None,
+    )
+    host_repo = Path(cand_arm.worktree_path) if (cand_arm and cand_arm.worktree_path) else REPO_ROOT
+    host_venv = Path(cand_arm.venv_python) if (cand_arm and cand_arm.venv_python) else None
+    host_info = collect_host_identity(host_repo, venv_python=host_venv)
     disk_status = check_disk_floor(run_dir, min_free_gb=min_disk_gb)
     if not disk_status["ok"] and not dry_run and not mock_arms:
         raise Law5SafetyError(
@@ -2644,23 +2777,109 @@ def run_qualification(
             app_settings_path=app_settings_path,
         )
         fan_snap = fan_ctl.capture_pre_run_snapshot()
-        competing = scan_competing_model_processes()
+        extra_ext_bins = [
+            a.cmd_template[0] for a in arms if a.is_external and a.cmd_template
+        ]
+        competing = scan_competing_model_processes(extra_binary_names=extra_ext_bins)
+
+        unique_packs: list[str] = []
+        for s in schedule:
+            if s.model_pack not in unique_packs:
+                unique_packs.append(s.model_pack)
+
+        model_packs_check: dict[str, dict[str, Any]] = {}
+        preflight_warnings: list[str] = []
+        for pack in unique_packs:
+            resolved_pack = resolve_model_pack_path(pack, models_dir)
+            audit = validate_model_pack_dir(resolved_pack)
+            model_packs_check[pack] = audit
+            if not audit["ok"]:
+                preflight_warnings.append(
+                    f"model_pack_not_ready:{pack}->{audit['resolved_path']}"
+                )
+
+        sample_pack = unique_packs[0] if unique_packs else "sample-pack"
+        arms_preflight: dict[str, dict[str, Any]] = {}
+        for arm in arms:
+            sample_cmd, sample_env = _build_arm_launch_command(
+                arm,
+                port=port,
+                model_pack=sample_pack,
+                models_dir=models_dir,
+                request_log_path=run_dir / "boots" / "sample" / "requests.jsonl",
+                ssd_cache_dir=run_dir / "boots" / "sample" / "ssd-cache",
+                context_window=12288,
+            )
+            if arm.is_external:
+                exe = sample_cmd[0] if sample_cmd else ""
+                exe_ok = bool(exe and (Path(exe).is_file() or shutil.which(exe)))
+                arm_ok = exe_ok
+                arm_info: dict[str, Any] = {
+                    "is_external": True,
+                    "arm_role": arm.arm_role,
+                    "binary": exe,
+                    "binary_exists": exe_ok,
+                    "health_path": arm.health_path,
+                    "sample_cmd": sample_cmd,
+                    "ok": arm_ok,
+                }
+                if not exe_ok:
+                    preflight_warnings.append(f"external_binary_missing:{arm.arm_id}:{exe}")
+            else:
+                wt_ok = bool(arm.worktree_path and Path(arm.worktree_path).is_dir())
+                py_path = arm.venv_python or sys.executable
+                py_ok = Path(py_path).is_file()
+                arm_ok = (wt_ok if arm.worktree_path else True) and py_ok
+                arm_info = {
+                    "is_external": False,
+                    "arm_role": arm.arm_role,
+                    "worktree_path": arm.worktree_path,
+                    "worktree_exists": wt_ok if arm.worktree_path else None,
+                    "venv_python": py_path,
+                    "venv_python_exists": py_ok,
+                    "request_log_env_set": bool(sample_env.get("MTPLX_REQUEST_LOG_JSONL")),
+                    "python_safe_path": sample_env.get("PYTHONSAFEPATH") == "1",
+                    "sample_cmd": sample_cmd,
+                    "ok": arm_ok,
+                }
+                if arm.worktree_path and not wt_ok:
+                    preflight_warnings.append(
+                        f"worktree_missing:{arm.arm_id}:{arm.worktree_path}"
+                    )
+                if not py_ok:
+                    preflight_warnings.append(f"venv_python_missing:{arm.arm_id}:{py_path}")
+            arms_preflight[arm.arm_id] = arm_info
+
+        if competing:
+            preflight_warnings.append(
+                f"competing_model_processes:{len(competing)}"
+            )
+        if port_has_listener(port):
+            preflight_warnings.append(f"bench_port_in_use:{port}")
+
         plan_report = {
             "mode": "dry_run",
             "run_id": run_id,
             "run_dir": str(run_dir),
+            "host": host_info,
             "tranches": list(tranches),
             "pairs": int(pairs),
             "pattern": pattern,
+            "port": int(port),
+            "port_free": not port_has_listener(port),
             "total_scheduled_steps": len(schedule),
             "already_completed_steps": len(completed),
             "pending_steps": len(pending),
             "arms": [a.arm_id for a in arms],
+            "arms_preflight": arms_preflight,
+            "model_packs_check": model_packs_check,
             "disk": disk_status,
             "lock_path": str(lock_path),
             "energy_source": resolved_energy_src,
             "competing_model_processes": competing,
             "fan_snapshot": asdict(fan_snap),
+            "preflight_warnings": preflight_warnings,
+            "preflight_ok": bool(not preflight_warnings and disk_status["ok"]),
             "first_10_steps": [s.step_id for s in pending[:10]],
         }
         (run_dir / "dry_run_plan.json").write_text(
@@ -2962,7 +3181,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tranches = parse_tranche_selection(
             args.tranches, include_flash_next=args.include_flash_next
         )
-        host_info = collect_host_identity(args.candidate_root)
+        host_info = collect_host_identity(
+            args.candidate_root, venv_python=args.candidate_venv
+        )
         cand_sha = args.candidate_sha or str(host_info.get("harness_git_sha") or "HEAD")
         ext_arms = load_external_arms(
             rival_config_path=args.rival_config,

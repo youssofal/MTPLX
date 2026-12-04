@@ -296,7 +296,12 @@ def evaluate_row_validity(
 
     if row.native_engine_active is False:
         reasons.append("native_engine_inactive")
-    elif require_native_engine and not row.is_external_arm and row.native_engine_active is not True:
+    elif (
+        require_native_engine
+        and not row.is_external_arm
+        and row.arm_role != ROLE_BASELINE_RELEASE
+        and row.native_engine_active is not True
+    ):
         reasons.append("native_engine_unverified")
 
     if row.expected_completion_tokens is not None:
@@ -873,7 +878,7 @@ class EnergyWindowSampler:
         *,
         allow_sudo: bool = True,
         preferred: str = "auto",
-        interval_ms: int = 250,
+        interval_ms: int = 200,
         source_override: str | None = None,
     ) -> None:
         self.allow_sudo = bool(allow_sudo)
@@ -896,6 +901,14 @@ class EnergyWindowSampler:
     def start(self) -> None:
         self._t0 = time.perf_counter()
         if self.source == ENERGY_SOURCE_POWERMETRICS:
+            # Start lightweight in-process IOReport session alongside powermetrics so
+            # sub-second requests that finish before powermetrics flushes its first
+            # sample still record real hardware energy instead of "unavailable".
+            try:
+                self._ior_session = IOReportEnergySession()
+                self._ior_session.start()
+            except Exception:
+                self._ior_session = None
             try:
                 self._pm_proc = subprocess.Popen(
                     [
@@ -904,6 +917,8 @@ class EnergyWindowSampler:
                         "powermetrics",
                         "--samplers",
                         "gpu_power,cpu_power",
+                        "-b",
+                        "1",
                         "-i",
                         str(self.interval_ms),
                     ],
@@ -949,13 +964,14 @@ class EnergyWindowSampler:
                     self._macmon_reader.start()
                 except OSError:
                     self._macmon_proc = None
-            try:
-                self._ior_session = IOReportEnergySession()
-                self._ior_session.start()
-            except Exception:
-                self._ior_session = None
-                if self._macmon_proc is None:
-                    self.source = ENERGY_SOURCE_UNAVAILABLE
+            if self._ior_session is None:
+                try:
+                    self._ior_session = IOReportEnergySession()
+                    self._ior_session.start()
+                except Exception:
+                    self._ior_session = None
+                    if self._macmon_proc is None:
+                        self.source = ENERGY_SOURCE_UNAVAILABLE
 
     def stop(self) -> EnergySample:
         elapsed = max(1e-6, time.perf_counter() - self._t0)
@@ -976,7 +992,27 @@ class EnergyWindowSampler:
                 proc.kill()
             if self._pm_reader is not None:
                 self._pm_reader.join(timeout=2.0)
-            return parse_powermetrics_output("".join(self._pm_lines), elapsed)
+            pm_sample = parse_powermetrics_output("".join(self._pm_lines), elapsed)
+            ior_fallback: EnergySample | None = None
+            if self._ior_session is not None:
+                sess = self._ior_session
+                self._ior_session = None
+                ior_fallback = sess.stop()
+            if pm_sample.energy_source == ENERGY_SOURCE_POWERMETRICS:
+                return pm_sample
+            if ior_fallback is not None and ior_fallback.energy_source == ENERGY_SOURCE_IOREPORT:
+                return EnergySample(
+                    energy_source=ior_fallback.energy_source,
+                    elapsed_s=ior_fallback.elapsed_s,
+                    gpu_watts=ior_fallback.gpu_watts,
+                    cpu_watts=ior_fallback.cpu_watts,
+                    system_watts=ior_fallback.system_watts,
+                    gpu_joules=ior_fallback.gpu_joules,
+                    system_joules=ior_fallback.system_joules,
+                    gpu_busy_pct=ior_fallback.gpu_busy_pct,
+                    note="ioreport_short_window_fallback",
+                )
+            return pm_sample
 
         mm_sample: EnergySample | None = None
         if self._macmon_proc is not None:
@@ -1556,7 +1592,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload: dict[str, Any] = {"energy_source": src, "allow_sudo": not args.no_sudo}
         if args.sample_ms > 0 and src != ENERGY_SOURCE_UNAVAILABLE:
             sampler = EnergyWindowSampler(
-                allow_sudo=not args.no_sudo, source_override=src
+                allow_sudo=not args.no_sudo,
+                interval_ms=min(200, max(100, args.sample_ms // 2)),
+                source_override=src,
             )
             sampler.start()
             time.sleep(max(0.05, args.sample_ms / 1000.0))
