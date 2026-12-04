@@ -16484,7 +16484,9 @@ def generate_mtpk(
             break
 
         cycle_depth = min(planned_depth, max_tokens - len(tokens))
-        cycle_draft_reader = adaptive_width_cycle_readers[cycle_depth - 1]
+        cycle_draft_reader = adaptive_width_cycle_readers[
+            min(cycle_depth - 1, len(adaptive_width_cycle_readers) - 1)
+        ]
         adaptive_width_decision_margins: list[float] = []
         draft_tokens: list[int | None] = []
         draft_probs: list[np.ndarray | None] = []
@@ -20504,12 +20506,32 @@ def generate_mtpk(
                             ],
                         )
                 else:
-                    _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
-                    draft_time += append_mtp_history(
-                        mtp_cache,
-                        verify_hidden[:, : max(0, len(committed) - 1), :],
-                        committed[1:],
-                    )
+                    if (
+                        _qwen4_draft_prog_enabled
+                        and _qwen4_mtp_adv_prog is not None
+                        and not lazy_bonus_verify
+                        and mtp_position_offset_for_cache(mtp_cache) is None
+                        and not trace.enabled
+                    ):
+                        _rec_t0 = time.perf_counter()
+                        _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=committed,
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[
+                                :, : max(0, len(committed) - 1), :
+                            ],
+                            next_hidden_contiguous_source=verify_hidden,
+                        )
+                        draft_time += time.perf_counter() - _rec_t0
+                    else:
+                        _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
+                        draft_time += append_mtp_history(
+                            mtp_cache,
+                            verify_hidden[:, : max(0, len(committed) - 1), :],
+                            committed[1:],
+                        )
             if lazy_bonus_verify:
                 started_bonus_commit_forward = time.perf_counter()
                 with (
@@ -20760,12 +20782,29 @@ def generate_mtpk(
                             authoritative_after_primary=verify_hidden[:, 0:1, :],
                         )
                 else:
-                    _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
-                    draft_time += append_mtp_history(
-                        mtp_cache,
-                        verify_hidden[:, 0:1, :],
-                        [rejection_correction],
-                    )
+                    if (
+                        _qwen4_draft_prog_enabled
+                        and _qwen4_mtp_adv_prog is not None
+                        and mtp_position_offset_for_cache(mtp_cache) is None
+                        and not trace.enabled
+                    ):
+                        _rec_t0 = time.perf_counter()
+                        _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                            mtp_cache,
+                            cycle_offset=cycle_mtp_offset,
+                            committed_tokens=[primary, rejection_correction],
+                            primary_hidden=hidden,
+                            authoritative_after_primary=verify_hidden[:, 0:1, :],
+                            next_hidden_contiguous_source=verify_hidden,
+                        )
+                        draft_time += time.perf_counter() - _rec_t0
+                    else:
+                        _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
+                        draft_time += append_mtp_history(
+                            mtp_cache,
+                            verify_hidden[:, 0:1, :],
+                            [rejection_correction],
+                        )
             cache_committed_token_count = max(0, len(tokens) - 1)
             maybe_detach_dirty_state(cache_committed_token_count)
             logits, hidden = own_live_logits_hidden(
@@ -21084,26 +21123,63 @@ def generate_mtpk(
                         authoritative_after_primary=authoritative_history,
                     )
             else:
-                _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
-                history_tokens = committed[1:]
-                if committed_from_capture or committed_from_trim:
-                    history_hidden = verify_hidden[
-                        :, : max(0, len(committed) - 1), :
-                    ]
+                if (
+                    _qwen4_draft_prog_enabled
+                    and _qwen4_mtp_adv_prog is not None
+                    and mtp_position_offset_for_cache(mtp_cache) is None
+                    and not trace.enabled
+                ):
+                    if committed_from_capture or committed_from_trim:
+                        _rec_auth = verify_hidden[:, : max(0, len(committed) - 1), :]
+                    else:
+                        _rec_auth = repair_hidden[:, : max(0, len(committed) - 1), :]
+                    _rec_comm = committed
+                    if committed_from_capture and rejection_correction is not None:
+                        _rec_comm = committed[:-1]
+                        _rec_auth = verify_hidden[
+                            :, : max(0, committed_prefix_len - 1), :
+                        ]
+                    _rec_t0 = time.perf_counter()
+                    _, _pending_mtp_advance = _qwen4_mtp_advance.plan_and_rewind_reconcile(
+                        mtp_cache,
+                        cycle_offset=cycle_mtp_offset,
+                        committed_tokens=_rec_comm,
+                        primary_hidden=hidden,
+                        authoritative_after_primary=_rec_auth,
+                        next_hidden_contiguous_source=(
+                            verify_hidden
+                            if (
+                                (committed_from_capture or committed_from_trim)
+                                and not (
+                                    committed_from_capture
+                                    and rejection_correction is not None
+                                )
+                            )
+                            else None
+                        ),
+                    )
+                    draft_time += time.perf_counter() - _rec_t0
                 else:
-                    history_hidden = repair_hidden[
-                        :, : max(0, len(committed) - 1), :
-                    ]
-                if committed_from_capture and rejection_correction is not None:
-                    history_tokens = history_tokens[:-1]
-                    history_hidden = verify_hidden[
-                        :, : max(0, committed_prefix_len - 1), :
-                    ]
-                draft_time += append_mtp_history(
-                    mtp_cache,
-                    history_hidden,
-                    history_tokens,
-                )
+                    _rollback_mtp_cache(mtp_cache, cycle_mtp_offset + 1)
+                    history_tokens = committed[1:]
+                    if committed_from_capture or committed_from_trim:
+                        history_hidden = verify_hidden[
+                            :, : max(0, len(committed) - 1), :
+                        ]
+                    else:
+                        history_hidden = repair_hidden[
+                            :, : max(0, len(committed) - 1), :
+                        ]
+                    if committed_from_capture and rejection_correction is not None:
+                        history_tokens = history_tokens[:-1]
+                        history_hidden = verify_hidden[
+                            :, : max(0, committed_prefix_len - 1), :
+                        ]
+                    draft_time += append_mtp_history(
+                        mtp_cache,
+                        history_hidden,
+                        history_tokens,
+                    )
         maybe_detach_dirty_state(cache_committed_token_count)
         logits, hidden = own_live_logits_hidden(
             repair_logits[:, -1, :],
