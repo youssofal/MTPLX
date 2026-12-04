@@ -29830,7 +29830,7 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
-        "native_engine_version": payload["engine_version"],
+        "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
         "native_round_pct": payload["native_round_pct"],
@@ -29862,7 +29862,7 @@ def _request_runtime_receipt_fields(
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
-        "native_engine_version": payload["engine_version"],
+        "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
         "native_round_pct": payload["native_round_pct"],
