@@ -9541,6 +9541,9 @@ class Qwen4ExpTextModel(nn.Module):
             lookahead_mod.count("no_ple_stage")
             return None
         embedding = self.layers[self._ple_stage_idx].ple.ple_embedding
+        if getattr(embedding, "_gpu_ple_table", None) is not None:
+            lookahead_mod.count("gpu_resident")
+            return None
         if embedding.ngram_embedding._sidecar is None:
             raise RuntimeError(
                 f"{lookahead_mod.ENV_FLAG}=1 needs the SSD-resident n-gram "
