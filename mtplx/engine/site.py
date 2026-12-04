@@ -1836,27 +1836,49 @@ class ReplaySite:
 
         from . import digest as _digest
 
-        after, windows, smalls = [], [], []
+        after, windows, live_after, smalls = [], [], [], []
+        try:
+            grown = int((engine.last_run() or {}).get("grown", 0) or 0)
+        except Exception:  # noqa: BLE001 - conservative fallback when mock has no last_run
+            grown = 0
         for bank in plan.banks.values():
             live = replay_inputs[bank.index]
-            after.append(_digest.digest(live))
-            windows.append(_digest.chunk_copy(live, bank.chunks))
+            produced = replayed[bank.output]
+            if produced is None:
+                produced = live
+            # When the executor grew a small (<= 8 MiB) bank whose buffer was
+            # shorter than recorded, the replay wrote into ``produced`` and left
+            # ``live`` untouched; capture the replay's window and digest from
+            # ``produced`` so the bit check compares what the replay actually wrote.
+            after.append(_digest.digest(produced))
+            windows.append(_digest.chunk_copy(produced, bank.chunks))
+            if grown:
+                live_after.append((bank, _digest.digest(live)))
             for out in bank.small:
                 smalls.append((bank, out, private_copy(replayed[out])))
-        mx.eval(*after, *windows, *[copy for _bank, _out, copy in smalls])
+        mx.eval(
+            *after,
+            *windows,
+            *[dig for _bank, dig in live_after],
+            *[copy for _bank, _out, copy in smalls],
+        )
         outside = ""
         for bank, now, rows in zip(plan.banks.values(), after, windows):
             bank.native_window = rows
             changed = _changed_chunks(bank.before, now, bank.chunks)
             if changed and not outside:
                 outside = f"input {bank.index}: chunks {changed[:4]} outside rows {bank.chunks[:4]}"
+        for bank, live_now in live_after:
+            changed = _changed_chunks(bank.before, live_now, bank.chunks)
+            if changed and not outside:
+                outside = f"input {bank.index}: live chunks {changed[:4]} outside rows {bank.chunks[:4]}"
         for bank, out, copy in smalls:
             bank.small_copies[out] = copy
         for bank in plan.banks.values():
             replayed[bank.output] = None
             for out in bank.small:
                 replayed[out] = None
-        del after, windows, smalls
+        del after, windows, live_after, smalls
         self._settle(engine, [replay_inputs[index] for index in plan.banks])
         return outside
 
