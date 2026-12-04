@@ -482,6 +482,53 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,))
 
+    # Optional 8-bit packed multi-row HC verify read (Class C, cuts 81x HC
+    # verify DRAM traffic in half while keeping BF16 weights untouched for
+    # prefill). Pre-packs every eligible GatedResidual once at load time so
+    # compiled and native replay graphs take static evaluated weight buffers.
+    from mtplx.runtime_options import env_bool as _hc_q8_env_bool
+
+    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False):
+        from mtplx.kernels.hc_verify_read_q8 import (
+            hc_verify_q8_supported,
+            prepare_q8_verify_pack,
+        )
+
+        q8_packed = 0
+        q8_eval_arrays = []
+        hc_modules = []
+        for layer in layers:
+            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+                mod = getattr(layer, attr, None)
+                if mod is not None:
+                    hc_modules.append(mod)
+        final_mixer = getattr(inner, "hyper_connection_mixer", None)
+        if final_mixer is not None:
+            hc_modules.append(final_mixer)
+        for mod in hc_modules:
+            down = getattr(mod, "input_mix_weight_down", None)
+            if down is None or hasattr(down, "scales"):
+                continue
+            lowrank = int(down.weight.shape[0])
+            if not hc_verify_q8_supported(
+                int(mod.hc_count), int(mod.hidden_size), lowrank, 4, down.weight.dtype
+            ):
+                continue
+            existing = getattr(mod, "_v3_pack", None)
+            pack = existing if existing is not None else prepare_q8_verify_pack(mod)
+            mod._q8_verify_pack = pack
+            q8_eval_arrays.extend(pack)
+            q8_packed += 1
+        if q8_eval_arrays:
+            mx.eval(*q8_eval_arrays)
+        runtime._mtplx_hc_verify_read_q8 = {"installed": q8_packed > 0, "modules": q8_packed}
+        if q8_packed > 0:
+            print(
+                f"[mtplx] hyper-connection verify read Q8 enabled on {q8_packed} module(s) "
+                "(MTPLX_QWEN4_HC_VERIFY_Q8=1)",
+                flush=True,
+            )
+
     # The fixed bank's QSA selection around the score GEMM and argpartition:
     # two kernels proved against the compiled stock selector the same way.
     from mtplx.kernels import qsa_verify_select

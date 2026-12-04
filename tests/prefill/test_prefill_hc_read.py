@@ -316,11 +316,12 @@ def test_other_phases_shapes_and_dtypes_decline(owner, monkeypatch):
         assert hcr.switch_read(owner, hyper.reshape(300, 10240), None) is None
 
         class Other(_Args):
+            hc_count = 3
             hidden_size = 1280
 
         other = qwen4_exp.GatedResidual(Other())
         other.set_dtype(mx.bfloat16)
-        assert hcr.switch_read(other, hyper[..., :5120], None) is None
+        assert hcr.switch_read(other, hyper[..., :3840], None) is None
     assert hcr.stats()["checks"] == 0 and hcr.stats()["reads"] == 0
 
 

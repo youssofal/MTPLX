@@ -1847,6 +1847,49 @@ class GatedResidual(nn.Module):
         if pending is not None:
             block_out = pending[0].reshape(rows, self.hidden_size)
             inject_in = pending[1].reshape(rows, self.hc_count)
+        q8_pack = getattr(self, "_q8_verify_pack", None)
+        if q8_pack is not None:
+            from mtplx.kernels.hc_verify_read_q8 import (
+                hc_final_mix_q8,
+                hc_verify_q8_supported,
+                hc_verify_read_q8,
+            )
+
+            lowrank = int(self.input_mix_weight_down.weight.shape[0])
+            if hc_verify_q8_supported(
+                self.hc_count, self.hidden_size, lowrank, rows, hyper_input.dtype
+            ):
+                if combine:
+                    mixed, written, inject = hc_verify_read_q8(
+                        hyper_input.reshape(rows, self.hc_count * self.hidden_size),
+                        self.hc_norm.weight,
+                        q8_pack,
+                        hc=self.hc_count,
+                        hidden=self.hidden_size,
+                        lowrank=lowrank,
+                        eps=self.hc_norm.eps,
+                        pending_block_out=block_out,
+                        pending_inject=inject_in,
+                    )
+                    hc_verify_read.note_engaged(rows, context)
+                    return (
+                        mixed.reshape(*lead, self.hidden_size),
+                        written.reshape(hyper_input.shape),
+                        inject.reshape(*lead, self.hc_count),
+                    )
+                mixed = hc_final_mix_q8(
+                    hyper_input.reshape(rows, self.hc_count * self.hidden_size),
+                    self.hc_norm.weight,
+                    q8_pack,
+                    hc=self.hc_count,
+                    hidden=self.hidden_size,
+                    lowrank=lowrank,
+                    eps=self.hc_norm.eps,
+                    pending_block_out=block_out,
+                    pending_inject=inject_in,
+                )
+                hc_verify_read.note_engaged(rows, context)
+                return mixed.reshape(*lead, self.hidden_size)
         mixed, written, inject = hc_verify_read.read_rows(
             hyper_input.reshape(rows, self.hc_count * self.hidden_size),
             self.hc_norm.weight,

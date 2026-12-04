@@ -42,6 +42,18 @@ def module_weights(module: Any) -> list:
         if hasattr(value, "nbytes") and id(value) not in seen:
             seen.add(id(value))
             arrays.append(value)
+    # Include pre-packed read-only kernel weight tuples (e.g., 8-bit HC verify
+    # packs) stored on submodules so native ReplaySite pins their buffers
+    # directly instead of copying them into program constants.
+    if hasattr(module, "named_modules"):
+        for _mname, sub in module.named_modules():
+            for attr in ("_q8_verify_pack", "_v3_pack"):
+                pack = getattr(sub, attr, None)
+                if isinstance(pack, (tuple, list)):
+                    for value in pack:
+                        if hasattr(value, "nbytes") and id(value) not in seen:
+                            seen.add(id(value))
+                            arrays.append(value)
     return arrays
 
 
