@@ -321,3 +321,54 @@ def test_streaming_build_never_loads_or_reuses_a_verified_stamp(tmp_path, monkey
                                     "--out", str(tmp_path / "runs"), "--run-id", "promote"])
     with pytest.raises(Qwen4ForgeError, match="Checksum mismatch before full-load"):
         forge._cmd_verify(verify_args)
+
+
+def test_qwen4_dynamic_recipes_and_combined_ple_and_tokenizer_compat(tmp_path):
+    from mtplx.commands.forge_qwen4_exp import (
+        QWEN4_QUALITY_RECIPE,
+        QWEN4_SPEED_GDN8_RECIPE,
+        QWEN4_SPEED_GDN16_RECIPE,
+        QWEN4_SPEED_RECIPE,
+        TOKENIZER_ASSET_SUBDIRS,
+        _source_weight_map,
+        ngram_shards,
+    )
+
+    assert "tokenizer-compat" in TOKENIZER_ASSET_SUBDIRS
+    gdn16 = named_recipe(QWEN4_SPEED_GDN16_RECIPE)
+    gdn8 = named_recipe(QWEN4_SPEED_GDN8_RECIPE)
+    spd = named_recipe(QWEN4_SPEED_RECIPE)
+    qual = named_recipe(QWEN4_QUALITY_RECIPE)
+    assert spd["qwen4_qsa_8bit"] is True and qual["body_bits"] == 8
+    assert any(o["suffix"] == "linear_attn.in_proj_qkv" and o["quantize"] is False for o in gdn16["module_overrides"])
+    assert any(o["suffix"] == "linear_attn.in_proj_qkv" and o["bits"] == 8 for o in gdn8["module_overrides"])
+
+    # Combined unsharded PLE tensor under model.layers.1 (0-based for ple_layer_ids=[2])
+    src = tmp_path / "qwen4_moe_combined"
+    src.mkdir()
+    cfg = {
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "ple_layer_ids": [2],
+        },
+    }
+    combined_key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {combined_key: "model-00001-of-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    shards = ngram_shards(src, cfg)
+    assert shards == [(combined_key, src / "model-00001-of-00001.safetensors")]
+
+    # Single-file model.safetensors fallback (e.g. Qwen4-4B without index.json)
+    single_dir = tmp_path / "qwen4_4b_single"
+    single_dir.mkdir()
+    hdr = json.dumps({"model.embed_tokens.weight": {"dtype": "BF16", "shape": [4, 4], "data_offsets": [0, 32]}}).encode()
+    (single_dir / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 32)
+    assert _source_weight_map(single_dir) == {"model.embed_tokens.weight": "model.safetensors"}
+

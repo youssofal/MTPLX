@@ -43,6 +43,24 @@ from mtplx.backends.fences import STAGED_NGRAM_LAYOUT
 NGRAM_FILE = "ngram-table.safetensors"
 MTP_FILE = "mtp.safetensors"
 NGRAM_KEY = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{index}.weight"
+NGRAM_KEY_TEMPLATES = (
+    "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{index}.weight",
+    "model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{index}.weight",
+)
+NGRAM_COMBINED_KEYS = (
+    "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight",
+    "model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight",
+)
+GDN_PROJ_SUFFIXES = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_qkvz",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_ba",
+    "linear_attn.in_proj_b",
+    "linear_attn.in_proj_a",
+    "linear_attn.out_proj",
+)
+TOKENIZER_ASSET_SUBDIRS = ("tokenizer-compat", "tiktoken")
 
 #: The runtime's fixed-M4 verify lane (qwen4_fixed_verify) pins the production
 #: sidecar layout to 4-bit / 32-group; other widths load but are refused at the
@@ -51,6 +69,10 @@ NGRAM_PRODUCTION_LAYOUT = STAGED_NGRAM_LAYOUT
 
 QUALITY_RECIPE = "flash-next-optimized-quality"
 SPEED_RECIPE = "flash-next-optimized-speed"
+QWEN4_SPEED_RECIPE = "qwen4-optimized-speed"
+QWEN4_SPEED_GDN16_RECIPE = "qwen4-optimized-speed-gdn16"
+QWEN4_SPEED_GDN8_RECIPE = "qwen4-optimized-speed-gdn8"
+QWEN4_QUALITY_RECIPE = "qwen4-optimized-quality"
 QUALITY_NAME = "Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"
 QUALITY_REPO = f"Youssofal/{QUALITY_NAME}"
 QUALITY_SERVED_ID = "mtplx-flash-next-optimized-quality"
@@ -66,6 +88,28 @@ NAMED_RECIPES = {
         "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
     },
     QUALITY_RECIPE: {
+        "body_bits": 8, "body_group_size": 64, "body_mode": "affine",
+        "ngram": {"bits": 4, "group_size": 32},
+        "qwen4_mtp_bits": 8, "qwen4_qsa_8bit": True,
+    },
+    QWEN4_SPEED_RECIPE: {
+        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "ngram": {"bits": 4, "group_size": 32},
+        "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
+    },
+    QWEN4_SPEED_GDN16_RECIPE: {
+        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "ngram": {"bits": 4, "group_size": 32},
+        "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
+        "module_overrides": [{"suffix": s, "quantize": False} for s in GDN_PROJ_SUFFIXES],
+    },
+    QWEN4_SPEED_GDN8_RECIPE: {
+        "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
+        "ngram": {"bits": 4, "group_size": 32},
+        "qwen4_mtp_bits": 4, "qwen4_qsa_8bit": True,
+        "module_overrides": [{"suffix": s, "bits": 8, "group_size": 64} for s in GDN_PROJ_SUFFIXES],
+    },
+    QWEN4_QUALITY_RECIPE: {
         "body_bits": 8, "body_group_size": 64, "body_mode": "affine",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 8, "qwen4_qsa_8bit": True,
@@ -207,17 +251,35 @@ def ngram_layer(config: dict[str, Any]) -> int | None:
     return ngram.layers[0]
 
 
+def _source_weight_map(source: Path) -> dict[str, str]:
+    index_path = source / "model.safetensors.index.json"
+    if index_path.is_file():
+        return _load_json(index_path)["weight_map"]
+    single = source / "model.safetensors"
+    if single.is_file():
+        header, _ = read_safetensors_header(single)
+        return {k: "model.safetensors" for k in header if k != "__metadata__"}
+    raise Qwen4ForgeError(f"no model.safetensors.index.json or model.safetensors in {source}")
+
+
 def ngram_shards(source: Path, config: dict[str, Any]) -> list[tuple[str, Path]]:
     layer = ngram_layer(config)
     if layer is None:
         return []
-    weight_map = _load_json(source / "model.safetensors.index.json")["weight_map"]
-    shards: list[tuple[str, Path]] = []
-    index = 0
-    while (key := NGRAM_KEY.format(layer=layer, index=index)) in weight_map:
-        shards.append((key, source / weight_map[key]))
-        index += 1
-    return shards
+    weight_map = _source_weight_map(source)
+    for template in NGRAM_KEY_TEMPLATES:
+        shards: list[tuple[str, Path]] = []
+        index = 0
+        while (key := template.format(layer=layer, index=index)) in weight_map:
+            shards.append((key, source / weight_map[key]))
+            index += 1
+        if shards:
+            return shards
+    for combined in NGRAM_COMBINED_KEYS:
+        key = combined.format(layer=layer)
+        if key in weight_map:
+            return [(key, source / weight_map[key])]
+    return []
 
 
 def write_ngram_sidecar(
@@ -354,13 +416,14 @@ def convert_body(
     config.pop("model_file", None)
     model = Model(ModelArgs.from_dict(config))
 
-    weight_map = _load_json(source / "model.safetensors.index.json")["weight_map"]
+    weight_map = _source_weight_map(source)
     weights: dict[str, Any] = {}
     for filename in sorted(set(weight_map.values())):
-        # Exclude sidecars before sanitize: concatenating the 95 GiB BF16
+        # Exclude sidecars before sanitize: concatenating the 41B-51B BF16
         # table even lazily is unnecessary and retains the source graph.
         weights.update({k: v for k, v in mx.load(str(source / filename)).items()
                         if ".ngram_embedding.shard_" not in k
+                        and not k.endswith(".ngram_embedding.weight")
                         and not k.startswith(("mtp.", "model.visual.", "vision_tower."))})
     weights = model.sanitize(weights)
     dtype_name = config.get("torch_dtype") or _text_config(config).get("dtype")
@@ -429,6 +492,8 @@ def convert_body(
             continue
         if item.suffix in {".json", ".jinja", ".txt", ".md"} and item.is_file():
             shutil.copy2(item, destination / item.name)
+        elif item.is_dir() and item.name in TOKENIZER_ASSET_SUBDIRS:
+            shutil.copytree(item, destination / item.name, dirs_exist_ok=True)
     return {"shards": count, "bytes": total_size, "parameters": total_parameters}
 
 
@@ -505,7 +570,7 @@ def write_mtp_sidecar(
 
     config = _load_json(source / "config.json")
     hidden = int(_text_config(config)["hidden_size"])
-    weight_map = _load_json(source / "model.safetensors.index.json")["weight_map"]
+    weight_map = _source_weight_map(source)
     by_file: dict[str, list[str]] = {}
     for key, filename in weight_map.items():
         if key.startswith("mtp."):
