@@ -1431,3 +1431,60 @@ def test_widened_qwen4_tap_reduction_matches_next_attn_hc_and_passthrough(tmp_pa
     mx.eval(pre_reduced)
     out = reduce_widened_tap(inner, 1, pre_reduced, hidden_size=rt.model.args.hidden_size)
     assert np.array_equal(np.array(out), np.array(pre_reduced))
+
+
+def test_qwen4_stage3_decoder_subclasses_forward_tap_prev_out(tmp_path):
+    """Stage-3 DecoderLayer subclasses installed by production serve must forward tap_prev_out."""
+
+    import inspect
+
+    from mtplx.qwen4_m4_stage3 import (
+        _DraftRowDecoderLayer,
+        _M4PairedRoutedGluResidualTailDecoderLayer,
+        _M4RoutedDownResidualTailDecoderLayer,
+        _m4_paired_routed_glu_residual_tail_layer_forward,
+        _m4_routed_down_residual_tail_layer_forward,
+        _moe_grouped_verify_layer_forward,
+        _rows_layer_forward,
+    )
+
+    for obj in (
+        _M4PairedRoutedGluResidualTailDecoderLayer.__call__,
+        _M4RoutedDownResidualTailDecoderLayer.__call__,
+        _DraftRowDecoderLayer.__call__,
+        _m4_paired_routed_glu_residual_tail_layer_forward,
+        _m4_routed_down_residual_tail_layer_forward,
+        _moe_grouped_verify_layer_forward,
+        _rows_layer_forward,
+    ):
+        assert "tap_prev_out" in inspect.signature(obj).parameters
+
+    rt = _build_widened_qwen4_runtime(tmp_path, seed=213, hc_count=4)
+    inner = rt.model.model
+    prompt = [3, 9, 4, 22, 17, 8]
+    ref_cache = rt.model.make_cache()
+    ref_taps = {0: None, 2: None, "_reduced": True}
+    ref_logits = rt.model(mx.array([prompt], dtype=mx.int32), cache=ref_cache, taps=ref_taps)
+    mx.eval(ref_logits, ref_taps[0], ref_taps[2])
+
+    for sub_cls in (
+        _M4PairedRoutedGluResidualTailDecoderLayer,
+        _M4RoutedDownResidualTailDecoderLayer,
+        _DraftRowDecoderLayer,
+    ):
+        orig = [type(layer) for layer in inner.layers]
+        try:
+            for layer in inner.layers:
+                layer.__class__ = sub_cls
+            c = rt.model.make_cache()
+            taps = {0: None, 2: None, "_reduced": True}
+            logits = rt.model(mx.array([prompt], dtype=mx.int32), cache=c, taps=taps)
+            mx.eval(logits, taps[0], taps[2])
+            assert taps[0] is not None and taps[2] is not None
+            assert taps[0].shape == ref_taps[0].shape
+            assert taps[2].shape == ref_taps[2].shape
+            assert np.array_equal(np.array(taps[0]), np.array(ref_taps[0]))
+            assert np.array_equal(np.array(taps[2]), np.array(ref_taps[2]))
+        finally:
+            for layer, ocls in zip(inner.layers, orig):
+                layer.__class__ = ocls

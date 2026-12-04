@@ -623,11 +623,14 @@ def _m4_routed_down_residual_tail_layer_forward(
     input_ids: mx.array,
     ssm_mask: mx.array,
     cache: Any,
+    tap_prev_out: list[Any] | None = None,
 ) -> mx.array:
     if "ple" in layer:
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
     mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if tap_prev_out is not None:
+        tap_prev_out[0] = mixed
     if layer.is_linear:
         block_out = layer.linear_attn(mixed, ssm_mask, cache)
     else:
@@ -652,11 +655,14 @@ def _m4_paired_routed_glu_residual_tail_layer_forward(
     input_ids: mx.array,
     ssm_mask: mx.array,
     cache: Any,
+    tap_prev_out: list[Any] | None = None,
 ) -> mx.array:
     if "ple" in layer:
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
     mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if tap_prev_out is not None:
+        tap_prev_out[0] = mixed
     if layer.is_linear:
         block_out = layer.linear_attn(mixed, ssm_mask, cache)
     else:
@@ -683,6 +689,7 @@ def _moe_grouped_verify_layer_forward(
     input_ids: mx.array,
     ssm_mask: mx.array,
     cache: Any,
+    tap_prev_out: list[Any] | None = None,
 ) -> mx.array:
     """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``2 <= M <= 16``."""
 
@@ -691,6 +698,8 @@ def _moe_grouped_verify_layer_forward(
     if "ple" in layer:
         hidden = hidden + layer.ple(hidden, input_ids, cache)
     mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if tap_prev_out is not None:
+        tap_prev_out[0] = mixed
     if layer.is_linear:
         block_out = layer.linear_attn(mixed, ssm_mask, cache)
     else:
@@ -749,7 +758,7 @@ class _M4RoutedDownReduceSparseMoeBlock(SparseMoeBlock):
 
 
 class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache):
+    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
         rows = int(hidden.size // hidden.shape[-1])
         if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
@@ -761,6 +770,7 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
                     input_ids=input_ids,
                     ssm_mask=ssm_mask,
                     cache=cache,
+                    tap_prev_out=tap_prev_out,
                 )
         if rows == 4:
             return _m4_routed_down_residual_tail_layer_forward(
@@ -769,12 +779,14 @@ class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
                 input_ids=input_ids,
                 ssm_mask=ssm_mask,
                 cache=cache,
+                tap_prev_out=tap_prev_out,
             )
         return super().__call__(
             hidden,
             input_ids=input_ids,
             ssm_mask=ssm_mask,
             cache=cache,
+            tap_prev_out=tap_prev_out,
         )
 
 
@@ -787,6 +799,7 @@ def _rows_layer_forward(
     cache: Any,
     context: str,
     form: str,
+    tap_prev_out: list[Any] | None = None,
 ) -> mx.array:
     """The layer at a decode width other than four (launch cut decode_widths):
     the stock layer with its expert block and residual write in the fused
@@ -798,6 +811,8 @@ def _rows_layer_forward(
         hidden = hidden + layer.ple(hidden, input_ids, cache)
 
     mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if tap_prev_out is not None:
+        tap_prev_out[0] = mixed
     if layer.is_linear:
         block_out = layer.linear_attn(mixed, ssm_mask, cache)
     else:
@@ -816,7 +831,7 @@ class _DraftRowDecoderLayer(DecoderLayer):
     ``moe_draft_row``, bound by ``moe_rows.install_draft_layer``); every other
     call is the stock layer."""
 
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache):
+    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
         from .kernels import launch_cuts, moe_rows
 
         rows = int(hidden.size // hidden.shape[-1])
@@ -824,6 +839,8 @@ class _DraftRowDecoderLayer(DecoderLayer):
         if form is not None and not self.is_linear and "ple" not in self:
             moe_rows.note_draft_engaged()
             mixed, hyper, inject = self.attn_hyper_connection(hidden)
+            if tap_prev_out is not None:
+                tap_prev_out[0] = mixed
             block_out = self.self_attn(mixed, cache)
             mixed, hyper, inject = self.mlp_hyper_connection(
                 hyper, pending=(block_out, inject)
@@ -836,6 +853,7 @@ class _DraftRowDecoderLayer(DecoderLayer):
             input_ids=input_ids,
             ssm_mask=ssm_mask,
             cache=cache,
+            tap_prev_out=tap_prev_out,
         )
 
 
@@ -856,7 +874,7 @@ def install_draft_row_layer(text: Any) -> dict[str, Any]:
 
 
 class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache):
+    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
         rows = int(hidden.size // hidden.shape[-1])
         if rows == 4:
             return _m4_paired_routed_glu_residual_tail_layer_forward(
@@ -865,6 +883,7 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                 input_ids=input_ids,
                 ssm_mask=ssm_mask,
                 cache=cache,
+                tap_prev_out=tap_prev_out,
             )
         if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
             from .kernels import moe_grouped_verify
@@ -876,6 +895,7 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     input_ids=input_ids,
                     ssm_mask=ssm_mask,
                     cache=cache,
+                    tap_prev_out=tap_prev_out,
                 )
         if rows <= 8 and hidden.dtype == mx.bfloat16:
             from .kernels import moe_rows
@@ -890,12 +910,14 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     cache=cache,
                     context=served[0],
                     form=served[1],
+                    tap_prev_out=tap_prev_out,
                 )
         return super().__call__(
             hidden,
             input_ids=input_ids,
             ssm_mask=ssm_mask,
             cache=cache,
+            tap_prev_out=tap_prev_out,
         )
 
 
