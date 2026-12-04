@@ -40,7 +40,12 @@ __all__ = [
     "select_gdn_split_k",
 ]
 
-_V3_SHADER_DIR = Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+_PKG_V3_SHADER_DIR = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
+_V3_SHADER_DIR = (
+    _PKG_V3_SHADER_DIR
+    if (_PKG_V3_SHADER_DIR / "mtplx_v3_common.h").is_file()
+    else Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+)
 
 _ROUTE_COUNTERS: dict[str, int] = {
     "tree_step_single": 0,

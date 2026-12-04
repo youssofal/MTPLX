@@ -44,8 +44,13 @@ SUPPORTED_BITS = (2, 3, 4, 5, 6, 8)
 SUPPORTED_GROUP_SIZES = (32, 64)
 SUPPORTED_DTYPES = (mx.float16, mx.bfloat16)
 
+_PKG_V3_KERNEL_DIR = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_V3_KERNEL_DIR = _REPO_ROOT / "native" / "kernels" / "v3"
+_V3_KERNEL_DIR = (
+    _PKG_V3_KERNEL_DIR
+    if (_PKG_V3_KERNEL_DIR / "mtplx_v3_common.h").is_file()
+    else _REPO_ROOT / "native" / "kernels" / "v3"
+)
 _V3_COMMON_H = _V3_KERNEL_DIR / "mtplx_v3_common.h"
 _V3_MOE_METAL = _V3_KERNEL_DIR / "mtplx_moe_affine_panel.metal"
 

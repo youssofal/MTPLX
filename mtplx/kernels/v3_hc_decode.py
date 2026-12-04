@@ -43,7 +43,12 @@ __all__ = [
     "select_hc_split_h",
 ]
 
-_V3_SHADER_DIR = Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+_PKG_V3_SHADER_DIR = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
+_V3_SHADER_DIR = (
+    _PKG_V3_SHADER_DIR
+    if (_PKG_V3_SHADER_DIR / "mtplx_v3_common.h").is_file()
+    else Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+)
 
 _ROUTE_COUNTERS: dict[str, int] = {
     "pre_mix_single": 0,

@@ -100,7 +100,12 @@ DEFAULT_PREFILL_W4A8_MIN_PROMPT_LEN: int = 128
 DEFAULT_RELAXED_SPEC_EXTREME_TAU: float = 0.05
 DEFAULT_RELAXED_SPEC_KL_BUDGET: float = 0.02
 
-V3_KERNEL_DIR: Path = Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+_PKG_V3_KERNEL_DIR: Path = Path(__file__).resolve().parents[1] / "native" / "kernels" / "v3"
+V3_KERNEL_DIR: Path = (
+    _PKG_V3_KERNEL_DIR
+    if (_PKG_V3_KERNEL_DIR / "mtplx_v3_common.h").is_file()
+    else Path(__file__).resolve().parents[2] / "native" / "kernels" / "v3"
+)
 
 
 # ---------------------------------------------------------------- exceptions
