@@ -1315,7 +1315,7 @@ class TensorOffsetQSACache:
                     "QSA fused K/V gather requires [1,heads,capacity,head_dim] "
                     "key and value banks of one 16-bit float type (BF16 or FP16)"
                 )
-            if rows_gather:
+            if rows_gather and raw_capacity >= 16_384 and raw_capacity % 4 == 0:
                 from .kernels.qwen4_qsa_m4_fused_kv_gather import (
                     bind_qwen4_qsa_m4_fused_kv_gather,
                 )
@@ -1524,13 +1524,14 @@ class TensorOffsetQSACache:
         self.kv._granted = True
         self.kv.growth_after_grant = False
         if self.fixed_rows_gather and self.fused_rows_gather_kv_m4:
-            from .kernels.qwen4_qsa_m4_fused_kv_gather import (
-                bind_qwen4_qsa_m4_fused_kv_gather,
-            )
+            if raw_capacity >= 16_384 and raw_capacity % 4 == 0:
+                from .kernels.qwen4_qsa_m4_fused_kv_gather import (
+                    bind_qwen4_qsa_m4_fused_kv_gather,
+                )
 
-            self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
-                capacity=raw_capacity, keys=self.kv.keys, values=self.kv.values
-            )
+                self.rows_gather_kv_m4 = bind_qwen4_qsa_m4_fused_kv_gather(
+                    capacity=raw_capacity, keys=self.kv.keys, values=self.kv.values
+                )
         return True
 
     def activate_rows_gather(self, logical_end: int) -> bool:
@@ -1543,7 +1544,7 @@ class TensorOffsetQSACache:
         ):
             return False
         self.fixed_rows_gather = True
-        if self.fused_rows_gather_kv_m4:
+        if self.fused_rows_gather_kv_m4 and self.capacity >= 16_384 and self.capacity % 4 == 0:
             from .kernels.qwen4_qsa_m4_fused_kv_gather import (
                 bind_qwen4_qsa_m4_fused_kv_gather,
             )
