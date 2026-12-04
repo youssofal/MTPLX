@@ -86,6 +86,7 @@ BARE_SPEED_KEEP_BF16_SUFFIXES = (
 BARE_SPEED_EIGHT_BIT_SUFFIXES = (
     "embed_tokens",
     "lm_head",
+    "linear_attn.out_proj",
     "mlp.gate",
     "shared_expert_gate",
     "shared_expert.gate_proj",

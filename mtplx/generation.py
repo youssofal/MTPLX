@@ -15812,7 +15812,11 @@ def generate_mtpk(
                     _draft_conf_needed or _draft_conf_width_threshold is not None,
                 ),
                 ("policy_metrics", bool(wants_policy_metrics)),
-                ("adaptive_policy", adaptive_policy is not None),
+                (
+                    "adaptive_policy",
+                    adaptive_policy is not None
+                    and bool(getattr(adaptive_policy, "wants_draft_metrics", True)),
+                ),
                 ("adaptive_width_policy", adaptive_width_policy is not None),
                 ("adaptive_dtemp", _dtemp_controller is not None),
                 ("mtp_corrector", mtp_corrector is not None),
