@@ -658,13 +658,21 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     monkeypatch.delenv("MTPLX_COMPILED_VERIFY")
 
-    # A pack of other sizes takes the lane too: the verify step is generic in
-    # every size (mtplx/backends/fences.py). What its sizes do not get is the
-    # expert lane, whose kernels have Flash-Next's width compiled in.
+    # A pack of supported Qwen4-35B-A3B width (2048) takes the expert lane too;
+    # an unsupported non-multiple-of-512 width (1536) keeps fixed verify without stage3.
     other = _flash_next_fixed_m4_config()
     other["text_config"].update(hidden_size=2048, ple_embed_dim=2048)
     other["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
     write(other)
+    overrides = _server_runtime_env_overrides(args, {})
+    assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
+    assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
+    assert overrides["MTPLX_QWEN4_M4_STAGE3"] == "1"
+
+    odd = _flash_next_fixed_m4_config()
+    odd["text_config"].update(hidden_size=1792, ple_embed_dim=1792)
+    odd["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
+    write(odd)
     overrides = _server_runtime_env_overrides(args, {})
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"

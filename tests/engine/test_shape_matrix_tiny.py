@@ -212,6 +212,10 @@ def test_the_lane_plan_says_what_a_shape_does_not_get(shape):
         return
     assert plan.geometry == Geometry.from_config(shape.config())
     declined = {verdict.fence.name for verdict in plan.declined}
-    assert "stream_kernels" in declined  # every candidate is wider or narrower than 2,560
+    assert declined  # every non-Flash-Next candidate declines at least one fence
+    if shape is candidate_shapes.MIDSIZE_EXPERTS:
+        assert "expert_lane" in declined  # 192 experts is not a multiple of 128
+    else:
+        assert "stream_kernels" in declined  # wider or narrower than 2048 / 2560
     for line in plan.lines()[1:]:
         assert " off for this pack: " in line and "Without it, " in line

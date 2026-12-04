@@ -64,9 +64,11 @@ def test_an_fp16_sibling_is_told_which_bfloat16_kernels_it_does_not_get():
 
 def test_a_fence_names_the_first_size_that_differs():
     midsize = candidate_shapes.MIDSIZE_EXPERTS.geometry()
-    assert fences.EXPERT_LANE.why_not(midsize) == "width is 2048, built for 2560"
-    assert fences.STREAM_KERNELS.why_not(midsize) == "width is 2048, built for 2560"
-    assert fences.RECURRENT_KERNELS.why_not(midsize) == "conv width is 8192, built for 10240"
+    assert "experts is 192" in fences.EXPERT_LANE.why_not(midsize)
+    assert fences.STREAM_KERNELS.why_not(midsize) == ""
+    assert fences.RECURRENT_KERNELS.why_not(midsize) == ""
+    dense = candidate_shapes.DENSE_NGRAM.geometry()
+    assert fences.STREAM_KERNELS.why_not(dense) == "width is 5120, built for 2048 or 2560"
     assert fences.ROUNDED_BANK.why_not(midsize) == ""
     assert fences.DRAFT_VOCABULARY.why_not(midsize) == ""
 
@@ -91,7 +93,7 @@ def test_a_dense_27b_keeps_the_recurrent_kernels():
 def test_the_startup_lines_name_each_fence_and_what_the_pack_runs_instead():
     lines = fences.survey(candidate_shapes.MIDSIZE_EXPERTS.geometry()).lines()
     assert lines[0].startswith("[mtplx] pack geometry: 2048 wide, 40 layers")
-    assert any(line.startswith("[mtplx] expert_lane off for this pack: width is 2048") for line in lines)
+    assert any(line.startswith("[mtplx] expert_lane off for this pack: experts is 192") for line in lines)
     assert all("Without it, " in line for line in lines[1:])
     besides = fences.survey(candidate_shapes.MIDSIZE_EXPERTS.geometry()).lines(besides=(fences.EXPERT_LANE,))
     assert not any("expert_lane" in line for line in besides)
@@ -174,7 +176,7 @@ def test_a_refused_call_is_counted_under_the_fence_and_its_reason():
     assert not fences.STREAM_KERNELS.admits(width=5120, streams=4, stream_rank=640)
     assert not fences.ROUNDED_BANK.admits(head_dim=128)
     assert fences.declines() == {
-        "stream_kernels": {"width is 5120, built for 2560": 2},
+        "stream_kernels": {"width is 5120, built for 2048 or 2560": 2},
         "rounded_attention_bank": {"head dim is 128, built for 256": 1},
     }
     assert fences.survey(FLASH_NEXT).report()["calls_declined"] == fences.declines()
@@ -183,7 +185,8 @@ def test_a_refused_call_is_counted_under_the_fence_and_its_reason():
 def test_a_module_asks_only_about_the_sizes_its_kernel_depends_on():
     # The convolution kernel of a recurrent layer does not care about value heads.
     assert fences.RECURRENT_KERNELS.admits(conv_width=10_240, key_width=2048, conv_kernel=4, key_head_dim=128)
-    assert not fences.RECURRENT_KERNELS.admits(value_heads=32, value_head_dim=128, key_heads=16)
+    assert fences.RECURRENT_KERNELS.admits(value_heads=32, value_head_dim=128, key_heads=16)
+    assert not fences.RECURRENT_KERNELS.admits(value_heads=24, value_head_dim=128, key_heads=16)
     with pytest.raises(KeyError):
         fences.RECURRENT_KERNELS.admits(width=2560)  # not a size that fence is built for
 
