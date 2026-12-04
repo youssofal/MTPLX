@@ -4866,34 +4866,45 @@ class _SModeRequestSession:
         layers = list(getattr(inner, "layers", []) or [])
 
         # Law 1: strictly iterate text.model.layers ONLY; never touch vision_tower/visual!
+        # Law 2 chip fence: on M5 NAX, MLX's native quantized_matmul already uses
+        # hardware NAX tensor cores (~764 tok/s on 27B vs ~94 tok/s for the scalar
+        # SIMD W4A8 kernel). Keep dense prefill_w4a8_linear fenced to M1-M4 unless
+        # MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX=1; routed MoE W4A8 uses its own NAX kernel.
+        from .engine.contracts import ChipTier
+
+        _allow_dense_prefill_w4a8 = (
+            profile.chip_tier != ChipTier.M5_NAX
+            or (os.environ.get("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "").strip() == "1")
+        )
         candidates: list[Any] = []
-        for layer in layers:
-            for container_name in ("self_attn", "linear_attn", "mlp"):
-                container = getattr(layer, container_name, None)
-                if container is None:
-                    continue
-                for proj_name in (
-                    "q_proj",
-                    "k_proj",
-                    "v_proj",
-                    "o_proj",
-                    "out_proj",
-                    "gate_proj",
-                    "up_proj",
-                    "down_proj",
-                    "in_proj_qkv",
-                    "in_proj_z",
-                ):
-                    mod = getattr(container, proj_name, None)
-                    if (
-                        isinstance(mod, nn.QuantizedLinear)
-                        and getattr(mod, "mode", "affine") == "affine"
-                        and int(getattr(mod, "bits", 0)) in (4, 8)
-                        and int(getattr(mod, "group_size", 0)) in (32, 64)
-                        and getattr(mod, "scales", None) is not None
-                        and getattr(mod, "biases", None) is not None
+        if _allow_dense_prefill_w4a8:
+            for layer in layers:
+                for container_name in ("self_attn", "linear_attn", "mlp"):
+                    container = getattr(layer, container_name, None)
+                    if container is None:
+                        continue
+                    for proj_name in (
+                        "q_proj",
+                        "k_proj",
+                        "v_proj",
+                        "o_proj",
+                        "out_proj",
+                        "gate_proj",
+                        "up_proj",
+                        "down_proj",
+                        "in_proj_qkv",
+                        "in_proj_z",
                     ):
-                        candidates.append(mod)
+                        mod = getattr(container, proj_name, None)
+                        if (
+                            isinstance(mod, nn.QuantizedLinear)
+                            and getattr(mod, "mode", "affine") == "affine"
+                            and int(getattr(mod, "bits", 0)) in (4, 8)
+                            and int(getattr(mod, "group_size", 0)) in (32, 64)
+                            and getattr(mod, "scales", None) is not None
+                            and getattr(mod, "biases", None) is not None
+                        ):
+                            candidates.append(mod)
 
         def _make_w4a8_wrapper(mod: Any, orig_cls: type):
             bits = int(mod.bits)
@@ -5189,6 +5200,23 @@ class _SModeRequestSession:
         """Convert full-attention KVCache layers into TieredRotKVCache adapters past crossover."""
         if not self.tiered_rot_kv_active or not cache:
             return False
+        # Law 2 fence on M5 NAX: replacing native KVCache with TieredRotKVCache
+        # bypasses compiled verify graphbanks (51.6 -> 16.4 tok/s at 4K on 27B
+        # while saving < 0.05 GB). Preserve compiled verify below 64K on M5 NAX
+        # unless MTPLX_SMODE_KV_CROSSOVER or MTPLX_SMODE_TIERED_KV_MIN_CONTEXT
+        # explicitly opts into an earlier crossover.
+        from .engine.contracts import ChipTier
+
+        if (
+            self.profile.chip_tier == ChipTier.M5_NAX
+            and not (os.environ.get("MTPLX_SMODE_KV_CROSSOVER") or "").strip()
+        ):
+            try:
+                min_ctx = int(os.environ.get("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT") or "65536")
+            except ValueError:
+                min_ctx = 65536
+            if int(self.prompt_len) < min_ctx:
+                return False
         text = getattr(self.rt.model, "language_model", self.rt.model)
         inner = getattr(text, "model", text)
         layers = list(getattr(inner, "layers", []) or [])
