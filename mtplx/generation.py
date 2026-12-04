@@ -11,6 +11,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import contextlib
+import contextvars
 import inspect
 import json
 import os
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from .a3b_compiled_target_prefix import (
@@ -37,6 +39,7 @@ from .adaptive_dtemp import build_adaptive_dtemp_controller
 from . import round_program as _round_program
 from .attention_context import (
     attention_phase,
+    current_attention_phase,
     exact_verify,
     model_forward_kind,
     row_stable_verify,
@@ -4129,6 +4132,928 @@ def a3b_route_decline_counts() -> dict[str, int]:
     return dict(_A3B_ROUTE_DECLINES)
 
 
+# ---------------------------------------------------------------------------
+# MTPLX v3 End-to-End Fast-Win & Opt-In S-Mode Helpers (Wave 3A-1)
+# ---------------------------------------------------------------------------
+
+
+def _compute_mode_label(mode: Any) -> str:
+    """Canonical string label for a ComputeMode IntEnum."""
+    from .engine.contracts import ComputeMode
+
+    if mode == ComputeMode.SMODE_STANDARD:
+        return "smode_std"
+    if mode == ComputeMode.SMODE_EXTREME:
+        return "smode_extreme"
+    return "lossless"
+
+
+def _resolve_v3_compute_mode(rt: MTPLXRuntime, compute_mode: Any = None):
+    """Resolve ComputeMode with load-time immutability and ZERO mtplx.smode import in LOSSLESS."""
+    from .engine.contracts import ComputeMode, parse_compute_mode
+
+    runtime_mode_raw = getattr(rt, "compute_mode", None)
+    runtime_mode = (
+        parse_compute_mode(runtime_mode_raw)
+        if runtime_mode_raw is not None
+        else None
+    )
+    if compute_mode is not None:
+        requested = parse_compute_mode(compute_mode)
+        if runtime_mode is not None and requested != runtime_mode:
+            raise RuntimeError(
+                f"compute_mode is load-time immutable: runtime loaded as "
+                f"{_compute_mode_label(runtime_mode)!r}, request asked for {_compute_mode_label(requested)!r}"
+            )
+        return requested
+    if runtime_mode is not None:
+        return runtime_mode
+    env_mode = os.environ.get("MTPLX_COMPUTE_MODE")
+    if env_mode:
+        return parse_compute_mode(env_mode)
+    return ComputeMode.LOSSLESS
+
+
+def _v3_lookup_chain_enabled(*, verify_strategy: str | None = None) -> bool:
+    """4-gram prompt & self-copy lookup chain is ON by default (Law 2).
+
+    Kill switch: ``MTPLX_LOOKUP_CHAIN=0``.
+    When ``MTPLX_LOOKUP_CHAIN`` is unset and ``MTPLX_CONTEXT_COPY=0`` (or
+    ``MTPLX_CONTEXT_COPY_BATCHED=0`` on the batched lane) was set explicitly
+    to isolate pure-MTP tests, honor that isolation cleanly.
+    """
+    raw = os.environ.get("MTPLX_LOOKUP_CHAIN")
+    if raw is not None:
+        return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+    cc_raw = os.environ.get("MTPLX_CONTEXT_COPY")
+    if cc_raw is not None and cc_raw.strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    if verify_strategy == "batched":
+        cb_raw = os.environ.get("MTPLX_CONTEXT_COPY_BATCHED")
+        if cb_raw is not None and cb_raw.strip().lower() in {"0", "false", "no", "off"}:
+            return False
+    return True
+
+
+def _v3_lookup_chain_priority() -> bool:
+    """True when ``MTPLX_LOOKUP_CHAIN=1`` explicitly prioritizes 4-gram lookup over 6-gram ccopy."""
+    raw = os.environ.get("MTPLX_LOOKUP_CHAIN")
+    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _v3_coarse_to_fine_enabled() -> bool:
+    """Coarse-to-fine exact draft vocabulary readout is ON by default when budget allows (Law 2)."""
+    return _env_enabled_default_on("MTPLX_COARSE_TO_FINE_DRAFT")
+
+
+def _v3_moe_panel_fence_enabled() -> bool:
+    """Cell-fenced pure-Metal affine panel MoE routing is ON by default (Law 2)."""
+    return _env_enabled_default_on("MTPLX_V3_MOE_PANEL")
+
+
+def _maybe_install_coarse_to_fine_draft_head(
+    rt: MTPLXRuntime,
+    *,
+    sampler: SamplerConfig,
+    draft_sampler: SamplerConfig,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Attach CoarseToFineDraftLMHead onto Qwen/35B draft readout when budget allows (Law 2)."""
+    if not _v3_coarse_to_fine_enabled():
+        return None, {"installed": False, "reason": "env_disabled"}
+
+    text = getattr(rt.model, "language_model", rt.model)
+    explicit_force = os.environ.get("MTPLX_COARSE_TO_FINE_DRAFT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if getattr(text, "_mtplx_frspec_draft_head", None) is not None and not explicit_force:
+        return None, {"installed": False, "reason": "frspec_compact_active"}
+
+    existing = getattr(text, "_mtplx_coarse_to_fine_draft_head", None)
+    if existing is not None:
+        if getattr(text, "_mtplx_draft_lm_head", None) is not existing:
+            text._mtplx_draft_lm_head = existing
+        return existing, {
+            "installed": True,
+            "reused": True,
+            "vocab_size": int(existing.vocab_size),
+            "hidden_size": int(existing.hidden_size),
+            "coarse_bits": int(existing.coarse_bits),
+            "coarse_group_size": int(existing.coarse_group_size),
+            "shortlist_k": int(existing.shortlist_k),
+            "coarse_vocab_bytes": int(existing.coarse_vocab_bytes()),
+        }
+
+    source_head = (
+        getattr(text, "_mtplx_frspec_saved_head", None)
+        or getattr(text, "_mtplx_draft_lm_head", None)
+        or getattr(text, "lm_head", None)
+    )
+    if source_head is None:
+        return None, {"installed": False, "reason": "no_draft_lm_head"}
+    if type(source_head) not in (nn.QuantizedLinear, nn.Linear):
+        return None, {
+            "installed": False,
+            "reason": f"unsupported_head_type:{type(source_head).__name__}",
+        }
+
+    weight = getattr(source_head, "weight", None)
+    if weight is None or getattr(weight, "ndim", 0) != 2:
+        return None, {"installed": False, "reason": "no_2d_head_weight"}
+
+    vocab_size = int(weight.shape[0])
+    if isinstance(source_head, nn.QuantizedLinear):
+        hidden_size = int(weight.shape[1]) * (32 // int(source_head.bits))
+        src_group = int(getattr(source_head, "group_size", 64) or 64)
+    else:
+        hidden_size = int(weight.shape[1])
+        src_group = 64
+
+    # Avoid overhead on tiny synthetic test models unless explicitly forced.
+    min_vocab = 64 if explicit_force else 4096
+    if vocab_size < min_vocab or hidden_size < 64 or hidden_size % 64 != 0:
+        return None, {
+            "installed": False,
+            "reason": f"below_threshold:V={vocab_size},H={hidden_size}",
+        }
+
+    from .draft_lm_head import CoarseToFineDraftLMHead, coarse_vocab_bytes
+    from .memory_plan import coarse_draft_vocab_bytes_from_config
+    from .system_memory import admission_shortfall_bytes, read_system_memory
+
+    coarse_bits = int(os.environ.get("MTPLX_COARSE_TO_FINE_BITS", "3") or 3)
+    if coarse_bits not in (2, 3):
+        coarse_bits = 3
+    coarse_group_size = 64 if src_group not in (32, 64) else src_group
+
+    cfg_dict = getattr(rt, "raw_config", None)
+    if not isinstance(cfg_dict, dict):
+        cfg_obj = getattr(rt, "config", None)
+        cfg_dict = cfg_obj if isinstance(cfg_obj, dict) else None
+    budget_bytes = coarse_draft_vocab_bytes_from_config(
+        cfg_dict, bits=coarse_bits, group_size=coarse_group_size, enabled=True
+    )
+    if budget_bytes <= 0:
+        budget_bytes = coarse_vocab_bytes(
+            vocab_size, hidden_size, bits=coarse_bits, group_size=coarse_group_size
+        )
+
+    shortfall = admission_shortfall_bytes(
+        read_system_memory(), growth_bytes=int(budget_bytes), floor="shed"
+    )
+    if shortfall > 0:
+        return None, {
+            "installed": False,
+            "reason": "memory_budget_refused",
+            "required_bytes": int(budget_bytes),
+            "shortfall_bytes": int(shortfall),
+        }
+
+    shortlist_k = min(512, max(16, vocab_size // 4))
+    eff_temp = float(draft_sampler.temperature) if draft_sampler.temperature > 0 else 1.0
+    eff_top_k = int(draft_sampler.top_k) if draft_sampler.top_k > 0 else 20
+    eff_top_p = float(draft_sampler.top_p) if 0.0 < draft_sampler.top_p <= 1.0 else 0.95
+    try:
+        started = time.perf_counter()
+        c2f = CoarseToFineDraftLMHead.from_head(
+            source_head,
+            coarse_bits=coarse_bits,
+            coarse_group_size=coarse_group_size,
+            shortlist_k=shortlist_k,
+            mass_threshold=0.995,
+            temperature=eff_temp,
+            top_k=eff_top_k,
+            top_p=eff_top_p,
+        )
+        text._mtplx_coarse_to_fine_draft_head = c2f
+        text._mtplx_draft_lm_head = c2f
+        return c2f, {
+            "installed": True,
+            "reused": False,
+            "vocab_size": int(c2f.vocab_size),
+            "hidden_size": int(c2f.hidden_size),
+            "coarse_bits": int(c2f.coarse_bits),
+            "coarse_group_size": int(c2f.coarse_group_size),
+            "shortlist_k": int(c2f.shortlist_k),
+            "coarse_vocab_bytes": int(c2f.coarse_vocab_bytes()),
+            "priced_budget_bytes": int(budget_bytes),
+            "build_s": round(time.perf_counter() - started, 3),
+        }
+    except Exception as exc:
+        return None, {
+            "installed": False,
+            "reason": f"install_error:{type(exc).__name__}:{exc}",
+        }
+
+
+@contextlib.contextmanager
+def _unwrap_c2f_full_head_scope(rt: MTPLXRuntime):
+    """Temporarily restore full_head while building an mx.compile trace."""
+    text = getattr(rt.model, "language_model", rt.model)
+    cur = getattr(text, "_mtplx_draft_lm_head", None)
+    if cur is not None and hasattr(cur, "full_head") and callable(
+        getattr(cur, "screen_and_evaluate", None)
+    ):
+        text._mtplx_draft_lm_head = cur.full_head
+        try:
+            yield cur
+        finally:
+            text._mtplx_draft_lm_head = cur
+    else:
+        yield None
+
+
+class _V3PanelFencedBinding:
+    """Cell-fenced MoE binding over ``expert_block._Binding`` (Wave 3A-1).
+
+    Preserves Class-A 4-launch for ``B==1, M=1..4`` on 35B (``top_k=8``) where it
+    leads by 3-7%, and routes ``M >= 8`` (batched / tree verify / 8-row copy verify)
+    or ``B > 1`` or arbitrary ``top_k != 8`` (Qwen4 ``top_k=10``) through pure-Metal
+    ``expert_block.v3_panel.forward_v3_panel``.
+    """
+
+    def __init__(self, inner: Any, stats: dict[str, Any]) -> None:
+        self._inner = inner
+        self._stats = stats
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __call__(self, h: mx.array | None, x: mx.array, *, draft: bool = False) -> mx.array | None:
+        if x.ndim != 3:
+            return self._inner(h, x, draft=draft)
+        phase = current_attention_phase()
+        if phase == "prefill":
+            return self._inner(h, x, draft=draft)
+
+        g = self._inner.geometry
+        b, rows = int(x.shape[0]), int(x.shape[1])
+        top_k = int(g.top_k)
+
+        # Class-A 4-launch leads on B==1, M=1..4, top_k==8 (35B-A3B).
+        if b == 1 and 1 <= rows <= 4 and top_k == 8:
+            out = self._inner(h, x, draft=draft)
+            if out is not None:
+                self._stats["class_a_4launch_calls"] += 1
+                self._stats["class_a_widths"].add(rows)
+                return out
+
+        # Route M >= 8, B > 1, or top_k != 8 (e.g. top_k=10 / Qwen4) via v3 affine panel!
+        use_panel = (rows >= 8) or (b > 1) or (top_k != 8)
+        if not use_panel:
+            # M in 5..7, B==1, top_k==8: try inner wide plan first, else v3 panel.
+            out = self._inner(h, x, draft=draft)
+            if out is not None:
+                self._stats["class_a_4launch_calls"] += 1
+                self._stats["class_a_widths"].add(rows)
+                return out
+            use_panel = True
+
+        if use_panel:
+            from .kernels.expert_block import v3_panel
+
+            if v3_panel.supports_geometry(g):
+                try:
+                    eff_h = h if h is not None else mx.zeros(x.shape, dtype=g.dtype)
+                    out = v3_panel.forward_v3_panel(self._inner.block, g, eff_h, x)
+                    self._stats["v3_panel_calls"] += 1
+                    self._stats["v3_panel_rows"] += b * rows
+                    self._stats["v3_panel_widths"].add(b * rows)
+                    return out
+                except Exception as exc:
+                    self._stats["v3_panel_errors"] += 1
+                    self._stats["last_error"] = f"{type(exc).__name__}: {exc}"
+
+        self._stats["stock_fallback_calls"] += 1
+        return None
+
+
+class _V3PanelOnlyBinding:
+    """Direct pure-Metal affine panel binding for unbound MoE layers (e.g. top_k=10 / Qwen4)."""
+
+    def __init__(self, block: Any, geometry: Any, stats: dict[str, Any]) -> None:
+        self.block = block
+        self.geometry = geometry
+        self._stats = stats
+
+    def __call__(self, h: mx.array | None, x: mx.array, *, draft: bool = False) -> mx.array | None:
+        del draft
+        if x.ndim != 3:
+            return None
+        if current_attention_phase() == "prefill":
+            return None
+        from .kernels.expert_block import v3_panel
+
+        b, rows = int(x.shape[0]), int(x.shape[1])
+        try:
+            eff_h = h if h is not None else mx.zeros(x.shape, dtype=self.geometry.dtype)
+            out = v3_panel.forward_v3_panel(self.block, self.geometry, eff_h, x)
+            self._stats["v3_panel_calls"] += 1
+            self._stats["v3_panel_rows"] += b * rows
+            self._stats["v3_panel_widths"].add(b * rows)
+            return out
+        except Exception as exc:
+            self._stats["v3_panel_errors"] += 1
+            self._stats["last_error"] = f"{type(exc).__name__}: {exc}"
+            self._stats["stock_fallback_calls"] += 1
+            return None
+
+
+def _ensure_v3_moe_panel_fence(rt: MTPLXRuntime) -> tuple[dict[str, Any], dict[str, int]]:
+    """Install idempotent cell-fenced pure-Metal affine panel MoE routing on ``rt.model``."""
+    model = rt.model
+    stats = getattr(model, "_mtplx_v3_moe_panel_stats", None)
+    if not _v3_moe_panel_fence_enabled():
+        disabled = {
+            "enabled": False,
+            "reason": "env_disabled",
+            "fenced_layers": 0,
+            "panel_only_layers": 0,
+            "class_a_4launch_calls": 0,
+            "v3_panel_calls": 0,
+            "v3_panel_rows": 0,
+            "stock_fallback_calls": 0,
+            "v3_panel_errors": 0,
+            "class_a_widths": set(),
+            "v3_panel_widths": set(),
+        }
+        return disabled, {}
+
+    if stats is None:
+        stats = {
+            "enabled": True,
+            "fenced_layers": 0,
+            "panel_only_layers": 0,
+            "class_a_4launch_calls": 0,
+            "v3_panel_calls": 0,
+            "v3_panel_rows": 0,
+            "stock_fallback_calls": 0,
+            "v3_panel_errors": 0,
+            "class_a_widths": set(),
+            "v3_panel_widths": set(),
+            "last_error": None,
+        }
+        try:
+            from .kernels import expert_block
+            from .kernels.expert_block import geometry as eb_geometry
+            from .kernels.expert_block import v3_panel
+
+            text = getattr(model, "language_model", model)
+            inner_model = getattr(text, "model", text)
+            layers = list(getattr(inner_model, "layers", []) or [])
+            mtp = getattr(text, "mtp", None)
+            if mtp is not None:
+                layers.extend(list(getattr(mtp, "layers", []) or []))
+
+            for layer in layers:
+                mlp = getattr(layer, "mlp", None)
+                if mlp is None:
+                    continue
+                existing = getattr(layer, expert_block._ATTR, None) or getattr(
+                    mlp, expert_block._ATTR, None
+                )
+                if isinstance(existing, (_V3PanelFencedBinding, _V3PanelOnlyBinding)):
+                    continue
+                if existing is not None:
+                    wrapped = _V3PanelFencedBinding(existing, stats)
+                    setattr(layer, expert_block._ATTR, wrapped)
+                    setattr(mlp, expert_block._ATTR, wrapped)
+                    stats["fenced_layers"] += 1
+                    continue
+                # Check if unbound routed MoE (e.g. top_k=10 / Qwen4) can use v3_panel directly.
+                if getattr(mlp, "switch_mlp", None) is not None and getattr(
+                    mlp, "shared_expert", None
+                ) is not None:
+                    try:
+                        g = eb_geometry.of_block(mlp)
+                    except Exception:
+                        g = None
+                    if (
+                        g is not None
+                        and (int(g.experts) >= 64 or (int(g.experts) >= 16 and int(g.top_k) > 8))
+                        and int(g.top_k) >= 4
+                        and v3_panel.supports_geometry(g)
+                    ):
+                        served_cls = expert_block._served(type(mlp))
+                        panel_binding = _V3PanelOnlyBinding(mlp, g, stats)
+                        mlp.__class__ = served_cls
+                        setattr(layer, expert_block._ATTR, panel_binding)
+                        setattr(mlp, expert_block._ATTR, panel_binding)
+                        stats["panel_only_layers"] += 1
+        except Exception as exc:
+            stats["install_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            setattr(model, "_mtplx_v3_moe_panel_stats", stats)
+        except Exception:
+            pass
+
+    base = {
+        "class_a_4launch_calls": int(stats["class_a_4launch_calls"]),
+        "v3_panel_calls": int(stats["v3_panel_calls"]),
+        "v3_panel_rows": int(stats["v3_panel_rows"]),
+        "stock_fallback_calls": int(stats["stock_fallback_calls"]),
+        "v3_panel_errors": int(stats["v3_panel_errors"]),
+    }
+    return stats, base
+
+
+def _v3_moe_panel_receipt(stats: dict[str, Any], base: dict[str, int]) -> dict[str, Any]:
+    if not stats.get("enabled", False):
+        return {"enabled": False, "reason": stats.get("reason", "disabled")}
+    return {
+        "enabled": True,
+        "fenced_layers": int(stats.get("fenced_layers", 0)),
+        "panel_only_layers": int(stats.get("panel_only_layers", 0)),
+        "class_a_4launch_calls": int(stats["class_a_4launch_calls"]) - int(base.get("class_a_4launch_calls", 0)),
+        "v3_panel_calls": int(stats["v3_panel_calls"]) - int(base.get("v3_panel_calls", 0)),
+        "v3_panel_rows": int(stats["v3_panel_rows"]) - int(base.get("v3_panel_rows", 0)),
+        "stock_fallback_calls": int(stats["stock_fallback_calls"]) - int(base.get("stock_fallback_calls", 0)),
+        "v3_panel_errors": int(stats["v3_panel_errors"]) - int(base.get("v3_panel_errors", 0)),
+        "class_a_widths": sorted(int(w) for w in stats.get("class_a_widths", ())),
+        "v3_panel_widths": sorted(int(w) for w in stats.get("v3_panel_widths", ())),
+    }
+
+
+class _SModeTieredRotKVCacheAdapter:
+    """Adapter exposing ``mtplx.smode.TieredRotKVCache`` under MLX-LM's KVCache interface."""
+
+    def __init__(self, tiered_cache: Any) -> None:
+        self.tiered = tiered_cache
+        self.offset: int = 0
+        self._last_k: mx.array | None = None
+        self._last_v: mx.array | None = None
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
+        # keys/values arrive as [B=1, Hkv, T_new, D]; TieredRotKVCache takes [Hkv, T_new, D].
+        self.tiered.append(keys[0], values[0])
+        self.offset = int(self.tiered.total_tokens)
+        self._last_k = keys
+        self._last_v = values
+        return keys, values
+
+    def trim(self, n: int) -> int:
+        n_trim = max(0, int(n))
+        if n_trim == 0:
+            return 0
+        tail_len = self.tiered.tail_len
+        trimmed = min(n_trim, tail_len)
+        if trimmed > 0 and self.tiered.tail_k is not None and self.tiered.tail_v is not None:
+            new_tail = tail_len - trimmed
+            if new_tail > 0:
+                self.tiered.tail_k = self.tiered.tail_k[:, :new_tail, :]
+                self.tiered.tail_v = self.tiered.tail_v[:, :new_tail, :]
+            else:
+                self.tiered.tail_k = None
+                self.tiered.tail_v = None
+            self.offset = int(self.tiered.total_tokens)
+        return trimmed
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def make_mask(self, n: int, **kwargs: Any):
+        del kwargs
+        return "causal" if int(n) > 1 else None
+
+    @property
+    def state(self):
+        return (self.tiered.tail_k, self.tiered.tail_v)
+
+
+class _SModeRequestSession:
+    """Opt-in S-Mode request controller (NEVER instantiated or imported in LOSSLESS).
+
+    Coordinates all four opt-in S-Mode levers:
+    1. Tiered Rotated KV (``rot_int8`` in smode_std, ``rot_k5v4`` in smode_extreme)
+       with lossless short-turn bypass below ``profile.kv_crossover_tokens``.
+    2. Prefill-only W4A8/W8A8 linear projections keyed strictly by ``request_prompt_len``
+       (never concurrent batch M), restored cleanly before decode starts.
+    3. ``D_v``-axis block-32 GDN recurrent state compression (8-bit std, 4-bit extreme).
+    4. ``SMODE_EXTREME`` relaxed speculative acceptance + exact analytic KL receipt.
+    """
+
+    def __init__(self, rt: MTPLXRuntime, compute_mode: Any, *, prompt_len: int, max_tokens: int) -> None:
+        # Lazy import — guaranteed NEVER executed when compute_mode == LOSSLESS!
+        from . import smode as _smode
+
+        self._smode = _smode
+        self.rt = rt
+        self.compute_mode = compute_mode
+        self.prompt_len = int(prompt_len)
+        self.max_tokens = int(max_tokens)
+
+        text = getattr(rt.model, "language_model", rt.model)
+        model_type = str(getattr(getattr(text, "args", None), "model_type", "qwen3_5_moe") or "qwen3_5_moe")
+        kv_crossover_env = os.environ.get("MTPLX_SMODE_KV_CROSSOVER")
+        w4a8_min_env = os.environ.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN")
+        kv_tail_env = os.environ.get("MTPLX_SMODE_KV_TAIL_TOKENS")
+        kwargs: dict[str, Any] = {"model_type": model_type}
+        if kv_crossover_env is not None and kv_crossover_env.strip():
+            kwargs["kv_crossover_tokens"] = int(kv_crossover_env)
+        if w4a8_min_env is not None and w4a8_min_env.strip():
+            kwargs["prefill_w4a8_min_prompt_len"] = int(w4a8_min_env)
+        if kv_tail_env is not None and kv_tail_env.strip():
+            kwargs["kv_tail_tokens"] = int(kv_tail_env)
+
+        self.profile = _smode.build_smode_profile(compute_mode, **kwargs)
+        self._telemetry_start = _smode.smode_telemetry_snapshot()
+
+        # Prefill-only W4A8 counters
+        ok_prefill, reason_prefill = _smode.should_use_prefill_w4a8(
+            self.profile,
+            phase=_smode.ExecutionPhase.PREFILL,
+            request_prompt_len=self.prompt_len,
+            concurrent_batch_m=self.prompt_len,
+        )
+        self.prefill_w4a8_eligible: bool = bool(ok_prefill)
+        self.prefill_w4a8_reason: str = str(reason_prefill)
+        self.prefill_w4a8_calls: int = 0
+        self.prefill_w4a8_errors: int = 0
+
+        # Tiered Rotated KV state (P1-8 short-turn bypass below crossover)
+        self.tiered_rot_kv_active: bool = (self.prompt_len + self.max_tokens) > int(
+            self.profile.kv_crossover_tokens
+        )
+        self.tiered_kv_adapters: dict[int, _SModeTieredRotKVCacheAdapter] = {}
+        if not self.tiered_rot_kv_active:
+            from .smode.profile import record_smode_short_turn_bypass
+
+            record_smode_short_turn_bypass()
+
+        # GDN Dv compression stats
+        self.gdn_layers_compressed: int = 0
+        self.gdn_compressed_bytes: int = 0
+        self.gdn_uncompressed_bytes: int = 0
+        self.gdn_compression_stages: list[str] = []
+
+    def build_relaxed_policy(self):
+        """Return active RelaxedAcceptancePolicy ONLY in SMODE_EXTREME."""
+        from .engine.contracts import ComputeMode
+        from .engine.v3_verifier import RelaxedAcceptancePolicy
+
+        if self.compute_mode != ComputeMode.SMODE_EXTREME or not self.profile.relaxed_spec_accept_enabled:
+            return None
+        return RelaxedAcceptancePolicy(
+            enabled=True,
+            mode="ratio",
+            tau=float(self.profile.relaxed_spec_accept_tau),
+            delta=1.0,
+            max_round_kl=float(self.profile.relaxed_spec_kl_budget),
+        )
+
+    @contextlib.contextmanager
+    def prefill_w4a8_scope(self):
+        """Activate prefill-only W4A8/W8A8 on text-trunk QuantizedLinear layers (NEVER vision tower!)."""
+        if not self.prefill_w4a8_eligible:
+            yield
+            return
+
+        _smode = self._smode
+        profile = self.profile
+        request_prompt_len = self.prompt_len
+        session = self
+        patched: list[tuple[Any, Any]] = []
+
+        text = getattr(self.rt.model, "language_model", self.rt.model)
+        inner = getattr(text, "model", text)
+        layers = list(getattr(inner, "layers", []) or [])
+
+        # Law 1: strictly iterate text.model.layers ONLY; never touch vision_tower/visual!
+        candidates: list[Any] = []
+        for layer in layers:
+            for container_name in ("self_attn", "linear_attn", "mlp"):
+                container = getattr(layer, container_name, None)
+                if container is None:
+                    continue
+                for proj_name in (
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "out_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                    "in_proj_qkv",
+                    "in_proj_z",
+                ):
+                    mod = getattr(container, proj_name, None)
+                    if (
+                        isinstance(mod, nn.QuantizedLinear)
+                        and getattr(mod, "mode", "affine") == "affine"
+                        and int(getattr(mod, "bits", 0)) in (4, 8)
+                        and int(getattr(mod, "group_size", 0)) in (32, 64)
+                        and getattr(mod, "scales", None) is not None
+                        and getattr(mod, "biases", None) is not None
+                    ):
+                        candidates.append(mod)
+
+        def _make_w4a8_wrapper(mod: Any, orig_cls: type):
+            bits = int(mod.bits)
+            gs = int(mod.group_size)
+            k_dim = int(mod.weight.shape[1]) * (32 // bits)
+            if k_dim % gs != 0:
+                return None
+
+            def _call(self_mod, x: mx.array):
+                # Enforce prefill-only at runtime too!
+                if current_attention_phase() != "prefill" or x.ndim < 2:
+                    return orig_cls.__call__(self_mod, x)
+                orig_shape = tuple(int(d) for d in x.shape)
+                rows = int(x.size // k_dim)
+                if rows < 16 or int(orig_shape[-1]) != k_dim:
+                    return orig_cls.__call__(self_mod, x)
+                try:
+                    y2d = _smode.prefill_w4a8_linear(
+                        x.reshape(rows, k_dim),
+                        self_mod.weight,
+                        self_mod.scales,
+                        self_mod.biases,
+                        profile,
+                        phase=_smode.ExecutionPhase.PREFILL,
+                        request_prompt_len=request_prompt_len,
+                        w_bits=bits,
+                        group_size=gs,
+                        xor_recentered=False,
+                        allow_refusal_return_none=True,
+                    )
+                    if y2d is not None:
+                        session.prefill_w4a8_calls += 1
+                        y = y2d.reshape(*orig_shape[:-1], int(self_mod.weight.shape[0]))
+                        if getattr(self_mod, "bias", None) is not None:
+                            y = y + self_mod.bias
+                        return y
+                except Exception:
+                    session.prefill_w4a8_errors += 1
+                return orig_cls.__call__(self_mod, x)
+
+            return type(f"{orig_cls.__name__}_SModePrefillW4A8", (orig_cls,), {"__call__": _call})
+
+        try:
+            for mod in candidates:
+                orig_cls = type(mod)
+                sub_cls = _make_w4a8_wrapper(mod, orig_cls)
+                if sub_cls is not None:
+                    mod.__class__ = sub_cls
+                    patched.append((mod, orig_cls))
+            yield
+        finally:
+            for mod, orig_cls in patched:
+                mod.__class__ = orig_cls
+
+    def verify_decode_w4a8_refused(self) -> tuple[bool, str]:
+        """Confirm prefill-only W4A8 refuses DECODE even when concurrent batch M is large."""
+        return self._smode.should_use_prefill_w4a8(
+            self.profile,
+            phase=self._smode.ExecutionPhase.DECODE,
+            request_prompt_len=1,
+            concurrent_batch_m=256,
+        )
+
+    def maybe_convert_cache_to_tiered_rot_kv(self, cache: list[Any]) -> bool:
+        """Convert full-attention KVCache layers into TieredRotKVCache adapters past crossover."""
+        if not self.tiered_rot_kv_active or not cache:
+            return False
+        text = getattr(self.rt.model, "language_model", self.rt.model)
+        inner = getattr(text, "model", text)
+        layers = list(getattr(inner, "layers", []) or [])
+        if len(layers) != len(cache):
+            return False
+
+        converted = False
+        for idx, (layer, entry) in enumerate(zip(layers, cache)):
+            if getattr(layer, "is_linear", False):
+                continue
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                continue
+            hq = int(getattr(attn, "num_attention_heads", getattr(attn, "n_heads", 0)) or 0)
+            hkv = int(getattr(attn, "num_key_value_heads", getattr(attn, "n_kv_heads", 0)) or 0)
+            hd = int(getattr(attn, "head_dim", 0) or 0)
+            if hq <= 0 or hkv <= 0 or hd <= 0 or (hd % 32) != 0:
+                continue
+            tiered = self._smode.TieredRotKVCache(
+                num_q_heads=hq,
+                num_kv_heads=hkv,
+                head_dim=hd,
+                profile=self.profile,
+            )
+            adapter = _SModeTieredRotKVCacheAdapter(tiered)
+            # Migrate already-prefilled KV entries if present.
+            if (
+                hasattr(entry, "keys")
+                and hasattr(entry, "values")
+                and entry.keys is not None
+                and entry.values is not None
+                and int(getattr(entry, "offset", 0)) > 0
+            ):
+                off = int(entry.offset)
+                adapter.update_and_fetch(entry.keys[:, :, :off, :], entry.values[:, :, :off, :])
+            cache[idx] = adapter
+            self.tiered_kv_adapters[idx] = adapter
+            converted = True
+        return converted
+
+    @contextlib.contextmanager
+    def tiered_rot_kv_attention_scope(self):
+        """Route full-attention layers through TieredRotKVCache.attend when adapters are active."""
+        if not self.tiered_kv_adapters:
+            yield
+            return
+
+        text = getattr(self.rt.model, "language_model", self.rt.model)
+        inner = getattr(text, "model", text)
+        layers = list(getattr(inner, "layers", []) or [])
+        patched: list[tuple[Any, type]] = []
+
+        def _make_attn_wrapper(orig_cls: type):
+            def _call(self_attn, x: mx.array, mask: Any = None, cache: Any = None):
+                if not isinstance(cache, _SModeTieredRotKVCacheAdapter):
+                    return orig_cls.__call__(self_attn, x, mask=mask, cache=cache)
+                b, seq_len, _d = x.shape
+                if b != 1:
+                    return orig_cls.__call__(self_attn, x, mask=mask, cache=cache)
+
+                q_proj_out = self_attn.q_proj(x)
+                has_gate = hasattr(self_attn, "q_norm") and int(q_proj_out.shape[-1]) == 2 * int(
+                    self_attn.num_attention_heads * self_attn.head_dim
+                )
+                if has_gate:
+                    queries, gate = mx.split(
+                        q_proj_out.reshape(b, seq_len, self_attn.num_attention_heads, -1),
+                        2,
+                        axis=-1,
+                    )
+                    gate = gate.reshape(b, seq_len, -1)
+                else:
+                    queries = q_proj_out.reshape(b, seq_len, self_attn.num_attention_heads, -1)
+                    gate = None
+
+                keys, values = self_attn.k_proj(x), self_attn.v_proj(x)
+                if hasattr(self_attn, "q_norm") and self_attn.q_norm is not None:
+                    queries = self_attn.q_norm(queries)
+                queries = queries.transpose(0, 2, 1, 3)
+                k_reshaped = keys.reshape(b, seq_len, self_attn.num_key_value_heads, -1)
+                if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
+                    k_reshaped = self_attn.k_norm(k_reshaped)
+                keys = k_reshaped.transpose(0, 2, 1, 3)
+                values = values.reshape(b, seq_len, self_attn.num_key_value_heads, -1).transpose(
+                    0, 2, 1, 3
+                )
+                queries = self_attn.rope(queries, offset=cache.offset)
+                keys = self_attn.rope(keys, offset=cache.offset)
+                cache.update_and_fetch(keys, values)
+
+                # Attend via S-Mode TieredRotKVCache (rot_int8 / rot_k5v4 Metal kernel!).
+                out_3d = cache.tiered.attend(
+                    queries[0],
+                    softmax_scale=float(self_attn.scale),
+                    causal=(seq_len > 1),
+                )
+                output = out_3d[None, ...].transpose(0, 2, 1, 3).reshape(b, seq_len, -1)
+                if gate is not None:
+                    output = output * mx.sigmoid(gate)
+                return self_attn.o_proj(output)
+
+            return type(f"{orig_cls.__name__}_SModeTieredRotKV", (orig_cls,), {"__call__": _call})
+
+        try:
+            for idx in self.tiered_kv_adapters:
+                if idx < len(layers):
+                    attn = getattr(layers[idx], "self_attn", None)
+                    if attn is not None:
+                        orig_cls = type(attn)
+                        attn.__class__ = _make_attn_wrapper(orig_cls)
+                        patched.append((attn, orig_cls))
+            yield
+        finally:
+            for attn, orig_cls in patched:
+                attn.__class__ = orig_cls
+
+    def compress_gdn_states_dv(self, cache: list[Any], *, stage: str) -> int:
+        """Apply Dv-axis block-32 GDN recurrent state compression (8-bit std, 4-bit extreme)."""
+        if not cache or self.profile.gdn_state_bits not in (4, 8):
+            return 0
+        count = 0
+        comp_bytes = 0
+        orig_bytes = 0
+        for entry in cache:
+            try:
+                state = entry[1]
+            except Exception:
+                continue
+            if not isinstance(state, mx.array) or state.ndim != 4:
+                continue
+            dv = int(state.shape[2])
+            if dv <= 0 or (dv % 32) != 0:
+                continue
+            compressed = self._smode.quantize_gdn_state_dv(state, self.profile)
+            restored = self._smode.dequantize_gdn_state_dv(compressed, self.profile)
+            mx.eval(restored)
+            entry[1] = restored
+            count += 1
+            comp_bytes += int(compressed.compressed_bytes)
+            orig_bytes += int(compressed.uncompressed_bytes)
+        if count > 0:
+            self.gdn_layers_compressed += count
+            self.gdn_compressed_bytes = comp_bytes
+            self.gdn_uncompressed_bytes = orig_bytes
+            self.gdn_compression_stages.append(stage)
+        return count
+
+    def receipt(self, verifier_stats: dict[str, Any] | None = None) -> dict[str, Any]:
+        snap = self._smode.smode_telemetry_snapshot()
+        kv_stats_list = [ad.tiered.stats() for ad in self.tiered_kv_adapters.values()]
+        if kv_stats_list:
+            kv_total_bytes = sum(s.kv_bytes for s in kv_stats_list)
+            kv_bf16_bytes = sum(s.bf16_equivalent_bytes for s in kv_stats_list)
+            kv_summary: dict[str, Any] = {
+                "active": True,
+                "layers": len(kv_stats_list),
+                "kv_mode": self.profile.kv_mode,
+                "quant_len": int(kv_stats_list[0].quant_len),
+                "tail_len": int(kv_stats_list[0].tail_len),
+                "kv_bytes": int(kv_total_bytes),
+                "bf16_equivalent_bytes": int(kv_bf16_bytes),
+                "compression_ratio": round(
+                    float(kv_bf16_bytes) / float(max(1, kv_total_bytes)), 3
+                ),
+                "short_turn_lossless_active": all(s.short_turn_lossless_active for s in kv_stats_list),
+            }
+        else:
+            kv_summary = {
+                "active": False,
+                "kv_mode": self.profile.kv_mode,
+                "short_turn_lossless_active": True,
+            }
+
+        gdn_ratio = (
+            round(float(self.gdn_uncompressed_bytes) / float(max(1, self.gdn_compressed_bytes)), 3)
+            if self.gdn_compressed_bytes > 0
+            else 1.0
+        )
+        kl_tel = {}
+        if verifier_stats:
+            kl_tel = {
+                "relaxed_enabled": bool(verifier_stats.get("relaxed_enabled", False)),
+                "relaxed_accepts": int(verifier_stats.get("relaxed_accepts", 0)),
+                "total_kl_nats": float(verifier_stats.get("total_kl_nats", 0.0)),
+                "max_round_kl_nats": float(verifier_stats.get("max_round_kl_nats", 0.0)),
+                "max_round_tv": float(verifier_stats.get("max_round_tv", 0.0)),
+                "kl_fallback_rounds": int(verifier_stats.get("kl_fallback_rounds", 0)),
+            }
+
+        return {
+            "compute_mode": _compute_mode_label(self.compute_mode),
+            "active": True,
+            "profile_digest": self.profile.profile_digest,
+            "vision_precision": str(self.profile.vision_precision),
+            "vision_tower_untouched": (
+                "untouched" in str(self.profile.vision_precision).lower()
+                or str(self.profile.vision_precision).lower() in ("bf16", "fp16", "lossless")
+            ),
+            "kv_crossover_tokens": int(self.profile.kv_crossover_tokens),
+            "kv_tiered_rot": kv_summary,
+            "prefill_w4a8": {
+                "eligible": bool(self.prefill_w4a8_eligible),
+                "reason": self.prefill_w4a8_reason,
+                "calls": int(self.prefill_w4a8_calls),
+                "errors": int(self.prefill_w4a8_errors),
+            },
+            "gdn_state_dv": {
+                "bits": int(self.profile.gdn_state_bits),
+                "layers_compressed": int(self.gdn_layers_compressed),
+                "compressed_bytes": int(self.gdn_compressed_bytes),
+                "uncompressed_bytes": int(self.gdn_uncompressed_bytes),
+                "compression_ratio": gdn_ratio,
+                "stages": list(self.gdn_compression_stages),
+            },
+            "relaxed_acceptance": bool(self.profile.relaxed_spec_accept_enabled),
+            "kl_telemetry": kl_tel,
+            "smode_pipelines_built": int(snap["smode_pipelines_built"]),
+            "smode_bytes_allocated": int(snap["smode_bytes_allocated"]),
+            "smode_dispatches": int(snap["smode_dispatches"]) - int(self._telemetry_start["smode_dispatches"]),
+            "smode_short_turn_bypasses": int(snap["smode_short_turn_bypass"])
+            - int(self._telemetry_start["smode_short_turn_bypass"]),
+            "smode_refused_decode_w4a8": int(snap["smode_refused_decode_w4a8"])
+            - int(self._telemetry_start["smode_refused_decode_w4a8"]),
+        }
+
+
+def _lossless_smode_receipt() -> dict[str, Any]:
+    """Static zero-overhead receipt for LOSSLESS mode (NEVER imports mtplx.smode!)."""
+    return {
+        "compute_mode": "lossless",
+        "active": False,
+        "vision_tower_untouched": True,
+        "relaxed_acceptance": False,
+        "smode_pipelines_built": 0,
+        "smode_bytes_allocated": 0,
+    }
+
+
 @dataclass
 class GenerationStats:
     mode: Mode
@@ -4446,6 +5371,19 @@ class GenerationStats:
     inkling_target_draw: str | None = field(default=None, kw_only=True)
     inkling_experts: dict | None = field(default=None, kw_only=True)
     inkling_fast: dict | None = field(default=None, kw_only=True)
+    # MTPLX v3 per-session coverage, fast-win & opt-in S-Mode receipt fields (Wave 3A-1).
+    compute_mode: str = field(default="lossless", kw_only=True)
+    total_rounds: int = field(default=0, kw_only=True)
+    native_rounds: int = field(default=0, kw_only=True)
+    native_round_pct: float = field(default=0.0, kw_only=True)
+    top_decline_reason: str | None = field(default=None, kw_only=True)
+    round_decline_counters: dict[str, int] = field(default_factory=dict, kw_only=True)
+    v3_lookup_chain: dict[str, object] = field(default_factory=dict, kw_only=True)
+    v3_coarse_to_fine: dict[str, object] = field(default_factory=dict, kw_only=True)
+    v3_moe_panel: dict[str, object] = field(default_factory=dict, kw_only=True)
+    v3_verifier: dict[str, object] = field(default_factory=dict, kw_only=True)
+    v3_smode: dict[str, object] = field(default_factory=dict, kw_only=True)
+    v3_runtime_receipt: dict[str, object] = field(default_factory=dict, kw_only=True)
 
     def to_dict(self) -> dict:
         result = asdict(self)
@@ -10738,7 +11676,19 @@ def generate_ar(
     store_prefix_snapshot: bool | None = None,
     commit_prompt_state_to_bank: bool = False,
     vision_splice: Any | None = None,
+    compute_mode: Any = None,
 ) -> GenerationOutput:
+    from .engine.contracts import ComputeMode as _V3ComputeMode
+
+    _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
+    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
+    _smode_session = (
+        _SModeRequestSession(
+            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
+        )
+        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+        else None
+    )
     reject_non_k1_a3b_whole_moe_request(rt, entrypoint="generate_ar")
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         if constraint is not None:
@@ -10800,23 +11750,31 @@ def generate_ar(
     # (no MTP history build), including on MTP-enabled runtimes serving
     # --generation-mode ar.
     _prompt_state_started = time.perf_counter()
-    prompt_state = restore_or_prefill_prompt_state(
-        rt,
-        prompt_ids,
-        base_hidden_variant=None,
-        mtp_history_policy="cycle",
-        session_bank=session_bank,
-        restore_mode=session_restore_mode,
-        session_id=session_id,
-        template_hash=session_template_hash,
-        draft_head_identity=session_draft_head_identity,
-        policy_fingerprint=session_policy_fingerprint,
-        prefill_callback=prefill_callback,
-        abort_check=abort_check,
-        capture_hidden=ar_return_hidden,
-        store_prefix_snapshot=store_prefix_snapshot,
-        vision_splice=vision_splice,
-    )
+    with (
+        _smode_session.prefill_w4a8_scope()
+        if _smode_session is not None
+        else contextlib.nullcontext()
+    ):
+        prompt_state = restore_or_prefill_prompt_state(
+            rt,
+            prompt_ids,
+            base_hidden_variant=None,
+            mtp_history_policy="cycle",
+            session_bank=session_bank,
+            restore_mode=session_restore_mode,
+            session_id=session_id,
+            template_hash=session_template_hash,
+            draft_head_identity=session_draft_head_identity,
+            policy_fingerprint=session_policy_fingerprint,
+            prefill_callback=prefill_callback,
+            abort_check=abort_check,
+            capture_hidden=ar_return_hidden,
+            store_prefix_snapshot=store_prefix_snapshot,
+            vision_splice=vision_splice,
+        )
+    if _smode_session is not None:
+        _smode_session.maybe_convert_cache_to_tiered_rot_kv(prompt_state.trunk_cache)
+        _smode_session.compress_gdn_states_dv(prompt_state.trunk_cache, stage="post_prefill")
     prompt_state_total_time_s = time.perf_counter() - _prompt_state_started
     # The prompt-prefix commit generate_mtpk makes, under the same conditions:
     # without it a follow-up whose history differs where this answer starts
@@ -11106,7 +12064,12 @@ def generate_ar(
 
         started = time.perf_counter()
         profiler = _ar_forward_profiler(step)
-        with attention_phase("ar_decode"):
+        with (
+            attention_phase("ar_decode"),
+            _smode_session.tiered_rot_kv_attention_scope()
+            if _smode_session is not None
+            else contextlib.nullcontext(),
+        ):
             if profiler is not None:
                 profiler.enable()
             result_next = rt.forward_ar(
@@ -11199,6 +12162,8 @@ def generate_ar(
                 file=sys.stderr,
             )
     emit_trace(force=True, final=True)
+    if _smode_session is not None:
+        _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
     stats = GenerationStats(
         mode="ar",
         generated_tokens=len(tokens),
@@ -11298,6 +12263,13 @@ def generate_ar(
         ),
         constraint_mask_time_s=(
             constraint.mask_time_s if constraint is not None else 0.0
+        ),
+        compute_mode=_compute_mode_label(_resolved_compute_mode),
+        v3_moe_panel=_v3_moe_panel_receipt(_v3_moe_stats, _v3_moe_base),
+        v3_smode=(
+            _smode_session.receipt()
+            if _smode_session is not None
+            else _lossless_smode_receipt()
         ),
         events=events,
     )
@@ -12018,6 +12990,30 @@ def generate_mtp1(
     )
 
 
+_ACTIVE_SMODE_STACK: contextvars.ContextVar[contextlib.ExitStack | None] = contextvars.ContextVar(
+    "_ACTIVE_SMODE_STACK", default=None
+)
+
+
+def _with_smode_request_cleanup(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        stack = contextlib.ExitStack()
+        token = _ACTIVE_SMODE_STACK.set(stack)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            try:
+                stack.close()
+            finally:
+                _ACTIVE_SMODE_STACK.reset(token)
+
+    return wrapper
+
+
+@_with_smode_request_cleanup
 @_with_dense_mrope_request
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
@@ -12079,6 +13075,7 @@ def generate_mtpk(
     adaptive_width_policy: Any | None = None,
     first_token_logprobs_top_k: int | None = None,
     store_prefix_snapshot: bool | None = None,
+    compute_mode: Any = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
 
@@ -12092,6 +13089,17 @@ def generate_mtpk(
     target cache snapshot and re-forwards only the committed prefix. This keeps
     the hybrid GDN/attention cache contract exact while we measure depth.
     """
+    from .engine.contracts import ComputeMode as _V3ComputeMode
+
+    _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
+    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
+    _smode_session = (
+        _SModeRequestSession(
+            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
+        )
+        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+        else None
+    )
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         def _dispatch_gemma4_assistant(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
             from .backends.gemma4_assistant import generate_gemma4_assistant
@@ -12611,7 +13619,12 @@ def generate_mtpk(
     one_copy_rows_target = prefill_rows_target(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
-    with prefill_rows_scope(one_copy_rows_target):
+    with (
+        prefill_rows_scope(one_copy_rows_target),
+        _smode_session.prefill_w4a8_scope()
+        if _smode_session is not None
+        else contextlib.nullcontext(),
+    ):
         prompt_state = restore_or_prefill_prompt_state(
             rt,
             prompt_ids,
@@ -12635,6 +13648,18 @@ def generate_mtpk(
             stable_prefix_len=_stable_prefix_len,
             store_prefix_snapshot=store_prefix_snapshot,
         )
+    if _smode_session is not None:
+        if _smode_session.maybe_convert_cache_to_tiered_rot_kv(prompt_state.trunk_cache):
+            _smode_stack = _ACTIVE_SMODE_STACK.get()
+            if _smode_stack is not None:
+                _smode_stack.enter_context(_smode_session.tiered_rot_kv_attention_scope())
+        _smode_session.compress_gdn_states_dv(prompt_state.trunk_cache, stage="post_prefill")
+    _v3_c2f_head, _v3_c2f_install = _maybe_install_coarse_to_fine_draft_head(
+        rt, sampler=sampler, draft_sampler=draft_sampler
+    )
+    _v3_c2f_base = dict(_v3_c2f_head.stats()) if _v3_c2f_head is not None else None
+    if _v3_c2f_head is not None:
+        _frspec_legacy_ids, _frspec_legacy_full = _installed_proposal_vocabulary(rt.model)
     prompt_state_total_time_s = time.perf_counter() - _prompt_state_started
     pre_first_token_setup_started = time.perf_counter()
     pre_first_token_setup_s = 0.0
@@ -12887,6 +13912,7 @@ def generate_mtpk(
         if _compiled_verify_mode != "off"
         and _dense_admitted
         and not _older_fp16_long
+        and not (_smode_session is not None and bool(_smode_session.tiered_kv_adapters))
         and (
             (_generic_compiled_verify and not _context_roped_request)
             or qwen4_fixed_m4_compiled_verify
@@ -14545,9 +15571,10 @@ def generate_mtpk(
                 from .kernels import launch_cuts
                 launch_cuts.declined("sampled_draft_chain", "request: " + ",".join(_sampled_chain_blockers))
         else:
-            _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
-                rt, draft_sampler
-            )
+            with _unwrap_c2f_full_head_scope(rt):
+                _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
+                    rt, draft_sampler
+                )
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
@@ -14640,10 +15667,189 @@ def generate_mtpk(
             hidden_variant=mtp_hidden_variant,
             why_not=_draft_program_admission,
         )
-    # Whole rounds as one program (MTPLX_ROUND_PROGRAM=1, off by default;
-    # mtplx/round_program.py): greedy capture-commit rounds of depth three on
-    # the 35B-A3B's verify family. Every request-wide condition is decided
-    # here; the per-round ones (depth, room, guards) at the round.
+    # Whole rounds as one program (MTPLX_ROUND_PROGRAM=1; mtplx/round_program.py):
+    # Wave 3A-1 eliminates the legacy decline blockers (dynamic depth/width &
+    # max_tokens tail clamp, image rope_delta, mtp_position_mode, coarse-to-fine
+    # draft head, omit/lazy bonus, draft_program/device-d2 superseding).
+    _round_coverage = _round_program.RoundCoverageTracker()
+    _v3_coordinator = _round_program.v3_round_coordinator()
+
+    from .draft_lookup_chain import (
+        ADAPTIVE_DEPTH_DEFAULT as _V3_ADAPTIVE_DEPTH_DEFAULT,
+        DEFAULT_FIXED_DEPTH as _V3_LOOKUP_FIXED_DEPTH,
+        DEFAULT_MAX_DRAFT_LEN as _V3_LOOKUP_MAX_DRAFT_LEN,
+        LookupChainSlot as _V3LookupChainSlot,
+    )
+    from .engine.contracts import (
+        ProposalSource as _V3ProposalSource,
+        RngCounter as _V3RngCounter,
+        RoundSlotInput as _V3RoundSlotInput,
+    )
+    from .engine.v3_verifier import (
+        SpeculativeTree as _V3SpeculativeTree,
+        V3SpeculativeVerifier as _V3SpeculativeVerifier,
+        select_proposal_strategy as _v3_select_proposal_strategy,
+    )
+
+    _v3_relaxed_policy = (
+        _smode_session.build_relaxed_policy() if _smode_session is not None else None
+    )
+    _v3_verifier = _V3SpeculativeVerifier(
+        compute_mode=_resolved_compute_mode,
+        relaxed_policy=_v3_relaxed_policy,
+    )
+    _v3_verifier_stats: dict[str, Any] = {
+        "rounds": 0,
+        "relaxed_enabled": bool(_v3_relaxed_policy is not None and _v3_relaxed_policy.enabled),
+        "relaxed_accepts": 0,
+        "exact_accepts": 0,
+        "total_kl_nats": 0.0,
+        "max_round_kl_nats": 0.0,
+        "max_round_tv": 0.0,
+        "kl_budget_clamps": 0,
+        "kl_fallback_rounds": 0,
+        "fp64_confirmations": 0,
+        "proposal_sources": Counter(),
+    }
+
+    def _record_v3_verify_telemetry(v3_res: Any, *, source_name: str) -> None:
+        _v3_verifier_stats["rounds"] += 1
+        _v3_verifier_stats["proposal_sources"][str(source_name)] += 1
+        _v3_verifier_stats["fp64_confirmations"] += int(getattr(v3_res, "fp64_confirmations", 0))
+        rr = getattr(v3_res, "relaxed_receipt", None)
+        if rr is not None and rr.policy_active:
+            _v3_verifier_stats["relaxed_accepts"] += int(rr.relaxed_accepts)
+            _v3_verifier_stats["exact_accepts"] += int(rr.exact_accepts)
+            _v3_verifier_stats["total_kl_nats"] += float(rr.measured_kl_nats)
+            _v3_verifier_stats["max_round_kl_nats"] = max(
+                float(_v3_verifier_stats["max_round_kl_nats"]),
+                float(rr.measured_kl_nats),
+            )
+            _v3_verifier_stats["max_round_tv"] = max(
+                float(_v3_verifier_stats["max_round_tv"]),
+                float(rr.mean_tv_distance),
+            )
+            _v3_verifier_stats["kl_budget_clamps"] += int(rr.kl_budget_clamps)
+            if int(rr.kl_budget_clamps) > 0:
+                _v3_verifier_stats["kl_fallback_rounds"] += 1
+
+    _bank_native_seen_init = [False]
+    _bank_native_seen = [0]
+    _bank_fallback_seen: list[dict[str, int]] = [{}]
+
+    def _record_bank_round_coverage(
+        *,
+        route: str,
+        used_bank: bool,
+        proposal_source: str = "mtp",
+        grammar_masked_native: bool = False,
+        tree_commit_native: bool = False,
+    ) -> None:
+        if used_bank and compiled_verify_bank is not None:
+            ns = getattr(compiled_verify_bank, "_native_site", None)
+            is_native = bool(getattr(compiled_verify_bank, "_native_last", False))
+            delta_reason: str | None = None
+            if ns is not None:
+                if not _bank_native_seen_init[0]:
+                    base_snap = getattr(compiled_verify_bank, "_native_base", None) or {}
+                    _bank_native_seen[0] = int(base_snap.get("native", 0))
+                    _bank_fallback_seen[0] = {
+                        str(k): int(v) for k, v in (base_snap.get("fallback") or {}).items()
+                    }
+                    _bank_native_seen_init[0] = True
+                cur_native = int(ns.counters.get("native", 0))
+                if cur_native > _bank_native_seen[0]:
+                    is_native = True
+                _bank_native_seen[0] = cur_native
+                cur_fb = ns.counters.get("fallback") or {}
+                if not is_native:
+                    for fb_k, fb_v in cur_fb.items():
+                        if int(fb_v) > int(_bank_fallback_seen[0].get(str(fb_k), 0)):
+                            delta_reason = f"native_site:{fb_k}"
+                            break
+                _bank_fallback_seen[0] = {str(k): int(v) for k, v in cur_fb.items()}
+            if is_native:
+                _round_coverage.record_round(
+                    native=True,
+                    route=route,
+                    proposal_source=proposal_source,
+                    grammar_masked_native=grammar_masked_native,
+                    tree_commit_native=tree_commit_native,
+                    rope_delta_active=_dense_rope_delta is not None,
+                )
+            else:
+                fb = getattr(compiled_verify_bank, "last_fallback_reason", None)
+                ns_dec = getattr(ns, "last_decline", None) if ns is not None else None
+                reason = (
+                    fb
+                    or delta_reason
+                    or (f"native_site:{ns_dec}" if ns_dec else f"compiled_mlx:{route}")
+                )
+                _round_coverage.record_round(
+                    native=False,
+                    route=route,
+                    decline_reason=str(reason),
+                    proposal_source=proposal_source,
+                    rope_delta_active=_dense_rope_delta is not None,
+                )
+        else:
+            decline = (
+                "smode_tiered_rot_kv"
+                if (_smode_session is not None and bool(_smode_session.tiered_kv_adapters))
+                else f"eager:{route}"
+            )
+            _round_coverage.record_round(
+                native=False,
+                route=route,
+                decline_reason=decline,
+                proposal_source=proposal_source,
+                rope_delta_active=_dense_rope_delta is not None,
+            )
+
+    # 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT — Law 2; Class A lossless!)
+    # Fixed depth 3 baseline: ADAPTIVE_DEPTH_DEFAULT remains False.
+    _v3_lookup_active = (
+        _v3_lookup_chain_enabled(verify_strategy=verify_strategy)
+        and a3b_target_prefix_route is None
+        and not _penalty_bearing_request
+        and not target_prefix_verify
+    )
+    _v3_lookup_priority = _v3_lookup_chain_priority()
+    _lookup_slot: _V3LookupChainSlot | None = None
+    _lookup_synced_len = 0
+    _lc_ema = 0.5
+    _lc_seen = 0
+    _lc_backoff = 64
+    _lc_suspend_until = 0
+    _lc_suspensions = 0
+    _lc_rounds = 0
+    _lc_drafted = 0
+    _lc_accepted = 0
+    _lc_prompt_hits = 0
+    _lc_self_hits = 0
+    _lc_zero_draft_dispatches = 0
+    _lc_b5_pre_draw_selections = 0
+    _lc_disabled_reason: str | None = None
+    if _v3_lookup_active:
+        _lc_max_len = max(
+            int(_V3_LOOKUP_MAX_DRAFT_LEN),
+            min(16, int(ccopy_k) if ccopy_k else int(_V3_LOOKUP_MAX_DRAFT_LEN)),
+        )
+        _lookup_slot = _V3LookupChainSlot(
+            slot_id=session_id if session_id is not None else 0,
+            max_draft_len=_lc_max_len,
+            fixed_depth=int(_V3_LOOKUP_FIXED_DEPTH),
+            allow_self_copy=True,
+        )
+        _lookup_slot.seed_prompt(prompt_ids)
+    else:
+        if not _v3_lookup_chain_enabled():
+            _lc_disabled_reason = "env_disabled"
+        elif a3b_target_prefix_route is not None or target_prefix_verify:
+            _lc_disabled_reason = "target_prefix_lane"
+        elif _penalty_bearing_request:
+            _lc_disabled_reason = "penalties_active"
+
     _round_lane = None
     _round_lane_admission: dict[str, Any] = {}
     if _round_program.enabled():
@@ -14651,33 +15857,49 @@ def generate_mtpk(
         _round_lane_blockers = [
             name
             for name, blocked in (
-                # Greedy: every term of the greedy chain. Sampled: the claimed
-                # sampled draft chain (its own request-wide terms), read by the
-                # verify step itself, with nothing else reading or gating it.
-                ("greedy_policy", not _round_lane_sampled and not _greedy_chain_eligible),
+                (
+                    "greedy_policy",
+                    not _round_lane_sampled
+                    and (
+                        draft_sampler.temperature > 0
+                        or a3b_target_prefix_route is not None
+                        or target_prefix_verify
+                        or _penalties_active
+                        or constraint is not None
+                        or draft_margin_threshold is not None
+                        or _draft_conf_width_threshold is not None
+                        or adaptive_policy is not None
+                        or adaptive_width_policy is not None
+                        or mtp_corrector is not None
+                        or mtp_topk_reranker is not None
+                        or adapter_ensemble_q
+                        or online_hidden_enabled
+                        or online_correction_cache
+                        or prompt_correction_cache
+                        or mtp_cache_policy != "persistent"
+                        or not _mtp_history_uses_committed_cache(mtp_history_policy)
+                    ),
+                ),
                 ("sampled_chain", _round_lane_sampled and _sampled_chain_plan is None),
-                ("draft_shortlist", _round_lane_sampled and _draft_shortlist_state is not None),
-                ("depth_gate", _round_lane_sampled and _sampled_chain_gate is not None),
-                ("block_verify", _round_lane_sampled and _qwen4_block_verify_enabled()),
-                ("draft_program", _round_lane_sampled and draft_program is not None),
-                ("target_reads", _round_lane_sampled and (lazy_target_distributions
-                                                         or not batch_target_arrays)),
-                ("verify_strategy", verify_strategy != "capture_commit"),
+                (
+                    "verify_strategy",
+                    verify_strategy not in ("capture_commit", "graphbank_capture_commit"),
+                ),
                 ("bank", compiled_verify_bank is None or qwen4_fixed_m4_compiled_verify),
-                ("image", vision_splice is not None or _dense_rope_delta is not None),
-                ("depth", int(speculative_depth) != _round_program.DEPTH),
-                ("mtp_position_mode", _mtp_position_offset(0, mode=mtp_position_mode, cap=mtp_position_cap,
-                                                           period=mtp_position_period) is not None),
-                ("qsa_mtp_precompute", qsa_mtp_precompute_active),
-                ("family_capture_commit", family_capture_commit_active),
-                ("lazy_bonus_verify", _lazy_bonus_verify_enabled()),
-                ("omit_speculative_bonus", _omit_speculative_bonus_enabled()),
-                ("draft_core", draft_core == "device-d2"),
+                (
+                    "context_roped_image_no_delta",
+                    _context_roped_request and _dense_rope_delta is None,
+                ),
+                (
+                    "smode_extreme_relaxed",
+                    _resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME,
+                ),
             )
             if blocked
         ]
         if _round_lane_blockers:
             _round_lane_admission["round_program"] = "declined:" + ",".join(_round_lane_blockers)
+            _round_coverage.record_decline("round_lane:" + ",".join(_round_lane_blockers))
         else:
             _round_lane = _round_program.RoundLane.for_request(
                 rt,
@@ -14693,8 +15915,20 @@ def generate_mtpk(
                     if _round_lane_sampled
                     else None
                 ),
+                depth=int(speculative_depth),
+                rope_delta=_dense_rope_delta,
+                draft_rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                omit_bonus=_omit_speculative_bonus_enabled(),
+                lazy_bonus=_lazy_bonus_verify_enabled(),
             )
+            if _round_lane is None and _round_lane_admission.get("round_program"):
+                _round_coverage.record_decline(
+                    "round_lane:" + str(_round_lane_admission["round_program"])
+                )
     while len(tokens) < max_tokens:
+        if _lookup_slot is not None and _lookup_synced_len < len(tokens):
+            _lookup_slot.append_committed(tokens[_lookup_synced_len:])
+            _lookup_synced_len = len(tokens)
         if _vocab_guard is not None:
             _vocab_guard.observe(tokens)
             if _vocab_guard.full != _vocab_guard_applied_full:
@@ -14731,6 +15965,9 @@ def generate_mtpk(
             tokens, repetition_config, repetition_long_cycle
         )
         if repetition_result is not None:
+            if _lookup_slot is not None:
+                _lookup_slot.rollback(len(tokens))
+                _lookup_synced_len = len(tokens)
             events.append(
                 {
                     "step": step,
@@ -15058,8 +16295,18 @@ def generate_mtpk(
                         "accepted": 0,
                         "correction": None,
                     }
+        # Sync primary into 4-gram lookup slot so the 4-gram tail ends at `primary`.
+        if _lookup_slot is not None and _lookup_synced_len < len(tokens):
+            _lookup_slot.append_committed(tokens[_lookup_synced_len:])
+            _lookup_synced_len = len(tokens)
         # ---- context-copy round: verbatim block from context, no MTP compute this cycle ----
-        if ccopy_active and _ccopy_capture_lane and cycle_depth >= 1 and len(tokens) >= ccopy_suspend_until:
+        if (
+            ccopy_active
+            and not _v3_lookup_priority
+            and _ccopy_capture_lane
+            and cycle_depth >= 1
+            and len(tokens) >= ccopy_suspend_until
+        ):
             if _cc_gate is not None:
                 _cc_gate.cycle(len(tokens), verify_calls)
             _cc_hist = _JoinedTokens(prompt_ids, tokens)
@@ -15423,6 +16670,11 @@ def generate_mtpk(
                     )
                 logits = _cc_logits[:, _cc_m - 1, :]
                 hidden = _cc_hidden[:, _cc_m - 1:_cc_m, :]
+                _record_bank_round_coverage(
+                    route=str(event.get("verify_route", "ccopy_block")),
+                    used_bank=bool(_cc_bank_route),
+                    proposal_source="context_copy",
+                )
                 emit_round(event)
                 emit_new_tokens()
                 if _cc_finished:
@@ -15440,6 +16692,7 @@ def generate_mtpk(
         # stream follows the target sampling law exactly at any temperature.
         if (
             ccopy_active
+            and not _v3_lookup_priority
             and _ccopy_batched_lane
             and cycle_depth >= 1
             and len(tokens) >= ccopy_suspend_until
@@ -15717,15 +16970,326 @@ def generate_mtpk(
                     )
                 logits = _cb_logits[:, _cb_m - 1, :]
                 hidden = _cb_hidden[:, _cb_m - 1 : _cb_m, :]
+                _record_bank_round_coverage(
+                    route=str(event.get("verify_route", "ccopy_block")),
+                    used_bank=bool(_cb_compiled is not None),
+                    proposal_source="context_copy",
+                )
                 emit_round(event)
                 emit_new_tokens()
                 if _cb_finished:
                     break
                 continue
+        # ---- MTPLX v3 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT, Law 2) ----
+        # Proposes verified prompt/self-copy chains with ZERO GPU draft dispatches,
+        # preserving Astra B5 pre-draw strategy selection on greedy & sampled turns.
+        if (
+            _v3_lookup_active
+            and _lookup_slot is not None
+            and cycle_depth >= 1
+            and not _steer_active
+            and len(tokens) >= _lc_suspend_until
+            and len(tokens) < max_tokens
+            and (
+                _v3_lookup_priority
+                or not ccopy_active
+                or len(prompt_ids) >= 16
+                or len(tokens) < ccopy_suspend_until
+            )
+        ):
+            _lc_max_draft_env = _env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN", 0)
+            _lc_max_draft = (
+                max(1, min(31, _lc_max_draft_env))
+                if _lc_max_draft_env > 0
+                else max(1, min(31, int(getattr(_lookup_slot, "max_draft_len", 8) or 8)))
+            )
+            _lc_cap = max(1, min(_lc_max_draft, max_tokens - len(tokens)))
+            if sampler.temperature <= 0 and row_stable_verify_enabled():
+                _lc_cap = min(_lc_cap, 7)
+            _lc_prop = _lookup_slot.propose(max_draft_len=_lc_cap)
+            _lc_plan = _v3_select_proposal_strategy(
+                has_lookup_hit=_lc_prop is not None and bool(_lc_prop.tokens),
+                has_mtp=True,
+                max_width=min(32, _lc_cap + 1),
+            )
+            _lc_b5_pre_draw_selections += 1
+            if (
+                _lc_plan.source == _V3ProposalSource.LOOKUP_COPY
+                and _lc_prop is not None
+                and _lc_prop.tokens
+            ):
+                _lc_block = [int(t) for t in _lc_prop.tokens[:_lc_cap]]
+                if constraint is not None:
+                    _lc_block = _lc_block[: constraint.validate_prefix(_lc_block)]
+                if _lc_block:
+                    _lc_T = 1 + len(_lc_block)
+                    _lc_bank_route = (
+                        compiled_verify_bank is not None
+                        and not qwen4_fixed_m4_compiled_verify
+                        and copy_bank_enabled
+                    )
+                    _lc_before = None
+                    if not _env_truthy("MTPLX_SKIP_VERIFY_SNAPSHOT") or not _ccopy_capture_lane:
+                        started = time.perf_counter()
+                        _lc_before = (
+                            snapshot_untrimmable_cache_lazy(cache)
+                            if family_capture_commit_active
+                            else snapshot_untrimmable_cache(cache)
+                        )
+                        snapshot_time += time.perf_counter() - started
+                    started_forward = time.perf_counter()
+                    _lc_captures = None
+                    _lc_scope = (
+                        rt.model.verify_capture_scope()
+                        if family_capture_commit_active
+                        else contextlib.nullcontext()
+                    )
+                    with (
+                        _decode_trunk_scope(vision_splice),
+                        row_stable_verify(sampler.temperature <= 0),
+                        _lc_scope,
+                    ):
+                        event["verify_width"] = int(_lc_T)
+                        if _lc_bank_route:
+                            _lc_logits, _lc_hidden, _lc_captures = (
+                                compiled_verify_bank.forward_ar_capture(
+                                    mx.array([[int(primary)] + _lc_block]),
+                                    cache=cache,
+                                    return_hidden=True,
+                                    hidden_variant=base_hidden_variant,
+                                    extended_window=True,
+                                    committed_count=len(tokens) - 1,
+                                )
+                            )
+                            event["verify_route"] = (
+                                compiled_verify_bank.last_dispatch_route("v3_lookup_bank")
+                            )
+                        else:
+                            event["verify_route"] = "v3_lookup_block"
+                            if compiled_verify_bank is not None:
+                                compiled_verify_bank.reserve_fixed_m4_window(
+                                    cache,
+                                    committed_count=len(tokens) - 1,
+                                    window_tokens=_lc_T,
+                                )
+                            ensure_eager_window_capacity(cache, _lc_T)
+                            if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
+                                _lc_logits, _lc_hidden, _lc_captures = rt.forward_ar_capture(
+                                    mx.array([[int(primary)] + _lc_block]),
+                                    cache=cache,
+                                    return_hidden=True,
+                                    hidden_variant=base_hidden_variant,
+                                    capture_backend=verify_core_backend,
+                                )
+                            else:
+                                _lc_logits, _lc_hidden = rt.forward_ar(
+                                    mx.array([[int(primary)] + _lc_block]),
+                                    cache=cache,
+                                    return_hidden=True,
+                                    hidden_variant=base_hidden_variant,
+                                )
+                    _lc_accept = (
+                        constraint.mask_window_logits(_lc_logits, _lc_block)
+                        if constraint is not None
+                        else _lc_logits
+                    )
+                    _lc_tree = _V3SpeculativeTree.from_chain(
+                        int(primary),
+                        _lc_block,
+                        proposal_source=_V3ProposalSource.LOOKUP_COPY,
+                        is_copy=True,
+                        selected_before_draw=True,
+                        temperature=float(sampler.temperature),
+                        top_p=float(sampler.top_p),
+                        top_k=int(sampler.top_k),
+                    )
+                    _lc_rng_seed = int(rng.integers(0, 2**31 - 1)) if sampler.temperature > 0 else int(seed)
+                    _lc_slot_in = _V3RoundSlotInput(
+                        slot_id=0,
+                        generation=step + 1,
+                        width=int(_lc_T),
+                        kept_count=int(_lc_T),
+                        offset=len(prompt_ids) + len(tokens) - 1,
+                        rope_delta=int(_dense_rope_delta or 0),
+                        max_output_tokens=int(max_tokens),
+                        emitted_tokens=len(tokens),
+                        sampled=bool(sampler.temperature > 0),
+                        has_grammar=constraint is not None,
+                        has_image_history=vision_splice is not None,
+                        lookup_copy_active=True,
+                        rng=_V3RngCounter(seed=_lc_rng_seed, position=len(tokens), draw=0),
+                    )
+                    _lc_res = _v3_verifier.verify_tree(
+                        _lc_tree,
+                        _lc_accept[0],
+                        _lc_slot_in,
+                        sampler,
+                        stop_token_ids=frozenset(int(t) for t in stop_token_ids),
+                        omit_bonus=_omit_speculative_bonus_enabled(),
+                    )
+                    _record_v3_verify_telemetry(_lc_res, source_name="lookup_copy")
+                    elapsed_verify = time.perf_counter() - started_forward
+                    verify_forward_time += elapsed_verify
+                    verify_time += elapsed_verify
+                    target_time += elapsed_verify
+                    verify_calls += 1
+                    _record_bank_round_coverage(
+                        route=str(event.get("verify_route", "v3_lookup_block")),
+                        used_bank=bool(_lc_bank_route),
+                        proposal_source="lookup_copy",
+                    )
+                    _lc_acc = [int(t) for t in _lc_res.accepted_tokens]
+                    _lc_nacc = len(_lc_acc)
+                    _lc_m = _lc_nacc + 1
+                    _lc_ok = True
+                    if _lc_captures is not None and _lc_nacc < len(_lc_block):
+                        from .gdn_capture import commit_captured_prefix
+
+                        started_commit = time.perf_counter()
+                        _lc_ok = commit_captured_prefix(
+                            cache, _lc_captures, keep_tokens=_lc_m, verified_tokens=_lc_T
+                        )
+                        capture_commit_time += time.perf_counter() - started_commit
+                    elif family_capture_commit_active:
+                        started_commit = time.perf_counter()
+                        _lc_ok = rt.model.commit_verified_window(
+                            cache,
+                            _lc_before.states if _lc_before is not None else None,
+                            keep_tokens=_lc_m,
+                            verified_tokens=_lc_T,
+                        )
+                        capture_commit_time += time.perf_counter() - started_commit
+                    elif _lc_nacc < len(_lc_block):
+                        started_trim = time.perf_counter()
+                        if _lc_before is not None:
+                            _lc_ok = trim_verified_window_to_prefix(
+                                cache, _lc_before, verified_tokens=_lc_T, keep_tokens=_lc_m
+                            )
+                        else:
+                            _lc_ok = trim_verified_window_without_snapshot(
+                                cache, verified_tokens=_lc_T, keep_tokens=_lc_m
+                            )
+                        if _lc_ok:
+                            commit_time += time.perf_counter() - started_trim
+                    if not _lc_ok:
+                        if _lc_before is None:
+                            raise RuntimeError(
+                                "v3 lookup chain: commit failed without verify snapshot"
+                            )
+                        started_rollback = time.perf_counter()
+                        rollback_after_verify(cache, _lc_before, verified_tokens=_lc_T)
+                        rollback_time += time.perf_counter() - started_rollback
+                        started = time.perf_counter()
+                        with (
+                            _decode_trunk_scope(vision_splice),
+                            row_stable_verify(sampler.temperature <= 0),
+                        ):
+                            _lc_l2, _lc_h2 = rt.forward_ar(
+                                mx.array([[int(primary)]]),
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                            )
+                        _eval(_lc_l2, _lc_h2)
+                        repair_time += time.perf_counter() - started
+                        logits = _lc_l2[:, -1, :]
+                        hidden = _lc_h2[:, -1:, :]
+                        _v3_lookup_active = False
+                        _lc_disabled_reason = "no_per_position_commit"
+                        event["v3_lookup_chain"] = {"disabled": "no_per_position_commit"}
+                        emit_round(event)
+                        continue
+                    _lc_stop_idx = next(
+                        (i for i, t in enumerate(_lc_acc) if _is_stop(int(t), stop_token_ids)),
+                        None,
+                    )
+                    if _lc_stop_idx is not None:
+                        _lc_acc = _lc_acc[: _lc_stop_idx + 1]
+                        _lc_nacc = len(_lc_acc)
+                        _lc_m = _lc_nacc + 1
+                    tokens.extend(_lc_acc)
+                    _lc_finished = _lc_stop_idx is not None
+                    if _lc_finished:
+                        stop_origin = "lookup_copy"
+                    _lc_next_tok: int | None = None
+                    _lc_raw_next = _lc_res.commit.pending_input_token_id
+                    _lc_cand_next = -1 if _lc_raw_next is None else int(_lc_raw_next)
+                    if (
+                        not _lc_finished
+                        and _lc_cand_next >= 0
+                        and len(tokens) < max_tokens
+                    ):
+                        if constraint is None or (
+                            constraint.validate_prefix([*_lc_acc, _lc_cand_next])
+                            == len(_lc_acc) + 1
+                        ):
+                            _lc_next_tok = _lc_cand_next
+                            tokens.append(_lc_next_tok)
+                            pending_primary = _lc_next_tok
+                            if _lc_nacc == len(_lc_block):
+                                bonus_tokens += 1
+                            else:
+                                correction_tokens += 1
+                            if _is_stop(_lc_next_tok, stop_token_ids):
+                                _lc_finished = True
+                                stop_origin = (
+                                    "bonus"
+                                    if _lc_nacc == len(_lc_block)
+                                    else "residual_correction"
+                                )
+                    _lookup_slot.record_verification(
+                        _lc_acc,
+                        bonus_token=_lc_next_tok,
+                        rejected_count=max(0, len(_lc_block) - _lc_nacc),
+                    )
+                    _lookup_synced_len = len(tokens)
+                    _lc_rounds += 1
+                    _lc_drafted += len(_lc_block)
+                    _lc_accepted += _lc_nacc
+                    _lc_zero_draft_dispatches += 1
+                    if _lc_prop.source == "self":
+                        _lc_self_hits += 1
+                    else:
+                        _lc_prompt_hits += 1
+                    _lc_ema = 0.7 * _lc_ema + 0.3 * (_lc_nacc / len(_lc_block))
+                    _lc_seen += 1
+                    if _lc_nacc / len(_lc_block) >= 0.5:
+                        _lc_backoff = 64
+                    if _lc_seen >= 3 and _lc_ema < 0.35:
+                        _lc_suspend_until = len(tokens) + _lc_backoff
+                        _lc_backoff = min(_lc_backoff * 2, 4096)
+                        _lc_ema, _lc_seen = 0.5, 0
+                        _lc_suspensions += 1
+                    event["accepted_depths"] = int(_lc_nacc)
+                    event["v3_lookup_chain"] = {
+                        "source": str(_lc_prop.source),
+                        "match_len": int(_lc_prop.match_len),
+                        "block": len(_lc_block),
+                        "accepted": int(_lc_nacc),
+                        "bonus_or_correction": _lc_next_tok,
+                        "selected_before_draw": True,
+                        "zero_gpu_draft_dispatches": True,
+                        "time_s": float(elapsed_verify),
+                    }
+                    if _mtp_history_uses_committed_cache(mtp_history_policy) and mtp_cache is not None:
+                        _lc_committed_toks = [int(primary)] + _lc_acc
+                        _lc_hiddens = mx.concatenate(
+                            [hidden, _lc_hidden[:, : len(_lc_acc), :]], axis=1
+                        )
+                        draft_time += append_mtp_history(
+                            mtp_cache, _lc_hiddens, _lc_committed_toks
+                        )
+                    logits = _lc_logits[:, _lc_m - 1, :]
+                    hidden = _lc_hidden[:, _lc_m - 1 : _lc_m, :]
+                    emit_round(event)
+                    emit_new_tokens()
+                    if _lc_finished:
+                        break
+                    continue
         if (
             _round_lane is not None
-            and cycle_depth == _round_program.DEPTH
-            and len(tokens) + _round_program.WIDTH <= max_tokens
+            and 1 <= cycle_depth <= _round_program.MAX_ROUND_DEPTH
+            and len(tokens) < max_tokens
             and not _steer_active
             and _cc_src_idx is None
             and mtp_cache is not None
@@ -15736,6 +17300,28 @@ def generate_mtpk(
             # from that head, so it serves the round.
             and not (_vocab_guard is not None and _vocab_guard.full)
         ):
+            _rl_rotary = _mtp_position_offset(
+                _mtp_cache_offset(mtp_cache) or 0,
+                mode=mtp_position_mode,
+                cap=mtp_position_cap,
+                period=mtp_position_period,
+                base=mtp_position_base,
+            )
+            # Reuse the live speculative_depth native program on max_tokens tail
+            # rounds (avoiding one-off width=1/2 program compilations) while
+            # clamping emitted output via max_new_tokens_remaining.
+            _rl_depth = (
+                int(speculative_depth)
+                if (
+                    sampler.temperature <= 0
+                    and cycle_depth < speculative_depth
+                    and max_tokens - len(tokens) < speculative_depth
+                    and adaptive_policy is None
+                    and adaptive_width_policy is None
+                    and draft_margin_threshold is None
+                )
+                else int(cycle_depth)
+            )
             _rl = _round_lane.round(
                 cache,
                 mtp_cache,
@@ -15745,6 +17331,10 @@ def generate_mtpk(
                 stop=lambda token: _is_stop(token, stop_token_ids),
                 exact=sampler.temperature <= 0,
                 rng=rng,
+                depth=_rl_depth,
+                max_new_tokens_remaining=max_tokens - len(tokens),
+                rope_delta=_dense_rope_delta,
+                draft_rotary_offset=_rl_rotary,
             )
             if _rl is not None:
                 # The round is committed (target, draft history): the stock
@@ -15756,6 +17346,13 @@ def generate_mtpk(
                 _add_timing(event, "round_program", _rl["seconds"])
                 event["verify_route"] = "round_program"
                 event["round_program"] = {"native": bool(_rl["native"])}
+                _round_coverage.record_round(
+                    native=bool(_rl["native"]),
+                    route="round_program",
+                    decline_reason=_rl.get("mlx_reason"),
+                    proposal_source="lookup_copy" if _rl.get("lookup_copy") else "mtp",
+                    rope_delta_active=_rl.get("rope_delta") is not None,
+                )
                 for _rl_index, _rl_token in enumerate(_rl_drafts):
                     drafted += 1
                     drafted_by_depth[_rl_index] += 1
@@ -15776,9 +17373,10 @@ def generate_mtpk(
                 _rl_correction = _rl_accepted < len(_rl_drafts)
                 if _rl_correction:
                     rejected += 1
-                    correction_tokens += 1
+                    if _rl["anchor"] is not None:
+                        correction_tokens += 1
                     event["rejected_at_depth"] = _rl_accepted + 1
-                else:
+                elif _rl["anchor"] is not None:
                     bonus_tokens += 1
                 mtp_history_live_appended += _rl_accepted
                 mtp_history_tokens_since_materialize += _rl_accepted
@@ -15786,21 +17384,27 @@ def generate_mtpk(
                 detach_capture_committed_state(len(tokens))
                 maybe_detach_dirty_state(len(tokens))
                 maybe_rebase_decode_state(len(tokens))
-                _rl_anchor = int(_rl["anchor"])
-                tokens.append(_rl_anchor)
-                pending_primary = _rl_anchor
-                event["bonus_token" if not _rl_correction else "pending_primary"] = _rl_anchor
-                emit_new_tokens()
-                maybe_eval_state_roots(event, len(tokens))
-                emit_round(event)
-                emit_trace()
-                if _is_stop(_rl_anchor, stop_token_ids):
-                    stop_origin = _stop_origin_for_committed(
-                        [*_rl_committed, _rl_anchor],
-                        stop_token_ids,
-                        has_correction=_rl_correction,
-                    ) if _rl_correction else "bonus"
-                    break
+                if _rl["anchor"] is not None:
+                    _rl_anchor = int(_rl["anchor"])
+                    tokens.append(_rl_anchor)
+                    pending_primary = _rl_anchor
+                    event["bonus_token" if not _rl_correction else "pending_primary"] = _rl_anchor
+                    emit_new_tokens()
+                    maybe_eval_state_roots(event, len(tokens))
+                    emit_round(event)
+                    emit_trace()
+                    if _is_stop(_rl_anchor, stop_token_ids):
+                        stop_origin = _stop_origin_for_committed(
+                            [*_rl_committed, _rl_anchor],
+                            stop_token_ids,
+                            has_correction=_rl_correction,
+                        ) if _rl_correction else "bonus"
+                        break
+                else:
+                    emit_new_tokens()
+                    maybe_eval_state_roots(event, len(tokens))
+                    emit_round(event)
+                    emit_trace()
                 continue
         draft_hidden = hidden
         next_token = primary
@@ -15840,13 +17444,14 @@ def generate_mtpk(
             try:
                 if device_d2_core is None:
                     compile_started = time.perf_counter()
-                    device_d2_core = _make_device_d2_draft_core(
-                        rt,
-                        draft_hidden,
-                        mx.array([[primary]]),
-                        mtp_hidden_variant=mtp_hidden_variant,
-                        rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
-                    )
+                    with _unwrap_c2f_full_head_scope(rt):
+                        device_d2_core = _make_device_d2_draft_core(
+                            rt,
+                            draft_hidden,
+                            mx.array([[primary]]),
+                            mtp_hidden_variant=mtp_hidden_variant,
+                            rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                        )
                     elapsed_compile = time.perf_counter() - compile_started
                     device_d2_compile_time += elapsed_compile
                     draft_time += elapsed_compile
@@ -15920,13 +17525,14 @@ def generate_mtpk(
             # the greedy stream is byte-exact vs generate_ar regardless of a2.
             k2_started = time.perf_counter()
             if compiled_k2_d2_core is None:
-                compiled_k2_d2_core = _make_device_d2_draft_core(
-                    rt,
-                    draft_hidden,
-                    mx.array([[primary]]),
-                    mtp_hidden_variant=mtp_hidden_variant,
-                    rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
-                )
+                with _unwrap_c2f_full_head_scope(rt):
+                    compiled_k2_d2_core = _make_device_d2_draft_core(
+                        rt,
+                        draft_hidden,
+                        mx.array([[primary]]),
+                        mtp_hidden_variant=mtp_hidden_variant,
+                        rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                    )
             _k2_drafts = _run_device_d2_draft_core(
                 compiled_k2_d2_core, draft_hidden, int(primary)
             )
@@ -16013,17 +17619,18 @@ def generate_mtpk(
                         )
                     if not core_current:
                         compile_started = time.perf_counter()
-                        device_core = _make_device_draft_core(
-                            rt,
-                            draft_hidden,
-                            mx.array([[primary]]),
-                            mtp_hidden_variant=mtp_hidden_variant,
-                            depth=cycle_depth,
-                            mtp_cache=mtp_cache,
-                            draft_sampler=draft_sampler,
-                            seed=int(rng.integers(0, 2**31 - 1)),
-                            rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
-                        )
+                        with _unwrap_c2f_full_head_scope(rt):
+                            device_core = _make_device_draft_core(
+                                rt,
+                                draft_hidden,
+                                mx.array([[primary]]),
+                                mtp_hidden_variant=mtp_hidden_variant,
+                                depth=cycle_depth,
+                                mtp_cache=mtp_cache,
+                                draft_sampler=draft_sampler,
+                                seed=int(rng.integers(0, 2**31 - 1)),
+                                rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                            )
                         elapsed_compile = time.perf_counter() - compile_started
                         device_core_compile_time += elapsed_compile
                         draft_time += elapsed_compile
@@ -17417,6 +19024,16 @@ def generate_mtpk(
         verify_time += elapsed_verify
         target_time += elapsed_verify
         verify_calls += 1
+        _mtp_verify_route = str(event.get("verify_route", "eager_plain"))
+        _mtp_used_bank = (
+            compiled_verify_bank is not None
+            and not _mtp_verify_route.startswith(("eager", "graphbank", "a3b_"))
+        )
+        _record_bank_round_coverage(
+            route=_mtp_verify_route,
+            used_bank=_mtp_used_bank,
+            proposal_source="mtp",
+        )
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
             trace_verify_output_nbytes += (
@@ -17551,6 +19168,91 @@ def generate_mtpk(
             _batched_target_tokens = mx.argmax(
                 accept_logits[0, : len(draft_tokens), :], axis=-1
             ).tolist()
+        if (
+            (_resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME or _env_truthy("MTPLX_V3_VERIFIER"))
+            and target_prefix_tokens is None
+            and not _penalties_active
+            and not _steer_active
+            and len(_host_accept_drafts) > 0
+            and int(accept_logits.shape[1]) >= len(_host_accept_drafts) + 1
+        ):
+            _v3_mtp_drafts = [int(t) for t in _host_accept_drafts]
+            _v3_mtp_tree = _V3SpeculativeTree.from_chain(
+                int(primary),
+                _v3_mtp_drafts,
+                proposal_source=_V3ProposalSource.MTP_CHAIN,
+                draft_distributions=(
+                    draft_probs[: len(_v3_mtp_drafts)] if sampler.temperature > 0 else None
+                ),
+                is_copy=False,
+                selected_before_draw=True,
+                temperature=float(sampler.temperature),
+                top_p=float(sampler.top_p),
+                top_k=int(sampler.top_k),
+            )
+            _v3_mtp_slot = _V3RoundSlotInput(
+                slot_id=0,
+                generation=step + 1,
+                width=len(_v3_mtp_drafts) + 1,
+                kept_count=len(_v3_mtp_drafts) + 1,
+                offset=len(prompt_ids) + len(tokens) - 1,
+                rope_delta=int(_dense_rope_delta or 0),
+                max_output_tokens=int(max_tokens),
+                emitted_tokens=len(tokens),
+                sampled=bool(sampler.temperature > 0),
+                has_grammar=constraint is not None,
+                has_image_history=vision_splice is not None,
+                rng=_V3RngCounter(seed=int(seed), position=len(tokens), draw=0),
+            )
+            _v3_mtp_res = _v3_verifier.verify_tree(
+                _v3_mtp_tree,
+                accept_logits[0],
+                _v3_mtp_slot,
+                sampler,
+                stop_token_ids=frozenset(int(t) for t in stop_token_ids),
+                omit_bonus=_omit_speculative_bonus_enabled(),
+            )
+            _record_v3_verify_telemetry(_v3_mtp_res, source_name="mtp_chain")
+            _v3_nacc = len(_v3_mtp_res.accepted_tokens)
+            if constraint_legal_prefix is not None and _v3_nacc > constraint_legal_prefix:
+                _v3_nacc = int(constraint_legal_prefix)
+            _v3_probs = list(_v3_mtp_res.accept_probabilities)
+            for _v3_di, _v3_dt in enumerate(_v3_mtp_drafts):
+                _v3_acc_now = _v3_di < _v3_nacc
+                _v3_ap = float(_v3_probs[_v3_di]) if _v3_di < len(_v3_probs) else (1.0 if _v3_acc_now else 0.0)
+                if _v3_di < len(event["drafts"]):
+                    event["drafts"][_v3_di]["accepted"] = _v3_acc_now
+                    event["drafts"][_v3_di]["accept_probability"] = _v3_ap
+                accept_probability_sum_by_depth[_v3_di] += _v3_ap
+                if _v3_acc_now:
+                    accepted += 1
+                    accepted_count += 1
+                    accepted_by_depth[_v3_di] += 1
+                    if _is_stop(int(_v3_dt), stop_token_ids):
+                        break
+                else:
+                    rejected += 1
+                    event["rejected_at_depth"] = _v3_di + 1
+                    _v3_raw_corr = _v3_mtp_res.commit.pending_input_token_id
+                    _v3_corr = -1 if _v3_raw_corr is None else int(_v3_raw_corr)
+                    if _v3_di < len(event["drafts"]) and _v3_corr >= 0:
+                        event["drafts"][_v3_di]["correction"] = _v3_corr
+                    if sampler.temperature > 0 and _v3_corr >= 0 and (
+                        constraint is None
+                        or constraint.validate_prefix([*_v3_mtp_drafts[:_v3_di], _v3_corr])
+                        == _v3_di + 1
+                    ):
+                        rejection_correction = _v3_corr
+                    break
+            if _v3_mtp_res.relaxed_receipt is not None and _v3_mtp_res.relaxed_receipt.policy_active:
+                event["v3_relaxed_receipt"] = {
+                    "measured_kl_nats": float(_v3_mtp_res.relaxed_receipt.measured_kl_nats),
+                    "mean_tv_distance": float(_v3_mtp_res.relaxed_receipt.mean_tv_distance),
+                    "relaxed_accepts": int(_v3_mtp_res.relaxed_receipt.relaxed_accepts),
+                    "exact_accepts": int(_v3_mtp_res.relaxed_receipt.exact_accepts),
+                    "kl_budget_clamps": int(_v3_mtp_res.relaxed_receipt.kl_budget_clamps),
+                }
+            _host_accept_drafts = []
         for depth_index, draft_token in enumerate(_host_accept_drafts):
             target_logits_for_draft = accept_logits[:, depth_index, :]
             if _steer_active:
@@ -18812,6 +20514,81 @@ def generate_mtpk(
             print(_forkev.stderr_summary(), file=sys.stderr, flush=True)
         except Exception:  # noqa: BLE001 — telemetry never breaks decode
             _forkev_snapshot = {"enabled": True, "errors": _forkev.errors + 1}
+    if _smode_session is not None:
+        _smode_session.compress_gdn_states_dv(cache, stage="post_decode")
+
+    if _v3_c2f_head is not None and _v3_c2f_base is not None:
+        _c2f_now = _v3_c2f_head.stats()
+        _c2f_calls = int(_c2f_now["calls"]) - int(_v3_c2f_base["calls"])
+        _c2f_hits = int(_c2f_now["fast_path_hits"]) - int(_v3_c2f_base["fast_path_hits"])
+        _c2f_fb = int(_c2f_now["full_fallbacks"]) - int(_v3_c2f_base["full_fallbacks"])
+        _v3_c2f_receipt: dict[str, object] = {
+            **_v3_c2f_install,
+            "calls": _c2f_calls,
+            "fast_path_hits": _c2f_hits,
+            "fast_path_rate": round(_c2f_hits / _c2f_calls, 6) if _c2f_calls else 0.0,
+            "full_fallbacks": _c2f_fb,
+            "full_fallbacks_mass": int(_c2f_now["full_fallbacks_mass"])
+            - int(_v3_c2f_base["full_fallbacks_mass"]),
+            "full_fallbacks_margin": int(_c2f_now["full_fallbacks_margin"])
+            - int(_v3_c2f_base["full_fallbacks_margin"]),
+            "full_fallbacks_guard": int(_c2f_now["full_fallbacks_guard"])
+            - int(_v3_c2f_base["full_fallbacks_guard"]),
+            "avg_shortlist_mass": float(_c2f_now["avg_shortlist_mass"]),
+            "coarse_vocab_bytes": int(_c2f_now["coarse_vocab_bytes"]),
+        }
+    else:
+        _v3_c2f_receipt = dict(_v3_c2f_install)
+
+    _lc_slot_stats = _lookup_slot.stats() if _lookup_slot is not None else {}
+    _v3_lookup_receipt: dict[str, object] = {
+        "enabled": bool(_v3_lookup_active or _lc_rounds > 0),
+        "disabled_reason": _lc_disabled_reason,
+        "adaptive_depth_default": bool(_V3_ADAPTIVE_DEPTH_DEFAULT),
+        "fixed_depth_baseline": int(_V3_LOOKUP_FIXED_DEPTH),
+        "probes": int(_lc_slot_stats.get("queries", 0)),
+        "queries": int(_lc_slot_stats.get("queries", 0)),
+        "hits": int(_lc_slot_stats.get("hits", 0)),
+        "hit_rate": float(_lc_slot_stats.get("hit_rate", 0.0)),
+        "rounds": int(_lc_rounds),
+        "drafted_tokens": int(_lc_drafted),
+        "accepted_tokens": int(_lc_accepted),
+        "prompt_hits": int(_lc_prompt_hits),
+        "self_hits": int(_lc_self_hits),
+        "zero_gpu_draft_dispatches": int(_lc_zero_draft_dispatches),
+        "b5_pre_draw_selections": int(_lc_b5_pre_draw_selections),
+        "suspensions": int(_lc_suspensions),
+        "memory_bytes": int(_lc_slot_stats.get("memory_bytes", 0)),
+    }
+    _v3_verifier_receipt: dict[str, object] = {
+        "compute_mode": _compute_mode_label(_resolved_compute_mode),
+        "rounds": int(_v3_verifier_stats["rounds"]),
+        "relaxed_enabled": bool(_v3_verifier_stats["relaxed_enabled"]),
+        "relaxed_accepts": int(_v3_verifier_stats["relaxed_accepts"]),
+        "exact_accepts": int(_v3_verifier_stats["exact_accepts"]),
+        "total_kl_nats": round(float(_v3_verifier_stats["total_kl_nats"]), 6),
+        "max_round_kl_nats": round(float(_v3_verifier_stats["max_round_kl_nats"]), 6),
+        "max_round_tv": round(float(_v3_verifier_stats["max_round_tv"]), 6),
+        "kl_budget_clamps": int(_v3_verifier_stats["kl_budget_clamps"]),
+        "kl_fallback_rounds": int(_v3_verifier_stats["kl_fallback_rounds"]),
+        "fp64_confirmations": int(_v3_verifier_stats["fp64_confirmations"]),
+        "proposal_sources": dict(_v3_verifier_stats["proposal_sources"]),
+    }
+    _v3_moe_receipt = _v3_moe_panel_receipt(_v3_moe_stats, _v3_moe_base)
+    _v3_smode_receipt = (
+        _smode_session.receipt(_v3_verifier_receipt)
+        if _smode_session is not None
+        else _lossless_smode_receipt()
+    )
+    _v3_cov_dict = _round_coverage.to_dict()
+    _v3_runtime_receipt: dict[str, object] = {
+        "compute_mode": _compute_mode_label(_resolved_compute_mode),
+        **_v3_cov_dict,
+        "v3_coordinator_available": bool(_v3_coordinator.available),
+        "smode_pipelines_built": int(_v3_smode_receipt.get("smode_pipelines_built", 0)),
+        "smode_bytes_allocated": int(_v3_smode_receipt.get("smode_bytes_allocated", 0)),
+    }
+
     stats = GenerationStats(
         mode="mtpk",
         fixed_m4_admission=fixed_m4_admission,
@@ -19108,6 +20885,18 @@ def generate_mtpk(
         thinking_guard=(
             _thinking_guard.summary() if _thinking_guard is not None else {}
         ),
+        compute_mode=_compute_mode_label(_resolved_compute_mode),
+        total_rounds=int(_round_coverage.total_rounds),
+        native_rounds=int(_round_coverage.native_rounds),
+        native_round_pct=round(float(_round_coverage.native_round_pct), 2),
+        top_decline_reason=_round_coverage.top_decline_reason,
+        round_decline_counters=dict(_round_coverage.decline_counters),
+        v3_lookup_chain=_v3_lookup_receipt,
+        v3_coarse_to_fine=_v3_c2f_receipt,
+        v3_moe_panel=_v3_moe_receipt,
+        v3_verifier=_v3_verifier_receipt,
+        v3_smode=_v3_smode_receipt,
+        v3_runtime_receipt=_v3_runtime_receipt,
         events=events,
     )
     _attach_runtime_diagnostics(stats, rt, counter_start)

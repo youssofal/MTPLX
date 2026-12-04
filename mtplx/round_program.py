@@ -68,10 +68,394 @@ ROUND_SITE = "qwen35.round"
 _SITE_ATTRIBUTE = "_mtplx_native_qwen35_round_site"
 DEPTH = 3
 WIDTH = DEPTH + 1
+MAX_ROUND_DEPTH = 16
 
 
 def enabled() -> bool:
     return os.environ.get(SWITCH, "").strip() == "1"
+
+
+class RoundCoverageTracker:
+    """Per-request coverage ledger tracking native vs fallback rounds with zero silent declines.
+
+    Implements the receipt accounting contract in ``mtplx/engine/round_coverage.md``
+    and feeds ``GenerationStats.{total_rounds, native_rounds, native_round_pct,
+    top_decline_reason, round_decline_counters}``.
+    """
+
+    def __init__(self) -> None:
+        self.total_rounds: int = 0
+        self.native_rounds: int = 0
+        self.non_native_rounds: int = 0
+        self.decline_counters: Counter[str] = Counter()
+        self.route_counts: Counter[str] = Counter()
+        self.proposal_source_counts: Counter[str] = Counter()
+        self.grammar_masked_native_rounds: int = 0
+        self.tree_commit_native_rounds: int = 0
+        self.lookup_copy_rounds: int = 0
+        self.rope_delta_rounds: int = 0
+
+    def record_round(
+        self,
+        *,
+        native: bool,
+        route: str,
+        decline_reason: str | None = None,
+        proposal_source: str = "mtp",
+        grammar_masked_native: bool = False,
+        tree_commit_native: bool = False,
+        rope_delta_active: bool = False,
+    ) -> None:
+        self.total_rounds += 1
+        self.route_counts[str(route or "unknown")] += 1
+        self.proposal_source_counts[str(proposal_source or "mtp")] += 1
+        if str(proposal_source) == "lookup_copy":
+            self.lookup_copy_rounds += 1
+        if rope_delta_active:
+            self.rope_delta_rounds += 1
+        if native:
+            self.native_rounds += 1
+            if grammar_masked_native:
+                self.grammar_masked_native_rounds += 1
+            if tree_commit_native:
+                self.tree_commit_native_rounds += 1
+        else:
+            self.non_native_rounds += 1
+            reason = (str(decline_reason).strip() if decline_reason else "") or f"non_native:{route}"
+            self.decline_counters[reason] += 1
+
+    def record_decline(self, reason: str) -> None:
+        if reason:
+            self.decline_counters[str(reason)] += 1
+
+    @property
+    def native_round_pct(self) -> float:
+        if self.total_rounds <= 0:
+            return 0.0
+        return 100.0 * float(self.native_rounds) / float(self.total_rounds)
+
+    @property
+    def top_decline_reason(self) -> str | None:
+        if not self.decline_counters:
+            return None
+        return self.decline_counters.most_common(1)[0][0]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_rounds": int(self.total_rounds),
+            "native_rounds": int(self.native_rounds),
+            "non_native_rounds": int(self.non_native_rounds),
+            "native_round_pct": round(self.native_round_pct, 2),
+            "top_decline_reason": self.top_decline_reason,
+            "decline_counters": dict(self.decline_counters),
+            "route_counts": dict(self.route_counts),
+            "proposal_source_counts": dict(self.proposal_source_counts),
+            "grammar_masked_native_rounds": int(self.grammar_masked_native_rounds),
+            "tree_commit_native_rounds": int(self.tree_commit_native_rounds),
+            "lookup_copy_rounds": int(self.lookup_copy_rounds),
+            "rope_delta_rounds": int(self.rope_delta_rounds),
+        }
+
+
+class V3RoundCoordinator:
+    """Direct bridge to the native C++ v0.7.0 ``V3MetalRegistry`` & ``V3RoundBuilder``.
+
+    Provides:
+    - Zero-Python on-device C++ grammar bitmask application (``mtplx_v3_apply_grammar_mask``
+      via ``V3RoundBuilder.set_grammar_row_masks`` + ``execute_two_cb_round``).
+    - Explicit tree/chain ``path_row_indices[32]`` paged/contiguous KV & GDN commit
+      via ``RoundSlotInput.to_abi()`` + ``DecisionCommit.to_abi()`` -> ``RuntimeReceiptABI``.
+    - Lookup-copy lane execution (``ProposalSource.LOOKUP_COPY``) with zero draft steps.
+    """
+
+    def __init__(self) -> None:
+        self._mod: Any = None
+        self._registry: Any = None
+        self._builder: Any = None
+        self._available: bool = False
+        self._reason: str | None = None
+        self._generation: int = 1
+        self._init_native()
+
+    def _init_native(self) -> None:
+        try:
+            from .engine import runtime as engine_runtime
+
+            if not engine_runtime.available():
+                self._reason = "native_engine_unavailable"
+                return
+            mod = engine_runtime.native_module()
+            if mod is None or not getattr(mod, "SUPPORTS_V3_ROUND_ENGINE", False):
+                self._reason = "v3_round_engine_absent"
+                return
+            reg = mod.V3MetalRegistry()
+            builder = mod.V3RoundBuilder(reg)
+            self._mod = mod
+            self._registry = reg
+            self._builder = builder
+            self._available = True
+        except Exception as exc:
+            self._reason = f"v3_init_error:{type(exc).__name__}"
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self._reason
+
+    def _next_generation(self) -> int:
+        gen = self._generation
+        self._generation += 1
+        return gen
+
+    @staticmethod
+    def _logits_dtype_code(arr: mx.array) -> int:
+        if arr.dtype == mx.float16:
+            return 0
+        if arr.dtype == mx.bfloat16:
+            return 1
+        return 2
+
+    def apply_grammar_masks_on_device(
+        self,
+        logits: mx.array,
+        row_bitmasks_u32: list[list[int]] | mx.array,
+        *,
+        slot_id: int = 0,
+        rope_delta: int = 0,
+        offset: int = 0,
+        capacity: int = 128,
+        has_image_history: bool = False,
+    ) -> tuple[mx.array, dict[str, Any]]:
+        """Apply per-row grammar bitmasks on Metal GPU with zero Python token-id loop.
+
+        Executes the real C++ ``V3RoundBuilder.set_grammar_row_masks`` +
+        ``execute_two_cb_round(..., grammar=...)`` Metal kernel directly on a fresh
+        contiguous copy of ``logits`` (leaving the caller's raw logits untouched).
+        """
+        from .engine import contracts
+
+        orig_shape = tuple(int(x) for x in logits.shape)
+        if logits.ndim == 3:
+            b, w, v = orig_shape
+            flat_logits = mx.contiguous(logits.reshape(b * w, v))
+        else:
+            w, v = orig_shape
+            flat_logits = mx.contiguous(logits)
+            b = 1
+
+        if isinstance(row_bitmasks_u32, mx.array):
+            row_masks_list = [
+                [int(x) & 0xFFFFFFFF for x in row]
+                for row in row_bitmasks_u32.reshape(-1, int(row_bitmasks_u32.shape[-1])).tolist()
+            ]
+        else:
+            row_masks_list = [[int(x) & 0xFFFFFFFF for x in row] for row in row_bitmasks_u32]
+
+        n_rows = min(int(flat_logits.shape[0]), len(row_masks_list))
+        words_per_row = len(row_masks_list[0]) if row_masks_list else 0
+        native_receipt: dict[str, Any] = {
+            "native_grammar_slot": False,
+            "rows_masked": int(n_rows),
+            "vocab_size": int(v),
+            "cb_count": 0,
+            "python_crossings": 0,
+        }
+
+        if self._available and self._builder is not None and n_rows > 0 and words_per_row > 0:
+            try:
+                # Copy into an owned contiguous buffer so raw verify_logits is never mutated.
+                work_buf = mx.array(flat_logits[:n_rows])
+                mx.eval(work_buf)
+                dtype_code = self._logits_dtype_code(work_buf)
+                self._builder.set_grammar_row_masks(row_masks_list[:n_rows])
+                gen = self._next_generation()
+                slot = contracts.RoundSlotInput(
+                    slot_id=int(slot_id),
+                    generation=gen,
+                    width=int(n_rows),
+                    kept_count=int(n_rows),
+                    capacity=max(int(capacity), int(offset) + int(n_rows) + 1),
+                    offset=int(offset),
+                    rope_delta=int(rope_delta),
+                    batch_size=int(b),
+                    grammar_mask_stride=int(words_per_row),
+                    grammar_vocab_words=int(words_per_row),
+                    has_grammar=True,
+                    has_image_history=bool(has_image_history or rope_delta != 0),
+                )
+                commit = contracts.DecisionCommit(
+                    slot_id=int(slot_id),
+                    generation=gen,
+                    path_row_indices=tuple(range(int(n_rows))),
+                    proposal_law=contracts.ProposalLaw(source=contracts.ProposalSource.MTP_CHAIN),
+                )
+                res = self._builder.execute_two_cb_round(
+                    bytes(slot.to_abi()),
+                    bytes(commit.to_abi()),
+                    cb0_steps=[],
+                    cb1_steps=[],
+                    grammar={"logits": work_buf, "vocab_size": int(v), "dtype_code": int(dtype_code)},
+                )
+                if not res.get("error"):
+                    flight_abi = contracts.DispatchFlightABI.from_buffer_copy(res["flight_abi"])
+                    receipt_abi = contracts.RuntimeReceiptABI.from_buffer_copy(res["receipt_abi"])
+                    if n_rows < int(flat_logits.shape[0]):
+                        out_flat = mx.concatenate([work_buf, flat_logits[n_rows:]], axis=0)
+                    else:
+                        out_flat = work_buf
+                    native_receipt.update(
+                        {
+                            "native_grammar_slot": True,
+                            "cb_count": int(flight_abi.cb_count),
+                            "grammar_rows_masked": int(res.get("timing", {}).get("grammar_rows_masked", n_rows)),
+                            "native_rounds": int(receipt_abi.native_rounds),
+                            "python_crossings": int(receipt_abi.python_crossings),
+                        }
+                    )
+                    return out_flat.reshape(orig_shape), native_receipt
+                native_receipt["native_grammar_error"] = str(res.get("error"))
+            except Exception as exc:
+                native_receipt["native_grammar_error"] = f"{type(exc).__name__}: {exc}"
+
+        # Exact vectorized MLX fallback if native C++ builder is unavailable.
+        masks_arr = mx.array(row_masks_list[:n_rows], dtype=mx.uint32)
+        tok_idx = mx.arange(v, dtype=mx.uint32)
+        word_idx = mx.minimum(tok_idx >> mx.uint32(5), mx.uint32(max(0, words_per_row - 1)))
+        bit_shift = tok_idx & mx.uint32(31)
+        gathered_words = mx.take(masks_arr, word_idx, axis=1)
+        allowed = ((gathered_words >> bit_shift[None, :]) & mx.uint32(1)) != mx.uint32(0)
+        neg_inf = mx.array(float("-inf"), dtype=flat_logits.dtype)
+        masked_rows = mx.where(allowed, flat_logits[:n_rows], neg_inf)
+        if n_rows < int(flat_logits.shape[0]):
+            out_flat = mx.concatenate([masked_rows, flat_logits[n_rows:]], axis=0)
+        else:
+            out_flat = masked_rows
+        return out_flat.reshape(orig_shape), native_receipt
+
+    def execute_two_cb_tree_commit(
+        self,
+        *,
+        slot_id: int = 0,
+        compute_mode: Any = None,
+        proposal_source: Any = None,
+        width: int = WIDTH,
+        path_row_indices: list[int] | tuple[int, ...] = (0,),
+        offset: int = 0,
+        capacity: int = 128,
+        rope_delta: int = 0,
+        bonus_token_id: int = -1,
+        pending_input_token_id: int = -1,
+        has_grammar: bool = False,
+        has_image_history: bool = False,
+        kv_commit: dict[str, Any] | None = None,
+        gdn_commit: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a native C++ 2-CB tree/chain commit via ``V3RoundBuilder``.
+
+        Commits explicit ``path_row_indices[32]`` into paged/contiguous KV and/or GDN
+        buffers on Metal with atomic epoch publication and zero Python crossings.
+        """
+        from .engine import contracts
+
+        mode = contracts.parse_compute_mode(compute_mode) if compute_mode is not None else contracts.ComputeMode.LOSSLESS
+        src = (
+            proposal_source
+            if isinstance(proposal_source, contracts.ProposalSource)
+            else contracts.ProposalSource.MTP_CHAIN
+        )
+        path = tuple(int(r) for r in path_row_indices)
+        kept = max(1, len(path))
+        if not self._available or self._builder is None:
+            return {
+                "native": False,
+                "reason": self._reason or "v3_round_builder_unavailable",
+                "kept_count": kept,
+                "path_row_indices": list(path),
+                "bonus_token_id": int(bonus_token_id),
+                "pending_input_token_id": int(pending_input_token_id),
+                "has_pending_input": int(pending_input_token_id) >= 0,
+            }
+        gen = self._next_generation()
+        slot = contracts.RoundSlotInput(
+            slot_id=int(slot_id),
+            generation=gen,
+            width=int(width),
+            kept_count=int(kept),
+            capacity=max(int(capacity), int(offset) + int(width) + 1),
+            offset=int(offset),
+            rope_delta=int(rope_delta),
+            batch_size=1,
+            page_size_tokens=int((kv_commit or {}).get("page_size_tokens", 0)),
+            has_grammar=bool(has_grammar),
+            has_image_history=bool(has_image_history or rope_delta != 0),
+        )
+        commit = contracts.DecisionCommit(
+            slot_id=int(slot_id),
+            generation=gen,
+            path_row_indices=path,
+            bonus_token_id=int(bonus_token_id),
+            pending_input_token_id=int(pending_input_token_id),
+            proposal_law=contracts.ProposalLaw(source=src),
+        )
+        kwargs: dict[str, Any] = {"cb0_steps": [], "cb1_steps": []}
+        if kv_commit is not None:
+            kwargs["kv_commit"] = kv_commit
+        if gdn_commit is not None:
+            kwargs["gdn_commit"] = gdn_commit
+        res = self._builder.execute_two_cb_round(
+            bytes(slot.to_abi()),
+            bytes(commit.to_abi()),
+            **kwargs,
+        )
+        if res.get("error"):
+            return {
+                "native": False,
+                "reason": f"v3_two_cb_error:{res.get('error')}",
+                "kept_count": kept,
+                "path_row_indices": list(path),
+                "bonus_token_id": int(bonus_token_id),
+                "pending_input_token_id": int(pending_input_token_id),
+            }
+        flight_abi = contracts.DispatchFlightABI.from_buffer_copy(res["flight_abi"])
+        commit_abi = contracts.DecisionCommitABI.from_buffer_copy(res["commit_abi"])
+        receipt_abi = contracts.RuntimeReceiptABI.from_buffer_copy(res["receipt_abi"])
+        _mode_labels = {
+            contracts.ComputeMode.LOSSLESS: "lossless",
+            contracts.ComputeMode.SMODE_STANDARD: "smode_std",
+            contracts.ComputeMode.SMODE_EXTREME: "smode_extreme",
+        }
+        return {
+            "native": True,
+            "status": int(res["status"]),
+            "cb_count": int(flight_abi.cb_count),
+            "native_rounds": int(receipt_abi.native_rounds),
+            "total_rounds": int(receipt_abi.total_rounds),
+            "python_crossings": int(receipt_abi.python_crossings),
+            "pipelines_created_while_serving": int(receipt_abi.pipelines_created_while_serving),
+            "committed_offset_after": int(commit_abi.committed_offset_after),
+            "kept_count": int(commit_abi.path_len),
+            "path_row_indices": [int(commit_abi.path_row_indices[i]) for i in range(int(commit_abi.path_len))],
+            "bonus_token_id": int(bonus_token_id),
+            "pending_input_token_id": int(pending_input_token_id),
+            "has_pending_input": int(pending_input_token_id) >= 0,
+            "atomic_all_leaves": bool(commit_abi.flags & contracts.COMMIT_FLAG_ATOMIC_ALL_LEAVES),
+            "proposal_source": src.name.lower(),
+            "compute_mode": _mode_labels.get(mode, "lossless"),
+        }
+
+
+_SHARED_V3_COORDINATOR: V3RoundCoordinator | None = None
+
+
+def v3_round_coordinator() -> V3RoundCoordinator:
+    """Process-shared native C++ v0.7.0 ``V3RoundCoordinator``."""
+    global _SHARED_V3_COORDINATOR
+    if _SHARED_V3_COORDINATOR is None:
+        _SHARED_V3_COORDINATOR = V3RoundCoordinator()
+    return _SHARED_V3_COORDINATOR
 
 
 # ---- the target commit at a device-chosen prefix -----------------------------
@@ -118,14 +502,15 @@ def commit_recurrent(capture: dict, last_state: mx.array, keep: mx.array) -> tup
 
 
 _COMMIT_PROOF_ATTRIBUTE = "_mtplx_round_commit_proof"
+_COMMIT_PROOF_BY_WIDTH_ATTRIBUTE = "_mtplx_round_commit_proof_by_width"
 _PROOF_ATTEMPTS = 3
 
 
-def prove_commit(rt: Any) -> str | None:
+def prove_commit(rt: Any, *, width: int = WIDTH) -> str | None:
     """First use on this GPU: the round's commit gives the stock commit's bits
     (``gdn_capture.commit_captured_prefix``: the tape replay of ``keep`` rows
     from the verify's input state, and that row's convolution tail) at every
-    kept count, 1 to ``WIDTH``, on a capture of the loaded model's own first
+    kept count, 1 to ``width``, on a capture of the loaded model's own first
     recurrent layer. Every row kept compares the verify's final state with
     the stock replay of all of them. None when it holds, else why not.
 
@@ -133,14 +518,27 @@ def prove_commit(rt: Any) -> str | None:
     say) is retried on later requests, and kept after ``_PROOF_ATTEMPTS``.
     """
 
-    record = getattr(rt, _COMMIT_PROOF_ATTRIBUTE, None)
-    if isinstance(record, dict) and "verdict" in record:
-        return record["verdict"]
-    if not isinstance(record, dict):
-        record = {"attempts": 0}
-        object.__setattr__(rt, _COMMIT_PROOF_ATTRIBUTE, record)
+    eff_width = max(2, int(width))
+    if eff_width == WIDTH:
+        record = getattr(rt, _COMMIT_PROOF_ATTRIBUTE, None)
+        if isinstance(record, dict) and "verdict" in record:
+            return record["verdict"]
+        if not isinstance(record, dict):
+            record = {"attempts": 0}
+            object.__setattr__(rt, _COMMIT_PROOF_ATTRIBUTE, record)
+    else:
+        by_w = getattr(rt, _COMMIT_PROOF_BY_WIDTH_ATTRIBUTE, None)
+        if not isinstance(by_w, dict):
+            by_w = {}
+            object.__setattr__(rt, _COMMIT_PROOF_BY_WIDTH_ATTRIBUTE, by_w)
+        record = by_w.get(eff_width)
+        if isinstance(record, dict) and "verdict" in record:
+            return record["verdict"]
+        if not isinstance(record, dict):
+            record = {"attempts": 0}
+            by_w[eff_width] = record
     try:
-        verdict = _commit_differs(rt)
+        verdict = _commit_differs(rt, width=eff_width)
     except Exception as exc:  # a proof that cannot run declines this request only
         record["attempts"] += 1
         why = f"commit proof did not run: {type(exc).__name__}: {exc}"
@@ -151,7 +549,7 @@ def prove_commit(rt: Any) -> str | None:
     return verdict
 
 
-def _commit_differs(rt: Any) -> str | None:
+def _commit_differs(rt: Any, *, width: int = WIDTH) -> str | None:
     from . import gdn_capture as gc
     from .kernels.launch_cuts import bits_equal
 
@@ -164,7 +562,8 @@ def _commit_differs(rt: Any) -> str | None:
     make_cache = getattr(text, "make_cache", None) or rt.model.make_cache
     cache = make_cache()[index]
     weight = layer.input_layernorm.weight
-    rows = [mx.random.normal((1, WIDTH, int(weight.shape[-1])), key=mx.random.key(seed)).astype(weight.dtype)
+    eff_width = max(2, int(width))
+    rows = [mx.random.normal((1, eff_width, int(weight.shape[-1])), key=mx.random.key(seed)).astype(weight.dtype)
             for seed in (2711, 2713)]
     capture = None
     for x in rows:
@@ -177,7 +576,7 @@ def _commit_differs(rt: Any) -> str | None:
     final = cache[1]
     mx.eval(final, *(value for value in capture.values() if isinstance(value, mx.array)))
     meta = capture.get("gdn_meta", capture.get("gdn"))
-    for keep in range(1, WIDTH + 1):
+    for keep in range(1, eff_width + 1):
         conv, state = commit_recurrent(capture, final, mx.array(keep, dtype=mx.int32))
         stock_state = gc._linear_gated_delta_from_conv_tape_replay(
             capture["tape"], capture["conv_out"], capture["g"], capture["state_in"], meta, steps=keep)
@@ -205,18 +604,19 @@ def _room(need: int) -> bool:
     return admission_shortfall_bytes(read_system_memory(), growth_bytes=int(need), floor="shed") == 0
 
 
-def _windows(spec: list, paged: list[bool], *, first_leaf: int) -> list[tuple]:
+def _windows(spec: list, paged: list[bool], *, first_leaf: int, width: int = WIDTH) -> list[tuple]:
     """The banks a round writes only its own rows of (``ReplaySite.begin``),
     as ``(input, axis, offset input, rows, output)``: the draft history's keys
     and values (inputs 2 and 3, outputs 5 and 6) from the history offset
-    (input 4), the three draft rows and the kept prefix's rows after the
+    (input 4), the draft rows and the kept prefix's rows after the
     anchor's; each attention layer's verify keys and values from that layer's
     own offset leaf. A paged bank's rows run along its first two axes. The
     committed leaves are outputs from 7 on, in the leaves' order."""
 
     from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN
 
-    found = [(2, 2, 4, WIDTH, 5), (3, 2, 4, WIDTH, 6)]
+    eff_width = max(2, int(width))
+    found = [(2, 2, 4, eff_width, 5), (3, 2, 4, eff_width, 6)]
     layouts = iter(paged)
     position = 0
     for _idx, kind, n in spec:
@@ -224,7 +624,7 @@ def _windows(spec: list, paged: list[bool], *, first_leaf: int) -> list[tuple]:
             axis = (0, 1) if next(layouts) else 2
             if n == 3:
                 for bank in (position, position + 1):
-                    found.append((first_leaf + bank, axis, first_leaf + position + 2, WIDTH, 7 + bank))
+                    found.append((first_leaf + bank, axis, first_leaf + position + 2, eff_width, 7 + bank))
         position += int(n)
     return found
 
@@ -444,11 +844,12 @@ def host_round(batch: Any, qs: list, drafts: list[int], uniforms) -> tuple[int, 
     return depth, int(chain.host_pick(row, float(uniforms[2 * depth])))
 
 
-def uniforms_used(accepted: int) -> int:
+def uniforms_used(accepted: int, depth: int = DEPTH) -> int:
     """Draws a round takes from the generator: one a draft, one a tested
     draft, then the residual or the bonus."""
 
-    return DEPTH + accepted + 2 if accepted < DEPTH else 2 * DEPTH + 1
+    d = max(1, int(depth))
+    return d + accepted + 2 if accepted < d else 2 * d + 1
 
 
 # ---- the site ------------------------------------------------------------------
@@ -482,23 +883,54 @@ def round_site(rt: Any):
     return site
 
 
-class RoundLane:
-    """One request's whole-round programs (depth three, greedy or sampled)."""
+def _unwrap_draft_projection(head: Any) -> tuple[Any, bool, bool]:
+    """Return ``(project_module, is_compact, is_coarse_to_fine)`` for a draft head."""
+    if head is None:
+        return None, False, False
+    if callable(getattr(head, "expand_logits", None)) and hasattr(head, "head"):
+        return head.head, True, False
+    if hasattr(head, "full_head") and callable(getattr(head, "screen_and_evaluate", None)):
+        # CoarseToFineDraftLMHead: unwrap exact full_head for recorded graph traces.
+        return head.full_head, False, True
+    return head, False, False
 
-    def __init__(self, rt: Any, bank: Any, *, hidden_variant: str, draft_variant: str, order: str,
-                 plan: Any = None, sampler: Any = None, read_plan: tuple | None = None) -> None:
+
+class RoundLane:
+    """One request's whole-round programs (dynamic depth, greedy or sampled, text or image)."""
+
+    def __init__(
+        self,
+        rt: Any,
+        bank: Any,
+        *,
+        hidden_variant: str,
+        draft_variant: str,
+        order: str,
+        plan: Any = None,
+        sampler: Any = None,
+        read_plan: tuple | None = None,
+        depth: int = DEPTH,
+        rope_delta: int | None = None,
+        draft_rope_delta: int | None = None,
+        omit_bonus: bool = False,
+        lazy_bonus: bool = False,
+    ) -> None:
         from .kernels import draft_step
         from .kernels.expert_block import tables
 
         self.rt, self.bank = rt, bank
         self.text = getattr(rt.model, "language_model", rt.model)
         self.head = getattr(self.text, "_mtplx_draft_lm_head", None)
-        self.compact = callable(getattr(self.head, "expand_logits", None))
-        self.project = self.head.head if self.compact else self.head
+        self.project, self.compact, self.coarse_to_fine = _unwrap_draft_projection(self.head)
         self.attention = self.text.mtp.layers[0].self_attn
         self.geometry = draft_step._geometry(self.text)
         self.table = tables.gate(self.geometry[0], tables.EAGER)
         self.hidden_variant, self.draft_variant, self.order = hidden_variant, draft_variant, order
+        self.depth = max(1, min(int(depth), MAX_ROUND_DEPTH))
+        self.rope_delta = None if rope_delta is None else int(rope_delta)
+        self.draft_rope_delta = None if draft_rope_delta is None else int(draft_rope_delta)
+        self.omit_bonus = bool(omit_bonus)
+        self.lazy_bonus = bool(lazy_bonus)
         # A sampled request: the claimed draft chain's plan, the target's
         # sampler and the verify step's own read of its logits.
         self.plan, self.sampler, self.read_plan = plan, sampler, read_plan
@@ -535,9 +967,9 @@ class RoundLane:
         if draft_step._geometry(text) is None:
             return refuse("draft layer geometry")
         head = getattr(text, "_mtplx_draft_lm_head", None)
-        project = head.head if callable(getattr(head, "expand_logits", None)) else head
+        project, _is_compact, _is_c2f = _unwrap_draft_projection(head)
         import mlx.nn as nn
-        if type(project) is not nn.QuantizedLinear:
+        if type(project) not in (nn.QuantizedLinear, nn.Linear):
             return refuse("draft projection uses a separate head implementation")
         if getattr(rt, "mtp_adapter_path", None) is not None:
             return refuse("a depth adapter needs its own draft forward")
@@ -554,10 +986,46 @@ class RoundLane:
                 return refuse("the draft chain reads no compact row")
             if int(read_plan[0]) != int(plan.top_k):
                 return refuse("draft and target candidate counts differ")
-        why = prove_commit(rt)
+        req_depth = max(1, min(int(settings.get("depth", DEPTH)), MAX_ROUND_DEPTH))
+        why = prove_commit(rt, width=req_depth + 1)
         if why is not None:
             return refuse(f"commit proof: {why}")
         return cls(rt, bank, **settings)
+
+    # -- verify bank routing (including Law 1 rope_delta image requests) -----
+
+    def _resolve_round_verify(self, cache: Any, eff_width: int, *, read_plan: tuple | None):
+        """Route ``eff_width`` rows through ``self.bank``, supporting dynamic ``rope_delta``."""
+        if getattr(self.bank, "_rope_delta", None) is None:
+            return self.bank.round_verify(cache, eff_width, self.hidden_variant, read_plan=read_plan)
+        # Dynamic rope_delta image request (Law 1): reuse the bank's own verify
+        # step (which accepts rope_delta as a graph input) without falling back.
+        if getattr(self.bank, "_fixed_m4_dispatch", None) is not None or self.bank.parity or self.bank.parity2:
+            return "bank_mode"
+        if getattr(self.bank, "_generic_read_plan", None) != read_plan:
+            return "step_read"
+        if getattr(self.bank, "_prepare_compiled_aux", None) is not None:
+            return "auxiliary_inputs"
+        probe = mx.zeros((1, int(eff_width)), dtype=mx.int32)
+        reason = self.bank._fallback_reason(probe, cache, True, consume_post_restore=False)
+        if reason is not None:
+            return reason
+        bucket = self.bank._resolve_bucket(cache, int(eff_width))
+        if bucket is None:
+            return "capacity_overflow"
+        ineligible = self.bank._paged_ineligibility(cache, int(eff_width), bucket)
+        if ineligible is not None:
+            return ineligible
+        self.bank._ensure_shadow(cache)
+        self.bank._apply_bucket(cache, bucket)
+        self.bank._clear_shadow_leaf_refs()
+        self.bank._held_state_refs.clear()
+        key = self.bank._verify_key(int(eff_width), self.hidden_variant, bucket, read_plan)
+        fn = self.bank._verify_program(key, int(eff_width), self.hidden_variant)
+        leaves = self.bank._read_state_leaves(cache)
+        if leaves is None:
+            return "empty_state_leaf"
+        return key, fn, leaves, bucket
 
     # -- one round -----------------------------------------------------------
 
@@ -607,48 +1075,91 @@ class RoundLane:
             self.classes[category] = None if passed else (why or "padding proof failed")
         return self.classes[category]
 
-    def _function(self, key: tuple, spec: list, fn: Any, extent: int, paged: list[bool]):
+    def _function(
+        self,
+        key: tuple,
+        spec: list,
+        fn: Any,
+        extent: int,
+        paged: list[bool],
+        *,
+        depth: int = DEPTH,
+        has_rotary_input: bool = False,
+        has_rope_delta: bool = False,
+        is_lookup_copy: bool = False,
+    ):
         from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN, VERIFY_SPEC_KIND_GDN
         from . import qwen4_draft_device_chain as chain
         from .kernels import draft_step, history_rows
 
         text, head, attention = self.text, self.head, self.attention
         bank = self.bank
-        heads, width = self.geometry[2], self.geometry[3]
+        heads, width_dim = self.geometry[2], self.geometry[3]
         variant, order = self.draft_variant, self.order
+        eff_depth = max(1, int(depth))
+        eff_width = eff_depth + 1
 
-        sampled, plan, read_plan = self.sampled, self.plan, self.read_plan
+        sampled = self.sampled and not is_lookup_copy
+        plan, read_plan = self.plan, self.read_plan
 
         def round_fn(h, anchor, k, v, offset, *rest):
-            uniforms, leaves = (rest[0], rest[1:]) if sampled else (None, rest)
-            token = anchor
+            cursor = 0
+            if has_rotary_input:
+                rotary_base = rest[cursor]
+                cursor += 1
+            else:
+                rotary_base = offset
+            if has_rope_delta:
+                rope_delta_arr = rest[cursor]
+                cursor += 1
+                rope_args = (rope_delta_arr,)
+            else:
+                rope_args = ()
+            if is_lookup_copy:
+                tentative = rest[cursor]
+                cursor += 1
+            else:
+                tentative = None
+            if sampled:
+                uniforms = rest[cursor]
+                cursor += 1
+            else:
+                uniforms = None
+            leaves = rest[cursor:]
+
             drafts, supports = [], []
-            for j in range(DEPTH):
-                raw, h, k, v, post = draft_step.program(text, h, token, k, v, offset + j, offset + j, extent=extent,
-                                                        order=order, variant=variant, table=self.table,
-                                                        project=self.project)
-                if sampled:
-                    # The chain's reader on the head's compact row, and its
-                    # float32 prediction of the host's pick with this uniform.
-                    support = chain.row_support(plan, raw)
-                    supports.append(support)
-                    token = chain.device_predict(plan, *support, uniforms[j]).reshape(1, 1).astype(mx.int32)
-                else:
-                    logits = head.expand_logits(raw, post, remember=False) if self.compact else raw
-                    token = mx.argmax(logits[0, -1, :]).reshape(1, 1).astype(mx.int32)
-                drafts.append(token)
-            tentative = mx.concatenate(drafts, axis=1)
-            verify = fn(mx.concatenate([anchor, tentative], axis=1), *leaves)
-            logits, hidden, captured, final = bank._unpack_outputs(verify, read_plan)
+            if not is_lookup_copy:
+                token = anchor
+                cur_h = h
+                for j in range(eff_depth):
+                    raw, cur_h, k, v, post = draft_step.program(
+                        text, cur_h, token, k, v, offset + j, rotary_base + j,
+                        extent=extent, order=order, variant=variant,
+                        table=self.table, project=self.project,
+                    )
+                    if sampled:
+                        # The chain's reader on the head's compact row, and its
+                        # float32 prediction of the host's pick with this uniform.
+                        support = chain.row_support(plan, raw)
+                        supports.append(support)
+                        token = chain.device_predict(plan, *support, uniforms[j]).reshape(1, 1).astype(mx.int32)
+                    else:
+                        logits_d = head.expand_logits(raw, post, remember=False) if self.compact else raw
+                        token = mx.argmax(logits_d[0, -1, :]).reshape(1, 1).astype(mx.int32)
+                    drafts.append(token)
+                tentative = mx.concatenate(drafts, axis=1)
+
+            verify = fn(mx.concatenate([anchor, tentative], axis=1), *rope_args, *leaves)
+            logits, hidden, captured, final = bank._unpack_outputs(verify, read_plan if sampled else None)
             captures = bank._rebuild_captures(captured)
             if sampled:
                 target = tuple(verify[2 + len(captured) + len(final):])
                 if len(target) != 4:
                     raise _NoRead(f"{len(target)} read arrays")
-                accepted, next_token = device_verdict(target, supports, plan, tentative[0], uniforms[DEPTH:])
+                accepted, next_token = device_verdict(target, supports, plan, tentative[0], uniforms[eff_depth:])
             else:
                 read = mx.argmax(logits, axis=-1).astype(mx.int32)
-                missed = mx.where(read[0, :DEPTH] != tentative[0], mx.arange(DEPTH, dtype=mx.int32), DEPTH)
+                missed = mx.where(read[0, :eff_depth] != tentative[0], mx.arange(eff_depth, dtype=mx.int32), eff_depth)
                 accepted = mx.min(missed)
                 next_token = mx.take(read[0], accepted)
             keep = accepted + 1
@@ -658,32 +1169,54 @@ class RoundLane:
                 full = final[position:position + n]
                 position += n
                 if kind == VERIFY_SPEC_KIND_FULL_ATTN:
-                    committed.extend([*full[:2], full[2] - (WIDTH - keep)])
+                    committed.extend([*full[:2], full[2] - (eff_width - keep)])
                     continue
                 if kind != VERIFY_SPEC_KIND_GDN or n != 2:
                     raise ValueError(f"round program: unsupported state leaf kind {kind!r} x{n}")
                 committed.extend(commit_recurrent(captures[idx], full[1], keep))
-            begin = offset + 1
-            # Rows past the kept prefix lie past the next history offset, which
-            # no read reaches before the next round's draft writes them, so
-            # they are written as zeros: reading the bank's old rows here would
-            # give it a second reader, and MLX would copy it instead of
-            # writing it in place.
-            blank = mx.zeros((1, heads, DEPTH, width), dtype=k.dtype)
-            possible_k, possible_v = [blank], [blank]
-            for kept in range(1, WIDTH):
-                part = _Projected(k, v, begin, extent)
-                text.mtp_update_cache(hidden[:, :kept, :], tentative[:, :kept], mtp_cache=[part],
-                                      concat_order=order, mtp_hidden_variant=variant)
-                possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept:]], axis=2))
-                possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept:]], axis=2))
-            k_patch, v_patch = _choose(possible_k, accepted), _choose(possible_v, accepted)
-            write = history_rows.writer(attention, k, v, k_patch, v_patch, begin)
-            if write is None:
+
+            if is_lookup_copy:
+                # Lookup-copy skipped draft_step, so MTP history needs [anchor, tentative[:accepted]].
+                begin = offset
+                blank = mx.zeros((1, heads, eff_width, width_dim), dtype=k.dtype)
+                possible_k, possible_v = [], []
+                for kept_total in range(1, eff_width + 1):
+                    part = _Projected(k, v, begin, extent)
+                    hist_h = h if kept_total == 1 else mx.concatenate([h, hidden[:, :kept_total - 1, :]], axis=1)
+                    hist_t = anchor if kept_total == 1 else mx.concatenate([anchor, tentative[:, :kept_total - 1]], axis=1)
+                    text.mtp_update_cache(hist_h, hist_t, mtp_cache=[part],
+                                          concat_order=order, mtp_hidden_variant=variant)
+                    if kept_total < eff_width:
+                        possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept_total:]], axis=2))
+                        possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept_total:]], axis=2))
+                    else:
+                        possible_k.append(part.appended_keys)
+                        possible_v.append(part.appended_values)
+                k_patch, v_patch = _choose(possible_k, accepted), _choose(possible_v, accepted)
                 next_k = mx.slice_update(k, k_patch, begin.reshape(1), axes=(2,))
                 next_v = mx.slice_update(v, v_patch, begin.reshape(1), axes=(2,))
             else:
-                next_k, next_v = write(k, k_patch, begin), write(v, v_patch, begin)
+                begin = offset + 1
+                # Rows past the kept prefix lie past the next history offset, which
+                # no read reaches before the next round's draft writes them, so
+                # they are written as zeros: reading the bank's old rows here would
+                # give it a second reader, and MLX would copy it instead of
+                # writing it in place.
+                blank = mx.zeros((1, heads, eff_depth, width_dim), dtype=k.dtype)
+                possible_k, possible_v = [blank], [blank]
+                for kept in range(1, eff_width):
+                    part = _Projected(k, v, begin, extent)
+                    text.mtp_update_cache(hidden[:, :kept, :], tentative[:, :kept], mtp_cache=[part],
+                                          concat_order=order, mtp_hidden_variant=variant)
+                    possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept:]], axis=2))
+                    possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept:]], axis=2))
+                k_patch, v_patch = _choose(possible_k, accepted), _choose(possible_v, accepted)
+                write = history_rows.writer(attention, k, v, k_patch, v_patch, begin)
+                if write is None:
+                    next_k = mx.slice_update(k, k_patch, begin.reshape(1), axes=(2,))
+                    next_v = mx.slice_update(v, v_patch, begin.reshape(1), axes=(2,))
+                else:
+                    next_k, next_v = write(k, k_patch, begin), write(v, v_patch, begin)
             at = accepted.reshape(1)
             # A sampled round hands the host the verify's logits (the step
             # read's geometry), the draft reads and the target read to confirm.
@@ -694,13 +1227,33 @@ class RoundLane:
 
         return round_fn
 
-    def round(self, cache: Any, mtp_cache: Any, hidden: mx.array, primary: int, *,
-              committed_count: int, stop: Any, exact: bool, rng: Any = None) -> dict | None:
+    def round(
+        self,
+        cache: Any,
+        mtp_cache: Any,
+        hidden: mx.array,
+        primary: int,
+        *,
+        committed_count: int,
+        stop: Any,
+        exact: bool,
+        rng: Any = None,
+        depth: int | None = None,
+        max_new_tokens_remaining: int | None = None,
+        rope_delta: int | None = None,
+        draft_rotary_offset: int | None = None,
+        proposal_tokens: list[int] | None = None,
+    ) -> dict | None:
         """Serve this round, or return None with nothing changed (the stock round serves it)."""
 
         from mlx_lm.models.cache import KVCache
 
-        from .attention_context import exact_verify
+        from .attention_context import (
+            attention_phase,
+            exact_verify,
+            model_forward_kind,
+            row_stable_verify,
+        )
         from .graphbank import VERIFY_SPEC_KIND_FULL_ATTN
 
         started = time.perf_counter()
@@ -709,19 +1262,59 @@ class RoundLane:
             self.reasons[reason] += 1
             return None
 
+        is_lookup_copy = proposal_tokens is not None and len(proposal_tokens) > 0
+        if is_lookup_copy and self.sampled:
+            return decline("lookup_copy_sampled_delegated")
+        eff_depth = (
+            len(proposal_tokens)
+            if is_lookup_copy
+            else (self.depth if depth is None else max(1, int(depth)))
+        )
+        if eff_depth < 1 or eff_depth > MAX_ROUND_DEPTH:
+            return decline(f"depth:{eff_depth}")
+        eff_width = eff_depth + 1
+        if max_new_tokens_remaining is not None and int(max_new_tokens_remaining) < 1:
+            return decline("no_room_remaining")
+        if eff_width != WIDTH:
+            why_w = prove_commit(self.rt, width=eff_width)
+            if why_w is not None:
+                return decline(f"commit_proof_w{eff_width}:{why_w}")
+
         if not mtp_cache or len(mtp_cache) != 1 or type(mtp_cache[0]) is not KVCache:
             return decline("draft history container")
         entry = mtp_cache[0]
         if entry.keys is None or entry.values is None or not isinstance(entry.offset, int):
             return decline("draft history is empty")
-        dtype, width, heads, d = self.geometry
-        if (hidden.shape != (1, 1, width) or hidden.dtype != dtype or entry.keys.dtype != dtype
+        dtype, width_dim, heads, d = self.geometry
+        if (hidden.shape != (1, 1, width_dim) or hidden.dtype != dtype or entry.keys.dtype != dtype
                 or entry.keys.shape[:2] != (1, heads) or entry.keys.shape[3] != d):
             return decline("draft inputs")
         offset = int(entry.offset)
-        live = offset + WIDTH
-        with exact_verify(exact):
-            routed = self.bank.round_verify(cache, WIDTH, self.hidden_variant, read_plan=self.read_plan)
+        live = offset + eff_width
+
+        eff_rope_delta = self.rope_delta if rope_delta is None else int(rope_delta)
+        has_rope_delta = getattr(self.bank, "_rope_delta", None) is not None
+        if has_rope_delta and eff_rope_delta is None:
+            eff_rope_delta = int(getattr(self.bank, "_rope_delta_value", 0) or 0)
+
+        if draft_rotary_offset is not None:
+            eff_rotary = int(draft_rotary_offset)
+            has_rotary_input = True
+        elif self.draft_rope_delta is not None:
+            eff_rotary = offset + int(self.draft_rope_delta)
+            has_rotary_input = True
+        else:
+            eff_rotary = offset
+            has_rotary_input = False
+
+        round_read_plan = None if is_lookup_copy else self.read_plan
+        with (
+            attention_phase("decode_verify"),
+            model_forward_kind("target_verify"),
+            row_stable_verify(exact),
+            exact_verify(exact),
+        ):
+            routed = self._resolve_round_verify(cache, eff_width, read_plan=round_read_plan)
             if isinstance(routed, str):
                 return decline(f"bank:{routed}")
             key, fn, leaves, bucket = routed
@@ -748,13 +1341,26 @@ class RoundLane:
             cap = int(entry.keys.shape[2])
             extent = self._extent(live, cap)
             offset_array = mx.array(offset, mx.int32)
+            rotary_array = mx.array(eff_rotary, mx.int32)
             anchor = mx.array([[int(primary)]], mx.int32)
-            why = self._class_proved([hidden, anchor, entry.keys, entry.values, offset_array, offset_array], extent, 256)
-            if why is not None:
-                return decline(f"draft attention class: {why}")
-            identity = (self.bank._traced_graph_identity(key), cap, extent, tuple(paged), self.sampled,
-                        (int(self.plan.top_k), float(self.plan.temperature), float(self.plan.top_p)) if self.sampled else None)
-            family = ("round", self.hidden_variant, self.draft_variant, self.order, self.sampled)
+            if not is_lookup_copy:
+                why = self._class_proved([hidden, anchor, entry.keys, entry.values, offset_array, rotary_array], extent, 256)
+                if why is not None:
+                    return decline(f"draft attention class: {why}")
+            eff_sampled = self.sampled and not is_lookup_copy
+            identity = (
+                self.bank._traced_graph_identity(key),
+                cap,
+                extent,
+                tuple(paged),
+                eff_sampled,
+                (int(self.plan.top_k), float(self.plan.temperature), float(self.plan.top_p)) if eff_sampled else None,
+                eff_depth,
+                has_rotary_input,
+                has_rope_delta,
+                is_lookup_copy,
+            )
+            family = ("round", self.hidden_variant, self.draft_variant, self.order, eff_sampled, eff_depth, is_lookup_copy)
             site = self.site
             quiet = site.quiet_start(int(committed_count), family)
             if not site.plan(identity, quiet=quiet, family=family):
@@ -763,26 +1369,43 @@ class RoundLane:
                 return decline(f"site:{site.last_decline}")
             program = self.programs.get(identity)
             if program is None:
-                program = self.programs[identity] = self._function(key, spec, fn, extent, paged)
+                program = self.programs[identity] = self._function(
+                    key,
+                    spec,
+                    fn,
+                    extent,
+                    paged,
+                    depth=eff_depth,
+                    has_rotary_input=has_rotary_input,
+                    has_rope_delta=has_rope_delta,
+                    is_lookup_copy=is_lookup_copy,
+                )
             # What an undone round starts from again: every leaf the program
             # does not write in place (recurrent state, convolution tails and
             # offsets), held so none of them is written in place either.
             originals = {i: leaf for i, leaf in enumerate(leaves) if i not in banks}
-            if self.sampled:
+            aux_inputs: list[Any] = []
+            if has_rotary_input:
+                aux_inputs.append(rotary_array)
+            if has_rope_delta:
+                aux_inputs.append(mx.array(int(eff_rope_delta or 0), dtype=mx.int32))
+            if is_lookup_copy:
+                aux_inputs.append(mx.array([[int(t) for t in proposal_tokens]], dtype=mx.int32))
+            if eff_sampled:
                 # The stock round's draws, taken now from the request's own
                 # generator; it is set back to exactly the draws the round used.
                 state = rng.bit_generator.state
-                drawn = rng.random(2 * DEPTH + 1)
+                drawn = rng.random(2 * eff_depth + 1)
                 uniform_inputs = [mx.array(drawn, dtype=mx.float32)]
             else:
                 state, drawn, uniform_inputs = None, None, []
-            inputs = [hidden, anchor, entry.keys, entry.values, offset_array, *uniform_inputs, *leaves]
+            inputs = [hidden, anchor, entry.keys, entry.values, offset_array, *aux_inputs, *uniform_inputs, *leaves]
             del leaves
             # Law 5: the first-use check runs on the key and value banks in
             # place (the rows this round writes, as the verify site and the
             # draft step do), and any private copy it still needs is admitted
             # against the memory guard; without room the MLX round serves.
-            windows = _windows(spec, paged, first_leaf=len(inputs) - n_leaves)
+            windows = _windows(spec, paged, first_leaf=len(inputs) - n_leaves, width=eff_width)
             ticket = site.begin(identity, inputs, planned=True, extra_refs=1, quiet=quiet,
                                 admit=_room, windows=windows)
             try:
@@ -816,11 +1439,11 @@ class RoundLane:
         native = ticket.native
         drafts = [int(t) for t in outputs[0].reshape(-1).tolist()]
         accepted = int(outputs[1].item())
-        anchor_next = int(outputs[2].item())
-        if self.sampled:
+        anchor_next: int | None = int(outputs[2].item())
+        if eff_sampled:
             rest = outputs[7 + n_leaves:]
-            supports = [tuple(rest[3 * j:3 * j + 3]) for j in range(DEPTH)]
-            target = tuple(rest[3 * DEPTH:])
+            supports = [tuple(rest[3 * j:3 * j + 3]) for j in range(eff_depth)]
+            target = tuple(rest[3 * eff_depth:])
             try:
                 agreed = confirm(self.plan, self.sampler, self.read_plan, outputs[4], supports, target,
                                  drafts, accepted, anchor_next, drawn)
@@ -844,18 +1467,51 @@ class RoundLane:
             self.stats["undone"] += 1
             self.seconds += time.perf_counter() - started
             return decline("accepted stop token")
-        if self.sampled:
-            rng.random(uniforms_used(accepted))
+        if max_new_tokens_remaining is not None and accepted > int(max_new_tokens_remaining):
+            # Tail round accepted more drafts than remain before max_tokens: undo
+            # cleanly so cache/committed_offset never overshoots max_tokens.
+            self._undo(cache, committed, originals, bucket)
+            self.stats["undone"] += 1
+            self.seconds += time.perf_counter() - started
+            return decline("max_tokens_tail_overshoot")
+        if eff_sampled:
+            rng.random(uniforms_used(accepted, depth=eff_depth))
+        # Handle max_tokens tail clamping & omit_bonus cleanly without overshooting:
+        bonus_omitted = False
+        if accepted == eff_depth and self.omit_bonus:
+            anchor_next = None
+            bonus_omitted = True
+        elif max_new_tokens_remaining is not None and accepted >= int(max_new_tokens_remaining):
+            # Accepted drafts filled the remaining max_tokens budget: do not emit bonus!
+            anchor_next = None
+            bonus_omitted = True
         entry.offset = offset + 1 + accepted
         self.stats["rounds"] += 1
         self.stats["native" if native else "mlx"] += 1
+        if is_lookup_copy:
+            self.stats["lookup_copy_rounds"] += 1
+        if has_rope_delta:
+            self.stats["rope_delta_rounds"] += 1
+        mlx_reason = None
         if not native:
-            self.reasons[f"mlx:{ticket.reason or ticket.kind}"] += 1
+            mlx_reason = str(ticket.reason or ticket.kind)
+            self.reasons[f"mlx:{mlx_reason}"] += 1
         elapsed = time.perf_counter() - started
         self.seconds += elapsed
-        row = outputs[4][:, accepted, :] if self.sampled else outputs[4].reshape(1, -1)
-        return dict(drafts=drafts, accepted=accepted, anchor=anchor_next, hidden=outputs[3],
-                    logits=row, native=native, seconds=elapsed)
+        row = outputs[4][:, accepted, :] if eff_sampled else outputs[4].reshape(1, -1)
+        return dict(
+            drafts=drafts,
+            accepted=accepted,
+            anchor=anchor_next,
+            bonus_omitted=bonus_omitted,
+            hidden=outputs[3],
+            logits=row,
+            native=native,
+            mlx_reason=mlx_reason,
+            seconds=elapsed,
+            lookup_copy=is_lookup_copy,
+            rope_delta=eff_rope_delta if has_rope_delta else None,
+        )
 
     @staticmethod
     def _must_undo(drafts: list[int], accepted: int, stop: Any) -> bool:
@@ -866,7 +1522,7 @@ class RoundLane:
     def _undo(self, cache, committed, originals, bucket) -> None:
         """Back to the state the round started from.
 
-        Every row the round wrote into a key or value bank (the verify's four
+        Every row the round wrote into a key or value bank (the verify's rows
         at each attention layer's offset, the draft's at the history offset)
         lies at or past the committed length, which masks keep out of every
         read and the next write replaces; the banks stay as they are. The
@@ -884,9 +1540,23 @@ class RoundLane:
         except Exception as exc:  # a report never fails the request
             native = {"error": f"{type(exc).__name__}: {exc}"}
         rounds = int(self.stats["rounds"])
-        return dict(rounds=rounds, native=int(self.stats["native"]), mlx=int(self.stats["mlx"]),
-                    undone=int(self.stats["undone"]), unconfirmed=int(self.stats["unconfirmed"]),
-                    sampled=self.sampled, seconds=round(self.seconds, 4),
-                    ms_per_round=round(1000.0 * self.seconds / rounds, 3) if rounds else None,
-                    declined=dict(self.reasons), programs=len(self.programs),
-                    classes={str(k): v for k, v in self.classes.items()}, native_engine=native)
+        native_count = int(self.stats["native"])
+        return dict(
+            rounds=rounds,
+            native=native_count,
+            mlx=int(self.stats["mlx"]),
+            native_round_pct=round(100.0 * native_count / rounds, 2) if rounds else 0.0,
+            top_decline_reason=(self.reasons.most_common(1)[0][0] if self.reasons else None),
+            undone=int(self.stats["undone"]),
+            unconfirmed=int(self.stats["unconfirmed"]),
+            lookup_copy_rounds=int(self.stats["lookup_copy_rounds"]),
+            rope_delta_rounds=int(self.stats["rope_delta_rounds"]),
+            coarse_to_fine_unwrapped=bool(self.coarse_to_fine),
+            sampled=self.sampled,
+            seconds=round(self.seconds, 4),
+            ms_per_round=round(1000.0 * self.seconds / rounds, 3) if rounds else None,
+            declined=dict(self.reasons),
+            programs=len(self.programs),
+            classes={str(k): v for k, v in self.classes.items()},
+            native_engine=native,
+        )
