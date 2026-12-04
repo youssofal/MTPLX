@@ -66,10 +66,6 @@ _ATTR = "_mtplx_gdn_commit"
 _STATE: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "reasons": {}}
 
 _SOURCE = r"""
-    constexpr int C = 10240;                  // conv channels: q | k | v
-    constexpr int QK = 2048;                  // q width == k width
-    constexpr int HD = 128;                   // head width (keys and values)
-    constexpr int HV_PER_HK = 3;              // value heads per key head
     constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
 
     const uint tid = thread_position_in_threadgroup.x;
@@ -155,15 +151,27 @@ _SOURCE = r"""
 
 
 @lru_cache(maxsize=None)
-def _kernel(threads: int):
+def _kernel(threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
     ops, why = _rows._library_ops()
     if ops is None:
         raise RuntimeError(why)
+    hv_i, hk_i, hd_i, qk, _v_dim, c = _rows._dims(hv, hk, hd)
+    hv_per_hk = hv_i // hk_i
+    suffix = "" if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD) else f"_hv{hv_i}_hk{hk_i}_hd{hd_i}"
+    header = (
+        ops
+        + _rows._DECAY
+        + f"constant constexpr int THREADS = {int(threads)};\n"
+        + f"constant constexpr int C = {c};\n"
+        + f"constant constexpr int QK = {qk};\n"
+        + f"constant constexpr int HD = {hd_i};\n"
+        + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
+    )
     return mx.fast.metal_kernel(
-        name=f"mtplx_gdn_commit_t{int(threads)}",
+        name=f"mtplx_gdn_commit_t{int(threads)}{suffix}",
         input_names=["xnew", "krow", "vrow", "arow", "brow", "state", "A_log", "dt_bias", "dstate", "beta_table"],
         output_names=["state_out", "dstate_out"],
-        header=ops + _rows._DECAY + f"constant constexpr int THREADS = {int(threads)};\n",
+        header=header,
         source=_SOURCE,
         ensure_row_contiguous=False,
     )
@@ -183,22 +191,33 @@ def replay_step(
     *,
     threads: Optional[int] = None,
 ):
-    """``(conv window [3, 10240], delta state [48, 128, 128])`` after ``keep`` rows, one launch.
+    """``(conv window [3, C], delta state [HV, HD, HD])`` after ``keep`` rows, one launch.
 
-    ``qkv_rows [S, 10240]``, ``k_rows [S, 2048]``, ``v_rows [S, 6144]``,
-    ``a_rows`` and ``b_rows [S, 48]`` as a verify forward captured them (any
-    row stride); ``conv_state [3, 10240]`` and ``delta_state [48, 128, 128]``
+    ``qkv_rows [S, C]``, ``k_rows [S, QK]``, ``v_rows [S, HV*HD]``,
+    ``a_rows`` and ``b_rows [S, HV]`` as a verify forward captured them (any
+    row stride); ``conv_state [3, C]`` and ``delta_state [HV, HD, HD]``
     from before that forward.  Rows past ``keep`` are not read.
     """
 
     dtype = qkv_rows.dtype
+    hv, hk, hd, qk, v_dim, c = _rows._infer_dims(qkv_rows, a_rows, int(delta_state.shape[-1]))
+    if int(k_rows.shape[-1]) != qk or int(v_rows.shape[-1]) != v_dim or int(b_rows.shape[-1]) != hv:
+        raise ValueError(
+            f"inconsistent gdn_commit row widths: k={k_rows.shape}, v={v_rows.shape}, "
+            f"a={a_rows.shape}, b={b_rows.shape}, expected qk={qk}, v_dim={v_dim}, hv={hv}"
+        )
+    keep_i = int(keep)
+    if keep_i < 0:
+        raise ValueError(f"keep must be >= 0, got {keep_i}")
+    if keep_i == 0:
+        return mx.contiguous(conv_state.reshape(3, c)), mx.contiguous(delta_state.reshape(hv, hd, hd))
     if threads is None:
         threads = _rows.serving_threads()
     # The states as their flat reshape, read at the step MLX hands the kernel,
     # never through ``mx.contiguous`` (it copies a state whose recycled buffer
     # is 16 KB larger than the state, round to round differently: see
     # gdn_rows_fused.rows_step).
-    return _kernel(int(threads))(
+    return _kernel(int(threads), hv, hk, hd)(
         inputs=[
             qkv_rows,
             k_rows,
@@ -211,10 +230,10 @@ def replay_step(
             delta_state.reshape(-1),
             _rows.beta_table(dtype),
         ],
-        template=[("T", dtype), ("StT", delta_state.dtype), ("KEEP", int(keep))],
-        grid=(int(threads), 1, _HV),
+        template=[("T", dtype), ("StT", delta_state.dtype), ("KEEP", keep_i)],
+        grid=(int(threads), 1, hv),
         threadgroup=(int(threads), 1, 1),
-        output_shapes=[(3, _C), (_HV, _HD, _HD)],
+        output_shapes=[(3, c), (hv, hd, hd)],
         output_dtypes=[dtype, delta_state.dtype],
     )
 
@@ -237,23 +256,34 @@ def stock_replay(qkv, q, k, v, a, b, conv_pre, A_log, dt_bias, delta_pre, keep: 
 # ---------------------------------------------------------------------------
 
 
-def _captured_case(rows: int, dtype, seed: int, a_log_dtype):
+def _captured_case(
+    rows: int,
+    dtype,
+    seed: int,
+    a_log_dtype,
+    *,
+    hv: int = _HV,
+    hk: int = _HK,
+    hd: int = _HD,
+):
     """Captured rows of a verify forward as the layer keeps them, and the states from before it."""
 
+    hv_i, hk_i, hd_i, _qk, v_dim, c = _rows._dims(hv, hk, hd)
+    wide_cols = c + v_dim + 2 * hv_i
     keys = mx.random.split(mx.random.key(seed), 9)
     # qkv, a and b are column slices of the fused projection's rows.
-    wide = (mx.random.normal((1, rows, 16480), key=keys[0]) * 1.7).astype(dtype)
-    z_end = _C + _HV * _HD
-    qkv = wide[:, :, :_C]
-    b = wide[:, :, z_end : z_end + _HV]
-    a = wide[:, :, z_end + _HV :]
-    q = (mx.random.normal((1, rows, _HK, _HD), key=keys[1]) * 0.1).astype(dtype)
-    k = (mx.random.normal((1, rows, _HK, _HD), key=keys[2]) * 0.1).astype(dtype)
-    v = mx.random.normal((1, rows, _HV, _HD), key=keys[3]).astype(dtype)
-    conv_pre = mx.random.normal((1, 3, _C), key=keys[4]).astype(dtype)
-    delta_pre = mx.random.normal((1, _HV, _HD, _HD), key=keys[5]) * 0.3
-    A_log = mx.random.normal((_HV,), key=keys[6]).astype(a_log_dtype)
-    dt_bias = mx.random.normal((_HV,), key=keys[7]).astype(dtype)
+    wide = (mx.random.normal((1, rows, wide_cols), key=keys[0]) * 1.7).astype(dtype)
+    z_end = c + v_dim
+    qkv = wide[:, :, :c]
+    b = wide[:, :, z_end : z_end + hv_i]
+    a = wide[:, :, z_end + hv_i :]
+    q = (mx.random.normal((1, rows, hk_i, hd_i), key=keys[1]) * 0.1).astype(dtype)
+    k = (mx.random.normal((1, rows, hk_i, hd_i), key=keys[2]) * 0.1).astype(dtype)
+    v = mx.random.normal((1, rows, hv_i, hd_i), key=keys[3]).astype(dtype)
+    conv_pre = mx.random.normal((1, 3, c), key=keys[4]).astype(dtype)
+    delta_pre = mx.random.normal((1, hv_i, hd_i, hd_i), key=keys[5]) * 0.3
+    A_log = mx.random.normal((hv_i,), key=keys[6]).astype(a_log_dtype)
+    dt_bias = mx.random.normal((hv_i,), key=keys[7]).astype(dtype)
     mx.eval(wide, q, k, v, conv_pre, delta_pre, A_log, dt_bias)
     return qkv, q, k, v, a, b, conv_pre, delta_pre, A_log, dt_bias
 
@@ -262,34 +292,50 @@ def check_case(qkv, q, k, v, a, b, conv_pre, delta_pre, A_log, dt_bias, keep: in
     """The one launch against the stock replay on these captured rows; None when every bit is equal."""
 
     rows = int(qkv.shape[1])
+    hv, hk, hd, qk, v_dim, c = _rows._infer_dims(qkv.squeeze(0), a.squeeze(0), int(delta_pre.shape[-1]))
     want_conv, want_state = stock_replay(qkv, q, k, v, a, b, conv_pre, A_log, dt_bias, delta_pre, keep)
     got_conv, got_state = replay_step(
-        qkv.squeeze(0), k.reshape(rows, _QK), v.reshape(rows, _HV * _HD), a.squeeze(0), b.squeeze(0),
+        qkv.squeeze(0), k.reshape(rows, qk), v.reshape(rows, v_dim), a.squeeze(0), b.squeeze(0),
         conv_pre, A_log, dt_bias, delta_pre, keep, threads=threads,
     )
     mx.eval(want_conv, want_state, got_conv, got_state)
-    if not launch_cuts.bits_equal(want_conv.reshape(3, _C), got_conv):
+    if not launch_cuts.bits_equal(want_conv.reshape(3, c), got_conv):
         return "the conv window differs from the stock replay"
-    if not launch_cuts.bits_equal(want_state.reshape(_HV, _HD, _HD), got_state):
+    if not launch_cuts.bits_equal(want_state.reshape(hv, hd, hd), got_state):
         return "the delta state differs from the stock replay"
     return None
 
 
-#: (element type, A_log type, kept rows) -> "" when that kernel gave the stock replay's bits here, else why not.
+#: (element type, A_log type, kept rows[, hv, hk, hd]) -> "" when that kernel gave the stock replay's bits here, else why not.
 _VERDICTS: dict[tuple, str] = {}
 
 #: Kept rows of the default window (four rows): proven for every bound layer at install.
 DEFAULT_KEEPS = (1, 2, 3)
 
 
-def _keep_reason(dtype, a_log_dtype, keep: int) -> Optional[str]:
+def _keep_reason(
+    dtype,
+    a_log_dtype,
+    keep: int,
+    *,
+    hv: int = _HV,
+    hk: int = _HK,
+    hd: int = _HD,
+) -> Optional[str]:
     """Why ``keep`` kept rows are not served for these element types (checked once, on random rows), or None."""
 
-    key = (str(dtype), str(a_log_dtype), int(keep))
+    hv_i, hk_i, hd_i = int(hv), int(hk), int(hd)
+    key = (
+        (str(dtype), str(a_log_dtype), int(keep))
+        if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD)
+        else (str(dtype), str(a_log_dtype), int(keep), hv_i, hk_i, hd_i)
+    )
     verdict = _VERDICTS.get(key)
     if verdict is None:
         try:
-            case = _captured_case(int(keep) + 1, dtype, 5300 + 7 * int(keep), a_log_dtype)
+            case = _captured_case(
+                int(keep) + 1, dtype, 5300 + 7 * int(keep) + 131 * hv_i, a_log_dtype, hv=hv_i, hk=hk_i, hd=hd_i
+            )
             why = check_case(*case, int(keep))
         except Exception as exc:  # noqa: BLE001 - a kernel that cannot be built or checked is not served
             why = f"probe raised {type(exc).__name__}: {exc}"
@@ -312,7 +358,11 @@ def _probe() -> Optional[str]:
         return why
     if not _rows.serving_threads():
         return "this GPU dispatches none of the kernel's threadgroup layouts"
-    return _keep_reason(mx.bfloat16, mx.float32, 2)
+    for hv, hk, hd in _rows._PROBE_GEOMETRIES:
+        why = _keep_reason(mx.bfloat16, mx.float32, 2, hv=hv, hk=hk, hd=hd)
+        if why is not None:
+            return why
+    return None
 
 
 launch_cuts.register(
@@ -331,16 +381,25 @@ launch_cuts.register(
 def _static_reason(module: Any) -> Optional[str]:
     """Why this layer's shapes or element types are not the kernel's, or None."""
 
-    if (module.num_v_heads, module.num_k_heads, module.head_v_dim, module.head_k_dim) != (_HV, _HK, _HD, _HD):
-        return "the layer's head geometry is not 48 x 128 values on 16 x 128 keys"
-    if module.conv_dim != _C or module.key_dim != _QK or module.conv_kernel_size != 4:
-        return "the layer's conv geometry is not 10,240 channels with 4 taps"
+    hv = int(module.num_v_heads)
+    hk = int(module.num_k_heads)
+    hd_v = int(module.head_v_dim)
+    hd_k = int(module.head_k_dim)
+    if hd_v != hd_k or not _rows.geometry_supported(hv, hk, hd_v):
+        return (
+            f"the layer's head geometry ({hv} x {hd_v} values on {hk} x {hd_k} keys) "
+            "is not supported (requires head dim 128 and value heads a positive multiple of key heads)"
+        )
+    qk = hk * hd_k
+    c = 2 * qk + hv * hd_v
+    if int(module.conv_dim) != c or int(module.key_dim) != qk or int(module.conv_kernel_size) != 4:
+        return f"the layer's conv geometry is not {c:,} channels ({qk:,} key width) with 4 taps"
     dtype = module.conv1d.weight.dtype
     if dtype not in _rows._SUPPORTED_DTYPES:
         return f"element type {dtype} is not served"
     if module.A_log.dtype not in (mx.float32, dtype) or module.dt_bias.dtype != dtype:
         return "the layer's gate parameters are not in the proven element types"
-    if tuple(module.A_log.shape) != (_HV,) or tuple(module.dt_bias.shape) != (_HV,):
+    if tuple(module.A_log.shape) != (hv,) or tuple(module.dt_bias.shape) != (hv,):
         return "the layer's gate parameters are not one per value head"
     return None
 
@@ -361,13 +420,20 @@ def install(model: Any) -> dict:
         why = _static_reason(module)
         if why is None:
             dtype = module.conv1d.weight.dtype
+            hv = int(module.num_v_heads)
+            hk = int(module.num_k_heads)
+            hd = int(module.head_v_dim)
             _rows.beta_table(dtype)
             try:
                 if not getattr(module, "_mtplx_gdn_rows", None):
                     # A layer the rows cut bound has had this check already.
                     why = _rows.decay_check(module.A_log, module.dt_bias)
                 if why is None:
-                    case = list(_captured_case(4, dtype, 9100 + 17 * index, module.A_log.dtype))
+                    case = list(
+                        _captured_case(
+                            4, dtype, 9100 + 17 * index, module.A_log.dtype, hv=hv, hk=hk, hd=hd
+                        )
+                    )
                     case[8], case[9] = module.A_log, module.dt_bias
                     for keep in DEFAULT_KEEPS:
                         why = check_case(*case, keep)
@@ -392,7 +458,7 @@ def install(model: Any) -> dict:
 
 
 def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
-    """``(conv window [B, 3, C], delta state [B, 48, 128, 128])`` after ``keep`` rows, or None when the stock replay must serve.
+    """``(conv window [B, 3, C], delta state [B, HV, HD, HD])`` after ``keep`` rows, or None when the stock replay must serve.
 
     Called by ``commit_verified_window`` for a layer ``install`` bound, with
     the rows its verify forward captured (``[1, S, ...]``) and the states from
@@ -408,6 +474,12 @@ def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
         launch_cuts.declined(CUT, "more kept rows than the kernel replays")
         return None
     dtype = module.conv1d.weight.dtype
+    hv = int(module.num_v_heads)
+    hk = int(module.num_k_heads)
+    hd = int(module.head_v_dim)
+    qk = hk * hd
+    v_dim = hv * hd
+    c = 2 * qk + v_dim
     rows = int(qkv.shape[1])
     if int(qkv.shape[0]) != 1 or keep > rows:
         launch_cuts.declined(CUT, "not one sequence")
@@ -415,23 +487,23 @@ def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
     if any(t.dtype != dtype for t in (qkv, k, v, a, b, conv_pre)):
         launch_cuts.declined(CUT, "rows in another element type")
         return None
-    if delta_pre.dtype != mx.float32 or tuple(delta_pre.shape) != (1, _HV, _HD, _HD):
+    if delta_pre.dtype != mx.float32 or tuple(delta_pre.shape) != (1, hv, hd, hd):
         launch_cuts.declined(CUT, "the delta state is not one float32 state")
         return None
-    if tuple(conv_pre.shape) != (1, 3, _C) or int(qkv.shape[2]) != _C:
-        launch_cuts.declined(CUT, "the conv window is not three rows of 10,240 channels")
+    if tuple(conv_pre.shape) != (1, 3, c) or int(qkv.shape[2]) != c:
+        launch_cuts.declined(CUT, f"the conv window is not three rows of {c:,} channels")
         return None
-    if int(k.size) != rows * _QK or int(v.size) != rows * _HV * _HD or tuple(a.shape) != (1, rows, _HV) or tuple(b.shape) != (1, rows, _HV):
+    if int(k.size) != rows * qk or int(v.size) != rows * v_dim or tuple(a.shape) != (1, rows, hv) or tuple(b.shape) != (1, rows, hv):
         launch_cuts.declined(CUT, "captured rows of another shape")
         return None
-    if keep not in DEFAULT_KEEPS and _keep_reason(dtype, module.A_log.dtype, keep) is not None:
+    if keep not in DEFAULT_KEEPS and _keep_reason(dtype, module.A_log.dtype, keep, hv=hv, hk=hk, hd=hd) is not None:
         # A wider window's count of kept rows, checked on its first use.
         launch_cuts.declined(CUT, f"{keep} kept rows did not prove themselves")
         return None
     new_conv, new_state = replay_step(
         qkv.squeeze(0),
-        k.reshape(rows, _QK),
-        v.reshape(rows, _HV * _HD),
+        k.reshape(rows, qk),
+        v.reshape(rows, v_dim),
         a.squeeze(0),
         b.squeeze(0),
         conv_pre,
@@ -441,7 +513,7 @@ def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
         keep,
     )
     launch_cuts.engaged(CUT)
-    return new_conv.reshape(1, 3, _C), new_state.reshape(1, _HV, _HD, _HD)
+    return new_conv.reshape(1, 3, c), new_state.reshape(1, hv, hd, hd)
 
 
 def engagement() -> dict:

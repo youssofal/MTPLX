@@ -89,6 +89,43 @@ _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
 _HV, _HK, _HD = 48, 16, 128
 _C, _QK = 10240, 2048
+_PROBE_GEOMETRIES = ((_HV, _HK, _HD), (32, 16, 128))
+
+
+def geometry_supported(hv: int, hk: int, hd: int) -> bool:
+    """Whether ``(hv, hk, hd)`` is served by this kernel (``hd == 128``, ``hv % hk == 0``)."""
+
+    hv_i, hk_i, hd_i = int(hv), int(hk), int(hd)
+    return hd_i == _HD and hv_i > 0 and hk_i > 0 and (hv_i % hk_i) == 0
+
+
+def _dims(hv: int, hk: int, hd: int) -> tuple[int, int, int, int, int, int]:
+    """Validate and expand ``(hv, hk, hd)`` into ``(hv, hk, hd, qk, v_dim, c)``."""
+
+    hv_i, hk_i, hd_i = int(hv), int(hk), int(hd)
+    if not geometry_supported(hv_i, hk_i, hd_i):
+        raise ValueError(
+            f"unsupported gdn_rows geometry: hv={hv_i}, hk={hk_i}, hd={hd_i} "
+            "(requires hd == 128, hv > 0, hk > 0, hv % hk == 0)"
+        )
+    qk = hk_i * hd_i
+    v_dim = hv_i * hd_i
+    c = 2 * qk + v_dim
+    return hv_i, hk_i, hd_i, qk, v_dim, c
+
+
+def _infer_dims(qkv_rows: mx.array, a_rows: mx.array, hd: int) -> tuple[int, int, int, int, int, int]:
+    c = int(qkv_rows.shape[-1])
+    hv = int(a_rows.shape[-1])
+    hd_i = int(hd)
+    v_dim = hv * hd_i
+    rem = c - v_dim
+    if hd_i <= 0 or rem <= 0 or rem % (2 * hd_i) != 0:
+        raise ValueError(
+            f"inconsistent gdn_rows tensor widths: conv_dim={c}, hv={hv}, hd={hd_i}"
+        )
+    hk = rem // (2 * hd_i)
+    return _dims(hv, hk, hd_i)
 
 _STATE: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
 #: True while a probe evaluates the six-launch chain: nothing is served then.
@@ -147,11 +184,6 @@ inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
 """
 
 _SOURCE = r"""
-    constexpr int C = 10240;                  // conv channels: q | k | v
-    constexpr int QK = 2048;                  // q width == k width
-    constexpr int HD = 128;                   // head width (keys and values)
-    constexpr int HV = 48;                    // value heads
-    constexpr int HV_PER_HK = 3;              // value heads per key head
     constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
     constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
 
@@ -301,12 +333,12 @@ _SOURCE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- RMS norm of each row's 128 outputs and the sigmoid output gate:
-    //      simdgroup s owns row s ----
-    if (sg < (uint)S) {
+    //      simdgroup sg owns rows sg, sg + NSG, ... ----
+    for (uint row = sg; row < (uint)S; row += (uint)NSG) {
         T values[4];
         float total = 0.0f;
         for (uint i = 0; i < 4u; ++i) {
-            const T value = (T)outv[sg * (uint)HD + 4u * lane + i];
+            const T value = (T)outv[row * (uint)HD + 4u * lane + i];
             values[i] = value;
             const float f = float(value);
             total += f * f;
@@ -318,9 +350,9 @@ _SOURCE = r"""
             const uint e = 4u * lane + i;
             const T unit = static_cast<T>(float(values[i]) * inv);
             const T normed = norm_w[e] * unit;
-            const T z = zrow[(size_t)sg * ZS + hv * (uint)HD + e];
+            const T z = zrow[(size_t)row * ZS + hv * (uint)HD + e];
             const float gate = gate_table[as_type<ushort>(z)];
-            y[(size_t)sg * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
+            y[(size_t)row * (HV * HD) + hv * (uint)HD + e] = (T)(gate * float(normed));
         }
     }
 """
@@ -340,18 +372,26 @@ def _eps_literal(eps: float) -> str:
 
 
 @lru_cache(maxsize=None)
-def _kernel(eps: float, threads: int):
+def _kernel(eps: float, threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
     ops, why = _library_ops()
     if ops is None:
         raise RuntimeError(why)
+    hv_i, hk_i, hd_i, qk, _v_dim, c = _dims(hv, hk, hd)
+    hv_per_hk = hv_i // hk_i
+    suffix = "" if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD) else f"_hv{hv_i}_hk{hk_i}_hd{hd_i}"
     header = (
         ops
         + _DECAY
         + f"constant constexpr float NORM_EPS = {_eps_literal(eps)};\n"
         + f"constant constexpr int THREADS = {int(threads)};\n"
+        + f"constant constexpr int C = {c};\n"
+        + f"constant constexpr int QK = {qk};\n"
+        + f"constant constexpr int HD = {hd_i};\n"
+        + f"constant constexpr int HV = {hv_i};\n"
+        + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_gdn_rows_fused_t{int(threads)}",
+        name=f"mtplx_gdn_rows_fused_t{int(threads)}{suffix}",
         input_names=[
             "xnew",
             "zrow",
@@ -481,19 +521,24 @@ def rows_step(
 ):
     """One launch for ``S`` rows of a GDN layer.
 
-    ``qkv_rows [S, 10240]``, ``z_rows [S, 6144]``, ``a_rows`` and ``b_rows
-    [S, 48]`` as the input projection wrote them (contiguous, or column slices
-    of one wider array: any row stride); ``conv_state [3, 10240]``; ``conv_w
-    [10240, 4]``; ``delta_state [48, 128, 128]`` float32.  Returns ``(y [S,
-    6144], conv state [3, 10240], delta state [48, 128, 128], q [S, 2048], k
-    [S, 2048], v [S, 6144])``.
+    ``qkv_rows [S, C]``, ``z_rows [S, HV*HD]``, ``a_rows`` and ``b_rows
+    [S, HV]`` as the input projection wrote them (contiguous, or column slices
+    of one wider array: any row stride); ``conv_state [3, C]``; ``conv_w
+    [C, 4]``; ``delta_state [HV, HD, HD]`` float32.  Returns ``(y [S,
+    HV*HD], conv state [3, C], delta state [HV, HD, HD], q [S, QK], k
+    [S, QK], v [S, HV*HD])``.
     """
 
     rows = int(qkv_rows.shape[0])
     dtype = qkv_rows.dtype
+    hv, hk, hd, qk, v_dim, c = _infer_dims(qkv_rows, a_rows, int(norm_w.shape[-1]))
+    if int(z_rows.shape[-1]) != v_dim or int(b_rows.shape[-1]) != hv:
+        raise ValueError(
+            f"inconsistent gdn_rows gate/z widths: z={z_rows.shape}, a={a_rows.shape}, b={b_rows.shape}"
+        )
     if threads is None:
         threads = serving_threads()
-    kernel = _kernel(float(eps), int(threads))
+    kernel = _kernel(float(eps), int(threads), hv, hk, hd)
     # The two states go in as their flat reshape, read at the step MLX hands
     # the kernel: a reshape that cannot view a state flat copies it, and any
     # other layout (a slice of a larger buffer, a strided or broadcast view)
@@ -521,9 +566,9 @@ def rows_step(
             gate_table(dtype, context),
         ],
         template=[("T", dtype), ("StT", delta_state.dtype), ("S", rows)],
-        grid=(int(threads), 1, _HV),
+        grid=(int(threads), 1, hv),
         threadgroup=(int(threads), 1, 1),
-        output_shapes=[(rows, _HV * _HD), (3, _C), (_HV, _HD, _HD), (rows, _QK), (rows, _QK), (rows, _HV * _HD)],
+        output_shapes=[(rows, v_dim), (3, c), (hv, hd, hd), (rows, qk), (rows, qk), (rows, v_dim)],
         output_dtypes=[dtype, dtype, delta_state.dtype, dtype, dtype, dtype],
     )
 
@@ -536,23 +581,29 @@ def stock_rows(qkv_rows, z_rows, a_rows, b_rows, conv_state, conv_w, A_log, dt_b
     from mtplx.kernels import gdn_conv_norm
 
     rows = int(qkv_rows.shape[0])
+    hv, hk, hd, qk, v_dim, c = _infer_dims(qkv_rows, a_rows, int(delta_state.shape[-1]))
     q, k, v, new_conv = gdn_conv_norm.fused_gdn_conv_norm_rows(
-        qkv_rows, conv_state.reshape(3, _C), conv_w, in_place=in_place
+        qkv_rows,
+        conv_state.reshape(3, c),
+        conv_w,
+        in_place=in_place,
+        key_dim=qk,
+        head_dim=hd,
     )
     out, state = gated_delta_update(
-        q.reshape(1, rows, _HK, _HD),
-        k.reshape(1, rows, _HK, _HD),
-        v.reshape(1, rows, _HV, _HD),
-        a_rows.reshape(1, rows, _HV),
-        b_rows.reshape(1, rows, _HV),
+        q.reshape(1, rows, hk, hd),
+        k.reshape(1, rows, hk, hd),
+        v.reshape(1, rows, hv, hd),
+        a_rows.reshape(1, rows, hv),
+        b_rows.reshape(1, rows, hv),
         A_log,
         dt_bias,
-        delta_state.reshape(1, _HV, _HD, _HD),
+        delta_state.reshape(1, hv, hd, hd),
         None,
         use_kernel=True,
     )
-    y = norm(out, z_rows.reshape(1, rows, _HV, _HD))
-    return y.reshape(rows, _HV * _HD), new_conv, state.reshape(_HV, _HD, _HD), q, k, v
+    y = norm(out, z_rows.reshape(1, rows, hv, hd))
+    return y.reshape(rows, v_dim), new_conv, state.reshape(hv, hd, hd), q, k, v
 
 
 # ---------------------------------------------------------------------------
@@ -626,35 +677,48 @@ def _in_context(context: str, fn, *args):
     return out
 
 
-def _random_case(rows: int, dtype, seed: int, sweep_at: int, a_log_dtype=mx.float32):
+def _random_case(
+    rows: int,
+    dtype,
+    seed: int,
+    sweep_at: int,
+    a_log_dtype=mx.float32,
+    *,
+    hv: int = _HV,
+    hk: int = _HK,
+    hd: int = _HD,
+):
     """Rows as the fused input projection writes them (one wide array, sliced) and a live state.
 
     ``a_log_dtype``: float32, or the element type (how the Flash-Next packs store ``A_log``).
     """
 
+    hv_i, _hk_i, hd_i, _qk, v_dim, c = _dims(hv, hk, hd)
+    wide_cols = c + v_dim + 2 * hv_i
     keys = mx.random.split(mx.random.key(seed), 8)
-    wide = (mx.random.normal((rows, 16480), key=keys[0]) * 1.7).astype(dtype)
-    z = _sweep(rows * _HV * _HD, dtype, sweep_at).reshape(rows, _HV * _HD)
-    b = (mx.random.normal((rows * _HV,), key=keys[1]) * 3.0).astype(dtype)
+    wide = (mx.random.normal((rows, wide_cols), key=keys[0]) * 1.7).astype(dtype)
+    z = _sweep(rows * v_dim, dtype, sweep_at).reshape(rows, v_dim)
+    b = (mx.random.normal((rows * hv_i,), key=keys[1]) * 3.0).astype(dtype)
     edges = _beta_edges(dtype)
     if int(edges.size):
-        b = mx.concatenate([edges, b])[: rows * _HV]
-    a = (mx.random.normal((rows, _HV), key=keys[2]) * 2.0).astype(dtype)
-    wide = mx.concatenate([wide[:, :_C], z, b.reshape(rows, _HV), a], axis=1)
-    conv_state = mx.random.normal((3, _C), key=keys[3]).astype(dtype)
-    conv_w = (mx.random.normal((_C, 4), key=keys[4]) * 0.5).astype(dtype)
-    A_log = mx.random.normal((_HV,), key=keys[5]).astype(a_log_dtype)
-    dt_bias = mx.random.normal((_HV,), key=keys[6]).astype(dtype)
-    delta = mx.random.normal((_HV, _HD, _HD), key=keys[7]) * 0.3
+        b = mx.concatenate([edges, b])[: rows * hv_i]
+    a = (mx.random.normal((rows, hv_i), key=keys[2]) * 2.0).astype(dtype)
+    wide = mx.concatenate([wide[:, :c], z, b.reshape(rows, hv_i), a], axis=1)
+    conv_state = mx.random.normal((3, c), key=keys[3]).astype(dtype)
+    conv_w = (mx.random.normal((c, 4), key=keys[4]) * 0.5).astype(dtype)
+    A_log = mx.random.normal((hv_i,), key=keys[5]).astype(a_log_dtype)
+    dt_bias = mx.random.normal((hv_i,), key=keys[6]).astype(dtype)
+    delta = mx.random.normal((hv_i, hd_i, hd_i), key=keys[7]) * 0.3
     mx.eval(wide, conv_state, conv_w, A_log, dt_bias, delta)
     return wide, conv_state, conv_w, A_log, dt_bias, delta
 
 
-def _split(wide: mx.array):
+def _split(wide: mx.array, *, hv: int = _HV, hk: int = _HK, hd: int = _HD):
     """``(qkv, z, a, b)`` column slices of a fused projection's rows (laid out qkv | z | b | a)."""
 
-    z_end = _C + _HV * _HD
-    return wide[:, :_C], wide[:, _C:z_end], wide[:, z_end + _HV :], wide[:, z_end : z_end + _HV]
+    hv_i, _hk_i, _hd_i, _qk, v_dim, c = _dims(hv, hk, hd)
+    z_end = c + v_dim
+    return wide[:, :c], wide[:, c:z_end], wide[:, z_end + hv_i :], wide[:, z_end : z_end + hv_i]
 
 
 def _build_tables(dtype) -> None:
@@ -690,43 +754,67 @@ def _probe() -> Optional[str]:
         _build_tables(dtype)
     if not serving_threads():
         return "this GPU dispatches none of the kernel's threadgroup layouts"
-    for dtype in _SUPPORTED_DTYPES:
-        norm = SigmoidRMSNormGated(_HD)
-        norm.weight = (1.0 + 0.2 * mx.random.normal((_HD,), key=mx.random.key(11))).astype(dtype)
-        sweep_at = 0
-        for context in CONTEXTS:
-            for rows in range(MIN_ROWS, MAX_ROWS + 1):
-                # ``A_log`` in float32 at the even widths and in the element
-                # type at the odd ones: both ways a pack stores it.
-                a_log_dtype = mx.float32 if rows % 2 == 0 else dtype
-                wide, conv_state, conv_w, A_log, dt_bias, delta = _random_case(
-                    rows, dtype, 7919 * rows + (0 if dtype == mx.bfloat16 else 1), sweep_at, a_log_dtype
-                )
-                sweep_at += rows * _HV * _HD
-                if rows <= MIN_ROWS + 1 and context == COMPILED:
-                    why = decay_check(A_log, dt_bias)
-                    if why is not None:
-                        return f"{why} ({dtype}, A_log in {a_log_dtype})"
-                # The rows are sliced inside the function, as the layer slices
-                # its projection: the kernel reads column slices in place.
-                def chain(wide_in, conv_in, delta_in):
-                    return stock_rows(*_split(wide_in), conv_in, conv_w, A_log, dt_bias, delta_in, norm)
-
-                def fused(wide_in, conv_in, delta_in):
-                    return rows_step(
-                        *_split(wide_in), conv_in, conv_w, A_log, dt_bias, delta_in, norm.weight,
-                        eps=float(norm.eps), context=context,
+    for hv, hk, hd in _PROBE_GEOMETRIES:
+        v_dim = hv * hd
+        for dtype in _SUPPORTED_DTYPES:
+            norm = SigmoidRMSNormGated(hd)
+            norm.weight = (1.0 + 0.2 * mx.random.normal((hd,), key=mx.random.key(11))).astype(dtype)
+            sweep_at = 0
+            for context in CONTEXTS:
+                for rows in range(MIN_ROWS, MAX_ROWS + 1):
+                    # ``A_log`` in float32 at the even widths and in the element
+                    # type at the odd ones: both ways a pack stores it.
+                    a_log_dtype = mx.float32 if rows % 2 == 0 else dtype
+                    wide, conv_state, conv_w, A_log, dt_bias, delta = _random_case(
+                        rows,
+                        dtype,
+                        7919 * rows + 131 * hv + (0 if dtype == mx.bfloat16 else 1),
+                        sweep_at,
+                        a_log_dtype,
+                        hv=hv,
+                        hk=hk,
+                        hd=hd,
                     )
+                    sweep_at += rows * v_dim
+                    if hv == _HV and rows <= MIN_ROWS + 1 and context == COMPILED:
+                        why = decay_check(A_log, dt_bias)
+                        if why is not None:
+                            return f"{why} ({dtype}, A_log in {a_log_dtype})"
+                    # The rows are sliced inside the function, as the layer slices
+                    # its projection: the kernel reads column slices in place.
+                    def chain(wide_in, conv_in, delta_in):
+                        return stock_rows(
+                            *_split(wide_in, hv=hv, hk=hk, hd=hd),
+                            conv_in,
+                            conv_w,
+                            A_log,
+                            dt_bias,
+                            delta_in,
+                            norm,
+                        )
 
-                _PROBING[0] = True
-                try:
-                    want = _in_context(context, chain, wide, conv_state, delta)
-                finally:
-                    _PROBING[0] = False
-                got = _in_context(context, fused, wide, conv_state, delta)
-                which = _first_difference(want, got)
-                if which is not None:
-                    return f"{which} differs from the six-launch chain at {rows} rows, {dtype}, {context}"
+                    def fused(wide_in, conv_in, delta_in):
+                        return rows_step(
+                            *_split(wide_in, hv=hv, hk=hk, hd=hd),
+                            conv_in,
+                            conv_w,
+                            A_log,
+                            dt_bias,
+                            delta_in,
+                            norm.weight,
+                            eps=float(norm.eps),
+                            context=context,
+                        )
+
+                    _PROBING[0] = True
+                    try:
+                        want = _in_context(context, chain, wide, conv_state, delta)
+                    finally:
+                        _PROBING[0] = False
+                    got = _in_context(context, fused, wide, conv_state, delta)
+                    which = _first_difference(want, got)
+                    if which is not None:
+                        return f"{which} differs from the six-launch chain at {rows} rows, hv={hv}, {dtype}, {context}"
     return None
 
 
@@ -770,10 +858,19 @@ def _static_reason(module: Any) -> Optional[str]:
         return "the layer has no fused input projection"
     if not isinstance(module.norm, SigmoidRMSNormGated):
         return "the layer's norm is not the sigmoid-gated RMS norm"
-    if (module.num_v_heads, module.num_k_heads, module.head_v_dim, module.head_k_dim) != (_HV, _HK, _HD, _HD):
-        return "the layer's head geometry is not 48 x 128 values on 16 x 128 keys"
-    if module.conv_dim != _C or module.key_dim != _QK or module.conv_kernel_size != 4:
-        return "the layer's conv geometry is not 10,240 channels with 4 taps"
+    hv = int(module.num_v_heads)
+    hk = int(module.num_k_heads)
+    hd_v = int(module.head_v_dim)
+    hd_k = int(module.head_k_dim)
+    if hd_v != hd_k or not geometry_supported(hv, hk, hd_v):
+        return (
+            f"the layer's head geometry ({hv} x {hd_v} values on {hk} x {hd_k} keys) "
+            "is not supported (requires head dim 128 and value heads a positive multiple of key heads)"
+        )
+    qk = hk * hd_k
+    c = 2 * qk + hv * hd_v
+    if int(module.conv_dim) != c or int(module.key_dim) != qk or int(module.conv_kernel_size) != 4:
+        return f"the layer's conv geometry is not {c:,} channels ({qk:,} key width) with 4 taps"
     if getattr(module.conv1d, "bias", None) is not None:
         return "the layer's conv has a bias"
     dtype = module.conv1d.weight.dtype
@@ -781,8 +878,10 @@ def _static_reason(module: Any) -> Optional[str]:
         return f"element type {dtype} is not served"
     if module.A_log.dtype not in (mx.float32, dtype) or module.dt_bias.dtype != dtype or module.norm.weight.dtype != dtype:
         return "the layer's gate or norm parameters are not in the proven element types"
-    if tuple(module.A_log.shape) != (_HV,) or tuple(module.dt_bias.shape) != (_HV,):
+    if tuple(module.A_log.shape) != (hv,) or tuple(module.dt_bias.shape) != (hv,):
         return "the layer's gate parameters are not one per value head"
+    if tuple(module.norm.weight.shape) != (hd_v,):
+        return "the layer's norm weight does not match head dim"
     return None
 
 
@@ -792,10 +891,13 @@ def _layer_case(module: Any, rows: int, context: str, seed: int) -> Optional[str
     from mtplx.models.qwen4_exp import verify_capture_scope
 
     dtype = module.conv1d.weight.dtype
+    hv = int(module.num_v_heads)
+    hd = int(module.head_v_dim)
+    c = int(module.conv_dim)
     keys = mx.random.split(mx.random.key(seed), 3)
     x = (mx.random.normal((1, rows, int(module.hidden_size)), key=keys[0]) * 0.5).astype(dtype)
-    conv = mx.random.normal((1, 3, _C), key=keys[1]).astype(dtype)
-    delta = mx.random.normal((1, _HV, _HD, _HD), key=keys[2]) * 0.3
+    conv = mx.random.normal((1, 3, c), key=keys[1]).astype(dtype)
+    delta = mx.random.normal((1, hv, hd, hd), key=keys[2]) * 0.3
     mx.eval(x, conv, delta)
 
     def run(x_in, conv_in, delta_in):
@@ -911,15 +1013,25 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
     if any(t.dtype != dtype for t in (qkv, z, a, b)):
         launch_cuts.declined(CUT, "rows in another element type")
         return None
+    hv = int(module.num_v_heads)
+    hk = int(module.num_k_heads)
+    hd = int(module.head_v_dim)
+    c = int(module.conv_dim)
     delta = cache[1]
     if delta is None:
-        delta = mx.zeros((B, _HV, _HD, _HD), dtype=mx.float32)
+        delta = mx.zeros((B, hv, hd, hd), dtype=mx.float32)
     elif delta.dtype != mx.float32:
         launch_cuts.declined(CUT, "the delta state is not float32")
         return None
+    elif tuple(delta.shape) != (B, hv, hd, hd):
+        launch_cuts.declined(CUT, "the delta state has another shape")
+        return None
     conv_state = cache[0]
     if conv_state is None:
-        conv_state = mx.zeros((B, 3, _C), dtype=dtype)
+        conv_state = mx.zeros((B, 3, c), dtype=dtype)
+    elif tuple(conv_state.shape) != (B, 3, c):
+        launch_cuts.declined(CUT, "the conv state has another shape")
+        return None
 
     y, new_conv, new_delta, q, k, v = rows_step(
         qkv.squeeze(0),
@@ -936,17 +1048,17 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
         context=context,
     )
     launch_cuts.engaged(CUT)
-    cache[0] = new_conv.reshape(B, 3, _C)
+    cache[0] = new_conv.reshape(B, 3, c)
     if family._VERIFY_CAPTURE.get():
         cache._mtplx_verify_rows = (
             qkv,
-            q.reshape(B, S, _HK, _HD),
-            k.reshape(B, S, _HK, _HD),
-            v.reshape(B, S, _HV, _HD),
+            q.reshape(B, S, hk, hd),
+            k.reshape(B, S, hk, hd),
+            v.reshape(B, S, hv, hd),
             a,
             b,
         )
-    cache[1] = new_delta.reshape(B, _HV, _HD, _HD)
+    cache[1] = new_delta.reshape(B, hv, hd, hd)
     cache.advance(S)
     return family._linear(module.out_proj, y.reshape(B, S, -1))
 
