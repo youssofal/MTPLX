@@ -44,16 +44,19 @@ import mlx.nn as nn
 __all__ = [
     "DEFAULT_SHORT_KV_THRESHOLD",
     "FusedQSAInputProjection",
+    "MAX_METAL_GRID_TGS",
     "choose_n_splits",
     "dense_qsa_max_tokens",
     "dense_qsa_shortcut_eligible",
     "fuse_qsa_qkv_projections",
     "fused_qk_norm_mrope",
+    "qsa_dense_verify_dispatch_geometry",
     "qsa_dense_verify_fused",
     "qsa_dense_verify_supported",
 ]
 
 DEFAULT_SHORT_KV_THRESHOLD = 256
+MAX_METAL_GRID_TGS = 65535
 _SUPPORTED_ATTN_DTYPES = (mx.bfloat16, mx.float16)
 _SUPPORTED_ROPE_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 _SUPPORTED_HEAD_DIMS = (128, 256)
@@ -94,14 +97,37 @@ def _float_tag(value: float) -> str:
     )
 
 
+def _as_i32_scalar_or_batch(
+    value: int | Sequence[int] | mx.array,
+    batch_size: int,
+    name: str,
+) -> tuple[mx.array, bool]:
+    """Normalize a host int, 1-element int32 array, or per-batch ``[B]`` int32 array."""
+
+    if isinstance(value, mx.array):
+        if value.dtype != mx.int32:
+            raise TypeError(f"{name} tensor must be int32, got {value.dtype} {tuple(value.shape)}")
+        if int(value.size) == 1:
+            return value.reshape((1,)), False
+        if int(value.size) == batch_size and value.ndim <= 1:
+            return mx.contiguous(value.reshape((batch_size,))), True
+        raise TypeError(
+            f"{name} tensor must have 1 or {batch_size} int32 elements, got {tuple(value.shape)}"
+        )
+    if isinstance(value, (list, tuple)):
+        if len(value) == 1:
+            return mx.array([int(value[0])], dtype=mx.int32), False
+        if len(value) == batch_size:
+            return mx.array([int(x) for x in value], dtype=mx.int32), True
+        raise ValueError(f"{name} sequence must have length 1 or {batch_size}, got {len(value)}")
+    return mx.array([int(value)], dtype=mx.int32), False
+
+
 def _as_i32_scalar(value: int | mx.array, name: str) -> mx.array:
     """Normalize a host int or traced 1-element int32 array without syncing."""
 
-    if isinstance(value, mx.array):
-        if value.dtype != mx.int32 or int(value.size) != 1:
-            raise TypeError(f"{name} tensor must be a 1-element int32 array, got {value.dtype} {tuple(value.shape)}")
-        return value.reshape((1,))
-    return mx.array([int(value)], dtype=mx.int32)
+    arr, _ = _as_i32_scalar_or_batch(value, 1, name)
+    return arr
 
 
 def _require_metal_gpu(op_name: str) -> None:
@@ -328,6 +354,8 @@ def _qk_norm_mrope_kernel(
     dtype: mx.Dtype,
     head_major: bool,
     use_mrope: bool,
+    per_batch_pos: bool = False,
+    mrope_3d: bool = False,
 ):
     half_rotary = rotary_dim // 2
     header = (
@@ -342,126 +370,142 @@ def _qk_norm_mrope_kernel(
         + f"constant constexpr float ROPE_ATTENTION_SCALE = {float(attention_scaling)!r}f;\n"
         + f"constant constexpr bool HEAD_MAJOR = {'true' if head_major else 'false'};\n"
         + f"constant constexpr bool USE_MROPE = {'true' if use_mrope else 'false'};\n"
+        + f"constant constexpr bool PER_BATCH_POS = {'true' if per_batch_pos else 'false'};\n"
+        + f"constant constexpr bool MROPE_3D = {'true' if mrope_3d else 'false'};\n"
     )
 
     if use_mrope:
         input_names = ["q", "k", "q_nw", "k_nw", "inv_freq", "positions3", "mrope_axes"]
-        pos_expr = """
-            const uint axis = uint(mrope_axes[(size_t)pair * mrope_axes_strides[0]]);
-            const float position = float(positions3[
-                (size_t)axis * positions3_strides[0] +
-                (size_t)row * positions3_strides[1]
-            ]);
-        """
+        if mrope_3d:
+            pos_expr = """
+                const uint axis = uint(mrope_axes[(size_t)pair * mrope_axes_strides[0]]);
+                const float position = float(positions3[
+                    (size_t)axis * positions3_strides[0] +
+                    (size_t)b * positions3_strides[1] +
+                    (size_t)row * positions3_strides[2]
+                ]);
+            """
+        else:
+            pos_expr = """
+                const uint axis = uint(mrope_axes[(size_t)pair * mrope_axes_strides[0]]);
+                const float position = float(positions3[
+                    (size_t)axis * positions3_strides[0] +
+                    (size_t)row * positions3_strides[1]
+                ]);
+            """
     else:
         input_names = ["q", "k", "q_nw", "k_nw", "inv_freq", "pos_start"]
         pos_expr = """
-            const float position = float(pos_start[0] + int(row));
+            const float position = float(pos_start[PER_BATCH_POS ? b : 0u] + int(row));
         """
 
     source = f"""
-        const uint unit = threadgroup_position_in_grid.x;
+        const uint slot = threadgroup_position_in_grid.x;
+        const uint row0 = threadgroup_position_in_grid.y;
+        const uint row_stride = threadgroups_per_grid.y;
+        const uint b = threadgroup_position_in_grid.z;
         const uint lane = thread_index_in_simdgroup;
-        const uint PER_ROW = HQ + HK;
-        const uint row = unit / PER_ROW;
-        const uint slot = unit - row * PER_ROW;
 
-        device const T* src;
-        device const T* nw;
-        device T* dst;
-        size_t d_stride;
-        size_t nw_stride;
+        for (uint row = row0; row < ROWS; row += row_stride) {{
+            device const T* src;
+            device const T* nw;
+            device T* dst;
+            size_t d_stride;
+            size_t nw_stride;
 
-        if (slot < HQ) {{
-            src = q + (size_t)row * (size_t)q_strides[1]
-                    + (size_t)slot * (size_t)q_strides[2];
-            d_stride = (size_t)q_strides[3];
-            nw = q_nw;
-            nw_stride = (size_t)q_nw_strides[0];
-            if (HEAD_MAJOR) {{
-                dst = q_out + ((size_t)slot * ROWS + row) * HEAD_DIM;
-            }} else {{
-                dst = q_out + ((size_t)row * HQ + slot) * HEAD_DIM;
-            }}
-        }} else {{
-            const uint kh = slot - HQ;
-            src = k + (size_t)row * (size_t)k_strides[1]
-                    + (size_t)kh * (size_t)k_strides[2];
-            d_stride = (size_t)k_strides[3];
-            nw = k_nw;
-            nw_stride = (size_t)k_nw_strides[0];
-            if (HEAD_MAJOR) {{
-                dst = k_out + ((size_t)kh * ROWS + row) * HEAD_DIM;
-            }} else {{
-                dst = k_out + ((size_t)row * HK + kh) * HEAD_DIM;
-            }}
-        }}
-
-        // Reproduce MLX rms_single_row's exact 128-wide simdgroup reduction tree:
-        // each 128-element chunk reduces 4 contiguous elements per lane via its
-        // own simd_sum, and chunks sum in ascending order. For D=256 this matches
-        // MLX's 2-simdgroup (64-thread) RMSNorm bit-for-bit with zero barriers.
-        float square_sum = 0.0f;
-        for (uint chunk = 0u; chunk < HEAD_DIM; chunk += 128u) {{
-            float acc = 0.0f;
-            const uint lane_base = chunk + lane * 4u;
-            if (d_stride == 1u) {{
-                for (uint i = 0u; i < 4u; ++i) {{
-                    const uint dim = lane_base + i;
-                    if (dim < HEAD_DIM) {{
-                        const float v = float(src[dim]);
-                        acc += v * v;
-                    }}
+            if (slot < HQ) {{
+                src = q + (size_t)b * (size_t)q_strides[0]
+                        + (size_t)row * (size_t)q_strides[1]
+                        + (size_t)slot * (size_t)q_strides[2];
+                d_stride = (size_t)q_strides[3];
+                nw = q_nw;
+                nw_stride = (size_t)q_nw_strides[0];
+                if (HEAD_MAJOR) {{
+                    dst = q_out + (((size_t)b * HQ + slot) * ROWS + row) * HEAD_DIM;
+                }} else {{
+                    dst = q_out + (((size_t)b * ROWS + row) * HQ + slot) * HEAD_DIM;
                 }}
             }} else {{
-                for (uint i = 0u; i < 4u; ++i) {{
-                    const uint dim = lane_base + i;
-                    if (dim < HEAD_DIM) {{
-                        const float v = float(src[(size_t)dim * d_stride]);
-                        acc += v * v;
-                    }}
+                const uint kh = slot - HQ;
+                src = k + (size_t)b * (size_t)k_strides[0]
+                        + (size_t)row * (size_t)k_strides[1]
+                        + (size_t)kh * (size_t)k_strides[2];
+                d_stride = (size_t)k_strides[3];
+                nw = k_nw;
+                nw_stride = (size_t)k_nw_strides[0];
+                if (HEAD_MAJOR) {{
+                    dst = k_out + (((size_t)b * HK + kh) * ROWS + row) * HEAD_DIM;
+                }} else {{
+                    dst = k_out + (((size_t)b * ROWS + row) * HK + kh) * HEAD_DIM;
                 }}
             }}
-            square_sum += simd_sum(acc);
-        }}
-        const float inv_rms = metal::precise::rsqrt(square_sum / float(HEAD_DIM) + RMS_EPS);
 
-        // Partial non-interleaved (rotate-half) RoPE / M-RoPE on [0, ROTARY_DIM).
-        for (uint pair = lane; pair < HALF_ROTARY; pair += 32u) {{
-            const T first_norm =
-                nw[(size_t)pair * nw_stride] *
-                static_cast<T>(float(src[(size_t)pair * d_stride]) * inv_rms);
-            const T second_norm =
-                nw[(size_t)(pair + HALF_ROTARY) * nw_stride] *
-                static_cast<T>(float(src[(size_t)(pair + HALF_ROTARY) * d_stride]) * inv_rms);
+            // Reproduce MLX rms_single_row's exact 128-wide simdgroup reduction tree:
+            // each 128-element chunk reduces 4 contiguous elements per lane via its
+            // own simd_sum, and chunks sum in ascending order. For D=256 this matches
+            // MLX's 2-simdgroup (64-thread) RMSNorm bit-for-bit with zero barriers.
+            float square_sum = 0.0f;
+            for (uint chunk = 0u; chunk < HEAD_DIM; chunk += 128u) {{
+                float acc = 0.0f;
+                const uint lane_base = chunk + lane * 4u;
+                if (d_stride == 1u) {{
+                    for (uint i = 0u; i < 4u; ++i) {{
+                        const uint dim = lane_base + i;
+                        if (dim < HEAD_DIM) {{
+                            const float v = float(src[dim]);
+                            acc += v * v;
+                        }}
+                    }}
+                }} else {{
+                    for (uint i = 0u; i < 4u; ++i) {{
+                        const uint dim = lane_base + i;
+                        if (dim < HEAD_DIM) {{
+                            const float v = float(src[(size_t)dim * d_stride]);
+                            acc += v * v;
+                        }}
+                    }}
+                }}
+                square_sum += simd_sum(acc);
+            }}
+            const float inv_rms = metal::precise::rsqrt(square_sum / float(HEAD_DIM) + RMS_EPS);
 
-            {pos_expr}
+            // Partial non-interleaved (rotate-half) RoPE / M-RoPE on [0, ROTARY_DIM).
+            for (uint pair = lane; pair < HALF_ROTARY; pair += 32u) {{
+                const T first_norm =
+                    nw[(size_t)pair * nw_stride] *
+                    static_cast<T>(float(src[(size_t)pair * d_stride]) * inv_rms);
+                const T second_norm =
+                    nw[(size_t)(pair + HALF_ROTARY) * nw_stride] *
+                    static_cast<T>(float(src[(size_t)(pair + HALF_ROTARY) * d_stride]) * inv_rms);
 
-            const float theta =
-                position * float(inv_freq[(size_t)pair * inv_freq_strides[0]]);
-            const float cosine = metal::precise::cos(theta) * ROPE_ATTENTION_SCALE;
-            const float sine = metal::precise::sin(theta) * ROPE_ATTENTION_SCALE;
+                {pos_expr}
 
-            // Keep distinct fp32 products to avoid FMA contraction drift on bf16 cutoffs.
-            const float first = float(first_norm);
-            const float second = float(second_norm);
-            const float fc = first * cosine;
-            const float ss = second * sine;
-            const float sc = second * cosine;
-            const float fs = first * sine;
-            dst[pair] = static_cast<T>(fc - ss);
-            dst[pair + HALF_ROTARY] = static_cast<T>(sc + fs);
-        }}
+                const float theta =
+                    position * float(inv_freq[(size_t)pair * inv_freq_strides[0]]);
+                const float cosine = metal::precise::cos(theta) * ROPE_ATTENTION_SCALE;
+                const float sine = metal::precise::sin(theta) * ROPE_ATTENTION_SCALE;
 
-        // Normalized pass-through dimensions [ROTARY_DIM, HEAD_DIM).
-        for (uint dim = ROTARY_DIM + lane; dim < HEAD_DIM; dim += 32u) {{
-            dst[dim] =
-                nw[(size_t)dim * nw_stride] *
-                static_cast<T>(float(src[(size_t)dim * d_stride]) * inv_rms);
+                // Keep distinct fp32 products to avoid FMA contraction drift on bf16 cutoffs.
+                const float first = float(first_norm);
+                const float second = float(second_norm);
+                const float fc = first * cosine;
+                const float ss = second * sine;
+                const float sc = second * cosine;
+                const float fs = first * sine;
+                dst[pair] = static_cast<T>(fc - ss);
+                dst[pair + HALF_ROTARY] = static_cast<T>(sc + fs);
+            }}
+
+            // Normalized pass-through dimensions [ROTARY_DIM, HEAD_DIM).
+            for (uint dim = ROTARY_DIM + lane; dim < HEAD_DIM; dim += 32u) {{
+                dst[dim] =
+                    nw[(size_t)dim * nw_stride] *
+                    static_cast<T>(float(src[(size_t)dim * d_stride]) * inv_rms);
+            }}
         }}
     """
     layout_tag = "hm" if head_major else "rm"
-    mode_tag = "mrope" if use_mrope else "text"
+    mode_tag = "mrope3" if (use_mrope and mrope_3d) else ("mrope" if use_mrope else ("textb" if per_batch_pos else "text"))
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_qk_norm_{mode_tag}_{layout_tag}_r{rows}_"
@@ -483,7 +527,7 @@ def fused_qk_norm_mrope(
     k_norm_weight: mx.array,
     inv_freq: mx.array,
     *,
-    pos_start: int | mx.array = 0,
+    pos_start: int | Sequence[int] | mx.array = 0,
     eps: float = 1e-6,
     attention_scaling: float = 1.0,
     positions3: Optional[mx.array] = None,
@@ -492,25 +536,29 @@ def fused_qk_norm_mrope(
 ) -> tuple[mx.array, mx.array]:
     """Single-launch bit-exact ``q/k RMSNorm`` + partial RoPE / 3-axis M-RoPE.
 
+    Supports ``B >= 1`` (concurrent batching ``B=1..16``) and arbitrary row
+    counts up to ``1,048,576+`` with every Metal threadgroup axis strictly
+    bounded by ``65,535`` and 64-bit ``size_t`` buffer indexing.
+
     Inputs:
-      * ``q``: ``[1, M, Hq, D]`` (contiguous or strided view, e.g. first half of ``q_proj``)
-      * ``k``: ``[1, M, Hkv, D]`` (contiguous or strided)
+      * ``q``: ``[B, M, Hq, D]`` (contiguous or strided view, e.g. first half of ``q_proj``)
+      * ``k``: ``[B, M, Hkv, D]`` (contiguous or strided)
       * ``q_norm_weight``, ``k_norm_weight``: ``[D]`` matching ``q.dtype``
       * ``inv_freq``: ``[rotary_dim // 2]`` ``float32``
-      * ``pos_start``: Python ``int`` or 1-element ``int32`` array (text / equal-axis mode)
-      * ``positions3`` + ``mrope_axes``: optional ``[3, M]`` ``int32`` and ``[rotary_dim // 2]``
-        ``int32`` for explicit 3-axis M-RoPE (vision / mixed positions)
-      * ``head_major``: if True (default), writes ``[1, Hq, M, D]`` and ``[1, Hkv, M, D]``
+      * ``pos_start``: Python ``int``, 1-element ``int32`` array, or per-slot ``[B]`` ``int32``
+      * ``positions3`` + ``mrope_axes``: optional ``[3, M]`` (or ``[3, B, M]``) ``int32``
+        and ``[rotary_dim // 2]`` ``int32`` for explicit 3-axis M-RoPE
+      * ``head_major``: if True (default), writes ``[B, Hq, M, D]`` and ``[B, Hkv, M, D]``
         directly for SDPA and KV-cache append with zero transpose copies; if False,
-        writes ``[1, M, Hq, D]`` and ``[1, M, Hkv, D]``.
-
-    Bit-identical (0 mismatches) to ``nn.RMSNorm`` + ``_rope_cos_sin`` /
-    ``_mrope_cos_sin`` + ``_apply_partial_rope`` (+ transpose when ``head_major=True``).
+        writes ``[B, M, Hq, D]`` and ``[B, M, Hkv, D]``.
     """
 
     _require_metal_gpu("fused_qk_norm_mrope")
-    if q.ndim != 4 or k.ndim != 4 or int(q.shape[0]) != 1 or int(k.shape[0]) != 1:
-        raise ValueError(f"q and k must be [1, M, H, D]; got q={tuple(q.shape)}, k={tuple(k.shape)}")
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError(f"q and k must be [B, M, H, D]; got q={tuple(q.shape)}, k={tuple(k.shape)}")
+    batch_size = int(q.shape[0])
+    if batch_size <= 0 or batch_size > MAX_METAL_GRID_TGS or int(k.shape[0]) != batch_size:
+        raise ValueError(f"q and k batch sizes must match and be in [1, {MAX_METAL_GRID_TGS}]; got q={tuple(q.shape)}, k={tuple(k.shape)}")
     dtype = q.dtype
     if dtype not in _SUPPORTED_ROPE_DTYPES:
         raise TypeError(f"fused_qk_norm_mrope supports bf16/fp16/fp32, got {dtype}")
@@ -527,6 +575,8 @@ def fused_qk_norm_mrope(
         raise ValueError(f"q and k must agree on M and D; got q={tuple(q.shape)}, k={tuple(k.shape)}")
     if rows <= 0 or heads_q <= 0 or heads_k <= 0 or head_dim <= 0:
         raise ValueError(f"dimensions must be positive; got q={tuple(q.shape)}, k={tuple(k.shape)}")
+    if (heads_q + heads_k) > MAX_METAL_GRID_TGS:
+        raise ValueError(f"heads_q + heads_k = {heads_q + heads_k} exceeds Metal grid limit {MAX_METAL_GRID_TGS}")
     if tuple(q_norm_weight.shape) != (head_dim,) or tuple(k_norm_weight.shape) != (head_dim,):
         raise ValueError(
             f"norm weights must have shape ({head_dim},); got "
@@ -542,11 +592,24 @@ def fused_qk_norm_mrope(
         raise ValueError(f"attention_scaling must be finite and positive, got {scale}")
 
     use_mrope = positions3 is not None
+    per_batch_pos = False
+    mrope_3d = False
     if use_mrope:
         if mrope_axes is None:
             raise ValueError("mrope_axes must be provided when positions3 is given")
-        if positions3.ndim != 2 or int(positions3.shape[0]) != 3 or int(positions3.shape[1]) != rows:
-            raise ValueError(f"positions3 must have shape (3, {rows}), got {tuple(positions3.shape)}")
+        if positions3.ndim == 2 and int(positions3.shape[0]) == 3 and int(positions3.shape[1]) == rows:
+            mrope_3d = False
+        elif (
+            positions3.ndim == 3
+            and int(positions3.shape[0]) == 3
+            and int(positions3.shape[1]) == batch_size
+            and int(positions3.shape[2]) == rows
+        ):
+            mrope_3d = True
+        else:
+            raise ValueError(
+                f"positions3 must have shape (3, {rows}) or (3, {batch_size}, {rows}), got {tuple(positions3.shape)}"
+            )
         if mrope_axes.ndim != 1 or int(mrope_axes.shape[0]) != rotary_dim // 2:
             raise ValueError(
                 f"mrope_axes must have shape ({rotary_dim // 2},), got {tuple(mrope_axes.shape)}"
@@ -555,7 +618,7 @@ def fused_qk_norm_mrope(
         axes_i32 = mrope_axes.astype(mx.int32) if mrope_axes.dtype != mx.int32 else mrope_axes
         inputs = [q, k, q_norm_weight, k_norm_weight, inv_freq, pos3_i32, axes_i32]
     else:
-        start = _as_i32_scalar(pos_start, "pos_start")
+        start, per_batch_pos = _as_i32_scalar_or_batch(pos_start, batch_size, "pos_start")
         inputs = [q, k, q_norm_weight, k_norm_weight, inv_freq, start]
 
     kernel = _qk_norm_mrope_kernel(
@@ -569,13 +632,16 @@ def fused_qk_norm_mrope(
         dtype,
         bool(head_major),
         use_mrope,
+        per_batch_pos,
+        mrope_3d,
     )
-    q_shape = (1, heads_q, rows, head_dim) if head_major else (1, rows, heads_q, head_dim)
-    k_shape = (1, heads_k, rows, head_dim) if head_major else (1, rows, heads_k, head_dim)
+    q_shape = (batch_size, heads_q, rows, head_dim) if head_major else (batch_size, rows, heads_q, head_dim)
+    k_shape = (batch_size, heads_k, rows, head_dim) if head_major else (batch_size, rows, heads_k, head_dim)
+    grid_rows = min(rows, MAX_METAL_GRID_TGS)
     q_out, k_out = kernel(
         inputs=inputs,
         template=[("T", dtype)],
-        grid=(rows * (heads_q + heads_k) * _SIMD, 1, 1),
+        grid=((heads_q + heads_k) * _SIMD, grid_rows, batch_size),
         threadgroup=(_SIMD, 1, 1),
         output_shapes=[q_shape, k_shape],
         output_dtypes=[dtype, dtype],
@@ -600,7 +666,8 @@ def qsa_dense_verify_supported(
         return False
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         return False
-    if int(q.shape[0]) != 1 or int(k.shape[0]) != 1 or int(v.shape[0]) != 1:
+    batch_size = int(q.shape[0])
+    if not (1 <= batch_size <= 64) or int(k.shape[0]) != batch_size or int(v.shape[0]) != batch_size:
         return False
     dtype = q.dtype
     if dtype not in _SUPPORTED_ATTN_DTYPES:
@@ -611,16 +678,18 @@ def qsa_dense_verify_supported(
     _, hkv, k_cap, kd = (int(x) for x in k.shape)
     if head_dim not in _SUPPORTED_HEAD_DIMS or kd != head_dim:
         return False
-    if tuple(v.shape) != (1, hkv, k_cap, head_dim):
+    if tuple(v.shape) != (batch_size, hkv, k_cap, head_dim):
         return False
     if hq <= 0 or hkv <= 0 or (hq % hkv) != 0:
         return False
     if not (1 <= rows <= 16) or k_cap <= 0:
         return False
+    if hq * rows > MAX_METAL_GRID_TGS:
+        return False
     if gate.ndim == 4:
-        return tuple(int(x) for x in gate.shape) == (1, rows, hq, head_dim)
+        return tuple(int(x) for x in gate.shape) == (batch_size, rows, hq, head_dim)
     if gate.ndim == 3:
-        return tuple(int(x) for x in gate.shape) == (1, rows, hq * head_dim)
+        return tuple(int(x) for x in gate.shape) == (batch_size, rows, hq * head_dim)
     return False
 
 
@@ -630,38 +699,106 @@ def choose_n_splits(
     heads_kv: int,
     rows: int,
     *,
+    batch_size: int = 1,
     short_kv_threshold: int = DEFAULT_SHORT_KV_THRESHOLD,
 ) -> int:
     """Choose static split-K factor (``1`` = single-launch, ``>= 2`` = 2-launch).
 
     Depends ONLY on static tensor geometry (never on dynamic runtime ``kv_len``
     values), keeping compiled traces and ``ReplaySite`` captures 100% static.
+    Always bounded strictly by ``MAX_METAL_GRID_TGS`` (65,535).
     """
 
     cap = int(kv_capacity)
     hq = int(heads_q)
     hkv = int(heads_kv)
     m = int(rows)
+    bsz = max(1, int(batch_size))
     gqa = max(1, hq // max(1, hkv))
 
     if cap <= int(short_kv_threshold):
         return 1
 
-    # Pass-1 launches hkv * gqa_groups * (m / m_tile) * n_splits threadgroups.
+    # Pass-1 launches hkv * gqa_groups * batch_size * (m / m_tile) * n_splits threadgroups.
     sg_per_tg = gqa if gqa <= 16 else 8
     gqa_groups = (gqa + sg_per_tg - 1) // sg_per_tg
     m_tile = 2 if (m >= 2 and (m % 2) == 0) else 1
-    base_tgs = hkv * gqa_groups * (m // m_tile)
+    base_tgs = hkv * gqa_groups * bsz * (m // m_tile)
 
-    max_useful_splits = max(2, cap // 32)
-    target_tgs = 128 if cap >= 1024 else 64
+    max_useful_splits = max(2, min(cap // 32, MAX_METAL_GRID_TGS))
+    if cap >= 32_768:
+        target_tgs = 256
+        max_splits = 128
+    else:
+        target_tgs = 128 if cap >= 1024 else 64
+        max_splits = 64
     needed = max(2, (target_tgs + base_tgs - 1) // base_tgs)
     splits = 2
-    while splits < needed and splits < 64:
+    while splits < needed and splits < max_splits:
         splits *= 2
     while splits > 2 and splits > max_useful_splits:
         splits //= 2
-    return int(splits)
+    return int(min(splits, MAX_METAL_GRID_TGS))
+
+
+def qsa_dense_verify_dispatch_geometry(
+    *,
+    kv_capacity: int,
+    heads_q: int,
+    heads_kv: int,
+    rows: int,
+    head_dim: int = 256,
+    batch_size: int = 1,
+    n_splits: Optional[int] = None,
+) -> dict[str, Any]:
+    """Pure-arithmetic Metal grid and 64-bit offset audit for 4K..1M & B=1..16 (zero GPU alloc)."""
+
+    cap = max(1, int(kv_capacity))
+    hq = max(1, int(heads_q))
+    hkv = max(1, int(heads_kv))
+    m = max(1, int(rows))
+    d = max(1, int(head_dim))
+    bsz = max(1, int(batch_size))
+    gqa = max(1, hq // hkv)
+    splits = (
+        int(n_splits)
+        if n_splits is not None
+        else choose_n_splits(cap, hq, hkv, m, batch_size=bsz)
+    )
+
+    rope_tgs = (hq + hkv, min(m, MAX_METAL_GRID_TGS), bsz)
+    if splits == 1:
+        p1_tgs = (hq * m, bsz, 1)
+        p2_tgs = None
+        all_tgs = [rope_tgs, p1_tgs]
+    else:
+        sg_per_tg = gqa if gqa <= 16 else 8
+        gqa_groups = (gqa + sg_per_tg - 1) // sg_per_tg
+        m_tile = 2 if (m >= 2 and (m % 2) == 0) else 1
+        p1_tgs = (hkv * gqa_groups, bsz * (m // m_tile), splits)
+        p2_tgs = (hq * m, bsz, 1)
+        all_tgs = [rope_tgs, p1_tgs, p2_tgs]
+
+    max_tg_dim = max(max(t) for t in all_tgs)
+    kv_total_elems = bsz * hkv * cap * d
+    kv_total_bytes_bf16 = kv_total_elems * 2
+    return {
+        "kv_capacity": cap,
+        "batch_size": bsz,
+        "heads_q": hq,
+        "heads_kv": hkv,
+        "rows": m,
+        "head_dim": d,
+        "n_splits": splits,
+        "rope_tgs": rope_tgs,
+        "p1_tgs": p1_tgs,
+        "p2_tgs": p2_tgs,
+        "max_tg_dim": max_tg_dim,
+        "fits_metal_grid_limits": max_tg_dim <= MAX_METAL_GRID_TGS,
+        "kv_total_elems": kv_total_elems,
+        "kv_total_bytes_bf16": kv_total_bytes_bf16,
+        "requires_64bit_offsets": kv_total_bytes_bf16 >= (1 << 31),
+    }
 
 
 @lru_cache(maxsize=64)
@@ -672,6 +809,7 @@ def _dense_sdpa_single_pass_kernel(
     head_dim: int,
     dtype: mx.Dtype,
     has_table: bool,
+    per_batch_kv: bool = False,
 ):
     gqa = heads_q // heads_kv
     elems = head_dim // _SIMD
@@ -685,6 +823,7 @@ def _dense_sdpa_single_pass_kernel(
         + f"constant constexpr uint HEAD_DIM = {head_dim}u;\n"
         + f"constant constexpr uint ELEMS = {elems}u;\n"
         + f"constant constexpr bool HAS_TABLE = {'true' if has_table else 'false'};\n"
+        + f"constant constexpr bool PER_BATCH_KV = {'true' if per_batch_kv else 'false'};\n"
     )
     input_names = ["q", "k", "v", "gate", "kv_len", "scale_arr"]
     if has_table:
@@ -698,20 +837,22 @@ def _dense_sdpa_single_pass_kernel(
 
     source = f"""
         const uint unit = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
         const uint m = unit / HQ;
         const uint q_head = unit - m * HQ;
         const uint kv_head = q_head / GQA;
         const uint d0 = lane * ELEMS;
 
-        const int N = kv_len[0];
+        const int N = kv_len[PER_BATCH_KV ? b : 0u];
         const int q_max_t = N - int(ROWS) + int(m);
         const int valid_end = (q_max_t < 0) ? 0 : ((q_max_t + 1 < N) ? (q_max_t + 1) : N);
         const float scale_log2 = scale_arr[0] * MTPLX_LOG2E;
 
         // Load log2(e)-prescaled query slice into registers.
         float q_reg[ELEMS];
-        const size_t q_base = (size_t)q_head * (size_t)q_strides[1]
+        const size_t q_base = (size_t)b * (size_t)q_strides[0]
+                            + (size_t)q_head * (size_t)q_strides[1]
                             + (size_t)m * (size_t)q_strides[2];
         if (q_strides[3] == 1) {{
             device const T* qp = q + q_base + d0;
@@ -735,10 +876,12 @@ def _dense_sdpa_single_pass_kernel(
         float m_run = -INFINITY;
         float l_run = 0.0f;
 
-        const size_t k_head_off = (size_t)kv_head * (size_t)k_strides[1];
+        const size_t k_head_off = (size_t)b * (size_t)k_strides[0]
+                                + (size_t)kv_head * (size_t)k_strides[1];
         const size_t k_seq_st = (size_t)k_strides[2];
         const size_t k_d_st = (size_t)k_strides[3];
-        const size_t v_head_off = (size_t)kv_head * (size_t)v_strides[1];
+        const size_t v_head_off = (size_t)b * (size_t)v_strides[0]
+                                + (size_t)kv_head * (size_t)v_strides[1];
         const size_t v_seq_st = (size_t)v_strides[2];
         const size_t v_d_st = (size_t)v_strides[3];
         const bool kv_unit = (k_d_st == 1u && v_d_st == 1u);
@@ -833,12 +976,13 @@ def _dense_sdpa_single_pass_kernel(
             }}
         }}
 
-        // Fused in-register normalize + sigmoid(gate) + [1, M, HQ * HEAD_DIM] store.
+        // Fused in-register normalize + sigmoid(gate) + [B, M, HQ * HEAD_DIM] store.
         const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-        const size_t g_base = (size_t)m * (size_t)gate_strides[1]
+        const size_t g_base = (size_t)b * (size_t)gate_strides[0]
+                            + (size_t)m * (size_t)gate_strides[1]
                             + (size_t)q_head * (size_t)gate_strides[2];
         const size_t g_d_st = (size_t)gate_strides[3];
-        const size_t out_base = ((size_t)m * HQ + q_head) * HEAD_DIM + d0;
+        const size_t out_base = (((size_t)b * ROWS + m) * HQ + q_head) * HEAD_DIM + d0;
         if (g_d_st == 1u) {{
             device const T* gp = gate + g_base + d0;
             #pragma unroll
@@ -859,10 +1003,11 @@ def _dense_sdpa_single_pass_kernel(
         }}
     """
     tbl_tag = "lut" if has_table else "reg"
+    kv_tag = "bk" if per_batch_kv else "sk"
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_qsa_dense_verify_1p_hq{heads_q}_hkv{heads_kv}_"
-            f"m{rows}_d{head_dim}_{tbl_tag}_{_dtype_tag(dtype)}"
+            f"m{rows}_d{head_dim}_{tbl_tag}_{kv_tag}_{_dtype_tag(dtype)}"
         ),
         input_names=input_names,
         output_names=["out"],
@@ -880,11 +1025,13 @@ def _dense_sdpa_splitk_p1_kernel(
     head_dim: int,
     n_splits: int,
     dtype: mx.Dtype,
+    per_batch_kv: bool = False,
 ):
     gqa = heads_q // heads_kv
     sg_per_tg = gqa if gqa <= 16 else 8
     gqa_groups = (gqa + sg_per_tg - 1) // sg_per_tg
     m_tile = 2 if (rows >= 2 and (rows % 2) == 0) else 1
+    m_groups = rows // m_tile
     tg_threads = sg_per_tg * _SIMD
     elems = head_dim // _SIMD
     bk = 4
@@ -899,14 +1046,18 @@ def _dense_sdpa_splitk_p1_kernel(
         + f"constant constexpr uint TG_THREADS = {tg_threads}u;\n"
         + f"constant constexpr uint ROWS = {rows}u;\n"
         + f"constant constexpr uint M_TILE = {m_tile}u;\n"
+        + f"constant constexpr uint M_GROUPS = {m_groups}u;\n"
         + f"constant constexpr uint HEAD_DIM = {head_dim}u;\n"
         + f"constant constexpr uint ELEMS = {elems}u;\n"
         + f"constant constexpr uint N_SPLITS = {n_splits}u;\n"
         + f"constant constexpr uint BK = {bk}u;\n"
+        + f"constant constexpr bool PER_BATCH_KV = {'true' if per_batch_kv else 'false'};\n"
     )
     source = """
         const uint tg_x = threadgroup_position_in_grid.x;
-        const uint m_grp = threadgroup_position_in_grid.y;
+        const uint by = threadgroup_position_in_grid.y;
+        const uint b = by / M_GROUPS;
+        const uint m_grp = by - b * M_GROUPS;
         const uint split_idx = threadgroup_position_in_grid.z;
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = simdgroup_index_in_threadgroup;
@@ -920,22 +1071,24 @@ def _dense_sdpa_splitk_p1_kernel(
         const uint m0 = m_grp * M_TILE;
         const uint d0 = lane * ELEMS;
 
-        const int N = kv_len[0];
+        const int N = kv_len[PER_BATCH_KV ? b : 0u];
         const int q_max_lo = N - int(ROWS) + int(m0);
         const int q_max_hi = N - int(ROWS) + int(m0 + M_TILE - 1u);
         const int valid_end_lo = (q_max_lo < 0) ? 0 : ((q_max_lo + 1 < N) ? (q_max_lo + 1) : N);
         const int valid_end_hi = (q_max_hi < 0) ? 0 : ((q_max_hi + 1 < N) ? (q_max_hi + 1) : N);
 
-        const int blocks_total = (valid_end_hi + int(BK) - 1) / int(BK);
-        const int blocks_per_split = (blocks_total + int(N_SPLITS) - 1) / int(N_SPLITS);
-        const int t_start = int(split_idx) * blocks_per_split * int(BK);
-        const int t_end = metal::min(valid_end_hi, t_start + blocks_per_split * int(BK));
+        const int64_t blocks_total = ((int64_t)valid_end_hi + (int64_t)BK - 1) / (int64_t)BK;
+        const int64_t blocks_per_split = (blocks_total + (int64_t)N_SPLITS - 1) / (int64_t)N_SPLITS;
+        const int64_t t_start_64 = (int64_t)split_idx * blocks_per_split * (int64_t)BK;
+        const int64_t t_end_64 = metal::min((int64_t)valid_end_hi, t_start_64 + blocks_per_split * (int64_t)BK);
+        const int t_start = (t_start_64 >= (int64_t)valid_end_hi) ? valid_end_hi : int(t_start_64);
+        const int t_end = int(t_end_64);
 
         if (t_start >= t_end) {
             if (valid_head) {
                 #pragma unroll
                 for (uint r = 0u; r < M_TILE; ++r) {
-                    const size_t stat_off = (((size_t)q_head * ROWS + (m0 + r)) * N_SPLITS + split_idx);
+                    const size_t stat_off = ((((size_t)b * HQ + q_head) * ROWS + (m0 + r)) * N_SPLITS + split_idx);
                     const size_t part_base = stat_off * HEAD_DIM + d0;
                     if (lane == 0u) {
                         sums[stat_off] = 0.0f;
@@ -955,7 +1108,8 @@ def _dense_sdpa_splitk_p1_kernel(
         if (valid_head) {
             #pragma unroll
             for (uint r = 0u; r < M_TILE; ++r) {
-                const size_t q_base = (size_t)q_head * (size_t)q_strides[1]
+                const size_t q_base = (size_t)b * (size_t)q_strides[0]
+                                    + (size_t)q_head * (size_t)q_strides[1]
                                     + (size_t)(m0 + r) * (size_t)q_strides[2];
                 if (q_strides[3] == 1) {
                     device const T* qp = q + q_base + d0;
@@ -996,10 +1150,12 @@ def _dense_sdpa_splitk_p1_kernel(
         threadgroup T tg_k[BK * HEAD_DIM];
         threadgroup T tg_v[BK * HEAD_DIM];
 
-        const size_t k_head_off = (size_t)kv_head * (size_t)k_strides[1];
+        const size_t k_head_off = (size_t)b * (size_t)k_strides[0]
+                                + (size_t)kv_head * (size_t)k_strides[1];
         const size_t k_seq_st = (size_t)k_strides[2];
         const size_t k_d_st = (size_t)k_strides[3];
-        const size_t v_head_off = (size_t)kv_head * (size_t)v_strides[1];
+        const size_t v_head_off = (size_t)b * (size_t)v_strides[0]
+                                + (size_t)kv_head * (size_t)v_strides[1];
         const size_t v_seq_st = (size_t)v_strides[2];
         const size_t v_d_st = (size_t)v_strides[3];
         const bool kv_unit = (k_d_st == 1u && v_d_st == 1u);
@@ -1132,7 +1288,7 @@ def _dense_sdpa_splitk_p1_kernel(
         if (valid_head) {
             #pragma unroll
             for (uint r = 0u; r < M_TILE; ++r) {
-                const size_t stat_off = (((size_t)q_head * ROWS + (m0 + r)) * N_SPLITS + split_idx);
+                const size_t stat_off = ((((size_t)b * HQ + q_head) * ROWS + (m0 + r)) * N_SPLITS + split_idx);
                 const size_t part_base = stat_off * HEAD_DIM + d0;
                 if (lane == 0u) {
                     sums[stat_off] = l_run[r];
@@ -1145,11 +1301,12 @@ def _dense_sdpa_splitk_p1_kernel(
             }
         }
     """
+    kv_tag = "bk" if per_batch_kv else "sk"
     return (
         mx.fast.metal_kernel(
             name=(
                 f"mtplx_qsa_dense_verify_p1_hq{heads_q}_hkv{heads_kv}_"
-                f"m{rows}_mt{m_tile}_d{head_dim}_sp{n_splits}_{_dtype_tag(dtype)}"
+                f"m{rows}_mt{m_tile}_d{head_dim}_sp{n_splits}_{kv_tag}_{_dtype_tag(dtype)}"
             ),
             input_names=["q", "k", "v", "kv_len", "scale_arr"],
             output_names=["partials", "sums", "maxs"],
@@ -1195,12 +1352,13 @@ def _dense_sdpa_splitk_p2_kernel(
 
     source = f"""
         const uint unit = threadgroup_position_in_grid.x;
+        const uint b = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
         const uint m = unit / HQ;
         const uint q_head = unit - m * HQ;
         const uint d0 = lane * ELEMS;
 
-        const size_t stat_base = ((size_t)q_head * ROWS + m) * N_SPLITS;
+        const size_t stat_base = (((size_t)b * HQ + q_head) * ROWS + m) * N_SPLITS;
 
         // Global max across all active splits (register-only simd_max, log2 domain).
         float m_local = -INFINITY;
@@ -1239,12 +1397,13 @@ def _dense_sdpa_splitk_p2_kernel(
             }}
         }}
 
-        // Fused in-register normalize + sigmoid(gate) + [1, M, HQ * HEAD_DIM] store.
+        // Fused in-register normalize + sigmoid(gate) + [B, M, HQ * HEAD_DIM] store.
         const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
-        const size_t g_base = (size_t)m * (size_t)gate_strides[1]
+        const size_t g_base = (size_t)b * (size_t)gate_strides[0]
+                            + (size_t)m * (size_t)gate_strides[1]
                             + (size_t)q_head * (size_t)gate_strides[2];
         const size_t g_d_st = (size_t)gate_strides[3];
-        const size_t out_base = ((size_t)m * HQ + q_head) * HEAD_DIM + d0;
+        const size_t out_base = (((size_t)b * ROWS + m) * HQ + q_head) * HEAD_DIM + d0;
         if (g_d_st == 1u) {{
             device const T* gp = gate + g_base + d0;
             #pragma unroll
@@ -1285,11 +1444,11 @@ def qsa_dense_verify_fused(
     gate: mx.array,
     *,
     scale: Optional[float] = None,
-    kv_len: Optional[int | mx.array] = None,
+    kv_len: Optional[int | Sequence[int] | mx.array] = None,
     n_splits: Optional[int] = None,
     gate_table: Optional[mx.array] = None,
 ) -> mx.array:
-    """Fused dense causal SDPA + ``sigmoid(gate)`` output multiply -> ``[1, M, Hq * D]``.
+    """Fused dense causal SDPA + ``sigmoid(gate)`` output multiply -> ``[B, M, Hq * D]``.
 
     * Short contexts (``kv_len <= 256`` or ``n_splits=1``): **1 Metal launch**
       for causal SDPA, head transpose, gate un-striding, exact ``sigmoid(gate)``,
@@ -1297,10 +1456,13 @@ def qsa_dense_verify_fused(
     * Medium/long contexts (``kv_len > 256``): **2 Metal launches** — Pass 1
       shares KV tiles across all GQA heads and ``M_TILE`` query rows per KV head
       with lock-free split-K partitioning, and Pass 2 reduces splits in registers
-      and applies ``sigmoid(gate)`` directly before storing ``[1, M, Hq * D]``.
+      and applies ``sigmoid(gate)`` directly before storing ``[B, M, Hq * D]``.
+    * Supports both ``B = 1`` and concurrent ``B = 2..64`` batches with optional
+      ragged per-slot ``kv_len`` (``int32[B]``) and 64-bit ``size_t`` indexing
+      across 1M+ contexts.
     * Zero head-chunk splitting for all ``M = 1..16`` and ``n_q_heads in (16, 24)``.
-    * Static shapes and dynamic ``kv_len`` ``int32[1]`` tensor input for full
-      ``mx.compile`` and native ``ReplaySite`` compatibility.
+    * Static shapes and dynamic ``kv_len`` tensor input for full ``mx.compile``
+      and native ``ReplaySite`` compatibility.
     """
 
     _require_metal_gpu("qsa_dense_verify_fused")
@@ -1311,11 +1473,11 @@ def qsa_dense_verify_fused(
             f"v={tuple(v.shape)}/{v.dtype}, gate={tuple(gate.shape)}/{gate.dtype}"
         )
 
-    _, hq, rows, head_dim = (int(x) for x in q.shape)
+    batch_size, hq, rows, head_dim = (int(x) for x in q.shape)
     _, hkv, k_cap, _ = (int(x) for x in k.shape)
     dtype = q.dtype
     scale_val = float(head_dim**-0.5) if scale is None else float(scale)
-    gate_4d = gate if gate.ndim == 4 else gate.reshape(1, rows, hq, head_dim)
+    gate_4d = gate if gate.ndim == 4 else gate.reshape(batch_size, rows, hq, head_dim)
 
     has_table = gate_table is not None
     if has_table:
@@ -1324,12 +1486,23 @@ def qsa_dense_verify_fused(
                 f"gate_table must be (65536,) {dtype}, got {tuple(gate_table.shape)} {gate_table.dtype}"
             )
 
+    per_batch_kv = False
     if kv_len is None:
         kv_len_arr = mx.array([k_cap], dtype=mx.int32)
         static_len_hint = k_cap
     elif isinstance(kv_len, mx.array):
-        kv_len_arr = _as_i32_scalar(kv_len, "kv_len")
+        kv_len_arr, per_batch_kv = _as_i32_scalar_or_batch(kv_len, batch_size, "kv_len")
         static_len_hint = k_cap
+    elif isinstance(kv_len, (list, tuple)):
+        if len(kv_len) not in (1, batch_size):
+            raise ValueError(f"kv_len sequence must have length 1 or {batch_size}, got {len(kv_len)}")
+        vals = [int(v_i) for v_i in kv_len]
+        for v_i in vals:
+            if v_i <= 0 or v_i > k_cap:
+                raise ValueError(f"kv_len entry {v_i} out of range [1, {k_cap}]")
+        kv_len_arr = mx.array(vals, dtype=mx.int32)
+        per_batch_kv = len(vals) == batch_size and batch_size > 1
+        static_len_hint = max(vals)
     else:
         kv_i = int(kv_len)
         if kv_i <= 0 or kv_i > k_cap:
@@ -1340,24 +1513,26 @@ def qsa_dense_verify_fused(
     splits = (
         int(n_splits)
         if n_splits is not None
-        else choose_n_splits(static_len_hint, hq, hkv, rows)
+        else choose_n_splits(static_len_hint, hq, hkv, rows, batch_size=batch_size)
     )
-    if splits <= 0:
-        raise ValueError(f"n_splits must be >= 1, got {splits}")
+    if splits <= 0 or splits > MAX_METAL_GRID_TGS:
+        raise ValueError(f"n_splits must be in [1, {MAX_METAL_GRID_TGS}], got {splits}")
 
     scale_arr = mx.array([scale_val], dtype=mx.float32)
 
     if splits == 1:
-        kernel = _dense_sdpa_single_pass_kernel(hq, hkv, rows, head_dim, dtype, has_table)
+        kernel = _dense_sdpa_single_pass_kernel(
+            hq, hkv, rows, head_dim, dtype, has_table, per_batch_kv
+        )
         inputs = [q, k, v, gate_4d, kv_len_arr, scale_arr]
         if has_table:
             inputs.append(gate_table)
         (out,) = kernel(
             inputs=inputs,
             template=[("T", dtype)],
-            grid=(hq * rows * _SIMD, 1, 1),
+            grid=(hq * rows * _SIMD, batch_size, 1),
             threadgroup=(_SIMD, 1, 1),
-            output_shapes=[(1, rows, hq * head_dim)],
+            output_shapes=[(batch_size, rows, hq * head_dim)],
             output_dtypes=[dtype],
         )
         return out
@@ -1366,18 +1541,18 @@ def qsa_dense_verify_fused(
     # and bfloat16 partials for bf16 (same exponent range as fp32, half bandwidth).
     part_dtype = mx.float32 if dtype == mx.float16 else mx.bfloat16
     p1_kernel, sg_per_tg, gqa_groups, m_tile = _dense_sdpa_splitk_p1_kernel(
-        hq, hkv, rows, head_dim, splits, dtype
+        hq, hkv, rows, head_dim, splits, dtype, per_batch_kv
     )
     tg_threads = sg_per_tg * _SIMD
     partials, sums, maxs = p1_kernel(
         inputs=[q, k, v, kv_len_arr, scale_arr],
         template=[("T", dtype), ("PartT", part_dtype)],
-        grid=(hkv * gqa_groups * tg_threads, rows // m_tile, splits),
+        grid=(hkv * gqa_groups * tg_threads, batch_size * (rows // m_tile), splits),
         threadgroup=(tg_threads, 1, 1),
         output_shapes=[
-            (hq, rows, splits, head_dim),
-            (hq, rows, splits),
-            (hq, rows, splits),
+            (batch_size, hq, rows, splits, head_dim),
+            (batch_size, hq, rows, splits),
+            (batch_size, hq, rows, splits),
         ],
         output_dtypes=[part_dtype, mx.float32, mx.float32],
     )
@@ -1389,9 +1564,9 @@ def qsa_dense_verify_fused(
     (out,) = p2_kernel(
         inputs=p2_inputs,
         template=[("T", dtype), ("PartT", part_dtype)],
-        grid=(hq * rows * _SIMD, 1, 1),
+        grid=(hq * rows * _SIMD, batch_size, 1),
         threadgroup=(_SIMD, 1, 1),
-        output_shapes=[(1, rows, hq * head_dim)],
+        output_shapes=[(batch_size, rows, hq * head_dim)],
         output_dtypes=[dtype],
     )
     return out

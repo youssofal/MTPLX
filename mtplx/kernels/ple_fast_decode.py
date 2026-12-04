@@ -45,9 +45,11 @@ What this module provides (Class-A bit-exact gather & dequantize)
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from functools import lru_cache
 import math
 import sys
+import threading
 from typing import Any, Optional, Sequence
 import weakref
 
@@ -55,9 +57,11 @@ import mlx.core as mx
 import numpy as np
 
 __all__ = [
+    "DEFAULT_MAX_BATCH_FAST_ROWS",
     "DEFAULT_MAX_FAST_ROWS",
     "DEFAULT_MAX_FAST_SEQ_LEN",
     "FlatPLEHotCache",
+    "MAX_METAL_GRID_TGS",
     "cpu_dequantize_ple_rows_np",
     "fast_decode_ple_gather",
     "fast_decode_ple_layer",
@@ -65,12 +69,18 @@ __all__ = [
     "fast_ngram_rows_np",
     "fast_sidecar_gather_rows",
     "fused_ple_post_gather",
+    "invalidate_segmented_view_cache",
     "metal_dequantize_ple_rows",
+    "ple_dispatch_geometry",
+    "ple_fast_decode_batched_eligible",
     "ple_fast_decode_eligible",
 ]
 
 DEFAULT_MAX_FAST_SEQ_LEN = 16
 DEFAULT_MAX_FAST_ROWS = 256
+DEFAULT_MAX_BATCH_FAST_ROWS = 4096
+MAX_METAL_GRID_TGS = 65535
+_CTX_RING_CAPACITY = 32
 
 _SUPPORTED_BITS = (0, 2, 4, 8)
 _SUPPORTED_OUT_DTYPES = (mx.bfloat16, mx.float16)
@@ -87,10 +97,15 @@ for _shift in range(4):
         (np.arange(256, dtype=np.uint32) >> np.uint32(2 * _shift)) & np.uint32(0x3)
     ).astype(np.float32)
 
-# Weak cache of flattened per-map segment descriptors for SegmentedPLETable.
+# Lock-protected weak cache of flattened per-map segment metadata (ends, starts,
+# PLESegment descriptors) for SegmentedPLETable.  Memmaps are resolved lazily via
+# ``seg.memmap()`` so unused shards are never mapped and table ``close()`` + reopen
+# never dereferences a stale closed memmap.
+_SEGMENTED_VIEW_LOCK = threading.RLock()
 _SEGMENTED_VIEW_CACHE: "weakref.WeakKeyDictionary[Any, dict[str, tuple[np.ndarray, np.ndarray, tuple[Any, ...]]]]" = (
     weakref.WeakKeyDictionary()
 )
+_CTX_RING_LOCK = threading.RLock()
 
 _U64_MASK = (1 << 64) - 1
 _I64_SIGN = 1 << 63
@@ -118,6 +133,25 @@ def ple_fast_decode_eligible(
     s = int(seq_len)
     h = int(ngram_heads)
     if b <= 0 or s <= 0 or h <= 0:
+        return False
+    return s <= int(max_seq_len) and (b * s * h) <= int(max_rows)
+
+
+def ple_fast_decode_batched_eligible(
+    batch_size: int,
+    seq_len: int,
+    ngram_heads: int,
+    *,
+    max_batch: int = 16,
+    max_seq_len: int = DEFAULT_MAX_FAST_SEQ_LEN,
+    max_rows: int = DEFAULT_MAX_BATCH_FAST_ROWS,
+) -> bool:
+    """Return True when a concurrent batched PLE decode/verify gather (B=1..16, M=1..16) is eligible."""
+
+    b = int(batch_size)
+    s = int(seq_len)
+    h = int(ngram_heads)
+    if b <= 0 or b > int(max_batch) or s <= 0 or h <= 0:
         return False
     return s <= int(max_seq_len) and (b * s * h) <= int(max_rows)
 
@@ -219,13 +253,14 @@ def fast_ngram_rows_np(
 
 
 class FlatPLEHotCache:
-    """Flat contiguous-array direct-mapped hot-row cache for PLE decode/verify.
+    """Thread-safe, fixed-memory direct-mapped hot-row cache for PLE decode/verify.
 
     Replaces per-row Python ``OrderedDict`` + tuple + ``np.stack`` bookkeeping
     with pure C-level NumPy indexing over contiguous 2-D row buffers.  Every
-    slot stores its exact row ID in ``keys[slot]``; on any miss the output is
-    populated directly from the backing memmap before updating the cache, so
-    slot collisions within the same batch never corrupt output values.
+    slot stores its exact row ID in ``keys[slot]``; misses fetch outside the
+    cache lock so concurrent SSD reads do not serialize cache hits, and every
+    returned array is an independent buffer (zero torn reads or shared-buffer
+    mutation races across concurrent ``B=2..16`` lanes).
     """
 
     def __init__(
@@ -239,6 +274,7 @@ class FlatPLEHotCache:
             cap = 1 << max(1, (max(1, cap) - 1).bit_length())
         self.capacity = cap
         self._mask = np.int64(cap - 1)
+        self._lock = threading.RLock()
         self._keys = np.full((cap,), -1, dtype=np.int64)
         self._buffers: dict[str, np.ndarray] = {
             name: np.empty((cap, int(cols)), dtype=np.dtype(dt))
@@ -275,10 +311,28 @@ class FlatPLEHotCache:
                 specs[name] = (int(mm.shape[1]), mm.dtype)
         return cls(capacity_rows, specs)
 
+    @property
+    def memory_bytes(self) -> int:
+        """Exact fixed resident byte footprint of the hot cache buffers."""
+
+        return int(self._keys.nbytes) + sum(int(buf.nbytes) for buf in self._buffers.values())
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total = self.hits + self.misses
+            return {
+                "capacity": self.capacity,
+                "hits": self.hits,
+                "misses": self.misses,
+                "hit_rate": round(self.hits / total, 6) if total > 0 else 0.0,
+                "memory_bytes": self.memory_bytes,
+            }
+
     def clear(self) -> None:
-        self._keys.fill(-1)
-        self.hits = 0
-        self.misses = 0
+        with self._lock:
+            self._keys.fill(-1)
+            self.hits = 0
+            self.misses = 0
 
     def gather(
         self,
@@ -289,61 +343,98 @@ class FlatPLEHotCache:
         """Gather ``flat`` row IDs via the flat cache, fetching misses via ``fetch_fn``."""
 
         slots = flat & self._mask
-        hits = self._keys[slots] == flat
         n_total = int(flat.size)
-        if bool(hits.all()):
-            self.hits += n_total
-            return {name: self._buffers[name][slots] for name in names}
+        if n_total == 0:
+            return {
+                name: np.empty((0, self._buffers[name].shape[1]), dtype=self._buffers[name].dtype)
+                for name in names
+            }
 
-        miss_pos = np.flatnonzero(~hits)
-        n_miss = int(miss_pos.size)
-        self.hits += n_total - n_miss
-        self.misses += n_miss
+        with self._lock:
+            hits = self._keys[slots] == flat
+            if bool(hits.all()):
+                self.hits += n_total
+                # Fancy indexing copies into fresh arrays while holding the lock.
+                return {name: self._buffers[name][slots] for name in names}
+            miss_pos = np.flatnonzero(~hits)
+            n_miss = int(miss_pos.size)
+            miss_rows = flat[miss_pos]
+            miss_slots = slots[miss_pos]
+            if n_miss < n_total:
+                hit_pos = np.flatnonzero(hits)
+                hit_slots = slots[hit_pos]
+                hit_vals = {name: self._buffers[name][hit_slots] for name in names}
+            else:
+                hit_pos = None
+                hit_vals = None
 
-        miss_rows = flat[miss_pos]
+        # Fetch missing rows outside the lock so SSD I/O never blocks concurrent cache hits.
         fetched = fetch_fn(miss_rows, names)
-        miss_slots = slots[miss_pos]
 
-        if n_miss == n_total:
+        with self._lock:
+            self.hits += n_total - n_miss
+            self.misses += n_miss
             for name in names:
                 self._buffers[name][miss_slots] = fetched[name]
             self._keys[miss_slots] = miss_rows
+
+        if hit_pos is None or hit_vals is None:
             return fetched
 
-        hit_pos = np.flatnonzero(hits)
-        hit_slots = slots[hit_pos]
         out: dict[str, np.ndarray] = {}
         for name in names:
             buf = self._buffers[name]
             arr = np.empty((n_total, buf.shape[1]), dtype=buf.dtype)
-            arr[hit_pos] = buf[hit_slots]
+            arr[hit_pos] = hit_vals[name]
             arr[miss_pos] = fetched[name]
-            buf[miss_slots] = fetched[name]
             out[name] = arr
-        self._keys[miss_slots] = miss_rows
         return out
+
+
+def invalidate_segmented_view_cache(seg_table: Optional[Any] = None) -> None:
+    """Clear cached segment metadata for one ``SegmentedPLETable`` or all tables."""
+
+    with _SEGMENTED_VIEW_LOCK:
+        if seg_table is None:
+            _SEGMENTED_VIEW_CACHE.clear()
+        else:
+            _SEGMENTED_VIEW_CACHE.pop(seg_table, None)
 
 
 def _segmented_fast_views(
     seg_table: Any,
     names: Sequence[str],
 ) -> dict[str, tuple[np.ndarray, np.ndarray, tuple[Any, ...]]]:
-    """Return cached ``(ends, starts, memmaps)`` per map for a ``SegmentedPLETable``."""
+    """Return thread-safe cached ``(ends, starts, segments)`` per map for ``SegmentedPLETable``.
 
-    cached = _SEGMENTED_VIEW_CACHE.get(seg_table)
-    if cached is not None and all(name in cached for name in names):
-        return cached
-    views: dict[str, tuple[np.ndarray, np.ndarray, tuple[Any, ...]]] = {}
-    for name, segs in seg_table.segments_by_map.items():
-        ends = seg_table._row_ends[name]
-        starts = np.asarray([int(s.row_start) for s in segs], dtype=np.int64)
-        mms = tuple(s.memmap() for s in segs)
-        views[name] = (ends, starts, mms)
-    try:
-        _SEGMENTED_VIEW_CACHE[seg_table] = views
-    except TypeError:
-        pass
-    return views
+    Stores segment descriptors (NOT eagerly opened ``np.memmap`` handles) so
+    only touched shards are mapped and ``SegmentedPLETable.close()`` + reopen
+    never dereferences a stale closed memmap.
+    """
+
+    with _SEGMENTED_VIEW_LOCK:
+        cached = _SEGMENTED_VIEW_CACHE.get(seg_table)
+        if cached is not None and all(name in cached for name in names):
+            return cached
+        views: dict[str, tuple[np.ndarray, np.ndarray, tuple[Any, ...]]] = {}
+        for name, segs in seg_table.segments_by_map.items():
+            ends = seg_table._row_ends[name]
+            starts = np.asarray([int(s.row_start) for s in segs], dtype=np.int64)
+            views[name] = (ends, starts, tuple(segs))
+        try:
+            _SEGMENTED_VIEW_CACHE[seg_table] = views
+        except TypeError:
+            pass
+        return views
+
+
+def _memmap_is_open(mm: Any) -> bool:
+    if mm is None:
+        return False
+    raw = getattr(mm, "_mmap", None)
+    if raw is not None and getattr(raw, "closed", False):
+        return False
+    return True
 
 
 def _direct_memmap_fetch(
@@ -357,7 +448,8 @@ def _direct_memmap_fetch(
 
     seg_table = getattr(sidecar, "_segmented_table", None)
     use_seg = bool(getattr(sidecar, "_use_segmented_gather", False) and seg_table is not None)
-    if use_seg and verify_revision:
+    do_verify = bool(verify_revision or getattr(sidecar, "_verify_revision_on_gather", False))
+    if use_seg and do_verify:
         seg_table.verify_revisions()
 
     # Single-file planar/interleaved/segmented sidecars already hold a contiguous
@@ -366,7 +458,7 @@ def _direct_memmap_fetch(
     # ``SegmentedPLETable.gather_rows`` (which maps slices of the exact same file).
     sidecar_maps = getattr(sidecar, "_maps", None)
     if sidecar_maps is not None and all(
-        name in sidecar_maps and sidecar_maps[name][0] is not None for name in names
+        name in sidecar_maps and _memmap_is_open(sidecar_maps[name][0]) for name in names
     ):
         out: dict[str, np.ndarray] = {}
         for name in names:
@@ -394,9 +486,9 @@ def _direct_memmap_fetch(
         views = _segmented_fast_views(seg_table, names)
         out = {}
         for name in names:
-            ends, starts, mms = views[name]
-            if len(mms) == 1:
-                arr = mms[0][flat]
+            ends, starts, segs = views[name]
+            if len(segs) == 1:
+                arr = segs[0].memmap()[flat]
                 out[name] = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
                 continue
             # Fast single-segment check (very common when rows cluster or small table).
@@ -404,18 +496,18 @@ def _direct_memmap_fetch(
             s_max = int(np.searchsorted(ends, max_r, side="right"))
             if s_min == s_max:
                 local = flat if starts[s_min] == 0 else (flat - starts[s_min])
-                arr = mms[s_min][local]
+                arr = segs[s_min].memmap()[local]
                 out[name] = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
                 continue
             seg_ids = np.searchsorted(ends, flat, side="right")
-            mm0 = mms[0]
-            res = np.empty((flat.size, mm0.shape[1]), dtype=mm0.dtype)
-            # Small decode batches touch only a handful of segments.
+            seg0 = segs[0]
+            res = np.empty((flat.size, int(seg0.cols)), dtype=seg0.np_dtype)
+            # Lazily resolve memmaps ONLY for the segments touched by this batch.
             for seg_idx in np.unique(seg_ids).tolist():
                 mask = seg_ids == seg_idx
                 st = int(starts[seg_idx])
                 local = flat[mask] if st == 0 else (flat[mask] - st)
-                res[mask] = mms[seg_idx][local]
+                res[mask] = segs[seg_idx].memmap()[local]
             out[name] = res
         return out
 
@@ -611,27 +703,29 @@ def _dequantize_ple_kernel(
         + f"constant constexpr uint Q_MASK = {q_mask}u;\n"
     )
     source = """
-        const uint idx = thread_position_in_grid.x;
-        const uint total = total_elems[0];
-        if (idx >= total) return;
-        const uint row = idx / HEAD_DIM;
-        const uint col = idx - row * HEAD_DIM;
-        const uint word_idx = col / VALS_PER_WORD;
-        const uint shift = (col - word_idx * VALS_PER_WORD) * BITS;
-        const uint word = w[(size_t)row * W_COLS + word_idx];
-        const uint q = (word >> shift) & Q_MASK;
-        const uint g = col / GROUP_SIZE;
-        const SrcT sc = as_type<SrcT>(s[(size_t)row * G_COLS + g]);
-        const SrcT bi = as_type<SrcT>(b[(size_t)row * G_COLS + g]);
-        const SrcT deq = static_cast<SrcT>(float(q) * float(sc) + float(bi));
-        out[idx] = static_cast<OutT>(deq);
+        const size_t n_rows = (size_t)meta[0];
+        const size_t total = n_rows * (size_t)HEAD_DIM;
+        const size_t stride = (size_t)threads_per_grid.x;
+        for (size_t idx = (size_t)thread_position_in_grid.x; idx < total; idx += stride) {
+            const size_t row = idx / (size_t)HEAD_DIM;
+            const uint col = uint(idx - row * (size_t)HEAD_DIM);
+            const uint word_idx = col / VALS_PER_WORD;
+            const uint shift = (col - word_idx * VALS_PER_WORD) * BITS;
+            const uint word = w[row * (size_t)W_COLS + word_idx];
+            const uint q = (word >> shift) & Q_MASK;
+            const uint g = col / GROUP_SIZE;
+            const SrcT sc = as_type<SrcT>(s[row * (size_t)G_COLS + g]);
+            const SrcT bi = as_type<SrcT>(b[row * (size_t)G_COLS + g]);
+            const SrcT deq = static_cast<SrcT>(float(q) * float(sc) + float(bi));
+            out[idx] = static_cast<OutT>(deq);
+        }
     """
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_ple_deq_d{head_dim}_b{bits}_g{group_size}_"
             f"{_dtype_tag(src_dtype)}_{_dtype_tag(out_dtype)}"
         ),
-        input_names=["w", "s", "b", "total_elems"],
+        input_names=["w", "s", "b", "meta"],
         output_names=["out"],
         header=header,
         source=source,
@@ -654,7 +748,9 @@ def metal_dequantize_ple_rows(
     Accepts raw ``uint32`` ``w`` and raw ``uint16`` (or ``bfloat16``/``float16``)
     ``s`` and ``b`` directly without intermediate ``.view()`` dispatches, and
     writes directly into ``out_shape`` (typically ``(B, S, ple_embed_dim)``).
-    Bit-identical to ``mx.dequantize(...).astype(out_dtype).reshape(out_shape)``.
+    Clamps grid threadgroups strictly ``<= 65,535`` with 64-bit ``size_t``
+    indexing, matching ``mx.dequantize(...).astype(out_dtype).reshape(out_shape)``
+    bit-for-bit.
     """
 
     bits_i = int(bits)
@@ -679,13 +775,14 @@ def metal_dequantize_ple_rows(
     b_u16 = b if b.dtype == mx.uint16 else b.view(mx.uint16)
     kernel = _dequantize_ple_kernel(head_dim, bits_i, gs, src_dtype, tgt_dt)
     tg = min(256, max(32, ((total + 31) // 32) * 32))
-    grid_x = ((total + tg - 1) // tg) * tg
+    tgs_x = min((total + tg - 1) // tg, MAX_METAL_GRID_TGS)
+    grid_x = tgs_x * tg
     (out,) = kernel(
         inputs=[
             mx.contiguous(w),
             mx.contiguous(s_u16),
             mx.contiguous(b_u16),
-            mx.array([total], dtype=mx.uint32),
+            mx.array([n_rows], dtype=mx.uint32),
         ],
         template=[("SrcT", src_dtype), ("OutT", tgt_dt)],
         grid=(grid_x, 1, 1),
@@ -694,6 +791,18 @@ def metal_dequantize_ple_rows(
         output_dtypes=[tgt_dt],
     )
     return out
+
+
+def _sidecar_src_tag(sidecar: Any, bits: int) -> str:
+    key = "weight" if int(bits) == 0 else "scales"
+    sidecar_maps = getattr(sidecar, "_maps", None)
+    if sidecar_maps is not None and key in sidecar_maps and len(sidecar_maps[key]) >= 2:
+        return str(sidecar_maps[key][1])
+    seg_table = getattr(sidecar, "_segmented_table", None)
+    if seg_table is not None and key in getattr(seg_table, "segments_by_map", {}):
+        seg0 = seg_table.segments_by_map[key][0]
+        return str(getattr(seg0, "dtype_tag", "BF16"))
+    return str(getattr(sidecar, "dtype_tag", "BF16"))
 
 
 def fast_sidecar_gather_rows(
@@ -728,7 +837,7 @@ def fast_sidecar_gather_rows(
         verify_revision=verify_revision,
     )
 
-    src_tag = sidecar._maps["weight"][1] if bits == 0 else sidecar._maps["scales"][1]
+    src_tag = _sidecar_src_tag(sidecar, bits)
     src_dt = mx.bfloat16 if src_tag == "BF16" else mx.float16
     tgt_dt = src_dt if out_dtype is None else out_dtype
 
@@ -809,6 +918,36 @@ def _embedding_host_consts(
     return entry
 
 
+def _lookup_ctx_ring(ple_embedding: Any, cached_slot: Any) -> Optional[np.ndarray]:
+    with _CTX_RING_LOCK:
+        ring = getattr(ple_embedding, "_fast_ple_ctx_ring", None)
+        if ring is None:
+            return None
+        entry = ring.get(id(cached_slot))
+        if entry is not None and entry[0] is cached_slot:
+            ring.move_to_end(id(cached_slot))
+            return entry[1]
+        return None
+
+
+def _store_ctx_ring(ple_embedding: Any, slot_mx: Any, hist_np: np.ndarray) -> None:
+    ro = hist_np.copy()
+    ro.flags.writeable = False
+    with _CTX_RING_LOCK:
+        ring = getattr(ple_embedding, "_fast_ple_ctx_ring", None)
+        if ring is None:
+            ring = OrderedDict()
+            try:
+                object.__setattr__(ple_embedding, "_fast_ple_ctx_ring", ring)
+            except (AttributeError, TypeError):
+                return
+        key = id(slot_mx)
+        ring[key] = (slot_mx, ro)
+        ring.move_to_end(key)
+        while len(ring) > _CTX_RING_CAPACITY:
+            ring.popitem(last=False)
+
+
 def fast_decode_ple_gather(
     ple_embedding: Any,
     input_ids: mx.array | np.ndarray,
@@ -819,7 +958,8 @@ def fast_decode_ple_gather(
     dequant_backend: str = "auto",
     hot_cache: Optional[FlatPLEHotCache] = None,
     max_seq_len: int = DEFAULT_MAX_FAST_SEQ_LEN,
-    max_rows: int = DEFAULT_MAX_FAST_ROWS,
+    max_rows: Optional[int] = None,
+    allow_batched: bool = False,
     verify_revision: bool = False,
 ) -> Optional[mx.array]:
     """Fast Class-A bit-exact decode/verify gather for ``NGramEmbedding``.
@@ -838,20 +978,35 @@ def fast_decode_ple_gather(
     if ids_np.ndim != 2:
         return None
     B, S = int(ids_np.shape[0]), int(ids_np.shape[1])
-    if not ple_fast_decode_eligible(
-        B,
-        S,
-        int(ple_embedding.ngram_heads),
-        max_seq_len=max_seq_len,
-        max_rows=max_rows,
-    ):
+    eff_max_rows = (
+        int(max_rows)
+        if max_rows is not None
+        else (DEFAULT_MAX_BATCH_FAST_ROWS if allow_batched else DEFAULT_MAX_FAST_ROWS)
+    )
+    if allow_batched:
+        eligible = ple_fast_decode_batched_eligible(
+            B,
+            S,
+            int(ple_embedding.ngram_heads),
+            max_seq_len=max_seq_len,
+            max_rows=eff_max_rows,
+        )
+    else:
+        eligible = ple_fast_decode_eligible(
+            B,
+            S,
+            int(ple_embedding.ngram_heads),
+            max_seq_len=max_seq_len,
+            max_rows=eff_max_rows,
+        )
+    if not eligible:
         return None
 
     if cache is not None and cache[state_idx] is not None:
         cached_slot = cache[state_idx]
-        last_ctx = getattr(ple_embedding, "_fast_ple_last_ctx", None)
-        if last_ctx is not None and last_ctx[0] is cached_slot:
-            prev_np = last_ctx[1]
+        ring_hit = _lookup_ctx_ring(ple_embedding, cached_slot)
+        if ring_hit is not None:
+            prev_np = ring_hit
         else:
             prev_np = np.asarray(cached_slot, dtype=np.int64)
     else:
@@ -876,10 +1031,7 @@ def fast_decode_ple_gather(
     if cache is not None:
         new_hist_mx = mx.array(new_hist)
         cache[state_idx] = new_hist_mx
-        try:
-            object.__setattr__(ple_embedding, "_fast_ple_last_ctx", (new_hist_mx, new_hist))
-        except (AttributeError, TypeError):
-            pass
+        _store_ctx_ring(ple_embedding, new_hist_mx, new_hist)
 
     flat = rows.reshape(-1)
     head_dim = int(ple_embedding.ngram_embedding.dim)
@@ -896,7 +1048,7 @@ def fast_decode_ple_gather(
 
 
 # ---------------------------------------------------------------------------
-# Fused decode/verify PLELayer post-gather Metal kernels
+# Fused decode/verify PLELayer post-gather Metal kernels (B = 1..16, M = 1..16)
 # ---------------------------------------------------------------------------
 #
 # After key_proj(emb) and value_proj(emb), PLELayer.__call__ executes:
@@ -911,7 +1063,7 @@ def fast_decode_ple_gather(
 #
 # The two Metal kernels below fuse steps 1-6 into Launch 1 and steps 7-8
 # (including conv-state update) into Launch 2 — collapsing ~17 dispatches into
-# 2 launches for small decode/verify windows (S=1..16).
+# 2 launches for single-user or batched decode/verify windows (B=1..16, S=1..16).
 
 
 _EXACT_SIGMOID_HELPER = """
@@ -949,14 +1101,17 @@ def _ple_norm_gate_norm_kernel(
     )
     source = """
         const uint unit = threadgroup_position_in_grid.x;
+        const uint batch = threadgroup_position_in_grid.y;
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
 
+        const uint S_ROWS = hidden_in_shape[1];
         const uint s = unit / HC;
         const uint g = unit - s * HC;
-        const size_t group_off = ((size_t)s * HC + g) * H;
-        const size_t val_off = (size_t)s * H;
+        const size_t seq_idx = (size_t)batch * S_ROWS + s;
+        const size_t group_off = (seq_idx * HC + g) * H;
+        const size_t val_off = seq_idx * H;
         const size_t w_off = (size_t)g * H;
 
         threadgroup float tg_k[32];
@@ -1135,7 +1290,11 @@ def _ple_conv_silu_add_kernel(
     )
     source = """
         const uint c = thread_position_in_grid.x;
+        const uint batch = thread_position_in_grid.y;
         if (c >= C) return;
+
+        const size_t state_base = (size_t)batch * STATE_LEN * C;
+        const size_t seq_base = (size_t)batch * S * C;
 
         float w[K];
         for (uint k = 0u; k < K; ++k) {
@@ -1149,21 +1308,21 @@ def _ple_conv_silu_add_kernel(
             for (uint k = 0u; k < K; ++k) {
                 const uint tap = win_pos - (K - 1u - k) * DILATION;
                 const T xval = (tap < STATE_LEN)
-                    ? conv_state[(size_t)tap * C + c]
-                    : normed_in[(size_t)(tap - STATE_LEN) * C + c];
+                    ? conv_state[state_base + (size_t)tap * C + c]
+                    : normed_in[seq_base + (size_t)(tap - STATE_LEN) * C + c];
                 acc += float(xval) * w[k];
             }
             const T conv_t = static_cast<T>(acc);
             const T silu_t = conv_t * mtplx_exact_sigmoid(conv_t);
-            out[(size_t)s * C + c] = gated_in[(size_t)s * C + c] + silu_t;
+            out[seq_base + (size_t)s * C + c] = gated_in[seq_base + (size_t)s * C + c] + silu_t;
         }
 
-        // Write updated trailing conv state [STATE_LEN, C].
+        // Write updated trailing conv state [B, STATE_LEN, C].
         for (uint j = 0u; j < STATE_LEN; ++j) {
             const uint src = S + j;
-            new_state[(size_t)j * C + c] = (src < STATE_LEN)
-                ? conv_state[(size_t)src * C + c]
-                : normed_in[(size_t)(src - STATE_LEN) * C + c];
+            new_state[state_base + (size_t)j * C + c] = (src < STATE_LEN)
+                ? conv_state[state_base + (size_t)src * C + c]
+                : normed_in[seq_base + (size_t)(src - STATE_LEN) * C + c];
         }
     """
     return mx.fast.metal_kernel(
@@ -1196,11 +1355,12 @@ def fused_ple_post_gather(
 ) -> tuple[mx.array, mx.array]:
     """2-launch Metal fusion of ``PLELayer``'s post-projection norm/gate/conv chain.
 
-    Inputs:
-      * ``key``: ``[1, S, hc_count * hidden_size]`` (output of ``key_proj(emb)``)
-      * ``value``: ``[1, S, hidden_size]`` (output of ``value_proj(emb)``)
-      * ``hidden``: ``[1, S, hc_count * hidden_size]``
-      * ``conv_state``: ``[1, (K-1)*dilation, hc_count * hidden_size]`` or ``None``
+    Supports both single-sequence (``B=1``) and concurrent batched (``B=1..64``)
+    decode/verify steps:
+      * ``key``: ``[B, S, hc_count * hidden_size]`` (output of ``key_proj(emb)``)
+      * ``value``: ``[B, S, hidden_size]`` (output of ``value_proj(emb)``)
+      * ``hidden``: ``[B, S, hc_count * hidden_size]``
+      * ``conv_state``: ``[B, (K-1)*dilation, hc_count * hidden_size]`` or ``None``
 
     Returns ``(ple_out, new_conv_state)`` with identical shapes and dtypes to
     ``PLELayer.__call__`` + ``cache[CONV_IDX]``.  Fully static-shape and
@@ -1212,9 +1372,10 @@ def fused_ple_post_gather(
     dtype = hidden.dtype
     if dtype not in _SUPPORTED_OUT_DTYPES:
         raise TypeError(f"fused_ple_post_gather supports bf16/fp16, got {dtype}")
-    if hidden.ndim != 3 or int(hidden.shape[0]) != 1:
-        raise ValueError(f"hidden must have shape [1, S, C], got {tuple(hidden.shape)}")
+    if hidden.ndim != 3 or int(hidden.shape[0]) < 1:
+        raise ValueError(f"hidden must have shape [B, S, C] with B >= 1, got {tuple(hidden.shape)}")
 
+    B = int(hidden.shape[0])
     S = int(hidden.shape[1])
     C = int(hidden.shape[2])
     hc = int(hc_count)
@@ -1223,11 +1384,19 @@ def fused_ple_post_gather(
     dil = int(conv_dilation)
     if C != hc * H:
         raise ValueError(f"hidden last dim {C} != hc_count({hc}) * hidden_size({H})")
+    if tuple(int(x) for x in key.shape) != (B, S, C):
+        raise ValueError(f"key must have shape {(B, S, C)}, got {tuple(key.shape)}")
+    if tuple(int(x) for x in value.shape) != (B, S, H):
+        raise ValueError(f"value must have shape {(B, S, H)}, got {tuple(value.shape)}")
 
     state_len = (K - 1) * dil
     if conv_state is None:
-        state_in = mx.zeros((1, state_len, C), dtype=dtype)
+        state_in = mx.zeros((B, state_len, C), dtype=dtype)
     else:
+        if tuple(int(x) for x in conv_state.shape) != (B, state_len, C):
+            raise ValueError(
+                f"conv_state must have shape {(B, state_len, C)}, got {tuple(conv_state.shape)}"
+            )
         state_in = conv_state.astype(dtype) if conv_state.dtype != dtype else conv_state
 
     k_in = key.astype(dtype) if key.dtype != dtype else key
@@ -1238,6 +1407,10 @@ def fused_ple_post_gather(
     cw = conv_weight.astype(dtype) if conv_weight.dtype != dtype else conv_weight
 
     k1, k1_tg = _ple_norm_gate_norm_kernel(hc, H, float(eps), dtype)
+    if S * hc > MAX_METAL_GRID_TGS or B > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"fused_ple_post_gather grid {(S * hc, B, 1)} exceeds Metal 65,535 threadgroup limit"
+        )
     gated, normed_gated = k1(
         inputs=[
             mx.contiguous(k_in),
@@ -1248,14 +1421,18 @@ def fused_ple_post_gather(
             mx.contiguous(ncw),
         ],
         template=[("T", dtype)],
-        grid=(S * hc * k1_tg, 1, 1),
+        grid=(S * hc * k1_tg, B, 1),
         threadgroup=(k1_tg, 1, 1),
-        output_shapes=[(1, S, C), (1, S, C)],
+        output_shapes=[(B, S, C), (B, S, C)],
         output_dtypes=[dtype, dtype],
     )
 
     k2 = _ple_conv_silu_add_kernel(C, S, K, dil, dtype)
-    grid_c = ((C + 255) // 256) * 256
+    tgs_c = (C + 255) // 256
+    if tgs_c > MAX_METAL_GRID_TGS or B > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"fused_ple_post_gather conv grid {(tgs_c, B, 1)} exceeds Metal 65,535 limit"
+        )
     out, new_state = k2(
         inputs=[
             mx.contiguous(state_in),
@@ -1264,9 +1441,9 @@ def fused_ple_post_gather(
             mx.contiguous(cw.reshape(C, K)),
         ],
         template=[("T", dtype)],
-        grid=(grid_c, 1, 1),
+        grid=(tgs_c * 256, B, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(1, S, C), (1, state_len, C)],
+        output_shapes=[(B, S, C), (B, state_len, C)],
         output_dtypes=[dtype, dtype],
     )
     return out, new_state
@@ -1282,16 +1459,16 @@ def fast_decode_ple_layer(
     hot_cache: Optional[FlatPLEHotCache] = None,
     verify_revision: bool = False,
 ) -> mx.array:
-    """Fast end-to-end decode/verify execution of ``PLELayer``.
+    """Fast end-to-end decode/verify execution of ``PLELayer`` (``B = 1..16, M = 1..16``).
 
     Combines :func:`fast_decode_ple_gather` with :func:`fused_ple_post_gather`.
     Falls back cleanly to ``ple_layer(hidden, input_ids, cache)`` if outside
-    the small decode/verify envelope or unsupported dtype/layout.
+    the decode/verify envelope or unsupported dtype/layout.
     """
 
     if (
         hidden.ndim != 3
-        or int(hidden.shape[0]) != 1
+        or not (1 <= int(hidden.shape[0]) <= 16)
         or hidden.dtype not in _SUPPORTED_OUT_DTYPES
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
@@ -1306,6 +1483,7 @@ def fast_decode_ple_layer(
         out_dtype=hidden.dtype,
         dequant_backend=dequant_backend,
         hot_cache=hot_cache,
+        allow_batched=True,
         verify_revision=verify_revision,
     )
     if emb is None:
@@ -1332,3 +1510,59 @@ def fast_decode_ple_layer(
     if cache is not None:
         cache[ple_layer.CONV_IDX] = new_state
     return out
+
+
+def ple_dispatch_geometry(
+    *,
+    batch_size: int,
+    seq_len: int,
+    ngram_heads: int = 16,
+    head_dim: int = 128,
+    hc_count: int = 4,
+    hidden_size: int = 2048,
+    bits: int = 4,
+    group_size: int = 32,
+    hot_cache_rows: int = 16384,
+) -> dict[str, Any]:
+    """Pure-arithmetic Metal dispatch & memory-footprint audit for PLE decode/verify."""
+
+    b = int(batch_size)
+    s = int(seq_len)
+    h = int(ngram_heads)
+    d = int(head_dim)
+    hc = int(hc_count)
+    hs = int(hidden_size)
+    c = hc * hs
+    n_rows = b * s * h
+    total_elems = n_rows * d
+
+    deq_tg = min(256, max(32, ((max(1, total_elems) + 31) // 32) * 32))
+    deq_tgs_x = min((total_elems + deq_tg - 1) // deq_tg, MAX_METAL_GRID_TGS) if total_elems > 0 else 0
+    k1_tgs = (s * hc, b, 1)
+    k2_tgs = ((c + 255) // 256, b, 1)
+    max_tg = max(deq_tgs_x, *k1_tgs, *k2_tgs)
+
+    cap = 1 << max(1, (max(1, int(hot_cache_rows)) - 1).bit_length())
+    if int(bits) == 0:
+        row_bytes = d * 2
+    else:
+        w_cols = (d * int(bits)) // 32
+        g_cols = d // int(group_size)
+        row_bytes = w_cols * 4 + g_cols * 2 * 2
+    hot_cache_bytes = cap * (8 + row_bytes)
+
+    return {
+        "batch_size": b,
+        "seq_len": s,
+        "n_rows": n_rows,
+        "total_dequant_elems": total_elems,
+        "dequant_tgs": (deq_tgs_x, 1, 1),
+        "norm_gate_norm_tgs": k1_tgs,
+        "conv_silu_add_tgs": k2_tgs,
+        "max_grid_dim_tgs": max_tg,
+        "within_metal_grid_limit": max_tg <= MAX_METAL_GRID_TGS,
+        "uses_size_t_offsets": True,
+        "batched_eligible": ple_fast_decode_batched_eligible(b, s, h),
+        "hot_cache_capacity_rows": cap,
+        "hot_cache_fixed_bytes": hot_cache_bytes,
+    }

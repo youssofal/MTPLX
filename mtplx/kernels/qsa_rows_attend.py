@@ -62,14 +62,30 @@ CUT = "qsa_rows_attend"
 RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
 MIN_ROWS = 2
 MAX_ROWS = 32  # the widest rows-gather window the server stamps (copy windows)
+MAX_BATCH = 16
+MAX_METAL_GRID_TGS = 65535
 _SUPPORTED = (mx.bfloat16, mx.float16)
 
-#: Heads of one K/V group a scores thread serves from the rows it has loaded.
+#: Preferred heads of one K/V group a scores thread serves from the rows it has loaded.
 SCORE_HEADS_PER_THREAD = 4
 #: Columns per thread and simdgroups per threadgroup of the values kernel
 #: (the library dispatches 4 and 2; timed here, 16 and 1 is the shortest).
 VALUE_COLUMNS_PER_THREAD = 16
 VALUE_SIMDGROUPS = 1
+
+
+def _score_heads_for_gqa(gqa: int) -> int:
+    """Pick the largest divisor of ``gqa`` in ``(4, 3, 2, 1)``.
+
+    Keeps 4 for Flash-Next (gqa=12), Qwen4-35B-A3B (gqa=8), and Qwen4-4B (gqa=4),
+    and unlocks Qwen4-27B (gqa=6 -> 3) without wasting K/V gather copies.
+    """
+
+    g = int(gqa)
+    for cand in (4, 3, 2, 1):
+        if g > 0 and g % cand == 0:
+            return cand
+    return 1
 
 _GEMV_HEADER = "mlx/backend/metal/kernels/gemv.h"
 _SCALAR_PARAMETER = re.compile(r"const constant (int|float)& (\w+) \[\[buffer\(\d+\)\]\]")
@@ -206,6 +222,62 @@ _VALUES_SOURCE = r"""
         uint3(tile, 0, 0), uint3(lane, sg, 0), sg, lane);
 """
 
+# Batched (B = 1..16, rows = 1..32) scores kernel with 64-bit size_t bank offsets.
+_BATCHED_SCORES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint unit = threadgroup_position_in_grid.y;
+    const uint group = threadgroup_position_in_grid.z;
+    const uint kv_rows = KV_HEADS * ROWS;
+    const uint b = unit / kv_rows;
+    const uint rem = unit - b * kv_rows;
+    const uint kvh = rem / ROWS;
+    const uint row = rem - kvh * ROWS;
+    const int first = int(tile) * 16 + int(sg) * 4;
+    if (first >= SELECTED) {
+        return;
+    }
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t capacity = (size_t)keys_shape[2];
+    const size_t token = (size_t)token_idx[((size_t)b * ROWS + row) * SELECTED + first];
+    const device T* mat = keys + (((size_t)b * KV_HEADS + kvh) * capacity + token) * DIM;
+    for (uint j = 0; j < SCORE_HEADS; ++j) {
+        const uint head = kvh * REP + group * SCORE_HEADS + j;
+        const size_t slot = ((size_t)b * HEADS + head) * ROWS + row;
+        GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+            mat, q + slot * DIM, no_bias, scores + slot * SELECTED + first,
+            DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+            uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+    }
+"""
+
+# Batched (B = 1..16, rows = 1..32) values kernel with 64-bit size_t bank offsets.
+_BATCHED_VALUES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+    const uint head_rows = HEADS * ROWS;
+    const uint b = slot / head_rows;
+    const uint rem = slot - b * head_rows;
+    const uint head = rem / ROWS;
+    const uint row = rem - head * ROWS;
+    const uint kvh = head / REP;
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t capacity = (size_t)values_shape[2];
+    GEMVTKernel<T, 1, VALUE_BN, 8, 4, 4, VALUE_TN, false>::run(
+        values + ((size_t)b * KV_HEADS + kvh) * capacity * DIM,
+        probs + (size_t)slot * SELECTED,
+        token_idx + ((size_t)b * ROWS + row) * SELECTED,
+        no_bias,
+        out + (size_t)slot * DIM,
+        SELECTED, DIM, DIM, 1.0f, 0.0f, 0, no_memory,
+        uint3(tile, 0, 0), uint3(lane, sg, 0), sg, lane);
+"""
+
 
 def _library_source(loop_barrier: bool = True) -> str:
     source, reason = _library_templates(loop_barrier)
@@ -244,18 +316,56 @@ def _values_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int
     )
 
 
-def scores(q: mx.array, keys: mx.array, token_idx: mx.array, *, heads_per_thread: int = SCORE_HEADS_PER_THREAD) -> mx.array:
+@lru_cache(maxsize=None)
+def _batched_scores_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, score_heads: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_rows_bscores_h{heads}_k{kv_heads}_r{rows}_s{selected}_d{dim}_p{score_heads}",
+        input_names=["q", "keys", "token_idx"],
+        output_names=["scores"],
+        header=_library_source() + _constants(heads, kv_heads, rows, selected, dim, score_heads),
+        source=_BATCHED_SCORES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _batched_values_kernel(heads: int, kv_heads: int, rows: int, selected: int, dim: int, columns: int, simdgroups: int, loop_barrier: bool = True):
+    header = (
+        _library_source(loop_barrier)
+        + _constants(heads, kv_heads, rows, selected, dim)
+        + f"constant constexpr int VALUE_TN = {columns};\n"
+        + f"constant constexpr int VALUE_BN = {simdgroups};\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_rows_bvalues_h{heads}_k{kv_heads}_r{rows}_s{selected}_d{dim}_t{columns}_b{simdgroups}{'' if loop_barrier else '_nb'}",
+        input_names=["probs", "values", "token_idx"],
+        output_names=["out"],
+        header=header,
+        source=_BATCHED_VALUES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def scores(
+    q: mx.array,
+    keys: mx.array,
+    token_idx: mx.array,
+    *,
+    heads_per_thread: Optional[int] = None,
+) -> mx.array:
     """``matmul(q, gathered K^T)`` as the stock chain stores it: ``[1, H_kv, rep, S, K]``."""
 
     _, heads, rows, dim = (int(v) for v in q.shape)
     kv_heads = int(keys.shape[1])
     selected = int(token_idx.shape[-1])
-    (out,) = _scores_kernel(heads, kv_heads, rows, selected, dim, heads_per_thread)(
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep) if heads_per_thread is None else int(heads_per_thread)
+    (out,) = _scores_kernel(heads, kv_heads, rows, selected, dim, hpt)(
         inputs=[q, keys, token_idx],
         template=[("T", q.dtype)],
-        grid=((selected + 15) // 16 * 128, kv_heads * rows, heads // kv_heads // heads_per_thread),
+        grid=((selected + 15) // 16 * 128, kv_heads * rows, rep // hpt),
         threadgroup=(128, 1, 1),
-        output_shapes=[(1, kv_heads, heads // kv_heads, rows, selected)],
+        output_shapes=[(1, kv_heads, rep, rows, selected)],
         output_dtypes=[q.dtype],
     )
     return out
@@ -288,30 +398,133 @@ def values(
     return out
 
 
+def batched_scores(
+    q: mx.array,
+    keys: mx.array,
+    token_idx: mx.array,
+    *,
+    heads_per_thread: Optional[int] = None,
+) -> mx.array:
+    """Batched ``matmul(q, gathered K^T)`` for ``B = 1..16, rows = 1..32``: ``[B, H_kv, rep, S, K]``."""
+
+    batch, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep) if heads_per_thread is None else int(heads_per_thread)
+    tgs_x = (selected + 15) // 16
+    tgs_y = batch * kv_heads * rows
+    tgs_z = rep // hpt
+    if max(tgs_x, tgs_y, tgs_z) > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"batched_scores grid {(tgs_x, tgs_y, tgs_z)} exceeds Metal 65,535 threadgroup limit"
+        )
+    (out,) = _batched_scores_kernel(heads, kv_heads, rows, selected, dim, hpt)(
+        inputs=[q, keys, token_idx],
+        template=[("T", q.dtype)],
+        grid=(tgs_x * 128, tgs_y, tgs_z),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(batch, kv_heads, rep, rows, selected)],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
+def batched_values(
+    probs: mx.array,
+    bank: mx.array,
+    token_idx: mx.array,
+    *,
+    heads: int,
+    dtype,
+    columns: int = VALUE_COLUMNS_PER_THREAD,
+    simdgroups: int = VALUE_SIMDGROUPS,
+    loop_barrier: bool = True,
+) -> mx.array:
+    """Batched ``matmul(weights, gathered V)`` for ``B = 1..16, rows = 1..32``: ``[B, H, S, D]``."""
+
+    batch, kv_heads, _, dim = (int(v) for v in bank.shape)
+    rows, selected = int(token_idx.shape[1]), int(token_idx.shape[2])
+    per_group = 4 * columns * simdgroups
+    tgs_x = dim // per_group
+    tgs_y = batch * heads * rows
+    if max(tgs_x, tgs_y) > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"batched_values grid {(tgs_x, tgs_y, 1)} exceeds Metal 65,535 threadgroup limit"
+        )
+    (out,) = _batched_values_kernel(heads, kv_heads, rows, selected, dim, columns, simdgroups, loop_barrier)(
+        inputs=[probs, bank, token_idx],
+        template=[("T", dtype)],
+        grid=(tgs_x * 32 * simdgroups, tgs_y, 1),
+        threadgroup=(32 * simdgroups, 1, 1),
+        output_shapes=[(batch, heads, rows, dim)],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
 def geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
-    """The shapes the two kernels are written for (no probe, no switch)."""
+    """The shapes the single-sequence kernels are written for (no probe, no switch)."""
 
     if q.ndim != 4 or keys.ndim != 4 or token_idx.ndim != 2:
         return False
-    _, heads, rows, dim = (int(v) for v in q.shape)
+    batch, heads, rows, dim = (int(v) for v in q.shape)
     kv_heads = int(keys.shape[1])
     selected = int(token_idx.shape[-1])
+    if batch != 1 or int(keys.shape[0]) != 1:
+        return False
+    if kv_heads <= 0 or heads == kv_heads or heads % kv_heads != 0:
+        return False
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep)
     return (
         q.dtype in _SUPPORTED
         and keys.dtype == q.dtype
         and int(ratio) == RATIO
         and MIN_ROWS <= rows <= MAX_ROWS
         and int(token_idx.shape[0]) == rows
-        and kv_heads > 0
-        and heads != kv_heads
-        and heads % kv_heads == 0
-        and (heads // kv_heads) % SCORE_HEADS_PER_THREAD == 0
+        and rep % hpt == 0
         and selected % RATIO == 0  # whole blocks, then one tail of four tokens
         and selected >= 2 * RATIO
         and dim % (4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS) == 0
         and dim % 128 == 0
         and int(keys.shape[2]) % RATIO == 0
         and int(keys.shape[2]) >= RATIO
+    )
+
+
+def batched_geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
+    """Return True when ``batched_attention`` serves ``B = 1..16, rows = 1..32`` safely."""
+
+    if q.ndim != 4 or keys.ndim != 4 or token_idx.ndim != 3:
+        return False
+    batch, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    if not (1 <= batch <= MAX_BATCH) or int(keys.shape[0]) != batch:
+        return False
+    if int(token_idx.shape[0]) != batch or int(token_idx.shape[1]) != rows:
+        return False
+    if kv_heads <= 0 or heads < kv_heads or heads % kv_heads != 0:
+        return False
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep)
+    tgs_scores_x = (selected + 15) // 16
+    tgs_scores_y = batch * kv_heads * rows
+    tgs_values_y = batch * heads * rows
+    return (
+        q.dtype in _SUPPORTED
+        and keys.dtype == q.dtype
+        and int(ratio) == RATIO
+        and 1 <= rows <= MAX_ROWS
+        and rep % hpt == 0
+        and selected % RATIO == 0
+        and selected >= 2 * RATIO
+        and dim % (4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS) == 0
+        and dim % 128 == 0
+        and int(keys.shape[2]) % RATIO == 0
+        and int(keys.shape[2]) >= RATIO
+        and max(tgs_scores_x, tgs_scores_y, tgs_values_y) <= MAX_METAL_GRID_TGS
     )
 
 
@@ -338,6 +551,87 @@ def attention(
     probs = mx.softmax(scaled, axis=-1)
     launch_cuts.engaged(CUT)
     return values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)
+
+
+def batched_attention(
+    q: mx.array,
+    keys: mx.array,
+    bank_values: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+) -> mx.array:
+    """Batched rows-gather attention (``B = 1..16, rows = 1..32``) directly from K/V banks.
+
+    Eliminates ``[B, H_kv, S, K, D]`` K/V gather copies while matching the
+    per-slot stock attention bit-for-bit via MLX's ``GEMVKernel``/``GEMVTKernel``
+    templates and 64-bit ``size_t`` addressing (safe past 1M context x B=16).
+    """
+
+    from mtplx.float32_operand import float32_operand
+
+    heads = int(q.shape[1])
+    raw = batched_scores(q, keys, token_idx)
+    scaled = raw.astype(mx.float32) * float32_operand(scale)
+    scaled = mx.where(
+        token_ok[:, None, None, :, :],
+        scaled,
+        mx.array(-mx.inf, dtype=mx.float32),
+    )
+    probs = mx.softmax(scaled, axis=-1)
+    return batched_values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)
+
+
+def rows_attend_dispatch_geometry(
+    *,
+    batch_size: int,
+    heads: int,
+    kv_heads: int,
+    rows: int,
+    capacity: int,
+    dim: int = 256,
+    topk: int = 512,
+    ratio: int = RATIO,
+    n_qsa_layers: int = 10,
+) -> dict[str, Any]:
+    """Pure-arithmetic 1M-context & batched Metal grid / 64-bit offset audit."""
+
+    b = int(batch_size)
+    h = int(heads)
+    hkv = int(kv_heads)
+    s = int(rows)
+    cap = int(capacity)
+    d = int(dim)
+    r = int(ratio)
+    selected = int(topk) * r + r
+    rep = h // hkv
+    hpt = _score_heads_for_gqa(rep)
+    per_group = 4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS
+
+    scores_tgs = ((selected + 15) // 16, b * hkv * s, rep // hpt)
+    values_tgs = (d // per_group, b * h * s, 1)
+    max_tg = max(*scores_tgs, *values_tgs)
+    max_kv_elem_offset = ((b - 1) * hkv + (hkv - 1)) * cap * d + (cap - 1) * d + (d - 1)
+    # Stock gather writes + reads K and V copies of shape [B, H_kv, S, selected, D] in bf16 (2 bytes).
+    saved_gather_bytes_per_round = n_qsa_layers * b * hkv * s * selected * d * 2 * 2
+    return {
+        "batch_size": b,
+        "heads": h,
+        "kv_heads": hkv,
+        "gqa_ratio": rep,
+        "score_heads_per_thread": hpt,
+        "rows": s,
+        "capacity": cap,
+        "selected_tokens": selected,
+        "scores_tgs": scores_tgs,
+        "values_tgs": values_tgs,
+        "max_grid_dim_tgs": max_tg,
+        "within_metal_grid_limit": max_tg <= MAX_METAL_GRID_TGS,
+        "max_kv_element_offset": max_kv_elem_offset,
+        "exceeds_int32_element_index": max_kv_elem_offset > (1 << 31) - 1,
+        "uses_size_t_offsets": True,
+        "saved_gather_bytes_per_round": saved_gather_bytes_per_round,
+    }
 
 
 # ---------------------------------------------------------------------------

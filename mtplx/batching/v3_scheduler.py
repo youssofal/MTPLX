@@ -1110,6 +1110,9 @@ class V3SchedulerStats:
     peak_active_lanes: int = 0
     peak_microbatch_rows: int = 0
     max_decode_pause_observed_s: float = 0.0
+    total_tokens_generated: int = 0
+    total_decode_time_s: float = 0.0
+    weighted_batch_sum: int = 0
     prefix_matched_tokens: int = 0
     prefix_restored_tokens: int = 0
     prefix_recomputed_tokens: int = 0
@@ -1118,6 +1121,18 @@ class V3SchedulerStats:
     # Cohort-width histogram before row-budget microbatch splitting
     cohort_histogram: Counter[int] = field(default_factory=Counter)
     ttft_samples_s: list[float] = field(default_factory=list)
+
+    @property
+    def mean_batch_size(self) -> float:
+        if self.microbatches_executed <= 0:
+            return 0.0
+        return float(self.weighted_batch_sum) / float(self.microbatches_executed)
+
+    @property
+    def aggregate_decode_tok_s(self) -> float:
+        if self.total_decode_time_s <= 0.0:
+            return 0.0
+        return float(self.total_tokens_generated) / float(self.total_decode_time_s)
 
     def record_ttft(self, ttft_s: float) -> None:
         self.ttft_samples_s.append(max(0.0, float(ttft_s)))
@@ -1156,6 +1171,10 @@ class V3SchedulerStats:
             "peak_active_lanes": self.peak_active_lanes,
             "peak_microbatch_rows": self.peak_microbatch_rows,
             "max_decode_pause_observed_s": round(self.max_decode_pause_observed_s, 6),
+            "total_tokens_generated": self.total_tokens_generated,
+            "total_decode_time_s": round(self.total_decode_time_s, 6),
+            "mean_batch_size": round(self.mean_batch_size, 4),
+            "aggregate_decode_tok_s": round(self.aggregate_decode_tok_s, 3),
             "prefix_matched_tokens": self.prefix_matched_tokens,
             "prefix_restored_tokens": self.prefix_restored_tokens,
             "prefix_recomputed_tokens": self.prefix_recomputed_tokens,
@@ -2303,6 +2322,7 @@ class V3ContinuousScheduler:
 
             with self._lock:
                 self.stats.microbatches_executed += 1
+                self.stats.weighted_batch_sum += mb.batch_size
                 self.stats.batch_histogram[mb.batch_size] += 1
                 self.stats.peak_microbatch_rows = max(
                     self.stats.peak_microbatch_rows,
@@ -2318,6 +2338,7 @@ class V3ContinuousScheduler:
                         res = V3DecodeStepResult(slot_id=s.slot_id, generated_tokens=0)
                     gen = max(0, int(res.generated_tokens))
                     s.tokens_generated += gen
+                    self.stats.total_tokens_generated += gen
                     s.accepted_draft_tokens += max(0, int(res.accepted_draft_tokens))
                     if res.emitted_token_ids:
                         s.emitted_tokens.extend(res.emitted_token_ids)
@@ -2357,6 +2378,7 @@ class V3ContinuousScheduler:
 
         with self._lock:
             self.stats.decode_rounds += 1
+            self.stats.total_decode_time_s += round_elapsed_s
             self._phase_decode_time_s += round_elapsed_s
             self._last_phase = "decode"
 
@@ -2637,7 +2659,15 @@ class V3ServerSchedulerAdapter:
         return fut
 
     def cancel_request(self, request_id: str) -> bool:
-        return self.scheduler.cancel(request_id)
+        cancelled = self.scheduler.cancel(request_id)
+        if cancelled and self.scheduler.has_pending_work():
+            self._maybe_schedule_owner_pump()
+        return cancelled
+
+    def notify_work_available(self) -> None:
+        """Wake the owner pump after external budget release or prefix completion."""
+        if self.scheduler.has_pending_work():
+            self._maybe_schedule_owner_pump()
 
     def pump_step(self) -> bool:
         return self.scheduler.step()
@@ -2655,25 +2685,40 @@ class V3ServerSchedulerAdapter:
             if self._pump_scheduled:
                 return
             self._pump_scheduled = True
-        submit_fg(self._owner_pump, batch_key="v3.scheduler")
+        try:
+            submit_fg(self._owner_pump, batch_key="v3.scheduler")
+        except BaseException:
+            with self._pump_lock:
+                self._pump_scheduled = False
+            raise
 
     def _owner_pump(self) -> None:
+        made_progress = False
         try:
             while self.scheduler.step():
+                made_progress = True
                 pending = getattr(self.model_scheduler, "foreground_pending", None)
                 if callable(pending) and int(pending()) > 0:
                     break
         finally:
             reschedule = False
             with self._pump_lock:
-                if self.scheduler.has_pending_work():
+                if made_progress and self.scheduler.has_pending_work():
                     reschedule = True
                 else:
                     self._pump_scheduled = False
             if reschedule:
                 submit_fg = getattr(self.model_scheduler, "submit_foreground", None)
                 if callable(submit_fg):
-                    submit_fg(self._owner_pump, batch_key="v3.scheduler")
+                    try:
+                        submit_fg(self._owner_pump, batch_key="v3.scheduler")
+                    except BaseException:
+                        with self._pump_lock:
+                            self._pump_scheduled = False
+                        raise
+                else:
+                    with self._pump_lock:
+                        self._pump_scheduled = False
 
     def build_runtime_receipt(self, **kwargs: Any) -> RuntimeReceipt:
         return self.scheduler.build_runtime_receipt(**kwargs)
@@ -2691,6 +2736,227 @@ class V3ServerSchedulerAdapter:
         self.scheduler.shutdown()
 
 
+# ------------------------------ Hybrid GDN + QSA + PLE Concurrent Coordinator
+
+
+@dataclass
+class Qwen4SlotExecutionState:
+    """Isolated per-slot runtime state for concurrent Qwen4 / Flash-Next batching.
+
+    Each active concurrent request owns its own ``kv_len``, ``pos_start``,
+    hybrid GDN recurrent state, QSA key/value/pooled cache, and PLE n-gram /
+    short-conv state so ``B = 2, 4, 8, 16`` users share one 3B active weight
+    read per decode/verify step without any cross-slot state contamination.
+    """
+
+    slot_id: int
+    request_id: str
+    prompt_len: int
+    verify_width: int = 1
+    kv_len: int = 0
+    pos_start: int = 0
+    prompt_tokens_done: int = 0
+    prefill_done: bool = False
+    gdn_state: Any = None
+    qsa_cache: Any = None
+    ple_conv_state: Any = None
+    ple_ngram_hist: Any = None
+    emitted_tokens: list[int] = field(default_factory=list)
+    rollback_count: int = 0
+    decode_steps: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def snapshot_offsets(self) -> tuple[int, int]:
+        return (self.kv_len, self.pos_start)
+
+    def rollback_to(self, *, kv_len: int, pos_start: int) -> None:
+        self.kv_len = max(0, int(kv_len))
+        self.pos_start = max(0, int(pos_start))
+        self.rollback_count += 1
+
+
+class Qwen4ConcurrentBatchCoordinator:
+    """``V3SchedulerHooks`` coordinator bridging ``V3ServerSchedulerAdapter`` to batched hybrid decode.
+
+    Executes chunked prefill per slot and exact-width ``B = 1..16`` shared-weight
+    decode/verify microbatches across concurrent slots with ragged ``kv_len`` and
+    ``pos_start``, isolated per-slot GDN/QSA/PLE state, and per-slot speculative
+    rollback isolation.
+
+    Pure stdlib: callers inject model/runtime callables (``prefill_fn``,
+    ``batched_decode_fn``, optional ``alloc_slot_state_fn`` / ``free_slot_state_fn`` /
+    ``rollback_slot_fn``) so both production MLX runtimes and unit tests bind
+    cleanly without importing MLX at module load.
+    """
+
+    def __init__(
+        self,
+        *,
+        prefill_fn: Callable[[Qwen4SlotExecutionState, V3Slot, int, RoundContext], V3PrefillStepResult],
+        batched_decode_fn: Callable[
+            [tuple[Qwen4SlotExecutionState, ...], MicrobatchPlan, tuple[RoundContext, ...]],
+            list[V3DecodeStepResult],
+        ],
+        alloc_slot_state_fn: Callable[[V3Slot], Qwen4SlotExecutionState] | None = None,
+        free_slot_state_fn: Callable[[Qwen4SlotExecutionState], None] | None = None,
+        rollback_slot_fn: Callable[[Qwen4SlotExecutionState, int], None] | None = None,
+    ) -> None:
+        self._prefill_fn = prefill_fn
+        self._batched_decode_fn = batched_decode_fn
+        self._alloc_slot_state_fn = alloc_slot_state_fn
+        self._free_slot_state_fn = free_slot_state_fn
+        self._rollback_slot_fn = rollback_slot_fn
+        self._lock = threading.RLock()
+        self._slot_states: dict[int, Qwen4SlotExecutionState] = {}
+        self.prefill_calls: int = 0
+        self.shared_weight_steps: int = 0
+        self.total_user_tokens: int = 0
+        self.effective_weight_reads_saved: int = 0
+        self.batch_size_histogram: Counter[int] = Counter()
+        self.postcommits: int = 0
+        self.rollbacks_applied: int = 0
+
+    def _get_or_alloc_state(self, slot: V3Slot) -> Qwen4SlotExecutionState:
+        with self._lock:
+            state = self._slot_states.get(slot.slot_id)
+            if state is not None:
+                return state
+            if self._alloc_slot_state_fn is not None:
+                state = self._alloc_slot_state_fn(slot)
+            else:
+                state = Qwen4SlotExecutionState(
+                    slot_id=slot.slot_id,
+                    request_id=slot.request_id,
+                    prompt_len=slot.prompt_len,
+                    verify_width=max(1, int(slot.verify_width)),
+                    kv_len=slot.prompt_tokens_done,
+                    pos_start=slot.prompt_tokens_done,
+                    prompt_tokens_done=slot.prompt_tokens_done,
+                )
+            self._slot_states[slot.slot_id] = state
+            return state
+
+    def get_slot_state(self, slot_id: int) -> Qwen4SlotExecutionState | None:
+        with self._lock:
+            return self._slot_states.get(int(slot_id))
+
+    def active_slot_ids(self) -> tuple[int, ...]:
+        with self._lock:
+            return tuple(sorted(self._slot_states.keys()))
+
+    def prefill_chunk(
+        self,
+        slot: V3Slot,
+        *,
+        token_budget: int,
+        context: RoundContext,
+    ) -> V3PrefillStepResult:
+        state = self._get_or_alloc_state(slot)
+        # Sync COW restored prefix offsets if prefix waiter advanced prompt_tokens_done.
+        if slot.prompt_tokens_done > state.prompt_tokens_done:
+            state.prompt_tokens_done = slot.prompt_tokens_done
+            state.kv_len = max(state.kv_len, slot.prompt_tokens_done)
+            state.pos_start = max(state.pos_start, slot.prompt_tokens_done)
+
+        res = self._prefill_fn(state, slot, int(token_budget), context)
+        consumed = max(0, int(res.tokens_consumed))
+        with self._lock:
+            self.prefill_calls += 1
+            state.prompt_tokens_done = min(state.prompt_len, state.prompt_tokens_done + consumed)
+            state.kv_len += consumed
+            state.pos_start = state.kv_len
+            if res.done_prefill or state.prompt_tokens_done >= state.prompt_len:
+                state.prefill_done = True
+        return res
+
+    def decode_microbatch(
+        self,
+        microbatch: MicrobatchPlan,
+        *,
+        contexts: tuple[RoundContext, ...],
+    ) -> list[V3DecodeStepResult]:
+        states = tuple(self._get_or_alloc_state(s) for s in microbatch.slots)
+        pre_offsets = {st.slot_id: st.snapshot_offsets() for st in states}
+
+        results = self._batched_decode_fn(states, microbatch, contexts)
+        by_slot = {r.slot_id: r for r in results}
+        batch_b = len(states)
+
+        with self._lock:
+            self.shared_weight_steps += 1
+            self.batch_size_histogram[batch_b] += 1
+            if batch_b > 1:
+                # 1 shared weight read serves all B users instead of B serial reads.
+                self.effective_weight_reads_saved += batch_b - 1
+            for idx, st in enumerate(states):
+                res = by_slot.get(st.slot_id)
+                if res is None and idx < len(results):
+                    res = results[idx]
+                if res is None:
+                    continue
+                gen = max(0, int(res.generated_tokens))
+                st.decode_steps += 1
+                self.total_user_tokens += gen
+                if res.emitted_token_ids:
+                    st.emitted_tokens.extend(res.emitted_token_ids)
+                if res.commit is not None and res.commit.undo_required:
+                    prev_kv, _ = pre_offsets[st.slot_id]
+                    target_kv = (
+                        int(res.commit.committed_offset_after)
+                        if int(res.commit.committed_offset_after) > 0
+                        else (prev_kv + gen)
+                    )
+                    rejected = max(1, st.verify_width - len(res.commit.path_row_indices))
+                    st.rollback_to(kv_len=target_kv, pos_start=target_kv)
+                    self.rollbacks_applied += 1
+                    if self._rollback_slot_fn is not None:
+                        self._rollback_slot_fn(st, rejected)
+                else:
+                    if res.commit is not None and int(res.commit.committed_offset_after) > 0:
+                        target_kv = int(res.commit.committed_offset_after)
+                    else:
+                        target_kv = pre_offsets[st.slot_id][0] + gen
+                    st.kv_len = target_kv
+                    st.pos_start = target_kv
+        return results
+
+    def postcommit(self, slot: V3Slot, *, context: RoundContext) -> None:
+        self.release_slot(slot.slot_id)
+        with self._lock:
+            self.postcommits += 1
+
+    def release_slot(self, slot_id: int) -> bool:
+        with self._lock:
+            state = self._slot_states.pop(int(slot_id), None)
+        if state is None:
+            return False
+        if self._free_slot_state_fn is not None:
+            self._free_slot_state_fn(state)
+        return True
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            mean_b = (
+                sum(b * c for b, c in self.batch_size_histogram.items())
+                / float(self.shared_weight_steps)
+                if self.shared_weight_steps > 0
+                else 0.0
+            )
+            return {
+                "active_slots": len(self._slot_states),
+                "prefill_calls": self.prefill_calls,
+                "shared_weight_steps": self.shared_weight_steps,
+                "total_user_tokens": self.total_user_tokens,
+                "effective_weight_reads_saved": self.effective_weight_reads_saved,
+                "mean_batch_size": round(mean_b, 4),
+                "batch_size_histogram": {
+                    str(k): v for k, v in sorted(self.batch_size_histogram.items())
+                },
+                "rollbacks_applied": self.rollbacks_applied,
+                "postcommits": self.postcommits,
+            }
+
+
 __all__ = [
     "DEFAULT_MAX_DECODE_PAUSE_S",
     "DEFAULT_MIN_COALESCE_PREFIX_TOKENS",
@@ -2699,6 +2965,8 @@ __all__ = [
     "DeviceWorkProfile",
     "MAX_MICROBATCH_ROWS",
     "MicrobatchPlan",
+    "Qwen4ConcurrentBatchCoordinator",
+    "Qwen4SlotExecutionState",
     "RoundContext",
     "V3AdmissionRefusalError",
     "V3ContinuousScheduler",
