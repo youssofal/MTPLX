@@ -9599,6 +9599,9 @@ class Qwen4ExpTextModel(nn.Module):
             lookahead_mod.count("early_no_ple_stage")
             return None
         embedding = self.layers[self._ple_stage_idx].ple.ple_embedding
+        if getattr(embedding, "_gpu_ple_table", None) is not None:
+            lookahead_mod.count("early_gpu_resident")
+            return None
         sidecar = embedding.ngram_embedding._sidecar
         if sidecar is None:
             raise RuntimeError(
