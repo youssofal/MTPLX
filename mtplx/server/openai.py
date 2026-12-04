@@ -1419,11 +1419,11 @@ def _served_prefill_chunk_auto(args: argparse.Namespace, runtime: Any = None) ->
 
 def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
     try:
-        from mtplx.backends.family_settings import TENSOR_UNIT_GPU, family_env_stamp
+        from mtplx.backends.family_settings import TENSOR_UNIT_GPU, fast_lane_env_stamp
 
         capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
         return dict(
-            family_env_stamp(_served_model_family(args), capabilities=capabilities)
+            fast_lane_env_stamp(_served_model_family(args), capabilities=capabilities)
         )
     except Exception:
         return {}

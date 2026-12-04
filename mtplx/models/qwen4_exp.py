@@ -2126,6 +2126,20 @@ class GatedResidual(nn.Module):
             if mixed is not None:
                 return mixed
         if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
+            # 3-launch M5 NAX HC prefill when explicitly armed (stamped ON by
+            # fast_lane_env_stamp for Qwen4 serving; unset keeps bare unit tests
+            # on the Class-A shipped/prefill_hc_read path).
+            if (
+                current_attention_phase() == "prefill"
+                and not in_compiled_step_body()
+                and os.environ.get("MTPLX_HC_PREFILL_NAX", "").strip().lower()
+                in {"1", "on", "true", "yes"}
+            ):
+                from mtplx.kernels import hc_prefill_nax
+
+                nax_fused = hc_prefill_nax.hc_prefill_nax_read(self, hyper_input, pending)
+                if nax_fused is not None:
+                    return nax_fused
             # Prefill chunks: the read with fewer passes over its stream when a
             # switch is set (mtplx.kernels.prefill_hc_read; None otherwise).
             from mtplx.kernels import prefill_hc_read
@@ -8453,9 +8467,19 @@ class Attention(nn.Module):
                 )
 
             def _qsa_flash_supported() -> bool:
+                if not _qsa_prefill_flash_attention_enabled(S, T):
+                    return False
+                from mtplx.kernels import qsa_nax_half2
+
+                if qsa_nax_half2.qsa_nax_half2_supported(
+                    q,
+                    cache.kv.keys,
+                    cache.kv.values,
+                    compress_ratio=self.indexer.ratio,
+                    check_device=True,
+                ):
+                    return True
                 return bool(
-                    _qsa_prefill_flash_attention_enabled(S, T)
-                ) and bool(
                     qsa_prefill_flash_supported(
                         q,
                         cache.kv.keys,
@@ -8503,6 +8527,26 @@ class Attention(nn.Module):
                         pos_start=pos_start,
                         total_tokens=T,
                         scale=self.scale,
+                    )
+                from mtplx.kernels import qsa_nax_half2
+
+                if qsa_nax_half2.qsa_nax_half2_supported(
+                    q,
+                    cache.kv.keys,
+                    cache.kv.values,
+                    compress_ratio=self.indexer.ratio,
+                    check_device=True,
+                ):
+                    return qsa_nax_half2.qsa_nax_half2(
+                        q,
+                        cache.kv.keys,
+                        cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                        compress_ratio=self.indexer.ratio,
                     )
                 return qsa_prefill_flash(
                     q,
@@ -8610,7 +8654,21 @@ class Attention(nn.Module):
                 if fixed
                 else (getattr(cache.kv, "keys", None), getattr(cache.kv, "values", None))
             )
+            from mtplx.kernels import qsa_nax_half2
+
             if (
+                isinstance(bank_k, mx.array)
+                and isinstance(bank_v, mx.array)
+                and tuple(bank_v.shape) == tuple(bank_k.shape)
+                and int(bank_k.shape[2]) >= int(T)
+                and qsa_nax_half2.qsa_nax_half2_supported(
+                    q, bank_k, bank_v, compress_ratio=1, check_device=True
+                )
+            ):
+                out = qsa_nax_half2.qsa_nax_half2_tokens(
+                    q, bank_k, bank_v, tok_idx, tok_ok, scale=self.scale
+                )
+            elif (
                 isinstance(bank_k, mx.array)
                 and isinstance(bank_v, mx.array)
                 and tuple(bank_v.shape) == tuple(bank_k.shape)
