@@ -64,17 +64,39 @@ _LAZY_SYMBOLS: dict[str, tuple[str, str]] = {
     "quantize_kv_pages_rot_int8_gpu": ("mtplx.smode.kv_tiered_rot", "quantize_kv_pages_rot_int8_gpu"),
     "quantize_kv_pages_rot_k5v4_gpu": ("mtplx.smode.kv_tiered_rot", "quantize_kv_pages_rot_k5v4_gpu"),
     "smode_kv_rot_int8_attention": ("mtplx.smode.kv_tiered_rot", "smode_kv_rot_int8_attention"),
+    "smode_kv_rot_int8_nax_attention": ("mtplx.smode.kv_tiered_rot", "smode_kv_rot_int8_nax_attention"),
     "smode_kv_rot_k5v4_attention": ("mtplx.smode.kv_tiered_rot", "smode_kv_rot_k5v4_attention"),
     "QsaRot8Mirror": ("mtplx.smode.qsa_index_rot8", "QsaRot8Mirror"),
     "QsaRot8QualityReceipt": ("mtplx.smode.qsa_index_rot8", "QsaRot8QualityReceipt"),
     "measure_qsa_rot8_quality": ("mtplx.smode.qsa_index_rot8", "measure_qsa_rot8_quality"),
     "qsa_fp32_reference_scores": ("mtplx.smode.qsa_index_rot8", "qsa_fp32_reference_scores"),
+    "qsa_rot8_sparse_attend": ("mtplx.smode.qsa_index_rot8", "qsa_rot8_sparse_attend"),
     "ExecutionPhase": ("mtplx.smode.prefill_w4a8", "ExecutionPhase"),
+    "build_moe_csr_offsets_gpu": ("mtplx.smode.prefill_w4a8", "build_moe_csr_offsets_gpu"),
     "pack_affine_weights_u32": ("mtplx.smode.prefill_w4a8", "pack_affine_weights_u32"),
+    "prefill_w4a8_gather_qmm": ("mtplx.smode.prefill_w4a8", "prefill_w4a8_gather_qmm"),
     "prefill_w4a8_linear": ("mtplx.smode.prefill_w4a8", "prefill_w4a8_linear"),
     "quantize_activations_int8_gpu": ("mtplx.smode.prefill_w4a8", "quantize_activations_int8_gpu"),
+    "quantize_activations_int8_with_sums_gpu": (
+        "mtplx.smode.prefill_w4a8",
+        "quantize_activations_int8_with_sums_gpu",
+    ),
+    "select_small_batch_w4a8_split_k": (
+        "mtplx.smode.prefill_w4a8",
+        "select_small_batch_w4a8_split_k",
+    ),
     "select_w4a8_split_k": ("mtplx.smode.prefill_w4a8", "select_w4a8_split_k"),
+    "should_use_moe_w4a8": ("mtplx.smode.prefill_w4a8", "should_use_moe_w4a8"),
     "should_use_prefill_w4a8": ("mtplx.smode.prefill_w4a8", "should_use_prefill_w4a8"),
+    "should_use_small_batch_dense_w4a8": (
+        "mtplx.smode.prefill_w4a8",
+        "should_use_small_batch_dense_w4a8",
+    ),
+    "smode_moe_w4a8_gather_qmm": ("mtplx.smode.prefill_w4a8", "smode_moe_w4a8_gather_qmm"),
+    "smode_small_batch_dense_w4a8_linear": (
+        "mtplx.smode.prefill_w4a8",
+        "smode_small_batch_dense_w4a8_linear",
+    ),
     "GdnDvCompressedState": ("mtplx.smode.gdn_state_dv", "GdnDvCompressedState"),
     "quantize_gdn_state_dv": ("mtplx.smode.gdn_state_dv", "quantize_gdn_state_dv"),
     "dequantize_gdn_state_dv": ("mtplx.smode.gdn_state_dv", "dequantize_gdn_state_dv"),
@@ -93,18 +115,48 @@ def create_smode_runtime(
     compute_mode: Any,
     *,
     model_type: str = "qwen3_5",
+    has_qsa: bool | None = None,
+    indexer_n_heads: int = 0,
+    num_recurrent_layers: int | None = None,
+    chip_tier: Any = None,
+    is_dual_die: bool | None = None,
+    vision_is_fp16_sibling: bool = False,
+    relaxed_spec_accept_tau: float | None = None,
 ) -> dict[str, Any] | None:
     """Pure-Python load-time S-Mode runtime context for server wiring (zero MLX import)."""
     mode = parse_compute_mode(compute_mode)
     if mode == ComputeMode.LOSSLESS:
         return None
-    profile = build_smode_profile(mode, model_type=model_type)
+    profile = build_smode_profile(
+        mode,
+        model_type=model_type,
+        has_qsa=has_qsa,
+        indexer_n_heads=indexer_n_heads,
+        num_recurrent_layers=num_recurrent_layers,
+        chip_tier=chip_tier,
+        is_dual_die=is_dual_die,
+        vision_is_fp16_sibling=vision_is_fp16_sibling,
+        relaxed_spec_accept_tau=relaxed_spec_accept_tau,
+    )
     return {
         "compute_mode": mode.wire_name,
         "module_loaded": True,
         "profile": profile,
         "profile_digest": profile.profile_digest,
         "schema_version": SMODE_SCHEMA_VERSION,
+        "model_family": profile.model_family,
+        "kv_mode": profile.kv_mode,
+        "kv_log2_vscale_folding": profile.kv_log2_vscale_folding,
+        "qsa_index_mode": profile.qsa_index_mode,
+        "prefill_w4a8_dense": profile.prefill_w4a8_enabled,
+        "prefill_w4a8_moe": profile.moe_w4a8_enabled,
+        "small_batch_dense_w4a8_verify": profile.small_batch_dense_w4a8_enabled,
+        "gdn_state_bits": profile.gdn_state_bits,
+        "relaxed_spec_accept_enabled": profile.relaxed_spec_accept_enabled,
+        "relaxed_spec_kl_receipt_required": profile.relaxed_spec_kl_receipt_required,
+        "relaxed_spec_kl_budget": profile.relaxed_spec_kl_budget,
+        "vision_precision": profile.vision_precision,
+        "active_levers": profile.active_levers,
     }
 
 
