@@ -12214,6 +12214,16 @@ def _maybe_generate_block_draft(
         },
         v3_smode=dict(bd.smode_receipt) if bd.smode_receipt else _lossless_smode_receipt(),
     )
+    if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
+        try:
+            print(
+                "[mtplx] block-drafter stats "
+                + json.dumps(stats.compiled_verify_admission["block_drafter"]),
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
     return GenerationOutput(
         tokens=list(bd.tokens),
         text=str(bd.text),

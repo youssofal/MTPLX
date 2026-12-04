@@ -722,6 +722,30 @@ def test_resolve_and_load_or_cached_block_drafter(tmp_path, monkeypatch):
     with pytest.raises(DrafterSpecError, match="layers"):
         load_or_cached_block_drafter(rt, bad_dir)
 
+    # Full-vocab _mtplx_frspec_draft_head wrapper must unwrap to .head matching compact_ids length.
+    class _FullVocabWrapper:
+        def __init__(self, inner_head, full_vocab):
+            self.head = inner_head
+            self._full_vocab = full_vocab
+
+        def __call__(self, x):
+            return mx.zeros((*x.shape[:-1], self._full_vocab), dtype=x.dtype)
+
+    compact_ids = mx.array([2, 5, 11, 19, 37, 41, 63, 95], dtype=mx.int32)
+    inner_head = nn.Linear(64, int(compact_ids.shape[0]), bias=False)
+    mx.eval(compact_ids, inner_head.parameters())
+    rt.model._mtplx_frspec_draft_head = _FullVocabWrapper(inner_head, 128)
+    rt.model._mtplx_frspec_ids = compact_ids
+    # Fresh cache slot via quant_bits=8 so wrapper resolution runs cleanly.
+    loaded_wrapped = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=8)
+    assert loaded_wrapped._compact_head is inner_head
+    assert loaded_wrapped._compact_ids is compact_ids
+    ring_w = loaded_wrapped.new_ring()
+    loaded_wrapped.observe(ring_w, mx.random.normal((4, 128)).astype(mx.bfloat16) * 0.2, position=0, sync=True)
+    prop_w = loaded_wrapped.propose(ring_w, anchor=5)
+    assert set(prop_w.candidates.reshape(-1).tolist()).issubset(set(compact_ids.tolist()))
+    assert np.isfinite(prop_w.transitions).all()
+
 
 # ---------------------------------------------------------------------------
 # 4. End-to-end generate_block_draft on dense hybrid (27B geometry) & widened Qwen4 (35B geometry)

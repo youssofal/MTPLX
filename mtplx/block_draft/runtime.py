@@ -649,6 +649,11 @@ class FastBlockDrafterRuntime:
 
             if compact_head is not None and compact_ids is not None:
                 logits = compact_head(rows)
+                if int(logits.shape[-1]) != int(compact_ids.shape[0]):
+                    raise ValueError(
+                        f"compact_head output width {int(logits.shape[-1])} does not match "
+                        f"compact_ids length {int(compact_ids.shape[0])}"
+                    )
                 if full_vocab_arange is not None:
                     local_ids = mx.broadcast_to(
                         full_vocab_arange[None, :], (drafts_per_block, vocab_size)

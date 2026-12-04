@@ -81,7 +81,7 @@ class _NonAscendingCompactHead:
 def test_public_switches_and_family_settings_default(monkeypatch: pytest.MonkeyPatch) -> None:
     for fam in ("qwen4_moe", "qwen4_exp", "qwen4"):
         stamp = family_settings.fast_lane_env_stamp(fam)
-        assert stamp["MTPLX_QWEN4_ROUND_PROGRAM"] == "1"
+        assert stamp["MTPLX_QWEN4_ROUND_PROGRAM"] == "0"
         assert stamp["MTPLX_QWEN4_DRAFT_PROGRAM"] == "1"
 
     monkeypatch.delenv(qrp.SWITCH, raising=False)
@@ -91,6 +91,8 @@ def test_public_switches_and_family_settings_default(monkeypatch: pytest.MonkeyP
     assert qrp.native_enabled()
 
     monkeypatch.setenv(qdp.SWITCH, "1")
+    assert not qrp.enabled()
+    monkeypatch.setenv(qrp.SWITCH, "1")
     assert qrp.enabled()
 
     # Clean A/B opt-out back to 2-CB even when draft program is ON.

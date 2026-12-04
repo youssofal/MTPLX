@@ -221,8 +221,23 @@ def load_or_cached_block_drafter(
         cand_head = getattr(text_model, "_mtplx_frspec_draft_head", None)
         cand_ids = getattr(text_model, "_mtplx_frspec_ids", None)
         if cand_head is not None and isinstance(cand_ids, mx.array):
-            if int(cand_ids.shape[0]) >= max(1, int(drafter.spec.candidates)):
-                compact_head = cand_head
+            # ``_mtplx_frspec_draft_head`` is a full-vocab wrapper whose ``.head``
+            # attribute holds the actual N-row compact projection matching
+            # ``_mtplx_frspec_ids`` (length N). Unwrap and verify output width
+            # so ``compact_ids[local_ids]`` can never read out of bounds.
+            inner_head = getattr(cand_head, "head", cand_head)
+            n_ids = int(cand_ids.shape[0])
+            head_weight = getattr(inner_head, "weight", None)
+            head_out_rows = (
+                int(head_weight.shape[0])
+                if isinstance(head_weight, mx.array) and head_weight.ndim >= 1
+                else None
+            )
+            if (
+                n_ids >= max(1, int(drafter.spec.candidates))
+                and head_out_rows == n_ids
+            ):
+                compact_head = inner_head
                 compact_ids = cand_ids
 
     drafter_rt = FastBlockDrafterRuntime(
@@ -1656,7 +1671,7 @@ def _sample_single_row(
         if bool(bad[0].item()):
             raise non_finite_logits_error(
                 np.asarray(logits_1d.astype(mx.float32)),
-                stage="block_draft.prefill",
+                "block_draft.prefill",
             )
         return int(chosen[0].item())
     if sampler.top_k > 0:
@@ -1683,7 +1698,7 @@ def _accept_verify_step(
                 mx.eval(step.logits)
                 raise non_finite_logits_error(
                     np.asarray(step.logits.astype(mx.float32)),
-                    stage="block_draft.verify",
+                    "block_draft.verify",
                 )
             best = np.asarray(step.greedy_ids, dtype=np.int64).reshape(-1)
         else:

@@ -99,18 +99,17 @@ _REPORT: dict[str, Any] = {
 
 
 def enabled() -> bool:
-    """True when single-CB ``qwen4.round`` is enabled.
+    """True when single-CB ``qwen4.round`` is explicitly opted in.
 
-    Explicit ``MTPLX_QWEN4_ROUND_PROGRAM=0`` always opts out (clean A/B to 2-CB).
-    Explicit ``MTPLX_QWEN4_ROUND_PROGRAM=1`` enables standalone. When unset,
-    follows ``MTPLX_QWEN4_DRAFT_PROGRAM`` so default-on Qwen4 fast lanes run
-    fused single-CB while bare unit tests clearing ``MTPLX_QWEN4_*`` stay off.
+    Defaults off because 4x ``adv_rows`` program keys add recording/sealing tax
+    across capacity buckets on short/medium prompts while tying 2-CB at steady
+    state; set ``MTPLX_QWEN4_ROUND_PROGRAM=1`` to enable.
     """
 
     raw = os.environ.get(SWITCH, "").strip().lower()
-    if raw:
-        return raw in _TRUTHY
-    return os.environ.get(_draft_prog.SWITCH, "").strip().lower() in _TRUTHY
+    if not raw:
+        return False
+    return raw in _TRUTHY
 
 
 def native_enabled() -> bool:
