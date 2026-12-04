@@ -298,7 +298,8 @@ class FastBlockDrafterRuntime:
             self._fused_gu = [None] * len(drafter.layers)
 
         self._observe_fns: dict[tuple[int, int, str, str], Any] = {}
-        self._propose_fns: dict[tuple[int, int, str, bool], Any] = {}
+        self._propose_fns: dict[tuple[int, int, str, bool, int], Any] = {}
+        self._obs_propose_fns: dict[tuple[int, int, int, str, bool, int], Any] = {}
         self._site: ReplaySite | None = None
         if self._native_enabled:
             load_early()
@@ -684,14 +685,26 @@ class FastBlockDrafterRuntime:
         ring_cap: int,
         width: int,
         ring_dtype: mx.Dtype,
+        *,
+        block_size_override: int | None = None,
     ):
         spec = self.spec
         drafter = self.drafter
         target = self.target
         compact_head = self._compact_head
         compact_ids = self._compact_ids
-        block_size = int(spec.block_size)
-        drafts_per_block = int(spec.drafts_per_block)
+        if block_size_override is None or int(block_size_override) == int(spec.block_size):
+            block_size = int(spec.block_size)
+            drafts_per_block = int(spec.drafts_per_block)
+        else:
+            block_size = int(block_size_override)
+            if block_size < 2 or block_size > int(spec.block_size):
+                raise ValueError(
+                    f"block_size_override={block_size} out of range [2, {spec.block_size}]"
+                )
+            if not all(layer.causal for layer in spec.layers):
+                raise ValueError("block_size_override requires a causal block drafter")
+            drafts_per_block = block_size - 1
         vocab_size = self._effective_vocab_size()
 
         mask_ids = mx.full((1, drafts_per_block), int(spec.mask_token_id), dtype=mx.int32)
@@ -1019,6 +1032,7 @@ class FastBlockDrafterRuntime:
         ring_cap: int,
         width: int,
         ring_dtype: mx.Dtype,
+        propose_block_size: int | None = None,
     ):
         """Pure-MLX fused ``observe(block_size rows) + propose + greedy chain walk``.
 
@@ -1033,14 +1047,19 @@ class FastBlockDrafterRuntime:
         drafter = self.drafter
         n_layers = int(spec.num_layers)
         block_size = int(spec.block_size)
-        drafts_per_block = int(spec.drafts_per_block)
+        p_block_size = (
+            block_size if propose_block_size is None else int(propose_block_size)
+        )
+        drafts_per_block = p_block_size - 1
 
         row_offsets = mx.arange(block_size, dtype=mx.int32)
         cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
         zero_i32 = mx.array(0, dtype=mx.int32)
         self._register_pins([row_offsets, cap_arr, zero_i32])
 
-        propose_step = self._build_propose_callable(ring_cap, width, ring_dtype)
+        propose_step = self._build_propose_callable(
+            ring_cap, width, ring_dtype, block_size_override=p_block_size
+        )
         use_fused_kv = (
             self._fused_kernels_enabled
             and metal_propose_kernels_available(int(spec.head_dim), ring_dtype)
@@ -1147,6 +1166,268 @@ class FastBlockDrafterRuntime:
 
         return observe_propose_greedy
 
+    def _build_observe_propose_callable(
+        self,
+        *,
+        observe_rows: int,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+        propose_block_size: int,
+    ):
+        """Pure-MLX fused ``observe(observe_rows) + propose`` returning ``(cand_ids, table, *ring_kv)``."""
+
+        spec = self.spec
+        drafter = self.drafter
+        n_layers = int(spec.num_layers)
+        n_obs = int(observe_rows)
+        row_offsets = mx.arange(n_obs, dtype=mx.int32)
+        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
+        self._register_pins([row_offsets, cap_arr])
+
+        propose_step = self._build_propose_callable(
+            ring_cap, width, ring_dtype, block_size_override=int(propose_block_size)
+        )
+        use_fused_kv = (
+            self._fused_kernels_enabled
+            and metal_propose_kernels_available(int(spec.head_dim), ring_dtype)
+        )
+        fused_kv = tuple(self._fused_kv)
+
+        def observe_propose_step(
+            prev_taps: mx.array,
+            prev_pos_arr: mx.array,
+            anchor_id_arr: mx.array,
+            pos_arr: mx.array,
+            ring_start_arr: mx.array,
+            ring_end_arr: mx.array,
+            *flat_ring_kv: mx.array,
+        ) -> tuple[mx.array, ...]:
+            prev_taps_3d = prev_taps[None] if prev_taps.ndim == 2 else prev_taps
+            fc_mod = drafter.fc
+            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
+                fc_out = mx.quantized_matmul(
+                    prev_taps_3d,
+                    fc_mod.weight,
+                    fc_mod.scales,
+                    getattr(fc_mod, "biases", None),
+                    transpose=True,
+                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
+                    bits=int(getattr(fc_mod, "bits", 4) or 4),
+                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
+                )
+            else:
+                fc_out = fc_mod(prev_taps_3d)
+            context = drafter.hidden_norm(fc_out)
+            slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
+                1, 1, n_obs, 1
+            )
+            updated_kv: list[mx.array] = []
+            for idx in range(n_layers):
+                kv_mod = fused_kv[idx] if use_fused_kv else None
+                if kv_mod is not None:
+                    attn = drafter.layers[idx].self_attn
+                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
+                        kv_out = mx.quantized_matmul(
+                            context,
+                            kv_mod.weight,
+                            kv_mod.scales,
+                            getattr(kv_mod, "biases", None),
+                            transpose=True,
+                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
+                            bits=int(getattr(kv_mod, "bits", 4) or 4),
+                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
+                        )
+                    else:
+                        kv_out = kv_mod(context)
+                    k_new, v_new = kv_split_norm_rope(
+                        kv_out,
+                        attn.k_norm.weight,
+                        prev_pos_arr,
+                        num_kv_heads=attn.kv_heads,
+                        head_dim=attn.head_dim,
+                        rms_eps=float(attn.k_norm.eps),
+                        rope_base=float(attn.rope_base),
+                    )
+                else:
+                    k_new, v_new = drafter.layers[idx].self_attn.key_value(
+                        context, prev_pos_arr
+                    )
+                k_buf = flat_ring_kv[2 * idx]
+                v_buf = flat_ring_kv[2 * idx + 1]
+                if k_new.dtype != ring_dtype:
+                    k_new = k_new.astype(ring_dtype)
+                if v_new.dtype != ring_dtype:
+                    v_new = v_new.astype(ring_dtype)
+                updated_kv.append(mx.put_along_axis(k_buf, slots_4d, k_new, axis=2))
+                updated_kv.append(mx.put_along_axis(v_buf, slots_4d, v_new, axis=2))
+
+            candidate_ids, table = propose_step(
+                anchor_id_arr,
+                pos_arr,
+                ring_start_arr,
+                ring_end_arr,
+                *updated_kv,
+            )
+            return (candidate_ids, table, *updated_kv)
+
+        return observe_propose_step
+
+    def _get_obs_propose_fn(
+        self,
+        *,
+        observe_rows: int,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+        compiled: bool,
+        block_size_override: int | None = None,
+    ):
+        p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        key = (int(observe_rows), int(ring_cap), int(width), str(ring_dtype), bool(compiled), p_block)
+        fn = self._obs_propose_fns.get(key)
+        if fn is None:
+            raw = self._build_observe_propose_callable(
+                observe_rows=int(observe_rows),
+                ring_cap=int(ring_cap),
+                width=int(width),
+                ring_dtype=ring_dtype,
+                propose_block_size=p_block,
+            )
+            fn = mx.compile(raw) if compiled else raw
+            self._obs_propose_fns[key] = fn
+        return fn
+
+    def propose_with_observe(
+        self,
+        ring: StaticContextRing,
+        prev_taps_3d: mx.array,
+        prev_pos: int,
+        anchor: int,
+        *,
+        candidates: int | None = None,
+        quiet: bool = False,
+        block_size_override: int | None = None,
+    ) -> BlockProposal:
+        """Fuse ``observe(prev_taps_3d at prev_pos) + propose(anchor at ring.end)`` in one CB."""
+
+        started = time.perf_counter()
+        width = self._resolve_width(candidates)
+        p_block = int(
+            self.spec.block_size if block_size_override is None else block_size_override
+        )
+        n_obs = int(prev_taps_3d.shape[0] if prev_taps_3d.ndim == 2 else prev_taps_3d.shape[1])
+        n_layers = int(ring.num_layers)
+
+        prev_pos_arr = mx.array([int(prev_pos)], dtype=mx.int32)
+        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
+        pos_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
+        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
+        # Drop ring references before invocation so MLX/ReplaySite donate ring KV in place.
+        ring.keys = []
+        ring.values = []
+        inputs = [
+            prev_taps_3d,
+            prev_pos_arr,
+            anchor_id_arr,
+            pos_arr,
+            ring_start_arr,
+            ring_end_arr,
+            *flat_kv,
+        ]
+        del flat_kv
+
+        can_native = (
+            self._native_enabled
+            and self._compiled_enabled
+            and self._site is not None
+            and mx.default_device() == mx.gpu
+            and not self._site.declined()
+        )
+        geometry = (
+            "obs_prop",
+            int(ring.capacity),
+            int(width),
+            str(ring.dtype),
+            bool(self._compact_head is not None),
+            p_block,
+            n_obs,
+        )
+        family = geometry[:5]
+        ticket = None
+        try:
+            if can_native and self._site is not None:
+                if self._site.plan(geometry, quiet=bool(quiet), family=family):
+                    ticket = self._site.begin(
+                        geometry,
+                        inputs,
+                        extra_refs=2,
+                        quiet=bool(quiet),
+                        planned=True,
+                        kin=geometry,
+                    )
+
+            if ticket is not None and ticket.native:
+                outputs = ticket.outputs
+                self.propose_native += 1
+            elif self._compiled_enabled:
+                fn = self._get_obs_propose_fn(
+                    observe_rows=n_obs,
+                    ring_cap=ring.capacity,
+                    width=width,
+                    ring_dtype=ring.dtype,
+                    compiled=True,
+                    block_size_override=p_block,
+                )
+                try:
+                    outputs = fn(*inputs)
+                except Exception as exc:
+                    if ticket is not None:
+                        ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
+                    raise
+                self.propose_compiled += 1
+            else:
+                fn = self._get_obs_propose_fn(
+                    observe_rows=n_obs,
+                    ring_cap=ring.capacity,
+                    width=width,
+                    ring_dtype=ring.dtype,
+                    compiled=False,
+                    block_size_override=p_block,
+                )
+                outputs = fn(*inputs)
+                self.propose_eager += 1
+        except Exception:
+            if not ring.keys:
+                tail_kv = inputs[6 : 6 + 2 * n_layers]
+                ring.keys = [tail_kv[2 * i] for i in range(n_layers)]
+                ring.values = [tail_kv[2 * i + 1] for i in range(n_layers)]
+            raise
+
+        candidate_ids = outputs[0]
+        table = outputs[1]
+        kv_out = outputs[2 : 2 + 2 * n_layers]
+        ring.keys = [kv_out[2 * i] for i in range(n_layers)]
+        ring.values = [kv_out[2 * i + 1] for i in range(n_layers)]
+        del inputs
+
+        if ticket is not None:
+            ticket.finish(outputs)
+        if ticket is None or ticket.kind == "fallback":
+            mx.async_eval(*outputs)
+            mx.eval(candidate_ids, table)
+
+        self.observe_compiled += 1
+        self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
+        return BlockProposal(
+            candidates=np.array(candidate_ids, dtype=np.int64),
+            transitions=np.array(table, dtype=np.float32),
+            nucleus=self.spec.head is not ProposalHead.PAIRWISE,
+            vocab_size=self.spec.vocab_size,
+        )
+
     def _get_propose_fn(
         self,
         ring_cap: int,
@@ -1154,11 +1435,15 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         *,
         compiled: bool,
+        block_size_override: int | None = None,
     ):
-        key = (int(ring_cap), int(width), str(ring_dtype), bool(compiled))
+        p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
+        key = (int(ring_cap), int(width), str(ring_dtype), bool(compiled), p_block)
         fn = self._propose_fns.get(key)
         if fn is None:
-            raw = self._build_propose_callable(ring_cap, width, ring_dtype)
+            raw = self._build_propose_callable(
+                ring_cap, width, ring_dtype, block_size_override=p_block
+            )
             fn = mx.compile(raw) if compiled else raw
             self._propose_fns[key] = fn
         return fn
@@ -1170,11 +1455,15 @@ class FastBlockDrafterRuntime:
         *,
         candidates: int | None = None,
         quiet: bool = False,
+        block_size_override: int | None = None,
     ) -> BlockProposal:
         """Draft the block following ``anchor`` at ``ring.end``."""
 
         started = time.perf_counter()
         width = self._resolve_width(candidates)
+        p_block = int(
+            self.spec.block_size if block_size_override is None else block_size_override
+        )
 
         anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
         pos_arr = mx.array([int(ring.end)], dtype=mx.int32)
@@ -1195,10 +1484,12 @@ class FastBlockDrafterRuntime:
             int(width),
             str(ring.dtype),
             bool(self._compact_head is not None),
+            p_block,
         )
+        family = geometry[:4]
         ticket = None
         if can_native and self._site is not None:
-            if self._site.plan(geometry, quiet=bool(quiet), family=geometry):
+            if self._site.plan(geometry, quiet=bool(quiet), family=family):
                 ticket = self._site.begin(
                     geometry,
                     inputs,
@@ -1214,7 +1505,13 @@ class FastBlockDrafterRuntime:
             candidate_ids, table = outputs[0], outputs[1]
             self.propose_native += 1
         elif self._compiled_enabled:
-            fn = self._get_propose_fn(ring.capacity, width, ring.dtype, compiled=True)
+            fn = self._get_propose_fn(
+                ring.capacity,
+                width,
+                ring.dtype,
+                compiled=True,
+                block_size_override=p_block,
+            )
             try:
                 outputs = fn(*inputs)
             except Exception as exc:
@@ -1228,7 +1525,13 @@ class FastBlockDrafterRuntime:
             candidate_ids, table = outputs[0], outputs[1]
             self.propose_compiled += 1
         else:
-            fn = self._get_propose_fn(ring.capacity, width, ring.dtype, compiled=False)
+            fn = self._get_propose_fn(
+                ring.capacity,
+                width,
+                ring.dtype,
+                compiled=False,
+                block_size_override=p_block,
+            )
             candidate_ids, table = fn(*inputs)
             mx.eval(candidate_ids, table)
             self.propose_eager += 1

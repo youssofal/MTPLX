@@ -186,7 +186,7 @@ def _nax_q4_kernel(
         )
         out_dtype = mx.float32
 
-    desc_k = 64 if n_sgs >= 8 else 32
+    desc_k = 64 if (n_sgs >= 8 or sg_n >= 32) else 32
     if desc_k == 64:
         mm_decl = f"""
   constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -307,6 +307,10 @@ def _select_q4_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
     """
 
     bm = 8 if m <= 8 else 16
+    if n >= 65536:
+        # s2x32_dk64 uses 8 KB TG memory (4 TGs/core on M5 Max) and measured
+        # 790 us vs 860 us on 248K x 2048 LM heads (362 vs 332 GB/s).
+        return bm, 2, 32, 1
     if n >= 12288:
         return bm, 8, 16, 1
     if n >= 8192:
@@ -570,13 +574,21 @@ def install_smode_q4_verify_packs(rt: Any, *, group_size: int = 64) -> dict[str,
                 installed += 1
                 extra_bytes += int(pack[0].nbytes + pack[1].nbytes + pack[2].nbytes)
 
+    # Keep hc_verify_q8 on 2048-wide trunks (35B) unless MTPLX_QWEN4_HC_VERIFY_Q4=1
+    # is explicitly requested: hc_q4 saved only 0.09 ms while adding 180 MB RAM and
+    # degrading speculative drafter tap acceptance on long verbatim edits.
     hc_q4_modules = 0
     try:
-        from mtplx.kernels.hc_verify_read_q4 import bind_model_hc_q4
+        from mtplx.kernels.hc_verify_read_q4 import bind_model_hc_q4, hc_verify_q4_enabled
 
-        hc_rep = bind_model_hc_q4(model, group_size=int(group_size), force=True)
-        hc_q4_modules = int(hc_rep.get("modules", 0) or 0)
-        extra_bytes += int(hc_rep.get("bytes", 0) or 0)
+        hidden_size = int(getattr(getattr(inner, "args", None), "hidden_size", 0) or 0)
+        if not hidden_size and layers:
+            hm = getattr(layers[0], "attn_hyper_connection", None)
+            hidden_size = int(getattr(hm, "hidden_size", 0) or 0)
+        if hc_verify_q4_enabled() or hidden_size > 2048:
+            hc_rep = bind_model_hc_q4(model, group_size=int(group_size), force=True)
+            hc_q4_modules = int(hc_rep.get("modules", 0) or 0)
+            extra_bytes += int(hc_rep.get("bytes", 0) or 0)
     except Exception:
         hc_q4_modules = 0
 

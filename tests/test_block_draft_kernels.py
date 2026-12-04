@@ -211,3 +211,71 @@ def test_gated_conv_causal_parity(with_residual: bool) -> None:
             ref = ref + np.array(res.astype(mx.float32))[0].astype(np.float64)
         max_err = float(np.max(np.abs(np.array(got.astype(mx.float32))[0] - ref)))
         assert max_err < 2e-2, f"side={side} with_residual={with_residual} max_err={max_err}"
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("block_size", [4, 8])
+def test_ring_gqa_shared4_kernel_parity(causal: bool, block_size: int) -> None:
+    """Exercise the shared-4 GQA Metal kernel (head_dim=128, gqa=8, bf16, wrapped ring)."""
+
+    hq, hkv, d, cap, window = 16, 2, 128, 64, 48
+    ring_start, ring_end = 50, 95  # wraps past cap=64
+    pos0 = ring_end
+
+    rng = np.random.default_rng(701 + 17 * int(causal) + block_size)
+    q = mx.array(rng.normal(0.0, 0.25, size=(1, block_size, hq, d)).astype(np.float32), dtype=mx.bfloat16)
+    ctx_k = mx.array(rng.normal(0.0, 0.25, size=(1, hkv, cap, d)).astype(np.float32), dtype=mx.bfloat16)
+    ctx_v = mx.array(rng.normal(0.0, 0.25, size=(1, hkv, cap, d)).astype(np.float32), dtype=mx.bfloat16)
+    bk = mx.array(rng.normal(0.0, 0.25, size=(1, block_size, hkv, d)).astype(np.float32), dtype=mx.bfloat16)
+    bv = mx.array(rng.normal(0.0, 0.25, size=(1, block_size, hkv, d)).astype(np.float32), dtype=mx.bfloat16)
+
+    got = ring_gqa_attention(
+        q,
+        ctx_k,
+        ctx_v,
+        bk,
+        bv,
+        mx.array([ring_start], dtype=mx.int32),
+        mx.array([ring_end], dtype=mx.int32),
+        mx.array([pos0], dtype=mx.int32),
+        window=window,
+        causal=causal,
+    )
+    mx.eval(got)
+
+    # Eager FP64 reference over wrapped ring + block keys/values
+    q_np = np.array(q.astype(mx.float32))[0].astype(np.float64)
+    ck_np = np.array(ctx_k.astype(mx.float32))[0].astype(np.float64)
+    cv_np = np.array(ctx_v.astype(mx.float32))[0].astype(np.float64)
+    bk_np = np.array(bk.astype(mx.float32))[0].astype(np.float64)
+    bv_np = np.array(bv.astype(mx.float32))[0].astype(np.float64)
+    scale = 1.0 / np.sqrt(float(d))
+    gqa = hq // hkv
+
+    ref = np.zeros((block_size, hq, d), dtype=np.float64)
+    for b_i in range(block_size):
+        qpos = pos0 + b_i
+        for h_i in range(hq):
+            kvh = h_i // gqa
+            ks = []
+            vs = []
+            for p in range(ring_start, ring_end):
+                if qpos - p < window:
+                    slot = p % cap
+                    ks.append(ck_np[kvh, slot])
+                    vs.append(cv_np[kvh, slot])
+            for j in range(block_size):
+                if not causal or j <= b_i:
+                    ks.append(bk_np[j, kvh])
+                    vs.append(bv_np[j, kvh])
+            k_mat = np.stack(ks, axis=0)
+            v_mat = np.stack(vs, axis=0)
+            scores = (k_mat @ q_np[b_i, h_i]) * scale
+            scores -= np.max(scores)
+            probs = np.exp(scores)
+            probs /= np.sum(probs)
+            ref[b_i, h_i] = probs @ v_mat
+
+    got_np = np.array(got.astype(mx.float32))[0].reshape(block_size, hq, d)
+    max_err = float(np.max(np.abs(got_np - ref)))
+    assert max_err < 2e-2, f"causal={causal} block_size={block_size} max_err={max_err}"

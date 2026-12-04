@@ -539,6 +539,179 @@ def _greedy_chain_walk_kernel():
     )
 
 
+_RING_GQA_SHARED4_SRC = r"""
+    // Grid: ((NUM_HEADS / 4) * 256, BLOCK_SIZE, 1), TG: (256, 1, 1) = 8 SGs.
+    // 4 Q heads sharing 1 KV head x 1 Q row per TG -> 4x less KV DRAM traffic,
+    // vectorized uint2 (4 bf16/lane) loads, 1-barrier parallel 4-SG reduction.
+    constexpr uint NSG = 8u;
+    constexpr uint HPT = 4u;
+    constexpr uint HEAD_DIM = 128u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2e = float(SCALE_LIT) * LOG2E;
+
+    const uint head_group = threadgroup_position_in_grid.x;
+    const uint q_row = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint head0 = head_group * HPT;
+    if (head0 >= uint(NUM_HEADS) || q_row >= uint(BLOCK_SIZE)) return;
+
+    const uint kv_head = head0 / uint(GQA_RATIO);
+    const uint d0 = lane * 4u;
+
+    float4 qv[HPT];
+    float4 acc[HPT];
+    float mv[HPT];
+    float lv[HPT];
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < HPT; ++g) {
+        const uint qb = (q_row * uint(NUM_HEADS) + (head0 + g)) * HEAD_DIM + d0;
+        qv[g] = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(q + qb))) * scale_log2e;
+        acc[g] = float4(0.0f);
+        mv[g] = -1e38f;
+        lv[g] = 0.0f;
+    }
+
+    const int r_start = ring_start[0];
+    const int r_end = ring_end[0];
+    const int p = pos[0];
+    int win_start = r_start;
+    if (WINDOW > 0) {
+        const int w0 = (p + int(q_row)) - int(WINDOW) + 1;
+        if (w0 > win_start) win_start = w0;
+    }
+
+    const uint ring_head_base = kv_head * uint(RING_CAP) * HEAD_DIM;
+    if (win_start < r_end) {
+        const int n_ctx = r_end - win_start;
+        const int chunk = (n_ctx + int(NSG) - 1) / int(NSG);
+        const int s_begin = int(sg) * chunk;
+        const int s_end = min(n_ctx, s_begin + chunk);
+        if (s_begin < s_end) {
+            int k_pos = win_start + s_begin;
+            int slot = k_pos % int(RING_CAP);
+            if (slot < 0) slot += int(RING_CAP);
+            for (int step = s_begin; step < s_end; ++step) {
+                const uint kb = ring_head_base + uint(slot) * HEAD_DIM + d0;
+                const float4 kf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(ring_k + kb)));
+                const float4 vf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(ring_v + kb)));
+                #pragma clang loop unroll(full)
+                for (uint g = 0u; g < HPT; ++g) {
+                    const float4 prod = qv[g] * kf;
+                    const float sc = simd_sum((prod.x + prod.y) + (prod.z + prod.w));
+                    const float mn = (lv[g] == 0.0f) ? sc : max(mv[g], sc);
+                    const float a = (lv[g] == 0.0f) ? 0.0f : metal::exp2(mv[g] - mn);
+                    const float b = metal::exp2(sc - mn);
+                    lv[g] = lv[g] * a + b;
+                    mv[g] = mn;
+                    acc[g] = acc[g] * a + b * vf;
+                }
+                ++slot;
+                if (slot == int(RING_CAP)) slot = 0;
+            }
+        }
+    }
+
+    if (sg == 0u) {
+        const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_SIZE);
+        for (uint b = 0u; b < b_limit; ++b) {
+            const uint bb = (b * uint(NUM_KV_HEADS) + kv_head) * HEAD_DIM + d0;
+            const float4 kf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(block_k + bb)));
+            const float4 vf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(block_v + bb)));
+            #pragma clang loop unroll(full)
+            for (uint g = 0u; g < HPT; ++g) {
+                const float4 prod = qv[g] * kf;
+                const float sc = simd_sum((prod.x + prod.y) + (prod.z + prod.w));
+                const float mn = (lv[g] == 0.0f) ? sc : max(mv[g], sc);
+                const float a = (lv[g] == 0.0f) ? 0.0f : metal::exp2(mv[g] - mn);
+                const float b_w = metal::exp2(sc - mn);
+                lv[g] = lv[g] * a + b_w;
+                mv[g] = mn;
+                acc[g] = acc[g] * a + b_w * vf;
+            }
+        }
+    }
+
+    threadgroup float tg_m[HPT][NSG];
+    threadgroup float tg_l[HPT][NSG];
+    threadgroup float tg_o[HPT][NSG][HEAD_DIM];
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint g = 0u; g < HPT; ++g) {
+            tg_m[g][sg] = mv[g];
+            tg_l[g][sg] = lv[g];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < HPT; ++g) {
+        tg_o[g][sg][d0 + 0u] = acc[g].x;
+        tg_o[g][sg][d0 + 1u] = acc[g].y;
+        tg_o[g][sg][d0 + 2u] = acc[g].z;
+        tg_o[g][sg][d0 + 3u] = acc[g].w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < HPT) {
+        const uint g = sg;
+        float m_all = -1e38f;
+        bool any_valid = false;
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < NSG; ++s) {
+            if (tg_l[g][s] > 0.0f) {
+                m_all = any_valid ? max(m_all, tg_m[g][s]) : tg_m[g][s];
+                any_valid = true;
+            }
+        }
+        float w_s[NSG];
+        float l_all = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < NSG; ++s) {
+            if (tg_l[g][s] > 0.0f) {
+                w_s[s] = metal::exp2(tg_m[g][s] - m_all);
+                l_all += tg_l[g][s] * w_s[s];
+            } else {
+                w_s[s] = 0.0f;
+            }
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float4 sum_v = float4(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < NSG; ++s) {
+            if (w_s[s] != 0.0f) {
+                sum_v.x += tg_o[g][s][d0 + 0u] * w_s[s];
+                sum_v.y += tg_o[g][s][d0 + 1u] * w_s[s];
+                sum_v.z += tg_o[g][s][d0 + 2u] * w_s[s];
+                sum_v.w += tg_o[g][s][d0 + 3u] * w_s[s];
+            }
+        }
+        const uint ob = (q_row * uint(NUM_HEADS) + (head0 + g)) * HEAD_DIM + d0;
+        const vec<bfloat, 4> res = vec<bfloat, 4>(sum_v * inv_l);
+        *(device uint2*)(out + ob) = as_type<uint2>(res);
+    }
+"""
+
+
+@lru_cache(maxsize=16)
+def _ring_gqa_shared4_kernel(scale_lit: str):
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_ring_gqa_s4",
+        input_names=[
+            "q",
+            "ring_k",
+            "ring_v",
+            "block_k",
+            "block_v",
+            "ring_start",
+            "ring_end",
+            "pos",
+        ],
+        output_names=["out"],
+        header=_METAL_HEADER,
+        source=_RING_GQA_SHARED4_SRC.replace("SCALE_LIT", scale_lit),
+        ensure_row_contiguous=True,
+    )
+
+
 def ring_gqa_attention(
     q: mx.array,
     ring_k: mx.array,
@@ -568,6 +741,25 @@ def ring_gqa_attention(
     v_in = ring_v if ring_v.dtype == dtype else ring_v.astype(dtype)
     bk_in = block_k if block_k.dtype == dtype else block_k.astype(dtype)
     bv_in = block_v if block_v.dtype == dtype else block_v.astype(dtype)
+
+    if dtype == mx.bfloat16 and head_dim == 128 and gqa_ratio >= 4 and (gqa_ratio % 4) == 0:
+        head_groups = num_heads // 4
+        return _ring_gqa_shared4_kernel(f"{eff_scale:.9e}f")(
+            inputs=[q, k_in, v_in, bk_in, bv_in, ring_start, ring_end, pos],
+            template=[
+                ("NUM_HEADS", num_heads),
+                ("NUM_KV_HEADS", num_kv_heads),
+                ("GQA_RATIO", gqa_ratio),
+                ("BLOCK_SIZE", block_size),
+                ("RING_CAP", ring_cap),
+                ("WINDOW", 0 if window is None else int(window)),
+                ("CAUSAL", 1 if causal else 0),
+            ],
+            grid=(head_groups * 256, block_size, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, block_size, num_heads * head_dim)],
+            output_dtypes=[dtype],
+        )[0]
 
     row_tiles = (block_size + 1) // 2
     return _ring_gqa_kernel(f"{eff_scale:.9e}f")(

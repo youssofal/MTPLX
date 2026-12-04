@@ -1702,3 +1702,251 @@ def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
     loaded_env_on = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
     assert loaded_env_on._compact_head is fake_inner
     assert loaded_env_on._compact_ids is fake_ids
+
+
+def test_propose_block_size_override_and_fused_observe_propose_bit_exact(tmp_path):
+    """Causal block_size_override=4 matches the first 3 drafts of full block_size=8,
+    and fused ``propose_with_observe`` matches separate ``observe`` + ``propose``."""
+
+    rt = _build_dense_runtime(tmp_path, seed=401)
+    drafter = _make_drafter(
+        "pairwise",
+        seed=402,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=8,
+        window=16,
+        is_causal=True,
+        candidates=4,
+    )
+    dr = FastBlockDrafterRuntime(drafter, TargetHead(rt.model), native_enabled=False)
+
+    rng = np.random.default_rng(403)
+    taps0 = mx.array(rng.normal(0.0, 0.3, size=(6, 128)).astype(np.float32), dtype=mx.bfloat16)
+    taps1 = mx.array(rng.normal(0.0, 0.3, size=(4, 128)).astype(np.float32), dtype=mx.bfloat16)
+    mx.eval(taps0, taps1)
+
+    ring_full = dr.new_ring(dtype=mx.bfloat16, headroom=8)
+    ring_short = dr.new_ring(dtype=mx.bfloat16, headroom=8)
+    dr.observe(ring_full, taps0, position=0, sync=True)
+    dr.observe(ring_short, taps0, position=0, sync=True)
+
+    p8 = dr.propose(ring_full, 11, candidates=4, block_size_override=8)
+    p4 = dr.propose(ring_short, 11, candidates=4, block_size_override=4)
+    assert p4.candidates.shape == (3, 4)
+    assert np.array_equal(p4.candidates, p8.candidates[:3])
+    assert np.allclose(p4.transitions, p8.transitions[:3], atol=1e-4, rtol=1e-4)
+
+    # Compare separate observe(taps1[:keep]) + propose vs fused propose_with_observe(taps1)
+    keep = 2
+    dr.observe(ring_full, taps1[:keep], position=6, sync=True)
+    ref_p = dr.propose(ring_full, 17, candidates=4, block_size_override=4)
+
+    ring_short.end = 6 + keep
+    fused_p = dr.propose_with_observe(
+        ring_short, taps1, 6, 17, candidates=4, block_size_override=4
+    )
+    assert np.array_equal(fused_p.candidates, ref_p.candidates)
+    assert np.allclose(fused_p.transitions, ref_p.transitions, atol=1e-4, rtol=1e-4)
+
+
+def test_adaptive_censored_ema_unbiased_and_hysteresis():
+    """Right-censored geometric MLE avoids M=4 lock-in and respects hysteresis."""
+
+    from mtplx.block_draft.serve_loop import (
+        _choose_adaptive_round_width,
+        _update_censored_accept_ema,
+    )
+
+    # Even starting deeply pessimistic in M=4, repeated full-accept k=3 rounds
+    # must push p_hat cleanly above 0.90 so M=8 is recovered.
+    s, f, p = 1.0, 4.0, 0.20
+    for _ in range(12):
+        s, f, p = _update_censored_accept_ema(s, f, accepted=3, verify_width=4)
+    assert p > 0.90
+    assert (
+        _choose_adaptive_round_width(
+            p, cost_4=10.5, cost_8=16.0, remaining_tokens=64, current_width=4, hysteresis=0.04
+        )
+        == 8
+    )
+
+    # Hysteresis band around exact crossover ratio = 16.0/10.5 = 1.5238 -> p* = 0.8507
+    p_mid = 0.85
+    assert (
+        _choose_adaptive_round_width(
+            p_mid, cost_4=10.5, cost_8=16.0, remaining_tokens=64, current_width=4, hysteresis=0.04
+        )
+        == 4
+    )
+    assert (
+        _choose_adaptive_round_width(
+            p_mid, cost_4=10.5, cost_8=16.0, remaining_tokens=64, current_width=8, hysteresis=0.04
+        )
+        == 8
+    )
+    # Tail <= 4 selects M=4 when allowed
+    assert (
+        _choose_adaptive_round_width(
+            0.95, cost_4=10.5, cost_8=16.0, remaining_tokens=4, allow_tail_short=True
+        )
+        == 4
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required for native ReplaySite")
+def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch):
+    """Widened Qwen4 trunk WITH a PLE layer runs in-graph deferred PLE commit across
+    both single-CB greedy round and sampled M=8 <-> M=4 switches, bit-exact with eager AR."""
+
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    import mtplx.models.qwen4_exp as qwen4_exp
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+
+    mx.random.seed(507)
+    args = qwen4_exp.TextArgs(
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=VOCAB,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=4,
+        hc_lowrank=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=64,
+        indexer_compress_ratio=2,
+        ple_layer_ids=[1],
+        tie_word_embeddings=False,
+        partial_rotary_factor=1.0,
+        mrope_section=[6, 5, 5],
+    )
+    model = qwen4_exp.TextModel(args)
+    params = [
+        (k, v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
+        for k, v in tree_flatten(model.parameters())
+    ]
+    model.update(tree_unflatten(params))
+    for layer in model.model.layers:
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            gdn.A_log = gdn.A_log.astype(mx.float32)
+            projs = [gdn.in_proj_qkv, gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a]
+            q_parts = [mx.quantize(p.weight, group_size=64, bits=4, mode="affine") for p in projs]
+            rows = [int(w.shape[0]) for w, _, _ in q_parts]
+            splits = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]]
+            f_w = mx.concatenate([w for w, _, _ in q_parts], axis=0)
+            f_s = mx.concatenate([s for _, s, _ in q_parts], axis=0)
+            f_b = mx.concatenate([b for _, _, b in q_parts], axis=0)
+            gdn.in_proj_fused = qwen4_exp._FusedGDNInProj(f_w, f_s, f_b, 64, 4, "affine", splits)
+            for sub in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+                gdn.pop(sub, None)
+    model.eval()
+    mx.eval(model.parameters())
+
+    rt = SimpleNamespace(
+        model=model,
+        tokenizer=None,
+        model_path=tmp_path,
+        make_cache=model.make_cache,
+    )
+    drafter = _make_drafter(
+        "pairwise",
+        seed=509,
+        dtype=mx.bfloat16,
+        hidden_size=128,
+        intermediate_size=256,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=32,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=8,
+        window=12,
+        is_causal=True,
+        candidates=4,
+    )
+    dr = FastBlockDrafterRuntime(drafter, TargetHead(rt.model))
+
+    prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+    max_tokens = 20
+    ar_tokens = _greedy_ar_reference(model, prompt, max_tokens)
+
+    # 1) Greedy single-CB fused round with in-graph deferred PLE must be bit-exact to AR.
+    res_g = generate_block_draft(
+        rt,
+        prompt,
+        drafter_rt=dr,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=max_tokens,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+    )
+    assert res_g.tokens == ar_tokens
+    assert res_g.extra["fused_round_native_rounds"] > 0
+
+    # 2) Exercise M=8 -> M=4 -> M=8 width transitions with zero-copy native-width captures
+    #    and deferred PLE commit + flush_deferred_gdn() matching AR bit-for-bit.
+    adapter = BlockDraftTargetAdapter(
+        rt, tap_layers=(0, 2), block_size=8, verify_quiet=False
+    )
+    first_logits, _taps = adapter.prefill(prompt, tail=8, reserve_tokens=32)
+    assert adapter._deferred_gdn_enabled is True
+    assert adapter._deferred_ple_enabled is True
+    toks = [int(mx.argmax(first_logits, axis=-1).item())]
+    greedy_smp = Sampler(temperature=0.0, top_p=1.0, top_k=0)
+    widths = [8, 4, 4, 8, 4, 8]
+    wi = 0
+    while len(toks) < max_tokens:
+        w = widths[wi % len(widths)]
+        wi += 1
+        block = [toks[-1]] + [((toks[-1] + j + 1) % VOCAB) for j in range(w - 1)]
+        step = adapter.verify(block, sampler=greedy_smp, committed_tokens=len(toks))
+        best = [int(x) for x in np.asarray(step.greedy_ids).reshape(-1).tolist()]
+        acc = w - 1
+        nxt = best[acc]
+        for i, d in enumerate(block[1:]):
+            if int(d) != best[i]:
+                acc = i
+                nxt = best[i]
+                break
+        keep = acc + 1
+        for t in [*block[1 : 1 + acc], nxt]:
+            if len(toks) < max_tokens:
+                toks.append(int(t))
+        adapter.commit(keep, committed_tokens=len(toks))
+    adapter.flush_deferred_gdn()
+    assert toks == ar_tokens
+
+    # 3) Sampled path exercises fused propose_with_observe + adaptive M=4/M=8 with PLE.
+    res_s = generate_block_draft(
+        rt,
+        prompt,
+        drafter_rt=dr,
+        sampler=Sampler(temperature=0.8, top_p=0.95, top_k=8),
+        max_tokens=16,
+        seed=7,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+    )
+    assert len(res_s.tokens) == 16
+    assert res_s.native_verify_rounds > 0

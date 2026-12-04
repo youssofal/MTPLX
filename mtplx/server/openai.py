@@ -1436,7 +1436,7 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
                 from mtplx.engine.contracts import ComputeMode
 
                 mode = _resolve_server_compute_mode(args)
-                if mode == ComputeMode.SMODE_STANDARD:
+                if mode == ComputeMode.SMODE_STANDARD and family != "qwen4_moe":
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
                     stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
                     stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
