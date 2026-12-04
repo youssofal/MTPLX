@@ -184,10 +184,22 @@ def _deferred_gdn_layer_specs(
         if layer_idx >= len(layers):
             return None
         gdn = getattr(layers[layer_idx], "linear_attn", None)
-        if gdn is None or getattr(gdn, "in_proj_fused", None) is None:
+        fused = getattr(gdn, "in_proj_fused", None) if gdn is not None else None
+        if gdn is None or fused is None:
             return None
-        if not gdn_deferred_verify.geometry_supported(
-            int(gdn.num_v_heads), int(gdn.num_k_heads), int(gdn.head_v_dim)
+        hv = int(gdn.num_v_heads)
+        hk = int(gdn.num_k_heads)
+        hd = int(gdn.head_v_dim)
+        if not gdn_deferred_verify.geometry_supported(hv, hk, hd):
+            return None
+        v_dim = hv * hd
+        c = 2 * hk * hd + v_dim
+        if (
+            not hasattr(fused, "weight")
+            or not hasattr(fused, "scales")
+            or not hasattr(fused, "biases")
+            or list(getattr(fused, "_splits", ())) != [c, c + v_dim, c + v_dim + hv]
+            or int(fused.weight.shape[0]) != c + v_dim + 2 * hv
         ):
             return None
         specs.append((layer_idx, cache[layer_idx], gdn))
@@ -196,14 +208,19 @@ def _deferred_gdn_layer_specs(
 
 def _deferred_gdn_zero_captures(
     gdn_specs: list[tuple[int, Any, Any]], prev_max: int = 4
-) -> list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]]:
+) -> list[tuple[mx.array, mx.array, mx.array]]:
     from .kernels import gdn_deferred_verify
+    from .kernels.launch_cuts import COMPILED
 
-    caps: list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = []
+    caps: list[tuple[mx.array, mx.array, mx.array]] = []
     leaves: list[mx.array] = []
+    dtypes: set[mx.Dtype] = set()
+    gate_types: set[str] = set()
     for _idx, _entry, gdn in gdn_specs:
         dtype = gdn.conv1d.weight.dtype
-        cap = gdn_deferred_verify.empty_capture(
+        dtypes.add(dtype)
+        gate_types.add(str(getattr(gdn, "output_gate_type", "sigmoid")))
+        cap = gdn_deferred_verify.empty_packed_capture(
             prev_max,
             hv=int(gdn.num_v_heads),
             hk=int(gdn.num_k_heads),
@@ -211,9 +228,14 @@ def _deferred_gdn_zero_captures(
             dtype=dtype,
             batched=True,
         )
-        t5 = (cap.qkv, cap.k, cap.v, cap.a, cap.b)
-        caps.append(t5)
-        leaves.extend(t5)
+        t3 = (cap.proj, cap.k, cap.v)
+        caps.append(t3)
+        leaves.extend(t3)
+    if dtypes:
+        gdn_deferred_verify.warm_tables(
+            tuple(dtypes), (COMPILED,), tuple(gate_types)
+        )
+        gdn_deferred_verify.serving_threads()
     if leaves:
         mx.eval(*leaves)
     return caps
@@ -3564,7 +3586,7 @@ class CompiledVerifyBank:
         for idx, names in self._extra_capture_layout:
             capture_plan.append((cache[idx], capture_pos, len(names)))
             capture_pos += len(names)
-            eff_names = tuple(n for n in names if n != "q")
+            eff_names = tuple(n for n in names if n not in ("q", "a", "b"))
             deferred_capture_plan.append((cache[idx], deferred_capture_pos, len(eff_names)))
             deferred_capture_pos += len(eff_names)
         deferred_zero_captures = (
@@ -3834,13 +3856,13 @@ class CompiledVerifyBank:
         if not 1 <= keep <= 4:
             raise ValueError(f"deferred GDN commit expects keep_tokens in 1..4, got {keep}")
         specs = dispatch["deferred_gdn_specs"]
-        prev_caps: list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = []
+        prev_caps: list[tuple[mx.array, mx.array, mx.array]] = []
         for idx, _entry, _gdn in specs:
             entry = cache[idx]
             rows = getattr(entry, "_mtplx_verify_rows", None)
-            if rows is None or len(rows) != 6:
+            if rows is None or len(rows) != 3:
                 return False
-            prev_caps.append((rows[0], rows[2], rows[3], rows[4], rows[5]))
+            prev_caps.append((rows[0], rows[1], rows[2]))
         dispatch["deferred_prev_captures"] = prev_caps
         dispatch["deferred_pending_keep"] = keep
         dispatch["deferred_rounds"] = int(dispatch.get("deferred_rounds", 0)) + 1
@@ -3859,12 +3881,12 @@ class CompiledVerifyBank:
         specs = dispatch["deferred_gdn_specs"]
         prev_caps = dispatch["deferred_prev_captures"]
         to_eval: list[mx.array] = []
-        for (idx, _entry, gdn), cap5 in zip(specs, prev_caps):
+        for (idx, _entry, gdn), cap3 in zip(specs, prev_caps):
             entry = cache[idx]
             flushed = gdn_deferred_verify.flush_deferred_state(
                 entry.cache[1],
                 entry.cache[0],
-                cap5,
+                cap3,
                 keep,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
@@ -4237,8 +4259,8 @@ class CompiledVerifyBank:
         if deferred_gdn_active:
             pending_keep = int(dispatch.get("deferred_pending_keep", 0) or 0)
             deferred_prev_keep_arr = dispatch["deferred_keep_arrays"][pending_keep]
-            for cap5 in dispatch["deferred_prev_captures"]:
-                deferred_prev_flat.extend(cap5)
+            for cap3 in dispatch["deferred_prev_captures"]:
+                deferred_prev_flat.extend(cap3)
             # The previous round's deferred commit is consumed by this verify step.
             dispatch["deferred_pending_keep"] = 0
         if native_site is None and boundary in ("both", "pre"):
@@ -4355,11 +4377,11 @@ class CompiledVerifyBank:
 
         for entry, start, count in active_capture_plan:
             if deferred_gdn_active:
-                qkv_c, k_c, v_c, a_c, b_c = captures_flat[start : start + 5]
-                entry._mtplx_verify_rows = (qkv_c, k_c, k_c, v_c, a_c, b_c)
-                if count > 5:
+                proj_c, k_c, v_c = captures_flat[start : start + 3]
+                entry._mtplx_verify_rows = (proj_c, k_c, v_c)
+                if count > 3:
                     entry._mtplx_verify_ple = tuple(
-                        captures_flat[start + 5 : start + count]
+                        captures_flat[start + 3 : start + count]
                     )
             else:
                 entry._mtplx_verify_rows = tuple(captures_flat[start : start + 6])
@@ -7203,8 +7225,8 @@ class CompiledVerifyBank:
 
                 for idx, kind, _n_leaves in spec:
                     if kind == VERIFY_SPEC_KIND_GDN:
-                        shadow[idx]._mtplx_deferred_prev = tuple(state_in[pos : pos + 5])
-                        pos += 5
+                        shadow[idx]._mtplx_deferred_prev = tuple(state_in[pos : pos + 3])
+                        pos += 3
                 deferred_scope = deferred_gdn_verify_scope(deferred_prev_keep)
             # (2) The existing runtime forward, on shadow containers only.
             causal = contextlib.nullcontext()
@@ -7239,13 +7261,13 @@ class CompiledVerifyBank:
                     continue
                 layer_capture = captures[idx]
                 for key_name in layout:
-                    if deferred_gdn and key_name == "q":
+                    if deferred_gdn and key_name in ("q", "a", "b"):
                         continue
                     captures_flat.append(layer_capture[key_name])
             for idx, names in live._extra_capture_layout:
                 layer_capture = captures[idx]
                 for key_name in names:
-                    if deferred_gdn and key_name == "q":
+                    if deferred_gdn and key_name in ("q", "a", "b"):
                         continue
                     captures_flat.append(layer_capture[key_name])
             state_out: list[Any] = []
