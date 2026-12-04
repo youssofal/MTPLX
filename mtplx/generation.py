@@ -17227,6 +17227,26 @@ def generate_mtpk(
                 _lc_block = [int(t) for t in _lc_prop.tokens[:_lc_cap]]
                 if constraint is not None:
                     _lc_block = _lc_block[: constraint.validate_prefix(_lc_block)]
+                _lc_fixed_m4_widths = (
+                    (frozenset({4, 9}) | frozenset(_cb_compiled_widths or ()))
+                    if (
+                        qwen4_fixed_m4_compiled_verify
+                        and family_capture_commit_active
+                        and compiled_verify_bank is not None
+                        and fixed_m4_copy_windows_enabled()
+                    )
+                    else ()
+                )
+                if _lc_fixed_m4_widths and _lc_block:
+                    # Snap lookup chain length onto the compiled fixed-M4 ladder
+                    # (T=4 reuses the already-live verify program with zero extra
+                    # trace; T=9 covers long 8-token coding/copy chains).
+                    if len(_lc_block) >= 8 and 9 in _lc_fixed_m4_widths:
+                        _lc_block = _lc_block[:8]
+                    elif len(_lc_block) >= 3 and 4 in _lc_fixed_m4_widths:
+                        _lc_block = _lc_block[:3]
+                    elif (1 + len(_lc_block)) not in _lc_fixed_m4_widths:
+                        _lc_block = []
                 if _lc_block:
                     if (
                         _round_lane is not None
@@ -17356,6 +17376,25 @@ def generate_mtpk(
                         and not qwen4_fixed_m4_compiled_verify
                         and copy_bank_enabled
                     )
+                    _lc_fixed_m4_replayed = False
+                    if _lc_fixed_m4_widths and compiled_verify_bank is not None:
+                        try:
+                            compiled_verify_bank.reserve_fixed_m4_window(
+                                cache,
+                                committed_count=len(tokens) - 1,
+                                window_tokens=_lc_T,
+                            )
+                        except FixedM4GrowthRefused as exc:
+                            pending_primary = int(primary)
+                            memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
+                            event["memory_stop"] = memory_stop
+                            emit_round(event)
+                            break
+                    if qsa_mtp_precompute_active:
+                        precompute_and_stage_qsa_replay_caches(
+                            cache,
+                            window_tokens=_lc_T,
+                        )
                     _lc_before = None
                     if not _lc_skip_verify_snapshot or not _ccopy_capture_lane:
                         started = time.perf_counter()
@@ -17372,6 +17411,7 @@ def generate_mtpk(
                         if family_capture_commit_active
                         else contextlib.nullcontext()
                     )
+                    _lc_ids = mx.array([[int(primary)] + _lc_block])
                     with (
                         _decode_trunk_scope(vision_splice),
                         row_stable_verify(sampler.temperature <= 0),
@@ -17381,7 +17421,7 @@ def generate_mtpk(
                         if _lc_bank_route:
                             _lc_logits, _lc_hidden, _lc_captures = (
                                 compiled_verify_bank.forward_ar_capture(
-                                    mx.array([[int(primary)] + _lc_block]),
+                                    _lc_ids,
                                     cache=cache,
                                     return_hidden=True,
                                     hidden_variant=base_hidden_variant,
@@ -17392,6 +17432,30 @@ def generate_mtpk(
                             event["verify_route"] = (
                                 compiled_verify_bank.last_dispatch_route("v3_lookup_bank")
                             )
+                        elif _lc_fixed_m4_widths and compiled_verify_bank is not None:
+                            ensure_eager_window_capacity(cache, _lc_T)
+                            _lc_compiled = compiled_verify_bank.replay_fixed_m4_copy_window(
+                                _lc_ids,
+                                widths=_lc_fixed_m4_widths,
+                                host_input_ids=[int(primary), *_lc_block],
+                                completion_tokens=tokens,
+                                committed_count=len(tokens) - 1,
+                                cache=cache,
+                            )
+                            if _lc_compiled is not None:
+                                _lc_logits, _lc_hidden = _lc_compiled
+                                _lc_fixed_m4_replayed = True
+                                event["verify_route"] = (
+                                    compiled_verify_bank.last_dispatch_route("v3_lookup_bank")
+                                )
+                            else:
+                                event["verify_route"] = "v3_lookup_block"
+                                _lc_logits, _lc_hidden = rt.forward_ar(
+                                    _lc_ids,
+                                    cache=cache,
+                                    return_hidden=True,
+                                    hidden_variant=base_hidden_variant,
+                                )
                         else:
                             event["verify_route"] = "v3_lookup_block"
                             if compiled_verify_bank is not None:
@@ -17403,7 +17467,7 @@ def generate_mtpk(
                             ensure_eager_window_capacity(cache, _lc_T)
                             if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
                                 _lc_logits, _lc_hidden, _lc_captures = rt.forward_ar_capture(
-                                    mx.array([[int(primary)] + _lc_block]),
+                                    _lc_ids,
                                     cache=cache,
                                     return_hidden=True,
                                     hidden_variant=base_hidden_variant,
@@ -17411,7 +17475,7 @@ def generate_mtpk(
                                 )
                             else:
                                 _lc_logits, _lc_hidden = rt.forward_ar(
-                                    mx.array([[int(primary)] + _lc_block]),
+                                    _lc_ids,
                                     cache=cache,
                                     return_hidden=True,
                                     hidden_variant=base_hidden_variant,
@@ -17476,7 +17540,7 @@ def generate_mtpk(
                     verify_calls += 1
                     _record_bank_round_coverage(
                         route=str(event.get("verify_route", "v3_lookup_block")),
-                        used_bank=bool(_lc_bank_route),
+                        used_bank=bool(_lc_bank_route or _lc_fixed_m4_replayed),
                         proposal_source="lookup_copy",
                         grammar_masked_native=_lc_g_native,
                     )
