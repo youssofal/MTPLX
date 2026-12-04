@@ -9684,6 +9684,7 @@ class Qwen4ExpTextModel(nn.Module):
             1 <= h.shape[1] <= 4
             and taps is None
             and ssm_mask is None
+            and _DEFERRED_GDN_PREV_KEEP.get() is None
             and not self._gdn_compile_explicit_off
             and self._gdn_compiled_env
             and cache[self.ssm_idx] is not None
