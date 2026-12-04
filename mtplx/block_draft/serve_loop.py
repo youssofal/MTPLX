@@ -170,9 +170,14 @@ def load_or_cached_block_drafter(
     """
 
     resolved = Path(path).expanduser().resolve()
+    text_model_pre = _text_model_of(rt)
+    args_pre = getattr(text_model_pre, "args", None)
+    hc_pre = int(getattr(args_pre, "hc_count", 1) or 1)
+    hidden_pre = int(getattr(args_pre, "hidden_size", 0) or 0)
+    auto_default_bits = 8 if (hc_pre > 1 and 0 < hidden_pre <= 2560) else 4
     effective_bits = resolve_quant_bits(
         quant_bits,
-        default_bits=4,
+        default_bits=auto_default_bits,
         respect_env=True,
     )
     cache_key = (
@@ -712,6 +717,23 @@ class VerifyStepResult:
     read_plan: tuple[int, float, bool] | None = None
 
 
+def _hybrid_conv_tape_supported(inner: Any) -> bool:
+    if os.environ.get("MTPLX_CAPTURE_CUSTOM_KERNEL") is not None:
+        return False
+    if mx.default_device() != mx.gpu:
+        return False
+    layers = getattr(inner, "layers", ())
+    saw_linear = False
+    for layer in layers:
+        gdn = getattr(layer, "linear_attn", None)
+        if gdn is None:
+            continue
+        saw_linear = True
+        if int(getattr(gdn, "head_k_dim", 0) or 0) != 128 or int(getattr(gdn, "head_v_dim", 0) or 0) != 128:
+            return False
+    return saw_linear
+
+
 class BlockDraftTargetAdapter:
     """Unified prefill + compiled/native multi-width verify adapter for block drafting.
 
@@ -1170,6 +1192,11 @@ class BlockDraftTargetAdapter:
                 host["capture_schema"] = schema
                 host["capture_leaf_count"] = len(captures_flat)
             else:
+                _cap_backend = (
+                    "linear_gdn_from_conv_tape"
+                    if _hybrid_conv_tape_supported(inner)
+                    else None
+                )
                 with (
                     attention_phase("decode_verify"),
                     model_forward_kind("target_verify"),
@@ -1182,6 +1209,7 @@ class BlockDraftTargetAdapter:
                         input_ids,
                         cache=shadow,
                         return_hidden=False,
+                        capture_backend=_cap_backend,
                         taps=taps_dict,
                     )
 
@@ -1492,11 +1520,17 @@ class BlockDraftTargetAdapter:
                 )
                 self._pending = ("widened", before_states, width)
             else:
+                _cap_backend = (
+                    "linear_gdn_from_conv_tape"
+                    if _hybrid_conv_tape_supported(self.inner)
+                    else None
+                )
                 logits, captures = forward_with_gdn_capture(
                     self.text_model,
                     input_ids,
                     cache=self.cache,
                     return_hidden=False,
+                    capture_backend=_cap_backend,
                     taps=taps_dict,
                 )
                 concatenated_taps = mx.concatenate(

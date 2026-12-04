@@ -71,7 +71,7 @@ CUT = "gdn_rows"
 
 #: Rows the kernel serves: the rows kernel's own range.
 MIN_ROWS = 2
-MAX_ROWS = 6
+MAX_ROWS = 8
 
 #: Contexts a layer can be bound for.  The eager one-row forward is not here:
 #: one row is not this kernel's.
@@ -1001,7 +1001,7 @@ def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.arr
         return None
     if not launch_cuts.serves(CUT):
         return None
-    if not module._fused_conv_norm_rows_applies(B, S, mask, cache):
+    if not module._fused_conv_norm_rows_applies(B, min(S, 6), mask, cache):
         launch_cuts.declined(CUT, "the rows kernel does not serve this call")
         return None
     from mtplx.models import qwen4_exp as family

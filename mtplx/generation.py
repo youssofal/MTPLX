@@ -12113,6 +12113,115 @@ def _commit_ar_prompt_state(
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
 @counted_request
+def _maybe_generate_block_draft(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    *,
+    mode: Mode,
+    max_tokens: int,
+    sampler: SamplerConfig,
+    seed: int,
+    stop_token_ids: set[int] | None,
+    token_callback: Callable[[list[int]], None] | None,
+    prefill_callback: Callable[[dict[str, Any]], None] | None,
+    vision_splice: Any | None,
+    smode_session: Any | None,
+    constraint: Any | None,
+    first_token_logprobs_top_k: int | None,
+) -> GenerationOutput | None:
+    """Dispatch to the clean-room block drafter serving lane when configured."""
+
+    if constraint is not None or first_token_logprobs_top_k is not None or client_controls(sampler):
+        return None
+    from .block_draft import (
+        generate_block_draft,
+        load_or_cached_block_drafter,
+        resolve_block_drafter_path,
+    )
+
+    drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
+    if drafter_path is None:
+        return None
+
+    drafter_rt = load_or_cached_block_drafter(rt, drafter_path)
+    effective_stops = (
+        _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
+    )
+    bd = generate_block_draft(
+        rt,
+        prompt_ids,
+        drafter_rt=drafter_rt,
+        sampler=sampler,
+        max_tokens=max_tokens,
+        seed=seed,
+        stop_token_ids=effective_stops,
+        token_callback=token_callback,
+        vision_splice=vision_splice,
+        smode_session=smode_session,
+    )
+    if prefill_callback is not None:
+        try:
+            prefill_callback(
+                {
+                    "prefill_time_s": float(bd.prefill_s),
+                    "prompt_tokens": int(bd.prompt_tokens),
+                    "cached_tokens": 0,
+                }
+            )
+        except Exception:
+            pass
+    decode_s = max(float(bd.decode_s), 1e-9)
+    total_s = max(float(bd.total_s), 1e-9)
+    decode_tok_s = float(bd.generated_tokens) / decode_s if bd.generated_tokens > 0 else 0.0
+    e2e_tok_s = float(bd.generated_tokens) / total_s if bd.generated_tokens > 0 else 0.0
+    stats = GenerationStats(
+        mode=mode,
+        generated_tokens=int(bd.generated_tokens),
+        elapsed_s=float(bd.total_s),
+        tok_s=decode_tok_s,
+        decode_elapsed_s=float(bd.decode_s),
+        decode_tok_s=decode_tok_s,
+        end_to_end_tok_s=e2e_tok_s,
+        prompt_target_prefill_time_s=float(bd.prefill_s),
+        verify_calls=int(bd.rounds),
+        accepted_drafts=int(bd.accepted_drafts),
+        draft_time_s=float(bd.propose_s),
+        verify_time_s=float(bd.verify_s),
+        commit_time_s=float(bd.commit_s),
+        compiled_verify_admission={
+            "block_drafter": {
+                "active": True,
+                "block_size": int(bd.block_size),
+                "head": str(bd.head),
+                "quant_bits": bd.quant_bits,
+                "rounds": int(bd.rounds),
+                "tokens_per_round": float(bd.tokens_per_round),
+                "accepted_per_round": float(bd.accepted_per_round),
+                "propose_ms_per_round": float(bd.propose_ms_per_round),
+                "verify_ms_per_round": float(bd.verify_ms_per_round),
+                "commit_ms_per_round": float(bd.commit_ms_per_round),
+                "native_propose_rounds": int(bd.native_propose_rounds),
+                "compiled_propose_rounds": int(bd.compiled_propose_rounds),
+                "eager_propose_rounds": int(bd.eager_propose_rounds),
+                "native_verify_rounds": int(bd.native_verify_rounds),
+                "compiled_verify_rounds": int(bd.compiled_verify_rounds),
+                "eager_verify_rounds": int(bd.eager_verify_rounds),
+                "exactness_class": str(bd.exactness_class),
+                "vision_active": bool(bd.vision_active),
+                "rope_delta": bd.rope_delta,
+                "ttft_s": float(bd.ttft_s),
+            }
+        },
+        v3_smode=dict(bd.smode_receipt) if bd.smode_receipt else _lossless_smode_receipt(),
+    )
+    return GenerationOutput(
+        tokens=list(bd.tokens),
+        text=str(bd.text),
+        stats=stats,
+        finish_reason=str(bd.finish_reason),
+    )
+
+
 def generate_ar(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -12190,6 +12299,23 @@ def generate_ar(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _block_draft_ar_out = _maybe_generate_block_draft(
+        rt,
+        prompt_ids,
+        mode="ar",
+        max_tokens=max_tokens,
+        sampler=sampler,
+        seed=seed,
+        stop_token_ids=stop_token_ids,
+        token_callback=token_callback,
+        prefill_callback=prefill_callback,
+        vision_splice=vision_splice,
+        smode_session=_smode_session,
+        constraint=constraint,
+        first_token_logprobs_top_k=first_token_logprobs_top_k,
+    )
+    if _block_draft_ar_out is not None:
+        return _block_draft_ar_out
     counter_start = _runtime_counter_snapshot(rt)
     first_logprobs: FirstTokenLogprobs | None = None
     rng = np.random.default_rng(seed)
@@ -13641,6 +13767,23 @@ def generate_mtpk(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _block_draft_mtp_out = _maybe_generate_block_draft(
+        rt,
+        prompt_ids,
+        mode="mtp",
+        max_tokens=max_tokens,
+        sampler=sampler,
+        seed=seed,
+        stop_token_ids=stop_token_ids,
+        token_callback=token_callback,
+        prefill_callback=prefill_callback,
+        vision_splice=vision_splice,
+        smode_session=_smode_session,
+        constraint=constraint,
+        first_token_logprobs_top_k=first_token_logprobs_top_k,
+    )
+    if _block_draft_mtp_out is not None:
+        return _block_draft_mtp_out
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft

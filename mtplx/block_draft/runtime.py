@@ -579,6 +579,18 @@ class FastBlockDrafterRuntime:
             pins.append(full_vocab_arange)
         self._register_pins(pins)
 
+        _metal_topk_ready = False
+        _metal_topk_mod = None
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            try:
+                from ..kernels import metal_topk_logprobs as _mtk
+
+                if _mtk.probe_supported():
+                    _metal_topk_ready = True
+                    _metal_topk_mod = _mtk
+            except Exception:
+                _metal_topk_ready = False
+
         def propose_step(
             anchor_id_arr: mx.array,
             pos_arr: mx.array,
@@ -622,17 +634,28 @@ class FastBlockDrafterRuntime:
                     x, residual = next_norm(out), out
 
             rows = x[0, 1:]
+
+            def _select_topk(row_logits: mx.array, k: int) -> tuple[mx.array, mx.array]:
+                if _metal_topk_ready and _metal_topk_mod is not None and _metal_topk_mod.supported(row_logits, k):
+                    top_ids, _top_lp, top_vals = _metal_topk_mod.fused_topk_logprobs_with_logits(
+                        row_logits, k, temperature=1.0
+                    )
+                    return top_ids, top_vals
+                ids = mx.argpartition(
+                    -row_logits.astype(mx.float32), kth=k - 1, axis=-1
+                )[:, :k]
+                vals = mx.take_along_axis(row_logits, ids, axis=-1).astype(mx.float32)
+                return ids, vals
+
             if compact_head is not None and compact_ids is not None:
                 logits = compact_head(rows)
                 if full_vocab_arange is not None:
                     local_ids = mx.broadcast_to(
                         full_vocab_arange[None, :], (drafts_per_block, vocab_size)
                     )
+                    unary = mx.take_along_axis(logits, local_ids, axis=-1).astype(mx.float32)
                 else:
-                    local_ids = mx.argpartition(
-                        -logits.astype(mx.float32), kth=width - 1, axis=-1
-                    )[:, :width]
-                unary = mx.take_along_axis(logits, local_ids, axis=-1).astype(mx.float32)
+                    local_ids, unary = _select_topk(logits, width)
                 candidate_ids = compact_ids[local_ids]
             else:
                 logits = target.logits(rows)
@@ -640,11 +663,9 @@ class FastBlockDrafterRuntime:
                     candidate_ids = mx.broadcast_to(
                         full_vocab_arange[None, :], (drafts_per_block, vocab_size)
                     )
+                    unary = mx.take_along_axis(logits, candidate_ids, axis=-1).astype(mx.float32)
                 else:
-                    candidate_ids = mx.argpartition(
-                        -logits.astype(mx.float32), kth=width - 1, axis=-1
-                    )[:, :width]
-                unary = mx.take_along_axis(logits, candidate_ids, axis=-1).astype(mx.float32)
+                    candidate_ids, unary = _select_topk(logits, width)
 
             anchor_row = mx.broadcast_to(
                 anchor_id_arr.astype(candidate_ids.dtype), (1, width)
