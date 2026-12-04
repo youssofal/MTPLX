@@ -309,16 +309,36 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
         "MTPLX_CONTEXT_COPY_K": "12",
         "MTPLX_QWEN4_MOE_COALESCED": "1",
         "MTPLX_FIXED_M4_COPY_WINDOWS": "1",
+        "MTPLX_QWEN4_QPRODUCT": "1",
+        "MTPLX_ROW_STABLE_QPRODUCT": "1",
+        "MTPLX_QWEN4_DEFERRED_GDN_COMMIT": "1",
+        "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
+        "MTPLX_QWEN4_MTP_ADVANCE": "1",
+        "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
+        "MTPLX_METAL_TOPK_SAMPLER": "1",
+        "MTPLX_PLE_GPU": "auto",
+        "MTPLX_PLE_FAST_DECODE": "1",
+        "MTPLX_QSA_DENSE_VERIFY_FUSED": "1",
+        "MTPLX_FRSPEC_PACK_BITS": "4",
+        "MTPLX_HC_PREFILL_NAX": "1",
+        "MTPLX_QSA_NAX_HALF2": "1",
     }
 
-    # Without tensor units, wide prefill knobs are NOT stamped, while portable
-    # decode fast lanes (coalesced MoE, M<=13 copy cap, compiled copy windows) remain on.
+    # Without tensor units, NAX-only prefill knobs are NOT stamped, while portable
+    # decode fast lanes remain ON and S-Mode / opt-in lanes stay OFF.
     portable_stamp = fs.fast_lane_env_stamp(family, capabilities=())
     assert "MTPLX_QWEN4_PREFILL_WIDE_CHUNK" not in portable_stamp
     assert "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT" not in portable_stamp
+    assert "MTPLX_HC_PREFILL_NAX" not in portable_stamp
+    assert "MTPLX_QSA_NAX_HALF2" not in portable_stamp
+    assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in portable_stamp
+    assert "MTPLX_ADAPTIVE_EV_DEPTH" not in portable_stamp
     assert portable_stamp["MTPLX_CONTEXT_COPY_K"] == "12"
     assert portable_stamp["MTPLX_QWEN4_MOE_COALESCED"] == "1"
     assert portable_stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] == "1"
+    assert portable_stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert portable_stamp["MTPLX_QWEN4_QPRODUCT"] == "1"
+    assert portable_stamp["MTPLX_FRSPEC_PACK_BITS"] == "4"
 
 
 # ---------------------------------------------------------------------------

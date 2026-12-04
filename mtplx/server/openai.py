@@ -1421,10 +1421,32 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
     try:
         from mtplx.backends.family_settings import TENSOR_UNIT_GPU, fast_lane_env_stamp
 
+        family = _served_model_family(args)
         capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
-        return dict(
-            fast_lane_env_stamp(_served_model_family(args), capabilities=capabilities)
-        )
+        stamp = dict(fast_lane_env_stamp(family, capabilities=capabilities))
+        if family in {"qwen4_exp", "qwen4_moe", "qwen4"}:
+            if not bool(getattr(args, "load_mtp", True)):
+                for key in (
+                    "MTPLX_QWEN4_DRAFT_PROGRAM",
+                    "MTPLX_QWEN4_MTP_ADVANCE",
+                    "MTPLX_FRSPEC_PACK_BITS",
+                ):
+                    stamp.pop(key, None)
+            try:
+                from mtplx.engine.contracts import ComputeMode
+
+                mode = _resolve_server_compute_mode(args)
+                if mode == ComputeMode.SMODE_STANDARD:
+                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
+                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "32"
+                elif mode == ComputeMode.SMODE_EXTREME:
+                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
+                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
+            except Exception:
+                pass
+        return stamp
     except Exception:
         return {}
 
@@ -54573,6 +54595,19 @@ def _apply_backend_server_defaults(
         and reasoning.default_effort
     ):
         args.reasoning_effort = reasoning.default_effort
+    if (
+        _served_model_family(args) == "qwen4_moe"
+        and not _server_flag_present(
+            explicit_flags, "depth", "mtp-depth", "speculative-depth"
+        )
+        and getattr(args, "depth", None) in (None, 3)
+    ):
+        try:
+            q4_moe_depth = int(os.environ.get("MTPLX_QWEN4_MOE_DEFAULT_DEPTH", "2"))
+        except (TypeError, ValueError):
+            q4_moe_depth = 2
+        if 1 <= q4_moe_depth <= 5:
+            args.depth = q4_moe_depth
     if backend.backend_id != GEMMA4_BACKEND:
         return
 

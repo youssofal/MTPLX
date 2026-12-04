@@ -13564,6 +13564,41 @@ def _model_vision_enabled(model_ref: str) -> bool:
 _CLIENTS_SET_FROM_SERVED_WINDOW = frozenset({"pi", "opencode", "claude-code", "codex"})
 
 
+def _model_config_declared_context_window(
+    inspection: dict[str, Any] | None,
+    args: Any | None = None,
+) -> int | None:
+    model_ref = None
+    if isinstance(inspection, dict):
+        model_ref = inspection.get("model_dir") or inspection.get("runtime_model")
+    if not model_ref and args is not None:
+        model_ref = getattr(args, "model", None)
+    if not model_ref:
+        return None
+    config_path = Path(str(model_ref)) / "config.json"
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    candidates: list[int] = []
+    for section in (config, config.get("text_config", {})):
+        if not isinstance(section, dict):
+            continue
+        for key in (
+            "max_position_embeddings",
+            "model_max_length",
+            "max_sequence_length",
+            "seq_length",
+            "context_length",
+        ):
+            value = section.get(key)
+            if isinstance(value, int) and 0 < value <= 1_048_576:
+                candidates.append(value)
+    return max(candidates) if candidates else None
+
+
 def _start_window_preview(
     inspection: dict[str, Any] | None, *, args: Any, target: str
 ) -> dict[str, Any]:
@@ -13572,11 +13607,15 @@ def _start_window_preview(
     descriptor = descriptor_from_inspection(inspection)
     chosen = getattr(args, "context_window", None)
     maximum = int(descriptor.context_window_policy.maximum)
-    for key in ("model_max_length", "max_position_embeddings", "context_window"):
-        value = inspection.get(key) if isinstance(inspection, dict) else None
-        if isinstance(value, int) and value > 0:
-            maximum = min(maximum, value) if chosen is None else maximum
-            break
+    config_max = _model_config_declared_context_window(inspection, args)
+    if config_max is not None:
+        maximum = config_max if chosen is None else max(maximum, config_max)
+    else:
+        for key in ("model_max_length", "max_position_embeddings", "context_window"):
+            value = inspection.get(key) if isinstance(inspection, dict) else None
+            if isinstance(value, int) and value > 0:
+                maximum = min(maximum, value) if chosen is None else max(maximum, value)
+                break
     preview = {
         "set_by": "you" if chosen is not None else "server_at_start",
         "tokens": int(chosen) if chosen is not None else None,
@@ -13604,12 +13643,19 @@ def _inspection_context_window(
     args: Any | None = None,
 ) -> int:
     descriptor = descriptor_from_inspection(inspection)
+    config_max = _model_config_declared_context_window(inspection, args)
+    policy_max = max(
+        int(descriptor.context_window_policy.maximum),
+        int(config_max) if config_max is not None else 0,
+    )
     requested = getattr(args, "context_window", None) if args is not None else None
     if requested is not None and int(requested) > 0:
-        return min(int(requested), int(descriptor.context_window_policy.maximum))
+        return min(int(requested), policy_max)
     if not isinstance(inspection, dict):
-        return int(descriptor.context_window_policy.default)
+        return int(config_max or descriptor.context_window_policy.default)
     candidates: list[int] = []
+    if config_max is not None:
+        candidates.append(config_max)
     for key in (
         "context_window",
         "context_length",

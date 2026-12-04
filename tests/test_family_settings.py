@@ -178,7 +178,7 @@ def test_descriptor_lookup_returns_the_family_block():
 
 def _serve_args(tmp_path, config):
     model = tmp_path / "model"
-    model.mkdir()
+    model.mkdir(exist_ok=True)
     (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return argparse.Namespace(
         model=str(model), verify_strategy="batched", generation_mode="mtp",
@@ -215,41 +215,67 @@ def test_server_stamps_the_family_block_and_an_operator_export_wins(
     assert overrides["MTPLX_PREFILL_CHUNK_SIZE_REPAGE"] == "4096"
 
 
-def test_server_stamp_is_empty_without_tensor_units(monkeypatch, tmp_path):
+def test_server_stamp_omits_tensor_unit_knobs_without_tensor_units(monkeypatch, tmp_path):
     from mtplx.server import openai
 
     monkeypatch.setattr(openai, "_qwen4_tensor_unit_gpu", lambda: False)
-    stamp_keys = {
+    nax_only_keys = {
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
-        "MTPLX_PREFILL_CHUNK_SIZE_DENSE",
-        "MTPLX_PREFILL_CHUNK_SIZE_REPAGE",
-        "MTPLX_QSA_PREFILL_COMPILE_ROWS",
-        "MTPLX_QSA_PREFILL_SCORE_MB",
-        "MTPLX_PREFILL_CHUNK_CACHE_CLEANUP_EVERY",
-        "MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT",
-        "MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD",
-        "MTPLX_COMPILED_VERIFY_GROWTH_RESERVE",
-        "MTPLX_CONTEXT_COPY_K",
+        "MTPLX_HC_PREFILL_NAX",
+        "MTPLX_QSA_NAX_HALF2",
     }
-    for key in stamp_keys:
+    for key in nax_only_keys:
         monkeypatch.delenv(key, raising=False)
     args = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
-    assert openai._served_family_env_stamp(args) == {}
-    assert not (stamp_keys & set(openai._server_runtime_env_overrides(args, None)))
+    stamp = openai._served_family_env_stamp(args)
+    assert not (nax_only_keys & set(stamp))
+    assert not (nax_only_keys & set(openai._server_runtime_env_overrides(args, None)))
+    # Portable V3 lossless fast lanes stay ON across all Apple Silicon tiers.
+    assert stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert stamp["MTPLX_QWEN4_QPRODUCT"] == "1"
+    assert stamp["MTPLX_ROW_STABLE_QPRODUCT"] == "1"
+    assert stamp["MTPLX_FRSPEC_PACK_BITS"] == "4"
+    assert stamp["MTPLX_QWEN4_MOE_COALESCED"] == "1"
+    assert stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] == "1"
+    # S-Mode / opt-in lanes MUST stay OFF by default (Law 2).
+    assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in stamp
+    assert "MTPLX_ADAPTIVE_EV_DEPTH" not in stamp
+    assert "MTPLX_NATIVE_ENGINE_ENCODE_EARLY" not in stamp
 
 
 def test_server_stamps_the_prefill_width_on_a_tensor_unit_mac(monkeypatch, tmp_path):
     from mtplx.server import openai
 
     monkeypatch.setattr(openai, "_qwen4_tensor_unit_gpu", lambda: True)
-    for key in ("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"):
+    for key in (
+        "MTPLX_QWEN4_PREFILL_WIDE_CHUNK",
+        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",
+        "MTPLX_HC_PREFILL_NAX",
+        "MTPLX_QSA_NAX_HALF2",
+    ):
         monkeypatch.delenv(key, raising=False)
     args = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
-    assert openai._served_family_env_stamp(args) == {
-        "MTPLX_QWEN4_PREFILL_WIDE_CHUNK": "4096",
-        "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "4096",
-    }
+    stamp = openai._served_family_env_stamp(args)
+    assert stamp["MTPLX_QWEN4_PREFILL_WIDE_CHUNK"] == "4096"
+    assert stamp["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "4096"
+    assert stamp["MTPLX_HC_PREFILL_NAX"] == "1"
+    assert stamp["MTPLX_QSA_NAX_HALF2"] == "1"
+    assert stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in stamp
+    # S-Mode switches Q8 HC -> Q4 HC (g=32 standard, g=64 extreme).
+    args_std = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
+    args_std.s_mode = "standard"
+    stamp_std = openai._served_family_env_stamp(args_std)
+    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
+    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "32"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_std
+    args_ext = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
+    args_ext.s_mode = "extreme"
+    stamp_ext = openai._served_family_env_stamp(args_ext)
+    assert stamp_ext["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
+    assert stamp_ext["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_ext
     # The dense 27B on the same Mac gets nothing.
     dense = tmp_path / "dense"
     dense.mkdir()

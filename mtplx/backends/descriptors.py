@@ -461,6 +461,19 @@ QWEN4_EXP_DRAFT_SEMANTICS = DraftSemantics(
     maximum=5,
     unit="depth",
 )
+QWEN4_MOE_DRAFT_SEMANTICS = DraftSemantics(
+    request_field="depth",
+    display_label="Draft depth",
+    # Qwen4 MoE (Qwen4-35B-A3B, 256 routed experts k=8 across 40 layers):
+    # each extra verify row activates ~7.5 unique experts (~530 MB), so
+    # depth=2 beats depth=3 by +13% to +21% across sampled, greedy, and
+    # edit workloads (2026-12-04 M5 Max max-fan measurements: 165-175 tok/s
+    # vs 141-156 tok/s at depth=3). Explicit --depth always wins.
+    default=2,
+    minimum=1,
+    maximum=5,
+    unit="depth",
+)
 # Flash-Next KV-quant stance (2026-08-28): the paged KV-quant lane (memo +
 # 2-pass q8 kernel, F29 routing, graphbank promotion) is wired to the
 # qwen3_next SDPA call sites. This family's 12 QSA layers run hand-rolled
@@ -628,7 +641,9 @@ def draft_semantics_for_model(
     )
     if family == "qwen3_8":
         return QWEN3_8_DRAFT_SEMANTICS
-    if family in {"qwen4", "qwen4_moe", "qwen4_exp"}:
+    if family == "qwen4_moe":
+        return QWEN4_MOE_DRAFT_SEMANTICS
+    if family in {"qwen4", "qwen4_exp"}:
         return QWEN4_EXP_DRAFT_SEMANTICS
     return resolved.draft_semantics
 

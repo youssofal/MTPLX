@@ -200,7 +200,19 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
         "fixed_m4_copy_windows": True,
         "mtp_history_policy": "committed",
         "verify_strategy": "batched",
-        "adaptive_depth_policy": "expected_value",
+        "adaptive_depth_policy": "none",
+    },
+    "qwen4": {
+        "prefill_wide_chunk_tokens": 4096,
+        "qsa_prefill_wide_min_context": 4096,
+        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
+        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
+        "moe_coalesced": False,
+        "moe_coalesced_down": "auto",
+        "fixed_m4_copy_windows": True,
+        "mtp_history_policy": "committed",
+        "verify_strategy": "batched",
+        "adaptive_depth_policy": "none",
     },
 }
 
@@ -764,27 +776,37 @@ def fast_lane_env_stamp(
     cap_copy_window: bool = True,
     enable_compiled_copy_windows: bool = True,
 ) -> dict[str, str]:
-    """Full V3 fast-lane env stamp for Flash-Next (``qwen4_exp``) and Qwen4 MoE (``qwen4_moe``).
+    """Full V3 lossless fast-lane env stamp for Qwen4 / Flash-Next families.
 
-    Extends :func:`family_env_stamp` with the V3 fast-lane knobs that keep
-    Flash-Next and Qwen4-35B-A3B inside every fast kernel on decode and copy
-    rounds:
+    Extends :func:`family_env_stamp` with every proven lossless (Class A/B/C)
+    V3 fast lane across ``qwen4_exp`` (Flash-Next), ``qwen4_moe``
+    (Qwen4-35B-A3B), and ``qwen4``:
     - ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK=4096`` and ``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=4096``
-      on tensor-unit GPUs (via ``family_env_stamp``);
+      plus ``MTPLX_HC_PREFILL_NAX=1`` and ``MTPLX_QSA_NAX_HALF2=1`` on tensor-unit GPUs;
     - ``MTPLX_CONTEXT_COPY_K=12`` so copy verify windows ``M = 1 + k`` stay in
       ``{9, 13} <= 15`` (inside ``hc_verify_read_q8``, ``moe_grouped_verify``,
       and ``v3_gqa_paged_attend``);
-    - ``MTPLX_QWEN4_MOE_COALESCED=1`` (``moe_grouped_verify``, 1.32x-1.38x on
-      Flash-Next);
-    - ``MTPLX_FIXED_M4_COPY_WINDOWS=1`` (compiled copy windows on the fixed-M4 bank).
+    - ``MTPLX_QWEN4_MOE_COALESCED=1`` (``moe_grouped_verify`` on MoE trunks);
+    - ``MTPLX_FIXED_M4_COPY_WINDOWS=1`` (compiled copy windows on the fixed-M4 bank);
+    - ``MTPLX_QWEN4_QPRODUCT=1`` and ``MTPLX_ROW_STABLE_QPRODUCT=1`` (Class-A
+      row-stable multi-row affine QMV for sampled and greedy verify);
+    - ``MTPLX_QWEN4_DEFERRED_GDN_COMMIT=1``, ``MTPLX_QWEN4_DRAFT_PROGRAM=1``,
+      ``MTPLX_QWEN4_MTP_ADVANCE=1``, ``MTPLX_METAL_TOPK_SAMPLER=1``,
+      ``MTPLX_PLE_GPU=auto``, ``MTPLX_PLE_FAST_DECODE=1``,
+      ``MTPLX_QSA_DENSE_VERIFY_FUSED=1``, ``MTPLX_QWEN4_HC_VERIFY_Q8=1``
+      (2-launch Q8 HC verify: Class-C lossless, ``mean_kl=0.0488`` vs BF16),
+      and ``MTPLX_FRSPEC_PACK_BITS=4`` (Class-B lossless 4-bit compact draft head).
 
-    Operator exports always win over any stamped key.
+    Opt-in / S-Mode lanes (``MTPLX_QWEN4_HC_VERIFY_Q4``, ``MTPLX_ADAPTIVE_EV_DEPTH``,
+    ``MTPLX_NATIVE_ENGINE_ENCODE_EARLY``, ``MTPLX_COMPUTE_MODE``) are NEVER stamped
+    by default. Operator exports always win over any stamped key.
     """
 
     stamp = family_env_stamp(family, capabilities=capabilities)
     policy = QWEN4_FAST_LANE_POLICIES.get(str(family or ""))
     if policy is None:
         return stamp
+    have = frozenset(str(item) for item in capabilities)
     if cap_copy_window:
         stamp["MTPLX_CONTEXT_COPY_K"] = str(int(policy["copy_block_k"]))
     if enable_coalesced_moe and policy.get("moe_coalesced"):
@@ -794,6 +816,24 @@ def fast_lane_env_stamp(
             stamp["MTPLX_QWEN4_MOE_COALESCED_DOWN"] = down_mode
     if enable_compiled_copy_windows and policy.get("fixed_m4_copy_windows"):
         stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] = "1"
+    stamp.update(
+        {
+            "MTPLX_QWEN4_QPRODUCT": "1",
+            "MTPLX_ROW_STABLE_QPRODUCT": "1",
+            "MTPLX_QWEN4_DEFERRED_GDN_COMMIT": "1",
+            "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
+            "MTPLX_QWEN4_MTP_ADVANCE": "1",
+            "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
+            "MTPLX_METAL_TOPK_SAMPLER": "1",
+            "MTPLX_PLE_GPU": "auto",
+            "MTPLX_PLE_FAST_DECODE": "1",
+            "MTPLX_QSA_DENSE_VERIFY_FUSED": "1",
+            "MTPLX_FRSPEC_PACK_BITS": "4",
+        }
+    )
+    if TENSOR_UNIT_GPU in have:
+        stamp["MTPLX_HC_PREFILL_NAX"] = "1"
+        stamp["MTPLX_QSA_NAX_HALF2"] = "1"
     return stamp
 
 
