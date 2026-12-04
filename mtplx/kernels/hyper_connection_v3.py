@@ -9,13 +9,13 @@ regressed AR 51->32 (DRAM-cold packed-qmv shape pathology, receipt
 2026-08-27 ~04:55). v3 keeps the module weights bf16 for prefill and bakes
 a kernel-private 8-bit affine pack at prepare time:
 
-  R1: grouped-rms norm scales + the K=10240 GEMV for down(320 rows) with
-      the 4 inject rows FOLDED IN as rows 320..323 (same shape, one
-      stream); silu on the down half, 2*sigmoid(x/4) on the inject half.
-  R2: the K=320 up-GEMV per (hc, d) with sigmoid, then the mix*normed
-      hc-mean — one simdgroup per output d owns all four hc rows.
+  R1: grouped-rms norm scales + the K=HC*D GEMV for down(R rows) with
+      the HC inject rows FOLDED IN as rows R..R+HC-1 (same shape, one
+      stream); silu on the down half, 2*sigmoid(x/HC) on the inject half.
+  R2: the K=R up-GEMV per (hc, d) with sigmoid, then the mix*normed
+      hc-mean — one simdgroup per output d owns all HC stream rows.
 
-Halves the read bytes (13.2 -> ~6.8 MB/read) and collapses ~10 dependent
+Halves the read bytes (~2x smaller than bf16) and collapses ~10 dependent
 ops to 2. Mixers measured KLD-clean at 8-bit (0.0003, 2026-08-26 KLD
 attribution). Quantization contract: mx.quantize affine, group_size 64,
 bits 8 — q u32-packed 4 values/word little-endian, w = scale*q + bias.
@@ -30,8 +30,8 @@ _HEADER = """
 using namespace metal;
 """
 
-# One simdgroup per output row n of the folded [324, 10240] 8-bit matrix.
-# The threadgroup first cooperatively computes the four grouped-rms scales
+# One simdgroup per output row n of the folded [R + HC, HC * D] 8-bit matrix.
+# The threadgroup first cooperatively computes the HC grouped-rms scales
 # (shared over its 32 simdgroups), then each simdgroup dots its row against
 # normed(x) = x * w_norm * rms[g].
 _SRC_R1 = """
@@ -199,6 +199,34 @@ def _kernel_r2():
     )
 
 
+def _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs: int = 64) -> tuple[int, int, int]:
+    w1_q, _w1_s, _w1_b, w2_q, _w2_s, _w2_b = pack
+    lowrank_i = int(lowrank) if lowrank is not None else int(w2_q.shape[1]) * 4
+    hc_i = int(hc) if hc is not None else int(w1_q.shape[0]) - lowrank_i
+    total_width = int(x_row.shape[0])
+    if hc_i <= 0:
+        raise ValueError(f"hyper_v3 invalid hc={hc_i}")
+    if hidden is not None:
+        hidden_i = int(hidden)
+    else:
+        if total_width % hc_i != 0:
+            raise ValueError(f"hyper_v3 width {total_width} is not divisible by hc={hc_i}")
+        hidden_i = total_width // hc_i
+    if (
+        total_width != hc_i * hidden_i
+        or int(w1_q.shape[0]) != lowrank_i + hc_i
+        or int(w1_q.shape[1]) * 4 != total_width
+        or int(w2_q.shape[0]) != total_width
+        or int(w2_q.shape[1]) * 4 != lowrank_i
+        or not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=qgs)
+    ):
+        raise ValueError(
+            f"hyper_v3 unsupported geometry: hc={hc_i}, hidden={hidden_i}, "
+            f"lowrank={lowrank_i}, width={total_width}"
+        )
+    return hc_i, hidden_i, lowrank_i
+
+
 def prepare_v3_pack(module):
     """Quantize this GatedResidual's read weights into the kernel pack.
 
@@ -211,8 +239,17 @@ def prepare_v3_pack(module):
     inject = module.block_inject_weight.weight  # [HC, HC*D]
     hc = int(inject.shape[0])
     lowrank = int(down.shape[0])
-    hidden = int(down.shape[1]) // hc
-    if not hyper_v3_supported(hc, hidden, lowrank, group_size=64):
+    width = int(down.shape[1])
+    if hc <= 0 or width % hc != 0:
+        raise ValueError(
+            f"hyper_v3 pack invalid width={width} for hc={hc}"
+        )
+    hidden = width // hc
+    if (
+        tuple(int(d) for d in up.shape) != (width, lowrank)
+        or tuple(int(d) for d in inject.shape) != (hc, width)
+        or not hyper_v3_supported(hc, hidden, lowrank, group_size=64)
+    ):
         raise ValueError(
             f"hyper_v3 pack unsupported for hc={hc}, hidden={hidden}, lowrank={lowrank}"
         )
@@ -231,14 +268,7 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
     baked into the kernel."""
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
     qgs = 64
-    lowrank_i = int(lowrank) if lowrank is not None else int(w2_q.shape[1]) * 4
-    hc_i = int(hc) if hc is not None else int(w1_q.shape[0]) - lowrank_i
-    total_width = int(x_row.shape[0])
-    hidden_i = int(hidden) if hidden is not None else total_width // hc_i
-    if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=qgs):
-        raise ValueError(
-            f"hyper_v3 unsupported geometry: hc={hc_i}, hidden={hidden_i}, lowrank={lowrank_i}"
-        )
+    hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
     r1 = _kernel_r1()
     n_total = lowrank_i + hc_i
     n_tgs = (n_total + 31) // 32
@@ -315,7 +345,10 @@ _PENDING_EDITS = (
 )
 
 PENDING_CUT = "hc_v3_pending"
-_R1_GROUPS = (324 + 31) // 32
+_PROBE_GEOMETRIES: tuple[tuple[int, int, int], ...] = (
+    (4, 2048, 256),  # Qwen4-35B-A3B
+    (4, 2560, 320),  # Flash-Next
+)
 
 
 def _pending_source() -> str:
@@ -351,14 +384,8 @@ def fused_hyper_read_v3_pending(
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
     dtype = x_row.dtype
     qgs = 64
-    lowrank_i = int(lowrank) if lowrank is not None else int(w2_q.shape[1]) * 4
-    hc_i = int(hc) if hc is not None else int(w1_q.shape[0]) - lowrank_i
-    total_width = int(x_row.shape[0])
-    hidden_i = int(hidden) if hidden is not None else total_width // hc_i
-    if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=qgs):
-        raise ValueError(
-            f"hyper_v3_pending unsupported geometry: hc={hc_i}, hidden={hidden_i}, lowrank={lowrank_i}"
-        )
+    hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
+    total_width = hc_i * hidden_i
     n_tgs = (lowrank_i + hc_i + 31) // 32
     mix, inject, rms, written_all = _kernel_r1_pending()(
         inputs=[x_row, wn, w1_q, w1_s, w1_b, block_out, inject_in],
@@ -394,59 +421,93 @@ def fused_hyper_read_v3_pending(
     return mixed, inject, written
 
 
-def _pending_probe():
+def _pending_probe(
+    hc: int | None = None,
+    hidden: int | None = None,
+    lowrank: int | None = None,
+):
     """None when the pending form equals the write followed by the read, bit for bit, here."""
 
     from mtplx.attention_context import attention_phase
     from mtplx.kernels import launch_cuts
     from mtplx.models.qwen4_exp import _hyper_residual_write
 
-    if not device_supports_hyper_v3():
-        return "the one-row read itself is off on this GPU"
-    for dtype in (mx.bfloat16, mx.float16):
-        for seed in (1, 2, 3):
-            keys = mx.random.split(mx.random.key(4400 + seed), 6)
-            x = (mx.random.normal((1, 1, 10240), key=keys[0]) * (3.0 if seed != 3 else 40.0)).astype(dtype)
-            block = (mx.random.normal((1, 1, 2560), key=keys[1]) * 2.0).astype(dtype)
-            gates = mx.random.uniform(0.0, 2.0, (1, 1, 4), key=keys[2]).astype(dtype)
-            wn = (1.0 + 0.2 * mx.random.normal((10240,), key=keys[3])).astype(dtype)
-            w1 = (mx.random.normal((324, 10240), key=keys[4]) * 0.05).astype(dtype)
-            w2 = (mx.random.normal((10240, 320), key=keys[5]) * 0.05).astype(dtype)
-            pack = tuple(
-                mx.contiguous(t)
-                for t in (*mx.quantize(w1, group_size=64, bits=8), *mx.quantize(w2, group_size=64, bits=8))
-            )
-            mx.eval(x, block, gates, wn, *pack)
+    if hc is None and hidden is None and lowrank is None:
+        geometries = _PROBE_GEOMETRIES
+    else:
+        hc_i = 4 if hc is None else int(hc)
+        hidden_i = 2048 if hidden is None else int(hidden)
+        lowrank_i = (hidden_i // 8) if lowrank is None else int(lowrank)
+        geometries = ((hc_i, hidden_i, lowrank_i),)
 
-            def stock(x_in, block_in, gates_in):
-                written = _hyper_residual_write(x_in, block_in, gates_in)
-                mixed, inject = fused_hyper_read_v3(written.reshape(-1), wn, pack)
-                return mixed, inject, written.reshape(-1)
-
-            def pending(x_in, block_in, gates_in):
-                return fused_hyper_read_v3_pending(
-                    x_in.reshape(-1), wn, pack, block_in.reshape(-1), gates_in.reshape(-1)
+    for hc_i, hidden_i, lowrank_i in geometries:
+        if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=64):
+            return f"unsupported geometry ({hc_i}, {hidden_i}, {lowrank_i})"
+        if not device_supports_hyper_v3(hc=hc_i, hidden=hidden_i, lowrank=lowrank_i):
+            return f"the one-row read itself is off on this GPU for ({hc_i}, {hidden_i}, {lowrank_i})"
+        width = hc_i * hidden_i
+        n_total = lowrank_i + hc_i
+        for dtype in (mx.bfloat16, mx.float16):
+            for seed in (1, 2, 3):
+                keys = mx.random.split(mx.random.key(4400 + seed), 6)
+                x = (mx.random.normal((1, 1, width), key=keys[0]) * (3.0 if seed != 3 else 40.0)).astype(dtype)
+                block = (mx.random.normal((1, 1, hidden_i), key=keys[1]) * 2.0).astype(dtype)
+                gates = mx.random.uniform(0.0, 2.0, (1, 1, hc_i), key=keys[2]).astype(dtype)
+                wn = (1.0 + 0.2 * mx.random.normal((width,), key=keys[3])).astype(dtype)
+                w1 = (mx.random.normal((n_total, width), key=keys[4]) * 0.05).astype(dtype)
+                w2 = (mx.random.normal((width, lowrank_i), key=keys[5]) * 0.05).astype(dtype)
+                pack = tuple(
+                    mx.contiguous(t)
+                    for t in (*mx.quantize(w1, group_size=64, bits=8), *mx.quantize(w2, group_size=64, bits=8))
                 )
+                mx.eval(x, block, gates, wn, *pack)
 
-            def compiled(fn):
-                def body(*args):
-                    with launch_cuts.traced_body():
-                        return fn(*args)
+                def stock(x_in, block_in, gates_in):
+                    written = _hyper_residual_write(x_in, block_in, gates_in)
+                    mixed, inject = fused_hyper_read_v3(
+                        written.reshape(-1),
+                        wn,
+                        pack,
+                        hc=hc_i,
+                        hidden=hidden_i,
+                        lowrank=lowrank_i,
+                    )
+                    return mixed, inject, written.reshape(-1)
 
-                return mx.compile(body)
+                def pending(x_in, block_in, gates_in):
+                    return fused_hyper_read_v3_pending(
+                        x_in.reshape(-1),
+                        wn,
+                        pack,
+                        block_in.reshape(-1),
+                        gates_in.reshape(-1),
+                        hc=hc_i,
+                        hidden=hidden_i,
+                        lowrank=lowrank_i,
+                    )
 
-            for context in ("compiled", "eager"):
-                if context == "compiled":
-                    want = compiled(stock)(x, block, gates)
-                    got = compiled(pending)(x, block, gates)
-                else:
-                    with attention_phase("ar_decode"):
-                        want = stock(x, block, gates)
-                        got = pending(x, block, gates)
-                mx.eval(*want, *got)
-                for name, a, b in zip(("mixed", "inject", "written stream"), want, got):
-                    if not launch_cuts.bits_equal(a, b):
-                        return f"{name} differs from the write followed by the read ({dtype}, {context})"
+                def compiled(fn):
+                    def body(*args):
+                        with launch_cuts.traced_body():
+                            return fn(*args)
+
+                    return mx.compile(body)
+
+                for context in ("compiled", "eager"):
+                    if context == "compiled":
+                        want = compiled(stock)(x, block, gates)
+                        got = compiled(pending)(x, block, gates)
+                    else:
+                        with attention_phase("ar_decode"):
+                            want = stock(x, block, gates)
+                            got = pending(x, block, gates)
+                    mx.eval(*want, *got)
+                    for name, a, b in zip(("mixed", "inject", "written stream"), want, got):
+                        if not launch_cuts.bits_equal(a, b):
+                            return (
+                                f"{name} differs from the write followed by the read "
+                                f"(hc={hc_i}, hidden={hidden_i}, lowrank={lowrank_i}, {dtype}, {context})"
+                            )
     return None
 
 
@@ -464,30 +525,37 @@ def _register_cuts() -> None:
 _register_cuts()
 
 
-@lru_cache(maxsize=1)
-def device_supports_hyper_v3() -> bool:
+@lru_cache(maxsize=16)
+def device_supports_hyper_v3(hc: int = 4, hidden: int = 2560, lowrank: int = 320) -> bool:
     """Device-capability probe (issue #400): on G14-family GPUs register
     pressure caps these 1024-thread pipelines below 1024 and the dispatch
     raises at encode time — serve could not boot with the family env set
-    armed. Dispatch both real kernels once on dummy family-shaped inputs
-    (the limit is per-pipeline, so nothing cheaper proves it) and cache
-    the verdict; unsupported devices keep the eager hyper read."""
+    armed. Dispatch both real kernels once on dummy inputs of the requested
+    ``(hc, hidden, lowrank)`` geometry (the limit is per-pipeline, so nothing
+    cheaper proves it) and cache the verdict; unsupported devices keep the
+    eager hyper read."""
+    hc_i, hidden_i, lowrank_i = int(hc), int(hidden), int(lowrank)
+    if not hyper_v3_supported(hc_i, hidden_i, lowrank_i, group_size=64):
+        return False
+    width = hc_i * hidden_i
+    n_total = lowrank_i + hc_i
     try:
-        x = mx.zeros((10240,), dtype=mx.bfloat16)
-        wn = mx.ones((10240,), dtype=mx.bfloat16)
+        x = mx.zeros((width,), dtype=mx.bfloat16)
+        wn = mx.ones((width,), dtype=mx.bfloat16)
         w1_q, w1_s, w1_b = mx.quantize(
-            mx.zeros((324, 10240), dtype=mx.bfloat16), group_size=64, bits=8
+            mx.zeros((n_total, width), dtype=mx.bfloat16), group_size=64, bits=8
         )
         w2_q, w2_s, w2_b = mx.quantize(
-            mx.zeros((10240, 320), dtype=mx.bfloat16), group_size=64, bits=8
+            mx.zeros((width, lowrank_i), dtype=mx.bfloat16), group_size=64, bits=8
         )
         pack = (w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)
-        mx.eval(*fused_hyper_read_v3(x, wn, pack))
+        mx.eval(*fused_hyper_read_v3(x, wn, pack, hc=hc_i, hidden=hidden_i, lowrank=lowrank_i))
         return True
     except Exception as exc:
         print(
             "[mtplx] fused hyper read v3 disabled: this GPU cannot dispatch "
-            f"its 1024-thread pipelines; using the eager chain ({exc})",
+            f"its 1024-thread pipelines for ({hc_i}, {hidden_i}, {lowrank_i}); "
+            f"using the eager chain ({exc})",
             flush=True,
         )
         return False

@@ -1,12 +1,12 @@
 """Fused hyper-connection (GatedResidual) read kernel for qwen4_exp decode.
 
 The eager read chain is ~9 tiny kernels (grouped RMS norm, down-proj qmv,
-silu, up-proj, sigmoid, reshape/mul/mean, inject qmv, sigmoid) issued 96
-times per decode step (2 reads x 48 layers) — measured ~7-8ms of the 20.6ms
-step on the 2026-08-26 attribution campaign, almost all launch overhead and
-underfilled grids (the matmuls are 10240x320). This kernel runs the whole
-read for one row in ONE dispatch: one threadgroup per row, 1024 threads,
-normed staged in threadgroup memory (bf16, 20KB).
+silu, up-proj, sigmoid, reshape/mul/mean, inject qmv, sigmoid) issued twice
+per layer per decode step — almost all launch overhead and underfilled grids
+for ``[HC*D, R]`` projections. This kernel runs the whole read for one row
+in ONE dispatch: one threadgroup per row, 1024 threads, ``normed`` staged in
+threadgroup memory (e.g. 16 KiB at ``(4, 2048, 256)``, 20 KiB at
+``(4, 2560, 320)``, gated by the 32 KiB Metal TG cap).
 
 Float discipline mirrors the module chain: f32 accumulation with bf16 casts
 at each op boundary (norm output, each Linear output, /hc, activations, the
@@ -23,9 +23,6 @@ from functools import lru_cache
 import mlx.core as mx
 
 HC = 4
-D_HIDDEN = 2560
-HCD = HC * D_HIDDEN
-R_LOWRANK = 320
 
 _HEADER = """
 #include <metal_stdlib>
@@ -164,30 +161,48 @@ def _kernel(has_inject: bool):
         output_names=["mixed", "inject"],
         header=_HEADER,
         source=_SOURCE,
+        ensure_row_contiguous=True,
     )
 
 
-def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None):
+def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None, lowrank=None):
     """x2d: [S, HC*D] 16-bit rows. Returns (mixed [S, D], inject [S, HC]);
     inject is meaningful only when wi is given."""
+    if x2d.ndim != 2:
+        raise ValueError(f"hyper_read expects 2D x2d [S, HC*D], got shape={tuple(x2d.shape)}")
     S = int(x2d.shape[0])
     hcd = int(x2d.shape[1])
     has_inject = wi is not None
     if hc is None:
-        hc = int(wi.shape[0]) if has_inject else HC
+        if has_inject:
+            hc = int(wi.shape[0])
+        elif hidden is not None and int(hidden) > 0 and hcd % int(hidden) == 0:
+            hc = hcd // int(hidden)
+        else:
+            hc = HC
     else:
         hc = int(hc)
     if hidden is None:
-        if hcd % hc != 0:
+        if hc <= 0 or hcd % hc != 0:
             raise ValueError(f"hyper width {hcd} is not divisible by hc={hc}")
         hidden = hcd // hc
     else:
         hidden = int(hidden)
-    lowrank = int(wd.shape[0])
-    elem_bytes = 2 if x2d.dtype in (mx.bfloat16, mx.float16) else 4
-    if not hyper_read_supported(hc, hidden, lowrank, elem_bytes=elem_bytes):
+    lowrank_i = int(wd.shape[0]) if lowrank is None else int(lowrank)
+    if (
+        hcd != hc * hidden
+        or int(gamma.size) != hcd
+        or tuple(int(d) for d in wd.shape) != (lowrank_i, hcd)
+        or tuple(int(d) for d in wu.shape) != (hcd, lowrank_i)
+        or (has_inject and tuple(int(d) for d in wi.shape) != (hc, hcd))
+    ):
         raise ValueError(
-            f"hyper_read exceeds TG capability: hc={hc}, hidden={hidden}, lowrank={lowrank}"
+            f"hyper_read shape mismatch for hc={hc}, hidden={hidden}, lowrank={lowrank_i}, width={hcd}"
+        )
+    elem_bytes = 2 if x2d.dtype in (mx.bfloat16, mx.float16) else 4
+    if not hyper_read_supported(hc, hidden, lowrank_i, elem_bytes=elem_bytes):
+        raise ValueError(
+            f"hyper_read exceeds TG capability: hc={hc}, hidden={hidden}, lowrank={lowrank_i}"
         )
     k = _kernel(has_inject)
     outs = k(
@@ -197,7 +212,7 @@ def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None):
             ("HAS_INJECT", 1 if has_inject else 0),
             ("HC", hc),
             ("D", hidden),
-            ("R", lowrank),
+            ("R", lowrank_i),
         ],
         grid=(1024, S, 1),
         threadgroup=(1024, 1, 1),

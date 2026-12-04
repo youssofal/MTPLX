@@ -78,10 +78,11 @@ shipped stage serves.  The read without ``normed`` is proven once per row
 count, with and without a write, with and without the inject product, since
 MLX picks the product's summation order by the row count.  With every switch
 unset the model's call site gets None after five environment lookups.  It serves prefill forwards only (never a
-decode or verify round, never a compiled step body), the family's own
-geometry (4 streams of 2,560, low rank 320, bf16, dense mix weights), and the
-row counts the shipped prefill read serves.  It never looks at what a row
-holds, so text rows, image rows and a short last chunk take the same path.
+decode or verify round, never a compiled step body), any hardware-capable bf16
+hyper-connection geometry (including 4 streams of 2,048 with rank 256 and 4
+streams of 2,560 with rank 320, dense mix weights), and the row counts the
+shipped prefill read serves.  It never looks at what a row holds, so text rows,
+image rows and a short last chunk take the same path.
 """
 
 from __future__ import annotations
@@ -111,9 +112,50 @@ ENV_ON_LOAD = "MTPLX_QWEN4_PREFILL_HC_NORM_ON_LOAD"
 ENV_REDUCE = "MTPLX_QWEN4_PREFILL_HC_REDUCE_IN_PRODUCT"
 ENV_ONE_PASS = "MTPLX_QWEN4_PREFILL_HC_ONE_PASS"
 
+# Reference defaults for single-argument helpers (e.g. _split_k(rows));
+# all live dispatches read (hc, hidden, rank) dynamically from owner.
 _HC = 4
 _HIDDEN = 2560
 _RANK = 320
+_TG_MEM_LIMIT = 32768
+_MAX_TG_THREADS = 1024
+
+
+def _owner_geometry(owner) -> tuple[int, int, int] | None:
+    """Read ``(hc, hidden, rank)`` dynamically from a ``GatedResidual`` owner."""
+
+    try:
+        down_shape = tuple(int(d) for d in owner.input_mix_weight_down.weight.shape)
+    except Exception:
+        return None
+    if len(down_shape) != 2 or down_shape[0] <= 0 or down_shape[1] <= 0:
+        return None
+    rank, width = down_shape
+    if "block_inject_weight" in owner:
+        try:
+            inject_shape = tuple(int(d) for d in owner.block_inject_weight.weight.shape)
+        except Exception:
+            return None
+        if len(inject_shape) != 2 or inject_shape[1] != width or inject_shape[0] <= 0:
+            return None
+        hc = inject_shape[0]
+        if getattr(owner, "hc_count", hc) != hc:
+            return None
+    else:
+        hc = int(getattr(owner, "hc_count", 0))
+    if hc <= 0 or width % hc != 0:
+        return None
+    hidden = width // hc
+    if getattr(owner, "hidden_size", hidden) != hidden:
+        return None
+    return hc, hidden, rank
+
+
+def _require_owner_geometry(owner) -> tuple[int, int, int]:
+    geom = _owner_geometry(owner)
+    if geom is None:
+        raise ValueError("prefill_hc_read owner has invalid or inconsistent HC weight shapes")
+    return geom
 
 _STATS: dict[str, int] = {
     "reads": 0,
@@ -354,21 +396,23 @@ def _fused_mix(owner, small, normed):
 
     from mtplx.kernels import hc_prefill
 
-    rows = int(normed.size // (_HC * _HIDDEN))
+    hc, hidden, rank = _require_owner_geometry(owner)
+    width = hc * hidden
+    rows = int(normed.size // width)
     sgs = _MIX_SIMDGROUPS
-    cols = _HIDDEN // 16
+    cols = hidden // 16
     (out,) = _mix_kernel()(
         inputs=[
-            small.reshape(rows, _RANK),
+            small.reshape(rows, rank),
             owner.input_mix_weight_up.weight,
-            normed.reshape(rows, _HC * _HIDDEN),
+            normed.reshape(rows, width),
             hc_prefill._sigmoid_table(),
             rows,
         ],
-        template=[("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN), ("KD", _RANK), ("SGS", sgs)],
+        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("KD", rank), ("SGS", sgs)],
         grid=(((cols + sgs - 1) // sgs) * 32 * sgs, (rows + 31) // 32, 1),
         threadgroup=(32 * sgs, 1, 1),
-        output_shapes=[(*normed.shape[:-1], _HIDDEN)],
+        output_shapes=[(*normed.shape[:-1], hidden)],
         output_dtypes=[mx.bfloat16],
     )
     return out
@@ -377,7 +421,8 @@ def _fused_mix(owner, small, normed):
 def _shipped_mix(owner, small, normed):
     from mtplx.kernels import hc_prefill
 
-    return hc_prefill._mix(owner.input_mix_weight_up(small), normed)
+    hc, hidden, _rank = _require_owner_geometry(owner)
+    return hc_prefill._mix(owner.input_mix_weight_up(small), normed, hc=hc, hidden=hidden)
 
 
 # --- the write inside the normalize ---------------------------------------------------------------------
@@ -431,11 +476,14 @@ def _folded_write_norm(owner, hyper, block_out, inject):
     """``(stream, normed)``: ``hyper + block_out * inject`` per stream, and its
     grouped RMS normalization, from one pass."""
 
-    groups = hyper.size // _HIDDEN
-    threads = _HIDDEN // 4
+    from mtplx.kernels import hc_prefill
+
+    hc, hidden, _rank = _require_owner_geometry(owner)
+    groups = hyper.size // hidden
+    threads = hc_prefill._norm_tg_threads(hidden)
     normed, stream = _write_norm_kernel()(
         inputs=[hyper, owner.hc_norm.weight, owner.hc_norm.eps, block_out, inject],
-        template=[("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN), ("TG_THREADS", threads)],
+        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("TG_THREADS", threads)],
         grid=(groups * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[hyper.shape, hyper.shape],
@@ -448,8 +496,9 @@ def _shipped_write_norm(owner, hyper, block_out, inject):
     from mtplx.kernels import hc_prefill
     from mtplx.models import qwen4_exp
 
+    hc, hidden, _rank = _require_owner_geometry(owner)
     stream = qwen4_exp._hyper_residual_write(hyper, block_out, inject)
-    return stream, hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps)
+    return stream, hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps, hc=hc, hidden=hidden)
 
 
 # --- the read without ``normed`` ------------------------------------------------------------------------
@@ -664,9 +713,57 @@ _DOWN_TN = 2
 ENV_DOWN_TN = "MTPLX_QWEN4_PREFILL_HC_DOWN_TN"
 
 
-def _down_tn() -> int:
+def _down_tn(rank: int = _RANK, has_inject: bool = True) -> int:
+    def _fits(tn: int) -> bool:
+        step = 16 * tn
+        if rank <= 0 or rank % step != 0:
+            return False
+        sgs = rank // step + (1 if has_inject else 0)
+        return 1 <= sgs <= (_MAX_TG_THREADS // 32)
+
     forced = (os.environ.get(ENV_DOWN_TN) or "").strip()
-    return int(forced) if forced in {"2", "4"} else _DOWN_TN
+    if forced in {"2", "4"} and _fits(int(forced)):
+        return int(forced)
+    if _fits(_DOWN_TN):
+        return _DOWN_TN
+    other = 4 if _DOWN_TN == 2 else 2
+    return other if _fits(other) else _DOWN_TN
+
+
+def _write_fold_supported(hc: int, hidden: int) -> bool:
+    return hc >= 2 and hidden > 0 and hidden % 4 == 0
+
+
+def _mix_fused_supported(hc: int, hidden: int, rank: int) -> bool:
+    return hc >= 2 and hc % 2 == 0 and hidden > 0 and hidden % 16 == 0 and rank > 0 and rank % 32 == 0
+
+
+def _norm_on_load_supported(hc: int, hidden: int, rank: int, has_inject: bool) -> bool:
+    if not _mix_fused_supported(hc, hidden, rank):
+        return False
+    if hidden % 32 != 0:
+        return False
+    if has_inject and hc > 16:
+        return False
+    tn = _down_tn(rank, has_inject)
+    step = 16 * tn
+    if rank % step != 0:
+        return False
+    sgs = rank // step + (1 if has_inject else 0)
+    return 1 <= sgs <= (_MAX_TG_THREADS // 32)
+
+
+def _reduce_in_product_supported(hc: int, hidden: int, rank: int, has_inject: bool) -> bool:
+    if not _norm_on_load_supported(hc, hidden, rank, has_inject):
+        return False
+    return hidden % 128 == 0 and hidden <= 4096 and (32 * hc * 4) <= _TG_MEM_LIMIT
+
+
+def _one_pass_supported(hc: int, hidden: int, rank: int, has_inject: bool) -> bool:
+    if not _reduce_in_product_supported(hc, hidden, rank, has_inject):
+        return False
+    tg_bytes = (32 * hc * 4) + (32 * rank * 2)
+    return tg_bytes <= _TG_MEM_LIMIT
 
 
 # The product kernel with the reduction inside.  The declaration of the
@@ -932,12 +1029,13 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
 
     from mtplx.kernels import hc_prefill
 
-    width = _HC * _HIDDEN
+    hc, hidden, rank = _require_owner_geometry(owner)
+    width = hc * hidden
     rows = int(hyper_input.size // width)
     lead = tuple(hyper_input.shape[:-1])
     has_inject = "block_inject_weight" in owner
-    tn = _down_tn()
-    simdgroups = _RANK // (16 * tn) + (1 if has_inject else 0)
+    tn = _down_tn(rank, has_inject)
+    simdgroups = rank // (16 * tn) + (1 if has_inject else 0)
     down_weight = owner.input_mix_weight_down.weight
     write = pending is not None and fold
 
@@ -956,7 +1054,7 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
         hc_prefill._sigmoid_table(),
         rows,
     ]
-    shapes = [(*lead, _HIDDEN), (*lead, _HC) if has_inject else (1,)]
+    shapes = [(*lead, hidden), (*lead, hc) if has_inject else (1,)]
     dtypes = [mx.bfloat16, mx.bfloat16]
     if write:
         inputs += [pending[0], pending[1]]
@@ -965,8 +1063,8 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
     out = _one_pass_kernel(write)(
         inputs=inputs,
         template=[
-            ("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN), ("ND", _RANK), ("NI", _HC if has_inject else 0),
-            ("PART", _split_k(rows)), ("TNF", tn),
+            ("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("ND", rank), ("NI", hc if has_inject else 0),
+            ("PART", _split_k(rows, hc=hc, hidden=hidden, rank=rank)), ("TNF", tn),
         ],
         grid=(32 * simdgroups, (rows + 31) // 32, 1),
         threadgroup=(32 * simdgroups, 1, 1),
@@ -982,24 +1080,31 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
     return mixed, stream, inject
 
 
-def _split_k(rows: int) -> int:
+def _split_k_for_n(rows: int, k: int, n: int) -> int:
+    """MLX 0.32's dense tensor-unit split-K partition size for ``[rows, k] @ [k, n]``."""
+
+    wide = max(rows, n)
+    if not (k >= 3 * wide or (wide <= 1024 and k > 2 * wide)):
+        return 0
+    for part in (4096, 2048, 1024, 512):
+        if k > part:
+            return part
+    return 0
+
+
+def _split_k(rows: int, *, hc: int = _HC, hidden: int = _HIDDEN, rank: int = _RANK) -> int:
     """The K partition MLX 0.32's dense tensor-unit product uses for
-    ``[rows, 10,240] @ [10,240, n]`` (0: one accumulation over all of K).
+    ``[rows, hc * hidden] @ [hc * hidden, rank]`` (0: one accumulation over all of K).
 
     READ at v0.32.2, ``mlx/backend/metal/matmul.cpp``: the split product runs
     when K is at least three times the larger of the row and column counts (or
     more than twice it when that is at most 1,024), in partitions of 4,096
-    for a K above 4,096.  The inject product's four columns follow the same
-    rule as the down product's 320 at every row count.  A different rule in
-    another MLX is caught by the per-row-count check, which turns the lever
-    off; it cannot change an answer.
+    for a K above 4,096 (and the largest power of two below K otherwise).
+    A different rule in another MLX is caught by the per-row-count check,
+    which turns the lever off; it cannot change an answer.
     """
 
-    k = _HC * _HIDDEN
-    wide = max(rows, _RANK)
-    if k >= 3 * wide or (wide <= 1024 and k > 2 * wide):
-        return 4096
-    return 0
+    return _split_k_for_n(rows, hc * hidden, rank)
 
 
 def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False):
@@ -1011,24 +1116,25 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
     from mtplx.kernels import hc_prefill
 
     scale_kernel, down_kernel, mix_kernel = _on_load_kernels()
-    width = _HC * _HIDDEN
+    hc, hidden, rank = _require_owner_geometry(owner)
+    width = hc * hidden
     rows = int(hyper_input.size // width)
-    groups = rows * _HC
+    groups = rows * hc
     lead = tuple(hyper_input.shape[:-1])
-    template = [("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN)]
-    threads = _HIDDEN // 4
+    template = [("T", mx.bfloat16), ("HC", hc), ("H", hidden)]
+    threads = hc_prefill._norm_tg_threads(hidden)
     has_inject = "block_inject_weight" in owner
-    columns = _HC if has_inject else 0
-    tn = _down_tn()
-    simdgroups = _RANK // (16 * tn) + (1 if has_inject else 0)
+    columns = hc if has_inject else 0
+    tn = _down_tn(rank, has_inject)
+    simdgroups = rank // (16 * tn) + (1 if has_inject else 0)
     down_weight = owner.input_mix_weight_down.weight
     inject_weight = owner.block_inject_weight.weight if has_inject else down_weight
     product = dict(
-        template=[*template, ("ND", _RANK), ("NI", columns), ("PART", _split_k(rows)), ("TNF", tn)],
+        template=[*template, ("ND", rank), ("NI", columns), ("PART", _split_k(rows, hc=hc, hidden=hidden, rank=rank)), ("TNF", tn)],
         grid=(32 * simdgroups, (rows + 31) // 32, 1),
         threadgroup=(32 * simdgroups, 1, 1),
     )
-    product_shapes = [(*lead, _RANK), (*lead, _HC) if has_inject else (1,)]
+    product_shapes = [(*lead, rank), (*lead, hc) if has_inject else (1,)]
     write = pending is not None and fold
 
     stream = hyper_input
@@ -1078,10 +1184,10 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
     small = nn.silu(down / owner.hc_count)
 
     sgs = _MIX_SIMDGROUPS
-    cols = _HIDDEN // 16
+    cols = hidden // 16
     (mixed,) = mix_kernel(
         inputs=[
-            small.reshape(rows, _RANK),
+            small.reshape(rows, rank),
             owner.input_mix_weight_up.weight,
             stream.reshape(rows, width),
             scale,
@@ -1089,10 +1195,10 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
             hc_prefill._sigmoid_table(),
             rows,
         ],
-        template=[*template, ("KD", _RANK), ("SGS", sgs)],
+        template=[*template, ("KD", rank), ("SGS", sgs)],
         grid=(((cols + sgs - 1) // sgs) * 32 * sgs, (rows + 31) // 32, 1),
         threadgroup=(32 * sgs, 1, 1),
-        output_shapes=[(*lead, _HIDDEN)],
+        output_shapes=[(*lead, hidden)],
         output_dtypes=[mx.bfloat16],
     )
     if not has_inject:
@@ -1106,12 +1212,13 @@ def _shipped_read(owner, hyper_input, pending):
 
     from mtplx.kernels import hc_prefill
 
+    hc, hidden, _rank = _require_owner_geometry(owner)
     stream = hyper_input
     if pending is not None:
         from mtplx.models import qwen4_exp
 
         stream = qwen4_exp._hyper_residual_write(hyper_input, *pending)
-    normed = hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps)
+    normed = hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps, hc=hc, hidden=hidden)
     small = nn.silu(owner.input_mix_weight_down(normed) / owner.hc_count)
     mixed = _shipped_mix(owner, small, normed)
     if "block_inject_weight" not in owner:
@@ -1178,26 +1285,31 @@ def _checked(lever: str, ours_fn, shipped_fn, key=None):
 
 
 def _serves(owner, hyper_input, pending) -> bool:
-    """The shipped prefill read's own admission (geometry, dtypes, dense bf16
-    mix weights), plus a pending write of the stream's dtype and shape."""
+    """The shipped prefill read's own admission (dynamic HC geometry, dtypes,
+    dense bf16 mix weights), plus a pending write of the stream's dtype and shape."""
 
     from mtplx.kernels import hc_prefill
 
     if not hc_prefill.enabled():
         return False
-    if hc_prefill._geometry(hyper_input.shape, owner.hc_count, owner.hidden_size) is None:
+    geom = _owner_geometry(owner)
+    if geom is None:
+        return False
+    hc, hidden, rank = geom
+    width = hc * hidden
+    if hc_prefill._geometry(hyper_input.shape, hc, hidden) is None:
         return False
     if hyper_input.dtype != mx.bfloat16 or not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return False
     norm = owner.hc_norm
-    if norm.weight.dtype != mx.bfloat16 or norm.weight.shape != (_HC * _HIDDEN,) or norm.group_size != _HIDDEN:
+    if norm.weight.dtype != mx.bfloat16 or norm.weight.shape != (width,) or norm.group_size != hidden:
         return False
     projections = [
-        (owner.input_mix_weight_down, (_RANK, _HC * _HIDDEN)),
-        (owner.input_mix_weight_up, (_HC * _HIDDEN, _RANK)),
+        (owner.input_mix_weight_down, (rank, width)),
+        (owner.input_mix_weight_up, (width, rank)),
     ]
     if "block_inject_weight" in owner:
-        projections.append((owner.block_inject_weight, (_HC, _HC * _HIDDEN)))
+        projections.append((owner.block_inject_weight, (hc, width)))
     for proj, shape in projections:
         if hasattr(proj, "scales") or getattr(proj, "bias", None) is not None:
             return False
@@ -1208,7 +1320,7 @@ def _serves(owner, hyper_input, pending) -> bool:
         lead = tuple(hyper_input.shape[:-1])
         if block_out.dtype != mx.bfloat16 or inject.dtype != mx.bfloat16:
             return False
-        if tuple(block_out.shape) != lead + (_HIDDEN,) or tuple(inject.shape) != lead + (_HC,):
+        if tuple(block_out.shape) != lead + (hidden,) or tuple(inject.shape) != lead + (hc,):
             return False
     return True
 
@@ -1237,19 +1349,50 @@ def switch_read(owner, hyper_input, pending=None):
         return None
     from mtplx.kernels import hc_prefill
 
+    hc, hidden, rank = _require_owner_geometry(owner)
+    width = hc * hidden
+    rows = int(hyper_input.size // width)
+    has_inject = "block_inject_weight" in owner
     tensor_units = nax_detect.nax_available()
-    fold = fold and pending is not None and _CHECKED.get("write_fold") is not False and _write_norm_kernel() is not None
-    fuse = fuse and tensor_units and _CHECKED.get("mix_fused") is not False and _mix_kernel() is not None
+    fold = (
+        fold
+        and pending is not None
+        and _write_fold_supported(hc, hidden)
+        and _CHECKED.get("write_fold") is not False
+        and _write_norm_kernel() is not None
+    )
+    fuse = (
+        fuse
+        and tensor_units
+        and _mix_fused_supported(hc, hidden, rank)
+        and _CHECKED.get("mix_fused") is not False
+        and _mix_kernel() is not None
+    )
     # The read without ``normed``: as one kernel when that switch is set and
     # still proven; else with its reduction inside the product kernel; else
     # with the reduction as a kernel of its own.
+    split_agrees = (not has_inject) or (_split_k_for_n(rows, width, rank) == _split_k_for_n(rows, width, hc))
     lean = None
-    if tensor_units and _on_load_kernels() is not None:
-        if one and _CHECKED.get("one_pass") is not False and _one_pass_kernel(False) is not None:
+    if tensor_units and split_agrees and _on_load_kernels() is not None:
+        if (
+            one
+            and _one_pass_supported(hc, hidden, rank, has_inject)
+            and _CHECKED.get("one_pass") is not False
+            and _one_pass_kernel(False) is not None
+        ):
             lean = "one_pass"
-        elif inline and _CHECKED.get("reduce_in_product") is not False and _reduce_down_kernel(False) is not None:
+        elif (
+            inline
+            and _reduce_in_product_supported(hc, hidden, rank, has_inject)
+            and _CHECKED.get("reduce_in_product") is not False
+            and _reduce_down_kernel(False) is not None
+        ):
             lean = "reduce_in_product"
-        elif on_load and _CHECKED.get("norm_on_load") is not False:
+        elif (
+            on_load
+            and _norm_on_load_supported(hc, hidden, rank, has_inject)
+            and _CHECKED.get("norm_on_load") is not False
+        ):
             lean = "norm_on_load"
     if not (fold or fuse or lean):
         if any(_CHECKED.get(lever) is False for lever in _LEVERS):
@@ -1258,8 +1401,8 @@ def switch_read(owner, hyper_input, pending=None):
     _STATS["reads"] += 1
 
     if lean:
-        # Proven against the shipped stages once per row count, write and
-        # inject product.
+        # Proven against the shipped stages once per geometry, row count, write
+        # and inject product.
         reduces = lean == "reduce_in_product"
         if lean == "one_pass":
             folded = fold and _one_pass_kernel(True) is not None
@@ -1272,12 +1415,11 @@ def switch_read(owner, hyper_input, pending=None):
             def ours():
                 return _on_load_read(owner, hyper_input, pending, folded, reduces)
 
-        rows = int(hyper_input.size // (_HC * _HIDDEN))
         passed, first = _checked(
             lean,
             ours,
             lambda: _shipped_read(owner, hyper_input, pending),
-            key=(rows, pending is not None, folded, "block_inject_weight" in owner),
+            key=(hc, hidden, rank, rows, pending is not None, folded, has_inject),
         )
         if passed:
             out = first if first is not None else ours()
@@ -1299,6 +1441,7 @@ def switch_read(owner, hyper_input, pending=None):
             "write_fold",
             lambda: _folded_write_norm(owner, hyper_input, block_out, inject_in),
             lambda: _shipped_write_norm(owner, hyper_input, block_out, inject_in),
+            key=(hc, hidden),
         )
         if first is not None:
             stream, normed = first
@@ -1313,7 +1456,7 @@ def switch_read(owner, hyper_input, pending=None):
             from mtplx.models import qwen4_exp
 
             stream = qwen4_exp._hyper_residual_write(hyper_input, *pending)
-        normed = hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps)
+        normed = hc_prefill._normalize(stream, owner.hc_norm.weight, owner.hc_norm.eps, hc=hc, hidden=hidden)
 
     small = nn.silu(owner.input_mix_weight_down(normed) / owner.hc_count)
     mixed = None
@@ -1322,6 +1465,7 @@ def switch_read(owner, hyper_input, pending=None):
             "mix_fused",
             lambda: (_fused_mix(owner, small, normed),),
             lambda: (_shipped_mix(owner, small, normed),),
+            key=(hc, hidden, rank),
         )
         if first is not None:
             (mixed,) = first
@@ -1334,7 +1478,7 @@ def switch_read(owner, hyper_input, pending=None):
     if mixed is None:
         mixed = _shipped_mix(owner, small, normed)
 
-    if "block_inject_weight" not in owner:
+    if not has_inject:
         return mixed
     inject = 2.0 * mx.sigmoid(owner.block_inject_weight(normed) / owner.hc_count)
     return mixed, stream, inject
