@@ -4984,6 +4984,350 @@ class CompiledVerifyBank:
             hidden_variant=hidden_variant,
         )
 
+    # -- fused Qwen4 round (draft + fixed-M4 verify in one native CB) -----------
+
+    def prepare_fixed_m4_round_verify(
+        self,
+        cache: Any,
+        *,
+        width: int,
+        committed_count: int,
+        exact: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Prepare the installed fixed-M4 verify step for a fused ``qwen4.round``.
+
+        Performs every pre-dispatch check and capacity reservation without
+        consuming ``deferred_pending_keep`` or mutating live cache references.
+        Returns ``(plan, None)`` when admitted or ``(None, reason)`` when the
+        round should stay on the 2-CB path (e.g. host SSD sidecar PLE).
+        """
+
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None:
+            return None, "fixed_m4_not_installed"
+        if self.parity or self.parity2 or dispatch.get("parity2"):
+            return None, "parity_mode"
+        if _FIXED_M4_LANE["retired"] is not None:
+            return None, "lane_retired"
+        width = int(width)
+        if width < 2 or width > 16:
+            return None, "invalid_width"
+        if width != 4:
+            refusal = self.fixed_m4_narrow_refusal(width)
+            if refusal is not None:
+                return None, f"narrow_{refusal}"
+
+        aux_mode = "none"
+        static_aux: Any = None
+        ple_layer: Any = None
+        ple_ngram_leaf_idx: int | None = None
+        if self._prepare_compiled_aux is not None:
+            if (
+                dispatch.get("aux_route") != "materialized"
+                or dispatch.get("aux_inputs") != "device_history"
+            ):
+                return None, "host_aux_required"
+            from .qwen4_fixed_verify import _no_ngram_aux
+
+            raw_fn = getattr(self._prepare_compiled_aux, "__func__", self._prepare_compiled_aux)
+            if raw_fn is _no_ngram_aux:
+                aux_mode = "dummy"
+                static_aux = self._prepare_compiled_aux(None, cache)
+            else:
+                text = getattr(self.runtime.model, "language_model", self.runtime.model)
+                inner = getattr(text, "model", None)
+                stage_idx = getattr(inner, "_ple_stage_idx", None) if inner is not None else None
+                if stage_idx is None:
+                    return None, "host_aux_required"
+                layer_index = int(stage_idx)
+                ple = getattr(inner.layers[layer_index], "ple", None)
+                ple_emb = getattr(ple, "ple_embedding", None) if ple is not None else None
+                ngram_emb = getattr(ple_emb, "ngram_embedding", None) if ple_emb is not None else None
+                if ple_emb is None or ngram_emb is None:
+                    return None, "host_aux_required"
+                if getattr(ngram_emb, "_sidecar", None) is not None:
+                    return None, "host_aux_required"
+                ngram_slot = int(ple.NGRAM_IDX)
+                target_entry = cache[layer_index]
+                if (
+                    target_entry is None
+                    or len(getattr(target_entry, "cache", ())) <= ngram_slot
+                    or target_entry[ngram_slot] is None
+                ):
+                    return None, "host_aux_required"
+                state_pos = 0
+                for _kind, entry, n_leaves in dispatch["state_plan"]:
+                    if entry is target_entry and 0 <= ngram_slot < n_leaves:
+                        ple_ngram_leaf_idx = state_pos + ngram_slot
+                        break
+                    state_pos += int(n_leaves)
+                if ple_ngram_leaf_idx is None:
+                    return None, "host_aux_required"
+                aux_mode = "in_graph_ple"
+                ple_layer = ple
+
+        deferred_gdn_active = (
+            2 <= width <= 16 and bool(dispatch.get("deferred_gdn"))
+        )
+        if not deferred_gdn_active:
+            self.flush_deferred_gdn(cache)
+            dispatch["deferred_last_round"] = False
+            dispatch["deferred_last_width"] = 0
+        elif (
+            int(dispatch.get("deferred_pending_keep", 0) or 0) > 0
+            and int(dispatch.get("deferred_prev_width", 0) or 0) != width
+        ):
+            self.flush_deferred_gdn(cache)
+
+        self.reserve_fixed_m4_window(
+            cache,
+            committed_count=committed_count,
+            window_tokens=width,
+            for_deferred_m4=deferred_gdn_active,
+        )
+
+        from .attention_context import exact_verify, row_stable_verify
+        from .engine.sites_qwen4 import verify_key
+        from .models.qwen4_exp import (
+            _ple_fast_decode_enabled,
+            _qsa_dense_verify_fused_enabled,
+        )
+
+        with exact_verify(bool(exact)), row_stable_verify(bool(exact)):
+            verify_fn, verify_host = self._resolve_fixed_m4_program(
+                width,
+                include_read_plan=True,
+                deferred_gdn=deferred_gdn_active,
+            )
+
+        deferred_prev_keep_arr = None
+        deferred_prev_flat: list[Any] = []
+        if deferred_gdn_active:
+            pending_keep = int(dispatch.get("deferred_pending_keep", 0) or 0)
+            deferred_prev_keep_arr = dispatch["deferred_keep_arrays"][pending_keep]
+            prev_caps = (
+                dispatch["deferred_prev_captures"]
+                if (
+                    pending_keep > 0
+                    and int(dispatch.get("deferred_prev_width", 0) or 0) == width
+                )
+                else self._deferred_zero_captures_for_width(dispatch, width)
+            )
+            for cap3 in prev_caps:
+                deferred_prev_flat.extend(cap3)
+
+        saved_deferred = (
+            int(dispatch.get("deferred_pending_keep", 0) or 0),
+            int(dispatch.get("deferred_prev_width", 0) or 0),
+            bool(dispatch.get("deferred_last_round", False)),
+            int(dispatch.get("deferred_last_width", 0) or 0),
+            (
+                list(dispatch["deferred_prev_captures"])
+                if dispatch.get("deferred_prev_captures") is not None
+                else None
+            ),
+        )
+
+        active_capture_leaves = (
+            int(dispatch["deferred_capture_leaves"])
+            if deferred_gdn_active
+            else int(dispatch["capture_leaves"])
+        )
+        active_capture_plan = (
+            dispatch["deferred_capture_plan"]
+            if deferred_gdn_active
+            else dispatch["capture_plan"]
+        )
+        vkey = verify_key(
+            width=width,
+            hidden_variant=dispatch["hidden_variant"],
+            rows_gather=all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]),
+            exact=bool(exact),
+            donate=bool(dispatch["donate"]),
+            capture_backend=self.capture_backend,
+        )
+        route_tags = tuple(
+            tag
+            for tag, on in (
+                ("deferred_gdn", deferred_gdn_active),
+                ("ple_fast", bool(_ple_fast_decode_enabled())),
+                ("qsa_dense_fused", bool(_qsa_dense_verify_fused_enabled())),
+            )
+            if on
+        )
+        verify_family = (
+            vkey,
+            len(dispatch["rope_args"]),
+            dispatch.get("read_plan"),
+            aux_mode,
+            *route_tags,
+        )
+        return (
+            {
+                "dispatch": dispatch,
+                "width": width,
+                "exact": bool(exact),
+                "verify_fn": verify_fn,
+                "verify_host": verify_host,
+                "aux_mode": aux_mode,
+                "static_aux": static_aux,
+                "ple_layer": ple_layer,
+                "ple_ngram_leaf_idx": ple_ngram_leaf_idx,
+                "deferred_gdn_active": deferred_gdn_active,
+                "deferred_prev_keep_arr": deferred_prev_keep_arr,
+                "deferred_prev_flat": deferred_prev_flat,
+                "saved_deferred": saved_deferred,
+                "active_capture_leaves": active_capture_leaves,
+                "active_capture_plan": active_capture_plan,
+                "state_leaves": int(dispatch["state_leaves"]),
+                "donate": bool(dispatch["donate"]),
+                "rope_args": dispatch["rope_args"],
+                "rope_delta": dispatch["rope_delta"],
+                "target_capacity": int(dispatch["capacity"]),
+                "verify_family": verify_family,
+                "read_plan": dispatch.get("read_plan"),
+            },
+            None,
+        )
+
+    def commit_fixed_m4_round_verify(
+        self,
+        plan: dict[str, Any],
+        cache: Any,
+        verify_outputs: Sequence[Any],
+        *,
+        native_used: bool,
+    ) -> tuple[Any, Any]:
+        """Install target verify outputs from a fused ``qwen4.round`` into ``cache``."""
+
+        del cache
+        dispatch = plan["dispatch"]
+        width = int(plan["width"])
+        deferred_gdn_active = bool(plan["deferred_gdn_active"])
+        active_capture_leaves = int(plan["active_capture_leaves"])
+        active_capture_plan = plan["active_capture_plan"]
+        capture_end = 2 + active_capture_leaves
+        state_end = capture_end + int(plan["state_leaves"])
+
+        logits, hidden = verify_outputs[0], verify_outputs[1]
+        captures_flat = verify_outputs[2:capture_end]
+        state_out = verify_outputs[capture_end:state_end]
+
+        self._step_read = (
+            (logits, tuple(verify_outputs[state_end:]), plan["read_plan"])
+            if len(verify_outputs) > state_end
+            else None
+        )
+
+        state_pos = 0
+        for kind, entry, n_leaves in dispatch["state_plan"]:
+            if kind == VERIFY_SPEC_KIND_QSA:
+                entry.kv.cache[0] = state_out[state_pos]
+                entry.kv.cache[1] = state_out[state_pos + 1]
+                entry.kv.cache[2] = state_out[state_pos + 2]
+                entry.raw_keys = state_out[state_pos + 3]
+                entry.pooled = state_out[state_pos + 4]
+                for slot in range(len(entry.kv.rollback_state)):
+                    entry.kv.rollback_state[slot] = None
+            else:
+                for slot in range(n_leaves):
+                    entry.cache[slot] = state_out[state_pos + slot]
+            state_pos += int(n_leaves)
+
+        for entry, start, count in active_capture_plan:
+            if deferred_gdn_active:
+                proj_c, k_c, v_c = captures_flat[start : start + 3]
+                entry._mtplx_verify_rows = (proj_c, k_c, v_c)
+                if count > 3:
+                    entry._mtplx_verify_ple = tuple(
+                        captures_flat[start + 3 : start + count]
+                    )
+            else:
+                entry._mtplx_verify_rows = tuple(captures_flat[start : start + 6])
+                if count > 6:
+                    entry._mtplx_verify_ple = tuple(
+                        captures_flat[start + 6 : start + count]
+                    )
+
+        if deferred_gdn_active:
+            dispatch["deferred_pending_keep"] = 0
+            dispatch["deferred_prev_width"] = 0
+        dispatch["deferred_last_round"] = deferred_gdn_active
+        dispatch["deferred_last_width"] = width if deferred_gdn_active else 0
+
+        self._held_state_refs.clear()
+        self._native_last = bool(native_used)
+        if _FIXED_M4_DONATION_PROBE:
+            self._probe_fixed_m4_donation(dispatch)
+
+        _FIXED_M4_LANE["proven"] = True
+        if width != 4:
+            _FIXED_M4_NARROW["proven"].add(width)
+            _FIXED_M4_NARROW["recurring"].add(width)
+
+        self.last_dispatch_kind = "compiled"
+        self.last_fallback_reason = None
+        self.last_fallback_transition = False
+        self.stats["calls"] += 1
+        self.stats["compiled_calls"] += 1
+        self.stats["buckets"]["0"] = self.stats["buckets"].get("0", 0) + 1
+        self.stats["qwen4_round_calls"] = int(self.stats.get("qwen4_round_calls", 0)) + 1
+        return logits, hidden
+
+    def rollback_fixed_m4_round_verify(
+        self,
+        plan: dict[str, Any],
+        cache: Any,
+        *,
+        saved_qsa_offsets: Sequence[Any],
+        saved_gdn_leaves: Sequence[list[Any]],
+    ) -> None:
+        """Roll back target verify state after a sampled draft float32/float64 cut.
+
+        Restores QSA logical offsets (the written rows sit past the restored
+        offset and are overwritten by the subsequent verify forward), restores
+        GDN/PLE recurrent leaves and deferred-GDN bookkeeping, and clears
+        ``_step_read`` and verify captures.
+        """
+
+        del cache
+        dispatch = plan["dispatch"]
+        qsa_i = 0
+        gdn_i = 0
+        for kind, entry, n_leaves in dispatch["state_plan"]:
+            if kind == VERIFY_SPEC_KIND_QSA:
+                entry.kv.cache[2] = saved_qsa_offsets[qsa_i]
+                for slot in range(len(entry.kv.rollback_state)):
+                    entry.kv.rollback_state[slot] = None
+                qsa_i += 1
+            else:
+                prev_leaves = saved_gdn_leaves[gdn_i]
+                for slot in range(n_leaves):
+                    entry.cache[slot] = prev_leaves[slot]
+                entry._mtplx_verify_rows = None
+                entry._mtplx_verify_ple = None
+                gdn_i += 1
+
+        (
+            prev_pending_keep,
+            prev_width,
+            prev_last_round,
+            prev_last_width,
+            prev_captures,
+        ) = plan["saved_deferred"]
+        dispatch["deferred_pending_keep"] = prev_pending_keep
+        dispatch["deferred_prev_width"] = prev_width
+        dispatch["deferred_last_round"] = prev_last_round
+        dispatch["deferred_last_width"] = prev_last_width
+        if prev_captures is not None:
+            dispatch["deferred_prev_captures"] = list(prev_captures)
+
+        self._step_read = None
+        self._native_last = False
+        self.stats["qwen4_round_rollbacks"] = (
+            int(self.stats.get("qwen4_round_rollbacks", 0)) + 1
+        )
+
     # -- verify rounds of two and three rows on the installed bank ---------------
     #
     # A round verifies the primary and the drafts it kept: four rows at draft

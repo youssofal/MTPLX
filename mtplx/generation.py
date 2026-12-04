@@ -93,6 +93,7 @@ from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
 from . import qwen4_mtp_advance as _qwen4_mtp_advance
+from . import qwen4_round_program as _qwen4_round_program
 from . import adaptive_ev_depth as _adaptive_ev_depth
 from .qwen4_block_verify import (
     build_verifier as _qwen4_build_block_verifier,
@@ -16099,13 +16100,30 @@ def generate_mtpk(
     _sampled_chain_gate_table = None
     _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
     _qwen4_draft_prog_cache: dict[tuple[int, int], Any] = {}
+    _qwen4_round_prog_enabled = _qwen4_round_program.enabled()
+    _qwen4_round_prog_cache: dict[tuple[Any, ...], Any] = {}
+    _qwen4_round_before = _qwen4_round_program.report()
+    _qwen4_round_site_base = (
+        _qwen4_round_program.round_site(rt).snapshot()
+        if _qwen4_round_prog_enabled and _qwen4_round_program.native_enabled()
+        else None
+    )
     _qwen4_mtp_adv_prog = _qwen4_mtp_advance.for_runtime(rt)
+    _qwen4_mtp_adv_reconcile_active = bool(
+        (_qwen4_draft_prog_enabled and _qwen4_mtp_adv_prog is not None)
+        or (
+            _qwen4_round_prog_enabled
+            and qwen4_fixed_m4_compiled_verify
+            and _qwen4_mtp_advance.validate_mtp_layers(rt)[3] == ""
+        )
+    )
     _pending_mtp_advance: _qwen4_mtp_advance.PendingMtpAdvance | None = None
     _round_reads_before = _round_reads_totals()
     if _qwen4_sampled_chain.is_enabled(
         default=bool(
             getattr(rt, "sampled_draft_chain_default", False)
             or _qwen4_draft_prog_enabled
+            or _qwen4_round_prog_enabled
         )
     ):
         _sampled_chain_blockers = [
@@ -16165,20 +16183,36 @@ def generate_mtpk(
             if (
                 _sampled_chain_plan is None
                 and _sc_reason == "no_frspec_head"
-                and _qwen4_draft_prog_enabled
+                and (_qwen4_draft_prog_enabled or _qwen4_round_prog_enabled)
                 and int(draft_sampler.top_k) > 0
             ):
-                _dp_probe = _qwen4_draft_program.for_request(
-                    rt,
-                    depth=max(1, int(speculative_depth)),
-                    draft_sampler=draft_sampler,
-                )
-                if _dp_probe is not None and _dp_probe._verify_plan is not None:
-                    _sampled_chain_plan = _dp_probe._verify_plan
-                    _sc_reason = None
-                    _qwen4_draft_prog_cache[
-                        (max(1, int(speculative_depth)), id(_sampled_chain_plan))
-                    ] = _dp_probe
+                if _qwen4_draft_prog_enabled:
+                    _dp_probe = _qwen4_draft_program.for_request(
+                        rt,
+                        depth=max(1, int(speculative_depth)),
+                        draft_sampler=draft_sampler,
+                    )
+                    if _dp_probe is not None and _dp_probe._verify_plan is not None:
+                        _sampled_chain_plan = _dp_probe._verify_plan
+                        _sc_reason = None
+                        _qwen4_draft_prog_cache[
+                            (max(1, int(speculative_depth)), id(_sampled_chain_plan))
+                        ] = _dp_probe
+                else:
+                    _rp_probe = _qwen4_round_program.for_request(
+                        rt,
+                        depth=max(1, int(speculative_depth)),
+                        draft_sampler=draft_sampler,
+                    )
+                    if _rp_probe is not None and _rp_probe._verify_plan is not None:
+                        _sampled_chain_plan = _rp_probe._verify_plan
+                        _sc_reason = None
+                        _qwen4_round_prog_cache[
+                            (
+                                max(1, int(speculative_depth)),
+                                _qwen4_draft_program._chain_plan_cache_key(_sampled_chain_plan),
+                            )
+                        ] = _rp_probe
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
@@ -18579,6 +18613,249 @@ def generate_mtpk(
         # knob may default on. Duplicates ~40 lines of the stock loop below —
         # keep the two in sync (and see the stock loop's own comment).
         _greedy_chain_used = False
+        _qwen4_round_verified = False
+        _qwen4_round_before_verify = None
+        _qwen4_round_snap_elapsed = 0.0
+        _qwen4_round_elapsed_s = 0.0
+        _qwen4_round_verify_route = ""
+        _qwen4_round_verify_logits = None
+        _qwen4_round_verify_hidden = None
+        # Single-CB fused Qwen4 round (MTPLX_QWEN4_ROUND_PROGRAM): fuses optional
+        # MTP advance + D chained MTP draft steps + fixed-M4 target verify into
+        # ONE ReplaySite("qwen4.round") Metal command buffer (zero inter-stage
+        # host sync; handles vision rope_delta natively). Any ineligible or
+        # declined round (e.g. host SSD sidecar PLE) falls straight through to
+        # the 2-CB path with both caches and the RNG stream untouched.
+        _q4r_is_sampled = (
+            _sampled_chain_plan is not None
+            and _sampled_chain_gate is None
+            and sampler.temperature > 0
+            and draft_sampler.temperature > 0
+        )
+        _q4r_is_greedy = (
+            not _q4r_is_sampled
+            and _greedy_chain_eligible
+            and not _draft_conf_trace
+        )
+        if (
+            _qwen4_round_prog_enabled
+            and (_q4r_is_sampled or _q4r_is_greedy)
+            and qwen4_fixed_m4_compiled_verify
+            and compiled_verify_bank is not None
+            and not compiled_verify_bank.parity
+            and not compiled_verify_bank.parity2
+            and verify_strategy not in {"capture_commit", "graphbank_capture_commit"}
+            and not used_device_core
+            and 1 <= cycle_depth <= 15
+            and _cc_draft_source_token is None
+            and not _steer_active
+            and not trace.enabled
+            and constraint is None
+            and not _penalties_active
+            and mtp_cache is not None
+            and mtp_cache_policy == "persistent"
+            and _mtp_history_uses_committed_cache(mtp_history_policy)
+            and not _vocab_guard_applied_full
+            and _draft_shortlist_state is None
+            and not qsa_mtp_precompute_active
+            and a3b_target_prefix_route is None
+            and not target_prefix_verify
+            and not (
+                _lazy_bonus_verify_enabled()
+                and not lazy_target_distributions
+                and cycle_depth >= _lazy_bonus_verify_min_depth()
+            )
+        ):
+            _q4r_plan = _sampled_chain_plan if _q4r_is_sampled else None
+            _q4r_key = (
+                int(cycle_depth),
+                _qwen4_draft_program._chain_plan_cache_key(_q4r_plan),
+            )
+            _q4r_prog = _qwen4_round_prog_cache.get(_q4r_key)
+            if _q4r_prog is None and _q4r_key not in _qwen4_round_prog_cache:
+                _q4r_prog = _qwen4_round_program.for_request(
+                    rt,
+                    depth=int(cycle_depth),
+                    draft_sampler=draft_sampler,
+                    chain_plan=_q4r_plan,
+                )
+                _qwen4_round_prog_cache[_q4r_key] = _q4r_prog
+            if _q4r_prog is not None:
+                _q4r_offsets = [
+                    mtp_position_offset_for_cache(mtp_cache, j)
+                    for j in range(cycle_depth)
+                ]
+                _q4r_snap_t0 = time.perf_counter()
+                if _skip_verify_snapshot() and not family_capture_commit_active:
+                    _q4r_snap = None
+                    _q4r_snap_dt = 0.0
+                else:
+                    _q4r_snap = (
+                        snapshot_untrimmable_cache_lazy(cache)
+                        if family_capture_commit_active
+                        else snapshot_untrimmable_cache(cache)
+                    )
+                    _q4r_snap_dt = time.perf_counter() - _q4r_snap_t0
+                _q4r_rng_state = rng.bit_generator.state if _q4r_is_sampled else None
+                _q4r_uniforms = (
+                    [float(rng.random()) for _ in range(cycle_depth)]
+                    if _q4r_is_sampled
+                    else None
+                )
+                _q4r_adv = _pending_mtp_advance
+                _q4r_adv_toks = None if _q4r_adv is None else _q4r_adv.tokens
+                _q4r_adv_win = (
+                    _q4r_adv.full_window
+                    if (_q4r_adv is not None and not live_output_detach_enabled)
+                    else None
+                )
+                _q4r_adv_hid = (
+                    None
+                    if (_q4r_adv is None or _q4r_adv_win is not None)
+                    else _q4r_adv.hidden
+                )
+                set_native_mlp_context(len(tokens))
+                _q4r_t0 = time.perf_counter()
+                _q4r_res = _q4r_prog.run_round(
+                    draft_hidden,
+                    int(next_token),
+                    mtp_cache,
+                    cache,
+                    compiled_verify_bank=compiled_verify_bank,
+                    committed_count=len(tokens) - 1,
+                    exact=(sampler.temperature <= 0),
+                    family_capture_commit_active=family_capture_commit_active,
+                    decode_trunk_scope_factory=lambda: _decode_trunk_scope(vision_splice),
+                    uniforms=_q4r_uniforms,
+                    committed=len(tokens),
+                    rope_delta=fixed_m4_rope_delta,
+                    advance_hidden=_q4r_adv_hid,
+                    advance_tokens=_q4r_adv_toks,
+                    hidden_window=_q4r_adv_win,
+                )
+                _q4r_dt = time.perf_counter() - _q4r_t0
+                if _q4r_res is None:
+                    if _q4r_rng_state is not None:
+                        rng.bit_generator.state = _q4r_rng_state
+                else:
+                    _pending_mtp_advance = None
+                    if mtp_cache is mtp_history_cache:
+                        mtp_history_live_appended += _q4r_res.advanced_rows
+                    _q4r_label = (
+                        "qwen4-round-native"
+                        if _q4r_res.native_used
+                        else "qwen4-round-compiled"
+                    )
+                    _q4r_source = int(next_token)
+                    for _q4r_i, (_q4r_tok, _q4r_dist, _q4r_hid) in enumerate(
+                        zip(
+                            _q4r_res.draft_tokens,
+                            _q4r_res.draft_distributions,
+                            _q4r_res.draft_hiddens,
+                        )
+                    ):
+                        draft_tokens.append(int(_q4r_tok))
+                        draft_probs.append(_q4r_dist)
+                        draft_hidden_for_update.append(_q4r_hid)
+                        draft_hidden_update_keys.append(
+                            (_q4r_i + 1, _q4r_source)
+                            if online_hidden_corrector_key == "token"
+                            else _q4r_i + 1
+                        )
+                        drafted += 1
+                        drafted_by_depth[_q4r_i] += 1
+                        _q4r_ev = {
+                            "depth": _q4r_i + 1,
+                            "token": int(_q4r_tok),
+                            "timing_s": {"draft": 0.0},
+                            "mtp_corrector": None,
+                            "draft_core": _q4r_label,
+                        }
+                        if _q4r_offsets[_q4r_i] is not None:
+                            _q4r_ev["position_offset"] = int(_q4r_offsets[_q4r_i])
+                        event["drafts"].append(_q4r_ev)
+                        draft_hidden = _q4r_hid
+                        next_token = int(_q4r_tok)
+                        _q4r_source = int(_q4r_tok)
+                    if _q4r_res.verified:
+                        _qwen4_round_verified = True
+                        _qwen4_round_before_verify = _q4r_snap
+                        _qwen4_round_snap_elapsed = _q4r_snap_dt
+                        _qwen4_round_elapsed_s = _q4r_dt
+                        _qwen4_round_verify_route = (
+                            "qwen4_round_native"
+                            if _q4r_res.native_used
+                            else "qwen4_round_compiled"
+                        )
+                        _qwen4_round_verify_logits = _q4r_res.verify_logits
+                        _qwen4_round_verify_hidden = _q4r_res.verify_hidden
+                        if _q4r_is_sampled:
+                            if getattr(rt, "routed_moe_lane", False):
+                                from .kernels import launch_cuts
+                                launch_cuts.engaged("sampled_draft_chain", len(draft_tokens))
+                            _sampled_chain_rounds += 1
+                        _greedy_chain_used = True
+                    else:
+                        # Rare sampled float32/float64 CDF boundary cut: target
+                        # verify was rolled back; finish the remaining draft
+                        # steps serially on the already drawn uniforms and let
+                        # normal verify run on the corrected drafts.
+                        assert _q4r_plan is not None and _q4r_uniforms is not None
+                        _sampled_chain_cuts += 1
+                        _q4r_next_d = len(draft_tokens)
+                        event["sampled_chain_cut_depth"] = _q4r_next_d + 1
+                        while _q4r_next_d < cycle_depth:
+                            _q4r_d = _q4r_next_d
+                            _q4r_off = mtp_position_offset_for_cache(mtp_cache)
+                            _q4r_logits, _q4r_hnext = rt.draft_mtp(
+                                draft_hidden,
+                                mx.array([[int(next_token)]]),
+                                mtp_cache=mtp_cache,
+                                return_hidden=True,
+                                mtp_hidden_variant=mtp_hidden_variant,
+                                mtp_depth=_q4r_d + 1,
+                                position_offset=_q4r_off,
+                            )
+                            _q4r_htok, _q4r_q = _qwen4_sampled_chain.serial_read(
+                                _q4r_plan, _q4r_logits, _q4r_uniforms[_q4r_d]
+                            )
+                            if _q4r_q is None:
+                                raise non_finite_logits_error(
+                                    np.zeros(1), "qwen4 round program (serial tail)"
+                                )
+                            _q4r_src = int(next_token)
+                            draft_tokens.append(_q4r_htok)
+                            draft_probs.append(_q4r_q)
+                            draft_hidden = _q4r_hnext[:, -1:, :]
+                            draft_hidden_for_update.append(draft_hidden)
+                            draft_hidden_update_keys.append(
+                                (_q4r_d + 1, _q4r_src)
+                                if online_hidden_corrector_key == "token"
+                                else _q4r_d + 1
+                            )
+                            drafted += 1
+                            drafted_by_depth[_q4r_d] += 1
+                            _q4r_sev = {
+                                "depth": _q4r_d + 1,
+                                "token": int(_q4r_htok),
+                                "timing_s": {"draft": 0.0},
+                                "mtp_corrector": None,
+                                "draft_core": "sampled-chain-serial",
+                            }
+                            if _q4r_off is not None:
+                                _q4r_sev["position_offset"] = int(_q4r_off)
+                            event["drafts"].append(_q4r_sev)
+                            next_token = _q4r_htok
+                            _q4r_next_d = _q4r_d + 1
+                        _q4r_cut_elapsed = time.perf_counter() - _q4r_t0
+                        draft_time += _q4r_cut_elapsed
+                        if event["drafts"]:
+                            event["drafts"][-1]["timing_s"]["draft"] = _q4r_cut_elapsed
+                        if getattr(rt, "routed_moe_lane", False):
+                            from .kernels import launch_cuts
+                            launch_cuts.engaged("sampled_draft_chain", _q4r_next_d)
+                        _sampled_chain_rounds += 1
+                        _greedy_chain_used = True
         # Sampled on-device draft chain (MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN): the
         # device predicts each depth's host draw so the next depth chains
         # without a sync; one eval per round, then the host re-derives every
@@ -18592,6 +18869,7 @@ def generate_mtpk(
         _sampled_chain_next_depth = 0
         if (
             _sampled_chain_plan is not None
+            and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
             and _cc_draft_source_token is None
@@ -19633,7 +19911,14 @@ def generate_mtpk(
         )
 
         before_verify = None
-        if a3b_target_prefix_route is None:
+        if _qwen4_round_verified:
+            before_verify = _qwen4_round_before_verify
+            if _qwen4_round_snap_elapsed > 0.0:
+                snapshot_time += _qwen4_round_snap_elapsed
+                _add_timing(event, "snapshot", _qwen4_round_snap_elapsed)
+            elif _skip_verify_snapshot() and not family_capture_commit_active:
+                event["snapshot"] = "skipped_capture_commit_required"
+        elif a3b_target_prefix_route is None:
             # The family capture lane commits by replaying the GDN recurrences
             # from the pre-verify snapshot (commit_verified_window), so it needs
             # that snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT -- the same
@@ -19706,7 +19991,7 @@ def generate_mtpk(
                 draft_tokens[:-1] if lazy_bonus_verify else draft_tokens
             )
             verified_token_count = len(verify_input)
-            verify_input_array = mx.array([verify_input])
+            verify_input_array = None if _qwen4_round_verified else mx.array([verify_input])
         event["verify_width"] = int(verified_token_count)
         if lazy_bonus_verify:
             lazy_bonus_verify_calls += 1
@@ -19742,180 +20027,187 @@ def generate_mtpk(
                     "target_indexer_precompute",
                     time.perf_counter() - started_indexer_stage,
                 )
-        set_native_mlp_context(len(tokens))
-        started_forward = time.perf_counter()
-        captures = None
-        family_capture_scope = (
-            rt.model.verify_capture_scope()
-            if family_capture_commit_active
-            else contextlib.nullcontext()
-        )
-        with (
-            # The verify phase and, for an image request, its positions:
-            # decode-time trunk forwards rope at sequence_index + mrope delta
-            # (equal axes past the prompt table). Every other trunk forward
-            # of this loop enters the same scope.
-            _decode_trunk_scope(vision_splice),
-            model_forward_kind("target_verify"),
-            # Greedy exactness contract: at t<=0 the verify forward must match
-            # M=1 AR numerics (row-stable affine QMV + precise attention gate).
-            # Sampled requests keep the fast vk/nax kernels.
-            exact_verify(sampler.temperature <= 0),
-            row_stable_verify(sampler.temperature <= 0),
-            family_capture_scope,
-        ):
-            if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
-                if compiled_verify_bank is not None:
-                    verify_logits, verify_hidden, captures = (
-                        compiled_verify_bank.forward_ar_capture(
+        if _qwen4_round_verified:
+            verify_logits = _qwen4_round_verify_logits
+            verify_hidden = _qwen4_round_verify_hidden
+            captures = {}
+            event["verify_route"] = _qwen4_round_verify_route
+            elapsed_verify_forward = _qwen4_round_elapsed_s
+        else:
+            set_native_mlp_context(len(tokens))
+            started_forward = time.perf_counter()
+            captures = None
+            family_capture_scope = (
+                rt.model.verify_capture_scope()
+                if family_capture_commit_active
+                else contextlib.nullcontext()
+            )
+            with (
+                # The verify phase and, for an image request, its positions:
+                # decode-time trunk forwards rope at sequence_index + mrope delta
+                # (equal axes past the prompt table). Every other trunk forward
+                # of this loop enters the same scope.
+                _decode_trunk_scope(vision_splice),
+                model_forward_kind("target_verify"),
+                # Greedy exactness contract: at t<=0 the verify forward must match
+                # M=1 AR numerics (row-stable affine QMV + precise attention gate).
+                # Sampled requests keep the fast vk/nax kernels.
+                exact_verify(sampler.temperature <= 0),
+                row_stable_verify(sampler.temperature <= 0),
+                family_capture_scope,
+            ):
+                if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
+                    if compiled_verify_bank is not None:
+                        verify_logits, verify_hidden, captures = (
+                            compiled_verify_bank.forward_ar_capture(
+                                verify_input_array,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                                committed_count=len(tokens) - 1,
+                            )
+                        )
+                        event["verify_route"] = (
+                            compiled_verify_bank.last_dispatch_route("compiled_bank")
+                        )
+                    elif graphbank is not None:
+                        event["verify_route"] = "graphbank"
+                        verify_logits, verify_hidden, captures = (
+                            graphbank.forward_ar_capture(
+                                verify_input_array,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                            )
+                        )
+                    else:
+                        event["verify_route"] = "eager_capture"
+                        capture_forward = capture_forward_routes[len(draft_tokens) - 1]
+                        verify_logits, verify_hidden, captures = capture_forward(
                             verify_input_array,
                             cache=cache,
                             return_hidden=True,
                             hidden_variant=base_hidden_variant,
-                            committed_count=len(tokens) - 1,
+                            capture_backend=verify_core_backend,
                         )
-                    )
-                    event["verify_route"] = (
-                        compiled_verify_bank.last_dispatch_route("compiled_bank")
-                    )
-                elif graphbank is not None:
-                    event["verify_route"] = "graphbank"
-                    verify_logits, verify_hidden, captures = (
-                        graphbank.forward_ar_capture(
-                            verify_input_array,
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                    )
-                else:
-                    event["verify_route"] = "eager_capture"
-                    capture_forward = capture_forward_routes[len(draft_tokens) - 1]
-                    verify_logits, verify_hidden, captures = capture_forward(
-                        verify_input_array,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
-                        capture_backend=verify_core_backend,
-                    )
-            elif a3b_target_prefix_route is not None and a3b_k2:
-                # k=2 3-row verify.  Returns the two mid-window rebase states
-                # (post-row-0, post-row-1); the accept loop picks which one the
-                # next cycle rebases from after a d1 or d2 reject.
-                if a3b_rebase_state is not None:
-                    event["verify_route"] = "a3b_m3_rebased"
-                    (
-                        verify_logits,
-                        verify_hidden,
-                        a3b_m3_rebase0_state,
-                        a3b_m3_rebase1_state,
-                    ) = a3b_target_prefix_route.verify_m3_rebased(
-                        verify_input_array, a3b_rebase_state
-                    )
-                    a3b_rebase_state = None
-                else:
-                    event["verify_route"] = "a3b_m3"
-                    (
-                        verify_logits,
-                        verify_hidden,
-                        a3b_m3_rebase0_state,
-                        a3b_m3_rebase1_state,
-                    ) = a3b_target_prefix_route.verify_m3(verify_input_array)
-                # a3b_primary_state (the K1 single-rebase leaf) is unused on the
-                # k=2 path: the reject rebase selects m3 rebase0/rebase1 instead.
-            elif a3b_target_prefix_route is not None:
-                if a3b_rebase_state is not None:
-                    # Deferred-correction fold: the pending correction is
-                    # this cycle's primary and the verify runs from the
-                    # stashed post-primary state of the cycle that rejected
-                    # it -- the repair_m1 forward never happens.
-                    event["verify_route"] = "a3b_m2_rebased"
-                    verify_logits, verify_hidden, a3b_primary_state = (
-                        a3b_target_prefix_route.verify_m2_rebased(
+                elif a3b_target_prefix_route is not None and a3b_k2:
+                    # k=2 3-row verify.  Returns the two mid-window rebase states
+                    # (post-row-0, post-row-1); the accept loop picks which one the
+                    # next cycle rebases from after a d1 or d2 reject.
+                    if a3b_rebase_state is not None:
+                        event["verify_route"] = "a3b_m3_rebased"
+                        (
+                            verify_logits,
+                            verify_hidden,
+                            a3b_m3_rebase0_state,
+                            a3b_m3_rebase1_state,
+                        ) = a3b_target_prefix_route.verify_m3_rebased(
                             verify_input_array, a3b_rebase_state
                         )
+                        a3b_rebase_state = None
+                    else:
+                        event["verify_route"] = "a3b_m3"
+                        (
+                            verify_logits,
+                            verify_hidden,
+                            a3b_m3_rebase0_state,
+                            a3b_m3_rebase1_state,
+                        ) = a3b_target_prefix_route.verify_m3(verify_input_array)
+                    # a3b_primary_state (the K1 single-rebase leaf) is unused on the
+                    # k=2 path: the reject rebase selects m3 rebase0/rebase1 instead.
+                elif a3b_target_prefix_route is not None:
+                    if a3b_rebase_state is not None:
+                        # Deferred-correction fold: the pending correction is
+                        # this cycle's primary and the verify runs from the
+                        # stashed post-primary state of the cycle that rejected
+                        # it -- the repair_m1 forward never happens.
+                        event["verify_route"] = "a3b_m2_rebased"
+                        verify_logits, verify_hidden, a3b_primary_state = (
+                            a3b_target_prefix_route.verify_m2_rebased(
+                                verify_input_array, a3b_rebase_state
+                            )
+                        )
+                        a3b_rebase_state = None
+                    else:
+                        event["verify_route"] = "a3b_m2"
+                        verify_logits, verify_hidden, a3b_primary_state = (
+                            a3b_target_prefix_route.verify_m2(verify_input_array)
+                        )
+                elif (
+                    qwen4_fixed_m4_compiled_verify
+                    and compiled_verify_bank is not None
+                    and verified_token_count == 4
+                ):
+                    verify_logits, verify_hidden, captures = (
+                        compiled_verify_bank.forward_fixed_m4(
+                            verify_input_array,
+                            host_input_ids=verify_input,
+                            completion_tokens=tokens,
+                            committed_count=len(tokens) - 1,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                        )
                     )
-                    a3b_rebase_state = None
-                else:
-                    event["verify_route"] = "a3b_m2"
-                    verify_logits, verify_hidden, a3b_primary_state = (
-                        a3b_target_prefix_route.verify_m2(verify_input_array)
-                    )
-            elif (
-                qwen4_fixed_m4_compiled_verify
-                and compiled_verify_bank is not None
-                and verified_token_count == 4
-            ):
-                verify_logits, verify_hidden, captures = (
-                    compiled_verify_bank.forward_fixed_m4(
-                        verify_input_array,
-                        host_input_ids=verify_input,
-                        completion_tokens=tokens,
-                        committed_count=len(tokens) - 1,
-                        cache=cache,
-                        return_hidden=True,
-                        hidden_variant=base_hidden_variant,
-                    )
-                )
-                event["verify_route"] = (
-                    compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
-                )
-            elif compiled_verify_bank is not None:
-                # A round of the fixed-M4 lane that verifies two or three rows
-                # (its drafts stopped early, or the draft depth is below 3)
-                # replays the lane's step at its width; None when the bank
-                # keeps that round on its eager forward, with the reason
-                # counted (``fixed_m4_narrow``).
-                _narrow_round = (
-                    compiled_verify_bank.replay_fixed_m4_narrow(
-                        verify_input_array,
-                        host_input_ids=verify_input,
-                        completion_tokens=tokens,
-                        committed_count=len(tokens) - 1,
-                        cache=cache,
-                        hidden_variant=base_hidden_variant,
-                    )
-                    if qwen4_fixed_m4_compiled_verify and verified_token_count > 1
-                    else None
-                )
-                if _narrow_round is not None:
-                    verify_logits, verify_hidden = _narrow_round
                     event["verify_route"] = (
                         compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
                     )
-                else:
-                    # Replace only the target forward. target_prefix keeps its
-                    # authoritative snapshot/trim, pre-sampling, and correction
-                    # forward; captures here must not change its commit semantics.
-                    verify_logits, verify_hidden, _compiled_captures = (
-                        compiled_verify_bank.forward_ar_capture(
+                elif compiled_verify_bank is not None:
+                    # A round of the fixed-M4 lane that verifies two or three rows
+                    # (its drafts stopped early, or the draft depth is below 3)
+                    # replays the lane's step at its width; None when the bank
+                    # keeps that round on its eager forward, with the reason
+                    # counted (``fixed_m4_narrow``).
+                    _narrow_round = (
+                        compiled_verify_bank.replay_fixed_m4_narrow(
                             verify_input_array,
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
+                            host_input_ids=verify_input,
+                            completion_tokens=tokens,
                             committed_count=len(tokens) - 1,
+                            cache=cache,
+                            hidden_variant=base_hidden_variant,
                         )
+                        if qwen4_fixed_m4_compiled_verify and verified_token_count > 1
+                        else None
                     )
-                    event["verify_route"] = (
-                        compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
+                    if _narrow_round is not None:
+                        verify_logits, verify_hidden = _narrow_round
+                        event["verify_route"] = (
+                            compiled_verify_bank.last_dispatch_route("compiled_bank_m4")
+                        )
+                    else:
+                        # Replace only the target forward. target_prefix keeps its
+                        # authoritative snapshot/trim, pre-sampling, and correction
+                        # forward; captures here must not change its commit semantics.
+                        verify_logits, verify_hidden, _compiled_captures = (
+                            compiled_verify_bank.forward_ar_capture(
+                                verify_input_array,
+                                cache=cache,
+                                return_hidden=True,
+                                hidden_variant=base_hidden_variant,
+                                committed_count=len(tokens) - 1,
+                            )
+                        )
+                        event["verify_route"] = (
+                            compiled_verify_bank.last_dispatch_route("compiled_bank_tp")
+                        )
+                elif graphbank is not None:
+                    event["verify_route"] = "graphbank_plain"
+                    verify_logits, verify_hidden = graphbank.forward_ar(
+                        verify_input_array,
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
                     )
-            elif graphbank is not None:
-                event["verify_route"] = "graphbank_plain"
-                verify_logits, verify_hidden = graphbank.forward_ar(
-                    verify_input_array,
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                )
-            else:
-                event["verify_route"] = "eager_plain"
-                verify_logits, verify_hidden = rt.forward_ar(
-                    verify_input_array,
-                    cache=cache,
-                    return_hidden=True,
-                    hidden_variant=base_hidden_variant,
-                )
-        elapsed_verify_forward = time.perf_counter() - started_forward
+                else:
+                    event["verify_route"] = "eager_plain"
+                    verify_logits, verify_hidden = rt.forward_ar(
+                        verify_input_array,
+                        cache=cache,
+                        return_hidden=True,
+                        hidden_variant=base_hidden_variant,
+                    )
+            elapsed_verify_forward = time.perf_counter() - started_forward
         verify_forward_time += elapsed_verify_forward
         _add_timing(event, "verify_forward", elapsed_verify_forward)
         # The rows the window is verified and sampled against. Under a grammar
@@ -20836,8 +21128,7 @@ def generate_mtpk(
                 assert mtp_cache is not None and cycle_mtp_offset is not None
                 if qsa_mtp_precompute_active:
                     if (
-                        _qwen4_draft_prog_enabled
-                        and _qwen4_mtp_adv_prog is not None
+                        _qwen4_mtp_adv_reconcile_active
                         and not lazy_bonus_verify
                         and mtp_position_offset_for_cache(mtp_cache) is None
                         and not trace.enabled
@@ -20866,8 +21157,7 @@ def generate_mtpk(
                         )
                 else:
                     if (
-                        _qwen4_draft_prog_enabled
-                        and _qwen4_mtp_adv_prog is not None
+                        _qwen4_mtp_adv_reconcile_active
                         and not lazy_bonus_verify
                         and mtp_position_offset_for_cache(mtp_cache) is None
                         and not trace.enabled
@@ -21129,8 +21419,7 @@ def generate_mtpk(
             if _mtp_history_uses_committed_cache(mtp_history_policy):
                 if qsa_mtp_precompute_active:
                     if (
-                        _qwen4_draft_prog_enabled
-                        and _qwen4_mtp_adv_prog is not None
+                        _qwen4_mtp_adv_reconcile_active
                         and mtp_position_offset_for_cache(mtp_cache) is None
                         and not trace.enabled
                     ):
@@ -21154,8 +21443,7 @@ def generate_mtpk(
                         )
                 else:
                     if (
-                        _qwen4_draft_prog_enabled
-                        and _qwen4_mtp_adv_prog is not None
+                        _qwen4_mtp_adv_reconcile_active
                         and mtp_position_offset_for_cache(mtp_cache) is None
                         and not trace.enabled
                     ):
@@ -21460,8 +21748,7 @@ def generate_mtpk(
                         :, : max(0, committed_prefix_len - 1), :
                     ]
                 if (
-                    _qwen4_draft_prog_enabled
-                    and _qwen4_mtp_adv_prog is not None
+                    _qwen4_mtp_adv_reconcile_active
                     and mtp_position_offset_for_cache(mtp_cache) is None
                     and not trace.enabled
                 ):
@@ -21495,8 +21782,7 @@ def generate_mtpk(
                     )
             else:
                 if (
-                    _qwen4_draft_prog_enabled
-                    and _qwen4_mtp_adv_prog is not None
+                    _qwen4_mtp_adv_reconcile_active
                     and mtp_position_offset_for_cache(mtp_cache) is None
                     and not trace.enabled
                 ):
@@ -21782,6 +22068,36 @@ def generate_mtpk(
             compiled_verify_report["draft_program"]["native_engine"] = _draft_program.draft_site(
                 rt
             ).report(since=_draft_site_base)
+        _qwen4_round_now = _qwen4_round_program.report()
+        _qwen4_round_delta = {
+            "rounds": _qwen4_round_now["rounds"] - _qwen4_round_before["rounds"],
+            "native_rounds": _qwen4_round_now["native_rounds"]
+            - _qwen4_round_before["native_rounds"],
+            "compiled_rounds": _qwen4_round_now["compiled_rounds"]
+            - _qwen4_round_before["compiled_rounds"],
+            "vision_rounds": _qwen4_round_now["vision_rounds"]
+            - _qwen4_round_before["vision_rounds"],
+            "cuts": _qwen4_round_now["cuts"] - _qwen4_round_before["cuts"],
+            "fused_advances": _qwen4_round_now["fused_advances"]
+            - _qwen4_round_before["fused_advances"],
+            "advance_rows": _qwen4_round_now["advance_rows"]
+            - _qwen4_round_before["advance_rows"],
+            "declined": {
+                reason: count - int(_qwen4_round_before["declined"].get(reason, 0))
+                for reason, count in _qwen4_round_now["declined"].items()
+                if count - int(_qwen4_round_before["declined"].get(reason, 0))
+            },
+        }
+        if _qwen4_round_site_base is not None:
+            _qwen4_round_delta["native_engine"] = _qwen4_round_program.round_site(
+                rt
+            ).report(since=_qwen4_round_site_base)
+        if (
+            _qwen4_round_prog_enabled
+            or _qwen4_round_delta["rounds"] > 0
+            or _qwen4_round_delta["declined"]
+        ):
+            compiled_verify_report["qwen4_round"] = _qwen4_round_delta
         if _draft_shortlist_state is not None:
             compiled_verify_report["draft_shortlist"] = _draft_shortlist_state.report()
         if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):

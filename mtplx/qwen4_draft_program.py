@@ -186,6 +186,7 @@ def _collect_arrays(obj: Any, seen: set[int], out: list[mx.array]) -> None:
         for _mname, sub in obj.named_modules():
             for attr in (
                 "_q8_verify_pack",
+                "_q4_verify_pack",
                 "_v3_pack",
                 "_mtplx_hc_mixer_row",
                 "_inv_freq",
@@ -199,6 +200,7 @@ def _collect_arrays(obj: Any, seen: set[int], out: list[mx.array]) -> None:
     else:
         for attr in (
             "_q8_verify_pack",
+            "_q4_verify_pack",
             "_v3_pack",
             "_mtplx_hc_mixer_row",
             "_inv_freq",
@@ -291,6 +293,7 @@ def _live_pins(rt: Any) -> list[mx.array]:
                 for attr in (
                     "_v3_pack",
                     "_q8_verify_pack",
+                    "_q4_verify_pack",
                     "_mtplx_hc_mixer_row",
                     "_inv_freq",
                     "_mrope_axes",
@@ -567,9 +570,18 @@ def _device_greedy_pick(
         )
         return token
     max_val = mx.max(row_1d)
-    sentinel = mx.array(0x7FFFFFFF, dtype=mx.int32)
+    sentinel = _int32_scalar_array(0x7FFFFFFF)
     ids_i32 = ids_mx.astype(mx.int32)
     return mx.min(mx.where(row_1d == max_val, ids_i32, sentinel)).reshape(1).astype(mx.int32)
+
+
+@lru_cache(maxsize=64)
+def _int32_scalar_array(value: int) -> mx.array:
+    """Persistent int32 scalar array (stable buffer for ReplaySite)."""
+
+    arr = mx.array(int(value), dtype=mx.int32)
+    mx.eval(arr)
+    return arr
 
 
 @lru_cache(maxsize=128)
@@ -667,7 +679,13 @@ def _device_inverse_cdf_pick(
     probs_by_id = mx.take(probs_sorted, by_id)
     cdf = mx.cumsum(probs_by_id)
     cdf = cdf / cdf[-1]
-    pick = mx.minimum(mx.sum(cdf <= uniform_1d.reshape(())), k - 1)
+    # Count strictly-prefix buckets <= u instead of clamping mx.sum(cdf <= u)
+    # with an inline scalar minimum: identical for every u (including ties,
+    # u == 1.0, and NaNs) without emitting a scalar ss_Minimumint32 constant.
+    if k <= 1:
+        pick = _int32_scalar_array(0)
+    else:
+        pick = mx.sum(cdf[:-1] <= uniform_1d.reshape(())).astype(mx.int32)
     chosen_local = mx.take(local_by_id, pick)
     chosen = mx.take(ids_mx, chosen_local) if ids_mx is not None else chosen_local
     return chosen.reshape(1).astype(mx.int32)
@@ -1089,8 +1107,16 @@ class Qwen4DraftProgram:
             else:
                 self._verify_plan = None
 
-        self._compiled = {}
-        self._compiled_adv = {}
+        shared_steps = getattr(rt, "_mtplx_qwen4_draft_compiled_steps", None)
+        if shared_steps is None:
+            shared_steps = {}
+            object.__setattr__(rt, "_mtplx_qwen4_draft_compiled_steps", shared_steps)
+        shared_adv = getattr(rt, "_mtplx_qwen4_draft_compiled_adv", None)
+        if shared_adv is None:
+            shared_adv = {}
+            object.__setattr__(rt, "_mtplx_qwen4_draft_compiled_adv", shared_adv)
+        self._compiled = shared_steps
+        self._compiled_adv = shared_adv
         self._broken = ""
         if not self._ineligible_reason:
             if native_enabled():
@@ -1172,6 +1198,8 @@ class Qwen4DraftProgram:
         pins: list[mx.array] = list(self._head.pin_arrays)
         if self._mode == "sampled":
             pins.append(_top_p_array(self._top_p))
+            if self._top_k <= 1:
+                pins.append(_int32_scalar_array(0))
             if (
                 mx.metal.is_available()
                 and mx.default_device() == mx.gpu
@@ -1223,6 +1251,9 @@ class Qwen4DraftProgram:
             str(dtype),
             self._head.identity_key,
             qsa_fused,
+            self._top_k if mode == "sampled" else 0,
+            round(self._temperature, 8) if mode == "sampled" else 0.0,
+            round(self._top_p, 8) if mode == "sampled" else 1.0,
         )
         fn = self._compiled.get(key)
         if fn is not None:
@@ -2082,6 +2113,32 @@ class Qwen4DraftProgram:
         return outputs[0], outputs[1], native_used
 
 
+def _chain_plan_cache_key(chain_plan: Any | None) -> tuple[Any, ...] | None:
+    """Semantic cache key for a ``SampledChainPlan`` that stays stable across requests.
+
+    ``qwen4_draft_device_chain.claim`` allocates a fresh ``SampledChainPlan``
+    per request; keying on ``id(chain_plan)`` forced a new ``Qwen4DraftProgram``
+    and fresh ``mx.compile`` trace (with fresh constant Metal buffers) on every
+    sampled request, causing cross-request ``signature_unstable`` refusals on
+    scalar constants (e.g. ``ss_Minimumint32``) in ``ReplaySite``.
+    """
+
+    if chain_plan is None:
+        return None
+    head = getattr(chain_plan, "head", None)
+    ids_mx = getattr(chain_plan, "ids_mx", None)
+    return (
+        id(head),
+        id(ids_mx),
+        int(getattr(chain_plan, "rows", 0)),
+        int(getattr(chain_plan, "vocab_rows", 0)),
+        bool(getattr(chain_plan, "ascending", True)),
+        int(getattr(chain_plan, "top_k", 0)),
+        round(float(getattr(chain_plan, "temperature", 0.0)), 8),
+        round(float(getattr(chain_plan, "top_p", 1.0)), 8),
+    )
+
+
 def for_request(
     rt: Any,
     *,
@@ -2109,7 +2166,7 @@ def for_request(
     temp = 0.0 if draft_sampler is None else float(draft_sampler.temperature)
     top_k = 0 if draft_sampler is None else int(draft_sampler.top_k)
     top_p = 1.0 if draft_sampler is None else float(draft_sampler.top_p)
-    key = (int(depth), temp, top_k, top_p, id(chain_plan))
+    key = (int(depth), temp, top_k, top_p, _chain_plan_cache_key(chain_plan))
     program = cached.get(key)
     if program is None:
         program = Qwen4DraftProgram(
