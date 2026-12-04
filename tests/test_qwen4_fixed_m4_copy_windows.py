@@ -753,3 +753,36 @@ def test_parity2_compares_every_compiled_window_with_the_eager_verifier(lane):
     for name in ("logits_max_abs_diff", "hidden_max_abs_diff", "state_max_abs_diff", "capture_max_abs_diff"):
         assert record[name] == 0.0, (name, record[name])
     assert len(rounds) >= sum(compiled.values())
+
+
+def test_width4_copy_window_disables_verify_round_and_deferred_gdn(lane):
+    """Regression: a width-4 lookup/copy window must pass verify_round=False to
+    both `_copy_window_engine_plan` and `_forward_installed_fixed_m4`, so it
+    never activates deferred GDN and leaves GDN state un-advanced on full accept.
+    """
+
+    bank, _qsa, _gdn = _copy_stub()
+    bank._fixed_m4_dispatch["deferred_gdn"] = True
+    lane.setitem(graphbank._FIXED_M4_LANE, "proven", True)
+    lane.setitem(graphbank._FIXED_M4_COPY_WINDOWS["proven"], 4, None) if isinstance(
+        graphbank._FIXED_M4_COPY_WINDOWS["proven"], dict
+    ) else graphbank._FIXED_M4_COPY_WINDOWS["proven"].add(4)
+    lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "compiled")
+
+    seen_verify_round: list[bool | None] = []
+
+    def fake_forward(*args, **kwargs):
+        seen_verify_round.append(kwargs.get("verify_round"))
+        return mx.zeros((1, 4, 8)), mx.zeros((1, 4, 8)), ()
+
+    lane.setattr(bank, "_forward_installed_fixed_m4", fake_forward)
+    out = bank.replay_fixed_m4_copy_window(
+        mx.zeros((1, 4), dtype=mx.int32),
+        widths=frozenset({4, 9}),
+        host_input_ids=[1, 2, 3, 4],
+        completion_tokens=[1],
+        committed_count=0,
+        cache=[],
+    )
+    assert out is not None
+    assert seen_verify_round == [False]

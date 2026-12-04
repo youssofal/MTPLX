@@ -10861,24 +10861,29 @@ class Qwen4ExpTextModel(nn.Module):
         if keep_tokens < 1 or trim_n < 0 or len(cache) != len(self.layers):
             return False
         if trim_n == 0:
-            # Full accept: the verify forward already left every entry in
-            # the post-window state (the normal round relies on exactly this
-            # and never commits a full accept). Replaying the 36 GDN
-            # recurrences and the PLE layer over the same rows would only
-            # recompute what is there and land in the next round's eval,
-            # which is the freeze after every fully accepted copy block
-            # (2026-09-02 receipt: 138 of 181 blocks fully accepted on a
-            # 3.5k re-emission turn). Drop the stashed rows and return.
-            # When defer_gdn=True, keep _mtplx_verify_rows intact so the next
-            # deferred verify step replays the kept rows in registers.
-            for entry in cache:
-                if entry is None:
-                    continue
-                if not defer_gdn and getattr(entry, "_mtplx_verify_rows", None) is not None:
-                    entry._mtplx_verify_rows = None
-                if getattr(entry, "_mtplx_verify_ple", None) is not None:
-                    entry._mtplx_verify_ple = None
-            return True
+            # Full accept: a non-deferred verify forward already left every
+            # entry in the post-window state. If a deferred-GDN forward left
+            # 3-tuple captures pending and the caller did not ask to keep them
+            # deferred (defer_gdn=False), fall through to flush those 3-tuples
+            # instead of silently dropping uncommitted GDN updates.
+            has_unflushed_deferred = (
+                not defer_gdn
+                and any(
+                    getattr(entry, "_mtplx_verify_rows", None) is not None
+                    and len(entry._mtplx_verify_rows) == 3
+                    for entry in cache
+                    if entry is not None
+                )
+            )
+            if not has_unflushed_deferred:
+                for entry in cache:
+                    if entry is None:
+                        continue
+                    if not defer_gdn and getattr(entry, "_mtplx_verify_rows", None) is not None:
+                        entry._mtplx_verify_rows = None
+                    if getattr(entry, "_mtplx_verify_ple", None) is not None:
+                        entry._mtplx_verify_ple = None
+                return True
 
         plan = []
         for i, (layer, entry) in enumerate(zip(self.layers, cache)):
@@ -10902,8 +10907,8 @@ class Qwen4ExpTextModel(nn.Module):
                     return self._refuse_commit(i, "ple_snapshot_short")
                 rows = getattr(entry, "_mtplx_verify_rows", None)
                 if (
-                    (_PLE_COMMIT_FROM_ROWS or defer_gdn)
-                    and rows is not None
+                    rows is not None
+                    and (_PLE_COMMIT_FROM_ROWS or defer_gdn or len(rows) == 3)
                     and rows[0].shape[1] == verified_tokens
                     and pre[1] is not None
                 ):
@@ -11057,16 +11062,17 @@ class Qwen4ExpTextModel(nn.Module):
                 continue  # committed above
             pre = snapshot_states[i]
             if kind == "ple_rows":
-                # The recurrent slots are committed above. The n-gram
-                # injection owns the others: it is replayed alone, as the
-                # layer's first statement would call it.
-                (h_in, ids), _rows = payload
-                for j in range(2, len(pre)):
-                    entry[j] = pre[j]
-                ple = layer.ple
-                kept_ids = ids[:, :keep_tokens]
-                ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
-                ple(h_in[:, :keep_tokens], kept_ids, entry)
+                # The recurrent slots are committed above. When trimming, replay
+                # the n-gram injection over the kept prefix; on trim_n == 0 the
+                # forward already left PLE slots in the post-window state.
+                if trim_n:
+                    (h_in, ids), _rows = payload
+                    for j in range(2, len(pre)):
+                        entry[j] = pre[j]
+                    ple = layer.ple
+                    kept_ids = ids[:, :keep_tokens]
+                    ple.ple_embedding.stage(kept_ids, entry, ple.NGRAM_IDX)
+                    ple(h_in[:, :keep_tokens], kept_ids, entry)
                 entry._mtplx_verify_ple = None
             elif kind == "ple":
                 h_in, ids = payload

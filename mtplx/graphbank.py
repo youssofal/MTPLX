@@ -5195,6 +5195,7 @@ class CompiledVerifyBank:
         logits, hidden, _captures = self._forward_installed_fixed_m4(
             input_ids, host_input_ids, completion_tokens, committed_count, cache,
             native_planned=planned,
+            verify_round=False,
         )
         key = str(width)
         receipt["compiled"][key] = receipt["compiled"].get(key, 0) + 1
@@ -5229,7 +5230,9 @@ class CompiledVerifyBank:
 
         if engine_runtime.mode() == "0" or site._resolve_engine() is None:
             return "engine_off"
-        geometry, quiet = self._native_geometry(self._fixed_m4_dispatch, width, committed_count)
+        geometry, quiet = self._native_geometry(
+            self._fixed_m4_dispatch, width, committed_count, verify_round=False
+        )
         if site.plan(
             geometry, quiet=quiet, count_decline=False, family=self._native_family(geometry)
         ):
