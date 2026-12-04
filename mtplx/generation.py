@@ -91,6 +91,7 @@ from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
+from . import qwen4_draft_program as _qwen4_draft_program
 from .qwen4_block_verify import (
     build_verifier as _qwen4_build_block_verifier,
     is_enabled as _qwen4_block_verify_enabled,
@@ -15713,8 +15714,15 @@ def generate_mtpk(
     _sampled_chain_cuts = 0
     _sampled_chain_gate = None
     _sampled_chain_gate_table = None
+    _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
+    _qwen4_draft_prog_cache: dict[tuple[int, int], Any] = {}
     _round_reads_before = _round_reads_totals()
-    if _qwen4_sampled_chain.is_enabled(default=getattr(rt, "sampled_draft_chain_default", False)):
+    if _qwen4_sampled_chain.is_enabled(
+        default=bool(
+            getattr(rt, "sampled_draft_chain_default", False)
+            or _qwen4_draft_prog_enabled
+        )
+    ):
         _sampled_chain_blockers = [
             _sc_name
             for _sc_name, _sc_blocked in (
@@ -15765,6 +15773,23 @@ def generate_mtpk(
                 _sampled_chain_plan, _sc_reason = _qwen4_sampled_chain.claim(
                     rt, draft_sampler
                 )
+            if (
+                _sampled_chain_plan is None
+                and _sc_reason == "no_frspec_head"
+                and _qwen4_draft_prog_enabled
+                and int(draft_sampler.top_k) > 0
+            ):
+                _dp_probe = _qwen4_draft_program.for_request(
+                    rt,
+                    depth=max(1, int(speculative_depth)),
+                    draft_sampler=draft_sampler,
+                )
+                if _dp_probe is not None and _dp_probe._verify_plan is not None:
+                    _sampled_chain_plan = _dp_probe._verify_plan
+                    _sc_reason = None
+                    _qwen4_draft_prog_cache[
+                        (max(1, int(speculative_depth)), id(_sampled_chain_plan))
+                    ] = _dp_probe
             _sampled_chain_status = (
                 "installed" if _sampled_chain_plan is not None else f"declined:{_sc_reason}"
             )
@@ -18178,7 +18203,97 @@ def generate_mtpk(
             _sc_source = int(next_token)
             _sc_cut = False
             _sc_depth = 0
-            if _sc_issue_to == cycle_depth and cycle_depth > 1 and not _sc_wait_in_place:
+            _sc_used_native_prog = False
+            if (
+                _qwen4_draft_prog_enabled
+                and _sc_issue_to == cycle_depth
+                and _draft_shortlist_state is None
+                and not _vocab_guard_applied_full
+            ):
+                _dp_key = (int(cycle_depth), id(_sc_plan))
+                _dp_prog = _qwen4_draft_prog_cache.get(_dp_key)
+                if _dp_prog is None and _dp_key not in _qwen4_draft_prog_cache:
+                    _dp_prog = _qwen4_draft_program.for_request(
+                        rt,
+                        depth=int(cycle_depth),
+                        draft_sampler=draft_sampler,
+                        chain_plan=_sc_plan,
+                    )
+                    _qwen4_draft_prog_cache[_dp_key] = _dp_prog
+                if _dp_prog is not None:
+                    _dp_offsets = [
+                        mtp_position_offset_for_cache(mtp_cache, j)
+                        for j in range(cycle_depth)
+                    ]
+                    if _sc_prefetch is not None:
+                        _sc_prefetch(
+                            _sc_window,
+                            completion_tokens=tokens,
+                            committed_count=len(tokens) - 1,
+                        )
+                    _dp_res = _dp_prog.run_chain(
+                        _sc_hidden,
+                        int(next_token),
+                        mtp_cache,
+                        uniforms=_sc_uniforms,
+                        committed=len(tokens),
+                        rope_delta=fixed_m4_rope_delta,
+                    )
+                    if _dp_res is not None:
+                        _sc_used_native_prog = True
+                        _dp_label = (
+                            "qwen4-draft-native"
+                            if _dp_res.native_used
+                            else "qwen4-draft-compiled"
+                        )
+                        for _dp_i, (_dp_tok, _dp_dist, _dp_hid) in enumerate(
+                            zip(_dp_res.tokens, _dp_res.distributions, _dp_res.hiddens)
+                        ):
+                            if _sampled_chain_gate is not None and _dp_dist is not None:
+                                _sc_top = _qwen4_sampled_chain.top_probability(_dp_dist)
+                                _sc_confidence *= _sc_top
+                                if _dp_i == 0:
+                                    _sc_first_top = _sc_top
+                            draft_tokens.append(int(_dp_tok))
+                            draft_probs.append(_dp_dist)
+                            draft_hidden_for_update.append(_dp_hid)
+                            draft_hidden_update_keys.append(
+                                (_dp_i + 1, _sc_source)
+                                if online_hidden_corrector_key == "token"
+                                else _dp_i + 1
+                            )
+                            drafted += 1
+                            drafted_by_depth[_dp_i] += 1
+                            _dp_ev = {
+                                "depth": _dp_i + 1,
+                                "token": int(_dp_tok),
+                                "timing_s": {"draft": 0.0},
+                                "mtp_corrector": None,
+                                "draft_core": _dp_label,
+                            }
+                            if _dp_offsets[_dp_i] is not None:
+                                _dp_ev["position_offset"] = int(_dp_offsets[_dp_i])
+                            event["drafts"].append(_dp_ev)
+                            draft_hidden = _dp_hid
+                            next_token = int(_dp_tok)
+                            _sc_source = int(_dp_tok)
+                            _sc_window.append(int(_dp_tok))
+                            _sampled_chain_next_depth = _dp_i + 1
+                        if _sc_prefetch is not None:
+                            _sc_prefetch(
+                                _sc_window,
+                                completion_tokens=tokens,
+                                committed_count=len(tokens) - 1,
+                            )
+                        _sc_hidden = draft_hidden
+                        if _dp_res.cut_at is not None:
+                            _sc_cut = True
+            if (
+                not _sc_used_native_prog
+                and _sc_issue_to == cycle_depth
+                and cycle_depth > 1
+                and not _sc_wait_in_place
+            ):
                 from .kernels import proposal_chain
                 positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
                 start = _mtp_cache_offset(mtp_cache)
@@ -18192,7 +18307,7 @@ def generate_mtpk(
                     _sc_cache_offsets = list(range(start, start + cycle_depth))
                     _sc_hidden = _sc_hiddens[-1]
                     _sc_issued = cycle_depth
-            while True:
+            while not _sc_used_native_prog:
                 while _sc_issued < _sc_issue_to:
                     _sc_cache_offsets.append(_mtp_cache_offset(mtp_cache))
                     _sc_offset = mtp_position_offset_for_cache(mtp_cache)
@@ -18404,6 +18519,83 @@ def generate_mtpk(
             _greedy_chain_used = _sampled_chain_next_depth >= cycle_depth
         if (
             _greedy_chain_eligible
+            and not _greedy_chain_used
+            and not used_device_core
+            and cycle_depth > 0
+            and _cc_draft_source_token is None
+            and not _steer_active
+            and mtp_cache is not None
+        ):
+            _chain_started = time.perf_counter()
+            if (
+                _qwen4_draft_prog_enabled
+                and not _draft_conf_trace
+                and not _vocab_guard_applied_full
+            ):
+                _dp_gkey = (int(cycle_depth), 0)
+                _dp_gprog = _qwen4_draft_prog_cache.get(_dp_gkey)
+                if _dp_gprog is None and _dp_gkey not in _qwen4_draft_prog_cache:
+                    _dp_gprog = _qwen4_draft_program.for_request(
+                        rt,
+                        depth=int(cycle_depth),
+                        draft_sampler=draft_sampler,
+                    )
+                    _qwen4_draft_prog_cache[_dp_gkey] = _dp_gprog
+                if _dp_gprog is not None:
+                    _dp_goffsets = [
+                        mtp_position_offset_for_cache(mtp_cache, j)
+                        for j in range(cycle_depth)
+                    ]
+                    _dp_gres = _dp_gprog.run_chain(
+                        draft_hidden,
+                        int(next_token),
+                        mtp_cache,
+                        committed=len(tokens),
+                        rope_delta=fixed_m4_rope_delta,
+                    )
+                    if _dp_gres is not None:
+                        _chain_elapsed = time.perf_counter() - _chain_started
+                        draft_time += _chain_elapsed
+                        _dp_glabel = (
+                            "qwen4-draft-native"
+                            if _dp_gres.native_used
+                            else "qwen4-draft-compiled"
+                        )
+                        _dp_gsource = int(next_token)
+                        for _dp_gi, (_dp_gtok, _dp_ghid) in enumerate(
+                            zip(_dp_gres.tokens, _dp_gres.hiddens)
+                        ):
+                            draft_tokens.append(int(_dp_gtok))
+                            draft_probs.append(None)
+                            draft_hidden_for_update.append(_dp_ghid)
+                            draft_hidden_update_keys.append(
+                                (_dp_gi + 1, _dp_gsource)
+                                if online_hidden_corrector_key == "token"
+                                else _dp_gi + 1
+                            )
+                            drafted += 1
+                            drafted_by_depth[_dp_gi] += 1
+                            _dp_gev = {
+                                "depth": _dp_gi + 1,
+                                "token": int(_dp_gtok),
+                                "timing_s": {
+                                    "draft": _chain_elapsed
+                                    if _dp_gi == len(_dp_gres.tokens) - 1
+                                    else 0.0
+                                },
+                                "mtp_corrector": None,
+                                "draft_core": _dp_glabel,
+                            }
+                            if _dp_goffsets[_dp_gi] is not None:
+                                _dp_gev["position_offset"] = int(_dp_goffsets[_dp_gi])
+                            event["drafts"].append(_dp_gev)
+                            _dp_gsource = int(_dp_gtok)
+                        draft_hidden = _dp_gres.hiddens[-1]
+                        next_token = int(_dp_gres.tokens[-1])
+                        _greedy_chain_used = True
+        if (
+            _greedy_chain_eligible
+            and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
             and _cc_draft_source_token is None

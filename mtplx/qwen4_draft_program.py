@@ -219,7 +219,25 @@ def _pins(rt: Any) -> list[mx.array]:
     text = _extract_text_model(rt)
     if text is not None:
         _collect_arrays(text, seen, arrays)
-        _collect_arrays(getattr(text, "mtp", None), seen, arrays)
+        mtp = getattr(text, "mtp", None)
+        mtp_start = len(arrays)
+        _collect_arrays(mtp, seen, arrays)
+        if mtp is not None and hasattr(mtp, "parameters"):
+            from mlx.utils import tree_flatten
+
+            mtp_params = [
+                v for _k, v in tree_flatten(mtp.parameters()) if isinstance(v, mx.array)
+            ]
+            if mtp_params:
+                # Materialize lazy sanitized packs (e.g. fused gate+up concat) before
+                # pinning so recording never evaluates a popped pre-fusion weight.
+                mx.eval(*mtp_params)
+            for v in mtp_params:
+                if id(v) not in seen:
+                    seen.add(id(v))
+                    arrays.append(v)
+        if len(arrays) > mtp_start:
+            mx.eval(*arrays[mtp_start:])
         inner_model = getattr(text, "model", None)
         if inner_model is not None:
             _collect_arrays(getattr(inner_model, "embed_tokens", None), seen, arrays)
@@ -1002,6 +1020,27 @@ class Qwen4DraftProgram:
 
     def _register_pins(self) -> None:
         assert self._head is not None
+        from mlx.utils import tree_flatten
+
+        # Materialize lazy sanitized MTP/head/embed weights before the first
+        # mx.compile trace so recording never captures a lazy concat/copy of
+        # a popped pre-fusion tensor.
+        to_materialize: list[mx.array] = []
+        seen_m: set[int] = set()
+        for mod in (
+            self._mtp,
+            getattr(getattr(self._text, "model", None), "embed_tokens", None),
+            getattr(self._text, "lm_head", None),
+            getattr(self._text, "_mtplx_frspec_draft_head", None),
+            getattr(self._text, "_mtplx_draft_lm_head", None),
+        ):
+            if mod is not None and hasattr(mod, "parameters"):
+                for _k, val in tree_flatten(mod.parameters()):
+                    if isinstance(val, mx.array) and id(val) not in seen_m:
+                        seen_m.add(id(val))
+                        to_materialize.append(val)
+        if to_materialize:
+            mx.eval(*to_materialize)
         pins: list[mx.array] = list(self._head.pin_arrays)
         if self._mode == "sampled":
             pins.append(_top_p_array(self._top_p))
