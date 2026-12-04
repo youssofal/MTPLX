@@ -175,12 +175,376 @@ def _rename_vision_key(key: str) -> str:
     return key
 
 
-def _normalize_vision_config(vision_config: dict[str, Any]) -> dict[str, Any]:
+def _scalar_int(value: Any, default: int) -> int:
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return int(default)
+        value = value[0]
+    if value is None or isinstance(value, bool):
+        return int(default)
+    return int(value)
+
+
+def _normalize_vision_config(
+    vision_config: dict[str, Any],
+    *,
+    parent_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     normalized = dict(vision_config)
     if normalized.get("model_type") == "qwen3_5_vision":
         normalized["model_type"] = "qwen3_5"
     normalized.pop("dtype", None)
+    if (
+        normalized.get("out_hidden_size") is None
+        and isinstance(parent_config, dict)
+        and is_qwen4_vision_config(parent_config)
+    ):
+        from mtplx.backends import qwen4_defaults as q4d
+
+        vdefaults = q4d.vision_defaults_for(parent_config)
+        normalized["out_hidden_size"] = int(vdefaults["out_hidden_size"])
     return normalized
+
+
+def is_qwen4_vision_config(config: dict[str, Any]) -> bool:
+    """Return True when ``config`` describes a Qwen4 multimodal checkpoint."""
+    from mtplx.backends import qwen4_defaults as q4d
+
+    if not isinstance(config, dict):
+        return False
+    if q4d.is_qwen4_config(config):
+        return True
+    vision_config = config.get("vision_config")
+    if isinstance(vision_config, dict):
+        vmt = str(vision_config.get("model_type") or "").strip().lower()
+        if vmt in q4d.QWEN4_VISION_MODEL_TYPES or vmt.startswith("qwen4"):
+            return True
+    return False
+
+
+_QWEN4_VISION_BLOCK_TENSOR_SUFFIXES = (
+    "norm1.weight",
+    "norm1.bias",
+    "norm2.weight",
+    "norm2.bias",
+    "attn.qkv.weight",
+    "attn.qkv.bias",
+    "attn.proj.weight",
+    "attn.proj.bias",
+    "mlp.linear_fc1.weight",
+    "mlp.linear_fc1.bias",
+    "mlp.linear_fc2.weight",
+    "mlp.linear_fc2.bias",
+)
+
+_QWEN4_VISION_MERGER_TENSOR_SUFFIXES = (
+    "norm.weight",
+    "norm.bias",
+    "linear_fc1.weight",
+    "linear_fc1.bias",
+    "linear_fc2.weight",
+    "linear_fc2.bias",
+)
+
+
+def expected_qwen4_vision_keys(
+    config: dict[str, Any],
+    *,
+    vision_prefix: str = "vision_tower.",
+) -> set[str]:
+    """Return the exact set of vision-tower keys expected for a Qwen4 checkpoint.
+
+    Covers Qwen4-27B (``out_hidden_size=5120``), Qwen4-35B-A3B (``2048``),
+    Qwen4-4B (``2560``), and ``qwen4_exp``:
+    - ``patch_embed.proj.{weight,bias}`` and ``pos_embed.weight`` (3)
+    - 12 tensors per vision block across ``depth`` blocks (default 27 -> 324)
+    - 6 tensors for ``merger`` (plus 6 per entry in ``deepstack_visual_indexes``)
+    Total at default ``depth=27`` with no deepstack: ``333`` tensors.
+    """
+    from mtplx.backends import qwen4_defaults as q4d
+
+    vcfg = config.get("vision_config")
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError("Qwen4 config has no vision_config dictionary")
+    vdefaults = q4d.vision_defaults_for(config)
+    raw_depth = vcfg.get("depth", vdefaults["depth"])
+    if not isinstance(raw_depth, int) or isinstance(raw_depth, bool) or raw_depth <= 0:
+        raise VisionGraftError(
+            f"Qwen4 vision_config has invalid depth: {raw_depth!r}"
+        )
+
+    expected: set[str] = {
+        f"{vision_prefix}patch_embed.proj.weight",
+        f"{vision_prefix}patch_embed.proj.bias",
+        f"{vision_prefix}pos_embed.weight",
+    }
+    for block_idx in range(raw_depth):
+        base = f"{vision_prefix}blocks.{block_idx}."
+        for suffix in _QWEN4_VISION_BLOCK_TENSOR_SUFFIXES:
+            expected.add(f"{base}{suffix}")
+    for suffix in _QWEN4_VISION_MERGER_TENSOR_SUFFIXES:
+        expected.add(f"{vision_prefix}merger.{suffix}")
+    deepstack = vcfg.get("deepstack_visual_indexes") or []
+    if isinstance(deepstack, (list, tuple)):
+        for ds_idx in range(len(deepstack)):
+            base = f"{vision_prefix}deepstack_merger_list.{ds_idx}."
+            for suffix in _QWEN4_VISION_MERGER_TENSOR_SUFFIXES:
+                expected.add(f"{base}{suffix}")
+    return expected
+
+
+def _has_qwen4_processor_sidecar(directory: Path) -> str | None:
+    for name in ("preprocessor_config.json", "processor_config.json"):
+        path = directory / name
+        if path.is_file():
+            try:
+                payload = _load_json(path)
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                return name
+    return None
+
+
+def validate_qwen4_vision_artifact(
+    destination: Path | str,
+    *,
+    expected_dtype: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed pure-CPU Law 1 validation of a Qwen4 multimodal artifact.
+
+    Verifies exact vision key count, Law 1 untouched float dtypes
+    (``BF16``/``F16``/``F32`` — never quantized), and merger ``out_hidden_size``
+    parity against ``text_config.hidden_size`` across Qwen4-27B (``5120``),
+    Qwen4-35B-A3B (``2048``), and Qwen4-4B (``2560``). Reads only JSON configs
+    and safetensors headers — never allocates GPU/MLX buffers.
+    """
+    from mtplx.backends import qwen4_defaults as q4d
+
+    target_dir = _resolve_pair_target_dir(Path(destination))
+    config_path = target_dir / "config.json"
+    if not config_path.is_file():
+        raise VisionGraftError(f"{target_dir} is missing config.json")
+    config = _load_json(config_path)
+    if not isinstance(config, dict) or not is_qwen4_vision_config(config):
+        raise VisionGraftError(f"{target_dir} is not a Qwen4 config")
+
+    vcfg = config.get("vision_config")
+    if not isinstance(vcfg, dict):
+        raise VisionGraftError(f"{target_dir} has no vision_config in config.json")
+
+    vdefaults = q4d.vision_defaults_for(config)
+    vision_hidden = _scalar_int(vcfg.get("hidden_size"), int(vdefaults["hidden_size"]))
+    intermediate_size = _scalar_int(
+        vcfg.get("intermediate_size"), int(vdefaults["intermediate_size"])
+    )
+    in_channels = _scalar_int(vcfg.get("in_channels"), int(vdefaults["in_channels"]))
+    patch_size = _scalar_int(vcfg.get("patch_size"), int(vdefaults["patch_size"]))
+    temporal_patch_size = _scalar_int(
+        vcfg.get("temporal_patch_size"), int(vdefaults["temporal_patch_size"])
+    )
+    spatial_merge_size = _scalar_int(
+        vcfg.get("spatial_merge_size"), int(vdefaults["spatial_merge_size"])
+    )
+    num_pos_embed = _scalar_int(
+        vcfg.get("num_position_embeddings"), int(vdefaults["num_position_embeddings"])
+    )
+    out_hidden_size = _scalar_int(
+        vcfg.get("out_hidden_size"), int(vdefaults["out_hidden_size"])
+    )
+    merged_dim = vision_hidden * (spatial_merge_size**2)
+
+    text_cfg = config.get("text_config")
+    text_hidden: int | None = None
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get("hidden_size"), int):
+        text_hidden = int(text_cfg["hidden_size"])
+    elif isinstance(config.get("hidden_size"), int):
+        text_hidden = int(config["hidden_size"])
+    if text_hidden is not None and out_hidden_size != text_hidden:
+        raise VisionGraftError(
+            f"{target_dir} vision out_hidden_size ({out_hidden_size}) mismatches "
+            f"text trunk hidden_size ({text_hidden})"
+        )
+
+    sidecar = _has_qwen4_processor_sidecar(target_dir)
+    if sidecar is None:
+        raise VisionGraftError(
+            f"{target_dir} is missing preprocessor_config.json or processor_config.json"
+        )
+
+    index_path = target_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        raise VisionGraftError(f"{target_dir} is missing model.safetensors.index.json")
+    index = _load_json(index_path)
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict):
+        raise VisionGraftError(f"{target_dir} index has no valid weight_map")
+
+    vision_prefix = resolve_vision_prefix(weight_map)
+    if vision_prefix is None:
+        raise VisionGraftError(
+            f"{target_dir} index has no Qwen4 vision_tower.* or model.visual.* tensors"
+        )
+
+    expected_keys = expected_qwen4_vision_keys(config, vision_prefix=vision_prefix)
+    missing_keys = sorted(k for k in expected_keys if k not in weight_map)
+    if missing_keys:
+        sample = ", ".join(missing_keys[:5])
+        raise VisionGraftError(
+            f"{target_dir} is missing {len(missing_keys)} expected Qwen4 vision "
+            f"tensors (e.g. {sample})"
+        )
+
+    shards_to_keys: dict[str, list[str]] = {}
+    for key in sorted(expected_keys):
+        shards_to_keys.setdefault(str(weight_map[key]), []).append(key)
+
+    pt_patch_shape = [
+        vision_hidden,
+        in_channels,
+        temporal_patch_size,
+        patch_size,
+        patch_size,
+    ]
+    mlx_patch_shape = [
+        vision_hidden,
+        temporal_patch_size,
+        patch_size,
+        patch_size,
+        in_channels,
+    ]
+    expected_shapes: dict[str, list[int]] = {
+        f"{vision_prefix}patch_embed.proj.bias": [vision_hidden],
+        f"{vision_prefix}pos_embed.weight": [num_pos_embed, vision_hidden],
+        f"{vision_prefix}merger.norm.weight": [vision_hidden],
+        f"{vision_prefix}merger.norm.bias": [vision_hidden],
+        f"{vision_prefix}merger.linear_fc1.weight": [merged_dim, merged_dim],
+        f"{vision_prefix}merger.linear_fc1.bias": [merged_dim],
+        f"{vision_prefix}merger.linear_fc2.weight": [out_hidden_size, merged_dim],
+        f"{vision_prefix}merger.linear_fc2.bias": [out_hidden_size],
+    }
+
+    dtypes_seen: dict[str, int] = {}
+    for shard_name, keys in shards_to_keys.items():
+        shard_path = target_dir / shard_name
+        if not shard_path.is_file():
+            raise VisionGraftError(
+                f"{target_dir} is missing vision shard {shard_name}"
+            )
+        header_size, header = _read_safetensors_header(shard_path)
+        shard_size = shard_path.stat().st_size
+        for key in keys:
+            info = header.get(key)
+            if not isinstance(info, dict):
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} missing from shard {shard_name}"
+                )
+            offsets = info.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(v, int) for v in offsets)
+                or offsets[0] < 0
+                or offsets[1] < offsets[0]
+                or 8 + header_size + offsets[1] > shard_size
+            ):
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has invalid offsets in {shard_name}"
+                )
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+            if not isinstance(dtype, str) or not isinstance(shape, list):
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has invalid header metadata in {shard_name}"
+                )
+            if dtype not in _VALID_VISION_FLOAT_DTYPES:
+                raise VisionGraftError(
+                    f"Law 1 violation: Qwen4 vision tensor {key} has non-float dtype "
+                    f"{dtype!r} (expected one of {sorted(_VALID_VISION_FLOAT_DTYPES)})"
+                )
+            if expected_dtype is not None and dtype != expected_dtype:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has dtype {dtype!r}, "
+                    f"expected {expected_dtype!r}"
+                )
+            dtypes_seen[dtype] = dtypes_seen.get(dtype, 0) + 1
+
+            if key == f"{vision_prefix}patch_embed.proj.weight":
+                if shape not in (pt_patch_shape, mlx_patch_shape):
+                    raise VisionGraftError(
+                        f"Qwen4 vision tensor {key} has shape {shape}, "
+                        f"expected {pt_patch_shape} or {mlx_patch_shape}"
+                    )
+                continue
+
+            want_shape = expected_shapes.get(key)
+            if want_shape is not None and shape != want_shape:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, expected {want_shape}"
+                )
+            if key.endswith(".attn.qkv.weight") and shape != [
+                3 * vision_hidden,
+                vision_hidden,
+            ]:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, "
+                    f"expected {[3 * vision_hidden, vision_hidden]}"
+                )
+            if key.endswith(".attn.qkv.bias") and shape != [3 * vision_hidden]:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, "
+                    f"expected {[3 * vision_hidden]}"
+                )
+            if key.endswith(".attn.proj.weight") and shape != [
+                vision_hidden,
+                vision_hidden,
+            ]:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, vision_hidden]}"
+                )
+            if key.endswith(".mlp.linear_fc1.weight") and shape != [
+                intermediate_size,
+                vision_hidden,
+            ]:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, "
+                    f"expected {[intermediate_size, vision_hidden]}"
+                )
+            if key.endswith(".mlp.linear_fc2.weight") and shape != [
+                vision_hidden,
+                intermediate_size,
+            ]:
+                raise VisionGraftError(
+                    f"Qwen4 vision tensor {key} has shape {shape}, "
+                    f"expected {[vision_hidden, intermediate_size]}"
+                )
+            if ".deepstack_merger_list." in key:
+                if key.endswith(".linear_fc2.weight") and shape != [
+                    out_hidden_size,
+                    merged_dim,
+                ]:
+                    raise VisionGraftError(
+                        f"Qwen4 vision tensor {key} has shape {shape}, "
+                        f"expected {[out_hidden_size, merged_dim]}"
+                    )
+                if key.endswith(".linear_fc2.bias") and shape != [out_hidden_size]:
+                    raise VisionGraftError(
+                        f"Qwen4 vision tensor {key} has shape {shape}, "
+                        f"expected {[out_hidden_size]}"
+                    )
+
+    return {
+        "ok": True,
+        "family": q4d.qwen4_variant(config) or "qwen4",
+        "target_dir": str(target_dir),
+        "vision_prefix": vision_prefix,
+        "out_hidden_size": out_hidden_size,
+        "total_tensors": len(expected_keys),
+        "dtypes": dtypes_seen,
+        "shards": sorted(shards_to_keys),
+        "processor_sidecar": sidecar,
+    }
 
 
 def is_gemma4_vision_config(config: dict[str, Any]) -> bool:
@@ -728,6 +1092,11 @@ def graft_vision_tower(
     gemma4_source = isinstance(source_config, dict) and is_gemma4_vision_config(
         source_config
     )
+    qwen4_source = (
+        not gemma4_source
+        and isinstance(source_config, dict)
+        and is_qwen4_vision_config(source_config)
+    )
 
     embed_prefix: str | None = None
     if gemma4_source:
@@ -778,6 +1147,14 @@ def graft_vision_tower(
                 "images without it"
             )
         tensors = _collect_vision_tensors(source, source_weight_map, prefix)
+        if qwen4_source:
+            for source_key, _, shard_name, info in tensors:
+                dtype = info.get("dtype")
+                if dtype not in _VALID_VISION_FLOAT_DTYPES:
+                    raise VisionGraftError(
+                        f"Law 1 violation: refusing to graft non-float Qwen4 vision tensor "
+                        f"{source_key} (dtype={dtype!r} in {shard_name})"
+                    )
 
     collisions = [key for _, key, _, _ in tensors if key in dest_weight_map]
     if collisions:
@@ -824,13 +1201,27 @@ def graft_vision_tower(
 
     config_path = destination / "config.json"
     config = _load_json(config_path)
-    config["vision_config"] = _normalize_vision_config(source_vision_config)
+    parent_for_vision = dict(source_config)
+    if isinstance(config.get("text_config"), dict) and "text_config" not in parent_for_vision:
+        parent_for_vision["text_config"] = config["text_config"]
+    elif "hidden_size" in config and "hidden_size" not in parent_for_vision:
+        parent_for_vision["hidden_size"] = config["hidden_size"]
+    config["vision_config"] = _normalize_vision_config(
+        source_vision_config, parent_config=parent_for_vision
+    )
     token_id_keys = (
         _GEMMA4_VISION_TOKEN_ID_KEYS if gemma4_source else _VISION_TOKEN_ID_KEYS
     )
     for key in token_id_keys:
         if key not in config and key in source_config:
             config[key] = source_config[key]
+    if qwen4_source:
+        from mtplx.backends import qwen4_defaults as q4d
+
+        fallback_ids = q4d.vision_token_ids_for(parent_for_vision) or {}
+        for key, value in fallback_ids.items():
+            if key not in config:
+                config[key] = value
     _atomic_write_json(config_path, config)
 
     report["sidecars"] = _copy_vision_sidecars(
@@ -857,6 +1248,24 @@ def graft_vision_tower(
             "gemma4_artifact": True,
             "strict_load": bool(verify_load),
             "total_tensors": validation["total_tensors"],
+            "dtypes": validation["dtypes"],
+        }
+    elif qwen4_source:
+        validation = validate_qwen4_vision_artifact(destination)
+        spec = vision_spec_for_model_dir(destination)
+        if spec is None:
+            raise VisionGraftError(
+                f"graft finished but {destination} still resolves no vision spec"
+            )
+        if verify_load:
+            _verify_strict_load(destination)
+        report["family"] = validation["family"]
+        report["verified"] = {
+            "spec": True,
+            "qwen4_artifact": True,
+            "strict_load": bool(verify_load),
+            "total_tensors": validation["total_tensors"],
+            "out_hidden_size": validation["out_hidden_size"],
             "dtypes": validation["dtypes"],
         }
     else:

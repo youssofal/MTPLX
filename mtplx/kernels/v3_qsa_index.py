@@ -41,12 +41,14 @@ import numpy as np
 from mtplx.nax_detect import dual_die_gpu, nax_available
 
 __all__ = [
+    "MAX_METAL_GRID_TGS",
     "QSAV3Mode",
     "qsa_block_set_parity",
     "qsa_index_select",
     "qsa_oracle_fp32",
     "qsa_score_v3",
     "qsa_topk_v3",
+    "qsa_v3_dispatch_geometry",
     "qsa_v3_supported",
     "reset_route_counters",
     "route_counters",
@@ -54,6 +56,7 @@ __all__ = [
 ]
 
 QSAV3Mode = Literal["blocks", "dense_mask", "row_tokens"]
+MAX_METAL_GRID_TGS: int = 65535  # Apple Silicon per-axis Metal threadgroup bound
 
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 
@@ -121,33 +124,136 @@ def select_qsa_split_blocks(
     *,
     for_topk: bool = False,
     split_blocks: Optional[int] = None,
+    is_dual_die: Optional[bool] = None,
 ) -> int:
-    """Choose lock-free block-axis parallelism for M5 Max / M5 Ultra saturation."""
+    """Choose lock-free block-axis parallelism for M5 Max / M5 Ultra saturation.
+
+    Clamped strictly to ``[1, MAX_METAL_GRID_TGS]`` (65,535) so 1M+ context
+    dispatches (``262,144`` pooled blocks at ``compress_ratio=4``) never overflow
+    any Metal threadgroup grid dimension.
+    """
 
     n = max(1, int(num_blocks))
     s = max(1, int(num_queries))
     k = max(1, int(block_topk))
+    dual = dual_die_gpu() if is_dual_die is None else bool(is_dual_die)
     if for_topk:
         if split_blocks is not None:
             req = max(1, int(split_blocks))
             if req == 1:
                 return 1
-            return max(1, min(req, n // max(1, k)))
+            return max(1, min(req, n // max(1, k), MAX_METAL_GRID_TGS))
         # For large S >= 16, S threadgroups already cover all GPU cores in 1 launch.
         if s >= 16 or n < 8 * k:
             return 1
-        # At small S (decode/verify) and large N (16K..128K blocks), split N lock-free.
-        target = 32 if dual_die_gpu() else 16
+        # At small S (decode/verify) and large N (16K..262K+ blocks for 64K..1M+ ctx),
+        # split N lock-free across cores without exceeding MAX_METAL_GRID_TGS.
+        if n >= 131_072:
+            target = 64 if dual else 32
+        else:
+            target = 32 if dual else 16
         max_useful = max(1, n // max(2 * k, 1024))
-        return max(1, min(target, max_useful))
+        return max(1, min(target, max_useful, MAX_METAL_GRID_TGS))
 
     # Score stage: saturate all cores on M5 Max (40 cores -> 160-320 TGs) and M5 Ultra (80 cores -> 320-512 TGs).
     n_tiles = max(1, (n + 31) // 32)
     if split_blocks is not None:
-        return max(1, min(int(split_blocks), n_tiles))
-    target_tgs = 320 if dual_die_gpu() else 160
+        return max(1, min(int(split_blocks), n_tiles, MAX_METAL_GRID_TGS))
+    target_tgs = 320 if dual else 160
     per_row_target = max(1, (target_tgs + s - 1) // s)
-    return max(1, min(n_tiles, max(per_row_target, min(n_tiles, 256))))
+    return max(1, min(n_tiles, max(per_row_target, min(n_tiles, 256)), MAX_METAL_GRID_TGS))
+
+
+def qsa_v3_dispatch_geometry(
+    *,
+    kv_len: int,
+    num_queries: int,
+    num_heads: int,
+    head_dim: int,
+    block_topk: int,
+    compress_ratio: int,
+    split_blocks: Optional[int] = None,
+    topk_split_blocks: Optional[int] = None,
+    is_dual_die: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Pure-arithmetic Metal grid/split geometry for V3 QSA indexing (zero GPU allocation).
+
+    Verifies exact pooled block math, split counts, and ``<= MAX_METAL_GRID_TGS``
+    (65,535) bounds on every Metal threadgroup axis up through 1M+ context.
+    """
+
+    total_tokens = max(1, int(kv_len))
+    s = max(1, int(num_queries))
+    h = max(1, int(num_heads))
+    d = max(1, int(head_dim))
+    k = max(1, int(block_topk))
+    ratio = max(1, int(compress_ratio))
+    n_blocks = max(1, total_tokens // ratio)
+
+    score_splits = select_qsa_split_blocks(
+        s, n_blocks, 1, for_topk=False, split_blocks=split_blocks, is_dual_die=is_dual_die
+    )
+    use_decode_vec = s == 1 and h <= 8 and d <= 256
+    if use_decode_vec:
+        vec_splits = (
+            score_splits
+            if split_blocks is not None
+            else min(max(1, (n_blocks + 7) // 8), max(160, score_splits), MAX_METAL_GRID_TGS)
+        )
+        score_tg = (256, 1, 1)
+        score_tgs = (vec_splits, 1, 1)
+        score_grid = (vec_splits * 256, 1, 1)
+        q_per_tile = 1
+    else:
+        q_per_tile = (16 // h) if (d <= 256 and h <= 16 and (16 % h) == 0) else 1
+        q_tiles = (s + q_per_tile - 1) // q_per_tile
+        score_tg = (128, 1, 1)
+        score_tgs = (score_splits, q_tiles, 1)
+        score_grid = (score_splits * 128, q_tiles, 1)
+
+    topk_splits = select_qsa_split_blocks(
+        s, n_blocks, k, for_topk=True, split_blocks=topk_split_blocks, is_dual_die=is_dual_die
+    )
+    sort_width = _next_power_of_two(max(256, k)) if k <= 1024 else 0
+    final_threads = sort_width if sort_width > 0 else 512
+    topk_split_tgs = (topk_splits, s, 1) if topk_splits > 1 else None
+    topk_final_tgs = (1, s, 1)
+
+    row_width = k * ratio + ratio
+    row_tg_x = min(256, max(32, row_width))
+    row_tgs_x = (row_width + row_tg_x - 1) // row_tg_x
+    row_tokens_tgs = (row_tgs_x, s, 1)
+    dense_mask_tgs = (1, s, 1)
+
+    all_tgs = [score_tgs, topk_final_tgs, row_tokens_tgs, dense_mask_tgs]
+    if topk_split_tgs is not None:
+        all_tgs.append(topk_split_tgs)
+    max_tg_dim = max(max(t) for t in all_tgs)
+
+    return {
+        "kv_len": total_tokens,
+        "pooled_blocks": n_blocks,
+        "compress_ratio": ratio,
+        "block_topk": k,
+        "num_queries": s,
+        "num_heads": h,
+        "head_dim": d,
+        "use_decode_vec": use_decode_vec,
+        "q_per_tile": q_per_tile,
+        "score_splits": score_tgs[0],
+        "score_grid": score_grid,
+        "score_threadgroup": score_tg,
+        "score_tgs": score_tgs,
+        "topk_splits": topk_splits,
+        "topk_split_tgs": topk_split_tgs,
+        "topk_final_tgs": topk_final_tgs,
+        "topk_final_threads": final_threads,
+        "row_width": row_width,
+        "row_tokens_tgs": row_tokens_tgs,
+        "dense_mask_tgs": dense_mask_tgs,
+        "max_tg_dim": max_tg_dim,
+        "fits_metal_grid_limits": max_tg_dim <= MAX_METAL_GRID_TGS,
+    }
 
 
 def _as_i32_scalar(value: int | mx.array, name: str) -> mx.array:
@@ -1381,7 +1487,11 @@ def qsa_score_v3(
 
     # Zero-barrier coalesced vec<T,4> streaming path for S=1 decode with H <= 8 and D <= 256.
     if S == 1 and H <= 8 and D <= 256:
-        vec_splits = eff_splits if split_blocks is not None else min(max(1, (N + 7) // 8), max(160, eff_splits))
+        vec_splits = (
+            eff_splits
+            if split_blocks is not None
+            else min(max(1, (N + 7) // 8), max(160, eff_splits), MAX_METAL_GRID_TGS)
+        )
         desc = _make_qsa_desc(
             num_queries=1,
             num_heads=H,
@@ -1405,6 +1515,10 @@ def qsa_score_v3(
 
     q_per_tile = (16 // H) if (D <= 256 and H <= 16 and (16 % H) == 0) else 1
     q_tiles = (S + q_per_tile - 1) // q_per_tile
+    if q_tiles > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"q_tiles={q_tiles} (S={S}, q_per_tile={q_per_tile}) exceeds Metal grid Y limit ({MAX_METAL_GRID_TGS})"
+        )
     desc = _make_qsa_desc(
         num_queries=S,
         num_heads=H,
@@ -1445,6 +1559,8 @@ def qsa_topk_v3(
     if scores.ndim != 2 or scores.dtype != mx.float32:
         raise ValueError(f"scores must be 2D float32 [S, N], got {tuple(scores.shape)} {scores.dtype}")
     S, N = int(scores.shape[0]), int(scores.shape[1])
+    if S > MAX_METAL_GRID_TGS:
+        raise ValueError(f"num_queries={S} exceeds Metal grid Y limit ({MAX_METAL_GRID_TGS})")
     K = int(block_topk)
     ratio = int(compress_ratio)
     if K <= 0 or ratio <= 0:

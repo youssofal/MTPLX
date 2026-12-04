@@ -15,9 +15,10 @@ Design invariants:
          recurrent state compression (when GDN layers exist).
        - QSA sparse-attention models (Flash-Next, Qwen4 Dense & MoE):
          INT8 rotated QSA pooled-key mirror & scorer (Standard/Extreme),
-         prefill-only W4A8/W8A8, block-32 Dv-axis GDN state compression, plus
-         opt-in relaxed speculative acceptance in Extreme (with mandatory
-         measured KL receipt).
+         tiered rotated INT8 KV (Standard, ~1.94x smaller KV storage) or K5V4
+         KV (Extreme, ~2.90x smaller KV storage), prefill-only W4A8/W8A8,
+         block-32 Dv-axis GDN state compression, plus opt-in relaxed
+         speculative acceptance in Extreme (with mandatory measured KL receipt).
   4. Law 1 Vision Exemption: vision towers ALWAYS remain untouched BF16/FP16
      even in ``SMODE_EXTREME``.
   5. Zero-Leak Telemetry (P1-15): ``smode_pipelines_built()`` and
@@ -628,19 +629,25 @@ def build_smode_profile(
         else (DEFAULT_RELAXED_SPEC_EXTREME_TAU if is_extreme else 0.0)
     )
 
+    kv_mode = KV_MODE_ROT_K5V4 if is_extreme else KV_MODE_ROT_INT8
+    kv_layout = KvLayout.TIERED_ROT_K5V4 if is_extreme else KvLayout.TIERED_ROT8
+
     if family == MODEL_FAMILY_QSA_SPARSE:
-        # QSA models (Flash-Next, Qwen4 Dense & MoE): main attention caps at
-        # indexer_budget (2048), so the massive long-context speedup & capacity win
-        # comes from INT8 rotated QSA pooled-key mirror & scorer + prefill W4A8 +
-        # Dv-axis GDN state compression (+ Extreme T4 relaxed speculative acceptance).
+        # QSA models (Flash-Next, Qwen4 Dense & MoE): sparse attention cuts KV
+        # reads to indexer_budget (2048) during decode, NOT KV storage across
+        # long contexts (e.g. 262K-1M on Qwen4-27B). Under S-Mode, enable BOTH
+        # INT8 rotated QSA pooled-key mirror & scorer AND compressed tiered
+        # rotated KV storage (rot_int8 ~1.94x in Standard, rot_k5v4 ~2.90x in
+        # Extreme) alongside prefill W4A8, Dv-axis GDN state compression, and
+        # Extreme T4 relaxed speculative acceptance.
         return SModeProfile(
             compute_mode=mode,
             model_family=family,
             model_type=str(model_type),
             chip_tier=resolved_tier,
             is_dual_die=resolved_dual,
-            kv_mode=KV_MODE_LOSSLESS,
-            kv_layout=KvLayout.TOKEN_MAJOR,
+            kv_mode=kv_mode,
+            kv_layout=kv_layout,
             kv_tail_tokens=int(kv_tail_tokens),
             kv_crossover_tokens=crossover,
             kv_group_size=32,
@@ -661,8 +668,6 @@ def build_smode_profile(
     # Dense & Full-KV models (4B, 9B, 27B, 35B-A3B, Inkling, Gemma 4):
     # Tiered rotated INT8 KV (Standard) or K5V4 KV (Extreme) + prefill W4A8 +
     # Dv-axis GDN state compression (+ Extreme T4 relaxed speculative acceptance).
-    kv_mode = KV_MODE_ROT_K5V4 if is_extreme else KV_MODE_ROT_INT8
-    kv_layout = KvLayout.TIERED_ROT_K5V4 if is_extreme else KvLayout.TIERED_ROT8
     return SModeProfile(
         compute_mode=mode,
         model_family=family,
