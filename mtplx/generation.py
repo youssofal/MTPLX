@@ -5083,45 +5083,66 @@ class _SModeRequestSession:
             yield
             return
 
+        text = getattr(self.rt.model, "language_model", self.rt.model)
+        text_args = getattr(text, "args", None)
+        # Widened hyper-connection trunks (Qwen4 MoE / Flash-Next) run dedicated
+        # verify kernels (qwen4_qproduct / NAX / moe_grouped_verify) and never
+        # benefit from per-round QuantizedLinear class patching.
+        if int(getattr(text_args, "hc_count", 1) or 1) > 1:
+            yield
+            return
+
         _smode = self._smode
         profile = self.profile
         session = self
         patched: list[tuple[Any, type]] = []
 
-        text = getattr(self.rt.model, "language_model", self.rt.model)
         inner = getattr(text, "model", text)
         layers = list(getattr(inner, "layers", []) or [])
 
-        candidates: list[Any] = []
-        for layer in layers:
-            for container_name in ("self_attn", "linear_attn", "mlp"):
-                container = getattr(layer, container_name, None)
-                if container is None:
-                    continue
-                for proj_name in (
-                    "q_proj",
-                    "k_proj",
-                    "v_proj",
-                    "o_proj",
-                    "out_proj",
-                    "gate_proj",
-                    "up_proj",
-                    "down_proj",
-                    "in_proj_qkv",
-                    "in_proj_z",
-                ):
-                    mod = getattr(container, proj_name, None)
-                    if (
-                        isinstance(mod, nn.QuantizedLinear)
-                        and getattr(mod, "mode", "affine") == "affine"
-                        and int(getattr(mod, "bits", 0)) == 4
-                        and int(getattr(mod, "group_size", 0)) >= 64
-                        and getattr(mod, "scales", None) is not None
-                        and getattr(mod, "biases", None) is not None
+        candidates: list[Any] | None = getattr(self, "_sb_w4a8_candidates", None)
+        if candidates is None:
+            candidates = []
+            for layer in layers:
+                for container_name in ("self_attn", "linear_attn", "mlp"):
+                    container = getattr(layer, container_name, None)
+                    if container is None:
+                        continue
+                    for proj_name in (
+                        "q_proj",
+                        "k_proj",
+                        "v_proj",
+                        "o_proj",
+                        "out_proj",
+                        "gate_proj",
+                        "up_proj",
+                        "down_proj",
+                        "in_proj_qkv",
+                        "in_proj_z",
                     ):
-                        candidates.append(mod)
+                        mod = getattr(container, proj_name, None)
+                        if (
+                            isinstance(mod, nn.QuantizedLinear)
+                            and getattr(mod, "mode", "affine") == "affine"
+                            and int(getattr(mod, "bits", 0)) == 4
+                            and int(getattr(mod, "group_size", 0)) >= 64
+                            and getattr(mod, "scales", None) is not None
+                            and getattr(mod, "biases", None) is not None
+                        ):
+                            candidates.append(mod)
+            self._sb_w4a8_candidates = candidates
+        if not candidates:
+            yield
+            return
 
-        def _make_sb_wrapper(mod: Any, orig_cls: type):
+        wrapper_cache: dict[tuple[type, int, int, int], type] = getattr(
+            self, "_sb_w4a8_wrapper_cache", None
+        )
+        if wrapper_cache is None:
+            wrapper_cache = {}
+            self._sb_w4a8_wrapper_cache = wrapper_cache
+
+        def _get_sb_wrapper(mod: Any, orig_cls: type):
             bits = int(mod.bits)
             gs = int(mod.group_size)
             k_dim = int(mod.weight.shape[1]) * (32 // bits)
@@ -5140,6 +5161,11 @@ class _SModeRequestSession:
                 mx.eval(cached_s, cached_b)
                 mod._smode_scales_f16 = cached_s
                 mod._smode_biases_f16 = cached_b
+
+            cache_key = (orig_cls, bits, gs, k_dim)
+            cached_cls = wrapper_cache.get(cache_key)
+            if cached_cls is not None:
+                return cached_cls
 
             def _call(self_mod, x: mx.array):
                 if current_attention_phase() == "prefill" or x.ndim < 2:
@@ -5174,12 +5200,14 @@ class _SModeRequestSession:
                     session.small_batch_dense_w4a8_errors += 1
                 return orig_cls.__call__(self_mod, x)
 
-            return type(f"{orig_cls.__name__}_SModeSmallBatchW4A8", (orig_cls,), {"__call__": _call})
+            sub_cls = type(f"{orig_cls.__name__}_SModeSmallBatchW4A8", (orig_cls,), {"__call__": _call})
+            wrapper_cache[cache_key] = sub_cls
+            return sub_cls
 
         try:
             for mod in candidates:
                 orig_cls = type(mod)
-                sub_cls = _make_sb_wrapper(mod, orig_cls)
+                sub_cls = _get_sb_wrapper(mod, orig_cls)
                 if sub_cls is not None:
                     mod.__class__ = sub_cls
                     patched.append((mod, orig_cls))
@@ -5368,12 +5396,23 @@ class _SModeRequestSession:
                 attn.__class__ = orig_cls
 
     def compress_gdn_states_dv(self, cache: list[Any], *, stage: str) -> int:
-        """Apply Dv-axis block-32 GDN recurrent state compression (8-bit std, 4-bit extreme)."""
+        """Apply Dv-axis block-32 GDN recurrent state compression (8-bit std, 4-bit extreme).
+
+        Live ``post_prefill`` / ``post_decode`` hooks only need compression when
+        materializing a persisted checkpoint (quantizing and immediately
+        dequantizing back to FP32 in-place saves zero live memory while adding
+        dozens of GPU stalls per request).
+        """
         if not cache or self.profile.gdn_state_bits not in (4, 8):
+            return 0
+        if stage in ("post_prefill", "post_decode") and os.environ.get(
+            "MTPLX_SMODE_FORCE_GDN_ROUNDTRIP", ""
+        ).strip().lower() not in {"1", "true", "yes", "on"}:
             return 0
         count = 0
         comp_bytes = 0
         orig_bytes = 0
+        to_eval: list[tuple[Any, mx.array]] = []
         for entry in cache:
             try:
                 state = entry[1]
@@ -5386,11 +5425,14 @@ class _SModeRequestSession:
                 continue
             compressed = self._smode.quantize_gdn_state_dv(state, self.profile)
             restored = self._smode.dequantize_gdn_state_dv(compressed, self.profile)
-            mx.eval(restored)
-            entry[1] = restored
+            to_eval.append((entry, restored))
             count += 1
             comp_bytes += int(compressed.compressed_bytes)
             orig_bytes += int(compressed.uncompressed_bytes)
+        if to_eval:
+            mx.eval(*(arr for _, arr in to_eval))
+            for entry, restored in to_eval:
+                entry[1] = restored
         if count > 0:
             self.gdn_layers_compressed += count
             self.gdn_compressed_bytes = comp_bytes

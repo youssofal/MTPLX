@@ -1107,6 +1107,17 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
         return inst
 
     def __call__(self, x: mx.array) -> mx.array:
+        smode_pack = getattr(self, "_mtplx_smode_q4_pack", None)
+        if smode_pack is not None:
+            from mtplx.kernels.nax_verify_qmm import (
+                smode_nax_verify_active,
+                smode_verify_q4_linear,
+            )
+
+            if smode_nax_verify_active():
+                out = smode_verify_q4_linear(x, smode_pack)
+                bias = self.get("bias")
+                return out + bias if bias is not None else out
         shape = x.shape
         ndim = len(shape)
         if ndim == 3 and shape[0] == 1:
@@ -1184,6 +1195,32 @@ class QProductFusedProjection(nn.Module):
         return inst
 
     def __call__(self, x: mx.array):
+        smode_pack = getattr(self, "_mtplx_smode_q4_pack", None)
+        if smode_pack is not None or self.bits == 4:
+            from mtplx.kernels.nax_verify_qmm import (
+                nax_q4_matmul,
+                nax_q4_supported,
+                smode_nax_verify_active,
+                smode_verify_q4_linear,
+            )
+
+            if smode_nax_verify_active():
+                if smode_pack is not None:
+                    y = smode_verify_q4_linear(x, smode_pack)
+                    return mx.split(y, self._splits, axis=-1)
+                if nax_q4_supported(
+                    x,
+                    self.weight,
+                    self.scales,
+                    self.biases,
+                    group_size=self.group_size,
+                    bits=self.bits,
+                    mode=self.mode,
+                ):
+                    y = nax_q4_matmul(
+                        x, self.weight, self.scales, self.biases, group_size=self.group_size
+                    )
+                    return mx.split(y, self._splits, axis=-1)
         shape = x.shape
         ndim = len(shape)
         if ndim == 3 and shape[0] == 1:

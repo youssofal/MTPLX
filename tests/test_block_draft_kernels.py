@@ -1,0 +1,213 @@
+"""Parity tests for clean-room Metal block-drafter propose kernels."""
+
+from __future__ import annotations
+
+import math
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mtplx.block_draft.kernels import (
+    gated_conv_causal,
+    metal_propose_kernels_available,
+    qkv_split_norm_rope,
+    ring_gqa_attention,
+)
+
+
+pytestmark = pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device() == mx.gpu),
+    reason="Metal GPU required for block_draft Metal kernels",
+)
+
+
+def _rms_norm_np(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+    x64 = x.astype(np.float64)
+    w64 = w.astype(np.float64)
+    inv = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + float(eps))
+    return (x64 * inv) * w64
+
+
+def _rope_neox_np(x: np.ndarray, pos0: int, base: float) -> np.ndarray:
+    # x: [B, H, D]
+    b, _, d = x.shape
+    half = d // 2
+    inv_freq = 1.0 / (float(base) ** (np.arange(0, half, dtype=np.float64) * 2.0 / d))
+    positions = (pos0 + np.arange(b, dtype=np.float64))[:, None]
+    theta = positions * inv_freq[None, :]
+    c = np.cos(theta)[:, None, :]
+    s = np.sin(theta)[:, None, :]
+    x0 = x[..., :half].astype(np.float64)
+    x1 = x[..., half:].astype(np.float64)
+    out0 = x0 * c - x1 * s
+    out1 = x1 * c + x0 * s
+    return np.concatenate([out0, out1], axis=-1)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("window", [None, 64])
+def test_ring_gqa_attention_wraparound_fp64_parity(causal: bool, window: int | None) -> None:
+    assert metal_propose_kernels_available(128, mx.bfloat16)
+    hq, hkv, b, d, cap = 16, 2, 8, 128, 128
+    # Exercise circular wraparound: ring_start=90, ring_end=210 (120 valid ctx rows wrapping cap=128)
+    ring_start = 90
+    ring_end = 210
+    pos0 = 210
+
+    rng = np.random.default_rng(100 + int(causal) * 10 + (window or 0))
+    q_np = rng.normal(0.0, 0.5, size=(1, b, hq, d)).astype(np.float32)
+    ck_np = rng.normal(0.0, 0.5, size=(1, hkv, cap, d)).astype(np.float32)
+    cv_np = rng.normal(0.0, 0.5, size=(1, hkv, cap, d)).astype(np.float32)
+    bk_np = rng.normal(0.0, 0.5, size=(1, b, hkv, d)).astype(np.float32)
+    bv_np = rng.normal(0.0, 0.5, size=(1, b, hkv, d)).astype(np.float32)
+
+    q = mx.array(q_np, dtype=mx.bfloat16)
+    ck = mx.array(ck_np, dtype=mx.bfloat16)
+    cv = mx.array(cv_np, dtype=mx.bfloat16)
+    bk = mx.array(bk_np, dtype=mx.bfloat16)
+    bv = mx.array(bv_np, dtype=mx.bfloat16)
+    got = ring_gqa_attention(
+        q,
+        ck,
+        cv,
+        bk,
+        bv,
+        mx.array([ring_start], dtype=mx.int32),
+        mx.array([ring_end], dtype=mx.int32),
+        mx.array([pos0], dtype=mx.int32),
+        window=window,
+        causal=causal,
+    )
+    mx.eval(got)
+
+    # Exact FP64 reference directly on the quantized BF16 inputs
+    qf = np.array(q.astype(mx.float32), dtype=np.float64)[0]  # [B, HQ, D]
+    ckf = np.array(ck.astype(mx.float32), dtype=np.float64)[0]  # [HKV, CAP, D]
+    cvf = np.array(cv.astype(mx.float32), dtype=np.float64)[0]
+    bkf = np.array(bk.astype(mx.float32), dtype=np.float64)[0]  # [B, HKV, D]
+    bvf = np.array(bv.astype(mx.float32), dtype=np.float64)[0]
+
+    n_ctx = ring_end - ring_start
+    ctx_positions = np.arange(ring_start, ring_end, dtype=np.int64)
+    ctx_slots = ctx_positions % cap
+    ref = np.zeros((b, hq * d), dtype=np.float64)
+    scale = 1.0 / math.sqrt(d)
+    group = hq // hkv
+
+    for h in range(hq):
+        kh = h // group
+        k_ctx = ckf[kh, ctx_slots, :]
+        v_ctx = cvf[kh, ctx_slots, :]
+        k_all = np.concatenate([k_ctx, bkf[:, kh, :]], axis=0)
+        v_all = np.concatenate([v_ctx, bvf[:, kh, :]], axis=0)
+        for bi in range(b):
+            rpos = pos0 + bi
+            scores = (qf[bi, h] @ k_all.T) * scale
+            mask = np.ones(n_ctx + b, dtype=bool)
+            if window is not None:
+                mask[:n_ctx] = (rpos - ctx_positions) < window
+            if causal:
+                mask[n_ctx:] = np.arange(b) <= bi
+            scores = np.where(mask, scores, -np.inf)
+            scores -= np.max(scores)
+            probs = np.exp(scores)
+            probs /= np.sum(probs)
+            ref[bi, h * d : (h + 1) * d] = probs @ v_all
+
+    ref_bf16 = mx.array(ref.astype(np.float32)[None, :, :], dtype=mx.bfloat16)
+    mx.eval(ref_bf16)
+    max_err = float(mx.max(mx.abs(got.astype(mx.float32) - ref_bf16.astype(mx.float32))).item())
+    assert max_err <= 0.016, f"ring_gqa_attention max_err={max_err}"
+
+
+def test_qkv_split_norm_rope_parity() -> None:
+    hq, hkv, b, d = 16, 2, 8, 128
+    pos0 = 37
+    eps = 1e-6
+    rope_base = 1000000.0
+    rng = np.random.default_rng(7)
+    qkv = mx.array(rng.normal(0.0, 0.5, size=(1, b, (hq + 2 * hkv) * d)).astype(np.float32), dtype=mx.bfloat16)
+    qw = mx.array(rng.uniform(0.5, 1.5, size=(d,)).astype(np.float32), dtype=mx.bfloat16)
+    kw = mx.array(rng.uniform(0.5, 1.5, size=(d,)).astype(np.float32), dtype=mx.bfloat16)
+
+    q_out, k_out, v_out = qkv_split_norm_rope(
+        qkv,
+        qw,
+        kw,
+        mx.array([pos0], dtype=mx.int32),
+        num_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=d,
+        rms_eps=eps,
+        rope_base=rope_base,
+    )
+    mx.eval(q_out, k_out, v_out)
+
+    qkv_np = np.array(qkv.astype(mx.float32))[0]
+    qw_np = np.array(qw.astype(mx.float32))
+    kw_np = np.array(kw.astype(mx.float32))
+    q_raw = qkv_np[:, : hq * d].reshape(b, hq, d)
+    k_raw = qkv_np[:, hq * d : (hq + hkv) * d].reshape(b, hkv, d)
+    v_raw = qkv_np[:, (hq + hkv) * d :].reshape(b, hkv, d)
+
+    q_ref = _rope_neox_np(
+        np.array(mx.array(_rms_norm_np(q_raw, qw_np, eps).astype(np.float32), dtype=mx.bfloat16).astype(mx.float32)),
+        pos0,
+        rope_base,
+    )
+    k_ref = _rope_neox_np(
+        np.array(mx.array(_rms_norm_np(k_raw, kw_np, eps).astype(np.float32), dtype=mx.bfloat16).astype(mx.float32)),
+        pos0,
+        rope_base,
+    )
+    q_ref_bf16 = np.array(mx.array(q_ref.astype(np.float32), dtype=mx.bfloat16).astype(mx.float32))
+    k_ref_bf16 = np.array(mx.array(k_ref.astype(np.float32), dtype=mx.bfloat16).astype(mx.float32))
+    assert np.allclose(np.array(q_out.astype(mx.float32))[0], q_ref_bf16, rtol=1e-2, atol=2e-2)
+    assert np.allclose(np.array(k_out.astype(mx.float32))[0], k_ref_bf16, rtol=1e-2, atol=2e-2)
+    assert np.array_equal(np.array(v_out.astype(mx.float32))[0], v_raw)
+
+    # Also prove < 1e-5 FP32 parity directly against FP64
+    q_f, k_f, v_f = qkv_split_norm_rope(
+        qkv.astype(mx.float32),
+        qw.astype(mx.float32),
+        kw.astype(mx.float32),
+        mx.array([pos0], dtype=mx.int32),
+        num_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=d,
+        rms_eps=eps,
+        rope_base=rope_base,
+    )
+    mx.eval(q_f, k_f, v_f)
+    assert np.max(np.abs(np.array(q_f)[0] - _rope_neox_np(_rms_norm_np(q_raw, qw_np, eps), pos0, rope_base))) < 1e-5
+    assert np.max(np.abs(np.array(k_f)[0] - _rope_neox_np(_rms_norm_np(k_raw, kw_np, eps), pos0, rope_base))) < 1e-5
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_gated_conv_causal_parity(with_residual: bool) -> None:
+    b, hidden, kernel_size, group_size = 8, 512, 2, 16
+    groups = hidden // group_size
+    rng = np.random.default_rng(19 + int(with_residual))
+    x = mx.array(rng.normal(0.0, 0.5, size=(1, b, hidden)).astype(np.float32), dtype=mx.bfloat16)
+    base = mx.array(rng.normal(0.0, 0.5, size=(2, kernel_size, hidden)).astype(np.float32), dtype=mx.bfloat16)
+    kerns = mx.array(rng.normal(0.0, 0.5, size=(1, b, 2, kernel_size, groups)).astype(np.float32), dtype=mx.bfloat16)
+    res = mx.array(rng.normal(0.0, 0.5, size=(1, b, hidden)).astype(np.float32), dtype=mx.bfloat16) if with_residual else None
+
+    for side in (0, 1):
+        got = gated_conv_causal(x, base, kerns, side=side, kernel_size=kernel_size, group_size=group_size, residual=res)
+        mx.eval(got)
+
+        x_np = np.array(x.astype(mx.float32))[0].astype(np.float64)  # [b, hidden]
+        base_np = np.array(base.astype(mx.float32))[side].astype(np.float64)  # [kernel_size, hidden]
+        k_np = np.array(kerns.astype(mx.float32))[0, :, side, :, :].astype(np.float64)  # [b, kernel_size, groups]
+        ref = np.zeros_like(x_np, dtype=np.float64)
+        for bi in range(b):
+            for o in range(kernel_size):
+                if bi >= o:
+                    d_exp = np.repeat(k_np[bi, o], group_size)
+                    ref[bi] += (base_np[o] + d_exp) * x_np[bi - o]
+        if res is not None:
+            ref = ref + np.array(res.astype(mx.float32))[0].astype(np.float64)
+        max_err = float(np.max(np.abs(np.array(got.astype(mx.float32))[0] - ref)))
+        assert max_err < 2e-2, f"side={side} with_residual={with_residual} max_err={max_err}"

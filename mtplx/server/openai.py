@@ -1439,7 +1439,7 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
                 if mode == ComputeMode.SMODE_STANDARD:
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
                     stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
-                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "32"
+                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
                 elif mode == ComputeMode.SMODE_EXTREME:
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
                     stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"

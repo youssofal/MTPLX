@@ -1949,14 +1949,191 @@ def _route_tail_grouped_kernel(
 ):
     """Single-launch fused softmax + stable top-K + renorm + gate lookup + CSR grouping.
 
-    Handles ``M * (E // 4) > 1024`` (e.g. ``E = 512`` at ``M = 9..16``) via
-    multi-pass row looping inside ONE threadgroup with the exact same
-    ``ROW_THREADS = E // 4`` / ``ROW_WARPS`` reduction order (zero extra launch,
-    100% Class-A bit-exact).
+    Uses 1 simdgroup (32 threads) per row when ``E <= 256`` and ``M * 32 >= P``
+    (zero threadgroup barriers inside softmax and top-K!) and falls back to
+    ``ROW_THREADS = E // 4`` / multi-pass row looping for wider ``E = 512``
+    (100% Class-A bit-exact in both cases).
     """
 
     m, e, k = int(rows), int(num_experts), int(top_k)
     p = m * k
+    use_1sg_per_row = (
+        e % 32 == 0
+        and 32 <= e <= 256
+        and 1 <= m <= 32
+        and p <= m * 32
+    )
+    if use_1sg_per_row:
+        total_threads = m * 32
+        total_simds = m
+        ept = e // 32
+        renorm_1sg = """
+            bfloat total = bfloat(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < TOP_K; ++j) total = kept_reg[j] + total;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < TOP_K; ++j) route_scores[row * TOP_K + j] = kept_reg[j] / total;
+        """ if norm_topk else """
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < TOP_K; ++j) route_scores[row * TOP_K + j] = kept_reg[j];
+        """
+        shared_factor_1sg = (
+            "shared_factor[row] = gate_table[as_type<ushort>(shared_logits[row])];"
+            if has_shared
+            else ""
+        )
+        source = f"""
+        constexpr uint ROWS = {m}u;
+        constexpr uint EXPERTS = {e}u;
+        constexpr uint TOP_K = {k}u;
+        constexpr uint P = {p}u;
+        constexpr uint EPT = {ept}u;
+        constexpr uint TOTAL_SIMDS = {total_simds}u;
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+
+        threadgroup uint winners[P];
+        threadgroup uint sg_tmp[TOTAL_SIMDS];
+        threadgroup uint grp_cnt[P];
+        threadgroup uint grp_off[P + 1];
+
+        if (sg < ROWS) {{
+            const uint row = sg;
+            const device bfloat* in = logits + (size_t)row * EXPERTS;
+            float ld[EPT];
+            float maxval = -metal::numeric_limits<float>::max();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < EPT; ++i) {{
+                const float v = float(in[i * 32u + lane]);
+                ld[i] = v;
+                maxval = (maxval < v) ? v : maxval;
+            }}
+            maxval = simd_max(maxval);
+            float normalizer = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < EPT; ++i) {{
+                const float ev = fast::exp(ld[i] - maxval);
+                ld[i] = ev;
+                normalizer += ev;
+            }}
+            normalizer = simd_sum(normalizer);
+            const float inv_norm = 1.0f / normalizer;
+            uint candidates[EPT];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < EPT; ++i) {{
+                const bfloat g = bfloat(ld[i] * inv_norm);
+                candidates[i] = route_sort_key(g, i * 32u + lane);
+            }}
+            bfloat kept_reg[TOP_K];
+            for (uint s = 0u; s < TOP_K; ++s) {{
+                uint best = 0u;
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < EPT; ++i) best = max(best, candidates[i]);
+                const uint winner = simd_max(best);
+                const uint kslot = TOP_K - 1u - s;
+                if (lane == 0u) {{
+                    const uint slot = row * TOP_K + kslot;
+                    const uint idx = winner & 0xFFFFu;
+                    winners[slot] = idx;
+                    expert_ids[slot] = idx;
+                    kept_reg[kslot] = decode_sort_key(winner);
+                }}
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < EPT; ++i) {{
+                    if (candidates[i] == winner) candidates[i] = 0u;
+                }}
+            }}
+            if (lane == 0u) {{
+                {renorm_1sg}
+                {shared_factor_1sg}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool is_first = false;
+        uint my_e = 0u;
+        if (tid < P) {{
+            my_e = winners[tid];
+            is_first = true;
+            for (uint i = 0u; i < tid; ++i) {{
+                if (winners[i] == my_e) {{
+                    is_first = false;
+                    break;
+                }}
+            }}
+        }}
+
+        uint rank = simd_prefix_exclusive_sum(uint(is_first));
+        const uint local_cnt = simd_sum(uint(is_first));
+        if (lane == 0u) sg_tmp[sg] = local_cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_base = 0u;
+        uint total_unique = 0u;
+        for (uint s = 0u; s < TOTAL_SIMDS; ++s) {{
+            if (s < sg) sg_base += sg_tmp[s];
+            total_unique += sg_tmp[s];
+        }}
+        rank += sg_base;
+
+        if (tid == 0u) num_unique[0] = total_unique;
+        if (is_first) {{
+            uint cnt = 0u;
+            for (uint i = tid; i < P; ++i) cnt += uint(winners[i] == my_e);
+            unique_experts[rank] = my_e;
+            grp_cnt[rank] = cnt;
+        }}
+        if (tid < P && tid >= total_unique) {{
+            unique_experts[tid] = 0u;
+            grp_cnt[tid] = 0u;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint c_val = (tid < total_unique) ? grp_cnt[tid] : 0u;
+        const uint c_pre = simd_prefix_exclusive_sum(c_val);
+        const uint c_sum = simd_sum(c_val);
+        if (lane == 0u) sg_tmp[sg] = c_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint c_base = 0u;
+        for (uint s = 0u; s < sg; ++s) c_base += sg_tmp[s];
+        if (tid < P) {{
+            const uint off = c_pre + c_base;
+            grp_off[tid] = off;
+            pair_offsets[tid] = off;
+        }}
+        if (tid == 0u) {{
+            pair_offsets[P] = P;
+            grp_off[P] = P;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (is_first) {{
+            uint pos = grp_off[rank];
+            for (uint i = tid; i < P; ++i) {{
+                if (winners[i] == my_e) pair_indices[pos++] = i;
+            }}
+        }}
+        """
+        input_names = ["logits"]
+        output_names = ["expert_ids", "route_scores"]
+        if has_shared:
+            input_names.extend(["shared_logits", "gate_table"])
+            output_names.append("shared_factor")
+        output_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
+        sh_tag = "sh" if has_shared else "nosh"
+        kernel = mx.fast.metal_kernel(
+            name=f"mtplx_moe_grouped_route_tail1sg_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}" + kernel_suffix(dtype),
+            input_names=input_names,
+            output_names=output_names,
+            header=specialize(_ROUTE_TAIL_HEADER, dtype),
+            source=specialize(source, dtype),
+            ensure_row_contiguous=True,
+        )
+        return kernel, total_threads
+
     row_threads = e // 4
     row_warps = row_threads // 32
     rows_per_pass = min(m, 1024 // row_threads)
@@ -2266,13 +2443,14 @@ def _shared_glu_tg_snippet(
     s_tile_expr: str,
     *,
     up_tg_name: str = "up_tg",
+    pass_rows: int = 2,
 ) -> tuple[str, int]:
     """Return ``(metal_snippet, shared_tgs)`` for shared gate+up+SwiGLU TGs (4 SGs, 128 threads).
 
-    Reuses the caller's ``threadgroup bfloat {up_tg_name}[2][...][2]`` buffer,
-    caps row accumulators at ``<= 2`` floats, and avoids unrolling the inner
-    sub-group loop so shared TGs NEVER increase register allocation or lower
-    occupancy on routed TGs.
+    Reuses the caller's ``threadgroup bfloat {up_tg_name}[2][...][pass_rows]`` buffer.
+    When ``pass_rows == min(rows, 8)`` in ``_grouped_routed_glu_kernel``, reads
+    ``shared_gu_w`` ONCE across all ``M <= 8`` verify rows (instead of 4x) while
+    staying within the routed branch's 8-accumulator register budget.
     """
 
     m, h, si = int(rows), int(hidden), int(shared_inter)
@@ -2341,10 +2519,10 @@ def _shared_glu_tg_snippet(
         return snippet, si // 4
 
     # M >= 2: exact qmv_wide_impl, 2 gate SGs + 2 up SGs = 8 pairs/TG (4 rows/SG x 8 k_lanes).
-    # Processes 2 rows per pass (only 2 float accumulators, no inner unroll, shared up_tg[2][4][2]).
     s_wstride = h * sb // 8
     s_ng = h // sg
     s_sub = sg // 8
+    pr = max(2, min(m, int(pass_rows)))
     s_load = _qmv_wide_load_word(sb, "sw_row", "k0", "sww")
     s_dot = _qmv_wide_dot8_from_word(sb, "sww", "s_sc", "s_bi", "sxc", "sres[j]")
     snippet = f"""
@@ -2358,15 +2536,17 @@ def _shared_glu_tg_snippet(
         const device bfloat* ss_row = shared_gu_s + (size_t)srow * {s_ng}u;
         const device bfloat* sb_row = shared_gu_b + (size_t)srow * {s_ng}u;
 
-        for (uint r_base = 0u; r_base < {m}u; r_base += 2u) {{
-            float sres[2] = {{0.0f, 0.0f}};
+        for (uint r_base = 0u; r_base < {m}u; r_base += {pr}u) {{
+            float sres[{pr}];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < {pr}u; ++j) sres[j] = 0.0f;
             for (uint g = k_lane; g < {s_ng}u; g += 8u) {{
                 const float s_sc = float(ss_row[g]);
                 const float s_bi = float(sb_row[g]);
                 for (uint sc = 0u; sc < {s_sub}u; ++sc) {{
                     const uint k0 = g * {sg}u + sc * 8u;
                     {s_load}
-                    for (uint j = 0u; j < 2u; ++j) {{
+                    for (uint j = 0u; j < {pr}u; ++j) {{
                         const uint r_idx = r_base + j;
                         if (r_idx < {m}u) {{
                             const device bfloat* sxc = value + (size_t)r_idx * {h}u + k0;
@@ -2375,19 +2555,21 @@ def _shared_glu_tg_snippet(
                     }}
                 }}
             }}
-            sres[0] += simd_shuffle_down(sres[0], 4);
-            sres[0] += simd_shuffle_down(sres[0], 2);
-            sres[0] += simd_shuffle_down(sres[0], 1);
-            sres[1] += simd_shuffle_down(sres[1], 4);
-            sres[1] += simd_shuffle_down(sres[1], 2);
-            sres[1] += simd_shuffle_down(sres[1], 1);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < {pr}u; ++j) {{
+                sres[j] += simd_shuffle_down(sres[j], 4);
+                sres[j] += simd_shuffle_down(sres[j], 2);
+                sres[j] += simd_shuffle_down(sres[j], 1);
+            }}
             if (is_up && k_lane == 0u) {{
-                {up_tg_name}[sg][row_in_sg][0] = bfloat(sres[0]);
-                {up_tg_name}[sg][row_in_sg][1] = bfloat(sres[1]);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < {pr}u; ++j) {{
+                    {up_tg_name}[sg][row_in_sg][j] = bfloat(sres[j]);
+                }}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (!is_up && k_lane == 0u) {{
-                for (uint j = 0u; j < 2u; ++j) {{
+                for (uint j = 0u; j < {pr}u; ++j) {{
                     const uint r_idx = r_base + j;
                     if (r_idx < {m}u) {{
                         const bfloat gv = bfloat(sres[j]);
@@ -2396,7 +2578,7 @@ def _shared_glu_tg_snippet(
                     }}
                 }}
             }}
-            if (r_base + 2u < {m}u) {{
+            if (r_base + {pr}u < {m}u) {{
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }}
         }}
@@ -2521,9 +2703,12 @@ def _grouped_routed_glu_kernel(
 
     shared_branch = ""
     shared_y = 0
+    sh_pass = min(m, 8) if (has_shared and m >= 2) else 2
+    up_tg_cols = max(2, sh_pass)
     if has_shared:
         s_code, shared_tgs = _shared_glu_tg_snippet(
-            m, h, si, sb, sg, f"(group_idx - {pairs}u) * {col_tiles}u + col_tile"
+            m, h, si, sb, sg, f"(group_idx - {pairs}u) * {col_tiles}u + col_tile",
+            pass_rows=sh_pass,
         )
         shared_y = (shared_tgs + col_tiles - 1) // col_tiles
         shared_branch = f"""
@@ -2538,7 +2723,7 @@ def _grouped_routed_glu_kernel(
     const bool is_up = sg_full >= 2u;
     const uint sg = sg_full & 1u;
     const uint lane = thread_index_in_simdgroup;
-    threadgroup bfloat up_tg[2][{up_tg_rows}][2];
+    threadgroup bfloat up_tg[2][{up_tg_rows}][{up_tg_cols}];
     {shared_branch}
 
     if (group_idx >= num_unique[0]) return;
@@ -4019,6 +4204,16 @@ def forward(
             shared.down_proj.scales,
             shared.down_proj.biases,
         )
+        smode_gu = getattr(shared, "_mtplx_smode_q4_gu_pack", None)
+        smode_dn = getattr(shared, "_mtplx_smode_q4_down_pack", None)
+        if smode_gu is not None and smode_dn is not None:
+            from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+            if smode_nax_verify_active():
+                sgu_pack = (smode_gu[0], smode_gu[1], smode_gu[2])
+                sdown_pack = (smode_dn[0], smode_dn[1], smode_dn[2])
+                q4_gs = int(smode_gu[3])
+                packing = packing._replace(shared_bits=4, shared_group=q4_gs)
     else:
         sgate_pack = None
         sgu_pack = None
@@ -4163,16 +4358,33 @@ def _run_in_context(context: str, fn, *args):
     from mtplx.attention_context import attention_phase
     from mtplx.compile_state import compiled_step_body
 
-    if context == launch_cuts.COMPILED:
-        with attention_phase("decode_verify"), compiled_step_body():
-            out = mx.compile(fn)(*args)
+    # Self-check against stock MLX quantized_matmul (bypassing any non-bit-exact
+    # QuantizedLinear monkey-patch installed for turbo verify widths M=4..6).
+    prev_qlinear_call = None
+    try:
+        from mtplx.nax_verify import _QLINEAR_PATCH
+
+        orig_qlinear = _QLINEAR_PATCH.get("original")
+        if _QLINEAR_PATCH.get("installed") and callable(orig_qlinear):
+            prev_qlinear_call = nn.QuantizedLinear.__call__
+            nn.QuantizedLinear.__call__ = orig_qlinear
+    except Exception:
+        prev_qlinear_call = None
+
+    try:
+        if context == launch_cuts.COMPILED:
+            with attention_phase("decode_verify"), compiled_step_body():
+                out = mx.compile(fn)(*args)
+                mx.eval(out)
+            return out
+        phase = "decode_verify" if context == launch_cuts.EAGER_VERIFY else "ar_decode"
+        with attention_phase(phase):
+            out = fn(*args)
             mx.eval(out)
         return out
-    phase = "decode_verify" if context == launch_cuts.EAGER_VERIFY else "ar_decode"
-    with attention_phase(phase):
-        out = fn(*args)
-        mx.eval(out)
-    return out
+    finally:
+        if prev_qlinear_call is not None:
+            nn.QuantizedLinear.__call__ = prev_qlinear_call
 
 
 def install(

@@ -20,11 +20,18 @@ from collections.abc import Sequence
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
 from ..engine import sites as _engine_sites
 from ..engine.site import ReplaySite, load_early
+from .kernels import (
+    gated_conv_causal,
+    metal_propose_kernels_available,
+    qkv_split_norm_rope,
+    ring_gqa_attention,
+)
 from .model import BlockDrafter, BlockProposal, TargetHead
 from .quantize import drafter_quantization_info
 from .spec import DrafterSpecError, ProposalHead
@@ -32,6 +39,7 @@ from .spec import DrafterSpecError, ProposalHead
 PROPOSE_SITE = "block_draft.propose"
 NATIVE_SWITCH = "MTPLX_BLOCK_DRAFTER_NATIVE"
 COMPILED_SWITCH = "MTPLX_BLOCK_DRAFTER_COMPILED"
+FUSED_KERNELS_SWITCH = "MTPLX_BLOCK_DRAFTER_FUSED_KERNELS"
 
 _FALSY = frozenset({"0", "off", "false", "no"})
 _DEFAULT_UNBOUNDED_MIN_CAP = 256
@@ -78,6 +86,50 @@ def _collect_arrays(obj: Any, seen: set[int], out: list[mx.array]) -> None:
         val = getattr(obj, attr, None)
         if val is not None and val is not obj:
             _collect_arrays(val, seen, out)
+
+
+def _fuse_linear_projections(mods: Sequence[Any]) -> Any | None:
+    """Concatenate bias-free homogeneous ``Linear`` or ``QuantizedLinear`` modules along rows."""
+
+    if not mods:
+        return None
+    first = mods[0]
+    if all(isinstance(m, nn.QuantizedLinear) and "bias" not in m for m in mods):
+        bits = int(first.bits)
+        gs = int(first.group_size)
+        mode = str(getattr(first, "mode", "affine"))
+        has_biases = getattr(first, "biases", None) is not None
+        if any(
+            int(m.bits) != bits
+            or int(m.group_size) != gs
+            or str(getattr(m, "mode", "affine")) != mode
+            or (getattr(m, "biases", None) is not None) != has_biases
+            for m in mods[1:]
+        ):
+            return None
+        w = mx.concatenate([m.weight for m in mods], axis=0)
+        s = mx.concatenate([m.scales for m in mods], axis=0)
+        b = mx.concatenate([m.biases for m in mods], axis=0) if has_biases else None
+        in_dims = int(w.shape[1]) * 32 // bits
+        out_dims = int(w.shape[0])
+        fused = nn.QuantizedLinear(in_dims, out_dims, bias=False, group_size=gs, bits=bits, mode=mode)
+        fused.weight = w
+        fused.scales = s
+        if b is not None:
+            fused.biases = b
+        fused.freeze()
+        mx.eval(fused.weight, fused.scales, *( [fused.biases] if b is not None else [] ))
+        return fused
+
+    if all(type(m) is nn.Linear and "bias" not in m for m in mods):
+        w = mx.concatenate([m.weight for m in mods], axis=0)
+        fused = nn.Linear(int(w.shape[1]), int(w.shape[0]), bias=False)
+        fused.weight = w
+        fused.freeze()
+        mx.eval(fused.weight)
+        return fused
+
+    return None
 
 
 class StaticContextRing:
@@ -211,10 +263,27 @@ class FastBlockDrafterRuntime:
             if compiled_enabled is None
             else bool(compiled_enabled)
         )
+        self._fused_kernels_enabled = _env_enabled(FUSED_KERNELS_SWITCH, default=True)
         self._site_name = str(site_name)
 
         self._extra_pins: list[mx.array] = []
         self._extra_pin_ids: set[int] = set()
+        self._fused_qkv: list[Any | None] = []
+        self._fused_gu: list[Any | None] = []
+        if self._fused_kernels_enabled:
+            for layer in drafter.layers:
+                attn = layer.self_attn
+                self._fused_qkv.append(
+                    _fuse_linear_projections((attn.q_proj, attn.k_proj, attn.v_proj))
+                )
+                mlp = layer.mlp
+                self._fused_gu.append(
+                    _fuse_linear_projections((mlp.gate_proj, mlp.up_proj))
+                )
+        else:
+            self._fused_qkv = [None] * len(drafter.layers)
+            self._fused_gu = [None] * len(drafter.layers)
+
         self._observe_fns: dict[tuple[int, int, str, str], Any] = {}
         self._propose_fns: dict[tuple[int, int, str, bool], Any] = {}
         self._site: ReplaySite | None = None
@@ -250,6 +319,12 @@ class FastBlockDrafterRuntime:
             _collect_arrays(self._compact_head, seen, arrays)
         if self._compact_ids is not None:
             _collect_arrays(self._compact_ids, seen, arrays)
+        for mod in self._fused_qkv:
+            if mod is not None:
+                _collect_arrays(mod, seen, arrays)
+        for mod in self._fused_gu:
+            if mod is not None:
+                _collect_arrays(mod, seen, arrays)
         for arr in self._extra_pins:
             _collect_arrays(arr, seen, arrays)
         if arrays:
@@ -391,7 +466,21 @@ class FastBlockDrafterRuntime:
         mx.eval(row_offsets, cap_arr)
 
         def observe_step(taps_3d: mx.array, pos_arr: mx.array, *flat_kv: mx.array):
-            context = drafter.hidden_norm(drafter.fc(taps_3d))
+            fc_mod = drafter.fc
+            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
+                fc_out = mx.quantized_matmul(
+                    taps_3d,
+                    fc_mod.weight,
+                    fc_mod.scales,
+                    getattr(fc_mod, "biases", None),
+                    transpose=True,
+                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
+                    bits=int(getattr(fc_mod, "bits", 4) or 4),
+                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
+                )
+            else:
+                fc_out = fc_mod(taps_3d)
+            context = drafter.hidden_norm(fc_out)
             slots = mx.remainder(pos_arr + row_offsets, cap_arr)
             updated: list[mx.array] = []
             for idx in range(n_layers):
@@ -591,6 +680,161 @@ class FastBlockDrafterRuntime:
             except Exception:
                 _metal_topk_ready = False
 
+        use_metal_kernels = (
+            self._fused_kernels_enabled
+            and metal_propose_kernels_available(int(spec.head_dim), ring_dtype)
+        )
+        fused_qkv = tuple(self._fused_qkv)
+        fused_gu = tuple(self._fused_gu)
+
+        def _call_draft_proj(mod: Any, x_in: mx.array) -> mx.array:
+            if isinstance(mod, nn.QuantizedLinear) and "bias" not in mod:
+                bits = int(getattr(mod, "bits", 0) or 0)
+                gs = int(getattr(mod, "group_size", 64) or 64)
+                mode = str(getattr(mod, "mode", "affine") or "affine")
+                biases = getattr(mod, "biases", None)
+                if bits == 4:
+                    from ..kernels.nax_verify_qmm import nax_q4_matmul, nax_q4_supported
+
+                    if nax_q4_supported(
+                        x_in,
+                        mod.weight,
+                        mod.scales,
+                        biases,
+                        group_size=gs,
+                        bits=4,
+                        mode=mode,
+                    ):
+                        return nax_q4_matmul(
+                            x_in, mod.weight, mod.scales, biases, group_size=gs
+                        )
+                return mx.quantized_matmul(
+                    x_in,
+                    mod.weight,
+                    mod.scales,
+                    biases,
+                    transpose=True,
+                    group_size=gs,
+                    bits=bits,
+                    mode=mode,
+                )
+            return mod(x_in)
+
+        def _run_layer_fast(
+            index: int,
+            layer: Any,
+            x: mx.array,
+            residual: mx.array,
+            ctx_k: mx.array,
+            ctx_v: mx.array,
+            pos_arr: mx.array,
+            ring_start_arr: mx.array,
+            ring_end_arr: mx.array,
+        ) -> mx.array:
+            layer_spec = spec.layers[index]
+            attn = layer.self_attn
+            attn_conv = getattr(layer, "attention_conv", None)
+            if attn_conv is not None:
+                a_kerns = attn_conv.kernels(x)
+                attn_in = gated_conv_causal(
+                    x,
+                    attn_conv.base,
+                    a_kerns,
+                    side=0,
+                    kernel_size=attn_conv.kernel,
+                    group_size=attn_conv.group,
+                )
+            else:
+                a_kerns = None
+                attn_in = x
+
+            qkv_mod = fused_qkv[index]
+            if qkv_mod is not None:
+                qkv = _call_draft_proj(qkv_mod, attn_in)
+            else:
+                qkv = mx.concatenate(
+                    [
+                        _call_draft_proj(attn.q_proj, attn_in),
+                        _call_draft_proj(attn.k_proj, attn_in),
+                        _call_draft_proj(attn.v_proj, attn_in),
+                    ],
+                    axis=-1,
+                )
+            q_rows, bk_rows, bv_rows = qkv_split_norm_rope(
+                qkv,
+                attn.q_norm.weight,
+                attn.k_norm.weight,
+                pos_arr,
+                num_heads=attn.heads,
+                num_kv_heads=attn.kv_heads,
+                head_dim=attn.head_dim,
+                rms_eps=float(attn.q_norm.eps),
+                rope_base=float(attn.rope_base),
+            )
+            attn_ctx = ring_gqa_attention(
+                q_rows,
+                ctx_k,
+                ctx_v,
+                bk_rows,
+                bv_rows,
+                ring_start_arr,
+                ring_end_arr,
+                pos_arr,
+                window=layer_spec.window,
+                causal=bool(layer_spec.causal),
+            )
+            attn_out = _call_draft_proj(attn.o_proj, attn_ctx)
+            if attn_conv is not None:
+                assert a_kerns is not None
+                h_mid = gated_conv_causal(
+                    attn_out,
+                    attn_conv.base,
+                    a_kerns,
+                    side=1,
+                    kernel_size=attn_conv.kernel,
+                    group_size=attn_conv.group,
+                    residual=residual,
+                )
+            else:
+                h_mid = residual + attn_out
+
+            mlp_normed = layer.post_attention_layernorm(h_mid)
+            mlp_conv = getattr(layer, "mlp_conv", None)
+            if mlp_conv is not None:
+                m_kerns = mlp_conv.kernels(mlp_normed)
+                mlp_in = gated_conv_causal(
+                    mlp_normed,
+                    mlp_conv.base,
+                    m_kerns,
+                    side=0,
+                    kernel_size=mlp_conv.kernel,
+                    group_size=mlp_conv.group,
+                )
+            else:
+                m_kerns = None
+                mlp_in = mlp_normed
+
+            gu_mod = fused_gu[index]
+            if gu_mod is not None:
+                gu = _call_draft_proj(gu_mod, mlp_in)
+                gate, up = mx.split(gu, 2, axis=-1)
+                mlp_out = _call_draft_proj(layer.mlp.down_proj, nn.silu(gate) * up)
+            else:
+                mlp_out = layer.mlp(mlp_in)
+
+            if mlp_conv is not None:
+                assert m_kerns is not None
+                return gated_conv_causal(
+                    mlp_out,
+                    mlp_conv.base,
+                    m_kerns,
+                    side=1,
+                    kernel_size=mlp_conv.kernel,
+                    group_size=mlp_conv.group,
+                    residual=h_mid,
+                )
+            return h_mid + mlp_out
+
         def propose_step(
             anchor_id_arr: mx.array,
             pos_arr: mx.array,
@@ -603,35 +847,60 @@ class FastBlockDrafterRuntime:
             x, residual = drafter.layers[0].input_layernorm(h), h
             anchor_id = anchor_id_arr[0, 0]
 
-            start_s = ring_start_arr[0]
-            end_s = ring_end_arr[0]
-            pos_s = pos_arr[0]
-            start_mod = mx.remainder(start_s, ring_cap_arr)
-            delta = mx.remainder(slot_arange - start_mod + ring_cap_arr, ring_cap_arr)
-            ctx_pos = start_s + delta  # [ring_cap] int32
-            row_pos = pos_s + block_arange[:, None]  # [block_size, 1] int32
-            valid_ctx = ctx_pos[None, :] < end_s  # [1, ring_cap] bool
-
             stash = None
-            for index, layer in enumerate(drafter.layers):
-                w_arr = window_arrs[index]
-                if w_arr is not None:
-                    sees_ctx = valid_ctx & ((row_pos - ctx_pos[None, :]) < w_arr)
-                else:
-                    sees_ctx = mx.broadcast_to(valid_ctx, (block_size, int(ring_cap)))
-                mask = mx.concatenate([sees_ctx, sees_block_per_layer[index]], axis=1)
-                ctx_k = flat_kv[2 * index]
-                ctx_v = flat_kv[2 * index + 1]
-                out = layer(x, residual, (ctx_k, ctx_v), pos_arr, mask)
-                next_norm = (
-                    drafter.layers[index + 1].input_layernorm
-                    if index + 1 < len(drafter.layers)
-                    else drafter.norm
-                )
-                if spec.head is ProposalHead.CODE_BRIDGE:
-                    x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
-                else:
-                    x, residual = next_norm(out), out
+            if use_metal_kernels:
+                for index, layer in enumerate(drafter.layers):
+                    ctx_k = flat_kv[2 * index]
+                    ctx_v = flat_kv[2 * index + 1]
+                    out = _run_layer_fast(
+                        index,
+                        layer,
+                        x,
+                        residual,
+                        ctx_k,
+                        ctx_v,
+                        pos_arr,
+                        ring_start_arr,
+                        ring_end_arr,
+                    )
+                    next_norm = (
+                        drafter.layers[index + 1].input_layernorm
+                        if index + 1 < len(drafter.layers)
+                        else drafter.norm
+                    )
+                    if spec.head is ProposalHead.CODE_BRIDGE:
+                        x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
+                    else:
+                        x, residual = next_norm(out), out
+            else:
+                start_s = ring_start_arr[0]
+                end_s = ring_end_arr[0]
+                pos_s = pos_arr[0]
+                start_mod = mx.remainder(start_s, ring_cap_arr)
+                delta = mx.remainder(slot_arange - start_mod + ring_cap_arr, ring_cap_arr)
+                ctx_pos = start_s + delta  # [ring_cap] int32
+                row_pos = pos_s + block_arange[:, None]  # [block_size, 1] int32
+                valid_ctx = ctx_pos[None, :] < end_s  # [1, ring_cap] bool
+
+                for index, layer in enumerate(drafter.layers):
+                    w_arr = window_arrs[index]
+                    if w_arr is not None:
+                        sees_ctx = valid_ctx & ((row_pos - ctx_pos[None, :]) < w_arr)
+                    else:
+                        sees_ctx = mx.broadcast_to(valid_ctx, (block_size, int(ring_cap)))
+                    mask = mx.concatenate([sees_ctx, sees_block_per_layer[index]], axis=1)
+                    ctx_k = flat_kv[2 * index]
+                    ctx_v = flat_kv[2 * index + 1]
+                    out = layer(x, residual, (ctx_k, ctx_v), pos_arr, mask)
+                    next_norm = (
+                        drafter.layers[index + 1].input_layernorm
+                        if index + 1 < len(drafter.layers)
+                        else drafter.norm
+                    )
+                    if spec.head is ProposalHead.CODE_BRIDGE:
+                        x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
+                    else:
+                        x, residual = next_norm(out), out
 
             rows = x[0, 1:]
 

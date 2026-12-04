@@ -1,0 +1,568 @@
+"""Clean-room Metal kernels for block-drafter proposal execution.
+
+Three fused kernels eliminate the ring-copy, boolean-mask, decomposed-SDPA,
+and Python-loop convolution overhead inside ``FastBlockDrafterRuntime.propose``:
+
+1. ``ring_gqa_attention``: single-launch GQA FlashAttention reading valid
+   logical positions directly out of a circular ``StaticContextRing`` plus the
+   current block's keys/values, honoring per-layer sliding windows and causal
+   or bidirectional block masks with zero ring copies and zero mask buffers.
+2. ``qkv_split_norm_rope``: single-launch split of a fused QKV projection into
+   ``(q, k, v)`` with per-head RMSNorm on Q and K plus NeoX rotary embedding
+   at runtime tensor position ``pos``.
+3. ``gated_conv_causal``: single-launch causal dynamic-kernel convolution over
+   a block's rows, optionally fusing the residual addition on the post-sublayer
+   side.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import mlx.core as mx
+
+_SUPPORTED_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+
+_METAL_HEADER = r"""
+#include <metal_stdlib>
+using namespace metal;
+"""
+
+_RING_GQA_SRC = r"""
+    // Grid: (NUM_HEADS * 256, ROW_TILES, 1), TG: (256, 1, 1) = 8 simdgroups.
+    // Intra-TG Split-K (8 SGs) + 2 query rows per TG sharing K/V loads.
+    // Zero ring copies, zero mask buffers, single launch, hardware exp2.
+    constexpr uint NSG = 8u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr uint V = (uint(HEAD_DIM) + 31u) / 32u;
+
+    const uint head = threadgroup_position_in_grid.x;
+    const uint tile = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    if (head >= uint(NUM_HEADS)) return;
+
+    const uint q_row0 = tile * 2u;
+    const uint q_row1 = q_row0 + 1u;
+    if (q_row0 >= uint(BLOCK_SIZE)) return;
+    const bool has_r1 = (q_row1 < uint(BLOCK_SIZE));
+
+    const uint kv_head = head / uint(GQA_RATIO);
+    const float scale_log2e = float(SCALE_LIT) * LOG2E;
+    constexpr bool CONTIG_V = (uint(HEAD_DIM) % 32u) == 0u;
+
+    float q0[V], q1[V];
+    float acc0[V], acc1[V];
+    const uint q0_base = (q_row0 * uint(NUM_HEADS) + head) * uint(HEAD_DIM);
+    const uint q1_base = (q_row1 * uint(NUM_HEADS) + head) * uint(HEAD_DIM);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < V; ++i) {
+        const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+        if (d < uint(HEAD_DIM)) {
+            q0[i] = float(q[q0_base + d]) * scale_log2e;
+            q1[i] = has_r1 ? (float(q[q1_base + d]) * scale_log2e) : 0.0f;
+        } else {
+            q0[i] = 0.0f;
+            q1[i] = 0.0f;
+        }
+        acc0[i] = 0.0f;
+        acc1[i] = 0.0f;
+    }
+
+    float m0 = -1e38f;
+    float l0 = 0.0f;
+    float m1 = -1e38f;
+    float l1 = 0.0f;
+
+    const int r_start = ring_start[0];
+    const int r_end = ring_end[0];
+    const int p = pos[0];
+    int win_start0 = r_start;
+    int win_start1 = r_start;
+    if (WINDOW > 0) {
+        const int w0 = (p + int(q_row0)) - int(WINDOW) + 1;
+        if (w0 > win_start0) win_start0 = w0;
+        const int w1 = (p + int(q_row1)) - int(WINDOW) + 1;
+        if (w1 > win_start1) win_start1 = w1;
+    }
+
+    const uint ring_head_base = kv_head * uint(RING_CAP) * uint(HEAD_DIM);
+    if (win_start0 < r_end) {
+        const int n_ctx = r_end - win_start0;
+        const int chunk = (n_ctx + int(NSG) - 1) / int(NSG);
+        const int s_begin = int(sg) * chunk;
+        const int s_end = min(n_ctx, s_begin + chunk);
+        if (s_begin < s_end) {
+            int k_pos = win_start0 + s_begin;
+            int slot = k_pos % int(RING_CAP);
+            if (slot < 0) slot += int(RING_CAP);
+            for (int step = s_begin; step < s_end; ++step, ++k_pos) {
+                const uint k_base = ring_head_base + uint(slot) * uint(HEAD_DIM);
+                float dot0 = 0.0f;
+                float dot1 = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < V; ++i) {
+                    const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+                    if (d < uint(HEAD_DIM)) {
+                        const float kv = float(ring_k[k_base + d]);
+                        dot0 += q0[i] * kv;
+                        if (has_r1) dot1 += q1[i] * kv;
+                    }
+                }
+                const float sc0 = simd_sum(dot0);
+                const float m0_new = (l0 == 0.0f) ? sc0 : max(m0, sc0);
+                const float a0 = (l0 == 0.0f) ? 0.0f : metal::exp2(m0 - m0_new);
+                const float b0 = metal::exp2(sc0 - m0_new);
+                l0 = l0 * a0 + b0;
+                m0 = m0_new;
+
+                const bool r1_valid = has_r1 && (k_pos >= win_start1);
+                float a1 = 1.0f;
+                float b1 = 0.0f;
+                if (r1_valid) {
+                    const float sc1 = simd_sum(dot1);
+                    const float m1_new = (l1 == 0.0f) ? sc1 : max(m1, sc1);
+                    a1 = (l1 == 0.0f) ? 0.0f : metal::exp2(m1 - m1_new);
+                    b1 = metal::exp2(sc1 - m1_new);
+                    l1 = l1 * a1 + b1;
+                    m1 = m1_new;
+                }
+
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < V; ++i) {
+                    const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+                    if (d < uint(HEAD_DIM)) {
+                        const float vv = float(ring_v[k_base + d]);
+                        acc0[i] = acc0[i] * a0 + b0 * vv;
+                        if (r1_valid) {
+                            acc1[i] = acc1[i] * a1 + b1 * vv;
+                        }
+                    }
+                }
+                ++slot;
+                if (slot == int(RING_CAP)) slot = 0;
+            }
+        }
+    }
+
+    if (sg == 0u) {
+        const uint b_limit0 = (CAUSAL != 0) ? (q_row0 + 1u) : uint(BLOCK_SIZE);
+        const uint b_limit1 = has_r1 ? ((CAUSAL != 0) ? (q_row1 + 1u) : uint(BLOCK_SIZE)) : 0u;
+        const uint b_max = max(b_limit0, b_limit1);
+        for (uint b = 0u; b < b_max; ++b) {
+            const uint b_base = (b * uint(NUM_KV_HEADS) + kv_head) * uint(HEAD_DIM);
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < V; ++i) {
+                const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+                if (d < uint(HEAD_DIM)) {
+                    const float kv = float(block_k[b_base + d]);
+                    dot0 += q0[i] * kv;
+                    if (has_r1) dot1 += q1[i] * kv;
+                }
+            }
+            const bool r0_v = (b < b_limit0);
+            const bool r1_v = has_r1 && (b < b_limit1);
+            float a0 = 1.0f, b0 = 0.0f;
+            if (r0_v) {
+                const float sc0 = simd_sum(dot0);
+                const float m0_new = (l0 == 0.0f) ? sc0 : max(m0, sc0);
+                a0 = (l0 == 0.0f) ? 0.0f : metal::exp2(m0 - m0_new);
+                b0 = metal::exp2(sc0 - m0_new);
+                l0 = l0 * a0 + b0;
+                m0 = m0_new;
+            }
+            float a1 = 1.0f, b1 = 0.0f;
+            if (r1_v) {
+                const float sc1 = simd_sum(dot1);
+                const float m1_new = (l1 == 0.0f) ? sc1 : max(m1, sc1);
+                a1 = (l1 == 0.0f) ? 0.0f : metal::exp2(m1 - m1_new);
+                b1 = metal::exp2(sc1 - m1_new);
+                l1 = l1 * a1 + b1;
+                m1 = m1_new;
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < V; ++i) {
+                const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+                if (d < uint(HEAD_DIM)) {
+                    const float vv = float(block_v[b_base + d]);
+                    if (r0_v) acc0[i] = acc0[i] * a0 + b0 * vv;
+                    if (r1_v) acc1[i] = acc1[i] * a1 + b1 * vv;
+                }
+            }
+        }
+    }
+
+    threadgroup float tg_m[2][NSG];
+    threadgroup float tg_l[2][NSG];
+    threadgroup float tg_o[2][NSG][HEAD_DIM];
+    if (lane == 0u) {
+        tg_m[0][sg] = m0;
+        tg_l[0][sg] = l0;
+        tg_m[1][sg] = m1;
+        tg_l[1][sg] = l1;
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < V; ++i) {
+        const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+        if (d < uint(HEAD_DIM)) {
+            tg_o[0][sg][d] = acc0[i];
+            if (has_r1) tg_o[1][sg][d] = acc1[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u || (sg == 1u && has_r1)) {
+        const uint ri = sg;
+        const uint q_row = (ri == 0u) ? q_row0 : q_row1;
+        float m_all = -1e38f;
+        bool any_valid = false;
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < NSG; ++s) {
+            if (tg_l[ri][s] > 0.0f) {
+                m_all = any_valid ? max(m_all, tg_m[ri][s]) : tg_m[ri][s];
+                any_valid = true;
+            }
+        }
+        float w_s[NSG];
+        float l_all = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < NSG; ++s) {
+            if (tg_l[ri][s] > 0.0f) {
+                w_s[s] = metal::exp2(tg_m[ri][s] - m_all);
+                l_all += tg_l[ri][s] * w_s[s];
+            } else {
+                w_s[s] = 0.0f;
+            }
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        const uint o_base = (q_row * uint(NUM_HEADS) + head) * uint(HEAD_DIM);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < V; ++i) {
+            const uint d = CONTIG_V ? (lane * V + i) : (lane + i * 32u);
+            if (d < uint(HEAD_DIM)) {
+                float sum_v = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint s = 0u; s < NSG; ++s) {
+                    if (w_s[s] != 0.0f) {
+                        sum_v += tg_o[ri][s][d] * w_s[s];
+                    }
+                }
+                out[o_base + d] = T(sum_v * inv_l);
+            }
+        }
+    }
+"""
+
+_QKV_SPLIT_NORM_ROPE_SRC = r"""
+    // Grid: ((NUM_HEADS + 2 * NUM_KV_HEADS) * 32, BLOCK_SIZE, 1), TG: (32, 1, 1).
+    const uint h_idx = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint Q_DIM = uint(NUM_HEADS) * uint(HEAD_DIM);
+    constexpr uint KV_DIM = uint(NUM_KV_HEADS) * uint(HEAD_DIM);
+    constexpr uint TOTAL_DIM = Q_DIM + 2u * KV_DIM;
+    constexpr uint HALF_D = uint(HEAD_DIM) / 2u;
+    constexpr uint V = (uint(HEAD_DIM) + 31u) / 32u;
+
+    if (row >= uint(BLOCK_SIZE)) return;
+
+    if (h_idx >= uint(NUM_HEADS) + uint(NUM_KV_HEADS)) {
+        const uint vh = h_idx - uint(NUM_HEADS) - uint(NUM_KV_HEADS);
+        if (vh >= uint(NUM_KV_HEADS)) return;
+        const uint in_base = row * TOTAL_DIM + Q_DIM + KV_DIM + vh * uint(HEAD_DIM);
+        const uint out_base = (row * uint(NUM_KV_HEADS) + vh) * uint(HEAD_DIM);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < V; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < uint(HEAD_DIM)) {
+                v_out[out_base + d] = qkv[in_base + d];
+            }
+        }
+        return;
+    }
+
+    const bool is_q = (h_idx < uint(NUM_HEADS));
+    const uint local_h = is_q ? h_idx : (h_idx - uint(NUM_HEADS));
+    const uint in_base = row * TOTAL_DIM + (is_q ? 0u : Q_DIM) + local_h * uint(HEAD_DIM);
+
+    constexpr uint VP = (HALF_D + 31u) / 32u;
+    float x0[VP];
+    float x1[VP];
+    float ss = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < VP; ++i) {
+        const uint p_idx = lane + i * 32u;
+        if (p_idx < HALF_D) {
+            const float a = float(qkv[in_base + p_idx]);
+            const float b = float(qkv[in_base + p_idx + HALF_D]);
+            x0[i] = a;
+            x1[i] = b;
+            ss += a * a + b * b;
+        } else {
+            x0[i] = 0.0f;
+            x1[i] = 0.0f;
+        }
+    }
+    const float inv_rms = metal::rsqrt(simd_sum(ss) / float(HEAD_DIM) + float(RMS_EPS_LIT));
+    const float position = float(pos[0] + int(row));
+    const float neg_log_base = -2.0f * metal::log(float(ROPE_BASE_LIT)) / float(HEAD_DIM);
+
+    const uint out_base = is_q
+        ? ((row * uint(NUM_HEADS) + local_h) * uint(HEAD_DIM))
+        : ((row * uint(NUM_KV_HEADS) + local_h) * uint(HEAD_DIM));
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < VP; ++i) {
+        const uint p_idx = lane + i * 32u;
+        if (p_idx < HALF_D) {
+            const float w0 = is_q ? float(q_norm_w[p_idx]) : float(k_norm_w[p_idx]);
+            const float w1 = is_q ? float(q_norm_w[p_idx + HALF_D]) : float(k_norm_w[p_idx + HALF_D]);
+            const float n0 = float(T(x0[i] * inv_rms * w0));
+            const float n1 = float(T(x1[i] * inv_rms * w1));
+            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+            float c_val;
+            const float s_val = metal::sincos(theta, c_val);
+            const T r0 = T(n0 * c_val - n1 * s_val);
+            const T r1 = T(n1 * c_val + n0 * s_val);
+            if (is_q) {
+                q_out[out_base + p_idx] = r0;
+                q_out[out_base + p_idx + HALF_D] = r1;
+            } else {
+                k_out[out_base + p_idx] = r0;
+                k_out[out_base + p_idx + HALF_D] = r1;
+            }
+        }
+    }
+"""
+
+_GATED_CONV_BODY = r"""
+    // Grid: (WIDTH, ROWS, 1)
+    const uint w = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    if (w >= uint(WIDTH) || r >= uint(ROWS)) return;
+
+    constexpr uint GROUPS = uint(WIDTH) / uint(GROUP);
+    const uint g = w / uint(GROUP);
+    float acc = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint o = 0u; o < uint(KERNEL); ++o) {
+        if (r >= o) {
+            const float b_val = float(base[(uint(SIDE) * uint(KERNEL) + o) * uint(WIDTH) + w]);
+            const float d_val = float(
+                kernels[((r * 2u + uint(SIDE)) * uint(KERNEL) + o) * GROUPS + g]
+            );
+            const float xv = float(x[(r - o) * uint(WIDTH) + w]);
+            acc += (b_val + d_val) * xv;
+        }
+    }
+    const T conv_out = T(acc);
+"""
+
+_GATED_CONV_TAIL_PLAIN = r"""
+    out[r * uint(WIDTH) + w] = conv_out;
+"""
+
+_GATED_CONV_TAIL_RES = r"""
+    out[r * uint(WIDTH) + w] = T(float(residual[r * uint(WIDTH) + w]) + float(conv_out));
+"""
+
+
+@lru_cache(maxsize=64)
+def _ring_gqa_kernel(scale_lit: str):
+    src = _RING_GQA_SRC.replace("SCALE_LIT", scale_lit)
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_ring_gqa",
+        input_names=["q", "ring_k", "ring_v", "block_k", "block_v", "ring_start", "ring_end", "pos"],
+        output_names=["out"],
+        header=_METAL_HEADER,
+        source=src,
+    )
+
+
+@lru_cache(maxsize=64)
+def _qkv_split_norm_rope_kernel(rms_eps_lit: str, rope_base_lit: str):
+    src = _QKV_SPLIT_NORM_ROPE_SRC.replace("RMS_EPS_LIT", rms_eps_lit).replace(
+        "ROPE_BASE_LIT", rope_base_lit
+    )
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_qkv_norm_rope",
+        input_names=["qkv", "q_norm_w", "k_norm_w", "pos"],
+        output_names=["q_out", "k_out", "v_out"],
+        header=_METAL_HEADER,
+        source=src,
+    )
+
+
+@lru_cache(maxsize=8)
+def _gated_conv_kernel(with_residual: bool):
+    inputs = ["x", "base", "kernels", "residual"] if with_residual else ["x", "base", "kernels"]
+    src = _GATED_CONV_BODY + (_GATED_CONV_TAIL_RES if with_residual else _GATED_CONV_TAIL_PLAIN)
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_gated_conv_res" if with_residual else "mtplx_block_draft_gated_conv",
+        input_names=inputs,
+        output_names=["out"],
+        header=_METAL_HEADER,
+        source=src,
+    )
+
+
+def ring_gqa_attention(
+    q: mx.array,
+    ring_k: mx.array,
+    ring_v: mx.array,
+    block_k: mx.array,
+    block_v: mx.array,
+    ring_start: mx.array,
+    ring_end: mx.array,
+    pos: mx.array,
+    *,
+    window: int | None,
+    causal: bool,
+    scale: float | None = None,
+) -> mx.array:
+    """Single-launch FlashAttention over circular ``(ring_k, ring_v)`` + ``(block_k, block_v)``."""
+
+    block_size = int(q.shape[1])
+    num_heads = int(q.shape[2])
+    head_dim = int(q.shape[3])
+    num_kv_heads = int(ring_k.shape[1])
+    ring_cap = int(ring_k.shape[2])
+    gqa_ratio = num_heads // num_kv_heads
+    eff_scale = float(head_dim**-0.5) if scale is None else float(scale)
+    dtype = q.dtype
+
+    k_in = ring_k if ring_k.dtype == dtype else ring_k.astype(dtype)
+    v_in = ring_v if ring_v.dtype == dtype else ring_v.astype(dtype)
+    bk_in = block_k if block_k.dtype == dtype else block_k.astype(dtype)
+    bv_in = block_v if block_v.dtype == dtype else block_v.astype(dtype)
+
+    row_tiles = (block_size + 1) // 2
+    return _ring_gqa_kernel(f"{eff_scale:.9e}f")(
+        inputs=[q, k_in, v_in, bk_in, bv_in, ring_start, ring_end, pos],
+        template=[
+            ("T", dtype),
+            ("NUM_HEADS", num_heads),
+            ("NUM_KV_HEADS", num_kv_heads),
+            ("GQA_RATIO", gqa_ratio),
+            ("HEAD_DIM", head_dim),
+            ("BLOCK_SIZE", block_size),
+            ("RING_CAP", ring_cap),
+            ("WINDOW", 0 if window is None else int(window)),
+            ("CAUSAL", 1 if causal else 0),
+        ],
+        grid=(num_heads * 256, row_tiles, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, block_size, num_heads * head_dim)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def qkv_split_norm_rope(
+    qkv: mx.array,
+    q_norm_w: mx.array,
+    k_norm_w: mx.array,
+    pos: mx.array,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rms_eps: float,
+    rope_base: float,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Split fused ``qkv [1, R, (HQ+2*HKV)*D]`` with Q/K RMSNorm + NeoX RoPE."""
+
+    block_size = int(qkv.shape[1])
+    dtype = qkv.dtype
+    total_heads = int(num_heads) + 2 * int(num_kv_heads)
+    qw = q_norm_w if q_norm_w.dtype == dtype else q_norm_w.astype(dtype)
+    kw = k_norm_w if k_norm_w.dtype == dtype else k_norm_w.astype(dtype)
+    q_out, k_out, v_out = _qkv_split_norm_rope_kernel(
+        f"{float(rms_eps):.9e}f",
+        f"{float(rope_base):.9e}f",
+    )(
+        inputs=[qkv, qw, kw, pos],
+        template=[
+            ("T", dtype),
+            ("NUM_HEADS", int(num_heads)),
+            ("NUM_KV_HEADS", int(num_kv_heads)),
+            ("HEAD_DIM", int(head_dim)),
+            ("BLOCK_SIZE", block_size),
+        ],
+        grid=(total_heads * 32, block_size, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (1, block_size, int(num_heads), int(head_dim)),
+            (1, block_size, int(num_kv_heads), int(head_dim)),
+            (1, block_size, int(num_kv_heads), int(head_dim)),
+        ],
+        output_dtypes=[dtype, dtype, dtype],
+    )
+    return q_out, k_out, v_out
+
+
+def gated_conv_causal(
+    x: mx.array,
+    base: mx.array,
+    kernels: mx.array,
+    *,
+    side: int,
+    kernel_size: int,
+    group_size: int,
+    residual: mx.array | None = None,
+) -> mx.array:
+    """Single-launch causal gated convolution over block rows (optional residual add)."""
+
+    rows = int(x.shape[1])
+    width = int(x.shape[2])
+    dtype = x.dtype
+    b_in = base if base.dtype == dtype else base.astype(dtype)
+    k_in = kernels if kernels.dtype == dtype else kernels.astype(dtype)
+    with_res = residual is not None
+    inputs = [x, b_in, k_in]
+    if with_res:
+        assert residual is not None
+        r_in = residual if residual.dtype == dtype else residual.astype(dtype)
+        inputs.append(r_in)
+
+    tg_x = min(256, max(32, width))
+    return _gated_conv_kernel(with_res)(
+        inputs=inputs,
+        template=[
+            ("T", dtype),
+            ("ROWS", rows),
+            ("WIDTH", width),
+            ("KERNEL", int(kernel_size)),
+            ("GROUP", int(group_size)),
+            ("SIDE", int(side)),
+        ],
+        grid=(width, rows, 1),
+        threadgroup=(tg_x, 1, 1),
+        output_shapes=[tuple(x.shape)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def metal_propose_kernels_available(
+    head_dim: int,
+    dtype: mx.Dtype,
+) -> bool:
+    """Whether the fused block-drafter Metal kernels support ``(head_dim, dtype)``."""
+
+    return (
+        mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and dtype in _SUPPORTED_DTYPES
+        and int(head_dim) >= 2
+        and (int(head_dim) % 2) == 0
+        and int(head_dim) <= 256
+    )
+
+
+__all__ = [
+    "gated_conv_causal",
+    "metal_propose_kernels_available",
+    "qkv_split_norm_rope",
+    "ring_gqa_attention",
+]

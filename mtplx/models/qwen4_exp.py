@@ -1239,7 +1239,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 B, self.num_v_heads, self.head_v_dim, self.head_k_dim
             )
             cache.advance(S)
-            return self.out_proj(y.reshape(B, S, -1))
+            return _linear(self.out_proj, y.reshape(B, S, -1))
         if self._fused_conv_norm_applies(B, S, mask, cache):
             from mtplx.kernels.gdn_conv_norm import fused_gdn_conv_norm
 
@@ -2044,10 +2044,15 @@ class GatedResidual(nn.Module):
         if q4_pack is not None:
             from mtplx.kernels.hc_verify_read_q4 import (
                 hc_final_mix_q4,
+                hc_verify_q4_enabled,
                 hc_verify_q4_supported,
                 hc_verify_read_q4,
             )
+            from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
 
+            if not (smode_nax_verify_active() or hc_verify_q4_enabled()):
+                q4_pack = None
+        if q4_pack is not None:
             lowrank = int(self.input_mix_weight_down.weight.shape[0])
             q4_gs = int(getattr(self, "_q4_verify_group_size", 64))
             if hc_verify_q4_supported(
@@ -3005,13 +3010,24 @@ def _prefill_dq_gemm_applies(x: mx.array) -> bool:
 
 
 def _projection(x, weight, scales, biases, *, group_size, bits, mode):
-    """``x @ W.T`` for a quantized W, through the prefill lane when it applies."""
+    """``x @ W.T`` for a quantized W, through prefill or S-Mode NAX verify lanes."""
 
     if _prefill_dq_gemm_applies(x):
         dense = mx.dequantize(
             weight, scales, biases, group_size=group_size, bits=bits, mode=mode
         )
         return mx.matmul(x, dense.T)
+    if bits == 4 and current_attention_phase() == "decode_verify":
+        from mtplx.kernels.nax_verify_qmm import (
+            nax_q4_matmul,
+            nax_q4_supported,
+            smode_nax_verify_active,
+        )
+
+        if smode_nax_verify_active() and nax_q4_supported(
+            x, weight, scales, biases, group_size=group_size, bits=bits, mode=mode
+        ):
+            return nax_q4_matmul(x, weight, scales, biases, group_size=group_size)
     return mx.quantized_matmul(
         x,
         weight,
@@ -3025,8 +3041,42 @@ def _projection(x, weight, scales, biases, *, group_size, bits, mode):
 
 
 def _linear(module, x):
-    """``module(x)``, with the prefill lane for a bias-free QuantizedLinear."""
+    """``module(x)``, with prefill and opt-in S-Mode NAX verify lanes."""
 
+    if current_attention_phase() == "decode_verify":
+        from mtplx.kernels.nax_verify_qmm import (
+            nax_q4_matmul,
+            nax_q4_supported,
+            smode_nax_verify_active,
+            smode_verify_q4_linear,
+        )
+
+        if smode_nax_verify_active():
+            smode_pack = getattr(module, "_mtplx_smode_q4_pack", None)
+            if smode_pack is not None:
+                return smode_verify_q4_linear(x, smode_pack)
+            if (
+                hasattr(module, "weight")
+                and hasattr(module, "scales")
+                and "bias" not in module
+                and int(getattr(module, "bits", 0) or 0) == 4
+                and nax_q4_supported(
+                    x,
+                    module.weight,
+                    module.scales,
+                    getattr(module, "biases", None),
+                    group_size=int(getattr(module, "group_size", 64) or 64),
+                    bits=4,
+                    mode=str(getattr(module, "mode", "affine") or "affine"),
+                )
+            ):
+                return nax_q4_matmul(
+                    x,
+                    module.weight,
+                    module.scales,
+                    module.biases,
+                    group_size=int(getattr(module, "group_size", 64) or 64),
+                )
     if (
         isinstance(module, nn.QuantizedLinear)
         and "bias" not in module
@@ -3094,6 +3144,17 @@ class _FusedGDNInProj(nn.Module):
         self._splits = list(splits)  # cumulative row offsets: qkv|z|b|a
 
     def __call__(self, x):
+        if current_attention_phase() == "decode_verify":
+            smode_pack = getattr(self, "_mtplx_smode_q4_pack", None)
+            if smode_pack is not None:
+                from mtplx.kernels.nax_verify_qmm import (
+                    smode_nax_verify_active,
+                    smode_verify_q4_linear,
+                )
+
+                if smode_nax_verify_active():
+                    y = smode_verify_q4_linear(x, smode_pack)
+                    return mx.split(y, self._splits, axis=-1)
         y = _projection(
             x,
             self.weight,
@@ -8484,7 +8545,7 @@ class Attention(nn.Module):
                     compress_ratio=self.indexer.ratio,
                 )
                 out = out.reshape(B, S, -1)
-                return self.o_proj(attention_gate(out, gate))
+                return _linear(self.o_proj, attention_gate(out, gate))
             _note_demotion(
                 "qwen4_kernel_capability_fallback",
                 f"qsa_flash_skip declined Hq={self.n_heads}, Hkv={self.n_kv_heads}, "
@@ -8732,7 +8793,7 @@ class Attention(nn.Module):
                     self.scale,
                     _qsa_rows_gather_kv_route(cache, S),
                 )
-            return self.o_proj(_attention_epilogue([out], gate_heads, gate, B, S))
+            return _linear(self.o_proj, _attention_epilogue([out], gate_heads, gate, B, S))
 
         dense_fused_shortcut = (
             isinstance(sel_mask, tuple)
@@ -10416,11 +10477,13 @@ class DecoderLayer(nn.Module):
             self.ple = PLELayer(args, args.ple_layer_ids.index(layer_idx + 1))
         self._hc = args.hc_count
 
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache):
+    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
         if "ple" in self:
             hidden = hidden + self.ple(hidden, input_ids, cache)
 
         mixed, hyper, inject = self.attn_hyper_connection(hidden)
+        if tap_prev_out is not None:
+            tap_prev_out[0] = mixed
         if self.is_linear:
             block_out = self.linear_attn(mixed, ssm_mask, cache)
         else:
@@ -10688,9 +10751,38 @@ class Qwen4ExpTextModel(nn.Module):
                     and getattr(layer, "ple", None) is not None
                 ):
                     c._mtplx_verify_ple = (h, inputs)
-                h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
+                # When the caller requests pre-reduced taps (``taps["_reduced"]``)
+                # and this layer has no PLE pre-add, capture the already-computed
+                # ``attn_hyper_connection(h)[0]`` directly (bit-identical to
+                # ``reduce_widened_tap``, saving 1 full HC read per tap layer).
+                want_reduced = bool(taps is not None and taps.get("_reduced"))
+                reuse_prev_tap = (
+                    want_reduced
+                    and index > 0
+                    and (index - 1) in taps
+                    and getattr(layer, "ple", None) is None
+                )
+                if reuse_prev_tap:
+                    tap_slot: list[Any] = [None]
+                    h = layer(
+                        h,
+                        input_ids=inputs,
+                        ssm_mask=ssm_mask,
+                        cache=c,
+                        tap_prev_out=tap_slot,
+                    )
+                    if tap_slot[0] is not None:
+                        taps[index - 1] = tap_slot[0]
+                else:
+                    h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
                 if taps is not None and index in taps:
-                    taps[index] = h
+                    next_can_reuse = (
+                        want_reduced
+                        and index < last
+                        and getattr(self.layers[index + 1], "ple", None) is None
+                    )
+                    if not next_can_reuse:
+                        taps[index] = h
                 if midloop and index < last and (index + 1) % midloop == 0:
                     mx.async_eval(
                         h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -10698,7 +10790,10 @@ class Qwen4ExpTextModel(nn.Module):
         # The MTP head consumes the pre-mixer widened stream; keep the last
         # one reachable (lazy ref, freed on the next step).
         self._last_widened = h
-        return self.hyper_connection_mixer(h)
+        mixed_final = self.hyper_connection_mixer(h)
+        if taps is not None and taps.get("_reduced") and (len(self.layers) - 1) in taps:
+            taps[len(self.layers) - 1] = mixed_final
+        return mixed_final
 
     # ---- compiled GDN decode runs ----------------------------------------
     # The qL=1 decode step is CPU-dispatch-bound: ~20.8ms of Python graph
@@ -11296,7 +11391,7 @@ class TextModel(nn.Module):
         if self.args.tie_word_embeddings:
             logits = self.model.embed_tokens.as_linear(out)
         else:
-            logits = self.lm_head(out)
+            logits = _linear(self.lm_head, out)
         if return_hidden:
             return logits, self.model._last_widened
         return logits
@@ -11304,7 +11399,7 @@ class TextModel(nn.Module):
     def _head_logits(self, h):
         if self.args.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(h)
-        return self.lm_head(h)
+        return _linear(self.lm_head, h)
 
     def _mtplx_bind_draft_lm_head(self, head) -> None:
         """Bind the native MTP proposal head once at construction."""

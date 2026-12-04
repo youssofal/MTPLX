@@ -47,7 +47,16 @@ def module_weights(module: Any) -> list:
     # directly instead of copying them into program constants.
     if hasattr(module, "named_modules"):
         for _mname, sub in module.named_modules():
-            for attr in ("_q8_verify_pack", "_v3_pack", "_inv_freq", "_mrope_axes"):
+            for attr in (
+                "_q8_verify_pack",
+                "_q4_verify_pack",
+                "_mtplx_smode_q4_pack",
+                "_mtplx_smode_q4_gu_pack",
+                "_mtplx_smode_q4_down_pack",
+                "_v3_pack",
+                "_inv_freq",
+                "_mrope_axes",
+            ):
                 pack = getattr(sub, attr, None)
                 if isinstance(pack, (tuple, list)):
                     for value in pack:
