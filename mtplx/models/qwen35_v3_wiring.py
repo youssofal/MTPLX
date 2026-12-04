@@ -1,0 +1,1280 @@
+# Copyright 2026 MTPLX Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""MTPLX v3 Pure-Metal Kernel Wiring for Qwen 4B / 9B / 27B Dense/Hybrid Models.
+
+Wires all three Wave 2 pure-Metal dense/hybrid kernels into loaded ``qwen3_5`` /
+``qwen3_8`` trunks (4B, 9B, 27B, and synthetic small-dim configs) with strict
+Founder Law 1 (Vision fast-lane parity), Law 2 (cell-fenced defaults, zero
+M=1 or prefill regressions), and zero S-Mode import/allocation overhead when
+``compute_mode == "lossless"``:
+
+1. ``v3_gdn_tree`` (Class C): single-dispatch tree & chain GDN verification +
+   exact zero-bleed ``gdn_commit_path`` across arbitrary ``(B, Hv, Hk, Dv, Dk, W)``
+   (4B ``16/32``, 9B ``16/32``, 27B ``16/48``) on Metal 4.0 NAX/MPP, M5 Ultra
+   lock-free ``split_k``, and M1-M4 portable SIMD.
+2. ``v3_gqa_paged_attend`` (Class C): pre-reserved ``DIM_MAJOR_V`` paged causal
+   and tree GQA attention with M5 Ultra dual-die ``>=160`` TG ``split_kv`` and
+   M1-M4 portable SIMD, preserving M1/M2 FP16 64K+ and small-Mac capability
+   fences as well as ``dense_mrope`` Law 1 image rotary positions.
+3. ``v3_dense_mlp`` (Class C): strict Law 2 cell-fenced pure-Metal SwiGLU GEMV
+   for verify widths ``4 <= M <= 8`` (measured ``1.15x-2.32x`` faster on 4B/27B
+   Q4/Q8), strictly preserving stock MLX / Class-A ``dense_mlp`` on ``M == 1``
+   decode and MLX NAX QMM on ``M > 8`` prefill.
+4. Opt-in S-Mode hooks (strictly lazy-imported, zero pipelines & zero bytes
+   when ``compute_mode == "lossless"``):
+   - Tiered rotated KV (``TieredRotKVCache``: ``rot_int8`` / ``rot_k5v4``)
+   - Block-32 ``Dv``-axis GDN recurrent state compression
+   - Prefill-only dynamic INT8 activation linear (``W4A8`` / ``W8A8``)
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from threading import Lock
+from typing import Any, Mapping, Sequence
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from mtplx.backends import fences
+from mtplx.engine.contracts import (
+    BANK_SCHEMA_VERSION,
+    ComputeMode,
+    KvLayout,
+    parse_compute_mode,
+)
+
+__all__ = [
+    "V3DenseWiringReport",
+    "V3PagedKvLayerState",
+    "V3SModeDenseContext",
+    "commit_gdn_tree_layer",
+    "install_v3_dense_wiring",
+    "reset_v3_dense_route_counts",
+    "uninstall_v3_dense_wiring",
+    "v3_dense_route_counts",
+    "v3_paged_attention_layer",
+    "v3_tree_verify_and_commit",
+    "v3_wiring_receipt",
+    "verify_gdn_tree_layer",
+]
+
+_COUNT_LOCK = Lock()
+_ROUTE_COUNTS: Counter[str] = Counter()
+
+
+def _count(key: str, n: int = 1) -> None:
+    with _COUNT_LOCK:
+        _ROUTE_COUNTS[key] += int(n)
+
+
+def v3_dense_route_counts() -> dict[str, int]:
+    """Snapshot of explicit V3 dense/hybrid wiring engagement & decline counters."""
+
+    with _COUNT_LOCK:
+        return dict(_ROUTE_COUNTS)
+
+
+def reset_v3_dense_route_counts() -> None:
+    """Reset process-wide V3 dense wiring counters (intended for tests)."""
+
+    with _COUNT_LOCK:
+        _ROUTE_COUNTS.clear()
+
+
+def _is_gpu_metal() -> bool:
+    return bool(mx.metal.is_available() and mx.default_device() == mx.gpu)
+
+
+def _unwrap_text_inner(model_or_runtime: Any) -> tuple[Any, Any, list[Any]]:
+    """Return ``(model, text_model, layers)`` from either a runtime or a model."""
+
+    model = getattr(model_or_runtime, "model", model_or_runtime)
+    text_model = getattr(model, "language_model", model)
+    inner = getattr(text_model, "model", text_model)
+    layers = list(getattr(inner, "layers", ()) or ())
+    return model, text_model, layers
+
+
+def _config_from_model(model_or_runtime: Any, explicit_config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if explicit_config is not None:
+        return dict(explicit_config)
+    model, text_model, _ = _unwrap_text_inner(model_or_runtime)
+    for obj in (model_or_runtime, model, text_model):
+        cfg = getattr(obj, "config", None)
+        if isinstance(cfg, Mapping) and cfg:
+            return dict(cfg)
+    args = getattr(text_model, "args", None)
+    if args is not None and hasattr(args, "__dict__"):
+        text_dict = {
+            k: v for k, v in vars(args).items() if not str(k).startswith("_")
+        }
+        text_dict.setdefault("model_type", "qwen3_5_text")
+        outer_mt = str(getattr(model, "model_type", "") or "qwen3_5")
+        out: dict[str, Any] = {"model_type": outer_mt, "text_config": text_dict}
+        if hasattr(model, "vision_tower") or getattr(model_or_runtime, "vision_tower", None) is not None:
+            out["vision_config"] = {}
+        return out
+    return {"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text"}}
+
+
+# ---------------------------------------------------------------------------
+# 1. Opt-In S-Mode Context (ZERO Import / Allocation Overhead When Lossless)
+# ---------------------------------------------------------------------------
+
+
+class V3SModeDenseContext:
+    """Lazy opt-in S-Mode hooks for dense/hybrid Qwen layers.
+
+    Guarantees P1-15 lossless isolation: constructing this object with
+    ``ComputeMode.LOSSLESS`` never imports ``mtplx.smode.*`` GPU modules,
+    builds 0 Metal pipelines, and allocates 0 GPU bytes.
+    """
+
+    def __init__(
+        self,
+        compute_mode: ComputeMode | str | None = ComputeMode.LOSSLESS,
+        *,
+        model_type: str = "qwen3_5",
+        num_recurrent_layers: int = 0,
+        vision_is_fp16_sibling: bool = False,
+    ) -> None:
+        self.compute_mode: ComputeMode = parse_compute_mode(compute_mode)
+        self.model_type = str(model_type)
+        self.profile: Any | None = None
+        if self.compute_mode != ComputeMode.LOSSLESS:
+            # Pure-Python profile module only — zero MLX / Metal compilation here.
+            from mtplx.smode.profile import build_smode_profile
+
+            self.profile = build_smode_profile(
+                self.compute_mode,
+                model_type=self.model_type,
+                has_qsa=False,
+                num_recurrent_layers=int(num_recurrent_layers),
+                vision_is_fp16_sibling=bool(vision_is_fp16_sibling),
+            )
+
+    @property
+    def active(self) -> bool:
+        return self.profile is not None and bool(self.profile.is_smode)
+
+    def make_tiered_kv_cache(
+        self,
+        *,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int = 64,
+    ) -> Any:
+        if not self.active:
+            raise RuntimeError("S-Mode tiered rotated KV cache requested while compute_mode == lossless")
+        from mtplx.smode.kv_tiered_rot import TieredRotKVCache
+
+        return TieredRotKVCache(
+            self.profile,
+            num_q_heads=int(num_q_heads),
+            num_kv_heads=int(num_kv_heads),
+            head_dim=int(head_dim),
+            page_size=int(page_size),
+        )
+
+    def compress_gdn_state(
+        self,
+        state: mx.array,
+        *,
+        bits: int | None = None,
+        force_simd: bool = False,
+    ) -> Any:
+        if not self.active:
+            raise RuntimeError("S-Mode GDN Dv compression requested while compute_mode == lossless")
+        from mtplx.smode.gdn_state_dv import quantize_gdn_state_dv
+
+        _count("gdn.smode_dv_quantize")
+        return quantize_gdn_state_dv(state, self.profile, bits=bits, force_simd=force_simd)
+
+    def decompress_gdn_state(self, compressed: Any, *, force_simd: bool = False) -> mx.array:
+        if not self.active:
+            raise RuntimeError("S-Mode GDN Dv decompression requested while compute_mode == lossless")
+        from mtplx.smode.gdn_state_dv import dequantize_gdn_state_dv
+
+        _count("gdn.smode_dv_dequantize")
+        return dequantize_gdn_state_dv(compressed, self.profile, force_simd=force_simd)
+
+    def maybe_prefill_w4a8_linear(
+        self,
+        x: mx.array,
+        proj: Any,
+        *,
+        phase: str,
+        request_prompt_len: int,
+        force_simd: bool = False,
+    ) -> mx.array | None:
+        """Execute prefill-only W4A8/W8A8 projection when S-Mode is active and eligible."""
+
+        if not self.active or self.profile is None or not self.profile.prefill_w4a8_enabled:
+            return None
+        if not isinstance(proj, nn.QuantizedLinear):
+            return None
+        bits = int(getattr(proj, "bits", 0) or 0)
+        gs = int(getattr(proj, "group_size", 0) or 0)
+        if bits not in (4, 8) or gs not in (32, 64):
+            return None
+        from mtplx.smode.prefill_w4a8 import prefill_w4a8_linear
+
+        lead_shape = tuple(int(d) for d in x.shape[:-1])
+        k_dim = int(x.shape[-1])
+        x_2d = mx.contiguous(x.reshape(-1, k_dim))
+        out_2d = prefill_w4a8_linear(
+            x_2d,
+            proj.weight,
+            proj.scales,
+            proj.biases,
+            self.profile,
+            phase=phase,
+            request_prompt_len=int(request_prompt_len),
+            w_bits=bits,
+            group_size=gs,
+            xor_recentered=False,
+            allow_refusal_return_none=True,
+            force_simd=force_simd,
+        )
+        if out_2d is None:
+            return None
+        _count("mlp.smode_prefill_w4a8")
+        return out_2d.reshape(*lead_shape, int(proj.weight.shape[0]))
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure-Metal v3_gdn_tree Verification & Zero-Bleed Commit on GatedDeltaNet
+# ---------------------------------------------------------------------------
+
+
+def _tree_causal_conv1d(
+    conv1d_weight: mx.array,
+    qkv: mx.array,
+    conv_state: mx.array,
+    parents: Sequence[int],
+) -> mx.array:
+    """Exact depthwise causal 1D convolution over arbitrary tree ancestor paths.
+
+    ``qkv`` is ``[B, W, C]``, ``conv_state`` is ``[B, K-1, C]``, and
+    ``conv1d_weight`` has mlx-lm layout ``[C, K, 1]`` (or ``[C, 1, K]``).
+    Returns ``nn.silu(conv_out)`` of shape ``[B, W, C]`` with zero sibling bleed.
+    """
+
+    B, W, C = (int(d) for d in qkv.shape)
+    K = int(conv_state.shape[1]) + 1
+    w_arr = conv1d_weight
+    if w_arr.ndim == 3 and int(w_arr.shape[1]) == K and int(w_arr.shape[2]) == 1:
+        w_kc = w_arr[:, :, 0].T  # [K, C]
+    elif w_arr.ndim == 3 and int(w_arr.shape[2]) == K and int(w_arr.shape[1]) == 1:
+        w_kc = w_arr[:, 0, :].T  # [K, C]
+    else:
+        w_kc = w_arr.reshape(C, K).T
+    w_kc_f32 = w_kc.astype(mx.float32)
+
+    is_chain = all(int(parents[i]) == i - 1 for i in range(W))
+    if is_chain:
+        conv_in = mx.concatenate([conv_state, qkv], axis=1)  # [B, K-1+W, C]
+        acc = mx.zeros((B, W, C), dtype=mx.float32)
+        for tap in range(K):
+            acc = acc + conv_in[:, tap : tap + W, :].astype(mx.float32) * w_kc_f32[tap][None, None, :]
+        return nn.silu(acc.astype(qkv.dtype))
+
+    # General tree path: gather K-tap ancestor history strictly per node w.
+    # History table [conv_state[0..K-2], qkv[0..W-1]] -> indices 0..(K-2+W).
+    hist = mx.concatenate([conv_state, qkv], axis=1)
+    idx_rows: list[list[int]] = []
+    for node in range(W):
+        anc: list[int] = []
+        cur = int(node)
+        while cur >= 0 and len(anc) < K:
+            anc.append((K - 1) + cur)
+            cur = int(parents[cur])
+        need_pre = K - len(anc)
+        pre_start = max(0, (K - 1) - need_pre)
+        taps = list(range(pre_start, K - 1)) + list(reversed(anc))
+        if len(taps) < K:
+            taps = [0] * (K - len(taps)) + taps
+        idx_rows.append(taps[-K:])
+    idx_mx = mx.array(idx_rows, dtype=mx.int32)  # [W, K]
+    gathered = mx.take(hist, idx_mx.reshape(-1), axis=1).reshape(B, W, K, C)
+    acc = mx.sum(gathered.astype(mx.float32) * w_kc_f32[None, None, :, :], axis=2)
+    return nn.silu(acc.astype(qkv.dtype))
+
+
+def verify_gdn_tree_layer(
+    gdn: Any,
+    inputs: mx.array,
+    *,
+    parent_idx: mx.array | Sequence[int] | None = None,
+    conv_state: mx.array | None = None,
+    delta_state: mx.array | None = None,
+    cache: Any | None = None,
+    split_k: int | None = None,
+    force_simd: bool | None = None,
+    smode_ctx: V3SModeDenseContext | None = None,
+) -> tuple[mx.array, dict[str, Any]]:
+    """Run pure-Metal ``v3_gdn_tree`` verification on a dense Qwen ``GatedDeltaNet`` layer.
+
+    Never mutates ``cache`` during speculative verification; returns
+    ``(out [B, W, H], commit_payload)`` so ``commit_gdn_tree_layer`` advances
+    ``(conv_state, delta_state)`` strictly along accepted rows with zero bleed.
+    """
+
+    from mtplx.kernels.v3_gdn_tree import (
+        gdn_compute_decay_beta,
+        gdn_tree_supported,
+        gdn_tree_verify_gated,
+    )
+
+    B, W, _ = (int(d) for d in inputs.shape)
+    if parent_idx is None:
+        parents = [w - 1 for w in range(W)]
+    elif isinstance(parent_idx, mx.array):
+        parents = [int(x) for x in parent_idx.reshape(-1).tolist()]
+    else:
+        parents = [int(x) for x in parent_idx]
+    if len(parents) != W:
+        raise ValueError(f"parent_idx length {len(parents)} != W={W}")
+
+    qkv = gdn.in_proj_qkv(inputs)
+    z = gdn.in_proj_z(inputs).reshape(B, W, gdn.num_v_heads, gdn.head_v_dim)
+    b = gdn.in_proj_b(inputs)
+    a = gdn.in_proj_a(inputs)
+
+    if conv_state is None:
+        if cache is not None and cache[0] is not None:
+            conv_state = cache[0]
+        else:
+            conv_state = mx.zeros(
+                (B, gdn.conv_kernel_size - 1, gdn.conv_dim),
+                dtype=inputs.dtype,
+            )
+
+    if delta_state is None:
+        if cache is not None and cache[1] is not None:
+            raw_state = cache[1]
+            # Support opt-in S-Mode Dv-compressed state transparently when active.
+            if smode_ctx is not None and smode_ctx.active and not isinstance(raw_state, mx.array):
+                delta_state = smode_ctx.decompress_gdn_state(raw_state, force_simd=bool(force_simd))
+            else:
+                delta_state = raw_state
+        else:
+            delta_state = mx.zeros(
+                (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim),
+                dtype=mx.float32,
+            )
+
+    conv_out = _tree_causal_conv1d(gdn.conv1d.weight, qkv, conv_state, parents)
+    q, k, v = [
+        t.reshape(B, W, h, d)
+        for t, h, d in zip(
+            mx.split(conv_out, [gdn.key_dim, 2 * gdn.key_dim], -1),
+            [gdn.num_k_heads, gdn.num_k_heads, gdn.num_v_heads],
+            [gdn.head_k_dim, gdn.head_k_dim, gdn.head_v_dim],
+        )
+    ]
+
+    # Match mlx_lm.models.qwen3_5.GatedDeltaNet exact Q/K scaling & RMS-L2 norm.
+    inv_scale = float(gdn.head_k_dim) ** -0.5
+    q = (inv_scale * inv_scale) * mx.fast.rms_norm(q, None, 1e-6)
+    k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+
+    use_v3 = (
+        not getattr(gdn, "training", False)
+        and _is_gpu_metal()
+        and gdn_tree_supported(
+            num_heads=gdn.num_v_heads,
+            num_k_heads=gdn.num_k_heads,
+            dv=gdn.head_v_dim,
+            dk=gdn.head_k_dim,
+            num_nodes=W,
+        )
+    )
+    if use_v3:
+        _count("gdn.v3_tree_verify")
+        gated, decay, beta = gdn_tree_verify_gated(
+            delta_state,
+            q,
+            k,
+            v,
+            a,
+            b,
+            z,
+            gdn.A_log,
+            gdn.dt_bias,
+            gdn.norm.weight,
+            parents,
+            output_gate_type="silu",
+            rms_norm_eps=float(getattr(gdn, "layer_norm_epsilon", 1e-6)),
+            scale_q=False,
+            split_k=split_k,
+            force_simd=force_simd,
+        )
+    else:
+        _count("gdn.v3_fallback")
+        decay, beta = gdn_compute_decay_beta(a, b, gdn.A_log, gdn.dt_bias)
+        repeat = gdn.num_v_heads // gdn.num_k_heads
+        q_exp = mx.repeat(q.astype(mx.float32), repeat, axis=2) if repeat > 1 else q.astype(mx.float32)
+        k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
+        v_f32 = v.astype(mx.float32)
+        node_states: list[mx.array] = []
+        node_outs: list[mx.array] = []
+        for w_i in range(W):
+            p = parents[w_i]
+            s_prev = delta_state.astype(mx.float32) if p < 0 else node_states[p]
+            s_dec = s_prev * decay[:, w_i, :, None, None]
+            k_w = k_exp[:, w_i, :, None, :]
+            kv_mem = (s_dec * k_w).sum(axis=-1)
+            delta_w = (v_f32[:, w_i] - kv_mem) * beta[:, w_i, :, None]
+            s_new = s_dec + delta_w[..., None] * k_w
+            q_w = q_exp[:, w_i, :, None, :]
+            y_w = (s_new * q_w).sum(axis=-1)
+            node_states.append(s_new)
+            node_outs.append(y_w)
+        y_all = mx.stack(node_outs, axis=1)
+        gated = gdn.norm(y_all.astype(z.dtype), z)
+
+    out = gdn.out_proj(gated.reshape(B, W, -1))
+    payload = {
+        "qkv": qkv,
+        "k": k,
+        "v": v,
+        "decay": decay,
+        "beta": beta,
+        "conv_state": conv_state,
+        "delta_state": delta_state,
+        "parent_idx": parents,
+    }
+    return out, payload
+
+
+def commit_gdn_tree_layer(
+    gdn: Any,
+    commit_payload: Mapping[str, Any],
+    accepted_row_ids: Sequence[int] | mx.array,
+    *,
+    cache: Any | None = None,
+    smode_ctx: V3SModeDenseContext | None = None,
+    compress_committed_state: bool = False,
+) -> tuple[mx.array, Any]:
+    """Advance ``(conv_state, delta_state)`` strictly along ``accepted_row_ids``.
+
+    Zero writes from rejected branches; when no rows are accepted, returns the
+    pre-verify ``(conv_state, delta_state)`` bit-identically.
+    """
+
+    from mtplx.kernels.v3_gdn_tree import gdn_commit_path, gdn_tree_supported
+
+    qkv = commit_payload["qkv"]
+    k = commit_payload["k"]
+    v = commit_payload["v"]
+    decay = commit_payload["decay"]
+    beta = commit_payload["beta"]
+    conv_pre = commit_payload["conv_state"]
+    s_base = commit_payload["delta_state"]
+    B, W = int(qkv.shape[0]), int(qkv.shape[1])
+
+    if isinstance(accepted_row_ids, mx.array):
+        raw_ids = [int(x) for x in accepted_row_ids.reshape(-1).tolist()]
+    else:
+        raw_ids = [int(x) for x in accepted_row_ids]
+    valid_ids = [idx for idx in raw_ids if idx >= 0]
+    n_acc = len(valid_ids)
+    for idx in valid_ids:
+        if idx >= W:
+            raise IndexError(f"accepted_row_id {idx} out of bounds for tree width W={W}")
+
+    if n_acc == 0:
+        conv_tail = conv_pre
+        s_out: Any = s_base
+    else:
+        idx_arr = mx.array(valid_ids, dtype=mx.int32)
+        sel_qkv = mx.take(qkv, idx_arr, axis=1)
+        conv_stream = mx.concatenate([conv_pre, sel_qkv], axis=1)
+        conv_tail = mx.contiguous(conv_stream[:, -(gdn.conv_kernel_size - 1) :, :])
+
+        use_v3 = (
+            not getattr(gdn, "training", False)
+            and _is_gpu_metal()
+            and gdn_tree_supported(
+                num_heads=gdn.num_v_heads,
+                num_k_heads=gdn.num_k_heads,
+                dv=gdn.head_v_dim,
+                dk=gdn.head_k_dim,
+                num_nodes=W,
+            )
+        )
+        if use_v3:
+            _count("gdn.v3_commit_path")
+            acc_batch = [valid_ids for _ in range(B)]
+            s_out = gdn_commit_path(
+                s_base,
+                k,
+                v,
+                decay,
+                beta,
+                acc_batch,
+                n_acc,
+            )
+        else:
+            _count("gdn.v3_fallback")
+            repeat = gdn.num_v_heads // gdn.num_k_heads
+            k_exp = mx.repeat(k.astype(mx.float32), repeat, axis=2) if repeat > 1 else k.astype(mx.float32)
+            v_f32 = v.astype(mx.float32)
+            s_cur = s_base.astype(mx.float32)
+            for row_id in valid_ids:
+                s_dec = s_cur * decay[:, row_id, :, None, None]
+                k_w = k_exp[:, row_id, :, None, :]
+                kv_mem = (s_dec * k_w).sum(axis=-1)
+                delta_w = (v_f32[:, row_id] - kv_mem) * beta[:, row_id, :, None]
+                s_cur = s_dec + delta_w[..., None] * k_w
+            s_out = s_cur
+
+    stored_state: Any = s_out
+    if compress_committed_state and smode_ctx is not None and smode_ctx.active and smode_ctx.profile.gdn_state_bits > 0:
+        stored_state = smode_ctx.compress_gdn_state(s_out)
+
+    if cache is not None:
+        cache[0] = conv_tail
+        cache[1] = stored_state
+        if n_acc > 0 and hasattr(cache, "advance"):
+            cache.advance(n_acc)
+    return conv_tail, stored_state
+
+
+# ---------------------------------------------------------------------------
+# 3. Pure-Metal v3_gqa_paged_attend (DIM_MAJOR_V, M5 Ultra split_kv, SIMD)
+# ---------------------------------------------------------------------------
+
+
+class V3PagedKvLayerState:
+    """Pre-reserved ``DIM_MAJOR_V`` paged KV state for one full-attention layer.
+
+    Zero mid-stream reallocations (tagged with ``BANK_SCHEMA_VERSION``),
+    supports chain causal and arbitrary tree verify with exact prefix rollback
+    or accepted-path compaction, and optional opt-in S-Mode ``TieredRotKVCache``.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        max_tokens: int = 4096,
+        page_size: int = 64,
+        dtype: Any = mx.bfloat16,
+        layout: KvLayout = KvLayout.DIM_MAJOR_V,
+        smode_ctx: V3SModeDenseContext | None = None,
+    ) -> None:
+        from mtplx.kernels.v3_gqa_paged_attend import PagedKvBank
+
+        self.schema_version = BANK_SCHEMA_VERSION
+        self.num_q_heads = int(num_q_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.page_size = int(page_size)
+        self.layout = layout
+        self.dtype = dtype
+        num_pages = max(2, (int(max_tokens) + self.page_size - 1) // self.page_size + 1)
+        self.bank = PagedKvBank(
+            num_pages=num_pages,
+            kv_heads=self.num_kv_heads,
+            page_size=self.page_size,
+            head_dim=self.head_dim,
+            dtype=dtype,
+            layout=layout,
+            max_slots=1,
+        )
+        self.bank.reserve_slot(0, int(max_tokens))
+        self.smode_kv: Any | None = None
+        if smode_ctx is not None and smode_ctx.active:
+            self.smode_kv = smode_ctx.make_tiered_kv_cache(
+                num_q_heads=self.num_q_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                page_size=self.page_size,
+            )
+
+    @property
+    def offset(self) -> int:
+        return int(self.bank._slot_lens.get(0, 0))
+
+    def append_committed(self, k: mx.array, v: mx.array) -> int:
+        new_len = self.bank.append(0, k, v)
+        if self.smode_kv is not None:
+            self.smode_kv.append(k[0], v[0])
+        return new_len
+
+    def trim_to(self, new_offset: int) -> None:
+        target = max(0, min(int(new_offset), self.offset))
+        self.bank._slot_lens[0] = target
+
+    def commit_tree_rows(self, base_offset: int, k_verify: mx.array, v_verify: mx.array, accepted_row_ids: Sequence[int]) -> int:
+        """Compact strictly ``accepted_row_ids`` from ``[1, Hkv, W, D]`` onto ``base_offset``."""
+
+        valid_ids = [int(i) for i in accepted_row_ids if int(i) >= 0]
+        self.trim_to(base_offset)
+        if not valid_ids:
+            return self.offset
+        idx = mx.array(valid_ids, dtype=mx.int32)
+        k_acc = mx.take(k_verify, idx, axis=2)
+        v_acc = mx.take(v_verify, idx, axis=2)
+        return self.append_committed(k_acc, v_acc)
+
+
+def _rope_with_depths(
+    rope: Any,
+    tensor: mx.array,
+    base_offset: int,
+    node_depths: Sequence[int] | None,
+) -> mx.array:
+    """Apply ``rope`` sequentially for chains or per-node at ``base_offset + depth[w]`` for trees."""
+
+    w = int(tensor.shape[2])
+    if node_depths is None or all(int(node_depths[i]) == i for i in range(w)):
+        return rope(tensor, offset=int(base_offset))
+    parts = [
+        rope(tensor[:, :, i : i + 1, :], offset=int(base_offset) + int(node_depths[i]))
+        for i in range(w)
+    ]
+    return mx.concatenate(parts, axis=2)
+
+
+def v3_paged_attention_layer(
+    attn: Any,
+    x: mx.array,
+    layer_state: V3PagedKvLayerState,
+    *,
+    tree_mask: mx.array | None = None,
+    node_depths: Sequence[int] | None = None,
+    rope_delta: int = 0,
+    split_kv: int | None = None,
+    backend: str = "auto",
+    model_family: str | None = "qwen3_5",
+    commit_immediately: bool = False,
+) -> tuple[mx.array, dict[str, Any]]:
+    """Run full-attention forward on ``Qwen3NextAttention`` via ``v3_gqa_paged_attend``.
+
+    Preserves Law 1 image M-RoPE via ``rope_delta`` (added to ``layer_state.offset``),
+    uses ``KvLayout.DIM_MAJOR_V`` with automatic M5 Ultra ``split_kv`` & portable
+    M1-M4 SIMD backend selection, and leaves ``layer_state`` uncommitted when
+    ``commit_immediately=False`` (so speculative tree commit writes ONLY accepted
+    rows with zero rejected-branch bleed).
+    """
+
+    from mtplx.kernels import v3_gqa_paged_attend as v3_attn
+
+    B, W, _ = (int(d) for d in x.shape)
+    if B != 1:
+        raise ValueError(f"v3_paged_attention_layer currently serves B=1 single-slot state, got B={B}")
+
+    q_proj_output = attn.q_proj(x)
+    queries, gate = mx.split(
+        q_proj_output.reshape(B, W, attn.num_attention_heads, -1), 2, axis=-1
+    )
+    gate = gate.reshape(B, W, -1)
+
+    keys = attn.k_proj(x)
+    values = attn.v_proj(x)
+    queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+    keys = attn.k_norm(keys.reshape(B, W, attn.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
+    values = values.reshape(B, W, attn.num_key_value_heads, -1).transpose(0, 2, 1, 3)
+
+    base_offset = layer_state.offset
+    rope_offset = base_offset + int(rope_delta)
+    if rope_delta != 0:
+        _count("vision.mrope_delta_applied")
+    queries = _rope_with_depths(attn.rope, queries, rope_offset, node_depths)
+    keys = _rope_with_depths(attn.rope, keys, rope_offset, node_depths)
+
+    # Temporarily stage the W verify rows into the pre-reserved paged pool, run
+    # pure-Metal paged attention, then restore offset unless commit_immediately=True.
+    total_len = layer_state.bank.append(0, keys, values)
+    page_table, seq_lens = layer_state.bank.batch_metadata([0])
+
+    # Opt-in S-Mode tiered rotated KV route when active and no tree mask is active.
+    if layer_state.smode_kv is not None and tree_mask is None and commit_immediately:
+        layer_state.smode_kv.append(keys[0], values[0])
+        if layer_state.smode_kv.quant_len > 0:
+            _count("attn.smode_tiered_rot_kv")
+        else:
+            _count("attn.smode_short_turn_bypass")
+        smode_out = layer_state.smode_kv.attend(
+            queries[0],
+            softmax_scale=float(attn.scale),
+            causal=True,
+        )[None]
+        out_proj = attn.o_proj(smode_out.transpose(0, 2, 1, 3).reshape(B, W, -1) * mx.sigmoid(gate))
+        return out_proj, {
+            "base_offset": base_offset,
+            "k_verify": keys,
+            "v_verify": values,
+            "route": "smode_tiered_rot_kv",
+        }
+
+    admitted, decline_reason = v3_attn.capability_fence(
+        attn.num_attention_heads,
+        attn.num_key_value_heads,
+        attn.head_dim,
+        W,
+        queries.dtype,
+        total_len,
+        model_family=model_family,
+    )
+    if admitted and _is_gpu_metal():
+        resolved_backend = v3_attn.resolve_backend(backend)
+        _count(f"attn.v3_paged_{layer_state.layout.wire_name}")
+        _count(f"attn.v3_paged_{resolved_backend}")
+        attn_out = v3_attn.paged_gqa_attention(
+            queries,
+            layer_state.bank.k_pages,
+            layer_state.bank.v_pages,
+            page_table,
+            seq_lens,
+            scale=float(attn.scale),
+            layout=layer_state.layout,
+            tree_mask=tree_mask,
+            split_kv=split_kv,
+            backend=resolved_backend,
+            model_family=model_family,
+            max_seq_len_hint=total_len,
+        )
+        route_used = f"v3_gqa_paged_attend:{resolved_backend}:{layer_state.layout.wire_name}"
+    else:
+        _count(f"attn.v3_paged_declined.{decline_reason or 'cpu'}")
+        attn_out = v3_attn.reference_paged_gqa_attention(
+            queries,
+            layer_state.bank.k_pages,
+            layer_state.bank.v_pages,
+            page_table,
+            seq_lens,
+            scale=float(attn.scale),
+            layout=layer_state.layout,
+            tree_mask=tree_mask,
+        )
+        route_used = f"reference_fallback:{decline_reason or 'cpu'}"
+
+    if not commit_immediately:
+        layer_state.trim_to(base_offset)
+
+    out_proj = attn.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, W, -1) * mx.sigmoid(gate))
+    payload = {
+        "base_offset": base_offset,
+        "k_verify": keys,
+        "v_verify": values,
+        "route": route_used,
+    }
+    return out_proj, payload
+
+
+# ---------------------------------------------------------------------------
+# 4. Strict Law 2 Cell-Fenced v3_dense_mlp Wiring on Qwen3NextMLP
+# ---------------------------------------------------------------------------
+
+
+def _mlp_quant_spec(mlp: Any) -> tuple[int, int, int, int, Any, int, int] | None:
+    """Extract ``(H, I, g_bits, g_gs, dtype, d_bits, d_gs)`` for a quantized dense MLP."""
+
+    gate = getattr(mlp, "gate_proj", None)
+    up = getattr(mlp, "up_proj", None)
+    down = getattr(mlp, "down_proj", None)
+    if not (
+        isinstance(gate, nn.QuantizedLinear)
+        and isinstance(up, nn.QuantizedLinear)
+        and isinstance(down, nn.QuantizedLinear)
+    ):
+        return None
+    g_bits, g_gs = int(gate.bits), int(gate.group_size)
+    u_bits, u_gs = int(up.bits), int(up.group_size)
+    d_bits, d_gs = int(down.bits), int(down.group_size)
+    if (g_bits, g_gs) != (u_bits, u_gs):
+        return None
+    dtype = gate.scales.dtype
+    if up.scales.dtype != dtype or down.scales.dtype != dtype:
+        return None
+    i_dim = int(gate.weight.shape[0])
+    h_dim = int(down.weight.shape[0])
+    return h_dim, i_dim, g_bits, g_gs, dtype, d_bits, d_gs
+
+
+def _wrap_dense_mlp_cell_fenced(
+    mlp: Any,
+    *,
+    min_rows: int = fences.V3_DENSE_MLP_MIN_ROWS,
+    max_rows: int = fences.V3_DENSE_MLP_MAX_ROWS,
+    smode_ctx: V3SModeDenseContext | None = None,
+) -> bool:
+    """Install strict Law 2 cell-fenced ``v3_dense_mlp`` dispatch on one ``Qwen3NextMLP``.
+
+    - ``M == 1``: strictly preserves stock MLX (ZERO decode regression!).
+    - ``1 < M < min_rows``: strictly preserves stock MLX.
+    - ``min_rows <= M <= max_rows`` (default ``4..8``): dispatches pure-Metal
+      ``v3_dense_mlp.dense_mlp_forward(..., mode="gemv")``.
+    - ``M > max_rows``: strictly preserves stock MLX NAX QMM on prefill (or
+      opt-in S-Mode prefill-only W4A8 when armed).
+    """
+
+    if getattr(mlp, "_mtplx_v3_dense_mlp_wrapped", False):
+        return True
+    spec = _mlp_quant_spec(mlp)
+    if spec is None:
+        _count("mlp.v3_declined.not_quantized_affine")
+        return False
+
+    h_dim, i_dim, g_bits, g_gs, w_dtype, d_bits, d_gs = spec
+    ok_g, why_g = fences.v3_dense_mlp_admitted(
+        min_rows, h_dim, i_dim, bits=g_bits, group_size=g_gs, dtype=w_dtype,
+        min_rows=min_rows, max_rows=max_rows, record_decline=False,
+    )
+    ok_d, why_d = fences.v3_dense_mlp_admitted(
+        min_rows, i_dim, h_dim, bits=d_bits, group_size=d_gs, dtype=w_dtype,
+        min_rows=min_rows, max_rows=max_rows, record_decline=False,
+    )
+    if not (ok_g and ok_d):
+        _count(f"mlp.v3_declined.{why_g or why_d or 'fence'}")
+        return False
+
+    orig_cls = mlp.__class__
+
+    class _V3CellFencedDenseMLP(orig_cls):  # type: ignore[misc, valid-type]
+        def __call__(self, x: mx.array) -> mx.array:
+            m_rows = int(x.size // int(x.shape[-1])) if x.ndim >= 2 else 1
+            if m_rows == 1:
+                _count("mlp.stock_m1_preserved")
+                return super().__call__(x)
+            if m_rows < min_rows:
+                _count("mlp.stock_small_m_preserved")
+                return super().__call__(x)
+            if m_rows > max_rows:
+                # Prefill range: opt-in S-Mode prefill W4A8 if active, else stock NAX QMM.
+                if (
+                    smode_ctx is not None
+                    and smode_ctx.active
+                    and smode_ctx.profile is not None
+                    and smode_ctx.profile.prefill_w4a8_enabled
+                    and m_rows >= smode_ctx.profile.prefill_w4a8_min_prompt_len
+                    and _is_gpu_metal()
+                ):
+                    from mlx_lm.models.activations import swiglu
+
+                    g_out = smode_ctx.maybe_prefill_w4a8_linear(
+                        x, self.gate_proj, phase="prefill", request_prompt_len=m_rows
+                    )
+                    u_out = smode_ctx.maybe_prefill_w4a8_linear(
+                        x, self.up_proj, phase="prefill", request_prompt_len=m_rows
+                    )
+                    if g_out is not None and u_out is not None:
+                        h_mid = swiglu(g_out, u_out)
+                        d_out = smode_ctx.maybe_prefill_w4a8_linear(
+                            h_mid, self.down_proj, phase="prefill", request_prompt_len=m_rows
+                        )
+                        if d_out is not None:
+                            return d_out
+                _count("mlp.stock_wide_m_preserved")
+                return super().__call__(x)
+            if x.dtype == w_dtype and _is_gpu_metal():
+                from mtplx.kernels.v3_dense_mlp import dense_mlp_forward
+
+                _count("mlp.v3_dense_verify")
+                return dense_mlp_forward(
+                    x,
+                    self.gate_proj,
+                    self.up_proj,
+                    self.down_proj,
+                    residual=None,
+                    mode="gemv",
+                )
+            _count("mlp.v3_declined.runtime_dtype_or_cpu")
+            return super().__call__(x)
+
+    _V3CellFencedDenseMLP.__name__ = orig_cls.__name__
+    _V3CellFencedDenseMLP.__qualname__ = orig_cls.__qualname__
+    object.__setattr__(mlp, "_mtplx_v3_dense_mlp_orig_cls", orig_cls)
+    object.__setattr__(mlp, "_mtplx_v3_dense_mlp_wrapped", True)
+    object.__setattr__(mlp, "_mtplx_v3_dense_mlp_bounds", (int(min_rows), int(max_rows)))
+    mlp.__class__ = _V3CellFencedDenseMLP
+    return True
+
+
+def _unwrap_dense_mlp(mlp: Any) -> bool:
+    if not getattr(mlp, "_mtplx_v3_dense_mlp_wrapped", False):
+        return False
+    orig_cls = getattr(mlp, "_mtplx_v3_dense_mlp_orig_cls", None)
+    if orig_cls is not None:
+        mlp.__class__ = orig_cls
+    for attr in ("_mtplx_v3_dense_mlp_orig_cls", "_mtplx_v3_dense_mlp_wrapped", "_mtplx_v3_dense_mlp_bounds"):
+        if hasattr(mlp, attr):
+            try:
+                delattr(mlp, attr)
+            except Exception:
+                pass
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 5. Model-Wide Install / Uninstall / Full Tree Verify + Commit
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class V3DenseWiringReport:
+    """Install receipt returned by ``install_v3_dense_wiring``."""
+
+    family: str
+    compute_mode: str
+    smode_active: bool
+    gdn_layers_wired: int
+    attn_layers_wired: int
+    mlp_layers_wired: int
+    mlp_cell_fence: tuple[int, int]
+    route_plan: fences.V3RoutePlan | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "compute_mode": self.compute_mode,
+            "smode_active": self.smode_active,
+            "gdn_layers_wired": self.gdn_layers_wired,
+            "attn_layers_wired": self.attn_layers_wired,
+            "mlp_layers_wired": self.mlp_layers_wired,
+            "mlp_cell_fence": list(self.mlp_cell_fence),
+            "route_plan": self.route_plan.report() if self.route_plan is not None else None,
+            "route_counts": v3_dense_route_counts(),
+        }
+
+
+def install_v3_dense_wiring(
+    model_or_runtime: Any,
+    *,
+    config: Mapping[str, Any] | None = None,
+    compute_mode: ComputeMode | str | None = ComputeMode.LOSSLESS,
+    mlp_min_rows: int = fences.V3_DENSE_MLP_MIN_ROWS,
+    mlp_max_rows: int = fences.V3_DENSE_MLP_MAX_ROWS,
+    wire_mlp_live: bool = True,
+) -> V3DenseWiringReport:
+    """Wire V3 pure-Metal kernels & opt-in S-Mode hooks onto a loaded Qwen 4B/9B/27B trunk.
+
+    Zero S-Mode GPU module imports and zero GPU allocations when
+    ``compute_mode == ComputeMode.LOSSLESS``.
+    """
+
+    model, text_model, layers = _unwrap_text_inner(model_or_runtime)
+    cfg = _config_from_model(model_or_runtime, explicit_config=config)
+    mode = parse_compute_mode(compute_mode)
+    plan = fences.v3_plan(cfg, compute_mode=mode.wire_name)
+
+    gdn_layers = [layer for layer in layers if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn")]
+    attn_layers = [layer for layer in layers if not getattr(layer, "is_linear", False) and hasattr(layer, "self_attn")]
+
+    vision_fp16 = bool(plan is not None and plan.float_type == "float16")
+    smode_ctx = V3SModeDenseContext(
+        mode,
+        model_type=str(plan.family if plan is not None else "qwen3_5"),
+        num_recurrent_layers=len(gdn_layers),
+        vision_is_fp16_sibling=vision_fp16,
+    )
+
+    gdn_wired = 0
+    for layer in gdn_layers:
+        gdn = layer.linear_attn
+        object.__setattr__(
+            gdn,
+            "v3_verify_tree",
+            lambda inputs, *, _gdn=gdn, _sm=smode_ctx, **kw: verify_gdn_tree_layer(
+                _gdn, inputs, smode_ctx=_sm, **kw
+            ),
+        )
+        object.__setattr__(
+            gdn,
+            "v3_commit_tree_path",
+            lambda payload, accepted_row_ids, *, _gdn=gdn, _sm=smode_ctx, **kw: commit_gdn_tree_layer(
+                _gdn, payload, accepted_row_ids, smode_ctx=_sm, **kw
+            ),
+        )
+        object.__setattr__(gdn, "_mtplx_v3_gdn_tree_wired", True)
+        gdn_wired += 1
+
+    attn_wired = 0
+    for layer in attn_layers:
+        attn = layer.self_attn
+        object.__setattr__(
+            attn,
+            "v3_paged_attend",
+            lambda x, layer_state, *, _attn=attn, **kw: v3_paged_attention_layer(
+                _attn, x, layer_state, **kw
+            ),
+        )
+        object.__setattr__(attn, "_mtplx_v3_paged_attn_wired", True)
+        attn_wired += 1
+
+    mlp_wired = 0
+    if wire_mlp_live:
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None or hasattr(mlp, "switch_mlp"):
+                continue
+            if _wrap_dense_mlp_cell_fenced(
+                mlp,
+                min_rows=int(mlp_min_rows),
+                max_rows=int(mlp_max_rows),
+                smode_ctx=smode_ctx,
+            ):
+                mlp_wired += 1
+                # On 4B/9B packs where legacy Class-A ``dense_mlp`` hooks
+                # ``layer._mtplx_dense_mlp.output(mlp, h, x)``, keep M=1..3 on
+                # Class-A ``dense_mlp`` and route 4<=M<=8 through V3 pure-Metal
+                # ``dense_mlp_forward(..., residual=h, mode="gemv")``.
+                legacy_helper = getattr(layer, "_mtplx_dense_mlp", None)
+                if legacy_helper is not None and not getattr(
+                    legacy_helper, "_mtplx_v3_output_wrapped", False
+                ):
+                    orig_output = legacy_helper.output
+                    spec = _mlp_quant_spec(mlp)
+                    w_dtype = spec[4] if spec is not None else None
+
+                    def _v3_helper_output(
+                        helper_mlp,
+                        h,
+                        x,
+                        *,
+                        draft: bool = False,
+                        attention_rows: int = 0,
+                        _orig=orig_output,
+                        _min=int(mlp_min_rows),
+                        _max=int(mlp_max_rows),
+                        _w_dtype=w_dtype,
+                    ):
+                        m_rows = int(x.size // int(x.shape[-1])) if x.ndim >= 2 else 1
+                        if m_rows == 1:
+                            _count("mlp.stock_m1_preserved")
+                            return _orig(helper_mlp, h, x, draft=draft, attention_rows=attention_rows)
+                        if m_rows < _min:
+                            _count("mlp.stock_small_m_preserved")
+                            return _orig(helper_mlp, h, x, draft=draft, attention_rows=attention_rows)
+                        if m_rows > _max:
+                            _count("mlp.stock_wide_m_preserved")
+                            return _orig(helper_mlp, h, x, draft=draft, attention_rows=attention_rows)
+                        if (
+                            _w_dtype is not None
+                            and x.dtype == _w_dtype
+                            and h.dtype == _w_dtype
+                            and h.shape == x.shape
+                            and _is_gpu_metal()
+                        ):
+                            from mtplx.kernels.v3_dense_mlp import dense_mlp_forward
+
+                            _count("mlp.v3_dense_verify")
+                            return dense_mlp_forward(
+                                x,
+                                helper_mlp.gate_proj,
+                                helper_mlp.up_proj,
+                                helper_mlp.down_proj,
+                                residual=h,
+                                mode="gemv",
+                            )
+                        return _orig(helper_mlp, h, x, draft=draft, attention_rows=attention_rows)
+
+                    object.__setattr__(legacy_helper, "_mtplx_v3_orig_output", orig_output)
+                    object.__setattr__(legacy_helper, "_mtplx_v3_output_wrapped", True)
+                    object.__setattr__(legacy_helper, "output", _v3_helper_output)
+
+    report = V3DenseWiringReport(
+        family=plan.family if plan is not None else "qwen3_5",
+        compute_mode=mode.wire_name,
+        smode_active=smode_ctx.active,
+        gdn_layers_wired=gdn_wired,
+        attn_layers_wired=attn_wired,
+        mlp_layers_wired=mlp_wired,
+        mlp_cell_fence=(int(mlp_min_rows), int(mlp_max_rows)),
+        route_plan=plan,
+    )
+    object.__setattr__(model, "_mtplx_v3_dense_wiring", report)
+    object.__setattr__(model, "_mtplx_v3_smode_ctx", smode_ctx)
+    if model_or_runtime is not model:
+        object.__setattr__(model_or_runtime, "_mtplx_v3_dense_wiring", report)
+        object.__setattr__(model_or_runtime, "_mtplx_v3_smode_ctx", smode_ctx)
+    return report
+
+
+def uninstall_v3_dense_wiring(model_or_runtime: Any) -> int:
+    """Restore wrapped dense MLP classes and remove V3 hooks cleanly."""
+
+    model, _text_model, layers = _unwrap_text_inner(model_or_runtime)
+    unwrapped = 0
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and _unwrap_dense_mlp(mlp):
+            unwrapped += 1
+        legacy_helper = getattr(layer, "_mtplx_dense_mlp", None)
+        if legacy_helper is not None and getattr(legacy_helper, "_mtplx_v3_output_wrapped", False):
+            orig_out = getattr(legacy_helper, "_mtplx_v3_orig_output", None)
+            if orig_out is not None:
+                object.__setattr__(legacy_helper, "output", orig_out)
+            for attr in ("_mtplx_v3_orig_output", "_mtplx_v3_output_wrapped"):
+                if hasattr(legacy_helper, attr):
+                    delattr(legacy_helper, attr)
+        gdn = getattr(layer, "linear_attn", None)
+        if gdn is not None:
+            for attr in ("v3_verify_tree", "v3_commit_tree_path", "_mtplx_v3_gdn_tree_wired"):
+                if hasattr(gdn, attr):
+                    delattr(gdn, attr)
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None:
+            for attr in ("v3_paged_attend", "_mtplx_v3_paged_attn_wired"):
+                if hasattr(attn, attr):
+                    delattr(attn, attr)
+    for obj in (model, model_or_runtime):
+        for attr in ("_mtplx_v3_dense_wiring", "_mtplx_v3_smode_ctx"):
+            if hasattr(obj, attr):
+                try:
+                    delattr(obj, attr)
+                except Exception:
+                    pass
+    return unwrapped
+
+
+def v3_wiring_receipt(model_or_runtime: Any) -> dict[str, Any]:
+    """Return full V3 wiring receipt including route plan, fences, and live counters."""
+
+    report = getattr(model_or_runtime, "_mtplx_v3_dense_wiring", None)
+    if report is None:
+        model = getattr(model_or_runtime, "model", model_or_runtime)
+        report = getattr(model, "_mtplx_v3_dense_wiring", None)
+    if report is None:
+        return {"installed": False, "route_counts": v3_dense_route_counts()}
+    data = report.to_dict()
+    data["installed"] = True
+    return data
+
+
+def _build_ancestor_tree_mask_and_depths(parent_idx: Sequence[int]) -> tuple[mx.array, list[int]]:
+    """Convert ``parent_idx[W]`` (``-1`` for root) into ``(uint32[1, W] mask, depths[W])``."""
+
+    w = len(parent_idx)
+    masks: list[int] = []
+    depths: list[int] = []
+    for node in range(w):
+        bits = 0
+        depth = 0
+        cur = node
+        while cur >= 0:
+            bits |= 1 << cur
+            parent = int(parent_idx[cur])
+            if parent >= 0:
+                depth += 1
+            cur = parent
+        masks.append(bits)
+        depths.append(depth)
+    return mx.array([masks], dtype=mx.uint32), depths
+
+
+def v3_tree_verify_and_commit(
+    model_or_runtime: Any,
+    input_ids: mx.array,
+    layer_caches: Sequence[Any],
+    *,
+    parent_idx: Sequence[int] | None = None,
+    accepted_row_ids: Sequence[int] | None = None,
+    rope_delta: int = 0,
+    split_kv: int | None = None,
+    split_k_gdn: int | None = None,
+    force_simd: bool | None = None,
+    paged_backend: str = "auto",
+) -> tuple[mx.array, dict[str, Any]]:
+    """Run a full pure-Metal V3 tree/chain verify + exact zero-bleed commit across all layers.
+
+    Uses:
+      - ``v3_gdn_tree`` on every linear-attention layer
+      - ``v3_gqa_paged_attend`` (``DIM_MAJOR_V``) on every full-attention layer
+        holding a :class:`V3PagedKvLayerState`
+      - cell-fenced ``v3_dense_mlp`` (``4 <= M <= 8``) on every dense MLP layer
+
+    When ``accepted_row_ids`` is provided, commits strictly those row indices
+    across both GDN states and paged KV banks with zero rejected-branch bleed.
+    """
+
+    model, text_model, layers = _unwrap_text_inner(model_or_runtime)
+    inner = getattr(text_model, "model", text_model)
+    smode_ctx: V3SModeDenseContext | None = getattr(model, "_mtplx_v3_smode_ctx", None)
+
+    ids = input_ids if input_ids.ndim == 2 else input_ids.reshape(1, -1)
+    W = int(ids.shape[1])
+    parents = [w - 1 for w in range(W)] if parent_idx is None else [int(x) for x in parent_idx]
+    is_chain = all(parents[i] == i - 1 for i in range(W))
+    if is_chain:
+        tree_mask, node_depths = None, None
+    else:
+        tree_mask, node_depths = _build_ancestor_tree_mask_and_depths(parents)
+
+    hidden = inner.embed_tokens(ids)
+    gdn_payloads: list[tuple[int, Any, dict[str, Any]]] = []
+    attn_payloads: list[tuple[int, V3PagedKvLayerState, dict[str, Any]]] = []
+
+    for idx, (layer, lcache) in enumerate(zip(layers, layer_caches)):
+        normed = layer.input_layernorm(hidden)
+        if getattr(layer, "is_linear", False):
+            r, payload = verify_gdn_tree_layer(
+                layer.linear_attn,
+                normed,
+                parent_idx=parents,
+                cache=lcache,
+                split_k=split_k_gdn,
+                force_simd=force_simd,
+                smode_ctx=smode_ctx,
+            )
+            gdn_payloads.append((idx, lcache, payload))
+        elif isinstance(lcache, V3PagedKvLayerState):
+            r, payload = v3_paged_attention_layer(
+                layer.self_attn,
+                normed,
+                lcache,
+                tree_mask=tree_mask,
+                node_depths=node_depths,
+                rope_delta=rope_delta,
+                split_kv=split_kv,
+                backend=paged_backend,
+                commit_immediately=False,
+            )
+            attn_payloads.append((idx, lcache, payload))
+        else:
+            r = layer.self_attn(normed, mask="causal" if W > 1 else None, cache=lcache)
+        h = hidden + r
+        hidden = h + layer.mlp(layer.post_attention_layernorm(h))
+
+    post_norm = inner.norm(hidden)
+    args = getattr(text_model, "args", None)
+    if getattr(args, "tie_word_embeddings", False):
+        logits = inner.embed_tokens.as_linear(post_norm)
+    else:
+        logits = text_model.lm_head(post_norm)
+
+    if accepted_row_ids is not None:
+        for idx, lcache, payload in gdn_payloads:
+            commit_gdn_tree_layer(
+                layers[idx].linear_attn,
+                payload,
+                accepted_row_ids,
+                cache=lcache,
+                smode_ctx=smode_ctx,
+            )
+        for _idx, lstate, payload in attn_payloads:
+            lstate.commit_tree_rows(
+                payload["base_offset"],
+                payload["k_verify"],
+                payload["v_verify"],
+                accepted_row_ids,
+            )
+
+    return logits, {
+        "width": W,
+        "is_chain": is_chain,
+        "gdn_layers_verified": len(gdn_payloads),
+        "paged_attn_layers_verified": len(attn_payloads),
+        "committed": accepted_row_ids is not None,
+        "accepted_rows": list(accepted_row_ids) if accepted_row_ids is not None else None,
+        "route_counts": v3_dense_route_counts(),
+    }
