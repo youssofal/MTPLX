@@ -9338,6 +9338,21 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
+        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+            rows = int(mixed.size // mixed.shape[-1])
+            if 2 <= rows <= 16:
+                from mtplx.kernels import moe_grouped_verify
+
+                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+                    return moe_grouped_verify.forward(
+                        self.mlp,
+                        mixed,
+                        hyper,
+                        inject,
+                        down_mode=getattr(
+                            self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
+                        ),
+                    )
         block_out = self.mlp(mixed)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden

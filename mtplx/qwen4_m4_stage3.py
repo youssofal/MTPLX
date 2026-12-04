@@ -349,6 +349,17 @@ def _m4_paired_routed_glu_residual_tail_forward(
     top_k = int(block.top_k)
     # One metadata-only view, shared by the route head and the routed GLU.
     rows = x.reshape(4, hidden)
+    if getattr(block, "_mtplx_moe_grouped_verify", None):
+        from .kernels import moe_grouped_verify
+
+        if moe_grouped_verify.serves(block, 4, rows.dtype):
+            return moe_grouped_verify.forward(
+                block,
+                rows,
+                hyper,
+                inject,
+                down_mode=getattr(block, "_mtplx_moe_grouped_down_mode", "auto"),
+            )
     if route is not None:
         from .kernels import moe_shared
 
@@ -612,6 +623,29 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                 ssm_mask=ssm_mask,
                 cache=cache,
             )
+        if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+            from .kernels import moe_grouped_verify
+
+            if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
+                if "ple" in self:
+                    hidden = hidden + self.ple(hidden, input_ids, cache)
+                mixed, hyper, inject = self.attn_hyper_connection(hidden)
+                if self.is_linear:
+                    block_out = self.linear_attn(mixed, ssm_mask, cache)
+                else:
+                    block_out = self.self_attn(mixed, cache)
+                mixed, hyper, inject = self.mlp_hyper_connection(
+                    hyper, pending=(block_out, inject)
+                )
+                return moe_grouped_verify.forward(
+                    self.mlp,
+                    mixed,
+                    hyper,
+                    inject,
+                    down_mode=getattr(
+                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
+                    ),
+                )
         if rows <= 8 and hidden.dtype == mx.bfloat16:
             from .kernels import moe_rows
 

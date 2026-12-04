@@ -1359,6 +1359,36 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
+        if os.environ.get("MTPLX_QWEN4_MOE_COALESCED", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            from .kernels import moe_grouped_verify
+
+            text_m = getattr(runtime.model, "language_model", runtime.model)
+            inner_m = getattr(text_m, "model", text_m)
+            layers_m = getattr(inner_m, "layers", ())
+            if layers_m:
+                down_mode = (
+                    os.environ.get("MTPLX_QWEN4_MOE_COALESCED_DOWN", "auto")
+                    .strip()
+                    .lower()
+                    or "auto"
+                )
+                coalesced_report = moe_grouped_verify.install(
+                    layers_m,
+                    rows=(2, 3, 4, 5, 6, 7, 8, 9, 13, 16),
+                    down_mode=down_mode,
+                )
+                runtime.qwen4_moe_coalesced_report = coalesced_report
+                print(
+                    "[mtplx] moe_grouped_verify installed: "
+                    f"bound={coalesced_report['bound']}/{coalesced_report['layers']} "
+                    f"down_mode={down_mode}",
+                    flush=True,
+                )
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).
