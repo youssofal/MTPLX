@@ -54,6 +54,10 @@ from .engine.site import ReplaySite, load_early
 from .graphbank import TensorOffsetKVCache, TensorOffsetQSACache
 from .kernels import metal_topk_logprobs
 from . import qwen4_draft_device_chain as _device_chain
+from .qwen4_mtp_advance import (
+    MAX_WINDOW as MAX_ADVANCE_ROWS,
+    build_compiled_advance_fn,
+)
 from .sampling import SamplerConfig, SparseDistribution
 
 SWITCH = "MTPLX_QWEN4_DRAFT_PROGRAM"
@@ -73,6 +77,8 @@ _REPORT: dict[str, Any] = {
     "native_chains": 0,
     "compiled_chains": 0,
     "cuts": 0,
+    "fused_advances": 0,
+    "advance_rows": 0,
     "declined": {},
     "modes": {"greedy": 0, "sampled": 0, "logits": 0},
     "depths": {},
@@ -103,6 +109,8 @@ def report() -> dict[str, Any]:
         "native_chains": int(_REPORT["native_chains"]),
         "compiled_chains": int(_REPORT["compiled_chains"]),
         "cuts": int(_REPORT["cuts"]),
+        "fused_advances": int(_REPORT["fused_advances"]),
+        "advance_rows": int(_REPORT["advance_rows"]),
         "declined": dict(_REPORT["declined"]),
         "modes": dict(_REPORT["modes"]),
         "depths": dict(_REPORT["depths"]),
@@ -117,6 +125,8 @@ def reset_report() -> None:
     _REPORT["native_chains"] = 0
     _REPORT["compiled_chains"] = 0
     _REPORT["cuts"] = 0
+    _REPORT["fused_advances"] = 0
+    _REPORT["advance_rows"] = 0
     _REPORT["declined"].clear()
     _REPORT["modes"] = {"greedy": 0, "sampled": 0, "logits": 0}
     _REPORT["depths"].clear()
@@ -856,6 +866,7 @@ class Qwen4DraftChainResult:
     raw_support: tuple[np.ndarray, np.ndarray, np.ndarray] | None
     cut_at: int | None
     native_used: bool
+    advanced_rows: int = 0
 
 
 class Qwen4DraftProgram:
@@ -890,6 +901,7 @@ class Qwen4DraftProgram:
             self._mode = "greedy"
             self._verify_plan = None
             self._compiled: dict[tuple[Any, ...], Callable[..., Any]] = {}
+            self._compiled_adv: dict[tuple[Any, ...], Callable[..., tuple[mx.array, ...]]] = {}
             return
 
         layers = tuple(getattr(self._mtp, "layers", ()))
@@ -899,6 +911,7 @@ class Qwen4DraftProgram:
             self._mode = "greedy"
             self._verify_plan = None
             self._compiled = {}
+            self._compiled_adv = {}
             return
         for layer in layers:
             if getattr(layer, "is_linear", False) or getattr(layer, "self_attn", None) is None:
@@ -907,6 +920,7 @@ class Qwen4DraftProgram:
                 self._mode = "greedy"
                 self._verify_plan = None
                 self._compiled = {}
+                self._compiled_adv = {}
                 return
             if getattr(layer.self_attn, "indexer", None) is None:
                 self._ineligible_reason = "no_qsa_indexer"
@@ -914,6 +928,7 @@ class Qwen4DraftProgram:
                 self._mode = "greedy"
                 self._verify_plan = None
                 self._compiled = {}
+                self._compiled_adv = {}
                 return
 
         self._layers = layers
@@ -963,6 +978,7 @@ class Qwen4DraftProgram:
                 self._verify_plan = None
 
         self._compiled = {}
+        self._compiled_adv = {}
         self._broken = ""
         if not self._ineligible_reason:
             if native_enabled():
@@ -1203,6 +1219,153 @@ class Qwen4DraftProgram:
         self._compiled[key] = compiled
         return compiled
 
+    def _get_compiled_advance(
+        self,
+        *,
+        adv_rows: int,
+        caps: tuple[int, ...],
+        ratios: tuple[int, ...],
+        kv_steps: tuple[int, ...],
+        budgets: tuple[int, ...],
+        has_rope_delta: bool,
+        dtype: mx.Dtype,
+    ) -> Callable[..., tuple[mx.array, ...]]:
+        """Return a fixed-shape compiled cache-only advance function for ``adv_rows`` rows."""
+
+        from .models.qwen4_exp import _qsa_dense_verify_fused_enabled
+
+        qsa_fused = bool(_qsa_dense_verify_fused_enabled())
+        key = (
+            int(adv_rows),
+            caps,
+            ratios,
+            kv_steps,
+            budgets,
+            bool(has_rope_delta),
+            str(dtype),
+            qsa_fused,
+        )
+        fn = self._compiled_adv.get(key)
+        if fn is None:
+            fn = build_compiled_advance_fn(
+                self._text,
+                self._mtp,
+                self._layers,
+                caps=caps,
+                ratios=ratios,
+                kv_steps=kv_steps,
+                budgets=budgets,
+                has_rope_delta=has_rope_delta,
+            )
+            self._compiled_adv[key] = fn
+        return fn
+
+    @staticmethod
+    def _normalize_advance_inputs(
+        widened: mx.array,
+        token_id: int | mx.array,
+        advance_hidden: mx.array | None,
+        advance_tokens: Sequence[int] | np.ndarray | mx.array | None,
+        hidden_window: mx.array | None,
+    ) -> tuple[mx.array, mx.array, int]:
+        """Pack optional advance rows + draft-0 inputs into one contiguous pair.
+
+        Returns ``(all_hidden, all_tokens, adv_rows)`` where ``all_hidden`` has
+        shape ``[1, adv_rows + 1, C*H]`` and ``all_tokens`` has shape
+        ``[1, adv_rows + 1]`` int32. Combining advance + draft-0 into a single
+        input buffer guarantees zero shared-buffer aliasing in ``ReplaySite``
+        and allows callers holding ``verify_hidden[:, :W + 1, :]`` to pass
+        ``hidden_window`` with zero copy and zero concat.
+        """
+
+        if advance_tokens is None:
+            if hidden_window is not None:
+                raise ValueError(
+                    "advance_tokens is required when hidden_window is provided"
+                )
+            if advance_hidden is not None and int(advance_hidden.shape[1]) > 0:
+                raise ValueError(
+                    "advance_tokens is required when advance_hidden is non-empty"
+                )
+            if isinstance(token_id, mx.array):
+                token_arr = token_id.reshape(1, 1).astype(mx.int32)
+            else:
+                token_arr = mx.array([[int(token_id)]], dtype=mx.int32)
+            return widened, token_arr, 0
+
+        if isinstance(advance_tokens, mx.array):
+            adv_tok_mx = advance_tokens.reshape(1, -1).astype(mx.int32)
+            adv_rows = int(adv_tok_mx.shape[1])
+            adv_tok_list: list[int] | None = None
+        else:
+            adv_tok_list = [int(t) for t in advance_tokens]
+            adv_rows = len(adv_tok_list)
+            adv_tok_mx = None
+
+        if adv_rows == 0:
+            if advance_hidden is not None and int(advance_hidden.shape[1]) != 0:
+                raise ValueError(
+                    f"advance_hidden has {advance_hidden.shape[1]} rows for 0 advance_tokens"
+                )
+            if isinstance(token_id, mx.array):
+                token_arr = token_id.reshape(1, 1).astype(mx.int32)
+            else:
+                token_arr = mx.array([[int(token_id)]], dtype=mx.int32)
+            return widened, token_arr, 0
+
+        if adv_tok_list is not None and not isinstance(token_id, mx.array):
+            all_tokens = mx.array([[*adv_tok_list, int(token_id)]], dtype=mx.int32)
+        else:
+            tok_tail = (
+                token_id.reshape(1, 1).astype(mx.int32)
+                if isinstance(token_id, mx.array)
+                else mx.array([[int(token_id)]], dtype=mx.int32)
+            )
+            tok_head = (
+                adv_tok_mx
+                if adv_tok_mx is not None
+                else mx.array([adv_tok_list], dtype=mx.int32)
+            )
+            all_tokens = mx.concatenate([tok_head, tok_tail], axis=1)
+
+        if hidden_window is not None:
+            if (
+                hidden_window.ndim != 3
+                or int(hidden_window.shape[0]) != 1
+                or int(hidden_window.shape[1]) != adv_rows + 1
+            ):
+                raise ValueError(
+                    f"hidden_window must have shape [1, {adv_rows + 1}, C*H], "
+                    f"got {tuple(hidden_window.shape)}"
+                )
+            all_hidden = (
+                hidden_window
+                if hidden_window.dtype == widened.dtype
+                else hidden_window.astype(widened.dtype)
+            )
+        else:
+            if advance_hidden is None:
+                raise ValueError(
+                    "advance_hidden or hidden_window is required when advance_tokens is non-empty"
+                )
+            if (
+                advance_hidden.ndim != 3
+                or int(advance_hidden.shape[0]) != 1
+                or int(advance_hidden.shape[1]) != adv_rows
+            ):
+                raise ValueError(
+                    f"advance_hidden must have shape [1, {adv_rows}, C*H], "
+                    f"got {tuple(advance_hidden.shape)}"
+                )
+            adv_h = (
+                advance_hidden
+                if advance_hidden.dtype == widened.dtype
+                else advance_hidden.astype(widened.dtype)
+            )
+            all_hidden = mx.concatenate([adv_h, widened], axis=1)
+
+        return all_hidden, all_tokens, adv_rows
+
     # ------------------------------------------------------------ execution
 
     def _resolve_rope_delta(
@@ -1241,7 +1404,10 @@ class Qwen4DraftProgram:
         uniforms_mx: mx.array | None,
         committed: int | None,
         rope_delta: int | None,
-    ) -> tuple[list[mx.array], int, bool] | None:
+        advance_hidden: mx.array | None = None,
+        advance_tokens: Sequence[int] | np.ndarray | mx.array | None = None,
+        hidden_window: mx.array | None = None,
+    ) -> tuple[list[mx.array], int, int, bool] | None:
         if self._broken:
             return _decline(self._broken)
         if self._ineligible_reason:
@@ -1250,6 +1416,17 @@ class Qwen4DraftProgram:
             return _decline("draft_layers")
         assert self._head is not None
 
+        all_hidden, all_tokens, adv_rows = self._normalize_advance_inputs(
+            widened,
+            token_id,
+            advance_hidden,
+            advance_tokens,
+            hidden_window,
+        )
+        if adv_rows > MAX_ADVANCE_ROWS:
+            return _decline("advance_rows_too_large")
+
+        total_rows = adv_rows + depth
         offsets: list[int] = []
         caps: list[int] = []
         ratios: list[int] = []
@@ -1259,7 +1436,7 @@ class Qwen4DraftProgram:
             if not hasattr(entry, "kv") or not hasattr(entry, "raw_keys"):
                 return _decline("not_qsa_cache")
             off, cap, ratio, _modified = _prepare_qsa_layer_buffers(
-                entry, layer, depth=depth, dtype=widened.dtype
+                entry, layer, depth=total_rows, dtype=all_hidden.dtype
             )
             offsets.append(off)
             caps.append(cap)
@@ -1279,12 +1456,21 @@ class Qwen4DraftProgram:
             return _decline(delta_decline)
         has_rope_delta = resolved_delta is not None
 
-        if isinstance(token_id, mx.array):
-            token_arr = token_id.reshape(1, 1).astype(mx.int32)
-        else:
-            token_arr = mx.array([[int(token_id)]], dtype=mx.int32)
         offset_arr = mx.array(base_offset, dtype=mx.int32)
 
+        adv_fn = (
+            self._get_compiled_advance(
+                adv_rows=adv_rows,
+                caps=tuple(caps),
+                ratios=tuple(ratios),
+                kv_steps=tuple(kv_steps),
+                budgets=tuple(budgets),
+                has_rope_delta=has_rope_delta,
+                dtype=all_hidden.dtype,
+            )
+            if adv_rows > 0
+            else None
+        )
         step_fn = self._get_compiled_step(
             mode=mode,
             caps=tuple(caps),
@@ -1292,12 +1478,12 @@ class Qwen4DraftProgram:
             kv_steps=tuple(kv_steps),
             budgets=tuple(budgets),
             has_rope_delta=has_rope_delta,
-            dtype=widened.dtype,
+            dtype=all_hidden.dtype,
         )
 
         # Assemble inputs in fixed layout and drop container refs so MLX and
         # ReplaySite can donate/write cache banks in place.
-        inputs: list[mx.array] = [widened, token_arr, offset_arr]
+        inputs: list[mx.array] = [all_hidden, all_tokens, offset_arr]
         for entry in mtp_cache:
             inputs.extend((entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled))
             entry.kv.keys = None
@@ -1324,9 +1510,9 @@ class Qwen4DraftProgram:
             out_base = first_cache_out + 4 * li
             windows.extend(
                 (
-                    (in_base, 2, 2, depth, out_base),          # kv.keys [1, H_kv, cap, D]
-                    (in_base + 1, 2, 2, depth, out_base + 1),  # kv.values [1, H_kv, cap, D]
-                    (in_base + 2, 1, 2, depth, out_base + 2),  # raw_keys [1, cap, D_idx]
+                    (in_base, 2, 2, total_rows, out_base),          # kv.keys [1, H_kv, cap, D]
+                    (in_base + 1, 2, 2, total_rows, out_base + 1),  # kv.values [1, H_kv, cap, D]
+                    (in_base + 2, 1, 2, total_rows, out_base + 2),  # raw_keys [1, cap, D_idx]
                 )
             )
 
@@ -1336,8 +1522,9 @@ class Qwen4DraftProgram:
             "qwen4_draft",
             mode,
             int(depth),
+            int(adv_rows),
             num_layers,
-            str(widened.dtype),
+            str(all_hidden.dtype),
             self._head.identity_key,
             has_rope_delta,
             self._top_k if mode == "sampled" else 0,
@@ -1367,8 +1554,8 @@ class Qwen4DraftProgram:
             outputs = list(ticket.outputs)
             inputs.clear()
         else:
-            cur_widened = inputs[0]
-            cur_token = inputs[1]
+            in_hidden = inputs[0]
+            in_tokens = inputs[1]
             cur_offset = inputs[2]
             cur_caches = list(inputs[3 : 3 + 4 * num_layers])
             u_all = inputs[3 + 4 * num_layers] if mode == "sampled" else None
@@ -1381,9 +1568,39 @@ class Qwen4DraftProgram:
             step_vals: list[mx.array] = []
             step_probs: list[mx.array] = []
             out_logits: mx.array | None = None
+            adv_args: list[mx.array] = []
             step_args: list[mx.array] = []
 
             try:
+                if adv_rows > 0:
+                    assert adv_fn is not None
+                    adv_hid = in_hidden[:, :adv_rows, :]
+                    adv_tok = in_tokens[:, :adv_rows]
+                    cur_widened = in_hidden[:, adv_rows : adv_rows + 1, :]
+                    cur_token = in_tokens[:, adv_rows : adv_rows + 1]
+                    in_hidden = None
+                    in_tokens = None
+
+                    adv_args = [adv_hid, adv_tok, cur_offset, *cur_caches]
+                    cur_caches = []
+                    if rd_arr is not None:
+                        adv_args.append(rd_arr)
+                    adv_out = adv_fn(*adv_args)
+                    adv_args.clear()
+                    adv_hid = None
+                    adv_tok = None
+                    cur_offset = adv_out[0]
+                    cur_caches = list(adv_out[1:])
+                    adv_out = None
+                    # Release MLX command-encoder refs before draft step 0 so
+                    # every QSA bank is donated in place across advance -> draft.
+                    mx.eval(cur_offset, *cur_caches)
+                else:
+                    cur_widened = in_hidden
+                    cur_token = in_tokens
+                    in_hidden = None
+                    in_tokens = None
+
                 for d in range(depth):
                     step_args = [cur_widened, cur_token, cur_offset, *cur_caches]
                     cur_caches = []
@@ -1486,7 +1703,12 @@ class Qwen4DraftProgram:
                 cur_token = None
                 cur_offset = None
             except Exception as exc:  # noqa: BLE001 - restore caches and fall back cleanly
-                restore = cur_caches if len(cur_caches) == 4 * num_layers else step_args[3 : 3 + 4 * num_layers]
+                if len(cur_caches) == 4 * num_layers:
+                    restore = cur_caches
+                elif len(step_args) >= 3 + 4 * num_layers:
+                    restore = step_args[3 : 3 + 4 * num_layers]
+                else:
+                    restore = adv_args[3 : 3 + 4 * num_layers]
                 if len(restore) == 4 * num_layers:
                     for li, entry in enumerate(mtp_cache):
                         base = 4 * li
@@ -1509,7 +1731,7 @@ class Qwen4DraftProgram:
             mx.eval(*outputs)
 
         # Install updated cache leaves back into QSACache entries.
-        new_offset = base_offset + depth
+        new_offset = base_offset + total_rows
         for li, entry in enumerate(mtp_cache):
             out_base = first_cache_out + 4 * li
             entry.kv.keys = outputs[out_base]
@@ -1520,7 +1742,7 @@ class Qwen4DraftProgram:
             entry.pooled_len = new_offset // ratios[li]
             entry.pooled_f32_t = None
 
-        return outputs, base_offset, native_used
+        return outputs, base_offset, adv_rows, native_used
 
     def run_chain(
         self,
@@ -1531,14 +1753,26 @@ class Qwen4DraftProgram:
         uniforms: Sequence[float] | np.ndarray | mx.array | None = None,
         committed: int | None = None,
         rope_delta: int | None = None,
+        advance_hidden: mx.array | None = None,
+        advance_tokens: Sequence[int] | np.ndarray | mx.array | None = None,
+        hidden_window: mx.array | None = None,
     ) -> Qwen4DraftChainResult | None:
-        """Execute ``self.depth`` chained MTP draft steps in one compiled/native program.
+        """Execute optional cache-only advance (``W`` rows) + ``self.depth`` draft steps in ONE CB.
+
+        When ``advance_tokens`` (with ``advance_hidden`` or ``hidden_window``)
+        is supplied, advances the MTP ``QSACache`` by those ``W`` committed
+        verified rows and immediately runs all ``self.depth`` draft steps
+        inside ONE ``ReplaySite("qwen4.draft")`` native Metal command buffer
+        with zero eager Python re-forward and zero host sync between advance
+        and draft.
 
         In sampled mode, ``uniforms`` must provide ``self.depth`` host float64
         uniforms drawn from the request RNG in step order. Every device pick is
         verified in float64 via :func:`qwen4_draft_device_chain.host_distribution`
         and :func:`qwen4_draft_device_chain.host_pick`; any boundary disagreement
-        sets ``cut_at`` and trims the QSA cache back to ``base_offset + cut_at + 1``.
+        sets ``cut_at`` and trims the QSA cache back to
+        ``base_offset + adv_rows + cut_at + 1`` (preserving all committed
+        advanced rows).
         """
 
         depth = self.depth
@@ -1568,14 +1802,20 @@ class Qwen4DraftProgram:
             uniforms_mx=uniforms_mx,
             committed=committed,
             rope_delta=rope_delta,
+            advance_hidden=advance_hidden,
+            advance_tokens=advance_tokens,
+            hidden_window=hidden_window,
         )
         if executed is None:
             return None
-        outputs, _base_offset, native_used = executed
+        outputs, _base_offset, adv_rows, native_used = executed
 
         _REPORT["chains"] += 1
         _REPORT["modes"][mode] = _REPORT["modes"].get(mode, 0) + 1
         _REPORT["depths"][depth] = _REPORT["depths"].get(depth, 0) + 1
+        if adv_rows > 0:
+            _REPORT["fused_advances"] += 1
+            _REPORT["advance_rows"] += adv_rows
         if native_used:
             _REPORT["native_chains"] += 1
         else:
@@ -1595,6 +1835,7 @@ class Qwen4DraftProgram:
                 raw_support=None,
                 cut_at=None,
                 native_used=native_used,
+                advanced_rows=adv_rows,
             )
 
         # Sampled mode: host float64 verification & rollback on any boundary disagreement.
@@ -1620,7 +1861,7 @@ class Qwen4DraftProgram:
                 cand_probs_np[d],
             )
             if dist is None:
-                # Non-finite logits: roll back the entire chain cleanly before raising.
+                # Non-finite logits: roll back speculative draft rows cleanly before raising.
                 for entry in mtp_cache:
                     entry.trim(depth)
                     mx.eval(entry.raw_keys, entry.pooled)
@@ -1648,6 +1889,7 @@ class Qwen4DraftProgram:
             raw_support=(cand_locals_np, cand_vals_np, cand_probs_np),
             cut_at=cut_at,
             native_used=native_used,
+            advanced_rows=adv_rows,
         )
 
     def step(
@@ -1659,6 +1901,9 @@ class Qwen4DraftProgram:
         uniform: float | None = None,
         committed: int | None = None,
         rope_delta: int | None = None,
+        advance_hidden: mx.array | None = None,
+        advance_tokens: Sequence[int] | np.ndarray | mx.array | None = None,
+        hidden_window: mx.array | None = None,
     ) -> Qwen4DraftChainResult | None:
         """Convenience single-step entry point for ``depth == 1``."""
 
@@ -1672,6 +1917,9 @@ class Qwen4DraftProgram:
             uniforms=uniforms,
             committed=committed,
             rope_delta=rope_delta,
+            advance_hidden=advance_hidden,
+            advance_tokens=advance_tokens,
+            hidden_window=hidden_window,
         )
 
     def step_logits(
@@ -1682,11 +1930,15 @@ class Qwen4DraftProgram:
         *,
         committed: int | None = None,
         rope_delta: int | None = None,
+        advance_hidden: mx.array | None = None,
+        advance_tokens: Sequence[int] | np.ndarray | mx.array | None = None,
+        hidden_window: mx.array | None = None,
     ) -> tuple[mx.array, mx.array, bool] | None:
         """Single-step (``D=1``) native draft returning ``(logits, next_widened, native_used)``.
 
-        Updates ``mtp_cache`` in place and returns the compact FR-Spec row (when
-        FR-Spec is active) or full vocabulary logits ``[1, 1, rows]``.
+        Updates ``mtp_cache`` in place (after any optional fused advance rows)
+        and returns the compact FR-Spec row (when FR-Spec is active) or full
+        vocabulary logits ``[1, 1, rows]``.
         """
 
         executed = self._execute_graph(
@@ -1698,14 +1950,20 @@ class Qwen4DraftProgram:
             uniforms_mx=None,
             committed=committed,
             rope_delta=rope_delta,
+            advance_hidden=advance_hidden,
+            advance_tokens=advance_tokens,
+            hidden_window=hidden_window,
         )
         if executed is None:
             return None
-        outputs, _base_offset, native_used = executed
+        outputs, _base_offset, adv_rows, native_used = executed
         _REPORT["chains"] += 1
         _REPORT["steps"] += 1
         _REPORT["modes"]["logits"] = _REPORT["modes"].get("logits", 0) + 1
         _REPORT["depths"][1] = _REPORT["depths"].get(1, 0) + 1
+        if adv_rows > 0:
+            _REPORT["fused_advances"] += 1
+            _REPORT["advance_rows"] += adv_rows
         if native_used:
             _REPORT["native_chains"] += 1
         else:
@@ -1760,6 +2018,7 @@ def for_request(
 __all__ = [
     "DRAFT_SITE",
     "HISTORY_STEP",
+    "MAX_ADVANCE_ROWS",
     "NATIVE_SWITCH",
     "Qwen4DraftChainResult",
     "Qwen4DraftProgram",
