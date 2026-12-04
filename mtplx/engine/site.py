@@ -2712,7 +2712,8 @@ class ReplaySite:
             "outputs": len(ir.outputs),
             "inputs_written_in_place": [
                 {"input": index, "shape": list(arr.shape), "dtype": arr.dtype, "nbytes": arr.nbytes}
-                for index, arr in enumerate(ir.inputs) if by_id[arr.buffer].clobbered
+                for index, arr in enumerate(ir.inputs)
+                if arr.buffer in by_id and by_id[arr.buffer].clobbered
             ],
             "outputs_in_input_buffers": {str(k): v for k, v in sorted(ir.output_alias.items())},
             "marks": sorted({step.mark for step in ir.steps if step.mark}),
