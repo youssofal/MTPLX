@@ -221,7 +221,7 @@ class V3RoundCoordinator:
     def apply_grammar_masks_on_device(
         self,
         logits: mx.array,
-        row_bitmasks_u32: list[list[int]] | mx.array,
+        row_bitmasks_u32: list[list[int]] | mx.array | Any,
         *,
         slot_id: int = 0,
         rope_delta: int = 0,
@@ -235,6 +235,8 @@ class V3RoundCoordinator:
         ``execute_two_cb_round(..., grammar=...)`` Metal kernel directly on a fresh
         contiguous copy of ``logits`` (leaving the caller's raw logits untouched).
         """
+        import numpy as np
+
         from .engine import contracts
 
         orig_shape = tuple(int(x) for x in logits.shape)
@@ -246,11 +248,18 @@ class V3RoundCoordinator:
             flat_logits = mx.contiguous(logits)
             b = 1
 
-        if isinstance(row_bitmasks_u32, mx.array):
-            row_masks_list = [
-                [int(x) & 0xFFFFFFFF for x in row]
-                for row in row_bitmasks_u32.reshape(-1, int(row_bitmasks_u32.shape[-1])).tolist()
-            ]
+        if isinstance(row_bitmasks_u32, np.ndarray):
+            arr_u32 = np.ascontiguousarray(row_bitmasks_u32.view(np.uint32))
+            if arr_u32.ndim == 1:
+                arr_u32 = arr_u32.reshape(1, -1)
+            row_masks_list = arr_u32.reshape(-1, int(arr_u32.shape[-1])).tolist()
+        elif isinstance(row_bitmasks_u32, mx.array):
+            arr_u32 = np.ascontiguousarray(
+                np.asarray(row_bitmasks_u32).view(np.uint32)
+            )
+            if arr_u32.ndim == 1:
+                arr_u32 = arr_u32.reshape(1, -1)
+            row_masks_list = arr_u32.reshape(-1, int(arr_u32.shape[-1])).tolist()
         else:
             row_masks_list = [[int(x) & 0xFFFFFFFF for x in row] for row in row_bitmasks_u32]
 
@@ -258,6 +267,8 @@ class V3RoundCoordinator:
         words_per_row = len(row_masks_list[0]) if row_masks_list else 0
         native_receipt: dict[str, Any] = {
             "native_grammar_slot": False,
+            "gpu_grammar_masked": False,
+            "route": "mlx_vectorized_fallback",
             "rows_masked": int(n_rows),
             "vocab_size": int(v),
             "cb_count": 0,
@@ -279,6 +290,7 @@ class V3RoundCoordinator:
                     kept_count=int(n_rows),
                     capacity=max(int(capacity), int(offset) + int(n_rows) + 1),
                     offset=int(offset),
+                    committed_base_offset=int(offset),
                     rope_delta=int(rope_delta),
                     batch_size=int(b),
                     grammar_mask_stride=int(words_per_row),
@@ -309,6 +321,8 @@ class V3RoundCoordinator:
                     native_receipt.update(
                         {
                             "native_grammar_slot": True,
+                            "gpu_grammar_masked": True,
+                            "route": "v3_round_builder_cb",
                             "cb_count": int(flight_abi.cb_count),
                             "grammar_rows_masked": int(res.get("timing", {}).get("grammar_rows_masked", n_rows)),
                             "native_rounds": int(receipt_abi.native_rounds),
@@ -323,10 +337,15 @@ class V3RoundCoordinator:
         # Exact vectorized MLX fallback if native C++ builder is unavailable.
         masks_arr = mx.array(row_masks_list[:n_rows], dtype=mx.uint32)
         tok_idx = mx.arange(v, dtype=mx.uint32)
-        word_idx = mx.minimum(tok_idx >> mx.uint32(5), mx.uint32(max(0, words_per_row - 1)))
-        bit_shift = tok_idx & mx.uint32(31)
+        word_idx = mx.minimum(
+            tok_idx >> mx.array(5, dtype=mx.uint32),
+            mx.array(max(0, words_per_row - 1), dtype=mx.uint32),
+        )
+        bit_shift = tok_idx & mx.array(31, dtype=mx.uint32)
         gathered_words = mx.take(masks_arr, word_idx, axis=1)
-        allowed = ((gathered_words >> bit_shift[None, :]) & mx.uint32(1)) != mx.uint32(0)
+        allowed = (
+            (gathered_words >> bit_shift[None, :]) & mx.array(1, dtype=mx.uint32)
+        ) != mx.array(0, dtype=mx.uint32)
         neg_inf = mx.array(float("-inf"), dtype=flat_logits.dtype)
         masked_rows = mx.where(allowed, flat_logits[:n_rows], neg_inf)
         if n_rows < int(flat_logits.shape[0]):
@@ -334,6 +353,102 @@ class V3RoundCoordinator:
         else:
             out_flat = masked_rows
         return out_flat.reshape(orig_shape), native_receipt
+
+    def apply_constraint_window_masks(
+        self,
+        constraint: Any,
+        logits: mx.array,
+        window_tokens: list[int],
+        *,
+        slot_id: int = 0,
+        rope_delta: int = 0,
+        offset: int = 0,
+        capacity: int = 128,
+        has_image_history: bool = False,
+        prefer_native_cb: bool = False,
+    ) -> tuple[mx.array, dict[str, Any]]:
+        """Apply constrained-decoding window masks on Metal GPU with zero silent fallback.
+
+        When ``prefer_native_cb`` is True (``MTPLX_V3_NATIVE_GRAMMAR_CB=1``) and
+        the C++ ``V3RoundBuilder`` is available, runs the C++ 2-CB grammar kernel
+        directly via :meth:`apply_grammar_masks_on_device`. Otherwise computes the
+        packed bitmask in one C++ ``llguidance`` call and applies it in-stream on
+        Metal GPU via ``llguidance.mlx.apply_token_bitmask`` (zero extra host
+        eval barrier), falling back to :meth:`apply_grammar_masks_on_device` if
+        needed. Custom non-llguidance constraints delegate to
+        ``constraint.mask_window_logits`` with an explicit receipt.
+        """
+        is_llg = bool(
+            constraint is not None
+            and callable(getattr(constraint, "_bind", None))
+            and callable(getattr(constraint, "_check_matcher_error", None))
+            and callable(getattr(constraint, "mask_window_logits", None))
+        )
+        if not is_llg:
+            masked = constraint.mask_window_logits(logits, window_tokens)
+            return masked, {
+                "native_grammar_slot": False,
+                "gpu_grammar_masked": False,
+                "route": "custom_constraint",
+                "rows_masked": int(logits.shape[1]) if logits.ndim >= 2 else 1,
+            }
+
+        if not prefer_native_cb:
+            masked = constraint.mask_window_logits(logits, window_tokens)
+            return masked, {
+                "native_grammar_slot": False,
+                "gpu_grammar_masked": True,
+                "route": "llg_metal_kernel",
+                "rows_masked": min(int(logits.shape[1]), len(window_tokens) + 1),
+            }
+
+        # Explicit C++ V3RoundBuilder 2-CB grammar masking path.
+        try:
+            import llguidance.mlx as _llg_mlx
+
+            if constraint._matcher is None:
+                constraint._bind(int(logits.shape[-1]))
+            if constraint._matcher.is_stopped():
+                constraint._check_matcher_error()
+                return logits, {
+                    "native_grammar_slot": False,
+                    "gpu_grammar_masked": False,
+                    "route": "matcher_stopped",
+                    "rows_masked": 0,
+                }
+            started = time.perf_counter()
+            rows = int(logits.shape[1])
+            drafts = [int(t) for t in window_tokens[: max(0, rows - 1)]]
+            bitmask = _llg_mlx.allocate_token_bitmask(len(drafts) + 1, int(logits.shape[-1]))
+            constraint._matcher.unsafe_compute_mask_ptr_with_draft_token(
+                bitmask.ctypes.data,
+                bitmask.shape[1] * bitmask.itemsize,
+                drafts,
+            )
+            constraint._check_matcher_error()
+            masked, receipt = self.apply_grammar_masks_on_device(
+                logits,
+                bitmask,
+                slot_id=slot_id,
+                rope_delta=rope_delta,
+                offset=offset,
+                capacity=capacity,
+                has_image_history=has_image_history,
+            )
+            constraint.mask_time_s = float(getattr(constraint, "mask_time_s", 0.0)) + (
+                time.perf_counter() - started
+            )
+            constraint.masked_steps = int(getattr(constraint, "masked_steps", 0)) + len(drafts) + 1
+            return masked, receipt
+        except Exception as exc:
+            masked = constraint.mask_window_logits(logits, window_tokens)
+            return masked, {
+                "native_grammar_slot": False,
+                "gpu_grammar_masked": True,
+                "route": "llg_metal_kernel_fallback",
+                "fallback_error": f"{type(exc).__name__}: {exc}",
+                "rows_masked": min(int(logits.shape[1]), len(window_tokens) + 1),
+            }
 
     def execute_two_cb_tree_commit(
         self,
@@ -346,6 +461,7 @@ class V3RoundCoordinator:
         offset: int = 0,
         capacity: int = 128,
         rope_delta: int = 0,
+        batch_size: int = 1,
         bonus_token_id: int = -1,
         pending_input_token_id: int = -1,
         has_grammar: bool = False,
@@ -386,8 +502,9 @@ class V3RoundCoordinator:
             kept_count=int(kept),
             capacity=max(int(capacity), int(offset) + int(width) + 1),
             offset=int(offset),
+            committed_base_offset=int(offset),
             rope_delta=int(rope_delta),
-            batch_size=1,
+            batch_size=max(1, int(batch_size)),
             page_size_tokens=int((kv_commit or {}).get("page_size_tokens", 0)),
             has_grammar=bool(has_grammar),
             has_image_history=bool(has_image_history or rope_delta != 0),
@@ -860,12 +977,32 @@ def _output_name(index: int) -> str:
     return names[index] if index < len(names) else f"output[{index}] (committed leaves, then a sampled round's reads)"
 
 
+def _round_pins(rt: Any) -> list:
+    """Pins for the round site, including unwrapped ``CoarseToFineDraftLMHead.full_head``."""
+    from mlx.utils import tree_flatten
+
+    from .draft_program import _pins
+    from .mtp_patch import _text_model
+
+    arrays = list(_pins(rt))
+    if rt is None:
+        return arrays
+    seen = {id(array) for array in arrays}
+    head = getattr(_text_model(rt.model), "_mtplx_draft_lm_head", None)
+    project, _compact, _c2f = _unwrap_draft_projection(head)
+    if project is not None and project is not head and hasattr(project, "parameters"):
+        for _name, value in tree_flatten(project.parameters()):
+            if hasattr(value, "nbytes") and id(value) not in seen:
+                seen.add(id(value))
+                arrays.append(value)
+    return arrays
+
+
 def round_site(rt: Any):
     """The runtime's round site (one per loaded model; its programs serve every request)."""
 
     import weakref
 
-    from .draft_program import _pins
     from .engine import sites_qwen4
     from .engine.site import ReplaySite
 
@@ -876,7 +1013,7 @@ def round_site(rt: Any):
         # a bank a running command buffer still holds; this site settles such
         # a pair on the shorter (``site.copies_only``), with two bit checks.
         site = ReplaySite(ROUND_SITE, output_names=_output_name, settle_copies=True)
-        site.pin_from(lambda: _pins(ref()))
+        site.pin_from(lambda: _round_pins(ref()))
         site.pin_before_each_recording(sites_qwen4.persistent_operands)
         object.__setattr__(rt, _SITE_ATTRIBUTE, site)
         sites_qwen4._SITES.add(site)
@@ -1178,6 +1315,7 @@ class RoundLane:
             if is_lookup_copy:
                 # Lookup-copy skipped draft_step, so MTP history needs [anchor, tentative[:accepted]].
                 begin = offset
+                hist_pos = rotary_base if has_rotary_input else None
                 blank = mx.zeros((1, heads, eff_width, width_dim), dtype=k.dtype)
                 possible_k, possible_v = [], []
                 for kept_total in range(1, eff_width + 1):
@@ -1185,7 +1323,8 @@ class RoundLane:
                     hist_h = h if kept_total == 1 else mx.concatenate([h, hidden[:, :kept_total - 1, :]], axis=1)
                     hist_t = anchor if kept_total == 1 else mx.concatenate([anchor, tentative[:, :kept_total - 1]], axis=1)
                     text.mtp_update_cache(hist_h, hist_t, mtp_cache=[part],
-                                          concat_order=order, mtp_hidden_variant=variant)
+                                          concat_order=order, mtp_hidden_variant=variant,
+                                          position_offset=hist_pos)
                     if kept_total < eff_width:
                         possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept_total:]], axis=2))
                         possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept_total:]], axis=2))
@@ -1197,6 +1336,7 @@ class RoundLane:
                 next_v = mx.slice_update(v, v_patch, begin.reshape(1), axes=(2,))
             else:
                 begin = offset + 1
+                hist_pos = (rotary_base + 1) if has_rotary_input else None
                 # Rows past the kept prefix lie past the next history offset, which
                 # no read reaches before the next round's draft writes them, so
                 # they are written as zeros: reading the bank's old rows here would
@@ -1207,7 +1347,8 @@ class RoundLane:
                 for kept in range(1, eff_width):
                     part = _Projected(k, v, begin, extent)
                     text.mtp_update_cache(hidden[:, :kept, :], tentative[:, :kept], mtp_cache=[part],
-                                          concat_order=order, mtp_hidden_variant=variant)
+                                          concat_order=order, mtp_hidden_variant=variant,
+                                          position_offset=hist_pos)
                     possible_k.append(mx.concatenate([part.appended_keys, blank[:, :, kept:]], axis=2))
                     possible_v.append(mx.concatenate([part.appended_values, blank[:, :, kept:]], axis=2))
                 k_patch, v_patch = _choose(possible_k, accepted), _choose(possible_v, accepted)
@@ -1298,7 +1439,9 @@ class RoundLane:
             eff_rope_delta = int(getattr(self.bank, "_rope_delta_value", 0) or 0)
 
         if draft_rotary_offset is not None:
-            eff_rotary = int(draft_rotary_offset)
+            eff_rotary = int(draft_rotary_offset) + (
+                int(self.draft_rope_delta) if self.draft_rope_delta is not None else 0
+            )
             has_rotary_input = True
         elif self.draft_rope_delta is not None:
             eff_rotary = offset + int(self.draft_rope_delta)

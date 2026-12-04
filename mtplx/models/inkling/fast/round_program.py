@@ -1741,6 +1741,7 @@ def _commit_target(st, deltas, kept, rows: int):
 # ---------------------------------------------------------------------------
 
 CACHED_RESIDUAL_MIX_ENV = "MTPLX_INKLING_EXP_CACHED_RESIDUAL_MIX"
+CACHED_RESIDUAL_MIX_ALIAS_ENV = "MTPLX_INKLING_CACHED_RESIDUAL_MIX"
 CACHED_RESIDUAL_MIX_MAX_TG_BYTES = 16 * 1024
 CACHED_RESIDUAL_MIX_MAX_SOURCES = 8
 CACHED_RESIDUAL_MIX_MAX_OUTPUTS = 8
@@ -1748,8 +1749,15 @@ CACHED_RESIDUAL_MIX_MAX_REGS_PER_THREAD = 64
 
 
 def cached_residual_mix_enabled() -> bool:
-    """Whether the single-pass cached residual mix experiment is opted in (default OFF)."""
-    return os.environ.get(CACHED_RESIDUAL_MIX_ENV, "0").strip().lower() in ("1", "on", "true", "yes")
+    """Whether the single-pass cached residual mix experiment is opted in (default OFF).
+
+    Honors both ``MTPLX_INKLING_EXP_CACHED_RESIDUAL_MIX`` (primary / scoped override)
+    and ``MTPLX_INKLING_CACHED_RESIDUAL_MIX`` (overnight qualification harness alias).
+    """
+    raw = os.environ.get(CACHED_RESIDUAL_MIX_ENV)
+    if raw is None or not raw.strip():
+        raw = os.environ.get(CACHED_RESIDUAL_MIX_ALIAS_ENV, "0")
+    return raw.strip().lower() in ("1", "on", "true", "yes")
 
 
 def cached_residual_mix_tg_bytes(n_outputs: int, n_simdgroups: int = 8) -> int:

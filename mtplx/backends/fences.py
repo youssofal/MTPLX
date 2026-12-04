@@ -774,7 +774,15 @@ def v3_plan(
 
     # 3. v3_dense_mlp: strict Law 2 cell-fenced (M in [4, 8] GEMV, M=1 & M>8 stock MLX).
     is_dense = geom.experts is None and geom.mlp_width is not None
-    quant_cfg = config.get("quantization") or (text.get("quantization") if isinstance(text, Mapping) else None)
+    quant_cfg = (
+        config.get("quantization")
+        or config.get("quantization_config")
+        or (
+            (text.get("quantization") or text.get("quantization_config"))
+            if isinstance(text, Mapping)
+            else None
+        )
+    )
     q_bits = int(quant_cfg.get("bits", 4)) if isinstance(quant_cfg, Mapping) and quant_cfg.get("bits") else 4
     q_gs = int(quant_cfg.get("group_size", 64)) if isinstance(quant_cfg, Mapping) and quant_cfg.get("group_size") else 64
     dense_mlp_ok = False
@@ -805,17 +813,17 @@ def v3_plan(
     hc_applicable = geom.streams >= 2
     hc_reason = ""
     if hc_applicable:
-        if geom.stream_rank <= 0 or (geom.width % 32) != 0:
+        if geom.stream_rank is None or int(geom.stream_rank) <= 0 or (geom.width % 32) != 0:
             hc_reason = f"unsupported_hc_dims_w{geom.width}_r{geom.stream_rank}"
 
-    # 6. v3_qsa_index: pure-Metal QSA indexer for ANY QSA head count/dim (zero 4x128 hardcode).
+    # 6. v3_qsa_index: pure-Metal QSA indexer for ANY QSA head count/dim/ratio (zero closed-set fences).
     qsa_applicable = geom.selected_rows is not None
     qsa_reason = ""
     if qsa_applicable:
         assert geom.selected_rows is not None
-        if geom.selected_rows.head_dim not in (64, 128, 256):
+        if geom.selected_rows.head_dim <= 0 or (geom.selected_rows.head_dim % 32) != 0:
             qsa_reason = f"unsupported_qsa_head_dim_{geom.selected_rows.head_dim}"
-        elif geom.selected_rows.ratio not in (2, 4):
+        elif geom.selected_rows.ratio <= 0:
             qsa_reason = f"unsupported_qsa_ratio_{geom.selected_rows.ratio}"
 
     # 7. Law 1 vision fast lane (zero silent slow fallback; vision tower untouched BF16/FP16).

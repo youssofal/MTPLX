@@ -231,6 +231,43 @@ def reject_non_k1_a3b_whole_moe_request(rt: MTPLXRuntime, *, entrypoint: str) ->
         )
 
 
+_CURRENT_PREFILL_CONTEXT_TOKENS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "mtplx_current_prefill_context_tokens", default=None
+)
+
+
+def current_prefill_context_tokens(default: int = 0) -> int:
+    """Context-local prefill prompt length (zero mutable ``os.environ`` writes; Astra H9).
+
+    Checks (1) context-local ``_CURRENT_PREFILL_CONTEXT_TOKENS`` bound by
+    ``generation.py``, (2) ``v3_scheduler.current_prefill_len()`` when running
+    inside a V3 scheduler ``round_context_scope``, and (3) read-only fallback
+    to ``MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS`` for legacy callers/tests.
+    """
+    local = _CURRENT_PREFILL_CONTEXT_TOKENS.get()
+    if local is not None and int(local) > 0:
+        return int(local)
+    try:
+        from .batching.v3_scheduler import current_prefill_len
+
+        sched_len = int(current_prefill_len(0))
+        if sched_len > 0:
+            return sched_len
+    except Exception:
+        pass
+    return _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", default)
+
+
+@contextlib.contextmanager
+def _prefill_context_tokens_scope(prompt_tokens: int):
+    """Bind ``_CURRENT_PREFILL_CONTEXT_TOKENS`` in context-local storage only."""
+    tok = _CURRENT_PREFILL_CONTEXT_TOKENS.set(max(0, int(prompt_tokens)))
+    try:
+        yield
+    finally:
+        _CURRENT_PREFILL_CONTEXT_TOKENS.reset(tok)
+
+
 def ensure_a3b_whole_moe_request_preflight(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -243,17 +280,17 @@ def ensure_a3b_whole_moe_request_preflight(
 
     if not bool(getattr(rt, "a3b_whole_moe_installed", False)):
         return {"status": "disabled"}
-    os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = str(len(prompt_ids))
-    layout = _sustained_prefill_layout() if prefill_layout is None else prefill_layout
-    return _ensure_a3b_whole_moe_request_preflight(
-        rt,
-        rt.a3b_compiled_target_prefix_factory,
-        prompt_tokens=len(prompt_ids),
-        max_tokens=max_tokens,
-        hidden_variant=base_hidden_variant,
-        cache_factory=lambda: _make_target_prefill_cache(rt),
-        prefill_layout=layout,
-    )
+    with _prefill_context_tokens_scope(len(prompt_ids)):
+        layout = _sustained_prefill_layout() if prefill_layout is None else prefill_layout
+        return _ensure_a3b_whole_moe_request_preflight(
+            rt,
+            rt.a3b_compiled_target_prefix_factory,
+            prompt_tokens=len(prompt_ids),
+            max_tokens=max_tokens,
+            hidden_variant=base_hidden_variant,
+            cache_factory=lambda: _make_target_prefill_cache(rt),
+            prefill_layout=layout,
+        )
 
 
 def _resolve_runtime_mtp_hidden_variant(
@@ -2615,7 +2652,7 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     headroom = _auto_prefill_available_headroom_bytes(effective_ram)
     ctx = context_tokens
     if ctx is None:
-        ctx = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+        ctx = current_prefill_context_tokens(0)
     if ctx is not None and int(ctx) > 0:
         kv_per_tok = (
             _env_int("MTPLX_DENSE_KV_BYTES_PER_TOKEN", 0)
@@ -2956,7 +2993,7 @@ def _sustained_prefill_layout(context_tokens: int | None = None) -> str:
     if paged_kv_quant_mode_from_env() != "off":
         return "contiguous_then_repage"
     if context_tokens is None:
-        context_tokens = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+        context_tokens = current_prefill_context_tokens(0)
     dense_max = _dense_decode_max_context()
     if context_tokens > 0 and context_tokens <= dense_max:
         return "contiguous_dense_decode"
@@ -3112,7 +3149,7 @@ def _dense_decode_max_context() -> int:
 def _defer_verify_hidden_eval_enabled() -> bool:
     raw = (os.environ.get("MTPLX_DEFER_VERIFY_HIDDEN_EVAL") or "").strip().lower()
     if raw == "auto":
-        context_tokens = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+        context_tokens = current_prefill_context_tokens(0)
         dense_max = _dense_decode_max_context()
         return context_tokens > 0 and context_tokens <= dense_max
     return _env_truthy("MTPLX_DEFER_VERIFY_HIDDEN_EVAL")
@@ -3131,7 +3168,7 @@ def _verify_hidden_mode() -> str:
 def _clear_cache_every() -> int:
     raw = (os.environ.get("MTPLX_CLEAR_CACHE_EVERY") or "auto").strip().lower()
     if raw == "auto":
-        context_tokens = _env_int("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", 0)
+        context_tokens = current_prefill_context_tokens(0)
         # Lowered default 98304 -> 16384 so clear_cache fires for the typical
         # opencode subagent context regime (16-40K) where wired-memory pressure
         # has been observed in practice. The previous threshold only kicked in
@@ -4231,10 +4268,19 @@ def _maybe_install_coarse_to_fine_draft_head(
     if getattr(text, "_mtplx_frspec_draft_head", None) is not None and not explicit_force:
         return None, {"installed": False, "reason": "frspec_compact_active"}
 
+    eff_temp = float(draft_sampler.temperature) if draft_sampler.temperature > 0 else 1.0
+    eff_top_k = int(draft_sampler.top_k) if draft_sampler.top_k > 0 else 20
+    eff_top_p = float(draft_sampler.top_p) if 0.0 < draft_sampler.top_p <= 1.0 else 0.95
+
     existing = getattr(text, "_mtplx_coarse_to_fine_draft_head", None)
     if existing is not None:
         if getattr(text, "_mtplx_draft_lm_head", None) is not existing:
             text._mtplx_draft_lm_head = existing
+        # Refresh per-request sampling geometry so a greedy turn followed by a
+        # sampled turn (or different temp/top_k/top_p) never runs stale mass gates.
+        existing.temperature = eff_temp
+        existing.top_k = eff_top_k
+        existing.top_p = eff_top_p
         return existing, {
             "installed": True,
             "reused": True,
@@ -4312,9 +4358,6 @@ def _maybe_install_coarse_to_fine_draft_head(
         }
 
     shortlist_k = min(512, max(16, vocab_size // 4))
-    eff_temp = float(draft_sampler.temperature) if draft_sampler.temperature > 0 else 1.0
-    eff_top_k = int(draft_sampler.top_k) if draft_sampler.top_k > 0 else 20
-    eff_top_p = float(draft_sampler.top_p) if 0.0 < draft_sampler.top_p <= 1.0 else 0.95
     try:
         started = time.perf_counter()
         c2f = CoarseToFineDraftLMHead.from_head(
@@ -4414,10 +4457,12 @@ class _V3PanelFencedBinding:
         if use_panel:
             from .kernels.expert_block import v3_panel
 
-            if v3_panel.supports_geometry(g):
+            _panel_ok, _panel_why = v3_panel.supports_geometry(g)
+            if _panel_ok:
                 try:
-                    eff_h = h if h is not None else mx.zeros(x.shape, dtype=g.dtype)
-                    out = v3_panel.forward_v3_panel(self._inner.block, g, eff_h, x)
+                    # Pass h directly: forward_v3_panel uses has_res=0 when h is None
+                    # (zero wasted residual allocation and zero residual global read).
+                    out = v3_panel.forward_v3_panel(self._inner.block, g, h, x)
                     self._stats["v3_panel_calls"] += 1
                     self._stats["v3_panel_rows"] += b * rows
                     self._stats["v3_panel_widths"].add(b * rows)
@@ -4425,6 +4470,8 @@ class _V3PanelFencedBinding:
                 except Exception as exc:
                     self._stats["v3_panel_errors"] += 1
                     self._stats["last_error"] = f"{type(exc).__name__}: {exc}"
+            elif _panel_why:
+                self._stats["last_decline_reason"] = str(_panel_why)
 
         self._stats["stock_fallback_calls"] += 1
         return None
@@ -4448,8 +4495,7 @@ class _V3PanelOnlyBinding:
 
         b, rows = int(x.shape[0]), int(x.shape[1])
         try:
-            eff_h = h if h is not None else mx.zeros(x.shape, dtype=self.geometry.dtype)
-            out = v3_panel.forward_v3_panel(self.block, self.geometry, eff_h, x)
+            out = v3_panel.forward_v3_panel(self.block, self.geometry, h, x)
             self._stats["v3_panel_calls"] += 1
             self._stats["v3_panel_rows"] += b * rows
             self._stats["v3_panel_widths"].add(b * rows)
@@ -4530,11 +4576,14 @@ def _ensure_v3_moe_panel_fence(rt: MTPLXRuntime) -> tuple[dict[str, Any], dict[s
                         g = eb_geometry.of_block(mlp)
                     except Exception:
                         g = None
+                    _panel_ok, _ = (
+                        v3_panel.supports_geometry(g) if g is not None else (False, None)
+                    )
                     if (
                         g is not None
                         and (int(g.experts) >= 64 or (int(g.experts) >= 16 and int(g.top_k) > 8))
                         and int(g.top_k) >= 4
-                        and v3_panel.supports_geometry(g)
+                        and _panel_ok
                     ):
                         served_cls = expert_block._served(type(mlp))
                         panel_binding = _V3PanelOnlyBinding(mlp, g, stats)
@@ -4574,6 +4623,71 @@ def _v3_moe_panel_receipt(stats: dict[str, Any], base: dict[str, int]) -> dict[s
         "class_a_widths": sorted(int(w) for w in stats.get("class_a_widths", ())),
         "v3_panel_widths": sorted(int(w) for w in stats.get("v3_panel_widths", ())),
     }
+
+
+def _v3_dense_wiring_enabled() -> bool:
+    """Cell-fenced V3 dense MLP (4<=M<=8) wiring for Qwen3.5/3.6/3.8 Dense is ON by default (Law 2)."""
+    return _env_enabled_default_on("MTPLX_V3_DENSE_WIRING")
+
+
+def _ensure_v3_dense_wiring(rt: MTPLXRuntime, compute_mode: Any) -> dict[str, Any]:
+    """Idempotently install cell-fenced V3 dense wiring on Qwen3.5/3.6/3.8 Dense trunks.
+
+    Strictly skips non-dense / MoE models, Qwen4 (which wires ``v3_dense_mlp``
+    and ``v3_affine_panel`` directly inside ``mtplx/models/qwen4_exp.py``),
+    Inkling, and Gemma4. Never imports ``mtplx.smode`` in LOSSLESS mode.
+    """
+    if not _v3_dense_wiring_enabled():
+        return {"installed": False, "reason": "env_disabled"}
+    backend_id = getattr(rt, "backend_id", None)
+    if backend_id in {"gemma4_assistant", "inkling2_loop"}:
+        return {"installed": False, "reason": f"backend:{backend_id}"}
+
+    model = getattr(rt, "model", None)
+    if model is None:
+        return {"installed": False, "reason": "no_model"}
+    text = getattr(model, "language_model", model)
+    inner_model = getattr(text, "model", text)
+    layers = list(getattr(inner_model, "layers", []) or [])
+    if not layers:
+        return {"installed": False, "reason": "no_layers"}
+
+    has_dense_mlp = False
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        if getattr(mlp, "switch_mlp", None) is not None:
+            return {"installed": False, "reason": "moe_model"}
+        if type(mlp).__module__ == "mtplx.models.qwen4_exp":
+            return {"installed": False, "reason": "qwen4_native_wiring"}
+        if (
+            hasattr(mlp, "gate_proj")
+            and hasattr(mlp, "up_proj")
+            and hasattr(mlp, "down_proj")
+        ):
+            has_dense_mlp = True
+    if not has_dense_mlp:
+        return {"installed": False, "reason": "no_dense_mlp_layers"}
+
+    try:
+        from .models.qwen35_v3_wiring import install_v3_dense_wiring
+
+        report = install_v3_dense_wiring(rt, compute_mode=compute_mode)
+        return {
+            "installed": True,
+            "family": str(report.family),
+            "compute_mode": str(report.compute_mode),
+            "mlp_layers_wired": int(report.mlp_layers_wired),
+            "gdn_layers_wired": int(report.gdn_layers_wired),
+            "attn_layers_wired": int(report.attn_layers_wired),
+            "mlp_cell_fence": list(report.mlp_cell_fence),
+        }
+    except Exception as exc:
+        return {
+            "installed": False,
+            "reason": f"install_error:{type(exc).__name__}: {exc}",
+        }
 
 
 class _SModeTieredRotKVCacheAdapter:
@@ -4902,8 +5016,26 @@ class _SModeRequestSession:
                 values = values.reshape(b, seq_len, self_attn.num_key_value_heads, -1).transpose(
                     0, 2, 1, 3
                 )
-                queries = self_attn.rope(queries, offset=cache.offset)
-                keys = self_attn.rope(keys, offset=cache.offset)
+                rope_offset = int(cache.offset)
+                # Preserve Law 1 post-image M-RoPE delta when self_attn.rope is a plain
+                # nn.RoPE (DenseMRopeAdapter already resolves dense_mrope_state() from
+                # the host cache offset, so we never double-count).
+                from .dense_mrope import DenseMRopeAdapter, dense_mrope_state
+
+                if not isinstance(self_attn.rope, DenseMRopeAdapter):
+                    _dm_state = dense_mrope_state()
+                    if _dm_state is not None and rope_offset >= int(_dm_state.length):
+                        rope_offset += int(_dm_state.delta)
+                    else:
+                        from .attention_context import vision_rope_state
+
+                        _vr_state = vision_rope_state()
+                        if _vr_state is not None:
+                            _vr_table, _vr_delta = _vr_state
+                            if rope_offset >= int(_vr_table.shape[-1]):
+                                rope_offset += int(_vr_delta)
+                queries = self_attn.rope(queries, offset=rope_offset)
+                keys = self_attn.rope(keys, offset=rope_offset)
                 cache.update_and_fetch(keys, values)
 
                 # Attend via S-Mode TieredRotKVCache (rot_int8 / rot_k5v4 Metal kernel!).
@@ -8481,6 +8613,24 @@ def _with_vision_rope(fn):
     return wrapper
 
 
+def _with_prefill_context_tokens(fn):
+    """Bind context-local ``_CURRENT_PREFILL_CONTEXT_TOKENS`` from ``prompt_ids`` (zero os.environ writes)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pids = kwargs.get("prompt_ids")
+        if pids is None and len(args) >= 2:
+            pids = args[1]
+        if pids is not None:
+            with _prefill_context_tokens_scope(len(pids)):
+                return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_with_prefill_context_tokens
 @_with_ple_first_gather_early
 @_with_vision_rope
 def restore_or_prefill_prompt_state(
@@ -8571,7 +8721,6 @@ def restore_or_prefill_prompt_state(
     # Normalized once: the bank's per-entry compares are shared across its
     # lookups when they are handed the same tuple object.
     prompt_tuple = as_token_tuple(prompt_ids)
-    os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = str(len(prompt_ids))
     mtp_history_policy = _resolve_mtp_history_policy(
         mtp_history_policy,
         len(prompt_ids),
@@ -11645,6 +11794,7 @@ def _commit_ar_prompt_state(
         }
 
 
+@_with_prefill_context_tokens
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
 @counted_request
@@ -11681,14 +11831,6 @@ def generate_ar(
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
     _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
-    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
-    _smode_session = (
-        _SModeRequestSession(
-            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
-        )
-        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
-        else None
-    )
     reject_non_k1_a3b_whole_moe_request(rt, entrypoint="generate_ar")
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         if constraint is not None:
@@ -11724,6 +11866,15 @@ def generate_ar(
             abort_check=abort_check,
             vision_splice=vision_splice,
         )
+    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
+    _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)
+    _smode_session = (
+        _SModeRequestSession(
+            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
+        )
+        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+        else None
+    )
     counter_start = _runtime_counter_snapshot(rt)
     first_logprobs: FirstTokenLogprobs | None = None
     rng = np.random.default_rng(seed)
@@ -12066,6 +12217,7 @@ def generate_ar(
         profiler = _ar_forward_profiler(step)
         with (
             attention_phase("ar_decode"),
+            _vision_rope_scope_for(vision_splice),
             _smode_session.tiered_rot_kv_attention_scope()
             if _smode_session is not None
             else contextlib.nullcontext(),
@@ -12132,7 +12284,13 @@ def generate_ar(
         # forwarding it, so the cache is one token short of the committed
         # sequence and must be extended here.
         try:
-            with attention_phase("ar_decode"):
+            with (
+                attention_phase("ar_decode"),
+                _vision_rope_scope_for(vision_splice),
+                _smode_session.tiered_rot_kv_attention_scope()
+                if _smode_session is not None
+                else contextlib.nullcontext(),
+            ):
                 tail_result = rt.forward_ar(
                     mx.array([[int(tokens[-1])]]),
                     cache=cache,
@@ -12271,6 +12429,10 @@ def generate_ar(
             if _smode_session is not None
             else _lossless_smode_receipt()
         ),
+        v3_runtime_receipt={
+            "compute_mode": _compute_mode_label(_resolved_compute_mode),
+            "v3_dense_wiring": _v3_dense_wiring_receipt,
+        },
         events=events,
     )
     _attach_runtime_diagnostics(
@@ -13013,6 +13175,7 @@ def _with_smode_request_cleanup(fn):
     return wrapper
 
 
+@_with_prefill_context_tokens
 @_with_smode_request_cleanup
 @_with_dense_mrope_request
 @_with_inkling_attention_receipt
@@ -13092,14 +13255,6 @@ def generate_mtpk(
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
     _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
-    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
-    _smode_session = (
-        _SModeRequestSession(
-            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
-        )
-        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
-        else None
-    )
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         def _dispatch_gemma4_assistant(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
             from .backends.gemma4_assistant import generate_gemma4_assistant
@@ -13158,6 +13313,15 @@ def generate_mtpk(
                         store_prefix_snapshot=store_prefix_snapshot, verify_strategy=verify_strategy,
                         thinking_guard=thinking_guard,
                         warmup=bool((trace_metadata or {}).get("warmup")))
+    _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
+    _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)
+    _smode_session = (
+        _SModeRequestSession(
+            rt, _resolved_compute_mode, prompt_len=len(prompt_ids), max_tokens=max_tokens
+        )
+        if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
+        else None
+    )
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft
@@ -13368,7 +13532,6 @@ def generate_mtpk(
             mtp_history_policy=mtp_history_policy,
         )
     if bool(getattr(rt, "a3b_whole_moe_installed", False)):
-        os.environ["MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS"] = str(len(prompt_ids))
         whole_moe_prefill_layout = _sustained_prefill_layout()
         validate_a3b_whole_moe_request(
             verify_strategy=verify_strategy,
@@ -15661,13 +15824,14 @@ def generate_mtpk(
         _draft_program_admission["reason"] = "declined:" + ",".join(_draft_program_blockers)
         draft_program = None
     else:
-        draft_program = _draft_program.for_request(
-            rt,
-            sampler=sampler,
-            draft_sampler=draft_sampler,
-            hidden_variant=mtp_hidden_variant,
-            why_not=_draft_program_admission,
-        )
+        with _unwrap_c2f_full_head_scope(rt):
+            draft_program = _draft_program.for_request(
+                rt,
+                sampler=sampler,
+                draft_sampler=draft_sampler,
+                hidden_variant=mtp_hidden_variant,
+                why_not=_draft_program_admission,
+            )
     # Whole rounds as one program (MTPLX_ROUND_PROGRAM=1; mtplx/round_program.py):
     # Wave 3A-1 eliminates the legacy decline blockers (dynamic depth/width &
     # max_tokens tail clamp, image rope_delta, mtp_position_mode, coarse-to-fine
@@ -15926,6 +16090,21 @@ def generate_mtpk(
                 _round_coverage.record_decline(
                     "round_lane:" + str(_round_lane_admission["round_program"])
                 )
+    # Pre-bind loop-invariant policy & env flags outside the hot decode loop
+    # (zero per-round os.environ reads; keeps prebound policy surface clean).
+    _rl_allow_tail_full_depth = (
+        sampler.temperature <= 0
+        and adaptive_policy is None
+        and adaptive_width_policy is None
+        and draft_margin_threshold is None
+    )
+    _lc_max_draft_env = _env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN", 0)
+    _lc_skip_verify_snapshot = _skip_verify_snapshot()
+    _omit_bonus_enabled = _omit_speculative_bonus_enabled()
+    _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
+    _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
+    _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
+    _v3_grammar_route_counts: Counter[str] = Counter()
     while len(tokens) < max_tokens:
         if _lookup_slot is not None and _lookup_synced_len < len(tokens):
             _lookup_slot.append_committed(tokens[_lookup_synced_len:])
@@ -15939,9 +16118,10 @@ def generate_mtpk(
                 if _sampled_chain_compact_plan is not None:
                     if _vocab_guard.full:
                         if _sampled_chain_full_plan is None and _sampled_chain_full_reason is None:
-                            _sampled_chain_full_plan, _sampled_chain_full_reason = (
-                                _qwen4_sampled_chain.claim_full(rt, draft_sampler)
-                            )
+                            with _unwrap_c2f_full_head_scope(rt):
+                                _sampled_chain_full_plan, _sampled_chain_full_reason = (
+                                    _qwen4_sampled_chain.claim_full(rt, draft_sampler)
+                                )
                         _sampled_chain_plan = _sampled_chain_full_plan
                     else:
                         _sampled_chain_plan = _sampled_chain_compact_plan
@@ -16403,7 +16583,7 @@ def generate_mtpk(
                             time.perf_counter() - started_indexer_stage,
                         )
                 _cc_before = None
-                if not _env_truthy("MTPLX_SKIP_VERIFY_SNAPSHOT"):
+                if not _lc_skip_verify_snapshot:
                     started = time.perf_counter()
                     _cc_before = snapshot_untrimmable_cache(cache)
                     snapshot_time += time.perf_counter() - started
@@ -16998,7 +17178,6 @@ def generate_mtpk(
                 or len(tokens) < ccopy_suspend_until
             )
         ):
-            _lc_max_draft_env = _env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN", 0)
             _lc_max_draft = (
                 max(1, min(31, _lc_max_draft_env))
                 if _lc_max_draft_env > 0
@@ -17023,6 +17202,128 @@ def generate_mtpk(
                 if constraint is not None:
                     _lc_block = _lc_block[: constraint.validate_prefix(_lc_block)]
                 if _lc_block:
+                    if (
+                        _round_lane is not None
+                        and not _round_lane.sampled
+                        and constraint is None
+                        and not _steer_active
+                        and mtp_cache is not None
+                        and _mtp_history_uses_committed_cache(mtp_history_policy)
+                        and not (_vocab_guard is not None and _vocab_guard.full)
+                        and 1 <= len(_lc_block) <= min(4, _round_program.MAX_ROUND_DEPTH)
+                    ):
+                        _rl_lc_rotary = _mtp_position_offset(
+                            _mtp_cache_offset(mtp_cache) or 0,
+                            mode=mtp_position_mode,
+                            cap=mtp_position_cap,
+                            period=mtp_position_period,
+                            base=mtp_position_base,
+                        )
+                        _rl_lc = _round_lane.round(
+                            cache,
+                            mtp_cache,
+                            hidden,
+                            int(primary),
+                            committed_count=len(tokens) - 1,
+                            stop=lambda token: _is_stop(token, stop_token_ids),
+                            exact=True,
+                            rng=rng,
+                            depth=len(_lc_block),
+                            max_new_tokens_remaining=max_tokens - len(tokens),
+                            rope_delta=_dense_rope_delta,
+                            draft_rotary_offset=_rl_lc_rotary,
+                            proposal_tokens=_lc_block,
+                        )
+                        if _rl_lc is not None:
+                            _rl_lc_nacc = int(_rl_lc["accepted"])
+                            _rl_lc_acc = [int(t) for t in _lc_block[:_rl_lc_nacc]]
+                            _rl_lc_anchor = (
+                                int(_rl_lc["anchor"])
+                                if _rl_lc["anchor"] is not None
+                                else None
+                            )
+                            verify_calls += 1
+                            verify_time += _rl_lc["seconds"]
+                            verify_forward_time += _rl_lc["seconds"]
+                            target_time += _rl_lc["seconds"]
+                            _add_timing(event, "round_program", _rl_lc["seconds"])
+                            event["verify_width"] = int(1 + len(_lc_block))
+                            event["verify_route"] = "round_program_lookup_copy"
+                            event["round_program"] = {
+                                "native": bool(_rl_lc["native"]),
+                                "lookup_copy": True,
+                            }
+                            _round_coverage.record_round(
+                                native=bool(_rl_lc["native"]),
+                                route="round_program_lookup_copy",
+                                decline_reason=_rl_lc.get("mlx_reason"),
+                                proposal_source="lookup_copy",
+                                rope_delta_active=_rl_lc.get("rope_delta") is not None,
+                            )
+                            tokens.extend(_rl_lc_acc)
+                            _rl_lc_finished = False
+                            if _rl_lc_anchor is not None and len(tokens) < max_tokens:
+                                tokens.append(_rl_lc_anchor)
+                                pending_primary = _rl_lc_anchor
+                                if _rl_lc_nacc == len(_lc_block):
+                                    bonus_tokens += 1
+                                else:
+                                    correction_tokens += 1
+                                if _is_stop(_rl_lc_anchor, stop_token_ids):
+                                    _rl_lc_finished = True
+                                    stop_origin = (
+                                        "bonus"
+                                        if _rl_lc_nacc == len(_lc_block)
+                                        else "residual_correction"
+                                    )
+                            _lookup_slot.record_verification(
+                                _rl_lc_acc,
+                                bonus_token=_rl_lc_anchor,
+                                rejected_count=max(0, len(_lc_block) - _rl_lc_nacc),
+                            )
+                            _lookup_synced_len = len(tokens)
+                            _lc_rounds += 1
+                            _lc_drafted += len(_lc_block)
+                            _lc_accepted += _rl_lc_nacc
+                            _lc_zero_draft_dispatches += 1
+                            if _lc_prop.source == "self":
+                                _lc_self_hits += 1
+                            else:
+                                _lc_prompt_hits += 1
+                            _lc_ema = 0.7 * _lc_ema + 0.3 * (_rl_lc_nacc / len(_lc_block))
+                            _lc_seen += 1
+                            if _rl_lc_nacc / len(_lc_block) >= 0.5:
+                                _lc_backoff = 64
+                            if _lc_seen >= 3 and _lc_ema < 0.35:
+                                _lc_suspend_until = len(tokens) + _lc_backoff
+                                _lc_backoff = min(_lc_backoff * 2, 4096)
+                                _lc_ema, _lc_seen = 0.5, 0
+                                _lc_suspensions += 1
+                            mtp_history_live_appended += _rl_lc_nacc + 1
+                            mtp_history_tokens_since_materialize += _rl_lc_nacc + 1
+                            event["accepted_depths"] = int(_rl_lc_nacc)
+                            event["v3_lookup_chain"] = {
+                                "source": str(_lc_prop.source),
+                                "match_len": int(_lc_prop.match_len),
+                                "block": len(_lc_block),
+                                "accepted": int(_rl_lc_nacc),
+                                "bonus_or_correction": _rl_lc_anchor,
+                                "selected_before_draw": True,
+                                "zero_gpu_draft_dispatches": True,
+                                "round_program_native": bool(_rl_lc["native"]),
+                                "time_s": float(_rl_lc["seconds"]),
+                            }
+                            logits, hidden = _rl_lc["logits"], _rl_lc["hidden"]
+                            detach_capture_committed_state(len(tokens))
+                            maybe_detach_dirty_state(len(tokens))
+                            maybe_rebase_decode_state(len(tokens))
+                            emit_round(event)
+                            emit_new_tokens()
+                            maybe_eval_state_roots(event, len(tokens))
+                            emit_trace()
+                            if _rl_lc_finished:
+                                break
+                            continue
                     _lc_T = 1 + len(_lc_block)
                     _lc_bank_route = (
                         compiled_verify_bank is not None
@@ -17030,7 +17331,7 @@ def generate_mtpk(
                         and copy_bank_enabled
                     )
                     _lc_before = None
-                    if not _env_truthy("MTPLX_SKIP_VERIFY_SNAPSHOT") or not _ccopy_capture_lane:
+                    if not _lc_skip_verify_snapshot or not _ccopy_capture_lane:
                         started = time.perf_counter()
                         _lc_before = (
                             snapshot_untrimmable_cache_lazy(cache)
@@ -17089,11 +17390,22 @@ def generate_mtpk(
                                     return_hidden=True,
                                     hidden_variant=base_hidden_variant,
                                 )
-                    _lc_accept = (
-                        constraint.mask_window_logits(_lc_logits, _lc_block)
-                        if constraint is not None
-                        else _lc_logits
-                    )
+                    _lc_g_native = False
+                    if constraint is not None:
+                        _lc_accept, _lc_g_receipt = _v3_coordinator.apply_constraint_window_masks(
+                            constraint,
+                            _lc_logits,
+                            _lc_block,
+                            slot_id=0,
+                            rope_delta=int(_dense_rope_delta or 0),
+                            offset=len(prompt_ids) + len(tokens) - 1,
+                            has_image_history=vision_splice is not None,
+                            prefer_native_cb=_v3_native_grammar_cb,
+                        )
+                        _lc_g_native = bool(_lc_g_receipt.get("gpu_grammar_masked", False))
+                        _v3_grammar_route_counts[str(_lc_g_receipt.get("route", "unknown"))] += 1
+                    else:
+                        _lc_accept = _lc_logits
                     _lc_tree = _V3SpeculativeTree.from_chain(
                         int(primary),
                         _lc_block,
@@ -17105,12 +17417,14 @@ def generate_mtpk(
                         top_k=int(sampler.top_k),
                     )
                     _lc_rng_seed = int(rng.integers(0, 2**31 - 1)) if sampler.temperature > 0 else int(seed)
+                    _lc_base_off = len(prompt_ids) + len(tokens) - 1
                     _lc_slot_in = _V3RoundSlotInput(
                         slot_id=0,
                         generation=step + 1,
                         width=int(_lc_T),
                         kept_count=int(_lc_T),
-                        offset=len(prompt_ids) + len(tokens) - 1,
+                        offset=_lc_base_off,
+                        committed_base_offset=_lc_base_off,
                         rope_delta=int(_dense_rope_delta or 0),
                         max_output_tokens=int(max_tokens),
                         emitted_tokens=len(tokens),
@@ -17126,7 +17440,7 @@ def generate_mtpk(
                         _lc_slot_in,
                         sampler,
                         stop_token_ids=frozenset(int(t) for t in stop_token_ids),
-                        omit_bonus=_omit_speculative_bonus_enabled(),
+                        omit_bonus=_omit_bonus_enabled,
                     )
                     _record_v3_verify_telemetry(_lc_res, source_name="lookup_copy")
                     elapsed_verify = time.perf_counter() - started_forward
@@ -17138,8 +17452,20 @@ def generate_mtpk(
                         route=str(event.get("verify_route", "v3_lookup_block")),
                         used_bank=bool(_lc_bank_route),
                         proposal_source="lookup_copy",
+                        grammar_masked_native=_lc_g_native,
                     )
                     _lc_acc = [int(t) for t in _lc_res.accepted_tokens]
+                    # Clamp accepted drafts at first stop token and remaining max_tokens
+                    # BEFORE committing cache so cache offset never overshoots emitted tokens.
+                    _lc_room = max(0, int(max_tokens) - len(tokens))
+                    if len(_lc_acc) > _lc_room:
+                        _lc_acc = _lc_acc[:_lc_room]
+                    _lc_stop_idx = next(
+                        (i for i, t in enumerate(_lc_acc) if _is_stop(int(t), stop_token_ids)),
+                        None,
+                    )
+                    if _lc_stop_idx is not None:
+                        _lc_acc = _lc_acc[: _lc_stop_idx + 1]
                     _lc_nacc = len(_lc_acc)
                     _lc_m = _lc_nacc + 1
                     _lc_ok = True
@@ -17200,20 +17526,20 @@ def generate_mtpk(
                         event["v3_lookup_chain"] = {"disabled": "no_per_position_commit"}
                         emit_round(event)
                         continue
-                    _lc_stop_idx = next(
-                        (i for i, t in enumerate(_lc_acc) if _is_stop(int(t), stop_token_ids)),
-                        None,
-                    )
-                    if _lc_stop_idx is not None:
-                        _lc_acc = _lc_acc[: _lc_stop_idx + 1]
-                        _lc_nacc = len(_lc_acc)
-                        _lc_m = _lc_nacc + 1
                     tokens.extend(_lc_acc)
                     _lc_finished = _lc_stop_idx is not None
                     if _lc_finished:
                         stop_origin = "lookup_copy"
                     _lc_next_tok: int | None = None
-                    _lc_raw_next = _lc_res.commit.pending_input_token_id
+                    # v3_verifier stores the drawn bonus/correction in bonus_token_id
+                    # even when it hits EOS or max_tokens (where pending_input_token_id
+                    # is intentionally None); check bonus_token_id first so final/EOS
+                    # tokens are never silently dropped.
+                    _lc_raw_next = (
+                        _lc_res.commit.bonus_token_id
+                        if _lc_res.commit.bonus_token_id is not None
+                        else _lc_res.commit.pending_input_token_id
+                    )
                     _lc_cand_next = -1 if _lc_raw_next is None else int(_lc_raw_next)
                     if (
                         not _lc_finished
@@ -17314,12 +17640,9 @@ def generate_mtpk(
             _rl_depth = (
                 int(speculative_depth)
                 if (
-                    sampler.temperature <= 0
+                    _rl_allow_tail_full_depth
                     and cycle_depth < speculative_depth
                     and max_tokens - len(tokens) < speculative_depth
-                    and adaptive_policy is None
-                    and adaptive_width_policy is None
-                    and draft_margin_threshold is None
                 )
                 else int(cycle_depth)
             )
@@ -18562,7 +18885,7 @@ def generate_mtpk(
                 _add_timing(event, "snapshot", elapsed_snapshot)
         lazy_bonus_verify_min_depth = _lazy_bonus_verify_min_depth()
         lazy_bonus_verify_requested = _lazy_bonus_verify_enabled()
-        omit_speculative_bonus = _omit_speculative_bonus_enabled()
+        omit_speculative_bonus = _omit_bonus_enabled
         if a3b_target_prefix_route is not None and a3b_k2:
             # 3-row verify [primary, d1, d2]; greedy needs all 3 target rows so
             # the accept loop can commit a1/a2/a3 and pick the rebase point.
@@ -18833,11 +19156,21 @@ def generate_mtpk(
         # the session bank stores, and one request's grammar must never reach
         # another request that restores that state.
         accept_logits = verify_logits
+        _mtp_g_native = False
         if constraint is not None:
             started_window_mask = time.perf_counter()
-            accept_logits = constraint.mask_window_logits(
-                verify_logits, draft_tokens[: max(0, int(verified_token_count) - 1)]
+            accept_logits, _mtp_g_receipt = _v3_coordinator.apply_constraint_window_masks(
+                constraint,
+                verify_logits,
+                draft_tokens[: max(0, int(verified_token_count) - 1)],
+                slot_id=0,
+                rope_delta=int(_dense_rope_delta or 0),
+                offset=len(prompt_ids) + len(tokens) - 1,
+                has_image_history=vision_splice is not None,
+                prefer_native_cb=_v3_native_grammar_cb,
             )
+            _mtp_g_native = bool(_mtp_g_receipt.get("gpu_grammar_masked", False))
+            _v3_grammar_route_counts[str(_mtp_g_receipt.get("route", "unknown"))] += 1
             _add_timing(
                 event,
                 "constraint_window_mask",
@@ -19034,6 +19367,7 @@ def generate_mtpk(
             route=_mtp_verify_route,
             used_bank=_mtp_used_bank,
             proposal_source="mtp",
+            grammar_masked_native=_mtp_g_native,
         )
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
@@ -19164,13 +19498,14 @@ def generate_mtpk(
             and not _steer_active
             and len(draft_tokens) > 0
             and int(verify_logits.shape[1]) >= len(draft_tokens)
-            and _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
+            and _batched_greedy_accept_enabled
         ):
             _batched_target_tokens = mx.argmax(
                 accept_logits[0, : len(draft_tokens), :], axis=-1
             ).tolist()
+        _v3_mtp_bonus: int | None = None
         if (
-            (_resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME or _env_truthy("MTPLX_V3_VERIFIER"))
+            (_resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME or _v3_verifier_env_enabled)
             and target_prefix_tokens is None
             and not _penalties_active
             and not _steer_active
@@ -19191,12 +19526,14 @@ def generate_mtpk(
                 top_p=float(sampler.top_p),
                 top_k=int(sampler.top_k),
             )
+            _v3_mtp_base_off = len(prompt_ids) + len(tokens) - 1
             _v3_mtp_slot = _V3RoundSlotInput(
                 slot_id=0,
                 generation=step + 1,
                 width=len(_v3_mtp_drafts) + 1,
                 kept_count=len(_v3_mtp_drafts) + 1,
-                offset=len(prompt_ids) + len(tokens) - 1,
+                offset=_v3_mtp_base_off,
+                committed_base_offset=_v3_mtp_base_off,
                 rope_delta=int(_dense_rope_delta or 0),
                 max_output_tokens=int(max_tokens),
                 emitted_tokens=len(tokens),
@@ -19211,7 +19548,7 @@ def generate_mtpk(
                 _v3_mtp_slot,
                 sampler,
                 stop_token_ids=frozenset(int(t) for t in stop_token_ids),
-                omit_bonus=_omit_speculative_bonus_enabled(),
+                omit_bonus=_omit_bonus_enabled,
             )
             _record_v3_verify_telemetry(_v3_mtp_res, source_name="mtp_chain")
             _v3_nacc = len(_v3_mtp_res.accepted_tokens)
@@ -19234,7 +19571,11 @@ def generate_mtpk(
                 else:
                     rejected += 1
                     event["rejected_at_depth"] = _v3_di + 1
-                    _v3_raw_corr = _v3_mtp_res.commit.pending_input_token_id
+                    _v3_raw_corr = (
+                        _v3_mtp_res.commit.bonus_token_id
+                        if _v3_mtp_res.commit.bonus_token_id is not None
+                        else _v3_mtp_res.commit.pending_input_token_id
+                    )
                     _v3_corr = -1 if _v3_raw_corr is None else int(_v3_raw_corr)
                     if _v3_di < len(event["drafts"]) and _v3_corr >= 0:
                         event["drafts"][_v3_di]["correction"] = _v3_corr
@@ -19245,6 +19586,18 @@ def generate_mtpk(
                     ):
                         rejection_correction = _v3_corr
                     break
+            if (
+                _v3_nacc == len(_v3_mtp_drafts)
+                and _v3_mtp_res.commit.bonus_token_id is not None
+                and (
+                    constraint is None
+                    or constraint.validate_prefix(
+                        [*_v3_mtp_drafts, int(_v3_mtp_res.commit.bonus_token_id)]
+                    )
+                    == len(_v3_mtp_drafts) + 1
+                )
+            ):
+                _v3_mtp_bonus = int(_v3_mtp_res.commit.bonus_token_id)
             if _v3_mtp_res.relaxed_receipt is not None and _v3_mtp_res.relaxed_receipt.policy_active:
                 event["v3_relaxed_receipt"] = {
                     "measured_kl_nats": float(_v3_mtp_res.relaxed_receipt.measured_kl_nats),
@@ -19774,7 +20127,9 @@ def generate_mtpk(
                     continue
                 started_bonus = time.perf_counter()
                 bonus_target_distribution_time = 0.0
-                if (
+                if _v3_mtp_bonus is not None and not lazy_bonus_verify:
+                    bonus = int(_v3_mtp_bonus)
+                elif (
                     target_prefix_tokens is not None
                     and len(target_prefix_tokens) > len(draft_tokens)
                 ):
@@ -20586,6 +20941,8 @@ def generate_mtpk(
         "compute_mode": _compute_mode_label(_resolved_compute_mode),
         **_v3_cov_dict,
         "v3_coordinator_available": bool(_v3_coordinator.available),
+        "v3_dense_wiring": _v3_dense_wiring_receipt,
+        "v3_grammar_routes": dict(_v3_grammar_route_counts),
         "smode_pipelines_built": int(_v3_smode_receipt.get("smode_pipelines_built", 0)),
         "smode_bytes_allocated": int(_v3_smode_receipt.get("smode_bytes_allocated", 0)),
     }

@@ -106,6 +106,10 @@ _V3_TOGGLE_ENVS = {
     "exp_21row_attend": "MTPLX_INKLING_EXP_21ROW_ATTEND",
     "exp_draft_ring_split_wrap": "MTPLX_INKLING_EXP_DRAFT_RING_SPLIT_WRAP",
 }
+_V3_TOGGLE_ALIAS_ENVS = {
+    "bfloat_mma": "MTPLX_INKLING_BFLOAT_MMA",
+    "cached_residual_mix": "MTPLX_INKLING_CACHED_RESIDUAL_MIX",
+}
 _PROMPT_SHORT_CONV_ENV = "MTPLX_INKLING_PROMPT_SHORT_CONV"
 
 
@@ -207,7 +211,9 @@ def v3_grammar_route(sampler, *, constraint=None, draft_sampler=None, verify_str
     return True, None
 
 
-def _build_llguidance_bitmask_rows(constraint, drafts: list[int], vocab_size: int) -> mx.array | None:
+def _build_llguidance_bitmask_rows(
+    constraint, drafts: list[int], vocab_size: int, *, return_numpy: bool = False
+) -> mx.array | tuple[mx.array, np.ndarray] | None:
     """Compute all ``len(drafts) + 1`` packed uint32 grammar rows in ONE C++ llguidance call."""
     import llguidance.mlx as _llg_mlx
 
@@ -228,7 +234,10 @@ def _build_llguidance_bitmask_rows(constraint, drafts: list[int], vocab_size: in
     constraint.mask_time_s = float(getattr(constraint, "mask_time_s", 0.0)) + (perf_counter() - started)
     constraint.masked_steps = int(getattr(constraint, "masked_steps", 0)) + len(draft_ids) + 1
     packed_u32 = np.ascontiguousarray(bitmask.view(np.uint32))
-    return mx.array(packed_u32, dtype=mx.uint32)
+    bm_mx = mx.array(packed_u32, dtype=mx.uint32)
+    if return_numpy:
+        return bm_mx, packed_u32
+    return bm_mx
 
 
 def _verify_round_with_v3_spec_verifier(
@@ -254,17 +263,19 @@ def _verify_round_with_v3_spec_verifier(
     from mtplx.engine.v3_verifier import SpeculativeTree, V3SpeculativeVerifier
 
     vocab = int(rows.shape[-1])
-    bm_rows = (
-        _build_llguidance_bitmask_rows(constraint, guesses, vocab)
-        if constraint is not None
-        else None
-    )
+    bm_rows: mx.array | None = None
+    bm_np: np.ndarray | None = None
+    if constraint is not None:
+        built = _build_llguidance_bitmask_rows(constraint, guesses, vocab, return_numpy=True)
+        if built is not None:
+            bm_rows, bm_np = built
     builder = getattr(rt, "v3_round_builder", None)
-    if bm_rows is not None and builder is not None and hasattr(builder, "set_grammar_row_masks"):
+    if bm_np is not None and builder is not None and hasattr(builder, "set_grammar_row_masks"):
         try:
-            builder.set_grammar_row_masks(bm_rows)
-        except Exception:
-            pass
+            builder.set_grammar_row_masks(bm_np.tolist())
+            count("decision.v3_grammar_builder_synced")
+        except Exception as exc:
+            count(f"decision.v3_grammar_builder_sync_err.{type(exc).__name__}")
     proposal_source = ProposalSource.LOOKUP_COPY if copied_round else ProposalSource.MTP_CHAIN
     tree = SpeculativeTree.from_chain(
         int(anchor),
@@ -274,13 +285,23 @@ def _verify_round_with_v3_spec_verifier(
         selected_before_draw=True,
         temperature=0.0,
     )
+    width = len(guesses) + 1
+    words_per_row = int(bm_np.shape[1]) if bm_np is not None and bm_np.ndim == 2 else 0
     slot_input = RoundSlotInput(
         slot_id=0,
-        generation=0,
+        generation=int(commit_epoch),
         committed_base_offset=int(position),
+        offset=int(position),
+        width=width,
+        kept_count=width,
+        grammar_mask_stride=words_per_row,
+        grammar_vocab_words=words_per_row,
         rng=RngCounter(seed=int(seed), position=int(position), draw=0),
         max_output_tokens=int(max_tokens_total),
         emitted_tokens=int(emitted_so_far),
+        sampled=bool(float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0),
+        has_grammar=bool(bm_rows is not None),
+        lookup_copy_active=bool(copied_round),
     )
     verifier = getattr(rt, "_v3_spec_verifier", None)
     if verifier is None:
