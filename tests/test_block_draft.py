@@ -569,20 +569,35 @@ def test_asking_for_taps_leaves_the_widened_trunk_bit_identical(flash):
     assert all(slot is not None for slot in slots.values())
 
 
-def test_a_widened_trunk_is_read_as_the_mean_of_its_streams(flash):
+def test_a_widened_trunk_is_read_via_next_attn_hyper_connection_and_mixer(flash):
     session = session_for(flash, flash.make_cache)
     assert isinstance(session, WidenedTargetSession)
     prompt = [3, 9, 4, 22, 17, 8]
-    session.prefill(prompt, (0, 2), tail=4)
-    _, taps = session.verify([5, 6, 7], (2, 0))
+    # Include both interior layers (0, 2 -> layers[idx+1].attn_hyper_connection) and
+    # the terminal layer (3 -> hyper_connection_mixer).
+    session.prefill(prompt, (0, 2, 3), tail=4)
+    _, taps = session.verify([5, 6, 7], (2, 0, 3))
 
     reference = flash.make_cache()
     flash(mx.array([prompt]), cache=reference)
-    slots = {0: None, 2: None}
+    slots = {0: None, 2: None, 3: None}
     flash(mx.array([[5, 6, 7]]), cache=reference, taps=slots)
-    streams = flash.args.hc_count
-    expected = mx.concatenate([slots[layer][0].reshape(3, streams, -1).mean(axis=1) for layer in (2, 0)], axis=-1)
+    inner = flash.model
+    expected = mx.concatenate(
+        [
+            inner.layers[3].attn_hyper_connection(slots[2])[0][0],
+            inner.layers[1].attn_hyper_connection(slots[0])[0][0],
+            inner.hyper_connection_mixer(slots[3])[0],
+        ],
+        axis=-1,
+    )
     np.testing.assert_allclose(np.array(taps), np.array(expected), rtol=1e-5, atol=1e-5)
+
+    # Already-reduced [..., hidden] taps pass straight through unchanged.
+    already_reduced = mx.random.normal((1, 3, flash.args.hidden_size))
+    mx.eval(already_reduced)
+    out = session._rows(already_reduced, 0)
+    assert np.array_equal(np.array(out), np.array(already_reduced))
 
 
 def test_greedy_block_drafting_on_a_widened_trunk_reproduces_plain_greedy_after_a_rewind(flash):

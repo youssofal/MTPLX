@@ -22,7 +22,13 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
-from .spec import BlockDrafterSpec, DrafterSpecError, ProposalHead, load_spec
+from .quantize import (
+    drafter_quantization_info,
+    prepare_prequantized_drafter,
+    quantize_block_drafter,
+    resolve_quant_bits,
+)
+from .spec import BlockDrafterSpec, DrafterSpecError, ProposalHead, load_spec, spec_from_config
 
 _F32_TINY = float(np.finfo(np.float32).tiny)
 
@@ -76,6 +82,20 @@ class TargetHead:
             dense = head.weight[token_ids]
         return dense.astype(mx.float32)
 
+    def pinned_arrays(self) -> list[mx.array]:
+        """Read-only parameter arrays owned by the borrowed embedding and LM head."""
+
+        arrays: list[mx.array] = []
+        seen: set[int] = set()
+        for mod in (self._embed, self._head):
+            if mod is None or not hasattr(mod, "parameters"):
+                continue
+            for _name, value in tree_flatten(mod.parameters()):
+                if isinstance(value, mx.array) and id(value) not in seen:
+                    seen.add(id(value))
+                    arrays.append(value)
+        return arrays
+
 
 class ContextRing:
     """The drafter's view of one conversation: per-layer context keys and values.
@@ -127,14 +147,14 @@ class _ContextAttention(nn.Module):
         self.q_norm = nn.RMSNorm(head_dim, eps=spec.rms_norm_eps)
         self.k_norm = nn.RMSNorm(head_dim, eps=spec.rms_norm_eps)
 
-    def _rope(self, x: mx.array, position: int) -> mx.array:
+    def _rope(self, x: mx.array, position: int | mx.array) -> mx.array:
         return mx.fast.rope(x, self.head_dim, traditional=False, base=self.rope_base, scale=1.0, offset=position)
 
     def _split(self, x: mx.array, heads: int) -> mx.array:
         rows = x.shape[1]
         return x.reshape(1, rows, heads, self.head_dim).transpose(0, 2, 1, 3)
 
-    def key_value(self, x: mx.array, position: int) -> tuple[mx.array, mx.array]:
+    def key_value(self, x: mx.array, position: int | mx.array) -> tuple[mx.array, mx.array]:
         keys = self._rope(self.k_norm(self._split(self.k_proj(x), self.kv_heads)), position)
         return keys, self._split(self.v_proj(x), self.kv_heads)
 
@@ -143,7 +163,7 @@ class _ContextAttention(nn.Module):
         x: mx.array,
         context_keys: mx.array | None,
         context_values: mx.array | None,
-        position: int,
+        position: int | mx.array,
         mask: mx.array,
     ) -> mx.array:
         queries = self._rope(self.q_norm(self._split(self.q_proj(x), self.heads)), position)
@@ -212,7 +232,12 @@ class _DrafterLayer(nn.Module):
             self.mlp_conv = _GatedConv(spec.hidden_size, spec.conv_kernel, spec.conv_group)
 
     def __call__(
-        self, x: mx.array, residual: mx.array, context: tuple[mx.array, mx.array], position: int, mask: mx.array
+        self,
+        x: mx.array,
+        residual: mx.array,
+        context: tuple[mx.array, mx.array],
+        position: int | mx.array,
+        mask: mx.array,
     ) -> mx.array:
         """``x`` is this layer's normalized input, ``residual`` the stream it adds to."""
 
@@ -451,29 +476,67 @@ def save_block_drafter(
     mx.save_safetensors(str(weights_tmp), params)
     os.replace(weights_tmp, weights_dst)
 
+    config_dict = drafter.spec.to_config_dict(model_type=model_type)
+    quant_info = drafter_quantization_info(drafter)
+    if quant_info is not None:
+        config_dict["quantization"] = {
+            "bits": int(quant_info["bits"]),
+            "group_size": int(quant_info["group_size"]),
+            "mode": str(quant_info["mode"]),
+        }
     config_tmp = root / "config.json.tmp"
     config_dst = root / "config.json"
     config_tmp.write_text(
-        json.dumps(drafter.spec.to_config_dict(model_type=model_type), indent=2, sort_keys=True),
+        json.dumps(config_dict, indent=2, sort_keys=True),
         encoding="utf-8",
     )
     os.replace(config_tmp, config_dst)
     return root
 
 
-def load_block_drafter(path: str | Path) -> BlockDrafter:
-    """Load an MTPLX-trained (or compatible) block drafter with strict name and shape checks."""
+def load_block_drafter(
+    path: str | Path,
+    *,
+    quant_bits: int | None = None,
+    quant_group_size: int = 64,
+    quantize_selector: bool = False,
+) -> BlockDrafter:
+    """Load an MTPLX-trained (or compatible) block drafter with strict name and shape checks.
+
+    Supports pre-quantized checkpoints (via ``config.json`` ``quantization`` or
+    ``.scales`` tensors) as well as on-the-fly quantization controlled by
+    ``quant_bits`` or ``MTPLX_BLOCK_DRAFTER_BITS`` (``4``/``8``; ``0``/``16``
+    keeps high precision). Defaults to ``quant_bits=None`` so unquantized
+    checkpoints keep their original precision unless requested.
+    """
 
     root = Path(path)
-    spec = load_spec(root)
+    config_path = root / "config.json" if root.is_dir() else root
+    raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+    spec = spec_from_config(raw_config)
     drafter = BlockDrafter(spec)
     tensors: dict[str, mx.array] = {}
     for file in sorted(root.glob("*.safetensors")):
         tensors.update(mx.load(str(file)))
     if not tensors:
         raise FileNotFoundError(f"no weights in {root}")
-    drafter.load_weights(list(_our_names(tensors, spec).items()), strict=True)
+    named = _our_names(tensors, spec)
+    prequant = prepare_prequantized_drafter(drafter, raw_config, named)
+    drafter.load_weights(list(named.items()), strict=True)
     mx.eval(drafter.parameters())
+    if prequant is None:
+        effective_bits = resolve_quant_bits(
+            quant_bits,
+            default_bits=None,
+            respect_env=True,
+        )
+        if effective_bits is not None:
+            quantize_block_drafter(
+                drafter,
+                bits=effective_bits,
+                group_size=quant_group_size,
+                quantize_selector=quantize_selector,
+            )
     return drafter
 
 

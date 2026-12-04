@@ -1,0 +1,766 @@
+"""Fixed-capacity circular ring and compiled/native-replayed block drafter runtime.
+
+``StaticContextRing`` keeps per-layer context keys and values in fixed-shape
+circular buffers ``[1, num_kv_heads, ring_cap, head_dim]`` with scalar
+``start``/``end`` bounds, eliminating ``mx.concatenate`` reallocations and
+graph shape churn across long sessions.
+
+``FastBlockDrafterRuntime`` compiles ``observe()`` updates into in-place
+circular writes and executes ``propose()`` through ``mx.compile`` + native
+Metal ``ReplaySite("block_draft.propose")`` single command-buffer replay (with
+automatic compiled MLX and eager fallbacks and full telemetry counters).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import weakref
+from collections.abc import Sequence
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+from mlx.utils import tree_flatten
+
+from ..engine import sites as _engine_sites
+from ..engine.site import ReplaySite, load_early
+from .model import BlockDrafter, BlockProposal, TargetHead
+from .quantize import drafter_quantization_info
+from .spec import DrafterSpecError, ProposalHead
+
+PROPOSE_SITE = "block_draft.propose"
+NATIVE_SWITCH = "MTPLX_BLOCK_DRAFTER_NATIVE"
+COMPILED_SWITCH = "MTPLX_BLOCK_DRAFTER_COMPILED"
+
+_FALSY = frozenset({"0", "off", "false", "no"})
+_DEFAULT_UNBOUNDED_MIN_CAP = 256
+
+
+def _env_enabled(name: str, *, default: bool = True) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in _FALSY
+
+
+def _next_pow2(n: int) -> int:
+    value = max(1, int(n))
+    return 1 << (value - 1).bit_length()
+
+
+def _collect_arrays(obj: Any, seen: set[int], out: list[mx.array]) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, mx.array):
+        ident = id(obj)
+        if ident not in seen:
+            seen.add(ident)
+            out.append(obj)
+        return
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            _collect_arrays(item, seen, out)
+        return
+    if isinstance(obj, dict):
+        for value in obj.values():
+            _collect_arrays(value, seen, out)
+        return
+    if hasattr(obj, "pinned_arrays") and callable(obj.pinned_arrays):
+        for value in obj.pinned_arrays():
+            _collect_arrays(value, seen, out)
+        return
+    if hasattr(obj, "parameters") and callable(obj.parameters):
+        for _name, value in tree_flatten(obj.parameters()):
+            _collect_arrays(value, seen, out)
+        return
+    for attr in ("weight", "scales", "biases", "bias", "table", "_embed", "_head"):
+        val = getattr(obj, attr, None)
+        if val is not None and val is not obj:
+            _collect_arrays(val, seen, out)
+
+
+class StaticContextRing:
+    """Fixed-capacity circular ring buffer for one conversation's drafter context.
+
+    Stores each committed position ``p`` at physical slot ``p % capacity`` inside
+    static ``[1, num_kv_heads, capacity, head_dim]`` arrays per drafter layer.
+    Bounded sliding-window drafters allocate once at ``capacity = window`` and
+    never reallocate across the session; unbounded drafters grow in power-of-2
+    buckets.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        num_kv_heads: int,
+        head_dim: int,
+        capacity: int,
+        bounded: bool,
+        dtype: mx.Dtype,
+    ) -> None:
+        self.num_layers = int(num_layers)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.capacity = max(1, int(capacity))
+        self.bounded = bool(bounded)
+        self.dtype = dtype
+        self.start = 0
+        self.end = 0
+        self.initialized = False
+        self.allocations = 0
+        self.keys: list[mx.array] = []
+        self.values: list[mx.array] = []
+        self._allocate(self.capacity, self.dtype)
+
+    def _allocate(self, capacity: int, dtype: mx.Dtype) -> None:
+        shape = (1, self.num_kv_heads, int(capacity), self.head_dim)
+        self.capacity = int(capacity)
+        self.dtype = dtype
+        self.keys = [mx.zeros(shape, dtype=dtype) for _ in range(self.num_layers)]
+        self.values = [mx.zeros(shape, dtype=dtype) for _ in range(self.num_layers)]
+        mx.eval(*self.keys, *self.values)
+        self.allocations += 1
+
+    def ensure_dtype(self, dtype: mx.Dtype) -> None:
+        """Align ring storage dtype before the first write (zero copy once settled)."""
+
+        if self.dtype == dtype:
+            return
+        if not self.initialized:
+            self._allocate(self.capacity, dtype)
+            return
+        self.dtype = dtype
+        self.keys = [k.astype(dtype) for k in self.keys]
+        self.values = [v.astype(dtype) for v in self.values]
+        mx.eval(*self.keys, *self.values)
+        self.allocations += 1
+
+    @property
+    def held(self) -> int:
+        return max(0, self.end - self.start)
+
+    def reset(self) -> None:
+        """Clear logical bounds while retaining the pre-allocated static buffers."""
+
+        self.start = 0
+        self.end = 0
+        self.initialized = False
+
+    def grow_to(self, needed: int) -> None:
+        """Grow an unbounded ring to the next power-of-2 capacity >= ``needed``."""
+
+        if self.bounded:
+            raise RuntimeError("bounded sliding-window ring must never grow")
+        needed = int(needed)
+        if needed <= self.capacity:
+            return
+        old_cap = self.capacity
+        new_cap = _next_pow2(max(needed, old_cap * 2, _DEFAULT_UNBOUNDED_MIN_CAP))
+        shape = (1, self.num_kv_heads, new_cap, self.head_dim)
+        new_keys = [mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)]
+        new_values = [mx.zeros(shape, dtype=self.dtype) for _ in range(self.num_layers)]
+        if self.initialized and self.end > self.start:
+            if self.start == 0 and self.end <= old_cap:
+                for i in range(self.num_layers):
+                    new_keys[i][:, :, : self.end, :] = self.keys[i][:, :, : self.end, :]
+                    new_values[i][:, :, : self.end, :] = self.values[i][:, :, : self.end, :]
+            else:
+                positions = mx.arange(self.start, self.end, dtype=mx.int32)
+                old_slots = mx.remainder(positions, old_cap)
+                new_slots = mx.remainder(positions, new_cap)
+                for i in range(self.num_layers):
+                    new_keys[i][:, :, new_slots, :] = self.keys[i][:, :, old_slots, :]
+                    new_values[i][:, :, new_slots, :] = self.values[i][:, :, old_slots, :]
+        mx.eval(*new_keys, *new_values)
+        self.capacity = new_cap
+        self.keys = new_keys
+        self.values = new_values
+        self.allocations += 1
+
+
+class FastBlockDrafterRuntime:
+    """Compiled + native-replayed serving runtime for a ``BlockDrafter``."""
+
+    def __init__(
+        self,
+        drafter: BlockDrafter,
+        target: TargetHead | Any,
+        *,
+        compact_head: Any | None = None,
+        compact_ids: mx.array | None = None,
+        native_enabled: bool | None = None,
+        compiled_enabled: bool | None = None,
+        site_name: str = PROPOSE_SITE,
+    ) -> None:
+        if (compact_head is None) != (compact_ids is None):
+            raise ValueError("compact_head and compact_ids must either both be set or both be None")
+        self.drafter = drafter
+        self.spec = drafter.spec
+        self.target = target
+        self._compact_head = compact_head
+        self._compact_ids = compact_ids
+        self._native_enabled = (
+            _env_enabled(NATIVE_SWITCH, default=True)
+            if native_enabled is None
+            else bool(native_enabled)
+        )
+        self._compiled_enabled = (
+            _env_enabled(COMPILED_SWITCH, default=True)
+            if compiled_enabled is None
+            else bool(compiled_enabled)
+        )
+        self._site_name = str(site_name)
+
+        self._extra_pins: list[mx.array] = []
+        self._extra_pin_ids: set[int] = set()
+        self._observe_fns: dict[tuple[int, int, str, str], Any] = {}
+        self._propose_fns: dict[tuple[int, int, str, bool], Any] = {}
+        self._site: ReplaySite | None = None
+        if self._native_enabled:
+            load_early()
+            self._site = self._build_site()
+
+        # Explicit telemetry counters
+        self.propose_native: int = 0
+        self.propose_compiled: int = 0
+        self.propose_eager: int = 0
+        self.propose_ms_total: float = 0.0
+        self.observe_compiled: int = 0
+        self.observe_eager: int = 0
+        self.observe_ms_total: float = 0.0
+
+    def _register_pins(self, arrays: Sequence[mx.array]) -> None:
+        fresh: list[mx.array] = []
+        for arr in arrays:
+            if isinstance(arr, mx.array) and id(arr) not in self._extra_pin_ids:
+                self._extra_pin_ids.add(id(arr))
+                self._extra_pins.append(arr)
+                fresh.append(arr)
+        if fresh:
+            mx.eval(*fresh)
+
+    def _all_pins(self) -> list[mx.array]:
+        arrays: list[mx.array] = []
+        seen: set[int] = set()
+        _collect_arrays(self.drafter, seen, arrays)
+        _collect_arrays(self.target, seen, arrays)
+        if self._compact_head is not None:
+            _collect_arrays(self._compact_head, seen, arrays)
+        if self._compact_ids is not None:
+            _collect_arrays(self._compact_ids, seen, arrays)
+        for arr in self._extra_pins:
+            _collect_arrays(arr, seen, arrays)
+        if arrays:
+            mx.eval(*arrays)
+        return arrays
+
+    def _live_pins(self) -> list[mx.array]:
+        arrays: list[mx.array] = []
+        seen: set[int] = set()
+        for arr in _engine_sites.persistent_operands():
+            _collect_arrays(arr, seen, arrays)
+        for arr in self._extra_pins:
+            _collect_arrays(arr, seen, arrays)
+        return arrays
+
+    def _build_site(self) -> ReplaySite:
+        ref = weakref.ref(self)
+
+        def pins() -> list[mx.array]:
+            owner = ref()
+            return [] if owner is None else owner._all_pins()
+
+        def live_pins() -> list[mx.array]:
+            owner = ref()
+            return [] if owner is None else owner._live_pins()
+
+        def output_name(index: int) -> str:
+            if index == 0:
+                return "candidate_ids"
+            if index == 1:
+                return "transitions"
+            return f"block_draft_propose_out[{index}]"
+
+        site = ReplaySite(
+            self._site_name,
+            output_names=output_name,
+            split=0,
+            settle_copies=True,
+            fence_strided=False,
+        )
+        site.pin_from(pins)
+        site.pin_before_each_recording(live_pins)
+        _engine_sites.SITES.add(site)
+        return site
+
+    @property
+    def site(self) -> ReplaySite | None:
+        return self._site
+
+    @property
+    def quantization_info(self) -> dict[str, Any] | None:
+        return drafter_quantization_info(self.drafter)
+
+    def reset_telemetry(self) -> None:
+        self.propose_native = 0
+        self.propose_compiled = 0
+        self.propose_eager = 0
+        self.propose_ms_total = 0.0
+        self.observe_compiled = 0
+        self.observe_eager = 0
+        self.observe_ms_total = 0.0
+
+    def telemetry(self) -> dict[str, Any]:
+        total_proposes = self.propose_native + self.propose_compiled + self.propose_eager
+        return {
+            "propose_native": int(self.propose_native),
+            "propose_compiled": int(self.propose_compiled),
+            "propose_eager": int(self.propose_eager),
+            "propose_total": int(total_proposes),
+            "propose_ms_total": round(float(self.propose_ms_total), 3),
+            "propose_ms_per_round": round(
+                float(self.propose_ms_total) / max(1, total_proposes), 3
+            ),
+            "observe_compiled": int(self.observe_compiled),
+            "observe_eager": int(self.observe_eager),
+            "observe_ms_total": round(float(self.observe_ms_total), 3),
+            "quantization": self.quantization_info,
+            "site_report": self._site.report() if self._site is not None else None,
+        }
+
+    def _default_ring_dtype(self) -> mx.Dtype:
+        return self.drafter.hidden_norm.weight.dtype
+
+    def new_ring(
+        self,
+        *,
+        initial_capacity: int | None = None,
+        dtype: mx.Dtype | None = None,
+    ) -> StaticContextRing:
+        """Allocate a fixed-capacity ``StaticContextRing`` for one conversation."""
+
+        window = self.spec.context_window
+        bounded = window is not None
+        if bounded:
+            cap = int(window)
+        else:
+            req = int(initial_capacity or _DEFAULT_UNBOUNDED_MIN_CAP)
+            cap = _next_pow2(max(req, _DEFAULT_UNBOUNDED_MIN_CAP))
+        ring_dtype = self._default_ring_dtype() if dtype is None else dtype
+        return StaticContextRing(
+            num_layers=self.spec.num_layers,
+            num_kv_heads=self.spec.num_kv_heads,
+            head_dim=self.spec.head_dim,
+            capacity=cap,
+            bounded=bounded,
+            dtype=ring_dtype,
+        )
+
+    def _infer_kv_dtype(self, taps_dtype: mx.Dtype) -> mx.Dtype:
+        """Match the exact dtype produced by ``drafter.observe`` for ``taps_dtype``."""
+
+        fc = self.drafter.fc
+        fc_dtype = fc.scales.dtype if hasattr(fc, "scales") else fc.weight.dtype
+        norm_dtype = self.drafter.hidden_norm.weight.dtype
+        k_proj = self.drafter.layers[0].self_attn.k_proj
+        k_dtype = k_proj.scales.dtype if hasattr(k_proj, "scales") else k_proj.weight.dtype
+        # mx.quantized_matmul preserves activation dtype; dense Linear promotes.
+        ctx_dtype = taps_dtype if hasattr(fc, "scales") else mx.result_type(taps_dtype, fc_dtype)
+        ctx_dtype = mx.result_type(ctx_dtype, norm_dtype)
+        out_dtype = ctx_dtype if hasattr(k_proj, "scales") else mx.result_type(ctx_dtype, k_dtype)
+        return out_dtype
+
+    def _get_observe_fn(
+        self,
+        rows: int,
+        ring_cap: int,
+        ring_dtype: mx.Dtype,
+        taps_dtype: mx.Dtype,
+    ):
+        key = (int(rows), int(ring_cap), str(ring_dtype), str(taps_dtype))
+        fn = self._observe_fns.get(key)
+        if fn is not None:
+            return fn
+
+        drafter = self.drafter
+        n_layers = self.spec.num_layers
+        row_offsets = mx.arange(int(rows), dtype=mx.int32)
+        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
+        mx.eval(row_offsets, cap_arr)
+
+        def observe_step(taps_3d: mx.array, pos_arr: mx.array, *flat_kv: mx.array):
+            context = drafter.hidden_norm(drafter.fc(taps_3d))
+            slots = mx.remainder(pos_arr + row_offsets, cap_arr)
+            updated: list[mx.array] = []
+            for idx in range(n_layers):
+                k_new, v_new = drafter.layers[idx].self_attn.key_value(context, pos_arr)
+                k_buf = flat_kv[2 * idx]
+                v_buf = flat_kv[2 * idx + 1]
+                if k_new.dtype != ring_dtype:
+                    k_new = k_new.astype(ring_dtype)
+                if v_new.dtype != ring_dtype:
+                    v_new = v_new.astype(ring_dtype)
+                k_buf[:, :, slots, :] = k_new
+                v_buf[:, :, slots, :] = v_new
+                updated.append(k_buf)
+                updated.append(v_buf)
+            return tuple(updated)
+
+        fn = mx.compile(observe_step)
+        self._observe_fns[key] = fn
+        return fn
+
+    def observe(
+        self,
+        ring: StaticContextRing,
+        taps: mx.array,
+        position: int,
+        *,
+        sync: bool = False,
+    ) -> None:
+        """Project committed ``taps`` at ``position ..`` into ``ring``'s circular buffers."""
+
+        started = time.perf_counter()
+        if taps.ndim == 2:
+            taps_3d = taps.reshape(1, int(taps.shape[0]), int(taps.shape[1]))
+        elif taps.ndim == 3:
+            taps_3d = taps
+        else:
+            raise ValueError(f"expected 2D or 3D taps, got shape {tuple(taps.shape)}")
+        n_rows = int(taps_3d.shape[1])
+        if n_rows == 0:
+            return
+        pos = int(position)
+        if ring.initialized and pos != ring.end:
+            raise ValueError(
+                f"context ring holds positions up to {ring.end}, got rows at {pos}"
+            )
+        if ring.bounded and n_rows > ring.capacity:
+            drop = n_rows - ring.capacity
+            taps_3d = taps_3d[:, drop:, :]
+            pos += drop
+            n_rows = ring.capacity
+        if not ring.bounded:
+            start_pos = ring.start if ring.initialized else pos
+            needed = (pos + n_rows) - start_pos
+            if needed > ring.capacity:
+                ring.grow_to(needed)
+
+        kv_dtype = self._infer_kv_dtype(taps_3d.dtype)
+        ring.ensure_dtype(kv_dtype)
+
+        if self._compiled_enabled and n_rows <= self.spec.block_size:
+            fn = self._get_observe_fn(n_rows, ring.capacity, ring.dtype, taps_3d.dtype)
+            pos_arr = mx.array([pos], dtype=mx.int32)
+            flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
+            # Drop ring references before invocation so MLX donates static buffers in place.
+            ring.keys = []
+            ring.values = []
+            updated = fn(taps_3d, pos_arr, *flat_kv)
+            del flat_kv
+            ring.keys = [updated[2 * i] for i in range(ring.num_layers)]
+            ring.values = [updated[2 * i + 1] for i in range(ring.num_layers)]
+            if sync:
+                mx.eval(*ring.keys, *ring.values)
+            else:
+                mx.async_eval(*ring.keys, *ring.values)
+            self.observe_compiled += 1
+        else:
+            context = self.drafter.hidden_norm(self.drafter.fc(taps_3d))
+            cap = ring.capacity
+            start_slot = pos % cap
+            end_slot = start_slot + n_rows
+            for idx, layer in enumerate(self.drafter.layers):
+                k_new, v_new = layer.self_attn.key_value(context, pos)
+                if k_new.dtype != ring.dtype:
+                    k_new = k_new.astype(ring.dtype)
+                if v_new.dtype != ring.dtype:
+                    v_new = v_new.astype(ring.dtype)
+                k_buf = ring.keys[idx]
+                v_buf = ring.values[idx]
+                if end_slot <= cap:
+                    k_buf[:, :, start_slot:end_slot, :] = k_new
+                    v_buf[:, :, start_slot:end_slot, :] = v_new
+                else:
+                    first = cap - start_slot
+                    second = n_rows - first
+                    k_buf[:, :, start_slot:cap, :] = k_new[:, :, :first, :]
+                    v_buf[:, :, start_slot:cap, :] = v_new[:, :, :first, :]
+                    k_buf[:, :, :second, :] = k_new[:, :, first:, :]
+                    v_buf[:, :, :second, :] = v_new[:, :, first:, :]
+                ring.keys[idx] = k_buf
+                ring.values[idx] = v_buf
+            mx.eval(*ring.keys, *ring.values)
+            self.observe_eager += 1
+
+        if not ring.initialized:
+            ring.start = pos
+            ring.initialized = True
+        ring.end = pos + n_rows
+        if ring.bounded and (ring.end - ring.start) > ring.capacity:
+            ring.start = ring.end - ring.capacity
+        self.observe_ms_total += 1000.0 * (time.perf_counter() - started)
+
+    def observe_path(
+        self,
+        ring: StaticContextRing,
+        taps: mx.array,
+        path_row_indices: Sequence[int],
+        position: int,
+        *,
+        sync: bool = False,
+    ) -> None:
+        """Add tree-verified committed rows ``path_row_indices`` to ``ring``."""
+
+        if not path_row_indices:
+            return
+        idx = mx.array([int(r) for r in path_row_indices], dtype=mx.int32)
+        selected = mx.take(taps, idx, axis=0)
+        self.observe(ring, selected, position, sync=sync)
+
+    def _effective_vocab_size(self) -> int:
+        if self._compact_ids is not None:
+            return int(self._compact_ids.shape[0])
+        return int(self.spec.vocab_size)
+
+    def _resolve_width(self, candidates: int | None) -> int:
+        spec = self.spec
+        width = candidates if spec.head is ProposalHead.INDEPENDENT else spec.candidates
+        if not width:
+            raise DrafterSpecError(
+                "an independent head needs the request's top-k as its candidate count"
+            )
+        return min(int(width), self._effective_vocab_size())
+
+    def _build_propose_callable(
+        self,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+    ):
+        spec = self.spec
+        drafter = self.drafter
+        target = self.target
+        compact_head = self._compact_head
+        compact_ids = self._compact_ids
+        block_size = int(spec.block_size)
+        drafts_per_block = int(spec.drafts_per_block)
+        vocab_size = self._effective_vocab_size()
+
+        mask_ids = mx.full((1, drafts_per_block), int(spec.mask_token_id), dtype=mx.int32)
+        slot_arange = mx.arange(int(ring_cap), dtype=mx.int32)
+        block_arange = mx.arange(block_size, dtype=mx.int32)
+        ring_cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
+        sees_block_per_layer = tuple(
+            (block_arange[None, :] <= block_arange[:, None])
+            if layer.causal
+            else mx.ones((block_size, block_size), dtype=mx.bool_)
+            for layer in spec.layers
+        )
+        window_arrs = tuple(
+            mx.array(int(layer.window), dtype=mx.int32) if layer.window is not None else None
+            for layer in spec.layers
+        )
+        full_vocab_arange = (
+            mx.arange(vocab_size, dtype=mx.uint32) if width >= vocab_size else None
+        )
+
+        pins: list[mx.array] = [
+            mask_ids,
+            slot_arange,
+            block_arange,
+            ring_cap_arr,
+            *sees_block_per_layer,
+            *(w for w in window_arrs if w is not None),
+        ]
+        if full_vocab_arange is not None:
+            pins.append(full_vocab_arange)
+        self._register_pins(pins)
+
+        def propose_step(
+            anchor_id_arr: mx.array,
+            pos_arr: mx.array,
+            ring_start_arr: mx.array,
+            ring_end_arr: mx.array,
+            *flat_kv: mx.array,
+        ):
+            block = mx.concatenate([anchor_id_arr, mask_ids], axis=1)
+            h = target.embed(block)
+            x, residual = drafter.layers[0].input_layernorm(h), h
+            anchor_id = anchor_id_arr[0, 0]
+
+            start_s = ring_start_arr[0]
+            end_s = ring_end_arr[0]
+            pos_s = pos_arr[0]
+            start_mod = mx.remainder(start_s, ring_cap_arr)
+            delta = mx.remainder(slot_arange - start_mod + ring_cap_arr, ring_cap_arr)
+            ctx_pos = start_s + delta  # [ring_cap] int32
+            row_pos = pos_s + block_arange[:, None]  # [block_size, 1] int32
+            valid_ctx = ctx_pos[None, :] < end_s  # [1, ring_cap] bool
+
+            stash = None
+            for index, layer in enumerate(drafter.layers):
+                w_arr = window_arrs[index]
+                if w_arr is not None:
+                    sees_ctx = valid_ctx & ((row_pos - ctx_pos[None, :]) < w_arr)
+                else:
+                    sees_ctx = mx.broadcast_to(valid_ctx, (block_size, int(ring_cap)))
+                mask = mx.concatenate([sees_ctx, sees_block_per_layer[index]], axis=1)
+                ctx_k = flat_kv[2 * index]
+                ctx_v = flat_kv[2 * index + 1]
+                out = layer(x, residual, (ctx_k, ctx_v), pos_arr, mask)
+                next_norm = (
+                    drafter.layers[index + 1].input_layernorm
+                    if index + 1 < len(drafter.layers)
+                    else drafter.norm
+                )
+                if spec.head is ProposalHead.CODE_BRIDGE:
+                    x, residual, stash = drafter.bridge(out, index, anchor_id, next_norm)
+                else:
+                    x, residual = next_norm(out), out
+
+            rows = x[0, 1:]
+            if compact_head is not None and compact_ids is not None:
+                logits = compact_head(rows)
+                if full_vocab_arange is not None:
+                    local_ids = mx.broadcast_to(
+                        full_vocab_arange[None, :], (drafts_per_block, vocab_size)
+                    )
+                else:
+                    local_ids = mx.argpartition(
+                        -logits.astype(mx.float32), kth=width - 1, axis=-1
+                    )[:, :width]
+                unary = mx.take_along_axis(logits, local_ids, axis=-1).astype(mx.float32)
+                candidate_ids = compact_ids[local_ids]
+            else:
+                logits = target.logits(rows)
+                if full_vocab_arange is not None:
+                    candidate_ids = mx.broadcast_to(
+                        full_vocab_arange[None, :], (drafts_per_block, vocab_size)
+                    )
+                else:
+                    candidate_ids = mx.argpartition(
+                        -logits.astype(mx.float32), kth=width - 1, axis=-1
+                    )[:, :width]
+                unary = mx.take_along_axis(logits, candidate_ids, axis=-1).astype(mx.float32)
+
+            anchor_row = mx.broadcast_to(
+                anchor_id_arr.astype(candidate_ids.dtype), (1, width)
+            )
+            senders = mx.concatenate([anchor_row, candidate_ids[:-1]], axis=0)
+            if spec.head is ProposalHead.PAIRWISE:
+                table = drafter.selector.transitions(rows, unary, senders, candidate_ids)
+            elif spec.head is ProposalHead.CODE_BRIDGE:
+                table = drafter.bridge.transitions(
+                    stash, senders, target.rows(candidate_ids), drafter.norm
+                )
+            else:
+                table = mx.broadcast_to(unary[:, None, :], (drafts_per_block, width, width))
+            return candidate_ids.astype(mx.int32), table.astype(mx.float32)
+
+        return propose_step
+
+    def _get_propose_fn(
+        self,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+        *,
+        compiled: bool,
+    ):
+        key = (int(ring_cap), int(width), str(ring_dtype), bool(compiled))
+        fn = self._propose_fns.get(key)
+        if fn is None:
+            raw = self._build_propose_callable(ring_cap, width, ring_dtype)
+            fn = mx.compile(raw) if compiled else raw
+            self._propose_fns[key] = fn
+        return fn
+
+    def propose(
+        self,
+        ring: StaticContextRing,
+        anchor: int,
+        *,
+        candidates: int | None = None,
+        quiet: bool = False,
+    ) -> BlockProposal:
+        """Draft the block following ``anchor`` at ``ring.end``."""
+
+        started = time.perf_counter()
+        width = self._resolve_width(candidates)
+
+        anchor_id_arr = mx.array([[int(anchor)]], dtype=mx.int32)
+        pos_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        ring_start_arr = mx.array([int(ring.start)], dtype=mx.int32)
+        ring_end_arr = mx.array([int(ring.end)], dtype=mx.int32)
+        flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]
+        inputs = [anchor_id_arr, pos_arr, ring_start_arr, ring_end_arr, *flat_kv]
+
+        can_native = (
+            self._native_enabled
+            and self._compiled_enabled
+            and self._site is not None
+            and mx.default_device() == mx.gpu
+            and not self._site.declined()
+        )
+        geometry = (
+            int(ring.capacity),
+            int(width),
+            str(ring.dtype),
+            bool(self._compact_head is not None),
+        )
+        ticket = None
+        if can_native and self._site is not None:
+            if self._site.plan(geometry, quiet=bool(quiet), family=geometry):
+                ticket = self._site.begin(
+                    geometry,
+                    inputs,
+                    extra_refs=2,  # inputs list + ring.keys/values list
+                    quiet=bool(quiet),
+                    planned=True,
+                    kin=geometry,
+                )
+
+        if ticket is not None and ticket.native:
+            outputs = ticket.outputs
+            ticket.finish(outputs)
+            candidate_ids, table = outputs[0], outputs[1]
+            self.propose_native += 1
+        elif self._compiled_enabled:
+            fn = self._get_propose_fn(ring.capacity, width, ring.dtype, compiled=True)
+            try:
+                outputs = fn(*inputs)
+            except Exception as exc:
+                if ticket is not None:
+                    ticket.abandon(f"exception:{type(exc).__name__}", repr(exc)[:200])
+                raise
+            if ticket is not None:
+                ticket.finish(outputs)
+            if ticket is None or ticket.kind == "fallback":
+                mx.eval(outputs[0], outputs[1])
+            candidate_ids, table = outputs[0], outputs[1]
+            self.propose_compiled += 1
+        else:
+            fn = self._get_propose_fn(ring.capacity, width, ring.dtype, compiled=False)
+            candidate_ids, table = fn(*inputs)
+            mx.eval(candidate_ids, table)
+            self.propose_eager += 1
+
+        self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
+        return BlockProposal(
+            candidates=np.array(candidate_ids, dtype=np.int64),
+            transitions=np.array(table, dtype=np.float32),
+            nucleus=self.spec.head is not ProposalHead.PAIRWISE,
+            vocab_size=self.spec.vocab_size,
+        )
+
+
+__all__ = [
+    "COMPILED_SWITCH",
+    "FastBlockDrafterRuntime",
+    "NATIVE_SWITCH",
+    "PROPOSE_SITE",
+    "StaticContextRing",
+]

@@ -113,9 +113,10 @@ class TargetSession:
         self._pending: tuple[Any, int] | None = None
         self._finish_prefill = finish_prefill
 
-    def _rows(self, tap: mx.array) -> mx.array:
+    def _rows(self, tap: mx.array, layer_idx: int | None = None) -> mx.array:
         """One layer's output as a drafter reads it, ``[1, rows, hidden]``."""
 
+        del layer_idx
         return tap
 
     def _verify_forward(self, ids: mx.array, taps: dict[int, Any]) -> tuple[mx.array, Any]:
@@ -149,8 +150,9 @@ class TargetSession:
                     taps=taps,
                 )
             fresh = []
+            slice_from = max(0, tap_from - start)
             for layer, tap in (taps or {}).items():
-                tails[layer].append(self._rows(tap)[0, max(0, tap_from - start) :])
+                tails[layer].append(self._rows(tap[:, slice_from:, :], layer)[0])
                 fresh.append(tails[layer][-1])
             mx.eval([entry.state for entry in self.cache], fresh, logits if last else [])
             mx.clear_cache()
@@ -165,7 +167,7 @@ class TargetSession:
 
         taps = dict.fromkeys(layers)
         logits, pending = self._verify_forward(mx.array([list(block)], dtype=mx.int32), taps)
-        joined = mx.concatenate([self._rows(taps[layer])[0] for layer in layers], axis=-1)
+        joined = mx.concatenate([self._rows(taps[layer], layer)[0] for layer in layers], axis=-1)
         mx.eval(logits, joined)
         self._pending = (pending, len(block))
         return logits[0], joined
@@ -201,18 +203,62 @@ class TargetSession:
         return elapsed
 
 
+def reduce_widened_tap(
+    inner: Any,
+    layer_idx: int | None,
+    tap: mx.array,
+    *,
+    hidden_size: int | None = None,
+) -> mx.array:
+    """Reduce a widened hyper-connection tap to ``[..., hidden]``.
+
+    1. If ``tap`` already has trailing width ``hidden_size`` (e.g. a
+       pre-reduced verify hook returning ``mixed_a`` directly), return it
+       unchanged.
+    2. For a widened tap ``[..., hc_count * hidden]`` at layer ``layer_idx``
+       with ``layer_idx + 1 < len(inner.layers)``, project through
+       ``inner.layers[layer_idx + 1].attn_hyper_connection(tap)[0]`` (the
+       mixed hidden input entering layer ``layer_idx + 1``).
+    3. For the terminal layer (``layer_idx + 1 == len(inner.layers)`` or when
+       ``layer_idx`` is omitted), project through ``inner.hyper_connection_mixer(tap)``.
+    """
+
+    h_dim = (
+        int(hidden_size)
+        if hidden_size is not None
+        else int(getattr(getattr(inner, "args", None), "hidden_size", 0) or 0)
+    )
+    if h_dim > 0 and int(tap.shape[-1]) == h_dim:
+        return tap
+    layers = getattr(inner, "layers", ())
+    if layer_idx is not None:
+        next_idx = int(layer_idx) + 1
+        if 0 <= next_idx < len(layers):
+            mixed = layers[next_idx].attn_hyper_connection(tap)
+            return mixed[0] if isinstance(mixed, tuple) else mixed
+    mixed = inner.hyper_connection_mixer(tap)
+    return mixed[0] if isinstance(mixed, tuple) else mixed
+
+
 class WidenedTargetSession(TargetSession):
     """The same conversation on a trunk with widened residual streams (Flash-Next).
 
     Each layer's output carries ``hc_count`` streams side by side; a drafter
-    for this family reads their mean. A verify runs under the family's capture
-    scope and commits through its own replay (``commit_verified_window``), as
-    the product's block rounds on this family do.
+    reads the mixed hidden representation entering the next layer
+    (``next_attn_hc`` = ``layers[idx + 1].attn_hyper_connection(tap)[0]``, or
+    ``hyper_connection_mixer(tap)`` on the final layer; already-reduced
+    ``[..., hidden]`` taps pass straight through). A verify runs under the
+    family's capture scope and commits through its own replay
+    (``commit_verified_window``), as the product's block rounds on this family do.
     """
 
-    def _rows(self, tap: mx.array) -> mx.array:
-        streams = int(self.model.args.hc_count)
-        return tap.reshape(*tap.shape[:-1], streams, tap.shape[-1] // streams).mean(axis=-2)
+    def _rows(self, tap: mx.array, layer_idx: int | None = None) -> mx.array:
+        return reduce_widened_tap(
+            self.model.model,
+            layer_idx,
+            tap,
+            hidden_size=int(self.model.args.hidden_size),
+        )
 
     def _verify_forward(self, ids: mx.array, taps: dict[int, Any]) -> tuple[mx.array, Any]:
         from ..models.qwen4_exp import verify_capture_scope
