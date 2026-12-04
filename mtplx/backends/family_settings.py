@@ -791,9 +791,10 @@ def fast_lane_env_stamp(
     - ``MTPLX_QWEN4_QPRODUCT=1`` and ``MTPLX_ROW_STABLE_QPRODUCT=1`` (Class-A
       row-stable multi-row affine QMV for sampled and greedy verify);
     - ``MTPLX_QWEN4_DEFERRED_GDN_COMMIT=1``, ``MTPLX_QWEN4_DRAFT_PROGRAM=1``,
-      ``MTPLX_QWEN4_MTP_ADVANCE=1``, ``MTPLX_METAL_TOPK_SAMPLER=1``,
-      ``MTPLX_PLE_GPU=auto``, ``MTPLX_PLE_FAST_DECODE=1``,
-      ``MTPLX_QSA_DENSE_VERIFY_FUSED=1``, ``MTPLX_QWEN4_HC_VERIFY_Q8=1``
+      ``MTPLX_QWEN4_ROUND_PROGRAM=1``, ``MTPLX_QWEN4_MTP_ADVANCE=1``,
+      ``MTPLX_METAL_TOPK_SAMPLER=1``, ``MTPLX_PLE_GPU=auto``,
+      ``MTPLX_PLE_FAST_DECODE=1``, ``MTPLX_QSA_DENSE_VERIFY_FUSED=1``,
+      ``MTPLX_QWEN4_HC_VERIFY_Q8=1``
       (2-launch Q8 HC verify: Class-C lossless, ``mean_kl=0.0488`` vs BF16),
       and ``MTPLX_FRSPEC_PACK_BITS=4`` (Class-B lossless 4-bit compact draft head).
 
@@ -822,6 +823,7 @@ def fast_lane_env_stamp(
             "MTPLX_ROW_STABLE_QPRODUCT": "1",
             "MTPLX_QWEN4_DEFERRED_GDN_COMMIT": "1",
             "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
+            "MTPLX_QWEN4_ROUND_PROGRAM": "1",
             "MTPLX_QWEN4_MTP_ADVANCE": "1",
             "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
             "MTPLX_METAL_TOPK_SAMPLER": "1",
