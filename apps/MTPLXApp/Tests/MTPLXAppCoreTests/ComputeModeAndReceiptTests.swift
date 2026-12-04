@@ -73,6 +73,15 @@ final class ComputeModeAndReceiptTests: XCTestCase {
           "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3",
           "native_engine_active": true,
           "native_engine_version": "0.7.0",
+          "native_engine_api": 2,
+          "native_engine": {
+            "active": true,
+            "api": 2,
+            "sites": {
+              "qwen35_verify": {"native": 197},
+              "v3_affine_panel": {"native": 197}
+            }
+          },
           "compute_mode": "smode_std",
           "profile_digest": "abcd1234",
           "native_round_pct": 98.5,
@@ -88,6 +97,9 @@ final class ComputeModeAndReceiptTests: XCTestCase {
             "compute_mode": "smode_std",
             "chip_tier": "M5_NAX",
             "profile_digest": "abcd1234",
+            "phase_operators": [
+              {"phase": "verify", "backend": "v3_metal", "operator_id": "v3_round_builder"}
+            ],
             "native_round_pct": 98.5,
             "total_rounds": 200,
             "native_rounds": 197,
@@ -102,12 +114,16 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         """
         let active = try JSONDecoder().decode(HealthPayload.self, from: Data(activeJSON.utf8))
         XCTAssertTrue(active.effectiveNativeEngineActive)
+        XCTAssertEqual(active.effectiveNativeEngineAPI, 2)
+        XCTAssertEqual(active.effectiveActiveV3Routes, ["v3_round_builder", "qwen35_verify", "v3_affine_panel"])
         XCTAssertEqual(active.effectiveComputeMode, .smodeStandard)
         XCTAssertEqual(active.effectiveNativeRoundPct, 98.5)
         XCTAssertEqual(active.effectiveTopDeclineReason, "warmup")
         XCTAssertEqual(active.effectiveEnergySource, "ioreport")
         XCTAssertEqual(active.effectiveEnergyJoules, 4.25)
         XCTAssertEqual(active.formattedEnergyReadout, "4.25 J (IOREPORT)")
+        XCTAssertEqual(active.effectiveEnergyJoulesPerToken(completionTokens: 100) ?? -1, 0.0425, accuracy: 1e-6)
+        XCTAssertEqual(active.formattedEnergyPerTokenReadout(completionTokens: 100), "0.043 J/tok")
 
         // Inactive native engine + unavailable energy telemetry must fail closed cleanly.
         let fallbackJSON = """
@@ -139,6 +155,60 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(fallback.effectiveNativeRoundPct, 0.0)
         XCTAssertEqual(fallback.effectiveTopDeclineReason, "module_missing")
         XCTAssertNil(fallback.effectiveEnergyJoules)
+        XCTAssertNil(fallback.effectiveEnergyJoulesPerToken(completionTokens: 100))
         XCTAssertEqual(fallback.formattedEnergyReadout, "Unavailable")
+        XCTAssertEqual(fallback.formattedEnergyPerTokenReadout(completionTokens: 100), "Unavailable")
+    }
+
+    func testRedV3BadgeStrictLiveGatingRequiresActiveApi2AndNonEmptyRoutes() throws {
+        func decode(_ extra: String) throws -> HealthPayload {
+            let json = """
+            {
+              "ok": true, "model": "m", "model_path": "/m", "generation_mode": "mtp",
+              "load_mtp": true, "mtp_enabled": true, "depth": 3, "profile": {},
+              "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3",
+              \(extra)
+            }
+            """
+            return try JSONDecoder().decode(HealthPayload.self, from: Data(json.utf8))
+        }
+
+        // Wrong API (v1) must NEVER light up the V3 badge even with active=true and routes.
+        let wrongAPI = try decode("""
+          "native_engine_active": true,
+          "native_api": 1,
+          "active_v3_routes": ["v3_gdn_tree"]
+        """)
+        XCTAssertFalse(wrongAPI.effectiveNativeEngineActive)
+
+        // Missing API must NEVER light up the V3 badge.
+        let missingAPI = try decode("""
+          "native_engine_active": true,
+          "active_v3_routes": ["v3_gdn_tree"]
+        """)
+        XCTAssertFalse(missingAPI.effectiveNativeEngineActive)
+
+        // Empty active V3 routes must NEVER light up the V3 badge even with active=true and api=2.
+        let emptyRoutes = try decode("""
+          "native_engine_active": true,
+          "native_engine_api": 2,
+          "native_engine": {"active": true, "api": 2, "sites": {}},
+          "runtime_receipt": {
+            "engine_active": true,
+            "engine_api_version": 2,
+            "phase_operators": [{"phase": "verify", "backend": "mlx_fallback", "operator_id": "mlx"}]
+          }
+        """)
+        XCTAssertTrue(emptyRoutes.effectiveActiveV3Routes.isEmpty)
+        XCTAssertFalse(emptyRoutes.effectiveNativeEngineActive)
+
+        // Active + API 2 + non-empty V3 routes lights up the badge.
+        let validV3 = try decode("""
+          "native_engine_active": true,
+          "native_api": 2,
+          "active_v3_routes": ["v3_gdn_tree", "v3_affine_panel"]
+        """)
+        XCTAssertTrue(validV3.effectiveNativeEngineActive)
+        XCTAssertEqual(validV3.effectiveActiveV3Routes, ["v3_gdn_tree", "v3_affine_panel"])
     }
 }

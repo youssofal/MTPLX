@@ -66,4 +66,47 @@ final class NativeEngineBadgeTests: XCTestCase {
         XCTAssertFalse(dense.nativeEngineServes(try card("qwen38-27b-optimized-speed")))
         XCTAssertFalse(dense.nativeEngineServes(try card("bonsai-2-27b-optimized-speed")))
     }
+
+    func testHardwareInspectorRequiresNativeAPI2AndNonEmptyServes() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-hw-v3-badge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fake = dir.appendingPathComponent("mtplx")
+        try "#!/bin/sh\nexit 0\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        let env = [
+            "HOME": dir.path,
+            "PATH": dir.path,
+            "MTPLX_APP_DISABLE_STANDARD_PATHS": "1",
+        ]
+
+        func detect(payload: String) async -> DetectedHardware {
+            let inspector = HardwareInspector(processEnvironment: env) { _, _ in
+                (0, Data(payload.utf8), Data())
+            }
+            return await inspector.detect()
+        }
+
+        let v2Active = await detect(payload: """
+        {"chip":"Apple M5 Max","apple_silicon_generation":"m5","unified_memory_bytes":137438953472,
+         "native_engine":{"active":true,"api":2,"serves":["qwen4_exp"],"dense_shapes":[]}}
+        """)
+        XCTAssertTrue(v2Active.nativeEngineActive)
+        XCTAssertTrue(v2Active.nativeEngineServes(try card("flash-next-optimized-speed")))
+
+        let v1Stale = await detect(payload: """
+        {"chip":"Apple M5 Max","apple_silicon_generation":"m5","unified_memory_bytes":137438953472,
+         "native_engine":{"active":true,"api":1,"serves":["qwen4_exp"],"dense_shapes":[]}}
+        """)
+        XCTAssertFalse(v1Stale.nativeEngineActive)
+        XCTAssertFalse(v1Stale.nativeEngineServes(try card("flash-next-optimized-speed")))
+
+        let emptyServes = await detect(payload: """
+        {"chip":"Apple M5 Max","apple_silicon_generation":"m5","unified_memory_bytes":137438953472,
+         "native_engine":{"active":true,"api":2,"serves":[],"dense_shapes":[]}}
+        """)
+        XCTAssertFalse(emptyServes.nativeEngineActive)
+        XCTAssertFalse(emptyServes.nativeEngineServes(try card("flash-next-optimized-speed")))
+    }
 }

@@ -73,7 +73,8 @@ dependencies = [
   # llguidance (tokenizers 0.23.3 both sides). 5.23 is not verified, so the
   # ceiling stays below it.
   "transformers>=5.10.0,!=5.13.0,<5.23; sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "nanobind>=2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  # Cap below 3.x: MLX 0.32.2 links nanobind 2.x (NB_DOMAIN mlx); nanobind 3.x breaks ABI (#724).
+  "nanobind>=2,<3; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "numpy>=2",
   "pydantic>=2",
   "rich>=14",
@@ -131,6 +132,9 @@ mtplx = [
   "templates/**/*.jinja",
   "data/*.npy",
   "data/deepseek-harness-lock.json",
+  "native/kernels/v3/*.metal",
+  "native/kernels/v3/*.h",
+  "engine/round_coverage.md",
   "smode/**/*.metal",
   "smode/**/*.h",
   "smode/**/*.json",

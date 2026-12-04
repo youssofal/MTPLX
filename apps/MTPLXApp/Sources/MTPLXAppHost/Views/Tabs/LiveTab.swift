@@ -19,15 +19,6 @@ struct LiveTab: View {
             let contentWidth = max(0, geo.size.width - 40)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if backend.activeComputeMode.isSMode {
-                        SModeWarningBanner(
-                            mode: backend.activeComputeMode,
-                            onSwitchToLossless: {
-                                Task { try? await backend.setComputeMode(.lossless) }
-                            }
-                        )
-                    }
-
                     if let notice = backend.clientHandoffNotice, notice.isWarning {
                         ClientHandoffWarningBanner(notice: notice)
                     }
@@ -68,7 +59,10 @@ struct LiveTab: View {
                     if let health = backend.health {
                         RuntimeReceiptHUD(
                             health: health,
-                            activeComputeMode: backend.activeComputeMode
+                            activeComputeMode: backend.activeComputeMode,
+                            completionTokens: backend.latest?.completionTokens
+                                ?? backend.latest?.generatedTokens
+                                ?? backend.snapshot?.lifetime.completionTokensTotal
                         )
                     }
                     AcceptanceSection()

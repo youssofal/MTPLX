@@ -1937,3 +1937,5 @@
 "Compute Mode" = "Modo de cómputo";
 "GPU Energy" = "Energía de GPU";
 "MLX Fallback" = "Respaldo MLX";
+"Active Routes" = "Rutas activas";
+"None" = "Ninguna";

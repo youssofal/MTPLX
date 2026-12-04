@@ -1445,11 +1445,14 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// The Metal memory limit the engine configured: the line its memory
     /// guard measures against (`/health` `metal_memory_caps`).
     public var metalMemoryCaps: MetalMemoryCaps?
-    /// Native Metal engine live state (`/health` `native_engine_*`).
+    /// Native Metal engine live state (`/health` `native_engine_*` and `native_engine`).
+    public var nativeEngine: NativeEngineHealthPayload?
     public var nativeEngineActive: Bool?
     public var nativeEngineVersion: String?
     public var nativeEngineAPI: Int?
+    public var nativeAPI: Int?
     public var nativeEngineReason: String?
+    public var activeV3Routes: [String]?
     /// C6 RuntimeReceipt (`/health` `runtime_receipt` + top-level summary fields).
     public var runtimeReceipt: RuntimeReceiptPayload?
     public var computeMode: String?
@@ -1459,9 +1462,69 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var pipelinesCreatedWhileServing: Int?
     public var energySource: String?
     public var energyJoules: Double?
+    public var energyJoulesPerToken: Double?
+
+    /// Detailed `/health` `"native_engine"` report from `mtplx/engine/sites.py`.
+    public struct NativeEngineHealthPayload: Codable, Equatable, Sendable {
+        public var mode: String?
+        public var active: Bool?
+        public var available: Bool?
+        public var api: Int?
+        public var moduleVersion: String?
+        public var reason: String?
+        public var serves: [String]?
+        public var activeRoutes: [String]?
+        public var sites: [String: DynamicObject]?
+
+        enum CodingKeys: String, CodingKey {
+            case mode
+            case active
+            case available
+            case api
+            case moduleVersion = "module_version"
+            case reason
+            case serves
+            case activeRoutes = "active_routes"
+            case sites
+        }
+    }
 
     /// Authoritative C6 RuntimeReceipt payload mirrored from `mtplx/engine/contracts.py`.
     public struct RuntimeReceiptPayload: Codable, Equatable, Sendable {
+        public struct PhaseOperatorPayload: Codable, Equatable, Sendable {
+            public var phase: String?
+            public var backend: String?
+            public var codec: String?
+            public var operatorId: String?
+            public var exactnessClass: String?
+            public var notes: String?
+
+            public init(
+                phase: String? = nil,
+                backend: String? = nil,
+                codec: String? = nil,
+                operatorId: String? = nil,
+                exactnessClass: String? = nil,
+                notes: String? = nil
+            ) {
+                self.phase = phase
+                self.backend = backend
+                self.codec = codec
+                self.operatorId = operatorId
+                self.exactnessClass = exactnessClass
+                self.notes = notes
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case phase
+                case backend
+                case codec
+                case operatorId = "operator_id"
+                case exactnessClass = "exactness_class"
+                case notes
+            }
+        }
+
         public var abiVersion: Int?
         public var engineActive: Bool
         public var engineVersion: String?
@@ -1469,6 +1532,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         public var computeMode: String?
         public var chipTier: String?
         public var profileDigest: String?
+        public var phaseOperators: [PhaseOperatorPayload]?
+        public var activeRoutes: [String]?
         public var nativeRoundPct: Double?
         public var totalRounds: Int?
         public var nativeRounds: Int?
@@ -1485,6 +1550,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         public var pipelinesCreatedWhileServing: Int?
         public var energySource: String?
         public var energyJoules: Double?
+        public var energyJoulesPerToken: Double?
 
         public init(
             abiVersion: Int? = 1,
@@ -1494,6 +1560,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             computeMode: String? = nil,
             chipTier: String? = nil,
             profileDigest: String? = nil,
+            phaseOperators: [PhaseOperatorPayload]? = nil,
+            activeRoutes: [String]? = nil,
             nativeRoundPct: Double? = nil,
             totalRounds: Int? = nil,
             nativeRounds: Int? = nil,
@@ -1509,7 +1577,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             rerecordCount: Int? = nil,
             pipelinesCreatedWhileServing: Int? = nil,
             energySource: String? = nil,
-            energyJoules: Double? = nil
+            energyJoules: Double? = nil,
+            energyJoulesPerToken: Double? = nil
         ) {
             self.abiVersion = abiVersion
             self.engineActive = engineActive
@@ -1518,6 +1587,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             self.computeMode = computeMode
             self.chipTier = chipTier
             self.profileDigest = profileDigest
+            self.phaseOperators = phaseOperators
+            self.activeRoutes = activeRoutes
             self.nativeRoundPct = nativeRoundPct
             self.totalRounds = totalRounds
             self.nativeRounds = nativeRounds
@@ -1534,6 +1605,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             self.pipelinesCreatedWhileServing = pipelinesCreatedWhileServing
             self.energySource = energySource
             self.energyJoules = energyJoules
+            self.energyJoulesPerToken = energyJoulesPerToken
         }
 
         enum CodingKeys: String, CodingKey {
@@ -1544,6 +1616,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             case computeMode = "compute_mode"
             case chipTier = "chip_tier"
             case profileDigest = "profile_digest"
+            case phaseOperators = "phase_operators"
+            case activeRoutes = "active_routes"
             case nativeRoundPct = "native_round_pct"
             case totalRounds = "total_rounds"
             case nativeRounds = "native_rounds"
@@ -1560,20 +1634,77 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
             case energySource = "energy_source"
             case energyJoules = "energy_joules"
+            case energyJoulesPerToken = "energy_joules_per_token"
         }
     }
+
+    /// Required native Metal ABI version for the V3 engine badge.
+    public static let requiredV3NativeAPI = 2
 
     /// Resolved live compute mode from `/health` (`runtime_receipt` or top-level).
     public var effectiveComputeMode: MTPLXComputeMode {
         MTPLXComputeMode.normalized(runtimeReceipt?.computeMode ?? computeMode)
     }
 
-    /// Whether the native Metal V3 engine is live and active on this daemon.
-    public var effectiveNativeEngineActive: Bool {
-        if let active = runtimeReceipt?.engineActive {
-            return active
+    /// Resolved native Metal engine API version from `/health`.
+    public var effectiveNativeEngineAPI: Int? {
+        runtimeReceipt?.engineApiVersion ?? nativeEngineAPI ?? nativeAPI ?? nativeEngine?.api
+    }
+
+    /// Active V3 native routes reported on `/health` (from explicit V3 route lists,
+    /// C6 `phase_operators` backed by native V3 operators, or registered `native_engine.sites`).
+    public var effectiveActiveV3Routes: [String] {
+        var seen = Set<String>()
+        var routes: [String] = []
+        func appendRoute(_ raw: String?) {
+            let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            routes.append(trimmed)
         }
-        return nativeEngineActive ?? false
+        for route in activeV3Routes ?? [] {
+            appendRoute(route)
+        }
+        for route in runtimeReceipt?.activeRoutes ?? [] {
+            appendRoute(route)
+        }
+        for op in runtimeReceipt?.phaseOperators ?? [] {
+            let backend = (op.backend ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if backend == "mlx" || backend == "mlx_fallback" || backend == "fallback" || backend == "cpu" {
+                continue
+            }
+            if let opID = op.operatorId, !opID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                appendRoute(opID)
+            } else if !backend.isEmpty {
+                appendRoute(op.backend)
+            }
+        }
+        for route in nativeEngine?.activeRoutes ?? [] {
+            appendRoute(route)
+        }
+        for route in nativeEngine?.serves ?? [] {
+            appendRoute(route)
+        }
+        if let sites = nativeEngine?.sites {
+            for name in sites.keys.sorted() {
+                appendRoute(name)
+            }
+        }
+        return routes
+    }
+
+    /// Strict live gate for the Red V3 Badge: lights up ONLY when `/health`
+    /// confirms active native V3 (`native_engine_active == true`,
+    /// `native_api == 2`, and non-empty active V3 routes).
+    public var effectiveNativeEngineActive: Bool {
+        if runtimeReceipt?.engineActive == false || nativeEngineActive == false || nativeEngine?.active == false {
+            return false
+        }
+        let reportedActive = (runtimeReceipt?.engineActive == true)
+            || (nativeEngineActive == true)
+            || (nativeEngine?.active == true)
+        guard reportedActive else { return false }
+        guard effectiveNativeEngineAPI == Self.requiredV3NativeAPI else { return false }
+        return !effectiveActiveV3Routes.isEmpty
     }
 
     /// Percentage of rounds executed natively on the Metal engine.
@@ -1605,6 +1736,21 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return joules
     }
 
+    /// Resolved GPU energy per generated token (J/tok), from explicit telemetry or
+    /// `energyJoules / completionTokens` when both are available.
+    public func effectiveEnergyJoulesPerToken(completionTokens: Int? = nil) -> Double? {
+        guard effectiveEnergySource != "unavailable" else { return nil }
+        if let direct = runtimeReceipt?.energyJoulesPerToken ?? energyJoulesPerToken,
+           direct.isFinite, direct >= 0 {
+            return direct
+        }
+        guard let joules = effectiveEnergyJoules, let tokens = completionTokens, tokens > 0 else {
+            return nil
+        }
+        let ratio = joules / Double(tokens)
+        return ratio.isFinite ? ratio : nil
+    }
+
     /// Formatted energy readout with explicit `"Unavailable"` fallback when telemetry is absent.
     public var formattedEnergyReadout: String {
         guard effectiveEnergySource != "unavailable" else {
@@ -1614,6 +1760,14 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             return String(format: "%.2f J (%@)", joules, effectiveEnergySource.uppercased())
         }
         return "Unavailable"
+    }
+
+    /// Formatted energy-per-token readout (`"0.123 J/tok"` or `"Unavailable"`).
+    public func formattedEnergyPerTokenReadout(completionTokens: Int? = nil) -> String {
+        guard let jpt = effectiveEnergyJoulesPerToken(completionTokens: completionTokens) else {
+            return "Unavailable"
+        }
+        return String(format: "%.3f J/tok", jpt)
     }
 
     public struct VisionCapability: Codable, Equatable, Sendable {
@@ -1661,10 +1815,13 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case thermalPressure = "thermal_pressure"
         case vision
         case metalMemoryCaps = "metal_memory_caps"
+        case nativeEngine = "native_engine"
         case nativeEngineActive = "native_engine_active"
         case nativeEngineVersion = "native_engine_version"
         case nativeEngineAPI = "native_engine_api"
+        case nativeAPI = "native_api"
         case nativeEngineReason = "native_engine_reason"
+        case activeV3Routes = "active_v3_routes"
         case runtimeReceipt = "runtime_receipt"
         case computeMode = "compute_mode"
         case profileDigest = "profile_digest"
@@ -1673,6 +1830,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
         case energySource = "energy_source"
         case energyJoules = "energy_joules"
+        case energyJoulesPerToken = "energy_joules_per_token"
     }
 }
 

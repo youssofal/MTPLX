@@ -31,6 +31,7 @@ private struct ContentViewBackendSnapshot: Equatable {
     let modelPackUpdateNeedsRestart: ModelUpdateInfo?
     let settingsRecoveryNotice: SettingsRecoveryNotice?
     let configurationChangeFailure: String?
+    let activeComputeMode: MTPLXComputeMode
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -55,6 +56,7 @@ private struct ContentViewBackendSnapshot: Equatable {
         modelPackUpdateNeedsRestart = backend.modelPackUpdateNeedsRestart
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
+        activeComputeMode = backend.activeComputeMode
     }
 }
 
@@ -238,6 +240,17 @@ struct ContentView: View {
                         .layoutPriority(2)
                     ConnectionIssueBanner(state: snapshot.connectionState)
                         .layoutPriority(2)
+                    if snapshot.activeComputeMode.isSMode {
+                        SModeWarningBanner(
+                            mode: snapshot.activeComputeMode,
+                            onSwitchToLossless: {
+                                Task { try? await backend.setComputeMode(.lossless) }
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .layoutPriority(2)
+                    }
                     if let notice = snapshot.settingsRecoveryNotice {
                         SettingsRecoveryBanner(notice: notice) {
                             backend.dismissSettingsRecoveryNotice()
