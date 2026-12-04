@@ -1326,7 +1326,10 @@ def _file_present(inspection: Any, name: str) -> bool:
                 pass
     for attr in ("repo_files", "model_files"):
         files = getattr(inspection, attr, None) or ()
-        if any(str(entry).rsplit("/", 1)[-1] == name for entry in files):
+        if any(
+            str(entry) == name or str(entry).rsplit("/", 1)[-1] == name
+            for entry in files
+        ):
             return True
     return False
 
@@ -1638,9 +1641,10 @@ def compatibility_for_inspection(inspection: Any) -> CompatibilityVerdict:
         if is_remote
         else _requires_remote_code(model_dir)
     )
-    if needs_remote_code and not (
-        native_path is not None and _file_present(inspection, "tokenizer.json")
-    ):
+    has_fast_tokenizer = _file_present(inspection, "tokenizer.json") or _file_present(
+        inspection, "tokenizer-compat/tokenizer.json"
+    )
+    if needs_remote_code and not (native_path is not None and has_fast_tokenizer):
         # auto_map alone is not a refusal: MTPLX never executes repository
         # code, so custom classes are simply ignored when this build ships
         # its own implementation and a standard fast tokenizer is present.
