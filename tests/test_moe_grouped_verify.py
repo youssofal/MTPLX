@@ -26,8 +26,13 @@ from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
 from mtplx.attention_context import attention_phase
 from mtplx.compile_state import compiled_step_body
+from mtplx.engine import runtime as _engine_runtime
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_grouped_verify as mgv
+
+# Hook the native replay interposer before any Metal kernels compile in this module.
+if _engine_runtime.available():
+    _engine_runtime.engine()
 from mtplx.models.qwen4_exp import (
     DecoderLayer,
     SparseMoeBlock,
@@ -120,9 +125,6 @@ def _synthetic_layer(
     block.gate = _qlinear(
         keys[0], num_experts, hidden, bits=packing.router_bits, group=packing.router_group, spread=0.05, dtype=dtype
     )
-    block.shared_expert_gate = _qlinear(
-        keys[1], 1, hidden, bits=packing.shared_bits, group=packing.shared_group, spread=0.05, dtype=dtype
-    )
 
     rgu_w, rgu_s, rgu_b = _fast_qpack(
         keys[2], (num_experts, 2 * inter), hidden, bits=packing.routed_bits, group=packing.routed_group, spread=0.04, dtype=dtype
@@ -134,15 +136,23 @@ def _synthetic_layer(
         rdown, rgu_w, rgu_s, rgu_b, group_size=packing.routed_group, bits=packing.routed_bits, mode="affine"
     )
 
-    sgu_w, sgu_s, sgu_b = _fast_qpack(
-        keys[4], (2 * shared_inter,), hidden, bits=packing.shared_bits, group=packing.shared_group, spread=0.03, dtype=dtype
-    )
-    sdown = _qlinear(
-        keys[5], hidden, shared_inter, bits=packing.shared_bits, group=packing.shared_group, spread=0.05, dtype=dtype
-    )
-    block.shared_expert = _FusedGateUpMLP(
-        sdown, sgu_w, sgu_s, sgu_b, group_size=packing.shared_group, bits=packing.shared_bits, mode="affine"
-    )
+    if packing.has_shared:
+        block.shared_expert_gate = _qlinear(
+            keys[1], 1, hidden,
+            bits=packing.eff_shared_gate_bits, group=packing.eff_shared_gate_group, spread=0.05, dtype=dtype,
+        )
+        sgu_w, sgu_s, sgu_b = _fast_qpack(
+            keys[4], (2 * shared_inter,), hidden, bits=packing.shared_bits, group=packing.shared_group, spread=0.03, dtype=dtype
+        )
+        sdown = _qlinear(
+            keys[5], hidden, shared_inter, bits=packing.shared_bits, group=packing.shared_group, spread=0.05, dtype=dtype
+        )
+        block.shared_expert = _FusedGateUpMLP(
+            sdown, sgu_w, sgu_s, sgu_b, group_size=packing.shared_group, bits=packing.shared_bits, mode="affine"
+        )
+    else:
+        block.shared_expert_gate = None
+        block.shared_expert = None
 
     layer = DecoderLayer.__new__(DecoderLayer)
     nn.Module.__init__(layer)
@@ -228,10 +238,10 @@ def _run_eager(fn, *args):
 
 
 def test_supported_capability_gate():
-    # Qwen4-35B-A3B across all 3 packings, M=2..16, bf16 & fp16
+    # Qwen4-35B-A3B across all 3 packings, M=1..16, bf16 & fp16
     for packing in (mgv.BARE_SPEED, mgv.OPTIMIZED_SPEED, mgv.OPTIMIZED_QUALITY):
         for dtype in (mx.bfloat16, mx.float16):
-            for m in (2, 3, 4, 8, 9, 13, 16):
+            for m in (1, 2, 3, 4, 8, 9, 12, 13, 16):
                 assert mgv.supported(
                     2048, 512, 256, 8, rows=m,
                     routed_bits=packing.routed_bits, routed_group=packing.routed_group,
@@ -239,18 +249,40 @@ def test_supported_capability_gate():
                     dtype=dtype,
                 )
 
-    # Flash-Next across M=2..16
-    for m in (2, 4, 8, 9, 13, 16):
-        assert mgv.supported(2560, 640, 512, 10, rows=m, routed_bits=4, routed_group=32, shared_bits=8, shared_group=64)
-        assert mgv.supported(2560, 640, 512, 10, rows=m, routed_bits=8, routed_group=64, shared_bits=8, shared_group=64)
+    # Flash-Next (I=640 and I=1024) across M=1..16
+    for inter in (640, 1024):
+        for m in (1, 2, 3, 4, 8, 9, 12, 16):
+            assert mgv.supported(
+                2560, inter, 512, 10, rows=m,
+                routed_bits=4, routed_group=32, shared_bits=8, shared_group=64, shared_inter=inter,
+            )
+            assert mgv.supported(
+                2560, inter, 512, 10, rows=m,
+                routed_bits=8, routed_group=64, shared_bits=8, shared_group=64, shared_inter=inter,
+            )
+
+    # Independent shared_expert_gate packing & routed-only (has_shared=False)
+    assert mgv.supported(
+        2048, 512, 256, 8, rows=4,
+        routed_bits=4, routed_group=64, shared_bits=4, shared_group=64,
+        shared_gate_bits=8, shared_gate_group=64,
+    )
+    assert mgv.supported(2048, 512, 256, 8, rows=1, has_shared=False)
 
     # General (H % 64 == 0, I % 8 == 0, 1 <= K <= 16)
     assert mgv.supported(768, 384, 128, 4, rows=4, routed_bits=4, routed_group=32, shared_bits=8, shared_group=64)
     assert mgv.supported(640, 192, 64, 1, rows=16, routed_bits=4, routed_group=64, shared_bits=4, shared_group=64)
     assert mgv.supported(1024, 256, 32, 16, rows=16, routed_bits=8, routed_group=64, shared_bits=8, shared_group=64)
 
+    # Narrow-width folded softmax+top-k gate
+    assert mgv.can_fold_route(1, 256) is True
+    assert mgv.can_fold_route(2, 256) is True
+    assert mgv.can_fold_route(3, 512) is True
+    assert mgv.can_fold_route(4, 256) is False
+    assert mgv.can_fold_route(2, 96) is False
+
     # Rejected cases
-    assert not mgv.supported(2048, 512, 256, 8, rows=1)
+    assert not mgv.supported(2048, 512, 256, 8, rows=0)
     assert not mgv.supported(2048, 512, 256, 8, rows=17)
     assert not mgv.supported(2048, 512, 256, 0, rows=4)
     assert not mgv.supported(2048, 512, 256, 17, rows=4)
@@ -268,11 +300,14 @@ def test_routed_uses_fast_rules():
     assert mgv.routed_uses_fast(512, 2048, 4) is True
     assert mgv.routed_uses_fast(2048, 1024, 8) is True
     assert mgv.routed_uses_fast(512, 2048, 8) is True
-    # Flash-Next: fast for gate/up (2560 % 512 == 0), plain for down (640 % 512 != 0 and 640 % 256 != 0)
+    # Flash-Next 640: fast for gate/up (2560 % 512 == 0), plain for down (640 % 512 != 0 and 640 % 256 != 0)
     assert mgv.routed_uses_fast(2560, 1280, 4) is True
     assert mgv.routed_uses_fast(2560, 1280, 8) is True
     assert mgv.routed_uses_fast(640, 2560, 4) is False
     assert mgv.routed_uses_fast(640, 2560, 8) is False
+    # Flash-Next 1024: fast for both gate/up and down!
+    assert mgv.routed_uses_fast(1024, 2560, 4) is True
+    assert mgv.routed_uses_fast(1024, 2560, 8) is True
     # General non-multiple-of-512
     assert mgv.routed_uses_fast(768, 768, 4) is False
     assert mgv.routed_uses_fast(768, 768, 8) is True
@@ -281,15 +316,23 @@ def test_routed_uses_fast_rules():
 def test_resolve_down_mode_policy():
     g35 = mgv.GroupedMoeGeometry(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512)
     gfn = mgv.GroupedMoeGeometry(hidden=2560, num_experts=512, top_k=10, inter=640, shared_inter=640)
-    # 35B Q4 BF16 with residual: hybrid at M <= 10, grouped at M >= 11
-    assert mgv._resolve_down_mode("auto", 4, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True) == "hybrid"
-    assert mgv._resolve_down_mode("auto", 8, mgv.BARE_SPEED, g35, mx.bfloat16, True) == "hybrid"
-    assert mgv._resolve_down_mode("auto", 16, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True) == "grouped"
-    # Q8 routed, Flash-Next plain-down, FP16, or no residual -> grouped
-    assert mgv._resolve_down_mode("auto", 4, mgv.OPTIMIZED_QUALITY, g35, mx.bfloat16, True) == "grouped"
-    assert mgv._resolve_down_mode("auto", 4, mgv.OPTIMIZED_SPEED, gfn, mx.bfloat16, True) == "grouped"
-    assert mgv._resolve_down_mode("auto", 4, mgv.OPTIMIZED_SPEED, g35, mx.float16, True) == "grouped"
-    assert mgv._resolve_down_mode("auto", 4, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, False) == "grouped"
+    gfn1024 = mgv.GroupedMoeGeometry(hidden=2560, num_experts=512, top_k=10, inter=1024, shared_inter=1024)
+    # "auto": generalized single-launch fused down for M <= 10 across all packings/geometries/dtypes
+    for geom in (g35, gfn, gfn1024):
+        for packing in (mgv.BARE_SPEED, mgv.OPTIMIZED_SPEED, mgv.OPTIMIZED_QUALITY):
+            for dtype in (mx.bfloat16, mx.float16):
+                for has_res in (True, False):
+                    assert mgv._resolve_down_mode("auto", 1, packing, geom, dtype, has_res) == "fused"
+                    assert mgv._resolve_down_mode("auto", 4, packing, geom, dtype, has_res) == "fused"
+                    assert mgv._resolve_down_mode("auto", 10, packing, geom, dtype, has_res) == "fused"
+                    assert mgv._resolve_down_mode("auto", 11, packing, geom, dtype, has_res) == "grouped"
+                    assert mgv._resolve_down_mode("auto", 16, packing, geom, dtype, has_res) == "grouped"
+    # Explicit overrides & legacy "hybrid" alias
+    assert mgv._resolve_down_mode("fused", 16, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True) == "fused"
+    assert mgv._resolve_down_mode("hybrid", 16, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True) == "fused"
+    assert mgv._resolve_down_mode("grouped", 2, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True) == "grouped"
+    with pytest.raises(ValueError):
+        mgv._resolve_down_mode("invalid", 4, mgv.OPTIMIZED_SPEED, g35, mx.bfloat16, True)
 
 
 @gpu
@@ -607,20 +650,20 @@ def test_route_logits_shared_and_tail_grouped_bit_exact(h, e, k, si, m, sb, norm
 @pytest.mark.parametrize(
     "label,packing,geom_kw,rows_list,modes,dtype",
     [
-        # Qwen4-35B-A3B: Bare Speed, Optimized Speed, Optimized Quality
+        # Qwen4-35B-A3B: Bare Speed, Optimized Speed, Optimized Quality (incl. M=1,2,3 folded!)
         (
             "35b_bare_bf16",
             mgv.BARE_SPEED,
             dict(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512),
-            (2, 4, 8, 16),
-            ("auto", "grouped", "hybrid"),
+            (1, 2, 3, 4, 8, 12, 16),
+            ("auto", "grouped", "fused"),
             mx.bfloat16,
         ),
         (
             "35b_opt_bf16",
             mgv.OPTIMIZED_SPEED,
             dict(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512),
-            (2, 3, 4, 8, 9, 13, 16),
+            (1, 2, 3, 4, 8, 9, 13, 16),
             ("auto", "grouped", "hybrid"),
             mx.bfloat16,
         ),
@@ -628,15 +671,15 @@ def test_route_logits_shared_and_tail_grouped_bit_exact(h, e, k, si, m, sb, norm
             "35b_qual_bf16",
             mgv.OPTIMIZED_QUALITY,
             dict(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512),
-            (2, 4, 8, 16),
-            ("auto",),
+            (1, 2, 3, 4, 8, 12, 16),
+            ("auto", "grouped"),
             mx.bfloat16,
         ),
         (
             "35b_opt_fp16",
             mgv.OPTIMIZED_SPEED,
             dict(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512),
-            (4, 9),
+            (1, 3, 4, 9),
             ("auto",),
             mx.float16,
         ),
@@ -644,25 +687,34 @@ def test_route_logits_shared_and_tail_grouped_bit_exact(h, e, k, si, m, sb, norm
             "35b_qual_fp16",
             mgv.OPTIMIZED_QUALITY,
             dict(hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512),
-            (4,),
+            (1, 4),
             ("auto",),
             mx.float16,
         ),
-        # Flash-Next (H=2560, I=640, E=512, K=10)
+        # Flash-Next 640 (H=2560, I=640, E=512, K=10)
         (
-            "fn_opt_bf16",
+            "fn640_opt_bf16",
             mgv.OPTIMIZED_SPEED,
             dict(hidden=2560, num_experts=512, top_k=10, inter=640, shared_inter=640),
-            (2, 4, 8, 9, 13, 16),
+            (1, 2, 3, 4, 8, 9, 13, 16),
             ("auto", "grouped"),
             mx.bfloat16,
         ),
         (
-            "fn_qual_bf16",
+            "fn640_qual_bf16",
             mgv.OPTIMIZED_QUALITY,
             dict(hidden=2560, num_experts=512, top_k=10, inter=640, shared_inter=640),
-            (4, 9),
+            (1, 4, 9),
             ("auto",),
+            mx.bfloat16,
+        ),
+        # Flash-Next 1024 (H=2560, I=1024, shared_I=1024, E=512, K=10)
+        (
+            "fn1024_opt_bf16",
+            mgv.OPTIMIZED_SPEED,
+            dict(hidden=2560, num_experts=512, top_k=10, inter=1024, shared_inter=1024),
+            (1, 2, 3, 4, 8, 12, 16),
+            ("auto", "grouped"),
             mx.bfloat16,
         ),
         # General non-multiple-of-512 geometry (H=768, I=384, E=128, K=4)
@@ -670,15 +722,15 @@ def test_route_logits_shared_and_tail_grouped_bit_exact(h, e, k, si, m, sb, norm
             "gen_q4_bf16",
             mgv.OPTIMIZED_SPEED,
             dict(hidden=768, num_experts=128, top_k=4, inter=384, shared_inter=384),
-            (4, 9),
-            ("grouped",),
+            (1, 2, 3, 4, 9),
+            ("auto", "grouped"),
             mx.bfloat16,
         ),
         (
             "gen_q8_bf16",
             mgv.OPTIMIZED_QUALITY,
             dict(hidden=768, num_experts=128, top_k=4, inter=384, shared_inter=384),
-            (4,),
+            (1, 4),
             ("auto",),
             mx.bfloat16,
         ),
@@ -769,3 +821,241 @@ def test_e2e_identical_rows_and_install_serves():
     assert bad_report["bound"] == 0
     assert mgv.serves(bad_layer.mlp, rows=4) is False
     assert len(bad_report["declined"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Fused shared kernels, narrow M<=3 folding, fallbacks, w[:1], & ReplaySite
+# ---------------------------------------------------------------------------
+
+
+@gpu
+@pytest.mark.parametrize("m", [1, 2, 3])
+@pytest.mark.parametrize("norm_topk", [True, False])
+@pytest.mark.parametrize("has_shared", [True, False])
+def test_folded_route_glu_shared_direct_bit_exact(m: int, norm_topk: bool, has_shared: bool):
+    """Direct bit-exact test of per-row folded softmax+top-k+GLU+shared (incl. shared_I > I)."""
+
+    h, inter, si, e, k = 2048, 256, 512, 256, 8  # si > inter exercises shared_y > 1 at M=1!
+    dtype = mx.bfloat16
+    keys = mx.random.split(mx.random.key(8100 + m * 17 + int(norm_topk) * 3 + int(has_shared)), 6)
+    x = _sharp_matrix(keys[0], m, h, dtype=dtype)
+    logits = (mx.random.normal((m, e), key=keys[1]) * 2.0).astype(dtype)
+    rgu = _fast_qpack(keys[2], (e, 2 * inter), h, bits=4, group=32, spread=0.04, dtype=dtype)
+    sgu = _fast_qpack(keys[3], (2 * si,), h, bits=8, group=64, spread=0.03, dtype=dtype) if has_shared else None
+    slogits = (mx.random.normal((m,), key=keys[4]) * 3.0).astype(dtype) if has_shared else None
+    silu_tbl = mgv.silu_table(dtype, compiled=True)
+    gate_tbl = mgv.gate_table(dtype, fused=True) if has_shared else None
+    mx.eval(x, logits)
+    if has_shared:
+        mx.eval(slogits)
+
+    def stock_ref(inp, lg, slg):
+        gates = mx.softmax(lg, axis=-1, precise=True)
+        eids = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:].astype(mx.uint32)
+        sc = mx.take_along_axis(gates, eids, axis=-1)
+        if norm_topk:
+            sc = sc / sc.sum(axis=-1, keepdims=True)
+        gu = mx.gather_qmm(
+            inp[:, None, None, :], *rgu, rhs_indices=eids, transpose=True,
+            group_size=32, bits=4, mode="affine", sorted_indices=False,
+        )
+        g, u = mx.split(gu, 2, axis=-1)
+        rh = (nn.silu(g) * u).reshape(m, k, inter)
+        if has_shared:
+            sgu_out = mx.quantized_matmul(inp, *sgu, transpose=True, group_size=64, bits=8, mode="affine")
+            sg_g, sg_u = mx.split(sgu_out, 2, axis=-1)
+            sh = nn.silu(sg_g) * sg_u
+            sf = mx.sigmoid(slg)
+            return rh, eids, sc, sh, sf
+        return rh, eids, sc
+
+    got_rh, got_ids, got_sc, got_sh, got_sf = mgv.folded_route_glu_shared(
+        x, logits, rgu, slogits, sgu, silu_tbl, gate_tbl,
+        top_k=k, norm_topk_prob=norm_topk, routed_bits=4, routed_group=32, shared_bits=8, shared_group=64,
+    )
+    if has_shared:
+        w_rh, w_ids, w_sc, w_sh, w_sf = mx.compile(stock_ref)(x, logits, slogits)
+        _assert_bit_exact(w_sh, got_sh, f"folded sh m={m}")
+        _assert_bit_exact(w_sf, got_sf, f"folded sf m={m}")
+    else:
+        w_rh, w_ids, w_sc = mx.compile(stock_ref)(x, logits, logits)
+        assert got_sh is None and got_sf is None
+    _assert_bit_exact(w_ids, got_ids, f"folded eids m={m}")
+    _assert_bit_exact(w_sc, got_sc, f"folded sc m={m}")
+    _assert_bit_exact(w_rh, got_rh, f"folded rh m={m}")
+
+
+@gpu
+def test_shared_expert_fallbacks_and_independent_gate_packing():
+    """Verify independent shared_expert_gate quantization, absent shared expert,
+    unfused/differently-quantized shared expert fallback, and standalone block install."""
+
+    # 1. Independent shared_expert_gate packing (4b/g64 shared_expert + 8b/g64 shared_expert_gate)
+    indep_packing = mgv.GroupedMoePacking(
+        routed_bits=4, routed_group=64,
+        shared_bits=4, shared_group=64,
+        router_bits=8, router_group=64,
+        shared_gate_bits=8, shared_gate_group=64,
+        has_shared=True,
+    )
+    l_indep = _synthetic_layer(indep_packing, seed=8201, hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512)
+    rep_indep = mgv.install([l_indep], rows=(1, 2, 4, 12))
+    assert rep_indep["bound"] == 1
+    assert rep_indep["shared_fused"] == 1
+    assert rep_indep["shared_fallback"] == 0
+    assert mgv.packing_of(l_indep.mlp).eff_shared_gate_bits == 8
+    assert mgv.packing_of(l_indep.mlp).shared_bits == 4
+
+    # 2. Absent shared_expert (routed-only fused path, has_shared=False)
+    nosh_packing = mgv.GroupedMoePacking(
+        routed_bits=4, routed_group=32, router_bits=8, router_group=64, has_shared=False
+    )
+    l_nosh = _synthetic_layer(nosh_packing, seed=8202, hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=0)
+    rep_nosh = mgv.install([l_nosh], rows=(1, 3, 4, 12))
+    assert rep_nosh["bound"] == 1
+    assert rep_nosh["shared_fused"] == 0
+    assert rep_nosh["shared_fallback"] == 1
+    assert mgv.packing_of(l_nosh.mlp).has_shared is False
+
+    # 3. Differently quantized shared_expert (BF16 nn.Linear down_proj -> clean stock shared fallback!)
+    l_diff = _synthetic_layer(mgv.OPTIMIZED_SPEED, seed=8203, hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512)
+    dense_down = nn.Linear(512, 2048, bias=False)
+    dense_down.weight = (mx.random.normal((2048, 512), key=mx.random.key(8204)) * 0.03).astype(mx.bfloat16)
+    mx.eval(dense_down.weight)
+    l_diff.mlp.shared_expert.down_proj = dense_down
+    rep_diff = mgv.install([l_diff], rows=(1, 4, 12))
+    assert rep_diff["bound"] == 1
+    assert rep_diff["shared_fused"] == 0
+    assert rep_diff["shared_fallback"] == 1
+    assert mgv.packing_of(l_diff.mlp).has_shared is False
+
+    # 4. Standalone SparseMoeBlock without mlp_hyper_connection + eager ar_decode M=1 check
+    standalone_block = _synthetic_layer(
+        mgv.BARE_SPEED, seed=8205, hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512
+    ).mlp
+    rep_sa = mgv.install([standalone_block], rows=(1, 4))
+    assert rep_sa["bound"] == 1
+    assert rep_sa["shared_fused"] == 1
+    x1 = _sharp_matrix(mx.random.key(8206), 1, 2048, dtype=mx.bfloat16).reshape(1, 1, 2048)
+    with attention_phase("ar_decode"):
+        want_m1 = SparseMoeBlock.__call__(standalone_block, x1)
+        got_m1 = mgv.forward(standalone_block, x1, context=launch_cuts.EAGER_PLAIN, down_mode="auto")
+    _assert_bit_exact(want_m1, got_m1, "standalone eager ar_decode M=1")
+
+
+@gpu
+def test_one_expert_view_contiguous_and_non_contiguous_safety():
+    """Verify one_expert_view handles BOTH contiguous and transposed 3D weights with zero OOB."""
+
+    e, inter, h, m, k = 16, 256, 512, 4, 4
+    keys = mx.random.split(mx.random.key(8300), 4)
+    x = _sharp_matrix(keys[0], m, h, dtype=mx.bfloat16)
+    # Build non-contiguous transposed 3D weights [E, 2*I, H/8]
+    w_src, s_src, b_src = _fast_qpack(keys[1], (2 * inter, e), h, bits=4, group=64, spread=0.04)
+    w_nc = w_src.swapaxes(0, 1)
+    s_nc = s_src.swapaxes(0, 1)
+    b_nc = b_src.swapaxes(0, 1)
+    mx.eval(w_nc, s_nc, b_nc)
+    eids = mx.array([[0, 5, 11, 15], [1, 6, 12, 14], [2, 7, 13, 15], [3, 8, 9, 10]], dtype=mx.uint32)
+    groups = mgv.group_expert_pairs(eids, e)
+    silu_tbl = mgv.silu_table(mx.bfloat16, compiled=True)
+
+    got_view = mgv.grouped_routed_glu(
+        x, w_nc, s_nc, b_nc, groups, top_k=k, bits=4, group_size=64, silu_tbl=silu_tbl, use_one_expert_view=True
+    )
+    want_full = mgv.grouped_routed_glu(
+        x, mx.contiguous(w_nc), mx.contiguous(s_nc), mx.contiguous(b_nc), groups,
+        top_k=k, bits=4, group_size=64, silu_tbl=silu_tbl, use_one_expert_view=False,
+    )
+    _assert_bit_exact(want_full, got_view, "one_expert_view non-contiguous 3D safety")
+
+
+@gpu
+def test_native_replay_pinning_launch_counts_and_cb_reduction():
+    """Verify ReplaySite pinning of full weights, exact launch counts (3L/4L/5L),
+    and eager CB fragmentation elimination when the native engine is loaded."""
+
+    from mtplx.engine import runtime as er
+
+    if not er.available():
+        pytest.skip("native replay engine not loaded")
+    eng = er.engine()
+
+    layer = _synthetic_layer(mgv.BARE_SPEED, seed=8400, hidden=2048, num_experts=256, top_k=8, inter=512, shared_inter=512)
+    blk = layer.mlp
+    mgv._prime_routed_views(blk)
+    pins = [
+        blk.gate.weight, blk.gate.scales, blk.gate.biases,
+        blk.shared_expert_gate.weight, blk.shared_expert_gate.scales, blk.shared_expert_gate.biases,
+        blk.switch_mlp.gu_weight, blk.switch_mlp.gu_scales, blk.switch_mlp.gu_biases,
+        blk.switch_mlp.down_proj.weight, blk.switch_mlp.down_proj.scales, blk.switch_mlp.down_proj.biases,
+        blk.shared_expert.gu_weight, blk.shared_expert.gu_scales, blk.shared_expert.gu_biases,
+        blk.shared_expert.down_proj.weight, blk.shared_expert.down_proj.scales, blk.shared_expert.down_proj.biases,
+        mgv.silu_table(mx.bfloat16, compiled=True),
+        mgv.gate_table(mx.bfloat16, fused=True),
+    ]
+    eng.pin(pins)
+
+    # 1. Verify exact launch counts + ReplaySite zero-undeclared pinning + bit-exact replay
+    for m, want_launches in ((1, 3), (2, 3), (3, 3), (4, 4), (8, 4), (12, 5), (16, 5)):
+        keys = mx.random.split(mx.random.key(8410 + m), 3)
+        x = _sharp_matrix(keys[0], m, 2048, dtype=mx.bfloat16).reshape(1, m, 2048)
+        hyper = mx.random.normal((1, m, 4 * 2048), key=keys[1]).astype(mx.bfloat16)
+        inject = mx.random.normal((1, m, 4), key=keys[2]).astype(mx.bfloat16)
+        mx.eval(x, hyper, inject)
+        # Warm kernel cache before tracing
+        warm = mgv.forward(blk, x, hyper, inject, context=launch_cuts.COMPILED, down_mode="auto")
+        mx.eval(warm)
+
+        eng.record_begin()
+        out = mgv.forward(blk, x, hyper, inject, context=launch_cuts.COMPILED, down_mode="auto")
+        mx.eval(out)
+        tr = eng.record_end()
+        assert len(tr.exported()["steps"]) == want_launches, (
+            f"M={m}: got {len(tr.exported()['steps'])} launches, want {want_launches}"
+        )
+        ir = eng.build(tr, inputs=[x, hyper, inject], outputs=[out], name=f"test_mgv_m{m}", const_limit=0)
+        pinned_roles = [b.role for b in ir.buffers]
+        assert "pinned" in pinned_roles
+        assert "constant" not in pinned_roles
+        prog = eng.seal(ir)
+        (replayed,) = eng.run(prog, [x, hyper, inject])
+        _assert_bit_exact(out, replayed, f"ReplaySite M={m}")
+
+    # 2. Verify Flash-Next E=512 uses single-TG 2-pass route_tail_grouped (5L at M=12, not 6L!)
+    fn_layer = _synthetic_layer(mgv.OPTIMIZED_SPEED, seed=8450, hidden=2560, num_experts=512, top_k=10, inter=640, shared_inter=640)
+    fblk = fn_layer.mlp
+    mgv._prime_routed_views(fblk)
+    for m, want_launches in ((1, 3), (3, 3), (4, 4), (12, 5)):
+        x = mx.random.normal((1, m, 2560), key=mx.random.key(8460 + m)).astype(mx.bfloat16)
+        hyper = mx.random.normal((1, m, 4 * 2560), key=mx.random.key(8470 + m)).astype(mx.bfloat16)
+        inject = mx.random.normal((1, m, 4), key=mx.random.key(8480 + m)).astype(mx.bfloat16)
+        mx.eval(x, hyper, inject)
+        mx.eval(mgv.forward(fblk, x, hyper, inject, context=launch_cuts.COMPILED, down_mode="auto"))
+        eng.record_begin()
+        o = mgv.forward(fblk, x, hyper, inject, context=launch_cuts.COMPILED, down_mode="auto")
+        mx.eval(o)
+        tr = eng.record_end()
+        assert len(tr.exported()["steps"]) == want_launches, (
+            f"FN640 M={m}: got {len(tr.exported()['steps'])} launches, want {want_launches}"
+        )
+
+    # 3. Verify zero-copy w[:1] cuts MLX eager CB fragmentation dramatically across 20 stacked layers
+    x4 = mx.random.normal((1, 4, 2048), key=mx.random.key(8490)).astype(mx.bfloat16)
+    hyp4 = mx.random.normal((1, 4, 4 * 2048), key=mx.random.key(8491)).astype(mx.bfloat16)
+    inj4 = mx.random.normal((1, 4, 4), key=mx.random.key(8492)).astype(mx.bfloat16)
+    mx.eval(x4, hyp4, inj4)
+
+    def count_cbs(use_v1: bool) -> int:
+        eng.record_begin()
+        cur = hyp4
+        for _ in range(20):
+            cur = mgv.forward(blk, x4, cur, inj4, context=launch_cuts.COMPILED, down_mode="auto", use_one_expert_view=use_v1)
+        mx.eval(cur)
+        tr = eng.record_end()
+        return int(tr.exported()["mlx_command_buffers"])
+
+    cbs_full = count_cbs(False)
+    cbs_v1 = count_cbs(True)
+    assert cbs_v1 <= 4, f"Expected <=4 CBs with one_expert_view, got {cbs_v1}"
+    assert cbs_v1 * 4 <= cbs_full, f"Expected >=4x CB reduction: v1={cbs_v1}, full={cbs_full}"
