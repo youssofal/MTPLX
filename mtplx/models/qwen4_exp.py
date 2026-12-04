@@ -67,7 +67,7 @@ from mlx_lm.models.qwen3_next import (
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
-from mtplx.compile_state import in_compiled_step_body
+from mtplx.compile_state import compiled_step_body, in_compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
 from mtplx.attention_math import attention_gate
@@ -9367,8 +9367,9 @@ class Qwen4ExpTextModel(nn.Module):
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
                 # A traced body: the decode-width lanes read the compiled
-                # lowering's tables here (mtplx.kernels.launch_cuts).
-                with _launch_cuts_traced_body():
+                # lowering's tables here (mtplx.kernels.launch_cuts) and
+                # row-stable greedy verify must defer mx.eval proofs outside trace.
+                with _launch_cuts_traced_body(), compiled_step_body():
                     h = layer(h, input_ids=None, ssm_mask=None, cache=c)
                 out_states.extend((c[0], c[1]))
                 if capture:

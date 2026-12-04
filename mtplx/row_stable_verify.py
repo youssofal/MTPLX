@@ -549,7 +549,15 @@ def row_stable_quantized_matmul(
             )
             for r in picks
         ]
-        mx.eval(out, refs)
+        try:
+            mx.eval(out, refs)
+        except ValueError as exc:
+            if "compile or vmap" in str(exc):
+                # Inside an outer mx.compile transform that did not enter
+                # compile_trace_scope(); defer proof until an eager call.
+                _bump_stat("kernel_calls")
+                return out.reshape(*lead, n)
+            raise
         verdict = all(_bit_exact(out[r : r + 1], ref) for r, ref in zip(picks, refs))
         _SHAPE_PROOFS[shape_key] = verdict
         if verdict:
