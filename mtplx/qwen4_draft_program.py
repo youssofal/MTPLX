@@ -458,6 +458,120 @@ def _pick_kernel(k: int, with_ids: bool):
     )
 
 
+_ARGMAX_IDS_HEADER_TEMPLATE = """
+#include <metal_stdlib>
+using namespace metal;
+static constant uint N_ROWS = {n}u;
+"""
+
+_ARGMAX_IDS_SOURCE = """
+    const uint tid = thread_position_in_threadgroup.x;
+    float best_val = -INFINITY;
+    uint best_id = 0xFFFFFFFFu;
+    bool has_val = false;
+    for (uint i = tid; i < N_ROWS; i += 256u) {
+        const float v = (float)logits[i];
+        const uint id = (uint)ids[i];
+        if (!isnan(v)) {
+            if (!has_val || v > best_val || (v == best_val && id < best_id)) {
+                best_val = v;
+                best_id = id;
+                has_val = true;
+            }
+        } else if (!has_val && id < best_id) {
+            best_id = id;
+        }
+    }
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        const float ov = simd_shuffle_down(best_val, offset);
+        const uint oid = simd_shuffle_down(best_id, offset);
+        const uint ohas = simd_shuffle_down(has_val ? 1u : 0u, offset);
+        if (ohas != 0u) {
+            if (!has_val || ov > best_val || (ov == best_val && oid < best_id)) {
+                best_val = ov;
+                best_id = oid;
+                has_val = true;
+            }
+        } else if (!has_val && oid < best_id) {
+            best_id = oid;
+        }
+    }
+    threadgroup float sg_val[8];
+    threadgroup uint sg_id[8];
+    threadgroup uint sg_has[8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    if (lane == 0u) {
+        sg_val[sg] = best_val;
+        sg_id[sg] = best_id;
+        sg_has[sg] = has_val ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = sg_val[0];
+        uint bid = sg_id[0];
+        uint bhas = sg_has[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            const float ov = sg_val[s];
+            const uint oid = sg_id[s];
+            const uint ohas = sg_has[s];
+            if (ohas != 0u) {
+                if (bhas == 0u || ov > bv || (ov == bv && oid < bid)) {
+                    bv = ov;
+                    bid = oid;
+                    bhas = 1u;
+                }
+            } else if (bhas == 0u && oid < bid) {
+                bid = oid;
+            }
+        }
+        token[0] = (int)bid;
+    }
+"""
+
+
+@lru_cache(maxsize=64)
+def _argmax_ids_kernel(n_rows: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qwen4_draft_argmax_ids_n{int(n_rows)}",
+        input_names=["logits", "ids"],
+        output_names=["token"],
+        header=_ARGMAX_IDS_HEADER_TEMPLATE.format(n=int(n_rows)),
+        source=_ARGMAX_IDS_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def _device_greedy_pick(
+    row: mx.array,
+    *,
+    ids_mx: mx.array | None,
+    ascending: bool,
+) -> mx.array:
+    """Exact greedy token id ``[1] int32`` breaking ties by smallest real token id."""
+
+    row_1d = row.reshape(-1)
+    if ids_mx is None:
+        return mx.argmax(row_1d, axis=-1).astype(mx.int32).reshape(1)
+    if ascending:
+        local_id = mx.argmax(row_1d, axis=-1).astype(mx.int32)
+        return mx.take(ids_mx, local_id).astype(mx.int32).reshape(1)
+    n_rows = int(row_1d.shape[0])
+    if mx.metal.is_available() and mx.default_device() == mx.gpu and n_rows > 0:
+        (token,) = _argmax_ids_kernel(n_rows)(
+            inputs=[row_1d, ids_mx],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1,)],
+            output_dtypes=[mx.int32],
+        )
+        return token
+    max_val = mx.max(row_1d)
+    sentinel = mx.array(0x7FFFFFFF, dtype=mx.int32)
+    ids_i32 = ids_mx.astype(mx.int32)
+    return mx.min(mx.where(row_1d == max_val, ids_i32, sentinel)).reshape(1).astype(mx.int32)
+
+
 @lru_cache(maxsize=128)
 def _top_p_array(top_p: float) -> mx.array:
     """Persistent float32 [1] nucleus cutoff array (stable buffer for ReplaySite)."""
@@ -940,8 +1054,6 @@ class Qwen4DraftProgram:
             self._top_k = 0
             self._top_p = 1.0
             self._verify_plan = None
-            if self._head.is_compact and not self._head.ascending:
-                self._ineligible_reason = "non_ascending_compact_ids"
         else:
             top_k = int(sampler.top_k)
             temp = float(sampler.temperature)
@@ -1181,12 +1293,11 @@ class Qwen4DraftProgram:
 
                 row = row_logits.reshape(-1)
                 if mode == "greedy":
-                    local_id = mx.argmax(row, axis=-1).astype(mx.int32)
-                    next_tok = (
-                        mx.take(ids_mx, local_id).astype(mx.int32)
-                        if ids_mx is not None
-                        else local_id
-                    ).reshape(1)
+                    next_tok = _device_greedy_pick(
+                        row,
+                        ids_mx=ids_mx,
+                        ascending=ascending,
+                    )
                     return (next_tok, next_widened, next_offset, *cache_outs)
 
                 assert uniform_1d is not None

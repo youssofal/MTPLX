@@ -81,8 +81,8 @@ class BlockDrafterSpec:
     mask_token_id: int
     #: Target layers whose outputs feed the drafter, in concatenation order.
     tap_layers: tuple[int, ...]
-    #: Layers the target the drafter was trained for has.
-    target_layers: int
+    #: Layers the target the drafter was trained for has, or None when omitted.
+    target_layers: int | None
     layers: tuple[LayerAttention, ...]
     head: ProposalHead
     #: Candidates kept per row by the pairwise and code-bridge heads.
@@ -115,8 +115,12 @@ class BlockDrafterSpec:
         problems = []
         if hidden_size != self.hidden_size:
             problems.append(f"hidden size {hidden_size} != {self.hidden_size}")
-        if num_layers != self.target_layers:
+        if self.target_layers is not None and num_layers != self.target_layers:
             problems.append(f"{num_layers} layers != {self.target_layers}")
+        if any(layer < 0 or layer >= num_layers for layer in self.tap_layers):
+            problems.append(
+                f"tap layers {list(self.tap_layers)} exceed target layer count {num_layers}"
+            )
         if vocab_size != self.vocab_size:
             problems.append(f"vocabulary {vocab_size} != {self.vocab_size}")
         if problems:
@@ -152,7 +156,9 @@ class BlockDrafterSpec:
                 "rope_type": "default",
             },
             "num_hidden_layers": int(self.num_layers),
-            "num_target_layers": int(self.target_layers),
+            "num_target_layers": (
+                int(self.target_layers) if self.target_layers is not None else None
+            ),
             "layer_types": layer_types,
             "hidden_act": "silu",
             "attention_bias": False,
@@ -230,6 +236,10 @@ def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
 
     head, extras = _proposal_head(raw, draft)
     num_layers = int(raw["num_hidden_layers"])
+    raw_target_layers = raw.get("num_target_layers")
+    if raw_target_layers is None:
+        raw_target_layers = draft.get("num_target_layers")
+    target_layers = int(raw_target_layers) if raw_target_layers is not None else None
     return BlockDrafterSpec(
         hidden_size=int(raw["hidden_size"]),
         intermediate_size=int(raw["intermediate_size"]),
@@ -242,7 +252,7 @@ def spec_from_config(raw: dict[str, Any]) -> BlockDrafterSpec:
         block_size=int(raw.get("block_size") or draft["block_size"]),
         mask_token_id=int(draft["mask_token_id"]),
         tap_layers=tuple(int(x) for x in draft["target_layer_ids"]),
-        target_layers=int(raw["num_target_layers"]),
+        target_layers=target_layers,
         layers=_layer_attention(raw, num_layers),
         head=head,
         **extras,
@@ -321,11 +331,38 @@ def _layer_attention(raw: dict[str, Any], num_layers: int) -> tuple[LayerAttenti
     return tuple(layers)
 
 
+def _is_default_rope_dict(mapping: Any) -> bool:
+    if mapping is None:
+        return True
+    if not isinstance(mapping, dict):
+        return False
+    if mapping.get("rope_type", "default") not in (None, "default"):
+        return False
+    if mapping.get("type", "default") not in (None, "default"):
+        return False
+    if float(mapping.get("partial_rotary_factor", 1.0)) != 1.0:
+        return False
+    if bool(mapping.get("use_fope", False)):
+        return False
+    factor = mapping.get("factor")
+    if factor is not None and float(factor) != 1.0:
+        return False
+    if mapping.get("mrope_section") is not None:
+        return False
+    return True
+
+
 def _rope_theta(raw: dict[str, Any]) -> float:
     params = raw.get("rope_parameters") or {}
-    _require(params.get("rope_type", "default") == "default", "only default rotary embeddings are supported")
-    _require(raw.get("rope_scaling") is None, "rotary scaling is not supported")
-    theta = raw.get("rope_theta", params.get("rope_theta"))
+    _require(_is_default_rope_dict(params), "only default rotary embeddings are supported")
+    scaling = raw.get("rope_scaling")
+    _require(_is_default_rope_dict(scaling), "rotary scaling is not supported")
+    theta = raw.get(
+        "rope_theta",
+        params.get("rope_theta")
+        if isinstance(params, dict) and params.get("rope_theta") is not None
+        else (scaling.get("rope_theta") if isinstance(scaling, dict) else None),
+    )
     _require(theta is not None, "the config names no rotary base")
     return float(theta)
 

@@ -305,13 +305,14 @@ def test_public_switches_and_decline_paths(monkeypatch):
     assert q4dp.for_request(rt, depth=2, draft_sampler=bad_k, why_not=why) is None
     assert why["reason"] == "invalid_top_k"
 
-    # Non-ascending FR-Spec IDs decline greedy cleanly
+    # Non-ascending FR-Spec IDs now admit greedy via exact tie-breaking argmax
     rt_unsorted, _ = _build_small_runtime(
         seed=9, dtype=mx.bfloat16, vocab_size=512, compact_rows=256, ascending_ids=False
     )
     why.clear()
-    assert q4dp.for_request(rt_unsorted, depth=1, draft_sampler=None, why_not=why) is None
-    assert why["reason"] == "non_ascending_compact_ids"
+    prog_unsorted = q4dp.for_request(rt_unsorted, depth=1, draft_sampler=None, why_not=why)
+    assert prog_unsorted is not None
+    assert why["reason"] == "admitted"
 
     # Depth < 1 raises ValueError on constructor and declines on for_request
     with pytest.raises(ValueError):
@@ -330,6 +331,52 @@ def test_public_switches_and_decline_paths(monkeypatch):
     rep = q4dp.report()
     assert rep["declined"]["draft_layers"] >= 1
     assert rep["declined"]["not_qsa_cache"] >= 1
+
+
+def test_greedy_ranked_non_ascending_compact_head_exact_ties_and_native_replay(monkeypatch):
+    """Frequency-ranked (non-ascending) compact draft heads admit greedy mode,
+    break exact logit ties by lowest real token id, and seal natively."""
+    monkeypatch.setenv(q4dp.SWITCH, "1")
+    q4dp.reset_report()
+
+    # 1. Exact tie-break unit test: lower real token ID at HIGHER compact rank
+    #    index must win, matching ascending full-vocab argmax bit-for-bit.
+    ids_np = np.array([900, 12, 405, 7, 300, 77, 1, 500], dtype=np.int32)
+    row_np = np.array([3.5, 4.0, 2.0, 4.0, -1.0, 4.0, 1.5, 4.0], dtype=np.float32)
+    ids_mx = mx.array(ids_np, dtype=mx.int32)
+    for dt in (mx.bfloat16, mx.float16, mx.float32):
+        row = mx.array(row_np).astype(dt)
+        got = q4dp._device_greedy_pick(row, ids_mx=ids_mx, ascending=False)
+        mx.eval(got)
+        # Tied max=4.0 at compact positions {1:12, 3:7, 5:77, 7:500} -> real id 7
+        assert int(got.item()) == 7
+
+    # 2. End-to-end chain parity + native replay sealing on non-ascending head
+    rt, text = _build_small_runtime(
+        seed=13, dtype=mx.bfloat16, vocab_size=512, compact_rows=256, ascending_ids=False
+    )
+    prog = q4dp.for_request(rt, depth=3, draft_sampler=SamplerConfig(temperature=0.0))
+    assert prog is not None
+    caches = _make_mtp_caches(text)
+    widened = mx.random.normal((1, 1, 4 * 128)).astype(mx.bfloat16) * 0.05
+    mx.eval(widened)
+    widened = _seed_caches(text, caches, widened, 6)
+    ref_caches = _clone_mtp_caches(caches)
+
+    for step_idx in range(6):
+        tok_in = 17 + step_idx
+        res = prog.run_chain(widened, tok_in, caches)
+        assert res is not None
+        ref_toks, _, ref_hiddens = _eager_draft_chain(
+            text, widened, tok_in, ref_caches, depth=3, sampler=SamplerConfig(temperature=0.0)
+        )
+        assert res.tokens == ref_toks
+        for got_h, ref_h in zip(res.hiddens, ref_hiddens):
+            assert mx.array_equal(got_h, ref_h).item()
+        _assert_caches_bit_exact(caches, ref_caches)
+    if _engine_runtime.available():
+        rep = q4dp.report()
+        assert rep["native_chains"] > 0, rep
 
 
 def test_compiled_only_fallback_when_native_disabled(monkeypatch):

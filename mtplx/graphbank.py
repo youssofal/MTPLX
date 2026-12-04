@@ -3561,9 +3561,9 @@ class CompiledVerifyBank:
         # verifier's: it keeps the step it always had.
         read_plan = None
         if read_sampler is not None and not self.parity2:
-            from .fast_sampling import step_read_plan
+            from .fast_sampling import greedy_step_read_plan, step_read_plan
 
-            read_plan = step_read_plan(read_sampler)
+            read_plan = step_read_plan(read_sampler) or greedy_step_read_plan(read_sampler)
         deferred_gdn_specs = (
             _deferred_gdn_layer_specs(self.runtime, list(self._spec or ()), cache)
             if (deferred_gdn_commit_enabled() and not self.parity2)
@@ -4566,6 +4566,37 @@ class CompiledVerifyBank:
         from .fast_sampling import batched_distributions_from_step_read
 
         return batched_distributions_from_step_read(held[1], held[2], logits, sampler, rows)
+
+    def step_read_greedy_ids(self, logits) -> list[int] | None:
+        """Greedy argmax token ids read inside the verify step, or None.
+
+        ``logits`` must be the exact array the last verify call returned: a
+        grammar-masked or penalized copy returns None. Any row flagged
+        non-finite (NaN anywhere or +/-inf max) returns None so the caller's
+        usual path raises ``non_finite_logits_error`` instead of masking it.
+        """
+
+        held = self._step_read
+        if held is None or held[0] is not logits or held[2] is None:
+            return None
+        from .fast_sampling import GREEDY_STEP_READ_PLAN
+
+        if tuple(held[2]) != GREEDY_STEP_READ_PLAN or len(held[1]) not in (1, 2):
+            return None
+        import numpy as np
+
+        if len(held[1]) == 2:
+            chosen_arr, bad_arr = held[1]
+            mx.eval(chosen_arr, bad_arr)
+            if bool(np.any(np.asarray(bad_arr))):
+                return None
+        else:
+            chosen_arr = held[1][0]
+            mx.eval(chosen_arr)
+        self.stats["greedy_argmax_in_verify_step"] = (
+            int(self.stats.get("greedy_argmax_in_verify_step", 0)) + 1
+        )
+        return [int(x) for x in np.asarray(chosen_arr).reshape(-1).tolist()]
 
     def _native_geometry(
         self,
@@ -7472,7 +7503,12 @@ class CompiledVerifyBank:
         expected = 2 + n_captures + n_state
         allowed = {expected}
         if read_plan is not None:
-            allowed.add(expected + (4 if read_plan[2] else 3))
+            from .fast_sampling import GREEDY_STEP_READ_PLAN
+
+            if tuple(read_plan) == GREEDY_STEP_READ_PLAN:
+                allowed.add(expected + 2)
+            else:
+                allowed.add(expected + (4 if read_plan[2] else 3))
         if len(outputs) not in allowed:
             raise ValueError(
                 f"compiled verify returned {len(outputs)} leaves, expected {expected}"

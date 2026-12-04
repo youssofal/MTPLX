@@ -193,3 +193,56 @@ def test_the_host_half_gives_back_what_it_cannot_serve():
     assert fast_sampling.batched_distributions_from_step_read(tied_arrays, plan, tied, NATIVE, 4) is None
     after = fast_sampling._STEP_READ["declined"]
     assert after.get("cutoff_ties", 0) == before.get("cutoff_ties", 0) + 1
+
+
+@pytest.mark.parametrize("executor", EXECUTORS)
+def test_greedy_in_step_argmax_matches_reference_bit_for_bit(pack, monkeypatch, executor):
+    """Greedy fixed-M4 verify computes argmax + finite guard inside the verify
+    command buffer, matching the off-switch reference bit for bit and sealing
+    cleanly on the native executor."""
+    tap = _LogitTap(monkeypatch)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setenv("MTPLX_QWEN4_LAUNCH_CUTS", "a,-verify_read")
+    rt_ref, _ = bind_runtime(pack, monkeypatch, executor="stand_in")
+    reference = generate(pack, rt_ref, monkeypatch, sampler=GREEDY, max_tokens=64)
+    reference_rounds = tap.take()
+    assert bank_report(reference).get("greedy_argmax_in_verify_step", 0) == 0
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE")
+    monkeypatch.delenv("MTPLX_QWEN4_LAUNCH_CUTS")
+
+    if executor == "mlx":
+        monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    rt, _ = bind_runtime(
+        pack, monkeypatch, executor="native" if executor == "native" else "stand_in"
+    )
+    result = generate(pack, rt, monkeypatch, sampler=GREEDY, max_tokens=64)
+    rounds = tap.take()
+    assert list(result.tokens) == list(reference.tokens)
+    assert rounds == reference_rounds
+    assert bank_report(result).get("greedy_argmax_in_verify_step", 0) > 0
+    assert _reads(result)["target_reads_in_verify_step"] == 0
+    if executor == "native":
+        report = native_report(result)
+        assert report["native"] > 0 and not report["programs_refused"], report
+
+
+def test_greedy_step_read_flags_non_finite_rows():
+    plan = fast_sampling.greedy_step_read_plan(GREEDY)
+    assert plan == fast_sampling.GREEDY_STEP_READ_PLAN
+    assert fast_sampling.greedy_step_read_plan(NATIVE) is None
+
+    clean = mx.array([[[0.5, 2.0, -1.0], [3.0, 3.0, 1.0]]], dtype=mx.bfloat16)
+    chosen, bad = fast_sampling.step_read(clean, plan)
+    mx.eval(chosen, bad)
+    assert chosen.tolist() == [1, 0]
+    assert bad.tolist() == [False, False]
+
+    nan_logits = mx.array([[[float("nan"), 1.0, 2.0]]], dtype=mx.float32)
+    _, bad_nan = fast_sampling.step_read(nan_logits, plan)
+    mx.eval(bad_nan)
+    assert bad_nan.tolist() == [True]
+
+    inf_logits = mx.array([[[float("inf"), 1.0, 2.0]]], dtype=mx.float32)
+    _, bad_inf = fast_sampling.step_read(inf_logits, plan)
+    mx.eval(bad_inf)
+    assert bad_inf.tolist() == [True]

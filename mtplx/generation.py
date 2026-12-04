@@ -14514,13 +14514,24 @@ def generate_mtpk(
                 rope_delta=fixed_m4_rope_delta,
                 # A request whose rounds read the support of all their verify
                 # rows after the forward (the batched read, on the model's
-                # raw logits): the step makes that read itself.
+                # raw logits), or an unconstrained greedy request: the step
+                # makes that read itself inside the verify command buffer.
                 read_sampler=(
                     sampler
-                    if sampler.temperature > 0
-                    and constraint is None
-                    and batch_target_arrays
-                    and not lazy_target_distributions
+                    if (
+                        sampler.temperature > 0
+                        and constraint is None
+                        and batch_target_arrays
+                        and not lazy_target_distributions
+                    )
+                    or (
+                        sampler.temperature <= 0
+                        and constraint is None
+                        and not bool(sampler.presence_penalty)
+                        and not bool(sampler.frequency_penalty)
+                        and not _loop_guard_config.enabled
+                        and not (thinking_guard is not None and thinking_guard.enabled)
+                    )
                     else None
                 ),
             )
@@ -15435,7 +15446,7 @@ def generate_mtpk(
         nonlocal target_time, draft_time
         nonlocal state_rebase_tokens_since, state_rebase_observed_tokens
         nonlocal state_rebase_events, state_rebase_time_s
-        nonlocal _batched_target_tokens, _pending_mtp_advance
+        nonlocal _batched_target_tokens, _pending_mtp_advance, _pending_greedy_primary
         if state_rebase_every <= 0 or current_tokens <= 0:
             return
         if current_tokens < state_rebase_observed_tokens:
@@ -15480,6 +15491,7 @@ def generate_mtpk(
         # single point of invalidation (#315 port — the authored PR carried
         # exactly this bug on both its bonus-row and known-primary paths).
         _batched_target_tokens = None
+        _pending_greedy_primary = None
         _pending_mtp_advance = None
         mtp_history_cache = rebased.committed_mtp_cache
         trace_current_mtp_cache = mtp_history_cache
@@ -16542,6 +16554,7 @@ def generate_mtpk(
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
+    _pending_greedy_primary: tuple[Any, int] | None = None
     while len(tokens) < max_tokens:
         if _lookup_slot is not None and _lookup_synced_len < len(tokens):
             _lookup_slot.append_committed(tokens[_lookup_synced_len:])
@@ -16660,21 +16673,35 @@ def generate_mtpk(
                 break
         primary_already_emitted = pending_primary is not None
         if pending_primary is None:
-            primary_row = logits[0]
-            if constraint is not None:
-                # Every cycle's fresh position samples from the constrained
-                # target distribution; the verify window below masks each of
-                # its rows the same way (mask_window_logits).
-                primary_row = constraint.mask_logits_row(primary_row)
-            primary, _ = _sample_from_logits(
-                primary_row,
-                sampler,
-                rng,
-                token_counts=Counter(tokens) if _penalties_active else None,
-                penalty_overlay=(
-                    _steer_overlay(tokens) if _steer_active else None
-                ),
+            _cached_greedy_hit = (
+                _pending_greedy_primary is not None
+                and _pending_greedy_primary[0] is logits
+                and sampler.temperature <= 0
+                and constraint is None
+                and not _penalties_active
+                and not _steer_active
+                and first_token_logprobs_top_k is None
             )
+            if _cached_greedy_hit:
+                primary = int(_pending_greedy_primary[1])
+                _pending_greedy_primary = None
+            else:
+                _pending_greedy_primary = None
+                primary_row = logits[0]
+                if constraint is not None:
+                    # Every cycle's fresh position samples from the constrained
+                    # target distribution; the verify window below masks each of
+                    # its rows the same way (mask_window_logits).
+                    primary_row = constraint.mask_logits_row(primary_row)
+                primary, _ = _sample_from_logits(
+                    primary_row,
+                    sampler,
+                    rng,
+                    token_counts=Counter(tokens) if _penalties_active else None,
+                    penalty_overlay=(
+                        _steer_overlay(tokens) if _steer_active else None
+                    ),
+                )
             if first_primary_sample_time_s == 0.0:
                 # First primary token sampled: any lazy tail forced by
                 # touching the seed logits has just been paid. Passive read.
@@ -16698,6 +16725,7 @@ def generate_mtpk(
         else:
             primary = pending_primary
             pending_primary = None
+            _pending_greedy_primary = None
         planned_depth = (
             adaptive_policy.current_depth
             if adaptive_policy is not None
@@ -20235,8 +20263,24 @@ def generate_mtpk(
         # knob may default on. Bonus row NOT ported (stale-row hazard via
         # maybe_rebase_decode_state on the all-accept path).
         _batched_target_tokens: list[int] | None = None
+        _greedy_step_ids: list[int] | None = None
+        _greedy_reject_correction: int | None = None
         if (
-            _trio_context_ok
+            compiled_verify_bank is not None
+            and sampler.temperature <= 0
+            and accept_logits is verify_logits
+            and constraint is None
+            and not _penalties_active
+            and not _steer_active
+            and len(draft_tokens) > 0
+            and int(verify_logits.shape[1]) >= len(draft_tokens)
+        ):
+            _greedy_step_ids = compiled_verify_bank.step_read_greedy_ids(accept_logits)
+            if _greedy_step_ids is not None and len(_greedy_step_ids) >= len(draft_tokens):
+                _batched_target_tokens = _greedy_step_ids[: len(draft_tokens)]
+        if (
+            _batched_target_tokens is None
+            and _trio_context_ok
             and sampler.temperature <= 0
             and not _penalties_active
             and not _steer_active
@@ -20384,6 +20428,8 @@ def generate_mtpk(
                 accepted_now = draft_token == target_token
                 accept_prob = 1.0 if accepted_now else 0.0
                 correction = target_token
+                if not accepted_now and _greedy_step_ids is not None:
+                    _greedy_reject_correction = int(target_token)
             elif target_prefix_tokens is not None:
                 target_token = int(target_prefix_tokens[depth_index])
                 accepted_now = int(draft_token) == target_token
@@ -20911,7 +20957,9 @@ def generate_mtpk(
                 break
             detach_capture_committed_state(len(tokens))
             maybe_detach_dirty_state(len(tokens))
+            _rebase_before_all_accept = state_rebase_events
             maybe_rebase_decode_state(len(tokens))
+            _all_accept_rebased = state_rebase_events != _rebase_before_all_accept
             emit_new_tokens()
             if len(tokens) < max_tokens:
                 if omit_speculative_bonus:
@@ -20924,6 +20972,16 @@ def generate_mtpk(
                 bonus_target_distribution_time = 0.0
                 if _v3_mtp_bonus is not None and not lazy_bonus_verify:
                     bonus = int(_v3_mtp_bonus)
+                elif (
+                    _greedy_step_ids is not None
+                    and not lazy_bonus_verify
+                    and not _all_accept_rebased
+                    and constraint is None
+                    and not _penalties_active
+                    and not _steer_active
+                    and len(_greedy_step_ids) > len(draft_tokens)
+                ):
+                    bonus = int(_greedy_step_ids[len(draft_tokens)])
                 elif (
                     target_prefix_tokens is not None
                     and len(target_prefix_tokens) > len(draft_tokens)
@@ -21498,7 +21556,22 @@ def generate_mtpk(
             repair_logits[:, -1, :],
             repair_hidden[:, -1:, :],
         )
+        _rebase_before_reject = state_rebase_events
         maybe_rebase_decode_state(cache_committed_token_count)
+        if (
+            _greedy_reject_correction is not None
+            and state_rebase_events == _rebase_before_reject
+            and (committed_from_capture or committed_from_trim)
+            and rejection_correction is None
+            and sampler.temperature <= 0
+            and constraint is None
+            and not _penalties_active
+            and not _steer_active
+            and accept_logits is verify_logits
+        ):
+            _pending_greedy_primary = (logits, int(_greedy_reject_correction))
+        else:
+            _pending_greedy_primary = None
         maybe_eval_state_roots(event, cache_committed_token_count)
         event["commit_route"] = (
             "capture_commit"

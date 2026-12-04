@@ -909,14 +909,45 @@ def step_read_plan(config: SamplerConfig | None) -> tuple[int, float, bool] | No
     return (k, float(config.temperature), 0.0 < float(config.top_p) < 1.0)
 
 
+GREEDY_STEP_READ_PLAN: tuple[int, float, bool] = (-1, 0.0, False)
+
+
+def greedy_step_read_plan(config: SamplerConfig | None) -> tuple[int, float, bool] | None:
+    """In-step greedy argmax plan for ``temperature <= 0`` verify steps.
+
+    Keeps ``step_read_plan(greedy)`` returning ``None`` for sampled-only callers
+    while allowing verify banks to fuse ``mx.argmax`` inside the verify CB so
+    greedy rounds pay zero extra post-verify argmax command buffers.
+    """
+
+    if config is None or config.temperature > 0:
+        return None
+    if _STEP_READ["verdict"]:
+        return None
+    raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
+    if raw and any(token.strip().lower() in _STEP_READ_OFF_TOKENS for token in raw.split(",")):
+        return None
+    return GREEDY_STEP_READ_PLAN
+
+
 def step_read(logits: mx.array, plan: tuple[int, float, bool]) -> tuple[mx.array, ...]:
     """The device half of the selected read of ``logits`` ([..., vocab]), lazy:
-    ``(top_idx, top_vals, [top_probs], reach)``, the statements of
-    ``_selected_serial_support_arrays``. Empty when the selection kernels do
-    not take these logits (their type, a vocabulary too small)."""
+    ``(top_idx, top_vals, [top_probs], reach)``, or ``(argmax_ids,)`` for
+    ``GREEDY_STEP_READ_PLAN``. Empty when the selection kernels do not take
+    these logits (their type, a vocabulary too small)."""
 
     k, temperature, top_p_active = plan
     vocab_size = int(logits.shape[-1])
+    if plan == GREEDY_STEP_READ_PLAN:
+        if vocab_size <= 0:
+            return ()
+        rows2d = logits.reshape(-1, vocab_size)
+        chosen = mx.argmax(rows2d, axis=-1).astype(mx.int32)
+        bad = mx.logical_or(
+            mx.any(mx.isnan(rows2d), axis=-1),
+            mx.isinf(mx.max(rows2d, axis=-1)),
+        )
+        return (chosen, bad)
     if min(max(4 * k, k), vocab_size) <= k:
         return ()
     if _metal_topk_can_serve(logits, k):

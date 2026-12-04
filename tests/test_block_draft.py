@@ -143,6 +143,48 @@ def test_a_drafter_for_another_target_is_refused():
         spec.check_target(hidden_size=64, num_layers=6, vocab_size=VOCAB)
 
 
+def test_omitted_target_layers_and_default_rope_scaling_are_accepted():
+    cfg = tiny_config(
+        "pairwise",
+        num_target_layers=None,
+        is_causal=True,
+        rope_theta=10000000,
+        rope_scaling={
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 1.0,
+            "rope_type": "default",
+            "use_fope": False,
+        },
+        rope_parameters={
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 1.0,
+            "rope_type": "default",
+            "use_fope": False,
+        },
+    )
+    spec = spec_from_config(cfg)
+    assert spec.target_layers is None
+    assert spec.rope_theta == 10000000.0
+    assert spec.head is ProposalHead.PAIRWISE
+    # Valid target with enough layers for tap_layers=(0, 2) passes; too few fails.
+    spec.check_target(hidden_size=64, num_layers=40, vocab_size=VOCAB)
+    with pytest.raises(DrafterSpecError, match="tap layers"):
+        spec.check_target(hidden_size=64, num_layers=2, vocab_size=VOCAB)
+    # Round-trip serialization keeps target_layers=None cleanly.
+    rt_cfg = spec.to_config_dict()
+    assert rt_cfg["num_target_layers"] is None
+    assert spec_from_config(rt_cfg) == spec
+    # Genuine rotary scaling is still refused.
+    scaled = dict(cfg)
+    scaled["rope_scaling"] = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(DrafterSpecError, match="rotary scaling"):
+        spec_from_config(scaled)
+    partial = dict(cfg)
+    partial["rope_scaling"] = {"rope_type": "default", "partial_rotary_factor": 0.5}
+    with pytest.raises(DrafterSpecError, match="rotary scaling"):
+        spec_from_config(partial)
+
+
 # --- forward --------------------------------------------------------------
 
 
