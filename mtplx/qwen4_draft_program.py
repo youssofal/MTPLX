@@ -1082,6 +1082,9 @@ class Qwen4DraftProgram:
         """
 
         assert self._head is not None
+        from .models.qwen4_exp import _qsa_dense_verify_fused_enabled
+
+        qsa_fused = bool(_qsa_dense_verify_fused_enabled())
         key = (
             mode,
             caps,
@@ -1091,6 +1094,7 @@ class Qwen4DraftProgram:
             bool(has_rope_delta),
             str(dtype),
             self._head.identity_key,
+            qsa_fused,
         )
         fn = self._compiled.get(key)
         if fn is not None:
@@ -1326,6 +1330,8 @@ class Qwen4DraftProgram:
                 )
             )
 
+        from .models.qwen4_exp import _qsa_dense_verify_fused_enabled
+
         family = (
             "qwen4_draft",
             mode,
@@ -1337,6 +1343,7 @@ class Qwen4DraftProgram:
             self._top_k if mode == "sampled" else 0,
             round(self._temperature, 8) if mode == "sampled" else 0.0,
             round(self._top_p, 8) if mode == "sampled" else 1.0,
+            bool(_qsa_dense_verify_fused_enabled()),
         )
         geometry = (*family, tuple(caps))
 

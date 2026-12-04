@@ -3005,6 +3005,8 @@ def _fuse_qsa_qkv_sanitize(model, out: dict) -> dict:
         if m is not None
     ]
     for prefix, idx in hits:
+        if ".mtp." in prefix:
+            continue
         if any(f"{prefix}.{p}.bias" in out for p in _QSA_QKV_PROJS):
             continue
         parts = []
@@ -3088,6 +3090,16 @@ def _fused_gate_up_enabled() -> bool:
 
 def _fused_qsa_qkv_enabled() -> bool:
     raw = (os.environ.get("MTPLX_FUSED_QSA_QKV") or "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _ple_fast_decode_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_PLE_FAST_DECODE") or "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _qsa_dense_verify_fused_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_QSA_DENSE_VERIFY_FUSED") or "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
 
 
@@ -6669,6 +6681,24 @@ class QSAIndexer(nn.Module):
         q = q.reshape(B, S, self.n_heads, self.head_dim)
         k = k.reshape(B, S, self.head_dim)
         if fixed_capacity:
+            # Dense QSA shortcut (MTPLX_QSA_DENSE_VERIFY_FUSED=1): when the
+            # fixed bank's total pooled capacity fits inside block_topk (e.g.
+            # <= 2048 tokens for block_topk=512, ratio=4), every complete block
+            # is mathematically selected, so indexer Q norm/RoPE, pooled score
+            # GEMM, argpartition, and dense mask build are redundant. Still
+            # maintain raw_keys and pooled blocks so later capacity growth past
+            # the budget starts from exact state.
+            if (
+                _qsa_dense_verify_fused_enabled()
+                and not bool(getattr(cache, "fixed_rows_gather", False))
+                and cache.pooled is not None
+                and int(cache.pooled.shape[1]) <= self.block_topk
+                and _is_gpu_metal_context()
+            ):
+                cache.write_raw(k)
+                cache._last_write_rows = int(S)
+                self._extend_pooled(cache, T)
+                return ("dense_causal_fused",)
             # The bank's rotary origin: the logical offset for text (the same
             # array object), offset + the image delta otherwise. ``pos_start``
             # keeps driving the selection below; it is a KV index.
@@ -7245,76 +7275,108 @@ class Attention(nn.Module):
         k = k.reshape(B, S, self.n_kv_heads, -1)
         v = v.reshape(B, S, self.n_kv_heads, -1)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
         q_head_major = False
-        if vrope is not None and self._mrope_axes is not None:
-            # Vision request on a stock cache: image tokens rope at (t, h, w)
-            # grid positions from the request's M-RoPE table; spans past the
-            # table (decode continuation) are equal-axes at sequence_index +
-            # delta, which is plain rope shifted by delta. Table and delta are
-            # derived per request from content, so nothing new rides banked
-            # cache state. (A fixed bank carries that same delta as its rotary
-            # origin for the life of the request and drops it at demotion.)
-            # The choice is per row: a chunk may straddle the end of the table.
-            table, delta = vrope
-            cos, sin = _vision_chunk_cos_sin(
-                table,
-                delta,
-                pos_start,
-                int(S),
-                self._inv_freq,
-                self._mrope_axes,
-                self._rope_attention_scaling,
-            )
-        elif vrope is None and self._verify_glue_rope(int(S)):
-            # MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': the table build and
-            # both rotations as ONE dispatch. Same arithmetic, same order --
-            # the install probe proved it bit-exact against whichever stock
-            # spelling this process armed.
-            from mtplx.kernels import launch_cuts
-            from mtplx.kernels.qwen4_m4_rope import rope_qk
+        k_head_major = False
+        if (
+            _qsa_dense_verify_fused_enabled()
+            and vrope is None
+            and B == 1
+            and 1 <= int(S) <= 16
+            and not self.training
+            and _is_gpu_metal_context()
+            and self.head_dim in (128, 256)
+            and q.dtype in (mx.bfloat16, mx.float16)
+            and k.dtype == q.dtype
+            and self.q_norm.weight.dtype == q.dtype
+            and self.k_norm.weight.dtype == q.dtype
+        ):
+            from mtplx.kernels.qsa_dense_verify_fused import fused_qk_norm_mrope
 
-            # Launch cut qsa_q_heads: the kernel writes the query in the
-            # [B, heads, S, dim] layout it is transposed to below, so an SDPA
-            # head chunk is a contiguous block instead of a copy.
-            q_head_major = launch_cuts.serves("qsa_q_heads")
-            if q_head_major:
-                launch_cuts.engaged("qsa_q_heads")
-            rotated_q, k = rope_qk(
+            q, k = fused_qk_norm_mrope(
                 q,
                 k,
+                self.q_norm.weight,
+                self.k_norm.weight,
                 self._inv_freq,
                 pos_start=rope_start,
-                attention_scaling=self._rope_attention_scaling,
-                head_major=q_head_major,
+                eps=float(self.q_norm.eps),
+                attention_scaling=float(self._rope_attention_scaling),
+                head_major=True,
             )
-            q = rotated_q
-            cos = sin = None
-        elif qwen4_opdiet_enabled("rope"):
-            # Text rope: one half-width table per (rope_start, S) instead of
-            # a full-width table per consumer. For a text request the indexer
-            # above already asked for this exact table, so this is a memo hit
-            # inside the layer.
-            cos, sin = _shared_rope_cos_sin_half(
-                rope_start, int(S), self._inv_freq, self._rope_attention_scaling
-            )
-            q = _apply_partial_rope_half(q, cos, sin)
-            k = _apply_partial_rope_half(k, cos, sin)
+            q_head_major = True
+            k_head_major = True
             cos = sin = None
         else:
-            # ``rope_start`` may be a graph tensor (fixed compiled verify bank).
-            positions = rope_start + mx.arange(S, dtype=mx.int32)
-            cos, sin = _rope_cos_sin(
-                positions, self._inv_freq, self._rope_attention_scaling
-            )
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            if vrope is not None and self._mrope_axes is not None:
+                # Vision request on a stock cache: image tokens rope at (t, h, w)
+                # grid positions from the request's M-RoPE table; spans past the
+                # table (decode continuation) are equal-axes at sequence_index +
+                # delta, which is plain rope shifted by delta. Table and delta are
+                # derived per request from content, so nothing new rides banked
+                # cache state. (A fixed bank carries that same delta as its rotary
+                # origin for the life of the request and drops it at demotion.)
+                # The choice is per row: a chunk may straddle the end of the table.
+                table, delta = vrope
+                cos, sin = _vision_chunk_cos_sin(
+                    table,
+                    delta,
+                    pos_start,
+                    int(S),
+                    self._inv_freq,
+                    self._mrope_axes,
+                    self._rope_attention_scaling,
+                )
+            elif vrope is None and self._verify_glue_rope(int(S)):
+                # MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': the table build and
+                # both rotations as ONE dispatch. Same arithmetic, same order --
+                # the install probe proved it bit-exact against whichever stock
+                # spelling this process armed.
+                from mtplx.kernels import launch_cuts
+                from mtplx.kernels.qwen4_m4_rope import rope_qk
+
+                # Launch cut qsa_q_heads: the kernel writes the query in the
+                # [B, heads, S, dim] layout it is transposed to below, so an SDPA
+                # head chunk is a contiguous block instead of a copy.
+                q_head_major = launch_cuts.serves("qsa_q_heads")
+                if q_head_major:
+                    launch_cuts.engaged("qsa_q_heads")
+                rotated_q, k = rope_qk(
+                    q,
+                    k,
+                    self._inv_freq,
+                    pos_start=rope_start,
+                    attention_scaling=self._rope_attention_scaling,
+                    head_major=q_head_major,
+                )
+                q = rotated_q
+                cos = sin = None
+            elif qwen4_opdiet_enabled("rope"):
+                # Text rope: one half-width table per (rope_start, S) instead of
+                # a full-width table per consumer. For a text request the indexer
+                # above already asked for this exact table, so this is a memo hit
+                # inside the layer.
+                cos, sin = _shared_rope_cos_sin_half(
+                    rope_start, int(S), self._inv_freq, self._rope_attention_scaling
+                )
+                q = _apply_partial_rope_half(q, cos, sin)
+                k = _apply_partial_rope_half(k, cos, sin)
+                cos = sin = None
+            else:
+                # ``rope_start`` may be a graph tensor (fixed compiled verify bank).
+                positions = rope_start + mx.arange(S, dtype=mx.int32)
+                cos, sin = _rope_cos_sin(
+                    positions, self._inv_freq, self._rope_attention_scaling
+                )
         if cos is not None:
             q = _apply_partial_rope(q, cos, sin)
             k = _apply_partial_rope(k, cos, sin)
 
         if not q_head_major:
             q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
+        if not k_head_major:
+            k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
         if not fixed:
             # A fixed bank's leaves are inputs and outputs of every compiled
@@ -7584,6 +7646,38 @@ class Attention(nn.Module):
                     _qsa_rows_gather_kv_route(cache, S),
                 )
             return self.o_proj(_attention_epilogue([out], gate_heads, gate, B, S))
+
+        dense_fused_shortcut = (
+            isinstance(sel_mask, tuple)
+            and bool(sel_mask)
+            and sel_mask[0] == "dense_causal_fused"
+        )
+        if dense_fused_shortcut:
+            sel_mask = None
+        if (
+            sel_mask is None
+            and (dense_fused_shortcut or _qsa_dense_verify_fused_enabled())
+            and B == 1
+            and 1 <= int(S) <= 16
+            and not self.training
+            and _is_gpu_metal_context()
+        ):
+            from mtplx.kernels.qsa_dense_verify_fused import (
+                qsa_dense_verify_fused,
+                qsa_dense_verify_supported,
+            )
+
+            if qsa_dense_verify_supported(q, k, v, gate_heads):
+                kv_live = pos_start + S if fixed else int(T)
+                out = qsa_dense_verify_fused(
+                    q,
+                    k,
+                    v,
+                    gate_heads,
+                    scale=self.scale,
+                    kv_len=kv_live,
+                )
+                return _linear(self.o_proj, out)
 
         if sel_mask is not None and sel_mask.ndim == 1:
             # QSA gather lane (decode): the indexer returned the selected
@@ -8949,11 +9043,32 @@ class NGramEmbedding(nn.Module):
                 prev_np = np.asarray(cache[state_idx], dtype=np.int64)
             else:
                 prev_np = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
-            rows, new_hist = self._rows_np(ids_np, prev_np)
-            flat = rows.reshape(-1)
-            emb = sidecar.gather_np(
-                flat, prepared=self._take_prefill_lookahead(ids_np, flat)
-            )
+            use_fast_ple = False
+            if _ple_fast_decode_enabled():
+                from mtplx.kernels import ple_fast_decode as _pfd
+
+                total_heads = (int(self.ngram_size) - 1) * int(self.heads_per_ngram)
+                use_fast_ple = _pfd.ple_fast_decode_eligible(B, S, total_heads)
+            if use_fast_ple:
+                mult, sizes, offs = self._np_consts()
+                rows, new_hist = _pfd.fast_ngram_rows_np(
+                    ids_np,
+                    prev_np,
+                    mult=mult,
+                    sizes=sizes,
+                    offs=offs,
+                    eos=int(self.eos_id),
+                    ngram_size=int(self.ngram_size),
+                    heads_per_ngram=int(self.heads_per_ngram),
+                )
+                flat = rows.reshape(-1)
+                emb = _pfd.fast_sidecar_gather_rows(sidecar, flat)
+            else:
+                rows, new_hist = self._rows_np(ids_np, prev_np)
+                flat = rows.reshape(-1)
+                emb = sidecar.gather_np(
+                    flat, prepared=self._take_prefill_lookahead(ids_np, flat)
+                )
             emb = emb.reshape(B, S, -1)
             self._staged = (B, S, emb, mx.array(new_hist), mx.array(prev_np))
         except Exception as exc:  # exact graph fallback stays available
@@ -9136,6 +9251,43 @@ class PLELayer(nn.Module):
             }
         emb = self.ple_embedding(input_ids, cache, self.NGRAM_IDX)
         emb = emb.astype(hidden.dtype)
+        if (
+            _ple_fast_decode_enabled()
+            and capture is None
+            and not self.training
+            and _is_gpu_metal_context()
+            and hidden.ndim == 3
+            and int(hidden.shape[0]) == 1
+            and 1 <= int(hidden.shape[1]) <= 16
+            and hidden.dtype in (mx.bfloat16, mx.float16)
+        ):
+            from mtplx.kernels.ple_fast_decode import fused_ple_post_gather
+
+            key_raw = self.key_proj(emb)
+            val_raw = self.value_proj(emb)
+            conv_state = (
+                cache[self.CONV_IDX]
+                if cache is not None and cache[self.CONV_IDX] is not None
+                else None
+            )
+            ple_out, new_conv_state = fused_ple_post_gather(
+                key_raw,
+                val_raw,
+                hidden,
+                norm_key_weight=self.norm_key.weight,
+                norm_query_weight=self.norm_query.weight,
+                norm_conv_weight=self.norm_conv.weight,
+                conv_weight=self.conv_weight,
+                conv_state=conv_state,
+                hc_count=self.hc_count,
+                hidden_size=self.hidden_size,
+                conv_kernel_size=self.conv_kernel_size,
+                conv_dilation=self.conv_dilation,
+                eps=float(self.norm_key.eps),
+            )
+            if cache is not None:
+                cache[self.CONV_IDX] = new_conv_state
+            return ple_out
         key = self.norm_key(self.key_proj(emb))
         key = key.reshape(*key.shape[:-1], self.hc_count, self.hidden_size)
         value = self.value_proj(emb)

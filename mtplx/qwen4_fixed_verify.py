@@ -258,21 +258,42 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         raise ValueError(
             "qwen4 fixed-M4 prompt history does not match the prefetched cache"
         )
-    rows = partial(
-        _ngram_rows_np,
-        mult=mult,
-        sizes=sizes,
-        offs=offs,
-        eos=int(embedding.eos_id),
-        ngram_size=int(embedding.ngram_size),
-        heads_per_ngram=int(embedding.heads_per_ngram),
-    )
+    fast_ple = os.environ.get("MTPLX_PLE_FAST_DECODE", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if fast_ple:
+        from .kernels import ple_fast_decode as _pfd
+
+        rows = partial(
+            _pfd.fast_ngram_rows_np,
+            mult=mult,
+            sizes=sizes,
+            offs=offs,
+            eos=int(embedding.eos_id),
+            ngram_size=int(embedding.ngram_size),
+            heads_per_ngram=int(embedding.heads_per_ngram),
+        )
+        gather_fn = partial(_pfd.fast_sidecar_gather_rows, sidecar)
+    else:
+        rows = partial(
+            _ngram_rows_np,
+            mult=mult,
+            sizes=sizes,
+            offs=offs,
+            eos=int(embedding.eos_id),
+            ngram_size=int(embedding.ngram_size),
+            heads_per_ngram=int(embedding.heads_per_ngram),
+        )
+        gather_fn = sidecar.gather_np
     from .kernels import expert_count
 
     return _FixedM4SidecarAux(
         prompt_tail=prompt_tail,
         rows=rows,
-        gather=sidecar.gather_np,
+        gather=gather_fn,
         output_dim=int(inner.args.ple_embed_dim),
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
         count_cache=cache if expert_count.enabled() else None,

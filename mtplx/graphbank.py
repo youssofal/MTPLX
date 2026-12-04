@@ -3432,6 +3432,11 @@ class CompiledVerifyBank:
             row_stable_verify_required,
         )
 
+        from .models.qwen4_exp import (
+            _ple_fast_decode_enabled,
+            _qsa_dense_verify_fused_enabled,
+        )
+
         return (
             self.capture_backend,
             self._capture_layout_override,
@@ -3448,6 +3453,8 @@ class CompiledVerifyBank:
             # trace would silently serve a t=0 request with non-exact kernels.
             bool(exact_verify_required()),
             bool(row_stable_verify_required()),
+            bool(_ple_fast_decode_enabled()),
+            bool(_qsa_dense_verify_fused_enabled()),
             # Input-signature dimension: an image request's step takes the
             # rotary delta as one more graph input. The VALUE never keys
             # anything, so every image request of the process shares one
@@ -4479,7 +4486,23 @@ class CompiledVerifyBank:
             donate=bool(dispatch["donate"]),
             capture_backend=self.capture_backend,
         )
+        from .models.qwen4_exp import (
+            _ple_fast_decode_enabled,
+            _qsa_dense_verify_fused_enabled,
+        )
+
         deferred_flag = bool(width == 4 and dispatch.get("deferred_gdn"))
+        ple_flag = bool(_ple_fast_decode_enabled())
+        qsa_fused_flag = bool(_qsa_dense_verify_fused_enabled())
+        route_tags = tuple(
+            tag
+            for tag, on in (
+                ("deferred_gdn", deferred_flag),
+                ("ple_fast", ple_flag),
+                ("qsa_dense_fused", qsa_fused_flag),
+            )
+            if on
+        )
         geometry = (
             key,
             int(dispatch["capacity"]),
@@ -4487,7 +4510,7 @@ class CompiledVerifyBank:
             # A verify round's own support read is more launches and more
             # outputs: another program.
             dispatch.get("read_plan") if width <= 4 else None,
-            *(("deferred_gdn",) if deferred_flag else ()),
+            *route_tags,
         )
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay to record a step this process has not seen
