@@ -2807,6 +2807,386 @@ def _reasoning_codec_for_state(state: "ServerState") -> "ReasoningCodec":
         return descriptor.reasoning_codec
 
 
+_QWEN4_ALL_MODEL_TYPE_SPELLINGS = frozenset(
+    {
+        "qwen4",
+        "qwen4_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+    }
+)
+
+
+def _extract_qwen4_model_type_from_obj(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        norm = obj.strip().lower()
+        return norm if norm in _QWEN4_ALL_MODEL_TYPE_SPELLINGS else None
+    if isinstance(obj, Mapping):
+        for candidate in (
+            obj.get("model_type"),
+            (obj.get("text_config") or {}).get("model_type")
+            if isinstance(obj.get("text_config"), Mapping)
+            else None,
+        ):
+            if isinstance(candidate, str):
+                norm = candidate.strip().lower()
+                if norm in _QWEN4_ALL_MODEL_TYPE_SPELLINGS:
+                    return norm
+        return None
+    mt = getattr(obj, "model_type", None)
+    if isinstance(mt, str):
+        norm = mt.strip().lower()
+        if norm in _QWEN4_ALL_MODEL_TYPE_SPELLINGS:
+            return norm
+    text_cfg = getattr(obj, "text_config", None)
+    if text_cfg is not None:
+        return _extract_qwen4_model_type_from_obj(text_cfg)
+    return None
+
+
+def _qwen4_model_type_for_state(state: Any) -> str | None:
+    """Return the exact Qwen4 model_type spelling (all 6 variants) or None.
+
+    Recognizes ``qwen4``, ``qwen4_text``, ``qwen4_moe``, ``qwen4_moe_text``,
+    ``qwen4_exp``, and ``qwen4_exp_text`` from runtime metadata, loaded config,
+    CLI args, model directory ``config.json``, or backend family inspection.
+    """
+    if state is None:
+        return None
+    runtime = getattr(state, "runtime", None)
+    if runtime is not None:
+        for candidate in (
+            getattr(runtime, "model_type", None),
+            getattr(runtime, "config", None),
+            getattr(getattr(runtime, "model", None), "config", None),
+            getattr(getattr(runtime, "tokenizer", None), "qwen4_model_type", None),
+        ):
+            found = _extract_qwen4_model_type_from_obj(candidate)
+            if found is not None:
+                return found
+    args = getattr(state, "args", None)
+    if args is not None:
+        found = _extract_qwen4_model_type_from_obj(getattr(args, "model_type", None))
+        if found is not None:
+            return found
+        try:
+            cfg = _served_model_config(args)
+        except Exception:
+            cfg = None
+        found = _extract_qwen4_model_type_from_obj(cfg)
+        if found is not None:
+            return found
+    if runtime is not None:
+        model_path = getattr(runtime, "model_path", None)
+        if model_path:
+            try:
+                cfg_path = Path(str(model_path)) / "config.json"
+                if cfg_path.is_file():
+                    found = _extract_qwen4_model_type_from_obj(
+                        json.loads(cfg_path.read_text(encoding="utf-8"))
+                    )
+                    if found is not None:
+                        return found
+            except Exception:
+                pass
+    try:
+        family = _model_family_for_state(state)
+    except Exception:
+        family = ""
+    if family in _QWEN4_ALL_MODEL_TYPE_SPELLINGS:
+        return family
+    if runtime is not None and str(getattr(runtime, "backend_id", "") or "") == "qwen4_exp":
+        return "qwen4_exp"
+    return None
+
+
+def _is_qwen4_state(state: Any) -> bool:
+    return _qwen4_model_type_for_state(state) is not None
+
+
+class _Qwen4StoredReasoningStore:
+    """Bounded thread-safe store for server-side Qwen4 reasoning splice.
+
+    When ``preserve_thinking=True`` and a client strips ``<think>...</think>``
+    and omits ``reasoning_content`` on subsequent turns, this store supplies
+    the exact server-recorded reasoning text to ``splice_stored_reasoning``
+    only when the echoed assistant visible content and tool calls match the
+    recorded turn signature (never splicing stale reasoning onto edited turns).
+    """
+
+    def __init__(self, max_entries: int = 1024) -> None:
+        self._max_entries = max(32, int(max_entries))
+        self._lock = Lock()
+        self._by_session: dict[str, list[tuple[str, str]]] = {}
+        self._by_signature: dict[str, str] = {}
+
+    @staticmethod
+    def _normalize_tool_calls_sig(tool_calls: Any) -> list[dict[str, Any]]:
+        if not tool_calls:
+            return []
+        norm: list[dict[str, Any]] = []
+        for call in tool_calls:
+            if isinstance(call, Mapping):
+                fn = call.get("function")
+                if isinstance(fn, Mapping):
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments")
+                else:
+                    name = str(call.get("name") or "")
+                    raw_args = call.get("arguments")
+                cid = str(call.get("id") or "")
+            else:
+                fn = getattr(call, "function", None)
+                name = str(getattr(fn, "name", None) or getattr(call, "name", None) or "")
+                raw_args = getattr(fn, "arguments", None) if fn is not None else getattr(call, "arguments", None)
+                cid = str(getattr(call, "id", None) or "")
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                    args_canon = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                except Exception:
+                    args_canon = raw_args.strip()
+            elif isinstance(raw_args, Mapping):
+                args_canon = json.dumps(dict(raw_args), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            else:
+                args_canon = "" if raw_args is None else str(raw_args)
+            norm.append({"id": cid, "name": name, "arguments": args_canon})
+        return norm
+
+    @classmethod
+    def turn_signature(cls, content: Any, tool_calls: Any = None) -> str:
+        if isinstance(content, str):
+            visible = _strip_stats_footer(content).strip()
+        elif content is None:
+            visible = ""
+        elif isinstance(content, (list, tuple)):
+            parts: list[str] = []
+            for p in content:
+                if isinstance(p, str):
+                    parts.append(p)
+                elif isinstance(p, Mapping) and p.get("text") is not None:
+                    parts.append(str(p.get("text")))
+            visible = _strip_stats_footer("".join(parts)).strip()
+        else:
+            visible = _strip_stats_footer(str(content)).strip()
+        payload = json.dumps(
+            {
+                "content": visible,
+                "tool_calls": cls._normalize_tool_calls_sig(tool_calls),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def record(
+        self,
+        *,
+        session_id: str | None,
+        content: Any,
+        tool_calls: Any,
+        reasoning: str | None,
+    ) -> None:
+        text = str(reasoning or "").strip()
+        if not text:
+            return
+        sig = self.turn_signature(content, tool_calls)
+        with self._lock:
+            self._by_signature[sig] = text
+            while len(self._by_signature) > self._max_entries:
+                oldest = next(iter(self._by_signature))
+                del self._by_signature[oldest]
+            if session_id:
+                entries = self._by_session.setdefault(str(session_id), [])
+                entries.append((sig, text))
+                if len(entries) > 256:
+                    del entries[:-256]
+                while len(self._by_session) > self._max_entries:
+                    oldest_sid = next(iter(self._by_session))
+                    del self._by_session[oldest_sid]
+
+    def lookup_for_messages(
+        self,
+        messages: Sequence[Any],
+        *,
+        session_id: str | None = None,
+    ) -> dict[int, str]:
+        """Return ``{msg_index: stored_reasoning}`` for stripped assistant turns."""
+        spliced: dict[int, str] = {}
+        with self._lock:
+            session_entries = list(self._by_session.get(str(session_id), ())) if session_id else []
+            session_cursor = 0
+            for idx, msg in enumerate(messages):
+                is_map = isinstance(msg, Mapping)
+                role = str((msg.get("role") if is_map else getattr(msg, "role", "")) or "").strip().lower()
+                if role != "assistant":
+                    continue
+                existing = (
+                    (msg.get("reasoning_content") or msg.get("reasoning"))
+                    if is_map
+                    else (_message_extra(msg, "reasoning_content") or _message_extra(msg, "reasoning"))
+                )
+                if existing and str(existing).strip():
+                    continue
+                content = msg.get("content") if is_map else getattr(msg, "content", None)
+                if isinstance(content, str) and ("<think>" in content or "</think>" in content):
+                    continue
+                tool_calls = msg.get("tool_calls") if is_map else getattr(msg, "tool_calls", None)
+                sig = self.turn_signature(content, tool_calls)
+                matched_reasoning: str | None = None
+                for pos in range(session_cursor, len(session_entries)):
+                    if session_entries[pos][0] == sig:
+                        matched_reasoning = session_entries[pos][1]
+                        session_cursor = pos + 1
+                        break
+                if matched_reasoning is None:
+                    matched_reasoning = self._by_signature.get(sig)
+                if matched_reasoning:
+                    spliced[idx] = matched_reasoning
+        return spliced
+
+
+def _qwen4_reasoning_store(state: Any) -> _Qwen4StoredReasoningStore | None:
+    if state is None:
+        return None
+    store = getattr(state, "_qwen4_stored_reasoning", None)
+    if not isinstance(store, _Qwen4StoredReasoningStore):
+        store = _Qwen4StoredReasoningStore()
+        try:
+            setattr(state, "_qwen4_stored_reasoning", store)
+        except Exception:
+            return None
+    return store
+
+
+def _record_qwen4_stored_reasoning(
+    state: Any,
+    *,
+    session_id: str | None,
+    content: Any,
+    tool_calls: Any,
+    reasoning: str | None,
+) -> None:
+    if not _is_qwen4_state(state):
+        return
+    store = _qwen4_reasoning_store(state)
+    if store is not None:
+        store.record(
+            session_id=session_id,
+            content=content,
+            tool_calls=tool_calls,
+            reasoning=reasoning,
+        )
+
+
+def _qwen4_early_session_id(
+    headers: Mapping[str, str],
+    metadata: Mapping[str, Any],
+    request: Any,
+) -> str | None:
+    for hkey in ("x-mtplx-session-id", "x-session-id"):
+        val = headers.get(hkey)
+        if val and str(val).strip():
+            return str(val).strip()
+    for mkey in ("session_id", "chat_id", "conversation_id"):
+        val = metadata.get(mkey)
+        if val and str(val).strip():
+            return str(val).strip()
+    for rkey in ("chat_id", "conversation_id", "user"):
+        val = _request_extra(request, rkey)
+        if val and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _reorder_qwen4_tool_messages(messages: Sequence[Any]) -> list[Any]:
+    """Reorder consecutive ``tool`` turns to match ``assistant.tool_calls[].id``.
+
+    Runs strictly BEFORE media extraction so multimodal items inside tool
+    outputs align 1-to-1 with the emitted ``<|image_pad|>`` spans.
+    """
+    ordered: list[Any] = []
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        msg = messages[idx]
+        is_map = isinstance(msg, Mapping)
+        role = str((msg.get("role") if is_map else getattr(msg, "role", "")) or "").strip().lower()
+        tool_calls = msg.get("tool_calls") if is_map else getattr(msg, "tool_calls", None)
+        ordered.append(msg)
+        idx += 1
+
+        if role == "assistant" and tool_calls:
+            expected_ids: list[str] = []
+            for call in tool_calls:
+                cid = call.get("id") if isinstance(call, Mapping) else getattr(call, "id", None)
+                if cid is not None:
+                    expected_ids.append(str(cid))
+            tool_run: list[Any] = []
+            while idx < total:
+                nxt = messages[idx]
+                nxt_role = str(
+                    (nxt.get("role") if isinstance(nxt, Mapping) else getattr(nxt, "role", "")) or ""
+                ).strip().lower()
+                if nxt_role != "tool":
+                    break
+                tool_run.append(nxt)
+                idx += 1
+            if tool_run and expected_ids:
+                by_id: dict[str, list[Any]] = {}
+                unmatched: list[Any] = []
+                for tmsg in tool_run:
+                    tcid = (
+                        tmsg.get("tool_call_id")
+                        if isinstance(tmsg, Mapping)
+                        else getattr(tmsg, "tool_call_id", None)
+                    )
+                    key = str(tcid) if tcid is not None else ""
+                    if key and key in expected_ids:
+                        by_id.setdefault(key, []).append(tmsg)
+                    else:
+                        unmatched.append(tmsg)
+                for eid in expected_ids:
+                    bucket = by_id.pop(eid, None)
+                    if bucket:
+                        ordered.extend(bucket)
+                for rem in by_id.values():
+                    ordered.extend(rem)
+                ordered.extend(unmatched)
+            else:
+                ordered.extend(tool_run)
+    return ordered
+
+
+def _qwen4_extract_images_ordered(
+    messages: Sequence[Any],
+) -> tuple[list[Any], list[bytes]]:
+    """Order Qwen4 tool messages first, then collect media bytes without flattening parts."""
+    ordered = _reorder_qwen4_tool_messages(messages)
+    images: list[bytes] = []
+    for msg in ordered:
+        content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
+        if not isinstance(content, (list, tuple)):
+            continue
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type in {"image", "image_url", "input_image"} or "image_url" in item or "image" in item:
+                raw_url = item.get("image_url") if "image_url" in item else item.get("image")
+                url = raw_url.get("url") if isinstance(raw_url, Mapping) else raw_url
+                if isinstance(url, (bytes, bytearray)):
+                    images.append(bytes(url))
+                elif isinstance(url, str) and url:
+                    images.append(_image_bytes_from_url(url))
+    return ordered, images
+
+
 def _open_browser_later(url: str, *, delay_s: float = 1.0) -> None:
     def open_url() -> None:
         try:
@@ -4790,6 +5170,33 @@ class ServerState:
         _wire_cold_tier_to_scheduler(
             self.session_bank_cold_tier, self.model_scheduler
         )
+        # Wave 3A-2: fail-closed check that Qwen4 tokenizers preserve ignore_merges=True.
+        if _is_qwen4_state(self):
+            _q4_model_path = getattr(self.runtime, "model_path", None)
+            if _q4_model_path:
+                from mtplx.tokenizers.qwen4_encoder import (
+                    assert_ignore_merges_preserved,
+                )
+
+                assert_ignore_merges_preserved(self.runtime.tokenizer, _q4_model_path)
+        # Wave 3A-2: Unified V3 non-HOL continuous batching scheduler (B=1..16),
+        # planner-priced per RAM tier with MtplxPrefixWaiter + CowPrefixStore.
+        self.v3_scheduler = _init_v3_scheduler_adapter(
+            self,
+            ram_bytes=_plan_inputs.get("total_ram_bytes"),
+            model_config=_plan_model_config,
+            model_weights_bytes=_plan_weights_bytes,
+            context_len=self.context_window,
+        )
+        self.v3_prefix_waiter = getattr(self.v3_scheduler, "prefix_waiter", None)
+        self.v3_cow_prefix_store = getattr(self.v3_scheduler, "cow_store", None)
+        if self.v3_scheduler is not None:
+            _startup_line(
+                "[5/6] V3 scheduler: "
+                f"max_lanes={self.v3_scheduler.max_lanes} "
+                f"compute_mode={self.v3_scheduler.config.compute_mode.wire_name} "
+                f"kv_layout={self.v3_scheduler.config.kv_layout.wire_name}"
+            )
         self.last_metrics: list[dict[str, Any]] = []
         # Bumped whenever a row of last_metrics is added or updated in place
         # (_note_metrics_rows_changed): a metrics stream opened with
@@ -6689,6 +7096,8 @@ def _prepare_chat_image_parts(state, messages):
 
         images = []
         return [prepare_message(message, images, _image_bytes_from_url) for message in messages], images
+    if _is_qwen4_state(state):
+        return _qwen4_extract_images_ordered(messages)
     spec = _server_vision_spec(state)
     if backend_id == "gemma4_assistant" or getattr(spec, "model_type", "") == "gemma4":
         return _gemma4_extract_and_flatten(state, messages)
@@ -8083,6 +8492,8 @@ def _served_template_lists_tools_as_json_lines(state: "ServerState") -> bool:
     every tool up front: no deferral on a template this cannot read, and a
     template that fails to render is treated the same way (logged once)."""
 
+    if _is_qwen4_state(state):
+        return True
     tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
     if tokenizer is None:
         return False
@@ -16913,6 +17324,7 @@ def _maybe_canonicalize_committed_reasoning(
         tool_prompt_mode=tool_prompt_mode,
         template_observability=canon_observability,
         allow_committed_reasoning=True,
+        qwen4_model_type=_qwen4_model_type_for_state(state),
     )
     if prompt_view is not None:
         # The substituted encode, in the view the session's stream is held in.
@@ -17887,6 +18299,76 @@ def _chat_tokenizer_encoding_fingerprint(tokenizer: Any) -> str:
 _ADDED_TOKEN_MATCH_FLAGS = ("single_word", "lstrip", "rstrip", "normalized", "special")
 
 
+def _qwen4_message_to_encoder_dict(
+    message: Any,
+    *,
+    strip_assistant_reasoning_history: bool,
+    allow_committed_reasoning: bool = False,
+) -> dict[str, Any] | None:
+    is_map = isinstance(message, Mapping)
+    role = str((message.get("role") if is_map else getattr(message, "role", "")) or "").strip().lower()
+    if not role:
+        return None
+    raw_content = message.get("content") if is_map else getattr(message, "content", None)
+    content: Any
+    if isinstance(raw_content, str):
+        if role == "assistant":
+            content = (
+                _strip_assistant_history_baggage(raw_content)
+                if strip_assistant_reasoning_history
+                else _normalize_openwebui_reasoning_details(
+                    _strip_stats_footer(raw_content)
+                ).strip()
+            )
+        else:
+            content = raw_content
+    elif isinstance(raw_content, (list, tuple)):
+        parts_out: list[Any] = []
+        for part in raw_content:
+            if isinstance(part, Mapping):
+                parts_out.append(dict(part))
+            elif hasattr(part, "model_dump"):
+                parts_out.append(part.model_dump(exclude_none=True))
+            else:
+                parts_out.append(part)
+        content = parts_out
+    else:
+        content = raw_content
+
+    item: dict[str, Any] = {"role": role, "content": content}
+    if role == "assistant" and not strip_assistant_reasoning_history:
+        for key in ("reasoning_content", "reasoning"):
+            val = message.get(key) if is_map else _message_extra(message, key)
+            if val is not None and str(val).strip():
+                item["reasoning_content"] = str(val)
+                break
+        if allow_committed_reasoning and not is_map:
+            committed = _message_extra(message, _COMMITTED_REASONING_FIELD)
+            if committed:
+                item["reasoning_content"] = str(committed)
+            committed_body = _message_extra(message, _COMMITTED_TURN_BODY_FIELD)
+            if committed_body and str(committed_body).strip():
+                item["content"] = str(committed_body).strip()
+    name = message.get("name") if is_map else getattr(message, "name", None)
+    if name:
+        item["name"] = str(name)
+    tool_call_id = message.get("tool_call_id") if is_map else getattr(message, "tool_call_id", None)
+    if tool_call_id is not None:
+        item["tool_call_id"] = str(tool_call_id)
+    tool_calls = message.get("tool_calls") if is_map else getattr(message, "tool_calls", None)
+    if tool_calls:
+        norm_calls: list[dict[str, Any]] = []
+        for call in tool_calls:
+            if isinstance(call, Mapping):
+                norm_calls.append(dict(call))
+            elif hasattr(call, "model_dump"):
+                norm_calls.append(call.model_dump(exclude_none=True))
+            else:
+                norm_calls.append(_template_tool_call(call))
+        item["tool_calls"] = norm_calls
+    return item
+
+
 def _encode_messages(
     tokenizer: Any,
     messages: list[ChatMessage],
@@ -17902,6 +18384,9 @@ def _encode_messages(
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
     template_observability: dict[str, Any] | None = None,
     allow_committed_reasoning: bool = False,
+    qwen4_model_type: str | None = None,
+    stored_reasoning: Mapping[int, str] | Sequence[str | None] | None = None,
+    explicit_enable_thinking: bool | None = None,
 ) -> list[int]:
     """Memoizing front for :func:`_encode_messages_uncached`.
 
@@ -17915,6 +18400,10 @@ def _encode_messages(
     again before the whole-request entry and the new segment ids are
     stored, which happens only if it did not change.
     """
+    resolved_qwen4_mt = (
+        _extract_qwen4_model_type_from_obj(qwen4_model_type)
+        or _extract_qwen4_model_type_from_obj(getattr(tokenizer, "qwen4_model_type", None))
+    )
     with _chat_encode_snapshot(tokenizer) as snapshot:
         if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
             return _encode_messages_uncached(
@@ -17931,6 +18420,9 @@ def _encode_messages(
                 tool_prompt_mode=tool_prompt_mode,
                 template_observability=template_observability,
                 allow_committed_reasoning=allow_committed_reasoning,
+                qwen4_model_type=resolved_qwen4_mt,
+                stored_reasoning=stored_reasoning,
+                explicit_enable_thinking=explicit_enable_thinking,
             )
         try:
             tokenizer_key = _chat_encode_tokenizer_key(
@@ -17939,6 +18431,16 @@ def _encode_messages(
             if tokenizer_key is None:
                 key = None
             else:
+                stored_reasoning_key: Any = None
+                if stored_reasoning:
+                    if isinstance(stored_reasoning, Mapping):
+                        stored_reasoning_key = sorted(
+                            (int(k), str(v)) for k, v in stored_reasoning.items() if v is not None
+                        )
+                    else:
+                        stored_reasoning_key = [
+                            None if v is None else str(v) for v in stored_reasoning
+                        ]
                 payload = {
                     "messages": [
                         (
@@ -17949,6 +18451,7 @@ def _encode_messages(
                         for m in messages
                     ],
                     "enable_thinking": bool(enable_thinking),
+                    "explicit_enable_thinking": explicit_enable_thinking,
                     "reasoning_effort": reasoning_effort,
                     "strip": bool(strip_assistant_reasoning_history),
                     "scoped": bool(scoped_reasoning_history),
@@ -17958,6 +18461,8 @@ def _encode_messages(
                     "tool_choice": tool_choice,
                     "tool_prompt_mode": tool_prompt_mode,
                     "committed_reasoning": bool(allow_committed_reasoning),
+                    "qwen4_model_type": resolved_qwen4_mt,
+                    "stored_reasoning": stored_reasoning_key,
                     # The rendered prompt embeds the current date (tool contract's
                     # burst-pinned _current_date_line; hypothetically also
                     # strftime_now-style templates reading the raw wall clock).
@@ -18000,6 +18505,9 @@ def _encode_messages(
             tool_prompt_mode=tool_prompt_mode,
             template_observability=fresh_observability,
             allow_committed_reasoning=allow_committed_reasoning,
+            qwen4_model_type=resolved_qwen4_mt,
+            stored_reasoning=stored_reasoning,
+            explicit_enable_thinking=explicit_enable_thinking,
         )
         if key is not None and snapshot.confirm(force=True):
             GLOBAL_CHAT_ENCODE_CACHE.put(key, ids, fresh_observability)
@@ -18024,12 +18532,112 @@ def _encode_messages_uncached(
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
     template_observability: dict[str, Any] | None = None,
     allow_committed_reasoning: bool = False,
+    qwen4_model_type: str | None = None,
+    stored_reasoning: Mapping[int, str] | Sequence[str | None] | None = None,
+    explicit_enable_thinking: bool | None = None,
 ) -> list[int]:
     if getattr(tokenizer, "inkling_protocol", False) is True:
         from mtplx.models.inkling.protocol import encode
 
         return encode(tokenizer, messages, tools=tools, effort=reasoning_effort, thinking=enable_thinking,
                       strip_reasoning=strip_assistant_reasoning_history, add_generation_prompt=add_generation_prompt)
+
+    resolved_qwen4_mt = (
+        _extract_qwen4_model_type_from_obj(qwen4_model_type)
+        or _extract_qwen4_model_type_from_obj(getattr(tokenizer, "qwen4_model_type", None))
+    )
+    if resolved_qwen4_mt is not None:
+        from mtplx.tokenizers.qwen4_encoder import (
+            IM_START as _Q4_IM_START,
+            _resolve_control_token_id as _q4_ctrl_id,
+            encode_qwen4_chat,
+        )
+
+        q4_messages: list[dict[str, Any]] = []
+        for message in messages:
+            q4_item = _qwen4_message_to_encoder_dict(
+                message,
+                strip_assistant_reasoning_history=strip_assistant_reasoning_history,
+                allow_committed_reasoning=allow_committed_reasoning,
+            )
+            if q4_item is not None:
+                q4_messages.append(q4_item)
+        if not q4_messages:
+            q4_messages = [{"role": "user", "content": ""}]
+        q4_preserve = not strip_assistant_reasoning_history and not scoped_reasoning_history
+        q4_enable_thinking: bool | None
+        if explicit_enable_thinking is not None:
+            q4_enable_thinking = bool(explicit_enable_thinking)
+        elif not enable_thinking:
+            q4_enable_thinking = False
+        else:
+            q4_enable_thinking = None
+        encoded_q4 = encode_qwen4_chat(
+            q4_messages,
+            tokenizer,
+            tools=tools,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=q4_enable_thinking,
+            preserve_thinking=q4_preserve,
+            add_generation_prompt=add_generation_prompt,
+            stored_reasoning=stored_reasoning if q4_preserve else None,
+            family=resolved_qwen4_mt,
+            strict_effort=False,
+        )
+        if template_observability is not None:
+            template_observability["backend_chat_encoding"] = "qwen4_clean_room"
+            template_observability["qwen4_encoder_active"] = True
+            template_observability["qwen4_model_type"] = resolved_qwen4_mt
+            template_observability["qwen4_resolved_effort"] = encoded_q4.effort
+            template_observability["qwen4_enable_thinking"] = bool(encoded_q4.enable_thinking)
+            template_observability["qwen4_effort_template_kwargs"] = dict(
+                encoded_q4.template_kwargs
+            )
+            template_observability["prefix_anchor_key"] = encoded_q4.prefix_anchor_key
+            template_observability["qwen4_media_count"] = len(encoded_q4.media_items)
+            template_observability["qwen4_ordered_tool_call_ids"] = [
+                str(m["tool_call_id"])
+                for m in encoded_q4.ordered_messages
+                if str(m.get("role") or "").strip().lower() == "tool"
+                and m.get("tool_call_id") is not None
+            ]
+            if encoded_q4.effort_mapped_from is not None:
+                template_observability["reasoning_effort_mapped_from"] = (
+                    encoded_q4.effort_mapped_from
+                )
+            if encoded_q4.effort_note is not None:
+                template_observability["reasoning_effort_note"] = encoded_q4.effort_note
+            if q4_preserve and stored_reasoning:
+                spliced_count = (
+                    len(stored_reasoning)
+                    if isinstance(stored_reasoning, Mapping)
+                    else sum(1 for item in stored_reasoning if item)
+                )
+                if spliced_count > 0:
+                    template_observability["qwen4_stored_reasoning_spliced"] = True
+                    template_observability["qwen4_stored_reasoning_turns"] = int(
+                        spliced_count
+                    )
+            # Exact shared system-prefix boundary for V3 prefix-waiter coalescing.
+            try:
+                im_start_id = _q4_ctrl_id(tokenizer, _Q4_IM_START)
+                leading_sys = 0
+                for m in encoded_q4.ordered_messages:
+                    if str(m.get("role") or "").strip().lower() in {"system", "developer"}:
+                        leading_sys += 1
+                    else:
+                        break
+                im_starts = [
+                    pos for pos, tid in enumerate(encoded_q4.token_ids) if tid == im_start_id
+                ]
+                boundary_idx = 1 + leading_sys
+                if boundary_idx < len(im_starts):
+                    template_observability["system_prefix_tokens"] = int(
+                        im_starts[boundary_idx]
+                    )
+            except Exception:
+                pass
+        return list(encoded_q4.token_ids)
 
     # Scoped mode keeps reasoning_content on the normalized messages and
     # passes preserve_thinking=False so the template's own rolling checkpoint
@@ -18457,7 +19065,13 @@ def _postcommit_next_turn_prefix_ids(
     tools: list[dict[str, Any]] | None,
     assistant_tool_calls: list[dict[str, Any]] | None,
     tool_prompt_mode: str = _TOOL_PROMPT_MODE_HYBRID,
+    qwen4_model_type: str | None = None,
 ) -> list[int] | None:
+    # Qwen4 uses the clean-room segment-wise token-ID encoder directly (fallback
+    # in _build_session_postcommit_history_ids calls _encode_messages with
+    # add_generation_prompt=False and exact structural token boundaries).
+    if qwen4_model_type is not None:
+        return None
     # Same echo-carry rule as _encode_messages_uncached: the postcommit
     # prediction must render the exact bytes the next request's encode will,
     # or the banked prefix diverges at the first uncovered echoed turn.
@@ -20020,6 +20634,7 @@ def _metrics_envelope(
     session_restore_mode: str,
     mtp_depth: int,
     generation_limits: dict[str, Any],
+    state: Any | None = None,
 ) -> dict[str, Any]:
     decode_tok_s, decode_elapsed_s = _decode_timing(stats)
     sliding_decode_tok_s_first_32 = _token_window_rate_first(token_times, 32)
@@ -20211,6 +20826,7 @@ def _metrics_envelope(
             prompt_tokens=prompt_tokens,
             cached_tokens=cached_tokens,
             new_prefill_tokens=new_prefill_tokens,
+            state=state,
         ),
         **_maintenance_timing_stats(stats),
         "session_cache_hit": bool(session_cache_hit),
@@ -21690,9 +22306,9 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return bool(value)
     if name == "reasoning_parser":
         text = str(value)
-        if text not in {"qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"}:
+        if text not in {"qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"}:
             raise ValueError(
-                "reasoning_parser must be 'qwen3', 'step3p5', 'gemma4', "
+                "reasoning_parser must be 'qwen3', 'qwen4', 'step3p5', 'gemma4', "
                 "'poolside_v1', 'lfm2', or 'none'"
             )
         return text
@@ -22345,6 +22961,7 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
         "mode": config.mode.value,
         "preset": config.preset.value,
         "streams": streams_payload,
+        "v3_scheduler": _v3_scheduler_health_snapshot(state),
         "scheduler_policy": (
             "native_ragged_cohort"
             if stream_hub is None and getattr(mtp_batch_lane, "native_programs", ())
@@ -28766,10 +29383,210 @@ def _detect_chip_tier() -> Any:
     return ChipTier.UNKNOWN
 
 
-def detect_energy_telemetry() -> tuple[Any, float | None]:
-    """Detect user-space Apple Silicon ``IOReport`` energy telemetry without sudo.
+_IOREPORT_ENERGY_CHANNELS = frozenset({"CPU Energy", "GPU Energy", "ANE0", "DRAM0"})
+_IOREPORT_UNIT_SCALES = {"nJ": 1e-9, "uJ": 1e-6, "mJ": 1e-3, "J": 1.0}
 
-    Returns ``(EnergySource.IOREPORT, joules_or_none)`` when user-space
+
+class _IOReportEnergySampler:
+    """User-space Apple Silicon ``libIOReport.dylib`` Energy Model sampler (no sudo).
+
+    Maintains one persistent subscription and tracks cumulative Joules across
+    non-overlapping top-level energy channels (``CPU Energy``, ``GPU Energy``,
+    ``ANE0``, ``DRAM0``). Never sleeps and releases all CoreFoundation objects.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._initialized = False
+        self._available = False
+        self._cf: Any = None
+        self._ior: Any = None
+        self._sub: Any = None
+        self._sub_channels: Any = None
+        self._channels_key: Any = None
+        self._prev_sample: Any = None
+        self._cumulative_joules: float = 0.0
+
+    def _cf_str(self, text: str) -> Any:
+        return self._cf.CFStringCreateWithCString(None, text.encode("utf-8"), 0x08000100)
+
+    def _py_str(self, cf_ref: Any) -> str:
+        if not cf_ref:
+            return ""
+        import ctypes
+
+        buf = ctypes.create_string_buffer(256)
+        if self._cf.CFStringGetCString(cf_ref, buf, 256, 0x08000100):
+            return buf.value.decode("utf-8", errors="replace")
+        return ""
+
+    def _init_locked(self) -> bool:
+        if self._initialized:
+            return self._available
+        self._initialized = True
+        if sys.platform != "darwin":
+            return False
+        try:
+            import ctypes
+            import ctypes.util
+
+            cf = ctypes.CDLL(
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+            )
+            ior_path = ctypes.util.find_library("IOReport") or "/usr/lib/libIOReport.dylib"
+            ior = ctypes.CDLL(ior_path)
+
+            cf.CFStringCreateWithCString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+            ]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_long,
+                ctypes.c_uint32,
+            ]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+
+            ior.IOReportCopyChannelsInGroup.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+            ]
+            ior.IOReportCopyChannelsInGroup.restype = ctypes.c_void_p
+            ior.IOReportCreateSubscription.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+            ]
+            ior.IOReportCreateSubscription.restype = ctypes.c_void_p
+            ior.IOReportCreateSamples.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            ior.IOReportCreateSamples.restype = ctypes.c_void_p
+            ior.IOReportCreateSamplesDelta.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            ior.IOReportCreateSamplesDelta.restype = ctypes.c_void_p
+            ior.IOReportChannelGetChannelName.argtypes = [ctypes.c_void_p]
+            ior.IOReportChannelGetChannelName.restype = ctypes.c_void_p
+            ior.IOReportChannelGetUnitLabel.argtypes = [ctypes.c_void_p]
+            ior.IOReportChannelGetUnitLabel.restype = ctypes.c_void_p
+            ior.IOReportSimpleGetIntegerValue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+            ]
+            ior.IOReportSimpleGetIntegerValue.restype = ctypes.c_int64
+
+            self._cf = cf
+            self._ior = ior
+            grp = self._cf_str("Energy Model")
+            if not grp:
+                return False
+            ch = None
+            try:
+                ch = ior.IOReportCopyChannelsInGroup(grp, None, 0, 0, 0)
+                if not ch:
+                    return False
+                sub_ch = ctypes.c_void_p()
+                sub = ior.IOReportCreateSubscription(None, ch, ctypes.byref(sub_ch), 0, None)
+                if not sub or not sub_ch.value:
+                    if sub:
+                        cf.CFRelease(sub)
+                    if sub_ch.value:
+                        cf.CFRelease(sub_ch.value)
+                    return False
+                first_sample = ior.IOReportCreateSamples(sub, sub_ch.value, None)
+                if not first_sample:
+                    cf.CFRelease(sub)
+                    cf.CFRelease(sub_ch.value)
+                    return False
+                self._sub = sub
+                self._sub_channels = sub_ch.value
+                self._channels_key = self._cf_str("IOReportChannels")
+                self._prev_sample = first_sample
+                self._available = True
+            finally:
+                if ch:
+                    cf.CFRelease(ch)
+                cf.CFRelease(grp)
+        except Exception:
+            self._available = False
+        return self._available
+
+    def sample_cumulative_joules(self) -> tuple[bool, float | None]:
+        with self._lock:
+            if not self._init_locked():
+                return False, None
+            if not self._sub or not self._sub_channels or not self._prev_sample:
+                return True, round(self._cumulative_joules, 6)
+            try:
+                now_sample = self._ior.IOReportCreateSamples(
+                    self._sub, self._sub_channels, None
+                )
+                if not now_sample:
+                    return True, round(self._cumulative_joules, 6)
+                delta = self._ior.IOReportCreateSamplesDelta(
+                    self._prev_sample, now_sample, None
+                )
+                self._cf.CFRelease(self._prev_sample)
+                self._prev_sample = now_sample
+                if delta:
+                    try:
+                        arr = self._cf.CFDictionaryGetValue(delta, self._channels_key)
+                        if arr:
+                            count = int(self._cf.CFArrayGetCount(arr))
+                            delta_j = 0.0
+                            for idx in range(count):
+                                elem = self._cf.CFArrayGetValueAtIndex(arr, idx)
+                                name = self._py_str(
+                                    self._ior.IOReportChannelGetChannelName(elem)
+                                )
+                                if name not in _IOREPORT_ENERGY_CHANNELS:
+                                    continue
+                                unit = self._py_str(
+                                    self._ior.IOReportChannelGetUnitLabel(elem)
+                                ).strip()
+                                scale = _IOREPORT_UNIT_SCALES.get(unit)
+                                if scale is None:
+                                    continue
+                                raw_val = int(
+                                    self._ior.IOReportSimpleGetIntegerValue(elem, 0)
+                                )
+                                if raw_val > 0:
+                                    delta_j += raw_val * scale
+                            self._cumulative_joules += max(0.0, delta_j)
+                    finally:
+                        self._cf.CFRelease(delta)
+            except Exception:
+                return True, round(self._cumulative_joules, 6)
+            return True, round(self._cumulative_joules, 6)
+
+
+_IOREPORT_ENERGY_SAMPLER = _IOReportEnergySampler()
+
+
+def detect_energy_telemetry() -> tuple[Any, float | None]:
+    """Detect and sample user-space Apple Silicon ``IOReport`` energy telemetry without sudo.
+
+    Returns ``(EnergySource.IOREPORT, cumulative_joules)`` when user-space
     ``libIOReport.dylib`` Energy Model channels resolve cleanly, or
     ``(EnergySource.UNAVAILABLE, None)`` explicitly when unavailable.
     """
@@ -28778,64 +29595,70 @@ def detect_energy_telemetry() -> tuple[Any, float | None]:
 
     if sys.platform != "darwin":
         return EnergySource.UNAVAILABLE, None
-    if _IOREPORT_PROBE_CACHE is not None:
-        _, available = _IOREPORT_PROBE_CACHE
-        return (EnergySource.IOREPORT if available else EnergySource.UNAVAILABLE), None
-
-    available = False
-    try:
-        import ctypes
-        import ctypes.util
-
-        cf = ctypes.CDLL(
-            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-        )
-        ior_path = ctypes.util.find_library("IOReport") or "/usr/lib/libIOReport.dylib"
-        ior = ctypes.CDLL(ior_path)
-        cf.CFStringCreateWithCString.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-        ]
-        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-        cf.CFRelease.argtypes = [ctypes.c_void_p]
-        ior.IOReportCopyChannelsInGroup.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-        ]
-        ior.IOReportCopyChannelsInGroup.restype = ctypes.c_void_p
-        if hasattr(ior, "IOReportCreateSubscription"):
-            group_str = cf.CFStringCreateWithCString(None, b"Energy Model", 0x08000100)
-            if group_str:
-                try:
-                    channels = ior.IOReportCopyChannelsInGroup(group_str, None, 0, 0, 0)
-                    if channels:
-                        available = True
-                        cf.CFRelease(channels)
-                finally:
-                    cf.CFRelease(group_str)
-    except Exception:
-        available = False
+    available, joules = _IOREPORT_ENERGY_SAMPLER.sample_cumulative_joules()
     _IOREPORT_PROBE_CACHE = (True, available)
-    return (EnergySource.IOREPORT if available else EnergySource.UNAVAILABLE), None
+    if not available:
+        return EnergySource.UNAVAILABLE, None
+    return EnergySource.IOREPORT, joules
 
 
 def _pipelines_created_while_serving_count() -> int:
     try:
         from mtplx.engine import verdict_table as _vt
 
+        getter = getattr(_vt, "pipelines_created_while_serving", None)
+        if callable(getter):
+            return int(getter() or 0)
         guard = getattr(_vt, "_ACTIVE_SERVING_GUARD", None)
         if guard is not None:
             return int(getattr(guard, "pipelines_created_while_serving", 0) or 0)
-        getter = getattr(_vt, "serving_pipelines_created_count", None)
+        alt_getter = getattr(_vt, "serving_pipelines_created_count", None)
+        if callable(alt_getter):
+            return int(alt_getter() or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _smode_pipelines_built_count(compute_mode: Any = None) -> int:
+    """Return live S-Mode pipelines built count without importing ``mtplx.smode`` when lossless."""
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.LOSSLESS:
+        # Strict P1-15 zero-leak invariant: NEVER import mtplx.smode in Lossless mode.
+        loaded_mod = sys.modules.get("mtplx.smode.profile") or sys.modules.get("mtplx.smode")
+        if loaded_mod is None:
+            return 0
+        getter = getattr(loaded_mod, "smode_pipelines_built", None)
+        if callable(getter):
+            try:
+                return int(getter() or 0)
+            except Exception:
+                return 0
+        return 0
+    try:
+        import importlib
+
+        smode_mod = importlib.import_module("mtplx.smode")
+        getter = getattr(smode_mod, "smode_pipelines_built", None)
         if callable(getter):
             return int(getter() or 0)
     except Exception:
         pass
     return 0
+
+
+def _v3_scheduler_health_snapshot(state: Any) -> dict[str, Any] | None:
+    if state is None:
+        return None
+    adapter = getattr(state, "v3_scheduler", None)
+    if adapter is None or not hasattr(adapter, "health_snapshot"):
+        return None
+    try:
+        return dict(adapter.health_snapshot())
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)[:200]}
 
 
 def _aggregate_native_round_counts(
@@ -28886,10 +29709,11 @@ def build_runtime_receipt(
     cached_tokens: int = 0,
     new_prefill_tokens: int = 0,
 ) -> Any:
-    """Build an authoritative C6 ``RuntimeReceipt`` for /health, logs, and CLI."""
+    """Build an authoritative C6 ``RuntimeReceipt`` for /health, /metrics, logs, and CLI."""
     from mtplx.engine.contracts import (
         NATIVE_API_VERSION,
         ComputeMode,
+        EnergySource,
         RuntimeReceipt,
         parse_compute_mode,
     )
@@ -28935,17 +29759,49 @@ def build_runtime_receipt(
     total_rounds, native_rounds, declines = _aggregate_native_round_counts(
         native_health, stats=stats
     )
+    v3_adapter = getattr(state, "v3_scheduler", None) if state is not None else None
+    prefix_matched = int(cached_tokens)
+    prefix_restored = int(cached_tokens)
+    prefix_recomputed = max(0, int(new_prefill_tokens))
+    if v3_adapter is not None and hasattr(v3_adapter, "scheduler"):
+        v3_stats = getattr(v3_adapter.scheduler, "stats", None)
+        if v3_stats is not None:
+            if stats is None and total_rounds == 0 and int(v3_stats.decode_rounds) > 0:
+                total_rounds = int(v3_stats.decode_rounds)
+                native_rounds = total_rounds if engine_active else 0
+            if stats is None:
+                prefix_matched = max(prefix_matched, int(v3_stats.prefix_matched_tokens))
+                prefix_restored = max(prefix_restored, int(v3_stats.prefix_restored_tokens))
+                prefix_recomputed = max(prefix_recomputed, int(v3_stats.prefix_recomputed_tokens))
+    if isinstance(stats, dict):
+        if total_rounds == 0 and int(stats.get("v3_decode_rounds") or 0) > 0:
+            total_rounds = int(stats["v3_decode_rounds"])
+            native_rounds = total_rounds if engine_active else 0
+        prefix_matched = max(prefix_matched, int(stats.get("v3_prefix_matched_tokens") or 0))
+        prefix_restored = max(prefix_restored, int(stats.get("v3_prefix_restored_tokens") or 0))
     if not engine_active and not declines:
         reason = str(status.get("native_engine_reason") or "engine_inactive")
         declines = {reason[:23]: max(1, total_rounds - native_rounds)}
 
     energy_source, energy_joules = detect_energy_telemetry()
+    if (
+        energy_source != EnergySource.UNAVAILABLE
+        and isinstance(stats, dict)
+        and isinstance(stats.get("energy_joules"), (int, float))
+        and math.isfinite(float(stats["energy_joules"]))
+    ):
+        energy_joules = round(float(stats["energy_joules"]), 6)
+
     actual_peak = int((stats or {}).get("peak_memory_bytes") or 0)
     admitted_bytes = 0
     if state is not None:
         caps = getattr(state, "metal_memory_caps", None)
         if isinstance(caps, dict):
             admitted_bytes = int(caps.get("memory_limit_bytes") or 0)
+        if admitted_bytes <= 0 and v3_adapter is not None:
+            storage_adm = getattr(v3_adapter, "storage_admission", None)
+            if storage_adm is not None:
+                admitted_bytes = int(getattr(storage_adm, "total_projected_peak_bytes", 0) or 0)
 
     return RuntimeReceipt(
         engine_active=engine_active,
@@ -28959,9 +29815,9 @@ def build_runtime_receipt(
         decline_counters=declines,
         admitted_bytes=admitted_bytes,
         actual_peak_bytes=actual_peak,
-        prefix_matched_tokens=int(cached_tokens),
-        prefix_restored_tokens=int(cached_tokens),
-        prefix_recomputed_tokens=max(0, int(new_prefill_tokens)),
+        prefix_matched_tokens=prefix_matched,
+        prefix_restored_tokens=prefix_restored,
+        prefix_recomputed_tokens=prefix_recomputed,
         pipelines_created_while_serving=_pipelines_created_while_serving_count(),
         energy_source=energy_source,
         energy_joules=energy_joules,
@@ -28973,13 +29829,17 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
     payload = receipt.to_dict()
     return {
         "runtime_receipt": payload,
+        "native_engine_active": bool(payload["engine_active"]),
+        "native_engine_version": payload["engine_version"],
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
         "native_round_pct": payload["native_round_pct"],
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
+        "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
         "energy_source": payload["energy_source"],
         "energy_joules": payload["energy_joules"],
+        "v3_scheduler": _v3_scheduler_health_snapshot(state),
     }
 
 
@@ -28989,9 +29849,10 @@ def _request_runtime_receipt_fields(
     prompt_tokens: int,
     cached_tokens: int,
     new_prefill_tokens: int,
+    state: Any | None = None,
 ) -> dict[str, Any]:
     receipt = build_runtime_receipt(
-        None,
+        state,
         stats=stats,
         prompt_tokens=prompt_tokens,
         cached_tokens=cached_tokens,
@@ -29000,11 +29861,14 @@ def _request_runtime_receipt_fields(
     payload = receipt.to_dict()
     return {
         "runtime_receipt": payload,
+        "native_engine_active": bool(payload["engine_active"]),
+        "native_engine_version": payload["engine_version"],
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
         "native_round_pct": payload["native_round_pct"],
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
+        "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
         "energy_source": payload["energy_source"],
         "energy_joules": payload["energy_joules"],
     }
@@ -29048,6 +29912,7 @@ def _reject_per_request_compute_mode_mutation(
                 status_code=400,
                 detail={
                     "error": "invalid_compute_mode",
+                    "code": "invalid_compute_mode",
                     "field": key,
                     "message": str(exc),
                 },
@@ -29057,6 +29922,7 @@ def _reject_per_request_compute_mode_mutation(
                 status_code=400,
                 detail={
                     "error": "compute_mode_immutable",
+                    "code": "compute_mode_immutable",
                     "field": key,
                     "loaded_compute_mode": loaded_mode.wire_name,
                     "requested_compute_mode": requested_mode.wire_name,
@@ -29077,7 +29943,7 @@ def _reject_per_request_compute_mode_mutation(
 
 
 def _load_optional_v3_scheduler_hook() -> Any | None:
-    """Clean lazy hook for Wave 2's ``V3ContinuousScheduler`` (standalone-safe)."""
+    """Return Wave 3A's ``V3ServerSchedulerAdapter`` class (fallback ``V3ContinuousScheduler``)."""
     import importlib
 
     for module_name in ("mtplx.batching.v3_scheduler", "mtplx.batching.scheduler"):
@@ -29085,10 +29951,242 @@ def _load_optional_v3_scheduler_hook() -> Any | None:
             mod = importlib.import_module(module_name)
         except ImportError:
             continue
+        adapter_cls = getattr(mod, "V3ServerSchedulerAdapter", None)
+        if adapter_cls is not None:
+            return adapter_cls
         cls = getattr(mod, "V3ContinuousScheduler", None)
         if cls is not None:
             return cls
     return None
+
+
+def _default_kv_layout_for_compute_mode(compute_mode: Any) -> Any:
+    from mtplx.engine.contracts import ComputeMode, KvLayout, parse_compute_mode
+
+    mode = parse_compute_mode(compute_mode)
+    if mode == ComputeMode.SMODE_EXTREME:
+        return KvLayout.TIERED_ROT_K4V4
+    if mode == ComputeMode.SMODE_STANDARD:
+        return KvLayout.TIERED_ROT8
+    return KvLayout.TOKEN_MAJOR
+
+
+class _ServerV3SchedulerHooks:
+    """Bridge ``V3ServerSchedulerAdapter`` hooks onto the server runtime.
+
+    Supports both stepwise chunked-prefill / ragged-microbatch-decode runtimes
+    (``runtime.v3_prefill_chunk`` & ``runtime.v3_decode_microbatch``) and
+    monolithic generation fallbacks, always executing inside ``V3ContinuousScheduler``'s
+    context-local ``round_context_scope`` / ``batch_round_context_scope`` with
+    zero mutable process-wide env-var writes.
+    """
+
+    def __init__(self, state: Any) -> None:
+        self.state = state
+
+    def prefill_chunk(
+        self,
+        slot: Any,
+        *,
+        token_budget: int,
+        context: Any,
+    ) -> Any:
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+        from mtplx.engine.contracts import StopReason
+
+        runtime = getattr(self.state, "runtime", None)
+        step_fn = getattr(runtime, "v3_prefill_chunk", None)
+        if callable(step_fn):
+            res = step_fn(slot, token_budget=token_budget, context=context)
+            cb = slot.metadata.get("prefill_callback")
+            if callable(cb):
+                try:
+                    cb(
+                        {
+                            "prompt_tokens": int(slot.prompt_len),
+                            "processed_tokens": min(
+                                int(slot.prompt_len),
+                                int(slot.prompt_tokens_done) + int(res.tokens_consumed),
+                            ),
+                            "chunk_tokens": int(res.tokens_consumed),
+                        }
+                    )
+                except Exception:
+                    pass
+            return res
+
+        gen_kwargs = dict(slot.metadata.get("generation_kwargs") or {})
+        generated = _run_generation(self.state, list(slot.prompt_ids), **gen_kwargs)
+        slot.metadata["generated"] = generated
+        finish = str(generated.get("finish_reason") or "stop").strip().lower()
+        stop_reason = StopReason.MAX_TOKENS if finish == "length" else StopReason.EOS
+        return V3PrefillStepResult(
+            tokens_consumed=slot.remaining_prefill_tokens,
+            done_prefill=True,
+            first_token_emitted=True,
+            finished=True,
+            stop_reason=stop_reason,
+        )
+
+    def decode_microbatch(
+        self,
+        microbatch: Any,
+        *,
+        contexts: tuple[Any, ...],
+    ) -> list[Any]:
+        from mtplx.batching.v3_scheduler import V3DecodeStepResult
+        from mtplx.engine.contracts import StopReason
+
+        runtime = getattr(self.state, "runtime", None)
+        step_fn = getattr(runtime, "v3_decode_microbatch", None)
+        if callable(step_fn):
+            results = list(step_fn(microbatch, contexts=contexts))
+            now = time.perf_counter()
+            by_slot = {int(r.slot_id): r for r in results}
+            for idx, slot in enumerate(microbatch.slots):
+                res = by_slot.get(int(slot.slot_id))
+                if res is None and idx < len(results):
+                    res = results[idx]
+                if res is None:
+                    continue
+                emitted = [int(t) for t in (res.emitted_token_ids or ())]
+                if emitted:
+                    times_list = slot.metadata.setdefault("token_times", [])
+                    times_list.extend([now] * len(emitted))
+                    tok_cb = slot.metadata.get("token_callback")
+                    if callable(tok_cb):
+                        tok_cb(emitted)
+                if slot.cow_view is not None:
+                    slot.metadata["v3_cow_copies"] = int(
+                        getattr(slot.cow_view, "cow_copies_performed", 0) or 0
+                    )
+            return results
+
+        return [
+            V3DecodeStepResult(
+                slot_id=slot.slot_id,
+                generated_tokens=0,
+                finished=True,
+                stop_reason=StopReason.EOS,
+            )
+            for slot in microbatch.slots
+        ]
+
+    def postcommit(self, slot: Any, *, context: Any) -> None:
+        if slot.cow_view is not None:
+            slot.metadata["v3_cow_copies"] = int(
+                getattr(slot.cow_view, "cow_copies_performed", 0) or 0
+            )
+        runtime = getattr(self.state, "runtime", None)
+        post_fn = getattr(runtime, "v3_postcommit", None)
+        if callable(post_fn):
+            post_fn(slot, context=context)
+
+
+def _init_v3_scheduler_adapter(
+    state: Any,
+    *,
+    ram_bytes: int | None = None,
+    model_config: Mapping[str, Any] | None = None,
+    model_weights_bytes: int | None = None,
+    context_len: int | None = None,
+    hooks: Any | None = None,
+    max_lanes_override: int | None = None,
+    device_profile: Any | None = None,
+    **planner_kwargs: Any,
+) -> Any | None:
+    """Instantiate planner-priced ``V3ServerSchedulerAdapter.from_memory_plan(...)``."""
+    try:
+        from mtplx.batching.v3_scheduler import (
+            V3ServerSchedulerAdapter,
+            detect_device_work_profile,
+        )
+        from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+        from mtplx.memory_plan import (
+            GIB,
+            ModelMemoryProfile,
+            detect_total_ram_bytes,
+        )
+    except Exception:
+        return None
+
+    try:
+        if ram_bytes is None:
+            plan = getattr(state, "memory_plan", None)
+            plan_ram = int(getattr(plan, "total_ram_bytes", 0) or 0)
+            ram_bytes = plan_ram if plan_ram > 0 else int(detect_total_ram_bytes() or 0)
+        if not ram_bytes or ram_bytes <= 0:
+            ram_bytes = 16 * GIB
+        ram_gb = max(1.0, float(ram_bytes) / float(GIB))
+
+        cfg = dict(model_config) if isinstance(model_config, Mapping) else {}
+        if not cfg:
+            runtime_cfg = getattr(getattr(state, "runtime", None), "config", None)
+            if isinstance(runtime_cfg, Mapping):
+                cfg = dict(runtime_cfg)
+        compute_mode = parse_compute_mode(
+            getattr(state, "compute_mode", ComputeMode.LOSSLESS)
+        )
+        kv_layout = _default_kv_layout_for_compute_mode(compute_mode)
+        profile_digest = str(getattr(state, "execution_profile_digest", "") or "")
+        if not profile_digest:
+            profile_digest = _compute_server_profile_digest(
+                model_path=str(
+                    getattr(getattr(state, "runtime", None), "model_path", "")
+                    or getattr(getattr(state, "args", None), "model", "")
+                ),
+                backend_id=str(
+                    getattr(getattr(state, "runtime", None), "backend_id", "") or ""
+                ),
+                compute_mode=compute_mode,
+            )
+
+        weights = int(model_weights_bytes or 0)
+        if weights <= 0:
+            plan = getattr(state, "memory_plan", None)
+            weights = int(getattr(plan, "model_weights_bytes", 0) or 0)
+        if weights <= 0:
+            # Synthetic / test models without safetensors on disk: positive nominal
+            # weight footprint so unified admission stays valid without blocking tests.
+            weights = 1 * GIB
+
+        resolved_ctx = int(
+            context_len
+            if context_len is not None and int(context_len) > 0
+            else (getattr(state, "context_window", None) or 4096)
+        )
+        explicit_cap = max_lanes_override
+        if explicit_cap is None:
+            arg_max = getattr(getattr(state, "args", None), "max_active_requests", None)
+            if isinstance(arg_max, int) and arg_max > 0:
+                explicit_cap = arg_max
+
+        mem_profile = ModelMemoryProfile(
+            config=cfg,
+            model_weights_bytes=weights,
+            compute_mode=compute_mode.wire_name,
+            kv_layout=kv_layout.wire_name,
+            profile_digest=profile_digest,
+            has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
+        )
+        return V3ServerSchedulerAdapter.from_memory_plan(
+            ram_gb=ram_gb,
+            model_profile=mem_profile,
+            context_len=resolved_ctx,
+            hooks=hooks if hooks is not None else _ServerV3SchedulerHooks(state),
+            compute_mode=compute_mode,
+            device_profile=device_profile or detect_device_work_profile(),
+            max_lanes_override=explicit_cap,
+            model_scheduler=getattr(state, "model_scheduler", None),
+            model_id=str(getattr(state, "model_id", "mtplx_v3") or "mtplx_v3"),
+            verify_core=str(
+                getattr(getattr(state, "args", None), "verify_core", "native_v3")
+                or "native_v3"
+            ),
+            **planner_kwargs,
+        )
+    except Exception:
+        return None
 
 
 def _load_optional_smode_hook(compute_mode: Any) -> Any | None:
@@ -29992,8 +31090,23 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "native_round_pct",
     "top_decline_reason",
     "pipelines_created_while_serving",
+    "smode_pipelines_built",
     "energy_source",
     "energy_joules",
+    "reasoning_effort_mapped_from",
+    "reasoning_effort_note",
+    "prefix_anchor_key",
+    "qwen4_encoder_active",
+    "qwen4_model_type",
+    "qwen4_stored_reasoning_spliced",
+    "qwen4_stored_reasoning_turns",
+    "qwen4_media_count",
+    "v3_scheduler_slot",
+    "v3_prefix_matched_tokens",
+    "v3_prefix_restored_tokens",
+    "v3_cow_copies",
+    "v3_decode_rounds",
+    "v3_prefill_chunks",
     "repair_time_by_reject_depth_s",
     *MAINTENANCE_TIMING_STATS_KEYS,
     "session_cache_hit",
@@ -30414,6 +31527,22 @@ def _merge_final_bridge_stats_into_latest_metrics(
         "first_visible_kind",
         "first_answer_s",
         "resolved_reasoning_effort",
+        "reasoning_effort_mapped_from",
+        "reasoning_effort_note",
+        "prefix_anchor_key",
+        "qwen4_encoder_active",
+        "qwen4_model_type",
+        "qwen4_stored_reasoning_spliced",
+        "qwen4_stored_reasoning_turns",
+        "smode_pipelines_built",
+        "runtime_receipt",
+        "compute_mode",
+        "profile_digest",
+        "native_round_pct",
+        "top_decline_reason",
+        "pipelines_created_while_serving",
+        "energy_source",
+        "energy_joules",
         "finish_reason",
     ):
         if key in stats:
@@ -30960,6 +32089,7 @@ def _policy_fingerprint(
     state: ServerState,
     *,
     thinking_enabled: bool,
+    reasoning_effort: str | None = None,
     generation_mode: str | None = None,
     depth: int | None = None,
     tools_active: bool = False,
@@ -31060,7 +32190,25 @@ def _policy_fingerprint(
         parts.append(f"precision={precision_identity}")
     if normalized_cache_scope and normalized_cache_scope != "stable":
         parts.append(f"cache_scope={normalized_cache_scope}")
-    return ";".join(parts)
+    base_fingerprint = ";".join(parts)
+    qwen4_mt = _qwen4_model_type_for_state(state)
+    if qwen4_mt is not None:
+        from mtplx.reasoning_effort import (
+            effort_aware_prefix_anchor_key,
+            resolve_qwen4_reasoning_effort,
+        )
+
+        resolved_eff = resolve_qwen4_reasoning_effort(
+            reasoning_effort=reasoning_effort,
+            enable_thinking=False if not thinking_enabled else None,
+            strict=False,
+        )
+        return effort_aware_prefix_anchor_key(
+            base_fingerprint,
+            family=qwen4_mt,
+            effort=resolved_eff.effort,
+        )
+    return base_fingerprint
 
 
 def _session_cache_scope_for_request(
@@ -32216,6 +33364,7 @@ def _history_ids_for_postcommit(
             _scrub_inbound_committed_reasoning(message) for message in history_messages
         ]
     phase_started = _record_phase(timing, "committed_decode_s", phase_started)
+    qwen4_mt = _qwen4_model_type_for_state(state)
     next_turn_prefix_ids = _postcommit_next_turn_prefix_ids(
         state.runtime.tokenizer,
         history_messages,
@@ -32227,6 +33376,7 @@ def _history_ids_for_postcommit(
         tools=tool_specs,
         assistant_tool_calls=assistant_tool_calls,
         tool_prompt_mode=effective_tool_prompt_mode,
+        qwen4_model_type=qwen4_mt,
     )
     history_ids = next_turn_prefix_ids or _encode_messages(
         state.runtime.tokenizer,
@@ -32243,6 +33393,7 @@ def _history_ids_for_postcommit(
         # server-built copies; without this flag the fallback encode
         # silently drops them and the prefix stops extending the session.
         allow_committed_reasoning=True,
+        qwen4_model_type=qwen4_mt,
     )
     phase_started = _record_phase(timing, "render_encode_s", phase_started)
     if not postcommit_vision_images or not history_ids:
@@ -34522,6 +35673,7 @@ def _finalize_inkling_mtp_batch_generation(
         session_restore_mode=session_restore_mode,
         mtp_depth=spec_depth,
         generation_limits=generation_limits,
+        state=state,
     )
     envelope.update(
         {
@@ -34955,6 +36107,7 @@ def _finalize_batched_ar_generation(
         session_restore_mode=session_restore_mode,
         mtp_depth=0,
         generation_limits=generation_limits,
+        state=state,
     )
     envelope["generation_mode"] = "ar"
     envelope["requested_mtp_depth"] = 0
@@ -35181,6 +36334,7 @@ def _finalize_mtp_batch_generation(
         ),
         mtp_depth=depth,
         generation_limits=generation_limits,
+        state=state,
     )
     if restore_hit:
         envelope["cached_tokens"] = restored_tokens
@@ -36865,6 +38019,384 @@ def _install_inkling_streams(state: Any, scheduler_config: Any) -> tuple[Any | N
     return hub, None
 
 
+def _use_v3_scheduler_adapter(state: Any, kwargs: Mapping[str, Any]) -> bool:
+    """Return True when a request should execute through ``state.v3_scheduler``.
+
+    Activates when ``state.v3_scheduler`` is a live ``V3ServerSchedulerAdapter``
+    AND either the loaded runtime provides stepwise V3 chunked-prefill / ragged
+    microbatch hooks (``v3_prefill_chunk`` + ``v3_decode_microbatch``), custom
+    ``V3SchedulerHooks`` were installed on the adapter, or
+    ``state.v3_scheduler_dispatch_enabled`` is explicitly True.
+    """
+    adapter = getattr(state, "v3_scheduler", None)
+    if adapter is None or not callable(getattr(adapter, "submit_request", None)):
+        return False
+    if kwargs.get("first_token_logprobs_top_k") is not None:
+        return False
+    runtime = getattr(state, "runtime", None)
+    has_stepwise_runtime = callable(getattr(runtime, "v3_prefill_chunk", None)) and callable(
+        getattr(runtime, "v3_decode_microbatch", None)
+    )
+    if has_stepwise_runtime:
+        return True
+    scheduler = getattr(adapter, "scheduler", None)
+    hooks = getattr(scheduler, "hooks", None)
+    if hooks is not None and not isinstance(hooks, _ServerV3SchedulerHooks):
+        return True
+    return bool(getattr(state, "v3_scheduler_dispatch_enabled", False))
+
+
+def _v3_request_priority_for_kwargs(kwargs: Mapping[str, Any]) -> Any:
+    from mtplx.batching.state import RequestPriority
+
+    if bool(kwargs.get("background_request", False)):
+        return RequestPriority.BACKGROUND
+    obs = kwargs.get("request_observability")
+    raw_prio = obs.get("request_priority") if isinstance(obs, Mapping) else None
+    try:
+        prio = int(raw_prio) if raw_prio is not None else 0
+    except (TypeError, ValueError):
+        prio = 0
+    if prio > 0:
+        return RequestPriority.INTERACTIVE
+    if prio < 0:
+        return RequestPriority.BACKGROUND
+    return RequestPriority.NORMAL
+
+
+def _v3_media_fingerprints_for_request(
+    kwargs: Mapping[str, Any],
+    request_observability: Mapping[str, Any],
+) -> tuple[str, ...]:
+    fps: list[str] = []
+    anchor = request_observability.get("prefix_anchor_key")
+    if anchor:
+        fps.append(f"anchor:{anchor}")
+    vision_splice = kwargs.get("vision_splice")
+    if vision_splice is not None:
+        for attr in ("image_digests", "digests", "media_fingerprints"):
+            vals = getattr(vision_splice, attr, None)
+            if vals:
+                fps.extend(str(v) for v in vals)
+                break
+    return tuple(fps)
+
+
+def _v3_shared_prefix_tokens_for_request(
+    adapter: Any,
+    prompt_ids: Sequence[int],
+    request_observability: Mapping[str, Any],
+) -> int | None:
+    min_coalesce = int(getattr(getattr(adapter, "config", None), "min_coalesce_prefix_tokens", 256) or 0)
+    for key in ("v3_shared_prefix_tokens", "system_prefix_tokens"):
+        raw = request_observability.get(key)
+        if isinstance(raw, int) and min_coalesce <= raw < len(prompt_ids):
+            return int(raw)
+    return None
+
+
+def _run_v3_scheduler_generation_dispatched(
+    state: ServerState,
+    prompt_ids: list[int],
+    *,
+    response_id: str | None,
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a request through ``V3ServerSchedulerAdapter`` (B=1..16 non-HOL).
+
+    Uses ``MtplxPrefixWaiter`` coalescing, immutable ``CowPrefixStore`` shared
+    prefixes with private COW tails, and context-local ``round_context_scope`` /
+    ``batch_round_context_scope`` (zero process-wide env-var mutation).
+    """
+    from mtplx.batching.prefix_waiter import ZeroBudgetRefusalError
+    from mtplx.batching.v3_scheduler import (
+        V3AdmissionRefusalError,
+        V3RequestSpec,
+    )
+    from mtplx.batching.state import RequestPhase
+    from mtplx.engine.contracts import StopReason
+
+    adapter = state.v3_scheduler
+    request_observability = dict(kwargs.get("request_observability") or {})
+    req_id = str(
+        response_id
+        or request_observability.get("request_id")
+        or f"v3-{uuid.uuid4().hex}"
+    )
+    request_observability.setdefault("request_id", req_id)
+    effective_mode = _normalize_generation_mode(
+        kwargs.get("generation_mode"),
+        default=getattr(state.args, "generation_mode", "mtp"),
+    )
+    response_max, sampler, generation_limits = _generation_params(
+        state,
+        prompt_token_count=len(prompt_ids),
+        max_tokens=kwargs.get("max_tokens"),
+        temperature=kwargs.get("temperature"),
+        top_p=kwargs.get("top_p"),
+        top_k=kwargs.get("top_k"),
+        presence_penalty=kwargs.get("presence_penalty"),
+        frequency_penalty=kwargs.get("frequency_penalty"),
+        client_controls=kwargs.get("client_controls"),
+    )
+    requested_depth = (
+        0
+        if effective_mode == "ar"
+        else int(
+            kwargs.get("depth")
+            if kwargs.get("depth") is not None
+            else getattr(state.args, "depth", 3)
+        )
+    )
+    resolved_depth = kwargs.get("resolved_mtp_depth")
+    effective_depth = (
+        max(1, min(int(resolved_depth), int(requested_depth)))
+        if (effective_mode != "ar" and resolved_depth is not None and requested_depth > 0)
+        else requested_depth
+    )
+    verify_width = 1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
+    generation_seed, _seed_explicit = _resolve_seed(state, kwargs.get("seed"))
+    cancel_event = kwargs.get("cancel_event")
+    session_id = kwargs.get("session_id")
+    started = float(
+        request_observability.get("request_received_monotonic_s")
+        or time.perf_counter()
+    )
+    energy_start_source, energy_start_j = detect_energy_telemetry()
+
+    spec = V3RequestSpec(
+        request_id=req_id,
+        prompt_ids=tuple(int(t) for t in prompt_ids),
+        max_tokens=max(1, int(response_max)),
+        verify_width=verify_width,
+        priority=_v3_request_priority_for_kwargs(kwargs),
+        seed=int(generation_seed),
+        sampled=float(sampler.temperature) > 0.0,
+        has_grammar=kwargs.get("constraint_spec") is not None,
+        has_image_history=kwargs.get("vision_splice") is not None,
+        media_fingerprints=_v3_media_fingerprints_for_request(
+            kwargs, request_observability
+        ),
+        shared_prefix_tokens=_v3_shared_prefix_tokens_for_request(
+            adapter, prompt_ids, request_observability
+        ),
+        cancel_event=cancel_event,
+        metadata={
+            "token_callback": kwargs.get("token_callback"),
+            "prefill_callback": kwargs.get("prefill_callback"),
+            "generation_kwargs": dict(kwargs),
+            "request_observability": request_observability,
+            "session_id": session_id,
+            "sampler": sampler,
+        },
+    )
+
+    try:
+        fut = adapter.submit_request(spec)
+    except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
+        raise HTTPException(
+            status_code=507,
+            detail={
+                "error": "v3_scheduler_admission_refused",
+                "message": str(refusal_exc),
+            },
+        ) from refusal_exc
+
+    has_owner_pump = (
+        getattr(adapter, "model_scheduler", None) is not None
+        and callable(getattr(adapter.model_scheduler, "submit_foreground", None))
+    )
+    try:
+        if has_owner_pump:
+            if cancel_event is None:
+                slot = fut.result()
+            else:
+                while not fut.done():
+                    if cancel_event.is_set():
+                        adapter.cancel_request(req_id)
+                        raise _StreamCancelled(
+                            "request cancelled while waiting in v3 scheduler"
+                        )
+                    try:
+                        slot = fut.result(timeout=0.05)
+                        break
+                    except TimeoutError:
+                        continue
+                else:
+                    slot = fut.result()
+        else:
+            pump_lock = getattr(adapter, "_inline_pump_lock", None)
+            if pump_lock is None:
+                pump_lock = threading.Lock()
+                setattr(adapter, "_inline_pump_lock", pump_lock)
+            while not fut.done():
+                if cancel_event is not None and cancel_event.is_set():
+                    adapter.cancel_request(req_id)
+                    raise _StreamCancelled(
+                        "request cancelled while waiting in v3 scheduler"
+                    )
+                if not pump_lock.acquire(timeout=0.02):
+                    continue
+                try:
+                    if not fut.done():
+                        progressed = adapter.pump_step()
+                        if not progressed and not fut.done():
+                            break
+                finally:
+                    pump_lock.release()
+            slot = fut.result()
+    except _StreamCancelled:
+        raise
+    except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
+        raise HTTPException(
+            status_code=507,
+            detail={
+                "error": "v3_scheduler_admission_refused",
+                "message": str(refusal_exc),
+            },
+        ) from refusal_exc
+    except RuntimeError as rt_exc:
+        if "cancelled" in str(rt_exc).lower():
+            raise _StreamCancelled(str(rt_exc)) from rt_exc
+        raise
+
+    if getattr(slot, "phase", None) == RequestPhase.CANCELLED or (
+        getattr(slot, "stop_reason", None) == StopReason.CANCELLED
+    ):
+        raise _StreamCancelled(f"request {req_id} cancelled in v3 scheduler")
+
+    v3_slot_stats = {
+        "scheduler_lane": "v3_continuous_batch",
+        "v3_scheduler_slot": int(getattr(slot, "slot_id", 0)),
+        "v3_prefix_matched_tokens": int(getattr(slot, "prefix_matched_tokens", 0) or 0),
+        "v3_prefix_restored_tokens": int(
+            getattr(slot, "prefix_restored_tokens", 0) or 0
+        ),
+        "v3_cow_copies": int(slot.metadata.get("v3_cow_copies") or 0),
+        "v3_decode_rounds": int(getattr(slot, "decode_rounds_run", 0) or 0),
+        "v3_prefill_chunks": int(getattr(slot, "prefill_chunks_run", 0) or 0),
+    }
+
+    monolithic_generated = slot.metadata.get("generated")
+    if isinstance(monolithic_generated, dict):
+        monolithic_generated.setdefault("stats", {}).update(v3_slot_stats)
+        return monolithic_generated
+
+    elapsed_s = max(0.0, time.perf_counter() - started)
+    energy_end_source, energy_end_j = detect_energy_telemetry()
+    energy_delta_j: float | None = None
+    if (
+        energy_start_j is not None
+        and energy_end_j is not None
+        and energy_end_source == energy_start_source
+    ):
+        energy_delta_j = max(0.0, float(energy_end_j) - float(energy_start_j))
+
+    emitted_tokens = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
+    token_times = [float(t) for t in (slot.metadata.get("token_times") or ())]
+    completion_tokens = max(
+        len(emitted_tokens), int(getattr(slot, "tokens_generated", 0) or 0)
+    )
+    decode_fn = getattr(getattr(state, "runtime", None), "tokenizer", None)
+    decode_callable = getattr(decode_fn, "decode", None)
+    text = str(decode_callable(emitted_tokens)) if callable(decode_callable) else ""
+    finish_reason = (
+        "length"
+        if getattr(slot, "stop_reason", None) == StopReason.MAX_TOKENS
+        else "stop"
+    )
+    admitted_s = getattr(slot, "admitted_s", None)
+    first_token_s = getattr(slot, "first_token_s", None)
+    finished_s = getattr(slot, "finished_s", None)
+    prompt_eval_time_s = (
+        max(0.0, float(first_token_s) - float(admitted_s))
+        if (first_token_s is not None and admitted_s is not None)
+        else 0.0
+    )
+    decode_elapsed_s = (
+        max(0.0, float(finished_s) - float(first_token_s))
+        if (finished_s is not None and first_token_s is not None)
+        else elapsed_s
+    )
+    restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
+    cache_hit = restored > 0
+    raw_stats: dict[str, Any] = {
+        "generation_mode": effective_mode,
+        "generated_tokens": completion_tokens,
+        "prompt_tokens": len(prompt_ids),
+        "completion_tokens": completion_tokens,
+        "cached_tokens": restored,
+        "new_prefill_tokens": max(0, len(prompt_ids) - restored),
+        "cache_source": "v3_cow_prefix" if cache_hit else "none",
+        "session_cache_hit": cache_hit,
+        "cache_miss_reason": None if cache_hit else kwargs.get("cache_miss_reason"),
+        "session_restore_mode": "v3_cow_prefix" if cache_hit else "cold",
+        "prompt_eval_time_s": prompt_eval_time_s,
+        "decode_elapsed_s": decode_elapsed_s,
+        "elapsed_s": elapsed_s,
+        "request_elapsed_s": elapsed_s,
+        "finish_reason": finish_reason,
+        "speculative_depth": effective_depth if effective_mode == "mtp" else 0,
+        "requested_speculative_depth": requested_depth if effective_mode == "mtp" else 0,
+        "accepted_drafts": int(getattr(slot, "accepted_draft_tokens", 0) or 0),
+        "verify_calls": int(getattr(slot, "decode_rounds_run", 0) or 0),
+        "prefill_chunks": int(getattr(slot, "prefill_chunks_run", 0) or 0),
+        "server_seed": int(generation_seed),
+        **v3_slot_stats,
+    }
+    if energy_delta_j is not None:
+        raw_stats["energy_joules"] = energy_delta_j
+    stats = _repair_streamed_generation_stats(
+        raw_stats,
+        completion_tokens=completion_tokens,
+        elapsed_s=elapsed_s,
+    )
+    envelope = _metrics_envelope(
+        stats=stats,
+        prompt_tokens=len(prompt_ids),
+        completion_tokens=completion_tokens,
+        request_elapsed_s=elapsed_s,
+        token_times=token_times,
+        request_started_s=started,
+        lock_wait_time_s=(
+            max(0.0, float(admitted_s) - float(slot.submitted_s))
+            if admitted_s is not None
+            else 0.0
+        ),
+        session_id=session_id,
+        session_cache_hit=cache_hit,
+        cache_miss_reason=None if cache_hit else kwargs.get("cache_miss_reason"),
+        session_restore_mode="v3_cow_prefix" if cache_hit else "cold",
+        mtp_depth=effective_depth if effective_mode == "mtp" else 0,
+        generation_limits=generation_limits,
+        state=state,
+    )
+    envelope.update(v3_slot_stats)
+    if request_observability:
+        envelope.update(request_observability)
+    stats.update(envelope)
+    stats.update(_generation_truth_stats(state, effective_mode))
+    stats["server_elapsed_s"] = elapsed_s
+    stats["server_tok_s"] = completion_tokens / elapsed_s if elapsed_s > 0 else 0.0
+    if not bool(envelope.get("warmup")):
+        _append_metrics_row(state, dict(envelope))
+        state.last_request_at = time.time()
+        state.requests_completed = int(getattr(state, "requests_completed", 0) or 0) + 1
+    _dashboard_record_completion(state, envelope=envelope, stats=stats)
+    return {
+        "text": text,
+        "tokens": emitted_tokens,
+        "prompt_tokens": len(prompt_ids),
+        "completion_tokens": completion_tokens,
+        "finish_reason": finish_reason,
+        "elapsed_s": elapsed_s,
+        "request_elapsed_s": elapsed_s,
+        "tok_s": float(envelope.get("decode_tok_s") or 0.0),
+        "end_to_end_tok_s": float(stats["server_tok_s"]),
+        "stats": _json_safe(stats),
+    }
+
+
 def _run_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -36883,6 +38415,13 @@ def _run_generation_dispatched(
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
+    if _use_v3_scheduler_adapter(state, kwargs):
+        return _run_v3_scheduler_generation_dispatched(
+            state,
+            prompt_ids,
+            response_id=response_id,
+            kwargs=kwargs,
+        )
     _ttft_clock = request_spans.clock_from_observability(request_observability_for_lane)
     if _ttft_clock is not None:
         if _ttft_clock.has_mark("dispatch"):
@@ -37860,7 +39399,31 @@ def _run_generation_steps(
             set_route_tape_sink(_emit_route_tape)
             if ttft_clock is not None:
                 ttft_clock.mark("admission")
+            from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
+            from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+            _gen_compute_mode = parse_compute_mode(
+                getattr(state, "compute_mode", ComputeMode.LOSSLESS)
+            )
+            _gen_round_ctx = RoundContext(
+                slot_id=0,
+                generation=0,
+                request_id=_rt_rid or str(session_id or "serial"),
+                phase="prefill",
+                prefill_len=len(prompt_ids),
+                prefill_done=0,
+                request_width=(
+                    1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
+                ),
+                batch_size=1,
+                profile_digest=str(getattr(state, "execution_profile_digest", "") or ""),
+                compute_mode=_gen_compute_mode,
+                kv_layout=_default_kv_layout_for_compute_mode(_gen_compute_mode),
+                cancel_event=cancel_event,
+            )
+            _energy_start_source, _energy_start_j = detect_energy_telemetry()
             with (
+                round_context_scope(_gen_round_ctx),
                 (_temporary_env(request_env) if not stream_mode else nullcontext()),
                 prefill_chunk_size_override(prefill_chunk_tokens),
                 _owner_preemption_guard(
@@ -38064,6 +39627,16 @@ def _run_generation_steps(
             completion_tokens=completion_tokens,
             elapsed_s=elapsed_s,
         )
+        _energy_end_source, _energy_end_j = detect_energy_telemetry()
+        if (
+            _energy_start_j is not None
+            and _energy_end_j is not None
+            and _energy_end_source == _energy_start_source
+            and stats.get("energy_joules") is None
+        ):
+            stats["energy_joules"] = max(
+                0.0, float(_energy_end_j) - float(_energy_start_j)
+            )
         if prefill_system_guard.shed is not None and request_observability is not None:
             # The per-chunk check gave memory back and the request went on.
             request_observability["prefill_shed_before_abort"] = dict(
@@ -38165,6 +39738,7 @@ def _run_generation_steps(
             session_restore_mode=session_restore_mode,
             mtp_depth=actual_mtp_depth if effective_mode == "mtp" else 0,
             generation_limits=generation_limits,
+            state=state,
         )
         envelope["dynamic_paged_kv"] = {
             key: value for key, value in dynamic_kv_reservation.items() if key != "env"
@@ -39311,12 +40885,18 @@ def _tool_extraction_text_parts(
     *,
     thinking_enabled: bool,
 ) -> tuple[str, str]:
-    if _reasoning_parser_for_state(state) == "gemma4":
+    parser = _reasoning_parser_for_state(state)
+    if parser == "gemma4":
         return _split_backend_reasoning_for_state(
             state,
             text,
             thinking_enabled=thinking_enabled,
         )
+    if parser == "qwen4" or _is_qwen4_state(state):
+        from mtplx.reasoning_codecs import split_qwen4_reasoning_text
+
+        parts = split_qwen4_reasoning_text(text, thinking_enabled=thinking_enabled)
+        return parts.reasoning, parts.content
     return omlx_extract_thinking(text)
 
 
@@ -40692,17 +42272,26 @@ def _display_text(
 def _prompt_opens_thinking(state: ServerState, prompt_ids: Any) -> bool:
     """True when the rendered prompt ended inside an open <think> block.
 
-    Template truth, not family guesswork: Qwen 3.8 (and pre-open templates
-    generally) end the generation prompt with `<think>\n`, so a completion
+    Template truth, not family guesswork: Qwen 3.8 / Qwen4 (and pre-open templates
+    generally) end the generation prompt with `<think>`, so a completion
     that hits max_tokens before emitting `</think>` contains no marker at
-    all — the whole text is reasoning. Templates that never prefill an open
-    tag (lfm2) can never trip this.
+    all — the whole text is reasoning. When `<think></think>` was already
+    closed in the prompt (e.g. Qwen4 `reasoning_effort='off'`), returns False.
     """
     try:
         markers = think_marker_ids(getattr(state.runtime, "tokenizer", None))
         if markers is None or not prompt_ids:
             return False
-        return int(markers[0]) in {int(t) for t in list(prompt_ids)[-8:]}
+        tail = [int(t) for t in list(prompt_ids)[-8:]]
+        open_id, close_id = int(markers[0]), int(markers[1])
+        last_open = -1
+        last_close = -1
+        for idx, tid in enumerate(tail):
+            if tid == open_id:
+                last_open = idx
+            elif tid == close_id:
+                last_close = idx
+        return last_open >= 0 and last_open > last_close
     except Exception:
         return False
 
@@ -40751,7 +42340,7 @@ def _nonstream_chat_message_parts(
         stats["visible_reasoning_stripped"] = bool(
             reasoning_text and display_text != raw_text
         )
-    elif parser_enabled and parser in {"qwen3", "step3p5", "poolside_v1", "lfm2"}:
+    elif parser_enabled and parser in {"qwen3", "qwen4", "step3p5", "poolside_v1", "lfm2"}:
         # starts_in_think covers the marker-less truncation case: the prompt
         # pre-opened <think>, generation hit max_tokens before </think>, so
         # the completion carries no tag yet is entirely reasoning (routine at
@@ -42668,6 +44257,87 @@ def _client_thinking_budget(request: Any) -> dict[str, Any]:
     return {}
 
 
+def _request_explicit_enable_thinking(
+    request: Any,
+    *,
+    allow_client_controls: bool = True,
+) -> bool | None:
+    """Return the client's explicit ``enable_thinking`` boolean, if supplied."""
+    if not allow_client_controls:
+        return None
+    requested = getattr(request, "enable_thinking", None)
+    if requested is None:
+        template_kwargs_value = _request_chat_template_kwargs(request).get(
+            "enable_thinking"
+        )
+        if isinstance(template_kwargs_value, bool):
+            requested = template_kwargs_value
+    return None if requested is None else bool(requested)
+
+
+def _request_raw_reasoning_effort(
+    request: Any,
+    *,
+    allow_client_controls: bool = True,
+) -> Any:
+    if not allow_client_controls:
+        return None
+    raw = getattr(request, "reasoning_effort", None)
+    if raw is None:
+        raw = _request_chat_template_kwargs(request).get("reasoning_effort")
+    return raw
+
+
+def _resolve_qwen4_effort_for_request(
+    state: Any,
+    request: Any = None,
+    *,
+    thinking_enabled: bool | None = None,
+    request_effort: Any = None,
+    allow_client_controls: bool = True,
+    explicit_enable_thinking: bool | None = None,
+) -> Any | None:
+    """Resolve Qwen4's ``{off, low, high, xhigh}`` ladder with visible mapping receipt."""
+    if not _is_qwen4_state(state):
+        return None
+    from mtplx.reasoning_effort import QWEN4_DEFAULT_EFFORT, resolve_qwen4_reasoning_effort
+
+    client_effort = (
+        request_effort
+        if (request_effort is not None and allow_client_controls)
+        else (
+            _request_raw_reasoning_effort(
+                request, allow_client_controls=allow_client_controls
+            )
+            if request is not None
+            else None
+        )
+    )
+    raw_effort = (
+        client_effort
+        if client_effort is not None
+        else getattr(getattr(state, "args", None), "reasoning_effort", None)
+    )
+    if explicit_enable_thinking is None and request is not None:
+        explicit_enable_thinking = _request_explicit_enable_thinking(
+            request, allow_client_controls=allow_client_controls
+        )
+    eff_enable_thinking = explicit_enable_thinking
+    if eff_enable_thinking is None and thinking_enabled is False:
+        eff_enable_thinking = False
+    try:
+        return resolve_qwen4_reasoning_effort(
+            reasoning_effort=raw_effort,
+            enable_thinking=eff_enable_thinking,
+            default=QWEN4_DEFAULT_EFFORT,
+            strict=False,
+        )
+    except ValueError as exc:
+        if client_effort is not None:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise
+
+
 def _thinking_enabled_for_request(
     state: ServerState,
     request: ChatCompletionRequest,
@@ -42676,13 +44346,26 @@ def _thinking_enabled_for_request(
 ) -> bool:
     if _reasoning_parser_for_state(state) == "none":
         return False
-    requested = request.enable_thinking
-    if requested is None:
-        template_kwargs_value = _request_chat_template_kwargs(request).get(
-            "enable_thinking"
+    requested = _request_explicit_enable_thinking(
+        request, allow_client_controls=allow_client_controls
+    )
+    if _is_qwen4_state(state):
+        resolved = _resolve_qwen4_effort_for_request(
+            state,
+            request,
+            allow_client_controls=allow_client_controls,
+            explicit_enable_thinking=(
+                requested
+                if requested is not None
+                else (
+                    False
+                    if not bool(getattr(state.args, "enable_thinking", True))
+                    else None
+                )
+            ),
         )
-        if isinstance(template_kwargs_value, bool):
-            requested = template_kwargs_value
+        if resolved is not None:
+            return bool(resolved.enable_thinking)
     return (
         state.args.enable_thinking
         if requested is None or not allow_client_controls
@@ -42697,6 +44380,15 @@ def _reasoning_effort_for_state(
     request_effort: str | None = None,
     allow_client_controls: bool = True,
 ) -> str | None:
+    if _is_qwen4_state(state):
+        resolved = _resolve_qwen4_effort_for_request(
+            state,
+            thinking_enabled=thinking_enabled,
+            request_effort=request_effort,
+            allow_client_controls=allow_client_controls,
+            explicit_enable_thinking=False if not thinking_enabled else None,
+        )
+        return resolved.effort if resolved is not None else None
     if not thinking_enabled:
         return None
     codec = _reasoning_codec_for_state(state)
@@ -43051,7 +44743,10 @@ def _reasoning_history_mode(state: "ServerState") -> str:
         return _REASONING_HISTORY_STRIP
     if policy == "on":
         return _REASONING_HISTORY_PRESERVE
-    if policy == "auto" and _model_family_for_state(state) in {"qwen3_8", "qwen4_exp"}:
+    if policy == "auto" and (
+        _model_family_for_state(state) in {"qwen3_8", "qwen4_exp"}
+        or _is_qwen4_state(state)
+    ):
         # Qwen3.8's trained contract inverts the 3.6-era rolling checkpoint:
         # preserve_thinking is on by default for all workloads (model card),
         # keeping historical <think> blocks in the rendered conversation.
@@ -43344,6 +45039,12 @@ def create_app(state: ServerState) -> FastAPI:
                 await asyncio.to_thread(_shutdown_flush_cold_writes, state)
             except Exception:
                 pass
+            v3_scheduler = getattr(state, "v3_scheduler", None)
+            if v3_scheduler is not None and callable(getattr(v3_scheduler, "shutdown", None)):
+                try:
+                    v3_scheduler.shutdown()
+                except Exception:
+                    pass
             stream_hub = getattr(state, "inkling_streams", None)
             if stream_hub is not None:
                 stream_hub.shutdown()
@@ -43931,6 +45632,15 @@ def create_app(state: ServerState) -> FastAPI:
     def mtplx_cancel(request_id: str) -> dict[str, Any]:
         handle = state.dashboard.in_flight.get(request_id)
         cancelled = state.dashboard.in_flight.cancel(request_id)
+        v3_scheduler = getattr(state, "v3_scheduler", None)
+        if v3_scheduler is not None and callable(
+            getattr(v3_scheduler, "cancel_request", None)
+        ):
+            try:
+                if v3_scheduler.cancel_request(request_id):
+                    cancelled = True
+            except Exception:
+                pass
         if cancelled:
             scheduler = getattr(state, "model_scheduler", None)
             if scheduler is not None and hasattr(scheduler, "record_request_cancelled"):
@@ -44868,6 +46578,8 @@ def create_app(state: ServerState) -> FastAPI:
             "tool_parse_counters": dict(
                 getattr(state, "tool_parse_counters", {}) or {}
             ),
+            **_native_engine_status_fields(),
+            **_runtime_receipt_health_fields(state),
         }
 
     @app.get("/admin/sessions")
@@ -45338,6 +47050,44 @@ def create_app(state: ServerState) -> FastAPI:
         # settled below: serving a repaired encode replaces
         # template_observability's contents with a copy taken earlier.
         vision_cost: dict[str, Any] = {}
+        qwen4_mt = _qwen4_model_type_for_state(state)
+        qwen4_thinking_controls_allowed = _client_thinking_controls_allowed(
+            headers, metadata, state=state
+        )
+        qwen4_explicit_enable_thinking: bool | None = None
+        qwen4_effort_resolution: Any | None = None
+        qwen4_stored_reasoning: dict[int, str] | None = None
+        if qwen4_mt is not None:
+            qwen4_explicit_enable_thinking = _request_explicit_enable_thinking(
+                request, allow_client_controls=qwen4_thinking_controls_allowed
+            )
+            qwen4_raw_effort = _request_raw_reasoning_effort(
+                request, allow_client_controls=qwen4_thinking_controls_allowed
+            )
+            if not getattr(request, "auto_mode_classifier", False):
+                qwen4_effort_resolution = _resolve_qwen4_effort_for_request(
+                    state,
+                    request,
+                    thinking_enabled=thinking_enabled,
+                    request_effort=qwen4_raw_effort,
+                    allow_client_controls=qwen4_thinking_controls_allowed,
+                    explicit_enable_thinking=qwen4_explicit_enable_thinking,
+                )
+                if qwen4_effort_resolution is not None:
+                    thinking_enabled = bool(qwen4_effort_resolution.enable_thinking)
+                    reasoning_effort = str(qwen4_effort_resolution.effort)
+            if (
+                not state.args.strip_assistant_reasoning_history
+                and not _reasoning_history_scoped_active(state)
+            ):
+                _q4_store = _qwen4_reasoning_store(state)
+                if _q4_store is not None:
+                    _q4_looked_up = _q4_store.lookup_for_messages(
+                        messages_for_generation,
+                        session_id=_qwen4_early_session_id(headers, metadata, request),
+                    )
+                    if _q4_looked_up:
+                        qwen4_stored_reasoning = _q4_looked_up
         prompt_ids = _encode_messages(
             state.runtime.tokenizer,
             messages_for_generation,
@@ -45350,7 +47100,32 @@ def create_app(state: ServerState) -> FastAPI:
             tool_choice=request.tool_choice,
             tool_prompt_mode=template_tool_prompt_mode,
             template_observability=template_observability,
+            qwen4_model_type=qwen4_mt,
+            stored_reasoning=qwen4_stored_reasoning,
+            explicit_enable_thinking=qwen4_explicit_enable_thinking,
         )
+        if qwen4_effort_resolution is not None:
+            from mtplx.reasoning_effort import effort_aware_prefix_anchor_key
+
+            template_observability["resolved_reasoning_effort"] = str(
+                qwen4_effort_resolution.effort
+            )
+            template_observability.setdefault(
+                "prefix_anchor_key",
+                effort_aware_prefix_anchor_key(
+                    "qwen4-preamble",
+                    family=qwen4_mt,
+                    effort=qwen4_effort_resolution.effort,
+                ),
+            )
+            if qwen4_effort_resolution.mapped_from is not None:
+                template_observability["reasoning_effort_mapped_from"] = str(
+                    qwen4_effort_resolution.mapped_from
+                )
+            if qwen4_effort_resolution.note is not None:
+                template_observability["reasoning_effort_note"] = str(
+                    qwen4_effort_resolution.note
+                )
         ttft_clock.mark("encode")
         resolved_session_id: str | None = None
         resolved_session_source: str | None = None
@@ -45671,6 +47446,7 @@ def create_app(state: ServerState) -> FastAPI:
         policy_fingerprint = _policy_fingerprint(
             state,
             thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
             generation_mode=request_generation_mode,
             depth=effective_request_depth,
             tools_active=bool(prompt_tool_specs),
@@ -45696,6 +47472,7 @@ def create_app(state: ServerState) -> FastAPI:
             postcommit_policy_fingerprint = _policy_fingerprint(
                 state,
                 thinking_enabled=thinking_enabled,
+                reasoning_effort=reasoning_effort,
                 generation_mode=request_generation_mode,
                 depth=effective_request_depth,
                 tools_active=bool(postcommit_tool_specs),
@@ -45901,6 +47678,16 @@ def create_app(state: ServerState) -> FastAPI:
             opencode_tool_history_live_frontier_restore
         )
         request_observability.update(template_observability)
+        _raw_v3_shared_prefix = headers.get("x-mtplx-shared-prefix-tokens")
+        if _raw_v3_shared_prefix is None and isinstance(metadata, Mapping):
+            _raw_v3_shared_prefix = metadata.get("shared_prefix_tokens")
+        if _raw_v3_shared_prefix is not None:
+            try:
+                _parsed_shared = int(_raw_v3_shared_prefix)
+                if _parsed_shared > 0:
+                    request_observability["v3_shared_prefix_tokens"] = _parsed_shared
+            except (TypeError, ValueError):
+                pass
         if template_observability.get("tool_template_fallback"):
             _record_tool_parse_event(state, event="tool_template_fallback")
         if request_observability.get("request_client_hint") == "android_studio":
@@ -46024,9 +47811,29 @@ def create_app(state: ServerState) -> FastAPI:
                 "request_model",
                 "served_model_id",
                 "request_model_matches_served_model",
+                "resolved_reasoning_effort",
+                "reasoning_effort_mapped_from",
+                "reasoning_effort_note",
+                "prefix_anchor_key",
+                "qwen4_encoder_active",
+                "qwen4_model_type",
+                "qwen4_stored_reasoning_spliced",
+                "qwen4_stored_reasoning_turns",
+                "qwen4_media_count",
             ):
                 if key in request_observability:
                     stats.setdefault(key, request_observability[key])
+            if "runtime_receipt" not in stats:
+                cached_n = int(stats.get("cached_tokens") or 0)
+                stats.update(
+                    _request_runtime_receipt_fields(
+                        stats=stats,
+                        prompt_tokens=len(prompt_ids),
+                        cached_tokens=cached_n,
+                        new_prefill_tokens=max(0, len(prompt_ids) - cached_n),
+                        state=state,
+                    )
+                )
             return generated
 
         nonstream_progress = _DashboardDecodeProgress(state, response_id)
@@ -46721,6 +48528,9 @@ def create_app(state: ServerState) -> FastAPI:
                         "tools": prompt_tool_specs,
                         "tool_choice": request.tool_choice,
                         "tool_prompt_mode": template_tool_prompt_mode,
+                        "qwen4_model_type": qwen4_mt,
+                        "stored_reasoning": qwen4_stored_reasoning,
+                        "explicit_enable_thinking": qwen4_explicit_enable_thinking,
                     }
                     plain_ids = _encode_messages(
                         state.runtime.tokenizer,
@@ -46999,7 +48809,7 @@ def create_app(state: ServerState) -> FastAPI:
                         or not thinking_enabled
                         or request.seed is not None
                         or _reasoning_parser_for_state(state)
-                        not in {"qwen3", "step3p5", "poolside_v1"}
+                        not in {"qwen3", "qwen4", "step3p5", "poolside_v1"}
                         # Forced final-answer turns intentionally rehearse
                         # before the visible marker; the buffered marker
                         # stream owns visibility, so a reasoning-shaped first
@@ -49427,6 +51237,14 @@ def create_app(state: ServerState) -> FastAPI:
                             )
                             reasoning_text = "".join(history_reasoning_chunks).strip()
                             answer_text = "".join(history_content_chunks).strip()
+                            if qwen4_mt is not None and reasoning_text:
+                                _record_qwen4_stored_reasoning(
+                                    state,
+                                    session_id=session_id,
+                                    content=answer_text,
+                                    tool_calls=assistant_tool_calls,
+                                    reasoning=reasoning_text,
+                                )
                             generated["stats"]["reasoning_tokens"] = _count_text_tokens(
                                 state.runtime.tokenizer,
                                 reasoning_text,
@@ -49497,6 +51315,7 @@ def create_app(state: ServerState) -> FastAPI:
                         elif kind == "close_unclosed_reasoning_for_repair":
                             if _reasoning_parser_for_state(state) not in {
                                 "qwen3",
+                                "qwen4",
                                 "step3p5",
                                 "poolside_v1",
                             }:
@@ -50048,6 +51867,14 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
+            if qwen4_mt is not None and raw_reasoning_text:
+                _record_qwen4_stored_reasoning(
+                    state,
+                    session_id=session_id,
+                    content=assistant_content,
+                    tool_calls=tool_calls,
+                    reasoning=raw_reasoning_text,
+                )
             generated["stats"]["first_visible_kind"] = (
                 "text" if assistant_content else "tool_call"
             )
@@ -50179,6 +52006,14 @@ def create_app(state: ServerState) -> FastAPI:
             message = {"role": "assistant", "content": display_text}
             if reasoning_text:
                 message["reasoning_content"] = reasoning_text
+            if qwen4_mt is not None and reasoning_text:
+                _record_qwen4_stored_reasoning(
+                    state,
+                    session_id=session_id,
+                    content=display_text,
+                    tool_calls=None,
+                    reasoning=reasoning_text,
+                )
             finish_reason = generated.get("finish_reason", "stop")
         # A batched lane's result was never published by _run_generation.
         request_spans.refresh(ttft_clock, generated.setdefault("stats", {}))
@@ -50401,6 +52236,30 @@ def create_app(state: ServerState) -> FastAPI:
             count_messages, _count_images = _prepare_chat_image_parts(state, policy.messages_for_generation)
         except ValueError as vision_error:
             raise HTTPException(status_code=400, detail=str(vision_error))
+        qwen4_mt = _qwen4_model_type_for_state(state)
+        qwen4_stored_reasoning: dict[int, str] | None = None
+        qwen4_explicit_enable_thinking: bool | None = None
+        if qwen4_mt is not None:
+            qwen4_thinking_allowed = _client_thinking_controls_allowed(
+                headers, metadata, state=state
+            )
+            qwen4_explicit_enable_thinking = _request_explicit_enable_thinking(
+                chat_request, allow_client_controls=qwen4_thinking_allowed
+            )
+            if (
+                not state.args.strip_assistant_reasoning_history
+                and not _reasoning_history_scoped_active(state)
+            ):
+                _q4_store = _qwen4_reasoning_store(state)
+                if _q4_store is not None:
+                    _q4_looked = _q4_store.lookup_for_messages(
+                        count_messages,
+                        session_id=_qwen4_early_session_id(
+                            headers, metadata, chat_request
+                        ),
+                    )
+                    if _q4_looked:
+                        qwen4_stored_reasoning = _q4_looked
         prompt_ids = _encode_messages(
             state.runtime.tokenizer,
             count_messages,
@@ -50412,6 +52271,9 @@ def create_app(state: ServerState) -> FastAPI:
             tools=policy.prompt_tool_specs,
             tool_choice=chat_request.tool_choice,
             tool_prompt_mode=policy.tool_prompt_mode,
+            qwen4_model_type=qwen4_mt,
+            stored_reasoning=qwen4_stored_reasoning,
+            explicit_enable_thinking=qwen4_explicit_enable_thinking,
         )
         return {"input_tokens": len(prompt_ids)}
 
@@ -52275,7 +54137,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--reasoning-parser",
-        choices=["qwen3", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
+        choices=["qwen3", "qwen4", "step3p5", "gemma4", "poolside_v1", "lfm2", "none"],
         default="qwen3",
         help="Parser for streamed reasoning tags. Use 'none' to stream all text as content.",
     )
