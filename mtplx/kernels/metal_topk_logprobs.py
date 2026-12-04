@@ -696,7 +696,9 @@ def _stage2_probs_kernel(dtype_tag: str, chunk_cap: int, elem_cap: int):
 @lru_cache(maxsize=256)
 def _meta_array(vocab: int, num_chunks: int, top_k: int) -> mx.array:
     """Persistent uint32 kernel metadata buffer (stable pointer for ReplaySite/compile)."""
-    return mx.array([vocab, num_chunks, top_k], dtype=mx.uint32)
+    arr = mx.array([vocab, num_chunks, top_k], dtype=mx.uint32)
+    mx.eval(arr)
+    return arr
 
 
 @lru_cache(maxsize=256)
@@ -707,10 +709,12 @@ def _params_array(
     greedy: bool = False,
 ) -> mx.array:
     """Persistent float32 parameter buffer (stable pointer for ReplaySite/compile)."""
-    return mx.array(
+    arr = mx.array(
         [inv_temp, top_p, min_p, 1.0 if greedy else 0.0],
         dtype=mx.float32,
     )
+    mx.eval(arr)
+    return arr
 
 
 def _leading_rows(logits: mx.array) -> int | None:
