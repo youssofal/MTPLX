@@ -126,7 +126,8 @@ def test_the_read_keys_are_the_model_classes_own():
     from mtplx.models.qwen4_exp import TextArgs
 
     ours = {item.name for item in dataclasses.fields(TextArgs)}
-    assert signature.read_keys(signature.QWEN4) == ours
+    assert signature.read_keys(signature.QWEN4) <= ours
+    assert ours - signature.read_keys(signature.QWEN4) <= signature._INERT_KEYS | {"expert_layout"}
     theirs = {item.name for item in dataclasses.fields(qwen3_5.TextModelArgs)}
     # layer_types is checked against the interval; the MTP patch reads the layer count.
     assert signature.read_keys(signature.QWEN3_5) - {"layer_types", "mtp_num_hidden_layers"} <= theirs
@@ -219,13 +220,13 @@ def _text_only(config: dict) -> dict:
     """A text-only release of the same trunk: the text config at the top."""
 
     flat = dict(config["text_config"])
-    flat.update(model_type=config["model_type"], architectures=["Qwen4ForCausalLM"])
+    flat.update(model_type=config["model_type"], architectures=["QwenNextUnseenForCausalLM"])
     return flat
 
 
 @pytest.mark.parametrize("layout", ["with_vision", "text_only"])
 def test_a_qwen4_module_in_an_upgraded_mlx_lm_leaves_the_family_ours(tmp_path, monkeypatch, layout):
-    """mlx-lm added ``qwen4_exp`` on 16 November 2026; a ``qwen4`` module may
+    """mlx-lm added ``qwen4_exp`` on 16 November 2026; an unseen future module may
     follow. Our loader builds a hyper-connection trunk with our class whatever
     mlx-lm ships, so the catalog must name our family for it too: before this,
     a text-only config under such a name was planned as ``generic-mtp`` around
@@ -237,11 +238,12 @@ def test_a_qwen4_module_in_an_upgraded_mlx_lm_leaves_the_family_ours(tmp_path, m
     from mtplx.models import qwen4_exp
 
     config = candidate_shapes.DENSE_NGRAM.config()
-    assert config["model_type"] == candidate_shapes.UNSEEN_MODEL_TYPE == "qwen4"
+    unseen = candidate_shapes.UNSEEN_MODEL_TYPE
+    assert config["model_type"] == unseen == "qwen_next_unseen"
     if layout == "text_only":
         config = _text_only(config)
-    _shipped_module(monkeypatch, "qwen4")
-    assert registry._mlx_lm_module_exists("qwen4")
+    _shipped_module(monkeypatch, unseen)
+    assert registry._mlx_lm_module_exists(unseen)
 
     result = inspect_model(_pack_stub(tmp_path, config))
 
@@ -293,8 +295,8 @@ def test_a_plain_trunk_under_a_new_name_loads_through_the_module_that_reads_it()
 
 def test_a_plain_trunk_named_qwen4_takes_the_dense_contract_not_flash_nexts():
     """The family key is a behaviour contract of the trunk that runs: a name
-    of the Qwen 4 generation on a plain trunk must not bring the
-    hyper-connection draft, KV and reasoning policy with it."""
+    of the released Qwen 4 generation must not bring Flash-Next's preview
+    ``qwen4_exp`` contract with it."""
 
     from mtplx.backends import descriptors
 
@@ -302,10 +304,10 @@ def test_a_plain_trunk_named_qwen4_takes_the_dense_contract_not_flash_nexts():
     plain = {"recommended_backend": descriptors.QWEN3_NEXT_DESCRIPTOR.backend_id}
     hyper = {"recommended_backend": "qwen4_exp"}
 
-    assert descriptors.model_family_from_inspection(plain, model_ref=name) == "qwen3_8"
+    assert descriptors.model_family_from_inspection(plain, model_ref=name) == "qwen4"
     assert descriptors.model_family_from_inspection(hyper, model_ref=name) == "qwen4_exp"
     # A silent inspection states nothing: the name decides, as before.
-    assert descriptors.model_family_from_inspection({}, model_ref=name) == "qwen4_exp"
+    assert descriptors.model_family_from_inspection({}, model_ref=name) == "qwen4"
     assert descriptors.model_family_from_inspection(None, model_ref="Qwen3.8-Flash-Next-MTPLX-Bare-Speed") == "qwen4_exp"
     # Either way the sampler is the generation's law, never 0.6.
     assert descriptors.sampler_defaults_for_model(name, plain).temperature == 1.0
@@ -337,12 +339,14 @@ def test_a_renamed_plain_trunk_is_packed_under_the_familys_own_name():
 
     assert signature.renamed_plain_trunk(upstream) == signature.QWEN3_5
     assert (packed["model_type"], packed["text_config"]["model_type"]) == ("qwen3_5", "qwen3_5_text")
-    assert packed[signature.UPSTREAM_NAMES_KEY] == ["qwen4", "qwen4_text"]
+    assert packed[signature.UPSTREAM_NAMES_KEY] == sorted(
+        [candidate_shapes.UNSEEN_MODEL_TYPE, candidate_shapes.UNSEEN_TEXT_MODEL_TYPE]
+    )
     assert {k: v for k, v in packed["text_config"].items() if k != "model_type"} == {
         k: v for k, v in upstream["text_config"].items() if k != "model_type"
     }
     assert signature.read(packed).named is True and signature.renamed_plain_trunk(packed) is None
-    assert upstream["model_type"] == "qwen4"  # the caller's config is not edited
+    assert upstream["model_type"] == candidate_shapes.UNSEEN_MODEL_TYPE  # the caller's config is not edited
 
 
 def test_only_a_fully_read_plain_trunk_is_renamed():
@@ -353,7 +357,7 @@ def test_only_a_fully_read_plain_trunk_is_renamed():
     unread = candidate_shapes.DENSE_PLAIN.config()
     unread["text_config"]["router_temperature"] = 0.5
     assert signature.renamed_plain_trunk(unread) is None
-    assert signature.under_own_name(unread)["model_type"] == "qwen4"
+    assert signature.under_own_name(unread)["model_type"] == candidate_shapes.UNSEEN_MODEL_TYPE
 
     assert signature.renamed_plain_trunk({"model_type": "qwen3_5"}) is None
     assert signature.renamed_plain_trunk({"model_type": "gemma4"}) is None

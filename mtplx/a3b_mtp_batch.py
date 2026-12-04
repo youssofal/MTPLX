@@ -2272,14 +2272,19 @@ def install_a3b_mtp_batch_lane(
     make_cache = _require_callable(language_model, "make_cache")
     make_mtp_cache = _require_callable(runtime.model, "make_mtp_cache")
     attention_route_id = _install_qwen35b_b8_attention_route(runtime)
-    from .generation import _prefill_chunk_size
+    from .generation import _prefill_chunk_env_is_pinned, _prefill_chunk_size
 
     prefill_chunk_tokens = int(_prefill_chunk_size())
     if prefill_chunk_tokens > A3BMTPBatchGeometry.prefill_chunk_tokens:
-        raise A3BMTPBatchInstallError(
-            "Qwen 35B mtp_batch prefill chunk must be <= "
-            f"{A3BMTPBatchGeometry.prefill_chunk_tokens} tokens; "
-            f"got {prefill_chunk_tokens}"
+        if _prefill_chunk_env_is_pinned():
+            raise A3BMTPBatchInstallError(
+                "Qwen 35B mtp_batch prefill chunk must be <= "
+                f"{A3BMTPBatchGeometry.prefill_chunk_tokens} tokens; "
+                f"got {prefill_chunk_tokens}"
+            )
+        prefill_chunk_tokens = min(
+            prefill_chunk_tokens,
+            A3BMTPBatchGeometry.prefill_chunk_tokens,
         )
 
     model_draft_forward = partial(

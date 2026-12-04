@@ -817,6 +817,8 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert health_off["native_engine_active"] is False
     assert health_off["native_engine_version"] is None
     assert health_off["native_engine_api"] is None
+    assert health_off["active_v3_routes"] == []
+    assert health_off["native_engine"]["serves"] == []
     assert "MTPLX_NATIVE_ENGINE=0" in str(health_off.get("native_engine_reason") or "")
 
     capsys.readouterr()
@@ -840,6 +842,8 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert health_shadow["native_engine_active"] is False
     assert health_shadow["native_engine_version"] is None
     assert health_shadow["native_engine_reason"] == "shadow_mode"
+    assert health_shadow["active_v3_routes"] == []
+    assert health_shadow["native_engine"]["serves"] == []
 
     capsys.readouterr()
     assert cli.main(["start", "--dry-run", "--json"]) == 0
@@ -847,7 +851,8 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert cli_shadow["native_engine_active"] is False
     assert cli_shadow["native_engine_version"] is None
 
-    # Case C: Active native engine (api == 2, version == "0.7.0") — badge metadata lights up.
+    # Case C: Active native engine (api == 2, version == "0.7.0") — badge metadata lights up
+    # immediately on pre-warmup /health before request #1 completes!
     monkeypatch.setattr(
         srv,
         "_native_engine_status_fields",
@@ -863,6 +868,44 @@ def test_loud_engine_off_and_shadow_gate_v3_badge_on_health_and_cli(
     assert health_on["native_engine_api"] == 2
     assert health_on["native_engine_version"] == "0.7.0"
     assert health_on["native_engine_reason"] is None
+    assert health_on["requests_completed"] == 0
+    assert len(health_on["active_v3_routes"]) > 0
+    assert health_on["native_engine"]["serves"] == health_on["active_v3_routes"]
+    assert "v3_gdn_tree" in health_on["active_v3_routes"]
+
+    # Case D: Active with wrong API (v1) must keep active_v3_routes strictly empty.
+    monkeypatch.setattr(
+        srv,
+        "_native_engine_status_fields",
+        lambda: {
+            "native_engine_active": True,
+            "native_engine_version": "0.6.0",
+            "native_engine_api": 1,
+            "native_engine_reason": None,
+        },
+    )
+    health_v1 = client.get("/health").json()
+    assert health_v1["active_v3_routes"] == []
+    assert health_v1["native_engine"]["serves"] == []
+
+    # Case E: Active + API v2 on an unsupported model architecture keeps active_v3_routes strictly empty.
+    monkeypatch.setattr(
+        srv,
+        "_native_engine_status_fields",
+        lambda: {
+            "native_engine_active": True,
+            "native_engine_version": "0.7.0",
+            "native_engine_api": 2,
+            "native_engine_reason": None,
+        },
+    )
+    unsupported = _synthetic_qwen4_state(model_type="llama")
+    unsupported.runtime.backend_id = "generic"
+    unsupported.runtime.config = {"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32}
+    unsupported_client = TestClient(srv.create_app(unsupported))
+    health_unsupported = unsupported_client.get("/health").json()
+    assert health_unsupported["active_v3_routes"] == []
+    assert health_unsupported["native_engine"]["serves"] == []
 
     resp_on = client.post(
         "/v1/chat/completions",
@@ -907,6 +950,8 @@ def test_live_compiled_native_engine_health_parity_when_binary_present(
         assert health["native_engine_api"] == 2
         assert health["native_engine_version"] == "0.7.0"
         assert health["native_engine_reason"] is None
+        assert len(health["active_v3_routes"]) > 0
+        assert health["native_engine"]["serves"] == health["active_v3_routes"]
     finally:
         if saved_native is None and engine_runtime._NATIVE is not None:
             # Keep loaded C++ module cached so later tests never double-register nanobind types.

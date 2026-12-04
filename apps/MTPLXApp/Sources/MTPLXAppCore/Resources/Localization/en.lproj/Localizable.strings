@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "The model changed since this conversation was saved";
 "The chat template changed since this conversation was saved" = "The chat template changed since this conversation was saved";
 "Generation settings changed since this conversation was saved" = "Generation settings changed since this conversation was saved";
+"Saved state was written by a different MTPLX cache version" = "Saved state was written by a different MTPLX cache version";
+"Compute mode or runtime settings changed since this conversation was saved" = "Compute mode or runtime settings changed since this conversation was saved";
 "Background requests do not use the cache" = "Background requests do not use the cache";
 "The conversation was busy with another request" = "The conversation was busy with another request";
 "The saved state was out of step with the conversation and was not used" = "The saved state was out of step with the conversation and was not used";

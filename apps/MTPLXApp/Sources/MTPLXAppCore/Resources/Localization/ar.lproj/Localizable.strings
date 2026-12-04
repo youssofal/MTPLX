@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "تغيّر النموذج منذ حفظ هذه المحادثة";
 "The chat template changed since this conversation was saved" = "تغيّر قالب الدردشة منذ حفظ هذه المحادثة";
 "Generation settings changed since this conversation was saved" = "تغيّرت إعدادات التوليد منذ حفظ هذه المحادثة";
+"Saved state was written by a different MTPLX cache version" = "كُتبت الحالة المحفوظة بإصدار مختلف من ذاكرة التخزين المؤقت في MTPLX";
+"Compute mode or runtime settings changed since this conversation was saved" = "تغيّر وضع الحوسبة أو إعدادات التشغيل منذ حفظ هذه المحادثة";
 "Background requests do not use the cache" = "لا تستخدم الطلبات الخلفية ذاكرة التخزين المؤقت";
 "The conversation was busy with another request" = "كانت المحادثة مشغولة بطلب آخر";
 "The saved state was out of step with the conversation and was not used" = "لم تكن الحالة المحفوظة متزامنة مع المحادثة فلم تُستخدم";

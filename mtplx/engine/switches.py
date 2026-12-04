@@ -51,6 +51,11 @@ SWITCHES: tuple[Switch, ...] = (
         "0: it is evaluated at the next verify call, which then waits for it, as before",
     ),
     Switch(
+        "MTPLX_NATIVE_ENGINE_FAST_STEP", "rollback",
+        "C++ tight round-step fast path (single crossing, unified-memory packet read, reusable scalars)",
+        "0: standard Python replay path",
+    ),
+    Switch(
         "MTPLX_NATIVE_ENGINE_REPLAY", "rollback", "replays",
         "0: record, build and dump programs but never replay one",
     ),
@@ -106,6 +111,7 @@ SWITCHES: tuple[Switch, ...] = (
     Switch("MTPLX_NATIVE_ENGINE_PROGRAM_MB", "diagnostic", "256", "memory a site's programs may own, in MiB"),
     Switch("MTPLX_NATIVE_ENGINE_MIN_RUN", "diagnostic", "4", "shortest run of dependent launches that gets a serial pass"),
     Switch("MTPLX_NATIVE_ENGINE_COPY_INLINE", "diagnostic", "off", "1: send inline constants as bytes on every launch, as MLX does"),
+    Switch("MTPLX_NATIVE_ENGINE_TEST_FAIL_START", "diagnostic", "off", "1: report a native module start-check failure so fallback gates can run (tests)"),
     Switch("MTPLX_NATIVE_ENGINE_TEST_LOSE_REPLAY", "diagnostic", "off", "N[:code]: report the Nth finished replay as lost (tests)"),
     Switch("MTPLX_QWEN4_EXPERT_COUNT", "diagnostic", "off", "file that receives the routed experts of every verify forward"),
     # ---------------------------------------------------------------- lever

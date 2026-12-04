@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "이 대화가 저장된 이후 모델이 바뀌었습니다";
 "The chat template changed since this conversation was saved" = "이 대화가 저장된 이후 채팅 템플릿이 바뀌었습니다";
 "Generation settings changed since this conversation was saved" = "이 대화가 저장된 이후 생성 설정이 바뀌었습니다";
+"Saved state was written by a different MTPLX cache version" = "저장된 상태가 다른 MTPLX 캐시 버전으로 작성되었습니다";
+"Compute mode or runtime settings changed since this conversation was saved" = "이 대화가 저장된 이후 연산 모드 또는 런타임 설정이 바뀌었습니다";
 "Background requests do not use the cache" = "백그라운드 요청은 캐시를 사용하지 않습니다";
 "The conversation was busy with another request" = "대화가 다른 요청을 처리하는 중이었습니다";
 "The saved state was out of step with the conversation and was not used" = "저장된 상태가 대화와 어긋나 있어 사용되지 않았습니다";

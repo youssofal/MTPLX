@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "El modelo cambió desde que se guardó esta conversación";
 "The chat template changed since this conversation was saved" = "La plantilla de chat cambió desde que se guardó esta conversación";
 "Generation settings changed since this conversation was saved" = "La configuración de generación cambió desde que se guardó esta conversación";
+"Saved state was written by a different MTPLX cache version" = "El estado guardado se escribió con una versión diferente de la caché de MTPLX";
+"Compute mode or runtime settings changed since this conversation was saved" = "El modo de cómputo o la configuración de ejecución cambiaron desde que se guardó esta conversación";
 "Background requests do not use the cache" = "Las solicitudes en segundo plano no usan la caché";
 "The conversation was busy with another request" = "La conversación estaba ocupada con otra solicitud";
 "The saved state was out of step with the conversation and was not used" = "El estado guardado no estaba sincronizado con la conversación y no se usó";

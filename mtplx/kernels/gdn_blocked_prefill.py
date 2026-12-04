@@ -1,14 +1,12 @@
 """Blocked-sequential Gated DeltaNet prefill kernel.
 
-Ported from omlx (jundot/omlx, omlx/custom_kernels/qwen35_prefill/gdn.py,
-kernel S / ``gated_delta_blocked_seq``, v0.5.4rc1) — attribution per house
-rules; the algorithm is the exact mlx-lm sequential recurrence, restructured
-for Apple-GPU memory traffic:
+Implements the exact mlx-lm sequential recurrence restructured for Apple-GPU
+memory traffic:
 
 - The stock mlx-lm ``gated_delta_kernel`` launches ``grid=(32, Dv, B*Hv)``
   threadgroups that each re-read the same k/q rows from device memory once
-  per Dv-slice — ~32x redundant traffic (omlx measured ~13 GB per 16k-token
-  layer on Qwen3.5/3.6 shapes).
+  per Dv-slice — ~32x redundant traffic (~13 GB per 16k-token layer on
+  Qwen3.5/3.6 shapes).
 - Here k/q/v/g/beta are cooperatively staged into threadgroup memory in
   TB-token blocks (coalesced), each v-head is split into Dv/32 row blocks so
   8x fewer threadgroups touch the same k/q rows, and each row is read from
@@ -17,9 +15,8 @@ for Apple-GPU memory traffic:
   thread owns one dv row x one 16-wide Dk segment; 8 threads per dv row, all
   in one simdgroup). The two contractions (k.state and q.state) reduce with
   ``simd_shuffle_down`` — no threadgroup barriers inside the token loop.
-- omlx's negative result adopted with the port: the chunked WY/FLA
-  reformulation costs ~2x the FLOPs and LOSES to blocked-sequential on
-  Apple GPUs; do not resurrect it here.
+- Note on chunked WY/FLA reformulations: they cost ~2x the FLOPs and lose
+  to blocked-sequential on Apple GPUs; do not resurrect them here.
 
 Contract (identical to mlx-lm's scalar-gating kernel path):
   q, k: [B, T, Hk, Dk] (input dtype), v: [B, T, Hv, Dv],

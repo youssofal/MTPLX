@@ -164,6 +164,10 @@ def test_the_step_is_the_eager_forward_on_rows_staged_from_the_table_on_disk(sha
     rows give the tokens the in-graph gather of the same table gives: at the
     trunk's width and narrower than the trunk."""
 
+    # parity2 checks bit-exact equality between the compiled verify step and the
+    # eager forward; disable the Class-C v3_hc_decode kernel whose
+    # _hyper_residual_write route runs only outside in_compiled_step_body().
+    monkeypatch.setenv("MTPLX_V3_HC_DECODE", "0")
     tokens = {}
     for where in ("device", "host"):
         pack = build_pack(config=shape.config(tiny=True), ngram=where, sidecar_dir=tmp_path)

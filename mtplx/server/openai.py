@@ -29725,7 +29725,12 @@ def build_runtime_receipt(
     status = _native_engine_status_fields()
     engine_active = bool(status.get("native_engine_active"))
     engine_version = str(status.get("native_engine_version") or "0.0.0")
-    engine_api = int(status.get("native_engine_api") or NATIVE_API_VERSION)
+    raw_api = status.get("native_engine_api")
+    engine_api = (
+        int(raw_api)
+        if isinstance(raw_api, int) and not isinstance(raw_api, bool)
+        else 0
+    )
 
     if compute_mode is not None:
         resolved_mode = parse_compute_mode(compute_mode)
@@ -29759,7 +29764,7 @@ def build_runtime_receipt(
             compute_mode=resolved_mode,
         )
 
-    native_health = _native_engine_health() if stats is None else None
+    native_health = _native_engine_health(state, status=status) if stats is None else None
     total_rounds, native_rounds, declines = _aggregate_native_round_counts(
         native_health, stats=stats
     )
@@ -29829,12 +29834,16 @@ def build_runtime_receipt(
 
 
 def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
+    status = _native_engine_status_fields()
+    native_health = _native_engine_health(state, status=status)
     receipt = build_runtime_receipt(state)
     payload = receipt.to_dict()
+    active_routes = list(native_health.get("serves") or [])
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
         "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
+        "active_v3_routes": active_routes,
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
         "native_round_pct": payload["native_round_pct"],
@@ -30217,7 +30226,127 @@ def _load_optional_smode_hook(compute_mode: Any) -> Any | None:
     return {"compute_mode": mode.wire_name, "module_loaded": True, "module": smode_mod}
 
 
-def _native_engine_health() -> dict[str, Any]:
+def _loaded_model_config_for_state(state: Any | None) -> dict[str, Any] | None:
+    """Best-effort read of the served model's config dict without touching the GPU."""
+    if state is None:
+        return None
+    runtime = getattr(state, "runtime", None)
+    if runtime is not None:
+        for candidate in (
+            getattr(runtime, "config", None),
+            getattr(getattr(runtime, "model", None), "config", None),
+        ):
+            if isinstance(candidate, Mapping):
+                return dict(candidate)
+        model_path = getattr(runtime, "model_path", None)
+        if model_path:
+            try:
+                cfg_path = Path(str(model_path)) / "config.json"
+                if cfg_path.is_file():
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+            except Exception:
+                pass
+    args = getattr(state, "args", None)
+    if args is not None:
+        return _served_model_config(args)
+    return None
+
+
+def _active_v3_routes_for_state(
+    state: Any | None,
+    *,
+    status: Mapping[str, Any] | None = None,
+    native_health: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Truthful active V3 native routes for /health, including pre-warmup boot.
+
+    Returns strictly ``[]`` when ``native_engine_active`` is False, ``native_api != 2``,
+    or the loaded model has no supported V3 native routes.
+    """
+    from mtplx.engine.contracts import NATIVE_API_VERSION
+
+    st = status if status is not None else _native_engine_status_fields()
+    if not bool(st.get("native_engine_active")):
+        return []
+    raw_api = st.get("native_engine_api")
+    if isinstance(raw_api, bool) or raw_api != NATIVE_API_VERSION:
+        return []
+
+    routes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_name: Any) -> None:
+        name = str(raw_name or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            routes.append(name)
+
+    runtime = getattr(state, "runtime", None) if state is not None else None
+    summary_fn = getattr(runtime, "status_summary", None) if runtime is not None else None
+    if callable(summary_fn):
+        try:
+            rt_summary = summary_fn()
+            if isinstance(rt_summary, Mapping):
+                for key in ("serves", "active_v3_routes", "active_routes"):
+                    vals = rt_summary.get(key)
+                    if isinstance(vals, (list, tuple)):
+                        for item in vals:
+                            _add(item)
+        except Exception:
+            pass
+
+    cfg = _loaded_model_config_for_state(state)
+    if isinstance(cfg, Mapping):
+        try:
+            from mtplx.backends import fences
+
+            mode_obj = getattr(state, "compute_mode", None)
+            mode_wire = (
+                getattr(mode_obj, "wire_name", None)
+                or str(mode_obj or "lossless")
+            )
+            plan = fences.v3_plan(cfg, compute_mode=mode_wire)
+            if plan is not None:
+                for kernel_name in plan.served_kernels:
+                    _add(kernel_name)
+        except Exception:
+            pass
+
+    if runtime is not None:
+        lane_plan = getattr(runtime, "qwen4_lane_plan", None)
+        if lane_plan is not None and callable(getattr(lane_plan, "report", None)):
+            try:
+                for fence_name in lane_plan.report().get("serves") or ():
+                    _add(fence_name)
+            except Exception:
+                pass
+        dense_wiring = getattr(runtime, "_mtplx_v3_dense_wiring", None)
+        if dense_wiring is not None:
+            if int(getattr(dense_wiring, "gdn_layers_wired", 0) or 0) > 0:
+                _add("v3_gdn_tree")
+            if int(getattr(dense_wiring, "attn_layers_wired", 0) or 0) > 0:
+                _add("v3_gqa_paged_attend")
+            if int(getattr(dense_wiring, "mlp_layers_wired", 0) or 0) > 0:
+                _add("v3_dense_mlp")
+        if bool(getattr(runtime, "dense_verify_default", False)):
+            _add("dense_verify")
+
+    if isinstance(native_health, Mapping):
+        sites = native_health.get("sites")
+        if isinstance(sites, Mapping):
+            for site_name in sorted(sites.keys()):
+                _add(site_name)
+
+    return routes
+
+
+def _native_engine_health(
+    state: Any | None = None,
+    *,
+    status: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """The native executor's switch, availability and per-site totals, for /health.
 
     Process totals since load: calls each site served natively and every call
@@ -30228,9 +30357,16 @@ def _native_engine_health() -> dict[str, Any]:
     try:
         from mtplx.engine.sites_qwen4 import process_report
 
-        return process_report()
+        report = dict(process_report())
     except Exception as exc:  # noqa: BLE001 - /health must answer
-        return {"error": repr(exc)[:200]}
+        return {"error": repr(exc)[:200], "serves": []}
+    st = status if status is not None else _native_engine_status_fields()
+    report["serves"] = _active_v3_routes_for_state(
+        state,
+        status=st,
+        native_health=report,
+    )
+    return report
 
 
 def _qwen4_install_reports(state: Any) -> dict[str, Any]:
@@ -45441,7 +45577,7 @@ def create_app(state: ServerState) -> FastAPI:
             "tokenizer_template_hash": state.template_hash,
             "fast_path_env": state.fast_path_env_status,
             "qwen4_install_reports": _qwen4_install_reports(state),
-            "native_engine": _native_engine_health(),
+            "native_engine": _native_engine_health(state),
             **_native_engine_status_fields(),
             **_runtime_receipt_health_fields(state),
             "profile_env": state.profile_env_status,

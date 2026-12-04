@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "Model berubah sejak percakapan ini disimpan";
 "The chat template changed since this conversation was saved" = "Template obrolan berubah sejak percakapan ini disimpan";
 "Generation settings changed since this conversation was saved" = "Pengaturan pembuatan berubah sejak percakapan ini disimpan";
+"Saved state was written by a different MTPLX cache version" = "Status tersimpan ditulis oleh versi cache MTPLX yang berbeda";
+"Compute mode or runtime settings changed since this conversation was saved" = "Mode komputasi atau pengaturan runtime berubah sejak percakapan ini disimpan";
 "Background requests do not use the cache" = "Permintaan latar belakang tidak menggunakan cache";
 "The conversation was busy with another request" = "Percakapan sedang sibuk dengan permintaan lain";
 "The saved state was out of step with the conversation and was not used" = "Status tersimpan tidak sinkron dengan percakapan dan tidak digunakan";

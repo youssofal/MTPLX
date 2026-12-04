@@ -65,6 +65,10 @@ KINDS: dict[str, str] = {
         "this GPU, so prefill runs the stock recurrence (about twice the time "
         "of that step) for the life of the process."
     ),
+    "gdn_blocked_prefill_not_engaged": (
+        "The blocked GDN prefill kernel was requested but a prefill-sized call "
+        "ran the stock path."
+    ),
     "moe_prefill_combine_check_failed": (
         "The one-kernel MoE combine of the Qwen 3.5/3.6 MoE prefill differed "
         "from the stock block on its first forward (or did not build), so "
