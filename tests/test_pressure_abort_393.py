@@ -157,5 +157,6 @@ class TestPrefillAbortWiring:
         assert error.status_code == 507
         assert "sustained critical memory pressure during prefill" in error.detail
         assert shed == [state]
-        assert "raise _critical_prefill_pressure_exception(state)" in inspect.getsource(srv._run_generation)
+        assert "_run_generation_steps(" in inspect.getsource(srv._run_generation)
+        assert "raise _critical_prefill_pressure_exception(state)" in inspect.getsource(srv._run_generation_steps)
         assert "raise _critical_prefill_pressure_exception(state)" in inspect.getsource(srv._native_cohort_prefill)

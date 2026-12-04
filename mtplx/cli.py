@@ -934,48 +934,35 @@ def _add_ngram_prewarm_args(
     )
     no_prewarm_help = "Alias for --ngram-prewarm off."
     order_help = "Row-hotness .npy file ordering partial n-gram pre-reads."
-    if advanced:
-        _add_advanced_argument(
-            parser,
-            "--ngram-prewarm",
-            metavar="auto|all|off|GiB",
-            default=None,
-            advanced_help=prewarm_help,
-        )
-        _add_advanced_argument(
-            parser,
-            "--no-ngram-prewarm",
-            dest="ngram_prewarm",
-            action="store_const",
-            const="off",
-            advanced_help=no_prewarm_help,
-        )
-        _add_advanced_argument(
-            parser,
-            "--ngram-prewarm-order",
-            metavar="PATH",
-            default=None,
-            advanced_help=order_help,
-        )
-        return
-    parser.add_argument(
+    def _add(*option_strings: str, help_text: str, **kwargs: Any) -> None:
+        if advanced:
+            _add_advanced_argument(
+                parser,
+                *option_strings,
+                advanced_help=help_text,
+                **kwargs,
+            )
+            return
+        parser.add_argument(*option_strings, help=help_text, **kwargs)
+
+    _add(
         "--ngram-prewarm",
         metavar="auto|all|off|GiB",
         default=None,
-        help=prewarm_help,
+        help_text=prewarm_help,
     )
-    parser.add_argument(
+    _add(
         "--no-ngram-prewarm",
         dest="ngram_prewarm",
         action="store_const",
         const="off",
-        help=no_prewarm_help,
+        help_text=no_prewarm_help,
     )
-    parser.add_argument(
+    _add(
         "--ngram-prewarm-order",
         metavar="PATH",
         default=None,
-        help=order_help,
+        help_text=order_help,
     )
 
 
@@ -1144,13 +1131,8 @@ def _add_paged_kv_quant_args(
         choices=["quality", "balanced", "speed"],
         default=None,
         help=(
-            "The speed and quality dial. quality (default) is the model's full "
-            "output. balanced keeps attention history in 8 bits where the model "
-            "has that route (about half the KV memory, so a longer context fits; "
-            "output can differ). speed also runs wide matrix products in 8 bits "
-            "where the Mac and model have that route. A position does only what "
-            "this model and Mac support (`mtplx precision` shows it); a lossy one "
-            "is part of a conversation's cache identity."
+            "Speed/quality dial: quality (default, full output), balanced (8-bit KV "
+            "where supported), or speed (8-bit KV + wide matmuls; see `mtplx precision`)."
         ),
     )
 
@@ -1487,34 +1469,81 @@ def _build_cli_runtime_receipt_fields(
     paged_kv_quantization: str = "off",
     precision: str = "quality",
 ) -> dict[str, Any]:
-    from .engine.contracts import parse_compute_mode
-    from .server.openai import (
-        _compute_server_profile_digest,
-        _native_engine_status_fields,
-        build_runtime_receipt,
+    import hashlib
+
+    from .engine.contracts import (
+        ABI_VERSION,
+        BANK_SCHEMA_VERSION,
+        NATIVE_API_VERSION,
+        ChipTier,
+        EnergySource,
+        RuntimeReceipt,
+        parse_compute_mode,
     )
 
     mode = parse_compute_mode(compute_mode)
-    digest = _compute_server_profile_digest(
-        model_path=str(model or ""),
-        backend_id="",
-        compute_mode=mode,
-        paged_kv_quantization=str(paged_kv_quantization or "off"),
-        precision=str(precision or "quality"),
-    )
-    receipt = build_runtime_receipt(
-        None,
-        compute_mode=mode,
-        profile_digest=digest,
-    )
-    receipt_dict = receipt.to_dict()
-    native_fields = _native_engine_status_fields()
+    try:
+        from .server.openai import (
+            _compute_server_profile_digest,
+            _native_engine_status_fields,
+            build_runtime_receipt,
+        )
+    except ImportError:
+        # Pure-Python fallback when MLX / server extras are unavailable
+        # (e.g. `mtplx inspect` / `mtplx doctor` on machines without MLX).
+        payload = {
+            "abi_version": ABI_VERSION,
+            "bank_schema_version": BANK_SCHEMA_VERSION,
+            "backend_id": "",
+            "compute_mode": mode.wire_name,
+            "model_path": str(model or ""),
+            "paged_kv_quantization": str(paged_kv_quantization or "off"),
+            "precision": str(precision or "quality"),
+        }
+        digest = hashlib.sha256(
+            json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            ).encode("utf-8")
+        ).hexdigest()
+        receipt = RuntimeReceipt(
+            engine_active=False,
+            engine_version="0.0.0",
+            engine_api_version=NATIVE_API_VERSION,
+            compute_mode=mode,
+            chip_tier=ChipTier.UNKNOWN,
+            profile_digest=digest,
+            energy_source=EnergySource.UNAVAILABLE,
+            energy_joules=None,
+        )
+        receipt_dict = receipt.to_dict()
+        native_fields: dict[str, Any] = {
+            "native_engine_active": False,
+            "native_engine_version": None,
+        }
+    else:
+        digest = _compute_server_profile_digest(
+            model_path=str(model or ""),
+            backend_id="",
+            compute_mode=mode,
+            paged_kv_quantization=str(paged_kv_quantization or "off"),
+            precision=str(precision or "quality"),
+        )
+        receipt = build_runtime_receipt(
+            None,
+            compute_mode=mode,
+            profile_digest=digest,
+        )
+        receipt_dict = receipt.to_dict()
+        native_fields = _native_engine_status_fields()
+    native_active = bool(native_fields.get("native_engine_active"))
     return {
         "compute_mode": receipt_dict["compute_mode"],
         "compute_mode_immutable": True,
         "profile_digest": receipt_dict["profile_digest"],
-        "native_engine_active": bool(native_fields.get("native_engine_active")),
-        "native_engine_version": native_fields.get("native_engine_version"),
+        "native_engine_active": native_active,
+        "native_engine_version": (
+            native_fields.get("native_engine_version") if native_active else None
+        ),
         "native_round_pct": receipt_dict["native_round_pct"],
         "top_decline_reason": receipt_dict["top_decline_reason"],
         "pipelines_created_while_serving": receipt_dict["pipelines_created_while_serving"],
@@ -1547,7 +1576,7 @@ def _enrich_dry_run_payload_with_receipt(
         env_delta = payload.get("env")
         if isinstance(env_delta, dict):
             env_delta["MTPLX_COMPUTE_MODE"] = mode.wire_name
-        for nested_key in ("openwebui", "opencode", "pi", "hermes"):
+        for nested_key in ("openwebui", "opencode", "pi", "hermes", "agent_client"):
             nested = payload.get(nested_key)
             if isinstance(nested, dict):
                 cmd_str = nested.get("server_command")
@@ -5034,7 +5063,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve_server_group.add_argument(
         "--trust-network",
         action="store_true",
-        help="With --no-auth, allow keyless serving on a non-localhost bind.",
+        help=(
+            "With --no-auth, allow keyless serving on a non-localhost bind "
+            "(anyone who can reach the port can use the model)."
+        ),
     )
     _add_advanced_argument(
         serve_server_group,
@@ -6892,7 +6924,7 @@ def _explicit_cli_flags(
         action, matched_opt = _resolve_option_action(head, option_map)
         if matched_opt is not None:
             flags.add(matched_opt.lstrip("-"))
-        elif head.startswith("--") and len(head) > 2:
+        if head.startswith("--") and len(head) > 2:
             flags.add(head[2:])
         i += 1
         if has_inline_value or action is None or _is_zero_arg_action(action):

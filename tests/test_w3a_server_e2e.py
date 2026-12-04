@@ -1333,14 +1333,22 @@ def test_live_c6_runtime_receipt_and_ioreport_telemetry_on_health_metrics_and_re
     app = openai.create_app(state)
     client = TestClient(app)
 
+    expected_native = openai._native_engine_status_fields()
+    expected_active = bool(expected_native.get("native_engine_active"))
+    expected_version = (
+        expected_native.get("native_engine_version") if expected_active else None
+    )
+
     # Exercise live verdict_table serving pipeline counter!
     verdict_table.reset_serving_pipeline_counters()
     try:
         verdict_table.begin_serving()
         health_before = client.get("/health").json()
         assert health_before["pipelines_created_while_serving"] == 0
-        assert health_before["native_engine_active"] is True
-        assert health_before["native_engine_version"] == "0.7.0"
+        assert health_before["native_engine_active"] is expected_active
+        assert health_before["native_engine_version"] == expected_version
+        if expected_active:
+            assert health_before["native_engine_version"] == "0.7.0"
         assert isinstance(health_before["profile_digest"], str) and len(health_before["profile_digest"]) == 64
         assert health_before["energy_source"] in {"ioreport", "unavailable"}
         if health_before["energy_source"] == "ioreport":
@@ -1370,16 +1378,34 @@ def test_live_c6_runtime_receipt_and_ioreport_telemetry_on_health_metrics_and_re
     assert r.status_code == 200
     stats = r.json()["mtplx_stats"]
     receipt = stats["runtime_receipt"]
-    assert stats["native_engine_active"] is True
-    assert stats["native_engine_version"] == "0.7.0"
+    assert stats["native_engine_active"] is expected_active
+    assert stats["native_engine_version"] == expected_version
     assert stats["compute_mode"] == "lossless"
     assert stats["smode_pipelines_built"] == 0
     assert stats["pipelines_created_while_serving"] == 0
     assert stats["profile_digest"] == state.execution_profile_digest
     assert stats["energy_source"] in {"ioreport", "unavailable"}
-    assert receipt["engine_active"] is True
-    assert receipt["engine_version"] == "0.7.0"
+    assert receipt["engine_active"] is expected_active
+    if expected_active:
+        assert receipt["engine_version"] == "0.7.0"
     assert receipt["compute_mode"] == "lossless"
+
+    # Also verify active native engine metadata deterministically even in source checkouts
+    # where native/build/_engine*.so has not been built.
+    monkeypatch.setattr(
+        openai,
+        "_native_engine_status_fields",
+        lambda: {
+            "native_engine_active": True,
+            "native_engine_version": "0.7.0",
+            "native_engine_api": 2,
+            "native_engine_reason": None,
+        },
+    )
+    health_active = client.get("/health").json()
+    assert health_active["native_engine_active"] is True
+    assert health_active["native_engine_api"] == 2
+    assert health_active["native_engine_version"] == "0.7.0"
 
     # Explicit fallback when IOReport is unavailable: MUST return ("unavailable", None), NEVER fabricated!
     monkeypatch.setattr(

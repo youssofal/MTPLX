@@ -468,10 +468,12 @@ def _predict(**stubs):
     """
 
     import ast
+    from contextvars import ContextVar
 
     wanted = {
         "_predicted_first_prefill_span",
         "_iter_prefill_chunk_spans",
+        "_build_prefill_chunk_spans",
         "_prefill_spans_with_tail_grid",
         "_geometric_tail_edges",
         "_split_spans_at",
@@ -487,6 +489,14 @@ def _predict(**stubs):
     module = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(module)
     namespace: dict = {
+        "_PREFILL_CHUNK_SIZE_OVERRIDE": ContextVar("test_chunk_override", default=None),
+        "_PREFILL_CHUNK_SIZE_OVERRIDE_EXPLICIT": ContextVar("test_chunk_explicit", default=False),
+        "_TAIL_COALESCE_MAX_ROWS": 4096,
+        "_TAIL_COALESCE_MIN_CHUNK_ROWS": 2048,
+        "_TAIL_COALESCE_MAX_RATIO": 1.25,
+        "_explicit_prefill_chunk_cap": lambda: None,
+        "_prefill_tail_coalesce_enabled": lambda: True,
+        "_tail_coalesce_headroom_ok": lambda _extra: True,
         "_sustained_prefill_enabled": lambda: True,
         "_prefill_chunk_size": lambda: 4096,
         "_gdn_boundary_capture_enabled": lambda: True,

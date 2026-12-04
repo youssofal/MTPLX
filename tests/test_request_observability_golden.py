@@ -56,6 +56,44 @@ _VOLATILE_KEY_RE = re.compile(
 # tests; the goldens pin everything else.
 _TIMING_OPTIONAL_KEY_RE = re.compile(r"^dashboard_progress_")
 
+# V3 Contract C6 runtime receipt & native-engine telemetry keys added in V3
+# (several are host-live such as energy_joules / energy_source / native_engine_*).
+# Validated strictly via _assert_v3_receipt_keys before comparing the ~350
+# legacy observability keys byte-for-byte against the v2 golden files.
+_V3_RECEIPT_KEYS: frozenset[str] = frozenset(
+    {
+        "compute_mode",
+        "energy_joules",
+        "energy_source",
+        "native_engine_active",
+        "native_engine_api",
+        "native_engine_reason",
+        "native_engine_version",
+        "native_round_pct",
+        "pipelines_created_while_serving",
+        "profile_digest",
+        "runtime_receipt",
+        "smode_pipelines_built",
+        "top_decline_reason",
+    }
+)
+
+
+def _assert_v3_receipt_keys(normalized: dict) -> dict:
+    missing = _V3_RECEIPT_KEYS - set(normalized)
+    assert not missing, f"missing V3 Contract C6 receipt keys: {sorted(missing)}"
+    assert normalized["compute_mode"] == "lossless"
+    assert normalized["smode_pipelines_built"] == 0
+    assert isinstance(normalized["profile_digest"], str) and len(normalized["profile_digest"]) == 64
+    assert isinstance(normalized["native_engine_active"], bool)
+    if not normalized["native_engine_active"]:
+        assert normalized["native_engine_version"] is None
+    assert normalized["energy_source"] in {"ioreport", "powermetrics", "unavailable"}
+    receipt = normalized["runtime_receipt"]
+    assert isinstance(receipt, dict) and receipt.get("abi_version") == 1
+    assert receipt.get("compute_mode") == "lossless"
+    return {k: v for k, v in normalized.items() if k not in _V3_RECEIPT_KEYS}
+
 
 def _normalize(value, key: str = ""):
     if isinstance(value, dict):
@@ -349,7 +387,8 @@ def test_request_observability_matches_golden(monkeypatch, name, route, headers,
         f"tests/test_request_observability_golden.py and review the diff"
     )
     golden = json.loads(golden_path.read_text())
-    assert normalized == golden, (
+    legacy_view = _assert_v3_receipt_keys(normalized)
+    assert legacy_view == golden, (
         f"{name}: observability envelope drifted from golden "
         f"{golden_path.name} — if intentional, regenerate goldens and explain "
         f"the diff in the commit"
@@ -497,7 +536,8 @@ def _assert_stream_golden(name: str, stats: dict) -> None:
         f"tests/test_request_observability_golden.py and review the diff"
     )
     golden = json.loads(golden_path.read_text())
-    assert normalized == golden, (
+    legacy_view = _assert_v3_receipt_keys(normalized)
+    assert legacy_view == golden, (
         f"{name}: streaming observability envelope drifted from golden "
         f"{golden_path.name} — if intentional, regenerate goldens and explain "
         f"the diff in the commit"

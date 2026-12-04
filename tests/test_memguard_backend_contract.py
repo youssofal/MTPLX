@@ -584,7 +584,7 @@ class TestGemmaAbortSite:
             def __getitem__(self, _key):
                 return self
 
-        def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None):
+        def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None, **_kwargs):
             forwards.append(len(prompt_ids))
             return (
                 SimpleNamespace(

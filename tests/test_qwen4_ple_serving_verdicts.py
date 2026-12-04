@@ -242,6 +242,7 @@ def test_bank_preemption_probe_uses_the_block_restore_minimum(monkeypatch):
 
 def test_warm_turn_declines_the_early_gather_before_any_row_is_read(monkeypatch):
     monkeypatch.setenv(lookahead_mod.EARLY_ENV_FLAG, "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
     row_gather.enabled.cache_clear()
     lookahead_mod.early_enabled.cache_clear()
     monkeypatch.setattr(generation, "_sustained_prefill_enabled", lambda: True)

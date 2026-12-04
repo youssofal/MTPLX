@@ -73,7 +73,10 @@ def test_every_request_log_row_says_which_position_served_it():
     assert record["precision"] == "balanced" and record["history_bits"] == 8
 
 
-def test_start_forwards_the_position_to_the_server(capsys):
+def test_start_forwards_the_position_to_the_server(monkeypatch, capsys):
+    from mtplx import release_gates
+
+    monkeypatch.setattr(release_gates, "V3_AGENT_CLIENTS", True)
     code = main(
         ["start", "claude-code", "--dry-run", "--json", "--model", "models/example", "--yes",
          "--precision", "balanced"]

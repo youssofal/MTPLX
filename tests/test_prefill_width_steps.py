@@ -33,6 +33,7 @@ def _served_shape(monkeypatch):
     # The served profiles prefill in chunks; the process footprint is the
     # allocator's own reading here.
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
     monkeypatch.setattr(srv, "phys_footprint_bytes", lambda *_a, **_k: 0)
     # Never the real allocator: every reading here is made up.
     _readings(monkeypatch, [10 * GIB])

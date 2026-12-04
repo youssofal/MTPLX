@@ -271,7 +271,7 @@ def test_gemma4_two_turn_memory_rewrite_restores_common_prefix_with_cold_parity(
 
     prefill_calls = []
 
-    def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None):
+    def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None, **_kwargs):
         assert phase == "prefill"
         assert abort_check is None
         prefill_calls.append(tuple(prompt_ids))

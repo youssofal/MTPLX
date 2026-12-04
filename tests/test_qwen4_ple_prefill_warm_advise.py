@@ -48,6 +48,7 @@ class _Sidecar:
     """The state `prepare_rows_np`, `_warm` and `_submit_warm` read, over one real file."""
 
     _HOT_PATH_MAX_ROWS = 4096
+    _use_segmented_gather = False
 
     def __init__(self, tmp_path: Path, *, prefill_warm: str = "advise", pool: bool = True):
         rng = np.random.default_rng(20261112)

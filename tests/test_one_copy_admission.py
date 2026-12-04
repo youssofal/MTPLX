@@ -235,6 +235,7 @@ class TestTheAdmission:
             # snapshot (session_bank.put, "one_copy_lease").
             entry.live_ref_only = True
             entry.lazy_kv = False
+            entry.cache_ref = []
             entry.lease_pinned_nbytes = entry.nbytes
             entry.nbytes = 0
         else:

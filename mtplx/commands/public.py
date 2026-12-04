@@ -726,7 +726,6 @@ def _dense_mtp_depth_ceiling(model: str, cache_dir=None) -> int | None:
     from mtplx.backends import fences, signature
     from mtplx.backends.geometry import Geometry
     from mtplx.hf_loader import resolve_model_path
-    from mtplx.kernels.launch_cuts import DECODE_WIDTHS
 
     try:
         path = resolve_model_path(model, cache_dir=cache_dir)
@@ -743,6 +742,10 @@ def _dense_mtp_depth_ceiling(model: str, cache_dir=None) -> int | None:
         except (KeyError, TypeError, ValueError):
             return None
         if not fences.DENSE_VERIFY.why_not(geometry):
+            try:
+                from mtplx.kernels.launch_cuts import DECODE_WIDTHS
+            except ImportError:
+                DECODE_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8)
             return max(DECODE_WIDTHS) - 1
     return None
 
@@ -10338,21 +10341,6 @@ def cmd_serve_public(args: Any) -> int:
                     "Use the existing server, or stop that terminal with Ctrl-C to restart."
                 )
                 return 0
-        agent_client = str(getattr(args, "quickstart_agent_client", "") or "").strip()
-        if agent_client:
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
-            health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
-            if health.get("ok"):
-                _open_agent_client_on_running_server(
-                    args, health, client=agent_client, api_key=api_key
-                )
-                _print_serve_start_line(
-                    "Use the existing server, or stop that terminal with Ctrl-C to restart."
-                )
-                return 0
         if bool(getattr(args, "quickstart_hermes", False)):
             base = _server_url(
                 str(getattr(args, "host", "127.0.0.1")),
@@ -10908,7 +10896,21 @@ def cmd_serve_public(args: Any) -> int:
         cmd.append("--no-stats-footer")
     if getattr(args, "strict_warmup", False):
         cmd.append("--strict-warmup")
+    raw_s_mode = getattr(args, "s_mode", None)
+    resolved_s_mode_wire: str | None = None
+    if raw_s_mode is not None:
+        from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+        parsed_s_mode = parse_compute_mode(raw_s_mode)
+        if parsed_s_mode == ComputeMode.SMODE_STANDARD:
+            cmd.append("--s-mode")
+            resolved_s_mode_wire = parsed_s_mode.wire_name
+        elif parsed_s_mode == ComputeMode.SMODE_EXTREME:
+            cmd.append("--s-mode=extreme")
+            resolved_s_mode_wire = parsed_s_mode.wire_name
     child_env_base = os.environ.copy()
+    if resolved_s_mode_wire is not None:
+        child_env_base["MTPLX_COMPUTE_MODE"] = resolved_s_mode_wire
     # The app's provenance applies to this public serve invocation only.
     child_env_base.pop("MTPLX_APP_PRESET_FLAGS", None)
     child_env_base.update(
@@ -14551,6 +14553,8 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("paged_kv_quantization", "off"),
         # The dial (mtplx/precision.py); None: the server's default, Quality.
         ("precision", None),
+        # Load-time opt-in compute mode (None -> lossless default; never enabled silently).
+        ("s_mode", None),
         # None = "the flag was not given", so the child falls back to
         # MTPLX_NGRAM_PREWARM / the default. Forwarding it as True here would
         # make every `mtplx start` overrule a shell-set value.
