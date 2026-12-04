@@ -181,17 +181,27 @@ namespace {
 // threadgroup memory banks (ZERO bank conflicts on Apple Silicon 32-bank TG SRAM!).
 template <uint32_t H_CHUNK, uint32_t NUM_GROUPS>
 struct QsaScoreSubwarpTg {
-  half4 q_h4[H_CHUNK * NUM_GROUPS * 9u];  // 1.125-9.0 KiB
-  float q_sc[H_CHUNK];                    // 16-64 B (per-head positive scale factor)
-  uint32_t sg_nan[4u];                    //    16 B (per-simdgroup Q NaN flag)
+  union {
+    half4 q_h4[H_CHUNK * NUM_GROUPS * 9u];     // 1.125-9.0 KiB
+    uint32_t q_u32[H_CHUNK * NUM_GROUPS * 9u]; // 0.56-4.5 KiB (packed int8x4 mode)
+  };
+  float q_sc[H_CHUNK];                         // 16-64 B (per-head positive scale factor)
+  uint32_t sg_nan[4u];                         //    16 B (per-simdgroup Q NaN flag)
 };
 
 inline half4 unpack_i8x4_h4(uint32_t w) {
-  return half4(
-      half(int8_t(w & 0xFFu)),
-      half(int8_t((w >> 8) & 0xFFu)),
-      half(int8_t((w >> 16) & 0xFFu)),
-      half(int8_t((w >> 24) & 0xFFu)));
+  const vec<int8_t, 4> b = as_type<vec<int8_t, 4>>(w);
+  return half4(half(b[0]), half(b[1]), half(b[2]), half(b[3]));
+}
+
+inline int32_t qsa_dot_i8x4(uint32_t a, uint32_t b) {
+  const vec<int8_t, 4> va = as_type<vec<int8_t, 4>>(a);
+  const vec<int8_t, 4> vb = as_type<vec<int8_t, 4>>(b);
+  const short s0 = short(va[0]) * short(vb[0]);
+  const short s1 = short(va[1]) * short(vb[1]);
+  const short s2 = short(va[2]) * short(vb[2]);
+  const short s3 = short(va[3]) * short(vb[3]);
+  return int32_t(s0 + s1) + int32_t(s2 + s3);
 }
 }  // namespace
 """
@@ -201,11 +211,11 @@ inline half4 unpack_i8x4_h4(uint32_t w) {
 #   - Maps 1 lane <-> 1 entire block-32 quantization group (32 bytes = 2x uint4)
 #     and 1 FP16 scale, so 4 lanes cooperate on 1 key (8 keys/simdgroup in D=128)
 #     or 8 lanes cooperate on 1 key (4 keys/simdgroup in D=256).
-#   - Bank-conflict-free 72B-strided TG SRAM + dual half4 FMA accumulators
-#     (|q_h| <= 1, |k_i8| <= 127 => |blk_sum| <= 4064 << 65504, zero FP16 overflow!)
-#     at 2x Apple M5 FP16 ALU rate with FP32 cross-group accumulation.
+#   - Supports both dual half4 FMA (INT8_DOT=0) and vectorized 4-element packed
+#     int8xint8 exact integer dot (INT8_DOT=1), with zero inner barriers.
 #   - Scales by k_sc ONCE per 32-element block (zero per-element scale multiplies!).
 _QSA_SCORE_ROT8_SOURCE = r"""
+  constexpr bool kInt8Dot = (INT8_DOT != 0);
   const uint32_t S = meta_u32[0];
   const uint32_t H = meta_u32[1];
   const uint32_t N = meta_u32[3];
@@ -276,13 +286,24 @@ _QSA_SCORE_ROT8_SOURCE = r"""
           mtplx::wht_d128_inplace(v4, lane);
           const float lmax = max(max(abs(v4[0]), abs(v4[1])), max(abs(v4[2]), abs(v4[3])));
           const float amax = simd_max(lmax);
-          const float inv_sc = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
-          if (lane == 0u) { tg.q_sc[lh] = amax; }
           const uint32_t g = uint32_t(lane) >> 3;
           const uint32_t idx_in_g = uint32_t(lane) & 7u;
-          tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g] = half4(
-              half(v4[0] * inv_sc), half(v4[1] * inv_sc),
-              half(v4[2] * inv_sc), half(v4[3] * inv_sc));
+          if constexpr (kInt8Dot) {
+            const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            if (lane == 0u) { tg.q_sc[lh] = amax * (1.0f / 127.0f); }
+            vec<int8_t, 4> qb;
+            qb[0] = int8_t(clamp(int32_t(rint(v4[0] * inv_sc)), -127, 127));
+            qb[1] = int8_t(clamp(int32_t(rint(v4[1] * inv_sc)), -127, 127));
+            qb[2] = int8_t(clamp(int32_t(rint(v4[2] * inv_sc)), -127, 127));
+            qb[3] = int8_t(clamp(int32_t(rint(v4[3] * inv_sc)), -127, 127));
+            tg.q_u32[lh * kHeadStrideH4 + g * 9u + idx_in_g] = as_type<uint32_t>(qb);
+          } else {
+            const float inv_sc = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+            if (lane == 0u) { tg.q_sc[lh] = amax; }
+            tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g] = half4(
+                half(v4[0] * inv_sc), half(v4[1] * inv_sc),
+                half(v4[2] * inv_sc), half(v4[3] * inv_sc));
+          }
         } else {
           const uint64_t q_off = (q_row_head_base + uint64_t(h)) * 256ull + uint64_t(lane) * 8ull;
           float v8[8];
@@ -309,16 +330,32 @@ _QSA_SCORE_ROT8_SOURCE = r"""
             lmax = max(lmax, abs(v8[e]));
           }
           const float amax = simd_max(lmax);
-          const float inv_sc = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
-          if (lane == 0u) { tg.q_sc[lh] = amax; }
           const uint32_t g = uint32_t(lane) >> 2;
           const uint32_t idx_in_g = (uint32_t(lane) & 3u) * 2u;
-          tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g] = half4(
-              half(v8[0] * inv_sc), half(v8[1] * inv_sc),
-              half(v8[2] * inv_sc), half(v8[3] * inv_sc));
-          tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g + 1u] = half4(
-              half(v8[4] * inv_sc), half(v8[5] * inv_sc),
-              half(v8[6] * inv_sc), half(v8[7] * inv_sc));
+          if constexpr (kInt8Dot) {
+            const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            if (lane == 0u) { tg.q_sc[lh] = amax * (1.0f / 127.0f); }
+            vec<int8_t, 4> qb0, qb1;
+            qb0[0] = int8_t(clamp(int32_t(rint(v8[0] * inv_sc)), -127, 127));
+            qb0[1] = int8_t(clamp(int32_t(rint(v8[1] * inv_sc)), -127, 127));
+            qb0[2] = int8_t(clamp(int32_t(rint(v8[2] * inv_sc)), -127, 127));
+            qb0[3] = int8_t(clamp(int32_t(rint(v8[3] * inv_sc)), -127, 127));
+            qb1[0] = int8_t(clamp(int32_t(rint(v8[4] * inv_sc)), -127, 127));
+            qb1[1] = int8_t(clamp(int32_t(rint(v8[5] * inv_sc)), -127, 127));
+            qb1[2] = int8_t(clamp(int32_t(rint(v8[6] * inv_sc)), -127, 127));
+            qb1[3] = int8_t(clamp(int32_t(rint(v8[7] * inv_sc)), -127, 127));
+            tg.q_u32[lh * kHeadStrideH4 + g * 9u + idx_in_g] = as_type<uint32_t>(qb0);
+            tg.q_u32[lh * kHeadStrideH4 + g * 9u + idx_in_g + 1u] = as_type<uint32_t>(qb1);
+          } else {
+            const float inv_sc = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+            if (lane == 0u) { tg.q_sc[lh] = amax; }
+            tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g] = half4(
+                half(v8[0] * inv_sc), half(v8[1] * inv_sc),
+                half(v8[2] * inv_sc), half(v8[3] * inv_sc));
+            tg.q_h4[lh * kHeadStrideH4 + g * 9u + idx_in_g + 1u] = half4(
+                half(v8[4] * inv_sc), half(v8[5] * inv_sc),
+                half(v8[6] * inv_sc), half(v8[7] * inv_sc));
+          }
         }
       }
     }
@@ -342,6 +379,7 @@ _QSA_SCORE_ROT8_SOURCE = r"""
 
         float k_sc = 0.0f;
         uint32_t key_nan = chunk_q_nan;
+        uint4 kw0 = uint4(0u), kw1 = uint4(0u);
         half4 k0 = half4(0.0h), k1 = half4(0.0h), k2 = half4(0.0h), k3 = half4(0.0h);
         half4 k4 = half4(0.0h), k5 = half4(0.0h), k6 = half4(0.0h), k7 = half4(0.0h);
 
@@ -349,16 +387,18 @@ _QSA_SCORE_ROT8_SOURCE = r"""
           k_sc = float(k_scales_f16[uint64_t(n) * uint64_t(kNumGroups) + uint64_t(sub_lane)]);
           if (mtplx::is_nan_f32(k_sc)) { key_nan = 1u; }
           const uint64_t u4_off = uint64_t(n) * uint64_t(kNumGroups * 2u) + uint64_t(sub_lane) * 2ull;
-          const uint4 kw0 = k_u4_base[u4_off];
-          const uint4 kw1 = k_u4_base[u4_off + 1ull];
-          k0 = unpack_i8x4_h4(kw0.x);
-          k1 = unpack_i8x4_h4(kw0.y);
-          k2 = unpack_i8x4_h4(kw0.z);
-          k3 = unpack_i8x4_h4(kw0.w);
-          k4 = unpack_i8x4_h4(kw1.x);
-          k5 = unpack_i8x4_h4(kw1.y);
-          k6 = unpack_i8x4_h4(kw1.z);
-          k7 = unpack_i8x4_h4(kw1.w);
+          kw0 = k_u4_base[u4_off];
+          kw1 = k_u4_base[u4_off + 1ull];
+          if constexpr (!kInt8Dot) {
+            k0 = unpack_i8x4_h4(kw0.x);
+            k1 = unpack_i8x4_h4(kw0.y);
+            k2 = unpack_i8x4_h4(kw0.z);
+            k3 = unpack_i8x4_h4(kw0.w);
+            k4 = unpack_i8x4_h4(kw1.x);
+            k5 = unpack_i8x4_h4(kw1.y);
+            k6 = unpack_i8x4_h4(kw1.z);
+            k7 = unpack_i8x4_h4(kw1.w);
+          }
         }
 
         // Subwarp-local NaN OR across only the 4 or 8 lanes of this key.
@@ -370,17 +410,28 @@ _QSA_SCORE_ROT8_SOURCE = r"""
 
         float acc = 0.0f;
         for (uint32_t lh = 0u; lh < h_chunk; ++lh) {
-          const threadgroup half4* q_src = &tg.q_h4[lh * kHeadStrideH4 + sub_lane * 9u];
-          half4 hacc0 = q_src[0] * k0;
-          half4 hacc1 = q_src[1] * k1;
-          hacc0 = fma(q_src[2], k2, hacc0);
-          hacc1 = fma(q_src[3], k3, hacc1);
-          hacc0 = fma(q_src[4], k4, hacc0);
-          hacc1 = fma(q_src[5], k5, hacc1);
-          hacc0 = fma(q_src[6], k6, hacc0);
-          hacc1 = fma(q_src[7], k7, hacc1);
-          const half4 hs = hacc0 + hacc1;
-          const float gdot = (float(hs.x) + float(hs.y)) + (float(hs.z) + float(hs.w));
+          float gdot;
+          if constexpr (kInt8Dot) {
+            const threadgroup uint32_t* q_src = &tg.q_u32[lh * kHeadStrideH4 + sub_lane * 9u];
+            const int32_t idot =
+                (qsa_dot_i8x4(q_src[0], kw0.x) + qsa_dot_i8x4(q_src[1], kw0.y)) +
+                (qsa_dot_i8x4(q_src[2], kw0.z) + qsa_dot_i8x4(q_src[3], kw0.w)) +
+                (qsa_dot_i8x4(q_src[4], kw1.x) + qsa_dot_i8x4(q_src[5], kw1.y)) +
+                (qsa_dot_i8x4(q_src[6], kw1.z) + qsa_dot_i8x4(q_src[7], kw1.w));
+            gdot = float(idot);
+          } else {
+            const threadgroup half4* q_src = &tg.q_h4[lh * kHeadStrideH4 + sub_lane * 9u];
+            half4 hacc0 = q_src[0] * k0;
+            half4 hacc1 = q_src[1] * k1;
+            hacc0 = fma(q_src[2], k2, hacc0);
+            hacc1 = fma(q_src[3], k3, hacc1);
+            hacc0 = fma(q_src[4], k4, hacc0);
+            hacc1 = fma(q_src[5], k5, hacc1);
+            hacc0 = fma(q_src[6], k6, hacc0);
+            hacc1 = fma(q_src[7], k7, hacc1);
+            const half4 hs = hacc0 + hacc1;
+            gdot = (float(hs.x) + float(hs.y)) + (float(hs.z) + float(hs.w));
+          }
 
           float d = gdot * k_sc;
           d += simd_shuffle_xor(d, ushort(1));
@@ -449,11 +500,12 @@ def _qsa_mirror_quant_kernel():
     )
 
 
-@lru_cache(maxsize=8)
-def _qsa_score_rot8_kernel(head_dim: int, max_h_chunk: int):
+@lru_cache(maxsize=16)
+def _qsa_score_rot8_kernel(head_dim: int, max_h_chunk: int, int8_dot: int = 0):
     import mlx.core as mx
 
-    name = f"mtplx_smode_qsa_score_rot8_d{head_dim}_h{max_h_chunk}"
+    dot_tag = "i8x4" if int8_dot else "h4"
+    name = f"mtplx_smode_qsa_score_rot8_d{head_dim}_h{max_h_chunk}_{dot_tag}"
     record_smode_pipeline(name)
     hdr = load_v3_common_header(force_simd=False) + "\n" + _QSA_SCORE_TG_HEADER_EXTRA
     return mx.fast.metal_kernel(
@@ -635,6 +687,7 @@ class QsaRot8Mirror:
         *,
         causal_max_block: Any | None = None,
         apply_tie_break: bool = True,
+        use_int8_dot: bool = False,
     ) -> Any:
         """Score queries ``q`` (``[S, H_idx, D_idx]`` or ``[1, S, H_idx, D_idx]``) on GPU."""
         import mlx.core as mx
@@ -688,7 +741,8 @@ class QsaRot8Mirror:
         grid, threadgroup = qsa_rot8_score_grid(n_blocks, s_len)
 
         max_h_chunk = 4 if h_idx <= 4 else 16
-        kernel = _qsa_score_rot8_kernel(d_dim, max_h_chunk=max_h_chunk)
+        int8_dot = 1 if use_int8_dot else 0
+        kernel = _qsa_score_rot8_kernel(d_dim, max_h_chunk=max_h_chunk, int8_dot=int8_dot)
         scores = kernel(
             inputs=[
                 q_f32,
@@ -698,7 +752,11 @@ class QsaRot8Mirror:
                 cmb_in,
                 score_meta,
             ],
-            template=[("HEAD_DIM", d_dim), ("MAX_H_CHUNK", max_h_chunk)],
+            template=[
+                ("HEAD_DIM", d_dim),
+                ("MAX_H_CHUNK", max_h_chunk),
+                ("INT8_DOT", int8_dot),
+            ],
             grid=grid,
             threadgroup=threadgroup,
             output_shapes=[(s_len, n_blocks)],
@@ -714,6 +772,7 @@ class QsaRot8Mirror:
         topk: int = 512,
         causal_max_block: Any | None = None,
         apply_tie_break: bool = True,
+        use_int8_dot: bool = False,
     ) -> tuple[Any, Any]:
         """Score on GPU and return ``(topk_block_indices [S, K], scores [S, N])``."""
         import mlx.core as mx
@@ -722,10 +781,108 @@ class QsaRot8Mirror:
             q,
             causal_max_block=causal_max_block,
             apply_tie_break=apply_tie_break,
+            use_int8_dot=use_int8_dot,
         )
         k_eff = min(int(topk), self.num_blocks)
         idx = mx.argpartition(-scores, kth=k_eff - 1, axis=-1)[:, :k_eff]
         return idx, scores
+
+
+def qsa_rot8_sparse_attend(
+    q_attn: Any,
+    q_idx: Any,
+    mirror: QsaRot8Mirror,
+    k_rot_i8: Any,
+    k_scales: Any,
+    v_rot_u8: Any,
+    v_scales: Any,
+    profile: SModeProfile,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    compress_ratio: int,
+    topk_blocks: int = 512,
+    k_tail: Any | None = None,
+    v_tail: Any | None = None,
+    causal_max_block: Any | None = None,
+    softmax_scale: float | None = None,
+    use_int8_dot: bool = False,
+    use_nax_int8: bool = False,
+    force_simd: bool = False,
+) -> tuple[Any, Any]:
+    """Zero-copy rotated QSA sparse attention: rot8 block selection + Log-Space ``v_scale`` KV attention.
+
+    Feeds the selected top-k pooled block indices directly as ``page_table`` with
+    ``page_size=compress_ratio`` into :func:`smode_kv_rot_int8_attention` (zero KV
+    gather copy, single-``exp2`` log-space ``v_scale`` folding, single inverse WHT).
+    """
+    profile.require_enabled("qsa_index_rot8.sparse_attend")
+    if compress_ratio <= 0:
+        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
+
+    import mlx.core as mx
+    from mtplx.smode.kv_tiered_rot import smode_kv_rot_int8_attention
+
+    idx, _ = mirror.select_topk_blocks(
+        q_idx,
+        topk=topk_blocks,
+        causal_max_block=causal_max_block,
+        use_int8_dot=use_int8_dot,
+    )
+    k_eff = int(idx.shape[-1])
+    selected_tokens = k_eff * int(compress_ratio)
+    dot_mode = "int8x4" if use_int8_dot else "half4"
+
+    q_len = int(q_attn.shape[1]) if q_attn.ndim == 3 else 1
+    if q_len == 1 and int(idx.shape[0]) == 1:
+        out = smode_kv_rot_int8_attention(
+            q_attn,
+            k_rot_i8,
+            k_scales,
+            v_rot_u8,
+            v_scales,
+            profile,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            quant_len=selected_tokens,
+            k_tail=k_tail,
+            v_tail=v_tail,
+            page_table=idx[0].astype(mx.int32),
+            page_size=int(compress_ratio),
+            softmax_scale=softmax_scale,
+            causal=False,
+            decode_fast_path=True,
+            force_simd=force_simd,
+            dot_mode=dot_mode,
+            use_nax_int8=use_nax_int8,
+        )
+        return out, idx
+
+    outs = []
+    for s in range(q_len):
+        o_s = smode_kv_rot_int8_attention(
+            q_attn[:, s : s + 1, :],
+            k_rot_i8,
+            k_scales,
+            v_rot_u8,
+            v_scales,
+            profile,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            quant_len=selected_tokens,
+            k_tail=k_tail,
+            v_tail=v_tail,
+            page_table=idx[s].astype(mx.int32),
+            page_size=int(compress_ratio),
+            softmax_scale=softmax_scale,
+            causal=False,
+            decode_fast_path=True,
+            force_simd=force_simd,
+            dot_mode=dot_mode,
+            use_nax_int8=use_nax_int8,
+        )
+        outs.append(o_s)
+    return mx.concatenate(outs, axis=1), idx
 
 
 def qsa_fp32_reference_scores(
@@ -824,5 +981,6 @@ __all__ = [
     "qsa_fp32_reference_scores",
     "qsa_rot8_mirror_grid",
     "qsa_rot8_score_grid",
+    "qsa_rot8_sparse_attend",
     "reset_qsa_rot8_caches",
 ]

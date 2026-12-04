@@ -33,6 +33,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import threading
 from typing import Any, Mapping, Sequence
 
@@ -73,6 +74,8 @@ _QSA_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
     "qwen4_exp_text",
     "qwen4_moe_text",
     "flash_next",
+    "qwen_flash_next",
+    "qwen3_8_flash_next",
 )
 
 _GDN_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
@@ -341,7 +344,7 @@ def select_kv_num_splits(
     if is_dual_die:
         target_tgs = 512 if kv_len >= 16384 else 256
     elif chip_tier == ChipTier.M5_NAX:
-        target_tgs = 256 if kv_len >= 16384 else 128
+        target_tgs = 128
     elif chip_tier == ChipTier.M3_M4:
         target_tgs = 96
     else:
@@ -370,6 +373,8 @@ def _infer_model_family(
     if has_qsa is False:
         return MODEL_FAMILY_DENSE_FULL_KV
     mt = str(model_type).strip().lower().replace("-", "_")
+    if "flash_next" in mt:
+        return MODEL_FAMILY_QSA_SPARSE
     for prefix in _QSA_MODEL_TYPE_PREFIXES:
         if mt == prefix or mt.startswith(prefix + "_"):
             return MODEL_FAMILY_QSA_SPARSE
@@ -384,6 +389,8 @@ def _infer_has_gdn(
     if num_recurrent_layers is not None:
         return int(num_recurrent_layers) > 0
     mt = str(model_type).strip().lower().replace("-", "_")
+    if "flash_next" in mt:
+        return True
     return any(mt == p or mt.startswith(p + "_") for p in _GDN_MODEL_TYPE_PREFIXES)
 
 
@@ -405,10 +412,13 @@ class SModeProfile:
     kv_tail_tokens: int = DEFAULT_KV_TAIL_TOKENS
     kv_crossover_tokens: int = 2048
     kv_group_size: int = 32
+    kv_log2_vscale_folding: bool = False
     qsa_index_mode: str = QSA_INDEX_MODE_OFF
     qsa_index_group_size: int = 32
     prefill_w4a8_enabled: bool = False
     prefill_w4a8_min_prompt_len: int = DEFAULT_PREFILL_W4A8_MIN_PROMPT_LEN
+    moe_w4a8_enabled: bool = False
+    small_batch_dense_w4a8_enabled: bool = False
     gdn_state_bits: int = 0
     gdn_state_axis: str = "dv"
     gdn_state_block_size: int = 32
@@ -454,8 +464,11 @@ class SModeProfile:
         if mode == ComputeMode.LOSSLESS:
             if (
                 self.kv_mode != KV_MODE_LOSSLESS
+                or self.kv_log2_vscale_folding
                 or self.qsa_index_mode != QSA_INDEX_MODE_OFF
                 or self.prefill_w4a8_enabled
+                or self.moe_w4a8_enabled
+                or self.small_batch_dense_w4a8_enabled
                 or self.gdn_state_bits != 0
                 or self.relaxed_spec_accept_enabled
             ):
@@ -493,10 +506,16 @@ class SModeProfile:
         levers: list[str] = []
         if self.kv_mode != KV_MODE_LOSSLESS:
             levers.append(f"kv:{self.kv_mode}")
+        if self.kv_log2_vscale_folding:
+            levers.append("kv_log2_vscale_fold")
         if self.qsa_index_mode != QSA_INDEX_MODE_OFF:
             levers.append(f"qsa_index:{self.qsa_index_mode}")
         if self.prefill_w4a8_enabled:
             levers.append(f"prefill_w4a8:min_prompt={self.prefill_w4a8_min_prompt_len}")
+        if self.moe_w4a8_enabled:
+            levers.append("moe_w4a8")
+        if self.small_batch_dense_w4a8_enabled:
+            levers.append("small_batch_dense_w4a8")
         if self.gdn_state_bits > 0:
             levers.append(f"gdn_dv_int{self.gdn_state_bits}")
         if self.relaxed_spec_accept_enabled:
@@ -524,10 +543,13 @@ class SModeProfile:
             "kv_tail_tokens": int(self.kv_tail_tokens),
             "kv_crossover_tokens": int(self.kv_crossover_tokens),
             "kv_group_size": int(self.kv_group_size),
+            "kv_log2_vscale_folding": bool(self.kv_log2_vscale_folding),
             "qsa_index_mode": self.qsa_index_mode,
             "qsa_index_group_size": int(self.qsa_index_group_size),
             "prefill_w4a8_enabled": bool(self.prefill_w4a8_enabled),
             "prefill_w4a8_min_prompt_len": int(self.prefill_w4a8_min_prompt_len),
+            "moe_w4a8_enabled": bool(self.moe_w4a8_enabled),
+            "small_batch_dense_w4a8_enabled": bool(self.small_batch_dense_w4a8_enabled),
             "gdn_state_bits": int(self.gdn_state_bits),
             "gdn_state_axis": self.gdn_state_axis,
             "gdn_state_block_size": int(self.gdn_state_block_size),
@@ -582,7 +604,10 @@ def build_smode_profile(
     has_gdn = _infer_has_gdn(model_type, num_recurrent_layers=num_recurrent_layers)
 
     if chip_tier is None or is_dual_die is None:
-        det_tier, det_dual = detect_chip_tier_and_dual_die()
+        if mode == ComputeMode.LOSSLESS and "mlx.core" not in sys.modules:
+            det_tier, det_dual = ChipTier.UNKNOWN, False
+        else:
+            det_tier, det_dual = detect_chip_tier_and_dual_die()
         resolved_tier = det_tier if chip_tier is None else chip_tier
         resolved_dual = det_dual if is_dual_die is None else bool(is_dual_die)
     else:
@@ -612,10 +637,13 @@ def build_smode_profile(
             kv_tail_tokens=int(kv_tail_tokens),
             kv_crossover_tokens=crossover,
             kv_group_size=32,
+            kv_log2_vscale_folding=False,
             qsa_index_mode=QSA_INDEX_MODE_OFF,
             qsa_index_group_size=32,
             prefill_w4a8_enabled=False,
             prefill_w4a8_min_prompt_len=int(prefill_w4a8_min_prompt_len),
+            moe_w4a8_enabled=False,
+            small_batch_dense_w4a8_enabled=False,
             gdn_state_bits=0,
             gdn_state_axis="dv",
             gdn_state_block_size=32,
@@ -656,10 +684,13 @@ def build_smode_profile(
             kv_tail_tokens=int(kv_tail_tokens),
             kv_crossover_tokens=crossover,
             kv_group_size=32,
+            kv_log2_vscale_folding=True,
             qsa_index_mode=QSA_INDEX_MODE_ROT_INT8,
             qsa_index_group_size=32,
             prefill_w4a8_enabled=True,
             prefill_w4a8_min_prompt_len=int(prefill_w4a8_min_prompt_len),
+            moe_w4a8_enabled=True,
+            small_batch_dense_w4a8_enabled=True,
             gdn_state_bits=gdn_bits,
             gdn_state_axis="dv",
             gdn_state_block_size=32,
@@ -684,10 +715,13 @@ def build_smode_profile(
         kv_tail_tokens=int(kv_tail_tokens),
         kv_crossover_tokens=crossover,
         kv_group_size=32,
+        kv_log2_vscale_folding=True,
         qsa_index_mode=QSA_INDEX_MODE_OFF,
         qsa_index_group_size=32,
         prefill_w4a8_enabled=True,
         prefill_w4a8_min_prompt_len=int(prefill_w4a8_min_prompt_len),
+        moe_w4a8_enabled=True,
+        small_batch_dense_w4a8_enabled=True,
         gdn_state_bits=gdn_bits,
         gdn_state_axis="dv",
         gdn_state_block_size=32,
