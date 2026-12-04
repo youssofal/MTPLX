@@ -4778,11 +4778,20 @@ class _SModeRequestSession:
         self.max_tokens = int(max_tokens)
 
         text = getattr(rt.model, "language_model", rt.model)
-        model_type = str(getattr(getattr(text, "args", None), "model_type", "qwen3_5_moe") or "qwen3_5_moe")
+        text_args = getattr(text, "args", None)
+        model_type = str(getattr(text_args, "model_type", "qwen3_5_moe") or "qwen3_5_moe")
         kv_crossover_env = os.environ.get("MTPLX_SMODE_KV_CROSSOVER")
         w4a8_min_env = os.environ.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN")
         kv_tail_env = os.environ.get("MTPLX_SMODE_KV_TAIL_TOKENS")
         kwargs: dict[str, Any] = {"model_type": model_type}
+        idx_heads = getattr(text_args, "indexer_n_heads", None)
+        if idx_heads is not None:
+            try:
+                if int(idx_heads) > 0:
+                    kwargs["indexer_n_heads"] = int(idx_heads)
+                    kwargs["has_qsa"] = True
+            except (TypeError, ValueError):
+                pass
         if kv_crossover_env is not None and kv_crossover_env.strip():
             kwargs["kv_crossover_tokens"] = int(kv_crossover_env)
         if w4a8_min_env is not None and w4a8_min_env.strip():
@@ -4793,7 +4802,7 @@ class _SModeRequestSession:
         self.profile = _smode.build_smode_profile(compute_mode, **kwargs)
         self._telemetry_start = _smode.smode_telemetry_snapshot()
 
-        # Prefill-only W4A8 counters
+        # Prefill-only W4A8 counters (dense + routed MoE) and small-batch verify counters
         ok_prefill, reason_prefill = _smode.should_use_prefill_w4a8(
             self.profile,
             phase=_smode.ExecutionPhase.PREFILL,
@@ -4803,7 +4812,10 @@ class _SModeRequestSession:
         self.prefill_w4a8_eligible: bool = bool(ok_prefill)
         self.prefill_w4a8_reason: str = str(reason_prefill)
         self.prefill_w4a8_calls: int = 0
+        self.prefill_w4a8_moe_calls: int = 0
         self.prefill_w4a8_errors: int = 0
+        self.small_batch_dense_w4a8_calls: int = 0
+        self.small_batch_dense_w4a8_errors: int = 0
 
         # Tiered Rotated KV state (P1-8 short-turn bypass below crossover)
         self.tiered_rot_kv_active: bool = (self.prompt_len + self.max_tokens) > int(
@@ -4924,10 +4936,225 @@ class _SModeRequestSession:
 
             return type(f"{orig_cls.__name__}_SModePrefillW4A8", (orig_cls,), {"__call__": _call})
 
+        # Also discover routed SwitchGLU modules for S-Mode MoE W4A8 NAX prefill.
+        moe_candidates: list[Any] = []
+        if bool(getattr(profile, "moe_w4a8_enabled", False)):
+            for layer in layers:
+                mlp = getattr(layer, "mlp", None)
+                sw = getattr(mlp, "switch_mlp", None) if mlp is not None else None
+                if sw is None:
+                    continue
+                up_p = getattr(sw, "up_proj", None)
+                gate_p = getattr(sw, "gate_proj", None)
+                down_p = getattr(sw, "down_proj", None)
+                if up_p is None or gate_p is None or down_p is None:
+                    continue
+                if all(
+                    getattr(p, "mode", "affine") == "affine"
+                    and int(getattr(p, "bits", 0)) in (4, 8)
+                    and int(getattr(p, "group_size", 0)) in (32, 64)
+                    and getattr(p, "weight", None) is not None
+                    and getattr(p, "scales", None) is not None
+                    and getattr(p, "biases", None) is not None
+                    and getattr(p.weight, "ndim", 0) == 3
+                    for p in (up_p, gate_p, down_p)
+                ):
+                    moe_candidates.append(sw)
+
+        def _make_moe_w4a8_wrapper(sw_mod: Any, orig_cls: type):
+            up_p = sw_mod.up_proj
+            gate_p = sw_mod.gate_proj
+            down_p = sw_mod.down_proj
+            num_experts = int(up_p.weight.shape[0])
+
+            def _call(self_sw, x: mx.array, indices: mx.array):
+                if current_attention_phase() != "prefill" or x.ndim < 2 or indices.ndim < 2:
+                    return orig_cls.__call__(self_sw, x, indices)
+                k_in = int(x.shape[-1])
+                top_k = int(indices.shape[-1])
+                m_tok = int(indices.size // max(1, top_k))
+                if m_tok < 16 or int(x.size // max(1, k_in)) != m_tok:
+                    return orig_cls.__call__(self_sw, x, indices)
+                try:
+                    x2d = x.reshape(m_tok, k_in)
+                    idx2d = indices.reshape(m_tok, top_k)
+                    csr = _smode.build_moe_csr_offsets_gpu(idx2d, num_experts, profile)
+                    counts = csr[1][1:] - csr[1][:-1]
+                    max_cnt = max(1, int(mx.max(counts).item()))
+                    x_up = _smode.prefill_w4a8_gather_qmm(
+                        x2d,
+                        self_sw.up_proj.weight,
+                        self_sw.up_proj.scales,
+                        self_sw.up_proj.biases,
+                        idx2d,
+                        profile,
+                        phase=_smode.ExecutionPhase.PREFILL,
+                        request_prompt_len=request_prompt_len,
+                        w_bits=int(self_sw.up_proj.bits),
+                        group_size=int(self_sw.up_proj.group_size),
+                        precomputed_csr=csr,
+                        max_rows_per_expert=max_cnt,
+                        allow_refusal_return_none=True,
+                    )
+                    if x_up is None:
+                        return orig_cls.__call__(self_sw, x, indices)
+                    if "bias" in self_sw.up_proj:
+                        x_up = x_up + self_sw.up_proj["bias"][idx2d]
+                    x_gate = _smode.prefill_w4a8_gather_qmm(
+                        x2d,
+                        self_sw.gate_proj.weight,
+                        self_sw.gate_proj.scales,
+                        self_sw.gate_proj.biases,
+                        idx2d,
+                        profile,
+                        phase=_smode.ExecutionPhase.PREFILL,
+                        request_prompt_len=request_prompt_len,
+                        w_bits=int(self_sw.gate_proj.bits),
+                        group_size=int(self_sw.gate_proj.group_size),
+                        precomputed_csr=csr,
+                        max_rows_per_expert=max_cnt,
+                        allow_refusal_return_none=True,
+                    )
+                    if x_gate is None:
+                        return orig_cls.__call__(self_sw, x, indices)
+                    if "bias" in self_sw.gate_proj:
+                        x_gate = x_gate + self_sw.gate_proj["bias"][idx2d]
+                    h_act = self_sw.activation(x_up, x_gate)
+                    out_3d = _smode.prefill_w4a8_gather_qmm(
+                        h_act,
+                        self_sw.down_proj.weight,
+                        self_sw.down_proj.scales,
+                        self_sw.down_proj.biases,
+                        idx2d,
+                        profile,
+                        phase=_smode.ExecutionPhase.PREFILL,
+                        request_prompt_len=request_prompt_len,
+                        w_bits=int(self_sw.down_proj.bits),
+                        group_size=int(self_sw.down_proj.group_size),
+                        precomputed_csr=csr,
+                        max_rows_per_expert=max_cnt,
+                        allow_refusal_return_none=True,
+                    )
+                    if out_3d is None:
+                        return orig_cls.__call__(self_sw, x, indices)
+                    if "bias" in self_sw.down_proj:
+                        out_3d = out_3d + self_sw.down_proj["bias"][idx2d]
+                    session.prefill_w4a8_moe_calls += 1
+                    return out_3d.reshape(*indices.shape, int(self_sw.down_proj.weight.shape[1]))
+                except Exception:
+                    session.prefill_w4a8_errors += 1
+                    return orig_cls.__call__(self_sw, x, indices)
+
+            return type(f"{orig_cls.__name__}_SModeMoEPrefillW4A8", (orig_cls,), {"__call__": _call})
+
         try:
             for mod in candidates:
                 orig_cls = type(mod)
                 sub_cls = _make_w4a8_wrapper(mod, orig_cls)
+                if sub_cls is not None:
+                    mod.__class__ = sub_cls
+                    patched.append((mod, orig_cls))
+            for sw_mod in moe_candidates:
+                orig_cls = type(sw_mod)
+                sub_cls = _make_moe_w4a8_wrapper(sw_mod, orig_cls)
+                sw_mod.__class__ = sub_cls
+                patched.append((sw_mod, orig_cls))
+            yield
+        finally:
+            for mod, orig_cls in patched:
+                mod.__class__ = orig_cls
+
+    @contextlib.contextmanager
+    def small_batch_dense_verify_scope(self):
+        """Route M=2..4 dense verify QuantizedLinear projections through S-Mode small-batch W4A8."""
+        if not bool(getattr(self.profile, "small_batch_dense_w4a8_enabled", False)):
+            yield
+            return
+
+        _smode = self._smode
+        profile = self.profile
+        session = self
+        patched: list[tuple[Any, type]] = []
+
+        text = getattr(self.rt.model, "language_model", self.rt.model)
+        inner = getattr(text, "model", text)
+        layers = list(getattr(inner, "layers", []) or [])
+
+        candidates: list[Any] = []
+        for layer in layers:
+            for container_name in ("self_attn", "linear_attn", "mlp"):
+                container = getattr(layer, container_name, None)
+                if container is None:
+                    continue
+                for proj_name in (
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "out_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                    "in_proj_qkv",
+                    "in_proj_z",
+                ):
+                    mod = getattr(container, proj_name, None)
+                    if (
+                        isinstance(mod, nn.QuantizedLinear)
+                        and getattr(mod, "mode", "affine") == "affine"
+                        and int(getattr(mod, "bits", 0)) in (4, 8)
+                        and int(getattr(mod, "group_size", 0)) >= 64
+                        and getattr(mod, "scales", None) is not None
+                        and getattr(mod, "biases", None) is not None
+                    ):
+                        candidates.append(mod)
+
+        def _make_sb_wrapper(mod: Any, orig_cls: type):
+            bits = int(mod.bits)
+            gs = int(mod.group_size)
+            k_dim = int(mod.weight.shape[1]) * (32 // bits)
+            if k_dim % gs != 0:
+                return None
+
+            def _call(self_mod, x: mx.array):
+                if current_attention_phase() == "prefill" or x.ndim < 2:
+                    return orig_cls.__call__(self_mod, x)
+                orig_shape = tuple(int(d) for d in x.shape)
+                if int(orig_shape[-1]) != k_dim:
+                    return orig_cls.__call__(self_mod, x)
+                rows = int(x.size // k_dim)
+                if rows < 2 or rows > 4:
+                    return orig_cls.__call__(self_mod, x)
+                try:
+                    y2d = _smode.smode_small_batch_dense_w4a8_linear(
+                        x.reshape(rows, k_dim),
+                        self_mod.weight,
+                        self_mod.scales,
+                        self_mod.biases,
+                        profile,
+                        phase=_smode.ExecutionPhase.VERIFY,
+                        request_width=rows,
+                        w_bits=bits,
+                        group_size=gs,
+                        xor_recentered=False,
+                        allow_refusal_return_none=True,
+                    )
+                    if y2d is not None:
+                        session.small_batch_dense_w4a8_calls += 1
+                        y = y2d.reshape(*orig_shape[:-1], int(self_mod.weight.shape[0]))
+                        if getattr(self_mod, "bias", None) is not None:
+                            y = y + self_mod.bias
+                        return y
+                except Exception:
+                    session.small_batch_dense_w4a8_errors += 1
+                return orig_cls.__call__(self_mod, x)
+
+            return type(f"{orig_cls.__name__}_SModeSmallBatchW4A8", (orig_cls,), {"__call__": _call})
+
+        try:
+            for mod in candidates:
+                orig_cls = type(mod)
+                sub_cls = _make_sb_wrapper(mod, orig_cls)
                 if sub_cls is not None:
                     mod.__class__ = sub_cls
                     patched.append((mod, orig_cls))
@@ -5171,7 +5398,13 @@ class _SModeRequestSession:
                 "eligible": bool(self.prefill_w4a8_eligible),
                 "reason": self.prefill_w4a8_reason,
                 "calls": int(self.prefill_w4a8_calls),
+                "moe_calls": int(self.prefill_w4a8_moe_calls),
                 "errors": int(self.prefill_w4a8_errors),
+            },
+            "small_batch_dense_w4a8": {
+                "enabled": bool(getattr(self.profile, "small_batch_dense_w4a8_enabled", False)),
+                "calls": int(self.small_batch_dense_w4a8_calls),
+                "errors": int(self.small_batch_dense_w4a8_errors),
             },
             "gdn_state_dv": {
                 "bits": int(self.profile.gdn_state_bits),
@@ -13842,10 +14075,14 @@ def generate_mtpk(
             store_prefix_snapshot=store_prefix_snapshot,
         )
     if _smode_session is not None:
+        _smode_stack = _ACTIVE_SMODE_STACK.get()
         if _smode_session.maybe_convert_cache_to_tiered_rot_kv(prompt_state.trunk_cache):
-            _smode_stack = _ACTIVE_SMODE_STACK.get()
             if _smode_stack is not None:
                 _smode_stack.enter_context(_smode_session.tiered_rot_kv_attention_scope())
+        if _smode_stack is not None and bool(
+            getattr(_smode_session.profile, "small_batch_dense_w4a8_enabled", False)
+        ):
+            _smode_stack.enter_context(_smode_session.small_batch_dense_verify_scope())
         _smode_session.compress_gdn_states_dv(prompt_state.trunk_cache, stage="post_prefill")
     _v3_c2f_head, _v3_c2f_install = _maybe_install_coarse_to_fine_draft_head(
         rt, sampler=sampler, draft_sampler=draft_sampler

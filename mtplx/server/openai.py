@@ -4748,7 +4748,10 @@ class ServerState:
                 pass
         # Optional Wave 2 hooks (clean lazy imports; standalone-safe pre-merge).
         # Lossless mode MUST NEVER import mtplx.smode (zero S-Mode pipelines/allocs).
-        self.smode_runtime_context = _load_optional_smode_hook(self.compute_mode)
+        self.smode_runtime_context = _load_optional_smode_hook(
+            self.compute_mode,
+            model_config=_loaded_model_config_for_state(self),
+        )
         self.v3_scheduler_hook = _load_optional_v3_scheduler_hook()
         if self.compute_mode.wire_name != "lossless":
             _startup_line(
@@ -30975,7 +30978,11 @@ def _init_v3_scheduler_adapter(
         return None
 
 
-def _load_optional_smode_hook(compute_mode: Any) -> Any | None:
+def _load_optional_smode_hook(
+    compute_mode: Any,
+    *,
+    model_config: Mapping[str, Any] | None = None,
+) -> Any | None:
     """Clean lazy hook for Wave 2's ``mtplx.smode`` — NEVER imported when LOSSLESS."""
     import importlib
 
@@ -30992,10 +30999,32 @@ def _load_optional_smode_hook(compute_mode: Any) -> Any | None:
         smode_mod, "get_smode_context", None
     )
     if callable(factory):
+        extra_kw: dict[str, Any] = {}
+        if isinstance(model_config, Mapping):
+            text_cfg = model_config.get("text_config")
+            cfg_src = text_cfg if isinstance(text_cfg, Mapping) else model_config
+            mt = str(
+                cfg_src.get("model_type")
+                or model_config.get("model_type")
+                or ""
+            ).strip()
+            if mt:
+                extra_kw["model_type"] = mt
+            idx_heads = cfg_src.get("indexer_n_heads") or cfg_src.get("qsa_indexer_n_heads")
+            if idx_heads is not None:
+                try:
+                    extra_kw["indexer_n_heads"] = int(idx_heads)
+                except (TypeError, ValueError):
+                    pass
+            if "indexer_n_heads" in extra_kw and extra_kw["indexer_n_heads"] > 0:
+                extra_kw["has_qsa"] = True
         try:
-            return factory(mode)
+            return factory(mode, **extra_kw) if extra_kw else factory(mode)
         except TypeError:
-            return factory(compute_mode=mode)
+            try:
+                return factory(mode)
+            except TypeError:
+                return factory(compute_mode=mode)
     return {"compute_mode": mode.wire_name, "module_loaded": True, "module": smode_mod}
 
 
@@ -54629,8 +54658,51 @@ def _apply_backend_server_defaults(
             args.gemma_target_distribution_mode = target_mode
 
 
+def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
+    """Normalize bare ``--s-mode`` identically to ``mtplx.cli`` so positional tokens are never swallowed."""
+    accepted = frozenset(
+        {
+            "off",
+            "false",
+            "0",
+            "no",
+            "none",
+            "lossless",
+            "on",
+            "true",
+            "1",
+            "yes",
+            "std",
+            "standard",
+            "smode",
+            "smode_std",
+            "smode-std",
+            "extreme",
+            "max",
+            "smode_extreme",
+            "smode-extreme",
+        }
+    )
+    out: list[str] = []
+    idx = 0
+    total = len(raw_args)
+    while idx < total:
+        token = raw_args[idx]
+        if token == "--s-mode":
+            if idx + 1 < total and raw_args[idx + 1].strip().lower() in accepted:
+                out.append(f"--s-mode={raw_args[idx + 1]}")
+                idx += 2
+                continue
+            out.append("--s-mode=smode_std")
+            idx += 1
+            continue
+        out.append(token)
+        idx += 1
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    raw_args = list(sys.argv[1:] if argv is None else argv)
+    raw_args = _normalize_server_s_mode_argv(list(sys.argv[1:] if argv is None else argv))
     parser = argparse.ArgumentParser(description=__doc__)
     postcommit_default = os.environ.get("MTPLX_SESSION_POSTCOMMIT_MODE", "async")
     if postcommit_default not in {"inline", "async"}:

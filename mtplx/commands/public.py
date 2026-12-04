@@ -10898,6 +10898,7 @@ def cmd_serve_public(args: Any) -> int:
         cmd.append("--strict-warmup")
     raw_s_mode = getattr(args, "s_mode", None)
     resolved_s_mode_wire: str | None = None
+    explicit_s_mode_off = False
     if raw_s_mode is not None:
         from mtplx.engine.contracts import ComputeMode, parse_compute_mode
 
@@ -10908,9 +10909,13 @@ def cmd_serve_public(args: Any) -> int:
         elif parsed_s_mode == ComputeMode.SMODE_EXTREME:
             cmd.append("--s-mode=extreme")
             resolved_s_mode_wire = parsed_s_mode.wire_name
+        elif parsed_s_mode == ComputeMode.LOSSLESS:
+            explicit_s_mode_off = True
     child_env_base = os.environ.copy()
     if resolved_s_mode_wire is not None:
         child_env_base["MTPLX_COMPUTE_MODE"] = resolved_s_mode_wire
+    elif explicit_s_mode_off:
+        child_env_base.pop("MTPLX_COMPUTE_MODE", None)
     # The app's provenance applies to this public serve invocation only.
     child_env_base.pop("MTPLX_APP_PRESET_FLAGS", None)
     child_env_base.update(
