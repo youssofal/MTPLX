@@ -1654,6 +1654,8 @@ class SessionBankColdTier:
                                     row_possible_matched = int(candidate_matched)
                             else:
                                 row_possible_matched = int(candidate_matched)
+                        else:
+                            row_possible_matched = int(candidate_matched)
                     except Exception:
                         # Unreadable metadata: keep conservative upper bound.
                         pass
@@ -1699,7 +1701,7 @@ class SessionBankColdTier:
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
             best_possible_matched = max(
-                max(int(item[0][0]), int(item[2]), int(item[5] or 0))
+                max(int(item[0][0]), int(item[2]))
                 for item in ranked
             )
             if int(min_useful_matched_tokens) > 0 and best_possible_matched < int(
@@ -1732,9 +1734,7 @@ class SessionBankColdTier:
             for key, row, candidate_matched, restore_kind, prefix_len, exact_point in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
-                row_possible_matched = max(
-                    int(key[0]), int(candidate_matched), int(exact_point or 0)
-                )
+                row_possible_matched = max(int(key[0]), int(candidate_matched))
                 if row_possible_matched < int(min_useful_matched_tokens):
                     # Skip rows that cannot beat the caller's RAM match without
                     # terminating the scan early — a later row may carry a

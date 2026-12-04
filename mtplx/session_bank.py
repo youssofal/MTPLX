@@ -932,15 +932,6 @@ def _decoded_for_one_request(entry: Any) -> bool:
     return bool(getattr(entry, "decoded_for_request", False))
 
 
-def _decoded_for_one_request(entry: Any) -> bool:
-    """Whether ``entry`` is a snapshot the SSD tier decoded for one lookup and
-    the bank never held (``_cold_near_prefix_candidate``): its arrays are
-    referenced by nothing else, so a restore may take them instead of
-    copying them. The caller checks the bank does not hold it."""
-
-    return bool(getattr(entry, "decoded_for_request", False))
-
-
 def _cache_kv_offset(cache: list[Any] | None) -> int | None:
     """Tokens the attention layers of a stock cache hold, or None."""
 
@@ -2571,6 +2562,11 @@ class SessionBank:
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
                 lease_mtp_offset_is_tensor=recorded_mtp_is_tensor,
             )
+            self._seed_entry_hits_on_insert(tokens, entry)
+            self._entries[tokens] = entry
+            self._release_stale_session_leases(entry)
+            self._supersede_contained_prefixes(tokens)
+            self._evict_if_needed(protected_tokens=tokens)
             if reason != "one_copy_lease":
                 self.eviction_log.append(
                     {
@@ -2583,11 +2579,6 @@ class SessionBank:
                         "fallback": "live_reference_lease",
                     }
                 )
-            self._seed_entry_hits_on_insert(tokens, entry)
-            self._entries[tokens] = entry
-            self._release_stale_session_leases(entry)
-            self._supersede_contained_prefixes(tokens)
-            self._evict_if_needed(protected_tokens=tokens)
             return entry
 
         if keep_live_ref and cache and _one_copy_cache(cache):
@@ -3323,7 +3314,17 @@ class SessionBank:
                             or len(_bl) < 2
                             or _bl[1] is None
                         )
-                        return False, _effective, _has_mtp, _is_malformed_bl
+                        # Drop live-reference leases before candidate selection so
+                        # generation never consumes/trims their cache_ref on an
+                        # exact-length repeat lacking valid boundary_logits, while
+                        # keeping non-lease snapshots visible for decline telemetry
+                        # unless their boundary_logits tuple itself is malformed.
+                        return (
+                            False,
+                            _effective,
+                            _has_mtp,
+                            bool(_entry.live_ref_only or _is_malformed_bl),
+                        )
                 elif (
                     _entry.live_ref_only
                     or _gap > gap_limit

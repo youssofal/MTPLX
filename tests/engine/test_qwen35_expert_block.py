@@ -129,10 +129,22 @@ def test_the_compiled_bank_gives_the_stock_tokens_and_rounds(pair, monkeypatch, 
     assert on.tokens == off.tokens and len(on.tokens) == MAX_TOKENS
     assert on_rounds == off_rounds  # every round's logits and hidden, bit for bit
     assert _bank(on)["compiled_calls"] == _bank(off)["compiled_calls"] and _bank(on)["fallback_calls"] == 0
-    # The traced verify steps were built with the four launches (a step is traced once a width).
-    assert _engaged() > 0
-    assert any(label.endswith("compiled") for label in expert_block.engagement()["engaged"])
     assert _refused() == {}
+    if sampler.temperature > 0:
+        # The traced verify steps were built with the four launches (a step is traced once a width).
+        assert _engaged() > 0
+        assert any(label.endswith("compiled") for label in expert_block.engagement()["engaged"])
+    else:
+        # Under default row-stable greedy verify (Issue #700), M>1 defers to row-stable stock;
+        # with row-stable greedy disabled, the 4-launch kernel engages and matches stock bit-for-bit.
+        monkeypatch.setenv("MTPLX_ROW_STABLE_GREEDY_VERIFY", "0")
+        off_rs0, off_rs0_rounds = _reference(stock, monkeypatch, tap, sampler=sampler)
+        on_rs0, on_rs0_rounds = _reference(bound, monkeypatch, tap, sampler=sampler)
+        assert on_rs0.tokens == off_rs0.tokens and len(on_rs0.tokens) == MAX_TOKENS
+        assert on_rs0_rounds == off_rs0_rounds
+        assert _engaged() > 0
+        assert any(label.endswith("compiled") for label in expert_block.engagement()["engaged"])
+        assert _refused() == {}
 
 
 @pytest.mark.parametrize("executor", EXECUTORS)

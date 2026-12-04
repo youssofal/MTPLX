@@ -44,6 +44,7 @@ from .attention_context import (
     model_forward_kind,
     row_stable_verify,
     row_stable_verify_enabled,
+    row_stable_verify_required,
 )
 from .checkpoint_anchors import (
     AnchorPlan,
@@ -4435,13 +4436,25 @@ class _V3PanelFencedBinding:
         b, rows = int(x.shape[0]), int(x.shape[1])
         top_k = int(g.top_k)
 
-        # Class-A 4-launch leads on B==1, M=1..4, top_k==8 (35B-A3B).
+        # Row-stable greedy verify (Issue #700) mandates M=1-identical quantized
+        # matmul reductions across every row of an M>1 verify batch. Neither the
+        # Class-A 4-launch kernel nor v3_panel uses row-stable GEMV for M>1, so
+        # defer to the row-stable-hooked stock block when rows > 1.
+        if rows > 1 and row_stable_verify_required():
+            self._stats["stock_fallback_calls"] += 1
+            return None
+
+        # Class-A 4-launch leads on B==1, M=1..4, top_k==8 (35B-A3B). If the
+        # inner Class-A binding declines (e.g. -expert_block switch off), defer
+        # cleanly to stock rather than falling through to v3_panel at M=1..4.
         if b == 1 and 1 <= rows <= 4 and top_k == 8:
             out = self._inner(h, x, draft=draft)
             if out is not None:
                 self._stats["class_a_4launch_calls"] += 1
                 self._stats["class_a_widths"].add(rows)
                 return out
+            self._stats["stock_fallback_calls"] += 1
+            return None
 
         # Route M >= 8, B > 1, or top_k != 8 (e.g. top_k=10 / Qwen4) via v3 affine panel!
         use_panel = (rows >= 8) or (b > 1) or (top_k != 8)
@@ -4494,6 +4507,9 @@ class _V3PanelOnlyBinding:
         from .kernels.expert_block import v3_panel
 
         b, rows = int(x.shape[0]), int(x.shape[1])
+        if rows > 1 and row_stable_verify_required():
+            self._stats["stock_fallback_calls"] += 1
+            return None
         try:
             out = v3_panel.forward_v3_panel(self.block, self.geometry, h, x)
             self._stats["v3_panel_calls"] += 1
@@ -4509,12 +4525,11 @@ class _V3PanelOnlyBinding:
 
 def _ensure_v3_moe_panel_fence(rt: MTPLXRuntime) -> tuple[dict[str, Any], dict[str, int]]:
     """Install idempotent cell-fenced pure-Metal affine panel MoE routing on ``rt.model``."""
-    model = rt.model
-    stats = getattr(model, "_mtplx_v3_moe_panel_stats", None)
-    if not _v3_moe_panel_fence_enabled():
+    model = getattr(rt, "model", None)
+    if model is None or not _v3_moe_panel_fence_enabled():
         disabled = {
             "enabled": False,
-            "reason": "env_disabled",
+            "reason": "no_model" if model is None else "env_disabled",
             "fenced_layers": 0,
             "panel_only_layers": 0,
             "class_a_4launch_calls": 0,
@@ -4526,6 +4541,7 @@ def _ensure_v3_moe_panel_fence(rt: MTPLXRuntime) -> tuple[dict[str, Any], dict[s
             "v3_panel_widths": set(),
         }
         return disabled, {}
+    stats = getattr(model, "_mtplx_v3_moe_panel_stats", None)
 
     if stats is None:
         stats = {
@@ -7897,7 +7913,13 @@ def _prefill_spans_with_tail_grid(
     mandatory_edges: tuple[int, ...] = (),
     chunk_size: int | None = None,
 ) -> list[tuple[int, int]]:
-    spans = list(_iter_prefill_chunk_spans(token_count, chunk_size=chunk_size))
+    spans = list(
+        _iter_prefill_chunk_spans(
+            token_count,
+            chunk_size=chunk_size,
+            max_chunk_size=chunk_size,
+        )
+    )
     if not spans or tail_interval <= 0:
         return _split_spans_at(spans, mandatory_edges)
     start, end = spans[-1]
@@ -13301,18 +13323,22 @@ def generate_mtpk(
     if getattr(rt, "backend_id", None) == "inkling2_loop":
         from .models.inkling.generation import generate
 
-        return generate(rt, prompt_ids, max_tokens=max_tokens, sampler=sampler, depth=speculative_depth,
-                        draft_sampler=draft_sampler, repetition_stop=repetition_stop,
-                        seed=seed, stop_token_ids=stop_token_ids, token_callback=token_callback,
-                        prefill_callback=prefill_callback, session_bank=session_bank, session_id=session_id,
-                        session_restore_mode=session_restore_mode, session_template_hash=session_template_hash,
-                        session_draft_head_identity=session_draft_head_identity,
-                        session_policy_fingerprint=session_policy_fingerprint, capture_final_state=capture_final_state,
-                        commit_prompt_state_to_bank=commit_prompt_state_to_bank, vision_splice=vision_splice,
-                        constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
-                        store_prefix_snapshot=store_prefix_snapshot, verify_strategy=verify_strategy,
-                        thinking_guard=thinking_guard,
-                        warmup=bool((trace_metadata or {}).get("warmup")))
+        _inkling_kwargs: dict[str, Any] = dict(
+            max_tokens=max_tokens, sampler=sampler, depth=speculative_depth,
+            draft_sampler=draft_sampler, repetition_stop=repetition_stop,
+            seed=seed, stop_token_ids=stop_token_ids, token_callback=token_callback,
+            prefill_callback=prefill_callback, session_bank=session_bank, session_id=session_id,
+            session_restore_mode=session_restore_mode, session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint, capture_final_state=capture_final_state,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank, vision_splice=vision_splice,
+            constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
+            store_prefix_snapshot=store_prefix_snapshot, verify_strategy=verify_strategy,
+            thinking_guard=thinking_guard,
+        )
+        if bool((trace_metadata or {}).get("warmup")):
+            _inkling_kwargs["warmup"] = True
+        return generate(rt, prompt_ids, **_inkling_kwargs)
     _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
     _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)
     _smode_session = (
