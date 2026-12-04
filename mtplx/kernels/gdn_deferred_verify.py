@@ -94,6 +94,25 @@ class DeferredGDNCapture(NamedTuple):
     b: mx.array
 
 
+class DeferredGDNPackedCapture(NamedTuple):
+    """Zero-copy packed capture for fused GDN input projections.
+
+    Replaces the three separate ``(qkv, a, b)`` capture buffers with the single
+    contiguous fused projection ``proj`` (layout ``qkv | z | b | a``, matching
+    ``_fuse_gdn_in_proj_sanitize``), eliminating all ``mx.contiguous`` copies
+    and cutting capture buffers per GDN layer from 5 to 3.
+
+    Shapes are ``[1, W, ...]`` when batched or ``[W, ...]`` when unbatched:
+    - ``proj``: fused input projection ``[..., W, C + V_DIM + 2*HV]`` (any row stride)
+    - ``k``: post-conv/silu/l2norm keys ``[..., W, HK, HD]`` (or ``[..., W, QK]``)
+    - ``v``: post-conv/silu values ``[..., W, HV, HD]`` (or ``[..., W, HV*HD]``)
+    """
+
+    proj: mx.array
+    k: mx.array
+    v: mx.array
+
+
 class CommittedGDNState(NamedTuple):
     """Materialized committed ``(conv_state, delta_state)`` returned by ``flush_deferred_state``."""
 
@@ -107,7 +126,7 @@ class DeferredGDNVerifyOutput(NamedTuple):
     y: mx.array
     committed_conv_state: mx.array
     committed_state: mx.array
-    capture: DeferredGDNCapture
+    capture: DeferredGDNCapture | DeferredGDNPackedCapture
 
 
 class DeferredGDNVerifySpecOutput(NamedTuple):
@@ -116,7 +135,7 @@ class DeferredGDNVerifySpecOutput(NamedTuple):
     y: mx.array
     committed_conv_state: mx.array
     committed_state: mx.array
-    capture: DeferredGDNCapture
+    capture: DeferredGDNCapture | DeferredGDNPackedCapture
     spec_conv_state: mx.array
     spec_state: mx.array
 
@@ -129,6 +148,13 @@ def geometry_supported(hv: int, hk: int, hd: int) -> bool:
 
 def _dims(hv: int, hk: int, hd: int) -> tuple[int, int, int, int, int, int]:
     return _rows._dims(hv, hk, hd)
+
+
+def packed_proj_width(hv: int, hk: int, hd: int = _HD) -> int:
+    """Total width ``C + V_DIM + 2*HV`` of a fused GDN input projection (``qkv | z | b | a``)."""
+
+    hv_i, _hk_i, _hd_i, _qk, v_dim, c = _dims(hv, hk, hd)
+    return c + v_dim + 2 * hv_i
 
 
 def split_cur_proj(
@@ -183,21 +209,91 @@ def empty_capture(
     )
 
 
-def pad_capture(
-    capture: DeferredGDNCapture | tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+def empty_packed_capture(
     prev_max: int,
-) -> DeferredGDNCapture:
+    *,
+    hv: int,
+    hk: int,
+    hd: int = _HD,
+    dtype: mx.Dtype = mx.bfloat16,
+    batched: bool = True,
+) -> DeferredGDNPackedCapture:
+    """Zero-initialized static-shape packed capture ``(proj, k, v)`` for ``prev_keep == 0``."""
+
+    prev_max_i = int(prev_max)
+    if prev_max_i < 0 or prev_max_i > MAX_PREV:
+        raise ValueError(f"prev_max must be in 0..{MAX_PREV}, got {prev_max_i}")
+    hv_i, hk_i, hd_i, _qk, v_dim, c = _dims(hv, hk, hd)
+    total_proj = c + v_dim + 2 * hv_i
+    prefix = (1, prev_max_i) if batched else (prev_max_i,)
+    return DeferredGDNPackedCapture(
+        proj=mx.zeros((*prefix, total_proj), dtype=dtype),
+        k=mx.zeros((*prefix, hk_i, hd_i), dtype=dtype),
+        v=mx.zeros((*prefix, hv_i, hd_i), dtype=dtype),
+    )
+
+
+def _is_packed_capture(prev_capture: object) -> bool:
+    if isinstance(prev_capture, DeferredGDNPackedCapture):
+        return True
+    if isinstance(prev_capture, DeferredGDNCapture):
+        return False
+    if isinstance(prev_capture, tuple):
+        if len(prev_capture) == 3:
+            return True
+        if len(prev_capture) == 5:
+            return False
+    raise ValueError(
+        "prev_capture must be DeferredGDNPackedCapture / 3-tuple (proj, k, v) "
+        "or DeferredGDNCapture / 5-tuple (qkv, k, v, a, b)"
+    )
+
+
+def pad_capture(
+    capture: (
+        DeferredGDNPackedCapture
+        | DeferredGDNCapture
+        | tuple[mx.array, mx.array, mx.array]
+        | tuple[mx.array, mx.array, mx.array, mx.array, mx.array]
+    ),
+    prev_max: int,
+) -> DeferredGDNPackedCapture | DeferredGDNCapture:
     """Pad (or pass through) captured rows along the sequence axis to static width ``prev_max``.
 
-    When the capture already has sequence length ``prev_max``, returns it with
-    zero copies.  Useful when verify width varies across rounds (e.g. copy
-    windows) while keeping a fixed compiled ``PREV_MAX`` input shape.
+    Supports both packed 3-tensor ``DeferredGDNPackedCapture`` and legacy
+    5-tensor ``DeferredGDNCapture``.  When the capture already has sequence
+    length ``prev_max``, returns it with zero copies.  Useful when verify width
+    varies across rounds (e.g. copy windows) while keeping a fixed compiled
+    ``PREV_MAX`` input shape.
     """
 
-    cap = capture if isinstance(capture, DeferredGDNCapture) else DeferredGDNCapture(*capture)
     prev_max_i = int(prev_max)
     if prev_max_i < 1 or prev_max_i > MAX_PREV:
         raise ValueError(f"prev_max must be in 1..{MAX_PREV}, got {prev_max_i}")
+    packed = _is_packed_capture(capture)
+    if packed:
+        cap_p = capture if isinstance(capture, DeferredGDNPackedCapture) else DeferredGDNPackedCapture(*capture)
+        batched = cap_p.proj.ndim == 3
+        seq_axis = 1 if batched else 0
+        cur_len = int(cap_p.proj.shape[seq_axis])
+        if cur_len == prev_max_i:
+            return cap_p
+        if cur_len > prev_max_i:
+            raise ValueError(f"capture length {cur_len} exceeds target prev_max={prev_max_i}")
+        pad_n = prev_max_i - cur_len
+
+        def _pad_one_p(arr: mx.array) -> mx.array:
+            pad_width = [(0, 0)] * arr.ndim
+            pad_width[seq_axis] = (0, pad_n)
+            return mx.pad(arr, pad_width)
+
+        return DeferredGDNPackedCapture(
+            proj=_pad_one_p(cap_p.proj),
+            k=_pad_one_p(cap_p.k),
+            v=_pad_one_p(cap_p.v),
+        )
+
+    cap = capture if isinstance(capture, DeferredGDNCapture) else DeferredGDNCapture(*capture)
     batched = cap.qkv.ndim == 3
     seq_axis = 1 if batched else 0
     cur_len = int(cap.qkv.shape[seq_axis])
@@ -348,6 +444,22 @@ def commit_conv_state(
 # Single-launch Metal kernel: Step A (deferred commit) + Step B + Step C (verify)
 # ---------------------------------------------------------------------------
 
+_PACKED_PREV_PREAMBLE = r"""
+    const size_t PPS = (size_t)prev_proj_strides[0];
+    #define PREV_QKV_AT(r, c_idx) prev_proj[(size_t)(r) * PPS + (size_t)(c_idx)]
+    #define PREV_B_AT(r, h_idx)   prev_proj[(size_t)(r) * PPS + (size_t)(C + V_DIM) + (size_t)(h_idx)]
+    #define PREV_A_AT(r, h_idx)   prev_proj[(size_t)(r) * PPS + (size_t)(C + V_DIM + HV) + (size_t)(h_idx)]
+"""
+
+_SPLIT_PREV_PREAMBLE = r"""
+    const size_t PXS = (size_t)prev_qkv_strides[0];
+    const size_t PAS = (size_t)prev_a_strides[0];
+    const size_t PBS = (size_t)prev_b_strides[0];
+    #define PREV_QKV_AT(r, c_idx) prev_qkv[(size_t)(r) * PXS + (size_t)(c_idx)]
+    #define PREV_B_AT(r, h_idx)   prev_b[(size_t)(r) * PBS + (size_t)(h_idx)]
+    #define PREV_A_AT(r, h_idx)   prev_a[(size_t)(r) * PAS + (size_t)(h_idx)]
+"""
+
 _FUSED_PROJ_PREAMBLE = r"""
     const size_t PKS = (size_t)prev_k_strides[0];
     const size_t PVS = (size_t)prev_v_strides[0];
@@ -385,9 +497,7 @@ _SOURCE = r"""
 
     const size_t DS = (size_t)base_dstate_strides[0];
     const size_t SS = (size_t)base_conv_strides[0];
-    const size_t PXS = (size_t)prev_qkv_strides[0];
-    const size_t PAS = (size_t)prev_a_strides[0];
-    const size_t PBS = (size_t)prev_b_strides[0];
+%(prev_preamble)s
 %(proj_preamble)s
 
     const int pk_raw = prev_keep[0];
@@ -406,10 +516,10 @@ _SOURCE = r"""
     threadgroup float pbeta[PBUF];
 
     // ---- Step A (conv) + Step C (conv + silu) over this head's 3*HD channels ----
-    // When pk == 0, t in {0, 1, 2} is strictly < 3 so prev_qkv is never touched.
+    // When pk == 0, t in {0, 1, 2} is strictly < 3 so prev_qkv/prev_proj is never touched.
     #define PREV_CONV_STREAM(t, g) \
         ((t) < 3 ? base_conv[((size_t)(t) * (size_t)C + (size_t)(g)) * SS] \
-                 : prev_qkv[(size_t)((t) - 3) * PXS + (size_t)(g)])
+                 : PREV_QKV_AT((t) - 3, g))
 
     float own[S];
     for (int s = 0; s < S; ++s) {
@@ -508,8 +618,8 @@ _SOURCE = r"""
     // Previous round gates and captured (k, v) prefix rows (skipped completely when pk == 0)
     if (pk > 0) {
         if (tid < (uint)pk) {
-            const T pa = prev_a[(size_t)tid * PAS + hv];
-            const T pb = prev_b[(size_t)tid * PBS + hv];
+            const T pa = PREV_A_AT(tid, hv);
+            const T pb = PREV_B_AT(tid, hv);
             pdecay[tid] = gdn_rows_decay(static_cast<float>(A_log[hv]), pa, dt_bias[hv]);
             pbeta[tid] = tables[(size_t)as_type<ushort>(pb)];
         }
@@ -735,6 +845,9 @@ _SOURCE = r"""
 #endif
         }
     }
+    #undef PREV_QKV_AT
+    #undef PREV_B_AT
+    #undef PREV_A_AT
     #undef CUR_QKV_AT
     #undef CUR_Z_AT
     #undef CUR_B_AT
@@ -750,6 +863,7 @@ def _kernel(
     hk: int,
     hd: int,
     *,
+    prev_packed: bool,
     fused_proj: bool,
     emit_spec_state: bool,
     wide_s: bool,
@@ -761,7 +875,13 @@ def _kernel(
         raise RuntimeError(why)
     hv_i, hk_i, hd_i, qk, v_dim, c = _dims(hv, hk, hd)
     hv_per_hk = hv_i // hk_i
-    mode_tag = ("fp" if fused_proj else "sp") + ("_spec" if emit_spec_state else "") + ("_w" if wide_s else "")
+    mode_tag = (
+        ("pp" if prev_packed else "ps")
+        + "_"
+        + ("fp" if fused_proj else "sp")
+        + ("_spec" if emit_spec_state else "")
+        + ("_w" if wide_s else "")
+    )
     header = (
         ops
         + _rows._DECAY
@@ -773,58 +893,46 @@ def _kernel(
         + f"constant constexpr int HD = {hd_i};\n"
         + f"constant constexpr int HV = {hv_i};\n"
         + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
+        + f"#define PREV_PACKED {1 if prev_packed else 0}\n"
         + f"#define FUSED_PROJ {1 if fused_proj else 0}\n"
         + f"#define EMIT_SPEC_STATE {1 if emit_spec_state else 0}\n"
         + f"#define WIDE_S {1 if wide_s else 0}\n"
     )
+    prev_inputs = (
+        ["prev_proj", "prev_k", "prev_v"]
+        if prev_packed
+        else ["prev_qkv", "prev_k", "prev_v", "prev_a", "prev_b"]
+    )
+    cur_inputs = ["cur_proj"] if fused_proj else ["cur_qkv", "cur_z", "cur_a", "cur_b"]
+    input_names = [
+        "base_dstate",
+        "base_conv",
+        *prev_inputs,
+        "prev_keep",
+        *cur_inputs,
+        "cw",
+        "A_log",
+        "dt_bias",
+        "norm_w",
+        "tables",
+    ]
     if fused_proj:
-        input_names = [
-            "base_dstate",
-            "base_conv",
-            "prev_qkv",
-            "prev_k",
-            "prev_v",
-            "prev_a",
-            "prev_b",
-            "prev_keep",
-            "cur_proj",
-            "cw",
-            "A_log",
-            "dt_bias",
-            "norm_w",
-            "tables",
-        ]
         output_names = (
             ["y", "committed_conv", "committed_dstate", "k_out", "v_out", "spec_conv", "spec_dstate"]
             if emit_spec_state
             else ["y", "committed_conv", "committed_dstate", "k_out", "v_out"]
         )
     else:
-        input_names = [
-            "base_dstate",
-            "base_conv",
-            "prev_qkv",
-            "prev_k",
-            "prev_v",
-            "prev_a",
-            "prev_b",
-            "prev_keep",
-            "cur_qkv",
-            "cur_z",
-            "cur_a",
-            "cur_b",
-            "cw",
-            "A_log",
-            "dt_bias",
-            "norm_w",
-            "tables",
-        ]
         output_names = (
             ["yv_out", "conv_both", "committed_dstate", "spec_dstate", "k_out"]
             if emit_spec_state
             else ["y", "committed_conv", "committed_dstate", "k_out", "v_out"]
         )
     source = _SOURCE.replace(
+        "%(prev_preamble)s",
+        _PACKED_PREV_PREAMBLE if prev_packed else _SPLIT_PREV_PREAMBLE,
+        1,
+    ).replace(
         "%(proj_preamble)s",
         _FUSED_PROJ_PREAMBLE if fused_proj else _SEPARATE_PROJ_PREAMBLE,
         1,
@@ -846,7 +954,7 @@ def serving_threads() -> int:
     dtype = mx.bfloat16
     hv, hk, hd = 32, 16, _HD
     _hv, _hk, _hd, _qk, v_dim, c = _dims(hv, hk, hd)
-    cap = empty_capture(4, hv=hv, hk=hk, hd=hd, dtype=dtype, batched=True)
+    cap = empty_packed_capture(4, hv=hv, hk=hk, hd=hd, dtype=dtype, batched=True)
     for threads in THREAD_LAYOUTS:
         try:
             out = deferred_gdn_verify_step(
@@ -950,10 +1058,45 @@ def _unpack_capture(
     return pqkv, pk, pv, pa, pb, prev_max
 
 
+def _unpack_packed_capture(
+    prev_capture: DeferredGDNPackedCapture | tuple[mx.array, mx.array, mx.array],
+    *,
+    hv: int,
+    hk: int,
+    hd: int,
+    qk: int,
+    v_dim: int,
+    c: int,
+) -> tuple[mx.array, mx.array, mx.array, int]:
+    cap = (
+        prev_capture
+        if isinstance(prev_capture, DeferredGDNPackedCapture)
+        else DeferredGDNPackedCapture(*prev_capture)
+    )
+    total_proj = c + v_dim + 2 * hv
+    pproj, _ = _as_2d_rows(cap.proj, total_proj, "prev_capture.proj")
+    pk = _as_2d_head_rows(cap.k, hk, hd, "prev_capture.k")
+    pv = _as_2d_head_rows(cap.v, hv, hd, "prev_capture.v")
+    prev_max = int(pproj.shape[0])
+    if int(pk.shape[0]) != prev_max or int(pv.shape[0]) != prev_max:
+        raise ValueError(
+            "prev_capture row counts disagree: "
+            f"proj={pproj.shape}, k={pk.shape}, v={pv.shape}"
+        )
+    if prev_max > MAX_PREV:
+        raise ValueError(f"prev_max={prev_max} exceeds MAX_PREV={MAX_PREV}")
+    return pproj, pk, pv, prev_max
+
+
 def deferred_gdn_verify_step(
     base_state: mx.array,
     base_conv_state: mx.array,
-    prev_capture: DeferredGDNCapture | tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+    prev_capture: (
+        DeferredGDNPackedCapture
+        | DeferredGDNCapture
+        | tuple[mx.array, mx.array, mx.array]
+        | tuple[mx.array, mx.array, mx.array, mx.array, mx.array]
+    ),
     prev_keep: mx.array | int,
     *,
     cur_proj: Optional[mx.array] = None,
@@ -970,12 +1113,21 @@ def deferred_gdn_verify_step(
     context: str = COMPILED,
     emit_spec_state: bool = False,
     threads: Optional[int] = None,
+    packed_capture: Optional[bool] = None,
 ) -> DeferredGDNVerifyOutput | DeferredGDNVerifySpecOutput:
     """Single-launch deferred-commit GDN verify step.
 
     Accepts either fused ``cur_proj`` (shape ``[1, S, C + V_DIM + 2*HV]`` or
     ``[S, C + V_DIM + 2*HV]``, layout ``qkv | z | b | a``) OR separate
-    ``(cur_qkv, cur_z, cur_a, cur_b)``.
+    ``(cur_qkv, cur_z, cur_a, cur_b)``, and either packed 3-tensor
+    ``prev_capture = (prev_proj, prev_k, prev_v)`` (zero-copy!) OR legacy
+    5-tensor ``(prev_qkv, prev_k, prev_v, prev_a, prev_b)``.
+
+    When ``prev_capture`` is packed and ``cur_proj`` is supplied (or
+    ``packed_capture=True``), the kernel reads both previous and current
+    projections directly by row stride and returns ``cur_proj`` itself in a
+    3-tensor ``DeferredGDNPackedCapture`` with zero ``mx.contiguous`` copies
+    and zero ``mx.split`` slices.
 
     ``prev_keep`` should be an ``mx.array([k], dtype=mx.int32)`` scalar so one
     compiled graph / native replay serves every ``0 <= k <= PREV_MAX`` without
@@ -1020,14 +1172,23 @@ def deferred_gdn_verify_step(
     hk = rem // (2 * hd_v)
     hv, hk, hd, qk, v_dim, c = _dims(hv, hk, hd_v)
 
+    prev_packed = _is_packed_capture(prev_capture)
     fused_proj = cur_proj is not None
+    if packed_capture is None:
+        return_packed = prev_packed and fused_proj
+    else:
+        return_packed = bool(packed_capture)
+        if return_packed and not fused_proj:
+            raise ValueError("packed_capture=True requires cur_proj")
+
     if fused_proj:
         if any(x is not None for x in (cur_qkv, cur_z, cur_a, cur_b)):
             raise ValueError("pass either cur_proj or separate (cur_qkv, cur_z, cur_a, cur_b), not both")
         proj_2d, proj_batched = _as_2d_rows(cur_proj, c + v_dim + 2 * hv, "cur_proj")
         rows = int(proj_2d.shape[0])
         dtype = proj_2d.dtype
-        cqkv_cap, _cz_cap, ca_cap, cb_cap = split_cur_proj(cur_proj, hv=hv, hk=hk, hd=hd)
+        if not return_packed:
+            cqkv_cap, _cz_cap, ca_cap, cb_cap = split_cur_proj(cur_proj, hv=hv, hk=hk, hd=hd)
         batched = batched or proj_batched
     else:
         if any(x is None for x in (cur_qkv, cur_z, cur_a, cur_b)):
@@ -1066,11 +1227,20 @@ def deferred_gdn_verify_step(
             f"A_log={tuple(A_log.shape)}, dt_bias={tuple(dt_bias.shape)}, norm_w={tuple(norm_w.shape)}"
         )
 
-    pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d, prev_max = _unpack_capture(
-        prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
-    )
-    if any(t.dtype != dtype for t in (pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d)):
-        raise ValueError("all prev_capture tensors must match current dtype")
+    if prev_packed:
+        pproj_2d, pk_2d, pv_2d, prev_max = _unpack_packed_capture(
+            prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
+        )
+        if any(t.dtype != dtype for t in (pproj_2d, pk_2d, pv_2d)):
+            raise ValueError("all prev_capture tensors must match current dtype")
+        prev_inputs = [pproj_2d, pk_2d, pv_2d]
+    else:
+        pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d, prev_max = _unpack_capture(
+            prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
+        )
+        if any(t.dtype != dtype for t in (pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d)):
+            raise ValueError("all prev_capture tensors must match current dtype")
+        prev_inputs = [pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d]
 
     pk_arr = _normalize_prev_keep(prev_keep)
     tables = gate_tables(dtype, context, output_gate_type)
@@ -1086,6 +1256,7 @@ def deferred_gdn_verify_step(
         hv,
         hk,
         hd,
+        prev_packed=prev_packed,
         fused_proj=fused_proj,
         emit_spec_state=bool(emit_spec_state),
         wide_s=wide_s,
@@ -1103,11 +1274,7 @@ def deferred_gdn_verify_step(
         inputs = [
             base_state.reshape(-1),
             base_conv_state.reshape(-1),
-            pqkv_2d,
-            pk_2d,
-            pv_2d,
-            pa_2d,
-            pb_2d,
+            *prev_inputs,
             pk_arr,
             proj_2d,
             cw_flat,
@@ -1143,11 +1310,7 @@ def deferred_gdn_verify_step(
         inputs = [
             base_state.reshape(-1),
             base_conv_state.reshape(-1),
-            pqkv_2d,
-            pk_2d,
-            pv_2d,
-            pa_2d,
-            pb_2d,
+            *prev_inputs,
             pk_arr,
             cqkv_2d,
             cz_2d,
@@ -1189,16 +1352,24 @@ def deferred_gdn_verify_step(
         y_out = y_2d.reshape(1, rows, hv, hd)
         c_conv_out = c_conv.reshape(1, 3, c)
         c_delta_out = c_delta.reshape(1, hv, hd, hd)
-        qkv_next = mx.contiguous(cqkv_cap if cqkv_cap.ndim == 3 else cqkv_cap[None, ...])
-        a_next = mx.contiguous(ca_cap if ca_cap.ndim == 3 else ca_cap[None, ...])
-        b_next = mx.contiguous(cb_cap if cb_cap.ndim == 3 else cb_cap[None, ...])
-        next_cap = DeferredGDNCapture(
-            qkv=qkv_next,
-            k=k_2d.reshape(1, rows, hk, hd),
-            v=v_2d.reshape(1, rows, hv, hd),
-            a=a_next,
-            b=b_next,
-        )
+        if return_packed:
+            proj_next = cur_proj if cur_proj.ndim == 3 else cur_proj[None, ...]
+            next_cap = DeferredGDNPackedCapture(
+                proj=proj_next,
+                k=k_2d.reshape(1, rows, hk, hd),
+                v=v_2d.reshape(1, rows, hv, hd),
+            )
+        else:
+            qkv_next = mx.contiguous(cqkv_cap if cqkv_cap.ndim == 3 else cqkv_cap[None, ...])
+            a_next = mx.contiguous(ca_cap if ca_cap.ndim == 3 else ca_cap[None, ...])
+            b_next = mx.contiguous(cb_cap if cb_cap.ndim == 3 else cb_cap[None, ...])
+            next_cap = DeferredGDNCapture(
+                qkv=qkv_next,
+                k=k_2d.reshape(1, rows, hk, hd),
+                v=v_2d.reshape(1, rows, hv, hd),
+                a=a_next,
+                b=b_next,
+            )
         if emit_spec_state:
             return DeferredGDNVerifySpecOutput(
                 y=y_out,
@@ -1216,16 +1387,24 @@ def deferred_gdn_verify_step(
         )
 
     y_out = y_2d.reshape(rows, hv, hd)
-    qkv_next = mx.contiguous(cqkv_cap.squeeze(0) if cqkv_cap.ndim == 3 else cqkv_cap)
-    a_next = mx.contiguous(ca_cap.squeeze(0) if ca_cap.ndim == 3 else ca_cap)
-    b_next = mx.contiguous(cb_cap.squeeze(0) if cb_cap.ndim == 3 else cb_cap)
-    next_cap = DeferredGDNCapture(
-        qkv=qkv_next,
-        k=k_2d.reshape(rows, hk, hd),
-        v=v_2d.reshape(rows, hv, hd),
-        a=a_next,
-        b=b_next,
-    )
+    if return_packed:
+        proj_next = cur_proj.squeeze(0) if cur_proj.ndim == 3 else cur_proj
+        next_cap = DeferredGDNPackedCapture(
+            proj=proj_next,
+            k=k_2d.reshape(rows, hk, hd),
+            v=v_2d.reshape(rows, hv, hd),
+        )
+    else:
+        qkv_next = mx.contiguous(cqkv_cap.squeeze(0) if cqkv_cap.ndim == 3 else cqkv_cap)
+        a_next = mx.contiguous(ca_cap.squeeze(0) if ca_cap.ndim == 3 else ca_cap)
+        b_next = mx.contiguous(cb_cap.squeeze(0) if cb_cap.ndim == 3 else cb_cap)
+        next_cap = DeferredGDNCapture(
+            qkv=qkv_next,
+            k=k_2d.reshape(rows, hk, hd),
+            v=v_2d.reshape(rows, hv, hd),
+            a=a_next,
+            b=b_next,
+        )
     if emit_spec_state:
         return DeferredGDNVerifySpecOutput(
             y=y_out,
@@ -1251,7 +1430,12 @@ def deferred_gdn_verify_step(
 def flush_deferred_state(
     base_state: mx.array,
     base_conv_state: mx.array,
-    prev_capture: DeferredGDNCapture | tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+    prev_capture: (
+        DeferredGDNPackedCapture
+        | DeferredGDNCapture
+        | tuple[mx.array, mx.array, mx.array]
+        | tuple[mx.array, mx.array, mx.array, mx.array, mx.array]
+    ),
     prev_keep: mx.array | int,
     *,
     A_log: mx.array,
@@ -1259,6 +1443,10 @@ def flush_deferred_state(
     threads: Optional[int] = None,
 ) -> CommittedGDNState:
     """Materialize the final committed ``(conv_state, delta_state)`` via ``gdn_commit.replay_step``.
+
+    Supports both packed 3-tensor ``DeferredGDNPackedCapture`` (zero-copy view
+    slice into ``gdn_commit.replay_step``) and legacy 5-tensor
+    ``DeferredGDNCapture``.
 
     Called when speculative generation finishes, snapshots to a session bank,
     or falls back to a non-deferred path (e.g., ``M=1`` eager decode or
@@ -1285,9 +1473,15 @@ def flush_deferred_state(
     hk = rem // (2 * hd_v)
     hv, hk, hd, qk, v_dim, c = _dims(hv, hk, hd_v)
 
-    pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d, prev_max = _unpack_capture(
-        prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
-    )
+    if _is_packed_capture(prev_capture):
+        pproj_2d, pk_2d, pv_2d, prev_max = _unpack_packed_capture(
+            prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
+        )
+        pqkv_2d, _pz_2d, pa_2d, pb_2d = split_cur_proj(pproj_2d, hv=hv, hk=hk, hd=hd)
+    else:
+        pqkv_2d, pk_2d, pv_2d, pa_2d, pb_2d, prev_max = _unpack_capture(
+            prev_capture, hv=hv, hk=hk, hd=hd, qk=qk, v_dim=v_dim, c=c
+        )
     keep_i = int(prev_keep.item()) if isinstance(prev_keep, mx.array) else int(prev_keep)
     if keep_i < 0 or keep_i > prev_max:
         raise ValueError(f"prev_keep={keep_i} out of range [0, {prev_max}]")
@@ -1321,7 +1515,12 @@ def flush_deferred_state(
 def stock_deferred_reference(
     base_state: mx.array,
     base_conv_state: mx.array,
-    prev_capture: DeferredGDNCapture | tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+    prev_capture: (
+        DeferredGDNPackedCapture
+        | DeferredGDNCapture
+        | tuple[mx.array, mx.array, mx.array]
+        | tuple[mx.array, mx.array, mx.array, mx.array, mx.array]
+    ),
     prev_keep: int,
     *,
     cur_proj: Optional[mx.array] = None,
@@ -1343,7 +1542,7 @@ def stock_deferred_reference(
     hv, hk, hd, qk, v_dim, c = _dims(hv, hk, hd)
     batched = base_state.ndim == 4
 
-    cap = prev_capture if isinstance(prev_capture, DeferredGDNCapture) else DeferredGDNCapture(*prev_capture)
+    prev_packed = _is_packed_capture(prev_capture)
     keep_i = int(prev_keep)
     conv_pre = base_conv_state if base_conv_state.ndim == 3 else base_conv_state[None, ...]
     delta_pre = base_state if base_state.ndim == 4 else base_state[None, ...]
@@ -1352,11 +1551,23 @@ def stock_deferred_reference(
         committed_conv = mx.contiguous(conv_pre)
         committed_delta = mx.contiguous(delta_pre)
     else:
-        pqkv = cap.qkv if cap.qkv.ndim == 3 else cap.qkv[None, ...]
-        pk = _as_2d_head_rows(cap.k, hk, hd, "prev_capture.k").reshape(1, -1, hk, hd)
-        pv = _as_2d_head_rows(cap.v, hv, hd, "prev_capture.v").reshape(1, -1, hv, hd)
-        pa = cap.a if cap.a.ndim == 3 else cap.a[None, ...]
-        pb = cap.b if cap.b.ndim == 3 else cap.b[None, ...]
+        if prev_packed:
+            cap_p = (
+                prev_capture
+                if isinstance(prev_capture, DeferredGDNPackedCapture)
+                else DeferredGDNPackedCapture(*prev_capture)
+            )
+            pproj = cap_p.proj if cap_p.proj.ndim == 3 else cap_p.proj[None, ...]
+            pqkv, _pz, pa, pb = split_cur_proj(pproj, hv=hv, hk=hk, hd=hd)
+            pk = _as_2d_head_rows(cap_p.k, hk, hd, "prev_capture.k").reshape(1, -1, hk, hd)
+            pv = _as_2d_head_rows(cap_p.v, hv, hd, "prev_capture.v").reshape(1, -1, hv, hd)
+        else:
+            cap = prev_capture if isinstance(prev_capture, DeferredGDNCapture) else DeferredGDNCapture(*prev_capture)
+            pqkv = cap.qkv if cap.qkv.ndim == 3 else cap.qkv[None, ...]
+            pk = _as_2d_head_rows(cap.k, hk, hd, "prev_capture.k").reshape(1, -1, hk, hd)
+            pv = _as_2d_head_rows(cap.v, hv, hd, "prev_capture.v").reshape(1, -1, hv, hd)
+            pa = cap.a if cap.a.ndim == 3 else cap.a[None, ...]
+            pb = cap.b if cap.b.ndim == 3 else cap.b[None, ...]
         committed_conv, committed_delta = _commit.stock_replay(
             pqkv,
             mx.zeros_like(pk),
@@ -1457,49 +1668,56 @@ def _probe() -> Optional[str]:
                 _, _, _, _pq, pk, pv = _rows.stock_rows(
                     pqkv, _pz, pa, pb, base_conv, conv_w, A_log, dt_bias, base_delta, norm
                 )
-                cap = DeferredGDNCapture(
+                cap_split = DeferredGDNCapture(
                     qkv=pqkv[None, ...],
                     k=pk.reshape(1, 4, hk, hd),
                     v=pv.reshape(1, 4, hv, hd),
                     a=pa[None, ...],
                     b=pb[None, ...],
                 )
-                mx.eval(cap, wide, base_conv, base_delta, norm.weight)
+                cap_packed = DeferredGDNPackedCapture(
+                    proj=prev_wide[None, ...],
+                    k=pk.reshape(1, 4, hk, hd),
+                    v=pv.reshape(1, 4, hv, hd),
+                )
+                wide_b = wide[None, ...]
+                mx.eval(cap_split, cap_packed, wide_b, base_conv, base_delta, norm.weight)
 
                 for keep in (0, 2):
                     want = stock_deferred_reference(
                         base_delta[None, ...],
                         base_conv[None, ...],
-                        cap,
+                        cap_packed,
                         keep,
-                        cur_proj=wide[None, ...],
+                        cur_proj=wide_b,
                         conv_w=conv_w,
                         A_log=A_log,
                         dt_bias=dt_bias,
                         norm=norm,
                     )
-                    got = deferred_gdn_verify_step(
-                        base_delta[None, ...],
-                        base_conv[None, ...],
-                        cap,
-                        mx.array([keep], dtype=mx.int32),
-                        cur_proj=wide[None, ...],
-                        conv_w=conv_w,
-                        A_log=A_log,
-                        dt_bias=dt_bias,
-                        norm_w=norm.weight,
-                        eps=float(norm.eps),
-                        output_gate_type=gate_type,
-                        context=EAGER_VERIFY,
-                        emit_spec_state=True,
-                    )
-                    mx.eval(want, got)
-                    for field in ("y", "committed_conv_state", "committed_state", "spec_conv_state", "spec_state"):
-                        if not launch_cuts.bits_equal(getattr(want, field), getattr(got, field)):
-                            return (
-                                f"{field} differs at hv={hv}, hk={hk}, {dtype}, "
-                                f"gate={gate_type}, prev_keep={keep}"
-                            )
+                    for tag, cap_in in (("packed", cap_packed), ("split", cap_split)):
+                        got = deferred_gdn_verify_step(
+                            base_delta[None, ...],
+                            base_conv[None, ...],
+                            cap_in,
+                            mx.array([keep], dtype=mx.int32),
+                            cur_proj=wide_b,
+                            conv_w=conv_w,
+                            A_log=A_log,
+                            dt_bias=dt_bias,
+                            norm_w=norm.weight,
+                            eps=float(norm.eps),
+                            output_gate_type=gate_type,
+                            context=EAGER_VERIFY,
+                            emit_spec_state=True,
+                        )
+                        mx.eval(want, got)
+                        for field in ("y", "committed_conv_state", "committed_state", "spec_conv_state", "spec_state"):
+                            if not launch_cuts.bits_equal(getattr(want, field), getattr(got, field)):
+                                return (
+                                    f"{field} ({tag}) differs at hv={hv}, hk={hk}, {dtype}, "
+                                    f"gate={gate_type}, prev_keep={keep}"
+                                )
     return None
 
 
@@ -1522,6 +1740,7 @@ __all__ = [
     "CUT",
     "CommittedGDNState",
     "DeferredGDNCapture",
+    "DeferredGDNPackedCapture",
     "DeferredGDNVerifyOutput",
     "DeferredGDNVerifySpecOutput",
     "MAX_PREV",
@@ -1533,10 +1752,12 @@ __all__ = [
     "commit_conv_state",
     "deferred_gdn_verify_step",
     "empty_capture",
+    "empty_packed_capture",
     "flush_deferred_state",
     "gate_tables",
     "geometry_supported",
     "output_gate_table",
+    "packed_proj_width",
     "pad_capture",
     "reset_for_tests",
     "serving_threads",

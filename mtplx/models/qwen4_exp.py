@@ -988,7 +988,123 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
 
         fused_in = getattr(self, "in_proj_fused", None)
         if fused_in is not None:
+            prev_keep = _DEFERRED_GDN_PREV_KEEP.get()
+            if (
+                prev_keep is not None
+                and S > 1
+                and cache is not None
+                and mask is None
+                and not self.training
+            ):
+                prev_cap = getattr(cache, "_mtplx_deferred_prev", None)
+                if prev_cap is not None and cache[0] is not None and cache[1] is not None:
+                    from mtplx.kernels import gdn_deferred_verify
+
+                    hv = int(self.num_v_heads)
+                    hk = int(self.num_k_heads)
+                    hd = int(self.head_v_dim)
+                    if gdn_deferred_verify.geometry_supported(hv, hk, hd):
+                        v_dim = hv * hd
+                        c = int(self.conv_dim)
+                        packed_layout_ok = (
+                            hasattr(fused_in, "weight")
+                            and hasattr(fused_in, "scales")
+                            and hasattr(fused_in, "biases")
+                            and list(getattr(fused_in, "_splits", ()))
+                            == [c, c + v_dim, c + v_dim + hv]
+                            and int(fused_in.weight.shape[0]) == c + v_dim + 2 * hv
+                        )
+                        if packed_layout_ok:
+                            cur_proj = _projection(
+                                inputs,
+                                fused_in.weight,
+                                fused_in.scales,
+                                fused_in.biases,
+                                group_size=fused_in.group_size,
+                                bits=fused_in.bits,
+                                mode=fused_in.mode,
+                            )
+                            res = gdn_deferred_verify.deferred_gdn_verify_step(
+                                cache[1],
+                                cache[0],
+                                prev_cap,
+                                prev_keep,
+                                cur_proj=cur_proj,
+                                conv_w=self.conv1d.weight,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                norm_w=self.norm.weight,
+                                eps=float(self.norm.eps),
+                                output_gate_type=getattr(
+                                    self, "output_gate_type", "sigmoid"
+                                ),
+                                emit_spec_state=False,
+                            )
+                        else:
+                            qkv, z, b, a = fused_in(inputs)
+                            res = gdn_deferred_verify.deferred_gdn_verify_step(
+                                cache[1],
+                                cache[0],
+                                prev_cap,
+                                prev_keep,
+                                cur_qkv=qkv,
+                                cur_z=z,
+                                cur_a=a,
+                                cur_b=b,
+                                conv_w=self.conv1d.weight,
+                                A_log=self.A_log,
+                                dt_bias=self.dt_bias,
+                                norm_w=self.norm.weight,
+                                eps=float(self.norm.eps),
+                                output_gate_type=getattr(
+                                    self, "output_gate_type", "sigmoid"
+                                ),
+                                emit_spec_state=False,
+                            )
+                        cache[0] = res.committed_conv_state
+                        cache[1] = res.committed_state
+                        if _VERIFY_CAPTURE.get():
+                            if isinstance(
+                                res.capture,
+                                gdn_deferred_verify.DeferredGDNPackedCapture,
+                            ):
+                                cache._mtplx_verify_rows = (
+                                    res.capture.proj,
+                                    res.capture.k,
+                                    res.capture.k,
+                                    res.capture.v,
+                                    res.capture.proj,
+                                    res.capture.proj,
+                                )
+                            else:
+                                cache._mtplx_verify_rows = (
+                                    res.capture.qkv,
+                                    res.capture.k,
+                                    res.capture.k,
+                                    res.capture.v,
+                                    res.capture.a,
+                                    res.capture.b,
+                                )
+                        cache.advance(S)
+                        return _linear(self.out_proj, res.y.reshape(B, S, -1))
             qkv, z, b, a = fused_in(inputs)
+            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+                # Launch cut gdn_rows (class A, proved on this layer's own
+                # weights at install): the conv, both gates, the recurrence,
+                # the norm and the output gate of these rows in one launch.
+                from mtplx.kernels import gdn_rows_fused
+
+                served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
+                if served is not None:
+                    return served
+            z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
+        else:
+            qkv = _linear(self.in_proj_qkv, inputs)
+            z = _linear(self.in_proj_z, inputs).reshape(
+                B, S, self.num_v_heads, self.head_v_dim
+            )
+            b = self.in_proj_b(inputs)
+            a = self.in_proj_a(inputs)
             prev_keep = _DEFERRED_GDN_PREV_KEEP.get()
             if (
                 prev_keep is not None
@@ -1018,7 +1134,9 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                             dt_bias=self.dt_bias,
                             norm_w=self.norm.weight,
                             eps=float(self.norm.eps),
-                            output_gate_type=getattr(self, "output_gate_type", "sigmoid"),
+                            output_gate_type=getattr(
+                                self, "output_gate_type", "sigmoid"
+                            ),
                             emit_spec_state=False,
                         )
                         cache[0] = res.committed_conv_state
@@ -1034,23 +1152,6 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                             )
                         cache.advance(S)
                         return _linear(self.out_proj, res.y.reshape(B, S, -1))
-            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
-                # Launch cut gdn_rows (class A, proved on this layer's own
-                # weights at install): the conv, both gates, the recurrence,
-                # the norm and the output gate of these rows in one launch.
-                from mtplx.kernels import gdn_rows_fused
-
-                served = gdn_rows_fused.forward(self, inputs, qkv, z, a, b, mask, cache)
-                if served is not None:
-                    return served
-            z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
-        else:
-            qkv = _linear(self.in_proj_qkv, inputs)
-            z = _linear(self.in_proj_z, inputs).reshape(
-                B, S, self.num_v_heads, self.head_v_dim
-            )
-            b = self.in_proj_b(inputs)
-            a = self.in_proj_a(inputs)
 
         if cache is not None and cache[0] is not None:
             conv_state = cache[0]
