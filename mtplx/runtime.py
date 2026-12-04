@@ -1379,7 +1379,7 @@ def load(
                 )
                 coalesced_report = moe_grouped_verify.install(
                     layers_m,
-                    rows=(2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 16),
+                    rows=tuple(range(1, 17)),
                     down_mode=down_mode,
                 )
                 runtime.qwen4_moe_coalesced_report = coalesced_report
@@ -1389,6 +1389,11 @@ def load(
                     f"down_mode={down_mode}",
                     flush=True,
                 )
+        from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
+
+        if qwen4_qproduct_enabled():
+            runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
+            logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).
