@@ -14533,6 +14533,13 @@ def generate_mtpk(
             os.environ.get("MTPLX_ADAPTIVE_EV_CANDIDATES"),
             max_verify_rows=15 if not (sampler.temperature <= 0 and row_stable_verify_enabled()) else 8,
         )
+        _ev_text = getattr(rt.model, "language_model", rt.model)
+        _ev_args = getattr(_ev_text, "args", None)
+        _ev_is_moe = bool(
+            getattr(rt, "routed_moe_lane", False)
+            or int(getattr(_ev_args, "num_experts", 0) or 0) > 1
+            or int(getattr(_ev_args, "n_routed_experts", 0) or 0) > 1
+        )
         adaptive_policy = _adaptive_ev_depth.AdaptiveEVDepthController.from_seed_cache(
             model_id=str(
                 getattr(rt, "model_id", "")
@@ -14543,7 +14550,7 @@ def generate_mtpk(
             ),
             candidate_depths=_ev_candidates,
             initial_kv_len=len(prompt_ids),
-            is_moe=bool(getattr(rt, "routed_moe_lane", False)),
+            is_moe=_ev_is_moe,
         )
     if adaptive_policy is not None and getattr(adaptive_policy, "max_depth", 0) > speculative_depth:
         speculative_depth = int(adaptive_policy.max_depth)

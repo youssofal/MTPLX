@@ -1253,7 +1253,15 @@ class AdaptiveEVDepthController:
             next_wider = self._next_wider_candidate(best_d)
             if next_wider is not None and self._is_depth_stale(next_wider, b):
                 # Only probe wider when the immediate prefix has non-trivial survival.
-                prefix_ok = self._accept_ema[min(best_d - 1, self.max_depth - 1)] >= 0.30
+                # For MoE models, require cumulative survival >= 0.30 so low-survival
+                # d=2/3 prompts never waste compiles/rounds probing d=5/7.
+                if self.is_moe:
+                    surv = 1.0
+                    for i in range(min(best_d, self.max_depth)):
+                        surv *= self._accept_ema[i]
+                    prefix_ok = surv >= 0.30
+                else:
+                    prefix_ok = self._accept_ema[min(best_d - 1, self.max_depth - 1)] >= 0.30
                 if prefix_ok:
                     self._last_probe_round = self._cycles_observed
                     self._width_probes += 1
