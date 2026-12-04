@@ -319,6 +319,7 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
         "MTPLX_PLE_GPU": "auto",
         "MTPLX_PLE_FAST_DECODE": "1",
         "MTPLX_QSA_DENSE_VERIFY_FUSED": "1",
+        "MTPLX_QSA_GATHER_MIN_CONTEXT": "4096",
         "MTPLX_FRSPEC_PACK_BITS": "4",
         "MTPLX_HC_PREFILL_NAX": "1",
         "MTPLX_QSA_NAX_HALF2": "1",

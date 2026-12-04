@@ -828,6 +828,7 @@ def fast_lane_env_stamp(
             "MTPLX_PLE_GPU": "auto",
             "MTPLX_PLE_FAST_DECODE": "1",
             "MTPLX_QSA_DENSE_VERIFY_FUSED": "1",
+            "MTPLX_QSA_GATHER_MIN_CONTEXT": "4096",
             "MTPLX_FRSPEC_PACK_BITS": "4",
         }
     )

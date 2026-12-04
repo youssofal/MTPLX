@@ -866,6 +866,8 @@ class V3SchedulerConfig:
         execution_profile: ExecutionProfile | None = None,
         model_id: str = "mtplx_v3",
         verify_core: str = "native_v3",
+        enable_cow_prefix: bool = True,
+        enable_prefix_coalescing: bool = True,
         **planner_kwargs: Any,
     ) -> "V3SchedulerConfig":
         """Build a planner-priced scheduler config using ``recommended_max_lanes``."""
@@ -948,6 +950,8 @@ class V3SchedulerConfig:
             planner_recommended_lanes=recommended,
             storage_admission=storage_adm,
             admission_budget=budget,
+            enable_cow_prefix=enable_cow_prefix,
+            enable_prefix_coalescing=enable_prefix_coalescing,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2609,6 +2613,8 @@ class V3ServerSchedulerAdapter:
         model_scheduler: Any | None = None,
         model_id: str = "mtplx_v3",
         verify_core: str = "native_v3",
+        enable_cow_prefix: bool = True,
+        enable_prefix_coalescing: bool = True,
         clock: Callable[[], float] = time.monotonic,
         **planner_kwargs: Any,
     ) -> "V3ServerSchedulerAdapter":
@@ -2623,6 +2629,8 @@ class V3ServerSchedulerAdapter:
             execution_profile=execution_profile,
             model_id=model_id,
             verify_core=verify_core,
+            enable_cow_prefix=enable_cow_prefix,
+            enable_prefix_coalescing=enable_prefix_coalescing,
             **planner_kwargs,
         )
         cow_max = (

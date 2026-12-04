@@ -5170,6 +5170,7 @@ class CompiledVerifyBank:
         """
 
         width = _decode_length(input_ids)
+        self.flush_deferred_gdn(cache)
         receipt = self.stats.setdefault(
             "fixed_m4_copy_windows", {"compiled": {}, "traces": {}, "eager": {}}
         )

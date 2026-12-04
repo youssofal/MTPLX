@@ -10925,9 +10925,26 @@ class Qwen4ExpTextModel(nn.Module):
         def replay_gdn(layer, rows, pre):
             """One pure-GDN layer's (conv tail, state) after the kept rows."""
 
-            qkv, q, k, v, a, b = rows
             gdn = layer.linear_attn
             conv_pre = pre[0]
+            if len(rows) == 3:
+                from ..kernels import gdn_deferred_verify
+
+                if conv_pre is None:
+                    conv_pre = mx.zeros(
+                        (rows[0].shape[0], gdn.conv_kernel_size - 1, gdn.conv_dim),
+                        dtype=rows[0].dtype,
+                    )
+                flushed = gdn_deferred_verify.flush_deferred_state(
+                    pre[1],
+                    conv_pre,
+                    rows,
+                    keep_tokens,
+                    A_log=gdn.A_log,
+                    dt_bias=gdn.dt_bias,
+                )
+                return (flushed.conv_state, flushed.delta_state)
+            qkv, q, k, v, a, b = rows
             if conv_pre is None:
                 conv_pre = mx.zeros(
                     (qkv.shape[0], gdn.conv_kernel_size - 1, qkv.shape[2]),

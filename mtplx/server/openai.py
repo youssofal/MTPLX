@@ -30044,11 +30044,11 @@ def _qwen4_batch_mtp_enabled() -> bool:
 
 
 def _qwen4_cohort_wait_seconds() -> float:
-    raw = os.environ.get("MTPLX_QWEN4_COHORT_WAIT_MS", "8")
+    raw = os.environ.get("MTPLX_QWEN4_COHORT_WAIT_MS", "2")
     try:
         ms = float(raw)
     except (TypeError, ValueError):
-        ms = 8.0
+        ms = 2.0
     return max(0.0, ms / 1000.0)
 
 
@@ -30966,6 +30966,11 @@ def _init_v3_scheduler_adapter(
             if context_len is not None and int(context_len) > 0
             else (getattr(state, "context_window", None) or 4096)
         )
+        # Size max_lanes for typical concurrent contexts (<= 32K/lane) so 1M-window
+        # models (e.g. Qwen4-35B-A3B on 128 GB Macs) unlock full 8-lane batching;
+        # live dynamic admission in V3ContinuousScheduler still enforces the exact
+        # physical total_kv_budget_bytes against each slot's real prompt + max_tokens.
+        lane_sizing_ctx = min(resolved_ctx, 32_768)
         explicit_cap = max_lanes_override
         if explicit_cap is None:
             arg_max = getattr(getattr(state, "args", None), "max_active_requests", None)
@@ -30980,10 +30985,14 @@ def _init_v3_scheduler_adapter(
             profile_digest=profile_digest,
             has_mtp=bool(getattr(getattr(state, "runtime", None), "mtp_enabled", False)),
         )
+        # Qwen4 batched execution driver creates fresh per-slot KV caches in prefill_fn
+        # and does not yet restore KV tensors from CowSlotView pages, so COW prefix
+        # skipping must stay disabled there to avoid skipping prefill on shared prefixes.
+        _is_qwen4_driver = _qwen4_model_and_lm_for_state(state)[0] is not None
         return V3ServerSchedulerAdapter.from_memory_plan(
             ram_gb=ram_gb,
             model_profile=mem_profile,
-            context_len=resolved_ctx,
+            context_len=lane_sizing_ctx,
             hooks=hooks if hooks is not None else _ServerV3SchedulerHooks(state),
             compute_mode=compute_mode,
             device_profile=device_profile or detect_device_work_profile(),
@@ -30994,6 +31003,8 @@ def _init_v3_scheduler_adapter(
                 getattr(getattr(state, "args", None), "verify_core", "native_v3")
                 or "native_v3"
             ),
+            enable_cow_prefix=not _is_qwen4_driver,
+            enable_prefix_coalescing=not _is_qwen4_driver,
             **planner_kwargs,
         )
     except Exception:

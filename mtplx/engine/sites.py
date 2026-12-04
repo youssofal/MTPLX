@@ -161,7 +161,8 @@ def commit_recurrent(
             inputs.extend(rows)
             inputs.extend(pre[:2])
         if all(hasattr(value, "nbytes") for value in inputs):
-            key = (int(keep_tokens), int(verified_tokens), len(items))
+            row_arity = len(items[0][1]) if items else 0
+            key = (int(keep_tokens), int(verified_tokens), len(items), row_arity)
             ticket = site.begin(
                 key,
                 inputs,

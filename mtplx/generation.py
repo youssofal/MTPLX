@@ -5102,7 +5102,7 @@ class _SModeRequestSession:
                     if (
                         isinstance(mod, nn.QuantizedLinear)
                         and getattr(mod, "mode", "affine") == "affine"
-                        and int(getattr(mod, "bits", 0)) in (4, 8)
+                        and int(getattr(mod, "bits", 0)) == 4
                         and int(getattr(mod, "group_size", 0)) >= 64
                         and getattr(mod, "scales", None) is not None
                         and getattr(mod, "biases", None) is not None
@@ -5115,6 +5115,19 @@ class _SModeRequestSession:
             k_dim = int(mod.weight.shape[1]) * (32 // bits)
             if k_dim % gs != 0:
                 return None
+            # Pre-cast scales/biases to FP16 once per module (zero per-round BF16->FP16 cast launches).
+            cached_s = getattr(mod, "_smode_scales_f16", None)
+            cached_b = getattr(mod, "_smode_biases_f16", None)
+            if cached_s is None or cached_b is None:
+                cached_s = (
+                    mod.scales if mod.scales.dtype == mx.float16 else mod.scales.astype(mx.float16)
+                )
+                cached_b = (
+                    mod.biases if mod.biases.dtype == mx.float16 else mod.biases.astype(mx.float16)
+                )
+                mx.eval(cached_s, cached_b)
+                mod._smode_scales_f16 = cached_s
+                mod._smode_biases_f16 = cached_b
 
             def _call(self_mod, x: mx.array):
                 if current_attention_phase() == "prefill" or x.ndim < 2:
@@ -5129,8 +5142,8 @@ class _SModeRequestSession:
                     y2d = _smode.smode_small_batch_dense_w4a8_linear(
                         x.reshape(rows, k_dim),
                         self_mod.weight,
-                        self_mod.scales,
-                        self_mod.biases,
+                        getattr(self_mod, "_smode_scales_f16", self_mod.scales),
+                        getattr(self_mod, "_smode_biases_f16", self_mod.biases),
                         profile,
                         phase=_smode.ExecutionPhase.VERIFY,
                         request_width=rows,
@@ -17326,6 +17339,10 @@ def generate_mtpk(
                 # The commit path (family replay or rollback) needs the
                 # pre-verify snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT:
                 # a block round without one cannot repair a partial accept.
+                # Flush any pending deferred GDN commit first so the snapshot
+                # and copy-window forward both see the true committed GDN state.
+                if compiled_verify_bank is not None:
+                    compiled_verify_bank.flush_deferred_gdn(cache)
                 started = time.perf_counter()
                 _cb_before = (
                     snapshot_untrimmable_cache_lazy(cache)
@@ -17766,6 +17783,10 @@ def generate_mtpk(
                             cache,
                             window_tokens=_lc_T,
                         )
+                    # Flush any pending deferred GDN commit BEFORE snapshotting
+                    # or forwarding a lookup-copy window so GDN state is exact.
+                    if compiled_verify_bank is not None:
+                        compiled_verify_bank.flush_deferred_gdn(cache)
                     _lc_before = None
                     if not _lc_skip_verify_snapshot or not _ccopy_capture_lane:
                         started = time.perf_counter()
