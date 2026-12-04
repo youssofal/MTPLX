@@ -231,11 +231,21 @@ def test_unadmitted_class_c_cuts_are_off_unless_named(monkeypatch):
 
 def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
     # Every class A cut is named here: the ones outside the default set must be just as bit-identical.
+    from mtplx.engine import runtime as engine_runtime
+
+    native_only_cuts = {
+        "verify_expert_grids": "native engine cannot replay the GPU grid",
+        "verify_history_rows": "the loaded native module has no history-row writer",
+    }
+    native_ready = engine_runtime.available()
     report = launch_cuts.prove_all()
     for name in _class_a():
         assert report[name]["requested"], name
         if name in {"draft_expert_block", "moe_prefill_combine"}:
             assert report[name]["proven"] is None  # the draft layer supplies its operands at install
+        elif not native_ready and name in native_only_cuts:
+            assert report[name]["proven"] is False
+            assert report[name]["off_reason"] == native_only_cuts[name]
         else:
             assert report[name]["proven"] is True, (name, report[name]["off_reason"])
 

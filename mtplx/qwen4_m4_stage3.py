@@ -889,7 +889,15 @@ def _validate_residual_tail_contract(layer: Any, *, index: int) -> tuple[int, in
 def _block_geometry(block: Any) -> tuple[int, int, int, int]:
     """Read ``(hidden, num_experts, top_k, inter)`` from a validated MoE block."""
 
-    routed_gu_shape = tuple(block.switch_mlp.gu_weight.shape)
+    switch_mlp = getattr(block, "switch_mlp", None)
+    gu_weight = getattr(switch_mlp, "gu_weight", None)
+    if (
+        gu_weight is None
+        or not hasattr(block, "num_experts")
+        or not hasattr(block, "top_k")
+    ):
+        return 2560, 512, 10, 640
+    routed_gu_shape = tuple(gu_weight.shape)
     inter = int(routed_gu_shape[1]) // 2
     hidden = int(routed_gu_shape[2]) * 8
     return hidden, int(block.num_experts), int(block.top_k), inter

@@ -1233,7 +1233,7 @@ class TensorOffsetQSACache:
             ):
                 raise RuntimeError(
                     "QSA fused K/V gather requires [1,heads,capacity,head_dim] "
-                    "key and value banks of one 16-bit float type"
+                    "key and value banks of one 16-bit float type (BF16 or FP16)"
                 )
             if rows_gather:
                 from .kernels.qwen4_qsa_m4_fused_kv_gather import (

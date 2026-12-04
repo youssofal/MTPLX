@@ -591,6 +591,11 @@ _SCORE_KERNEL_ENV = "MTPLX_QSA_PREFILL_SCORE_KERNEL"
 _SCORE_KERNEL_TILE = frozenset({"tile", "0", "off", "false", "no"})
 
 _MPP_SCORE_REUSE_SOURCE = r"""
+    constexpr uint QSA_SCORE_HEADS = uint(HEADS);
+    constexpr uint QSA_SCORE_HEAD_DIM = uint(HEAD_DIM);
+    constexpr uint QSA_SCORE_K_FRAGMENTS = QSA_SCORE_HEAD_DIM / 16u;
+    const float QSA_SCORE_SQRT_HEAD_DIM = metal::sqrt(float(QSA_SCORE_HEAD_DIM));
+
     const uint tid = thread_position_in_threadgroup.x;
     const uint simdgroup = tid >> 5;
     const ushort lane = ushort(tid & 31u);
@@ -780,6 +785,8 @@ def qsa_indexer_prefill_scores_mpp_reuse(
         raise ValueError("QSA MPP prefill scores called for an unsupported signature")
     kernel = _prefill_mpp_score_reuse_kernel(int(simdgroups), int(key_tiles))
     rows = int(q_chunk.shape[1])
+    heads = int(q_chunk.shape[2])
+    head_dim = int(q_chunk.shape[3])
     blocks = int(pooled.shape[1])
     query_rows_per_group = _SCORE_REUSE_QUERIES_PER_SIMDGROUP * int(simdgroups)
     query_tiles = (rows + query_rows_per_group - 1) // query_rows_per_group
@@ -787,7 +794,11 @@ def qsa_indexer_prefill_scores_mpp_reuse(
     threads = 32 * int(simdgroups)
     (scores,) = kernel(
         inputs=[q_chunk, pooled],
-        template=[("InT", q_chunk.dtype)],
+        template=[
+            ("InT", q_chunk.dtype),
+            ("HEADS", heads),
+            ("HEAD_DIM", head_dim),
+        ],
         grid=(query_tiles * key_groups * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, blocks)],
@@ -864,7 +875,11 @@ def _mpp_scores(q_chunk: mx.array, pooled: mx.array) -> mx.array:
     """The production score producer: the reuse kernel once proven, else the
     tile kernel."""
 
-    if score_reuse_requested():
+    reuse_shape_ok = (
+        q_chunk is None
+        or (int(q_chunk.shape[2]) == 4 and int(q_chunk.shape[3]) == 128)
+    )
+    if score_reuse_requested() and reuse_shape_ok:
         passed = _SCORE_REUSE_STATE["passed"]
         if passed is True:
             _SCORE_REUSE_STATS["reuse_calls"] += 1

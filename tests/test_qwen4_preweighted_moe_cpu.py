@@ -334,4 +334,6 @@ def test_switch_glu_rows_guards_down_proj_via_switch_linear():
     import inspect
 
     src = inspect.getsource(msg.switch_glu_rows)
-    assert "switch_linear(module.down_proj, h, idx, sorted_indices=True)" in src
+    assert "_rows_route_sorted(module, x, indices)" in src
+    routed_src = inspect.getsource(msg._rows_route_sorted)
+    assert "switch_linear(module.down_proj, h, idx, sorted_indices=True)" in routed_src
