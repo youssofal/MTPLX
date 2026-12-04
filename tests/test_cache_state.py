@@ -1465,12 +1465,12 @@ def test_kv_quant_q4_kernel_route_matches_dequant(monkeypatch):
 
 
 def test_kv_quant_q4_kernel_bails_outside_envelope():
-    """D=128 q4 deviates from its own dequant math (2026-08-26 forensics:
-    0.006-0.026 abs vs <2e-4 at D=256). The kernel must fail closed there."""
+    """D=128 q4 now matches its dequant math after the k_bytes_per_thread=2
+    nibble-unpack fix, while unsupported head dims (e.g. D=96) still fail closed."""
     if not mx.metal.is_available():
         pytest.skip("Metal is unavailable")
     from mtplx.kernels.sdpa_gqa_packed_quant import sdpa_gqa_packed_tail_quant
-    from mtplx.kv_quant import quantize_symmetric
+    from mtplx.kv_quant import dequantize_symmetric, quantize_symmetric
 
     mx.random.seed(5)
     dim = 128
@@ -1480,10 +1480,31 @@ def test_kv_quant_q4_kernel_bails_outside_envelope():
     kq, ks = quantize_symmetric(k, bits=4)
     vq, vs = quantize_symmetric(v, bits=4)
     mx.eval(q, kq, ks, vq, vs)
-    out = sdpa_gqa_packed_tail_quant(
+    out_128 = sdpa_gqa_packed_tail_quant(
         queries=q, k_q=kq, k_scale=ks.astype(mx.float32),
         v_q=vq, v_scale=vs.astype(mx.float32),
         offset=200, scale=dim**-0.5, bits=4,
+    )
+    assert out_128 is not None
+    kd = dequantize_symmetric(kq[:, :, :200, :], ks[:, :, :200, :], bits=4, head_dim=dim).astype(mx.bfloat16)
+    vd = dequantize_symmetric(vq[:, :, :200, :], vs[:, :, :200, :], bits=4, head_dim=dim).astype(mx.bfloat16)
+    ref_128 = mx.fast.scaled_dot_product_attention(q, kd, vd, scale=dim**-0.5, mask="causal")
+    mx.eval(out_128, ref_128)
+    diff = float(mx.max(mx.abs(out_128.astype(mx.float32) - ref_128.astype(mx.float32))).item())
+    assert diff <= 5e-3
+
+    # Unsupported head_dim outside {64, 128, 256} must still fail closed.
+    bad_dim = 96
+    q_bad = 0.3 * mx.random.normal((1, 8, 2, bad_dim)).astype(mx.bfloat16)
+    k_bad = 0.5 * mx.random.normal((1, 2, 392, bad_dim)).astype(mx.bfloat16)
+    v_bad = 0.5 * mx.random.normal((1, 2, 392, bad_dim)).astype(mx.bfloat16)
+    kq_bad, ks_bad = quantize_symmetric(k_bad, bits=4)
+    vq_bad, vs_bad = quantize_symmetric(v_bad, bits=4)
+    mx.eval(q_bad, kq_bad, ks_bad, vq_bad, vs_bad)
+    out = sdpa_gqa_packed_tail_quant(
+        queries=q_bad, k_q=kq_bad, k_scale=ks_bad.astype(mx.float32),
+        v_q=vq_bad, v_scale=vs_bad.astype(mx.float32),
+        offset=200, scale=bad_dim**-0.5, bits=4,
     )
     assert out is None
 

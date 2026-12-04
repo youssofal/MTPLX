@@ -870,14 +870,22 @@ def bind(
         key = (shared_gate_bits, dtype) if is_default else (shared_gate_bits, dtype, geom_key)
         kernels = _KERNELS.get(key)
         if kernels is None:
-            l_src = logits_source(
-                shared_gate_bits,
-                rows=rows,
-                hidden=hidden,
-                num_experts=num_experts,
-                group_size=group_size,
-            )
-            t_src = tail_source(num_experts=num_experts, top_k=top_k)
+            if is_default and shared_gate_bits == 8:
+                l_body = _LOGITS_SOURCE
+            else:
+                l_src = logits_source(
+                    shared_gate_bits,
+                    rows=rows,
+                    hidden=hidden,
+                    num_experts=num_experts,
+                    group_size=group_size,
+                )
+                l_body = l_src[len(_LOGITS_HEADER) :]
+            if is_default:
+                t_body = _TAIL_SOURCE
+            else:
+                t_src = tail_source(num_experts=num_experts, top_k=top_k)
+                t_body = t_src[len(_TAIL_HEADER) :]
             logits_kernel = mx.fast.metal_kernel(
                 name=logits_kernel_name(shared_gate_bits) + geom_tag + kernel_suffix(dtype),
                 input_names=[
@@ -891,7 +899,7 @@ def bind(
                 ],
                 output_names=["logits", "shared_logits"],
                 header=specialize(_LOGITS_HEADER, dtype),
-                source=specialize(l_src[len(_LOGITS_HEADER) :], dtype),
+                source=specialize(l_body, dtype),
                 ensure_row_contiguous=True,
             )
             tail_kernel = mx.fast.metal_kernel(
@@ -899,7 +907,7 @@ def bind(
                 input_names=["logits", "shared_logits"],
                 output_names=["expert_ids", "route_scores", "shared_factor"],
                 header=specialize(_TAIL_HEADER, dtype),
-                source=specialize(t_src[len(_TAIL_HEADER) :], dtype),
+                source=specialize(t_body, dtype),
                 ensure_row_contiguous=True,
             )
             kernels = (logits_kernel, tail_kernel)
@@ -951,8 +959,6 @@ def tail_kernel(dtype: Any = mx.bfloat16):
     key = (8, dtype)
     kernels = _KERNELS.get(key)
     if kernels is None:
-        l_src = logits_source(8)
-        t_src = tail_source()
         logits_k = mx.fast.metal_kernel(
             name=logits_kernel_name(8) + kernel_suffix(dtype),
             input_names=[
@@ -966,7 +972,7 @@ def tail_kernel(dtype: Any = mx.bfloat16):
             ],
             output_names=["logits", "shared_logits"],
             header=specialize(_LOGITS_HEADER, dtype),
-            source=specialize(l_src[len(_LOGITS_HEADER) :], dtype),
+            source=specialize(_LOGITS_SOURCE, dtype),
             ensure_row_contiguous=True,
         )
         tail_k = mx.fast.metal_kernel(
@@ -974,7 +980,7 @@ def tail_kernel(dtype: Any = mx.bfloat16):
             input_names=["logits", "shared_logits"],
             output_names=["expert_ids", "route_scores", "shared_factor"],
             header=specialize(_TAIL_HEADER, dtype),
-            source=specialize(t_src[len(_TAIL_HEADER) :], dtype),
+            source=specialize(_TAIL_SOURCE, dtype),
             ensure_row_contiguous=True,
         )
         kernels = (logits_k, tail_k)

@@ -597,11 +597,33 @@ def hc_post_mix(
     return out_u16.view(out_dtype).reshape((*lead, C, H))
 
 
-@lru_cache(maxsize=16)
-def _eye_f32(c: int) -> mx.array:
-    arr = mx.eye(int(c), dtype=mx.float32)
-    mx.eval(arr)
-    return arr
+_RESIDUAL_WRITE_SOURCE = r"""
+    const uint d = threadgroup_position_in_grid.x * 32u + thread_position_in_threadgroup.x;
+    const uint w = threadgroup_position_in_grid.y;
+    const uint H = uint(block_out_shape[1]);
+    const uint C = uint(inject_shape[1]);
+    if (d >= H) {
+        return;
+    }
+    const T b_val = block_out[size_t(w) * H + d];
+    const size_t x_row = size_t(w) * C * H + d;
+    const size_t i_row = size_t(w) * C;
+    for (uint c = 0u; c < C; ++c) {
+        const T delta = T(b_val * inject[i_row + c]);
+        out[x_row + size_t(c) * H] = T(hyper[x_row + size_t(c) * H] + delta);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _residual_write_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_v3_hc_residual_write_exact",
+        input_names=["hyper", "block_out", "inject"],
+        output_names=["out"],
+        source=_RESIDUAL_WRITE_SOURCE,
+        ensure_row_contiguous=True,
+    )
 
 
 def hc_residual_write(
@@ -611,18 +633,48 @@ def hc_residual_write(
     *,
     force_simd: Optional[bool] = None,
 ) -> mx.array:
-    """Qwen4 flat-stream residual write ``hyper + inject * block_out`` via ``mtplx_hc_post_mix``."""
+    """Qwen4 flat-stream residual write ``hyper + inject * block_out`` (Class A, 1 launch).
+
+    Computes the exact two-step native 16-bit rounding
+    ``hyper + (block_out[..., None, :] * inject[..., :, None])`` in a single
+    32-column TG Metal launch without an identity matrix multiply or intermediate
+    product materialization, preserving bit-identity with stock MLX across BF16
+    and FP16.
+    """
 
     C = int(inject.shape[-1])
     H = int(block_out.shape[-1])
     lead = hyper.shape[:-1]
-    grouped = hyper.reshape(*lead, C, H)
-    out_grouped = hc_post_mix(
-        grouped,
-        block_out,
-        _eye_f32(C),
-        inject,
-        force_simd=force_simd,
-    )
+    W = 1
+    for d in lead:
+        W *= int(d)
+    if not hc_decode_supported(C, H, hyper.dtype):
+        _ROUTE_COUNTERS["capability_declined"] += 1
+        raise RuntimeError(
+            f"v3_hc_residual_write unsupported on device/shape: C={C}, H={H}, dtype={hyper.dtype}"
+        )
+    if block_out.dtype != hyper.dtype:
+        raise ValueError(
+            f"block_out dtype {block_out.dtype} must match hyper dtype {hyper.dtype}"
+        )
+    inj = inject if inject.dtype == hyper.dtype else inject.astype(hyper.dtype)
+    if inj.ndim == 1:
+        inj_2d = mx.broadcast_to(inj[None, :], (W, C))
+    else:
+        inj_2d = inj.reshape((W, C))
+    hyper_2d = hyper.reshape((W, C * H))
+    block_2d = block_out.reshape((W, H))
+
+    use_simd = (not nax_available()) if force_simd is None else bool(force_simd)
+    h_tiles = (H + 31) // 32
+    _ROUTE_COUNTERS["post_mix_simd" if use_simd else "post_mix_mpp"] += 1
     _ROUTE_COUNTERS["residual_write"] += 1
-    return out_grouped.reshape(hyper.shape)
+    (out_2d,) = _residual_write_kernel()(
+        inputs=[hyper_2d, block_2d, inj_2d],
+        template=[("T", hyper.dtype)],
+        grid=(h_tiles * 32, W, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(W, C * H)],
+        output_dtypes=[hyper.dtype],
+    )
+    return out_2d.reshape(hyper.shape)

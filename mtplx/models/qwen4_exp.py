@@ -2628,7 +2628,13 @@ class _FusedGateUpSwitchGLU(nn.Module):
             tokens, row_map, idx, inv_order, sorted_scores = (
                 moe_sorted_gather.sort_rows_weighted(x, indices, scores)
             )
-            h = None
+            h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx)
+            if h is not None:
+                rw = sorted_scores.reshape(-1, 1, 1)
+                if sorted_scores.dtype == mx.float32:
+                    h = (h.astype(mx.float32) * rw).astype(tokens.dtype)
+                else:
+                    h = h * rw
         else:
             tokens, row_map, idx, inv_order = moe_sorted_gather.sort_rows(x, indices)
             sorted_scores = None
@@ -3079,6 +3085,11 @@ def _qsa_score_tile_rows() -> int:
 def _fused_qsa_indexer_enabled() -> bool:
     raw = (os.environ.get("MTPLX_FUSED_QSA_INDEXER") or "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def _fused_qsa_indexer_explicitly_disabled() -> bool:
+    raw = os.environ.get("MTPLX_FUSED_QSA_INDEXER")
+    return raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}
 
 
 def _compiled_qsa_indexer_enabled() -> bool:
@@ -6620,15 +6631,72 @@ class QSAIndexer(nn.Module):
                 )
             return ("flash_prefill", block_ids, block_valid)
 
+        # Explicit legacy fused selector opt-in (MTPLX_FUSED_QSA_INDEXER=1)
+        # preserves the exact single-TG argpartition slot layout and backing
+        # capacity contract tested by callers that arm that switch.
+        legacy_fused = (
+            _fused_qsa_indexer_enabled()
+            and pooled_backing is not None
+            and (decode or S < _qsa_prefill_min_rows())
+            # Preserve the dormant variable-width decode-gather lane only in
+            # the eager oracle. Flash still wins there when both knobs are on.
+            and not (decode and _qsa_gather_decode_enabled())
+            and self._fused_selector_supported(q, pooled_backing)
+        )
+        if legacy_fused:
+            if decode and _qsa_flash_enabled():
+                block_ids, _, _ = self._select_fused(
+                    q,
+                    pos_start,
+                    pooled_backing,
+                    nb_total,
+                    T,
+                    "blocks",
+                )
+                tail_start = ((pos_start + 1) // self.ratio) * self.ratio
+                return ("flash", block_ids[0], tail_start)
+
+            if (
+                not decode
+                and _qsa_gather_enabled()
+                and S <= _qsa_gather_max_rows()
+                and T >= _qsa_gather_min_context()
+            ):
+                token_idx, token_ok = self._select_fused(
+                    q,
+                    pos_start,
+                    pooled_backing,
+                    nb_total,
+                    T,
+                    "row_tokens",
+                )
+                return ("gather_rows", token_idx, token_ok)
+
+            return self._select_fused(
+                q,
+                pos_start,
+                pooled_backing,
+                nb_total,
+                T,
+                "dense_mask",
+            )
+
         # V3 clean-room tiled pure-Metal QSA pooled-key scorer + lock-free
         # split-blocks top-k selector (Class C). Covers ALL legal (H_idx,
-        # D_idx, compress_ratio, indexer_budget) including Qwen4 Dense 16x256,
-        # Qwen4 MoE 4x256, and Flash-Next 4x128 with zero closed-set fences.
+        # D_idx, compress_ratio, indexer_budget) with D >= 32 (one 32-wide K
+        # tile) including Qwen4 Dense 16x256, Qwen4 MoE 4x256, and Flash-Next
+        # 4x128 with zero closed-set fences, while honoring explicit eager
+        # kill-switches (MTPLX_FUSED_QSA_INDEXER=0) and row-tiling guards.
+        tile_rows = _qsa_score_tile_rows()
+        tile_guard_active = 0 < tile_rows < S
         if (
             _v3_qsa_index_enabled()
             and _is_gpu_metal_context()
             and pooled is not None
             and nb_total > 0
+            and int(q.shape[3]) >= 32
+            and not _fused_qsa_indexer_explicitly_disabled()
+            and not tile_guard_active
             and not (decode and _qsa_gather_decode_enabled())
         ):
             from mtplx.kernels.v3_qsa_index import (
@@ -6722,57 +6790,7 @@ class QSAIndexer(nn.Module):
                 f"K={self.block_topk}, r={self.ratio}, dtype={q.dtype}",
             )
 
-        # The original custom selector scores a row serially inside one
-        # threadgroup.  Keep it for decode/small verify only; large-S prefill
-        # either takes the tiled scorer above or the stock vectorized oracle.
-        legacy_fused = (
-            _fused_qsa_indexer_enabled()
-            and pooled_backing is not None
-            and (decode or S < _qsa_prefill_min_rows())
-            # Preserve the dormant variable-width decode-gather lane only in
-            # the eager oracle. Flash still wins there when both knobs are on.
-            and not (decode and _qsa_gather_decode_enabled())
-            and self._fused_selector_supported(q, pooled_backing)
-        )
-        if not legacy_fused:
-            return self._select_eager(q, pos_start, cache, pooled, T)
-
-        if decode and _qsa_flash_enabled():
-            block_ids, _, _ = self._select_fused(
-                q,
-                pos_start,
-                pooled_backing,
-                nb_total,
-                T,
-                "blocks",
-            )
-            tail_start = ((pos_start + 1) // self.ratio) * self.ratio
-            return ("flash", block_ids[0], tail_start)
-
-        if (
-            not decode
-            and _qsa_gather_enabled()
-            and S <= _qsa_gather_max_rows()
-            and T >= _qsa_gather_min_context()
-        ):
-            token_idx, token_ok = self._select_fused(
-                q,
-                pos_start,
-                pooled_backing,
-                nb_total,
-                T,
-                "row_tokens",
-            )
-            return ("gather_rows", token_idx, token_ok)
-
-        return self._select_fused(
-            q,
-            pos_start,
-            pooled_backing,
-            nb_total,
-            T,
-            "dense_mask",
-        )
+        return self._select_eager(q, pos_start, cache, pooled, T)
 
     def _call_decode(
         self,

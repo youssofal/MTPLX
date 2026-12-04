@@ -328,10 +328,21 @@ def test_inside_a_compiled_body_one_read_is_three_kernels(tmp_path):
     assert hc_verify_read.engagement()["traces"] == 1
 
 
-def test_outside_a_compiled_body_the_stock_chain_runs(tmp_path):
+def test_outside_a_compiled_body_the_stock_chain_runs(monkeypatch, tmp_path):
     model, _report = _installed_model()
     reader = model.layers[0].attn_hyper_connection
     x, block, gates = _stream(FAMILY, 4, seed=9)
+    # Even with the standalone V3 residual-write kernel on by default, the read
+    # itself stays on the stock RMSNorm chain (not the 3-kernel verify read).
+    mixed_v3, written_v3, inject_v3 = reader(x, pending=(block, gates))
+    names_v3 = _graph_primitives([mixed_v3, written_v3, inject_v3], tmp_path)
+    assert "RMSNorm" in names_v3
+    assert names_v3.count("CustomKernel") <= 1, names_v3
+    assert hc_verify_read.engagement()["traces"] == 0
+
+    # With standalone V3 HC decode also off (mirroring _clean_state for
+    # MTPLX_FUSED_HC / MTPLX_FUSED_HC_V3), zero CustomKernel ops remain.
+    monkeypatch.setenv("MTPLX_V3_HC_DECODE", "0")
     mixed, written, inject = reader(x, pending=(block, gates))
     names = _graph_primitives([mixed, written, inject], tmp_path)
     assert "CustomKernel" not in names

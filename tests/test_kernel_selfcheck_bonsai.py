@@ -39,6 +39,8 @@ _TURBO_ENVS = (
 def _clean(monkeypatch):
     for env in (hr.ENV, tq.ENV, *_TURBO_ENVS):
         monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE", "0")
+    monkeypatch.setenv("MTPLX_VERDICT_TABLE", "0")
     kernel_selfcheck._reset_for_tests()
     yield
     kernel_selfcheck._reset_for_tests()

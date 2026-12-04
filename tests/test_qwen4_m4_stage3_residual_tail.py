@@ -179,7 +179,18 @@ def test_residual_binding_is_six_input_bf16_construction_callable(
     [
         (
             lambda layer: setattr(layer.mlp_hyper_connection, "hc_count", 2),
-            "four hyper streams",
+            "BF16 hidden input ownership",
+        ),
+        (
+            lambda layer: (
+                setattr(layer.mlp_hyper_connection, "hc_count", 0),
+                setattr(
+                    layer.mlp_hyper_connection.hc_norm.weight,
+                    "shape",
+                    (0,),
+                ),
+            ),
+            "positive hyper streams",
         ),
         (
             lambda layer: setattr(

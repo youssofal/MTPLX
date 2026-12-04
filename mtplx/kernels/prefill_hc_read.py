@@ -384,14 +384,31 @@ def _shipped_mix(owner, small, normed):
 
 # The one statement of the shipped normalize that reads a stream value; the
 # fold computes the written value in its place, stores it and normalizes it.
-_NORM_READ = "values[i] = float(x[size_t(row) * H + t * 4 + i]);"
+_NORM_READ = "values[i] = float(x[size_t(row) * H + base + i]);"
 _NORM_WRITE = (
-    "const size_t at = size_t(row) * H + t * 4 + i;\n"
-    "        const T delta = T(float(block_out[size_t(row / HC) * H + t * 4 + i]) * float(inject[row]));\n"
-    "        const T written = T(float(x[at]) + float(delta));\n"
-    "        stream[at] = written;\n"
-    "        values[i] = float(written);"
+    "const size_t at = size_t(row) * H + base + i;\n"
+    "                const T delta = T(float(block_out[size_t(row / HC) * H + base + i]) * float(inject[row]));\n"
+    "                const T written = T(float(x[at]) + float(delta));\n"
+    "                stream[at] = written;\n"
+    "                values[i] = float(written);"
 )
+_NORM_READ_WIDE = "const float v = float(x[size_t(row) * H + base + i]);"
+_NORM_WRITE_WIDE = (
+    "const size_t at = size_t(row) * H + base + i;\n"
+    "                const T delta = T(float(block_out[size_t(row / HC) * H + base + i]) * float(inject[row]));\n"
+    "                const T written = T(float(x[at]) + float(delta));\n"
+    "                stream[at] = written;\n"
+    "                const float v = float(written);"
+)
+_NORM_REREAD_WIDE = "const float v = float(stream[size_t(row) * H + base + i]);"
+
+
+def _apply_write_fold(source: str) -> str:
+    source = source.replace(_NORM_READ, _NORM_WRITE, 1)
+    if source.count(_NORM_READ_WIDE) == 2:
+        source = source.replace(_NORM_READ_WIDE, _NORM_WRITE_WIDE, 1)
+        source = source.replace(_NORM_READ_WIDE, _NORM_REREAD_WIDE, 1)
+    return source
 
 
 @lru_cache(maxsize=1)
@@ -405,7 +422,7 @@ def _write_norm_kernel():
         name="mtplx_prefill_hc_write_norm",
         input_names=["x", "w", "eps", "block_out", "inject"],
         output_names=["out", "stream"],
-        source=source.replace(_NORM_READ, _NORM_WRITE),
+        source=_apply_write_fold(source),
         ensure_row_contiguous=True,
     )
 
@@ -415,11 +432,12 @@ def _folded_write_norm(owner, hyper, block_out, inject):
     grouped RMS normalization, from one pass."""
 
     groups = hyper.size // _HIDDEN
+    threads = _HIDDEN // 4
     normed, stream = _write_norm_kernel()(
         inputs=[hyper, owner.hc_norm.weight, owner.hc_norm.eps, block_out, inject],
-        template=[("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN)],
-        grid=(groups * (_HIDDEN // 4), 1, 1),
-        threadgroup=(_HIDDEN // 4, 1, 1),
+        template=[("T", mx.bfloat16), ("HC", _HC), ("H", _HIDDEN), ("TG_THREADS", threads)],
+        grid=(groups * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[hyper.shape, hyper.shape],
         output_dtypes=[mx.bfloat16, mx.bfloat16],
     )
@@ -439,10 +457,10 @@ def _shipped_write_norm(owner, hyper, block_out, inject):
 # The one statement of the shipped normalize that stores a normalized value;
 # the scale kernel stores the row's inverse RMS in its place, once.
 _NORM_STORE = (
-    "out[size_t(row) * H + t * 4 + i] =\n"
-    "            T(float(normalized) * float(w[h * H + t * 4 + i]));"
+    "out[size_t(row) * H + base + i] =\n"
+    "                    T(float(normalized) * float(w[h * H + base + i]));"
 )
-_SCALE_STORE = "if (t == 0 && i == 0) {\n            scale[row] = inverse;\n        }"
+_SCALE_STORE = "if (t == 0 && i == 0 && base == 0u) {\n                    scale[row] = inverse;\n                }"
 
 
 @lru_cache(maxsize=2)
@@ -454,11 +472,11 @@ def _scale_kernel(fold: bool):
     from mtplx.kernels import hc_prefill
 
     source = getattr(hc_prefill, "_NORM_SOURCE", "")
-    if source.count(_NORM_STORE) != 1 or source.count(_NORM_READ) != 1:
+    if source.count(_NORM_STORE) not in (1, 2) or source.count(_NORM_READ) != 1:
         return None
     source = source.replace(_NORM_STORE, _SCALE_STORE)
     if fold:
-        source = source.replace(_NORM_READ, _NORM_WRITE)
+        source = _apply_write_fold(source)
     return mx.fast.metal_kernel(
         name="mtplx_prefill_hc_write_scale" if fold else "mtplx_prefill_hc_scale",
         input_names=["x", "eps", "block_out", "inject"] if fold else ["x", "eps"],
@@ -1032,10 +1050,11 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
         if write:
             stream = out[3]
     else:
+        scale_template = [*template, ("TG_THREADS", threads)]
         if write:
             scale, stream = _scale_kernel(True)(
                 inputs=[hyper_input, owner.hc_norm.eps, pending[0], pending[1]],
-                template=template,
+                template=scale_template,
                 grid=(groups * threads, 1, 1),
                 threadgroup=(threads, 1, 1),
                 output_shapes=[(groups,), hyper_input.shape],
@@ -1044,7 +1063,7 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
         else:
             (scale,) = scale_kernel(
                 inputs=[stream, owner.hc_norm.eps],
-                template=template,
+                template=scale_template,
                 grid=(groups * threads, 1, 1),
                 threadgroup=(threads, 1, 1),
                 output_shapes=[(groups,)],
