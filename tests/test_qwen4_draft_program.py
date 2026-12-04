@@ -1100,3 +1100,609 @@ def test_multilayer_mtp_2_layers_parity_and_native_sealing():
                 assert alias.get(4) == 3 and alias.get(5) == 4 and alias.get(6) == 5
                 assert alias.get(8) == 7 and alias.get(9) == 8 and alias.get(10) == 9
 
+
+# ---------------------------------------------------------------------------
+# 8. Fused advance (adv_rows = 0..3) + D-step draft in ONE native Metal CB
+# ---------------------------------------------------------------------------
+
+
+def _stock_reconcile_eager(
+    text: TextModel,
+    caches: list[QSACache],
+    *,
+    cycle_offset: int,
+    committed_tokens: list[int],
+    primary_hidden: mx.array,
+    authoritative_after_primary: mx.array,
+) -> None:
+    """Exact mirror of mtplx/generation.py::reconcile_mtp_indexer_history."""
+
+    from mtplx.qsa_mtp_precompute import precompute_mtp_indexer_replay
+
+    observed = int(caches[0].offset) if caches else int(cycle_offset)
+    plan = precompute_mtp_indexer_replay(
+        cycle_offset=cycle_offset,
+        observed_offset=observed,
+    )
+    for c in caches:
+        trim_n = max(0, int(c.offset) - plan.rollback_offset)
+        if trim_n:
+            c.trim(trim_n)
+            leaves = [a for a in (c.raw_keys, c.pooled) if a is not None]
+            if leaves:
+                mx.eval(*leaves)
+    history_tokens = list(plan.reappend_tokens(committed_tokens))
+    rows_needed = plan.authoritative_hidden_rows(len(committed_tokens))
+    if not history_tokens:
+        return
+    if plan.primary_staged:
+        history_hidden = authoritative_after_primary[:, :rows_needed, :]
+    else:
+        continuation_rows = max(0, rows_needed - 1)
+        if continuation_rows:
+            history_hidden = mx.concatenate(
+                [
+                    primary_hidden[:, :1, :],
+                    authoritative_after_primary[:, :continuation_rows, :],
+                ],
+                axis=1,
+            )
+        else:
+            history_hidden = primary_hidden[:, :1, :]
+    out = text.mtp_update_cache(
+        history_hidden,
+        mx.array([history_tokens], dtype=mx.int32),
+        mtp_cache=caches,
+    )
+    leaves = [out] if isinstance(out, mx.array) else []
+    for c in caches:
+        for a in (c.kv.keys, c.kv.values, c.raw_keys, c.pooled):
+            if a is not None:
+                leaves.append(a)
+    if leaves:
+        mx.eval(*leaves)
+
+
+@pytest.mark.parametrize("adv_rows", [0, 1, 2, 3])
+@pytest.mark.parametrize("compact_rows", [None, 320])
+@pytest.mark.parametrize("mode", ["greedy", "sampled"])
+def test_fused_advance_and_draft_parity_greedy_and_sampled(adv_rows, compact_rows, mode):
+    """Verify 0-ULP parity of fused advance(W) + draft(D=3) vs eager reconcile + draft."""
+
+    from mtplx import qwen4_mtp_advance as q4ma
+
+    rt, text = _build_small_runtime(
+        seed=700 + adv_rows * 17 + (3 if compact_rows else 0),
+        dtype=mx.bfloat16,
+        vocab_size=512,
+        compact_rows=compact_rows,
+        indexer_budget=16,
+    )
+    sampler = (
+        SamplerConfig(temperature=0.0)
+        if mode == "greedy"
+        else SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)
+    )
+    prog = q4dp.Qwen4DraftProgram(rt, depth=3, sampler=sampler)
+
+    caches = _make_mtp_caches(text)
+    widened0 = mx.random.normal((1, 1, 4 * 128)).astype(mx.bfloat16) * 0.05
+    mx.eval(widened0)
+    _seed_caches(text, caches, widened0, 5)
+    ref_caches = _clone_mtp_caches(caches)
+
+    rng = np.random.default_rng(7700 + adv_rows)
+    for rd in range(7):
+        mx.random.seed(8100 + adv_rows * 100 + rd)
+        # Simulate trunk verify_hidden [1, 4, C*H]: first adv_rows committed, row adv_rows is next hidden
+        verify_hidden = (mx.random.normal((1, 4, 4 * 128)) * 0.05).astype(mx.bfloat16)
+        mx.eval(verify_hidden)
+        adv_toks = [((rd * 23 + j * 5 + 11) % 500) for j in range(adv_rows)]
+        next_tok = (rd * 29 + 7) % 500
+        u = rng.uniform(0.05, 0.95, size=3).tolist() if mode == "sampled" else None
+
+        # Alternate between separate (advance_hidden, widened) and zero-copy hidden_window
+        use_window = (rd % 2 == 0) and adv_rows > 0
+        if use_window:
+            res = prog.run_chain(
+                verify_hidden[:, adv_rows : adv_rows + 1, :],
+                next_tok,
+                caches,
+                uniforms=u,
+                advance_tokens=adv_toks,
+                hidden_window=verify_hidden[:, : adv_rows + 1, :],
+            )
+        else:
+            res = prog.run_chain(
+                verify_hidden[:, adv_rows : adv_rows + 1, :],
+                next_tok,
+                caches,
+                uniforms=u,
+                advance_hidden=verify_hidden[:, :adv_rows, :] if adv_rows > 0 else None,
+                advance_tokens=adv_toks if adv_rows > 0 else None,
+            )
+        assert res is not None
+        assert res.advanced_rows == adv_rows
+
+        # Reference: eager mtp_update_cache for adv_rows + eager draft chain
+        if adv_rows > 0:
+            out_ref = text.mtp_update_cache(
+                verify_hidden[:, :adv_rows, :],
+                mx.array([adv_toks], dtype=mx.int32),
+                mtp_cache=ref_caches,
+            )
+            mx.eval(out_ref)
+        step_n = len(res.tokens)
+        ref_toks, ref_dists, ref_hiddens = _eager_draft_chain(
+            text,
+            verify_hidden[:, adv_rows : adv_rows + 1, :],
+            next_tok,
+            ref_caches,
+            depth=step_n,
+            sampler=sampler,
+            uniforms=None if u is None else u[:step_n],
+            verify_plan=prog._verify_plan,
+        )
+        assert res.tokens == ref_toks
+        for got_h, ref_h in zip(res.hiddens, ref_hiddens):
+            assert mx.array_equal(got_h, ref_h).item()
+        if mode == "sampled":
+            for got_d, ref_d in zip(res.distributions, ref_dists):
+                assert np.array_equal(got_d.token_ids, ref_d.token_ids)
+                assert np.array_equal(got_d.probs, ref_d.probs)
+        _assert_caches_bit_exact(caches, ref_caches)
+
+        # Simulate post-verify rewind back to keep only step-0 primary row (like real decode!)
+        cycle_off = caches[0].kv.offset - step_n
+        q4ma.rewind_qsa_mtp_cache(caches, cycle_off + 1)
+        ref_caches[0].trim(ref_caches[0].kv.offset - (cycle_off + 1))
+        mx.eval(ref_caches[0].raw_keys, ref_caches[0].pooled)
+
+    assert caches[0].kv.offset > 16 or adv_rows == 0
+
+
+@pytest.mark.skipif(
+    not _engine_runtime.available(),
+    reason="MTPLX native C++ engine module unavailable in this environment",
+)
+@pytest.mark.parametrize("mode", ["greedy", "sampled"])
+def test_fused_advance_and_draft_native_single_cb_sealing(mode):
+    """Simulate a full multi-round speculative decode loop cycling k in {0, 1, 2, 3}.
+
+    Verifies that every fused (adv_rows = 0, 1, 2, 3) + (D = 3) program seals
+    into ReplaySite("qwen4.draft") with 1.0 Metal CB/run, in-place QSA bank
+    aliasing, zero weight constants, and 0-ULP bit-exactness against stock
+    reconcile_mtp_indexer_history + eager draft.
+    """
+
+    from mtplx import qwen4_mtp_advance as q4ma
+
+    q4dp.reset_report()
+    q4ma.reset_report()
+    rt, text = _build_small_runtime(
+        seed=820 + (1 if mode == "sampled" else 0),
+        dtype=mx.bfloat16,
+        vocab_size=512,
+        compact_rows=320,
+        indexer_budget=16,
+    )
+    sampler = (
+        SamplerConfig(temperature=0.0)
+        if mode == "greedy"
+        else SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)
+    )
+    prog = q4dp.Qwen4DraftProgram(rt, depth=3, sampler=sampler)
+    site = q4dp.draft_site(rt)
+
+    caches = _make_mtp_caches(text)
+    primary_h = mx.random.normal((1, 1, 4 * 128)).astype(mx.bfloat16) * 0.05
+    mx.eval(primary_h)
+    primary_h = _seed_caches(text, caches, primary_h, 4)
+    ref_caches = _clone_mtp_caches(caches)
+
+    rng = np.random.default_rng(8800)
+    primary_tok = 19
+    pending: q4ma.PendingMtpAdvance | None = None
+    # Cycle each k in {0, 1, 2, 3} 7 times = 28 rounds so EVERY adv_rows seals native!
+    k_schedule = [0, 1, 2, 3] * 7
+    native_by_adv: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+
+    for rd, accepted_k in enumerate(k_schedule):
+        u = rng.uniform(0.05, 0.95, size=3).tolist() if mode == "sampled" else None
+        adv_w = 0 if pending is None else pending.rows
+        cycle_off_got = caches[0].kv.offset + adv_w
+        cycle_off_ref = ref_caches[0].kv.offset
+        assert cycle_off_got == cycle_off_ref
+
+        if pending is not None:
+            res = prog.run_chain(
+                primary_h,
+                primary_tok,
+                caches,
+                uniforms=u,
+                advance_tokens=pending.tokens,
+                hidden_window=pending.full_window,
+                advance_hidden=None if pending.full_window is not None else pending.hidden,
+            )
+        else:
+            res = prog.run_chain(primary_h, primary_tok, caches, uniforms=u)
+        assert res is not None
+        assert res.advanced_rows == adv_w
+        if res.native_used:
+            native_by_adv[adv_w] += 1
+
+        step_n = len(res.tokens)
+        ref_toks, ref_dists, ref_hiddens = _eager_draft_chain(
+            text,
+            primary_h,
+            primary_tok,
+            ref_caches,
+            depth=step_n,
+            sampler=sampler,
+            uniforms=None if u is None else u[:step_n],
+            verify_plan=prog._verify_plan,
+        )
+        assert res.tokens == ref_toks, f"rd={rd} mode={mode} adv_w={adv_w}"
+        for got_h, ref_h in zip(res.hiddens, ref_hiddens):
+            assert mx.array_equal(got_h, ref_h).item()
+        if mode == "sampled":
+            for got_d, ref_d in zip(res.distributions, ref_dists):
+                assert np.array_equal(got_d.token_ids, ref_d.token_ids)
+                assert np.array_equal(got_d.probs, ref_d.probs)
+        _assert_caches_bit_exact(caches, ref_caches)
+
+        # Simulate trunk verify producing verify_hidden [1, 4, C*H]
+        mx.random.seed(9000 + rd)
+        verify_hidden = (mx.random.normal((1, 4, 4 * 128)) * 0.05).astype(mx.bfloat16)
+        mx.eval(verify_hidden)
+        eff_k = min(accepted_k, step_n)
+        committed_toks = [primary_tok] + res.tokens[:eff_k]
+        auth_after = verify_hidden[:, :eff_k, :]
+
+        # Reference: stock reconcile_mtp_indexer_history
+        _stock_reconcile_eager(
+            text,
+            ref_caches,
+            cycle_offset=cycle_off_ref,
+            committed_tokens=committed_toks,
+            primary_hidden=primary_h,
+            authoritative_after_primary=auth_after,
+        )
+        # Candidate: O(1) host rewind + stage pending advance for next round's fused draft CB!
+        _plan, pending = q4ma.plan_and_rewind_reconcile(
+            caches,
+            cycle_offset=cycle_off_got,
+            committed_tokens=committed_toks,
+            primary_hidden=primary_h,
+            authoritative_after_primary=auth_after,
+            next_hidden_contiguous_source=verify_hidden,
+        )
+        primary_h = verify_hidden[:, eff_k : eff_k + 1, :]
+        primary_tok = (rd * 31 + 13) % 500
+
+    # Every adv_rows in {0, 1, 2, 3} sealed and executed natively!
+    for w in (0, 1, 2, 3):
+        assert native_by_adv[w] >= 1, f"adv_rows={w} never ran native: {native_by_adv}"
+
+    rep = site.report()
+    assert rep["programs_live"] == 4
+    assert rep["programs_refused"] == {}
+    assert rep["command_buffers_per_run"] == 1.0
+    assert rep.get("checks_in_place", 0) >= 4
+    assert rep.get("relocated_bank_checks") in (None, 0)
+
+    first_cache_out = (1 + 3) if mode == "greedy" else (4 + 3)
+    for rec in site._entries.values():
+        if rec.program is not None:
+            ir = rec.program.ir
+            assert ir.output_alias.get(first_cache_out) == 3
+            assert ir.output_alias.get(first_cache_out + 1) == 4
+            assert ir.output_alias.get(first_cache_out + 2) == 5
+            const_bytes = sum(b.nbytes for b in ir.buffers if b.role == "const")
+            assert const_bytes < 512, f"unexpected const_bytes={const_bytes}"
+
+    dp_rep = q4dp.report()
+    assert dp_rep["fused_advances"] >= 18
+    assert dp_rep["advance_rows"] >= 30
+
+
+def test_fused_advance_sampled_cut_preserves_committed_rows():
+    """Sampled CDF boundary cut with adv_rows=2, depth=3 keeps both committed rows + step 0."""
+
+    q4dp.reset_report()
+    rt, text = _build_small_runtime(
+        seed=855,
+        dtype=mx.bfloat16,
+        vocab_size=512,
+        compact_rows=320,
+        indexer_budget=16,
+    )
+    sampler = SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)
+    prog = q4dp.Qwen4DraftProgram(rt, depth=3, sampler=sampler)
+    assert prog._verify_plan is not None
+
+    caches_base = _make_mtp_caches(text)
+    w0 = mx.random.normal((1, 1, 4 * 128)).astype(mx.bfloat16) * 0.05
+    mx.eval(w0)
+    _seed_caches(text, caches_base, w0, 6)  # base_offset=6; adv_rows=2 -> offset 8 (block 1!)
+
+    verify_hidden = (mx.random.normal((1, 3, 4 * 128)) * 0.05).astype(mx.bfloat16)
+    mx.eval(verify_hidden)
+    adv_toks = [15, 16]
+    draft_tok = 17
+
+    # Probe on clone to extract step-0 support for boundary uniform construction
+    probe_caches = _clone_mtp_caches(caches_base)
+    probe_u = [0.25, 0.5, 0.75]
+    probe = prog.run_chain(
+        verify_hidden[:, 2:3, :],
+        draft_tok,
+        probe_caches,
+        uniforms=probe_u,
+        advance_tokens=adv_toks,
+        hidden_window=verify_hidden,
+    )
+    assert probe is not None and probe.raw_support is not None and probe.cut_at is None
+
+    cl_np, cv_np, cp_np = probe.raw_support
+    u_edge, want_host_tok, want_dev_tok = _find_boundary_uniform(
+        probe.distributions[0],
+        cl_np[0],
+        cv_np[0],
+        cp_np[0],
+        prog._verify_plan,
+    )
+    assert want_host_tok != want_dev_tok
+
+    cut_u = [u_edge, 0.5, 0.75]
+    caches = _clone_mtp_caches(caches_base)
+    ref_caches = _clone_mtp_caches(caches_base)
+    res = prog.run_chain(
+        verify_hidden[:, 2:3, :],
+        draft_tok,
+        caches,
+        uniforms=cut_u,
+        advance_tokens=adv_toks,
+        hidden_window=verify_hidden,
+    )
+    assert res is not None
+    assert res.advanced_rows == 2
+    assert res.cut_at == 0
+    assert len(res.tokens) == 1
+    assert res.tokens[0] == want_host_tok
+    assert res.predicted_ids[0] == want_dev_tok
+    # Offset must be base_offset(6) + adv_rows(2) + (cut_at+1)(1) = 9, preserving rows 6, 7, 8!
+    assert caches[0].kv.offset == 9
+    assert caches[0].pooled_len == 2
+
+    # Reference: eager advance(2) + eager draft(1)
+    out_ref = text.mtp_update_cache(
+        verify_hidden[:, :2, :],
+        mx.array([adv_toks], dtype=mx.int32),
+        mtp_cache=ref_caches,
+    )
+    mx.eval(out_ref)
+    ref_toks, ref_dists, ref_h = _eager_draft_chain(
+        text,
+        verify_hidden[:, 2:3, :],
+        draft_tok,
+        ref_caches,
+        depth=1,
+        sampler=sampler,
+        uniforms=cut_u[:1],
+        verify_plan=prog._verify_plan,
+    )
+    assert res.tokens == ref_toks
+    assert mx.array_equal(res.hiddens[0], ref_h[0]).item()
+    assert np.array_equal(res.distributions[0].token_ids, ref_dists[0].token_ids)
+    assert np.array_equal(res.distributions[0].probs, ref_dists[0].probs)
+    _assert_caches_bit_exact(caches, ref_caches)
+
+
+@pytest.mark.parametrize(
+    "label,model_type,hidden_size,hc_lowrank,n_q_heads,n_kv_heads,head_dim",
+    [
+        ("qwen4_35b_a3b", "qwen4_moe", 2048, 256, 16, 2, 256),
+        ("qwen38_flash_next", "qwen4_exp_text", 2560, 320, 24, 2, 256),
+    ],
+)
+def test_fused_advance_qwen4_35b_and_flash_next_geometries(
+    label,
+    model_type,
+    hidden_size,
+    hc_lowrank,
+    n_q_heads,
+    n_kv_heads,
+    head_dim,
+):
+    """Fused adv_rows=2 + D=3 on Qwen4-35B-A3B and Qwen3.8-Flash-Next geometries."""
+
+    mx.random.seed(920 + hidden_size)
+    args = TextArgs(
+        model_type=model_type,
+        vocab_size=2048,
+        hidden_size=hidden_size,
+        num_hidden_layers=1,
+        num_attention_heads=n_q_heads,
+        num_key_value_heads=n_kv_heads,
+        head_dim=head_dim,
+        moe_intermediate_size=256,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=256,
+        layer_types=["full_attention"],
+        full_attention_interval=1,
+        hc_count=4,
+        hc_lowrank=hc_lowrank,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        mtp={"num_hidden_layers": 1, "layer_types": ["full_attention"]},
+        mtp_num_hidden_layers=1,
+        tie_word_embeddings=False,
+    )
+
+    class _Inner(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+
+    class _MiniModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.args = args
+            self.model = _Inner()
+            self.mtp = Qwen4ExpMTP(args)
+            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+        def mtp_update_cache(self, hidden_states, next_token_ids, mtp_cache=None, **_kwargs):
+            emb = self.model.embed_tokens(next_token_ids)
+            return self.mtp.fuse_and_run_history(hidden_states, emb, mtp_cache)
+
+    text = _MiniModel()
+    text.set_dtype(mx.bfloat16)
+
+    def _pred_4bit(path: str, module: Any) -> bool:
+        if not hasattr(module, "to_quantized"):
+            return False
+        if any(k in path for k in ("hyper_connection", "gate", "indexer", "lm_head", "embed_tokens")):
+            if "gate_proj" not in path:
+                return False
+        return True
+
+    nn.quantize(text, group_size=64, bits=4, class_predicate=_pred_4bit)
+    mx.eval(text.parameters())
+    rt = types.SimpleNamespace(model=text)
+    width = 4 * hidden_size
+
+    for mode, sampler in (
+        ("greedy", SamplerConfig(temperature=0.0)),
+        ("sampled", SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)),
+    ):
+        prog = q4dp.Qwen4DraftProgram(rt, depth=3, sampler=sampler)
+        caches = [QSACache(compress_ratio=4)]
+        w0 = (mx.random.normal((1, 1, width)) * 0.02).astype(mx.bfloat16)
+        mx.eval(w0)
+        _seed_caches(text, caches, w0, 6)
+        ref_caches = _clone_mtp_caches(caches)
+
+        native_hits = 0
+        for rd in range(7):
+            vh = (mx.random.normal((1, 3, width)) * 0.02).astype(mx.bfloat16)
+            mx.eval(vh)
+            adv_toks = [20 + rd * 3, 21 + rd * 3]
+            next_tok = 22 + rd * 3
+            u = [0.2, 0.5, 0.8] if mode == "sampled" else None
+            res = prog.run_chain(
+                vh[:, 2:3, :],
+                next_tok,
+                caches,
+                uniforms=u,
+                advance_tokens=adv_toks,
+                hidden_window=vh,
+            )
+            assert res is not None and res.advanced_rows == 2
+            if res.native_used:
+                native_hits += 1
+            out_ref = text.mtp_update_cache(
+                vh[:, :2, :],
+                mx.array([adv_toks], dtype=mx.int32),
+                mtp_cache=ref_caches,
+            )
+            mx.eval(out_ref)
+            step_n = len(res.tokens)
+            ref_toks, _, _ = _eager_draft_chain(
+                text,
+                vh[:, 2:3, :],
+                next_tok,
+                ref_caches,
+                depth=step_n,
+                sampler=sampler,
+                uniforms=None if u is None else u[:step_n],
+                verify_plan=prog._verify_plan,
+            )
+            assert res.tokens == ref_toks, f"{label} {mode} rd={rd}: {res.tokens} != {ref_toks}"
+            _assert_caches_bit_exact(caches, ref_caches)
+        if _engine_runtime.available():
+            assert native_hits >= 2
+
+    if _engine_runtime.available():
+        rep = q4dp.draft_site(rt).report()
+        assert rep["programs_live"] == 2
+        assert rep["programs_refused"] == {}
+        assert rep["command_buffers_per_run"] == 1.0
+        assert rep.get("checks_in_place", 0) >= 2
+        assert rep.get("relocated_bank_checks") in (None, 0)
+
+
+def test_fused_advance_step_logits_vision_mrope_and_validation():
+    rt, text = _build_small_runtime(
+        seed=951,
+        dtype=mx.bfloat16,
+        vocab_size=512,
+        compact_rows=320,
+        indexer_budget=16,
+        mrope_section=[4, 2, 2],
+    )
+    prog = q4dp.Qwen4DraftProgram(rt, depth=1, sampler=SamplerConfig(temperature=0.0))
+    caches = _make_mtp_caches(text)
+    w0 = (mx.random.normal((1, 1, 4 * 128)) * 0.05).astype(mx.bfloat16)
+    mx.eval(w0)
+    _seed_caches(text, caches, w0, 9)
+    ref_caches = _clone_mtp_caches(caches)
+
+    vh = (mx.random.normal((1, 3, 4 * 128)) * 0.05).astype(mx.bfloat16)
+    mx.eval(vh)
+
+    # Validation checks
+    with pytest.raises(ValueError):
+        prog.step(vh[:, 2:3, :], 12, caches, advance_tokens=[10, 11])
+    with pytest.raises(ValueError):
+        prog.step(vh[:, 2:3, :], 12, caches, advance_hidden=vh[:, :2, :])
+    with pytest.raises(ValueError):
+        prog.step(vh[:, 2:3, :], 12, caches, advance_tokens=[10, 11], hidden_window=vh[:, :2, :])
+
+    # Clean decline when adv_rows > MAX_ADVANCE_ROWS
+    q4dp.reset_report()
+    big_h = mx.zeros((1, q4dp.MAX_ADVANCE_ROWS + 1, 4 * 128), dtype=mx.bfloat16)
+    mx.eval(big_h)
+    assert (
+        prog.step(
+            vh[:, 2:3, :],
+            12,
+            caches,
+            advance_hidden=big_h,
+            advance_tokens=list(range(q4dp.MAX_ADVANCE_ROWS + 1)),
+        )
+        is None
+    )
+    assert q4dp.report()["declined"].get("advance_rows_too_large", 0) == 1
+
+    # step_logits with fused adv_rows=2 + vision M-RoPE post-table delta
+    table_past = mx.zeros((3, 8), dtype=mx.int32)
+    mx.eval(table_past)
+    with vision_rope(table_past, delta=14):
+        got = prog.step_logits(
+            vh[:, 2:3, :],
+            12,
+            caches,
+            advance_tokens=[10, 11],
+            hidden_window=vh,
+        )
+        assert got is not None
+        logits, next_w, _native = got
+        out_ref = text.mtp_update_cache(
+            vh[:, :2, :], mx.array([[10, 11]], dtype=mx.int32), mtp_cache=ref_caches
+        )
+        emb = text.model.embed_tokens(mx.array([[12]], dtype=mx.int32))
+        ref_w = text.mtp.fuse_and_run(vh[:, 2:3, :], emb, ref_caches)
+        ref_logits, _ = _eager_project_row(text, text.mtp.hyper_connection_mixer(ref_w))
+        mx.eval(out_ref, ref_w, ref_logits)
+
+    assert mx.array_equal(logits, ref_logits).item()
+    assert mx.array_equal(next_w, ref_w).item()
+    _assert_caches_bit_exact(caches, ref_caches)
+
+
