@@ -503,6 +503,7 @@ def generate(
     bfloat_mma=None,
     cached_residual_mix=None,
     v3_spec_verify=None,
+    warmup=False,
 ):
     """One request alone: ``stream_body``'s rounds back to back, every program round served as it asks."""
     return run_alone(stream_body(
@@ -517,7 +518,7 @@ def generate(
         repetition_stop=repetition_stop, verify_strategy=verify_strategy,
         thinking_guard=thinking_guard, seed_explicit=seed_explicit,
         bfloat_mma=bfloat_mma, cached_residual_mix=cached_residual_mix,
-        v3_spec_verify=v3_spec_verify,
+        v3_spec_verify=v3_spec_verify, warmup=warmup,
     ))
 
 
@@ -553,6 +554,7 @@ def stream_body(
     bfloat_mma=None,
     cached_residual_mix=None,
     v3_spec_verify=None,
+    warmup=False,
 ):
     """One request's loop as a resumable body (see ``Boundary``, ``RoundRequest``, ``run_alone``).
 
@@ -594,6 +596,7 @@ def stream_body(
             thinking_guard=thinking_guard,
             seed_explicit=seed_explicit,
             v3_spec_verify=v3_spec_verify,
+            warmup=warmup,
         ))
 
 
@@ -627,6 +630,7 @@ def _stream_body(
     thinking_guard=None,
     seed_explicit=True,
     v3_spec_verify=None,
+    warmup=False,
 ):
     dflash2 = getattr(rt, "dflash2", None)
     if rt.drafter is None and dflash2 is None:
@@ -1075,8 +1079,9 @@ def _stream_body(
                     tokens.append(token)
                     guard.observe(tokens)
                     pending = True
+                    cost = perf_counter() - round_started
+                    copy.observe(0, 0, len(tokens), cost)
                     stream([token])
-                    copy.observe(0, 0, len(tokens), perf_counter() - round_started)
                     continue
 
                 copied = copy.propose(tokens, remaining, None)
@@ -1193,11 +1198,11 @@ def _stream_body(
                 if guard is not None:
                     guard.observe(tokens)
                 pending = True
-                stream([token])
                 cost = perf_counter() - round_started
                 copy.observe(0, 0, len(tokens), cost)
                 if depth_control is not None:
                     depth_control.observe(0, 0, [token])
+                stream([token])
                 continue
             position = len(prompt_ids) + len(tokens)
             law = served = None
@@ -1525,7 +1530,7 @@ def _stream_body(
                     # A round in company (shared, or served in turn beside other streams) carries the other streams'
                     # rows or turns in its wall time: it prices no depth of this one.
                     if (table_check is not None and getattr(served, "route", None) != "shared"
-                            and not _IN_COMPANY.get()):
+                            and not _IN_COMPANY.get() and not warmup):
                         table_check.observe(len(block) - 1, round_s)
                 else:
                     depth_control.observe(0, 0, emitted)  # copy rounds only move the channel

@@ -13156,7 +13156,8 @@ def generate_mtpk(
                         commit_prompt_state_to_bank=commit_prompt_state_to_bank, vision_splice=vision_splice,
                         constraint=constraint, abort_check=abort_check, first_token_logprobs_top_k=first_token_logprobs_top_k,
                         store_prefix_snapshot=store_prefix_snapshot, verify_strategy=verify_strategy,
-                        thinking_guard=thinking_guard)
+                        thinking_guard=thinking_guard,
+                        warmup=bool((trace_metadata or {}).get("warmup")))
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft
