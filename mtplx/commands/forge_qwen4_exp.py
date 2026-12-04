@@ -84,8 +84,18 @@ BARE_SPEED_KEEP_BF16_SUFFIXES = (
     "ngram_embedding",
 )
 BARE_SPEED_EIGHT_BIT_SUFFIXES = (
+    "embed_tokens",
+    "lm_head",
     "mlp.gate",
+    "shared_expert_gate",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
     "indexer.index_qk_proj",
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
 )
 QUALITY_NAME = "Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"
 QUALITY_REPO = f"Youssofal/{QUALITY_NAME}"
