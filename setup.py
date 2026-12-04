@@ -10,6 +10,54 @@ from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py
+
+_V3_SHADER_SUFFIXES = (".metal", ".h")
+
+
+class BuildPyWithV3Shaders(build_py):
+    """Bundle ``native/kernels/v3/*.{metal,h}`` into every wheel and install.
+
+    Stages the pure-Metal V3 shaders under both:
+    - ``mtplx/native/kernels/v3/`` (canonical package-owned resource tree), and
+    - ``native/kernels/v3/`` (site-packages layout resolved by V3 kernel wrappers
+      and ``mtplx.smode.profile`` without referencing any source-checkout path).
+    """
+
+    def _v3_shader_sources(self) -> list[Path]:
+        root = Path(__file__).resolve().parent
+        shader_dir = root / "native" / "kernels" / "v3"
+        if not shader_dir.is_dir():
+            return []
+        return sorted(
+            path
+            for path in shader_dir.iterdir()
+            if path.is_file() and path.suffix in _V3_SHADER_SUFFIXES
+        )
+
+    def _v3_shader_destinations(self) -> list[tuple[Path, Path]]:
+        build_lib = Path(self.build_lib)
+        pairs: list[tuple[Path, Path]] = []
+        for src in self._v3_shader_sources():
+            pairs.append((src, build_lib / "mtplx" / "native" / "kernels" / "v3" / src.name))
+            pairs.append((src, build_lib / "native" / "kernels" / "v3" / src.name))
+        return pairs
+
+    def run(self):
+        super().run()
+        for src, dst in self._v3_shader_destinations():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    def get_outputs(self, include_bytecode: int = 1) -> list[str]:
+        outputs = list(super().get_outputs(include_bytecode=include_bytecode))
+        existing = set(outputs)
+        for _src, dst in self._v3_shader_destinations():
+            dst_str = str(dst)
+            if dst_str not in existing:
+                outputs.append(dst_str)
+                existing.add(dst_str)
+        return outputs
 
 
 class NativeExecutor(build_ext):
@@ -52,4 +100,4 @@ class NativeExecutor(build_ext):
 native = (sys.platform == "darwin" and platform.machine() == "arm64"
           and os.environ.get("MTPLX_BUILD_BASE_WHEEL") != "1")
 setup(ext_modules=[Extension("mtplx._engine", sources=[])] if native else [],
-      cmdclass={"build_ext": NativeExecutor})
+      cmdclass={"build_ext": NativeExecutor, "build_py": BuildPyWithV3Shaders})

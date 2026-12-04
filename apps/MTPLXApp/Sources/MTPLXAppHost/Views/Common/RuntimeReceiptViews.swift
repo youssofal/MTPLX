@@ -81,15 +81,27 @@ struct SModeWarningBanner: View {
 }
 
 /// Truthful C6 Runtime Receipt HUD showing native engine status (Red V3 Badge
-/// gated strictly on `nativeEngineActive`), native round coverage percentage,
-/// immutable compute mode, and GPU energy telemetry with explicit `"Unavailable"`
-/// fallback when absent.
+/// gated strictly on `effectiveNativeEngineActive`: `native_engine_active == true`,
+/// `native_api == 2`, and non-empty active V3 routes), native round coverage,
+/// active V3 routes, immutable compute mode, and GPU energy / J-per-tok telemetry
+/// with explicit `"Unavailable"` fallback when absent.
 struct RuntimeReceiptHUD: View {
     let health: HealthPayload
     let activeComputeMode: MTPLXComputeMode
+    var completionTokens: Int? = nil
 
     var body: some View {
         let nativeActive = health.effectiveNativeEngineActive
+        let routes = health.effectiveActiveV3Routes
+        let routesText: String = {
+            if routes.isEmpty {
+                return tr("None")
+            }
+            if routes.count <= 2 {
+                return routes.joined(separator: ", ")
+            }
+            return "\(routes.prefix(2).joined(separator: ", ")) +\(routes.count - 2)"
+        }()
         let roundPctText: String = {
             if let pct = health.effectiveNativeRoundPct, pct.isFinite {
                 return String(format: "%.1f%%", pct)
@@ -109,6 +121,9 @@ struct RuntimeReceiptHUD: View {
             }
             return tr("Unavailable")
         }()
+        let energyPerTokCaption: String? = health
+            .effectiveEnergyJoulesPerToken(completionTokens: completionTokens)
+            .map { String(format: "%.3f J/tok", $0) }
 
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
@@ -151,6 +166,16 @@ struct RuntimeReceiptHUD: View {
             Divider().frame(height: 26)
 
             metricCell(
+                label: tr("Active Routes"),
+                value: routesText,
+                caption: nil,
+                tint: routes.isEmpty ? Brand.typeSecondary : Brand.typeHi
+            )
+            .help(routes.isEmpty ? tr("None") : routes.joined(separator: ", "))
+
+            Divider().frame(height: 26)
+
+            metricCell(
                 label: tr("Compute Mode"),
                 value: modeText,
                 caption: nil,
@@ -162,7 +187,7 @@ struct RuntimeReceiptHUD: View {
             metricCell(
                 label: tr("GPU Energy"),
                 value: energyText,
-                caption: nil,
+                caption: energyPerTokCaption,
                 tint: health.effectiveEnergyJoules != nil ? Brand.typeHi : Brand.typeSecondary
             )
 

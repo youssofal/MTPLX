@@ -1937,3 +1937,5 @@
 "Compute Mode" = "연산 모드";
 "GPU Energy" = "GPU 에너지";
 "MLX Fallback" = "MLX 폴백";
+"Active Routes" = "활성 경로";
+"None" = "없음";

@@ -78,7 +78,10 @@ final class InklingLaunchContractTests: XCTestCase {
             index += 1
         }
         var environment: [String: String] = [:]
-        for (key, value) in command.environment where key.hasPrefix("MTPLX_") && key != "MTPLX_APP_PARENT_PID" {
+        for (key, value) in command.environment
+            where key.hasPrefix("MTPLX_")
+            && key != "MTPLX_APP_PARENT_PID"
+            && key != "MTPLX_APP_PRESET_FLAGS" {
             environment[key] = stable(value)
         }
         return LaunchRow(pack: pack, target: target.rawValue, flags: flags, environment: environment)
@@ -107,6 +110,16 @@ final class InklingLaunchContractTests: XCTestCase {
             for target in LaunchTarget.allCases {
                 let configuration = MTPLXAppConfiguration(model: pack, profile: "auto")
                 let command = try builder.buildServeCommand(configuration: configuration, target: target)
+                let presetFlags = command.environment["MTPLX_APP_PRESET_FLAGS"]
+                if target == .benchmark {
+                    XCTAssertNil(presetFlags, "\(pack) benchmark must not tag MTPLX_APP_PRESET_FLAGS")
+                } else {
+                    XCTAssertEqual(
+                        presetFlags,
+                        "scheduler-mode,batching-preset,adaptive-policy,batch-wait-ms",
+                        "\(pack) \(target.rawValue) must export app preset provenance"
+                    )
+                }
                 rows.append(launchRow(pack: pack, target: target, command: command, home: home.path))
             }
         }
@@ -119,7 +132,11 @@ final class InklingLaunchContractTests: XCTestCase {
             try encoder.encode(rows).write(to: fixture)
             return
         }
-        let stored = try JSONDecoder().decode([LaunchRow].self, from: Data(contentsOf: fixture))
+        let stored = try JSONDecoder().decode([LaunchRow].self, from: Data(contentsOf: fixture)).map { row in
+            var env = row.environment
+            env.removeValue(forKey: "MTPLX_APP_PRESET_FLAGS")
+            return LaunchRow(pack: row.pack, target: row.target, flags: row.flags, environment: env)
+        }
         XCTAssertEqual(stored.count, rows.count, "regenerate with MTPLX_WRITE_APP_LAUNCH_FIXTURE=1")
         for row in rows {
             XCTAssertFalse(

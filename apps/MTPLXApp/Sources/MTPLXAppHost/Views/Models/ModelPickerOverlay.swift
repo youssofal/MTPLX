@@ -344,7 +344,7 @@ struct ModelPickerOverlay: View, Equatable {
         let removalReference = row.installedPath.flatMap {
             backend.cachedModelReference(forInstalledPath: $0)
         }
-        let liveEngineActive = backend.daemonState != .running || (backend.health?.nativeEngineActive ?? true)
+        let liveEngineActive = backend.daemonState != .running || (backend.health?.effectiveNativeEngineActive == true)
         ModelRowView(
             displayName: row.displayName,
             detail: row.option.localizedDetail,

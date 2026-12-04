@@ -1937,3 +1937,5 @@
 "Compute Mode" = "演算モード";
 "GPU Energy" = "GPUエネルギー";
 "MLX Fallback" = "MLXフォールバック";
+"Active Routes" = "有効ルート";
+"None" = "なし";

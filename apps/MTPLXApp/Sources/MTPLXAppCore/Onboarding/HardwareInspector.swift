@@ -84,7 +84,12 @@ public struct HardwareInspector: Sendable {
             ?? raw["logical_cpu_cores"] as? Int
             ?? raw["physical_cpu_cores"] as? Int
         let nativeEngine = raw["native_engine"] as? [String: Any]
+        let nativeAPI = nativeEngine?["api"] as? Int
+        let nativeServes = nativeEngine?["serves"] as? [String] ?? []
         let nativeActive: Bool = {
+            guard nativeAPI == HealthPayload.requiredV3NativeAPI, !nativeServes.isEmpty else {
+                return false
+            }
             if let explicit = nativeEngine?["active"] as? Bool {
                 return explicit
             }
@@ -101,7 +106,7 @@ public struct HardwareInspector: Sendable {
                 : Int64(ProcessInfo.processInfo.physicalMemory),
             gpuCoreCount: gpuCoreCount,
             cpuCoreCount: cpuCoreCount,
-            nativeEngineArchitectures: nativeActive ? (nativeEngine?["serves"] as? [String] ?? []) : [],
+            nativeEngineArchitectures: nativeActive ? nativeServes : [],
             nativeEngineDenseShapes: nativeActive ? (nativeEngine?["dense_shapes"] as? [[Int]] ?? []) : [],
             nativeEngineActive: nativeActive
         )

@@ -244,6 +244,41 @@ final class LocalizationTableTests: XCTestCase {
         }
     }
 
+    func testV3BadgeSModeAndReceiptKeysAreTranslatedAcrossAllLocales() throws {
+        let v3Keys = [
+            "MTPLX's Metal engine serves this model on this Mac.",
+            "Served by the V3 Metal engine",
+            "Off (Lossless)",
+            "S-Mode Standard",
+            "S-Mode Extreme",
+            "Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX.",
+            "S-Mode Standard active (lossy)",
+            "S-Mode Extreme active (lossy)",
+            "Approximate compute mode stays active across restarts. Output can differ from lossless quality.",
+            "Switch to Lossless",
+            "Runtime Receipt",
+            "Native Rounds",
+            "Active Routes",
+            "Compute Mode",
+            "GPU Energy",
+            "MLX Fallback",
+            "Unavailable",
+            "None",
+        ]
+        let english = try Self.table(.english)
+        for key in v3Keys {
+            XCTAssertNotNil(english[key], "V3 key missing from English: \(key)")
+        }
+        for language in Self.languages where language != .english {
+            let table = try Self.table(language)
+            for key in v3Keys {
+                let value = try XCTUnwrap(table[key], "\(language.code): missing \(key)")
+                XCTAssertFalse(value.isEmpty, "\(language.code): empty \(key)")
+                XCTAssertNotEqual(value, key, "\(language.code): \(key) left untranslated in English")
+            }
+        }
+    }
+
     func testGlossaryCancelIsConsistentAcrossLanguages() throws {
         let expected: [AppLanguage: String] = [
             .english: "Cancel", .simplifiedChinese: "取消", .spanish: "Cancelar", .hindi: "रद्द करें",

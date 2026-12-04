@@ -6,6 +6,12 @@ recursive-include scripts *.py *.sh
 prune scripts/ocspeed-20260703
 prune scripts/prodqa-20260703
 exclude scripts/streamscope_run.py
+exclude scripts/v3_rival_sheet.py
+exclude scripts/deepseek_v4_guard_window.py
+exclude scripts/deepseek_v4_moe_tail_arms.sh
+exclude scripts/deepseek_v4_moe_tail_gate.py
+exclude scripts/deepseek_v4_moe_tail_guarded_bracket.py
+exclude scripts/deepseek_v4_validate_moe_tail_k3_bracket.py
 
 # Sources of the native executor (mtplx._engine) and V3 Metal kernels. Platform
 # wheels carry the built module; Apple Silicon source installs compile the same
@@ -14,4 +20,5 @@ include native/CMakeLists.txt native/VERSION native/build.sh native/package.py
 recursive-include native/engine *.h *.mm *.cpp
 recursive-include native/bindings *.mm
 recursive-include native/kernels *.metal *.h
+recursive-include native/probes *.metal *.h
 recursive-include mtplx *.metal *.h

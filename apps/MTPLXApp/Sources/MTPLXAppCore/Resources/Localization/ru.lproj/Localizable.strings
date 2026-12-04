@@ -1937,3 +1937,5 @@
 "Compute Mode" = "Режим вычислений";
 "GPU Energy" = "Энергия GPU";
 "MLX Fallback" = "Резервный путь MLX";
+"Active Routes" = "Активные маршруты";
+"None" = "Нет";

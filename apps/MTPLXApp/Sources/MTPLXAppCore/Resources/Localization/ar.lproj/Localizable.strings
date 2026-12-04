@@ -1937,3 +1937,5 @@
 "Compute Mode" = "وضع الحوسبة";
 "GPU Energy" = "طاقة معالج الرسوميات";
 "MLX Fallback" = "مسار MLX الاحتياطي";
+"Active Routes" = "المسارات النشطة";
+"None" = "لا يوجد";

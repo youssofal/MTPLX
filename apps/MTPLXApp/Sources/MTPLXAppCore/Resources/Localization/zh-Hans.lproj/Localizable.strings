@@ -1937,3 +1937,5 @@
 "Compute Mode" = "计算模式";
 "GPU Energy" = "GPU 能耗";
 "MLX Fallback" = "MLX 回退";
+"Active Routes" = "活跃路由";
+"None" = "无";
