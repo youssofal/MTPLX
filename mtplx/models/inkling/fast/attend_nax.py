@@ -779,51 +779,75 @@ _NAX_ATTEND_CORE = r"""
 
 _NAX_EPILOGUE_DIRECT = r"""
     // Direct epilogue (`NSPLITS == 1`): normalize in registers, apply optional inline sigmoid(gate),
-    // and store via hardware-vectorized cooperative tensor store to OUT [B, W, QH * D].
+    // and store directly as coalesced vec<T, 4> to OUT [B, W, QH * D] (avoids Metal 4.0
+    // cooperative_tensor<bfloat>::load/store compiler bug on dynamic W in 9..15).
     const float inv[2] = {
         (den[0] > 0.0f) ? (1.0f / den[0]) : 0.0f,
         (den[1] > 0.0f) ? (1.0f / den[1]) : 0.0f,
     };
-    auto Oh = pv_op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<pct_t>, kslice_t, T>();
+    device T* out_bh = out
+        + size_t(b) * size_t(W) * size_t(QH * D)
+        + size_t(qhead) * size_t(D);
+    device T* out_ra = out_bh + size_t(oka ? ra : 0) * size_t(QH * D);
+    device T* out_rb = out_bh + size_t(okb ? rb : 0) * size_t(QH * D);
 
     if constexpr (HAS_GATE) {
+        const int64_t g_s1 = gate_strides[1];
+        const int64_t g_s2 = gate_strides[2];
         const device T* g_bh = gate
             + int64_t(b) * gate_strides[0]
-            + int64_t(qhead * D) * gate_strides[2];
-        dtensor tG(const_cast<device T*>(g_bh),
-                   ext2{D, W}, str2{int32_t(gate_strides[2]), int32_t(gate_strides[1])});
-        auto Gc = pv_op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<pct_t>, kslice_t, T>();
-        if constexpr (W == 16) {
-            Gc.load(tG.template slice<D, 16>(0, 0));
-        } else {
-            Gc.load(tG.slice(0, 0));
-        }
+            + int64_t(qhead * D) * g_s2;
+        const device T* g_ra = g_bh + int64_t(oka ? ra : 0) * g_s1;
+        const device T* g_rb = g_bh + int64_t(okb ? rb : 0) * g_s1;
         #pragma clang loop unroll(full)
-        for (int i = 0; i < D / 2; ++i) {
-            const float hv = static_cast<float>(static_cast<T>(Oc[i] * inv[(i >> 2) & 1]));
-            Oh[i] = static_cast<T>(hv * mtplx_nax_precise_sigmoid(static_cast<float>(Gc[i])));
+        for (int t = 0; t < D / 16; ++t) {
+            const int col0 = t * 16 + int(fn);
+            if (oka) {
+                vec<T, 4> va;
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 4; ++e) {
+                    const float gv = static_cast<float>(g_ra[int64_t(col0 + e) * g_s2]);
+                    const float hv = static_cast<float>(static_cast<T>(Oc[t * 8 + e] * inv[0]));
+                    va[e] = static_cast<T>(hv * mtplx_nax_precise_sigmoid(gv));
+                }
+                *reinterpret_cast<device vec<T, 4>*>(out_ra + size_t(col0)) = va;
+            }
+            if (okb) {
+                vec<T, 4> vb;
+                #pragma clang loop unroll(full)
+                for (int e = 0; e < 4; ++e) {
+                    const float gv = static_cast<float>(g_rb[int64_t(col0 + e) * g_s2]);
+                    const float hv = static_cast<float>(static_cast<T>(Oc[t * 8 + 4 + e] * inv[1]));
+                    vb[e] = static_cast<T>(hv * mtplx_nax_precise_sigmoid(gv));
+                }
+                *reinterpret_cast<device vec<T, 4>*>(out_rb + size_t(col0)) = vb;
+            }
         }
     } else {
         (void)gate;
         (void)gate_strides;
         #pragma clang loop unroll(full)
-        for (int i = 0; i < D / 2; ++i) {
-            Oh[i] = static_cast<T>(Oc[i] * inv[(i >> 2) & 1]);
+        for (int t = 0; t < D / 16; ++t) {
+            const int col0 = t * 16 + int(fn);
+            if (oka) {
+                const vec<T, 4> va(
+                    static_cast<T>(Oc[t * 8 + 0] * inv[0]),
+                    static_cast<T>(Oc[t * 8 + 1] * inv[0]),
+                    static_cast<T>(Oc[t * 8 + 2] * inv[0]),
+                    static_cast<T>(Oc[t * 8 + 3] * inv[0])
+                );
+                *reinterpret_cast<device vec<T, 4>*>(out_ra + size_t(col0)) = va;
+            }
+            if (okb) {
+                const vec<T, 4> vb(
+                    static_cast<T>(Oc[t * 8 + 4] * inv[1]),
+                    static_cast<T>(Oc[t * 8 + 5] * inv[1]),
+                    static_cast<T>(Oc[t * 8 + 6] * inv[1]),
+                    static_cast<T>(Oc[t * 8 + 7] * inv[1])
+                );
+                *reinterpret_cast<device vec<T, 4>*>(out_rb + size_t(col0)) = vb;
+            }
         }
-    }
-
-    device T* out_bh = out
-        + size_t(b) * size_t(W) * size_t(QH * D)
-        + size_t(qhead) * size_t(D);
-    dtensor tO(out_bh, ext2{D, W}, str2{1, QH * D});
-    if constexpr (W == 16) {
-        auto os = tO.template slice<D, 16>(0, 0);
-        Oh.store(os);
-    } else {
-        auto os = tO.slice(0, 0);
-        Oh.store(os);
     }
 """
 

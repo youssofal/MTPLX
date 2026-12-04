@@ -1253,8 +1253,9 @@ def routed_sorted(block, flat, linear, trace=None, variant=None, fast=False, inv
         )
         inverse = mx.argsort(order) if inverse is None else inverse
     tpg_comb = _combine_vec8_threads(width) if prompt_glue_vec_enabled("combine") else None
-    if tpg_comb is not None:
-        if rounded2:
+    raw2_rounded = rounded2 or (not fp4 and raw2.dtype == flat.dtype)
+    if tpg_comb is not None and (raw2_rounded or raw2.dtype == mx.float32):
+        if raw2_rounded:
             (out,) = _kernel("combine_sorted_rounded_vec8", fp4)(
                 inputs=[raw2.reshape(pairs, width), prob, inverse],
                 template=[("T", flat.dtype), ("H", width), ("K", count)],

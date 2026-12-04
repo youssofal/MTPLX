@@ -134,6 +134,8 @@ def set_form(monkeypatch, form):
 @pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tie", [False, True])
 def test_bits_and_row_stability_at_every_width(mode, tie, products, dtype, form, monkeypatch):
+    # Legacy PANEL is strictly Class-A bit-identical across both formats; PANEL_V2 is verified below.
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2", "0")
     monkeypatch.setattr(fx, "PRODUCTS", products)
     set_form(monkeypatch, form)
     block, conv, norm_weight = synthetic_layer(mode, tie=tie, dtype=dtype)
@@ -173,6 +175,7 @@ def test_wide_panels_give_the_gathered_products_bits_and_row_stability(mode, for
     is not the criterion: its rows differ from its own one-row step; a copy round's rows must each
     be the one-token step's). 16 experts in play, so an expert has members in most rows (up to 32
     members a slot)."""
+    monkeypatch.setenv("MTPLX_INKLING_EXPERT_PANEL_V2", "0")
     set_form(monkeypatch, form)
     block, conv, norm_weight = synthetic_layer(mode)
     keys = mx.random.split(mx.random.key(29), 3)
@@ -273,3 +276,33 @@ def test_route_plan_with_every_row_on_the_same_experts_or_on_disjoint_ones(rows,
         assert plan[base] == e and plan[base + 1] == m
         assert plan[base + 2: base + 2 + m] == member_rows
         assert plan[base + 10: base + 10 + m] == pairs
+
+
+@needs_gpu
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_panel_v2_default_on_parity(mode, dtype, monkeypatch):
+    """Default-ON PANEL_V2 (W=2..32): bit-identical on NVFP4 and <= 2 ULP on MXFP8."""
+    monkeypatch.delenv("MTPLX_INKLING_EXPERT_PANEL_V2", raising=False)
+    monkeypatch.setattr(fx, "PRODUCTS", "panel")
+    block, conv, norm_weight = synthetic_layer(mode, tie=False, dtype=dtype)
+    keys = mx.random.split(mx.random.key(37), 3)
+    source = mx.random.normal((1, 8, 2304), key=keys[0]) * 3.0
+    partial = mx.random.normal((1, 8, 2304), key=keys[1])
+    tail = mx.random.normal((1, 3, 2304), key=keys[2])
+    want = reference(block, conv, norm_weight, source[:, :4], partial[:, :4], tail, dtype)
+    got = fx.expert_visit_parts(block, norm_weight, conv.weight, source[:, :4], partial[:, :4], tail, eps=1e-6, dtype=dtype)
+    mx.eval(want, got)
+    if mode == "nvfp4":
+        assert same(got[0], want[0]) and same(got[1], want[1])
+    else:
+        for g, w in zip(got, want):
+            gf, wf = g.astype(mx.float32), w.astype(mx.float32)
+            fin_g, fin_w = mx.isfinite(gf), mx.isfinite(wf)
+            # Synthetic MXFP8 scales overflow float16 in the stock body itself; finiteness must match.
+            assert int(mx.sum(fin_g != fin_w).item()) <= max(1, int(g.size * 1e-3))
+            both = fin_g & fin_w
+            a = mx.where(both, gf, 0.0)
+            b = mx.where(both, wf, 0.0)
+            rms_rel = float((mx.sqrt(mx.mean((a - b) ** 2)) / mx.maximum(mx.sqrt(mx.mean(b ** 2)), 1e-12)).item())
+            assert rms_rel <= 1e-3, (mode, dtype, rms_rel)

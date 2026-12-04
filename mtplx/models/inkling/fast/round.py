@@ -532,6 +532,105 @@ def law_params(rows, temperature=1.0, cap=0.0):
     return mx.array([v for _ in range(rows) for v in (scale, float(cap or 0.0))], mx.float32)
 
 
+def _use_metal_kernels() -> bool:
+    """True when Metal kernels should execute (active default device is GPU with Metal available).
+
+    Keeping CPU runs off ``mx.fast.metal_kernel`` prevents cross-stream CPU<->Metal ping-pong
+    inside ``mx.eval`` when ``mx.set_default_device(mx.cpu)`` is active.
+    """
+    return bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+
+
+def _law_rows_cpu(scores, *, temperature=1.0, cap=0.0, params=None):
+    rows, vocab = scores.shape
+    chunks = _chunks(vocab)
+    x = scores.astype(mx.float32)
+    if params is not None:
+        p = params.astype(mx.float32).reshape(rows, 2)
+        scale = p[:, 0:1]
+        cap_v = p[:, 1:2]
+        safe_cap = mx.where(cap_v > 0.0, cap_v, 1.0)
+        y = mx.where(cap_v > 0.0, mx.tanh(x / safe_cap) * cap_v, x) * scale
+    else:
+        scale = 1.0 if not temperature or temperature <= 0 else 1.0 / float(temperature)
+        cap_f = float(cap or 0.0)
+        y = (mx.tanh(x / cap_f) * cap_f if cap_f > 0.0 else x) * scale
+    padded = chunks * CHUNK
+    if padded > vocab:
+        pad = mx.full((rows, padded - vocab), -float("inf"), dtype=mx.float32)
+        y_pad = mx.concatenate([y, pad], axis=1)
+    else:
+        y_pad = y
+    y_chunks = y_pad.reshape(rows, chunks, CHUNK)
+    c_max = mx.max(y_chunks, axis=-1)
+    safe_max = mx.where(mx.isneginf(c_max), 0.0, c_max)
+    c_sum = mx.sum(
+        mx.where(mx.isneginf(y_chunks), 0.0, mx.exp(y_chunks - safe_max[..., None])),
+        axis=-1,
+    )
+    stats = mx.stack([c_max, c_sum], axis=-1).astype(mx.float32)
+    return y, stats
+
+
+def _philox_log_exp_cpu(key, vocab: int, pos_col, purpose: int):
+    j = mx.arange(vocab, dtype=mx.uint32)[None, :]
+    c0 = mx.broadcast_to(j, (pos_col.shape[0], vocab))
+    c1 = mx.broadcast_to(pos_col[:, None], (pos_col.shape[0], vocab))
+    c2 = mx.full(c0.shape, int(purpose), dtype=mx.uint32)
+    c3 = mx.zeros(c0.shape, dtype=mx.uint32)
+    k0 = key[0].astype(mx.uint32)
+    k1 = key[1].astype(mx.uint32)
+    m0 = mx.array(0xD2511F53, dtype=mx.uint64)
+    m1 = mx.array(0xCD9E8D57, dtype=mx.uint64)
+    w0 = mx.array(0x9E3779B9, dtype=mx.uint32)
+    w1 = mx.array(0xBB67AE85, dtype=mx.uint32)
+    for _ in range(10):
+        p0 = c0.astype(mx.uint64) * m0
+        p1 = c2.astype(mx.uint64) * m1
+        hi0, lo0 = (p0 >> 32).astype(mx.uint32), p0.astype(mx.uint32)
+        hi1, lo1 = (p1 >> 32).astype(mx.uint32), p1.astype(mx.uint32)
+        c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
+        k0 = k0 + w0
+        k1 = k1 + w1
+    hi = c0
+    lo = c1
+    hi_ge = hi >= mx.array(0x80000000, dtype=mx.uint32)
+    inv_hi = (~hi).astype(mx.float32)
+    inv_lo = (~lo).astype(mx.float32)
+    om = inv_hi * (2.0**-32) + (inv_lo + 0.5) * (2.0**-64)
+    w = hi.astype(mx.float32) * (2.0**-32) + (lo.astype(mx.float32) + 0.5) * (2.0**-64)
+    exp_v = mx.where(hi_ge, -mx.log1p(-om), -mx.log(w))
+    return mx.log(exp_v)
+
+
+def _sample_rows_cpu(law, stats, *, positions, seed, purpose, greedy=False, offset=None):
+    rows, vocab = law.shape
+    c_max = stats[:, :, 0].astype(mx.float32)
+    c_sum = stats[:, :, 1].astype(mx.float32)
+    row_max = mx.max(c_max, axis=-1)
+    safe_max = mx.where(mx.isneginf(row_max), 0.0, row_max)
+    row_sum = mx.sum(
+        mx.where(mx.isneginf(c_max), 0.0, c_sum * mx.exp(c_max - safe_max[:, None])),
+        axis=-1,
+    )
+    row_logsum = mx.log(row_sum)
+    zeros = mx.zeros_like(row_max)
+    lse = mx.stack([row_max, row_logsum, zeros, zeros], axis=-1).astype(mx.float32)
+    if greedy:
+        tokens = mx.argmax(law.astype(mx.float32), axis=-1).astype(mx.int32)
+    else:
+        pos_u = positions.astype(mx.uint32).reshape(-1)
+        if offset is not None:
+            pos_col = pos_u[0] + mx.array(int(offset), dtype=mx.uint32) + mx.arange(rows, dtype=mx.uint32)
+        else:
+            pos_col = pos_u[:rows]
+        seed_words = seed if isinstance(seed, mx.array) else _seed_words(seed)
+        g = _philox_log_exp_cpu(seed_words, vocab, pos_col, int(purpose))
+        keys = mx.where(mx.isneginf(law), -float("inf"), (law.astype(mx.float32) - row_max[:, None]) - g)
+        tokens = mx.argmax(keys, axis=-1).astype(mx.int32)
+    return tokens, lse
+
+
 def law_rows(scores, *, temperature=1.0, cap=0.0, write=None, params=None):
     """Law rows ``y = cap(scores) / temperature`` (float32) and their chunk stats.
 
@@ -542,6 +641,8 @@ def law_rows(scores, *, temperature=1.0, cap=0.0, write=None, params=None):
     """
     if scores.ndim != 2:
         raise ValueError("law_rows takes (rows, vocabulary)")
+    if not _use_metal_kernels():
+        return _law_rows_cpu(scores, temperature=temperature, cap=cap, params=params)
     rows, vocab = scores.shape
     if params is not None:
         write = True if write is None else write
@@ -731,6 +832,10 @@ def sample_rows(law, stats, *, positions, seed, purpose, greedy=False, offset=No
     the log-probability of token j is ``(law[j] - max) - logsum``. With ``offset`` (an int),
     ``positions`` is one base position and row r draws at base + ``offset`` + r, the sum made in
     the kernel (the same uint32 sum as ``base + offset`` built on the GPU, no launch for it)."""
+    if not _use_metal_kernels():
+        return _sample_rows_cpu(
+            law, stats, positions=positions, seed=seed, purpose=purpose, greedy=greedy, offset=offset
+        )
     rows = law.shape[0]
     modes = _const([0] * rows, mx.int32)
     seed_words = seed if isinstance(seed, mx.array) else _seed_words(seed)

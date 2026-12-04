@@ -37,8 +37,8 @@ from mtplx.models.inkling.dflash2.tree import TreeVerificationResult, _compute_a
 from mtplx.models.inkling.fast import batch_kernels as bk
 from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
 
-# Guarantee zero GPU execution throughout this entire test module.
-mx.set_default_device(mx.cpu)
+# Note: pin CPU via the autouse fixture below rather than at module import time so
+# collecting this file never leaks mx.cpu as the default device into GPU test modules.
 
 
 @pytest.fixture(autouse=True)

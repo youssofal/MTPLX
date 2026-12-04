@@ -166,6 +166,8 @@ def test_without_either_form_a_long_prompt_keeps_the_stock_attentions_width_and_
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_FLASH", raising=False)
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     monkeypatch.setattr(F, "simd_text", lambda: (None, "no header"))
+    # Portable pure-MSL TG-KV (PR #732) needs no private header; disabling it alongside simd_text leaves neither form.
+    monkeypatch.setenv(F.SIMD_TG_KV_ENV, "0")
     long_prompt = PR.WIDE_PROMPT_TOKENS * 4
     assert F.form() is None and not F.runs_here() and not PR.flash_attention_on(long_prompt)
     assert PR.wide_rows(long_prompt) is None                          # 512 rows past the stock fence
@@ -202,7 +204,12 @@ def test_the_stage_counts_as_running_only_where_it_can(monkeypatch):
     assert F.runs_here() == gpu
     monkeypatch.delenv(F.SIMD_ENV)
     monkeypatch.setattr(F, "simd_text", lambda: (None, "no header"))
+    # Portable pure-MSL TG-KV (default ON) serves without private simd_text; disabling TG-KV declines.
+    monkeypatch.delenv(F.SIMD_TG_KV_ENV, raising=False)
+    assert F.runs_here() == gpu
+    monkeypatch.setenv(F.SIMD_TG_KV_ENV, "0")
     assert not F.runs_here()
+    monkeypatch.delenv(F.SIMD_TG_KV_ENV)
     monkeypatch.setattr(F, "tensor_units", lambda: True)
     monkeypatch.setattr(F, "library_text", lambda: (None, "no headers"))
     assert not F.runs_here()

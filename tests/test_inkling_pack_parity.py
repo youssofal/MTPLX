@@ -289,6 +289,8 @@ def test_the_lean_read_serves_both_stream_types(mode, nq, sources, rows, dtype, 
 
     assert read_lean.source() is not None, "the lean read no longer finds its blocks in lane L1's read kernel"
     monkeypatch.setattr(read_lean, "_VERDICT", {})
+    # Exercise read_lean directly even for mode=2, rows>=2 (bypassing _CTRL_PREP/_CTRL_DOWN_PANEL).
+    monkeypatch.setenv("MTPLX_INKLING_CTRL_SHARED_DOWN", "0")
     keys = mx.random.split(mx.random.key(97 * rows + 7 * sources + mode), sources + 8)
     closed = [(mx.random.normal((rows, HIDDEN), key=keys[i]) * (1 + i)).astype(dtype) for i in range(sources - 1)]
     partial = mx.random.normal((rows, HIDDEN), key=keys[sources - 1]).astype(dtype)
