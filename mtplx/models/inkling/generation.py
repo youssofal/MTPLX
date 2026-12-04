@@ -1,7 +1,7 @@
 """Target-sampled prefix verification. Only committed tokens advance either model's history."""
 
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import os
@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from mtplx.attention_context import attention_phase
+from mtplx.engine import runtime as _native_engine
 from mtplx.generation import (
     ClientControlledDraw,
     GenerationFinalState,
@@ -36,7 +37,14 @@ from .copy_draft import PromptCopy, SessionPromptIndexes
 from .customer_controls import ProposalSampler, RepetitionOutput
 from .fast import draft as fast_draft
 from .fast import engine_site, nucleus
-from .fast.decoder import fast_enabled, round_commit_enabled, stage_spec
+from .fast.decoder import (
+    SHORT_CONV_8ROW_M5_REGRESSION_ROWS,
+    fast_enabled,
+    inkling_experiment_flags,
+    round_commit_enabled,
+    short_conv_8row_guard,
+    stage_spec,
+)
 from .fast.step import wide_rows_exact
 from .fast.state import MAX_PANEL
 from .fast.routes import count
@@ -89,6 +97,209 @@ def decision_route(sampler, *, constraint=None, draft_sampler=None, verify_strat
     if verify_strategy == "target_prefix":
         return False, "target_prefix"
     return fast_round.supported(sampler, constraint=constraint, draft_sampler=draft_sampler)
+
+
+V3_GRAMMAR_ENV = "MTPLX_INKLING_V3_GRAMMAR"
+_V3_TOGGLE_ENVS = {
+    "bfloat_mma": "MTPLX_INKLING_EXP_BFLOAT_MMA",
+    "cached_residual_mix": "MTPLX_INKLING_EXP_CACHED_RESIDUAL_MIX",
+    "exp_21row_attend": "MTPLX_INKLING_EXP_21ROW_ATTEND",
+    "exp_draft_ring_split_wrap": "MTPLX_INKLING_EXP_DRAFT_RING_SPLIT_WRAP",
+}
+_PROMPT_SHORT_CONV_ENV = "MTPLX_INKLING_PROMPT_SHORT_CONV"
+
+
+def v3_grammar_enabled() -> bool:
+    """Whether Inkling constrained requests route through C++ packed bitmask + V3 GPU verifier.
+
+    ON by default; ``MTPLX_INKLING_V3_GRAMMAR=0`` restores the per-row host fallback for A/B.
+    """
+    return os.environ.get(V3_GRAMMAR_ENV, "1").strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def v3_toggle_state() -> dict:
+    """Live snapshot of Inkling V3 toggleable wins, native engine state, and M5 guards."""
+    flags = inkling_experiment_flags()
+    engine_state = _native_engine.status_summary()
+    return {
+        **flags,
+        "bfloat_mma": bool(flags.get("exp_bfloat_mma", False)),
+        "cached_residual_mix": bool(flags.get("exp_cached_residual_mix", False)),
+        "v3_grammar_enabled": v3_grammar_enabled(),
+        "native_engine_active": bool(engine_state.get("native_engine_active", False)),
+        "native_engine_version": engine_state.get("native_engine_version"),
+    }
+
+
+@contextmanager
+def v3_toggles(
+    *,
+    bfloat_mma: bool | None = None,
+    cached_residual_mix: bool | None = None,
+    exp_21row_attend: bool | None = None,
+    exp_draft_ring_split_wrap: bool | None = None,
+    guard_short_conv_8row_m5: bool = True,
+):
+    """Scoped context cleanly exposing W2-4 Inkling toggleable wins and M5 regression guards.
+
+    Any toggle left as ``None`` keeps the process environment untouched (preserving W8 B1
+    bit-parity by default). Also enforces ``short_conv_8row_guard(8)`` on M5 hardware so
+    W8's documented 8-row short-conv M5 regression stays blocked unless explicitly overridden.
+    """
+    requested = {
+        "bfloat_mma": bfloat_mma,
+        "cached_residual_mix": cached_residual_mix,
+        "exp_21row_attend": exp_21row_attend,
+        "exp_draft_ring_split_wrap": exp_draft_ring_split_wrap,
+    }
+    saved: dict[str, str | None] = {}
+    try:
+        for key, value in requested.items():
+            if value is None:
+                continue
+            env_name = _V3_TOGGLE_ENVS[key]
+            saved[env_name] = os.environ.get(env_name)
+            os.environ[env_name] = "1" if value else "0"
+        if guard_short_conv_8row_m5:
+            allowed, _reason = short_conv_8row_guard(
+                SHORT_CONV_8ROW_M5_REGRESSION_ROWS, record=True
+            )
+            if not allowed:
+                raw_sc = os.environ.get(_PROMPT_SHORT_CONV_ENV, "").strip().lower()
+                if raw_sc in ("1", "on", "true", "yes"):
+                    saved[_PROMPT_SHORT_CONV_ENV] = os.environ.get(_PROMPT_SHORT_CONV_ENV)
+                    os.environ[_PROMPT_SHORT_CONV_ENV] = "0"
+        yield v3_toggle_state()
+    finally:
+        for env_name, prior in saved.items():
+            if prior is None:
+                os.environ.pop(env_name, None)
+            else:
+                os.environ[env_name] = prior
+
+
+def _is_llguidance_constraint(constraint) -> bool:
+    """True when ``constraint`` is a real llguidance-backed ``GrammarConstraint``."""
+    return bool(
+        constraint is not None
+        and callable(getattr(constraint, "_bind", None))
+        and callable(getattr(constraint, "_check_matcher_error", None))
+        and callable(getattr(constraint, "advance", None))
+        and callable(getattr(constraint, "mask_window_logits", None))
+    )
+
+
+def v3_grammar_route(sampler, *, constraint=None, draft_sampler=None, verify_strategy=None):
+    """``(True, None)`` when a constrained request can run single-pass C++ bitmask + V3 GPU
+    speculative verification instead of the per-row host ``mask_logits_row`` fallback."""
+    if constraint is None:
+        return False, "no_constraint"
+    if not v3_grammar_enabled():
+        return False, "v3_grammar_off"
+    if not fast_enabled():
+        return False, "fast_path_off"
+    if verify_strategy == "target_prefix":
+        return False, "target_prefix"
+    if draft_sampler is not None and float(getattr(draft_sampler, "temperature", 0.0) or 0.0) > 0.0:
+        return False, "sampled_draft_unsupported"
+    if not _is_llguidance_constraint(constraint):
+        return False, "grammar_custom_py_hook"
+    return True, None
+
+
+def _build_llguidance_bitmask_rows(constraint, drafts: list[int], vocab_size: int) -> mx.array | None:
+    """Compute all ``len(drafts) + 1`` packed uint32 grammar rows in ONE C++ llguidance call."""
+    import llguidance.mlx as _llg_mlx
+
+    if constraint._matcher is None:
+        constraint._bind(int(vocab_size))
+    if constraint._matcher.is_stopped():
+        constraint._check_matcher_error()
+        return None
+    started = perf_counter()
+    draft_ids = [int(t) for t in drafts]
+    bitmask = _llg_mlx.allocate_token_bitmask(len(draft_ids) + 1, int(vocab_size))
+    constraint._matcher.unsafe_compute_mask_ptr_with_draft_token(
+        bitmask.ctypes.data,
+        bitmask.shape[1] * bitmask.itemsize,
+        draft_ids,
+    )
+    constraint._check_matcher_error()
+    constraint.mask_time_s = float(getattr(constraint, "mask_time_s", 0.0)) + (perf_counter() - started)
+    constraint.masked_steps = int(getattr(constraint, "masked_steps", 0)) + len(draft_ids) + 1
+    packed_u32 = np.ascontiguousarray(bitmask.view(np.uint32))
+    return mx.array(packed_u32, dtype=mx.uint32)
+
+
+def _verify_round_with_v3_spec_verifier(
+    *,
+    rt,
+    rows: mx.array,
+    anchor: int,
+    guesses: list[int],
+    position: int,
+    seed: int,
+    sampler,
+    constraint,
+    counts: Counter,
+    seen_tokens: list[int],
+    stop,
+    max_tokens_total: int,
+    emitted_so_far: int,
+    copied_round: bool,
+    commit_epoch: int,
+):
+    """Run V3 GPU speculative verification with optional single-pass C++ grammar bitmask."""
+    from mtplx.engine.contracts import ProposalSource, RngCounter, RoundSlotInput
+    from mtplx.engine.v3_verifier import SpeculativeTree, V3SpeculativeVerifier
+
+    vocab = int(rows.shape[-1])
+    bm_rows = (
+        _build_llguidance_bitmask_rows(constraint, guesses, vocab)
+        if constraint is not None
+        else None
+    )
+    builder = getattr(rt, "v3_round_builder", None)
+    if bm_rows is not None and builder is not None and hasattr(builder, "set_grammar_row_masks"):
+        try:
+            builder.set_grammar_row_masks(bm_rows)
+        except Exception:
+            pass
+    proposal_source = ProposalSource.LOOKUP_COPY if copied_round else ProposalSource.MTP_CHAIN
+    tree = SpeculativeTree.from_chain(
+        int(anchor),
+        [int(t) for t in guesses],
+        proposal_source=proposal_source,
+        is_copy=True,
+        selected_before_draw=True,
+        temperature=0.0,
+    )
+    slot_input = RoundSlotInput(
+        slot_id=0,
+        generation=0,
+        committed_base_offset=int(position),
+        rng=RngCounter(seed=int(seed), position=int(position), draw=0),
+        max_output_tokens=int(max_tokens_total),
+        emitted_tokens=int(emitted_so_far),
+    )
+    verifier = getattr(rt, "_v3_spec_verifier", None)
+    if verifier is None:
+        verifier = V3SpeculativeVerifier()
+        try:
+            setattr(rt, "_v3_spec_verifier", verifier)
+        except Exception:
+            pass
+    return verifier.verify_tree(
+        tree,
+        rows,
+        slot_input,
+        sampler,
+        grammar_bitmask=bm_rows,
+        seen_token_ids=seen_tokens,
+        completion_token_counts=counts,
+        stop_token_ids=frozenset(int(t) for t in stop),
+        commit_epoch=int(commit_epoch),
+    )
 
 
 def checked_device_draw(row_logits, *, position, seed, temperature, controls=None, filters=None):
@@ -289,6 +500,9 @@ def generate(
     verify_strategy=None,
     thinking_guard=None,
     seed_explicit=True,
+    bfloat_mma=None,
+    cached_residual_mix=None,
+    v3_spec_verify=None,
 ):
     """One request alone: ``stream_body``'s rounds back to back, every program round served as it asks."""
     return run_alone(stream_body(
@@ -302,6 +516,8 @@ def generate(
         store_prefix_snapshot=store_prefix_snapshot, draft_sampler=draft_sampler,
         repetition_stop=repetition_stop, verify_strategy=verify_strategy,
         thinking_guard=thinking_guard, seed_explicit=seed_explicit,
+        bfloat_mma=bfloat_mma, cached_residual_mix=cached_residual_mix,
+        v3_spec_verify=v3_spec_verify,
     ))
 
 
@@ -334,12 +550,84 @@ def stream_body(
     verify_strategy=None,
     thinking_guard=None,
     seed_explicit=True,
+    bfloat_mma=None,
+    cached_residual_mix=None,
+    v3_spec_verify=None,
 ):
     """One request's loop as a resumable body (see ``Boundary``, ``RoundRequest``, ``run_alone``).
 
     ``seed_explicit``: the client (or the operator) chose the seed. False only when the server drew it itself:
     then no solo run exists that anyone could compare with, and with ``MTPLX_INKLING_PLAIN_UNSEEDED=1`` a sampled
-    round in company may take fewer proposals than its own choice (same output law, other tokens: class B)."""
+    round in company may take fewer proposals than its own choice (same output law, other tokens: class B).
+    ``bfloat_mma`` / ``cached_residual_mix`` expose W2-4 proven toggleable wins without altering W8 B1
+    defaults when left as ``None``."""
+    with v3_toggles(
+        bfloat_mma=bfloat_mma,
+        cached_residual_mix=cached_residual_mix,
+    ):
+        return (yield from _stream_body(
+            rt,
+            prompt_ids,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            depth=depth,
+            seed=seed,
+            stop_token_ids=stop_token_ids,
+            token_callback=token_callback,
+            prefill_callback=prefill_callback,
+            session_bank=session_bank,
+            session_id=session_id,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            capture_final_state=capture_final_state,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+            vision_splice=vision_splice,
+            constraint=constraint,
+            abort_check=abort_check,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            store_prefix_snapshot=store_prefix_snapshot,
+            draft_sampler=draft_sampler,
+            repetition_stop=repetition_stop,
+            verify_strategy=verify_strategy,
+            thinking_guard=thinking_guard,
+            seed_explicit=seed_explicit,
+            v3_spec_verify=v3_spec_verify,
+        ))
+
+
+def _stream_body(
+    rt,
+    prompt_ids,
+    *,
+    max_tokens,
+    sampler,
+    depth,
+    seed,
+    stop_token_ids,
+    token_callback,
+    prefill_callback,
+    session_bank,
+    session_id,
+    session_restore_mode,
+    session_template_hash,
+    session_draft_head_identity,
+    session_policy_fingerprint,
+    capture_final_state,
+    commit_prompt_state_to_bank,
+    vision_splice,
+    constraint,
+    abort_check,
+    first_token_logprobs_top_k,
+    store_prefix_snapshot,
+    draft_sampler=None,
+    repetition_stop=False,
+    verify_strategy=None,
+    thinking_guard=None,
+    seed_explicit=True,
+    v3_spec_verify=None,
+):
     dflash2 = getattr(rt, "dflash2", None)
     if rt.drafter is None and dflash2 is None:
         raise RuntimeError("DSpark requires the Inkling draft weights")
@@ -407,9 +695,19 @@ def stream_body(
     # its sampling law needs the host (grammar, penalties): one small read a round.
     device_ok, device_decline = decision_route(sampler, constraint=constraint, draft_sampler=draft_sampler,
                                                verify_strategy=verify_strategy)
+    v3_grammar_ok, v3_grammar_decline = v3_grammar_route(
+        sampler,
+        constraint=constraint,
+        draft_sampler=draft_sampler,
+        verify_strategy=verify_strategy,
+    )
     count("decision.device" if device_ok else f"decision.host.{device_decline}")
     if device_ok and controls is not None:
         count("decision.device.client_controls")
+    if v3_grammar_ok:
+        count("decision.v3_grammar_admitted")
+    elif constraint is not None and v3_grammar_decline is not None:
+        count(f"decision.v3_grammar_decline.{v3_grammar_decline}")
     # MTPLX_INKLING_ROUND_PROGRAM=0 keeps every round on the replayed step and the pieces around
     # it (a diagnostic rollback; round.decline.* counts every round the program does not serve).
     round_program_on = os.environ.get("MTPLX_INKLING_ROUND_PROGRAM", "on").strip().lower() not in (
@@ -435,6 +733,7 @@ def stream_body(
                     and (draft_filters is not None or draft_temperature <= 0))
     program_decline = "client_controls" if controls is not None and not inline_floor else None
     device_rounds = device_fallback_rounds = host_rounds = 0
+    v3_grammar_rounds = v3_verifier_rounds = 0
     stop = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
@@ -673,6 +972,7 @@ def stream_body(
             "draft_clock": "host_submission", "verify_clock": "includes_pending_draft",
             "vision_splice": vision_splice is not None, "constraint_active": constraint is not None,
             "thinking_guard": guard is not None,
+            "v3_toggles": v3_toggle_state(),
             "sampler": {"temperature": float(sampler.temperature), "top_p": float(sampler.top_p),
                         "top_k": int(sampler.top_k)},
         })
@@ -1014,10 +1314,51 @@ def stream_body(
                     device_fallback_rounds += 1
                 else:
                     device_rounds += 1
+            v3_result = None
             if decision is None:
-                host_rounds += 1
-                eval_rows(rows)
-                guesses = block.tolist()[1:] if copied is None else copied
+                use_v3_grammar = bool(
+                    constraint is not None
+                    and v3_grammar_ok
+                    and not steer_active
+                    and not constraint.stopped
+                )
+                use_v3_explicit = bool(
+                    v3_spec_verify
+                    and constraint is None
+                    and not steer_active
+                    and verify_strategy != "target_prefix"
+                    and (draft_sampler is None or float(getattr(draft_sampler, "temperature", 0.0) or 0.0) <= 0.0)
+                )
+                if use_v3_grammar or use_v3_explicit:
+                    guesses = block.tolist()[1:] if copied is None else copied
+                    v3_result = _verify_round_with_v3_spec_verifier(
+                        rt=rt,
+                        rows=rows,
+                        anchor=anchor,
+                        guesses=guesses,
+                        position=position,
+                        seed=round_seed,
+                        sampler=sampler,
+                        constraint=constraint if use_v3_grammar else None,
+                        counts=counts,
+                        seen_tokens=[*prompt_ids, *tokens],
+                        stop=stop,
+                        max_tokens_total=max_tokens,
+                        emitted_so_far=len(tokens),
+                        copied_round=copied is not None,
+                        commit_epoch=rounds + 1,
+                    )
+                    if use_v3_grammar:
+                        v3_grammar_rounds += 1
+                        count("decision.v3_grammar_gpu")
+                    else:
+                        v3_verifier_rounds += 1
+                        count("decision.v3_spec_verify")
+                    device_rounds += 1
+                else:
+                    host_rounds += 1
+                    eval_rows(rows)
+                    guesses = block.tolist()[1:] if copied is None else copied
             else:
                 guesses = decision.tokens[: decision.accepted]
             eval_done = perf_counter()
@@ -1047,7 +1388,41 @@ def stream_body(
             rounds += 1
             emitted, kept = [], 1
             pending = False
-            if decision is not None:
+            if v3_result is not None:
+                offered = width - 1
+                v3_accepted = len(v3_result.accepted_tokens)
+                for pos, token in enumerate(v3_result.emitted_tokens):
+                    if len(tokens) + len(emitted) == max_tokens or (abort_check and abort_check()):
+                        break
+                    if constraint is not None:
+                        constraint.advance(token)
+                    counts[token] += 1
+                    if controls is not None:
+                        controls.observe(token)
+                    emitted.append(token)
+                    repeated = repetition is not None and repetition.observe(tokens, emitted) is not None
+                    engaged_now = False
+                    if guard is not None:
+                        guard.observe([*tokens, *emitted])
+                        engaged_now = guard.steering_active
+                    grammar_done = bool(constraint is not None and constraint.stopped)
+                    stopping = repeated or token in stop or grammar_done or len(tokens) + len(emitted) == max_tokens
+                    if engaged_now and not stopping and pos < v3_accepted:
+                        # Stop accepting unsteered drafts at the exact thinking budget; leave
+                        # this token pending so the next round forces the close sequence.
+                        pending = True
+                        break
+                    if pos < v3_accepted:
+                        accepted += 1
+                        kept += 1
+                    else:
+                        rejects += int(pos < offered)
+                        pending = True
+                        break
+                    if repeated or token in stop or grammar_done:
+                        break
+                rows = None
+            elif decision is not None:
                 offered = width - 1
                 host_suffix = decision.status in nucleus.REFUSALS
                 decided_tokens = decision.tokens[:decision.accepted] if host_suffix else decision.tokens
@@ -1259,6 +1634,12 @@ def stream_body(
                 "tree_widths": dict(Counter(tree_widths)),
                 "copy_spliced_rounds": copy_spliced_rounds,
                 "fast_verify": dflash2_verifier.stats() if dflash2_verifier is not None else {},
+                "v3_toggles": {
+                    **v3_toggle_state(),
+                    "v3_grammar_rounds": v3_grammar_rounds,
+                    "v3_verifier_rounds": v3_verifier_rounds,
+                    "v3_grammar_decline": v3_grammar_decline,
+                },
                 "draft_clock": "dflash2_round_split",
                 "verify_clock": "dflash2_round_split",
             }
@@ -1278,6 +1659,12 @@ def stream_body(
                                  "client_controls": list(controls.names) if controls is not None else [],
                                  "proposals": "sampled" if device_ok and draft_temperature > 0 else "argmax",
                                  "draft_temperature": draft_temperature if device_ok else None},
+                "v3_toggles": {
+                    **v3_toggle_state(),
+                    "v3_grammar_rounds": v3_grammar_rounds,
+                    "v3_verifier_rounds": v3_verifier_rounds,
+                    "v3_grammar_decline": v3_grammar_decline,
+                },
                 "draft_clock": "calibrated_fused_split" if fused_rounds else "host_submission",
                 "verify_clock": "calibrated_fused_split" if fused_rounds else "includes_pending_draft",
             }

@@ -219,7 +219,27 @@ DRAFT_VOCABULARY = Fence(
 # their dimensions from the loaded layer; this table bounds default admission.
 DENSE_4B_SHAPE = (2560, 9216)
 DENSE_9B_SHAPE = (4096, 12288)
+DENSE_27B_SHAPE = (5120, 17408)
 DENSE_VERIFY_SHAPES = (DENSE_4B_SHAPE, DENSE_9B_SHAPE)
+
+#: Strict Law 2 cell-fence bounds for pure-Metal ``v3_dense_mlp`` multi-row GEMV:
+#: measured on M5 Max across 4B/9B/27B (Q4/g32, Q4/g64, Q8/g64) — wins 1.1x-2.3x
+#: on speculative verify rows ``4 <= M <= 8`` while preserving stock MLX / Class-A
+#: ``dense_mlp`` on ``M == 1`` decode and MLX NAX QMM on ``M > 8`` prefill.
+V3_DENSE_MLP_MIN_ROWS = 4
+V3_DENSE_MLP_MAX_ROWS = 8
+V3_DENSE_MLP_BITS = (4, 5, 6, 8)
+V3_DENSE_MLP_GROUP_SIZES = (32, 64)
+
+#: Canonical V3 pure-Metal model families covered by ``v3_plan``.
+V3_SUPPORTED_FAMILIES: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen4",
+    "qwen4_moe",
+    "qwen4_exp",
+    "inkling2_loop",
+)
 
 
 def _dense_verify_limits(geometry: Geometry) -> str:
@@ -358,8 +378,564 @@ def reset_declines() -> None:
     _DECLINES.clear()
 
 
+# ---------------------------------------------------------------------------
+# MTPLX v3 Pure-Metal Hardware-Capability Fences & Universal Route Plans
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class V3KernelCapability:
+    """Single V3 pure-Metal kernel capability verdict for a model family & Mac."""
+
+    name: str
+    family_applicable: bool
+    admitted: bool
+    backend: str
+    exactness_class: str
+    cell_fence: str = ""
+    reason: str = ""
+
+    @property
+    def serves(self) -> bool:
+        return self.family_applicable and self.admitted
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "family_applicable": self.family_applicable,
+            "admitted": self.admitted,
+            "serves": self.serves,
+            "backend": self.backend,
+            "exactness_class": self.exactness_class,
+            "cell_fence": self.cell_fence,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class V3RoutePlan:
+    """Pure-Metal capability & route plan across all V3 model families."""
+
+    family: str
+    model_type: str
+    is_nax: bool
+    dual_die: bool
+    compute_mode: str
+    has_vision: bool
+    float_type: str
+    kernels: tuple[V3KernelCapability, ...]
+
+    def capability(self, name: str) -> V3KernelCapability:
+        for cap in self.kernels:
+            if cap.name == name:
+                return cap
+        raise KeyError(f"Unknown V3 kernel capability: {name!r}")
+
+    def serves(self, name: str) -> bool:
+        return self.capability(name).serves
+
+    @property
+    def served_kernels(self) -> tuple[str, ...]:
+        return tuple(cap.name for cap in self.kernels if cap.serves)
+
+    @property
+    def declined(self) -> tuple[V3KernelCapability, ...]:
+        return tuple(
+            cap for cap in self.kernels if cap.family_applicable and not cap.admitted
+        )
+
+    def lines(self) -> list[str]:
+        backend_tag = (
+            "metal4_nax_dual_die"
+            if (self.is_nax and self.dual_die)
+            else ("metal4_nax" if self.is_nax else "metal3_simd")
+        )
+        out = [
+            f"[mtplx v3] family={self.family} model_type={self.model_type} "
+            f"backend={backend_tag} compute_mode={self.compute_mode} "
+            f"vision={'present' if self.has_vision else 'absent'} "
+            f"served={','.join(self.served_kernels) or 'none'}"
+        ]
+        for cap in self.declined:
+            out.append(
+                f"[mtplx v3] {cap.name} declined for {self.family}: {cap.reason}"
+            )
+        return out
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "model_type": self.model_type,
+            "is_nax": self.is_nax,
+            "dual_die": self.dual_die,
+            "compute_mode": self.compute_mode,
+            "has_vision": self.has_vision,
+            "float_type": self.float_type,
+            "serves": list(self.served_kernels),
+            "not_applicable": [
+                cap.name for cap in self.kernels if not cap.family_applicable
+            ],
+            "declined": {
+                cap.name: {"reason": cap.reason, "cell_fence": cap.cell_fence}
+                for cap in self.declined
+            },
+            "kernels": {cap.name: cap.to_dict() for cap in self.kernels},
+            "calls_declined": declines(),
+        }
+
+
+def v3_family_of(config: Mapping[str, Any] | None) -> str | None:
+    """Resolve canonical V3 family name from a checkpoint config, or None."""
+
+    if not isinstance(config, Mapping):
+        return None
+    mt = str(config.get("model_type") or "").strip().lower()
+    text = signature.text_section(config)
+    text_mt = str(text.get("model_type") or "").strip().lower() if isinstance(text, Mapping) else ""
+
+    if mt.startswith("inkling2_loop") or text_mt.startswith("inkling2_loop"):
+        return "inkling2_loop"
+
+    from . import qwen4_defaults as q4d
+
+    q4_var = q4d.qwen4_variant(config)
+    if q4_var in ("qwen4", "qwen4_moe", "qwen4_exp"):
+        return q4_var
+    if signature.is_qwen4(config):
+        num_experts = int(text.get("num_experts") or 0) if isinstance(text, Mapping) else 0
+        return "qwen4_moe" if num_experts > 0 else "qwen4"
+
+    found = signature.read(config)
+    if found is not None:
+        if found.family == signature.QWEN3_5_MOE:
+            return "qwen3_5_moe"
+        if found.family == signature.QWEN3_5:
+            return "qwen3_5"
+        if found.family == signature.QWEN4:
+            num_experts = int(text.get("num_experts") or 0) if isinstance(text, Mapping) else 0
+            return "qwen4_moe" if num_experts > 0 else "qwen4"
+
+    if mt in ("qwen3_5_mtp", "qwen3_5_moe", "qwen3_5_moe_text"):
+        return "qwen3_5_moe"
+    if mt in ("qwen3_5", "qwen3_5_text"):
+        return "qwen3_5"
+    return None
+
+
+def _dtype_name(dtype: Any) -> str:
+    if isinstance(dtype, str):
+        raw = dtype.strip().lower()
+        return raw.split(".")[-1] if "." in raw else raw
+    raw = str(dtype).strip().lower()
+    return raw.split(".")[-1] if "." in raw else raw
+
+
+def v3_dense_mlp_admitted(
+    m_rows: int,
+    hidden_size: int,
+    intermediate_size: int,
+    *,
+    bits: int,
+    group_size: int,
+    dtype: Any,
+    min_rows: int = V3_DENSE_MLP_MIN_ROWS,
+    max_rows: int = V3_DENSE_MLP_MAX_ROWS,
+    record_decline: bool = True,
+) -> tuple[bool, str | None]:
+    """Strict Law 2 cell-fence for pure-Metal ``v3_dense_mlp`` GEMV.
+
+    Admits verify batches ``min_rows <= M <= max_rows`` (default ``4..8``)
+    across any quantized dense Qwen geometry (4B, 9B, 27B, Qwen4 Dense) with
+    zero closed-set shape tables. Explicitly preserves stock MLX / Class-A
+    ``dense_mlp`` on ``M == 1`` decode and MLX NAX QMM on ``M > max_rows``
+    prefill so neither end ever regresses.
+    """
+
+    m = int(m_rows)
+    h = int(hidden_size)
+    i = int(intermediate_size)
+    b = int(bits)
+    gs = int(group_size)
+    dt = _dtype_name(dtype)
+
+    reason: str | None = None
+    if m == 1:
+        reason = "m1_stock_mlx_preserved"
+    elif m < int(min_rows):
+        reason = f"small_m_{m}_below_{int(min_rows)}_stock_preserved"
+    elif m > int(max_rows):
+        reason = f"wide_m_{m}_above_{int(max_rows)}_stock_nax_qmm_preserved"
+    elif dt not in ("bfloat16", "float16"):
+        reason = f"unsupported_dtype_{dt}"
+    elif b not in V3_DENSE_MLP_BITS:
+        reason = f"unsupported_bits_{b}"
+    elif gs not in V3_DENSE_MLP_GROUP_SIZES:
+        reason = f"unsupported_group_size_{gs}"
+    elif h <= 0 or i <= 0 or (h % gs) != 0 or (i % gs) != 0:
+        reason = f"unaligned_dims_{h}x{i}_g{gs}"
+
+    if reason is not None:
+        if record_decline:
+            count_decline("v3_dense_mlp", reason)
+        return False, reason
+    return True, None
+
+
+def _resolve_v3_hw(
+    is_nax: bool | None,
+    dual_die: bool | None,
+) -> tuple[bool, bool]:
+    if is_nax is not None and dual_die is not None:
+        return bool(is_nax), bool(dual_die)
+    try:
+        from mtplx import nax_detect
+
+        det_nax = nax_detect.nax_available() if is_nax is None else bool(is_nax)
+        det_dual = nax_detect.dual_die_gpu() if dual_die is None else bool(dual_die)
+        return det_nax, det_dual
+    except Exception:
+        return bool(is_nax), bool(dual_die)
+
+
+def _normalize_compute_mode(compute_mode: Any) -> str:
+    if compute_mode is None:
+        return "lossless"
+    wire = getattr(compute_mode, "wire_name", None)
+    if isinstance(wire, str) and wire:
+        return wire
+    raw = str(compute_mode).strip().lower()
+    if raw in ("lossless", "off", "0", "none", ""):
+        return "lossless"
+    if raw in ("smode_extreme", "extreme"):
+        return "smode_extreme"
+    if raw in ("smode_standard", "smode", "standard", "1", "on", "true"):
+        return "smode_standard"
+    return raw
+
+
+def v3_plan(
+    config: Mapping[str, Any] | None,
+    *,
+    is_nax: bool | None = None,
+    dual_die: bool | None = None,
+    compute_mode: Any = "lossless",
+    verify_width: int = 4,
+    context_len: int = 4096,
+) -> V3RoutePlan | None:
+    """Build the V3 pure-Metal capability & route plan for any V3 model family.
+
+    Covers all six V3 families with zero Flash-Next-only closed-set shape fences:
+    ``qwen3_5`` (4B/9B/27B), ``qwen3_5_moe`` (35B-A3B), ``qwen4`` (Dense),
+    ``qwen4_moe``, ``qwen4_exp`` (Flash-Next), and ``inkling2_loop``.
+    """
+
+    family = v3_family_of(config)
+    if family is None or not isinstance(config, Mapping):
+        return None
+
+    hw_nax, hw_dual = _resolve_v3_hw(is_nax, dual_die)
+    mode_wire = _normalize_compute_mode(compute_mode)
+    text = signature.text_section(config)
+    model_type = str(config.get("model_type") or text.get("model_type") or family)
+    has_vision = isinstance(config.get("vision_config"), Mapping)
+    float_type = "bfloat16"
+    for section in (text, config):
+        for key in ("dtype", "torch_dtype"):
+            val = section.get(key) if isinstance(section, Mapping) else None
+            if isinstance(val, str) and val:
+                float_type = _dtype_name(val)
+                break
+
+    backend_name = (
+        "metal4_nax_splitk"
+        if (hw_nax and hw_dual)
+        else ("metal4_nax" if hw_nax else "metal3_simd")
+    )
+
+    if family == "inkling2_loop":
+        head_dim = int(text.get("head_dim") or 128)
+        caps = (
+            V3KernelCapability(
+                name="v3_gdn_tree",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_gqa_paged_attend",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+                cell_fence="inkling uses native attend_nax / draft_ring",
+            ),
+            V3KernelCapability(
+                name="v3_dense_mlp",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_affine_moe_panel",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+                cell_fence="inkling uses native fused expert stages",
+            ),
+            V3KernelCapability(
+                name="v3_hc_decode",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_qsa_index",
+                family_applicable=False,
+                admitted=False,
+                backend="not_applicable",
+                exactness_class="C",
+            ),
+            V3KernelCapability(
+                name="v3_inkling_loop",
+                family_applicable=True,
+                admitted=(head_dim == 128),
+                backend="nax_mpp_bfloat" if hw_nax else "simd_portable",
+                exactness_class="A/B/C",
+                cell_fence="w8_b1_default + toggleable(bfloat_mma,cached_residual_mix) + m5_8row_short_conv_guard + v3_grammar_gpu",
+                reason="" if head_dim == 128 else f"unsupported_head_dim_{head_dim}",
+            ),
+            V3KernelCapability(
+                name="v3_vision_fast_lane",
+                family_applicable=has_vision,
+                admitted=has_vision,
+                backend="inkling_vision_tower_untouched_bf16" if float_type == "bfloat16" else "inkling_vision_tower_untouched_fp16",
+                exactness_class="A",
+                cell_fence="law1_vision_untouched_precision",
+            ),
+            V3KernelCapability(
+                name="v3_smode_hooks",
+                family_applicable=(mode_wire != "lossless"),
+                admitted=(mode_wire != "lossless"),
+                backend=mode_wire if mode_wire != "lossless" else "off_zero_leak",
+                exactness_class="lossy_opt_in" if mode_wire != "lossless" else "A",
+                cell_fence="strictly_opt_in_zero_overhead_when_lossless",
+            ),
+        )
+        return V3RoutePlan(
+            family=family,
+            model_type=model_type,
+            is_nax=hw_nax,
+            dual_die=hw_dual,
+            compute_mode=mode_wire,
+            has_vision=has_vision,
+            float_type=float_type,
+            kernels=caps,
+        )
+
+    # Hybrid Qwen families (qwen3_5, qwen3_5_moe, qwen4, qwen4_moe, qwen4_exp).
+    geom = Geometry.from_config(config)
+    float_type = _dtype_name(geom.float_type)
+
+    # 1. v3_gdn_tree: zero closed-set shape fences (any B, Hv % Hk == 0, Dk <= 1024).
+    rec = geom.recurrent
+    gdn_applicable = bool(geom.recurrent_layers)
+    gdn_reason = ""
+    if gdn_applicable:
+        if rec.key_heads <= 0 or rec.value_heads <= 0 or (rec.value_heads % rec.key_heads) != 0:
+            gdn_reason = f"invalid_gdn_heads_{rec.value_heads}_{rec.key_heads}"
+        elif rec.key_dim <= 0 or rec.value_dim <= 0 or rec.key_dim > 1024:
+            gdn_reason = f"unsupported_gdn_dims_dk{rec.key_dim}_dv{rec.value_dim}"
+
+    # 2. v3_gqa_paged_attend: DIM_MAJOR_V for dense KV, TOKEN_MAJOR for QSA;
+    #    explicitly preserves M1-M4 FP16 64K+ 16/4/256 & small-Mac routes.
+    attn_applicable = bool(geom.attention_layers)
+    kv_layout_tag = "token_major" if geom.selected_rows is not None else "dim_major_v"
+    attn_reason = ""
+    if attn_applicable:
+        if float_type not in ("bfloat16", "float16"):
+            attn_reason = f"unsupported_dtype_{float_type}"
+        elif geom.head_dim not in (64, 128, 256):
+            attn_reason = f"unsupported_head_dim_{geom.head_dim}"
+        elif geom.heads <= 0 or geom.kv_heads <= 0 or (geom.heads % geom.kv_heads) != 0:
+            attn_reason = f"invalid_gqa_{geom.heads}_{geom.kv_heads}"
+        elif not (1 <= int(verify_width) <= 16):
+            attn_reason = f"unsupported_verify_width_{verify_width}"
+        elif (
+            not hw_nax
+            and float_type == "float16"
+            and int(context_len) >= 65536
+            and (geom.heads, geom.kv_heads, geom.head_dim) == (16, 4, 256)
+        ):
+            attn_reason = "older_fp16_long_preserved"
+
+    # 3. v3_dense_mlp: strict Law 2 cell-fenced (M in [4, 8] GEMV, M=1 & M>8 stock MLX).
+    is_dense = geom.experts is None and geom.mlp_width is not None
+    quant_cfg = config.get("quantization") or (text.get("quantization") if isinstance(text, Mapping) else None)
+    q_bits = int(quant_cfg.get("bits", 4)) if isinstance(quant_cfg, Mapping) and quant_cfg.get("bits") else 4
+    q_gs = int(quant_cfg.get("group_size", 64)) if isinstance(quant_cfg, Mapping) and quant_cfg.get("group_size") else 64
+    dense_mlp_ok = False
+    dense_mlp_reason = ""
+    if is_dense:
+        dense_mlp_ok, why_mlp = v3_dense_mlp_admitted(
+            max(V3_DENSE_MLP_MIN_ROWS, min(int(verify_width), V3_DENSE_MLP_MAX_ROWS)),
+            geom.width,
+            int(geom.mlp_width or 0),
+            bits=q_bits,
+            group_size=q_gs,
+            dtype=float_type,
+            record_decline=False,
+        )
+        dense_mlp_reason = why_mlp or ""
+
+    # 4. v3_affine_moe_panel: MoE trunks (qwen3_5_moe, qwen4_moe, qwen4_exp).
+    is_moe = geom.experts is not None
+    moe_reason = ""
+    if is_moe:
+        assert geom.experts is not None
+        if float_type not in ("bfloat16", "float16"):
+            moe_reason = f"unsupported_dtype_{float_type}"
+        elif geom.experts.width % 32 != 0 or geom.width % 32 != 0:
+            moe_reason = f"unaligned_moe_dims_{geom.width}x{geom.experts.width}"
+
+    # 5. v3_hc_decode: 2-launch hyper-connection decode for ANY streams >= 2 (zero 2560 hardcode).
+    hc_applicable = geom.streams >= 2
+    hc_reason = ""
+    if hc_applicable:
+        if geom.stream_rank <= 0 or (geom.width % 32) != 0:
+            hc_reason = f"unsupported_hc_dims_w{geom.width}_r{geom.stream_rank}"
+
+    # 6. v3_qsa_index: pure-Metal QSA indexer for ANY QSA head count/dim (zero 4x128 hardcode).
+    qsa_applicable = geom.selected_rows is not None
+    qsa_reason = ""
+    if qsa_applicable:
+        assert geom.selected_rows is not None
+        if geom.selected_rows.head_dim not in (64, 128, 256):
+            qsa_reason = f"unsupported_qsa_head_dim_{geom.selected_rows.head_dim}"
+        elif geom.selected_rows.ratio not in (2, 4):
+            qsa_reason = f"unsupported_qsa_ratio_{geom.selected_rows.ratio}"
+
+    # 7. Law 1 vision fast lane (zero silent slow fallback; vision tower untouched BF16/FP16).
+    vision_backend = (
+        "qwen_mrope_fast_lane_bf16"
+        if float_type == "bfloat16"
+        else "qwen_mrope_fast_lane_fp16"
+    )
+
+    # 8. Opt-in S-Mode hooks (strictly OFF / zero-leak when lossless).
+    smode_on = mode_wire != "lossless"
+    smode_family_detail = (
+        "qsa_rot8+gdn_dv+prefill_w4a8"
+        if qsa_applicable
+        else "tiered_rot_kv+gdn_dv+prefill_w4a8"
+    )
+
+    caps = (
+        V3KernelCapability(
+            name="v3_gdn_tree",
+            family_applicable=gdn_applicable,
+            admitted=gdn_applicable and not gdn_reason,
+            backend=backend_name,
+            exactness_class="C",
+            cell_fence=f"hv={rec.value_heads},hk={rec.key_heads},dv={rec.value_dim},dk={rec.key_dim},zero_bleed_commit",
+            reason=gdn_reason,
+        ),
+        V3KernelCapability(
+            name="v3_gqa_paged_attend",
+            family_applicable=attn_applicable,
+            admitted=attn_applicable and not attn_reason,
+            backend=f"{backend_name}:{kv_layout_tag}",
+            exactness_class="C",
+            cell_fence=f"layout={kv_layout_tag},split_kv={'ultra_160tg' if hw_dual else 'max_80tg'},preserve_m1_m4_fp16_64k",
+            reason=attn_reason,
+        ),
+        V3KernelCapability(
+            name="v3_dense_mlp",
+            family_applicable=is_dense,
+            admitted=is_dense and dense_mlp_ok,
+            backend=f"{backend_name}:gemv_m{V3_DENSE_MLP_MIN_ROWS}_{V3_DENSE_MLP_MAX_ROWS}",
+            exactness_class="C",
+            cell_fence=f"M in [{V3_DENSE_MLP_MIN_ROWS},{V3_DENSE_MLP_MAX_ROWS}]; M=1_and_M>{V3_DENSE_MLP_MAX_ROWS}_stock_mlx",
+            reason=dense_mlp_reason,
+        ),
+        V3KernelCapability(
+            name="v3_affine_moe_panel",
+            family_applicable=is_moe,
+            admitted=is_moe and not moe_reason,
+            backend=backend_name,
+            exactness_class="C",
+            cell_fence="preserve_classA_expert_block_on_35b_m1_to_m4",
+            reason=moe_reason,
+        ),
+        V3KernelCapability(
+            name="v3_hc_decode",
+            family_applicable=hc_applicable,
+            admitted=hc_applicable and not hc_reason,
+            backend=backend_name,
+            exactness_class="C",
+            cell_fence=f"streams={geom.streams},rank={geom.stream_rank},width={geom.width}",
+            reason=hc_reason,
+        ),
+        V3KernelCapability(
+            name="v3_qsa_index",
+            family_applicable=qsa_applicable,
+            admitted=qsa_applicable and not qsa_reason,
+            backend=backend_name,
+            exactness_class="C",
+            cell_fence=(
+                f"h_idx={geom.selected_rows.heads},d_idx={geom.selected_rows.head_dim},ratio={geom.selected_rows.ratio}"
+                if geom.selected_rows is not None
+                else ""
+            ),
+            reason=qsa_reason,
+        ),
+        V3KernelCapability(
+            name="v3_inkling_loop",
+            family_applicable=False,
+            admitted=False,
+            backend="not_applicable",
+            exactness_class="A/B/C",
+        ),
+        V3KernelCapability(
+            name="v3_vision_fast_lane",
+            family_applicable=has_vision,
+            admitted=has_vision,
+            backend=vision_backend,
+            exactness_class="A",
+            cell_fence="law1_vision_untouched_precision+mrope_fast_lane",
+        ),
+        V3KernelCapability(
+            name="v3_smode_hooks",
+            family_applicable=smode_on,
+            admitted=smode_on,
+            backend=f"{mode_wire}:{smode_family_detail}" if smode_on else "off_zero_leak",
+            exactness_class="lossy_opt_in" if smode_on else "A",
+            cell_fence="strictly_opt_in_zero_overhead_when_lossless",
+        ),
+    )
+
+    return V3RoutePlan(
+        family=family,
+        model_type=model_type,
+        is_nax=hw_nax,
+        dual_die=hw_dual,
+        compute_mode=mode_wire,
+        has_vision=has_vision,
+        float_type=float_type,
+        kernels=caps,
+    )
+
+
 __all__ = [
     "BF16_KERNELS",
+    "DENSE_27B_SHAPE",
+    "DENSE_4B_SHAPE",
+    "DENSE_9B_SHAPE",
+    "DENSE_VERIFY",
+    "DENSE_VERIFY_SHAPES",
     "DRAFT_VOCABULARY",
     "EXPERT_LANE",
     "FENCES",
@@ -371,10 +947,20 @@ __all__ = [
     "ROUNDED_BANK",
     "SELECTED_ROW_GATHER",
     "STREAM_KERNELS",
+    "V3KernelCapability",
+    "V3RoutePlan",
+    "V3_DENSE_MLP_BITS",
+    "V3_DENSE_MLP_GROUP_SIZES",
+    "V3_DENSE_MLP_MAX_ROWS",
+    "V3_DENSE_MLP_MIN_ROWS",
+    "V3_SUPPORTED_FAMILIES",
     "Verdict",
     "count_decline",
     "declines",
     "plan",
     "reset_declines",
     "survey",
+    "v3_dense_mlp_admitted",
+    "v3_family_of",
+    "v3_plan",
 ]
