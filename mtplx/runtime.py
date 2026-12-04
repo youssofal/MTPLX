@@ -1789,18 +1789,31 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
         resolve_tokenizer_json_path,
     )
 
-    try:
-        tokenizer = load_tokenizer(model_path)
-    except Exception as exc:  # noqa: BLE001 - transformers raises several strict-config errors
-        logger.warning(
-            "[tokenizer] AutoTokenizer parse failed (%s); using tokenizer.json fallback",
-            exc,
-        )
-    else:
-        _repair_included_chat_template(tokenizer, model_path)
-        restore_qwen3_pretokenizer(tokenizer, model_path, config)
-        assert_ignore_merges_preserved(tokenizer, model_path, config)
-        return tokenizer
+    tcfg_path = model_path / "tokenizer_config.json"
+    skip_auto_tokenizer = False
+    if tcfg_path.is_file():
+        try:
+            raw_tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_tcfg, dict) and raw_tcfg.get("auto_map") and resolve_tokenizer_json_path(model_path) is not None:
+                # Never trigger transformers' interactive trust_remote_code [y/N]
+                # prompt on a native Qwen4 checkpoint that ships tokenizer-compat/tokenizer.json.
+                skip_auto_tokenizer = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not skip_auto_tokenizer:
+        try:
+            tokenizer = load_tokenizer(model_path)
+        except Exception as exc:  # noqa: BLE001 - transformers raises several strict-config errors
+            logger.warning(
+                "[tokenizer] AutoTokenizer parse failed (%s); using tokenizer.json fallback",
+                exc,
+            )
+        else:
+            _repair_included_chat_template(tokenizer, model_path)
+            restore_qwen3_pretokenizer(tokenizer, model_path, config)
+            assert_ignore_merges_preserved(tokenizer, model_path, config)
+            return tokenizer
 
     from mlx_lm.tokenizer_utils import TokenizerWrapper
     from transformers import PreTrainedTokenizerFast
