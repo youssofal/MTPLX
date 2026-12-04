@@ -368,6 +368,111 @@ _GATED_CONV_TAIL_RES = r"""
     out[r * uint(WIDTH) + w] = T(float(residual[r * uint(WIDTH) + w]) + float(conv_out));
 """
 
+_KV_SPLIT_NORM_ROPE_SRC = r"""
+    // Grid: ((2 * NUM_KV_HEADS) * 32, ROWS, 1), TG: (32, 1, 1).
+    // Splits fused [K | V] into ring-ordered [1, NUM_KV_HEADS, ROWS, HEAD_DIM]
+    // with per-head RMSNorm + NeoX RoPE on K in one single Metal launch.
+    const uint h_idx = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint KV_DIM = uint(NUM_KV_HEADS) * uint(HEAD_DIM);
+    constexpr uint TOTAL_DIM = 2u * KV_DIM;
+    constexpr uint HALF_D = uint(HEAD_DIM) / 2u;
+    constexpr uint V = (uint(HEAD_DIM) + 31u) / 32u;
+
+    if (row >= uint(ROWS)) return;
+
+    if (h_idx >= uint(NUM_KV_HEADS)) {
+        const uint vh = h_idx - uint(NUM_KV_HEADS);
+        if (vh >= uint(NUM_KV_HEADS)) return;
+        const uint in_base = row * TOTAL_DIM + KV_DIM + vh * uint(HEAD_DIM);
+        const uint out_base = (vh * uint(ROWS) + row) * uint(HEAD_DIM);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < V; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < uint(HEAD_DIM)) {
+                v_out[out_base + d] = kv[in_base + d];
+            }
+        }
+        return;
+    }
+
+    const uint kh = h_idx;
+    const uint in_base = row * TOTAL_DIM + kh * uint(HEAD_DIM);
+    constexpr uint VP = (HALF_D + 31u) / 32u;
+    float x0[VP];
+    float x1[VP];
+    float ss = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < VP; ++i) {
+        const uint p_idx = lane + i * 32u;
+        if (p_idx < HALF_D) {
+            const float a = float(kv[in_base + p_idx]);
+            const float b = float(kv[in_base + p_idx + HALF_D]);
+            x0[i] = a;
+            x1[i] = b;
+            ss += a * a + b * b;
+        } else {
+            x0[i] = 0.0f;
+            x1[i] = 0.0f;
+        }
+    }
+    const float inv_rms = metal::rsqrt(simd_sum(ss) / float(HEAD_DIM) + float(RMS_EPS_LIT));
+    const float position = float(pos[0] + int(row));
+    const float neg_log_base = -2.0f * metal::log(float(ROPE_BASE_LIT)) / float(HEAD_DIM);
+    const uint out_base = (kh * uint(ROWS) + row) * uint(HEAD_DIM);
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < VP; ++i) {
+        const uint p_idx = lane + i * 32u;
+        if (p_idx < HALF_D) {
+            const float n0 = float(T(x0[i] * inv_rms * float(k_norm_w[p_idx])));
+            const float n1 = float(T(x1[i] * inv_rms * float(k_norm_w[p_idx + HALF_D])));
+            const float theta = position * metal::exp(float(p_idx) * neg_log_base);
+            float c_val;
+            const float s_val = metal::sincos(theta, c_val);
+            k_out[out_base + p_idx] = T(n0 * c_val - n1 * s_val);
+            k_out[out_base + p_idx + HALF_D] = T(n1 * c_val + n0 * s_val);
+        }
+    }
+"""
+
+_GREEDY_CHAIN_WALK_SRC = r"""
+    // Grid: (32, 1, 1), TG: (32, 1, 1) -> single simdgroup walks the D-step
+    // greedy transition chain in registers with exact first-index argmax tie-breaking.
+    const uint lane = thread_index_in_simdgroup;
+    if (lane == 0u) {
+        block_ids[0] = anchor_id[0];
+    }
+    int sender = 0;
+    for (int r = 0; r < DRAFTS; ++r) {
+        const int row_base = (r * WIDTH + sender) * WIDTH;
+        float bv = -INFINITY;
+        int bi = WIDTH;
+        for (int w = int(lane); w < WIDTH; w += 32) {
+            const float v = table[row_base + w];
+            if (v > bv || (v == bv && w < bi)) {
+                bv = v;
+                bi = w;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (ushort off = 16u; off >= 1u; off >>= 1u) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const int oi = simd_shuffle_xor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (bi >= WIDTH) bi = 0;
+        if (lane == 0u) {
+            block_ids[r + 1] = candidate_ids[r * WIDTH + bi];
+        }
+        sender = bi;
+    }
+"""
+
 
 @lru_cache(maxsize=64)
 def _ring_gqa_kernel(scale_lit: str):
@@ -405,6 +510,32 @@ def _gated_conv_kernel(with_residual: bool):
         output_names=["out"],
         header=_METAL_HEADER,
         source=src,
+    )
+
+
+@lru_cache(maxsize=64)
+def _kv_split_norm_rope_kernel(rms_eps_lit: str, rope_base_lit: str):
+    src = _KV_SPLIT_NORM_ROPE_SRC.replace("RMS_EPS_LIT", rms_eps_lit).replace(
+        "ROPE_BASE_LIT", rope_base_lit
+    )
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_kv_norm_rope",
+        input_names=["kv", "k_norm_w", "pos"],
+        output_names=["k_out", "v_out"],
+        header=_METAL_HEADER,
+        source=src,
+    )
+
+
+@lru_cache(maxsize=1)
+def _greedy_chain_walk_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_greedy_chain_walk",
+        input_names=["anchor_id", "candidate_ids", "table"],
+        output_names=["block_ids"],
+        header=_METAL_HEADER,
+        source=_GREEDY_CHAIN_WALK_SRC,
+        ensure_row_contiguous=True,
     )
 
 
@@ -544,6 +675,65 @@ def gated_conv_causal(
     )[0]
 
 
+def kv_split_norm_rope(
+    kv: mx.array,
+    k_norm_w: mx.array,
+    pos: mx.array,
+    *,
+    num_kv_heads: int,
+    head_dim: int,
+    rms_eps: float,
+    rope_base: float,
+) -> tuple[mx.array, mx.array]:
+    """Split fused ``kv [1, R, 2*HKV*D]`` into ring-ordered ``(k, v)`` with K RMSNorm + RoPE."""
+
+    rows = int(kv.shape[1])
+    dtype = kv.dtype
+    kw = k_norm_w if k_norm_w.dtype == dtype else k_norm_w.astype(dtype)
+    k_out, v_out = _kv_split_norm_rope_kernel(
+        f"{float(rms_eps):.9e}f",
+        f"{float(rope_base):.9e}f",
+    )(
+        inputs=[kv, kw, pos],
+        template=[
+            ("T", dtype),
+            ("NUM_KV_HEADS", int(num_kv_heads)),
+            ("HEAD_DIM", int(head_dim)),
+            ("ROWS", rows),
+        ],
+        grid=(2 * int(num_kv_heads) * 32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (1, int(num_kv_heads), rows, int(head_dim)),
+            (1, int(num_kv_heads), rows, int(head_dim)),
+        ],
+        output_dtypes=[dtype, dtype],
+    )
+    return k_out, v_out
+
+
+def greedy_chain_walk(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+) -> mx.array:
+    """Single-launch 32-thread greedy transition chain walk returning ``[1, D+1]`` int32."""
+
+    drafts = int(candidate_ids.shape[0])
+    width = int(candidate_ids.shape[1])
+    a_in = anchor_id.astype(mx.int32) if anchor_id.dtype != mx.int32 else anchor_id
+    c_in = candidate_ids.astype(mx.int32) if candidate_ids.dtype != mx.int32 else candidate_ids
+    t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
+    return _greedy_chain_walk_kernel()(
+        inputs=[a_in, c_in, t_in],
+        template=[("DRAFTS", drafts), ("WIDTH", width)],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, drafts + 1)],
+        output_dtypes=[mx.int32],
+    )[0]
+
+
 def metal_propose_kernels_available(
     head_dim: int,
     dtype: mx.Dtype,
@@ -562,6 +752,8 @@ def metal_propose_kernels_available(
 
 __all__ = [
     "gated_conv_causal",
+    "greedy_chain_walk",
+    "kv_split_norm_rope",
     "metal_propose_kernels_available",
     "qkv_split_norm_rope",
     "ring_gqa_attention",

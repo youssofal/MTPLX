@@ -299,27 +299,8 @@ def load_or_cached_block_drafter(
         respect_env=True,
     )
     text_model = _text_model_of(rt)
-    auto_compact_ok = False
-    cand_head_probe = getattr(text_model, "_mtplx_frspec_draft_head", None)
-    cand_ids_probe = getattr(text_model, "_mtplx_frspec_ids", None)
-    if cand_head_probe is not None and isinstance(cand_ids_probe, mx.array):
-        inner_probe = getattr(cand_head_probe, "head", cand_head_probe)
-        probe_n = int(cand_ids_probe.shape[0])
-        probe_w = getattr(inner_probe, "weight", None)
-        probe_rows = (
-            int(probe_w.shape[0])
-            if isinstance(probe_w, mx.array) and probe_w.ndim >= 1
-            else None
-        )
-        probe_bits = int(getattr(inner_probe, "bits", 0) or 0)
-        if (
-            probe_n >= _AUTO_COMPACT_MIN_VOCAB
-            and probe_rows == probe_n
-            and probe_bits == 4
-        ):
-            auto_compact_ok = True
     if use_compact_head is None:
-        compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=auto_compact_ok)
+        compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=False)
     else:
         compact_flag = bool(use_compact_head)
     draft_head_bits_raw = (os.environ.get(_DRAFT_HEAD_BITS_ENV) or "").strip().lower()
@@ -1488,6 +1469,15 @@ class BlockDraftTargetAdapter:
                 pass
 
         promoted_reserve = max(self.block_size * 4, min(int(reserve_tokens), _QSA_CAPACITY_BUCKET))
+        if (
+            self.is_widened
+            and self.smode_session is not None
+            and self.length < _QSA_CAPACITY_BUCKET
+        ):
+            # Unify all short/medium S-Mode requests (<2048 tokens, including text,
+            # long edits, and vision) onto one 2048-row QSA capacity so every turn
+            # reuses the pre-warmed native program with zero mid-session re-recording.
+            promoted_reserve = max(promoted_reserve, _QSA_CAPACITY_BUCKET - self.length)
         qsa_plan = None
         if self.is_widened:
             try:
@@ -1502,6 +1492,10 @@ class BlockDraftTargetAdapter:
                     min_dense = min(_QSA_CAPACITY_BUCKET, int(qsa_plan.indexer_budget))
                     if int(qsa_plan.dense_bucket) < min_dense:
                         qsa_plan.dense_bucket = min_dense
+                    if self.smode_session is not None and self.length < min_dense:
+                        qsa_plan.reserve_tokens = max(
+                            int(qsa_plan.reserve_tokens), min_dense - self.length
+                        )
             except Exception:
                 qsa_plan = None
         _promoted, failures = promote_kv_cache_offsets(

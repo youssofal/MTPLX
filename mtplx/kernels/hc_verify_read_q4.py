@@ -388,7 +388,7 @@ def _eps_literal(eps: float) -> str:
 
 
 def _fused_l1_nr(rows: int) -> int:
-    return 2 if int(rows) <= 4 else 1
+    return 2 if int(rows) <= 2 else 1
 
 
 def _up_lanes_per_col_q4(lowrank: int, group_size: int) -> int:

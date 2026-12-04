@@ -28,6 +28,8 @@ from ..engine import sites as _engine_sites
 from ..engine.site import ReplaySite, load_early
 from .kernels import (
     gated_conv_causal,
+    greedy_chain_walk,
+    kv_split_norm_rope,
     metal_propose_kernels_available,
     qkv_split_norm_rope,
     ring_gqa_attention,
@@ -275,6 +277,7 @@ class FastBlockDrafterRuntime:
         self._extra_pins: list[mx.array] = []
         self._extra_pin_ids: set[int] = set()
         self._fused_qkv: list[Any | None] = []
+        self._fused_kv: list[Any | None] = []
         self._fused_gu: list[Any | None] = []
         if self._fused_kernels_enabled:
             for layer in drafter.layers:
@@ -282,12 +285,16 @@ class FastBlockDrafterRuntime:
                 self._fused_qkv.append(
                     _fuse_linear_projections((attn.q_proj, attn.k_proj, attn.v_proj))
                 )
+                self._fused_kv.append(
+                    _fuse_linear_projections((attn.k_proj, attn.v_proj))
+                )
                 mlp = layer.mlp
                 self._fused_gu.append(
                     _fuse_linear_projections((mlp.gate_proj, mlp.up_proj))
                 )
         else:
             self._fused_qkv = [None] * len(drafter.layers)
+            self._fused_kv = [None] * len(drafter.layers)
             self._fused_gu = [None] * len(drafter.layers)
 
         self._observe_fns: dict[tuple[int, int, str, str], Any] = {}
@@ -326,6 +333,9 @@ class FastBlockDrafterRuntime:
         if self._compact_ids is not None:
             _collect_arrays(self._compact_ids, seen, arrays)
         for mod in self._fused_qkv:
+            if mod is not None:
+                _collect_arrays(mod, seen, arrays)
+        for mod in self._fused_kv:
             if mod is not None:
                 _collect_arrays(mod, seen, arrays)
         for mod in self._fused_gu:
@@ -480,6 +490,11 @@ class FastBlockDrafterRuntime:
         row_offsets = mx.arange(int(rows), dtype=mx.int32)
         cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
         mx.eval(row_offsets, cap_arr)
+        use_fused_kv = (
+            self._fused_kernels_enabled
+            and metal_propose_kernels_available(int(self.spec.head_dim), ring_dtype)
+        )
+        fused_kv = tuple(self._fused_kv)
 
         def observe_step(taps_3d: mx.array, pos_arr: mx.array, *flat_kv: mx.array):
             fc_mod = drafter.fc
@@ -497,20 +512,44 @@ class FastBlockDrafterRuntime:
             else:
                 fc_out = fc_mod(taps_3d)
             context = drafter.hidden_norm(fc_out)
-            slots = mx.remainder(pos_arr + row_offsets, cap_arr)
+            slots_4d = mx.remainder(pos_arr + row_offsets, cap_arr).reshape(1, 1, int(rows), 1)
             updated: list[mx.array] = []
             for idx in range(n_layers):
-                k_new, v_new = drafter.layers[idx].self_attn.key_value(context, pos_arr)
+                kv_mod = fused_kv[idx] if use_fused_kv else None
+                if kv_mod is not None:
+                    attn = drafter.layers[idx].self_attn
+                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
+                        kv_out = mx.quantized_matmul(
+                            context,
+                            kv_mod.weight,
+                            kv_mod.scales,
+                            getattr(kv_mod, "biases", None),
+                            transpose=True,
+                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
+                            bits=int(getattr(kv_mod, "bits", 4) or 4),
+                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
+                        )
+                    else:
+                        kv_out = kv_mod(context)
+                    k_new, v_new = kv_split_norm_rope(
+                        kv_out,
+                        attn.k_norm.weight,
+                        pos_arr,
+                        num_kv_heads=attn.kv_heads,
+                        head_dim=attn.head_dim,
+                        rms_eps=float(attn.k_norm.eps),
+                        rope_base=float(attn.rope_base),
+                    )
+                else:
+                    k_new, v_new = drafter.layers[idx].self_attn.key_value(context, pos_arr)
                 k_buf = flat_kv[2 * idx]
                 v_buf = flat_kv[2 * idx + 1]
                 if k_new.dtype != ring_dtype:
                     k_new = k_new.astype(ring_dtype)
                 if v_new.dtype != ring_dtype:
                     v_new = v_new.astype(ring_dtype)
-                k_buf[:, :, slots, :] = k_new
-                v_buf[:, :, slots, :] = v_new
-                updated.append(k_buf)
-                updated.append(v_buf)
+                updated.append(mx.put_along_axis(k_buf, slots_4d, k_new, axis=2))
+                updated.append(mx.put_along_axis(v_buf, slots_4d, v_new, axis=2))
             return tuple(updated)
 
         fn = mx.compile(observe_step)
@@ -1002,6 +1041,16 @@ class FastBlockDrafterRuntime:
         self._register_pins([row_offsets, cap_arr, zero_i32])
 
         propose_step = self._build_propose_callable(ring_cap, width, ring_dtype)
+        use_fused_kv = (
+            self._fused_kernels_enabled
+            and metal_propose_kernels_available(int(spec.head_dim), ring_dtype)
+        )
+        use_metal_walk = (
+            self._fused_kernels_enabled
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
+        fused_kv = tuple(self._fused_kv)
 
         def observe_propose_greedy(
             prev_taps_3d: mx.array,
@@ -1027,20 +1076,46 @@ class FastBlockDrafterRuntime:
             else:
                 fc_out = fc_mod(prev_taps_3d)
             context = drafter.hidden_norm(fc_out)
-            slots = mx.remainder(prev_pos_arr + row_offsets, cap_arr)
+            slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
+                1, 1, block_size, 1
+            )
             updated_kv: list[mx.array] = []
             for idx in range(n_layers):
-                k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
+                kv_mod = fused_kv[idx] if use_fused_kv else None
+                if kv_mod is not None:
+                    attn = drafter.layers[idx].self_attn
+                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
+                        kv_out = mx.quantized_matmul(
+                            context,
+                            kv_mod.weight,
+                            kv_mod.scales,
+                            getattr(kv_mod, "biases", None),
+                            transpose=True,
+                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
+                            bits=int(getattr(kv_mod, "bits", 4) or 4),
+                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
+                        )
+                    else:
+                        kv_out = kv_mod(context)
+                    k_new, v_new = kv_split_norm_rope(
+                        kv_out,
+                        attn.k_norm.weight,
+                        prev_pos_arr,
+                        num_kv_heads=attn.kv_heads,
+                        head_dim=attn.head_dim,
+                        rms_eps=float(attn.k_norm.eps),
+                        rope_base=float(attn.rope_base),
+                    )
+                else:
+                    k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
                 k_buf = flat_ring_kv[2 * idx]
                 v_buf = flat_ring_kv[2 * idx + 1]
                 if k_new.dtype != ring_dtype:
                     k_new = k_new.astype(ring_dtype)
                 if v_new.dtype != ring_dtype:
                     v_new = v_new.astype(ring_dtype)
-                k_buf[:, :, slots, :] = k_new
-                v_buf[:, :, slots, :] = v_new
-                updated_kv.append(k_buf)
-                updated_kv.append(v_buf)
+                updated_kv.append(mx.put_along_axis(k_buf, slots_4d, k_new, axis=2))
+                updated_kv.append(mx.put_along_axis(v_buf, slots_4d, v_new, axis=2))
 
             candidate_ids, table = propose_step(
                 anchor_id_arr,
@@ -1053,6 +1128,9 @@ class FastBlockDrafterRuntime:
             if spec.head is ProposalHead.INDEPENDENT:
                 picks = mx.argmax(table[:, 0, :], axis=-1).astype(mx.int32)
                 drafts = mx.take_along_axis(candidate_ids, picks[:, None], axis=-1)[:, 0]
+                block_ids = mx.concatenate([anchor_id_arr, drafts[None, :]], axis=1)
+            elif use_metal_walk:
+                block_ids = greedy_chain_walk(anchor_id_arr, candidate_ids, table)
             else:
                 draft_toks: list[mx.array] = []
                 sender = zero_i32
@@ -1064,7 +1142,7 @@ class FastBlockDrafterRuntime:
                     draft_toks.append(cand_row[pick])
                     sender = pick
                 drafts = mx.stack(draft_toks, axis=0)
-            block_ids = mx.concatenate([anchor_id_arr, drafts[None, :]], axis=1)
+                block_ids = mx.concatenate([anchor_id_arr, drafts[None, :]], axis=1)
             return (block_ids.astype(mx.int32), *updated_kv)
 
         return observe_propose_greedy

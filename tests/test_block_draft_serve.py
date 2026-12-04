@@ -1646,7 +1646,8 @@ def test_fused_round_single_cb_widened_qwen4_text_and_vision_bit_exact(tmp_path,
 
 
 def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
-    """4-bit >=65536-row frspec draft head auto-enables with zero extra RAM and honors opt-out."""
+    """Full-vocab draft LM head stays default even when an MTP frspec head is attached;
+    explicit use_compact_head=True or MTPLX_BLOCK_DRAFTER_COMPACT_HEAD=1 opts in."""
 
     monkeypatch.delenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", raising=False)
     rt = _build_dense_runtime(tmp_path, seed=141)
@@ -1687,17 +1688,17 @@ def test_auto_compact_frspec_65k_4bit_enables_by_default(tmp_path, monkeypatch):
     rt.model._mtplx_frspec_draft_head = _Wrapper(fake_inner)
     rt.model._mtplx_frspec_ids = fake_ids
 
-    loaded_auto = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
-    assert loaded_auto._compact_head is fake_inner
-    assert loaded_auto._compact_ids is fake_ids
+    loaded_default = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
+    assert loaded_default._compact_head is None
+    assert loaded_default._compact_ids is None
 
-    loaded_off = load_or_cached_block_drafter(
-        rt, drafter_dir, quant_bits=4, use_compact_head=False
+    loaded_on = load_or_cached_block_drafter(
+        rt, drafter_dir, quant_bits=4, use_compact_head=True
     )
-    assert loaded_off._compact_head is None
-    assert loaded_off._compact_ids is None
+    assert loaded_on._compact_head is fake_inner
+    assert loaded_on._compact_ids is fake_ids
 
-    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", "0")
-    loaded_env_off = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
-    assert loaded_env_off._compact_head is None
-    assert loaded_env_off._compact_ids is None
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFTER_COMPACT_HEAD", "1")
+    loaded_env_on = load_or_cached_block_drafter(rt, drafter_dir, quant_bits=4)
+    assert loaded_env_on._compact_head is fake_inner
+    assert loaded_env_on._compact_ids is fake_ids

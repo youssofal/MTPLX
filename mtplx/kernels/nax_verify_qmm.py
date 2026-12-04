@@ -92,25 +92,23 @@ inline void load_w4_32_half_exact(
     const half bi,
     threadgroup half* dst) {
   const uint4 p = *(const device uint4*)(w_ptr);
-  const half4 vsc = half4(sc);
-  const half4 vbi = half4(bi);
+  const half sc_hi = sc * half(1.0f / 16.0f);
   threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst);
   const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
   #pragma unroll
   for (uint32_t wi = 0u; wi < 4u; ++wi) {
-    const uint32_t v = ws[wi];
-    const half4 h0 = half4(
-        half(v & 0xFu),
-        half((v >> 4u) & 0xFu),
-        half((v >> 8u) & 0xFu),
-        half((v >> 12u) & 0xFu));
-    const half4 h1 = half4(
-        half((v >> 16u) & 0xFu),
-        half((v >> 20u) & 0xFu),
-        half((v >> 24u) & 0xFu),
-        half((v >> 28u) & 0xFu));
-    d4[wi * 2u + 0u] = fma(h0, vsc, vbi);
-    d4[wi * 2u + 1u] = fma(h1, vsc, vbi);
+    const ushort lo = ushort(ws[wi] & 0xFFFFu);
+    const ushort hi = ushort(ws[wi] >> 16u);
+    d4[wi * 2u + 0u] = half4(
+        fma(half(lo & 0x000Fu), sc, bi),
+        fma(half(lo & 0x00F0u), sc_hi, bi),
+        fma(half((lo >> 8u) & 0x000Fu), sc, bi),
+        fma(half((lo >> 8u) & 0x00F0u), sc_hi, bi));
+    d4[wi * 2u + 1u] = half4(
+        fma(half(hi & 0x000Fu), sc, bi),
+        fma(half(hi & 0x00F0u), sc_hi, bi),
+        fma(half((hi >> 8u) & 0x000Fu), sc, bi),
+        fma(half((hi >> 8u) & 0x00F0u), sc_hi, bi));
   }
 }
 """
@@ -188,6 +186,51 @@ def _nax_q4_kernel(
         )
         out_dtype = mx.float32
 
+    desc_k = 64 if n_sgs >= 8 else 32
+    if desc_k == 64:
+        mm_decl = f"""
+  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+      {bm}, {sg_n}, 64, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+
+  auto tA0 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
+  auto tA1 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
+  auto tB  = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
+  auto ct = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();"""
+        mm_run = """
+    if (buf == 0u) {
+      mm.run(tA0, tB, ct);
+    } else {
+      mm.run(tA1, tB, ct);
+    }"""
+    else:
+        mm_decl = f"""
+  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+      {bm}, {sg_n}, 32, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+
+  auto tA0 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
+  auto tA1 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
+  auto tB  = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
+  auto sA0_lo = tA0.slice<32, {bm}>(0, 0);
+  auto sA0_hi = tA0.slice<32, {bm}>(32, 0);
+  auto sA1_lo = tA1.slice<32, {bm}>(0, 0);
+  auto sA1_hi = tA1.slice<32, {bm}>(32, 0);
+  auto sB_lo  = tB.slice<32, {sg_n}>(0, 0);
+  auto sB_hi  = tB.slice<32, {sg_n}>(32, 0);
+
+  auto ct = mm.get_destination_cooperative_tensor<decltype(sA0_lo), decltype(sB_lo), float>();"""
+        mm_run = """
+    if (buf == 0u) {
+      mm.run(sA0_lo, sB_lo, ct);
+      mm.run(sA0_hi, sB_hi, ct);
+    } else {
+      mm.run(sA1_lo, sB_lo, ct);
+      mm.run(sA1_hi, sB_hi, ct);
+    }"""
+
     src = f"""
   constexpr uint32_t NUM_GROUPS = uint32_t(K) / {gs}u;
   constexpr uint32_t PACKED_K = uint32_t(K) / 8u;
@@ -206,23 +249,7 @@ def _nax_q4_kernel(
     half w[{n_sgs}][{sg_n * 64}];
   }};
   threadgroup TgMem tg;
-
-  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-      {bm}, {sg_n}, 32, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
-
-  auto tA0 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0][0], extents<int, 64, {bm}>());
-  auto tA1 = tensor<threadgroup half, extents<int, 64, {bm}>, tensor_inline>(&tg.x[1][0], extents<int, 64, {bm}>());
-  auto tB  = tensor<threadgroup half, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
-  auto sA0_lo = tA0.slice<32, {bm}>(0, 0);
-  auto sA0_hi = tA0.slice<32, {bm}>(32, 0);
-  auto sA1_lo = tA1.slice<32, {bm}>(0, 0);
-  auto sA1_hi = tA1.slice<32, {bm}>(32, 0);
-  auto sB_lo  = tB.slice<32, {sg_n}>(0, 0);
-  auto sB_hi  = tB.slice<32, {sg_n}>(32, 0);
-
-  auto ct = mm.get_destination_cooperative_tensor<decltype(sA0_lo), decltype(sB_lo), float>();
+  {mm_decl}
   #pragma unroll
   for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
     if (ct.is_valid_element(i)) ct[i] = 0.0f;
@@ -240,13 +267,7 @@ def _nax_q4_kernel(
     }}
     {w_load_str}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (buf == 0u) {{
-      mm.run(sA0_lo, sB_lo, ct);
-      mm.run(sA0_hi, sB_hi, ct);
-    }} else {{
-      mm.run(sA1_lo, sB_lo, ct);
-      mm.run(sA1_hi, sB_hi, ct);
-    }}
+    {mm_run}
     buf ^= 1u;
   }}
 
@@ -286,6 +307,8 @@ def _select_q4_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
     """
 
     bm = 8 if m <= 8 else 16
+    if n >= 12288:
+        return bm, 8, 16, 1
     if n >= 8192:
         return bm, 4, 16, 1
     if n < 1024 and k >= 4096:
