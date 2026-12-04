@@ -75,13 +75,17 @@ _INSERTION_CANDIDATES = 64
 # producer fits approximately 102 rows (rounded down to 96 for GEMM tiling).
 DEFAULT_PREFILL_SCORE_WORKSPACE_BYTES = 128 * 1024 * 1024
 PREFILL_ROW_ALIGNMENT = 32
+#: Hard Metal hardware limit on threadgroups per grid dimension.
+MAX_METAL_GRID_TGS = 65535
 
 __all__ = [
     "DEFAULT_PREFILL_SCORE_WORKSPACE_BYTES",
+    "MAX_METAL_GRID_TGS",
     "PREFILL_ROW_ALIGNMENT",
     "qsa_indexer_prefill_blocks_metal",
     "qsa_indexer_prefill_chunk_rows",
     "qsa_indexer_prefill_dense_mask_metal",
+    "qsa_indexer_prefill_dispatch_geometry",
     "qsa_indexer_prefill_metal",
     "qsa_indexer_prefill_prepared_scores_mpp_supported",
     "qsa_indexer_prefill_row_tokens_metal",
@@ -92,6 +96,41 @@ __all__ = [
     "qsa_indexer_prefill_scores_mpp_supported",
     "qsa_indexer_prefill_topk_metal",
 ]
+
+
+def qsa_indexer_prefill_dispatch_geometry(
+    *,
+    rows: int,
+    blocks: int,
+    simdgroups: int = 8,
+    reuse_key_tiles: int = 16,
+) -> dict[str, object]:
+    """Pure-arithmetic 1M-safe Metal grid & top-k routing audit (zero GPU alloc)."""
+
+    r = max(1, int(rows))
+    b = max(1, int(blocks))
+    tile_q = (r + 15) // 16
+    tile_k = (b + 31) // 32
+    tile_tgs = (min(tile_k, MAX_METAL_GRID_TGS), min(tile_q, MAX_METAL_GRID_TGS), 1)
+    reuse_rows_per_group = _SCORE_REUSE_QUERIES_PER_SIMDGROUP * int(simdgroups)
+    reuse_q = (r + reuse_rows_per_group - 1) // reuse_rows_per_group
+    reuse_kg = (tile_k + int(reuse_key_tiles) - 1) // int(reuse_key_tiles)
+    reuse_tgs = (min(reuse_kg, MAX_METAL_GRID_TGS), min(reuse_q, MAX_METAL_GRID_TGS), 1)
+    max_tg = max(*tile_tgs, *reuse_tgs)
+    topk_route = (
+        "verify_select_block_topk"
+        if b > _KEPT_TOPK_MAX_BLOCKS
+        else ("kept" if b >= _KEPT_TOPK_MIN_BLOCKS else "simd")
+    )
+    return {
+        "rows": r,
+        "blocks": b,
+        "tile_tgs": tile_tgs,
+        "reuse_tgs": reuse_tgs,
+        "max_grid_dim_tgs": max_tg,
+        "within_metal_grid_limit": max_tg <= MAX_METAL_GRID_TGS,
+        "topk_route": topk_route,
+    }
 
 
 def qsa_indexer_prefill_chunk_rows(
@@ -339,15 +378,12 @@ _MPP_SCORE_SOURCE = r"""
     const ushort lane = ushort(tid & 31u);
     const uint rows = q_shape[1];
     const uint blocks = pooled_shape[1];
+    const uint query_tiles = (rows + QSA_SCORE_QUERY_TILE - 1u) /
+        QSA_SCORE_QUERY_TILE;
     const uint key_tiles = (blocks + QSA_SCORE_KEY_TILE - 1u) /
         QSA_SCORE_KEY_TILE;
-    const uint tile = threadgroup_position_in_grid.x;
-    const uint query_tile = tile / key_tiles;
-    const uint key_tile = tile - query_tile * key_tiles;
-    const uint query0 =
-        query_tile * QSA_SCORE_QUERY_TILE +
-        simdgroup * QSA_SCORE_QUERIES_PER_SIMDGROUP;
-    const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
+    const uint key_tile_stride = threadgroups_per_grid.x;
+    const uint query_tile_stride = threadgroups_per_grid.y;
 
     // Four simdgroups share one [32, HEAD_DIM] pooled-key tile (8 KiB at D=128,
     // 16 KiB at D=256 for fp16/bf16). Each key is fetched once per sixteen
@@ -355,32 +391,6 @@ _MPP_SCORE_SOURCE = r"""
     threadgroup InT pooled_tile[QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
     constexpr uint VECTORS_PER_KEY = QSA_SCORE_HEAD_DIM / 4u;
     constexpr uint TILE_VECTORS = QSA_SCORE_KEY_TILE * VECTORS_PER_KEY;
-    for (uint item = tid; item < TILE_VECTORS; item += QSA_SCORE_THREADS) {
-        const uint key_local = item / VECTORS_PER_KEY;
-        const uint dim4 = item - key_local * VECTORS_PER_KEY;
-        const uint block = block0 + key_local;
-        vec<InT, 4> values = vec<InT, 4>(InT(0));
-        if (block < blocks) {
-            const int64_t source =
-                int64_t(block) * pooled_strides[1] +
-                int64_t(dim4 * 4u) * pooled_strides[2];
-            // Source layout is intentionally not guessed on the host.  MLX
-            // injects the real strides for this invocation; scalar gathers
-            // also avoid imposing an unobservable vec4 base-alignment
-            // contract on sliced/as_strided views.  Contiguous lanes remain
-            // adjacent and can still be coalesced by the compiler/hardware.
-            for (uint elem = 0u; elem < 4u; ++elem) {
-                values[elem] = pooled[
-                    source + int64_t(elem) * pooled_strides[2]];
-            }
-        }
-        const uint destination =
-            key_local * QSA_SCORE_HEAD_DIM + dim4 * 4u;
-        for (uint elem = 0u; elem < 4u; ++elem) {
-            pooled_tile[destination + elem] = values[elem];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr auto descriptor = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, true, true,
@@ -399,110 +409,150 @@ _MPP_SCORE_SOURCE = r"""
     constexpr short ELEMENT_ROW_JUMP = 8;
     const short2 coordinate = qsa_score_nax_coord(lane);
 
-    float group_acc[2][ELEMENT_COLUMNS];
-    for (short key_half = 0; key_half < 2; ++key_half) {
-        for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-            group_acc[key_half][elem] = 0.0f;
-        }
-    }
-
-    // A's sixteen rows are head-major [h0:q0..q3, h1:q0..q3, ...] within each
-    // 4-head group.  This layout makes lane^16 pair the h0/h2 carrier with
-    // h1/h3 for the same query and output columns after the TensorOp completes.
-    for (uint head_group = 0u; head_group < QSA_SCORE_HEAD_GROUPS; ++head_group) {
-        for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
-            accumulator[item] = 0.0f;
-        }
-        for (uint k_frag = 0u;
-             k_frag < QSA_SCORE_K_FRAGMENTS;
-             ++k_frag) {
-            for (short row_part = 0; row_part < 2; ++row_part) {
-                const uint matrix_row =
-                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
-                const uint head_local =
-                    matrix_row / QSA_SCORE_QUERIES_PER_SIMDGROUP;
-                const uint head = head_group * 4u + head_local;
-                const uint query_local =
-                    matrix_row - head_local * QSA_SCORE_QUERIES_PER_SIMDGROUP;
-                const uint query = query0 + query_local;
+    for (uint query_tile = threadgroup_position_in_grid.y;
+         query_tile < query_tiles;
+         query_tile += query_tile_stride) {
+        const uint query0 =
+            query_tile * QSA_SCORE_QUERY_TILE +
+            simdgroup * QSA_SCORE_QUERIES_PER_SIMDGROUP;
+        for (uint key_tile = threadgroup_position_in_grid.x;
+             key_tile < key_tiles;
+             key_tile += key_tile_stride) {
+            const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
+            for (uint item = tid; item < TILE_VECTORS; item += QSA_SCORE_THREADS) {
+                const uint key_local = item / VECTORS_PER_KEY;
+                const uint dim4 = item - key_local * VECTORS_PER_KEY;
+                const uint block = block0 + key_local;
                 vec<InT, 4> values = vec<InT, 4>(InT(0));
-                if (query < rows) {
+                if (block < blocks) {
                     const int64_t source =
-                        int64_t(query) * q_strides[1] +
-                        int64_t(head) * q_strides[2] +
-                        int64_t(k_frag * 16u + uint(coordinate.x)) *
-                            q_strides[3];
+                        int64_t(block) * pooled_strides[1] +
+                        int64_t(dim4 * 4u) * pooled_strides[2];
+                    // Source layout is intentionally not guessed on the host.  MLX
+                    // injects the real strides for this invocation; scalar gathers
+                    // also avoid imposing an unobservable vec4 base-alignment
+                    // contract on sliced/as_strided views.  Contiguous lanes remain
+                    // adjacent and can still be coalesced by the compiler/hardware.
                     for (uint elem = 0u; elem < 4u; ++elem) {
-                        values[elem] = q[
-                            source + int64_t(elem) * q_strides[3]];
+                        values[elem] = pooled[
+                            source + int64_t(elem) * pooled_strides[2]];
                     }
                 }
-                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                    left[row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                const uint destination =
+                    key_local * QSA_SCORE_HEAD_DIM + dim4 * 4u;
+                for (uint elem = 0u; elem < 4u; ++elem) {
+                    pooled_tile[destination + elem] = values[elem];
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            float group_acc[2][ELEMENT_COLUMNS];
             for (short key_half = 0; key_half < 2; ++key_half) {
-                for (short row_part = 0; row_part < 2; ++row_part) {
-                    const uint key_local = uint(
-                        key_half * 16 + coordinate.y +
-                        row_part * ELEMENT_ROW_JUMP);
-                    const uint source =
-                        key_local * QSA_SCORE_HEAD_DIM +
-                        k_frag * 16u + uint(coordinate.x);
-                    const threadgroup vec<InT, 4>* source4 =
-                        reinterpret_cast<const threadgroup vec<InT, 4>*>(
-                            pooled_tile + source);
-                    const vec<InT, 4> values = source4[0];
+                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                    group_acc[key_half][elem] = 0.0f;
+                }
+            }
+
+            // A's sixteen rows are head-major [h0:q0..q3, h1:q0..q3, ...] within each
+            // 4-head group.  This layout makes lane^16 pair the h0/h2 carrier with
+            // h1/h3 for the same query and output columns after the TensorOp completes.
+            for (uint head_group = 0u; head_group < QSA_SCORE_HEAD_GROUPS; ++head_group) {
+                for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+                    accumulator[item] = 0.0f;
+                }
+                for (uint k_frag = 0u;
+                     k_frag < QSA_SCORE_K_FRAGMENTS;
+                     ++k_frag) {
+                    for (short row_part = 0; row_part < 2; ++row_part) {
+                        const uint matrix_row =
+                            uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
+                        const uint head_local =
+                            matrix_row / QSA_SCORE_QUERIES_PER_SIMDGROUP;
+                        const uint head = head_group * 4u + head_local;
+                        const uint query_local =
+                            matrix_row - head_local * QSA_SCORE_QUERIES_PER_SIMDGROUP;
+                        const uint query = query0 + query_local;
+                        vec<InT, 4> values = vec<InT, 4>(InT(0));
+                        if (query < rows) {
+                            const int64_t source =
+                                int64_t(query) * q_strides[1] +
+                                int64_t(head) * q_strides[2] +
+                                int64_t(k_frag * 16u + uint(coordinate.x)) *
+                                    q_strides[3];
+                            for (uint elem = 0u; elem < 4u; ++elem) {
+                                values[elem] = q[
+                                    source + int64_t(elem) * q_strides[3]];
+                            }
+                        }
+                        for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                            left[row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                        }
+                    }
+
+                    for (short key_half = 0; key_half < 2; ++key_half) {
+                        for (short row_part = 0; row_part < 2; ++row_part) {
+                            const uint key_local = uint(
+                                key_half * 16 + coordinate.y +
+                                row_part * ELEMENT_ROW_JUMP);
+                            const uint source =
+                                key_local * QSA_SCORE_HEAD_DIM +
+                                k_frag * 16u + uint(coordinate.x);
+                            const threadgroup vec<InT, 4>* source4 =
+                                reinterpret_cast<const threadgroup vec<InT, 4>*>(
+                                    pooled_tile + source);
+                            const vec<InT, 4> values = source4[0];
+                            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                                right[
+                                    key_half * ELEMENTS_PER_FRAGMENT +
+                                    row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                            }
+                        }
+                    }
+                    matmul.run(left, right, accumulator);
+                }
+
+                // For a lane with bit 4 clear, row_part 0 carries h0 and row_part 1
+                // carries h2. lane^16 carries h1 and h3 for exactly the same query and
+                // four output columns. Apply ReLU before the strictly h0,h1,h2,h3-ordered
+                // float32 sum, matching the eager expression's reduction contract.
+                for (short key_half = 0; key_half < 2; ++key_half) {
                     for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                        right[
-                            key_half * ELEMENTS_PER_FRAGMENT +
-                            row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                        const float head0_or_1 = metal::max(
+                            accumulator[key_half * ELEMENTS_PER_FRAGMENT + elem], 0.0f);
+                        const float head2_or_3 = metal::max(
+                            accumulator[
+                                key_half * ELEMENTS_PER_FRAGMENT +
+                                ELEMENT_COLUMNS + elem],
+                            0.0f);
+                        const float paired_head1_or_0 =
+                            simd_shuffle_xor(head0_or_1, ushort(16));
+                        const float paired_head3_or_2 =
+                            simd_shuffle_xor(head2_or_3, ushort(16));
+                        if ((lane & 16u) == 0u) {
+                            const float group_sum =
+                                ((head0_or_1 + paired_head1_or_0) + head2_or_3) +
+                                paired_head3_or_2;
+                            group_acc[key_half][elem] += group_sum;
+                        }
                     }
                 }
             }
-            matmul.run(left, right, accumulator);
-        }
 
-        // For a lane with bit 4 clear, row_part 0 carries h0 and row_part 1
-        // carries h2. lane^16 carries h1 and h3 for exactly the same query and
-        // four output columns. Apply ReLU before the strictly h0,h1,h2,h3-ordered
-        // float32 sum, matching the eager expression's reduction contract.
-        for (short key_half = 0; key_half < 2; ++key_half) {
-            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                const float head0_or_1 = metal::max(
-                    accumulator[key_half * ELEMENTS_PER_FRAGMENT + elem], 0.0f);
-                const float head2_or_3 = metal::max(
-                    accumulator[
-                        key_half * ELEMENTS_PER_FRAGMENT +
-                        ELEMENT_COLUMNS + elem],
-                    0.0f);
-                const float paired_head1_or_0 =
-                    simd_shuffle_xor(head0_or_1, ushort(16));
-                const float paired_head3_or_2 =
-                    simd_shuffle_xor(head2_or_3, ushort(16));
-                if ((lane & 16u) == 0u) {
-                    const float group_sum =
-                        ((head0_or_1 + paired_head1_or_0) + head2_or_3) +
-                        paired_head3_or_2;
-                    group_acc[key_half][elem] += group_sum;
+            if ((lane & 16u) == 0u) {
+                for (short key_half = 0; key_half < 2; ++key_half) {
+                    for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                        const uint query = query0 + uint(coordinate.y);
+                        const uint block =
+                            block0 + uint(key_half * 16 + coordinate.x + elem);
+                        if (query < rows && block < blocks) {
+                            const float head_sum = group_acc[key_half][elem];
+                            scores[size_t(query) * size_t(blocks) + size_t(block)] =
+                                head_sum / QSA_SCORE_SQRT_HEAD_DIM;
+                        }
+                    }
                 }
             }
-        }
-    }
-
-    if ((lane & 16u) == 0u) {
-        for (short key_half = 0; key_half < 2; ++key_half) {
-            for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                const uint query = query0 + uint(coordinate.y);
-                const uint block =
-                    block0 + uint(key_half * 16 + coordinate.x + elem);
-                if (query < rows && block < blocks) {
-                    const float head_sum = group_acc[key_half][elem];
-                    scores[size_t(query) * blocks + block] =
-                        head_sum / QSA_SCORE_SQRT_HEAD_DIM;
-                }
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 """
@@ -542,6 +592,8 @@ def qsa_indexer_prefill_scores_mpp(
     blocks = int(pooled.shape[1])
     query_tiles = (rows + 15) // 16
     key_tiles = (blocks + 31) // 32
+    key_tgs = min(key_tiles, MAX_METAL_GRID_TGS)
+    query_tgs = min(query_tiles, MAX_METAL_GRID_TGS)
     (scores,) = kernel(
         inputs=[q_chunk, pooled],
         template=[
@@ -549,7 +601,7 @@ def qsa_indexer_prefill_scores_mpp(
             ("HEADS", heads),
             ("HEAD_DIM", head_dim),
         ],
-        grid=(query_tiles * key_tiles * 128, 1, 1),
+        grid=(key_tgs * 128, query_tgs, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, blocks)],
         output_dtypes=[mx.float32],
@@ -601,16 +653,15 @@ _MPP_SCORE_REUSE_SOURCE = r"""
     const ushort lane = ushort(tid & 31u);
     const uint rows = q_shape[1];
     const uint blocks = pooled_shape[1];
+    constexpr uint QUERY_ROWS_PER_GROUP = QSA_REUSE_SIMDGROUPS * QSA_REUSE_QUERIES;
+    const uint query_tiles = (rows + QUERY_ROWS_PER_GROUP - 1u) /
+        QUERY_ROWS_PER_GROUP;
     const uint key_tiles = (blocks + QSA_SCORE_KEY_TILE - 1u) /
         QSA_SCORE_KEY_TILE;
     const uint key_groups = (key_tiles + QSA_REUSE_KEY_TILES - 1u) /
         QSA_REUSE_KEY_TILES;
-    const uint tile = threadgroup_position_in_grid.x;
-    const uint query_tile = tile / key_groups;
-    const uint key_group = tile - query_tile * key_groups;
-    const uint query0 =
-        query_tile * (QSA_REUSE_SIMDGROUPS * QSA_REUSE_QUERIES) +
-        simdgroup * QSA_REUSE_QUERIES;
+    const uint key_group_stride = threadgroups_per_grid.x;
+    const uint query_tile_stride = threadgroups_per_grid.y;
 
     threadgroup InT pooled_tile[QSA_SCORE_KEY_TILE * QSA_SCORE_HEAD_DIM];
 
@@ -634,120 +685,130 @@ _MPP_SCORE_REUSE_SOURCE = r"""
     constexpr uint THREADS = QSA_REUSE_SIMDGROUPS * 32u;
     const short2 coordinate = qsa_score_nax_coord(lane);
 
-    // This lane's share of the simdgroup's 16 queries for each head and K
-    // step, read once: the values the tile kernel loads for the same
-    // (query, head, dims) into its left fragment.
-    InT q_regs[QSA_SCORE_HEADS][QSA_SCORE_K_FRAGMENTS][2 * ELEMENT_COLUMNS];
-    for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
-        for (uint k_frag = 0u; k_frag < QSA_SCORE_K_FRAGMENTS; ++k_frag) {
-            for (short row_part = 0; row_part < 2; ++row_part) {
-                const uint query = query0 +
-                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
-                vec<InT, 4> values = vec<InT, 4>(InT(0));
-                if (query < rows) {
-                    const int64_t source =
-                        int64_t(query) * q_strides[1] +
-                        int64_t(head) * q_strides[2] +
-                        int64_t(k_frag * 16u + uint(coordinate.x)) *
-                            q_strides[3];
-                    for (uint elem = 0u; elem < 4u; ++elem) {
-                        values[elem] = q[
-                            source + int64_t(elem) * q_strides[3]];
+    for (uint query_tile = threadgroup_position_in_grid.y;
+         query_tile < query_tiles;
+         query_tile += query_tile_stride) {
+        const uint query0 =
+            query_tile * QUERY_ROWS_PER_GROUP +
+            simdgroup * QSA_REUSE_QUERIES;
+
+        // This lane's share of the simdgroup's 16 queries for each head and K
+        // step, read once per query_tile: the values the tile kernel loads for
+        // the same (query, head, dims) into its left fragment.
+        InT q_regs[QSA_SCORE_HEADS][QSA_SCORE_K_FRAGMENTS][2 * ELEMENT_COLUMNS];
+        for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
+            for (uint k_frag = 0u; k_frag < QSA_SCORE_K_FRAGMENTS; ++k_frag) {
+                for (short row_part = 0; row_part < 2; ++row_part) {
+                    const uint query = query0 +
+                        uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
+                    vec<InT, 4> values = vec<InT, 4>(InT(0));
+                    if (query < rows) {
+                        const int64_t source =
+                            int64_t(query) * q_strides[1] +
+                            int64_t(head) * q_strides[2] +
+                            int64_t(k_frag * 16u + uint(coordinate.x)) *
+                                q_strides[3];
+                        for (uint elem = 0u; elem < 4u; ++elem) {
+                            values[elem] = q[
+                                source + int64_t(elem) * q_strides[3]];
+                        }
+                    }
+                    for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                        q_regs[head][k_frag][row_part * ELEMENT_COLUMNS + elem] =
+                            values[elem];
                     }
                 }
-                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                    q_regs[head][k_frag][row_part * ELEMENT_COLUMNS + elem] =
-                        values[elem];
-                }
             }
         }
-    }
 
-    for (uint step = 0u; step < QSA_REUSE_KEY_TILES; ++step) {
-        const uint key_tile = key_group * QSA_REUSE_KEY_TILES + step;
-        if (key_tile >= key_tiles) {
-            break;  // the same for every thread of the threadgroup
-        }
-        const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
-        if (step > 0u) {
-            // Every simdgroup has read the previous key tile.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        for (uint item = tid; item < TILE_VECTORS; item += THREADS) {
-            const uint key_local = item / VECTORS_PER_KEY;
-            const uint dim4 = item - key_local * VECTORS_PER_KEY;
-            const uint block = block0 + key_local;
-            vec<InT, 4> values = vec<InT, 4>(InT(0));
-            if (block < blocks) {
-                const int64_t source =
-                    int64_t(block) * pooled_strides[1] +
-                    int64_t(dim4 * 4u) * pooled_strides[2];
-                for (uint elem = 0u; elem < 4u; ++elem) {
-                    values[elem] = pooled[
-                        source + int64_t(elem) * pooled_strides[2]];
+        for (uint key_group = threadgroup_position_in_grid.x;
+             key_group < key_groups;
+             key_group += key_group_stride) {
+            for (uint step = 0u; step < QSA_REUSE_KEY_TILES; ++step) {
+                const uint key_tile = key_group * QSA_REUSE_KEY_TILES + step;
+                if (key_tile >= key_tiles) {
+                    break;  // the same for every thread of the threadgroup
                 }
-            }
-            const uint destination =
-                key_local * QSA_SCORE_HEAD_DIM + dim4 * 4u;
-            for (uint elem = 0u; elem < 4u; ++elem) {
-                pooled_tile[destination + elem] = values[elem];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint block0 = key_tile * QSA_SCORE_KEY_TILE;
+                for (uint item = tid; item < TILE_VECTORS; item += THREADS) {
+                    const uint key_local = item / VECTORS_PER_KEY;
+                    const uint dim4 = item - key_local * VECTORS_PER_KEY;
+                    const uint block = block0 + key_local;
+                    vec<InT, 4> values = vec<InT, 4>(InT(0));
+                    if (block < blocks) {
+                        const int64_t source =
+                            int64_t(block) * pooled_strides[1] +
+                            int64_t(dim4 * 4u) * pooled_strides[2];
+                        for (uint elem = 0u; elem < 4u; ++elem) {
+                            values[elem] = pooled[
+                                source + int64_t(elem) * pooled_strides[2]];
+                        }
+                    }
+                    const uint destination =
+                        key_local * QSA_SCORE_HEAD_DIM + dim4 * 4u;
+                    for (uint elem = 0u; elem < 4u; ++elem) {
+                        pooled_tile[destination + elem] = values[elem];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // ReLU of each head's product, added h0, h1, h2, h3 in that order:
-        // the tile kernel's epilogue sum, element for element.
-        float head_sum[2 * ELEMENTS_PER_FRAGMENT];
-        for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
-            for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
-                accumulator[item] = 0.0f;
-            }
-            for (uint k_frag = 0u;
-                 k_frag < QSA_SCORE_K_FRAGMENTS;
-                 ++k_frag) {
-                for (short item = 0; item < 2 * ELEMENT_COLUMNS; ++item) {
-                    left[item] = q_regs[head][k_frag][item];
+                // ReLU of each head's product, added h0, h1, h2, h3 in that order:
+                // the tile kernel's epilogue sum, element for element.
+                float head_sum[2 * ELEMENTS_PER_FRAGMENT];
+                for (uint head = 0u; head < QSA_SCORE_HEADS; ++head) {
+                    for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+                        accumulator[item] = 0.0f;
+                    }
+                    for (uint k_frag = 0u;
+                         k_frag < QSA_SCORE_K_FRAGMENTS;
+                         ++k_frag) {
+                        for (short item = 0; item < 2 * ELEMENT_COLUMNS; ++item) {
+                            left[item] = q_regs[head][k_frag][item];
+                        }
+                        for (short key_half = 0; key_half < 2; ++key_half) {
+                            for (short row_part = 0; row_part < 2; ++row_part) {
+                                const uint key_local = uint(
+                                    key_half * 16 + coordinate.y +
+                                    row_part * ELEMENT_ROW_JUMP);
+                                const uint source =
+                                    key_local * QSA_SCORE_HEAD_DIM +
+                                    k_frag * 16u + uint(coordinate.x);
+                                const threadgroup vec<InT, 4>* source4 =
+                                    reinterpret_cast<const threadgroup vec<InT, 4>*>(
+                                        pooled_tile + source);
+                                const vec<InT, 4> values = source4[0];
+                                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
+                                    right[
+                                        key_half * ELEMENTS_PER_FRAGMENT +
+                                        row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                                }
+                            }
+                        }
+                        matmul.run(left, right, accumulator);
+                    }
+                    for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
+                        const float relu = metal::max(accumulator[item], 0.0f);
+                        head_sum[item] = head == 0u ? relu : head_sum[item] + relu;
+                    }
                 }
                 for (short key_half = 0; key_half < 2; ++key_half) {
                     for (short row_part = 0; row_part < 2; ++row_part) {
-                        const uint key_local = uint(
-                            key_half * 16 + coordinate.y +
-                            row_part * ELEMENT_ROW_JUMP);
-                        const uint source =
-                            key_local * QSA_SCORE_HEAD_DIM +
-                            k_frag * 16u + uint(coordinate.x);
-                        const threadgroup vec<InT, 4>* source4 =
-                            reinterpret_cast<const threadgroup vec<InT, 4>*>(
-                                pooled_tile + source);
-                        const vec<InT, 4> values = source4[0];
+                        const uint query = query0 +
+                            uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
                         for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                            right[
-                                key_half * ELEMENTS_PER_FRAGMENT +
-                                row_part * ELEMENT_COLUMNS + elem] = values[elem];
+                            const uint block =
+                                block0 + uint(key_half * 16 + coordinate.x + elem);
+                            if (query < rows && block < blocks) {
+                                scores[size_t(query) * size_t(blocks) + size_t(block)] = head_sum[
+                                    key_half * ELEMENTS_PER_FRAGMENT +
+                                    row_part * ELEMENT_COLUMNS + elem] /
+                                    QSA_SCORE_SQRT_HEAD_DIM;
+                            }
                         }
                     }
                 }
-                matmul.run(left, right, accumulator);
-            }
-            for (short item = 0; item < 2 * ELEMENTS_PER_FRAGMENT; ++item) {
-                const float relu = metal::max(accumulator[item], 0.0f);
-                head_sum[item] = head == 0u ? relu : head_sum[item] + relu;
-            }
-        }
-        for (short key_half = 0; key_half < 2; ++key_half) {
-            for (short row_part = 0; row_part < 2; ++row_part) {
-                const uint query = query0 +
-                    uint(coordinate.y + row_part * ELEMENT_ROW_JUMP);
-                for (short elem = 0; elem < ELEMENT_COLUMNS; ++elem) {
-                    const uint block =
-                        block0 + uint(key_half * 16 + coordinate.x + elem);
-                    if (query < rows && block < blocks) {
-                        scores[size_t(query) * blocks + block] = head_sum[
-                            key_half * ELEMENTS_PER_FRAGMENT +
-                            row_part * ELEMENT_COLUMNS + elem] /
-                            QSA_SCORE_SQRT_HEAD_DIM;
-                    }
-                }
+                // Every simdgroup finishes reading pooled_tile before next step/group/tile.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -792,6 +853,8 @@ def qsa_indexer_prefill_scores_mpp_reuse(
     query_tiles = (rows + query_rows_per_group - 1) // query_rows_per_group
     key_groups = ((blocks + 31) // 32 + int(key_tiles) - 1) // int(key_tiles)
     threads = 32 * int(simdgroups)
+    key_group_tgs = min(key_groups, MAX_METAL_GRID_TGS)
+    query_tgs = min(query_tiles, MAX_METAL_GRID_TGS)
     (scores,) = kernel(
         inputs=[q_chunk, pooled],
         template=[
@@ -799,7 +862,7 @@ def qsa_indexer_prefill_scores_mpp_reuse(
             ("HEADS", heads),
             ("HEAD_DIM", head_dim),
         ],
-        grid=(query_tiles * key_groups * threads, 1, 1),
+        grid=(key_group_tgs * threads, query_tgs, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, blocks)],
         output_dtypes=[mx.float32],
@@ -2105,6 +2168,100 @@ def note_kept_topk_proof(passed: bool, detail: str) -> None:
     demotions.note("qsa_prefill_kept_selector_check_failed", detail)
 
 
+_LARGE_TOPK_STATS = {"verify_select_calls": 0}
+
+
+def large_topk_stats() -> dict[str, int]:
+    """Count of >65,536-block prefill top-k calls routed to ``qsa_verify_select``."""
+
+    return dict(_LARGE_TOPK_STATS)
+
+
+def _large_context_topk_via_verify_select(
+    scores: mx.array,
+    *,
+    pos_scalar: mx.array,
+    total_scalar: mx.array,
+    logical_scalar: mx.array,
+    rows: int,
+    blocks: int,
+    topk: int,
+    ratio: int,
+    mode: QSAPrefillMode,
+    kernel_output_tokens: int,
+):
+    """Route >65,536-block prefill selection (262K..1M) through ``qsa_verify_select``.
+
+    The kept-keys bitmap caps at 65,536 blocks (262K tokens at ratio 4); above
+    that boundary, hierarchical ``qsa_verify_select.block_topk_select`` avoids
+    declining fused sparse prefill or stalling on a 262K-wide single-TG radix
+    scan while keeping every Metal dispatch strictly <= 65,535 threadgroups.
+    """
+
+    from mtplx.kernels import qsa_verify_select
+
+    _LARGE_TOPK_STATS["verify_select_calls"] += 1
+    qpos = (pos_scalar + mx.arange(rows, dtype=mx.int32))[:, None]
+    complete = mx.maximum((qpos + 1) // ratio, mx.array(0, dtype=mx.int32))
+    logical = mx.minimum(
+        mx.maximum(logical_scalar, mx.array(0, dtype=mx.int32)),
+        mx.array(blocks, dtype=mx.int32),
+    )
+    valid_count = mx.minimum(logical, complete)
+    block_ids_all = mx.arange(blocks, dtype=mx.int32)[None, :]
+    adjusted = scores - block_ids_all.astype(mx.float32) * mx.array(1.0e-12, dtype=mx.float32)
+    masked = mx.where(
+        block_ids_all < valid_count,
+        adjusted,
+        mx.array(-mx.inf, dtype=mx.float32),
+    )
+    top_u32 = qsa_verify_select.block_topk_select(masked, topk)
+    top_i32 = top_u32.astype(mx.int32)
+    top_valid = top_i32 < valid_count
+
+    if mode == "blocks":
+        sentinel = mx.array(blocks + 1, dtype=mx.int32)
+        sorted_key = mx.sort(mx.where(top_valid, top_i32, sentinel), axis=-1)
+        out_valid = sorted_key < sentinel
+        out_ids = mx.where(out_valid, sorted_key, mx.array(0, dtype=mx.int32))
+        out_scores = mx.where(
+            out_valid,
+            mx.take_along_axis(adjusted, out_ids, axis=-1),
+            mx.array(-mx.inf, dtype=mx.float32),
+        )
+        return (out_ids, out_valid, out_scores)
+
+    invalid_u32 = mx.array(0x7FFFFFFF, dtype=mx.uint32)
+    safe_top_u32 = mx.where(top_valid, top_u32, invalid_u32)
+    if mode == "dense_mask":
+        mask_width = blocks * ratio
+        mask = qsa_verify_select.dense_mask_chunked(
+            safe_top_u32,
+            pos_scalar,
+            ratio=ratio,
+            topk=topk,
+            total_blocks=blocks,
+        )
+        if kernel_output_tokens > mask_width:
+            extra = mx.arange(mask_width, kernel_output_tokens, dtype=mx.int32)[None, :]
+            tail_ok = (extra >= complete * ratio) & (extra <= qpos) & (extra < total_scalar)
+            mask = mx.concatenate([mask, tail_ok[None, None, :, :]], axis=-1)
+        elif kernel_output_tokens < mask_width:
+            mask = mask[..., :kernel_output_tokens]
+        tok_pos = mx.arange(kernel_output_tokens, dtype=mx.int32)[None, None, None, :]
+        return mask & (tok_pos < total_scalar)
+
+    token_idx, token_ok = qsa_verify_select.token_lists(
+        safe_top_u32,
+        pos_scalar,
+        ratio=ratio,
+        topk=topk,
+    )
+    token_ok = token_ok & (token_idx < total_scalar)
+    token_idx = mx.where(token_ok, token_idx, mx.array(0, dtype=mx.int32))
+    return (token_idx, token_ok)
+
+
 def qsa_indexer_prefill_topk_metal(
     scores: mx.array,
     *,
@@ -2166,6 +2323,20 @@ def qsa_indexer_prefill_topk_metal(
         "logical_blocks",
     )
     static_blocks = blocks if _topk_static_blocks() else 0
+    variant = topk_kernel if topk_kernel in _TOPK_KERNEL_VARIANTS else _prefill_topk_variant()
+    if blocks > _KEPT_TOPK_MAX_BLOCKS and variant == "auto":
+        return _large_context_topk_via_verify_select(
+            scores,
+            pos_scalar=pos_scalar,
+            total_scalar=total_scalar,
+            logical_scalar=logical_scalar,
+            rows=rows,
+            blocks=blocks,
+            topk=topk,
+            ratio=ratio,
+            mode=mode,
+            kernel_output_tokens=kernel_output_tokens,
+        )
     if _kept_topk_applies(mode, blocks, topk_kernel):
         _KEPT_TOPK_STATS["kept_calls"] += 1
         return tuple(

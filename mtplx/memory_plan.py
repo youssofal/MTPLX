@@ -1795,6 +1795,32 @@ def describe_plan(plan: MemoryPlan) -> str:
 # V3 Unified Physical Admission Budget & Concurrency Lane Planner (B6, P2-10, T8)
 
 
+_FUSED_QSA_SPARSE_FLASH_MODEL_TYPES = frozenset(
+    {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"}
+)
+_FUSED_QSA_DICT_DEFAULT_TYPES = frozenset(
+    {"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"}
+)
+
+
+def _model_type_from_config(config: dict | None) -> str:
+    if not isinstance(config, dict):
+        return ""
+    mt = str(config.get("model_type") or "").strip().lower()
+    if mt:
+        return mt
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        return str(text.get("model_type") or "").strip().lower()
+    return ""
+
+
+def _is_qwen4_fused_qsa_family(config: dict | None) -> bool:
+    """True for Qwen4 QSA families that run tiled fused sparse prefill/decode."""
+    mt = _model_type_from_config(config)
+    return mt in _FUSED_QSA_SPARSE_FLASH_MODEL_TYPES and _qsa_geometry(config) is not None
+
+
 @dataclass(frozen=True)
 class ModelMemoryProfile:
     """Model memory descriptor feeding ``plan_unified_admission`` and ``recommended_max_lanes``."""
@@ -1813,7 +1839,7 @@ class ModelMemoryProfile:
     model_max_context: int | None = None
     page_size_tokens: int = DEFAULT_KV_PAGE_SIZE_TOKENS
     cow_tail_pages: int = 1
-    fused_qsa_sparse_flash: bool = False
+    fused_qsa_sparse_flash: bool | None = None
     sparse_crossover_tokens: int | None = None
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
@@ -1839,6 +1865,11 @@ def _profile_to_config_and_meta(
             raw_mode,
             kv_mode=model_profile.kv_mode if kv_mode is None else kv_mode,
         )
+        resolved_fused_qsa = (
+            _is_qwen4_fused_qsa_family(model_profile.config)
+            if model_profile.fused_qsa_sparse_flash is None
+            else bool(model_profile.fused_qsa_sparse_flash)
+        )
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
@@ -1852,7 +1883,7 @@ def _profile_to_config_and_meta(
             "model_max_context": model_profile.model_max_context,
             "page_size_tokens": model_profile.page_size_tokens,
             "cow_tail_pages": model_profile.cow_tail_pages,
-            "fused_qsa_sparse_flash": model_profile.fused_qsa_sparse_flash,
+            "fused_qsa_sparse_flash": resolved_fused_qsa,
             "sparse_crossover_tokens": model_profile.sparse_crossover_tokens,
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
@@ -1879,6 +1910,14 @@ def _profile_to_config_and_meta(
             raw_mode,
             kv_mode=model_profile.get("kv_mode") if kv_mode is None else kv_mode,
         )
+        raw_fused_qsa = model_profile.get("fused_qsa_sparse_flash")
+        if raw_fused_qsa is None:
+            resolved_fused_qsa = (
+                _model_type_from_config(model_profile) in _FUSED_QSA_DICT_DEFAULT_TYPES
+                and _qsa_geometry(model_profile) is not None
+            )
+        else:
+            resolved_fused_qsa = bool(raw_fused_qsa)
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
@@ -1896,7 +1935,7 @@ def _profile_to_config_and_meta(
                 model_profile.get("page_size_tokens", DEFAULT_KV_PAGE_SIZE_TOKENS)
             ),
             "cow_tail_pages": int(model_profile.get("cow_tail_pages", 1)),
-            "fused_qsa_sparse_flash": bool(model_profile.get("fused_qsa_sparse_flash", False)),
+            "fused_qsa_sparse_flash": resolved_fused_qsa,
             "sparse_crossover_tokens": model_profile.get("sparse_crossover_tokens"),
             "kv_bytes_per_token_override": model_profile.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": model_profile.get("fixed_cache_bytes_override"),
@@ -1950,6 +1989,10 @@ def _profile_to_config_and_meta(
             raw_mode,
             kv_mode=getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode,
         )
+        fused_attr = getattr(model_profile, "fused_qsa_sparse_flash", None)
+        resolved_fused_qsa = (
+            _is_qwen4_fused_qsa_family(cfg) if fused_attr is None else bool(fused_attr)
+        )
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
@@ -1965,7 +2008,7 @@ def _profile_to_config_and_meta(
                 getattr(model_profile, "kv_page_size", DEFAULT_KV_PAGE_SIZE_TOKENS)
             ),
             "cow_tail_pages": 1,
-            "fused_qsa_sparse_flash": False,
+            "fused_qsa_sparse_flash": resolved_fused_qsa,
             "sparse_crossover_tokens": None,
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
@@ -2345,6 +2388,14 @@ def recommended_max_lanes(
     """
     total_ram = int(float(ram_gb) * GIB)
     cap = max(1, min(MAX_CONCURRENT_LANES, int(max_lanes_cap)))
+    resolved_fused_qsa = fused_qsa_sparse_flash
+    if (
+        resolved_fused_qsa is None
+        and isinstance(model_profile, dict)
+        and "fused_qsa_sparse_flash" not in model_profile
+        and _is_qwen4_fused_qsa_family(model_profile)
+    ):
+        resolved_fused_qsa = True
     best = 0
     for lanes in range(1, cap + 1):
         budget = plan_unified_admission(
@@ -2362,7 +2413,7 @@ def recommended_max_lanes(
             include_coarse_draft_vocab=include_coarse_draft_vocab,
             coarse_draft_vocab_bits=coarse_draft_vocab_bits,
             include_gdn_undo_snapshot=include_gdn_undo_snapshot,
-            fused_qsa_sparse_flash=fused_qsa_sparse_flash,
+            fused_qsa_sparse_flash=resolved_fused_qsa,
             sparse_crossover_tokens=sparse_crossover_tokens,
         )
         if not budget.admitted:

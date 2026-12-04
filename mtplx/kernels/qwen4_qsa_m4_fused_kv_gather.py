@@ -22,10 +22,17 @@ import mlx.core as mx
 #: Flash-Next's geometry: its kernel keeps the name it has always had.
 _FLASH_NEXT = (2, 4, 2052, 256)
 _VECTOR_WIDTH = 4
+_THREADS = 256
+#: Hard Metal hardware limit on threadgroups per grid dimension.
+MAX_METAL_GRID_TGS = 65535
 #: Rows and selected rows of the first-use check (a selection of the bank's own rows).
 _PROBE_ROWS = 4
 _PROBE_SELECTED = 64
 FENCE = "selected_row_gather"
+
+
+def _legacy_flash_next_16k(capacity: int, h_kv: int, rows: int, selected: int, head_dim: int) -> bool:
+    return int(capacity) == 16_384 and (int(h_kv), int(rows), int(selected), int(head_dim)) == _FLASH_NEXT
 
 
 @lru_cache(maxsize=None)
@@ -42,7 +49,8 @@ def _fused_kv_gather_kernel(capacity: int, h_kv: int, rows: int, selected: int, 
 
 
 def _source(capacity: int, h_kv: int, rows: int, selected: int, head_dim: int) -> str:
-    return f"""
+    if _legacy_flash_next_16k(capacity, h_kv, rows, selected, head_dim):
+        return f"""
         constexpr uint H_KV = {h_kv};
         constexpr uint ROWS = {rows};
         constexpr uint SELECTED = {selected};
@@ -68,6 +76,37 @@ def _source(capacity: int, h_kv: int, rows: int, selected: int, head_dim: int) -
         selected_keys4[output] = keys4[input];
         selected_values4[output] = values4[input];
     """
+    return f"""
+        constexpr size_t H_KV = {h_kv}ul;
+        constexpr size_t ROWS = {rows}ul;
+        constexpr size_t SELECTED = {selected}ul;
+        constexpr size_t HEAD_DIM = {head_dim}ul;
+        constexpr size_t VECTORS_PER_HEAD = {head_dim // _VECTOR_WIDTH}ul;
+        constexpr size_t CAPACITY = {capacity}ul;
+        constexpr size_t TOTAL_VECS = H_KV * ROWS * SELECTED * VECTORS_PER_HEAD;
+
+        const device vec<T, 4>* keys4 =
+            reinterpret_cast<const device vec<T, 4>*>(keys);
+        const device vec<T, 4>* values4 =
+            reinterpret_cast<const device vec<T, 4>*>(values);
+        device vec<T, 4>* selected_keys4 =
+            reinterpret_cast<device vec<T, 4>*>(selected_keys);
+        device vec<T, 4>* selected_values4 =
+            reinterpret_cast<device vec<T, 4>*>(selected_values);
+
+        const size_t stride = size_t(threads_per_grid.x);
+        for (size_t output = size_t(thread_position_in_grid.x);
+             output < TOTAL_VECS;
+             output += stride) {{
+            size_t dimension = output % VECTORS_PER_HEAD;
+            size_t selected_offset = (output / VECTORS_PER_HEAD) % (ROWS * SELECTED);
+            size_t head = output / (VECTORS_PER_HEAD * ROWS * SELECTED);
+            size_t token = size_t(uint(token_idx[selected_offset]));
+            size_t input = (head * CAPACITY + token) * VECTORS_PER_HEAD + dimension;
+            selected_keys4[output] = keys4[input];
+            selected_values4[output] = values4[input];
+        }}
+    """
 
 
 def _fused_gather(capacity: int) -> Callable[[mx.array, mx.array, mx.array], tuple[mx.array, mx.array]]:
@@ -80,12 +119,18 @@ def _fused_gather(capacity: int) -> Callable[[mx.array, mx.array, mx.array], tup
         h_kv, head_dim = int(keys.shape[1]), int(keys.shape[-1])
         rows, selected = (int(size) for size in token_idx.shape)
         shape = (1, h_kv, rows, selected, head_dim)
+        total_vecs = h_kv * rows * selected * (head_dim // _VECTOR_WIDTH)
+        if _legacy_flash_next_16k(capacity, h_kv, rows, selected, head_dim):
+            grid_x = total_vecs
+        else:
+            tgs = min(max(1, (total_vecs + _THREADS - 1) // _THREADS), MAX_METAL_GRID_TGS)
+            grid_x = tgs * _THREADS
         return tuple(
             _fused_kv_gather_kernel(capacity, h_kv, rows, selected, head_dim)(
                 inputs=[keys, values, token_idx],
                 template=[("T", keys.dtype)],
-                grid=(h_kv * rows * selected * (head_dim // _VECTOR_WIDTH), 1, 1),
-                threadgroup=(256, 1, 1),
+                grid=(grid_x, 1, 1),
+                threadgroup=(_THREADS, 1, 1),
                 output_shapes=[shape, shape],
                 output_dtypes=[keys.dtype, values.dtype],
             )

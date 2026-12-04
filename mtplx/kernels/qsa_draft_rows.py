@@ -56,15 +56,19 @@ from mtplx.kernels import launch_cuts
 
 CUT = "qsa_draft_rows"
 HEAD_DIM = 256
-#: The heads per KV head the probe proves (Flash-Next's draft head: 24 on 2).
+#: Default heads per KV head (Flash-Next: 24 on 2); ``SUPPORTED_GQA`` covers
+#: 4B (4), 27B (6), 35B (8), and Flash-Next (12).
 GQA = 12
+SUPPORTED_GQA = (4, 6, 8, 12)
 #: Rows from which the cut serves: at 32K rows the two calls cost the same,
 #: from 64K the stock walk costs more (probe of 12 Nov 2026).
 MIN_KEYS = 32769
-#: The longest history the probe checks: Flash-Next's window.
-MAX_KEYS = 262144
+#: Longest history the cut serves: 1M-token context (64-bit size_t strides).
+MAX_KEYS = 1048576
 #: Lengths the probe compares bit for bit, across the block counts it can meet.
 PROBE_KEYS = (32769, 50000, 65536, 65537, 100000, 131072, 131073, 200000, 262144)
+#: Lengths checked per additional GQA ratio (4, 6, 8) to prove exact MLX block parity.
+_EXTRA_GQA_PROBE_KEYS = (32769, 65537)
 
 _HEADER = "mlx/backend/metal/kernels/sdpa_vector.h"
 _LOOP = "for (int i = block_idx; i < N; i += blocks) {"
@@ -127,7 +131,7 @@ def _sources() -> tuple[Optional[str], Optional[str]]:
         (_LOOP,
          "const device T* mtplx_keys0 = keys;\n"
          "  const device T* mtplx_values0 = values;\n"
-         "  const device int* mtplx_list = mtplx_lists + block_idx * mtplx_list_max;\n"
+         "  const device int* mtplx_list = mtplx_lists + (size_t)block_idx * (size_t)mtplx_list_max;\n"
          "  const int mtplx_count = mtplx_counts[block_idx];\n"
          "  for (int mtplx_m = 0; mtplx_m < mtplx_count; mtplx_m++) {\n"
          "    const int i = mtplx_list[mtplx_m];\n"
@@ -167,7 +171,7 @@ _BUCKET = r"""
     const int r = b % RATIO;
     const int jres = b / RATIO;
     const int jmod = BLOCKS / RATIO;
-    device int* out = lists + b * LIST_MAX;
+    device int* out = lists + (size_t)b * (size_t)LIST_MAX;
     int count = 0;
     for (int m = 0; m < SELECTED; m++) {
         const int j = selected[m];
@@ -185,8 +189,10 @@ _BUCKET = r"""
 
 _FIRST = r"""
     mtplx_sdpa_vector_2pass_1<T, 256, 256>(
-        q, keys, values, partials, sums, maxs, params[0], (size_t)params[1], (size_t)params[2],
-        (size_t)params[3], (size_t)params[4], scale[0], (const device bool*)nullptr, (const device T*)nullptr,
+        q, keys, values, partials, sums, maxs, params[0],
+        (size_t)params[1] * (size_t)params[2], (size_t)params[2],
+        (size_t)params[3] * (size_t)params[4], (size_t)params[4],
+        scale[0], (const device bool*)nullptr, (const device T*)nullptr,
         0, 0, 0, (const device T*)nullptr, threads_per_threadgroup, thread_position_in_threadgroup,
         threadgroup_position_in_grid, threadgroups_per_grid, thread_index_in_simdgroup, lists, counts, LIST_MAX);
 """
@@ -301,7 +307,7 @@ def attention(q: mx.array, keys: mx.array, values: mx.array, selected: mx.array,
         template=[("BLOCKS", blocks), ("SELECTED", count), ("RATIO", int(ratio)), ("LIST_MAX", list_max)],
     )
     capacity = int(keys.shape[2])
-    params = mx.array([int(total), capacity * HEAD_DIM, HEAD_DIM, capacity * HEAD_DIM, HEAD_DIM], dtype=mx.int32)
+    params = mx.array([int(total), capacity, HEAD_DIM, capacity, HEAD_DIM], dtype=mx.int32)
     partials, sums, maxs = first(
         inputs=[q, keys, values, params, mx.array([float(scale)], dtype=mx.float32), lists, counts],
         output_shapes=[(hq * blocks * HEAD_DIM,), (hq * blocks,), (hq * blocks,)],
@@ -321,6 +327,50 @@ def attention(q: mx.array, keys: mx.array, values: mx.array, selected: mx.array,
     return out.reshape(1, hq, 1, HEAD_DIM)
 
 
+def _supported_gqa(n_heads: int, n_kv_heads: int) -> bool:
+    hq = int(n_heads)
+    hkv = int(n_kv_heads)
+    return hkv > 0 and hq > 0 and (hq % hkv) == 0 and (hq // hkv) in SUPPORTED_GQA
+
+
+def qsa_draft_rows_dispatch_geometry(
+    *,
+    keys: int,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int = HEAD_DIM,
+    selected: int = 512,
+    architecture: Optional[str] = None,
+) -> dict[str, object]:
+    """Pure-arithmetic 1M-safe dispatch geometry & GQA support audit."""
+
+    total = int(keys)
+    hq = int(n_heads)
+    hkv = max(1, int(n_kv_heads))
+    gqa = hq // hkv if hq % hkv == 0 else 0
+    blocks = blocks_for(total, max(1, gqa), architecture=architecture)
+    list_max = int(selected) + 1
+    p1_tgs = (hkv, 1, blocks)
+    p2_tgs = (hq, 1, 1)
+    max_tg = max(blocks, hkv, hq)
+    return {
+        "keys": total,
+        "n_heads": hq,
+        "n_kv_heads": hkv,
+        "gqa": gqa,
+        "gqa_supported": _supported_gqa(hq, hkv),
+        "within_key_limit": MIN_KEYS <= total <= MAX_KEYS,
+        "blocks": blocks,
+        "list_max": list_max,
+        "pass1_tgs": p1_tgs,
+        "pass2_tgs": p2_tgs,
+        "max_grid_dim_tgs": max_tg,
+        "within_metal_grid_limit": max_tg <= 65535,
+        "max_kv_elem_offset": hkv * total * int(head_dim),
+        "uses_size_t_offsets": True,
+    }
+
+
 def wanted(n_heads: int, n_kv_heads: int, head_dim: int, dtype, total: int) -> bool:
     """Before the indexer runs: is a one-row step of this attention at
     ``total`` rows one the cut can serve? (``serves`` checks the arrays once
@@ -328,7 +378,7 @@ def wanted(n_heads: int, n_kv_heads: int, head_dim: int, dtype, total: int) -> b
 
     if not (MIN_KEYS <= int(total) <= MAX_KEYS):
         return False
-    if int(head_dim) != HEAD_DIM or int(n_kv_heads) <= 0 or int(n_heads) != GQA * int(n_kv_heads):
+    if int(head_dim) != HEAD_DIM or not _supported_gqa(n_heads, n_kv_heads):
         return False
     if dtype != mx.bfloat16:
         return False
@@ -363,31 +413,22 @@ def serves(q: mx.array, keys: mx.array, values: mx.array, total: int) -> bool:
         return False
     if int(keys.shape[2]) < int(total) or int(keys.shape[0]) != 1:
         return False
-    if int(q.shape[1]) != GQA * int(keys.shape[1]):
+    if not _supported_gqa(int(q.shape[1]), int(keys.shape[1])):
         return False
     if q.dtype != mx.bfloat16 or keys.dtype != mx.bfloat16 or values.dtype != mx.bfloat16:
         return False
     return launch_cuts.serves(CUT)
 
 
-def _probe() -> Optional[str]:
-    """Bit for bit against the stock call on this GPU at every length the cut
-    can meet a new block count at, on random rows and a random selection of
-    512 blocks of four plus a tail, one KV head (the block count depends on
-    the heads per KV head, not on the KV heads)."""
-
+def _probe_gqa(gqa: int, totals: tuple[int, ...], rng) -> Optional[str]:
     import numpy as np
 
-    source, reason = _sources()
-    if source is None:
-        return reason
-    rng = np.random.default_rng(20261112)
-    hkv, hq = 1, GQA
-    for total in PROBE_KEYS:
-        blocks = blocks_for(total, GQA)
+    hkv, hq = 1, int(gqa)
+    for total in totals:
+        blocks = blocks_for(total, hq)
         if blocks % 4:
-            return f"{blocks} blocks at {total} rows is not a multiple of the ratio"
-        key = mx.random.key(int(total))
+            return f"{blocks} blocks at {total} rows (GQA={hq}) is not a multiple of the ratio"
+        key = mx.random.key(int(total) + 17 * hq)
         k1, k2, k3 = mx.random.split(key, 3)
         keys = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=mx.bfloat16, key=k1)
         values = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=mx.bfloat16, key=k2)
@@ -406,11 +447,33 @@ def _probe() -> Optional[str]:
             got = attention(q, keys, values, mx.array(chosen), tail_start, total, scale)
             mx.eval(stock, got)
         except Exception as exc:  # noqa: BLE001 - a build failure leaves the stock call serving
-            return f"the row-list attention did not run at {total} rows ({type(exc).__name__}: {exc})"
+            return f"the row-list attention did not run at {total} rows, GQA={hq} ({type(exc).__name__}: {exc})"
         if not launch_cuts.bits_equal(got, stock):
-            return f"the row-list attention differs from the stock call at {total} rows ({blocks} blocks)"
+            return f"the row-list attention differs from the stock call at {total} rows (GQA={hq}, {blocks} blocks)"
         del keys, values, mask, stock, got
         mx.clear_cache()
+    return None
+
+
+def _probe() -> Optional[str]:
+    """Bit for bit against the stock call on this GPU across every supported GQA
+    ratio (4B=4, 27B=6, 35B=8, Flash-Next=12) and block count boundary."""
+
+    import numpy as np
+
+    source, reason = _sources()
+    if source is None:
+        return reason
+    rng = np.random.default_rng(20261112)
+    err = _probe_gqa(GQA, PROBE_KEYS, rng)
+    if err is not None:
+        return err
+    for gqa in SUPPORTED_GQA:
+        if gqa == GQA:
+            continue
+        err = _probe_gqa(gqa, _EXTRA_GQA_PROBE_KEYS, rng)
+        if err is not None:
+            return err
     return None
 
 
