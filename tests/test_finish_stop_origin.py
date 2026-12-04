@@ -98,15 +98,15 @@ class TestBatchedLoopWiring:
     def test_every_commit_path_stamps_an_origin(self):
         src = inspect.getsource(gen)
         # Full-accept drafted stop, bonus stop, both context-copy lanes,
-        # both partial-accept committed scans, the cycle-start primary
-        # backstop, and the final derivation.
+        # both partial-accept committed scans + round-program commit path,
+        # the cycle-start primary backstop, and the final derivation.
         assert src.count('stop_origin = "context_copy"') == 2
         assert src.count('stop_origin = "residual_correction"') == 2
         assert src.count('stop_origin = "accepted_draft"') == 1
         assert src.count('stop_origin = "bonus"') == 1
         assert src.count('stop_origin = "primary"') == 1
         assert src.count('stop_origin = "repetition_stop"') == 1
-        assert src.count("stop_origin = _stop_origin_for_committed(") == 2
+        assert src.count("stop_origin = _stop_origin_for_committed(") == 3
         assert "finish_stop_origin=stop_origin," in src
 
     def test_length_finish_clears_origin(self):

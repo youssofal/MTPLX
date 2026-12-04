@@ -357,8 +357,10 @@ def test_nax_verify_bypasses_to_row_stable_without_touching_exact_t0(
 
 def test_compile_keys_separate_row_stable_verify_routes() -> None:
     src_shared = inspect.getsource(graphbank.CompiledVerifyBank._shared_or_new_verify_step)
+    src_identity = inspect.getsource(graphbank.CompiledVerifyBank._traced_graph_identity)
     src_spec = inspect.getsource(graphbank.SpecDecodeGraphBank._forward)
-    assert "row_stable_verify_required()" in src_shared
+    assert "_traced_graph_identity(" in src_shared
+    assert "row_stable_verify_required()" in src_identity
     assert "row_stable_verify_required()" in src_spec
 
     # Verify SpecDecodeGraphBank.to_dict() cleanly handles the 6-tuple key.

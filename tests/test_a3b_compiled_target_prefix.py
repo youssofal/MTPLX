@@ -320,10 +320,12 @@ def test_takeover_lane_uses_draft_source_not_block_rounds() -> None:
     from mtplx import generation
 
     source = inspect.getsource(generation.generate_mtpk)
-    round_gate = source.index(
-        "if ccopy_active and _ccopy_capture_lane and cycle_depth >= 1"
-    )
-    assert round_gate > 0
+    round_marker = source.index("# ---- context-copy round:")
+    round_gate_end = source.index("):", round_marker)
+    round_gate_cond = source[round_marker:round_gate_end]
+    assert "ccopy_active" in round_gate_cond
+    assert "_ccopy_capture_lane" in round_gate_cond
+    assert "cycle_depth >= 1" in round_gate_cond
     substitution = source.index("_cc_draft_source_token: int | None = None")
     assert "a3b_target_prefix_route is None" in source[substitution:substitution + 400]
     # The streak proposes from the prompt and never runs its own forward.

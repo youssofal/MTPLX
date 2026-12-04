@@ -753,6 +753,7 @@ def test_an_entry_banked_by_an_older_build_cannot_be_restored_past_its_image(
             splice_module, "_position_scheme_salts", lambda _splice, images: [0] * images
         )
         older_key = vision_bank_key_ids(PROMPT, _splice())
+        older_second_key = vision_bank_key_ids(second, _splice(second))
         assert _bank_turn(model, bank, PROMPT).stats.cached_tokens == 0
         # Control: under that key the next turn restores through the image.
         assert _bank_turn(model, bank, second).stats.cached_tokens == len(PROMPT)
@@ -769,9 +770,11 @@ def test_an_entry_banked_by_an_older_build_cannot_be_restored_past_its_image(
     assert _bank_turn(model, bank, third).stats.cached_tokens <= FIRST_IMAGE
     # The entries this build writes restore warm, through the image.
     assert _bank_turn(model, bank, fourth).stats.cached_tokens == len(third)
-    # Nothing was deleted to get there: the older entries are still banked
-    # and age out through normal eviction.
-    assert bank.longest_prefix(older_key) is not None
+    # Nothing was deleted to get there: the older conversation's banked entry
+    # (which superseded older_key once Turn 2 inherited its post-image prompt-end
+    # boundary) is still banked and ages out through normal eviction.
+    assert bank.longest_prefix(older_second_key) is not None
+    assert bank.longest_shared_prefix_tokens(older_key) == len(older_key)
 
 
 def test_text_entries_are_keyed_and_restored_exactly_as_before(model, monkeypatch):
