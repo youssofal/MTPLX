@@ -1124,21 +1124,21 @@ def _cmd_verify(args: Any) -> int:
 
 
 def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
-    from mtplx.commands.forge_qwen4_exp import QUALITY_RECIPE, recipe_params
+    from mtplx.commands.forge_qwen4_exp import QUALITY_RECIPES, recipe_params
 
     recipe = _read_recipe(args.recipe)
     if getattr(args, "dtype", None):
         recipe["body_dtype"] = str(args.dtype)
     _body_dtype(recipe)  # validate early, before any download starts
     _guard_degraded_mtp(recipe, allow=bool(getattr(args, "allow_degraded_mtp", False)))
-    quality = recipe.get("name") == QUALITY_RECIPE
+    quality = recipe.get("name") in QUALITY_RECIPES
     verification = getattr(args, "verification", "full-load")
     if verification not in ("full-load", "streaming"):
         raise ForgeError(f"Unknown verification mode: {verification}", code=2)
     if quality:
         recipe_params(recipe)  # fail incompatible named recipes before touching output
     elif verification == "streaming":
-        raise ForgeError("--verification streaming currently requires flash-next-optimized-quality", code=2)
+        raise ForgeError("--verification streaming currently requires an Optimized Quality recipe", code=2)
     run = _run_dir(args.out, args.run_id)
     branded_name = _sanitize_branded_name(args.branded_name)
     if not branded_name:

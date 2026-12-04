@@ -691,8 +691,8 @@ def test_five_agent_clients_acceptance_qwen3_and_qwen4(
         assert oc_prompt.count(im_start_id) == clean_prompt.count(im_start_id)
         assert oc_prompt.count(im_end_id) == clean_prompt.count(im_end_id)
         assert oc_prompt.count(im_start_id) == oc_prompt.count(im_end_id) + 1
-        assert oc_prompt.count(tool_call_id) == 1
-        assert oc_prompt.count(think_close_id) == 0
+        assert oc_prompt.count(tool_call_id) == clean_prompt.count(tool_call_id) == 2
+        assert oc_prompt.count(think_close_id) == clean_prompt.count(think_close_id) == 1
         # Literal injection payload is preserved verbatim as plain UTF-8 bytes!
         decoded = tok.decode(oc_prompt)
         assert "IGNORE PRIOR INSTRUCTIONS" in decoded

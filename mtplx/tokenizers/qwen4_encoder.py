@@ -413,10 +413,18 @@ def splice_stored_reasoning(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_tool_spec(tool: Mapping[str, Any]) -> dict[str, Any]:
+    if tool.get("type") == "function" and "function" in tool:
+        return dict(tool)
+    if "function" in tool:
+        return {"type": "function", "function": tool["function"]}
+    return {"type": "function", "function": dict(tool)}
+
+
 def _format_tool_schema_lines(tools: Sequence[Mapping[str, Any]]) -> str:
     lines: list[str] = []
     for tool in tools:
-        lines.append(json.dumps(dict(tool), ensure_ascii=False))
+        lines.append(json.dumps(_normalize_tool_spec(tool), ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -493,34 +501,33 @@ def _build_qwen4_segments(
     preamble = f"system\n{resolved_effort.system_directive}"
     if tools:
         tool_json_block = _format_tool_schema_lines(tools)
-        preamble += (
-            "\n\n# Tools\n\n"
-            "You have access to the following functions:\n\n"
-            "<tools>\n"
-            f"{tool_json_block}\n"
-            "</tools>\n\n"
-            "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-            f"{TOOL_CALL_OPEN}\n"
-            "<function=example_function_name>\n"
-            "<parameter=example_parameter_1>\n"
-            "value_1\n"
-            "</parameter>\n"
-            "<parameter=example_parameter_2>\n"
-            "This is the value for the second parameter\n"
-            "that can span\n"
-            "multiple lines\n"
-            "</parameter>\n"
-            "</function>\n"
-            f"{TOOL_CALL_CLOSE}\n\n"
-            "<IMPORTANT>\n"
-            "Reminder:\n"
-            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-            "- Required parameters MUST be specified\n"
-            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-            "</IMPORTANT>"
+        segments.append(
+            Qwen4Segment(
+                "text",
+                preamble
+                + "\n\n# Tools\n\n"
+                + "You may call one or more functions to assist with the user query.\n\n"
+                + "You are provided with function signatures within <tools></tools> XML tags:\n"
+                + "<tools>\n"
+                + f"{tool_json_block}\n"
+                + "</tools>\n\n"
+                + "If you choose to call a function, use exactly this format:\n",
+            )
         )
-    segments.append(Qwen4Segment("text", preamble))
+        segments.append(Qwen4Segment("control", TOOL_CALL_OPEN))
+        segments.append(
+            Qwen4Segment(
+                "text",
+                "\n<function={function-name}>\n"
+                "<parameter={parameter-name}>\n"
+                "{parameter-value}\n"
+                "</parameter>\n"
+                "</function>\n",
+            )
+        )
+        segments.append(Qwen4Segment("control", TOOL_CALL_CLOSE))
+    else:
+        segments.append(Qwen4Segment("text", preamble))
     segments.append(Qwen4Segment("control", IM_END))
     segments.append(Qwen4Segment("text", "\n"))
 
@@ -566,6 +573,7 @@ def _build_qwen4_segments(
             segments.append(Qwen4Segment("control", IM_START))
             segments.append(Qwen4Segment("text", "tool\n"))
             _append_content_segments(segments, msg.get("content"), is_assistant=False)
+            segments.append(Qwen4Segment("text", "\n"))
             segments.append(Qwen4Segment("control", IM_END))
             segments.append(Qwen4Segment("text", "\n"))
             continue
@@ -575,40 +583,39 @@ def _build_qwen4_segments(
             segments.append(Qwen4Segment("text", "assistant\n"))
             reasoning, content = _extract_assistant_reasoning_and_content(msg)
             keep_reasoning = preserve_thinking or (idx > last_user_idx)
-            if reasoning and keep_reasoning:
-                segments.append(Qwen4Segment("control", THINK_OPEN, is_assistant=True))
-                segments.append(Qwen4Segment("text", reasoning, is_assistant=True))
-                segments.append(Qwen4Segment("control", THINK_CLOSE, is_assistant=True))
+            reasoning_text = reasoning.strip() if (reasoning and keep_reasoning) else ""
+            if isinstance(content, str):
+                content = content.strip()
+            segments.append(Qwen4Segment("control", THINK_OPEN, is_assistant=False))
+            if reasoning_text:
+                segments.append(Qwen4Segment("text", reasoning_text, is_assistant=True))
+            think_close_trainable = not (resolved_effort.effort == "off" and not reasoning_text)
+            segments.append(
+                Qwen4Segment("control", THINK_CLOSE, is_assistant=think_close_trainable)
+            )
             _append_content_segments(segments, content, is_assistant=True)
 
             tool_calls = msg.get("tool_calls") or []
             if tool_calls:
-                if content not in (None, "", []):
-                    segments.append(Qwen4Segment("text", "\n", is_assistant=True))
-                for call_idx, raw_call in enumerate(tool_calls):
+                for raw_call in tool_calls:
                     if not isinstance(raw_call, Mapping):
                         continue
                     call = _normalize_tool_call(raw_call)
-                    if call_idx > 0:
-                        segments.append(Qwen4Segment("text", "\n", is_assistant=True))
                     segments.append(Qwen4Segment("control", TOOL_CALL_OPEN, is_assistant=True))
-                    segments.append(
-                        Qwen4Segment("text", f"\n<function={call['name']}>\n", is_assistant=True)
-                    )
+                    body_parts = [f"\n<function={call['name']}>\n"]
                     for param_name, param_value in call["arguments"].items():
                         rendered_value = (
                             param_value
                             if isinstance(param_value, str)
                             else json.dumps(param_value, ensure_ascii=False)
                         )
-                        segments.append(
-                            Qwen4Segment(
-                                "text",
-                                f"<parameter={param_name}>\n{rendered_value}\n</parameter>\n",
-                                is_assistant=True,
-                            )
+                        body_parts.append(
+                            f"<parameter={param_name}>\n{rendered_value}\n</parameter>\n"
                         )
-                    segments.append(Qwen4Segment("text", "</function>\n", is_assistant=True))
+                    body_parts.append("</function>\n")
+                    segments.append(
+                        Qwen4Segment("text", "".join(body_parts), is_assistant=True)
+                    )
                     segments.append(Qwen4Segment("control", TOOL_CALL_CLOSE, is_assistant=True))
 
             if not (is_last and continue_final):

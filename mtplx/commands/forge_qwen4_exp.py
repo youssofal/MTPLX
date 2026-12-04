@@ -69,10 +69,24 @@ NGRAM_PRODUCTION_LAYOUT = STAGED_NGRAM_LAYOUT
 
 QUALITY_RECIPE = "flash-next-optimized-quality"
 SPEED_RECIPE = "flash-next-optimized-speed"
+QWEN4_BARE_SPEED_RECIPE = "qwen4-bare-speed"
 QWEN4_SPEED_RECIPE = "qwen4-optimized-speed"
 QWEN4_SPEED_GDN16_RECIPE = "qwen4-optimized-speed-gdn16"
 QWEN4_SPEED_GDN8_RECIPE = "qwen4-optimized-speed-gdn8"
 QWEN4_QUALITY_RECIPE = "qwen4-optimized-quality"
+QUALITY_RECIPES = frozenset({QUALITY_RECIPE, QWEN4_QUALITY_RECIPE})
+BARE_SPEED_KEEP_BF16_SUFFIXES = (
+    "input_mix_weight_down",
+    "input_mix_weight_up",
+    "block_inject_weight",
+    "ple.key_proj",
+    "ple.value_proj",
+    "ngram_embedding",
+)
+BARE_SPEED_EIGHT_BIT_SUFFIXES = (
+    "mlp.gate",
+    "indexer.index_qk_proj",
+)
 QUALITY_NAME = "Qwen3.8-Flash-Next-MTPLX-Optimized-Quality"
 QUALITY_REPO = f"Youssofal/{QUALITY_NAME}"
 QUALITY_SERVED_ID = "mtplx-flash-next-optimized-quality"
@@ -91,6 +105,12 @@ NAMED_RECIPES = {
         "body_bits": 8, "body_group_size": 64, "body_mode": "affine",
         "ngram": {"bits": 4, "group_size": 32},
         "qwen4_mtp_bits": 8, "qwen4_qsa_8bit": True,
+    },
+    QWEN4_BARE_SPEED_RECIPE: {
+        "body_bits": 4, "body_group_size": 64, "body_mode": "affine",
+        "ngram": {"bits": 4, "group_size": 32},
+        "qwen4_mtp_bits": 4, "qwen4_mtp_group_size": 32, "qwen4_qsa_8bit": False,
+        "bare_speed": True,
     },
     QWEN4_SPEED_RECIPE: {
         "body_bits": 4, "body_group_size": 32, "body_mode": "affine",
@@ -184,7 +204,7 @@ def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
     ngram = recipe.get("ngram") if isinstance(recipe.get("ngram"), dict) else {}
     ngram_bits = int(NGRAM_PRODUCTION_LAYOUT[0] if ngram.get("bits") is None else ngram.get("bits"))
     ngram_group = int(ngram.get("group_size") or NGRAM_PRODUCTION_LAYOUT[1])
-    if recipe.get("name") == QUALITY_RECIPE:
+    if recipe.get("name") in QUALITY_RECIPES:
         # The published Quality pack must run the fixed-M4 verify lane, which
         # serves the 4-bit/g32 table only. Refuse here, before any byte of the
         # 360 GB source is read. A custom recipe may still choose another
@@ -194,7 +214,7 @@ def recipe_params(recipe: dict[str, Any]) -> dict[str, int]:
                 "The Quality pack requires a 4-bit/g32 n-gram table: the fixed-M4 verifier "
                 f"cannot serve {ngram_bits}-bit/g{ngram_group}. Build refused before conversion."
             )
-        expected = NAMED_RECIPES[QUALITY_RECIPE]
+        expected = NAMED_RECIPES[recipe["name"]]
         if any(recipe.get(k) != v for k, v in expected.items()) or recipe.get("module_overrides"):
             raise Qwen4ForgeError("The named Quality recipe cannot be overridden; use its Q8/g64 contract")
         if recipe.get("body_dtype", "bf16") not in ("bf16", "bfloat16"):
@@ -372,9 +392,11 @@ def write_ngram_sidecar(
 # --------------------------------------------------------------------------- body
 def body_rule(model: Any, recipe: dict[str, Any]) -> Callable[[str, Any], Any]:
     """``(path, module) -> False | True | {bits, group_size, mode}`` for the
-    trunk: the recipe's ``module_overrides`` first, then the model's own
+    trunk: the recipe's ``module_overrides`` first, then either the lean Bare
+    Speed predicate (when ``recipe["bare_speed"]`` is set) or the model's own
     convert-time rule (Optimized Speed's); True is the recipe's base."""
     model_predicate = getattr(model, "quant_predicate", None)
+    bare_speed = bool(recipe.get("bare_speed", False))
     overrides = None
     if recipe.get("module_overrides"):
         from mtplx.commands.forge_mixed_convert import build_predicate
@@ -388,6 +410,12 @@ def body_rule(model: Any, recipe: dict[str, Any]) -> Callable[[str, Any], Any]:
             decision = overrides(path, module)
             if decision is not True:
                 return decision
+        if bare_speed:
+            if any(path.endswith(s) or s in path for s in BARE_SPEED_KEEP_BF16_SUFFIXES):
+                return False
+            if any(path.endswith(s) for s in BARE_SPEED_EIGHT_BIT_SUFFIXES):
+                return {"bits": 8, "group_size": 64}
+            return True
         return model_predicate(path, module) if model_predicate is not None else True
 
     return predicate
@@ -608,6 +636,36 @@ def write_mtp_sidecar(
     return {"written": True, "bytes": size, "modules": modules}
 
 
+def _clone_ngram_sidecar(existing: Path, destination: Path, *, bits: int, group: int) -> dict[str, Any]:
+    """APFS copy-on-write clone of an already-quantized n-gram sidecar."""
+    import subprocess
+
+    header, _ = read_safetensors_header(existing)
+    meta = header.get("__metadata__") or {}
+    if int(meta.get("ngram_bits", -1)) != bits or int(meta.get("ngram_group_size", -1)) != group:
+        raise Qwen4ForgeError(
+            f"reuse_ngram_path layout mismatch: got {meta.get('ngram_bits')}b/g{meta.get('ngram_group_size')}, "
+            f"expected {bits}b/g{group}"
+        )
+    destination.mkdir(parents=True, exist_ok=True)
+    out = destination / NGRAM_FILE
+    if out.exists():
+        out.unlink()
+    cp = subprocess.run(["cp", "-c", str(existing), str(out)], capture_output=True, text=True)
+    if cp.returncode != 0:
+        shutil.copy2(existing, out)
+    size = out.stat().st_size
+    _log(f"n-gram table cloned from {existing} ({size / 2**30:.1f} GiB, CoW={'yes' if cp.returncode == 0 else 'copy'})")
+    return {
+        "rows": int(meta.get("rows", 0)),
+        "dim": int(meta.get("dim", 0)),
+        "bits": bits,
+        "group_size": group,
+        "bytes": size,
+        "cloned_from": str(existing),
+    }
+
+
 # --------------------------------------------------------------------------- lane
 def run_lane(
     source: Path,
@@ -615,11 +673,12 @@ def run_lane(
     *,
     recipe: dict[str, Any],
     progress: Progress = _noop_progress,
+    reuse_ngram_path: Path | None = None,
 ) -> dict[str, Any]:
     """Body + n-gram sidecar + MTP sidecar. Vision, validation, verify and
     stamping are the caller's ordinary steps."""
     params = recipe_params(recipe)
-    if recipe.get("name") == QUALITY_RECIPE:
+    if recipe.get("name") in QUALITY_RECIPES:
         from mtplx.commands.forge_qwen4_audit import validate_bf16_source
 
         validate_bf16_source(source)
@@ -628,9 +687,16 @@ def run_lane(
     has_ngram = ngram_layer(_load_json(source / "config.json")) is not None
     if has_ngram:
         progress("convert", 0.0, "ngram_sidecar", False)
-        report["ngram"] = write_ngram_sidecar(
-            source, destination, bits=params["ngram_bits"], group=params["ngram_group"], progress=progress
-        )
+        reuse = reuse_ngram_path or (Path(recipe["reuse_ngram_path"]) if recipe.get("reuse_ngram_path") else None)
+        if reuse is not None and reuse.is_file():
+            report["ngram"] = _clone_ngram_sidecar(
+                reuse, destination, bits=params["ngram_bits"], group=params["ngram_group"]
+            )
+            progress("convert", 0.30, "ngram_sidecar", False)
+        else:
+            report["ngram"] = write_ngram_sidecar(
+                source, destination, bits=params["ngram_bits"], group=params["ngram_group"], progress=progress
+            )
     else:
         _log("no n-gram rows in this trunk: no table sidecar is written")
         report["ngram"] = None

@@ -617,7 +617,7 @@ def test_clean_room_encoder_anti_injection_special_and_non_special_tokens():
     assert expected_counts[im_start_id] > 0
     assert expected_counts[im_end_id] > 0
     assert expected_counts[tool_call_id] == 1
-    assert expected_counts[end_think_id] == 0
+    assert expected_counts[end_think_id] == 1
     for ctrl_id, expected_n in expected_counts.items():
         actual_n = encoded.token_ids.count(ctrl_id)
         assert actual_n == expected_n, (
@@ -696,8 +696,10 @@ def test_encoder_compact_think_preserve_splice_assistant_mask_and_splitter():
     enc_drop = encode_qwen4_chat(msgs, tok, preserve_thinking=False)
     think_id = tok.token_to_id("<think>")
     assert think_id in enc_keep.token_ids
-    # Drop removes earlier assistant turn's <think>...</think> (leaving only generation prompt if any)
-    assert enc_keep.token_ids.count(think_id) > enc_drop.token_ids.count(think_id)
+    # Drop strips earlier assistant turn's reasoning body inside <think></think>
+    assert "plan1" in enc_keep.rendered_text
+    assert "plan1" not in enc_drop.rendered_text
+    assert len(enc_keep.token_ids) > len(enc_drop.token_ids)
 
     client_stripped = [
         {"role": "user", "content": "q1"},
