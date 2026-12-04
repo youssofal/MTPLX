@@ -3555,15 +3555,18 @@ def generate_block_draft(
     )
 
     causal_drafter = all(layer.causal for layer in spec.layers)
+    ctx_bucket = "long" if len(prompt_ids) >= 2048 else "short"
     # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR).
-    # S-Mode (greedy + sampled) and Lossless sampled use unbiased adaptive M=4/M=8.
+    # Long contexts (>=2048) stay fixed M=block_size: QSA rows-gather adds fixed
+    # per-round KV work (c8/c4 ~ 1.19) and dual-sealing wastes compiled rounds.
+    # Short/medium S-Mode (greedy + sampled) and Lossless sampled use adaptive M=4/M=8.
     dynamic_width_on = (
         int(spec.block_size) == 8
         and adapter.is_widened
+        and ctx_bucket == "short"
         and ((smode_session is not None and causal_drafter) or not draft_sampler.greedy)
         and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
     )
-    ctx_bucket = "long" if len(prompt_ids) >= 2048 else "short"
     width_ema_key = ("smode" if smode_session is not None else "lossless", ctx_bucket)
     width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None)
     if not isinstance(width_ema_store, dict):
