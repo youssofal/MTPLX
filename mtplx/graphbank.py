@@ -134,7 +134,7 @@ def retire_fixed_m4_copy_windows(reason: str) -> None:
 # failure, the one-line reason those rounds run the eager forward for the rest
 # of the process. The four-row lane is not touched by it.
 _FIXED_M4_NARROW: dict[str, Any] = {"proven": set(), "retired": None, "recurring": set()}
-_FIXED_M4_NARROW_WIDTHS = (2, 3)
+_FIXED_M4_NARROW_WIDTHS = (2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 # A width's first rounds of a request stay eager: a program is traced for a
 # width a request keeps coming back to, never for the one short round that
 # ends an answer at its token limit. A width that some request of this process
@@ -3597,7 +3597,7 @@ class CompiledVerifyBank:
         deferred_keep_arrays = None
         if deferred_gdn:
             deferred_keep_arrays = tuple(
-                mx.array([k], dtype=mx.int32) for k in range(5)
+                mx.array([k], dtype=mx.int32) for k in range(17)
             )
             mx.eval(*deferred_keep_arrays)
 
@@ -3685,12 +3685,17 @@ class CompiledVerifyBank:
             "deferred_capture_leaves": deferred_capture_pos,
             "deferred_gdn_specs": deferred_gdn_specs,
             "deferred_zero_captures": deferred_zero_captures,
+            "deferred_zero_captures_by_width": (
+                {4: deferred_zero_captures} if deferred_zero_captures is not None else {}
+            ),
             "deferred_prev_captures": (
                 list(deferred_zero_captures) if deferred_zero_captures is not None else None
             ),
             "deferred_keep_arrays": deferred_keep_arrays,
             "deferred_pending_keep": 0,
             "deferred_last_round": False,
+            "deferred_last_width": 0,
+            "deferred_prev_width": 0,
             "deferred_rounds": 0,
             "deferred_flushes": 0,
         }
@@ -3842,19 +3847,34 @@ class CompiledVerifyBank:
             for_deferred_m4=bool(dispatch.get("deferred_gdn")),
         )
 
+    def _deferred_zero_captures_for_width(
+        self, dispatch: dict[str, Any], width: int
+    ) -> list[tuple[mx.array, mx.array, mx.array]]:
+        by_width = dispatch.setdefault("deferred_zero_captures_by_width", {})
+        caps = by_width.get(int(width))
+        if caps is None:
+            caps = _deferred_gdn_zero_captures(
+                dispatch["deferred_gdn_specs"], prev_max=int(width)
+            )
+            by_width[int(width)] = caps
+        return caps
+
     def can_defer_gdn_commit(self) -> bool:
         """True when the most recent verify round ran with deferred GDN commit."""
         dispatch = self._fixed_m4_dispatch
         return bool(dispatch is not None and dispatch.get("deferred_last_round"))
 
     def defer_gdn_commit(self, cache: Any, keep_tokens: int) -> bool:
-        """Record ``keep_tokens`` (1..4) and captured GDN rows for the next M4 verify round."""
+        """Record ``keep_tokens`` (1..width) and captured GDN rows for the next verify round."""
         dispatch = self._fixed_m4_dispatch
         if dispatch is None or not dispatch.get("deferred_gdn"):
             return False
         keep = int(keep_tokens)
-        if not 1 <= keep <= 4:
-            raise ValueError(f"deferred GDN commit expects keep_tokens in 1..4, got {keep}")
+        max_keep = int(dispatch.get("deferred_last_width", 4) or 4)
+        if not 1 <= keep <= max_keep:
+            raise ValueError(
+                f"deferred GDN commit expects keep_tokens in 1..{max_keep}, got {keep}"
+            )
         specs = dispatch["deferred_gdn_specs"]
         prev_caps: list[tuple[mx.array, mx.array, mx.array]] = []
         for idx, _entry, _gdn in specs:
@@ -3865,6 +3885,7 @@ class CompiledVerifyBank:
             prev_caps.append((rows[0], rows[1], rows[2]))
         dispatch["deferred_prev_captures"] = prev_caps
         dispatch["deferred_pending_keep"] = keep
+        dispatch["deferred_prev_width"] = max_keep
         dispatch["deferred_rounds"] = int(dispatch.get("deferred_rounds", 0)) + 1
         return True
 
@@ -3901,6 +3922,8 @@ class CompiledVerifyBank:
         dispatch["deferred_pending_keep"] = 0
         dispatch["deferred_prev_captures"] = list(dispatch["deferred_zero_captures"])
         dispatch["deferred_last_round"] = False
+        dispatch["deferred_last_width"] = 0
+        dispatch["deferred_prev_width"] = 0
         dispatch["deferred_flushes"] = int(dispatch.get("deferred_flushes", 0)) + 1
         return True
 
@@ -4134,27 +4157,48 @@ class CompiledVerifyBank:
         """The installed replay's compiled step for ``width`` rows, and its trace host.
 
         Four rows is the verify round's program, bound at install and at every
-        capacity or route transition. Any other width (a copy window) is the
-        same verify step traced at that width: the same state plan, capture
-        layout, auxiliary and rotary inputs, keyed like the four-row program
-        on the route, so it is shared by every bank of the process and MLX
-        keeps one trace per bank capacity.
+        capacity or route transition. Other verify widths (adaptive speculative
+        rounds of 2..15 rows) and copy windows reuse the same verify step traced
+        at that width: the same state plan, capture layout, auxiliary and rotary
+        inputs, keyed like the four-row program on the route, so it is shared by
+        every bank of the process and MLX keeps one trace per bank capacity.
         """
 
         dispatch = self._fixed_m4_dispatch
-        if width == 4:
+        ctx = getattr(self, "_fixed_m4_program_ctx", None)
+        if ctx is None:
+            use_read_plan = width <= 4
+            deferred_gdn = bool(width == 4 and dispatch.get("deferred_gdn"))
+        else:
+            use_read_plan, deferred_gdn = bool(ctx[0]), bool(ctx[1])
+        if (
+            width == 4
+            and use_read_plan
+            and deferred_gdn == bool(dispatch.get("deferred_gdn"))
+        ):
             return dispatch["fn"], dispatch["host"]
         route_key = int(all(entry.fixed_rows_gather for entry in dispatch["qsa_entries"]))
-        # A verify round of fewer rows reads its own support as the four-row
-        # step does; a copy window (wider) has no read to make.
+        # Verify rounds (any adaptive width) read their own support as the
+        # four-row step does; copy windows have no support read to make.
         key = self._verify_key(
             width,
             dispatch["hidden_variant"],
             route_key,
-            dispatch.get("read_plan") if width < 4 else None,
+            dispatch.get("read_plan") if use_read_plan else None,
+            deferred_gdn=deferred_gdn,
         )
         fn = self._verify_program(key, width, dispatch["hidden_variant"])
         return fn, self._program_hosts.get(key)
+
+    def _resolve_fixed_m4_program(
+        self, width: int, *, include_read_plan: bool, deferred_gdn: bool
+    ):
+        prev = getattr(self, "_fixed_m4_program_ctx", None)
+        self._fixed_m4_program_ctx = (bool(include_read_plan), bool(deferred_gdn))
+        try:
+            return self._fixed_m4_program(width)
+        finally:
+            self._fixed_m4_program_ctx = prev
 
     def _forward_installed_fixed_m4(
         self,
@@ -4165,6 +4209,7 @@ class CompiledVerifyBank:
         cache: Any,
         *,
         native_planned: bool = False,
+        verify_round: bool | None = None,
     ):
         """``native_planned``: the caller already asked the native site's
         ``plan`` for this call and was told True (a copy window, which runs
@@ -4173,13 +4218,27 @@ class CompiledVerifyBank:
         dispatch = self._fixed_m4_dispatch
         assert dispatch is not None
         entered = time.perf_counter()
-        # A verify round replays four rows (its reservation keeps the lazy
-        # bonus row too); a copy window replays its own width.
+        # A verify round replays its adaptive width (its reservation keeps the
+        # lazy bonus row too); a copy window replays its own width.
         width = _decode_length(input_ids)
-        deferred_gdn_active = (width == 4) and bool(dispatch.get("deferred_gdn"))
+        is_verify = (width <= 4) if verify_round is None else bool(verify_round)
+        deferred_gdn_active = (
+            bool(is_verify)
+            and 2 <= width <= 16
+            and bool(dispatch.get("deferred_gdn"))
+        )
         if not deferred_gdn_active:
             self.flush_deferred_gdn(cache)
             dispatch["deferred_last_round"] = False
+            dispatch["deferred_last_width"] = 0
+        elif (
+            int(dispatch.get("deferred_pending_keep", 0) or 0) > 0
+            and int(dispatch.get("deferred_prev_width", 0) or 0) != width
+        ):
+            # Rare width transition: materialize the prior width's deferred
+            # GDN commit once so this width's program receives exact [1, width]
+            # static prev_captures without recompilation.
+            self.flush_deferred_gdn(cache)
         self.reserve_fixed_m4_window(
             cache,
             committed_count=committed_count,
@@ -4188,7 +4247,11 @@ class CompiledVerifyBank:
         )
         # After the reservation: a capacity or route transition there binds
         # the programs of the grown bank.
-        fn, host = self._fixed_m4_program(width)
+        fn, host = self._resolve_fixed_m4_program(
+            width,
+            include_read_plan=is_verify,
+            deferred_gdn=deferred_gdn_active,
+        )
         boundary = dispatch["boundary"]
         donate = dispatch["donate"]
         if donate:
@@ -4222,7 +4285,7 @@ class CompiledVerifyBank:
         # fixed_m4_host_s (copy windows: fixed_m4_copy_window_host_s) so a
         # slow round can be read, not guessed.
         host_split = self.stats.setdefault(
-            "fixed_m4_host_s" if width <= 4 else "fixed_m4_copy_window_host_s",
+            "fixed_m4_host_s" if is_verify else "fixed_m4_copy_window_host_s",
             {"aux": 0.0, "input_eval": 0.0, "replay": 0.0, "encode": 0.0},
         )
         clock = time.perf_counter
@@ -4244,14 +4307,20 @@ class CompiledVerifyBank:
         native_site = getattr(self, "_native_site", None)
         native_key = quiet = None
         if native_site is not None and native_planned:
-            native_key, quiet = self._native_geometry(dispatch, width, committed_count)
+            native_key, quiet = self._native_geometry(
+                dispatch, width, committed_count, verify_round=is_verify
+            )
         elif native_site is not None:
             if native_site.declined():
                 native_site = None  # the switch is off: nothing more is computed
             else:
-                native_key, quiet = self._native_geometry(dispatch, width, committed_count)
+                native_key, quiet = self._native_geometry(
+                    dispatch, width, committed_count, verify_round=is_verify
+                )
                 if not native_site.plan(
-                    native_key, quiet=quiet, family=self._native_family(native_key)
+                    native_key,
+                    quiet=quiet,
+                    family=self._native_plan_family(native_key, is_verify=is_verify),
                 ):
                     native_site = None
         deferred_prev_keep_arr = None
@@ -4259,10 +4328,19 @@ class CompiledVerifyBank:
         if deferred_gdn_active:
             pending_keep = int(dispatch.get("deferred_pending_keep", 0) or 0)
             deferred_prev_keep_arr = dispatch["deferred_keep_arrays"][pending_keep]
-            for cap3 in dispatch["deferred_prev_captures"]:
+            prev_caps = (
+                dispatch["deferred_prev_captures"]
+                if (
+                    pending_keep > 0
+                    and int(dispatch.get("deferred_prev_width", 0) or 0) == width
+                )
+                else self._deferred_zero_captures_for_width(dispatch, width)
+            )
+            for cap3 in prev_caps:
                 deferred_prev_flat.extend(cap3)
             # The previous round's deferred commit is consumed by this verify step.
             dispatch["deferred_pending_keep"] = 0
+            dispatch["deferred_prev_width"] = 0
         if native_site is None and boundary in ("both", "pre"):
             # A pending evaluation holds every array it is handed until it
             # completes, and the compiled step's bank writes are encoded right
@@ -4332,7 +4410,7 @@ class CompiledVerifyBank:
         # read, which asks with these very logits (``step_read_distributions``).
         self._step_read = (
             (logits, tuple(outputs[state_end:]), dispatch.get("read_plan"))
-            if len(outputs) > state_end and width <= 4
+            if len(outputs) > state_end and is_verify
             else None
         )
 
@@ -4390,6 +4468,7 @@ class CompiledVerifyBank:
                         captures_flat[start + 6 : start + count]
                     )
         dispatch["deferred_last_round"] = bool(deferred_gdn_active)
+        dispatch["deferred_last_width"] = int(width) if deferred_gdn_active else 0
 
         if donate:
             state_in = None
@@ -4487,7 +4566,14 @@ class CompiledVerifyBank:
 
         return batched_distributions_from_step_read(held[1], held[2], logits, sampler, rows)
 
-    def _native_geometry(self, dispatch, width: int, committed_count: int):
+    def _native_geometry(
+        self,
+        dispatch,
+        width: int,
+        committed_count: int,
+        *,
+        verify_round: bool | None = None,
+    ):
         """This verify call's geometry for the native executor's site, and
         whether the answer is still too short to record on.
 
@@ -4500,6 +4586,7 @@ class CompiledVerifyBank:
         from .attention_context import exact_verify_required
         from .engine.sites_qwen4 import verify_key
 
+        is_verify = (width <= 4) if verify_round is None else bool(verify_round)
         key = verify_key(
             width=width,
             hidden_variant=dispatch["hidden_variant"],
@@ -4513,7 +4600,9 @@ class CompiledVerifyBank:
             _qsa_dense_verify_fused_enabled,
         )
 
-        deferred_flag = bool(width == 4 and dispatch.get("deferred_gdn"))
+        deferred_flag = bool(
+            is_verify and 2 <= width <= 16 and dispatch.get("deferred_gdn")
+        )
         ple_flag = bool(_ple_fast_decode_enabled())
         qsa_fused_flag = bool(_qsa_dense_verify_fused_enabled())
         route_tags = tuple(
@@ -4531,13 +4620,16 @@ class CompiledVerifyBank:
             len(dispatch["rope_args"]),
             # A verify round's own support read is more launches and more
             # outputs: another program.
-            dispatch.get("read_plan") if width <= 4 else None,
+            dispatch.get("read_plan") if is_verify else None,
             *route_tags,
         )
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay to record a step this process has not seen
         # run long.
-        quiet = self._native_site.quiet_start(committed_count, self._native_family(geometry))
+        quiet = self._native_site.quiet_start(
+            committed_count,
+            self._native_plan_family(geometry, is_verify=is_verify),
+        )
         return geometry, quiet
 
     @staticmethod
@@ -4547,6 +4639,14 @@ class CompiledVerifyBank:
         the site's ``plan`` takes as one family."""
 
         return (geometry[0], *geometry[2:])
+
+    @classmethod
+    def _native_plan_family(cls, geometry, *, is_verify: bool = False):
+        """Plan/quiet-start family sharing warm-up across adaptive verify widths."""
+
+        if is_verify and isinstance(geometry[0], tuple) and len(geometry[0]) > 1:
+            return ((0, *geometry[0][1:]), *geometry[2:])
+        return cls._native_family(geometry)
 
     def _native_begin(
         self, site, geometry, quiet: bool, dispatch, input_ids, compiled_aux, state_in,
@@ -4924,7 +5024,7 @@ class CompiledVerifyBank:
         result = None
         if refusal is None and not _FIXED_M4_LANE["proven"]:
             # No four-row round has run in this process (a draft depth below
-            # 3): this round is the lane's first dispatch, under its guard.
+            # 3 or adaptive width): this round is the lane's first dispatch.
             self.stats["calls"] += 1
             result = self._prove_fixed_m4_dispatch(
                 input_ids,
@@ -4933,6 +5033,7 @@ class CompiledVerifyBank:
                 committed_count,
                 cache,
                 hidden_variant=hidden_variant,
+                verify_round=True,
             )
             if _FIXED_M4_LANE["proven"]:
                 _FIXED_M4_NARROW["proven"].add(width)
@@ -4950,7 +5051,12 @@ class CompiledVerifyBank:
         if result is None:
             self.stats["calls"] += 1
             result = self._forward_installed_fixed_m4(
-                input_ids, host_input_ids, completion_tokens, committed_count, cache
+                input_ids,
+                host_input_ids,
+                completion_tokens,
+                committed_count,
+                cache,
+                verify_round=True,
             )
         key = str(width)
         receipt["compiled"][key] = receipt["compiled"].get(key, 0) + 1
@@ -4967,7 +5073,7 @@ class CompiledVerifyBank:
         The same guard as a copy window's (``_prove_fixed_m4_copy_window``):
         the width's program is traced alone, nothing evaluated and nothing
         rebound, and the replay that follows donates as every round does. A
-        trace that raises retires two- and three-row rounds for the process,
+        trace that raises retires narrow/adaptive verify rounds for the process,
         with one printed line and a ledger entry, and this round runs the
         eager forward on the state it found. Every kernel of the step already
         runs at this width in that eager forward, so a failure after the
@@ -4975,10 +5081,23 @@ class CompiledVerifyBank:
         """
 
         width = _decode_length(input_ids)
-        self.reserve_fixed_m4_window(cache, committed_count=committed_count)
+        dispatch = self._fixed_m4_dispatch
+        deferred_active = bool(
+            dispatch is not None and 2 <= width <= 16 and dispatch.get("deferred_gdn")
+        )
+        self.reserve_fixed_m4_window(
+            cache,
+            committed_count=committed_count,
+            window_tokens=width,
+            for_deferred_m4=deferred_active,
+        )
         try:
             self._trace_fixed_m4_copy_window(
-                input_ids, host_input_ids, completion_tokens, committed_count
+                input_ids,
+                host_input_ids,
+                completion_tokens,
+                committed_count,
+                verify_round=True,
             )
         except Exception as exc:  # noqa: BLE001 - retired, printed and counted; the round runs eager
             retire_fixed_m4_narrow(f"{type(exc).__name__}: {exc}")
@@ -5150,7 +5269,13 @@ class CompiledVerifyBank:
         return None
 
     def _trace_fixed_m4_copy_window(
-        self, input_ids, host_input_ids, completion_tokens, committed_count
+        self,
+        input_ids,
+        host_input_ids,
+        completion_tokens,
+        committed_count,
+        *,
+        verify_round: bool = False,
     ) -> None:
         """Call this width's program on the live inputs and drop its outputs.
 
@@ -5161,18 +5286,39 @@ class CompiledVerifyBank:
         """
 
         dispatch = self._fixed_m4_dispatch
-        fn, host = self._fixed_m4_program(_decode_length(input_ids))
+        width = _decode_length(input_ids)
+        deferred_active = bool(
+            verify_round and 2 <= width <= 16 and dispatch.get("deferred_gdn")
+        )
+        fn, host = self._resolve_fixed_m4_program(
+            width,
+            include_read_plan=verify_round,
+            deferred_gdn=deferred_active,
+        )
         compiled_aux = dispatch["prepare_aux"](
             input_ids, host_input_ids, completion_tokens, committed_count
         )
         self._bind_program(host)
         with compiled_dispatch((id(fn), tuple(getattr(input_ids, "shape", ())))):
-            fn(
-                input_ids,
-                compiled_aux,
-                *dispatch["rope_args"],
-                *self._fixed_m4_state_leaves(),
-            )
+            if deferred_active:
+                prev_flat: list[Any] = []
+                for cap3 in self._deferred_zero_captures_for_width(dispatch, width):
+                    prev_flat.extend(cap3)
+                fn(
+                    input_ids,
+                    compiled_aux,
+                    *dispatch["rope_args"],
+                    dispatch["deferred_keep_arrays"][0],
+                    *self._fixed_m4_state_leaves(),
+                    *prev_flat,
+                )
+            else:
+                fn(
+                    input_ids,
+                    compiled_aux,
+                    *dispatch["rope_args"],
+                    *self._fixed_m4_state_leaves(),
+                )
 
     def _fixed_m4_state_refs(self) -> list[tuple[Any, str, tuple, tuple, tuple]]:
         """References (never copies) to every leaf the replay rebinds.
@@ -5235,6 +5381,7 @@ class CompiledVerifyBank:
         cache: Any,
         *,
         hidden_variant: str | None,
+        verify_round: bool | None = None,
     ):
         """First dispatch of the process: prove the lane or retire it.
 
@@ -5252,7 +5399,11 @@ class CompiledVerifyBank:
         width other than 4 already takes through this bank.
         """
 
-        self.reserve_fixed_m4_window(cache, committed_count=committed_count)
+        self.reserve_fixed_m4_window(
+            cache,
+            committed_count=committed_count,
+            window_tokens=_decode_length(input_ids),
+        )
         saved = self._fixed_m4_state_refs()
         compiled_before = int(self.stats.get("compiled_calls", 0))
         bucket_before = int(self.stats["buckets"].get("0", 0))
@@ -5263,6 +5414,7 @@ class CompiledVerifyBank:
                 completion_tokens,
                 committed_count,
                 cache,
+                verify_round=verify_round,
             )
             mx.eval(result[0], result[1])
         except Exception as exc:  # noqa: BLE001 - any dispatch failure retires the lane

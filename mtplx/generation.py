@@ -19538,7 +19538,7 @@ def generate_mtpk(
                         cache=cache,
                         hidden_variant=base_hidden_variant,
                     )
-                    if qwen4_fixed_m4_compiled_verify and 1 < verified_token_count < 4
+                    if qwen4_fixed_m4_compiled_verify and verified_token_count > 1
                     else None
                 )
                 if _narrow_round is not None:

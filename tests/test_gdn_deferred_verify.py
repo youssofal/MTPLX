@@ -1513,3 +1513,190 @@ def test_graphbank_fixed_m4_deferred_gdn_zero_copy_wiring(monkeypatch, ple_layer
     for idx, ((rc, rd), (dc, dd)) in zip(gdn_indices, zip(ref_states, def_states)):
         _assert_bit_exact(rc, dc, f"graphbank ple={ple_layer_ids} layer={idx} final conv")
         _assert_bit_exact(rd, dd, f"graphbank ple={ple_layer_ids} layer={idx} final delta")
+
+
+def test_graphbank_multiwidth_deferred_gdn_bit_exact(monkeypatch):
+    """Multi-width adaptive verify (M in {4, 6, 8, 3}) with zero-copy deferred GDN is bit-exact."""
+    import dataclasses
+    import mlx.utils
+    import mlx_lm.models.cache as cache_module
+
+    import mtplx.graphbank as graphbank
+    import mtplx.models.qwen4_exp as qwen4_exp
+    from mtplx.attention_context import attention_phase, model_forward_kind
+    from mtplx.cache_state import snapshot_untrimmable_cache_lazy
+    from mtplx.models.qwen4_exp import Model, ModelArgs, TextArgs, _FusedGDNInProj
+    from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
+
+    monkeypatch.setattr(qwen4_exp, "ArraysCache", cache_module.ArraysCache)
+    monkeypatch.setattr(qwen4_exp, "_PLE_COMMIT_FROM_ROWS", True)
+    monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_VERIFY", "1")
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_NARROW", "1")
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "0")
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "proven", set())
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "retired", None)
+    monkeypatch.setitem(graphbank._FIXED_M4_NARROW, "recurring", {3, 5, 6, 8})
+
+    args = TextArgs(
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=128,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=2,
+        hc_lowrank=32,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        ple_layer_ids=[2],
+        ngram_vocab_size_base=512,
+        heads_per_ngram=2,
+        ple_embed_dim=128,
+        full_attention_interval=4,
+        output_gate_type="sigmoid",
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000,
+            "rope_type": "default",
+        },
+    )
+    mx.random.seed(20261204)
+    model = Model(ModelArgs(model_type="qwen4_exp", text_config=dataclasses.asdict(args)))
+    model.update(
+        mlx.utils.tree_map(
+            lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p,
+            model.parameters(),
+        )
+    )
+    inner = model.language_model.model
+    gdn_indices = []
+    for idx, layer in enumerate(inner.layers):
+        if layer.is_linear:
+            gdn_indices.append(idx)
+            gdn = layer.linear_attn
+            gdn.A_log = gdn.A_log.astype(mx.float32)
+            projs = [gdn.in_proj_qkv, gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a]
+            q_parts = [mx.quantize(p.weight, group_size=64, bits=4, mode="affine") for p in projs]
+            rows = [int(w.shape[0]) for w, _, _ in q_parts]
+            splits = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]]
+            f_w = mx.concatenate([w for w, _, _ in q_parts], axis=0)
+            f_s = mx.concatenate([s for _, s, _ in q_parts], axis=0)
+            f_b = mx.concatenate([b for _, _, b in q_parts], axis=0)
+            gdn.in_proj_fused = _FusedGDNInProj(f_w, f_s, f_b, 64, 4, "affine", splits)
+            for sub in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+                gdn.pop(sub, None)
+    model.eval()
+    mx.eval(model.parameters())
+
+    class _MiniRuntime:
+        def __init__(self, m):
+            self.model = m
+
+        def forward_ar(self, input_ids, *, cache=None, return_hidden=True, hidden_variant=None):
+            del hidden_variant
+            return self.model.language_model(input_ids, cache=cache, return_hidden=return_hidden)
+
+    rt = _MiniRuntime(model)
+    install_qwen4_fixed_verify_route(rt)
+    prompt = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25]
+    # Part A: M in {3, 4, 5, 6} matches gdn_conv_norm / gdn_rows_fused BIT-EXACTLY.
+    schedule_exact = [(4, 3), (6, 5), (6, 4), (3, 2), (5, 4), (4, 4)]
+    # Part B: M=8 consecutive deferred rounds (non-deferred falls back from S<=6
+    # gdn_conv_norm to mx.conv1d, differing by ~1 BF16 ULP in conv1d).
+    schedule_wide = [(4, 3), (8, 7), (8, 6), (4, 4)]
+
+    def _run_session(schedule, defer_enabled: bool, expected_flushes: int):
+        monkeypatch.setenv("MTPLX_QWEN4_DEFERRED_GDN_COMMIT", "1" if defer_enabled else "0")
+        cache = model.make_cache()
+        rt.forward_ar(mx.array([prompt]), cache=cache, return_hidden=True)
+        mx.eval([x for entry in cache for x in (getattr(entry, "state", None) or []) if isinstance(x, mx.array)])
+        bank = graphbank.CompiledVerifyBank(rt, max_verify_len=8, request_max_tokens=256)
+        bank.install_fixed_m4(cache, prompt_ids=prompt, hidden_variant=None)
+        completion: list[int] = []
+        round_outputs = []
+        for step, (width, keep) in enumerate(schedule):
+            ids = [(step * 19 + j * 7 + 5) % 128 for j in range(width)]
+            before = snapshot_untrimmable_cache_lazy(cache)
+            with (
+                attention_phase("decode_verify"),
+                model_forward_kind("target_verify"),
+                model.verify_capture_scope(),
+            ):
+                if width == 4:
+                    logits, hidden, _ = bank.forward_fixed_m4(
+                        mx.array([ids]),
+                        host_input_ids=ids,
+                        completion_tokens=completion,
+                        committed_count=len(completion),
+                        cache=cache,
+                    )
+                else:
+                    out = bank.replay_fixed_m4_narrow(
+                        mx.array([ids]),
+                        host_input_ids=ids,
+                        completion_tokens=completion,
+                        committed_count=len(completion),
+                        cache=cache,
+                    )
+                    assert out is not None, f"expected compiled replay at width={width}"
+                    logits, hidden = out
+            mx.eval(logits, hidden)
+            round_outputs.append((logits, hidden))
+            if defer_enabled:
+                assert bank.can_defer_gdn_commit()
+                if keep < width:
+                    assert model.commit_verified_window(
+                        cache, before.states, keep_tokens=keep, verified_tokens=width, defer_gdn=True
+                    )
+                assert bank.defer_gdn_commit(cache, keep)
+            else:
+                if keep < width:
+                    assert model.commit_verified_window(
+                        cache, before.states, keep_tokens=keep, verified_tokens=width
+                    )
+            completion.extend(ids[:keep])
+        if defer_enabled:
+            assert bank._fixed_m4_dispatch["deferred_rounds"] == len(schedule)
+            assert bank.flush_deferred_gdn(cache)
+            assert bank._fixed_m4_dispatch["deferred_flushes"] == expected_flushes
+        final_states = [(cache[idx][0], cache[idx][1]) for idx in gdn_indices]
+        mx.eval(final_states)
+        return round_outputs, final_states
+
+    # Part A: Transitions 4->6, 6->3, 3->5, 5->4 (4) + final flush (1) = 5.
+    ref_rounds, ref_states = _run_session(schedule_exact, False, 5)
+    def_rounds, def_states = _run_session(schedule_exact, True, 5)
+
+    for r, ((rl, rh), (dl, dh)) in enumerate(zip(ref_rounds, def_rounds)):
+        _assert_bit_exact(rl, dl, f"multiwidth exact round={r} logits")
+        _assert_bit_exact(rh, dh, f"multiwidth exact round={r} hidden")
+    for idx, ((rc, rd), (dc, dd)) in zip(gdn_indices, zip(ref_states, def_states)):
+        _assert_bit_exact(rc, dc, f"multiwidth exact layer={idx} final conv")
+        _assert_bit_exact(rd, dd, f"multiwidth exact layer={idx} final delta")
+
+    # Part B: Transitions 4->8, 8->4 (2) + final flush (1) = 3; consecutive M=8 defers without flush!
+    ref_w, ref_ws = _run_session(schedule_wide, False, 3)
+    def_w, def_ws = _run_session(schedule_wide, True, 3)
+    _assert_bit_exact(ref_w[0][0], def_w[0][0], "multiwidth wide round=0 logits")
+    for r, ((rl, rh), (dl, dh)) in enumerate(zip(ref_w[1:], def_w[1:]), start=1):
+        max_l = float(mx.max(mx.abs(rl.astype(mx.float32) - dl.astype(mx.float32))))
+        assert max_l < 0.02, f"multiwidth wide round={r} logits max_diff={max_l}"
+    for idx, ((rc, rd), (dc, dd)) in zip(gdn_indices, zip(ref_ws, def_ws)):
+        assert float(mx.max(mx.abs(rd.astype(mx.float32) - dd.astype(mx.float32)))) < 1e-3
