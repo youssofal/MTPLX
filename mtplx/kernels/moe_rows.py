@@ -52,6 +52,7 @@ from mtplx.kernels import moe_shared as _shared
 from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
 from mtplx.kernels import qwen4_m4_routed_glu as _glu
+from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 
 CUT = launch_cuts.WIDTHS_CUT
 TOP_K = 10
@@ -104,25 +105,64 @@ def _packing_of(block: Any) -> _packing.ExpertPacking:
     return recorded if recorded is not None else _packing.of_block(block)
 
 
+def _geom_of(
+    block: Any,
+    *,
+    layer: Any = None,
+    inject: Optional[mx.array] = None,
+) -> _shared.MoeGeometry:
+    hc = int(inject.shape[-1]) if inject is not None else None
+    return _shared.geometry_of(block, layer=layer, hc_count=hc)
+
+
 @lru_cache(maxsize=None)
-def _glu_kernel(routed_group: int = 32):
+def _glu_kernel(
+    routed_group: int = 32,
+    *,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+):
+    rg, h, tk, i = int(routed_group), int(hidden), int(top_k), int(intermediate)
     name = "mtplx_moe_rows_paired_routed_glu"
+    if rg != 32:
+        name = f"{name}_g{rg}"
+    if (h, tk, i) != (HIDDEN, TOP_K, INTERMEDIATE):
+        name = f"{name}_h{h}_k{tk}_i{i}"
     return mx.fast.metal_kernel(
-        name=name if int(routed_group) == 32 else f"{name}_g{int(routed_group)}",
+        name=name,
         input_names=["value", "weights", "scales", "biases", "expert_ids", "silu_table"],
         output_names=["routed_h"],
-        header=_glu.header(routed_group),
+        header=_glu._header_for(
+            rows=4, top_k=tk, hidden=h, intermediate=i, group_size=rg
+        ),
         source=_edited(_glu._SOURCE, _GLU_EDITS, "routed gate and up"),
         ensure_row_contiguous=True,
     )
 
 
-def routed_glu(x, weights, scales, biases, expert_ids, table, rows: int, routed_group: int = 32):
-    (routed_h,) = _glu_kernel(int(routed_group))(
+def routed_glu(
+    x,
+    weights,
+    scales,
+    biases,
+    expert_ids,
+    table,
+    rows: int,
+    routed_group: int = 32,
+    *,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+):
+    h, tk, i = int(hidden), int(top_k), int(intermediate)
+    (routed_h,) = _glu_kernel(
+        int(routed_group), hidden=h, top_k=tk, intermediate=i
+    )(
         inputs=[x, weights, scales, biases, expert_ids, table],
-        grid=(INTERMEDIATE // _glu.OUTPUTS_PER_THREADGROUP * _glu.THREADS, rows * TOP_K, 1),
+        grid=(i // _glu.OUTPUTS_PER_THREADGROUP * _glu.THREADS, int(rows) * tk, 1),
         threadgroup=(_glu.THREADS, 1, 1),
-        output_shapes=[(rows, TOP_K, INTERMEDIATE)],
+        output_shapes=[(int(rows), tk, i)],
         output_dtypes=[mx.bfloat16],
     )
     return routed_h
@@ -138,10 +178,22 @@ _FACTOR_TABLE = "float(gate_table[as_type<ushort>(shared_factor[row])])"
 
 
 @lru_cache(maxsize=None)
-def _down_kernel(merged: bool, packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED):
+def _down_kernel(
+    merged: bool,
+    packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED,
+    *,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    k: int = INTERMEDIATE,
+    shared_inter: int = INTERMEDIATE,
+    hc_count: int = 4,
+):
+    h, tk, ki, si, hc = int(hidden), int(top_k), int(k), int(shared_inter), int(hc_count)
     if merged:
         source = _edited(
-            _shared.routed_down_shared_source(packing.shared_bits),
+            _shared.routed_down_shared_source(
+                packing.shared_bits, top_k=tk, k=ki, hidden=h, shared_inter=si, hc_count=hc
+            ),
             (("float(shared_factor[row]) * float(bfloat(shared_dots[out]))", _FACTOR_TABLE + " * float(bfloat(shared_dots[out]))"),),
             "routed down with the shared pass",
         )
@@ -152,7 +204,9 @@ def _down_kernel(merged: bool, packing: _packing.ExpertPacking = _packing.OPTIMI
         ]
     else:
         source = _edited(
-            _down._PARALLEL_RESIDUAL_SOURCE,
+            _stage3_k.routed_down_parallel_body(
+                top_k=tk, k=ki, hidden=h, hc_count=hc, residual=True
+            ),
             (("float(shared_factor[row]) * float(shared_down[index])", _FACTOR_TABLE + " * float(shared_down[index])"),),
             "routed down",
         )
@@ -162,23 +216,46 @@ def _down_kernel(merged: bool, packing: _packing.ExpertPacking = _packing.OPTIMI
         ]
     # The unmerged form has no shared pass: only the routed group size enters it.
     suffix = _packing.suffix(packing) if merged else ("" if packing.routed_group == 32 else f"_g{packing.routed_group}")
+    is_default = (h, tk, ki, si if merged else INTERMEDIATE, hc) == (HIDDEN, TOP_K, INTERMEDIATE, INTERMEDIATE, 4)
+    geom_suffix = "" if is_default else (
+        f"_h{h}_k{tk}_d{ki}_si{si}_hc{hc}" if merged else f"_h{h}_k{tk}_d{ki}_hc{hc}"
+    )
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail{suffix}",
+        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail{suffix}{geom_suffix}",
         input_names=names,
         output_names=["output"],
-        header=_down.header(packing.routed_group),
+        header=_stage3_k.routed_down_header(
+            packing.routed_group, rows=4, top_k=tk, k=ki, hidden=h
+        ),
         source=source,
         ensure_row_contiguous=True,
     )
 
 
-def _routed_down(inputs, rows: int, merged: bool, shape, packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED):
-    threads = _shared.THREADS if merged else _down.PARALLEL_THREADS
-    (output,) = _down_kernel(merged, packing)(
+def _routed_down(
+    inputs,
+    rows: int,
+    merged: bool,
+    shape,
+    packing: _packing.ExpertPacking = _packing.OPTIMIZED_SPEED,
+    *,
+    geom: _shared.MoeGeometry = _shared.DEFAULT_GEOMETRY,
+):
+    psg = _stage3_k.routed_down_parallel_simdgroups(geom.top_k)
+    threads = 32 * (psg + 1) if merged else 32 * psg
+    (output,) = _down_kernel(
+        merged,
+        packing,
+        hidden=geom.hidden,
+        top_k=geom.top_k,
+        k=geom.inter,
+        shared_inter=geom.shared_inter,
+        hc_count=geom.hc_count,
+    )(
         inputs=inputs,
-        grid=(HIDDEN // 4 * threads, rows, 1),
+        grid=(geom.hidden // 4 * threads, int(rows), 1),
         threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, 4 * HIDDEN)],
+        output_shapes=[(int(rows), geom.hc_count * geom.hidden)],
         output_dtypes=[mx.bfloat16],
     )
     return output.reshape(*shape)
@@ -197,18 +274,22 @@ def _vec_lanes(rows: int) -> int:
 
 
 @lru_cache(maxsize=None)
-def _logits_kernel(rows: int, shared_bits: int = 8):
-    source = _edited(
-        _shared.logits_shared_source(shared_bits),
-        (
-            ("constexpr int RVECS = 4;", f"constexpr int RVECS = {rows};"),
-            ("constexpr int SVECS = 4;", f"constexpr int SVECS = {rows};"),
-        ),
-        "router logits with the shared rows",
+def _logits_kernel(
+    rows: int,
+    shared_bits: int = 8,
+    *,
+    hidden: int = HIDDEN,
+    num_experts: int = _route.NUM_EXPERTS,
+    intermediate: int = INTERMEDIATE,
+):
+    r, sb, h, e, i = int(rows), int(shared_bits), int(hidden), int(num_experts), int(intermediate)
+    source = _shared.logits_shared_source(
+        sb, rows=r, hidden=h, num_experts=e, intermediate=i
     )
-    suffix = "" if int(shared_bits) == 8 else f"_s{int(shared_bits)}"
+    suffix = "" if sb == 8 else f"_s{sb}"
+    geom_suffix = "" if (h, e, i) == (HIDDEN, _route.NUM_EXPERTS, INTERMEDIATE) else f"_h{h}_e{e}_i{i}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_route_logits_shared_r{rows}{suffix}",
+        name=f"mtplx_moe_rows_route_logits_shared_r{r}{suffix}{geom_suffix}",
         input_names=[
             "x", "router_weights", "router_scales", "router_biases",
             "gate_weights", "gate_scales", "gate_biases",
@@ -221,12 +302,21 @@ def _logits_kernel(rows: int, shared_bits: int = 8):
     )
 
 
-def _tail(logits, shared_logits, rows: int):
-    return _route.tail_kernel(logits.dtype)(
+def _tail(
+    logits,
+    shared_logits,
+    rows: int,
+    *,
+    num_experts: int = _route.NUM_EXPERTS,
+    top_k: int = TOP_K,
+):
+    e, tk = int(num_experts), int(top_k)
+    grid, threadgroup = _route.tail_geometry(rows=int(rows), num_experts=e)
+    return _shared.route_tail_kernel(logits.dtype, num_experts=e, top_k=tk)(
         inputs=[logits, shared_logits],
-        grid=(_route.TAIL_THREADS * rows, 1, 1),
-        threadgroup=(_route.TAIL_THREADS, 1, 1),
-        output_shapes=[(rows, TOP_K), (rows, TOP_K), (rows,)],
+        grid=grid,
+        threadgroup=threadgroup,
+        output_shapes=[(int(rows), tk), (int(rows), tk), (int(rows),)],
         output_dtypes=[mx.uint32, mx.bfloat16, mx.bfloat16],
     )
 
@@ -325,13 +415,23 @@ _JOINED_ROUTER_EDIT = (
 
 
 @lru_cache(maxsize=None)
-def _joined_kernel(group_size: int, bits: int, router_group: Optional[int] = None, router_bits: Optional[int] = None):
+def _joined_kernel(
+    group_size: int,
+    bits: int,
+    router_group: Optional[int] = None,
+    router_bits: Optional[int] = None,
+    *,
+    hidden: int = HIDDEN,
+    num_experts: int = _route.NUM_EXPERTS,
+    shared_inter: int = INTERMEDIATE,
+):
     """The joined launch; ``group_size`` and ``bits`` are the shared gate's and
     the shared gate+up pack's, ``router_*`` the router's when they differ."""
 
     templates, why = _qmv_templates()
     if templates is None:
         raise RuntimeError(why)
+    h, e, si = int(hidden), int(num_experts), int(shared_inter)
     mixed = router_group is not None and (int(router_group), int(router_bits)) != (int(group_size), int(bits))
     source = _edited(_JOINED_SOURCE, (_JOINED_ROUTER_EDIT,), "joined launch") if mixed else _JOINED_SOURCE
     router_lines = (
@@ -341,19 +441,21 @@ def _joined_kernel(group_size: int, bits: int, router_group: Optional[int] = Non
         else ""
     )
     header = templates + router_lines + (
-        f"constant int JOINED_IN = {HIDDEN};\n"
-        f"constant int JOINED_ROUTER = {_route.NUM_EXPERTS};\n"
-        f"constant int JOINED_GU = {2 * INTERMEDIATE};\n"
+        f"constant int JOINED_IN = {h};\n"
+        f"constant int JOINED_ROUTER = {e};\n"
+        f"constant int JOINED_GU = {2 * si};\n"
         f"constant int JOINED_ONE = 1;\n"
         f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
         f"constant constexpr int JOINED_BITS = {int(bits)};\n"
-        f"constant constexpr uint JOINED_SI = {INTERMEDIATE}u;\n"
-        f"constant constexpr uint JOINED_ROUTER_BLOCKS = {_route.NUM_EXPERTS // 8}u;\n"
-        f"constant constexpr uint JOINED_PAIR_BLOCKS = {INTERMEDIATE // 8}u;\n"
+        f"constant constexpr uint JOINED_SI = {si}u;\n"
+        f"constant constexpr uint JOINED_ROUTER_BLOCKS = {e // 8}u;\n"
+        f"constant constexpr uint JOINED_PAIR_BLOCKS = {si // 8}u;\n"
     )
     name = f"mtplx_moe_rows_joined_one_row_g{int(group_size)}_b{int(bits)}"
     if mixed:
         name += f"_router_g{int(router_group)}_b{int(router_bits)}"
+    if (h, e, si) != (HIDDEN, _route.NUM_EXPERTS, INTERMEDIATE):
+        name += f"_h{h}_e{e}_si{si}"
     return mx.fast.metal_kernel(
         name=name,
         input_names=[
@@ -377,45 +479,76 @@ def _joined_reason(block: Any) -> Optional[str]:
     """
 
     shared = block.shared_expert
-    packs = (
-        (block.gate, block.gate.weight, _route.NUM_EXPERTS),
-        (block.shared_expert_gate, block.shared_expert_gate.weight, 1),
-        (shared, shared.gu_weight, 2 * INTERMEDIATE),
-    )
     router = (int(block.gate.group_size), int(block.gate.bits))
     first = (int(block.shared_expert_gate.group_size), int(block.shared_expert_gate.bits))
     if router != first and not (router == (_packing.ROUTER_GROUP, _packing.ROUTER_BITS) and first == (64, 4)):
         return "the router, shared gate and shared expert packs differ in quantization"
+    num_experts = int(block.gate.weight.shape[0])
+    shared_gu_rows = int(shared.gu_weight.shape[0])
+    if num_experts <= 0 or num_experts % 8 != 0 or shared_gu_rows <= 0 or shared_gu_rows % 16 != 0:
+        return "a pack has a bias or another row count"
+    if hasattr(block, "num_experts") and int(block.num_experts) != num_experts:
+        return "a pack has a bias or another row count"
+    packs = (
+        (block.gate, block.gate.weight, num_experts),
+        (block.shared_expert_gate, block.shared_expert_gate.weight, 1),
+        (shared, shared.gu_weight, shared_gu_rows),
+    )
     for owner, weight, rows in packs:
         want = router if owner is block.gate else first
         if (int(owner.group_size), int(owner.bits)) != want or getattr(owner, "mode", "affine") != "affine":
             return "the router, shared gate and shared expert packs differ in quantization"
         if "bias" in owner or int(weight.shape[0]) != rows:
             return "a pack has a bias or another row count"
-    if first[1] not in (4, 8) or router[1] not in (4, 8) or HIDDEN % 512 != 0:
+    if first[1] not in (4, 8) or router[1] not in (4, 8):
+        return "the library serves these shapes with other kernels"
+    if hasattr(block.gate, "scales"):
+        hidden = int(block.gate.weight.shape[1]) * (32 // router[1])
+        shared_fast_block = 512 if first[1] == 4 else 256
+        router_fast_block = 512 if router[1] == 4 else 256
+        if (
+            hidden <= 0
+            or hidden % shared_fast_block != 0
+            or hidden % router_fast_block != 0
+            or int(block.shared_expert_gate.weight.shape[1]) * (32 // first[1]) != hidden
+            or int(shared.gu_weight.shape[1]) * (32 // first[1]) != hidden
+        ):
+            return "the library serves these shapes with other kernels"
+    elif HIDDEN % 512 != 0:
         return "the library serves these shapes with other kernels"
     return None
 
 
-def _joined_kernel_for(block: Any):
+def _joined_kernel_for(
+    block: Any,
+    *,
+    hidden: int = HIDDEN,
+    num_experts: int = _route.NUM_EXPERTS,
+    shared_inter: int = INTERMEDIATE,
+):
     shared = (int(block.shared_expert_gate.group_size), int(block.shared_expert_gate.bits))
     router = (int(block.gate.group_size), int(block.gate.bits))
     if router == shared:
-        return _joined_kernel(*shared)
-    return _joined_kernel(*shared, *router)
+        return _joined_kernel(*shared, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter)
+    return _joined_kernel(*shared, *router, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter)
 
 
 def joined_logits(block: Any, flat: mx.array, silu: mx.array):
-    """``(logits [1, experts], shared_logits [1], shared_h [1, 640])`` of one row, one launch."""
+    """``(logits [1, experts], shared_logits [1], shared_h [1, shared_inter])`` of one row, one launch."""
 
     router, gate, gu, _down_pack, _shared_down = _shared._block_packs(block)
-    blocks = _route.NUM_EXPERTS // 8 + INTERMEDIATE // 8 + 1
-    logits, shared_logits, shared_h, _gu_raw = _joined_kernel_for(block)(
+    hidden = int(flat.shape[-1])
+    num_experts = int(router[0].shape[0])
+    shared_inter = int(gu[0].shape[0]) // 2
+    blocks = num_experts // 8 + shared_inter // 8 + 1
+    logits, shared_logits, shared_h, _gu_raw = _joined_kernel_for(
+        block, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter
+    )(
         inputs=[flat.reshape(-1), *router, *gate, *gu, silu],
         template=[("T", flat.dtype)],
         grid=(JOINED_THREADS, blocks, 1),
         threadgroup=(JOINED_THREADS, 1, 1),
-        output_shapes=[(1, _route.NUM_EXPERTS), (1,), (1, INTERMEDIATE), (2 * INTERMEDIATE,)],
+        output_shapes=[(1, num_experts), (1,), (1, shared_inter), (2 * shared_inter,)],
         output_dtypes=[flat.dtype] * 4,
     )
     return logits, shared_logits, shared_h
@@ -423,10 +556,11 @@ def joined_logits(block: Any, flat: mx.array, silu: mx.array):
 
 # The joined form's last launch: the routed down product, the weighted sum and
 # the residual write, with the shared expert's down product beside them in the
-# threadgroup's sixth simdgroup, as the four-row lane has it.  At one row that
-# product is the library's one-vector ``qmv_impl`` (the kernel MLX picks at 640
-# inputs), called through the installed template for the four outputs this
-# threadgroup owns; its first lane then hands the four stored values to the tail.
+# extra simdgroup, as the four-row lane has it.  At one row that product is
+# the library's one-vector ``qmv_fast_impl`` (when ``shared_inter`` is a whole
+# fast-block multiple, e.g. 512) or ``qmv_impl`` (otherwise, e.g. 640), called
+# through the installed template for the four outputs this threadgroup owns;
+# its first lane then hands the four stored values to the tail.
 _ONE_ROW_SHARED_PASS = """
     if (simd_group == SHARED_SIMDGROUP) {
         qmv_impl<bfloat, JOINED_GROUP, JOINED_BITS>(
@@ -442,37 +576,69 @@ _ONE_ROW_SHARED_PASS = """
 """
 
 
+def _one_row_shared_down_uses_fast(shared_inter: int, hidden: int, bits: int) -> bool:
+    """True when MLX's one-row ``quantized_matmul`` picks ``qmv_fast_impl``."""
+
+    fast_block = 512 if int(bits) == 4 else 256
+    return int(shared_inter) % fast_block == 0 and int(hidden) % 8 == 0
+
+
 @lru_cache(maxsize=None)
-def _joined_down_kernel(group_size: int, bits: int, routed_group: int = 32):
+def _joined_down_kernel(
+    group_size: int,
+    bits: int,
+    routed_group: int = 32,
+    *,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    k: int = INTERMEDIATE,
+    shared_inter: int = INTERMEDIATE,
+    hc_count: int = 4,
+):
     """``group_size`` and ``bits`` are the shared down pack's; ``routed_group`` the routed down pack's."""
 
     templates, why = _qmv_templates()
     if templates is None:
         raise RuntimeError(why)
+    h, tk, ki, si, hc = int(hidden), int(top_k), int(k), int(shared_inter), int(hc_count)
+    use_fast_shared = _one_row_shared_down_uses_fast(si, h, bits)
+    one_row_pass = (
+        _ONE_ROW_SHARED_PASS.replace("qmv_impl<", "qmv_fast_impl<", 1)
+        if use_fast_shared
+        else _ONE_ROW_SHARED_PASS
+    )
+    base_edits = _shared.down_edits(int(bits), top_k=tk, shared_inter=si)
     edits = []
     swapped = 0
-    for before, after in _shared._DOWN_EDITS:
-        if after is _shared._SHARED_PASS:
-            after = _ONE_ROW_SHARED_PASS
+    for before, after in base_edits:
+        if before == "    threadgroup_barrier(mem_flags::mem_threadgroup);\n":
+            after = one_row_pass
             swapped += 1
         edits.append((before, after))
     if swapped != 1:
         raise RuntimeError("the four-row routed-down edits no longer carry the shared pass this kernel replaces")
     edits.append(("float(shared_factor[row]) * float(bfloat(shared_dots[out]))", _FACTOR_TABLE + " * float(bfloat(shared_dots[out]))"))
-    source = _down._PARALLEL_RESIDUAL_SOURCE
+    source = _stage3_k.routed_down_parallel_body(
+        top_k=tk, k=ki, hidden=h, hc_count=hc, residual=True
+    )
     for before, after in edits:
         if source.count(before) != 1:
             raise RuntimeError("the routed-down source changed; an edit of the one-row form no longer applies once")
         source = source.replace(before, after)
-    header = _down.header(routed_group) + templates + (
-        f"constant int JOINED_DK = {INTERMEDIATE};\n"
-        f"constant int JOINED_DOUT = {HIDDEN};\n"
+    header = _stage3_k.routed_down_header(
+        routed_group, rows=4, top_k=tk, k=ki, hidden=h
+    ) + templates + (
+        f"constant int JOINED_DK = {si};\n"
+        f"constant int JOINED_DOUT = {h};\n"
         f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
         f"constant constexpr int JOINED_BITS = {int(bits)};\n"
     )
     routed_suffix = "" if int(routed_group) == 32 else f"_routed_g{int(routed_group)}"
+    is_default = (h, tk, ki, si, hc) == (HIDDEN, TOP_K, INTERMEDIATE, INTERMEDIATE, 4)
+    geom_suffix = "" if is_default else f"_h{h}_k{tk}_d{ki}_si{si}_hc{hc}"
+    fast_suffix = "_fast" if use_fast_shared else ""
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}{routed_suffix}",
+        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}{routed_suffix}{geom_suffix}{fast_suffix}",
         input_names=[
             "routed_h", "weights", "scales", "biases", "expert_ids", "route_scores",
             "shared_h", "shared_weights", "shared_scales", "shared_biases",
@@ -489,21 +655,40 @@ def _joined_down_reason(block: Any) -> Optional[str]:
     proj = block.shared_expert.down_proj
     if getattr(proj, "mode", "affine") != "affine" or "bias" in proj:
         return "the shared expert's down pack has a bias or another quantization mode"
-    if tuple(proj.weight.shape)[0] != HIDDEN or int(proj.bits) not in (4, 8):
+    bits = int(proj.bits)
+    if bits not in (4, 8):
         return "the shared expert's down pack has another shape"
-    if INTERMEDIATE % 512 == 0:
-        return "the library serves the shared down product with its other one-vector kernel"
+    hidden = int(proj.weight.shape[0])
+    shared_inter = int(proj.weight.shape[1]) * (32 // bits)
+    if hidden <= 0 or hidden % 8 != 0 or shared_inter <= 0 or shared_inter % int(proj.group_size) != 0:
+        return "the shared expert's down pack has another shape"
     return None
 
 
-def _joined_routed_down(block: Any, inputs, shape):
+def _joined_routed_down(
+    block: Any,
+    inputs,
+    shape,
+    *,
+    geom: _shared.MoeGeometry = _shared.DEFAULT_GEOMETRY,
+):
     proj = block.shared_expert.down_proj
     routed_group = int(block.switch_mlp.down_proj.group_size)
-    output, _shared_raw = _joined_down_kernel(int(proj.group_size), int(proj.bits), routed_group)(
+    threads = _shared.down_threads_for(geom.top_k)
+    output, _shared_raw = _joined_down_kernel(
+        int(proj.group_size),
+        int(proj.bits),
+        routed_group,
+        hidden=geom.hidden,
+        top_k=geom.top_k,
+        k=geom.inter,
+        shared_inter=geom.shared_inter,
+        hc_count=geom.hc_count,
+    )(
         inputs=inputs,
-        grid=(HIDDEN // 4 * _shared.THREADS, 1, 1),
-        threadgroup=(_shared.THREADS, 1, 1),
-        output_shapes=[(1, 4 * HIDDEN), (HIDDEN,)],
+        grid=(geom.hidden // 4 * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(1, geom.hc_count * geom.hidden), (geom.hidden,)],
         output_dtypes=[mx.bfloat16, mx.bfloat16],
     )
     return output.reshape(*shape)
@@ -523,12 +708,18 @@ def _library_one_row(x, router, gate, gu, *, group_size: int, bits: int, router_
     return logits.reshape(1, -1), shared_logits.reshape(1), (nn.silu(gate_rows) * up_rows).reshape(1, -1)
 
 
-def _joined_probe() -> Optional[str]:
+def _joined_probe(
+    *,
+    hidden: int = HIDDEN,
+    num_experts: int = _route.NUM_EXPERTS,
+    shared_inter: int = INTERMEDIATE,
+) -> Optional[str]:
     """None when the joined launch gives the library's bits on random packs here, compiled and eager."""
 
     _templates, why = _qmv_templates()
     if why is not None:
         return why
+    h, e, si = int(hidden), int(num_experts), int(shared_inter)
 
     class _Pack:
         def __init__(self, weight, scales, biases, group_size, bits):
@@ -545,12 +736,12 @@ def _joined_probe() -> Optional[str]:
         for seed in (1, 2):
             keys = mx.random.split(mx.random.key(9100 + seed + bits + (router_bits != bits)), 4)
             packs = []
-            for key, rows in zip(keys[:3], (_route.NUM_EXPERTS, 1, 2 * INTERMEDIATE)):
-                g, b = (router_group, router_bits) if rows == _route.NUM_EXPERTS else (group_size, bits)
-                dense = mx.random.normal((rows, HIDDEN), key=key) * 0.05
+            for key, rows in zip(keys[:3], (e, 1, 2 * si)):
+                g, b = (router_group, router_bits) if rows == e else (group_size, bits)
+                dense = mx.random.normal((rows, h), key=key) * 0.05
                 weight, scales, biases = mx.quantize(dense, group_size=g, bits=b)
                 packs.append(_Pack(weight, scales.astype(mx.bfloat16), biases.astype(mx.bfloat16), g, b))
-            x = (mx.random.normal((1, 1, HIDDEN), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(mx.bfloat16)
+            x = (mx.random.normal((1, 1, h), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(mx.bfloat16)
 
             class _Block:
                 gate, shared_expert_gate, shared_expert = packs
@@ -569,7 +760,7 @@ def _joined_probe() -> Optional[str]:
                     ),
                     x,
                 )
-                got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, HIDDEN), silu), x)
+                got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, h), silu), x)
                 for name, left, right in zip(("router logits", "shared gate logit", "shared activation"), want, got):
                     if not launch_cuts.bits_equal(left, right):
                         return f"{name} differs from the library's product ({bits}-bit, {context})"
@@ -635,10 +826,11 @@ def _tables_check() -> Optional[str]:
 
 
 def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context: str, form: str) -> mx.array:
-    """The streams after the expert block: ``x`` is ``[1, rows, 2560]``."""
+    """The streams after the expert block: ``x`` is ``[1, rows, hidden]``."""
 
-    rows = int(x.size // HIDDEN)
-    flat = x.reshape(rows, HIDDEN)
+    geom = _geom_of(block, inject=inject)
+    rows = int(x.size // geom.hidden)
+    flat = x.reshape(rows, geom.hidden)
     silu, gates = _tables(context)
     router, gate, gu, down, shared_down = _shared._block_packs(block)
     routed = block.switch_mlp
@@ -646,45 +838,64 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
     if form == "merged":
         vec_lanes = _vec_lanes(rows)
         threads = _route.ROWS_PER_TG * _route.K_LANES * vec_lanes
-        logits, shared_logits, shared_h = _logits_kernel(rows, packing.shared_bits)(
+        total_blocks = _shared.router_blocks_for(geom.num_experts) + _shared.pair_blocks_for(geom.shared_inter)
+        logits, shared_logits, shared_h = _logits_kernel(
+            rows,
+            packing.shared_bits,
+            hidden=geom.hidden,
+            num_experts=geom.num_experts,
+            intermediate=geom.shared_inter,
+        )(
             inputs=[flat, *router, *gate, *gu, silu],
             template=[("VEC_LANES", vec_lanes)],
-            grid=(threads * (_shared.ROUTER_BLOCKS + _shared.PAIR_BLOCKS), 1, 1),
+            grid=(threads * total_blocks, 1, 1),
             threadgroup=(threads, 1, 1),
-            output_shapes=[(rows, _route.NUM_EXPERTS), (rows,), (rows, INTERMEDIATE)],
+            output_shapes=[(rows, geom.num_experts), (rows,), (rows, geom.shared_inter)],
             output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
         )
     elif form in ("joined", "joined_front"):
         launch_cuts.engaged(JOINED_CUT)
         logits, shared_logits, shared_h = joined_logits(block, flat, silu)
     else:
-        logits = block.gate(x).reshape(rows, _route.NUM_EXPERTS)
+        logits = block.gate(x).reshape(rows, geom.num_experts)
         shared_logits = block.shared_expert_gate(x).reshape(rows)
-    expert_ids, route_scores, _standalone_factor = _tail(logits, shared_logits, rows)
+    expert_ids, route_scores, _standalone_factor = _tail(
+        logits, shared_logits, rows, num_experts=geom.num_experts, top_k=geom.top_k
+    )
 
     from mtplx.kernels import expert_count
 
     expert_count.collect(expert_ids)  # measuring switch; nothing unless it is set
     routed_h = routed_glu(
-        flat, routed.gu_weight, routed.gu_scales, routed.gu_biases, expert_ids, silu, rows, packing.routed_group
+        flat,
+        routed.gu_weight,
+        routed.gu_scales,
+        routed.gu_biases,
+        expert_ids,
+        silu,
+        rows,
+        packing.routed_group,
+        hidden=geom.hidden,
+        top_k=geom.top_k,
+        intermediate=geom.inter,
     )
     if form == "merged":
         inputs = [routed_h, *down, expert_ids, route_scores, shared_h, *shared_down, shared_logits, hyper, inject, gates]
     elif form == "joined":
         inputs = [routed_h, *down, expert_ids, route_scores, shared_h, *shared_down, shared_logits, hyper, inject, gates]
-        return _joined_routed_down(block, inputs, hyper.shape)
+        return _joined_routed_down(block, inputs, hyper.shape, geom=geom)
     else:
         if form == "joined_front":
             # The shared expert's down product stays the library's own.
             from mtplx.models.qwen4_exp import _linear
 
             stock_shared = _linear(
-                block.shared_expert.down_proj, shared_h.reshape(1, rows, INTERMEDIATE)
-            ).reshape(rows, HIDDEN)
+                block.shared_expert.down_proj, shared_h.reshape(1, rows, geom.shared_inter)
+            ).reshape(rows, geom.hidden)
         else:
-            stock_shared = block.shared_expert(x).reshape(rows, HIDDEN)
+            stock_shared = block.shared_expert(x).reshape(rows, geom.hidden)
         inputs = [routed_h, *down, expert_ids, route_scores, stock_shared, shared_logits, hyper, inject, gates]
-    return _routed_down(inputs, rows, form == "merged", hyper.shape, packing)
+    return _routed_down(inputs, rows, form == "merged", hyper.shape, packing, geom=geom)
 
 
 def _stock(block: Any, x: mx.array, hyper: mx.array, inject: mx.array) -> mx.array:
@@ -711,11 +922,20 @@ def _in_context(context: str, fn, *args):
     return out
 
 
-def _probe_case(block: Any, rows: int, context: str, form: str, seed: int) -> Optional[str]:
+def _probe_case(
+    block: Any,
+    rows: int,
+    context: str,
+    form: str,
+    seed: int,
+    *,
+    geom: Optional[_shared.MoeGeometry] = None,
+) -> Optional[str]:
+    g = geom or _geom_of(block)
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, rows, HIDDEN), key=keys[0]) * 2.0).astype(mx.bfloat16)
-    hyper = mx.random.normal((1, rows, 4 * HIDDEN), key=keys[1]).astype(mx.bfloat16)
-    inject = mx.random.normal((1, rows, 4), key=keys[2]).astype(mx.bfloat16)
+    x = (mx.random.normal((1, rows, g.hidden), key=keys[0]) * 2.0).astype(mx.bfloat16)
+    hyper = mx.random.normal((1, rows, g.hc_count * g.hidden), key=keys[1]).astype(mx.bfloat16)
+    inject = mx.random.normal((1, rows, g.hc_count), key=keys[2]).astype(mx.bfloat16)
     want = _in_context(context, lambda a, b, c: _stock(block, a, b, c), x, hyper, inject)
     got = _in_context(context, lambda a, b, c: forward(block, a, b, c, context, form), x, hyper, inject)
     if not launch_cuts.bits_equal(want, got):
@@ -758,7 +978,7 @@ def install(layers) -> dict[str, Any]:
         report["declined"]["all"] = why
         launch_cuts.declined(CUT, f"expert block: {why}")
         return report
-    sample = (layers[0].mlp, layers[-1].mlp)
+    sample = (layers[0], layers[-1])
     seed = 8800
     for rows in launch_cuts.DECODE_WIDTHS:
         if rows == 4:
@@ -779,10 +999,12 @@ def install(layers) -> dict[str, Any]:
                         reasons.append(unfit[0])
                         continue
                 why = None
-                for block in sample:
+                for layer in sample:
+                    block = layer.mlp
+                    geom = _geom_of(block, layer=layer)
                     seed += 1
                     try:
-                        why = _probe_case(block, rows, context, form, seed)
+                        why = _probe_case(block, rows, context, form, seed, geom=geom)
                     except Exception as exc:  # noqa: BLE001 - a build failure or a refused dispatch
                         why = f"{type(exc).__name__}: {exc}"
                     if why is not None:
@@ -842,15 +1064,21 @@ launch_cuts.register(
 )
 
 
-def _draft_case(block: Any, seed: int) -> Optional[str]:
+def _draft_case(
+    block: Any,
+    seed: int,
+    *,
+    geom: Optional[_shared.MoeGeometry] = None,
+) -> Optional[str]:
     """The joined form against the stock block on its own packs, in the phase a draft step runs in."""
 
     from mtplx.attention_context import attention_phase
 
+    g = geom or _geom_of(block)
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, 1, HIDDEN), key=keys[0]) * 2.0).astype(mx.bfloat16)
-    hyper = mx.random.normal((1, 1, 4 * HIDDEN), key=keys[1]).astype(mx.bfloat16)
-    inject = mx.random.normal((1, 1, 4), key=keys[2]).astype(mx.bfloat16)
+    x = (mx.random.normal((1, 1, g.hidden), key=keys[0]) * 2.0).astype(mx.bfloat16)
+    hyper = mx.random.normal((1, 1, g.hc_count * g.hidden), key=keys[1]).astype(mx.bfloat16)
+    inject = mx.random.normal((1, 1, g.hc_count), key=keys[2]).astype(mx.bfloat16)
     with attention_phase("unknown"):
         want = _stock(block, x, hyper, inject)
         got = forward(block, x, hyper, inject, launch_cuts.EAGER_PLAIN, "joined")
@@ -884,10 +1112,12 @@ def install_draft_layer(layer: Any) -> dict[str, Any]:
             from mtplx.qwen4_m4_stage3 import _validate_block_contract
 
             setattr(block, _shared._PACKING_ATTR, _validate_block_contract(block, index=0))
+            geom = _shared.geometry_of(block, layer=layer)
+            setattr(block, _shared._GEOM_ATTR, geom)
             why = _shared._contract(block) or _joined_reason(block) or _joined_down_reason(block)
             if why is None:
                 for seed in (8901, 8902, 8903):
-                    why = _draft_case(block, seed)
+                    why = _draft_case(block, seed, geom=geom)
                     if why is not None:
                         break
         except Exception as exc:  # noqa: BLE001 - a block that cannot be proven keeps the stock chain

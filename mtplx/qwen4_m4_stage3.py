@@ -8,7 +8,11 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels.qwen4_m4_stage3 import bind
+from .kernels.qwen4_m4_stage3 import (
+    bind,
+    bind_routed_down_reduce as bind_stage3_routed_down_reduce,
+    bind_routed_down_residual_tail as bind_stage3_routed_down_residual_tail,
+)
 from .kernels.qwen4_m4_routed_down import (
     bind as bind_routed_down_reduce,
     bind_residual_tail,
@@ -672,21 +676,31 @@ def _contract(bits: int, group_size: int, weight_shape, groups_shape) -> tuple[A
     )
 
 
-def _contracts(packing: _packing.ExpertPacking) -> dict[str, tuple[Any, ...]]:
-    """Every pack's contract for a block of this packing (``mtplx.kernels.expert_packing``).
+def _contracts(
+    packing: _packing.ExpertPacking,
+    *,
+    hidden: int = 2560,
+    num_experts: int = 512,
+    inter: int = 640,
+    shared_inter: int | None = None,
+) -> dict[str, tuple[Any, ...]]:
+    """Every pack's contract for a block of this packing and geometry.
 
-    Optimized Speed's are the shipped constants below, field for field.
+    Optimized Speed on Flash-Next (2560, 512, 640) yields the shipped constants,
+    field for field.
     """
 
     rg, sb = int(packing.routed_group), int(packing.shared_bits)
     sg = _packing.SHARED_GROUP
+    h, e, ki = int(hidden), int(num_experts), int(inter)
+    si = ki if shared_inter is None else int(shared_inter)
     return {
-        "router": _contract(8, 64, (512, 2560 * 8 // 32), (512, 2560 // 64)),
-        "shared gate": _contract(sb, sg, (1, 2560 * sb // 32), (1, 2560 // sg)),
-        "routed fused GU": _contract(4, rg, (512, 1280, 2560 * 4 // 32), (512, 1280, 2560 // rg)),
-        "shared fused GU": _contract(sb, sg, (1280, 2560 * sb // 32), (1280, 2560 // sg)),
-        "routed down": _contract(4, rg, (512, 2560, 640 * 4 // 32), (512, 2560, 640 // rg)),
-        "shared down": _contract(sb, sg, (2560, 640 * sb // 32), (2560, 640 // sg)),
+        "router": _contract(8, 64, (e, h * 8 // 32), (e, h // 64)),
+        "shared gate": _contract(sb, sg, (1, h * sb // 32), (1, h // sg)),
+        "routed fused GU": _contract(4, rg, (e, 2 * ki, h * 4 // 32), (e, 2 * ki, h // rg)),
+        "shared fused GU": _contract(sb, sg, (2 * si, h * sb // 32), (2 * si, h // sg)),
+        "routed down": _contract(4, rg, (e, h, ki * 4 // 32), (e, h, ki // rg)),
+        "shared down": _contract(sb, sg, (h, si * sb // 32), (h, si // sg)),
     }
 
 
@@ -745,7 +759,6 @@ def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPackin
         raise ValueError(f"{label} routed fused GU mismatch: {exc}") from exc
 
     routed_group = int(packing.routed_group)
-    shared_bits = int(packing.shared_bits)
     shared_group = _packing.SHARED_GROUP
     routed_gu_shape = tuple(block.switch_mlp.gu_weight.shape)
     if len(routed_gu_shape) != 3 or routed_gu_shape[0] != num_experts or routed_gu_shape[1] % 2 != 0:
@@ -764,83 +777,24 @@ def _validate_block_contract(block: Any, *, index: int) -> _packing.ExpertPackin
     if hidden % shared_group != 0 or shared_inter % shared_group != 0:
         raise ValueError(f"{label} shared down mismatch")
 
-    router_contract = (
-        8,
-        64,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (num_experts, hidden // 4),
-        (num_experts, hidden // 64),
-        (num_experts, hidden // 64),
+    contracts = _contracts(
+        packing,
+        hidden=hidden,
+        num_experts=num_experts,
+        inter=inter,
+        shared_inter=shared_inter,
     )
-    shared_gate_contract = (
-        shared_bits,
-        shared_group,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (1, hidden * shared_bits // 32),
-        (1, hidden // shared_group),
-        (1, hidden // shared_group),
-    )
-    routed_gu_contract = (
-        4,
-        routed_group,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (num_experts, 2 * inter, hidden // 8),
-        (num_experts, 2 * inter, hidden // routed_group),
-        (num_experts, 2 * inter, hidden // routed_group),
-    )
-    shared_gu_contract = (
-        shared_bits,
-        shared_group,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (2 * shared_inter, hidden * shared_bits // 32),
-        (2 * shared_inter, hidden // shared_group),
-        (2 * shared_inter, hidden // shared_group),
-    )
-    routed_down_contract = (
-        4,
-        routed_group,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (num_experts, hidden, inter // 8),
-        (num_experts, hidden, inter // routed_group),
-        (num_experts, hidden, inter // routed_group),
-    )
-    shared_down_contract = (
-        shared_bits,
-        shared_group,
-        "affine",
-        mx.uint32,
-        dtype,
-        dtype,
-        (hidden, shared_inter * shared_bits // 32),
-        (hidden, shared_inter // shared_group),
-        (hidden, shared_inter // shared_group),
-    )
-    if _projection_contract(block.gate) != router_contract:
+    if _projection_contract(block.gate) != _contract_for(contracts["router"], dtype):
         raise ValueError(f"{label} router mismatch")
-    if _projection_contract(block.shared_expert_gate) != shared_gate_contract:
+    if _projection_contract(block.shared_expert_gate) != _contract_for(contracts["shared gate"], dtype):
         raise ValueError(f"{label} shared gate mismatch")
-    if _fused_gu_contract(block.switch_mlp) != routed_gu_contract:
+    if _fused_gu_contract(block.switch_mlp) != _contract_for(contracts["routed fused GU"], dtype):
         raise ValueError(f"{label} routed fused GU mismatch")
-    if _fused_gu_contract(block.shared_expert) != shared_gu_contract:
+    if _fused_gu_contract(block.shared_expert) != _contract_for(contracts["shared fused GU"], dtype):
         raise ValueError(f"{label} shared fused GU mismatch")
-    if _projection_contract(block.switch_mlp.down_proj) != routed_down_contract:
+    if _projection_contract(block.switch_mlp.down_proj) != _contract_for(contracts["routed down"], dtype):
         raise ValueError(f"{label} routed down mismatch")
-    if _projection_contract(block.shared_expert.down_proj) != shared_down_contract:
+    if _projection_contract(block.shared_expert.down_proj) != _contract_for(contracts["shared down"], dtype):
         raise ValueError(f"{label} shared down mismatch")
     return packing
 
@@ -851,11 +805,13 @@ def _validate_input_contract(layer: Any, *, index: int) -> None:
     weight = getattr(norm, "weight", None)
     hc_count = getattr(connection, "hc_count", None)
     hidden_size = getattr(connection, "hidden_size", None)
-    expected_shape = (
-        (int(hc_count) * int(hidden_size),)
-        if hc_count is not None and hidden_size is not None
-        else (4 * 2560,)
-    )
+    if hc_count is None or hidden_size is None:
+        inferred_hidden, _, _, _ = _block_geometry(getattr(layer, "mlp", None))
+        if hidden_size is None:
+            hidden_size = inferred_hidden
+        if hc_count is None:
+            hc_count = 4
+    expected_shape = (int(hc_count) * int(hidden_size),)
     if (
         weight is None
         or tuple(weight.shape) != expected_shape
@@ -903,6 +859,13 @@ def _block_geometry(block: Any) -> tuple[int, int, int, int]:
     return hidden, int(block.num_experts), int(block.top_k), inter
 
 
+def _block_shared_inter(block: Any, default_inter: int) -> int:
+    shared_gu = getattr(getattr(block, "shared_expert", None), "gu_weight", None)
+    if shared_gu is None or len(tuple(shared_gu.shape)) != 2:
+        return int(default_inter)
+    return int(shared_gu.shape[0]) // 2
+
+
 def bind_qwen4_m4_residual_tail(layer: Any, *, index: int):
     """Validate and bind the optional M4 residual tail at construction."""
 
@@ -912,7 +875,7 @@ def bind_qwen4_m4_residual_tail(layer: Any, *, index: int):
     hidden, _num_experts, top_k, inter = _block_geometry(layer.mlp)
     if (hidden, top_k, inter, hc_count) == (2560, 10, 640, 4):
         return bind_residual_tail(packing.routed_group)
-    return bind_residual_tail(
+    return bind_stage3_routed_down_residual_tail(
         packing.routed_group, hidden=hidden, top_k=top_k, k=inter, hc_count=hc_count
     )
 
@@ -926,6 +889,7 @@ def _build_install_plans(
 ):
     plans = []
     packings = set()
+    geometries = set()
     for index, layer in enumerate(layers):
         block = layer.mlp
         if routed_down_residual_tail_enabled:
@@ -933,12 +897,24 @@ def _build_install_plans(
         _validate_input_contract(layer, index=index)
         packings.add(_validate_block_contract(block, index=index))
         if routed_down_residual_tail_enabled:
-            _validate_residual_tail_contract(layer, index=index)
+            tail_geom = _validate_residual_tail_contract(layer, index=index)
+            hc_count = (
+                int(tail_geom[0])
+                if isinstance(tail_geom, tuple)
+                else int(getattr(getattr(layer, "mlp_hyper_connection", None), "hc_count", 4))
+            )
+        else:
+            hc_count = int(getattr(getattr(layer, "mlp_hyper_connection", None), "hc_count", 4))
+        hidden, num_experts, top_k, inter = _block_geometry(block)
+        shared_inter = _block_shared_inter(block, inter)
+        geometries.add((hidden, num_experts, top_k, inter, shared_inter, hc_count))
         plans.append((layer, block, stage3, routed_down_reduce))
     if len(packings) > 1:
         # One set of kernels serves the model; a pack that mixes packings
         # across layers is not one the lane was written for.
         raise ValueError(f"qwen4 M4 stage3 layers carry more than one packing: {sorted(packings)}")
+    if len(geometries) > 1:
+        raise ValueError(f"qwen4 M4 stage3 layers carry more than one geometry: {sorted(geometries)}")
     return tuple(plans)
 
 
@@ -1080,8 +1056,9 @@ def install_qwen4_m4_stage3(
     packing = model_packing(layers)
     first_layer, first_block, _, _ = validated_plans[0]
     hidden, num_experts, top_k, inter = _block_geometry(first_block)
+    shared_inter = _block_shared_inter(first_block, inter)
     hc_count = int(getattr(getattr(first_layer, "mlp_hyper_connection", None), "hc_count", 4))
-    is_default = (hidden, num_experts, top_k, inter, hc_count) == (2560, 512, 10, 640, 4)
+    is_default = (hidden, num_experts, top_k, inter, shared_inter, hc_count) == (2560, 512, 10, 640, 640, 4)
 
     if route_kernel_enabled:
         # Construction-bound: every pack the two kernels hardcode is checked
@@ -1110,7 +1087,7 @@ def install_qwen4_m4_stage3(
     else:
         stage3 = bind(hidden=hidden, top_k=top_k)
         routed_down_reduce = (
-            bind_residual_tail(
+            bind_stage3_routed_down_residual_tail(
                 packing.routed_group,
                 hidden=hidden,
                 top_k=top_k,
@@ -1118,7 +1095,7 @@ def install_qwen4_m4_stage3(
                 hc_count=hc_count,
             )
             if routed_down_residual_tail_enabled
-            else bind_routed_down_reduce(
+            else bind_stage3_routed_down_reduce(
                 packing.routed_group, hidden=hidden, top_k=top_k, k=inter
             )
             if routed_down_reduce_enabled
@@ -1280,7 +1257,7 @@ def install_qwen4_m4_stage3(
         route_kernel_vec_lanes=route_kernel_vec_lanes,
         packing=packing,
     )
-    if routed_glu_enabled and routed_down_residual_tail_enabled and is_default:
+    if routed_glu_enabled and routed_down_residual_tail_enabled:
         # Launch cut moe_shared: each layer's own packs are checked bit for
         # bit against the form just installed before that layer is bound.
         from .kernels import moe_shared
