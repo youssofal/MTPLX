@@ -5199,8 +5199,19 @@ class _SModeRequestSession:
         for idx, (layer, entry) in enumerate(zip(layers, cache)):
             if getattr(layer, "is_linear", False):
                 continue
+            # Only convert standard dense KVCache layers (never QSA / sparse
+            # caches whose Attention does not use dense KVCache / mask).
+            if (
+                entry is None
+                or not (hasattr(entry, "keys") and hasattr(entry, "values"))
+                or hasattr(entry, "raw_keys")
+                or hasattr(entry, "kv")
+            ):
+                continue
             attn = getattr(layer, "self_attn", None)
-            if attn is None:
+            if attn is None or not all(
+                hasattr(attn, attr) for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "rope")
+            ):
                 continue
             hq = int(getattr(attn, "num_attention_heads", getattr(attn, "n_heads", 0)) or 0)
             hkv = int(getattr(attn, "num_key_value_heads", getattr(attn, "n_kv_heads", 0)) or 0)
@@ -5216,9 +5227,7 @@ class _SModeRequestSession:
             adapter = _SModeTieredRotKVCacheAdapter(tiered)
             # Migrate already-prefilled KV entries if present.
             if (
-                hasattr(entry, "keys")
-                and hasattr(entry, "values")
-                and entry.keys is not None
+                entry.keys is not None
                 and entry.values is not None
                 and int(getattr(entry, "offset", 0)) > 0
             ):
@@ -5242,37 +5251,43 @@ class _SModeRequestSession:
         patched: list[tuple[Any, type]] = []
 
         def _make_attn_wrapper(orig_cls: type):
-            def _call(self_attn, x: mx.array, mask: Any = None, cache: Any = None):
-                if not isinstance(cache, _SModeTieredRotKVCacheAdapter):
-                    return orig_cls.__call__(self_attn, x, mask=mask, cache=cache)
+            def _call(self_attn, *args, **kwargs):
+                cache = kwargs.get("cache")
+                if cache is None and len(args) >= 3:
+                    cache = args[2]
+                if not isinstance(cache, _SModeTieredRotKVCacheAdapter) or not args:
+                    return orig_cls.__call__(self_attn, *args, **kwargs)
+                x = args[0]
                 b, seq_len, _d = x.shape
                 if b != 1:
-                    return orig_cls.__call__(self_attn, x, mask=mask, cache=cache)
+                    return orig_cls.__call__(self_attn, *args, **kwargs)
 
+                hq = int(getattr(self_attn, "num_attention_heads", getattr(self_attn, "n_heads", 0)) or 0)
+                hkv = int(getattr(self_attn, "num_key_value_heads", getattr(self_attn, "n_kv_heads", 0)) or 0)
                 q_proj_out = self_attn.q_proj(x)
                 has_gate = hasattr(self_attn, "q_norm") and int(q_proj_out.shape[-1]) == 2 * int(
-                    self_attn.num_attention_heads * self_attn.head_dim
+                    hq * self_attn.head_dim
                 )
                 if has_gate:
                     queries, gate = mx.split(
-                        q_proj_out.reshape(b, seq_len, self_attn.num_attention_heads, -1),
+                        q_proj_out.reshape(b, seq_len, hq, -1),
                         2,
                         axis=-1,
                     )
                     gate = gate.reshape(b, seq_len, -1)
                 else:
-                    queries = q_proj_out.reshape(b, seq_len, self_attn.num_attention_heads, -1)
+                    queries = q_proj_out.reshape(b, seq_len, hq, -1)
                     gate = None
 
                 keys, values = self_attn.k_proj(x), self_attn.v_proj(x)
                 if hasattr(self_attn, "q_norm") and self_attn.q_norm is not None:
                     queries = self_attn.q_norm(queries)
                 queries = queries.transpose(0, 2, 1, 3)
-                k_reshaped = keys.reshape(b, seq_len, self_attn.num_key_value_heads, -1)
+                k_reshaped = keys.reshape(b, seq_len, hkv, -1)
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     k_reshaped = self_attn.k_norm(k_reshaped)
                 keys = k_reshaped.transpose(0, 2, 1, 3)
-                values = values.reshape(b, seq_len, self_attn.num_key_value_heads, -1).transpose(
+                values = values.reshape(b, seq_len, hkv, -1).transpose(
                     0, 2, 1, 3
                 )
                 rope_offset = int(cache.offset)
