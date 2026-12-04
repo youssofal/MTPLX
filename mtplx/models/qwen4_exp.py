@@ -567,6 +567,51 @@ def _apply_partial_rope_half(
     return mx.concatenate([lo, hi, x_pass], axis=-1)
 
 
+def _apply_partial_rope_batched(
+    x: mx.array,
+    positions: mx.array,
+    inv_freq: mx.array,
+    attention_scaling: float = 1.0,
+) -> mx.array:
+    """Bit-identical partial RoPE for ragged per-slot positions ``[B, S]``.
+
+    ``x`` has shape ``[B, S, H, D]`` (4D) or ``[B, S, D]`` (3D).
+    """
+
+    angles = positions.astype(mx.float32)[..., None] * inv_freq[None, None, :]
+    cos_h = _yarn_amplitude(mx.cos(angles), attention_scaling)
+    sin_h = _yarn_amplitude(mx.sin(angles), attention_scaling)
+    half = int(inv_freq.shape[0])
+    rot = 2 * half
+    if x.ndim == 4:
+        cos_h = cos_h[:, :, None, :]
+        sin_h = sin_h[:, :, None, :]
+    x_rope = x[..., :rot]
+    x_pass = x[..., rot:]
+    x1 = x_rope[..., :half]
+    x2 = x_rope[..., half:]
+    lo = (x1.astype(mx.float32) * cos_h + (-x2).astype(mx.float32) * sin_h).astype(
+        x.dtype
+    )
+    hi = (x2.astype(mx.float32) * cos_h + x1.astype(mx.float32) * sin_h).astype(
+        x.dtype
+    )
+    if x_pass.shape[-1] == 0:
+        return mx.concatenate([lo, hi], axis=-1)
+    return mx.concatenate([lo, hi, x_pass], axis=-1)
+
+
+#: Block threshold (>= 16K tokens at ratio 4) from which _verify_select_fused
+#: and _select_eager bypass pooled_f32_view via BF16-direct pooled_block_scores
+#: + hierarchical block_topk_select + dense_mask_for_context (5.12x DRAM cut).
+_QSA_POOLED_DIRECT_MIN_BLOCKS = 4096
+
+
+def _qsa_pooled_direct_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_QWEN4_QSA_POOLED_DIRECT") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
 #: Per-forward RoPE table memo. The tables depend only on (pos_start, S,
 #: inv_freq, scaling); a QSA layer builds the same one twice (indexer queries
 #: and attention q/k) and, whenever ``pos_start`` is a plain int, every QSA
@@ -991,6 +1036,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             prev_keep = _DEFERRED_GDN_PREV_KEEP.get()
             if (
                 prev_keep is not None
+                and B == 1
                 and S > 1
                 and cache is not None
                 and mask is None
@@ -1088,7 +1134,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                         cache.advance(S)
                         return _linear(self.out_proj, res.y.reshape(B, S, -1))
             qkv, z, b, a = fused_in(inputs)
-            if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
+            if B == 1 and S > 1 and getattr(self, "_mtplx_gdn_rows", None):
                 # Launch cut gdn_rows (class A, proved on this layer's own
                 # weights at install): the conv, both gates, the recurrence,
                 # the norm and the output gate of these rows in one launch.
@@ -1108,6 +1154,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             prev_keep = _DEFERRED_GDN_PREV_KEEP.get()
             if (
                 prev_keep is not None
+                and B == 1
                 and S > 1
                 and cache is not None
                 and mask is None
@@ -5305,6 +5352,430 @@ class QSACache:
         self._reserved_pooled_capacity = 0 if pooled is None else int(pooled.shape[1])
 
 
+class BatchedQSACache:
+    """0-indexed ragged-offset multi-sequence cache for one QSA layer (``B = 1..16``).
+
+    Each active request slot ``b in [0, B)`` stores its live KV tokens at
+    ``[0 .. offsets[b] - 1]`` and its pooled indexer blocks at
+    ``[0 .. pooled_lens[b] - 1]`` with zero left-padding. That layout feeds
+    ``qsa_verify_select.pooled_block_scores``, ``qsa_verify_select.token_lists``,
+    ``qsa_rows_attend.batched_attention``, and ``qsa_dense_verify_fused`` directly
+    with 64-bit ``size_t`` addressing and strict per-slot isolation.
+    """
+
+    step = 256
+    is_batched_qsa = True
+
+    def __init__(self, batch_size: int, compress_ratio: int = 4):
+        b = int(batch_size)
+        if b <= 0:
+            raise ValueError(f"BatchedQSACache batch_size must be positive, got {b}")
+        self.batch_size = b
+        self.ratio = max(1, int(compress_ratio))
+        self.offsets: list[int] = [0] * b
+        self.pooled_lens: list[int] = [0] * b
+        self.keys: Optional[mx.array] = None  # [B, H_kv, cap, D]
+        self.values: Optional[mx.array] = None  # [B, H_kv, cap, D]
+        self.raw_keys: Optional[mx.array] = None  # [B, cap, D_idx]
+        self.pooled: Optional[mx.array] = None  # [B, cap_blocks, D_idx]
+        self.indexer_budget: int = 0
+
+    @property
+    def offset(self) -> int:
+        return max(self.offsets) if self.offsets else 0
+
+    @property
+    def max_offset(self) -> int:
+        return max(self.offsets) if self.offsets else 0
+
+    @property
+    def min_offset(self) -> int:
+        return min(self.offsets) if self.offsets else 0
+
+    def offsets_array(self) -> mx.array:
+        return mx.array(self.offsets, dtype=mx.int32)
+
+    def _aligned_cap(self, needed: int, current: int, align: int) -> int:
+        step = max(int(align), self.ratio)
+        cap = ((max(1, int(needed)) + step - 1) // step) * step
+        return max(cap, 2 * int(current))
+
+    def _ensure_kv_capacity(self, needed: int, keys: mx.array, values: mx.array) -> None:
+        cur = 0 if self.keys is None else int(self.keys.shape[2])
+        if self.keys is not None and needed <= cur and (cur % self.ratio == 0):
+            return
+        cap = self._aligned_cap(needed, cur, self.step)
+        if cap % self.ratio != 0:
+            cap = ((cap + self.ratio - 1) // self.ratio) * self.ratio
+        b, hkv, _, kd = (int(d) for d in keys.shape)
+        vd = int(values.shape[3])
+        new_k = mx.zeros((b, hkv, cap, kd), dtype=keys.dtype)
+        new_v = mx.zeros((b, hkv, cap, vd), dtype=values.dtype)
+        if self.keys is not None and cur > 0:
+            new_k[:, :, :cur, :] = self.keys
+            new_v[:, :, :cur, :] = self.values
+        self.keys = new_k
+        self.values = new_v
+
+    def _ensure_raw_capacity(self, needed: int, raw: mx.array) -> None:
+        cur = 0 if self.raw_keys is None else int(self.raw_keys.shape[1])
+        if self.raw_keys is not None and needed <= cur:
+            return
+        cap = self._aligned_cap(needed, cur, self.step)
+        b, _, d_idx = (int(d) for d in raw.shape)
+        grown = mx.zeros((b, cap, d_idx), dtype=raw.dtype)
+        if self.raw_keys is not None and cur > 0:
+            grown[:, :cur, :] = self.raw_keys
+        self.raw_keys = grown
+
+    def _ensure_pooled_capacity(self, needed_blocks: int, blocks: mx.array) -> None:
+        cur = 0 if self.pooled is None else int(self.pooled.shape[1])
+        if self.pooled is not None and needed_blocks <= cur:
+            return
+        b_step = max(64, self.step // self.ratio)
+        cap = ((max(1, int(needed_blocks)) + b_step - 1) // b_step) * b_step
+        cap = max(cap, 2 * cur)
+        b, _, d_idx = (int(d) for d in blocks.shape)
+        grown = mx.zeros((b, cap, d_idx), dtype=blocks.dtype)
+        if self.pooled is not None and cur > 0:
+            grown[:, :cur, :] = self.pooled
+        self.pooled = grown
+
+    def write_raw_batched(self, raw: mx.array) -> None:
+        """Write ``raw`` of shape ``[B, S, D_idx]`` at each slot's ``offsets[b]``."""
+
+        b, s, _ = (int(d) for d in raw.shape)
+        if b != self.batch_size:
+            raise ValueError(f"BatchedQSACache expected B={self.batch_size}, got {b}")
+        max_end = max(off + s for off in self.offsets)
+        self._ensure_raw_capacity(max_end, raw)
+        if self.min_offset == self.max_offset:
+            off0 = self.offsets[0]
+            self.raw_keys[:, off0 : off0 + s, :] = raw
+            return
+        b_idx = mx.arange(b, dtype=mx.int32)[:, None]
+        t_idx = mx.array(self.offsets, dtype=mx.int32)[:, None] + mx.arange(s, dtype=mx.int32)[None, :]
+        self.raw_keys[b_idx, t_idx, :] = raw
+
+    def update_kv_batched(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+        """Write ``k, v`` of shape ``[B, H_kv, S, D]`` at each slot's ``offsets[b]`` and advance."""
+
+        b, hkv, s, _ = (int(d) for d in k.shape)
+        if b != self.batch_size:
+            raise ValueError(f"BatchedQSACache expected B={self.batch_size}, got {b}")
+        max_end = max(off + s for off in self.offsets)
+        self._ensure_kv_capacity(max_end, k, v)
+        if self.min_offset == self.max_offset:
+            off0 = self.offsets[0]
+            self.keys[:, :, off0 : off0 + s, :] = k
+            self.values[:, :, off0 : off0 + s, :] = v
+        else:
+            b_idx = mx.arange(b, dtype=mx.int32)[:, None, None]
+            h_idx = mx.arange(hkv, dtype=mx.int32)[None, :, None]
+            t_idx = (
+                mx.array(self.offsets, dtype=mx.int32)[:, None, None]
+                + mx.arange(s, dtype=mx.int32)[None, None, :]
+            )
+            self.keys[b_idx, h_idx, t_idx, :] = k
+            self.values[b_idx, h_idx, t_idx, :] = v
+        self.offsets = [off + s for off in self.offsets]
+        return self.keys, self.values
+
+    def trim_slots(self, trim_counts: Sequence[int]) -> None:
+        """Roll back each slot ``b`` by ``trim_counts[b]`` tokens (e.g. rejected MTP drafts)."""
+
+        if len(trim_counts) != self.batch_size:
+            raise ValueError(
+                f"trim_slots length {len(trim_counts)} != batch_size {self.batch_size}"
+            )
+        for b, n in enumerate(trim_counts):
+            t = max(0, int(n))
+            if t > 0:
+                self.offsets[b] = max(0, self.offsets[b] - t)
+                self.pooled_lens[b] = min(self.pooled_lens[b], self.offsets[b] // self.ratio)
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    @classmethod
+    def from_single_caches(cls, caches: Sequence[QSACache]) -> "BatchedQSACache":
+        """Merge ``B`` single-sequence ``QSACache`` instances into one ragged batched cache."""
+
+        if not caches:
+            raise ValueError("from_single_caches requires at least one QSACache")
+        ratio = int(caches[0].ratio)
+        batch = cls(len(caches), compress_ratio=ratio)
+        batch.offsets = [int(c.offset) for c in caches]
+        batch.pooled_lens = [min(int(c.pooled_len), int(c.offset) // ratio) for c in caches]
+        batch.indexer_budget = max(int(getattr(c, "indexer_budget", 0)) for c in caches)
+        max_off = max(batch.offsets)
+        max_nb = max(batch.pooled_lens)
+
+        # Merge KV tensors (0-indexed per slot, capacity aligned to step and ratio).
+        sample_kv = next((c for c in caches if c.kv.keys is not None), None)
+        if sample_kv is not None:
+            hkv = int(sample_kv.kv.keys.shape[1])
+            kd = int(sample_kv.kv.keys.shape[3])
+            vd = int(sample_kv.kv.values.shape[3])
+            k_dtype = sample_kv.kv.keys.dtype
+            v_dtype = sample_kv.kv.values.dtype
+            cap = batch._aligned_cap(max(max_off + 1, ratio), 0, batch.step)
+            if cap % ratio != 0:
+                cap = ((cap + ratio - 1) // ratio) * ratio
+            k_list, v_list = [], []
+            for c, off in zip(caches, batch.offsets):
+                if c.kv.keys is not None and off > 0:
+                    k_live = c.kv.keys[:, :, :off, :]
+                    v_live = c.kv.values[:, :, :off, :]
+                    if cap > off:
+                        k_live = mx.concatenate(
+                            [k_live, mx.zeros((1, hkv, cap - off, kd), dtype=k_dtype)], axis=2
+                        )
+                        v_live = mx.concatenate(
+                            [v_live, mx.zeros((1, hkv, cap - off, vd), dtype=v_dtype)], axis=2
+                        )
+                    k_list.append(k_live)
+                    v_list.append(v_live)
+                else:
+                    k_list.append(mx.zeros((1, hkv, cap, kd), dtype=k_dtype))
+                    v_list.append(mx.zeros((1, hkv, cap, vd), dtype=v_dtype))
+            batch.keys = mx.concatenate(k_list, axis=0)
+            batch.values = mx.concatenate(v_list, axis=0)
+
+        # Merge raw indexer keys.
+        sample_raw = next((c for c in caches if c.raw_keys is not None), None)
+        if sample_raw is not None:
+            d_idx = int(sample_raw.raw_keys.shape[2])
+            r_dtype = sample_raw.raw_keys.dtype
+            r_cap = batch._aligned_cap(max(max_off + 1, ratio), 0, batch.step)
+            r_list = []
+            for c, off in zip(caches, batch.offsets):
+                if c.raw_keys is not None and off > 0:
+                    r_live = c.raw_keys[:, :off, :]
+                    if r_cap > off:
+                        r_live = mx.concatenate(
+                            [r_live, mx.zeros((1, r_cap - off, d_idx), dtype=r_dtype)], axis=1
+                        )
+                    r_list.append(r_live)
+                else:
+                    r_list.append(mx.zeros((1, r_cap, d_idx), dtype=r_dtype))
+            batch.raw_keys = mx.concatenate(r_list, axis=0)
+
+        # Merge pooled indexer blocks.
+        sample_pool = next((c for c in caches if c.pooled is not None), None)
+        if sample_pool is not None and max_nb > 0:
+            d_idx = int(sample_pool.pooled.shape[2])
+            p_dtype = sample_pool.pooled.dtype
+            b_step = max(64, batch.step // ratio)
+            p_cap = ((max_nb + b_step - 1) // b_step) * b_step
+            p_list = []
+            for c, nb in zip(caches, batch.pooled_lens):
+                if c.pooled is not None and nb > 0:
+                    p_live = c.pooled[:, :nb, :]
+                    if p_cap > nb:
+                        p_live = mx.concatenate(
+                            [p_live, mx.zeros((1, p_cap - nb, d_idx), dtype=p_dtype)], axis=1
+                        )
+                    p_list.append(p_live)
+                else:
+                    p_list.append(mx.zeros((1, p_cap, d_idx), dtype=p_dtype))
+            batch.pooled = mx.concatenate(p_list, axis=0)
+
+        return batch
+
+    def extract_slot(self, slot_idx: int) -> QSACache:
+        """Extract slot ``slot_idx`` back into a standalone single-sequence ``QSACache``."""
+
+        idx = int(slot_idx)
+        if not (0 <= idx < self.batch_size):
+            raise IndexError(f"slot_idx {idx} out of range [0, {self.batch_size})")
+        out = QSACache(compress_ratio=self.ratio)
+        off = self.offsets[idx]
+        nb = min(self.pooled_lens[idx], off // self.ratio)
+        if self.keys is not None and off > 0:
+            out.kv.keys = mx.contiguous(self.keys[idx : idx + 1, :, :off, :])
+            out.kv.values = mx.contiguous(self.values[idx : idx + 1, :, :off, :])
+            out.kv.offset = off
+        if self.raw_keys is not None and off > 0:
+            out.raw_keys = mx.contiguous(self.raw_keys[idx : idx + 1, :off, :])
+        if self.pooled is not None and nb > 0:
+            out.pooled = mx.contiguous(self.pooled[idx : idx + 1, :nb, :])
+            out.pooled_len = nb
+            out.pooled_f32_t = None
+        out.indexer_budget = self.indexer_budget
+        return out
+
+    def drop_slots(self, keep_indices: Sequence[int]) -> "BatchedQSACache":
+        """Compact this cache to retain only ``keep_indices``."""
+
+        keep = [int(i) for i in keep_indices]
+        if not keep:
+            raise ValueError("keep_indices must be non-empty")
+        out = BatchedQSACache(len(keep), compress_ratio=self.ratio)
+        out.offsets = [self.offsets[i] for i in keep]
+        out.pooled_lens = [self.pooled_lens[i] for i in keep]
+        out.indexer_budget = self.indexer_budget
+        idx_arr = mx.array(keep, dtype=mx.int32)
+        if self.keys is not None:
+            out.keys = mx.take(self.keys, idx_arr, axis=0)
+            out.values = mx.take(self.values, idx_arr, axis=0)
+        if self.raw_keys is not None:
+            out.raw_keys = mx.take(self.raw_keys, idx_arr, axis=0)
+        if self.pooled is not None:
+            out.pooled = mx.take(self.pooled, idx_arr, axis=0)
+        return out
+
+    def append_single_caches(self, new_caches: Sequence[QSACache]) -> "BatchedQSACache":
+        """Join newly prefilled single-sequence ``QSACache`` slots into this batched cache."""
+
+        if not new_caches:
+            return self
+        existing = [self.extract_slot(i) for i in range(self.batch_size)]
+        return BatchedQSACache.from_single_caches([*existing, *new_caches])
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for buf in (self.keys, self.values, self.raw_keys, self.pooled):
+            if buf is not None:
+                total += buf.nbytes
+        return total
+
+
+def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
+    size = len(caches[0].state)
+    merged = ArraysCache(size=size)
+    for slot in range(size):
+        present = [c[slot] for c in caches if c[slot] is not None]
+        if not present:
+            merged[slot] = None
+            continue
+        proto = present[0]
+        parts = [
+            c[slot] if c[slot] is not None else mx.zeros_like(proto)
+            for c in caches
+        ]
+        merged[slot] = mx.concatenate(parts, axis=0)
+    return merged
+
+
+def _extract_arrays_cache_slot(cache: ArraysCache, slot_idx: int) -> ArraysCache:
+    size = len(cache.state)
+    out = ArraysCache(size=size)
+    for s in range(size):
+        arr = cache[s]
+        out[s] = None if arr is None else mx.contiguous(arr[slot_idx : slot_idx + 1])
+    return out
+
+
+def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) -> ArraysCache:
+    size = len(cache.state)
+    out = ArraysCache(size=size)
+    idx_arr = mx.array([int(i) for i in keep_indices], dtype=mx.int32)
+    for s in range(size):
+        arr = cache[s]
+        out[s] = None if arr is None else mx.take(arr, idx_arr, axis=0)
+    return out
+
+
+def merge_qwen4_caches(caches_per_slot: Sequence[list[Any]]) -> list[Any]:
+    """Merge ``B`` per-slot Qwen4 model/MTP cache lists into one batched cache list."""
+
+    if not caches_per_slot:
+        raise ValueError("merge_qwen4_caches requires at least one slot cache")
+    n_layers = len(caches_per_slot[0])
+    merged: list[Any] = []
+    for layer_idx in range(n_layers):
+        layer_entries = [slot_cache[layer_idx] for slot_cache in caches_per_slot]
+        first = layer_entries[0]
+        if isinstance(first, QSACache):
+            merged.append(BatchedQSACache.from_single_caches(layer_entries))
+        elif isinstance(first, ArraysCache):
+            merged.append(_merge_arrays_caches(layer_entries))
+        elif first is None:
+            merged.append(None)
+        else:
+            raise TypeError(f"Unsupported cache entry type for Qwen4 batching: {type(first).__name__}")
+    return merged
+
+
+def extract_qwen4_slot_cache(batched_cache: list[Any], slot_idx: int) -> list[Any]:
+    """Extract one slot from a batched Qwen4 cache back into a standalone ``B=1`` cache."""
+
+    out: list[Any] = []
+    for entry in batched_cache:
+        if isinstance(entry, BatchedQSACache):
+            out.append(entry.extract_slot(slot_idx))
+        elif isinstance(entry, ArraysCache):
+            out.append(_extract_arrays_cache_slot(entry, slot_idx))
+        elif entry is None:
+            out.append(None)
+        else:
+            raise TypeError(f"Unsupported batched cache entry type: {type(entry).__name__}")
+    return out
+
+
+def drop_qwen4_batch_slots(batched_cache: list[Any], keep_indices: Sequence[int]) -> list[Any]:
+    """Drop finished slots from a batched Qwen4 cache, keeping ``keep_indices``."""
+
+    out: list[Any] = []
+    for entry in batched_cache:
+        if isinstance(entry, BatchedQSACache):
+            out.append(entry.drop_slots(keep_indices))
+        elif isinstance(entry, ArraysCache):
+            out.append(_drop_arrays_cache_slots(entry, keep_indices))
+        elif entry is None:
+            out.append(None)
+        else:
+            raise TypeError(f"Unsupported batched cache entry type: {type(entry).__name__}")
+    return out
+
+
+def append_qwen4_slot_caches(
+    batched_cache: list[Any], new_slot_caches: Sequence[list[Any]]
+) -> list[Any]:
+    """Join newly prefilled ``B=1`` slot caches into an active batched Qwen4 cache."""
+
+    if not new_slot_caches:
+        return batched_cache
+    out: list[Any] = []
+    for layer_idx, entry in enumerate(batched_cache):
+        new_entries = [slot_cache[layer_idx] for slot_cache in new_slot_caches]
+        if isinstance(entry, BatchedQSACache):
+            out.append(entry.append_single_caches(new_entries))
+        elif isinstance(entry, ArraysCache):
+            out.append(_merge_arrays_caches([entry, *new_entries]))
+        elif entry is None:
+            out.append(None)
+        else:
+            raise TypeError(f"Unsupported batched cache entry type: {type(entry).__name__}")
+    return out
+
+
+def snapshot_qwen4_batch_states(batched_cache: list[Any]) -> list[Any]:
+    """Capture pre-verify GDN/PLE recurrent snapshots (and QSA offsets) for batched rollback."""
+
+    snaps: list[Any] = []
+    for entry in batched_cache:
+        if isinstance(entry, BatchedQSACache):
+            snaps.append((list(entry.offsets), list(entry.pooled_lens)))
+        elif isinstance(entry, ArraysCache):
+            snaps.append(tuple(None if a is None else mx.array(a) for a in entry.state))
+        else:
+            snaps.append(None)
+    return snaps
+
+
+def trim_qwen4_batch_qsa_slots(
+    batched_cache: list[Any], trim_counts: Sequence[int]
+) -> None:
+    """Trim QSA layers in a batched cache by ``trim_counts[b]`` per slot."""
+
+    for entry in batched_cache:
+        if isinstance(entry, BatchedQSACache):
+            entry.trim_slots(trim_counts)
+
+
 class QSAIndexer(nn.Module):
     """Vectorized exact port of the reference indexer for the single-sequence
     causal case (B=1, no padding): every query selects its top
@@ -5871,18 +6342,21 @@ class QSAIndexer(nn.Module):
         q: mx.array,
         pos_start,
         cache,
-        pooled_t: mx.array,
+        pooled: mx.array,
         nb_total: int,
         k_eff: int,
         tile: int,
     ):
-        """A fixed bank's selection in two kernels around the score GEMM and
-        ``argpartition`` (mtplx.kernels.qsa_verify_select), bit for bit with
-        the stock chain below; None keeps that chain.
+        """A fixed bank's selection in fused Metal kernels around top-k
+        (mtplx.kernels.qsa_verify_select); None keeps the stock chain below.
 
-        The lane choice mirrors the stock one: rows-gather when the bank chose
-        it at promotion, for more than one row, and no score tile splits the
-        rows; the dense mask otherwise.
+        Below ``_QSA_POOLED_DIRECT_MIN_BLOCKS`` (4,096 blocks = 16K tokens),
+        keeps the two-kernel ``block_scores`` + ``dense_mask``/``token_lists``
+        chain around the score GEMM and ``argpartition``. At ``>= 4,096`` blocks
+        (16K..1M tokens), bypasses ``cache.pooled_f32_view(nb_total)`` entirely
+        via BF16/FP16-direct ``pooled_block_scores`` + hierarchical
+        ``block_topk_select`` + ``dense_mask_for_context`` / ``token_lists``
+        (5.12x DRAM cut, safe past 1M context and inside ``mx.compile``).
         """
 
         from mtplx.kernels import qsa_verify_select
@@ -5898,10 +6372,61 @@ class QSAIndexer(nn.Module):
             and not (0 < tile < S)
             and bool(getattr(cache, "fixed_rows_gather", False))
         )
-        if not qsa_verify_select.serves(self, S, nb_total, dense=not rows_gather):
+        use_pooled_direct = (
+            _qsa_pooled_direct_enabled()
+            and int(nb_total) >= _QSA_POOLED_DIRECT_MIN_BLOCKS
+            and pooled is not None
+            and pooled.ndim == 3
+            and int(pooled.shape[0]) == 1
+            and int(pooled.shape[1]) >= int(nb_total)
+            and _is_gpu_metal_context()
+        )
+        if not qsa_verify_select.serves(
+            self,
+            S,
+            nb_total,
+            dense=(not rows_gather and not use_pooled_direct),
+        ):
             return None
         if not rows_gather and int(cache.raw_keys.shape[1]) != nb_total * self.ratio:
             return None
+
+        if use_pooled_direct:
+            # Skip cache.pooled_f32_view(nb_total) completely: read BF16/FP16
+            # pooled blocks directly, skip invisible blocks >= max_visible,
+            # and select top-k hierarchically without a 262K global merge sort.
+            masked = qsa_verify_select.pooled_block_scores(
+                q,
+                pooled,
+                pos_start,
+                self._score_divisor(),
+                ratio=self.ratio,
+                nb=nb_total,
+            )
+            if rows_gather:
+                from mtplx.kernels import qsa_block_topk
+
+                scores_2d = masked.reshape(S, nb_total)
+                if k_eff == self.block_topk and qsa_block_topk.serves(scores_2d, k_eff):
+                    part = qsa_block_topk.last_k(scores_2d, k_eff)
+                else:
+                    part = qsa_verify_select.block_topk_select(masked, k_eff)
+                qsa_verify_select.note_engaged(S, "rows-gather")
+                token_idx, token_ok = qsa_verify_select.token_lists(
+                    part, pos_start, ratio=self.ratio, topk=self.block_topk
+                )
+                return ("gather_rows", token_idx, token_ok)
+            part = qsa_verify_select.block_topk_select(masked, k_eff)
+            qsa_verify_select.note_engaged(S, "dense")
+            return qsa_verify_select.dense_mask_for_context(
+                part,
+                pos_start,
+                ratio=self.ratio,
+                topk=self.block_topk,
+                total_blocks=nb_total,
+            )
+
+        pooled_t = cache.pooled_f32_view(nb_total)  # [1,1,D,nb]
         raw = mx.matmul(q.astype(mx.float32), pooled_t)  # [1, S, H, nb]
         masked = qsa_verify_select.block_scores(
             raw,
@@ -5949,46 +6474,71 @@ class QSAIndexer(nn.Module):
         # are graph tensors, so every host comparison on them is skipped and
         # the lane decisions come from the bank's promotion-time flags.
         fixed_capacity = bool(getattr(cache, "fixed_capacity", False))
-        # Cached fp32-transposed pooled view: same values as the old per-call
-        # astype+swapaxes of the whole table (astype of the same bf16 blocks
-        # -> bit-identical scores), without re-materializing 33.5 MB per
-        # layer per token at 262K (#393).
-        pooled_t = cache.pooled_f32_view(nb_total)  # [1,1,D,nb]
+        k_eff = min(self.block_topk, nb_total)
+        tile = _qsa_score_tile_rows()
+        if fixed_capacity:
+            fused = self._verify_select_fused(
+                q, pos_start, cache, pooled, nb_total, k_eff, tile
+            )
+            if fused is not None:
+                return fused
 
         qpos = pos_start + mx.arange(S, dtype=mx.int32)  # abs position
         nb_q = (qpos + 1) // self.ratio  # complete blocks visible per query [S]
         blk = mx.arange(nb_total, dtype=mx.int32)
         valid = blk[None, :] < nb_q[:, None]  # [S, nb]
         neg = mx.array(-mx.inf, dtype=mx.float32)
-        k_eff = min(self.block_topk, nb_total)
 
-        tile = _qsa_score_tile_rows()
-        if fixed_capacity:
-            fused = self._verify_select_fused(
-                q, pos_start, cache, pooled_t, nb_total, k_eff, tile
+        use_pooled_direct = (
+            _qsa_pooled_direct_enabled()
+            and int(nb_total) >= _QSA_POOLED_DIRECT_MIN_BLOCKS
+            and 1 <= int(S) <= 32
+            and not (0 < tile < S)
+            and pooled is not None
+            and pooled.ndim == 3
+            and int(pooled.shape[0]) == 1
+            and int(pooled.shape[1]) >= int(nb_total)
+            and _is_gpu_metal_context()
+        )
+        if use_pooled_direct:
+            from mtplx.kernels import qsa_verify_select
+
+            # Skip cache.pooled_f32_view(nb_total) at >= 16K context (5.12x DRAM cut).
+            masked_scores = qsa_verify_select.pooled_block_scores(
+                q,
+                pooled,
+                pos_start,
+                self._score_divisor(),
+                ratio=self.ratio,
+                nb=nb_total,
             )
-            if fused is not None:
-                return fused
-        if S > 1 and not fixed_capacity and 0 < tile < S:
-            # Tiled scoring (see _qsa_score_tile_rows): bounds the live fp32
-            # score transient at one tile; per-row selection math identical.
-            top_idx = self._tiled_topk(
-                q, pooled_t, nb_q, blk, neg, k_eff, nb_total, tile
-            )
+            top_idx = qsa_verify_select.block_topk_select(masked_scores, k_eff)
         else:
-            scores = mx.matmul(q.astype(mx.float32), pooled_t)  # [1,S,H,nb]
-            scores = (
-                mx.maximum(scores, 0.0).sum(axis=2) / self._score_divisor()
-            )
-            scores = scores[0]  # [S, nb]
-            masked_scores = mx.where(valid, scores, neg)
-            # torch.topk tie-break (lowest index wins). Exact ties are
-            # common: a block whose every head-dot is negative relu-scores
-            # exactly 0.0.
-            masked_scores = masked_scores - blk.astype(mx.float32)[None, :] * 1e-12
-            top_idx = mx.argpartition(masked_scores, kth=nb_total - k_eff, axis=-1)[
-                :, nb_total - k_eff :
-            ]
+            # Cached fp32-transposed pooled view: same values as the old per-call
+            # astype+swapaxes of the whole table (astype of the same bf16 blocks
+            # -> bit-identical scores), without re-materializing 33.5 MB per
+            # layer per token at 262K (#393).
+            pooled_t = cache.pooled_f32_view(nb_total)  # [1,1,D,nb]
+            if S > 1 and not fixed_capacity and 0 < tile < S:
+                # Tiled scoring (see _qsa_score_tile_rows): bounds the live fp32
+                # score transient at one tile; per-row selection math identical.
+                top_idx = self._tiled_topk(
+                    q, pooled_t, nb_q, blk, neg, k_eff, nb_total, tile
+                )
+            else:
+                scores = mx.matmul(q.astype(mx.float32), pooled_t)  # [1,S,H,nb]
+                scores = (
+                    mx.maximum(scores, 0.0).sum(axis=2) / self._score_divisor()
+                )
+                scores = scores[0]  # [S, nb]
+                masked_scores = mx.where(valid, scores, neg)
+                # torch.topk tie-break (lowest index wins). Exact ties are
+                # common: a block whose every head-dot is negative relu-scores
+                # exactly 0.0.
+                masked_scores = masked_scores - blk.astype(mx.float32)[None, :] * 1e-12
+                top_idx = mx.argpartition(masked_scores, kth=nb_total - k_eff, axis=-1)[
+                    :, nb_total - k_eff :
+                ]
 
         if S > 1 and not fixed_capacity and _qsa_large_prefill_enabled(S, total):
             # Preserve the eager score/top-k expression as an independently
@@ -6121,6 +6671,23 @@ class QSAIndexer(nn.Module):
         # Blocks -> tokens, plus the visible tail, intersected with causal.
         if S == 1:
             _qsa_prefill_count("decode_dense_mask")
+        if use_pooled_direct:
+            from mtplx.kernels import qsa_verify_select
+
+            mask = qsa_verify_select.dense_mask_for_context(
+                top_idx,
+                pos_start,
+                ratio=self.ratio,
+                topk=self.block_topk,
+                total_blocks=nb_total,
+            )
+            if not fixed_capacity and nb_total * self.ratio < total:
+                extra_tpos = mx.arange(nb_total * self.ratio, total, dtype=mx.int32)
+                extra_tail = (extra_tpos[None, :] >= (nb_q[:, None] * self.ratio)) & (
+                    extra_tpos[None, :] <= qpos[:, None]
+                )
+                mask = mx.concatenate([mask, extra_tail[None, None, :, :]], axis=-1)
+            return mask
         tok_sel = mx.repeat(selected, self.ratio, axis=1)
         if fixed_capacity:
             # Fixed bank: the mask spans the static raw-key capacity so the
@@ -7043,6 +7610,146 @@ class QSAIndexer(nn.Module):
     ) -> Optional[mx.array]:
         return self._call_rows(hidden, pos_start, cache, qk_rows, decode=False)
 
+    def _extend_pooled_batched(
+        self,
+        cache: BatchedQSACache,
+        end_offsets: list[int],
+    ) -> Optional[mx.array]:
+        """Pool any newly completed blocks across ragged batch slots, bit-identical to single-seq."""
+
+        B = cache.batch_size
+        ratio = self.ratio
+        old_nbs = [min(cache.pooled_lens[b], cache.offsets[b] // ratio) for b in range(B)]
+        new_nbs = [int(end_b) // ratio for end_b in end_offsets]
+        max_new_nb = max(new_nbs)
+        if max_new_nb <= 0:
+            cache.pooled_lens = new_nbs
+            return None
+        deltas = [max(0, new_nbs[b] - old_nbs[b]) for b in range(B)]
+        max_delta = max(deltas)
+        if max_delta > 0:
+            blk_ids_rows = []
+            blk_valid_rows = []
+            for b in range(B):
+                row_ids = []
+                row_ok = []
+                for d in range(max_delta):
+                    if d < deltas[b]:
+                        row_ids.append(old_nbs[b] + d)
+                        row_ok.append(True)
+                    else:
+                        row_ids.append(0)
+                        row_ok.append(False)
+                blk_ids_rows.append(row_ids)
+                blk_valid_rows.append(row_ok)
+            blk_ids = mx.array(blk_ids_rows, dtype=mx.int32)  # [B, max_delta]
+            blk_valid = mx.array(blk_valid_rows, dtype=mx.bool_)  # [B, max_delta]
+            tok_ids = (
+                blk_ids[:, :, None] * ratio + mx.arange(ratio, dtype=mx.int32)[None, None, :]
+            )  # [B, max_delta, ratio]
+            b_idx_3d = mx.arange(B, dtype=mx.int32)[:, None, None]
+            raw_blocks = cache.raw_keys[b_idx_3d, tok_ids, :]  # [B, max_delta, ratio, D]
+            pooled_new = raw_blocks.astype(mx.float32).mean(axis=2).astype(raw_blocks.dtype)
+            pooled_new = self.k_layernorm(pooled_new)
+            pooled_new = _apply_partial_rope_batched(
+                pooled_new,
+                blk_ids * ratio,
+                self._inv_freq,
+                self._rope_attention_scaling,
+            )
+            cache._ensure_pooled_capacity(max_new_nb, pooled_new)
+            b_idx_2d = mx.arange(B, dtype=mx.int32)[:, None]
+            existing = cache.pooled[b_idx_2d, blk_ids, :]
+            cache.pooled[b_idx_2d, blk_ids, :] = mx.where(
+                blk_valid[:, :, None], pooled_new, existing
+            )
+        cache.pooled_lens = new_nbs
+        return cache.pooled[:, :max_new_nb, :]
+
+    def _call_batched(
+        self,
+        hidden: mx.array,
+        cache: BatchedQSACache,
+        qk_rows: Optional[mx.array],
+    ):
+        """Ragged multi-sequence QSA selection for ``B = 1..16`` (AR and MTP verify)."""
+
+        B, S, _ = hidden.shape
+        cache.indexer_budget = self.block_topk * self.ratio
+        pos_starts = list(cache.offsets)
+        pos_arr = mx.array(pos_starts, dtype=mx.int32)  # [B]
+        end_offsets = [p + int(S) for p in pos_starts]
+        max_nb = max(end_offsets) // self.ratio
+
+        qk = self.index_qk_proj(hidden) if qk_rows is None else qk_rows
+        q, k = mx.split(qk, [self.n_heads * self.head_dim], axis=-1)
+        q = q.reshape(B, S, self.n_heads, self.head_dim)
+        k = k.reshape(B, S, self.head_dim)
+
+        cache.write_raw_batched(k)
+        pooled = self._extend_pooled_batched(cache, end_offsets)
+        if _QSA_HISTORY_ONLY.get():
+            return None
+        if max_nb <= self.block_topk or pooled is None:
+            return ("batched_dense", pos_arr)
+
+        q = self.q_layernorm(q)
+        positions = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]
+        q = _apply_partial_rope_batched(
+            q, positions, self._inv_freq, self._rope_attention_scaling
+        )
+
+        from mtplx.kernels import qsa_verify_select
+
+        k_eff = min(self.block_topk, max_nb)
+        if _is_gpu_metal_context() and q.dtype in (mx.bfloat16, mx.float16, mx.float32):
+            masked = qsa_verify_select.pooled_block_scores(
+                q,
+                pooled,
+                pos_arr,
+                self._score_divisor(),
+                ratio=self.ratio,
+                nb=max_nb,
+            )  # [B, S, max_nb] (or [S, max_nb] if B == 1)
+            if masked.ndim == 2:
+                masked = masked[None, :, :]
+        else:
+            pooled_t = mx.swapaxes(pooled.astype(mx.float32), 1, 2)[:, None, :, :]
+            raw = mx.matmul(q.astype(mx.float32), pooled_t)  # [B, S, H, max_nb]
+            scores = mx.maximum(raw, 0.0).sum(axis=2) / self._score_divisor()
+            nb_q = (positions + 1) // self.ratio  # [B, S]
+            blk = mx.arange(max_nb, dtype=mx.int32)[None, None, :]
+            masked = mx.where(
+                blk < nb_q[:, :, None],
+                scores,
+                mx.array(-mx.inf, dtype=mx.float32),
+            )
+            masked = masked - blk.astype(mx.float32) * 1e-12
+
+        top_blocks = qsa_verify_select.block_topk_select(masked, k_eff)  # [B, S, k_eff]
+        if _is_gpu_metal_context():
+            token_idx, token_ok = qsa_verify_select.token_lists(
+                top_blocks, pos_arr, ratio=self.ratio, topk=self.block_topk
+            )
+        else:
+            nb_q = (positions + 1) // self.ratio
+            blk_i32 = top_blocks.astype(mx.int32)
+            blk_ok = blk_i32 < nb_q[:, :, None]
+            tok_blocks = (
+                blk_i32[:, :, :, None] * self.ratio
+                + mx.arange(self.ratio, dtype=mx.int32)[None, None, None, :]
+            ).reshape(B, S, -1)
+            blocks_ok = mx.repeat(blk_ok, self.ratio, axis=2)
+            tail_tok = (
+                nb_q[:, :, None] * self.ratio
+                + mx.arange(self.ratio, dtype=mx.int32)[None, None, :]
+            )
+            tail_ok = tail_tok <= positions[:, :, None]
+            token_idx = mx.concatenate([tok_blocks, tail_tok], axis=2)
+            token_ok = mx.concatenate([blocks_ok, tail_ok], axis=2)
+            token_idx = mx.where(token_ok, token_idx, mx.array(0, dtype=mx.int32))
+        return ("batched_gather_rows", token_idx, token_ok, pos_arr)
+
     def __call__(
         self,
         hidden: mx.array,
@@ -7051,8 +7758,12 @@ class QSAIndexer(nn.Module):
         qk_rows: Optional[mx.array] = None,
     ) -> Optional[mx.array]:
         B, S, _ = hidden.shape
+        if isinstance(cache, BatchedQSACache):
+            return self._call_batched(hidden, cache, qk_rows)
         if B != 1:
-            raise NotImplementedError("qwen4_exp QSA serves single sequences (B=1)")
+            raise ValueError(
+                f"qwen4_exp QSA B={B} > 1 requires a BatchedQSACache (got {type(cache).__name__})"
+            )
         if S == 1:
             return self._call_decode(hidden, pos_start, cache, qk_rows)
         return self._call_prefill(hidden, pos_start, cache, qk_rows)
@@ -7241,6 +7952,42 @@ def _qsa_blocks_to_dense_mask(
     return ((token_selected | tail) & causal)[None, None]
 
 
+def _qsa_batched_rows_gather_attention_fallback(
+    q: mx.array,
+    bank_k: mx.array,
+    bank_v: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+) -> mx.array:
+    """Portable vectorized batched rows-gather attention for geometries outside Metal fast path."""
+
+    B, H_q, S, D = (int(d) for d in q.shape)
+    H_kv = int(bank_k.shape[1])
+    rep = H_q // H_kv
+    b_idx = mx.arange(B, dtype=mx.int32)[:, None, None, None]
+    h_idx = mx.arange(H_kv, dtype=mx.int32)[None, :, None, None]
+    t_idx = token_idx[:, None, :, :]  # [B, 1, S, W]
+    k_sel = bank_k[b_idx, h_idx, t_idx, :]  # [B, H_kv, S, W, D]
+    v_sel = bank_v[b_idx, h_idx, t_idx, :]  # [B, H_kv, S, W, D]
+    q_g = q.reshape(B, H_kv, rep, S, 1, D)
+    scores = (
+        mx.matmul(
+            q_g.astype(mx.float32),
+            mx.swapaxes(k_sel.astype(mx.float32), -1, -2)[:, :, None, :, :, :],
+        )
+        * float(scale)
+    )  # [B, H_kv, rep, S, 1, W]
+    scores = mx.where(
+        token_ok[:, None, None, :, None, :],
+        scores,
+        mx.array(-mx.inf, dtype=mx.float32),
+    )
+    probs = mx.softmax(scores, axis=-1).astype(q.dtype)
+    out = mx.matmul(probs, v_sel[:, :, None, :, :, :])  # [B, H_kv, rep, S, 1, D]
+    return out.reshape(B, H_q, S, D)
+
+
 class Attention(nn.Module):
     """Gated GQA (qwen3_5 style: double-width q_proj, sigmoid output gate,
     per-head q/k RMSNorm, partial rotary) masked by the QSA indexer.
@@ -7325,7 +8072,142 @@ class Attention(nn.Module):
             return False
         return _glue.qsa_rope_installed()
 
+    def _call_batched(self, x: mx.array, cache: BatchedQSACache) -> mx.array:
+        """Concurrent ragged-offset batched QSA attention (``B = 1..16``, AR and MTP verify)."""
+
+        B, S, _ = x.shape
+        pos_starts = list(cache.offsets)
+        pos_arr = mx.array(pos_starts, dtype=mx.int32)
+        kv_lens = [p + int(S) for p in pos_starts]
+        kv_len_arr = mx.array(kv_lens, dtype=mx.int32)
+
+        fused = getattr(self, "qkv_fused", None)
+        if fused is not None:
+            outs = fused(x)
+            if len(outs) == 4:
+                q, k, v, idx_rows = outs
+            else:
+                q, k, v = outs
+                idx_rows = None
+            sel_mask = (
+                self.indexer._call_batched(x, cache, idx_rows)
+                if self.indexer is not None
+                else ("batched_dense", pos_arr)
+            )
+        else:
+            sel_mask = (
+                self.indexer._call_batched(x, cache, None)
+                if self.indexer is not None
+                else ("batched_dense", pos_arr)
+            )
+            q = _linear(self.q_proj, x)
+            k = _linear(self.k_proj, x)
+            v = _linear(self.v_proj, x)
+
+        q, gate_heads = mx.split(q.reshape(B, S, self.n_heads, -1), 2, axis=-1)
+        gate = gate_heads.reshape(B, S, -1)
+        k = k.reshape(B, S, self.n_kv_heads, -1)
+        v = v.reshape(B, S, self.n_kv_heads, -1)
+
+        if (
+            _qsa_dense_verify_fused_enabled()
+            and 1 <= int(S) <= 16
+            and not self.training
+            and _is_gpu_metal_context()
+            and self.head_dim in (128, 256)
+            and q.dtype in (mx.bfloat16, mx.float16)
+            and k.dtype == q.dtype
+            and self.q_norm.weight.dtype == q.dtype
+            and self.k_norm.weight.dtype == q.dtype
+        ):
+            from mtplx.kernels.qsa_dense_verify_fused import fused_qk_norm_mrope
+
+            q, k = fused_qk_norm_mrope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self._inv_freq,
+                pos_start=pos_arr,
+                eps=float(self.q_norm.eps),
+                attention_scaling=float(self._rope_attention_scaling),
+                head_major=True,
+            )
+            v = v.transpose(0, 2, 1, 3)
+        else:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            positions = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]
+            q = _apply_partial_rope_batched(
+                q, positions, self._inv_freq, self._rope_attention_scaling
+            )
+            k = _apply_partial_rope_batched(
+                k, positions, self._inv_freq, self._rope_attention_scaling
+            )
+            q = q.transpose(0, 2, 1, 3)
+            k = k.transpose(0, 2, 1, 3)
+            v = v.transpose(0, 2, 1, 3)
+
+        bank_k, bank_v = cache.update_kv_batched(k, v)
+        if _QSA_HISTORY_ONLY.get():
+            return None
+
+        if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "batched_gather_rows":
+            _, tok_idx, tok_ok, _ = sel_mask
+            from mtplx.kernels import qsa_rows_attend
+
+            if _is_gpu_metal_context() and qsa_rows_attend.batched_geometry_served(
+                q, bank_k, tok_idx, self.indexer.ratio
+            ):
+                out = qsa_rows_attend.batched_attention(
+                    q, bank_k, bank_v, tok_idx, tok_ok, self.scale
+                )
+            else:
+                out = _qsa_batched_rows_gather_attention_fallback(
+                    q, bank_k, bank_v, tok_idx, tok_ok, self.scale
+                )
+            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+            return _linear(self.o_proj, attention_gate(out, gate))
+
+        # Batched dense causal (all slots within QSA budget): use fused Metal
+        # ragged-kv_len kernel when geometry matches, else portable SDPA.
+        if (
+            _qsa_dense_verify_fused_enabled()
+            and 1 <= int(S) <= 16
+            and not self.training
+            and _is_gpu_metal_context()
+        ):
+            from mtplx.kernels.qsa_dense_verify_fused import (
+                qsa_dense_verify_fused,
+                qsa_dense_verify_supported,
+            )
+
+            if qsa_dense_verify_supported(q, bank_k, bank_v, gate_heads):
+                out = qsa_dense_verify_fused(
+                    q,
+                    bank_k,
+                    bank_v,
+                    gate_heads,
+                    scale=self.scale,
+                    kv_len=kv_len_arr,
+                )
+                return _linear(self.o_proj, out)
+
+        t_max = max(kv_lens)
+        k_live = bank_k[:, :, :t_max, :]
+        v_live = bank_v[:, :, :t_max, :]
+        qpos = pos_arr[:, None] + mx.arange(S, dtype=mx.int32)[None, :]  # [B, S]
+        tpos = mx.arange(t_max, dtype=mx.int32)[None, None, :]  # [1, 1, t_max]
+        mask = (tpos <= qpos[:, :, None])[:, None, :, :]  # [B, 1, S, t_max]
+        out = mx.fast.scaled_dot_product_attention(
+            q, k_live, v_live, scale=self.scale, mask=mask
+        )
+        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+        return _linear(self.o_proj, attention_gate(out, gate))
+
     def __call__(self, x: mx.array, cache: QSACache) -> mx.array:
+        if isinstance(cache, BatchedQSACache):
+            return self._call_batched(x, cache)
         B, S, _ = x.shape
         pos_start = cache.offset
         # A fixed-capacity bank (the compiled verify lane) owns its rotary
@@ -9151,7 +10033,7 @@ class NGramEmbedding(nn.Module):
                 from mtplx.kernels import ple_fast_decode as _pfd
 
                 total_heads = (int(self.ngram_size) - 1) * int(self.heads_per_ngram)
-                use_fast_ple = _pfd.ple_fast_decode_eligible(B, S, total_heads)
+                use_fast_ple = _pfd.ple_fast_decode_batched_eligible(B, S, total_heads)
             if use_fast_ple:
                 mult, sizes, offs = self._np_consts()
                 rows, new_hist = _pfd.fast_ngram_rows_np(
@@ -9363,7 +10245,7 @@ class PLELayer(nn.Module):
             and not self.training
             and _is_gpu_metal_context()
             and hidden.ndim == 3
-            and int(hidden.shape[0]) == 1
+            and 1 <= int(hidden.shape[0]) <= 16
             and 1 <= int(hidden.shape[1]) <= 16
             and hidden.dtype in (mx.bfloat16, mx.float16)
         ):
@@ -9679,6 +10561,7 @@ class Qwen4ExpTextModel(nn.Module):
             # GDN states are S-invariant so the same run fns serve all
             # widths. Prefill and masked/padded forwards stay eager.
             1 <= h.shape[1] <= 4
+            and h.shape[0] == 1
             and taps is None
             and ssm_mask is None
             and not self._gdn_compile_explicit_off
@@ -10079,6 +10962,121 @@ class Qwen4ExpTextModel(nn.Module):
                 entry._mtplx_verify_ple = None
         return True
 
+    def commit_verified_window_batched(
+        self,
+        cache: list[Any],
+        snapshot_states: list[Any],
+        *,
+        keep_tokens_per_slot: Sequence[int],
+        verified_tokens: int,
+    ) -> bool:
+        """Per-slot repair-free commit for a concurrent batched speculative window.
+
+        Each slot ``b`` keeps ``keep_tokens_per_slot[b]`` in ``[1, verified_tokens]``:
+        * QSA layers trim each slot by ``verified_tokens - keep_b`` in O(1).
+        * Slots with ``keep_b == verified_tokens`` retain their post-verify GDN/PLE state.
+        * Slots with ``keep_b < verified_tokens`` replay ONLY their kept rows on the
+          lightweight GDN recurrence (and PLE conv/ngram on the PLE layer) from the
+          pre-verify snapshot — zero trunk re-forward.
+        """
+
+        from mlx_lm.models.gated_delta import gated_delta_update
+
+        B = len(keep_tokens_per_slot)
+        S = int(verified_tokens)
+        keeps = [int(k) for k in keep_tokens_per_slot]
+        if B <= 0 or len(cache) != len(self.layers) or any(k < 1 or k > S for k in keeps):
+            return False
+
+        # All-accepted fast path: drop captured rows and return immediately.
+        if all(k == S for k in keeps):
+            for entry in cache:
+                if entry is None:
+                    continue
+                if getattr(entry, "_mtplx_verify_rows", None) is not None:
+                    entry._mtplx_verify_rows = None
+                if getattr(entry, "_mtplx_verify_ple", None) is not None:
+                    entry._mtplx_verify_ple = None
+            return True
+
+        trims = [S - k for k in keeps]
+        for i, (layer, entry) in enumerate(zip(self.layers, cache)):
+            if entry is None:
+                return False
+            if isinstance(entry, BatchedQSACache):
+                entry.trim_slots(trims)
+                continue
+            pre = snapshot_states[i] if snapshot_states is not None else None
+            if pre is None:
+                return False
+            rows = getattr(entry, "_mtplx_verify_rows", None)
+            if rows is None or int(rows[0].shape[1]) != S:
+                return False
+            qkv, q, k, v, a, b_arr = rows
+            gdn = layer.linear_attn
+            n_keep = gdn.conv_kernel_size - 1
+            new_conv_parts = []
+            new_ssm_parts = []
+            for slot_b, keep_b in enumerate(keeps):
+                if keep_b == S:
+                    new_conv_parts.append(entry[0][slot_b : slot_b + 1])
+                    new_ssm_parts.append(entry[1][slot_b : slot_b + 1])
+                    continue
+                conv_pre_b = (
+                    pre[0][slot_b : slot_b + 1]
+                    if pre[0] is not None
+                    else mx.zeros((1, n_keep, qkv.shape[2]), dtype=qkv.dtype)
+                )
+                ssm_pre_b = None if pre[1] is None else pre[1][slot_b : slot_b + 1]
+                _, ssm_b = gated_delta_update(
+                    q[slot_b : slot_b + 1, :keep_b],
+                    k[slot_b : slot_b + 1, :keep_b],
+                    v[slot_b : slot_b + 1, :keep_b],
+                    a[slot_b : slot_b + 1, :keep_b],
+                    b_arr[slot_b : slot_b + 1, :keep_b],
+                    gdn.A_log,
+                    gdn.dt_bias,
+                    ssm_pre_b,
+                    None,
+                    use_kernel=not gdn.training,
+                )
+                conv_in_b = mx.concatenate([conv_pre_b, qkv[slot_b : slot_b + 1, :keep_b]], axis=1)
+                new_conv_parts.append(mx.contiguous(conv_in_b[:, -n_keep:, :]))
+                new_ssm_parts.append(ssm_b)
+            entry[0] = mx.concatenate(new_conv_parts, axis=0)
+            entry[1] = mx.concatenate(new_ssm_parts, axis=0)
+            entry._mtplx_verify_rows = None
+
+            if getattr(layer, "ple", None) is not None:
+                ple_cap = getattr(entry, "_mtplx_verify_ple", None)
+                if ple_cap is None or len(pre) < 4:
+                    return False
+                h_in, ids = ple_cap
+                ple = layer.ple
+                conv_ple_parts = []
+                ngram_parts = []
+                for slot_b, keep_b in enumerate(keeps):
+                    if keep_b == S:
+                        conv_ple_parts.append(entry[ple.CONV_IDX][slot_b : slot_b + 1])
+                        ngram_parts.append(entry[ple.NGRAM_IDX][slot_b : slot_b + 1])
+                        continue
+                    slot_c = ArraysCache(size=4)
+                    slot_c[ple.CONV_IDX] = (
+                        None if pre[ple.CONV_IDX] is None else pre[ple.CONV_IDX][slot_b : slot_b + 1]
+                    )
+                    slot_c[ple.NGRAM_IDX] = (
+                        None if pre[ple.NGRAM_IDX] is None else pre[ple.NGRAM_IDX][slot_b : slot_b + 1]
+                    )
+                    kept_ids_b = ids[slot_b : slot_b + 1, :keep_b]
+                    ple.ple_embedding.stage(kept_ids_b, slot_c, ple.NGRAM_IDX)
+                    ple(h_in[slot_b : slot_b + 1, :keep_b], kept_ids_b, slot_c)
+                    conv_ple_parts.append(slot_c[ple.CONV_IDX])
+                    ngram_parts.append(slot_c[ple.NGRAM_IDX])
+                entry[ple.CONV_IDX] = mx.concatenate(conv_ple_parts, axis=0)
+                entry[ple.NGRAM_IDX] = mx.concatenate(ngram_parts, axis=0)
+                entry._mtplx_verify_ple = None
+        return True
+
     def commit_speculative_tree_path(
         self,
         cache,
@@ -10342,7 +11340,10 @@ class Qwen4ExpMTP(nn.Module):
     def fuse_and_run(self, widened: mx.array, tok_emb: mx.array, cache) -> mx.array:
         """Fuse (widened, token embedding) and run the head's layers; returns
         the PRE-mixer widened output — the recursion state for deeper drafts."""
-        h = self._mtp_prepare_inputs_impl(widened, tok_emb)
+        if int(widened.shape[0]) == 1 and int(widened.shape[1]) == 1:
+            h = self._mtp_prepare_inputs_impl(widened, tok_emb)
+        else:
+            h = self._prepare_inputs_eager(widened, tok_emb)
         # cache is the make_mtp_cache() list (runtime convention): one
         # QSACache entry for each of the head's layers.
         for index, layer in enumerate(self.layers):

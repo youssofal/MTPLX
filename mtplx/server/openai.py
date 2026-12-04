@@ -2501,15 +2501,36 @@ def _publish_ngram_prewarm_reservation(args: Any) -> dict[str, Any]:
             getattr(args, "model", None), tokens
         )
         # The KV estimate undercounts what the engine takes on a long prompt
-        # (bank, indexer promotion, prefill scratch): reserve its whole growth
-        # to the budget when that is larger (2026-09-03 crash receipt).
+        # (bank, indexer promotion, prefill scratch): reserve growth when larger
+        # (2026-09-03 crash receipt), but exclude the reclaimable session-bank
+        # headroom ceiling so smaller models on large Macs (e.g. 21.5 GiB 35B on
+        # 128 GB) do not falsely zero out the n-gram pre-read budget.
         growth, growth_source = estimate_engine_growth_bytes(
             getattr(args, "model", None)
         )
-        if int(growth) > int(reserved):
-            reserved, source = int(growth), growth_source
-        set_prewarm_reservation(reserved, source)
-        return {"bytes": int(reserved), "source": source, "tokens": tokens}
+        from mtplx.memory_plan import (
+            BANK_CAP_BYTES,
+            TRANSIENT_RESERVE_CAP_BYTES,
+        )
+
+        reserved_i = max(0, int(reserved))
+        growth_i = max(0, int(growth))
+        effective_growth = growth_i
+        if reserved_i > 0:
+            non_reclaimable_cap = reserved_i + int(TRANSIENT_RESERVE_CAP_BYTES)
+            if effective_growth > non_reclaimable_cap:
+                effective_growth = non_reclaimable_cap
+                growth_source = f"{growth_source} (capped_non_reclaimable)"
+        elif effective_growth > int(BANK_CAP_BYTES):
+            effective_growth = max(
+                int(TRANSIENT_RESERVE_CAP_BYTES),
+                effective_growth - int(BANK_CAP_BYTES),
+            )
+            growth_source = f"{growth_source} (excl_reclaimable_bank)"
+        if effective_growth > reserved_i:
+            reserved_i, source = effective_growth, growth_source
+        set_prewarm_reservation(reserved_i, source)
+        return {"bytes": reserved_i, "source": source, "tokens": tokens}
     except Exception as error:  # a startup knob must not break startup
         return {"bytes": 0, "source": f"unavailable: {error!r}", "tokens": 0}
 
@@ -29987,18 +30008,738 @@ def _default_kv_layout_for_compute_mode(compute_mode: Any) -> Any:
     return KvLayout.TOKEN_MAJOR
 
 
+def _qwen4_concurrent_batch_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_QWEN4_CONCURRENT_BATCH") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _qwen4_batch_mtp_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_QWEN4_BATCH_MTP") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _qwen4_cohort_wait_seconds() -> float:
+    raw = os.environ.get("MTPLX_QWEN4_COHORT_WAIT_MS", "8")
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError):
+        ms = 8.0
+    return max(0.0, ms / 1000.0)
+
+
+def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
+    """Return ``(model, language_model)`` if ``state.runtime.model`` is a live ``qwen4_exp`` model."""
+
+    runtime = getattr(state, "runtime", None)
+    model = getattr(runtime, "model", None)
+    if model is None:
+        return None, None
+    try:
+        from mtplx.models import qwen4_exp as _q4
+    except Exception:
+        return None, None
+    if isinstance(model, _q4.Model):
+        return model, model.language_model
+    if isinstance(model, _q4.TextModel):
+        return model, model
+    return None, None
+
+
+class _Qwen4ConcurrencyGate:
+    """Zero-poll ``threading.Condition`` gate separating solo ``B=1`` from concurrent ``B>=2``.
+
+    * A lone request waits at most ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms)
+      and, if no peer arrives, returns ``False`` so it stays on the 100%
+      untouched single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``).
+    * When a 2nd..Nth request arrives (or joins mid-flight while a V3 batch is
+      already active), ``notify_all()`` wakes waiting peers in <0.1 ms and routes
+      the cohort into ``V3ServerSchedulerAdapter`` + ``Qwen4ConcurrentBatchCoordinator``.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.waiting: int = 0
+        self.active_v3: int = 0
+
+    def enter_if_concurrent(
+        self,
+        state: Any,
+        adapter: Any,
+        kwargs: Mapping[str, Any],
+    ) -> bool:
+        if not _qwen4_concurrent_batch_enabled():
+            return False
+        if int(getattr(adapter, "max_lanes", 1) or 1) <= 1:
+            return False
+        obs = kwargs.get("request_observability") or {}
+        if (
+            bool(obs.get("warmup"))
+            or bool(kwargs.get("background_request"))
+            or kwargs.get("constraint_spec") is not None
+            or kwargs.get("client_controls")
+            or kwargs.get("first_token_logprobs_top_k") is not None
+            or kwargs.get("vision_splice") is not None
+        ):
+            return False
+
+        wait_s = _qwen4_cohort_wait_seconds()
+        scheduler = getattr(adapter, "scheduler", None)
+
+        def _has_peer() -> bool:
+            if self.waiting > 1 or self.active_v3 > 0:
+                return True
+            if _dashboard_in_flight_count(state) > 1:
+                return True
+            if scheduler is not None and callable(getattr(scheduler, "has_pending_work", None)):
+                try:
+                    if scheduler.has_pending_work():
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        with self._cond:
+            if self.waiting > 0 or self.active_v3 > 0 or _has_peer():
+                self.active_v3 += 1
+                self._cond.notify_all()
+                return True
+            self.waiting += 1
+            try:
+                if wait_s > 0.0:
+                    self._cond.wait(timeout=wait_s)
+                if _has_peer():
+                    self.active_v3 += 1
+                    self._cond.notify_all()
+                    return True
+                return False
+            finally:
+                self.waiting -= 1
+
+    def leave_v3(self) -> None:
+        with self._cond:
+            self.active_v3 = max(0, self.active_v3 - 1)
+
+
+class _Qwen4BatchedExecutionDriver:
+    """Live ``B = 1..16`` shared-weight prefill + ragged batched decode driver for Qwen4/Flash-Next.
+
+    Binds into ``Qwen4ConcurrentBatchCoordinator`` so concurrent requests execute
+    one shared-weight trunk forward per microbatch using ``BatchedQSACache`` +
+    already-landed batched Metal kernels (``qsa_verify_select.pooled_block_scores``,
+    ``qsa_rows_attend.batched_attention``, ``qsa_dense_verify_fused``,
+    ``ple_fast_decode``), with optional batched MTP speculative verification
+    (``commit_verified_window_batched``) and persistent zero-copy cohort caching.
+    """
+
+    def __init__(self, state: Any, model: Any, lm: Any) -> None:
+        self.state = state
+        self.model = model
+        self.lm = lm
+        self._materialize_module_constants(model)
+        self._lock = threading.RLock()
+        self._live_slot_ids: set[int] = set()
+        self._slot_single_caches: dict[int, list[Any]] = {}
+        self._slot_single_mtp_caches: dict[int, list[Any]] = {}
+        self._active_slot_ids: tuple[int, ...] = ()
+        self._active_cache: list[Any] | None = None
+        self._active_mtp_cache: list[Any] | None = None
+        self.ar_batched_steps: int = 0
+        self.mtp_batched_steps: int = 0
+
+    @staticmethod
+    def _materialize_module_constants(root: Any) -> None:
+        """Eval lazy private array buffers (e.g. ``_inv_freq``, ``_mrope_axes``) on
+        the load thread so the dedicated GPU owner thread never encounters arrays
+        bound to another thread's MLX stream."""
+        try:
+            import mlx.core as mx
+
+            arrays: list[mx.array] = []
+            visited: set[int] = set()
+            stack = [root]
+            while stack:
+                mod = stack.pop()
+                if mod is None or id(mod) in visited:
+                    continue
+                visited.add(id(mod))
+                vals = list(getattr(mod, "__dict__", {}).values())
+                if isinstance(mod, dict):
+                    vals.extend(mod.values())
+                for val in vals:
+                    if isinstance(val, mx.array):
+                        arrays.append(val)
+                    elif isinstance(val, (list, tuple)):
+                        for item in val:
+                            if isinstance(item, mx.array):
+                                arrays.append(item)
+                            elif isinstance(item, dict) or hasattr(item, "__dict__"):
+                                stack.append(item)
+                    elif isinstance(val, dict) or hasattr(val, "__dict__"):
+                        stack.append(val)
+            if arrays:
+                mx.eval(*arrays)
+        except Exception:
+            pass
+
+    def _has_mtp(self) -> bool:
+        return (
+            _qwen4_batch_mtp_enabled()
+            and getattr(self.lm, "mtp", None) is not None
+            and callable(getattr(self.model, "make_mtp_cache", None))
+        )
+
+    def _resolve_stop_ids(self, slot: Any) -> set[int]:
+        gen_kw = slot.metadata.get("generation_kwargs") or {}
+        explicit = gen_kw.get("stop_token_ids")
+        if explicit is not None:
+            return {int(t) for t in explicit}
+        tok = getattr(getattr(self.state, "runtime", None), "tokenizer", None)
+        if tok is not None:
+            try:
+                return {int(t) for t in _default_stop_tokens(tok)}
+            except Exception:
+                pass
+        return set()
+
+    @staticmethod
+    def _is_pure_greedy(slot: Any) -> bool:
+        sampler = slot.metadata.get("sampler")
+        if sampler is None:
+            return True
+        temp = float(getattr(sampler, "temperature", 0.0) or 0.0)
+        pres = float(getattr(sampler, "presence_penalty", 0.0) or 0.0)
+        freq = float(getattr(sampler, "frequency_penalty", 0.0) or 0.0)
+        rep = float(getattr(sampler, "repetition_penalty", 1.0) or 1.0)
+        bias = getattr(sampler, "logit_bias", ()) or ()
+        return temp <= 0.0 and pres == 0.0 and freq == 0.0 and rep == 1.0 and not bias
+
+    def _sample_from_row(self, logits_1d: Any, slot: Any, slot_state: Any) -> int:
+        import mlx.core as mx
+        import numpy as np
+
+        sampler = slot.metadata.get("sampler")
+        if self._is_pure_greedy(slot) or sampler is None:
+            tok = mx.argmax(logits_1d, axis=-1)
+            mx.eval(tok)
+            return int(tok.item())
+        from mtplx.sampling import distribution_from_logits, sample_from_distribution
+
+        rng = slot_state.extra.get("rng")
+        if rng is None:
+            rng = np.random.default_rng(int(getattr(slot.rng, "seed", 0) or 0))
+            slot_state.extra["rng"] = rng
+        counts = slot_state.extra.setdefault("token_counts", {})
+        logits_np = np.asarray(logits_1d.astype(mx.float32))
+        dist = distribution_from_logits(logits_np, sampler, token_counts=counts)
+        return int(sample_from_distribution(dist, rng))
+
+    def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
+        from mtplx.models.qwen4_exp import (
+            append_qwen4_slot_caches,
+            drop_qwen4_batch_slots,
+            extract_qwen4_slot_cache,
+            merge_qwen4_caches,
+        )
+
+        if self._active_cache is not None and self._active_slot_ids == req_ids:
+            return
+
+        if self._active_cache is not None:
+            old_ids = self._active_slot_ids
+            old_set = set(old_ids)
+            req_set = set(req_ids)
+            # Fast shrink: every requested slot is already in the active batch.
+            if req_set.issubset(old_set):
+                for idx, sid in enumerate(old_ids):
+                    if sid not in req_set and sid in self._live_slot_ids:
+                        self._slot_single_caches[sid] = extract_qwen4_slot_cache(
+                            self._active_cache, idx
+                        )
+                        if self._active_mtp_cache is not None:
+                            self._slot_single_mtp_caches[sid] = extract_qwen4_slot_cache(
+                                self._active_mtp_cache, idx
+                            )
+                keep = [old_ids.index(sid) for sid in req_ids]
+                self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep)
+                if self._active_mtp_cache is not None:
+                    self._active_mtp_cache = drop_qwen4_batch_slots(
+                        self._active_mtp_cache, keep
+                    )
+                self._active_slot_ids = req_ids
+                return
+
+            # Fast append: new slots join the tail of the active cohort.
+            if (
+                len(req_ids) > len(old_ids)
+                and req_ids[: len(old_ids)] == old_ids
+                and all(sid in self._slot_single_caches for sid in req_ids[len(old_ids) :])
+            ):
+                joining = req_ids[len(old_ids) :]
+                new_caches = [self._slot_single_caches.pop(sid) for sid in joining]
+                self._active_cache = append_qwen4_slot_caches(
+                    self._active_cache, new_caches
+                )
+                if self._active_mtp_cache is not None:
+                    if all(sid in self._slot_single_mtp_caches for sid in joining):
+                        new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
+                        self._active_mtp_cache = append_qwen4_slot_caches(
+                            self._active_mtp_cache, new_mtp
+                        )
+                    else:
+                        self._active_mtp_cache = None
+                self._active_slot_ids = req_ids
+                return
+
+            # General reorder/rebuild: preserve all still-live slots before re-merging.
+            for idx, sid in enumerate(old_ids):
+                if sid in self._live_slot_ids:
+                    self._slot_single_caches[sid] = extract_qwen4_slot_cache(
+                        self._active_cache, idx
+                    )
+                    if self._active_mtp_cache is not None:
+                        self._slot_single_mtp_caches[sid] = extract_qwen4_slot_cache(
+                            self._active_mtp_cache, idx
+                        )
+            self._active_cache = None
+            self._active_mtp_cache = None
+            self._active_slot_ids = ()
+
+        caches = [self._slot_single_caches.pop(sid) for sid in req_ids]
+        self._active_cache = merge_qwen4_caches(caches)
+        if self._has_mtp() and all(sid in self._slot_single_mtp_caches for sid in req_ids):
+            mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
+            self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
+        else:
+            self._active_mtp_cache = None
+        self._active_slot_ids = req_ids
+
+    def prefill_fn(
+        self,
+        slot_state: Any,
+        slot: Any,
+        token_budget: int,
+        context: Any,
+    ) -> Any:
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+        del context
+        sid = int(slot.slot_id)
+        with self._lock:
+            self._live_slot_ids.add(sid)
+            cache = self._slot_single_caches.get(sid)
+            if cache is None:
+                cache = self.model.make_cache()
+                self._slot_single_caches[sid] = cache
+            mtp_cache = None
+            if self._has_mtp():
+                mtp_cache = self._slot_single_mtp_caches.get(sid)
+                if mtp_cache is None:
+                    mtp_cache = self.model.make_mtp_cache()
+                    self._slot_single_mtp_caches[sid] = mtp_cache
+
+        start = int(slot.prompt_tokens_done)
+        end = min(int(slot.prompt_len), start + max(1, int(token_budget)))
+        chunk = [int(t) for t in slot.prompt_ids[start:end]]
+        if not chunk:
+            return V3PrefillStepResult(
+                tokens_consumed=0,
+                done_prefill=True,
+                first_token_emitted=False,
+                finished=False,
+            )
+
+        x = mx.array([chunk], dtype=mx.int32)
+        with attention_phase("prefill"):
+            logits = self.model(x, cache=cache)
+            widened = getattr(self.lm.model, "_last_widened", None)
+            if mtp_cache is not None and widened is not None:
+                prev_w = slot_state.extra.get("_prefill_prev_widened")
+                if prev_w is not None:
+                    w_seq = mx.concatenate([prev_w, widened[:, :-1, :]], axis=1)
+                    tok_seq = x
+                elif int(x.shape[1]) > 1:
+                    w_seq = widened[:, :-1, :]
+                    tok_seq = x[:, 1:]
+                else:
+                    w_seq = None
+                    tok_seq = None
+                if w_seq is not None and tok_seq is not None and int(tok_seq.shape[1]) > 0:
+                    tok_emb = self.lm.model.embed_tokens(tok_seq)
+                    self.lm.mtp.fuse_and_run_history(w_seq, tok_emb, mtp_cache)
+                slot_state.extra["_prefill_prev_widened"] = mx.contiguous(widened[:, -1:, :])
+
+        done_prefill = end >= int(slot.prompt_len)
+        if done_prefill:
+            slot_state.extra["stop_token_ids"] = self._resolve_stop_ids(slot)
+            tok0 = self._sample_from_row(logits[0, -1, :], slot, slot_state)
+            slot_state.extra["pending_token"] = int(tok0)
+            if widened is not None:
+                pw = mx.contiguous(widened[:, -1:, :])
+                slot_state.extra["pending_widened"] = pw
+            else:
+                pw = None
+            slot_state.extra.pop("_prefill_prev_widened", None)
+            # Materialize cache arrays cleanly before slot enters batched cohort.
+            leaves = []
+            if pw is not None:
+                leaves.append(pw)
+            for entry in cache:
+                if hasattr(entry, "kv"):
+                    for arr in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled):
+                        if arr is not None:
+                            leaves.append(arr)
+                elif hasattr(entry, "state"):
+                    for arr in entry.state:
+                        if arr is not None:
+                            leaves.append(arr)
+            if mtp_cache is not None:
+                for entry in mtp_cache:
+                    if hasattr(entry, "kv"):
+                        for arr in (entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled):
+                            if arr is not None:
+                                leaves.append(arr)
+            if leaves:
+                mx.eval(*leaves)
+        else:
+            mx.eval(logits)
+        return V3PrefillStepResult(
+            tokens_consumed=len(chunk),
+            done_prefill=done_prefill,
+            first_token_emitted=False,
+            finished=False,
+        )
+
+    def _can_run_batched_mtp(
+        self,
+        slot_states: tuple[Any, ...],
+        microbatch: Any,
+    ) -> int:
+        """Return speculative draft depth ``K >= 1`` if every slot can run batched MTP, else 0."""
+
+        if not self._has_mtp() or self._active_mtp_cache is None:
+            return 0
+        B = len(slot_states)
+        if B <= 0 or B > 8:
+            return 0
+        min_draft_k = 3
+        for st, slot in zip(slot_states, microbatch.slots):
+            vw = int(getattr(slot, "verify_width", 1) or 1)
+            if vw < 2:
+                return 0
+            if not self._is_pure_greedy(slot):
+                return 0
+            if st.extra.get("pending_widened") is None:
+                return 0
+            stop_ids = st.extra.get("stop_token_ids") or set()
+            if int(st.extra["pending_token"]) in stop_ids:
+                return 0
+            remaining = int(slot.max_tokens) - int(slot.tokens_generated)
+            if remaining < 2:
+                return 0
+            min_draft_k = min(min_draft_k, vw - 1, remaining - 1)
+        return max(0, min_draft_k)
+
+    def _decode_batched_mtp(
+        self,
+        slot_states: tuple[Any, ...],
+        microbatch: Any,
+        draft_k: int,
+    ) -> list[Any]:
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3DecodeStepResult
+        from mtplx.engine.contracts import StopReason
+        from mtplx.models.qwen4_exp import (
+            _VERIFY_CAPTURE,
+            snapshot_qwen4_batch_states,
+            trim_qwen4_batch_qsa_slots,
+        )
+
+        B = len(slot_states)
+        K = int(draft_k)
+        base_tokens = [int(st.extra["pending_token"]) for st in slot_states]
+        cur_w = mx.concatenate([st.extra["pending_widened"] for st in slot_states], axis=0)
+        cur_tok = mx.array([[t] for t in base_tokens], dtype=mx.int32)
+
+        draft_cols: list[mx.array] = []
+        with attention_phase("decode"):
+            for _ in range(K):
+                tok_emb = self.lm.model.embed_tokens(cur_tok)
+                cur_w = self.lm.mtp.fuse_and_run(cur_w, tok_emb, self._active_mtp_cache)
+                d_logits = self.lm._head_logits(self.lm.mtp.hyper_connection_mixer(cur_w))
+                d_tok = mx.argmax(d_logits[:, 0, :], axis=-1)
+                draft_cols.append(d_tok)
+                cur_tok = d_tok[:, None]
+        draft_mat = mx.stack(draft_cols, axis=1)  # [B, K]
+        mx.eval(draft_mat)
+        draft_lists = draft_mat.tolist()
+
+        verify_rows = [[base_tokens[b], *[int(d) for d in draft_lists[b]]] for b in range(B)]
+        verify_ids = mx.array(verify_rows, dtype=mx.int32)  # [B, 1 + K]
+
+        snaps = snapshot_qwen4_batch_states(self._active_cache)
+        cap_tok = _VERIFY_CAPTURE.set(True)
+        try:
+            with attention_phase("decode"):
+                logits = self.model(verify_ids, cache=self._active_cache)
+                widened_all = self.lm.model._last_widened
+        finally:
+            _VERIFY_CAPTURE.reset(cap_tok)
+
+        target_preds = mx.argmax(logits, axis=-1)  # [B, 1 + K]
+        mx.eval(target_preds)
+        pred_lists = target_preds.tolist()
+
+        results: list[V3DecodeStepResult] = []
+        keeps: list[int] = []
+        n_accepts: list[int] = []
+        for b, (st, slot) in enumerate(zip(slot_states, microbatch.slots)):
+            stop_ids = st.extra.get("stop_token_ids") or set()
+            remaining = max(1, int(slot.max_tokens) - int(slot.tokens_generated))
+            n_acc = 0
+            for j in range(K):
+                if int(pred_lists[b][j]) == int(draft_lists[b][j]):
+                    n_acc += 1
+                else:
+                    break
+            bonus_tok = int(pred_lists[b][n_acc])
+            raw_emitted = [base_tokens[b], *[int(draft_lists[b][j]) for j in range(n_acc)]]
+
+            emitted: list[int] = []
+            finished = False
+            stop_reason = StopReason.NONE
+            for tok in raw_emitted:
+                if tok in stop_ids:
+                    finished = True
+                    stop_reason = StopReason.EOS
+                    break
+                emitted.append(tok)
+                if len(emitted) >= remaining:
+                    finished = True
+                    stop_reason = StopReason.MAX_TOKENS
+                    break
+
+            keep_b = 1 + n_acc
+            keeps.append(keep_b)
+            n_accepts.append(n_acc)
+            st.extra["pending_token"] = bonus_tok
+            st.extra["pending_widened"] = mx.contiguous(
+                widened_all[b : b + 1, keep_b - 1 : keep_b, :]
+            )
+            results.append(
+                V3DecodeStepResult(
+                    slot_id=int(slot.slot_id),
+                    generated_tokens=len(emitted),
+                    accepted_draft_tokens=max(0, len(emitted) - 1),
+                    finished=finished,
+                    stop_reason=stop_reason,
+                    emitted_token_ids=tuple(emitted),
+                )
+            )
+
+        self.lm.model.commit_verified_window_batched(
+            self._active_cache,
+            snaps,
+            keep_tokens_per_slot=keeps,
+            verified_tokens=1 + K,
+        )
+        # Reconcile batched MTP cache: draft step 0 wrote valid (w_{L-1}, base_tok);
+        # trim steps 1..K-1, then advance by n_acc using trunk's exact widened states.
+        if K > 1:
+            trim_qwen4_batch_qsa_slots(self._active_mtp_cache, [K - 1] * B)
+        max_acc = max(n_accepts)
+        if max_acc > 0:
+            w_adv = widened_all[:, :max_acc, :]
+            tok_adv = mx.array(
+                [
+                    [
+                        int(draft_lists[b][j]) if j < n_accepts[b] else 0
+                        for j in range(max_acc)
+                    ]
+                    for b in range(B)
+                ],
+                dtype=mx.int32,
+            )
+            tok_emb_adv = self.lm.model.embed_tokens(tok_adv)
+            with attention_phase("decode"):
+                self.lm.mtp.fuse_and_run_history(w_adv, tok_emb_adv, self._active_mtp_cache)
+            if any(a < max_acc for a in n_accepts):
+                trim_qwen4_batch_qsa_slots(
+                    self._active_mtp_cache, [max_acc - a for a in n_accepts]
+                )
+        self.mtp_batched_steps += 1
+        return results
+
+    def batched_decode_fn(
+        self,
+        slot_states: tuple[Any, ...],
+        microbatch: Any,
+        contexts: tuple[Any, ...],
+    ) -> list[Any]:
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3DecodeStepResult
+        from mtplx.engine.contracts import StopReason
+
+        del contexts
+        req_ids = tuple(int(st.slot_id) for st in slot_states)
+        with self._lock:
+            self._sync_active_cohort(req_ids)
+
+            draft_k = self._can_run_batched_mtp(slot_states, microbatch)
+            if draft_k >= 1:
+                return self._decode_batched_mtp(slot_states, microbatch, draft_k)
+
+            B = len(slot_states)
+            prev_tokens = [int(st.extra["pending_token"]) for st in slot_states]
+            slot_done_now: list[tuple[bool, Any, tuple[int, ...]]] = []
+            any_needs_next = False
+            for b, (st, slot) in enumerate(zip(slot_states, microbatch.slots)):
+                tok = prev_tokens[b]
+                stop_ids = st.extra.get("stop_token_ids") or set()
+                if tok in stop_ids:
+                    slot_done_now.append((True, StopReason.EOS, ()))
+                elif int(slot.tokens_generated) + 1 >= int(slot.max_tokens):
+                    slot_done_now.append((True, StopReason.MAX_TOKENS, (tok,)))
+                else:
+                    slot_done_now.append((False, StopReason.NONE, (tok,)))
+                    any_needs_next = True
+
+            if not any_needs_next:
+                return [
+                    V3DecodeStepResult(
+                        slot_id=int(slot.slot_id),
+                        generated_tokens=len(emitted),
+                        finished=True,
+                        stop_reason=stop_reason,
+                        emitted_token_ids=emitted,
+                    )
+                    for slot, (_done, stop_reason, emitted) in zip(
+                        microbatch.slots, slot_done_now
+                    )
+                ]
+
+            x = mx.array([[t] for t in prev_tokens], dtype=mx.int32)  # [B, 1]
+            prev_widened_list = (
+                [st.extra.get("pending_widened") for st in slot_states]
+                if self._active_mtp_cache is not None
+                else None
+            )
+            with attention_phase("decode"):
+                logits = self.model(x, cache=self._active_cache)  # [B, 1, V]
+                widened = getattr(self.lm.model, "_last_widened", None)
+                if (
+                    self._active_mtp_cache is not None
+                    and prev_widened_list is not None
+                    and all(w is not None for w in prev_widened_list)
+                ):
+                    w_prev_b = mx.concatenate(prev_widened_list, axis=0)
+                    tok_emb_b = self.lm.model.embed_tokens(x)
+                    self.lm.mtp.fuse_and_run_history(
+                        w_prev_b, tok_emb_b, self._active_mtp_cache
+                    )
+
+            all_greedy = all(self._is_pure_greedy(slot) for slot in microbatch.slots)
+            if all_greedy:
+                next_ids_mx = mx.argmax(logits[:, 0, :], axis=-1)
+                mx.eval(next_ids_mx)
+                next_tokens = [int(t) for t in next_ids_mx.tolist()]
+            else:
+                mx.eval(logits)
+                next_tokens = [
+                    self._sample_from_row(logits[b, 0, :], slot, st)
+                    for b, (st, slot) in enumerate(zip(slot_states, microbatch.slots))
+                ]
+
+            results: list[V3DecodeStepResult] = []
+            for b, (st, slot, (done_now, stop_reason, emitted)) in enumerate(
+                zip(slot_states, microbatch.slots, slot_done_now)
+            ):
+                if emitted:
+                    counts = st.extra.get("token_counts")
+                    if isinstance(counts, dict):
+                        counts[emitted[0]] = counts.get(emitted[0], 0) + 1
+                if not done_now:
+                    st.extra["pending_token"] = next_tokens[b]
+                    if widened is not None:
+                        st.extra["pending_widened"] = mx.contiguous(widened[b : b + 1, -1:, :])
+                results.append(
+                    V3DecodeStepResult(
+                        slot_id=int(slot.slot_id),
+                        generated_tokens=len(emitted),
+                        finished=done_now,
+                        stop_reason=stop_reason,
+                        emitted_token_ids=emitted,
+                    )
+                )
+            self.ar_batched_steps += 1
+            return results
+
+    def free_slot_state_fn(self, slot_state: Any) -> None:
+        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots
+
+        sid = int(slot_state.slot_id)
+        with self._lock:
+            self._live_slot_ids.discard(sid)
+            self._slot_single_caches.pop(sid, None)
+            self._slot_single_mtp_caches.pop(sid, None)
+            if self._active_cache is not None and sid in self._active_slot_ids:
+                keep_idx = [i for i, existing in enumerate(self._active_slot_ids) if existing != sid]
+                if keep_idx:
+                    self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep_idx)
+                    if self._active_mtp_cache is not None:
+                        self._active_mtp_cache = drop_qwen4_batch_slots(
+                            self._active_mtp_cache, keep_idx
+                        )
+                    self._active_slot_ids = tuple(self._active_slot_ids[i] for i in keep_idx)
+                else:
+                    self._active_cache = None
+                    self._active_mtp_cache = None
+                    self._active_slot_ids = ()
+
+
+def _build_qwen4_concurrent_coordinator(
+    state: Any,
+) -> tuple[Any | None, _Qwen4BatchedExecutionDriver | None]:
+    model, lm = _qwen4_model_and_lm_for_state(state)
+    if model is None or lm is None:
+        return None, None
+    try:
+        from mtplx.batching.v3_scheduler import Qwen4ConcurrentBatchCoordinator
+
+        driver = _Qwen4BatchedExecutionDriver(state, model, lm)
+        coord = Qwen4ConcurrentBatchCoordinator(
+            prefill_fn=driver.prefill_fn,
+            batched_decode_fn=driver.batched_decode_fn,
+            free_slot_state_fn=driver.free_slot_state_fn,
+        )
+        return coord, driver
+    except Exception:
+        return None, None
+
+
 class _ServerV3SchedulerHooks:
     """Bridge ``V3ServerSchedulerAdapter`` hooks onto the server runtime.
 
-    Supports both stepwise chunked-prefill / ragged-microbatch-decode runtimes
-    (``runtime.v3_prefill_chunk`` & ``runtime.v3_decode_microbatch``) and
-    monolithic generation fallbacks, always executing inside ``V3ContinuousScheduler``'s
+    Supports stepwise chunked-prefill / ragged-microbatch-decode runtimes
+    (``runtime.v3_prefill_chunk`` & ``runtime.v3_decode_microbatch``), live
+    Qwen4 / Flash-Next concurrent batching via ``Qwen4ConcurrentBatchCoordinator``
+    (``BatchedQSACache`` + batched GDN/PLE/MTP), and monolithic generation
+    fallbacks — always executing inside ``V3ContinuousScheduler``'s
     context-local ``round_context_scope`` / ``batch_round_context_scope`` with
     zero mutable process-wide env-var writes.
     """
 
     def __init__(self, state: Any) -> None:
         self.state = state
+        coord, driver = _build_qwen4_concurrent_coordinator(state)
+        self.qwen4_coordinator = coord
+        self.qwen4_driver = driver
+        self.qwen4_concurrency_gate = (
+            _Qwen4ConcurrencyGate() if coord is not None else None
+        )
 
     def prefill_chunk(
         self,
@@ -30014,6 +30755,27 @@ class _ServerV3SchedulerHooks:
         step_fn = getattr(runtime, "v3_prefill_chunk", None)
         if callable(step_fn):
             res = step_fn(slot, token_budget=token_budget, context=context)
+            cb = slot.metadata.get("prefill_callback")
+            if callable(cb):
+                try:
+                    cb(
+                        {
+                            "prompt_tokens": int(slot.prompt_len),
+                            "processed_tokens": min(
+                                int(slot.prompt_len),
+                                int(slot.prompt_tokens_done) + int(res.tokens_consumed),
+                            ),
+                            "chunk_tokens": int(res.tokens_consumed),
+                        }
+                    )
+                except Exception:
+                    pass
+            return res
+
+        if self.qwen4_coordinator is not None:
+            res = self.qwen4_coordinator.prefill_chunk(
+                slot, token_budget=token_budget, context=context
+            )
             cb = slot.metadata.get("prefill_callback")
             if callable(cb):
                 try:
@@ -30055,8 +30817,14 @@ class _ServerV3SchedulerHooks:
 
         runtime = getattr(self.state, "runtime", None)
         step_fn = getattr(runtime, "v3_decode_microbatch", None)
+        results: list[Any] | None = None
         if callable(step_fn):
             results = list(step_fn(microbatch, contexts=contexts))
+        elif self.qwen4_coordinator is not None:
+            results = list(
+                self.qwen4_coordinator.decode_microbatch(microbatch, contexts=contexts)
+            )
+        if results is not None:
             now = time.perf_counter()
             by_slot = {int(r.slot_id): r for r in results}
             for idx, slot in enumerate(microbatch.slots):
@@ -30093,6 +30861,8 @@ class _ServerV3SchedulerHooks:
             slot.metadata["v3_cow_copies"] = int(
                 getattr(slot.cow_view, "cow_copies_performed", 0) or 0
             )
+        if self.qwen4_coordinator is not None:
+            self.qwen4_coordinator.postcommit(slot, context=context)
         runtime = getattr(self.state, "runtime", None)
         post_fn = getattr(runtime, "v3_postcommit", None)
         if callable(post_fn):
@@ -38373,6 +39143,43 @@ def _run_v3_scheduler_generation_dispatched(
                 else:
                     slot = fut.result()
         else:
+            # MLX GPU streams are thread-local: when no model_scheduler owner
+            # thread is attached, pump all V3 scheduler steps on ONE dedicated
+            # single-thread daemon owner so concurrent callers never mix MLX
+            # arrays across worker threads.
+            owner_lock = getattr(adapter, "_inline_owner_lock", None)
+            if owner_lock is None:
+                owner_lock = threading.Lock()
+                setattr(adapter, "_inline_owner_lock", owner_lock)
+            with owner_lock:
+                inline_worker = getattr(adapter, "_inline_pump_worker", None)
+                if inline_worker is None:
+                    import queue as _queue_mod
+
+                    q_work: _queue_mod.Queue = _queue_mod.Queue()
+
+                    def _inline_owner_loop() -> None:
+                        while True:
+                            item = q_work.get()
+                            if item is None:
+                                return
+                            fn, done_ev, box = item
+                            try:
+                                box["result"] = fn()
+                            except BaseException as exc:  # noqa: BLE001
+                                box["error"] = exc
+                            finally:
+                                done_ev.set()
+
+                    worker_thread = threading.Thread(
+                        target=_inline_owner_loop,
+                        name="mtplx-v3-inline-owner",
+                        daemon=True,
+                    )
+                    worker_thread.start()
+                    inline_worker = (q_work, worker_thread)
+                    setattr(adapter, "_inline_pump_worker", inline_worker)
+            q_work, _worker_thread = inline_worker
             pump_lock = getattr(adapter, "_inline_pump_lock", None)
             if pump_lock is None:
                 pump_lock = threading.Lock()
@@ -38387,7 +39194,13 @@ def _run_v3_scheduler_generation_dispatched(
                     continue
                 try:
                     if not fut.done():
-                        progressed = adapter.pump_step()
+                        done_ev = threading.Event()
+                        box: dict[str, Any] = {}
+                        q_work.put((adapter.pump_step, done_ev, box))
+                        done_ev.wait()
+                        if "error" in box:
+                            raise box["error"]
+                        progressed = bool(box.get("result", False))
                         if not progressed and not fut.done():
                             break
                 finally:
@@ -38545,6 +39358,26 @@ def _run_v3_scheduler_generation_dispatched(
     }
 
 
+def _enter_v3_scheduler_adapter(
+    state: Any, kwargs: Mapping[str, Any]
+) -> tuple[bool, _Qwen4ConcurrencyGate | None]:
+    """Decide V3 scheduler routing for a live request, protecting solo ``B=1`` Qwen4 fast path."""
+
+    if _use_v3_scheduler_adapter(state, kwargs):
+        return True, None
+    adapter = getattr(state, "v3_scheduler", None)
+    if adapter is None or not callable(getattr(adapter, "submit_request", None)):
+        return False, None
+    scheduler = getattr(adapter, "scheduler", None)
+    hooks = getattr(scheduler, "hooks", None)
+    gate = getattr(hooks, "qwen4_concurrency_gate", None)
+    if isinstance(gate, _Qwen4ConcurrencyGate) and gate.enter_if_concurrent(
+        state, adapter, kwargs
+    ):
+        return True, gate
+    return False, None
+
+
 def _run_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -38563,13 +39396,18 @@ def _run_generation_dispatched(
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
-    if _use_v3_scheduler_adapter(state, kwargs):
-        return _run_v3_scheduler_generation_dispatched(
-            state,
-            prompt_ids,
-            response_id=response_id,
-            kwargs=kwargs,
-        )
+    use_v3, qwen4_gate = _enter_v3_scheduler_adapter(state, kwargs)
+    if use_v3:
+        try:
+            return _run_v3_scheduler_generation_dispatched(
+                state,
+                prompt_ids,
+                response_id=response_id,
+                kwargs=kwargs,
+            )
+        finally:
+            if qwen4_gate is not None:
+                qwen4_gate.leave_v3()
     _ttft_clock = request_spans.clock_from_observability(request_observability_for_lane)
     if _ttft_clock is not None:
         if _ttft_clock.has_mark("dispatch"):
