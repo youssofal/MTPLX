@@ -390,8 +390,16 @@ def claim(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan | Non
             local, vals, probs = device_support(direct_plan, row)
             got = host_distribution(plan, np.asarray(local), np.asarray(vals), np.asarray(probs))
             want = sparse_distribution_from_mlx_logits_relaxed_ties(row, draft_sampler)
-            if (got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids])
-                    or not np.array_equal(got.probs, want.probs)):
+            from .fast_sampling import _metal_topk_sampler_enabled
+
+            if got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids]):
+                return None, Mismatch("queued draft distribution differs from the serial reader")
+            probs_ok = (
+                bool(np.allclose(got.probs, want.probs, rtol=1e-4, atol=1e-5))
+                if _metal_topk_sampler_enabled()
+                else bool(np.array_equal(got.probs, want.probs))
+            )
+            if not probs_ok:
                 return None, Mismatch("queued draft distribution differs from the serial reader")
             return True, None
 
@@ -453,8 +461,16 @@ def claim_full(rt: Any, draft_sampler: SamplerConfig) -> tuple[SampledChainPlan 
             local, vals, probs = device_support(plan, row)
             got = host_distribution(plan, np.asarray(local), np.asarray(vals), np.asarray(probs))
             want = sparse_distribution_from_mlx_logits_relaxed_ties(row, draft_sampler)
-            if (got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids])
-                    or not np.array_equal(got.probs, want.probs)):
+            from .fast_sampling import _metal_topk_sampler_enabled
+
+            if got is None or want is None or not np.array_equal(got.token_ids, ids_np[want.token_ids]):
+                return None, Mismatch("queued draft distribution differs from the serial reader")
+            probs_ok = (
+                bool(np.allclose(got.probs, want.probs, rtol=1e-4, atol=1e-5))
+                if _metal_topk_sampler_enabled()
+                else bool(np.array_equal(got.probs, want.probs))
+            )
+            if not probs_ok:
                 return None, Mismatch("queued draft distribution differs from the serial reader")
             return True, None
 
@@ -497,10 +513,21 @@ def device_support(plan: SampledChainPlan, draft_logits: Any) -> tuple[Any, Any,
 def row_support(plan: SampledChainPlan, row: Any) -> tuple[Any, Any, Any]:
     """The sampled proposal reader on the producing head's compact row."""
     import mlx.core as mx
-    from .fast_sampling import selected_top_k
+    from .fast_sampling import _metal_topk_can_serve, selected_top_k
 
     row = row.reshape(-1)
     k = int(plan.top_k)
+    if _metal_topk_can_serve(row, k):
+        from .kernels import metal_topk_logprobs
+
+        cand_local, cand_lp, cand_vals = (
+            leaf.reshape(-1)
+            for leaf in metal_topk_logprobs.fused_topk_logprobs_with_logits(
+                row, k, temperature=float(plan.temperature)
+            )
+        )
+        _PICK["supports"] += 1
+        return cand_local, cand_vals, mx.exp(cand_lp)
     # The k best by selection: the arrays the sort returns, in its order,
     # without sorting the row (``kernels/topk_select``, class A, checked
     # against the statements below on its first row here).

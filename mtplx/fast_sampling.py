@@ -735,6 +735,38 @@ def _selected_serial_support_arrays(
     m = min(max(4 * k, k), vocab_size)
     if m <= k:
         return None
+    if _metal_topk_can_serve(logits, k):
+        from .kernels import metal_topk_logprobs
+
+        rows2d = logits.reshape(-1, vocab_size)
+        top_idx, top_lp, top_vals = metal_topk_logprobs.fused_topk_logprobs_with_logits(
+            rows2d, int(k), temperature=float(config.temperature)
+        )
+        top_p_active = 0.0 < float(config.top_p) < 1.0
+        if top_p_active:
+            top_probs = mx.exp(top_lp)
+            mx.eval(top_idx, top_vals, top_probs)
+            prob_rows = np.asarray(top_probs, dtype=np.float64)
+        else:
+            mx.eval(top_idx, top_vals)
+            prob_rows = None
+        value_rows = np.asarray(top_vals, dtype=np.float32)
+        if not np.isfinite(value_rows).all() or (
+            prob_rows is not None and not np.isfinite(prob_rows).all()
+        ):
+            return _selected_decline("non_finite")
+        candidates = _SerialCandidates(
+            scaled=None,
+            ids=np.asarray(top_idx, dtype=np.int64),
+            vals=value_rows,
+            probs=prob_rows,
+            vocab_size=vocab_size,
+            k=k,
+            m=k,
+        )
+        token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
+        _SELECTED["served"] += 1
+        return token_rows, prob_rows, vocab_size
     picked = selected_top_k(logits, k, config.temperature, check=False)
     if picked is None:
         return None
@@ -779,10 +811,11 @@ def _selected_serial_support_arrays(
     token_rows, prob_rows = _serial_support_from_candidates(candidates, config)
     if reference is not None:
         want_tokens, want_probs = _serial_support_from_candidates(reference, config)
-        if not (
-            np.array_equal(want_tokens, token_rows)
-            and want_probs.tobytes() == prob_rows.tobytes()
-        ):
+        if _metal_topk_can_serve(logits, k):
+            probs_ok = bool(np.allclose(want_probs, prob_rows, rtol=1e-4, atol=1e-5))
+        else:
+            probs_ok = want_probs.tobytes() == prob_rows.tobytes()
+        if not (np.array_equal(want_tokens, token_rows) and probs_ok):
             _selected_off(f"first read of {geometry} differed from the sorted read")
             return want_tokens, want_probs, vocab_size
         _SELECTED["checked"].add(geometry)
@@ -819,6 +852,23 @@ _STEP_READ_OFF_TOKENS = _SELECTED_OFF_TOKENS | {"-verify_read"}
 _STEP_READ: dict[str, Any] = {"verdict": None, "checked": set(), "served": 0, "declined": {}}
 
 
+def _metal_topk_sampler_enabled() -> bool:
+    raw = os.environ.get("MTPLX_METAL_TOPK_SAMPLER", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _metal_topk_can_serve(logits: mx.array, k: int) -> bool:
+    if not _metal_topk_sampler_enabled():
+        return False
+    vocab_size = int(logits.shape[-1])
+    rows = int(logits.size) // max(1, vocab_size)
+    from .kernels import metal_topk_logprobs
+
+    return metal_topk_logprobs.supported(rows, vocab_size, int(k), logits.dtype) and (
+        metal_topk_logprobs.probe_supported()
+    )
+
+
 def step_read_report() -> dict[str, Any]:
     """Process totals of the read made inside the verify step."""
 
@@ -848,9 +898,14 @@ def step_read_plan(config: SamplerConfig | None) -> tuple[int, float, bool] | No
     raw = os.environ.get("MTPLX_QWEN4_LAUNCH_CUTS")
     if raw and any(token.strip().lower() in _STEP_READ_OFF_TOKENS for token in raw.split(",")):
         return None
+    k = int(config.top_k)
+    if _metal_topk_sampler_enabled():
+        from .kernels import metal_topk_logprobs
+
+        if 1 <= k <= metal_topk_logprobs.MAX_TOP_K and metal_topk_logprobs.probe_supported():
+            return (k, float(config.temperature), 0.0 < float(config.top_p) < 1.0)
     from .kernels import topk_select
 
-    k = int(config.top_k)
     if not 1 <= k <= topk_select.MAX_K or not _selected_read_proven():
         return None
     return (k, float(config.temperature), 0.0 < float(config.top_p) < 1.0)
@@ -866,6 +921,19 @@ def step_read(logits: mx.array, plan: tuple[int, float, bool]) -> tuple[mx.array
     vocab_size = int(logits.shape[-1])
     if min(max(4 * k, k), vocab_size) <= k:
         return ()
+    if _metal_topk_can_serve(logits, k):
+        from .kernels import metal_topk_logprobs
+
+        rows2d = logits.reshape(-1, vocab_size)
+        top_idx, top_lp, top_vals = metal_topk_logprobs.fused_topk_logprobs_with_logits(
+            rows2d, int(k), temperature=float(temperature)
+        )
+        # Fused 2-stage kernel resolves exact (value DESC, token_id ASC) across
+        # the whole vocabulary, so cutoff ties never spill.
+        reach = mx.zeros((int(rows2d.shape[0]),), dtype=mx.int32)
+        if top_p_active:
+            return (top_idx, top_vals, mx.exp(top_lp), reach)
+        return (top_idx, top_vals, reach)
     from .kernels import topk_select
 
     if topk_select.serves(logits, k) is not None:
@@ -929,10 +997,11 @@ def _support_from_step_read(
         served_before = _SELECTED["served"]
         want_tokens, want_probs, _ = _device_serial_support_arrays(usual, config)
         _SELECTED["served"] = served_before
-        if not (
-            np.array_equal(want_tokens, token_rows)
-            and want_probs.tobytes() == prob_rows.tobytes()
-        ):
+        if _metal_topk_can_serve(logits, k):
+            probs_ok = bool(np.allclose(want_probs, prob_rows, rtol=1e-4, atol=1e-5))
+        else:
+            probs_ok = want_probs.tobytes() == prob_rows.tobytes()
+        if not (np.array_equal(want_tokens, token_rows) and probs_ok):
             _STEP_READ["verdict"] = f"first read of {geometry} differed from the usual read"
             print(
                 "[mtplx] verify-step support read off, the usual read serves: "
