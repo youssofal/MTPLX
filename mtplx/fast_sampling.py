@@ -860,11 +860,9 @@ def _metal_topk_sampler_enabled() -> bool:
 def _metal_topk_can_serve(logits: mx.array, k: int) -> bool:
     if not _metal_topk_sampler_enabled():
         return False
-    vocab_size = int(logits.shape[-1])
-    rows = int(logits.size) // max(1, vocab_size)
     from .kernels import metal_topk_logprobs
 
-    return metal_topk_logprobs.supported(rows, vocab_size, int(k), logits.dtype) and (
+    return metal_topk_logprobs.supported(logits, int(k)) and (
         metal_topk_logprobs.probe_supported()
     )
 
