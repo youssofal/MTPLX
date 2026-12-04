@@ -174,6 +174,78 @@ EXPERT_LANE = Fence(
     check=_expert_lane_limits,
 )
 
+#: Maximum verify row widths of the Qwen4 fast verify kernels:
+#: - ``hc_verify_read_q8`` serves up to 15 verify rows (``M <= 15``);
+#: - ``moe_grouped_verify`` serves 2..16 verify rows (``2 <= M <= 16``);
+#: - ``v3_gqa_paged_attend`` serves 1..16 verify rows (``1 <= M <= 16``).
+#: Because a context-copy verify window forwards ``M = 1 + block_k`` rows,
+#: keeping ``block_k <= 14`` (and ladder rung ``block_k = 12`` -> ``M in {9, 13}``)
+#: guarantees every copy round stays strictly inside ALL three fast kernels.
+HC_VERIFY_READ_MAX_ROWS = 15
+MOE_GROUPED_VERIFY_MIN_ROWS = 2
+MOE_GROUPED_VERIFY_MAX_ROWS = 16
+FAST_COPY_WINDOW_MAX_ROWS = min(HC_VERIFY_READ_MAX_ROWS, MOE_GROUPED_VERIFY_MAX_ROWS)
+FAST_COPY_WINDOW_MAX_BLOCK_K = FAST_COPY_WINDOW_MAX_ROWS - 1
+RECOMMENDED_FAST_COPY_BLOCK_K = 12
+
+
+def _moe_grouped_verify_limits(geometry: Geometry) -> str:
+    """Coalesced multi-row MoE verify lane (``mtplx.kernels.moe_grouped_verify``).
+
+    Reads each unique active expert weight once across ``M in [2, 16]`` rows
+    (1.32x-1.38x MoE speedup on Flash-Next and Qwen4-35B-A3B). Unlike the
+    M=4-only stage3 route kernel, supports decoupled shared-expert widths and
+    both BF16 and FP16 packs.
+    """
+
+    experts = geometry.experts
+    if experts is None:
+        return "no routed experts"
+    if geometry.float_type not in ("bfloat16", "float16"):
+        return f"float type is {geometry.float_type}, built for bfloat16 or float16"
+    if geometry.width <= 0 or geometry.width % 64 != 0:
+        return f"width is {geometry.width}, built for a multiple of 64"
+    if experts.width <= 0 or experts.width % 8 != 0:
+        return f"expert width is {experts.width}, built for a multiple of 8"
+    if experts.shared_width <= 0 or experts.shared_width % 64 != 0:
+        return f"shared expert width is {experts.shared_width}, built for a multiple of 64"
+    if not (1 <= experts.per_token <= 16):
+        return f"experts per token is {experts.per_token}, built for 1..16"
+    if experts.count < experts.per_token:
+        return f"experts is {experts.count}, fewer than top_k {experts.per_token}"
+    return ""
+
+
+#: Coalesced multi-row MoE verify kernels (``M in [2, 16]``).
+MOE_GROUPED_VERIFY = Fence(
+    name="moe_grouped_verify",
+    without="multi-row verify reads duplicated expert weights per row instead of coalescing unique active experts",
+    check=_moe_grouped_verify_limits,
+)
+
+
+def fast_copy_window_max_block_k(config_or_geometry: Mapping[str, Any] | Geometry | None) -> int:
+    """Largest ``block_k`` whose ``1 + block_k`` verify window stays inside all fast verify kernels."""
+
+    if config_or_geometry is None:
+        return FAST_COPY_WINDOW_MAX_BLOCK_K
+    geom = (
+        config_or_geometry
+        if isinstance(config_or_geometry, Geometry)
+        else Geometry.from_config(config_or_geometry)
+    )
+    max_rows = MOE_GROUPED_VERIFY_MAX_ROWS
+    if geom.streams >= 2:
+        max_rows = min(max_rows, HC_VERIFY_READ_MAX_ROWS)
+    return max(1, max_rows - 1)
+
+
+def recommended_fast_copy_block_k(config_or_geometry: Mapping[str, Any] | Geometry | None) -> int:
+    """Recommended copy-lane ``block_k`` (12 -> ladder widths {9, 13} <= 15) for Qwen4 / Flash-Next."""
+
+    cap = fast_copy_window_max_block_k(config_or_geometry)
+    return min(RECOMMENDED_FAST_COPY_BLOCK_K, cap)
+
 #: One-row and prefill reads of the hyper-connection streams.  The read at
 #: verify widths (``mtplx.kernels.hc_verify_read``) takes its sizes from the
 #: module and proves itself on the loaded weights, so it is not fenced here,
@@ -847,6 +919,12 @@ def v3_plan(
             moe_reason = f"unsupported_dtype_{float_type}"
         elif geom.experts.width % 32 != 0 or geom.width % 32 != 0:
             moe_reason = f"unaligned_moe_dims_{geom.width}x{geom.experts.width}"
+    moe_grouped_ok = is_moe and not MOE_GROUPED_VERIFY.why_not(geom)
+    moe_cell_fence = (
+        f"preserve_classA_expert_block_on_35b_m1_to_m4+coalesced_verify_m{MOE_GROUPED_VERIFY_MIN_ROWS}_to_m{MOE_GROUPED_VERIFY_MAX_ROWS}"
+        if (moe_grouped_ok and family in ("qwen4_exp", "qwen4_moe"))
+        else "preserve_classA_expert_block_on_35b_m1_to_m4"
+    )
 
     # 5. v3_hc_decode: 2-launch hyper-connection decode for ANY streams >= 2 (zero 2560 hardcode).
     hc_applicable = geom.streams >= 2
@@ -914,7 +992,7 @@ def v3_plan(
             admitted=is_moe and not moe_reason,
             backend=backend_name,
             exactness_class="C",
-            cell_fence="preserve_classA_expert_block_on_35b_m1_to_m4",
+            cell_fence=moe_cell_fence,
             reason=moe_reason,
         ),
         V3KernelCapability(
@@ -923,7 +1001,10 @@ def v3_plan(
             admitted=hc_applicable and not hc_reason,
             backend=backend_name,
             exactness_class="C",
-            cell_fence=f"streams={geom.streams},rank={geom.stream_rank},width={geom.width}",
+            cell_fence=(
+                f"streams={geom.streams},rank={geom.stream_rank},"
+                f"width={geom.width},hc_verify_max_rows={HC_VERIFY_READ_MAX_ROWS}"
+            ),
             reason=hc_reason,
         ),
         V3KernelCapability(
@@ -985,10 +1066,17 @@ __all__ = [
     "DENSE_VERIFY_SHAPES",
     "DRAFT_VOCABULARY",
     "EXPERT_LANE",
+    "FAST_COPY_WINDOW_MAX_BLOCK_K",
+    "FAST_COPY_WINDOW_MAX_ROWS",
     "FENCES",
     "FIXED_VERIFY",
     "Fence",
+    "HC_VERIFY_READ_MAX_ROWS",
     "LanePlan",
+    "MOE_GROUPED_VERIFY",
+    "MOE_GROUPED_VERIFY_MAX_ROWS",
+    "MOE_GROUPED_VERIFY_MIN_ROWS",
+    "RECOMMENDED_FAST_COPY_BLOCK_K",
     "RECURRENT_KERNELS",
     "RECURRENT_OUTPUT_KERNEL",
     "ROUNDED_BANK",
@@ -1004,7 +1092,9 @@ __all__ = [
     "Verdict",
     "count_decline",
     "declines",
+    "fast_copy_window_max_block_k",
     "plan",
+    "recommended_fast_copy_block_k",
     "reset_declines",
     "survey",
     "v3_dense_mlp_admitted",

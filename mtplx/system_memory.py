@@ -163,6 +163,23 @@ _STARVED_SWAP_MIN_GROWTH_BYTES = 64 * MIB
 _THRASH_WINDOW_S = 10.0
 
 
+# Strictly bounded reclaimable-inactive admission credit for large Macs (>= 96 GiB)
+# serving flagship models such as Flash-Next: macOS reports idle desktop apps'
+# inactive anonymous pages outside free + file-backed, which falsely refused
+# healthy turns (HTTP 507) or downgraded wide prefill chunks even when the
+# compressor was nearly empty and swap was calm. Credited ONLY for pre-turn
+# admission (NEVER for in-flight crash detectors thrashing_base / compressor_full
+# / compressor_runaway / system_pressure_level), strictly disjoint from
+# file-backed + purgeable pages, at 25% capped at 4 GiB and half the remaining
+# safe compressor headroom, and automatically zero when free pages are starved,
+# swap is heavy, or compressor occupancy reaches half of compressor_full_bytes.
+_INACTIVE_CREDIT_MIN_RAM_BYTES = 96 * GIB
+_INACTIVE_CREDIT_DIVISOR = 4
+_INACTIVE_CREDIT_MAX_BYTES = 4 * GIB
+_INACTIVE_CREDIT_MAX_SWAP_BYTES = 8 * GIB
+_INACTIVE_CREDIT_ENV = "MTPLX_SYSTEM_MEMORY_INACTIVE_CREDIT"
+
+
 @dataclass(frozen=True)
 class SystemMemory:
     """One reading of the kernel's memory accounting.
@@ -172,6 +189,9 @@ class SystemMemory:
     ``free_bytes`` is the part that needs no reclaim at all (free, which
     includes speculative, plus purgeable). ``level_percent`` is
     ``kern.memorystatus_level``, reported for comparison only.
+    Optional ``inactive_bytes``, ``purgeable_bytes``, ``speculative_bytes``,
+    and ``internal_bytes`` carry the underlying ``vm_statistics64`` breakdown
+    for observability and Law-5-bounded reclaimable-inactive admission credit.
     """
 
     available_bytes: int
@@ -183,9 +203,13 @@ class SystemMemory:
     compressor_bytes: int | None = None
     swap_used_bytes: int | None = None
     monotonic_s: float = 0.0
+    inactive_bytes: int | None = None
+    purgeable_bytes: int | None = None
+    speculative_bytes: int | None = None
+    internal_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "available_bytes": int(self.available_bytes),
             "free_bytes": None if self.free_bytes is None else int(self.free_bytes),
             "file_backed_bytes": (
@@ -201,6 +225,18 @@ class SystemMemory:
             "total_bytes": int(self.total_bytes),
             "memorystatus_level": int(self.level_percent),
         }
+        if self.inactive_bytes is not None:
+            payload["inactive_bytes"] = int(self.inactive_bytes)
+        if self.purgeable_bytes is not None:
+            payload["purgeable_bytes"] = int(self.purgeable_bytes)
+        if self.speculative_bytes is not None:
+            payload["speculative_bytes"] = int(self.speculative_bytes)
+        if self.internal_bytes is not None:
+            payload["internal_bytes"] = int(self.internal_bytes)
+        credit = reclaimable_inactive_credit_bytes(self)
+        if credit > 0:
+            payload["reclaimable_inactive_credit_bytes"] = int(credit)
+        return payload
 
 
 def system_memory_guard_enabled() -> bool:
@@ -378,6 +414,10 @@ def _read_kernel() -> SystemMemory | None:
         compressor_bytes=int(info.compressor_page_count) * page,
         swap_used_bytes=_read_swap_used_bytes(),
         monotonic_s=time.monotonic(),
+        inactive_bytes=int(info.inactive_count) * page,
+        purgeable_bytes=int(info.purgeable_count) * page,
+        speculative_bytes=int(info.speculative_count) * page,
+        internal_bytes=int(info.internal_page_count) * page,
     )
 
 
@@ -797,6 +837,86 @@ def system_pressure_level(
     return 1
 
 
+def reclaimable_inactive_credit_bytes(reading: SystemMemory | None) -> int:
+    """Law-5-bounded admission credit for strictly disjoint idle inactive pages.
+
+    On >= 96 GiB Macs (e.g. 128 GiB M5 Max serving Flash-Next with ~84-88 GiB
+    wired), idle desktop apps can leave 10-20 GiB in ``inactive_count`` that
+    are anonymous (not file-backed) and compressible by macOS without swapping.
+    Crediting zero of that memory falsely refuses valid turns (HTTP 507) or
+    downgrades 4,096-row wide prefill chunks when the Mac is completely calm.
+
+    Strict Law-5 invariants (returns ``0`` if ANY fails):
+    1. ``MTPLX_SYSTEM_MEMORY_INACTIVE_CREDIT`` is enabled (default on).
+    2. ``reading.total_bytes >= 96 GiB`` (small 8-64 GiB Macs stay untouched).
+    3. ``inactive_bytes``, ``free_bytes``, and ``compressor_bytes`` are present.
+    4. ``free_bytes >= starved_free_bytes()`` (pageout daemon is keeping up).
+    5. ``compressor_bytes < compressor_full_bytes(total) // 2`` (compressor has
+       ample headroom — < 16 GiB on 128 GiB).
+    6. ``swap_used_bytes`` (if present) is ``< 8 GiB`` (no heavy swap).
+    7. Only strictly disjoint inactive anonymous bytes are eligible:
+       ``max(0, inactive_bytes - file_backed_bytes - purgeable_bytes)`` (zero
+       double-counting with ``available_bytes``).
+    8. Credited at 25%, capped at ``min(4 GiB, compressor_headroom // 2)``.
+
+    NEVER used by ``thrashing_base``, ``compressor_runaway``, ``compressor_full``,
+    ``crash_guard_floors``, or ``system_pressure_level``.
+    """
+
+    if reading is None:
+        return 0
+    raw = os.environ.get(_INACTIVE_CREDIT_ENV, "1").strip().lower()
+    if raw in {"0", "off", "false", "no"}:
+        return 0
+    if int(reading.total_bytes) < _INACTIVE_CREDIT_MIN_RAM_BYTES:
+        return 0
+    if (
+        reading.inactive_bytes is None
+        or reading.free_bytes is None
+        or reading.compressor_bytes is None
+    ):
+        return 0
+    if int(reading.inactive_bytes) <= 0:
+        return 0
+    if int(reading.free_bytes) < starved_free_bytes():
+        return 0
+    if (
+        reading.swap_used_bytes is not None
+        and int(reading.swap_used_bytes) >= _INACTIVE_CREDIT_MAX_SWAP_BYTES
+    ):
+        return 0
+    safe_comp_ceiling = compressor_full_bytes(int(reading.total_bytes)) // 2
+    comp = max(0, int(reading.compressor_bytes))
+    if comp >= safe_comp_ceiling:
+        return 0
+    file_backed = max(0, int(reading.file_backed_bytes or 0))
+    purgeable = max(0, int(reading.purgeable_bytes or 0))
+    inactive_anon_min = max(0, int(reading.inactive_bytes) - file_backed - purgeable)
+    if inactive_anon_min <= 0:
+        return 0
+    comp_headroom = safe_comp_ceiling - comp
+    return int(
+        min(
+            inactive_anon_min // _INACTIVE_CREDIT_DIVISOR,
+            _INACTIVE_CREDIT_MAX_BYTES,
+            comp_headroom // 2,
+        )
+    )
+
+
+def effective_admission_available_bytes(reading: SystemMemory | None) -> int:
+    """Supply used by pre-turn admission: ``available_bytes`` plus bounded inactive credit."""
+
+    if reading is None:
+        return 0
+    return int(
+        min(
+            int(reading.total_bytes),
+            max(0, int(reading.available_bytes)) + reclaimable_inactive_credit_bytes(reading),
+        )
+    )
+
+
 def admission_shortfall_bytes(
     reading: SystemMemory | None, *, growth_bytes: int, floor: str
 ) -> int:
@@ -812,8 +932,12 @@ def admission_shortfall_bytes(
     reserve (2026-09-27 validation, 128 GB, Flash-Next, 12 GB of apps open:
     a request-sized margin refused an 18K turn that left 9.4 GB free after
     its growth, over a 6.0 GB abort floor). The floors are the ones the Mac
-    will have once the growth is wired (``admission_floors``). Zero means it
-    fits, and an unreadable machine never reports a shortfall.
+    will have once the growth is wired (``admission_floors``). On >= 96 GiB
+    Macs with a calm compressor and healthy free pages, strictly disjoint
+    idle inactive anonymous pages receive a bounded credit
+    (``reclaimable_inactive_credit_bytes``) so valid Flash-Next turns are not
+    falsely refused with HTTP 507. Zero means it fits, and an unreadable
+    machine never reports a shortfall.
     """
 
     if floor not in {"shed", "abort"}:
@@ -823,7 +947,7 @@ def admission_shortfall_bytes(
     growth = max(0, int(growth_bytes))
     shed_floor, abort_floor = admission_floors(reading, growth)
     line = shed_floor if floor == "shed" else abort_floor
-    return max(0, growth + int(line) - int(reading.available_bytes))
+    return max(0, growth + int(line) - effective_admission_available_bytes(reading))
 
 
 __all__ = [
@@ -837,8 +961,10 @@ __all__ = [
     "compressor_runaway",
     "compressor_runaway_bytes",
     "crash_guard_floors",
+    "effective_admission_available_bytes",
     "memory_thrashing",
     "read_system_memory",
+    "reclaimable_inactive_credit_bytes",
     "thrashing_base",
     "reading_floors",
     "starved_free_bytes",

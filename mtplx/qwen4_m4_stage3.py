@@ -111,6 +111,184 @@ def qwen4_m4_routed_glu_enabled() -> bool:
     return env_bool("MTPLX_QWEN4_M4_ROUTED_GLU", default=False)
 
 
+#: Coalesced multi-row MoE verify lane (``mtplx.kernels.moe_grouped_verify``):
+#: reads each unique active expert weight ONCE across ``M in [2, 16]`` rows
+#: (1.32x-1.38x MoE speedup on Flash-Next and Qwen4-35B-A3B).
+QWEN4_MOE_COALESCED_ENV = "MTPLX_QWEN4_MOE_COALESCED"
+QWEN4_MOE_COALESCED_DOWN_ENV = "MTPLX_QWEN4_MOE_COALESCED_DOWN"
+_MOE_COALESCED_DOWN_MODES = ("auto", "grouped", "hybrid")
+
+#: Default verified widths for ``moe_grouped_verify``: covers MTP depths 1..7
+#: (M=2..8), copy probation (M=9), tuned copy_lane block_k=12 (M=13),
+#: hc_verify_read_q8 max (M=15), and moe_grouped_verify max (M=16).
+MOE_GROUPED_VERIFY_ROWS: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 16)
+
+
+def qwen4_moe_coalesced_enabled() -> bool:
+    """Return whether ``MTPLX_QWEN4_MOE_COALESCED`` is armed."""
+
+    return env_bool(QWEN4_MOE_COALESCED_ENV, default=False)
+
+
+def qwen4_moe_coalesced_down_mode() -> str:
+    """Return validated ``MTPLX_QWEN4_MOE_COALESCED_DOWN`` mode (default ``'auto'``)."""
+
+    raw = (os.environ.get(QWEN4_MOE_COALESCED_DOWN_ENV) or "auto").strip().lower() or "auto"
+    if raw not in _MOE_COALESCED_DOWN_MODES:
+        raise ValueError(
+            f"{QWEN4_MOE_COALESCED_DOWN_ENV}={raw!r} is not one of {_MOE_COALESCED_DOWN_MODES}"
+        )
+    return raw
+
+
+def resolved_moe_grouped_down_mode(
+    block_or_inter: Any,
+    *,
+    hidden: int | None = None,
+    routed_bits: int | None = None,
+    down_mode: str = "auto",
+) -> str:
+    """Resolve ``down_mode='auto'`` to the exact kernel mode ('grouped' or 'hybrid').
+
+    Flash-Next (``H=2560, I=640, 4-bit``): ``I % 512 != 0`` so ``auto`` picks
+    ``'grouped'`` (coalescing BOTH gate_up AND down across unique active experts,
+    1.32x-1.38x speedup). Qwen4-35B-A3B (``H=2048, I=512, 4-bit``): ``I % 512 == 0``
+    so ``auto`` picks ``'hybrid'`` (coalesced gate_up + fast qmv_fast down).
+    """
+
+    mode = str(down_mode or "auto").strip().lower() or "auto"
+    if mode not in _MOE_COALESCED_DOWN_MODES:
+        raise ValueError(
+            f"moe_grouped_verify down_mode={mode!r} is not one of {_MOE_COALESCED_DOWN_MODES}"
+        )
+    if mode != "auto":
+        return mode
+    from .kernels import moe_grouped_verify
+
+    if isinstance(block_or_inter, int):
+        inter_i = int(block_or_inter)
+        hidden_i = int(hidden if hidden is not None else 2560)
+        bits_i = int(routed_bits if routed_bits is not None else 4)
+    else:
+        block = getattr(block_or_inter, "mlp", block_or_inter)
+        packing = moe_grouped_verify.packing_of(block)
+        geom = moe_grouped_verify.geometry_of(
+            block, layer=block_or_inter if hasattr(block_or_inter, "mlp") else None
+        )
+        if packing is None or geom is None:
+            return "grouped"
+        inter_i = int(geom.inter)
+        hidden_i = int(geom.hidden)
+        bits_i = int(packing.routed_bits)
+    return "hybrid" if moe_grouped_verify.routed_uses_fast(inter_i, hidden_i, bits_i) else "grouped"
+
+
+def moe_grouped_verify_compatible(
+    block_or_layer: Any,
+    *,
+    rows: int = 4,
+    dtype: Any = None,
+) -> tuple[bool, str | None]:
+    """Pure metadata/geometry check for ``moe_grouped_verify`` (CPU-safe, no GPU launch)."""
+
+    from .kernels import moe_grouped_verify
+
+    layer = block_or_layer if hasattr(block_or_layer, "mlp") else None
+    block = getattr(block_or_layer, "mlp", block_or_layer)
+    try:
+        packing = moe_grouped_verify.packing_of(block)
+        geom = moe_grouped_verify.geometry_of(block, layer=layer)
+    except (ValueError, TypeError, AttributeError) as exc:
+        return False, str(exc)
+    if packing is None:
+        return False, "unsupported expert quantization packing"
+    if geom is None:
+        return False, "unsupported MoE block geometry"
+    stream_dtype = dtype
+    if stream_dtype is None:
+        stream_dtype = getattr(getattr(getattr(block, "gate", None), "scales", None), "dtype", mx.bfloat16)
+    ok = moe_grouped_verify.supported(
+        geom.hidden,
+        geom.inter,
+        geom.num_experts,
+        geom.top_k,
+        rows=int(rows),
+        shared_inter=geom.shared_inter,
+        routed_bits=packing.routed_bits,
+        routed_group=packing.routed_group,
+        shared_bits=packing.shared_bits,
+        shared_group=packing.shared_group,
+        router_bits=packing.router_bits,
+        router_group=packing.router_group,
+        dtype=stream_dtype,
+    )
+    if not ok:
+        return (
+            False,
+            f"unsupported moe_grouped_verify shape/packing "
+            f"(H={geom.hidden}, I={geom.inter}, SI={geom.shared_inter}, "
+            f"E={geom.num_experts}, K={geom.top_k}, M={rows}, dtype={stream_dtype})",
+        )
+    return True, None
+
+
+def install_moe_grouped_verify(
+    layers,
+    *,
+    rows: tuple[int, ...] = MOE_GROUPED_VERIFY_ROWS,
+    down_mode: str | None = None,
+) -> dict[str, Any]:
+    """Bind ``moe_grouped_verify`` cleanly on ``layers``, idempotently.
+
+    Avoids redundant self-checks when all layers are already bound at the same
+    ``down_mode`` covering every requested row width, and records the resolved
+    down mode ('grouped' on Flash-Next, 'hybrid' on Qwen4-35B-A3B).
+    """
+
+    from .kernels import moe_grouped_verify
+
+    layers_t = tuple(layers)
+    mode = qwen4_moe_coalesced_down_mode() if down_mode is None else str(down_mode).strip().lower() or "auto"
+    if mode not in _MOE_COALESCED_DOWN_MODES:
+        raise ValueError(
+            f"moe_grouped_verify down_mode={mode!r} is not one of {_MOE_COALESCED_DOWN_MODES}"
+        )
+    req_rows = tuple(int(r) for r in rows)
+    resolved_mode = (
+        resolved_moe_grouped_down_mode(layers_t[0], down_mode=mode) if layers_t else mode
+    )
+    if layers_t and all(
+        set(req_rows).issubset(set(getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_verify", None) or ()))
+        and getattr(getattr(layer, "mlp", layer), "_mtplx_moe_grouped_down_mode", None) == mode
+        for layer in layers_t
+    ):
+        bound_rows = tuple(
+            sorted(
+                set(
+                    getattr(
+                        getattr(layers_t[0], "mlp", layers_t[0]),
+                        "_mtplx_moe_grouped_verify",
+                        req_rows,
+                    )
+                    or req_rows
+                )
+            )
+        )
+        return {
+            "cut": moe_grouped_verify.CUT,
+            "layers": len(layers_t),
+            "bound": len(layers_t),
+            "rows": bound_rows,
+            "down_mode": mode,
+            "resolved_down_mode": resolved_mode,
+            "declined": {},
+            "reused_existing_binding": True,
+        }
+    report = moe_grouped_verify.install(layers_t, rows=req_rows, down_mode=mode)
+    report["resolved_down_mode"] = resolved_mode
+    return report
+
+
 def qwen4_m4_stage3_flags() -> tuple[bool, bool, bool, bool]:
     """Capture and validate the complete construction-time feature route."""
 
@@ -342,6 +520,8 @@ def _m4_paired_routed_glu_residual_tail_forward(
     hyper: mx.array,
     inject: mx.array,
     route=None,
+    *,
+    allow_grouped_verify: bool = True,
 ) -> mx.array:
     """Paired routed GLU producer plus the fused residual tail."""
 
@@ -349,7 +529,7 @@ def _m4_paired_routed_glu_residual_tail_forward(
     top_k = int(block.top_k)
     # One metadata-only view, shared by the route head and the routed GLU.
     rows = x.reshape(4, hidden)
-    if getattr(block, "_mtplx_moe_grouped_verify", None):
+    if allow_grouped_verify and getattr(block, "_mtplx_moe_grouped_verify", None):
         from .kernels import moe_grouped_verify
 
         if moe_grouped_verify.serves(block, 4, rows.dtype):
@@ -496,9 +676,58 @@ def _m4_paired_routed_glu_residual_tail_layer_forward(
     )
 
 
+def _moe_grouped_verify_layer_forward(
+    layer: DecoderLayer,
+    hidden: mx.array,
+    *,
+    input_ids: mx.array,
+    ssm_mask: mx.array,
+    cache: Any,
+) -> mx.array:
+    """Full decoder layer forward using coalesced ``moe_grouped_verify`` for ``2 <= M <= 16``."""
+
+    from .kernels import moe_grouped_verify
+
+    if "ple" in layer:
+        hidden = hidden + layer.ple(hidden, input_ids, cache)
+    mixed, hyper, inject = layer.attn_hyper_connection(hidden)
+    if layer.is_linear:
+        block_out = layer.linear_attn(mixed, ssm_mask, cache)
+    else:
+        block_out = layer.self_attn(mixed, cache)
+    mixed, hyper, inject = layer.mlp_hyper_connection(
+        hyper, pending=(block_out, inject)
+    )
+    return moe_grouped_verify.forward(
+        layer.mlp,
+        mixed,
+        hyper,
+        inject,
+        down_mode=getattr(
+            layer.mlp, "_mtplx_moe_grouped_down_mode", "auto"
+        ),
+    )
+
+
+def _try_moe_grouped_verify_block(block: SparseMoeBlock, x: mx.array, rows: int) -> mx.array | None:
+    if 2 <= rows <= 16 and getattr(block, "_mtplx_moe_grouped_verify", None):
+        from .kernels import moe_grouped_verify
+
+        if moe_grouped_verify.serves(block, rows, x.dtype):
+            return moe_grouped_verify.forward(
+                block,
+                x,
+                down_mode=getattr(block, "_mtplx_moe_grouped_down_mode", "auto"),
+            )
+    return None
+
+
 class _M4Stage3SparseMoeBlock(SparseMoeBlock):
     def __call__(self, x: mx.array) -> mx.array:
         rows = int(x.size // x.shape[-1])
+        grouped = _try_moe_grouped_verify_block(self, x, rows)
+        if grouped is not None:
+            return grouped
         if rows == 4:
             return _m4_forward(self, x, self._mtplx_m4_stage3)
         return super().__call__(x)
@@ -507,6 +736,9 @@ class _M4Stage3SparseMoeBlock(SparseMoeBlock):
 class _M4RoutedDownReduceSparseMoeBlock(SparseMoeBlock):
     def __call__(self, x: mx.array) -> mx.array:
         rows = int(x.size // x.shape[-1])
+        grouped = _try_moe_grouped_verify_block(self, x, rows)
+        if grouped is not None:
+            return grouped
         if rows == 4:
             return _m4_routed_down_reduce_forward(
                 self,
@@ -519,6 +751,17 @@ class _M4RoutedDownReduceSparseMoeBlock(SparseMoeBlock):
 class _M4RoutedDownResidualTailDecoderLayer(DecoderLayer):
     def __call__(self, hidden, *, input_ids, ssm_mask, cache):
         rows = int(hidden.size // hidden.shape[-1])
+        if 2 <= rows <= 16 and getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
+            from .kernels import moe_grouped_verify
+
+            if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
+                return _moe_grouped_verify_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
+                )
         if rows == 4:
             return _m4_routed_down_residual_tail_layer_forward(
                 self,
@@ -627,24 +870,12 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
             from .kernels import moe_grouped_verify
 
             if moe_grouped_verify.serves(self.mlp, rows, hidden.dtype):
-                if "ple" in self:
-                    hidden = hidden + self.ple(hidden, input_ids, cache)
-                mixed, hyper, inject = self.attn_hyper_connection(hidden)
-                if self.is_linear:
-                    block_out = self.linear_attn(mixed, ssm_mask, cache)
-                else:
-                    block_out = self.self_attn(mixed, cache)
-                mixed, hyper, inject = self.mlp_hyper_connection(
-                    hyper, pending=(block_out, inject)
-                )
-                return moe_grouped_verify.forward(
-                    self.mlp,
-                    mixed,
-                    hyper,
-                    inject,
-                    down_mode=getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    ),
+                return _moe_grouped_verify_layer_forward(
+                    self,
+                    hidden,
+                    input_ids=input_ids,
+                    ssm_mask=ssm_mask,
+                    cache=cache,
                 )
         if rows <= 8 and hidden.dtype == mx.bfloat16:
             from .kernels import moe_rows
@@ -1063,6 +1294,9 @@ def install_qwen4_m4_stage3(
     routed_down_reduce_enabled: bool,
     routed_down_residual_tail_enabled: bool,
     routed_glu_enabled: bool = False,
+    moe_grouped_verify_enabled: bool | None = None,
+    moe_grouped_verify_rows: tuple[int, ...] = MOE_GROUPED_VERIFY_ROWS,
+    moe_grouped_verify_down_mode: str | None = None,
 ) -> dict[str, Any]:
     """Validate every owner, self-check the kernel, then install M4 directly."""
 
@@ -1233,6 +1467,7 @@ def install_qwen4_m4_stage3(
                     hyper,
                     inject,
                     route=route,
+                    allow_grouped_verify=False,
                 )
                 if routed_glu_enabled
                 else _m4_routed_down_residual_tail_forward(
@@ -1306,20 +1541,36 @@ def install_qwen4_m4_stage3(
         report["moe_rows"] = moe_rows.install(layers)
         # Launch cut moe_draft_row: the draft head's own layer at one row.
         report["moe_draft_row"] = install_draft_row_layer(text)
+    if moe_grouped_verify_enabled is True:
+        grouped_report = install_moe_grouped_verify(
+            layers,
+            rows=moe_grouped_verify_rows,
+            down_mode=moe_grouped_verify_down_mode,
+        )
+        report["moe_grouped_verify"] = grouped_report
+        runtime.qwen4_moe_coalesced_report = grouped_report
     runtime.qwen4_m4_stage3_report = report
     return report
 
 
 __all__ = [
+    "MOE_GROUPED_VERIFY_ROWS",
+    "QWEN4_MOE_COALESCED_DOWN_ENV",
+    "QWEN4_MOE_COALESCED_ENV",
     "QWEN4_ROUTE_KERNEL_ENV",
     "QWEN4_ROUTE_KERNEL_VEC_LANES_ENV",
-    "qwen4_route_kernel_enabled",
-    "qwen4_route_kernel_vec_lanes",
+    "install_moe_grouped_verify",
     "install_qwen4_m4_stage3",
+    "moe_grouped_verify_compatible",
     "qwen4_m4_routed_down_reduce_enabled",
     "qwen4_m4_routed_down_residual_tail_enabled",
     "qwen4_m4_routed_glu_enabled",
     "qwen4_m4_stage3_enabled",
     "qwen4_m4_stage3_flags",
+    "qwen4_moe_coalesced_down_mode",
+    "qwen4_moe_coalesced_enabled",
+    "qwen4_route_kernel_enabled",
+    "qwen4_route_kernel_vec_lanes",
     "reset_qwen4_route_kernel_cache",
+    "resolved_moe_grouped_down_mode",
 ]

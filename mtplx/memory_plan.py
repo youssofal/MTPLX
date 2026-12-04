@@ -744,6 +744,35 @@ def os_headroom_floor_bytes(
     return min(total, DESKTOP_HEADROOM_BYTES)
 
 
+def _effective_admission_os_floor_bytes(
+    total_ram_bytes: int,
+    *,
+    resident_floor_bytes: int | None = None,
+    wired_limit_bytes: int | None = None,
+    headless_max: bool = False,
+) -> int:
+    """Minimum OS/driver headroom enforced by ``admission_envelope_bytes``.
+
+    Preserves ``os_headroom_floor_bytes`` everywhere (2/4/4 GiB on 8/16/32 GiB;
+    38 GiB desktop headroom on 128+ GiB by default). When a model declares an
+    explicit ``resident_floor_bytes`` above the 128+ GiB desktop default
+    (e.g. a 92+ GiB pack on a 128 GiB Mac), ``engine_envelope_bytes`` already
+    steps only to the 75% share (96 GiB, leaving 32 GiB OS headroom) or at most
+    ``total - system_reserve_bytes(total)`` (112 GiB, leaving 16 GiB OS reserve):
+    honor that contract instead of silently clamping back to 90 GiB.
+    """
+    total = max(0, int(total_ram_bytes))
+    if (
+        not headless_max
+        and resident_floor_bytes is not None
+        and total >= DESKTOP_HEADROOM_MIN_RAM_BYTES
+        and int(resident_floor_bytes)
+        > usable_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
+    ):
+        return system_reserve_bytes(total)
+    return os_headroom_floor_bytes(total, headless_max=headless_max)
+
+
 def admission_envelope_bytes(
     total_ram_bytes: int,
     *,
@@ -755,7 +784,12 @@ def admission_envelope_bytes(
     total = max(0, int(total_ram_bytes))
     if total == 0:
         return 0
-    floor_headroom = os_headroom_floor_bytes(total, headless_max=headless_max)
+    floor_headroom = _effective_admission_os_floor_bytes(
+        total,
+        resident_floor_bytes=resident_floor_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+        headless_max=headless_max,
+    )
     max_safe = max(0, total - floor_headroom)
     if headless_max:
         raw = max_engine_bytes(total, wired_limit_bytes=wired_limit_bytes)
@@ -768,6 +802,23 @@ def admission_envelope_bytes(
     return min(raw, max_safe)
 
 
+def qsa_sparse_crossover_tokens_for_config(
+    config: dict | None,
+    *,
+    chunk_size: int = 4096,
+    has_tensor_units: bool = True,
+) -> int | None:
+    """Sparse QSA prefill crossover in tokens for QSA hybrids, or None when dense.
+
+    On tensor-unit GPUs (M5+), wide QSA chunks (>= 2,048 rows) enter the
+    block-sparse prefill kernel at 4,096 tokens (``qsa_prefill_wide_min_context``);
+    narrower chunks enter at 32,768 tokens. Non-NAX Macs stay dense (``None``).
+    """
+    if not has_tensor_units or _qsa_geometry(config) is None:
+        return None
+    return 4096 if int(chunk_size) >= 2048 else 32768
+
+
 def family_transient_peak_bytes(
     config: dict | None,
     *,
@@ -776,13 +827,17 @@ def family_transient_peak_bytes(
     chunk_size: int = 2048,
     lanes: int = 1,
     fused_qsa_sparse_flash: bool = False,
+    sparse_crossover_tokens: int | None = None,
 ) -> int:
     """Actual per-family kernel transient peak (Astra B6).
 
     * Dense / non-QSA models: bounded chunk-width activations + split-attention
       partials + runtime workspace, NEVER charged QSA's per-context coefficient.
-    * QSA hybrids: includes context-proportional indexer transient (unless a
-      fused tiled sparse flash kernel avoids dense [S, T] mask materialization).
+    * QSA hybrids: includes context-proportional indexer transient on the dense
+      lane, bounded at ``min(context_tokens, sparse_crossover_tokens + chunk)``
+      when the block-sparse QSA prefill crossover is active (preventing false
+      64K/128K Flash-Next refusals on 128 GB Macs), or pure tiled scratch when
+      ``fused_qsa_sparse_flash=True``.
     """
     weights = max(0, int(model_weights_bytes))
     ctx = max(0, int(context_tokens))
@@ -815,13 +870,20 @@ def family_transient_peak_bytes(
         chunk_partials = chunk * attn_heads * head_dim * 4 * 2
         return base_runtime + chunk_partials + multi_lane_scratch
 
-    # QSA hybrid: linear-in-context indexer transient on dense-mask lane.
+    # QSA hybrid: linear-in-context indexer transient on dense-mask lane,
+    # bounded by the sparse crossover when the block-sparse QSA lane is armed.
+    n_qsa, idx_dim, _ratio, _kvh, _hd = qsa_geo
+    tiled_scratch = min(4, n_qsa) * chunk * idx_dim * 4 * 4
     if fused_qsa_sparse_flash:
-        n_qsa, idx_dim, _ratio, _kvh, _hd = qsa_geo
-        # Tiled sparse flash keeps only active block-score tiles in scratch.
-        tiled_scratch = min(4, n_qsa) * chunk * idx_dim * 4 * 4
         return base_runtime + tiled_scratch + multi_lane_scratch
     qsa_pt = qsa_prefill_transient_bytes_per_token_from_config(config, chunk_size=chunk)
+    if sparse_crossover_tokens is not None and int(sparse_crossover_tokens) > 0:
+        # Matches generation._qwen4_dense_attention_keys: once the earliest query
+        # in a chunk has >= sparse_crossover_tokens of history, the block-sparse
+        # lane runs in bounded tiled scratch instead of dense [S, T] masks.
+        dense_keys = min(ctx, int(sparse_crossover_tokens) + chunk)
+        qsa_transient = max(dense_keys * qsa_pt, tiled_scratch)
+        return base_runtime + qsa_transient + multi_lane_scratch
     return base_runtime + ctx * qsa_pt + multi_lane_scratch
 
 
@@ -1752,6 +1814,7 @@ class ModelMemoryProfile:
     page_size_tokens: int = DEFAULT_KV_PAGE_SIZE_TOKENS
     cow_tail_pages: int = 1
     fused_qsa_sparse_flash: bool = False
+    sparse_crossover_tokens: int | None = None
     kv_bytes_per_token_override: int | None = None
     fixed_cache_bytes_override: int | None = None
 
@@ -1790,6 +1853,7 @@ def _profile_to_config_and_meta(
             "page_size_tokens": model_profile.page_size_tokens,
             "cow_tail_pages": model_profile.cow_tail_pages,
             "fused_qsa_sparse_flash": model_profile.fused_qsa_sparse_flash,
+            "sparse_crossover_tokens": model_profile.sparse_crossover_tokens,
             "kv_bytes_per_token_override": model_profile.kv_bytes_per_token_override,
             "fixed_cache_bytes_override": model_profile.fixed_cache_bytes_override,
         }
@@ -1833,6 +1897,7 @@ def _profile_to_config_and_meta(
             ),
             "cow_tail_pages": int(model_profile.get("cow_tail_pages", 1)),
             "fused_qsa_sparse_flash": bool(model_profile.get("fused_qsa_sparse_flash", False)),
+            "sparse_crossover_tokens": model_profile.get("sparse_crossover_tokens"),
             "kv_bytes_per_token_override": model_profile.get("kv_bytes_per_token_override"),
             "fixed_cache_bytes_override": model_profile.get("fixed_cache_bytes_override"),
         }
@@ -1901,6 +1966,7 @@ def _profile_to_config_and_meta(
             ),
             "cow_tail_pages": 1,
             "fused_qsa_sparse_flash": False,
+            "sparse_crossover_tokens": None,
             "kv_bytes_per_token_override": None,
             "fixed_cache_bytes_override": None,
         }
@@ -2068,6 +2134,7 @@ def plan_unified_admission(
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
+    sparse_crossover_tokens: int | None = None,
 ) -> UnifiedAdmissionBudget:
     """Compute one unified physical byte budget for startup, admission, and lanes."""
     config, weights, meta = _profile_to_config_and_meta(
@@ -2168,6 +2235,11 @@ def plan_unified_admission(
         if fused_qsa_sparse_flash is None
         else bool(fused_qsa_sparse_flash)
     )
+    resolved_sparse_crossover = (
+        meta.get("sparse_crossover_tokens")
+        if sparse_crossover_tokens is None
+        else sparse_crossover_tokens
+    )
     transient_peak = family_transient_peak_bytes(
         config,
         model_weights_bytes=weights,
@@ -2175,6 +2247,7 @@ def plan_unified_admission(
         chunk_size=chunk_size,
         lanes=n_lanes,
         fused_qsa_sparse_flash=use_fused_qsa,
+        sparse_crossover_tokens=resolved_sparse_crossover,
     )
 
     total_kv = n_lanes * per_slot_kv
@@ -2195,11 +2268,17 @@ def plan_unified_admission(
         + total_cow
         + transient_peak
     )
+    min_os_floor = _effective_admission_os_floor_bytes(
+        total_ram,
+        resident_floor_bytes=resident_floor_bytes,
+        wired_limit_bytes=wired_limit_bytes,
+        headless_max=headless_max,
+    )
     admitted = (
         weights > 0
         and usable > 0
         and projected_peak <= usable
-        and os_headroom >= os_headroom_floor_bytes(total_ram, headless_max=headless_max)
+        and os_headroom >= min_os_floor
     )
     surplus = max(0, usable - projected_peak)
     bank_budget = min(BANK_CAP_BYTES, surplus) if admitted else 0
@@ -2254,6 +2333,7 @@ def recommended_max_lanes(
     coarse_draft_vocab_bits: int | None = None,
     include_gdn_undo_snapshot: bool | None = None,
     fused_qsa_sparse_flash: bool | None = None,
+    sparse_crossover_tokens: int | None = None,
 ) -> int:
     """Planner-priced maximum concurrent lanes for Wave 2 batching (T8).
 
@@ -2283,6 +2363,7 @@ def recommended_max_lanes(
             coarse_draft_vocab_bits=coarse_draft_vocab_bits,
             include_gdn_undo_snapshot=include_gdn_undo_snapshot,
             fused_qsa_sparse_flash=fused_qsa_sparse_flash,
+            sparse_crossover_tokens=sparse_crossover_tokens,
         )
         if not budget.admitted:
             break

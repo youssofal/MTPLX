@@ -146,8 +146,63 @@ _EV_PRIORS_FLASH_NEXT = dict(_EV_PRIORS_27B)
 _COPY_LANE_FLASH_NEXT = dict(_COPY_LANE_27B)
 _EV_PRIORS_QWEN4 = dict(_EV_PRIORS_27B)
 _COPY_LANE_QWEN4 = dict(_COPY_LANE_27B)
-_EV_PRIORS_QWEN4_MOE = dict(_EV_PRIORS_27B)
-_COPY_LANE_QWEN4_MOE = dict(_COPY_LANE_27B)
+
+# Qwen4 MoE (Qwen4-35B-A3B & Qwen4 MoE trunks): tuned for fast ~3B-active MoE
+# verify economics and keeping every copy-lane verify window (M = 1 + block_k:
+# 9 and 13 rows) strictly inside hc_verify_read_q8 (M <= 15), moe_grouped_verify
+# (2 <= M <= 16, pre-installed row set includes 9 and 13), and v3_gqa_paged_attend
+# (1 <= M <= 16).
+FAST_LANE_COPY_BLOCK_K = 12
+FAST_COPY_LANE_QWEN4_MOE: dict[str, Any] = {
+    **_COPY_LANE_27B,
+    "block_k": FAST_LANE_COPY_BLOCK_K,
+}
+_EV_PRIORS_QWEN4_MOE: dict[str, Any] = {
+    "accept_priors": (0.90, 0.65, 0.38),
+    "baseline_tok_s": 120.0,
+    "draft_cost_ms": 1.1,
+    "verify_extra_cost_ms": 0.7,
+    "margin": 0.08,
+    "min_extra_accept": 0.15,
+    "warmup_cycles": 4,
+    "explore_every": 32,
+    "base_depth": 3,
+    "min_depth": 1,
+}
+_COPY_LANE_QWEN4_MOE = dict(FAST_COPY_LANE_QWEN4_MOE)
+
+#: Unified V3 fast-lane policy table for Flash-Next (``qwen4_exp``) and
+#: Qwen4 MoE (``qwen4_moe``, incl. Qwen4-35B-A3B). Consumed by
+#: :func:`fast_lane_env_stamp` so both families share every proven fast lane
+#: (4,096 wide prefill + 4,096 QSA sparse crossover on tensor-unit GPUs,
+#: block_k=12 copy windows staying inside M<=15/16 kernels, coalesced
+#: ``moe_grouped_verify``, and compiled fixed-M4 copy windows).
+QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
+    "qwen4_exp": {
+        "prefill_wide_chunk_tokens": 4096,
+        "qsa_prefill_wide_min_context": 4096,
+        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
+        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
+        "moe_coalesced": True,
+        "moe_coalesced_down": "auto",
+        "fixed_m4_copy_windows": True,
+        "mtp_history_policy": "committed",
+        "verify_strategy": "batched",
+        "adaptive_depth_policy": "none",
+    },
+    "qwen4_moe": {
+        "prefill_wide_chunk_tokens": 4096,
+        "qsa_prefill_wide_min_context": 4096,
+        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
+        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
+        "moe_coalesced": True,
+        "moe_coalesced_down": "auto",
+        "fixed_m4_copy_windows": True,
+        "mtp_history_policy": "committed",
+        "verify_strategy": "batched",
+        "adaptive_depth_policy": "expected_value",
+    },
+}
 
 
 # --- Qwen3.8-Flash-Next (qwen4_exp) -----------------------------------------
@@ -564,12 +619,62 @@ QWEN4_SETTINGS: dict[str, ModelTunedSetting] = _qwen4_released_block(
     prewarm_receipt="derived from qwen4 config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
 )
 
-QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _qwen4_released_block(
-    label="Qwen4 MoE (qwen4_moe)",
-    ev_priors=_EV_PRIORS_QWEN4_MOE,
-    copy_lane=_COPY_LANE_QWEN4_MOE,
-    kv_receipt="derived from qwen4_moe config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
-    prewarm_receipt="derived from qwen4_moe config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
+QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _block(
+    *_qwen4_released_block(
+        label="Qwen4 MoE (qwen4_moe)",
+        ev_priors=_EV_PRIORS_QWEN4_MOE,
+        copy_lane=_COPY_LANE_QWEN4_MOE,
+        kv_receipt="derived from qwen4_moe config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
+        prewarm_receipt="derived from qwen4_moe config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
+    ).values(),
+    ModelTunedSetting(
+        key="prefill_wide_chunk_tokens",
+        value=4096,
+        source=MEASURED,
+        receipt=(
+            "Qwen4 MoE (qwen4_moe / Qwen4-35B-A3B): 4,096-row wide prefill chunk "
+            "on tensor-unit GPUs (shared QSA/MoE kernel receipts 2026-09-18 and "
+            "2026-11-11 on M5 Max); falls back cleanly to 2,048 when memory-tight"
+        ),
+        env=("MTPLX_QWEN4_PREFILL_WIDE_CHUNK",),
+        engine_default=0,
+        requires=TENSOR_UNIT_GPU,
+    ),
+    ModelTunedSetting(
+        key="qsa_prefill_wide_min_context",
+        value=4096,
+        source=MEASURED,
+        receipt=(
+            "Qwen4 MoE (qwen4_moe / Qwen4-35B-A3B): sparse QSA prefill crossover "
+            "at 4,096 tokens for wide chunks on tensor-unit GPUs (2026-11-11 "
+            "head-split kernel receipt: eliminates dense score blowup from 4K up)"
+        ),
+        env=("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT",),
+        engine_default=0,
+        requires=TENSOR_UNIT_GPU,
+    ),
+    ModelTunedSetting(
+        key="depth_policy_priors",
+        value=_EV_PRIORS_QWEN4_MOE,
+        source=FAMILY_OWN,
+        receipt=(
+            "Qwen4 MoE (qwen4_moe / Qwen4-35B-A3B): ~3B-active MoE verify economics "
+            "(120 tok/s baseline, 1.1 ms draft, 0.7 ms extra verify, base depth 3)"
+        ),
+    ),
+    ModelTunedSetting(
+        key="copy_lane",
+        value=_COPY_LANE_QWEN4_MOE,
+        source=MEASURED,
+        receipt=(
+            "Qwen4 MoE (qwen4_moe / Qwen4-35B-A3B, 2026-12-03): block_k=12 caps "
+            "copy verify windows to M in {9, 13} so every copy round stays strictly "
+            "inside hc_verify_read_q8 (M<=15), moe_grouped_verify (M<=16, "
+            "pre-compiled widths include 9 and 13), and v3_gqa_paged_attend (M<=16)"
+        ),
+        env_by_field=_COPY_LANE_ENV,
+        engine_default=_COPY_LANE_27B,
+    ),
 )
 
 
@@ -641,6 +746,54 @@ def family_env_stamp(
             continue
         for env_key in setting.env:
             stamp[env_key] = str(value)
+    return stamp
+
+
+def fast_lane_policy(family: str | None) -> dict[str, Any] | None:
+    """Return a copy of the V3 fast-lane policy for ``family`` (Flash-Next / Qwen4 MoE)."""
+
+    policy = QWEN4_FAST_LANE_POLICIES.get(str(family or ""))
+    return dict(policy) if policy is not None else None
+
+
+def fast_lane_env_stamp(
+    family: str | None,
+    *,
+    capabilities: Iterable[str] = (),
+    enable_coalesced_moe: bool = True,
+    cap_copy_window: bool = True,
+    enable_compiled_copy_windows: bool = True,
+) -> dict[str, str]:
+    """Full V3 fast-lane env stamp for Flash-Next (``qwen4_exp``) and Qwen4 MoE (``qwen4_moe``).
+
+    Extends :func:`family_env_stamp` with the V3 fast-lane knobs that keep
+    Flash-Next and Qwen4-35B-A3B inside every fast kernel on decode and copy
+    rounds:
+    - ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK=4096`` and ``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=4096``
+      on tensor-unit GPUs (via ``family_env_stamp``);
+    - ``MTPLX_CONTEXT_COPY_K=12`` so copy verify windows ``M = 1 + k`` stay in
+      ``{9, 13} <= 15`` (inside ``hc_verify_read_q8``, ``moe_grouped_verify``,
+      and ``v3_gqa_paged_attend``);
+    - ``MTPLX_QWEN4_MOE_COALESCED=1`` (``moe_grouped_verify``, 1.32x-1.38x on
+      Flash-Next);
+    - ``MTPLX_FIXED_M4_COPY_WINDOWS=1`` (compiled copy windows on the fixed-M4 bank).
+
+    Operator exports always win over any stamped key.
+    """
+
+    stamp = family_env_stamp(family, capabilities=capabilities)
+    policy = QWEN4_FAST_LANE_POLICIES.get(str(family or ""))
+    if policy is None:
+        return stamp
+    if cap_copy_window:
+        stamp["MTPLX_CONTEXT_COPY_K"] = str(int(policy["copy_block_k"]))
+    if enable_coalesced_moe and policy.get("moe_coalesced"):
+        stamp["MTPLX_QWEN4_MOE_COALESCED"] = "1"
+        down_mode = str(policy.get("moe_coalesced_down") or "auto")
+        if down_mode != "auto":
+            stamp["MTPLX_QWEN4_MOE_COALESCED_DOWN"] = down_mode
+    if enable_compiled_copy_windows and policy.get("fixed_m4_copy_windows"):
+        stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] = "1"
     return stamp
 
 
