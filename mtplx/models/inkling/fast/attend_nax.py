@@ -49,6 +49,7 @@ from .routes import count as _count_route
 ENV_SWITCH = "MTPLX_INKLING_ATTEND_NAX"
 EXP_21ROW_ENV = "MTPLX_INKLING_EXP_21ROW_ATTEND"
 EXP_BFLOAT_MMA_ENV = "MTPLX_INKLING_EXP_BFLOAT_MMA"
+EXP_BFLOAT_MMA_ALIAS_ENV = "MTPLX_INKLING_BFLOAT_MMA"
 BFLOAT_MMA_ACCUM_POLICY = "fp32"
 MAX_ROWS_21ROW = 32
 _OFF_VALUES = ("0", "off", "false", "no")
@@ -1347,8 +1348,15 @@ def exp_21row_enabled() -> bool:
 
 
 def exp_bfloat_mma_enabled() -> bool:
-    """Whether the native bfloat MMA experiment is opted in (default OFF)."""
-    return os.environ.get(EXP_BFLOAT_MMA_ENV, "0").strip().lower() in _ON_VALUES
+    """Whether the native bfloat MMA experiment is opted in (default OFF).
+
+    Honors both ``MTPLX_INKLING_EXP_BFLOAT_MMA`` (primary / scoped override)
+    and ``MTPLX_INKLING_BFLOAT_MMA`` (overnight qualification harness alias).
+    """
+    raw = os.environ.get(EXP_BFLOAT_MMA_ENV)
+    if raw is None or not raw.strip():
+        raw = os.environ.get(EXP_BFLOAT_MMA_ALIAS_ENV, "0")
+    return raw.strip().lower() in _ON_VALUES
 
 
 def _gpu_gen_number() -> int:

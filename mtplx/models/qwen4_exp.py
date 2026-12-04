@@ -662,6 +662,14 @@ def _v3_ple_segmented_enabled() -> bool:
     return _v3_flag_enabled("MTPLX_V3_PLE_SEGMENTED", "1")
 
 
+def _v3_dense_mlp_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_DENSE_MLP", "1")
+
+
+def _v3_affine_panel_enabled() -> bool:
+    return _v3_flag_enabled("MTPLX_V3_MOE_PANEL", "1")
+
+
 def _is_gpu_metal_context() -> bool:
     return mx.default_device() == mx.gpu and mx.metal.is_available()
 
@@ -681,6 +689,12 @@ _V3_ROUTE_COUNTERS: dict[str, int] = {
     "ple_segmented_attach": 0,
     "ple_segmented_gather": 0,
     "ple_revision_verified": 0,
+    "dense_mlp_v3_verify": 0,
+    "dense_mlp_stock_m1": 0,
+    "dense_mlp_stock_wide": 0,
+    "dense_mlp_v3_fallback": 0,
+    "moe_v3_affine_panel": 0,
+    "moe_v3_affine_panel_fallback": 0,
 }
 
 
@@ -2078,7 +2092,13 @@ def _named_gated_residuals(owner: Any):
 
 
 class DenseMLP(nn.Module):
-    """Plain SwiGLU MLP for dense Qwen4 (``model_type='qwen4'`` / ``num_experts=0``)."""
+    """Plain SwiGLU MLP for dense Qwen4 (``model_type='qwen4'`` / ``num_experts=0``).
+
+    Applies strict Law 2 cell-fenced pure-Metal ``v3_dense_mlp`` GEMV on
+    verify batches ``4 <= M <= 8`` across any aligned geometry (including
+    ``H=5120``, ``I=17408`` / ``12288`` and batched ``B*S in [4, 8]``), while
+    strictly preserving stock MLX on ``M == 1`` decode and ``M > 8`` prefill.
+    """
 
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -2090,7 +2110,79 @@ class DenseMLP(nn.Module):
         self.up_proj = nn.Linear(args.hidden_size, inter, bias=False)
         self.down_proj = nn.Linear(inter, args.hidden_size, bias=False)
 
+    def _v3_dense_spec(self):
+        gate, up, down = self.gate_proj, self.up_proj, self.down_proj
+        if not (
+            isinstance(gate, nn.QuantizedLinear)
+            and isinstance(up, nn.QuantizedLinear)
+            and isinstance(down, nn.QuantizedLinear)
+        ):
+            return None
+        for proj in (gate, up, down):
+            if getattr(proj, "mode", "affine") != "affine":
+                return None
+            if getattr(proj, "scales", None) is None or getattr(proj, "biases", None) is None:
+                return None
+            if getattr(proj, "bias", None) is not None:
+                return None
+        g_bits, g_gs = int(gate.bits), int(gate.group_size)
+        u_bits, u_gs = int(up.bits), int(up.group_size)
+        d_bits, d_gs = int(down.bits), int(down.group_size)
+        if (g_bits, g_gs) != (u_bits, u_gs):
+            return None
+        w_dtype = gate.scales.dtype
+        if up.scales.dtype != w_dtype or down.scales.dtype != w_dtype:
+            return None
+        i_dim = int(gate.weight.shape[0])
+        h_dim = int(down.weight.shape[0])
+        return h_dim, i_dim, g_bits, g_gs, w_dtype, d_bits, d_gs
+
     def __call__(self, x: mx.array) -> mx.array:
+        m_rows = int(x.size // int(x.shape[-1])) if x.ndim >= 2 else 1
+        if m_rows == 1:
+            _v3_route_count("dense_mlp_stock_m1")
+        elif m_rows > _fences.V3_DENSE_MLP_MAX_ROWS:
+            _v3_route_count("dense_mlp_stock_wide")
+        elif (
+            _v3_dense_mlp_enabled()
+            and _is_gpu_metal_context()
+            and _fences.V3_DENSE_MLP_MIN_ROWS <= m_rows <= _fences.V3_DENSE_MLP_MAX_ROWS
+        ):
+            spec = self._v3_dense_spec()
+            if spec is not None:
+                h_dim, i_dim, g_bits, g_gs, w_dtype, d_bits, d_gs = spec
+                if x.dtype == w_dtype:
+                    ok_g, _ = _fences.v3_dense_mlp_admitted(
+                        m_rows,
+                        h_dim,
+                        i_dim,
+                        bits=g_bits,
+                        group_size=g_gs,
+                        dtype=w_dtype,
+                        record_decline=False,
+                    )
+                    ok_d, _ = _fences.v3_dense_mlp_admitted(
+                        m_rows,
+                        i_dim,
+                        h_dim,
+                        bits=d_bits,
+                        group_size=d_gs,
+                        dtype=w_dtype,
+                        record_decline=False,
+                    )
+                    if ok_g and ok_d:
+                        from mtplx.kernels.v3_dense_mlp import dense_mlp_forward
+
+                        _v3_route_count("dense_mlp_v3_verify")
+                        return dense_mlp_forward(
+                            x,
+                            self.gate_proj,
+                            self.up_proj,
+                            self.down_proj,
+                            residual=None,
+                            mode="gemv",
+                        )
+            _v3_route_count("dense_mlp_v3_fallback")
         return _linear(
             self.down_proj,
             nn.silu(_linear(self.gate_proj, x)) * _linear(self.up_proj, x),
@@ -2098,6 +2190,100 @@ class DenseMLP(nn.Module):
 
 
 class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
+    def _v3_affine_panel_projections(self, x: mx.array):
+        """Return unpacked affine SwitchGLU projections when V3 affine panel applies, else None."""
+        if (
+            not _v3_affine_panel_enabled()
+            or not _is_gpu_metal_context()
+            or getattr(self, "sharding_group", None) is not None
+            or current_attention_phase() == "prefill"
+            or x.ndim < 2
+            or x.dtype not in (mx.float16, mx.bfloat16)
+        ):
+            return None
+        sw = getattr(self, "switch_mlp", None)
+        if sw is None or isinstance(sw, _FusedGateUpSwitchGLU):
+            return None
+        gate_p = getattr(sw, "gate_proj", None)
+        up_p = getattr(sw, "up_proj", None)
+        down_p = getattr(sw, "down_proj", None)
+        if gate_p is None or up_p is None or down_p is None:
+            return None
+        from mtplx.kernels import v3_affine_panel as _v3_ap
+
+        for proj in (gate_p, up_p, down_p):
+            if getattr(proj, "mode", "affine") != "affine":
+                return None
+            if (
+                getattr(proj, "weight", None) is None
+                or getattr(proj, "scales", None) is None
+                or getattr(proj, "biases", None) is None
+                or getattr(proj, "bias", None) is not None
+            ):
+                return None
+            if proj.scales.dtype != x.dtype:
+                return None
+        g_bits = int(getattr(gate_p, "bits", 0) or 0)
+        g_gs = int(getattr(gate_p, "group_size", 0) or 0)
+        u_bits = int(getattr(up_p, "bits", 0) or 0)
+        u_gs = int(getattr(up_p, "group_size", 0) or 0)
+        d_bits = int(getattr(down_p, "bits", 0) or 0)
+        d_gs = int(getattr(down_p, "group_size", 0) or 0)
+        if (g_bits, g_gs) != (u_bits, u_gs):
+            return None
+        if g_bits not in _v3_ap.SUPPORTED_BITS or d_bits not in _v3_ap.SUPPORTED_BITS:
+            return None
+        if g_gs not in _v3_ap.SUPPORTED_GROUP_SIZES or d_gs not in _v3_ap.SUPPORTED_GROUP_SIZES:
+            return None
+        k_in = int(x.shape[-1])
+        n_inter = int(gate_p.weight.shape[1])
+        if k_in <= 0 or n_inter <= 0 or (k_in % g_gs) != 0 or (n_inter % d_gs) != 0:
+            return None
+        return (
+            (gate_p.weight, gate_p.scales, gate_p.biases),
+            (up_p.weight, up_p.scales, up_p.biases),
+            (down_p.weight, down_p.scales, down_p.biases),
+            g_bits,
+            g_gs,
+            d_bits,
+            d_gs,
+        )
+
+    def _v3_affine_panel_call(self, x: mx.array, proj_spec) -> mx.array:
+        from mtplx.kernels import v3_affine_panel as _v3_ap
+
+        gate_t, up_t, down_t, g_bits, g_gs, d_bits, d_gs = proj_spec
+        is_verify = current_attention_phase() == "decode_verify"
+        if is_verify:
+            inds, scores = self._verify_route(x, getattr(self, "_mtplx_route_tail", None))
+        else:
+            gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+            k = self.top_k
+            inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+            scores = mx.take_along_axis(gates, inds, axis=-1)
+            if self.norm_topk_prob:
+                scores = scores / scores.sum(axis=-1, keepdims=True)
+        rows = int(x.size // int(x.shape[-1]))
+        flat_x = x.reshape(rows, int(x.shape[-1]))
+        routed = _v3_ap.moe_affine_swiglu_block(
+            flat_x,
+            gate_proj=gate_t,
+            up_proj=up_t,
+            down_proj=down_t,
+            topk_expert_ids=inds.reshape(rows, self.top_k),
+            router_weights=scores.reshape(rows, self.top_k),
+            bits=g_bits,
+            group_size=g_gs,
+            down_bits=d_bits,
+            down_group_size=d_gs,
+        ).reshape(x.shape)
+        if is_verify:
+            shared = attention_gate(self.shared_expert(x), self.shared_expert_gate(x))
+        else:
+            shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+        _v3_route_count("moe_v3_affine_panel")
+        return (routed + shared).astype(x.dtype)
+
     def __call__(self, x: mx.array) -> mx.array:
         # Fused decode path (MTPLX_FUSED_MOE_DECODE=1 + sanitize-fused gu
         # weights): collapses gate_up -> GLU -> down -> weighted-sum into two
@@ -2192,6 +2378,11 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             )
         if _moe_prefill_combine_applies(self, x):
             return self._prefill_call(x)
+        v3_panel_proj = self._v3_affine_panel_projections(x)
+        if v3_panel_proj is not None:
+            return self._v3_affine_panel_call(x, v3_panel_proj)
+        if _v3_affine_panel_enabled() and _is_gpu_metal_context() and current_attention_phase() != "prefill":
+            _v3_route_count("moe_v3_affine_panel_fallback")
         if (
             current_attention_phase() == "decode_verify"
             and getattr(self, "sharding_group", None) is None

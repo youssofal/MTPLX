@@ -2520,6 +2520,14 @@ MAX_PROMPT = 2 * 1024 * 1024
 
 def _prompt_tokens():
     try:
+        from mtplx.generation import current_prefill_context_tokens
+
+        ctx_tokens = current_prefill_context_tokens(0)
+        if ctx_tokens > 0:
+            return int(ctx_tokens)
+    except Exception:
+        pass
+    try:
         return int(os.environ.get("MTPLX_CURRENT_PREFILL_CONTEXT_TOKENS", "0"))
     except ValueError:
         return 0

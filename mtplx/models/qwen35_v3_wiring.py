@@ -554,8 +554,9 @@ class V3PagedKvLayerState:
     """Pre-reserved ``DIM_MAJOR_V`` paged KV state for one full-attention layer.
 
     Zero mid-stream reallocations (tagged with ``BANK_SCHEMA_VERSION``),
-    supports chain causal and arbitrary tree verify with exact prefix rollback
-    or accepted-path compaction, and optional opt-in S-Mode ``TieredRotKVCache``.
+    supports single-slot (``B=1``) and batched multi-slot (``B=1..16``) chain
+    causal and arbitrary tree verify with exact prefix rollback or accepted-path
+    compaction, and optional opt-in S-Mode ``TieredRotKVCache``.
     """
 
     def __init__(
@@ -568,6 +569,7 @@ class V3PagedKvLayerState:
         page_size: int = 64,
         dtype: Any = mx.bfloat16,
         layout: KvLayout = KvLayout.DIM_MAJOR_V,
+        max_slots: int = 1,
         smode_ctx: V3SModeDenseContext | None = None,
     ) -> None:
         from mtplx.kernels.v3_gqa_paged_attend import PagedKvBank
@@ -579,7 +581,9 @@ class V3PagedKvLayerState:
         self.page_size = int(page_size)
         self.layout = layout
         self.dtype = dtype
-        num_pages = max(2, (int(max_tokens) + self.page_size - 1) // self.page_size + 1)
+        self.max_slots = max(1, int(max_slots))
+        pages_per_slot = max(2, (int(max_tokens) + self.page_size - 1) // self.page_size + 1)
+        num_pages = pages_per_slot * self.max_slots
         self.bank = PagedKvBank(
             num_pages=num_pages,
             kv_heads=self.num_kv_heads,
@@ -587,11 +591,12 @@ class V3PagedKvLayerState:
             head_dim=self.head_dim,
             dtype=dtype,
             layout=layout,
-            max_slots=1,
+            max_slots=self.max_slots,
         )
-        self.bank.reserve_slot(0, int(max_tokens))
+        for slot_id in range(self.max_slots):
+            self.bank.reserve_slot(slot_id, int(max_tokens))
         self.smode_kv: Any | None = None
-        if smode_ctx is not None and smode_ctx.active:
+        if smode_ctx is not None and smode_ctx.active and self.max_slots == 1:
             self.smode_kv = smode_ctx.make_tiered_kv_cache(
                 num_q_heads=self.num_q_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -603,27 +608,40 @@ class V3PagedKvLayerState:
     def offset(self) -> int:
         return int(self.bank._slot_lens.get(0, 0))
 
-    def append_committed(self, k: mx.array, v: mx.array) -> int:
-        new_len = self.bank.append(0, k, v)
-        if self.smode_kv is not None:
+    def offset_for(self, slot_id: int = 0) -> int:
+        return int(self.bank._slot_lens.get(int(slot_id), 0))
+
+    def append_committed(self, k: mx.array, v: mx.array, *, slot_id: int = 0) -> int:
+        sid = int(slot_id)
+        new_len = self.bank.append(sid, k, v)
+        if sid == 0 and self.smode_kv is not None:
             self.smode_kv.append(k[0], v[0])
         return new_len
 
-    def trim_to(self, new_offset: int) -> None:
-        target = max(0, min(int(new_offset), self.offset))
-        self.bank._slot_lens[0] = target
+    def trim_to(self, new_offset: int, *, slot_id: int = 0) -> None:
+        sid = int(slot_id)
+        target = max(0, min(int(new_offset), self.offset_for(sid)))
+        self.bank._slot_lens[sid] = target
 
-    def commit_tree_rows(self, base_offset: int, k_verify: mx.array, v_verify: mx.array, accepted_row_ids: Sequence[int]) -> int:
+    def commit_tree_rows(
+        self,
+        base_offset: int,
+        k_verify: mx.array,
+        v_verify: mx.array,
+        accepted_row_ids: Sequence[int],
+        *,
+        slot_id: int = 0,
+    ) -> int:
         """Compact strictly ``accepted_row_ids`` from ``[1, Hkv, W, D]`` onto ``base_offset``."""
 
         valid_ids = [int(i) for i in accepted_row_ids if int(i) >= 0]
-        self.trim_to(base_offset)
+        self.trim_to(base_offset, slot_id=slot_id)
         if not valid_ids:
-            return self.offset
+            return self.offset_for(slot_id)
         idx = mx.array(valid_ids, dtype=mx.int32)
         k_acc = mx.take(k_verify, idx, axis=2)
         v_acc = mx.take(v_verify, idx, axis=2)
-        return self.append_committed(k_acc, v_acc)
+        return self.append_committed(k_acc, v_acc, slot_id=slot_id)
 
 
 def _rope_with_depths(
@@ -656,21 +674,30 @@ def v3_paged_attention_layer(
     backend: str = "auto",
     model_family: str | None = "qwen3_5",
     commit_immediately: bool = False,
+    slot_ids: Sequence[int] | None = None,
 ) -> tuple[mx.array, dict[str, Any]]:
     """Run full-attention forward on ``Qwen3NextAttention`` via ``v3_gqa_paged_attend``.
 
-    Preserves Law 1 image M-RoPE via ``rope_delta`` (added to ``layer_state.offset``),
-    uses ``KvLayout.DIM_MAJOR_V`` with automatic M5 Ultra ``split_kv`` & portable
-    M1-M4 SIMD backend selection, and leaves ``layer_state`` uncommitted when
-    ``commit_immediately=False`` (so speculative tree commit writes ONLY accepted
-    rows with zero rejected-branch bleed).
+    Supports both single-slot (``B=1``) and batched multi-slot (``B=1..16``)
+    decode/verify, preserves Law 1 image M-RoPE via ``rope_delta`` (added to
+    each slot's offset), uses ``KvLayout.DIM_MAJOR_V`` with automatic M5 Ultra
+    ``split_kv`` & portable M1-M4 SIMD backend selection, and leaves
+    ``layer_state`` uncommitted when ``commit_immediately=False`` (so
+    speculative tree commit writes ONLY accepted rows with zero rejected-branch
+    bleed).
     """
 
     from mtplx.kernels import v3_gqa_paged_attend as v3_attn
 
     B, W, _ = (int(d) for d in x.shape)
-    if B != 1:
-        raise ValueError(f"v3_paged_attention_layer currently serves B=1 single-slot state, got B={B}")
+    slots = [int(s) for s in slot_ids] if slot_ids is not None else list(range(B))
+    if len(slots) != B:
+        raise ValueError(f"slot_ids length {len(slots)} != batch size B={B}")
+    for sid in slots:
+        if sid < 0 or sid >= layer_state.max_slots:
+            raise ValueError(
+                f"slot_id {sid} out of range for V3PagedKvLayerState(max_slots={layer_state.max_slots})"
+            )
 
     q_proj_output = attn.q_proj(x)
     queries, gate = mx.split(
@@ -684,20 +711,37 @@ def v3_paged_attention_layer(
     keys = attn.k_norm(keys.reshape(B, W, attn.num_key_value_heads, -1)).transpose(0, 2, 1, 3)
     values = values.reshape(B, W, attn.num_key_value_heads, -1).transpose(0, 2, 1, 3)
 
-    base_offset = layer_state.offset
-    rope_offset = base_offset + int(rope_delta)
+    base_offsets = [layer_state.offset_for(sid) for sid in slots]
+    base_offset = base_offsets[0]
     if rope_delta != 0:
         _count("vision.mrope_delta_applied")
-    queries = _rope_with_depths(attn.rope, queries, rope_offset, node_depths)
-    keys = _rope_with_depths(attn.rope, keys, rope_offset, node_depths)
+    if B == 1 or len(set(base_offsets)) == 1:
+        rope_offset = base_offset + int(rope_delta)
+        queries = _rope_with_depths(attn.rope, queries, rope_offset, node_depths)
+        keys = _rope_with_depths(attn.rope, keys, rope_offset, node_depths)
+    else:
+        q_parts = [
+            _rope_with_depths(attn.rope, queries[bi : bi + 1], base_offsets[bi] + int(rope_delta), node_depths)
+            for bi in range(B)
+        ]
+        k_parts = [
+            _rope_with_depths(attn.rope, keys[bi : bi + 1], base_offsets[bi] + int(rope_delta), node_depths)
+            for bi in range(B)
+        ]
+        queries = mx.concatenate(q_parts, axis=0)
+        keys = mx.concatenate(k_parts, axis=0)
 
     # Temporarily stage the W verify rows into the pre-reserved paged pool, run
-    # pure-Metal paged attention, then restore offset unless commit_immediately=True.
-    total_len = layer_state.bank.append(0, keys, values)
-    page_table, seq_lens = layer_state.bank.batch_metadata([0])
+    # pure-Metal paged attention, then restore offsets unless commit_immediately=True.
+    total_lens = [
+        layer_state.bank.append(sid, keys[bi : bi + 1], values[bi : bi + 1])
+        for bi, sid in enumerate(slots)
+    ]
+    total_len = max(total_lens)
+    page_table, seq_lens = layer_state.bank.batch_metadata(slots)
 
-    # Opt-in S-Mode tiered rotated KV route when active and no tree mask is active.
-    if layer_state.smode_kv is not None and tree_mask is None and commit_immediately:
+    # Opt-in S-Mode tiered rotated KV route when active (B=1) and no tree mask is active.
+    if B == 1 and layer_state.smode_kv is not None and tree_mask is None and commit_immediately:
         layer_state.smode_kv.append(keys[0], values[0])
         if layer_state.smode_kv.quant_len > 0:
             _count("attn.smode_tiered_rot_kv")
@@ -711,6 +755,8 @@ def v3_paged_attention_layer(
         out_proj = attn.o_proj(smode_out.transpose(0, 2, 1, 3).reshape(B, W, -1) * mx.sigmoid(gate))
         return out_proj, {
             "base_offset": base_offset,
+            "base_offsets": base_offsets,
+            "slot_ids": slots,
             "k_verify": keys,
             "v_verify": values,
             "route": "smode_tiered_rot_kv",
@@ -729,6 +775,8 @@ def v3_paged_attention_layer(
         resolved_backend = v3_attn.resolve_backend(backend)
         _count(f"attn.v3_paged_{layer_state.layout.wire_name}")
         _count(f"attn.v3_paged_{resolved_backend}")
+        if B > 1:
+            _count("attn.v3_paged_batched")
         attn_out = v3_attn.paged_gqa_attention(
             queries,
             layer_state.bank.k_pages,
@@ -759,11 +807,14 @@ def v3_paged_attention_layer(
         route_used = f"reference_fallback:{decline_reason or 'cpu'}"
 
     if not commit_immediately:
-        layer_state.trim_to(base_offset)
+        for sid, boff in zip(slots, base_offsets):
+            layer_state.trim_to(boff, slot_id=sid)
 
     out_proj = attn.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, W, -1) * mx.sigmoid(gate))
     payload = {
         "base_offset": base_offset,
+        "base_offsets": base_offsets,
+        "slot_ids": slots,
         "k_verify": keys,
         "v_verify": values,
         "route": route_used,
@@ -777,7 +828,7 @@ def v3_paged_attention_layer(
 
 
 def _mlp_quant_spec(mlp: Any) -> tuple[int, int, int, int, Any, int, int] | None:
-    """Extract ``(H, I, g_bits, g_gs, dtype, d_bits, d_gs)`` for a quantized dense MLP."""
+    """Extract ``(H, I, g_bits, g_gs, dtype, d_bits, d_gs)`` for a quantized affine dense MLP."""
 
     gate = getattr(mlp, "gate_proj", None)
     up = getattr(mlp, "up_proj", None)
@@ -788,6 +839,13 @@ def _mlp_quant_spec(mlp: Any) -> tuple[int, int, int, int, Any, int, int] | None
         and isinstance(down, nn.QuantizedLinear)
     ):
         return None
+    for proj in (gate, up, down):
+        if getattr(proj, "mode", "affine") != "affine":
+            return None
+        if getattr(proj, "scales", None) is None or getattr(proj, "biases", None) is None:
+            return None
+        if getattr(proj, "bias", None) is not None:
+            return None
     g_bits, g_gs = int(gate.bits), int(gate.group_size)
     u_bits, u_gs = int(up.bits), int(up.group_size)
     d_bits, d_gs = int(down.bits), int(down.group_size)
@@ -963,9 +1021,30 @@ def install_v3_dense_wiring(
     """
 
     model, text_model, layers = _unwrap_text_inner(model_or_runtime)
-    cfg = _config_from_model(model_or_runtime, explicit_config=config)
     mode = parse_compute_mode(compute_mode)
-    plan = fences.v3_plan(cfg, compute_mode=mode.wire_name)
+    existing = getattr(model, "_mtplx_v3_dense_wiring", None)
+    if (
+        isinstance(existing, V3DenseWiringReport)
+        and config is None
+        and existing.compute_mode == mode.wire_name
+        and existing.mlp_cell_fence == (int(mlp_min_rows), int(mlp_max_rows))
+        and (not wire_mlp_live or existing.mlp_layers_wired > 0 or not any(
+            getattr(layer, "mlp", None) is not None and not hasattr(getattr(layer, "mlp", None), "switch_mlp")
+            for layer in layers
+        ))
+    ):
+        if model_or_runtime is not model:
+            object.__setattr__(model_or_runtime, "_mtplx_v3_dense_wiring", existing)
+            existing_sm = getattr(model, "_mtplx_v3_smode_ctx", None)
+            if existing_sm is not None:
+                object.__setattr__(model_or_runtime, "_mtplx_v3_smode_ctx", existing_sm)
+        return existing
+
+    cfg = _config_from_model(model_or_runtime, explicit_config=config)
+    try:
+        plan = fences.v3_plan(cfg, compute_mode=mode.wire_name)
+    except (KeyError, ValueError, TypeError):
+        plan = None
 
     gdn_layers = [layer for layer in layers if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn")]
     attn_layers = [layer for layer in layers if not getattr(layer, "is_linear", False) and hasattr(layer, "self_attn")]
