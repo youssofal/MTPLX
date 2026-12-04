@@ -55,7 +55,7 @@ class _StubGemmaRuntime:
     def make_cache(self):
         return [{"tokens": []}]
 
-    def forward_target(self, input_ids, *, cache=None, phase="unknown", compute_logits=True):
+    def forward_target(self, input_ids, *, cache=None, phase="unknown", compute_logits=True, **_kwargs):
         ids = np.asarray(input_ids).reshape(-1).tolist()
         self.forward_calls.append(
             {"tokens": ids, "phase": phase, "compute_logits": compute_logits}

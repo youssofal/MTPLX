@@ -783,6 +783,7 @@ def test_curated_help_stops_hiding_shipped_commands():
         "dashboard",
         "max",
         "connect",
+        "precision",
         "clients",
         "forge",
     } == public_names

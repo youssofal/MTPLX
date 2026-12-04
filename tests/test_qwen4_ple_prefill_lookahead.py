@@ -308,6 +308,7 @@ class FakeSidecar:
     """
 
     _HOT_PATH_MAX_ROWS = 4096
+    _use_segmented_gather = False
 
     def __init__(self, tmp_path: Path, rows: int, *, hot_cap_rows: int = 1000):
         self.bits = 4

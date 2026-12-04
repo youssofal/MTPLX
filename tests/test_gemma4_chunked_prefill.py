@@ -143,9 +143,11 @@ def _spy_forwards(runtime) -> list[tuple[str, int, int]]:
     calls: list[tuple[str, int, int]] = []
     original = runtime.forward_target
 
-    def spy(input_ids, *, cache=None, phase="unknown", compute_logits=True):
+    def spy(input_ids, *, cache=None, phase="unknown", compute_logits=True, **kwargs):
         calls.append((phase, runtime.target.cache_offset(cache), int(input_ids.shape[1])))
-        return original(input_ids, cache=cache, phase=phase, compute_logits=compute_logits)
+        return original(
+            input_ids, cache=cache, phase=phase, compute_logits=compute_logits, **kwargs
+        )
 
     runtime.forward_target = spy
     return calls

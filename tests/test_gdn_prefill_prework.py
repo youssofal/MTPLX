@@ -94,7 +94,7 @@ def test_the_module_forward_and_its_cache_are_bit_identical(monkeypatch):
     x2 = (mx.random.normal((1, 64, 256)) * 0.5).astype(mx.bfloat16)
     calls = []
     real = pw.gdn_prefill_prework
-    monkeypatch.setattr(pw, "gdn_prefill_prework", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(pw, "gdn_prefill_prework", lambda *a, **kw: calls.append(1) or real(*a, **kw))
 
     def run():
         cache = _cache()

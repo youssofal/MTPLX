@@ -6942,6 +6942,8 @@ def _escape_vision_control_value(value: Any) -> Any:
 
 
 def _server_vision_spec(state: Any) -> Any | None:
+    if state is None:
+        return None
     cached = getattr(state, "_vision_spec_cache", "unset")
     if cached != "unset":
         return cached
@@ -21531,6 +21533,7 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     "backend_id",
     "chat_template_hash",
     "chat_template_profile",
+    "compute_mode_immutable",
     "context_window",
     "context_window_policy",
     "depth_max",
@@ -21543,6 +21546,7 @@ DASHBOARD_READ_ONLY_SETTINGS_KEYS: tuple[str, ...] = (
     "prefill_chunk_tokens_default",
     "preserve_thinking",
     "preserve_thinking_effective",
+    "profile_digest",
     "reasoning_history_mode",
     "reasoning_policy",
     "resolved_reasoning_effort",
@@ -32203,10 +32207,15 @@ def _policy_fingerprint(
             enable_thinking=False if not thinking_enabled else None,
             strict=False,
         )
-        return effort_aware_prefix_anchor_key(
-            base_fingerprint,
+        effort_component = effort_aware_prefix_anchor_key(
+            "qwen4",
             family=qwen4_mt,
             effort=resolved_eff.effort,
+        )
+        return (
+            f"{base_fingerprint};{effort_component}"
+            if base_fingerprint
+            else effort_component
         )
     return base_fingerprint
 
@@ -41891,8 +41900,10 @@ class _ThinkingContentStreamSplitter:
         Reasoning only: the content channel keeps its hold, whose chunking
         the edge trim ahead of tool markup depends on.
         """
+        emit_len = self._thinking_emit_len(self._pending, keep)
         first = self._pending.find("<")
-        return 0 if first < 0 else min(keep, len(self._pending) - first)
+        hold = 0 if first < 0 else min(keep, len(self._pending) - first)
+        return max(hold, max(0, len(self._pending) - emit_len))
 
     def _follow_old_window(self, keep: int, emitted: int, *, final: bool) -> None:
         """Track where the rule before 21 Nov would have held this step.
@@ -44288,6 +44299,30 @@ def _request_raw_reasoning_effort(
     return raw
 
 
+def _uses_qwen4_effort_ladder(state: Any) -> bool:
+    """Whether ``state`` uses Qwen4's ``{off, low, high, xhigh}`` effort ladder.
+
+    Released Qwen4 model types (``qwen4``, ``qwen4_text``, ``qwen4_moe``,
+    ``qwen4_moe_text``) always use Qwen4's ladder. ``qwen4_exp`` /
+    ``qwen4_exp_text`` is shared with Qwen 3.8 Flash-Next (whose chat template
+    uses the ``qwen3`` codec with ``("xhigh", "medium", "low")`` and default
+    ``"xhigh"``): only route ``qwen4_exp*`` to Qwen4's effort ladder when it
+    is not explicitly served on a ``qwen3`` effort codec.
+    """
+    mt = _qwen4_model_type_for_state(state)
+    if mt is None:
+        return False
+    if mt not in ("qwen4_exp", "qwen4_exp_text"):
+        return True
+    parser = str(getattr(getattr(state, "args", None), "reasoning_parser", "") or "").strip().lower()
+    if parser == "qwen4":
+        return True
+    codec = _reasoning_codec_for_state(state)
+    if codec.parser == "qwen3" and codec.effort_levels:
+        return False
+    return True
+
+
 def _resolve_qwen4_effort_for_request(
     state: Any,
     request: Any = None,
@@ -44298,7 +44333,7 @@ def _resolve_qwen4_effort_for_request(
     explicit_enable_thinking: bool | None = None,
 ) -> Any | None:
     """Resolve Qwen4's ``{off, low, high, xhigh}`` ladder with visible mapping receipt."""
-    if not _is_qwen4_state(state):
+    if not _uses_qwen4_effort_ladder(state):
         return None
     from mtplx.reasoning_effort import QWEN4_DEFAULT_EFFORT, resolve_qwen4_reasoning_effort
 
@@ -44349,7 +44384,7 @@ def _thinking_enabled_for_request(
     requested = _request_explicit_enable_thinking(
         request, allow_client_controls=allow_client_controls
     )
-    if _is_qwen4_state(state):
+    if _uses_qwen4_effort_ladder(state):
         resolved = _resolve_qwen4_effort_for_request(
             state,
             request,
@@ -44380,7 +44415,7 @@ def _reasoning_effort_for_state(
     request_effort: str | None = None,
     allow_client_controls: bool = True,
 ) -> str | None:
-    if _is_qwen4_state(state):
+    if _uses_qwen4_effort_ladder(state):
         resolved = _resolve_qwen4_effort_for_request(
             state,
             thinking_enabled=thinking_enabled,

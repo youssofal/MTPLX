@@ -34,6 +34,7 @@ def _served_shape(monkeypatch):
     # The served profiles prefill in chunks, and the process footprint is
     # the allocator's own reading here.
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
     monkeypatch.setattr(srv, "phys_footprint_bytes", lambda *_a, **_k: 0)
     # These seats price the 3,072 rung, which is offered only behind its
     # switch (tests/test_wide_prefill_mid_rung_switch.py holds the default).

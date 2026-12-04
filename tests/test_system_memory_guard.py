@@ -33,6 +33,7 @@ def _served_prefill_is_chunked(monkeypatch):
     # profiles (sustained, turbo) prefill in chunks; without the flag a
     # prompt is one forward and is priced as one.
     monkeypatch.setenv("MTPLX_SUSTAINED_PREFILL", "1")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
 
 
 def _reading(available_gib: float, total: int = RAM) -> sm.SystemMemory:

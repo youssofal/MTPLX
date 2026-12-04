@@ -86,7 +86,7 @@ class _ListBank:
 def _watching_prefill(monkeypatch, watched):
     alive_per_call: list[list[bool]] = []
 
-    def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None):
+    def fake_prefill(_runtime, prompt_ids, *, cache, phase, abort_check=None, **_kwargs):
         gc.collect()
         alive_per_call.append([ref() is not None for ref in watched])
         cache[0].token_ids.extend(int(token) for token in prompt_ids)

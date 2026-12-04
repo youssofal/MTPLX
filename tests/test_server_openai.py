@@ -937,8 +937,12 @@ def test_qwen4_exp_family_defaults_octet_and_nax_neutralize(tmp_path, monkeypatc
     # A hyper-connection layout the compiled verify step does not serve
     # (attention without an indexer: mtplx/backends/fences.py). The lane is
     # gated by the step's fence, not by one exact tuple of Flash-Next's sizes.
+    # Under released qwen4 defaults (qwen4_defaults.py), omitting indexer_n_heads
+    # fills the family default (16); set None explicitly to disable the indexer.
+    ordinary_cfg = candidate_shapes.DENSE_ORDINARY_ATTENTION.config()
+    ordinary_cfg["text_config"]["indexer_n_heads"] = None
     (tmp_path / "config.json").write_text(
-        json.dumps(candidate_shapes.DENSE_ORDINARY_ATTENTION.config()), encoding="utf-8"
+        json.dumps(ordinary_cfg), encoding="utf-8"
     )
     args = SimpleNamespace(
         generation_mode="mtp",
@@ -15828,6 +15832,10 @@ def _memory_plan_state_harness(monkeypatch):
     )
     monkeypatch.setattr(
         "mtplx.engine_session.model_weights_bytes", lambda _path: 21_313_949_792
+    )
+    # Isolate simulated RAM seats from the host Mac's live sysctl iogpu.wired_limit_mb.
+    monkeypatch.setattr(
+        "mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None
     )
     monkeypatch.delenv("MTPLX_MEMORY_BUDGET", raising=False)
     monkeypatch.delenv("MTPLX_SUSTAINED_DENSE_DECODE_MAX_CONTEXT", raising=False)

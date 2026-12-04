@@ -692,10 +692,11 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     assert "MTPLX_QSA_M4_FUSED_KV_GATHER" not in overrides
 
-    # A layout the step cannot serve (n-gram rows at two layers) arms nothing,
-    # even with the Q8 head.
+    # A layout the step cannot serve (attention without an indexer:
+    # mtplx/backends/fences.py) arms nothing, even with the Q8 head.
+    # (Multi-PLE [2, 6] became supported by the fixed-M4 fence in W1-C.)
     outside = _flash_next_fixed_m4_config()
-    outside["text_config"]["ple_layer_ids"] = [2, 6]
+    outside["text_config"]["indexer_n_heads"] = None
     outside["quantization"] = _flash_next_quantization(lm_head_bits=8, stage3=True)
     write(outside)
     overrides = _server_runtime_env_overrides(args, {})

@@ -8,8 +8,19 @@ import mlx.core as mx
 from mtplx.engine import runtime
 
 
+class _GoodEngine:
+    pass
+
+
+for _method in runtime.REQUIRED_ENGINE_METHODS:
+    setattr(_GoodEngine, _method, staticmethod(lambda *_a, **_k: None))
+
+
 class _GoodModule:
+    NATIVE_API = runtime.NATIVE_API
+    __version__ = "0.7.0"
     BUILT_AGAINST_MLX = mx.__version__
+    Engine = _GoodEngine
 
     @staticmethod
     def self_check():
@@ -18,6 +29,11 @@ class _GoodModule:
     @staticmethod
     def abi_probe(array):
         return None
+
+
+for _sym in runtime.REQUIRED_NATIVE_SYMBOLS:
+    if not hasattr(_GoodModule, _sym):
+        setattr(_GoodModule, _sym, staticmethod(lambda *_a, **_k: None))
 
 
 def test_a_good_module_passes_the_start_check(monkeypatch):

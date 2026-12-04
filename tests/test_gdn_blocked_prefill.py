@@ -141,7 +141,7 @@ def test_engagement_is_counted_both_ways_without_a_debug_switch(monkeypatch):
         dt_bias = mx.random.normal((HV,)) * 0.1
         gd.gated_delta_update(q, k, v, a, b, A_log, dt_bias, state=state)
         assert module.ROUTE_COUNTS["routed"] == before["routed"] + 1
-        assert demotions.counts()["gdn_blocked_prefill_not_engaged"] == 0
+        assert demotions.counts().get("gdn_blocked_prefill_not_engaged", 0) == 0
         # The same prefill-sized call with the kernel declined runs stock and
         # is reported.
         gd.gated_delta_update(

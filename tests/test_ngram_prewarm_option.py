@@ -74,8 +74,8 @@ def test_the_flag_is_declared_once_for_both_flows():
     """Two copies is how one of them silently drifts."""
 
     assert CLI_TEXT.count('"--ngram-prewarm",') == 1
-    assert "_add_ngram_prewarm_args(serve_memory_group)" in CLI_TEXT
-    assert "_add_ngram_prewarm_args(start_memory_group)" in CLI_TEXT
+    assert "_add_ngram_prewarm_args(serve_memory_group" in CLI_TEXT
+    assert "_add_ngram_prewarm_args(start_memory_group" in CLI_TEXT
 
 
 def test_the_flag_is_forwarded_to_the_server_child():
@@ -158,7 +158,9 @@ def test_the_server_stamps_the_choice_before_the_model_loads():
     state = state.split("self.runtime = self.model_scheduler.submit_foreground", 1)[0]
     assert "self.ngram_prewarm_source = _apply_ngram_prewarm_choice(args)" in state
     order = SERVER_TEXT.index("self.ngram_prewarm_source = ")
-    assert SERVER_TEXT.index("            apply_profile_env(") < order
+    init_start = SERVER_TEXT.index("class ServerState:")
+    apply_pos = SERVER_TEXT.index("apply_profile_env(", init_start)
+    assert apply_pos < order
 
 
 # --------------------------------------------------------------------------
