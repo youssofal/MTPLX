@@ -1,34 +1,44 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-row (M=2..15) 8-bit affine hyper-connection verify read kernels.
+"""Multi-row (M=1..15) 8-bit affine hyper-connection verify read kernels.
 
 During speculative-decoding verification on ``Qwen/Qwen4-35B-A3B``
 (``hc=4, hidden=2048, lowrank=256``) and ``Flash-Next``
 (``hc=4, hidden=2560, lowrank=320``), every ``GatedResidual`` verify read
 streams unquantized BF16 mixer weights (``down``, ``inject``, ``up``) from DRAM
-— ~685 MB per 4-token verify round on Qwen4-35B (81 modules) and ~1.06 GB on
-Flash-Next.
+— ~685 MB per 4-token verify round on Qwen4-35B (81 modules) and ~1.28 GB on
+Flash-Next (97 modules).
 
 This module packs ``[down; inject]`` and ``up`` to 8-bit affine
 (``group_size=64``, ``bits=8``) at prepare time — matching the exact packing
 layout of :mod:`mtplx.kernels.hyper_connection_v3` while leaving the original
-BF16 module weights untouched for prefill — and executes the multi-row verify
-read in three pure-Metal dispatches that trace cleanly inside ``mx.compile``
-and ``qwen4.verify`` native replay:
+BF16 module weights untouched for prefill — and executes the verify read in
+**two** pure-Metal dispatches (cutting ``81 x 3 = 243 -> 81 x 2 = 162``
+launches/round on Qwen4-35B and ``97 x 3 = 291 -> 97 x 2 = 194`` on
+Flash-Next) that trace cleanly inside ``mx.compile`` and ``qwen4.verify``
+native replay:
 
-1. **Kernel 1 (``norm`` + optional pending residual write):** 1 threadgroup per
-   ``(row, stream)``, fuses ``stream = hyper + block_out * pending_inject``
-   (when pending) with grouped RMSNorm ``normed [M, HC*D]``.
-2. **Kernel 2 (``down_inject_q8``):** multi-row 8-bit affine GEMV reading
-   packed ``w1_q/s/b`` (``[R+HC, HC*D]`` or ``[R, HC*D]`` for final mixers)
-   ONCE for all ``M`` rows in registers (``acc[M]`` per output row), fusing
-   ``silu(v / hc)`` on ``0..R-1`` and ``2 * sigmoid(v / hc)`` on
-   ``R..R+HC-1``.
-3. **Kernel 3 (``up_mix_q8``):** stream-parallel multi-row 8-bit affine GEMV
-   (``HC`` simdgroups per threadgroup, one stream per simdgroup) reading packed
-   ``w2_q/s/b`` (``[HC*D, R]``) ONCE for all ``M`` rows, applying ``sigmoid``,
-   multiplying by ``normed``, and reducing the mean across ``HC`` streams into
-   ``mixed [M, D]``.
+1. **Launch 1 (``fused_pending_norm_q8_proj``):** stream-parallel multi-row
+   8-bit affine Down + Inject GEMV (``HC`` simdgroups per threadgroup, one
+   stream per simdgroup) that exploits RMSNorm linearity
+   ``sum_h inv_rms[m, h] * sum_d (W1[r, h, d] * gamma[h, d]) * v[m, h, d]``
+   to fuse the optional pending residual write
+   (``v = hyper + block_out * pending_inject``), grouped RMSNorm sum-of-squares,
+   and Down/Inject Q8 projection into a single pass over ``x`` and ``W1``.
+   When ``pending`` is present, the first ``M`` threadgroups execute a clean
+   hoisted write of the bit-exact 16-bit ``written`` stream (zero branches or
+   16-bit software ALU inside the hot GEMV loop). Uses 2-row register sharing
+   (``NR=2``) for ``M <= 4`` and ``NR=1`` for ``M > 4`` with 8-element half-tile
+   dequantization to avoid thread-local register spills across ``M=1..15``.
+2. **Launch 2 (``fused_up_mix_q8``):** stream-parallel multi-row 8-bit affine
+   Up + Mix GEMV reading ``w2_q/s/b`` ONCE for all ``M`` rows, computing
+   ``sigmoid(dot) * (stream * inv_rms * gamma)`` in zero-divergence compile-time
+   unrolled registers, and reducing the mean across ``HC`` streams with
+   coalesced writes into ``mixed [M, D]``.
+
+Clean fallback to the original 3-launch path (``norm -> down_inject -> up_mix``)
+remains available via ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0`` or
+``use_2launch=False``.
 """
 
 from __future__ import annotations
@@ -39,7 +49,11 @@ from typing import Any, Optional
 import mlx.core as mx
 import numpy as np
 
-MIN_ROWS = 2
+from mtplx.runtime_options import env_bool
+
+ENV_2LAUNCH = "MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH"
+
+MIN_ROWS = 1
 MAX_ROWS = 15
 GROUP_SIZE = 64
 BITS = 8
@@ -55,11 +69,334 @@ using namespace metal;
 """
 
 # ---------------------------------------------------------------------------
-# Kernel 1: Grouped RMSNorm + optional fused pending residual write
+# 2-Launch Fused Path — Launch 1: Fused Pending Write + Grouped RMSNorm +
+# Multi-Row 8-Bit Affine Down/Inject Projection
 # ---------------------------------------------------------------------------
-# One threadgroup (256 threads) per (row, stream). For D <= 8192 (all standard
-# hidden dims: 2048, 2560, 4096, 5120, 8192), stream values stay in registers
-# between sum-of-squares reduction and normalization (single DRAM read pass).
+# One threadgroup has HC simdgroups (sg == stream h in 0..HC-1; 64/128/256
+# threads for HC=2/4/8, <= 256 for M1-M5 compatibility), computing NR output
+# rows of W1 simultaneously (NR=2 for M<=4, NR=1 for M>4).
+#
+# By linearity of grouped RMSNorm:
+#   sum_h sum_d W1[r, h, d] * (inv_rms[m, h] * gamma[h, d] * v[m, h, d])
+#   = sum_h inv_rms[m, h] * sum_d (W1[r, h, d] * gamma[h, d]) * v[m, h, d]
+#
+# Each simdgroup owns 100% of one stream h, accumulates both `acc[r][m]` and
+# `ssq[m]` in a single pass over `x` (and `block_out` when pending) using
+# hardware FP32 FMA, computes `inv_rms = rsqrt(simd_sum(ssq) / D + eps)`
+# directly inside the simdgroup, and stores `simd_sum(acc) * inv_rms` into
+# `tg_red[NR][HC][ROWS]` (<= 480 B). Only ONE threadgroup_barrier is needed.
+_FUSED_L1_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int tg = (int)threadgroup_position_in_grid.x;
+    const int row0 = tg * NR;
+    if (row0 >= N_TOTAL) return;
+
+    constexpr int NG_STREAM = D / 64;
+    constexpr int N_TGS = (N_TOTAL + NR - 1) / NR;
+    const int h = (int)sg;
+
+#if HC_PENDING
+    // Clean hoisted residual write: first min(ROWS, N_TGS) threadgroups write
+    // the exact two-step 16-bit `written[m, h, d] = x + (block_out * inject)`
+    // before the GEMV accumulators go live (zero branch/register impact on the
+    // hot GEMV loop across all remaining threadgroups).
+    for (int m_wr = tg; m_wr < ROWS; m_wr += N_TGS) {
+        const T jt = inject_in[(size_t)m_wr * HC + h];
+        const size_t x_base = (size_t)m_wr * K + (size_t)h * D;
+        const size_t b_base = (size_t)m_wr * D;
+        for (uint e = lane * 8u; e < (uint)D; e += 256u) {
+            const uint4 xu = *reinterpret_cast<const device uint4*>(x + x_base + e);
+            const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
+            vec<T, 4> v0 = as_type<vec<T, 4>>(xu.xy);
+            vec<T, 4> v1 = as_type<vec<T, 4>>(xu.zw);
+            const vec<T, 4> b0 = as_type<vec<T, 4>>(bu.xy);
+            const vec<T, 4> b1 = as_type<vec<T, 4>>(bu.zw);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const T p0 = b0[i] * jt;
+                v0[i] = v0[i] + p0;
+                const T p1 = b1[i] * jt;
+                v1[i] = v1[i] + p1;
+            }
+            uint4 outu;
+            outu.xy = as_type<uint2>(v0);
+            outu.zw = as_type<uint2>(v1);
+            *reinterpret_cast<device uint4*>(written + x_base + e) = outu;
+        }
+    }
+#endif
+
+    const uint q = lane & 3u;
+    const int g_in_sg = (int)(lane >> 2);
+    const int g_stream_base = h * NG_STREAM;
+
+    float acc[NR][ROWS];
+    float ssq[ROWS];
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) {
+        ssq[m] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            acc[r][m] = 0.0f;
+        }
+    }
+
+    for (int gs = g_in_sg; gs < NG_STREAM; gs += 8) {
+        const int g = g_stream_base + gs;
+        const int d_off = gs * 64 + (int)q * 16;
+        const int k_off = h * D + d_off;
+
+        uint4 wq[NR];
+        float ws[NR];
+        float wb[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row < N_TOTAL) {
+                const device uint32_t* wq_row = w1_q + (size_t)row * (K / 4);
+                wq[r] = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
+                ws[r] = float(w1_s[(size_t)row * NG + g]);
+                wb[r] = float(w1_b[(size_t)row * NG + g]);
+            } else {
+                wq[r] = uint4(0u);
+                ws[r] = 0.0f;
+                wb[r] = 0.0f;
+            }
+        }
+
+        // Half 0 (elements 0..7): dequantize + fold gamma ONCE across all M rows
+        {
+            const uint4 gm0 = reinterpret_cast<const device uint4*>(gamma + k_off)[0];
+            const float4 g0 = float4(as_type<vec<T, 4>>(gm0.xy));
+            const float4 g1 = float4(as_type<vec<T, 4>>(gm0.zw));
+            float4 wa[NR];
+            float4 wb_h[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                wa[r]   = fma(float4(as_type<uchar4>(wq[r].x)), ws[r], wb[r]) * g0;
+                wb_h[r] = fma(float4(as_type<uchar4>(wq[r].y)), ws[r], wb[r]) * g1;
+            }
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const uint4 r0 = reinterpret_cast<const device uint4*>(x + (size_t)m * K + k_off)[0];
+                float4 f0 = float4(as_type<vec<T, 4>>(r0.xy));
+                float4 f1 = float4(as_type<vec<T, 4>>(r0.zw));
+#if HC_PENDING
+                const uint4 b0 = reinterpret_cast<const device uint4*>(block_out + (size_t)m * D + d_off)[0];
+                const float inj = float(inject_in[(size_t)m * HC + h]);
+                f0 = fma(float4(as_type<vec<T, 4>>(b0.xy)), inj, f0);
+                f1 = fma(float4(as_type<vec<T, 4>>(b0.zw)), inj, f1);
+#endif
+                ssq[m] += dot(f0, f0) + dot(f1, f1);
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    acc[r][m] += dot(wa[r], f0) + dot(wb_h[r], f1);
+                }
+            }
+        }
+
+        // Half 1 (elements 8..15): reuses the exact same weight/activation registers
+        {
+            const uint4 gm1 = reinterpret_cast<const device uint4*>(gamma + k_off)[1];
+            const float4 g2 = float4(as_type<vec<T, 4>>(gm1.xy));
+            const float4 g3 = float4(as_type<vec<T, 4>>(gm1.zw));
+            float4 wa[NR];
+            float4 wb_h[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                wa[r]   = fma(float4(as_type<uchar4>(wq[r].z)), ws[r], wb[r]) * g2;
+                wb_h[r] = fma(float4(as_type<uchar4>(wq[r].w)), ws[r], wb[r]) * g3;
+            }
+            #pragma unroll
+            for (int m = 0; m < ROWS; ++m) {
+                const uint4 r1 = reinterpret_cast<const device uint4*>(x + (size_t)m * K + k_off)[1];
+                float4 f2 = float4(as_type<vec<T, 4>>(r1.xy));
+                float4 f3 = float4(as_type<vec<T, 4>>(r1.zw));
+#if HC_PENDING
+                const uint4 b1 = reinterpret_cast<const device uint4*>(block_out + (size_t)m * D + d_off)[1];
+                const float inj = float(inject_in[(size_t)m * HC + h]);
+                f2 = fma(float4(as_type<vec<T, 4>>(b1.xy)), inj, f2);
+                f3 = fma(float4(as_type<vec<T, 4>>(b1.zw)), inj, f3);
+#endif
+                ssq[m] += dot(f2, f2) + dot(f3, f3);
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    acc[r][m] += dot(wa[r], f2) + dot(wb_h[r], f3);
+                }
+            }
+        }
+    }
+
+    threadgroup float tg_red[NR][HC][ROWS];
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) {
+        const float ss = simd_sum(ssq[m]);
+        const float inv = (lane == 0u)
+            ? metal::precise::rsqrt(metal::precise::divide(ss, float(D)) + NORM_EPS)
+            : 0.0f;
+        if (lane == 0u && tg == 0) {
+            inv_rms_out[(size_t)m * HC + h] = inv;
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const float sa = simd_sum(acc[r][m]);
+            if (lane == 0u) {
+                tg_red[r][h][m] = sa * inv;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u && lane < (uint)ROWS) {
+        const int m = (int)lane;
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row < N_TOTAL) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < HC; ++s) {
+                    tot += tg_red[r][s][m];
+                }
+                const float v = tot * INV_HC;
+#if HC_HAS_INJECT
+                if (row < LOWRANK) {
+                    small_out[(size_t)m * LOWRANK + row] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+                } else {
+                    inject_out[(size_t)m * HC + (row - LOWRANK)] = static_cast<T>(2.0f / (1.0f + metal::exp(-v)));
+                }
+#else
+                small_out[(size_t)m * LOWRANK + row] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+#endif
+            }
+        }
+    }
+"""
+
+# ---------------------------------------------------------------------------
+# 2-Launch Fused Path — Launch 2: Zero-Spill Multi-Row 8-Bit Up + Mix GEMV
+# ---------------------------------------------------------------------------
+# Reads `stream_in`, `gamma`, and `inv_rms_in` directly (eliminating the
+# intermediate `normed` buffer allocation and write), keeps `dot_m[ROWS]`
+# strictly compile-time indexed (zero thread-local stack spills), computes
+# `sigmoid * (stream * inv_rms * gamma)` without SIMT lane divergence, and
+# writes `mixed [M, D]` with coalesced contiguous stores.
+_FUSED_L2_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+
+    constexpr int COLS_PER_TG = 32 / LANES_PER_COL;
+    constexpr int G_STEP = LANES_PER_COL / 4;
+
+    const int sub_col = (int)(lane / LANES_PER_COL);
+    const uint sub_lane = lane & (LANES_PER_COL - 1u);
+    const uint q = sub_lane & 3u;
+    const int g_local = (int)(sub_lane >> 2);
+
+    const int d0 = (int)threadgroup_position_in_grid.x * COLS_PER_TG;
+    const int d = d0 + sub_col;
+    const int h = (int)sg;
+
+    float dot_m[ROWS];
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) {
+        dot_m[m] = 0.0f;
+    }
+
+    if (d < D) {
+        const size_t wrow = (size_t)h * D + (size_t)d;
+        const device uint32_t* wq_row = w2_q + wrow * (LOWRANK / 4);
+        const device T* ws_row = w2_s + wrow * NG;
+        const device T* wb_row = w2_b + wrow * NG;
+
+        for (int g = g_local; g < NG; g += G_STEP) {
+            const float s = float(ws_row[g]);
+            const float b = float(wb_row[g]);
+            const uint4 wq = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
+            const int x_off = g * 64 + (int)q * 16;
+            {
+                const float4 w0 = fma(float4(as_type<uchar4>(wq.x)), s, b);
+                const float4 w1 = fma(float4(as_type<uchar4>(wq.y)), s, b);
+                #pragma unroll
+                for (int m = 0; m < ROWS; ++m) {
+                    const uint4 r0 = reinterpret_cast<const device uint4*>(small_in + (size_t)m * LOWRANK + x_off)[0];
+                    dot_m[m] += dot(w0, float4(as_type<vec<T, 4>>(r0.xy)))
+                              + dot(w1, float4(as_type<vec<T, 4>>(r0.zw)));
+                }
+            }
+            {
+                const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), s, b);
+                const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), s, b);
+                #pragma unroll
+                for (int m = 0; m < ROWS; ++m) {
+                    const uint4 r1 = reinterpret_cast<const device uint4*>(small_in + (size_t)m * LOWRANK + x_off)[1];
+                    dot_m[m] += dot(w2, float4(as_type<vec<T, 4>>(r1.xy)))
+                              + dot(w3, float4(as_type<vec<T, 4>>(r1.zw)));
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < ROWS; ++m) {
+        float v = dot_m[m];
+#if LANES_PER_COL >= 16
+        v += simd_shuffle_xor(v, 8);
+#endif
+#if LANES_PER_COL >= 8
+        v += simd_shuffle_xor(v, 4);
+#endif
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        dot_m[m] = v;
+    }
+
+    threadgroup float tg_mix[HC][ROWS][COLS_PER_TG];
+    if (d < D && sub_lane < (uint)ROWS) {
+        const size_t wrow = (size_t)h * D + (size_t)d;
+        const float gw = float(gamma[wrow]);
+        #pragma unroll
+        for (int m0 = 0; m0 < ROWS; m0 += LANES_PER_COL) {
+            const int m = m0 + (int)sub_lane;
+            if (m < ROWS) {
+                float dm = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < LANES_PER_COL; ++k) {
+                    if (m0 + k < ROWS && sub_lane == (uint)k) {
+                        dm = dot_m[m0 + k];
+                    }
+                }
+                const float gate = 1.0f / (1.0f + metal::exp(-dm));
+                const float inv = inv_rms_in[(size_t)m * HC + h];
+                const float sv = float(stream_in[(size_t)m * HCD + wrow]);
+                tg_mix[h][m][sub_col] = gate * (sv * inv * gw);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        const uint total_out = (uint)(COLS_PER_TG * ROWS);
+        for (uint idx = lane; idx < total_out; idx += 32u) {
+            const int m = (int)(idx / (uint)COLS_PER_TG);
+            const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
+            const int dc = d0 + sc;
+            if (dc < D) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < HC; ++s) {
+                    sum += tg_mix[s][m][sc];
+                }
+                mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
+            }
+        }
+    }
+"""
+
+# ---------------------------------------------------------------------------
+# 3-Launch Fallback Kernels (MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0 / use_2launch=False)
+# ---------------------------------------------------------------------------
 _NORM_SOURCE = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -158,17 +495,6 @@ _NORM_SOURCE = r"""
 #endif
 """
 
-# ---------------------------------------------------------------------------
-# Kernel 2: Multi-row 8-bit affine Down + Inject GEMV
-# ---------------------------------------------------------------------------
-# One threadgroup (4 simdgroups = 128 threads) per output row n in 0..N_TOTAL-1.
-# Each 4-lane quad owns one 64-element quantization group (16 bytes = uint4 per
-# lane -> 32 lanes read 512 contiguous bytes = 4 full 128B cache lines per step;
-# 4 simdgroups step by 32 groups = 2048 elements). Each weight block is loaded
-# ONCE from DRAM, dequantized via fma(q, s, b), and dotted against all M rows
-# of normed (using 128-bit uint4 loads) into register accumulators acc[ROWS].
-# For M <= 4, 2x group pipelining issues back-to-back weight loads to overlap
-# DRAM latency with the M-row dot loop.
 _DOWN_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -180,6 +506,7 @@ _DOWN_SOURCE = r"""
     constexpr int STEP_G = SG_PER_TG * 8;
 
     float acc[ROWS];
+    #pragma unroll
     for (int m = 0; m < ROWS; ++m) {
         acc[m] = 0.0f;
     }
@@ -205,6 +532,7 @@ _DOWN_SOURCE = r"""
             const float4 w2 = fma(float4(as_type<uchar4>(wq0.z)), ws0, wb0);
             const float4 w3 = fma(float4(as_type<uchar4>(wq0.w)), ws0, wb0);
             const int x_off = g * 64 + (int)q * 16;
+            #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 const device uint4* xp = reinterpret_cast<const device uint4*>(normed + (size_t)m * K + x_off);
                 const uint4 r0 = xp[0];
@@ -221,6 +549,7 @@ _DOWN_SOURCE = r"""
             const float4 w2 = fma(float4(as_type<uchar4>(wq1.z)), ws1, wb1);
             const float4 w3 = fma(float4(as_type<uchar4>(wq1.w)), ws1, wb1);
             const int x_off = g1 * 64 + (int)q * 16;
+            #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 const device uint4* xp = reinterpret_cast<const device uint4*>(normed + (size_t)m * K + x_off);
                 const uint4 r0 = xp[0];
@@ -242,6 +571,7 @@ _DOWN_SOURCE = r"""
         const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), ws, wb);
         const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), ws, wb);
         const int x_off = g * 64 + (int)q * 16;
+        #pragma unroll
         for (int m = 0; m < ROWS; ++m) {
             const device uint4* xp = reinterpret_cast<const device uint4*>(normed + (size_t)m * K + x_off);
             const uint4 r0 = xp[0];
@@ -254,6 +584,7 @@ _DOWN_SOURCE = r"""
     }
 
     threadgroup float tg_red[SG_PER_TG][ROWS];
+    #pragma unroll
     for (int m = 0; m < ROWS; ++m) {
         const float s = simd_sum(acc[m]);
         if (lane == 0u) {
@@ -264,6 +595,7 @@ _DOWN_SOURCE = r"""
     if (sg == 0u && lane < (uint)ROWS) {
         const int m = (int)lane;
         float tot = 0.0f;
+        #pragma unroll
         for (int s = 0; s < SG_PER_TG; ++s) {
             tot += tg_red[s][m];
         }
@@ -280,16 +612,6 @@ _DOWN_SOURCE = r"""
     }
 """
 
-# ---------------------------------------------------------------------------
-# Kernel 3: Stream-parallel Multi-row 8-bit affine Up + Mix GEMV
-# ---------------------------------------------------------------------------
-# One threadgroup has HC simdgroups (sg == stream h in 0..HC-1; 64/128/256
-# threads for HC=2/4/8), computing COLS_PER_TG = 32 / LANES_PER_COL consecutive
-# output hidden dimensions d. LANES_PER_COL in {4, 8, 16} is chosen so
-# G_STEP = LANES_PER_COL / 4 divides NG = LOWRANK / 64 evenly (100% lane
-# utilization for every lowrank % 64 == 0, e.g. LPC=16 for R=256 and LPC=4 for
-# R=320). Each simdgroup streams its consecutive W2 rows sequentially, applies
-# sigmoid * normed, and simdgroup 0 reduces the mean across HC streams.
 _UP_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -307,6 +629,7 @@ _UP_SOURCE = r"""
     const int h = (int)sg;
 
     float dot_m[ROWS];
+    #pragma unroll
     for (int m = 0; m < ROWS; ++m) {
         dot_m[m] = 0.0f;
     }
@@ -326,6 +649,7 @@ _UP_SOURCE = r"""
             const float4 w2 = fma(float4(as_type<uchar4>(wq.z)), s, b);
             const float4 w3 = fma(float4(as_type<uchar4>(wq.w)), s, b);
             const int x_off = g * 64 + (int)q * 16;
+            #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 const device uint4* sp = reinterpret_cast<const device uint4*>(small_in + (size_t)m * LOWRANK + x_off);
                 const uint4 r0 = sp[0];
@@ -338,8 +662,7 @@ _UP_SOURCE = r"""
         }
     }
 
-    // Butterfly reduction across LANES_PER_COL lanes so all lanes in the column
-    // group receive the completed dot_m[m] for every row m.
+    #pragma unroll
     for (int m = 0; m < ROWS; ++m) {
         float v = dot_m[m];
 #if LANES_PER_COL >= 16
@@ -353,12 +676,23 @@ _UP_SOURCE = r"""
         dot_m[m] = v;
     }
 
-    threadgroup float tg_mix[HC][COLS_PER_TG][ROWS];
-    if (d < D) {
+    threadgroup float tg_mix[HC][ROWS][COLS_PER_TG];
+    if (d < D && sub_lane < (uint)ROWS) {
         const size_t wrow = (size_t)h * D + (size_t)d;
-        for (int m = (int)sub_lane; m < ROWS; m += LANES_PER_COL) {
-            const float gate = 1.0f / (1.0f + metal::exp(-dot_m[m]));
-            tg_mix[h][sub_col][m] = gate * float(normed[(size_t)m * HCD + wrow]);
+        #pragma unroll
+        for (int m0 = 0; m0 < ROWS; m0 += LANES_PER_COL) {
+            const int m = m0 + (int)sub_lane;
+            if (m < ROWS) {
+                float dm = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < LANES_PER_COL; ++k) {
+                    if (m0 + k < ROWS && sub_lane == (uint)k) {
+                        dm = dot_m[m0 + k];
+                    }
+                }
+                const float gate = 1.0f / (1.0f + metal::exp(-dm));
+                tg_mix[h][m][sub_col] = gate * float(normed[(size_t)m * HCD + wrow]);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -366,13 +700,14 @@ _UP_SOURCE = r"""
     if (sg == 0u) {
         const uint total_out = (uint)(COLS_PER_TG * ROWS);
         for (uint idx = lane; idx < total_out; idx += 32u) {
-            const int sc = (int)(idx / ROWS);
-            const int m = (int)(idx % ROWS);
+            const int m = (int)(idx / (uint)COLS_PER_TG);
+            const int sc = (int)(idx & (uint)(COLS_PER_TG - 1));
             const int dc = d0 + sc;
             if (dc < D) {
                 float sum = 0.0f;
+                #pragma unroll
                 for (int s = 0; s < HC; ++s) {
-                    sum += tg_mix[s][sc][m];
+                    sum += tg_mix[s][m][sc];
                 }
                 mixed[(size_t)m * D + dc] = static_cast<T>(sum * INV_HC);
             }
@@ -394,6 +729,22 @@ def _up_lanes_per_col(lowrank: int) -> int:
     return 4
 
 
+def _fused_l1_nr(rows: int) -> int:
+    """Choose output rows per threadgroup for Launch 1 without spilling registers."""
+    return 2 if int(rows) <= 4 else 1
+
+
+def _fused_l2_lanes_per_col(lowrank: int) -> int:
+    """Use 4 lanes/col (8 cols/TG) for 2-launch Q8 Up+Mix across all lowrank % 64 == 0."""
+    _ = lowrank
+    return 4
+
+
+def hc_verify_q8_2launch_enabled() -> bool:
+    """Return True unless ``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0`` disables 2-launch."""
+    return env_bool(ENV_2LAUNCH, default=True)
+
+
 def hc_verify_q8_supported(
     hc: int,
     hidden: int,
@@ -404,7 +755,7 @@ def hc_verify_q8_supported(
     """Return True when the multi-row 8-bit verify read kernels support this call.
 
     Supports ``hc in (2, 4, 8)``, ``hidden % 64 == 0``, ``lowrank % 64 == 0``,
-    ``2 <= rows <= 15``, and ``dtype in (mx.bfloat16, mx.float16)`` — covering
+    ``1 <= rows <= 15``, and ``dtype in (mx.bfloat16, mx.float16)`` — covering
     ``Qwen4-35B-A3B`` ``(4, 2048, 256)``, ``Flash-Next`` ``(4, 2560, 320)``,
     and wider dense variants.
     """
@@ -423,6 +774,83 @@ def hc_verify_q8_supported(
     if not (MIN_ROWS <= rows_i <= MAX_ROWS):
         return False
     return dtype in SUPPORTED_DTYPES
+
+
+@lru_cache(maxsize=None)
+def _fused_l1_kernel(
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    rows: int,
+    eps_lit: str,
+    pending: bool,
+    has_inject: bool,
+):
+    hcd = hc * hidden
+    n_total = lowrank + (hc if has_inject else 0)
+    nr = _fused_l1_nr(rows)
+    header = (
+        _HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int D = {hidden};\n"
+        + f"constant constexpr int K = {hcd};\n"
+        + f"constant constexpr int NG = {hcd // GROUP_SIZE};\n"
+        + f"constant constexpr int LOWRANK = {lowrank};\n"
+        + f"constant constexpr int N_TOTAL = {n_total};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+        + f"constant constexpr float NORM_EPS = {eps_lit};\n"
+        + f"#define NR {nr}\n"
+        + f"#define HC_PENDING {1 if pending else 0}\n"
+        + f"#define HC_HAS_INJECT {1 if has_inject else 0}\n"
+    )
+    inputs = (
+        ["x", "gamma", "w1_q", "w1_s", "w1_b", "block_out", "inject_in"]
+        if pending
+        else ["x", "gamma", "w1_q", "w1_s", "w1_b"]
+    )
+    outputs = ["small_out"]
+    if has_inject:
+        outputs.append("inject_out")
+    outputs.append("inv_rms_out")
+    if pending:
+        outputs.append("written")
+    eps_tag = eps_lit.replace(".", "_").replace("-", "m").replace("+", "p")
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_hc_verify_q8_fused_pending_norm_proj_"
+            f"h{hc}_d{hidden}_r{lowrank}_m{rows}_nr{nr}_e{eps_tag}_p{int(pending)}_i{int(has_inject)}"
+        ),
+        input_names=inputs,
+        output_names=outputs,
+        header=header,
+        source=_FUSED_L1_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=None)
+def _fused_l2_kernel(hc: int, hidden: int, lowrank: int, rows: int):
+    lpc = _fused_l2_lanes_per_col(lowrank)
+    header = (
+        _HEADER
+        + f"constant constexpr int HC = {hc};\n"
+        + f"constant constexpr int D = {hidden};\n"
+        + f"constant constexpr int HCD = {hc * hidden};\n"
+        + f"constant constexpr int LOWRANK = {lowrank};\n"
+        + f"constant constexpr int NG = {lowrank // GROUP_SIZE};\n"
+        + f"constant constexpr int ROWS = {rows};\n"
+        + f"constant constexpr float INV_HC = {1.0 / hc!r}f;\n"
+        + f"#define LANES_PER_COL {lpc}\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_hc_verify_q8_fused_up_mix_h{hc}_d{hidden}_r{lowrank}_m{rows}_l{lpc}",
+        input_names=["small_in", "stream_in", "gamma", "inv_rms_in", "w2_q", "w2_s", "w2_b"],
+        output_names=["mixed"],
+        header=header,
+        source=_FUSED_L2_SOURCE,
+        ensure_row_contiguous=True,
+    )
 
 
 @lru_cache(maxsize=None)
@@ -562,6 +990,185 @@ def prepare_q8_verify_pack(module: Any) -> tuple:
     return pack
 
 
+def _run_verify_q8_2launch(
+    x_2d: mx.array,
+    gamma: mx.array,
+    pack: tuple,
+    *,
+    hyper: mx.array,
+    lead: tuple[int, ...],
+    rows: int,
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    eps_lit: str,
+    dtype: mx.Dtype,
+    pending_block_out: Optional[mx.array],
+    pending_inject: Optional[mx.array],
+    has_inject: bool,
+) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    pending = pending_block_out is not None
+    w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    hcd = hc * hidden
+    n_total = lowrank + (hc if has_inject else 0)
+    nr = _fused_l1_nr(rows)
+    n_tgs = (n_total + nr - 1) // nr
+    l1_threads = hc * 32
+
+    kl1 = _fused_l1_kernel(hc, hidden, lowrank, rows, eps_lit, pending, has_inject)
+    l1_inputs = [x_2d, gamma, w1_q, w1_s, w1_b]
+    if pending:
+        assert pending_block_out is not None and pending_inject is not None
+        l1_inputs.append(pending_block_out.reshape((rows, hidden)))
+        l1_inputs.append(pending_inject.reshape((rows, hc)))
+
+    out_shapes: list[tuple[int, int]] = [(rows, lowrank)]
+    out_dtypes: list[mx.Dtype] = [dtype]
+    if has_inject:
+        out_shapes.append((rows, hc))
+        out_dtypes.append(dtype)
+    out_shapes.append((rows, hc))
+    out_dtypes.append(mx.float32)
+    if pending:
+        out_shapes.append((rows, hcd))
+        out_dtypes.append(dtype)
+
+    # Launch 1: Fused optional pending write + grouped RMSNorm + Down/Inject Q8 projection
+    l1_outs = kl1(
+        inputs=l1_inputs,
+        template=[("T", dtype)],
+        grid=(n_tgs * l1_threads, 1, 1),
+        threadgroup=(l1_threads, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+
+    idx = 0
+    small_2d = l1_outs[idx]
+    idx += 1
+    inject_out: Optional[mx.array]
+    if has_inject:
+        inject_out = l1_outs[idx].reshape((*lead, hc))
+        idx += 1
+    else:
+        inject_out = None
+    inv_rms_2d = l1_outs[idx]
+    idx += 1
+    if pending:
+        stream_2d = l1_outs[idx]
+        stream_out = stream_2d.reshape(hyper.shape)
+    else:
+        stream_2d = x_2d
+        stream_out = hyper
+
+    # Launch 2: Stream-parallel multi-row 8-bit affine Up + Mix GEMV
+    lpc = _fused_l2_lanes_per_col(lowrank)
+    cols_per_tg = 32 // lpc
+    up_tgs = (hidden + cols_per_tg - 1) // cols_per_tg
+    up_threads = hc * 32
+    kl2 = _fused_l2_kernel(hc, hidden, lowrank, rows)
+    (mixed_2d,) = kl2(
+        inputs=[small_2d, stream_2d, gamma, inv_rms_2d, w2_q, w2_s, w2_b],
+        template=[("T", dtype)],
+        grid=(up_tgs * up_threads, 1, 1),
+        threadgroup=(up_threads, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )
+    mixed_out = mixed_2d.reshape((*lead, hidden))
+    return mixed_out, stream_out, inject_out
+
+
+def _run_verify_q8_3launch(
+    x_2d: mx.array,
+    gamma: mx.array,
+    pack: tuple,
+    *,
+    hyper: mx.array,
+    lead: tuple[int, ...],
+    rows: int,
+    hc: int,
+    hidden: int,
+    lowrank: int,
+    eps_lit: str,
+    dtype: mx.Dtype,
+    pending_block_out: Optional[mx.array],
+    pending_inject: Optional[mx.array],
+    has_inject: bool,
+) -> tuple[mx.array, mx.array, Optional[mx.array]]:
+    pending = pending_block_out is not None
+    w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
+    hcd = hc * hidden
+
+    # Kernel 1: Grouped RMSNorm (+ optional fused pending residual write)
+    knorm = _norm_kernel(hc, hidden, eps_lit, pending)
+    if pending:
+        assert pending_block_out is not None and pending_inject is not None
+        blk_2d = pending_block_out.reshape((rows, hidden))
+        inj_2d = pending_inject.reshape((rows, hc))
+        written_2d, normed_2d = knorm(
+            inputs=[x_2d, blk_2d, inj_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd), (rows, hcd)],
+            output_dtypes=[dtype, dtype],
+        )
+        stream_out = written_2d.reshape(hyper.shape)
+    else:
+        (normed_2d,) = knorm(
+            inputs=[x_2d, gamma],
+            template=[("T", dtype)],
+            grid=(rows * hc * _NORM_THREADS, 1, 1),
+            threadgroup=(_NORM_THREADS, 1, 1),
+            output_shapes=[(rows, hcd)],
+            output_dtypes=[dtype],
+        )
+        stream_out = hyper
+
+    # Kernel 2: Multi-row 8-bit affine Down (+ optional Inject) GEMV
+    n_total = lowrank + (hc if has_inject else 0)
+    down_threads = _DOWN_SG_PER_TG * 32
+    kdown = _down_kernel(hc, hidden, lowrank, rows, has_inject)
+    if has_inject:
+        small_2d, inject_2d = kdown(
+            inputs=[normed_2d, w1_q, w1_s, w1_b],
+            template=[("T", dtype)],
+            grid=(n_total * down_threads, 1, 1),
+            threadgroup=(down_threads, 1, 1),
+            output_shapes=[(rows, lowrank), (rows, hc)],
+            output_dtypes=[dtype, dtype],
+        )
+        inject_out: Optional[mx.array] = inject_2d.reshape((*lead, hc))
+    else:
+        (small_2d,) = kdown(
+            inputs=[normed_2d, w1_q, w1_s, w1_b],
+            template=[("T", dtype)],
+            grid=(n_total * down_threads, 1, 1),
+            threadgroup=(down_threads, 1, 1),
+            output_shapes=[(rows, lowrank)],
+            output_dtypes=[dtype],
+        )
+        inject_out = None
+
+    # Kernel 3: Stream-parallel multi-row 8-bit affine Up + Mix GEMV
+    lpc = _up_lanes_per_col(lowrank)
+    cols_per_tg = 32 // lpc
+    up_tgs = (hidden + cols_per_tg - 1) // cols_per_tg
+    up_threads = hc * 32
+    kup = _up_kernel(hc, hidden, lowrank, rows)
+    (mixed_2d,) = kup(
+        inputs=[small_2d, normed_2d, w2_q, w2_s, w2_b],
+        template=[("T", dtype)],
+        grid=(up_tgs * up_threads, 1, 1),
+        threadgroup=(up_threads, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )
+    mixed_out = mixed_2d.reshape((*lead, hidden))
+    return mixed_out, stream_out, inject_out
+
+
 def _run_verify_q8(
     hyper: mx.array,
     norm_w: mx.array,
@@ -574,6 +1181,7 @@ def _run_verify_q8(
     pending_block_out: Optional[mx.array],
     pending_inject: Optional[mx.array],
     has_inject: bool,
+    use_2launch: Optional[bool] = None,
 ) -> tuple[mx.array, mx.array, Optional[mx.array]]:
     if (pending_block_out is None) != (pending_inject is None):
         raise ValueError("pending_block_out and pending_inject must both be provided or both be None")
@@ -607,6 +1215,13 @@ def _run_verify_q8(
         raise ValueError(
             f"pack w1_q has {int(w1_q.shape[0])} rows, need at least {min_w1_rows}"
         )
+    if pending:
+        assert pending_block_out is not None and pending_inject is not None
+        if pending_block_out.dtype != dtype or pending_inject.dtype != dtype:
+            raise ValueError(
+                f"pending tensors ({pending_block_out.dtype}, {pending_inject.dtype}) "
+                f"must match hyper dtype {dtype}"
+            )
 
     gamma = norm_w if norm_w.dtype == dtype else norm_w.astype(dtype)
     if int(gamma.size) != hcd:
@@ -616,78 +1231,40 @@ def _run_verify_q8(
     x_2d = hyper.reshape((rows, hcd))
     eps_lit = _eps_literal(eps)
 
-    # Kernel 1: Grouped RMSNorm (+ optional fused pending residual write)
-    knorm = _norm_kernel(hc_i, hidden_i, eps_lit, pending)
-    if pending:
-        assert pending_block_out is not None and pending_inject is not None
-        if pending_block_out.dtype != dtype or pending_inject.dtype != dtype:
-            raise ValueError(
-                f"pending tensors ({pending_block_out.dtype}, {pending_inject.dtype}) "
-                f"must match hyper dtype {dtype}"
-            )
-        blk_2d = pending_block_out.reshape((rows, hidden_i))
-        inj_2d = pending_inject.reshape((rows, hc_i))
-        written_2d, normed_2d = knorm(
-            inputs=[x_2d, blk_2d, inj_2d, gamma],
-            template=[("T", dtype)],
-            grid=(rows * hc_i * _NORM_THREADS, 1, 1),
-            threadgroup=(_NORM_THREADS, 1, 1),
-            output_shapes=[(rows, hcd), (rows, hcd)],
-            output_dtypes=[dtype, dtype],
+    fused = hc_verify_q8_2launch_enabled() if use_2launch is None else bool(use_2launch)
+    if fused:
+        return _run_verify_q8_2launch(
+            x_2d,
+            gamma,
+            pack,
+            hyper=hyper,
+            lead=lead,
+            rows=rows,
+            hc=hc_i,
+            hidden=hidden_i,
+            lowrank=lowrank_i,
+            eps_lit=eps_lit,
+            dtype=dtype,
+            pending_block_out=pending_block_out,
+            pending_inject=pending_inject,
+            has_inject=has_inject,
         )
-        stream_out = written_2d.reshape(hyper.shape)
-    else:
-        (normed_2d,) = knorm(
-            inputs=[x_2d, gamma],
-            template=[("T", dtype)],
-            grid=(rows * hc_i * _NORM_THREADS, 1, 1),
-            threadgroup=(_NORM_THREADS, 1, 1),
-            output_shapes=[(rows, hcd)],
-            output_dtypes=[dtype],
-        )
-        stream_out = hyper
-
-    # Kernel 2: Multi-row 8-bit affine Down (+ optional Inject) GEMV
-    n_total = lowrank_i + (hc_i if has_inject else 0)
-    down_threads = _DOWN_SG_PER_TG * 32
-    kdown = _down_kernel(hc_i, hidden_i, lowrank_i, rows, has_inject)
-    if has_inject:
-        small_2d, inject_2d = kdown(
-            inputs=[normed_2d, w1_q, w1_s, w1_b],
-            template=[("T", dtype)],
-            grid=(n_total * down_threads, 1, 1),
-            threadgroup=(down_threads, 1, 1),
-            output_shapes=[(rows, lowrank_i), (rows, hc_i)],
-            output_dtypes=[dtype, dtype],
-        )
-        inject_out: Optional[mx.array] = inject_2d.reshape((*lead, hc_i))
-    else:
-        (small_2d,) = kdown(
-            inputs=[normed_2d, w1_q, w1_s, w1_b],
-            template=[("T", dtype)],
-            grid=(n_total * down_threads, 1, 1),
-            threadgroup=(down_threads, 1, 1),
-            output_shapes=[(rows, lowrank_i)],
-            output_dtypes=[dtype],
-        )
-        inject_out = None
-
-    # Kernel 3: Stream-parallel multi-row 8-bit affine Up + Mix GEMV
-    lpc = _up_lanes_per_col(lowrank_i)
-    cols_per_tg = 32 // lpc
-    up_tgs = (hidden_i + cols_per_tg - 1) // cols_per_tg
-    up_threads = hc_i * 32
-    kup = _up_kernel(hc_i, hidden_i, lowrank_i, rows)
-    (mixed_2d,) = kup(
-        inputs=[small_2d, normed_2d, w2_q, w2_s, w2_b],
-        template=[("T", dtype)],
-        grid=(up_tgs * up_threads, 1, 1),
-        threadgroup=(up_threads, 1, 1),
-        output_shapes=[(rows, hidden_i)],
-        output_dtypes=[dtype],
+    return _run_verify_q8_3launch(
+        x_2d,
+        gamma,
+        pack,
+        hyper=hyper,
+        lead=lead,
+        rows=rows,
+        hc=hc_i,
+        hidden=hidden_i,
+        lowrank=lowrank_i,
+        eps_lit=eps_lit,
+        dtype=dtype,
+        pending_block_out=pending_block_out,
+        pending_inject=pending_inject,
+        has_inject=has_inject,
     )
-    mixed_out = mixed_2d.reshape((*lead, hidden_i))
-    return mixed_out, stream_out, inject_out
 
 
 def hc_verify_read_q8(
@@ -701,12 +1278,17 @@ def hc_verify_read_q8(
     eps: float = 1e-6,
     pending_block_out: Optional[mx.array] = None,
     pending_inject: Optional[mx.array] = None,
+    use_2launch: Optional[bool] = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Multi-row (M=2..15) 8-bit affine hyper-connection verify read.
+    """Multi-row (M=1..15) 8-bit affine hyper-connection verify read.
+
+    Uses the 2-launch fused path automatically (``MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=1``
+    by default), with clean fallback to the 3-launch path when disabled or via
+    ``use_2launch=False``.
 
     Args:
         hyper: ``[..., HC * D]`` stream tensor in ``bfloat16`` or ``float16``
-            with ``2 <= prod(shape[:-1]) <= 15``.
+            with ``1 <= prod(shape[:-1]) <= 15``.
         norm_w: ``[HC * D]`` grouped RMSNorm gamma weights.
         pack: 6-tuple ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)`` from
             :func:`prepare_q8_verify_pack` (or :func:`prepare_v3_pack`).
@@ -717,6 +1299,7 @@ def hc_verify_read_q8(
         pending_block_out: Optional ``[..., D]`` previous block output to fuse
             into the stream write before normalization.
         pending_inject: Optional ``[..., HC]`` previous block inject gates.
+        use_2launch: Optional explicit override for 2-launch vs 3-launch dispatch.
 
     Returns:
         ``(mixed [..., D], stream [..., HC * D], inject [..., HC])``.
@@ -733,6 +1316,7 @@ def hc_verify_read_q8(
         pending_block_out=pending_block_out,
         pending_inject=pending_inject,
         has_inject=True,
+        use_2launch=use_2launch,
     )
     assert inject is not None
     return mixed, stream, inject
@@ -749,8 +1333,9 @@ def hc_final_mix_q8(
     eps: float = 1e-6,
     pending_block_out: Optional[mx.array] = None,
     pending_inject: Optional[mx.array] = None,
+    use_2launch: Optional[bool] = None,
 ) -> mx.array:
-    """Multi-row (M=2..15) 8-bit affine final mixer read (``use_combine=False``).
+    """Multi-row (M=1..15) 8-bit affine final mixer read (``use_combine=False``).
 
     Matches ``GatedResidual(use_combine=False)`` without computing inject gates.
     Accepts either a mixer pack (``w1_q.shape[0] == lowrank``) or a full pack
@@ -770,18 +1355,21 @@ def hc_final_mix_q8(
         pending_block_out=pending_block_out,
         pending_inject=pending_inject,
         has_inject=False,
+        use_2launch=use_2launch,
     )
     return mixed
 
 
 __all__ = [
     "BITS",
+    "ENV_2LAUNCH",
     "GROUP_SIZE",
     "MAX_ROWS",
     "MIN_ROWS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_HC",
     "hc_final_mix_q8",
+    "hc_verify_q8_2launch_enabled",
     "hc_verify_q8_supported",
     "hc_verify_read_q8",
     "prepare_q8_verify_pack",

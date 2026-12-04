@@ -1,6 +1,6 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-row (M=2..15) 8-bit affine hyper-connection verify read tests.
+"""Multi-row (M=1..15) 8-bit affine hyper-connection verify read tests.
 
 Run under the GPU lock:
     PYTHONPATH=$(pwd) python3 /Users/youssof/Projects/MTPLX-release/mtplx/outputs/v3-plan-20261203/run_with_gpu_lock.py \
@@ -11,6 +11,7 @@ All tests use synthetic weights/tensors only (zero real checkpoint loads).
 
 from __future__ import annotations
 
+import io
 import time
 from types import SimpleNamespace
 
@@ -20,7 +21,9 @@ import pytest
 
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.hc_verify_read_q8 import (
+    ENV_2LAUNCH,
     hc_final_mix_q8,
+    hc_verify_q8_2launch_enabled,
     hc_verify_q8_supported,
     hc_verify_read_q8,
     prepare_q8_verify_pack,
@@ -154,24 +157,31 @@ def _bits(a: mx.array) -> np.ndarray:
     return np.asarray(mx.view(a, mx.uint16))
 
 
+def _count_metal_kernels(*outputs: mx.array) -> int:
+    """Count Metal CustomKernel primitives in the unevaluated MLX graph."""
+    buf = io.StringIO()
+    mx.export_to_dot(buf, *outputs)
+    return buf.getvalue().count("CustomKernel")
+
+
 # ---------------------------------------------------------------------------
-# 1. Support predicate & pack invariants
+# 1. Support predicate, pack invariants & exact 2-launch dispatch count
 # ---------------------------------------------------------------------------
 
 
 def test_support_predicate_contract():
-    # Primary target geometries
-    for rows in (2, 3, 4, 8, 9, 15):
+    # Primary target geometries across full M=1..15 range
+    for rows in (1, 2, 3, 4, 8, 9, 15):
         for dtype in (mx.bfloat16, mx.float16):
             assert hc_verify_q8_supported(4, 2048, 256, rows, dtype)
             assert hc_verify_q8_supported(4, 2560, 320, rows, dtype)
     # Other supported HC counts and multiples of 64
     assert hc_verify_q8_supported(2, 1536, 64, 4, mx.bfloat16)
     assert hc_verify_q8_supported(8, 4096, 512, 4, mx.float16)
-    assert hc_verify_q8_supported(4, 5120, 640, 4, mx.bfloat16)
+    assert hc_verify_q8_supported(4, 5120, 640, 1, mx.bfloat16)
 
     # Unsupported boundaries
-    assert not hc_verify_q8_supported(4, 2048, 256, 1, mx.bfloat16)
+    assert not hc_verify_q8_supported(4, 2048, 256, 0, mx.bfloat16)
     assert not hc_verify_q8_supported(4, 2048, 256, 16, mx.bfloat16)
     assert not hc_verify_q8_supported(3, 2048, 256, 4, mx.bfloat16)
     assert not hc_verify_q8_supported(16, 2048, 256, 4, mx.bfloat16)
@@ -203,8 +213,95 @@ def test_pack_keeps_bf16_weights_untouched_and_matches_v3_layout():
         assert bool(mx.array_equal(a, b).item())
 
 
+@pytest.mark.parametrize("args", [QWEN4_35B, FLASH_NEXT], ids=["qwen4_35b", "flash_next"])
+@pytest.mark.parametrize("pending", [False, True], ids=["no_pending", "with_pending"])
+def test_exact_2launch_vs_3launch_dispatch_count(args, pending, monkeypatch):
+    monkeypatch.delenv(ENV_2LAUNCH, raising=False)
+    assert hc_verify_q8_2launch_enabled()
+
+    module = _make_module(args, dtype=mx.bfloat16, combine=True, seed=11)
+    mixer = _make_module(args, dtype=mx.bfloat16, combine=False, seed=12)
+    pack = prepare_q8_verify_pack(module)
+    pm = prepare_q8_verify_pack(mixer)
+    x, block, gates = _make_inputs(args, rows=4, dtype=mx.bfloat16, seed=13)
+
+    # Default path emits exactly 2 Metal dispatches (regular + final mixer)
+    outs_2l = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=block if pending else None,
+        pending_inject=gates if pending else None,
+    )
+    assert _count_metal_kernels(*outs_2l) == 2
+
+    fm_2l = hc_final_mix_q8(
+        x, mixer.hc_norm.weight, pm,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=block if pending else None,
+        pending_inject=gates if pending else None,
+    )
+    assert _count_metal_kernels(fm_2l) == 2
+
+    # Rollback switch MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH=0 cleanly restores 3-launch
+    monkeypatch.setenv(ENV_2LAUNCH, "0")
+    assert not hc_verify_q8_2launch_enabled()
+    outs_3l = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=block if pending else None,
+        pending_inject=gates if pending else None,
+    )
+    assert _count_metal_kernels(*outs_3l) == 3
+
+    fm_3l = hc_final_mix_q8(
+        x, mixer.hc_norm.weight, pm,
+        hc=args.hc_count, hidden=args.hidden_size, lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=block if pending else None,
+        pending_inject=gates if pending else None,
+    )
+    assert _count_metal_kernels(fm_3l) == 3
+    mx.eval(*outs_2l, *outs_3l, fm_2l, fm_3l)
+
+
+def test_81_read_chain_cuts_243_to_162_launches():
+    """Verify full 81-read Qwen4-35B chain emits exactly 162 Metal launches (vs 243)."""
+    module = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=True, seed=21)
+    mixer = _make_module(QWEN4_35B, dtype=mx.bfloat16, combine=False, seed=22)
+    pack = prepare_q8_verify_pack(module)
+    pm = prepare_q8_verify_pack(mixer)
+    x, b, j = _make_inputs(QWEN4_35B, rows=4, dtype=mx.bfloat16, seed=23)
+
+    def _trace(use_2launch: bool):
+        h, blk, inj = x, b, j
+        for idx in range(80):
+            blk, h, inj = hc_verify_read_q8(
+                h, module.hc_norm.weight, pack,
+                hc=4, hidden=2048, lowrank=256, eps=1e-6,
+                pending_block_out=blk if idx > 0 else None,
+                pending_inject=inj if idx > 0 else None,
+                use_2launch=use_2launch,
+            )
+        final = hc_final_mix_q8(
+            h, mixer.hc_norm.weight, pm,
+            hc=4, hidden=2048, lowrank=256, eps=1e-6,
+            pending_block_out=blk, pending_inject=inj,
+            use_2launch=use_2launch,
+        )
+        return final, h, inj
+
+    outs_2l = _trace(True)
+    outs_3l = _trace(False)
+    assert _count_metal_kernels(*outs_2l) == 162
+    assert _count_metal_kernels(*outs_3l) == 243
+    mx.eval(*outs_2l, *outs_3l)
+
+
 # ---------------------------------------------------------------------------
-# 2. Numerical parity vs exact BF16 stock GatedResidual + dequant FP32 oracle
+# 2. Numerical parity: 2-launch Q8 vs 3-launch Q8, BF16 stock, and FP32 oracle
 # ---------------------------------------------------------------------------
 
 
@@ -213,9 +310,9 @@ def test_pack_keeps_bf16_weights_untouched_and_matches_v3_layout():
     [QWEN4_35B, FLASH_NEXT],
     ids=["qwen4_35b_4x2048x256", "flash_next_4x2560x320"],
 )
-@pytest.mark.parametrize("rows", [2, 3, 4, 8, 9, 15])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 9, 15])
 @pytest.mark.parametrize("pending", [False, True], ids=["no_pending", "with_pending"])
-def test_verify_read_q8_matches_bf16_stock_and_dequant_oracle(args, rows, pending):
+def test_verify_read_q8_matches_3launch_bf16_stock_and_dequant_oracle(args, rows, pending):
     module = _make_module(args, dtype=mx.bfloat16, combine=True, seed=100 + rows + int(pending))
     pack = prepare_q8_verify_pack(module)
     x, block, gates = _make_inputs(args, rows, dtype=mx.bfloat16, seed=200 + rows + int(pending))
@@ -234,6 +331,18 @@ def test_verify_read_q8_matches_bf16_stock_and_dequant_oracle(args, rows, pendin
         pending=(block, gates) if pending else None,
         has_inject=True,
     )
+    q8_3l_mixed, q8_3l_stream, q8_3l_inject = hc_verify_read_q8(
+        x,
+        module.hc_norm.weight,
+        pack,
+        hc=args.hc_count,
+        hidden=args.hidden_size,
+        lowrank=args.hc_lowrank,
+        eps=args.rms_norm_eps,
+        pending_block_out=block if pending else None,
+        pending_inject=gates if pending else None,
+        use_2launch=False,
+    )
     got_mixed, got_stream, got_inject = hc_verify_read_q8(
         x,
         module.hc_norm.weight,
@@ -244,8 +353,14 @@ def test_verify_read_q8_matches_bf16_stock_and_dequant_oracle(args, rows, pendin
         eps=args.rms_norm_eps,
         pending_block_out=block if pending else None,
         pending_inject=gates if pending else None,
+        use_2launch=True,
     )
-    mx.eval(ref_mixed, ref_stream, ref_inject, dq_mixed, dq_stream, dq_inject, got_mixed, got_stream, got_inject)
+    mx.eval(
+        ref_mixed, ref_stream, ref_inject,
+        dq_mixed, dq_stream, dq_inject,
+        q8_3l_mixed, q8_3l_stream, q8_3l_inject,
+        got_mixed, got_stream, got_inject,
+    )
 
     assert tuple(got_mixed.shape) == tuple(ref_mixed.shape)
     assert tuple(got_stream.shape) == tuple(ref_stream.shape)
@@ -257,21 +372,26 @@ def test_verify_read_q8_matches_bf16_stock_and_dequant_oracle(args, rows, pendin
     if not pending:
         assert got_stream is x
     else:
-        # Fused residual write must be bit-identical to stock two-step 16-bit write
+        # Fused residual write must be bit-identical to stock two-step 16-bit write & 3-launch
         np.testing.assert_array_equal(_bits(got_stream), _bits(ref_stream))
+        np.testing.assert_array_equal(_bits(got_stream), _bits(q8_3l_stream))
+
+    # Gate 0: 2-launch Q8 vs 3-launch Q8 parity (cos_sim >= 0.99999)
+    q3_m_max, q3_m_rms, q3_m_cos = _error_metrics(got_mixed, q8_3l_mixed)
+    q3_i_max, q3_i_rms, q3_i_cos = _error_metrics(got_inject, q8_3l_inject)
+    assert q3_m_cos >= 0.99999, f"2L vs 3L mixed cos={q3_m_cos}, rms={q3_m_rms}, max={q3_m_max}"
+    assert q3_i_cos >= 0.99999, f"2L vs 3L inject cos={q3_i_cos}, rms={q3_i_rms}, max={q3_i_max}"
 
     # Gate 1: exact match to FP32 reference on the SAME 8-bit pack (bf16 rounding floor only)
     dq_m_max, dq_m_rms, dq_m_cos = _error_metrics(got_mixed, dq_mixed)
     dq_i_max, dq_i_rms, dq_i_cos = _error_metrics(got_inject, dq_inject)
-    assert dq_m_rms < 5e-3 and dq_m_cos > 0.9999, f"dequant mixed rms={dq_m_rms}, max={dq_m_max}, cos={dq_m_cos}"
-    assert dq_i_rms < 5e-3 and dq_i_cos > 0.9999, f"dequant inject rms={dq_i_rms}, max={dq_i_max}, cos={dq_i_cos}"
+    assert dq_m_rms < 5e-3 and dq_m_cos > 0.99999, f"dequant mixed rms={dq_m_rms}, max={dq_m_max}, cos={dq_m_cos}"
+    assert dq_i_rms < 5e-3 and dq_i_cos > 0.99999, f"dequant inject rms={dq_i_rms}, max={dq_i_max}, cos={dq_i_cos}"
 
     # Gate 2: quantization-floor match vs exact BF16 stock GatedResidual
     m_max, m_rms, m_cos = _error_metrics(got_mixed, ref_mixed)
     i_max, i_rms, i_cos = _error_metrics(got_inject, ref_inject)
     assert m_rms < 5e-3 and m_cos > 0.9999, f"bf16 mixed rms={m_rms}, max={m_max}, cos={m_cos}"
-    # inject is centered around ~1.0 where 1 BF16 ULP = 2^-7 = 0.0078125; with only
-    # 8 elements (M=2, HC=4), a few 1-ULP rounding flips give finite-sample RMS up to 1 ULP.
     i_rms_tol = 5e-3 if got_inject.size >= 16 else 8e-3
     assert i_rms < i_rms_tol and i_max <= 0.015625 and i_cos > 0.9999, (
         f"bf16 inject rms={i_rms}, max={i_max}, cos={i_cos}"
@@ -283,7 +403,7 @@ def test_verify_read_q8_matches_bf16_stock_and_dequant_oracle(args, rows, pendin
     [QWEN4_35B, FLASH_NEXT],
     ids=["qwen4_35b_4x2048x256", "flash_next_4x2560x320"],
 )
-@pytest.mark.parametrize("rows", [2, 3, 4, 8, 9])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 9, 15])
 @pytest.mark.parametrize("pending", [False, True], ids=["no_pending", "with_pending"])
 def test_final_mix_q8_matches_bf16_stock(args, rows, pending):
     mixer = _make_module(args, dtype=mx.bfloat16, combine=False, seed=300 + rows + int(pending))
@@ -313,11 +433,11 @@ def test_final_mix_q8_matches_bf16_stock(args, rows, pending):
 @pytest.mark.parametrize(
     "hc,hidden,lowrank",
     [
-        (2, 1024, 64),   # NG_up = 1 (LPC=4)
-        (2, 1536, 128),  # NG_up = 2 (LPC=8)
-        (8, 1024, 256),  # HC=8 (256 threads/TG in up kernel)
+        (2, 1024, 64),   # NG_up = 1
+        (2, 1536, 128),  # NG_up = 2
+        (8, 1024, 256),  # HC=8 (256 threads/TG)
         (4, 2048, 256),  # Qwen4-35B
-        (4, 2560, 320),  # Flash-Next (NG_up = 5, LPC=4)
+        (4, 2560, 320),  # Flash-Next (NG_up = 5)
     ],
 )
 def test_general_geometries_and_dtypes(dtype, hc, hidden, lowrank):
@@ -327,6 +447,11 @@ def test_general_geometries_and_dtypes(dtype, hc, hidden, lowrank):
     x, block, gates = _make_inputs(args, rows=4, dtype=dtype, seed=600 + hc, rank3=False)
 
     ref_mixed, ref_stream, ref_inject = _stock_gated_residual(module, x, pending=(block, gates))
+    got_3l_mixed, _, got_3l_inject = hc_verify_read_q8(
+        x, module.hc_norm.weight, pack,
+        hc=hc, hidden=hidden, lowrank=lowrank, eps=args.rms_norm_eps,
+        pending_block_out=block, pending_inject=gates, use_2launch=False,
+    )
     got_mixed, got_stream, got_inject = hc_verify_read_q8(
         x,
         module.hc_norm.weight,
@@ -337,9 +462,17 @@ def test_general_geometries_and_dtypes(dtype, hc, hidden, lowrank):
         eps=args.rms_norm_eps,
         pending_block_out=block,
         pending_inject=gates,
+        use_2launch=True,
     )
-    mx.eval(ref_mixed, ref_stream, ref_inject, got_mixed, got_stream, got_inject)
+    mx.eval(
+        ref_mixed, ref_stream, ref_inject,
+        got_3l_mixed, got_3l_inject,
+        got_mixed, got_stream, got_inject,
+    )
     np.testing.assert_array_equal(_bits(got_stream), _bits(ref_stream))
+    _, _, q3_m_cos = _error_metrics(got_mixed, got_3l_mixed)
+    _, _, q3_i_cos = _error_metrics(got_inject, got_3l_inject)
+    assert q3_m_cos >= 0.99999 and q3_i_cos >= 0.99999
     m_max, m_rms, m_cos = _error_metrics(got_mixed, ref_mixed)
     i_max, i_rms, i_cos = _error_metrics(got_inject, ref_inject)
     assert m_rms < 5e-3 and m_cos > 0.9999, f"({hc},{hidden},{lowrank}) {dtype} mixed rms={m_rms}, max={m_max}, cos={m_cos}"
@@ -349,31 +482,33 @@ def test_general_geometries_and_dtypes(dtype, hc, hidden, lowrank):
     )
 
 
-def test_wide_stream_two_pass_norm_path():
-    # hidden > 8192 exercises the two-pass norm branch cleanly
+def test_wide_stream_norm_path():
+    # hidden > 8192 exercises both 2-launch wide stream and 3-launch two-pass norm
     args = SimpleNamespace(hc_count=2, hidden_size=8256, hc_lowrank=64, rms_norm_eps=1e-5)
     module = _make_module(args, dtype=mx.bfloat16, combine=True, seed=707)
     pack = prepare_q8_verify_pack(module)
     x, block, gates = _make_inputs(args, rows=3, dtype=mx.bfloat16, seed=708, rank3=False)
 
     ref_mixed, ref_stream, ref_inject = _stock_gated_residual(module, x, pending=(block, gates))
-    got_mixed, got_stream, got_inject = hc_verify_read_q8(
-        x,
-        module.hc_norm.weight,
-        pack,
-        hc=args.hc_count,
-        hidden=args.hidden_size,
-        lowrank=args.hc_lowrank,
-        eps=args.rms_norm_eps,
-        pending_block_out=block,
-        pending_inject=gates,
-    )
-    mx.eval(ref_mixed, ref_stream, ref_inject, got_mixed, got_stream, got_inject)
-    np.testing.assert_array_equal(_bits(got_stream), _bits(ref_stream))
-    _, m_rms, m_cos = _error_metrics(got_mixed, ref_mixed)
-    _, i_rms, i_cos = _error_metrics(got_inject, ref_inject)
-    assert m_rms < 5e-3 and m_cos > 0.9999
-    assert i_rms < 5e-3 and i_cos > 0.9999
+    for use_2launch in (True, False):
+        got_mixed, got_stream, got_inject = hc_verify_read_q8(
+            x,
+            module.hc_norm.weight,
+            pack,
+            hc=args.hc_count,
+            hidden=args.hidden_size,
+            lowrank=args.hc_lowrank,
+            eps=args.rms_norm_eps,
+            pending_block_out=block,
+            pending_inject=gates,
+            use_2launch=use_2launch,
+        )
+        mx.eval(ref_mixed, ref_stream, ref_inject, got_mixed, got_stream, got_inject)
+        np.testing.assert_array_equal(_bits(got_stream), _bits(ref_stream))
+        _, m_rms, m_cos = _error_metrics(got_mixed, ref_mixed)
+        _, i_rms, i_cos = _error_metrics(got_inject, ref_inject)
+        assert m_rms < 5e-3 and m_cos > 0.9999
+        assert i_rms < 5e-3 and i_cos > 0.9999
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +517,7 @@ def test_wide_stream_two_pass_norm_path():
 
 
 @pytest.mark.parametrize("args", [QWEN4_35B, FLASH_NEXT], ids=["qwen4_35b", "flash_next"])
-@pytest.mark.parametrize("rows", [2, 4, 8])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 15])
 def test_compiled_execution_matches_eager_bit_for_bit(args, rows):
     mod1 = _make_module(args, dtype=mx.bfloat16, combine=True, seed=800 + rows)
     mod2 = _make_module(args, dtype=mx.bfloat16, combine=True, seed=850 + rows)
@@ -443,28 +578,30 @@ def test_validation_errors():
             x, module.hc_norm.weight, pack,
             hc=4, hidden=2048, lowrank=256, pending_block_out=block,
         )
+    x_over = mx.concatenate([x, x, x, x], axis=1)  # 16 rows > MAX_ROWS=15
+    mx.eval(x_over)
     with pytest.raises(ValueError, match="unsupported"):
         hc_verify_read_q8(
-            x[:, :1, :], module.hc_norm.weight, pack,
+            x_over, module.hc_norm.weight, pack,
             hc=4, hidden=2048, lowrank=256,
         )
 
 
 # ---------------------------------------------------------------------------
-# 4. Synthetic 80-read microbenchmark (Q8 vs BF16 hc_verify_read)
+# 4. Synthetic 81-read microbenchmark (Q8 2-launch vs Q8 3-launch vs BF16)
 # ---------------------------------------------------------------------------
 
 
-def run_microbench_80_reads(
+def run_microbench_81_reads(
     hc: int = 4,
     hidden: int = 2048,
     lowrank: int = 256,
     rows: int = 4,
-    n_reads: int = 80,
+    n_reads: int = 81,
     warmup: int = 5,
     iters: int = 20,
 ) -> dict[str, float]:
-    """Compare 80x chained verify reads: Q8 hc_verify_read_q8 vs BF16 hc_verify_read."""
+    """Compare 81x chained verify reads: Q8 2-launch vs Q8 3-launch vs BF16."""
     hcd = hc * hidden
     dtype = mx.bfloat16
     sig = hc_verify_read.sigmoid_table(dtype)
@@ -507,7 +644,7 @@ def run_microbench_80_reads(
                 b = out
         return out, x, j
 
-    def _run_q8(reps: int):
+    def _run_q8(reps: int, use_2launch: bool):
         x, b, j = x0, b0, j0
         out = None
         for _ in range(reps):
@@ -517,6 +654,7 @@ def run_microbench_80_reads(
                     hc=hc, hidden=hidden, lowrank=lowrank, eps=1e-6,
                     pending_block_out=b if idx > 0 else None,
                     pending_inject=j if idx > 0 else None,
+                    use_2launch=use_2launch,
                 )
                 b = out
         return out, x, j
@@ -542,7 +680,8 @@ def run_microbench_80_reads(
         return wall_ms, pure_gpu_ms
 
     bf16_wall_ms, bf16_gpu_ms = _measure(_run_bf16)
-    q8_wall_ms, q8_gpu_ms = _measure(_run_q8)
+    q8_3l_wall_ms, q8_3l_gpu_ms = _measure(lambda r: _run_q8(r, False))
+    q8_2l_wall_ms, q8_2l_gpu_ms = _measure(lambda r: _run_q8(r, True))
 
     bytes_bf16 = n_reads * ((lowrank + hc) * hcd + hcd * lowrank) * 2
     bytes_q8 = n_reads * (
@@ -553,39 +692,40 @@ def run_microbench_80_reads(
         "bf16_mb": bytes_bf16 / 1e6,
         "q8_mb": bytes_q8 / 1e6,
         "bf16_wall_ms": bf16_wall_ms,
-        "q8_wall_ms": q8_wall_ms,
+        "q8_3l_wall_ms": q8_3l_wall_ms,
+        "q8_2l_wall_ms": q8_2l_wall_ms,
         "bf16_gpu_ms": bf16_gpu_ms,
-        "q8_gpu_ms": q8_gpu_ms,
-        "wall_saved_ms": bf16_wall_ms - q8_wall_ms,
-        "gpu_saved_ms": bf16_gpu_ms - q8_gpu_ms,
-        "bf16_eff_gbs": (bytes_bf16 / 1e9) / (bf16_gpu_ms / 1e3),
-        "q8_eff_gbs": (bytes_q8 / 1e9) / (q8_gpu_ms / 1e3),
-        "speedup_wall": bf16_wall_ms / q8_wall_ms,
-        "speedup_gpu": bf16_gpu_ms / q8_gpu_ms,
+        "q8_3l_gpu_ms": q8_3l_gpu_ms,
+        "q8_2l_gpu_ms": q8_2l_gpu_ms,
+        "launches_3l": n_reads * 3,
+        "launches_2l": n_reads * 2,
+        "q8_3l_eff_gbs": (bytes_q8 / 1e9) / (q8_3l_gpu_ms / 1e3),
+        "q8_2l_eff_gbs": (bytes_q8 / 1e9) / (q8_2l_gpu_ms / 1e3),
+        "speedup_2l_vs_bf16": bf16_gpu_ms / q8_2l_gpu_ms,
     }
 
 
-def test_microbench_80_reads_q8_vs_bf16():
-    res = run_microbench_80_reads(hc=4, hidden=2048, lowrank=256, rows=4, n_reads=80, warmup=3, iters=10)
+def test_microbench_81_reads_q8_2launch_vs_3launch_vs_bf16():
+    res = run_microbench_81_reads(hc=4, hidden=2048, lowrank=256, rows=4, n_reads=81, warmup=3, iters=10)
     print(
-        f"\n[hc_verify_read_q8 80x M=4 (4,2048,256)] "
-        f"DRAM: {res['bf16_mb']:.1f} MB -> {res['q8_mb']:.1f} MB (-{res['bf16_mb'] - res['q8_mb']:.1f} MB) | "
-        f"wall: {res['bf16_wall_ms']:.3f} ms -> {res['q8_wall_ms']:.3f} ms "
-        f"(-{res['wall_saved_ms']:.3f} ms, {res['speedup_wall']:.2f}x) | "
-        f"pure GPU: {res['bf16_gpu_ms']:.3f} ms -> {res['q8_gpu_ms']:.3f} ms "
-        f"(-{res['gpu_saved_ms']:.3f} ms, {res['speedup_gpu']:.2f}x, "
-        f"Q8 eff={res['q8_eff_gbs']:.1f} GB/s)"
+        f"\n[hc_verify_read_q8 81x M=4 (4,2048,256)] "
+        f"launches: {res['launches_3l']} -> {res['launches_2l']} (-{res['launches_3l'] - res['launches_2l']}) | "
+        f"DRAM: {res['bf16_mb']:.1f} MB -> {res['q8_mb']:.1f} MB | "
+        f"GPU: BF16={res['bf16_gpu_ms']:.3f} ms -> Q8-3L={res['q8_3l_gpu_ms']:.3f} ms -> "
+        f"Q8-2L={res['q8_2l_gpu_ms']:.3f} ms ({res['speedup_2l_vs_bf16']:.2f}x vs BF16, "
+        f"Q8-2L eff={res['q8_2l_eff_gbs']:.1f} GB/s)"
     )
     assert res["q8_mb"] < res["bf16_mb"] * 0.55
-    assert res["q8_gpu_ms"] < res["bf16_gpu_ms"]
+    assert res["q8_2l_gpu_ms"] < res["bf16_gpu_ms"]
 
 
 if __name__ == "__main__":
     for label, geom in [("Qwen4-35B-A3B", (4, 2048, 256)), ("Flash-Next", (4, 2560, 320))]:
-        r = run_microbench_80_reads(*geom, rows=4, n_reads=80, warmup=5, iters=25)
+        r = run_microbench_81_reads(*geom, rows=4, n_reads=81, warmup=5, iters=20)
         print(
-            f"{label} {geom} M=4 80x: "
-            f"BF16={r['bf16_mb']:.1f}MB ({r['bf16_wall_ms']:.3f}ms wall / {r['bf16_gpu_ms']:.3f}ms GPU, {r['bf16_eff_gbs']:.1f} GB/s) -> "
-            f"Q8={r['q8_mb']:.1f}MB ({r['q8_wall_ms']:.3f}ms wall / {r['q8_gpu_ms']:.3f}ms GPU, {r['q8_eff_gbs']:.1f} GB/s) | "
-            f"saved {r['wall_saved_ms']:.3f}ms wall / {r['gpu_saved_ms']:.3f}ms GPU ({r['speedup_gpu']:.2f}x)"
+            f"{label} {geom} M=4 81x: "
+            f"BF16={r['bf16_mb']:.1f}MB ({r['bf16_gpu_ms']:.3f}ms) | "
+            f"Q8-3L={r['q8_mb']:.1f}MB 243L ({r['q8_3l_gpu_ms']:.3f}ms, {r['q8_3l_eff_gbs']:.1f} GB/s) | "
+            f"Q8-2L={r['q8_mb']:.1f}MB 162L ({r['q8_2l_gpu_ms']:.3f}ms, {r['q8_2l_eff_gbs']:.1f} GB/s, "
+            f"{r['speedup_2l_vs_bf16']:.2f}x vs BF16)"
         )
