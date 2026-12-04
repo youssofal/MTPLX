@@ -214,6 +214,14 @@ class V3SModeDenseContext:
 
         if not self.active or self.profile is None or not self.profile.prefill_w4a8_enabled:
             return None
+        import os
+        from mtplx.engine.contracts import ChipTier
+
+        if (
+            self.profile.chip_tier == ChipTier.M5_NAX
+            and (os.environ.get("MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX", "").strip() != "1")
+        ):
+            return None
         if not isinstance(proj, nn.QuantizedLinear):
             return None
         bits = int(getattr(proj, "bits", 0) or 0)
