@@ -100,8 +100,15 @@ def test_geometry_reads_the_sizes_a_config_states():
 def test_the_census_stops_on_a_new_name_this_build_cannot_load():
     assert not _read(_hyper("qwen4_exp")).stops
     assert not _read(_hyper("qwen4_moe")).stops
-    stops = _read(_hyper("qwen4_future_unnamed")).stops
-    assert len(stops) == 1 and "hyper-connection trunk" in stops[0] and "would not load" in stops[0]
+    # A valid unnamed hyper-connection trunk is recognised by contents with zero stops.
+    assert not _read(_hyper("qwen4_future_unnamed")).stops
+    # An unnamed hyper-connection trunk carrying an unread key, or a non-hybrid trunk, stops.
+    unread = _hyper("qwen4_future_unnamed")
+    unread["text_config"]["hc_gate_schedule"] = "cosine"
+    unread_stops = _read(unread).stops
+    assert any("hc_gate_schedule" in stop for stop in unread_stops)
+    unknown_stops = _read({"model_type": "unknown_trunk", "text_config": {"hidden_size": 64}}).stops
+    assert len(unknown_stops) == 1 and "not a hybrid trunk" in unknown_stops[0]
     # A plain trunk under a new name is built under the family's own name, which this build loads.
     assert not _read(_plain("a_new_name")).stops
 
@@ -115,7 +122,10 @@ def test_a_folder_without_a_config_is_a_stop(tmp_path):
     census = forge_census.take(tmp_path)
     assert not census.go and "config.json" in census.stops[0]
     assert "STOP" in census.lines()[-2]
-    assert not {"candidate", "differences", "lane_plan"} & set(census.to_dict())
+    data = census.to_dict()
+    assert data["candidate"] is None
+    assert data["differences"] == []
+    assert data["lane_plan"] is None
 
 
 def test_the_census_checks_the_chat_template():
@@ -147,6 +157,7 @@ def test_a_pack_has_no_gate_and_its_fp16_sibling_is_compared_with_it(tmp_path):
         "build/optimized-speed",
         "vision/optimized-speed",
         "heads/optimized-speed",
+        "gate/optimized-speed",
         "rows/optimized-speed",
         "build/optimized-speed-fp16",
         "vision/optimized-speed-fp16",
@@ -179,7 +190,8 @@ def test_the_lines_a_person_runs_name_the_packs(tmp_path):
     parent, sibling = day.packs
     day.results["build/optimized-speed"] = {"path": "/packs/parent", "recommended_profile": "turbo"}
     day.results["build/optimized-speed-fp16"] = {"path": "/packs/sibling"}
-    gate = day_zero._gate_line(day, sibling, parent)
+    gate = day_zero._gate_line(day, sibling)
+    assert "MTPLX_NATIVE_ENGINE=0" in gate
     assert "--parent /packs/parent" in gate and "--sibling /packs/sibling" in gate
     assert str(day_zero._parent_check_file(day, sibling)) in gate
     rows = day_zero._rows_line(day, parent)

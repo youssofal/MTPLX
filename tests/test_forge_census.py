@@ -100,7 +100,10 @@ def test_the_report_names_the_fast_paths_a_shape_does_not_get(tmp_path):
     census = forge_census.take(_checkpoint(tmp_path, candidate_shapes.DENSE_NGRAM, tiny=False))
     text = "\n".join(census.lines())
 
-    assert "family: qwen4_exp, recognised by its contents (model_type 'qwen4' is new)" in text
+    assert (
+        f"family: qwen4_exp, recognised by its contents (model_type '{candidate_shapes.UNSEEN_MODEL_TYPE}' is new)"
+        in text
+    )
     assert "candidate shape: dense-ngram (same sizes)" in text
     assert "stream_kernels: width is 5120, built for 2560" in text
     assert "expert_lane" not in text  # no experts, so nothing to lose

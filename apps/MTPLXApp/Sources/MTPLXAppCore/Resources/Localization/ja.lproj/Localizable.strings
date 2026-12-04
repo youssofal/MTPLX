@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "この会話の保存後にモデルが変わりました";
 "The chat template changed since this conversation was saved" = "この会話の保存後にチャットテンプレートが変わりました";
 "Generation settings changed since this conversation was saved" = "この会話の保存後に生成設定が変わりました";
+"Saved state was written by a different MTPLX cache version" = "保存された状態は別のMTPLXキャッシュバージョンで書き込まれました";
+"Compute mode or runtime settings changed since this conversation was saved" = "この会話の保存後に計算モードまたはランタイム設定が変わりました";
 "Background requests do not use the cache" = "バックグラウンドのリクエストはキャッシュを使用しません";
 "The conversation was busy with another request" = "会話は別のリクエストの処理中でした";
 "The saved state was out of step with the conversation and was not used" = "保存済み状態が会話と食い違っていたため使用されませんでした";

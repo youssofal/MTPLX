@@ -195,7 +195,9 @@ def test_a_plain_trunk_under_a_new_name_is_converted_and_packed_under_the_family
 
     packed = json.loads((pack / "config.json").read_text())
     assert (packed["model_type"], packed["text_config"]["model_type"]) == ("qwen3_5", "qwen3_5_text")
-    assert packed[signature.UPSTREAM_NAMES_KEY] == ["qwen4", "qwen4_text"]
+    assert packed[signature.UPSTREAM_NAMES_KEY] == sorted(
+        [candidate_shapes.UNSEEN_MODEL_TYPE, candidate_shapes.UNSEEN_TEXT_MODEL_TYPE]
+    )
     assert packed["quantization"]["bits"] == 4
     model, _config = load_model(pack)  # mlx-lm's own loader: no alias, no signature
     logits = model(mx.array([[1, 2, 3]]))

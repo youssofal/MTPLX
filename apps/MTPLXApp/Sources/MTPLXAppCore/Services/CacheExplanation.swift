@@ -173,6 +173,10 @@ public enum CacheExplanation {
             return tr("The chat template changed since this conversation was saved")
         case "policy_mismatch":
             return tr("Generation settings changed since this conversation was saved")
+        case "schema_version_mismatch":
+            return tr("Saved state was written by a different MTPLX cache version")
+        case "profile_digest_mismatch":
+            return tr("Compute mode or runtime settings changed since this conversation was saved")
         case "evicted":
             return tr("Saved state was removed from memory")
         case "background_bypass":

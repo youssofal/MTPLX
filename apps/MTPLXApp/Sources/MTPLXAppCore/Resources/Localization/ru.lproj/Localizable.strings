@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "Модель изменилась с момента сохранения этого разговора";
 "The chat template changed since this conversation was saved" = "Шаблон чата изменился с момента сохранения этого разговора";
 "Generation settings changed since this conversation was saved" = "Настройки генерации изменились с момента сохранения этого разговора";
+"Saved state was written by a different MTPLX cache version" = "Сохранённое состояние было записано другой версией кеша MTPLX";
+"Compute mode or runtime settings changed since this conversation was saved" = "Режим вычислений или настройки среды выполнения изменились с момента сохранения этого разговора";
 "Background requests do not use the cache" = "Фоновые запросы не используют кэш";
 "The conversation was busy with another request" = "Разговор был занят другим запросом";
 "The saved state was out of step with the conversation and was not used" = "Сохранённое состояние не совпадало с разговором и не было использовано";

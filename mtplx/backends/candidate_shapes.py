@@ -24,9 +24,9 @@ from . import signature
 from .geometry import ATTENTION, RECURRENT, Geometry
 
 #: The names an unseen release might use.  Deliberately not ours.
-UNSEEN_MODEL_TYPE = "qwen4"
-UNSEEN_TEXT_MODEL_TYPE = "qwen4_text"
-UNSEEN_ARCHITECTURE = "Qwen4ForConditionalGeneration"
+UNSEEN_MODEL_TYPE = "qwen_next_unseen"
+UNSEEN_TEXT_MODEL_TYPE = "qwen_next_unseen_text"
+UNSEEN_ARCHITECTURE = "QwenNextUnseenForConditionalGeneration"
 
 _ROPE = {
     "mrope_interleaved": True,

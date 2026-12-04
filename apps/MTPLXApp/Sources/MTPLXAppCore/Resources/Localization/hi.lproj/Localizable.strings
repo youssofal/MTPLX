@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "यह बातचीत सहेजे जाने के बाद से मॉडल बदल गया है";
 "The chat template changed since this conversation was saved" = "यह बातचीत सहेजे जाने के बाद से चैट टेम्पलेट बदल गया है";
 "Generation settings changed since this conversation was saved" = "यह बातचीत सहेजे जाने के बाद से जनरेशन सेटिंग्स बदल गई हैं";
+"Saved state was written by a different MTPLX cache version" = "सहेजी गई स्थिति किसी अलग MTPLX कैश संस्करण द्वारा लिखी गई थी";
+"Compute mode or runtime settings changed since this conversation was saved" = "यह बातचीत सहेजे जाने के बाद से कंप्यूट मोड या रनटाइम सेटिंग्स बदल गई हैं";
 "Background requests do not use the cache" = "बैकग्राउंड अनुरोध कैश का उपयोग नहीं करते";
 "The conversation was busy with another request" = "बातचीत किसी दूसरे अनुरोध में व्यस्त थी";
 "The saved state was out of step with the conversation and was not used" = "सहेजी गई स्थिति बातचीत के साथ मेल में नहीं थी और उपयोग नहीं की गई";

@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "Bu konuşma kaydedildiğinden beri model değişti";
 "The chat template changed since this conversation was saved" = "Bu konuşma kaydedildiğinden beri sohbet şablonu değişti";
 "Generation settings changed since this conversation was saved" = "Bu konuşma kaydedildiğinden beri üretim ayarları değişti";
+"Saved state was written by a different MTPLX cache version" = "Kaydedilen durum farklı bir MTPLX önbellek sürümü tarafından yazılmış";
+"Compute mode or runtime settings changed since this conversation was saved" = "Bu konuşma kaydedildiğinden beri hesaplama modu veya çalışma zamanı ayarları değişti";
 "Background requests do not use the cache" = "Arka plan istekleri önbelleği kullanmaz";
 "The conversation was busy with another request" = "Konuşma başka bir istekle meşguldü";
 "The saved state was out of step with the conversation and was not used" = "Kayıtlı durum konuşmayla uyumsuzdu ve kullanılmadı";

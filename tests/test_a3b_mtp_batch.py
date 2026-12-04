@@ -759,6 +759,32 @@ def test_installer_rejects_uncancellable_mtp_batch_prefill_chunk(monkeypatch, tm
         install_a3b_mtp_batch_lane(_runtime(tmp_path), selfcheck=_passing_selfcheck)
 
 
+def test_installer_clamps_unpinned_auto_4096_prefill_chunk_to_2048(monkeypatch, tmp_path):
+    import mtplx.generation as generation
+    from mtplx.a3b_mtp_batch import (
+        A3BMTPBatchGeometry,
+        A3BMTPBatchInstallError,
+        install_a3b_mtp_batch_lane,
+    )
+
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE", raising=False)
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", raising=False)
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", raising=False)
+    monkeypatch.setattr(generation, "_prefill_chunk_size", lambda context_tokens=None: 4096)
+
+    auto_dir = tmp_path / "auto"
+    auto_dir.mkdir()
+    lane = install_a3b_mtp_batch_lane(_runtime(auto_dir), selfcheck=_passing_selfcheck)
+    assert lane.geometry.prefill_chunk_tokens == A3BMTPBatchGeometry.prefill_chunk_tokens == 2048
+
+    # Explicitly pinning >2048 must still fail closed.
+    pinned_dir = tmp_path / "pinned"
+    pinned_dir.mkdir()
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "4096")
+    with pytest.raises(A3BMTPBatchInstallError, match="prefill chunk"):
+        install_a3b_mtp_batch_lane(_runtime(pinned_dir), selfcheck=_passing_selfcheck)
+
+
 @pytest.mark.parametrize(
     "receipt",
     [

@@ -1750,6 +1750,8 @@
 "The model changed since this conversation was saved" = "自此对话保存以来，模型已更改";
 "The chat template changed since this conversation was saved" = "自此对话保存以来，聊天模板已更改";
 "Generation settings changed since this conversation was saved" = "自此对话保存以来，生成设置已更改";
+"Saved state was written by a different MTPLX cache version" = "已保存的状态由不同的 MTPLX 缓存版本写入";
+"Compute mode or runtime settings changed since this conversation was saved" = "自此对话保存以来，计算模式或运行时设置已更改";
 "Background requests do not use the cache" = "后台请求不使用缓存";
 "The conversation was busy with another request" = "该对话正忙于处理另一个请求";
 "The saved state was out of step with the conversation and was not used" = "已保存的状态与对话不同步，因此未被使用";
