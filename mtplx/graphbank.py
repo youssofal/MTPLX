@@ -161,6 +161,64 @@ def reset_fixed_m4_process_state() -> None:
     _FIXED_M4_NARROW.update(proven=set(), retired=None, recurring=set())
 
 
+def deferred_gdn_commit_enabled() -> bool:
+    """Whether fixed-M4 Qwen4 verify defers GDN commit into the next verify kernel."""
+    return _env_enabled("MTPLX_QWEN4_DEFERRED_GDN_COMMIT", default=False)
+
+
+def _deferred_gdn_layer_specs(
+    runtime: Any, spec: list[tuple[int, str, int]], cache: Any
+) -> list[tuple[int, Any, Any]] | None:
+    """Return ``[(layer_idx, cache_entry, gdn_module), ...]`` if every GDN layer is supported."""
+    model = getattr(runtime, "model", None)
+    inner = getattr(getattr(model, "language_model", model), "model", None)
+    layers = getattr(inner, "layers", None)
+    if not layers:
+        return None
+    from .kernels import gdn_deferred_verify
+
+    specs: list[tuple[int, Any, Any]] = []
+    for layer_idx, kind, _n_leaves in spec:
+        if kind != VERIFY_SPEC_KIND_GDN:
+            continue
+        if layer_idx >= len(layers):
+            return None
+        gdn = getattr(layers[layer_idx], "linear_attn", None)
+        if gdn is None or getattr(gdn, "in_proj_fused", None) is None:
+            return None
+        if not gdn_deferred_verify.geometry_supported(
+            int(gdn.num_v_heads), int(gdn.num_k_heads), int(gdn.head_v_dim)
+        ):
+            return None
+        specs.append((layer_idx, cache[layer_idx], gdn))
+    return specs if specs else None
+
+
+def _deferred_gdn_zero_captures(
+    gdn_specs: list[tuple[int, Any, Any]], prev_max: int = 4
+) -> list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]]:
+    from .kernels import gdn_deferred_verify
+
+    caps: list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = []
+    leaves: list[mx.array] = []
+    for _idx, _entry, gdn in gdn_specs:
+        dtype = gdn.conv1d.weight.dtype
+        cap = gdn_deferred_verify.empty_capture(
+            prev_max,
+            hv=int(gdn.num_v_heads),
+            hk=int(gdn.num_k_heads),
+            hd=int(gdn.head_v_dim),
+            dtype=dtype,
+            batched=True,
+        )
+        t5 = (cap.qkv, cap.k, cap.v, cap.a, cap.b)
+        caps.append(t5)
+        leaves.extend(t5)
+    if leaves:
+        mx.eval(*leaves)
+    return caps
+
+
 def fixed_m4_narrow_enabled() -> bool:
     """Two- and three-row verify rounds replay the lane's step (default on).
 
@@ -3334,6 +3392,7 @@ class CompiledVerifyBank:
         hidden_variant: str | None,
         bucket: int,
         read_plan: tuple | None = None,
+        deferred_gdn: bool = False,
     ) -> tuple:
         """Per-bank key of one compiled verify step.
 
@@ -3354,6 +3413,8 @@ class CompiledVerifyBank:
         if self._dense_view_rows:
             key = (*key, read_plan, self._dense_view_rows)
             return (*key, self._dense_causal_plan) if self._dense_causal_plan else key
+        if deferred_gdn:
+            return (*key, read_plan, (), None, True)
         return key if read_plan is None else (*key, read_plan)
 
     def _traced_graph_identity(self, key: tuple) -> tuple:
@@ -3473,7 +3534,15 @@ class CompiledVerifyBank:
             from .fast_sampling import step_read_plan
 
             read_plan = step_read_plan(read_sampler)
-        key = self._verify_key(4, hidden_variant, route_key, read_plan)
+        deferred_gdn_specs = (
+            _deferred_gdn_layer_specs(self.runtime, list(self._spec or ()), cache)
+            if (deferred_gdn_commit_enabled() and not self.parity2)
+            else None
+        )
+        deferred_gdn = deferred_gdn_specs is not None
+        key = self._verify_key(
+            4, hidden_variant, route_key, read_plan, deferred_gdn=deferred_gdn
+        )
         fn = self._verify_program(key, 4, hidden_variant)
         pending_route_thresholds = tuple(
             entry.rows_gather_min_context
@@ -3483,9 +3552,25 @@ class CompiledVerifyBank:
 
         capture_plan = []
         capture_pos = 0
+        deferred_capture_plan = []
+        deferred_capture_pos = 0
         for idx, names in self._extra_capture_layout:
             capture_plan.append((cache[idx], capture_pos, len(names)))
             capture_pos += len(names)
+            eff_names = tuple(n for n in names if n != "q")
+            deferred_capture_plan.append((cache[idx], deferred_capture_pos, len(eff_names)))
+            deferred_capture_pos += len(eff_names)
+        deferred_zero_captures = (
+            _deferred_gdn_zero_captures(deferred_gdn_specs, prev_max=4)
+            if deferred_gdn
+            else None
+        )
+        deferred_keep_arrays = None
+        if deferred_gdn:
+            deferred_keep_arrays = tuple(
+                mx.array([k], dtype=mx.int32) for k in range(5)
+            )
+            mx.eval(*deferred_keep_arrays)
 
         boundary = _compiled_verify_boundary()
         if self._build_fixed_m4_aux is not None and boundary in ("both", "pre"):
@@ -3566,6 +3651,19 @@ class CompiledVerifyBank:
             "rope_args": self._rope_args(),
             "rope_delta": self._rope_delta_value,
             "parity2": bool(self.parity2),
+            "deferred_gdn": bool(deferred_gdn),
+            "deferred_capture_plan": tuple(deferred_capture_plan),
+            "deferred_capture_leaves": deferred_capture_pos,
+            "deferred_gdn_specs": deferred_gdn_specs,
+            "deferred_zero_captures": deferred_zero_captures,
+            "deferred_prev_captures": (
+                list(deferred_zero_captures) if deferred_zero_captures is not None else None
+            ),
+            "deferred_keep_arrays": deferred_keep_arrays,
+            "deferred_pending_keep": 0,
+            "deferred_last_round": False,
+            "deferred_rounds": 0,
+            "deferred_flushes": 0,
         }
         # The native executor's site for this verify step (mtplx/engine). Its
         # programs belong to the runtime and serve every request; this bank
@@ -3709,8 +3807,73 @@ class CompiledVerifyBank:
         ):
             window = int(copy_window)
         self.reserve_fixed_m4_window(
-            cache, committed_count=committed_count, window_tokens=window
+            cache,
+            committed_count=committed_count,
+            window_tokens=window,
+            for_deferred_m4=bool(dispatch.get("deferred_gdn")),
         )
+
+    def can_defer_gdn_commit(self) -> bool:
+        """True when the most recent verify round ran with deferred GDN commit."""
+        dispatch = self._fixed_m4_dispatch
+        return bool(dispatch is not None and dispatch.get("deferred_last_round"))
+
+    def defer_gdn_commit(self, cache: Any, keep_tokens: int) -> bool:
+        """Record ``keep_tokens`` (1..4) and captured GDN rows for the next M4 verify round."""
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None or not dispatch.get("deferred_gdn"):
+            return False
+        keep = int(keep_tokens)
+        if not 1 <= keep <= 4:
+            raise ValueError(f"deferred GDN commit expects keep_tokens in 1..4, got {keep}")
+        specs = dispatch["deferred_gdn_specs"]
+        prev_caps: list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = []
+        for idx, _entry, _gdn in specs:
+            entry = cache[idx]
+            rows = getattr(entry, "_mtplx_verify_rows", None)
+            if rows is None or len(rows) != 6:
+                return False
+            prev_caps.append((rows[0], rows[2], rows[3], rows[4], rows[5]))
+        dispatch["deferred_prev_captures"] = prev_caps
+        dispatch["deferred_pending_keep"] = keep
+        dispatch["deferred_rounds"] = int(dispatch.get("deferred_rounds", 0)) + 1
+        return True
+
+    def flush_deferred_gdn(self, cache: Any) -> bool:
+        """Materialize any pending deferred GDN commit into ``cache`` (bit-identical to stock)."""
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None or not dispatch.get("deferred_gdn"):
+            return False
+        keep = int(dispatch.get("deferred_pending_keep", 0) or 0)
+        if keep <= 0:
+            return False
+        from .kernels import gdn_deferred_verify
+
+        specs = dispatch["deferred_gdn_specs"]
+        prev_caps = dispatch["deferred_prev_captures"]
+        to_eval: list[mx.array] = []
+        for (idx, _entry, gdn), cap5 in zip(specs, prev_caps):
+            entry = cache[idx]
+            flushed = gdn_deferred_verify.flush_deferred_state(
+                entry.cache[1],
+                entry.cache[0],
+                cap5,
+                keep,
+                A_log=gdn.A_log,
+                dt_bias=gdn.dt_bias,
+            )
+            entry.cache[0] = flushed.conv_state
+            entry.cache[1] = flushed.delta_state
+            entry._mtplx_verify_rows = None
+            to_eval.append(flushed.conv_state)
+            to_eval.append(flushed.delta_state)
+        if to_eval:
+            mx.eval(*to_eval)
+        dispatch["deferred_pending_keep"] = 0
+        dispatch["deferred_prev_captures"] = list(dispatch["deferred_zero_captures"])
+        dispatch["deferred_last_round"] = False
+        dispatch["deferred_flushes"] = int(dispatch.get("deferred_flushes", 0)) + 1
+        return True
 
     def reserve_fixed_m4_window(
         self,
@@ -3719,6 +3882,7 @@ class CompiledVerifyBank:
         committed_count: int | None = None,
         window_tokens: int = 4,
         final_capture: bool = False,
+        for_deferred_m4: bool = False,
     ) -> None:
         """Reserve every target write into an installed fixed-capacity bank.
 
@@ -3743,6 +3907,8 @@ class CompiledVerifyBank:
         dispatch = self._fixed_m4_dispatch
         if dispatch is None:
             return
+        if not for_deferred_m4:
+            self.flush_deferred_gdn(cache)
         logical_start = (
             int(dispatch["base_offset"]) + max(0, int(committed_count))
             if committed_count is not None
@@ -3907,7 +4073,11 @@ class CompiledVerifyBank:
         self._ensure_shadow(cache)
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
         key = self._verify_key(
-            4, dispatch["hidden_variant"], route_key, dispatch.get("read_plan")
+            4,
+            dispatch["hidden_variant"],
+            route_key,
+            dispatch.get("read_plan"),
+            deferred_gdn=bool(dispatch.get("deferred_gdn")),
         )
         dispatch["fn"] = self._verify_program(key, 4, dispatch["hidden_variant"])
         dispatch["host"] = self._program_hosts.get(key)
@@ -3977,10 +4147,15 @@ class CompiledVerifyBank:
         # A verify round replays four rows (its reservation keeps the lazy
         # bonus row too); a copy window replays its own width.
         width = _decode_length(input_ids)
+        deferred_gdn_active = (width == 4) and bool(dispatch.get("deferred_gdn"))
+        if not deferred_gdn_active:
+            self.flush_deferred_gdn(cache)
+            dispatch["deferred_last_round"] = False
         self.reserve_fixed_m4_window(
             cache,
             committed_count=committed_count,
             window_tokens=width,
+            for_deferred_m4=deferred_gdn_active,
         )
         # After the reservation: a capacity or route transition there binds
         # the programs of the grown bank.
@@ -4050,6 +4225,15 @@ class CompiledVerifyBank:
                     native_key, quiet=quiet, family=self._native_family(native_key)
                 ):
                     native_site = None
+        deferred_prev_keep_arr = None
+        deferred_prev_flat: list[Any] = []
+        if deferred_gdn_active:
+            pending_keep = int(dispatch.get("deferred_pending_keep", 0) or 0)
+            deferred_prev_keep_arr = dispatch["deferred_keep_arrays"][pending_keep]
+            for cap5 in dispatch["deferred_prev_captures"]:
+                deferred_prev_flat.extend(cap5)
+            # The previous round's deferred commit is consumed by this verify step.
+            dispatch["deferred_pending_keep"] = 0
         if native_site is None and boundary in ("both", "pre"):
             # A pending evaluation holds every array it is handed until it
             # completes, and the compiled step's bank writes are encoded right
@@ -4063,7 +4247,8 @@ class CompiledVerifyBank:
         t2 = clock()
         self._bind_program(host)
         # Argument order is the trace's contract (``_make_verify_step``):
-        # ids, the auxiliary, the rotary delta of an image request, the state.
+        # ids, the auxiliary, the rotary delta of an image request, [prev_keep],
+        # the state, [prev_captures_flat].
         identity = (id(fn), tuple(getattr(input_ids, "shape", ())))
         # The native executor decides which path serves this call. A native
         # ticket carries the round's outputs and ``fn`` is not called; any
@@ -4073,6 +4258,8 @@ class CompiledVerifyBank:
             self._native_begin(
                 native_site, native_key, quiet, dispatch, input_ids, compiled_aux, state_in,
                 entered,
+                deferred_prev_keep=deferred_prev_keep_arr,
+                deferred_prev_flat=deferred_prev_flat if deferred_gdn_active else None,
             )
             if native_site is not None
             else None
@@ -4080,6 +4267,15 @@ class CompiledVerifyBank:
         with compiled_dispatch(identity):
             if native is not None and native.native:
                 outputs = native.outputs
+            elif deferred_gdn_active:
+                outputs = fn(
+                    input_ids,
+                    compiled_aux,
+                    *dispatch["rope_args"],
+                    deferred_prev_keep_arr,
+                    *state_in,
+                    *deferred_prev_flat,
+                )
             else:
                 outputs = fn(input_ids, compiled_aux, *dispatch["rope_args"], *state_in)
         t3 = clock()
@@ -4087,7 +4283,17 @@ class CompiledVerifyBank:
         host_split["input_eval"] += t2 - t1
         host_split["replay"] += t3 - t2
 
-        capture_end = 2 + dispatch["capture_leaves"]
+        active_capture_leaves = (
+            dispatch["deferred_capture_leaves"]
+            if deferred_gdn_active
+            else dispatch["capture_leaves"]
+        )
+        active_capture_plan = (
+            dispatch["deferred_capture_plan"]
+            if deferred_gdn_active
+            else dispatch["capture_plan"]
+        )
+        capture_end = 2 + active_capture_leaves
         state_end = capture_end + sum(n for _kind, _entry, n in dispatch["state_plan"])
         logits, hidden = outputs[:2]
         captures_flat = outputs[2:capture_end]
@@ -4140,12 +4346,21 @@ class CompiledVerifyBank:
                     entry.cache[slot] = state_out[state_pos + slot]
             state_pos += n_leaves
 
-        for entry, start, count in dispatch["capture_plan"]:
-            entry._mtplx_verify_rows = tuple(captures_flat[start : start + 6])
-            if count > 6:
-                entry._mtplx_verify_ple = tuple(
-                    captures_flat[start + 6 : start + count]
-                )
+        for entry, start, count in active_capture_plan:
+            if deferred_gdn_active:
+                qkv_c, k_c, v_c, a_c, b_c = captures_flat[start : start + 5]
+                entry._mtplx_verify_rows = (qkv_c, k_c, k_c, v_c, a_c, b_c)
+                if count > 5:
+                    entry._mtplx_verify_ple = tuple(
+                        captures_flat[start + 5 : start + count]
+                    )
+            else:
+                entry._mtplx_verify_rows = tuple(captures_flat[start : start + 6])
+                if count > 6:
+                    entry._mtplx_verify_ple = tuple(
+                        captures_flat[start + 6 : start + count]
+                    )
+        dispatch["deferred_last_round"] = bool(deferred_gdn_active)
 
         if donate:
             state_in = None
@@ -4210,9 +4425,13 @@ class CompiledVerifyBank:
         # What can be pending after a commit: the list the lane itself hands
         # over for a copy window (the banks are materialized).
         pending: list[Any] = []
+        skip_gdn_slots = bool(dispatch.get("deferred_last_round"))
         for kind, entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA:
                 pending.append(entry.kv.cache[2])
+            elif skip_gdn_slots:
+                if n_leaves > 2:
+                    pending.extend(entry.cache[2:n_leaves])
             else:
                 pending.extend(entry.cache[:n_leaves])
         pending = [leaf for leaf in pending if leaf is not None]
@@ -4260,6 +4479,7 @@ class CompiledVerifyBank:
             donate=bool(dispatch["donate"]),
             capture_backend=self.capture_backend,
         )
+        deferred_flag = bool(width == 4 and dispatch.get("deferred_gdn"))
         geometry = (
             key,
             int(dispatch["capacity"]),
@@ -4267,6 +4487,7 @@ class CompiledVerifyBank:
             # A verify round's own support read is more launches and more
             # outputs: another program.
             dispatch.get("read_plan") if width <= 4 else None,
+            *(("deferred_gdn",) if deferred_flag else ()),
         )
         # The start of an answer: its first text is not out yet, and a short
         # answer must never pay to record a step this process has not seen
@@ -4285,6 +4506,9 @@ class CompiledVerifyBank:
     def _native_begin(
         self, site, geometry, quiet: bool, dispatch, input_ids, compiled_aux, state_in,
         entered: float,
+        *,
+        deferred_prev_keep: Any = None,
+        deferred_prev_flat: list[Any] | None = None,
     ):
         """Hand a verify call the site said it takes (``plan``) to the site.
 
@@ -4293,12 +4517,23 @@ class CompiledVerifyBank:
         """
 
         started = time.perf_counter()
-        inputs = [input_ids, compiled_aux, *dispatch["rope_args"], *state_in]
+        deferred_active = deferred_prev_keep is not None and deferred_prev_flat is not None
+        if deferred_active:
+            inputs = [
+                input_ids,
+                compiled_aux,
+                *dispatch["rope_args"],
+                deferred_prev_keep,
+                *state_in,
+                *deferred_prev_flat,
+            ]
+        else:
+            inputs = [input_ids, compiled_aux, *dispatch["rope_args"], *state_in]
         return site.begin(
             geometry,
             inputs,
             admit=self.capacity_plan.admit_growth if self.capacity_plan else None,
-            # Besides ``inputs``, a state leaf is held by the cache entry it
+            # Besides ``inputs``, a state leaf is held by its cache entry it
             # lives in and by the caller's ``state_in`` list, which the caller
             # drops before the outputs are used.
             extra_refs=2,
@@ -4306,7 +4541,9 @@ class CompiledVerifyBank:
             entered=entered,
             quiet=quiet,
             planned=True,
-            windows=self._native_windows(dispatch, _decode_length(input_ids)),
+            windows=self._native_windows(
+                dispatch, _decode_length(input_ids), deferred_gdn=deferred_active
+            ),
             # The step at any capacity: a capacity the session grows into is
             # recorded once when it launches what a live one launches.
             kin=self._native_family(geometry),
@@ -4400,7 +4637,9 @@ class CompiledVerifyBank:
         return self._native_site
 
     @staticmethod
-    def _native_windows(dispatch, width: int) -> list[tuple[int, int, int, int]]:
+    def _native_windows(
+        dispatch, width: int, *, deferred_gdn: bool = False
+    ) -> list[tuple[int, int, int, int]]:
         """The banks a verify call writes only its own rows of, for the native
         site's first-use check (``ReplaySite.begin``, ``windows``).
 
@@ -4413,7 +4652,7 @@ class CompiledVerifyBank:
         """
 
         windows: list[tuple[int, int, int, int]] = []
-        base = 2 + len(dispatch["rope_args"])
+        base = 2 + len(dispatch["rope_args"]) + (1 if deferred_gdn else 0)
         for kind, _entry, n_leaves in dispatch["state_plan"]:
             if kind == VERIFY_SPEC_KIND_QSA and n_leaves == 5:
                 offset = base + 2
@@ -6256,6 +6495,9 @@ class CompiledVerifyBank:
             from .cache_state import TensorOffsetVllmMetalPagedKVCache
         except Exception:  # pragma: no cover - import guard for minimal test envs
             TensorOffsetVllmMetalPagedKVCache = None
+        # Flush any pending deferred GDN commit before retiring _fixed_m4_dispatch
+        # or handing stock containers back to the caller / session bank.
+        self.flush_deferred_gdn(cache)
         # Retire all owners before conversion. Otherwise the installed plan
         # pins every old QSA bank while compact copies accumulate beside it.
         # Replacing cache entries below now releases each layer in turn.
@@ -6382,6 +6624,9 @@ class CompiledVerifyBank:
                 # as an input; text requests replay the text trace.
                 "rope_delta_input": bool(dispatch["rope_args"]),
                 "rope_delta": dispatch["rope_delta"],
+                "deferred_gdn": bool(dispatch.get("deferred_gdn")),
+                "deferred_gdn_rounds": int(dispatch.get("deferred_rounds", 0)),
+                "deferred_gdn_flushes": int(dispatch.get("deferred_flushes", 0)),
             }
         native_site = getattr(self, "_native_site", None)
         if native_site is not None:
@@ -6784,12 +7029,13 @@ class CompiledVerifyBank:
         read_plan = key[4] if len(key) > 4 else None
         view_rows = key[5] if len(key) > 5 else ()
         causal_plan = key[6] if len(key) > 6 else None
+        deferred_gdn = bool(key[7]) if len(key) > 7 else False
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             host = {"bank_ref": weakref.ref(self), "traces": 0}
             self._program_hosts[key] = host
             return mx.compile(self._make_verify_step(
                 length, hidden_variant, trace_host=host, rope_delta_input=rope_delta_input, read_plan=read_plan,
-                view_rows=view_rows, causal_plan=causal_plan,
+                view_rows=view_rows, causal_plan=causal_plan, deferred_gdn=deferred_gdn,
             ))
         global_key = (id(self.runtime), *self._traced_graph_identity(key))
         entry = _SHARED_VERIFY_STEPS.get(global_key)
@@ -6819,6 +7065,7 @@ class CompiledVerifyBank:
                 read_plan=read_plan,
                 view_rows=view_rows,
                 causal_plan=causal_plan,
+                deferred_gdn=deferred_gdn,
             )
         )
         def release_program(reference, *, key=global_key):
@@ -6843,6 +7090,7 @@ class CompiledVerifyBank:
         read_plan: tuple | None = None,
         view_rows: tuple[int, ...] = (),
         causal_plan: tuple | None = None,
+        deferred_gdn: bool = False,
     ):
         """The pure verify step: ``(input_ids, [aux], [rope_delta], *state)``.
 
@@ -6885,6 +7133,10 @@ class CompiledVerifyBank:
                 rope_delta, *state_in = state_in
             else:
                 rope_delta = None
+            if deferred_gdn:
+                deferred_prev_keep, *state_in = state_in
+            else:
+                deferred_prev_keep = None
             live.stats["traces"] += 1
             host["traces"] += 1
             if _decode_length(input_ids) != length:
@@ -6922,6 +7174,15 @@ class CompiledVerifyBank:
                     for slot in range(n_leaves):
                         entry.cache[slot] = state_in[pos + slot]
                 pos += n_leaves
+            deferred_scope = contextlib.nullcontext()
+            if deferred_gdn:
+                from .models.qwen4_exp import deferred_gdn_verify_scope
+
+                for idx, kind, _n_leaves in spec:
+                    if kind == VERIFY_SPEC_KIND_GDN:
+                        shadow[idx]._mtplx_deferred_prev = tuple(state_in[pos : pos + 5])
+                        pos += 5
+                deferred_scope = deferred_gdn_verify_scope(deferred_prev_keep)
             # (2) The existing runtime forward, on shadow containers only.
             causal = contextlib.nullcontext()
             if causal_plan is not None:
@@ -6931,14 +7192,20 @@ class CompiledVerifyBank:
             from mtplx.kernels import launch_cuts
             capture_routes = (launch_cuts.capture_forward() if launch_cuts.counts_hybrid(live.runtime)
                               else contextlib.nullcontext())
-            with attention_phase("decode_verify"), compiled_step_body(), causal, capture_routes as routes:
-                result = live._runtime_forward(
-                    input_ids,
-                    cache=shadow,
-                    return_hidden=True,
-                    hidden_variant=hidden_variant,
-                    compiled_aux=compiled_aux,
-                )
+            try:
+                with attention_phase("decode_verify"), compiled_step_body(), causal, deferred_scope, capture_routes as routes:
+                    result = live._runtime_forward(
+                        input_ids,
+                        cache=shadow,
+                        return_hidden=True,
+                        hidden_variant=hidden_variant,
+                        compiled_aux=compiled_aux,
+                    )
+            finally:
+                if deferred_gdn:
+                    for idx, kind, _n_leaves in spec:
+                        if kind == VERIFY_SPEC_KIND_GDN:
+                            shadow[idx]._mtplx_deferred_prev = None
             if routes is not None:
                 host.setdefault("cut_routes", {})[live._cut_layout(shadow)] = routes
             logits, hidden, captures = result
@@ -6949,10 +7216,14 @@ class CompiledVerifyBank:
                     continue
                 layer_capture = captures[idx]
                 for key_name in layout:
+                    if deferred_gdn and key_name == "q":
+                        continue
                     captures_flat.append(layer_capture[key_name])
             for idx, names in live._extra_capture_layout:
                 layer_capture = captures[idx]
                 for key_name in names:
+                    if deferred_gdn and key_name == "q":
+                        continue
                     captures_flat.append(layer_capture[key_name])
             state_out: list[Any] = []
             for idx, kind, _n in spec:

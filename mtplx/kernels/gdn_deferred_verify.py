@@ -1189,9 +1189,9 @@ def deferred_gdn_verify_step(
         y_out = y_2d.reshape(1, rows, hv, hd)
         c_conv_out = c_conv.reshape(1, 3, c)
         c_delta_out = c_delta.reshape(1, hv, hd, hd)
-        qkv_next = cqkv_cap if cqkv_cap.ndim == 3 else cqkv_cap[None, ...]
-        a_next = ca_cap if ca_cap.ndim == 3 else ca_cap[None, ...]
-        b_next = cb_cap if cb_cap.ndim == 3 else cb_cap[None, ...]
+        qkv_next = mx.contiguous(cqkv_cap if cqkv_cap.ndim == 3 else cqkv_cap[None, ...])
+        a_next = mx.contiguous(ca_cap if ca_cap.ndim == 3 else ca_cap[None, ...])
+        b_next = mx.contiguous(cb_cap if cb_cap.ndim == 3 else cb_cap[None, ...])
         next_cap = DeferredGDNCapture(
             qkv=qkv_next,
             k=k_2d.reshape(1, rows, hk, hd),
@@ -1216,9 +1216,9 @@ def deferred_gdn_verify_step(
         )
 
     y_out = y_2d.reshape(rows, hv, hd)
-    qkv_next = cqkv_cap.squeeze(0) if cqkv_cap.ndim == 3 else cqkv_cap
-    a_next = ca_cap.squeeze(0) if ca_cap.ndim == 3 else ca_cap
-    b_next = cb_cap.squeeze(0) if cb_cap.ndim == 3 else cb_cap
+    qkv_next = mx.contiguous(cqkv_cap.squeeze(0) if cqkv_cap.ndim == 3 else cqkv_cap)
+    a_next = mx.contiguous(ca_cap.squeeze(0) if ca_cap.ndim == 3 else ca_cap)
+    b_next = mx.contiguous(cb_cap.squeeze(0) if cb_cap.ndim == 3 else cb_cap)
     next_cap = DeferredGDNCapture(
         qkv=qkv_next,
         k=k_2d.reshape(rows, hk, hd),

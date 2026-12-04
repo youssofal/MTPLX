@@ -989,6 +989,51 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
         fused_in = getattr(self, "in_proj_fused", None)
         if fused_in is not None:
             qkv, z, b, a = fused_in(inputs)
+            prev_keep = _DEFERRED_GDN_PREV_KEEP.get()
+            if (
+                prev_keep is not None
+                and S > 1
+                and cache is not None
+                and mask is None
+                and not self.training
+            ):
+                prev_cap = getattr(cache, "_mtplx_deferred_prev", None)
+                if prev_cap is not None and cache[0] is not None and cache[1] is not None:
+                    from mtplx.kernels import gdn_deferred_verify
+
+                    if gdn_deferred_verify.geometry_supported(
+                        self.num_v_heads, self.num_k_heads, self.head_v_dim
+                    ):
+                        res = gdn_deferred_verify.deferred_gdn_verify_step(
+                            cache[1],
+                            cache[0],
+                            prev_cap,
+                            prev_keep,
+                            cur_qkv=qkv,
+                            cur_z=z,
+                            cur_a=a,
+                            cur_b=b,
+                            conv_w=self.conv1d.weight,
+                            A_log=self.A_log,
+                            dt_bias=self.dt_bias,
+                            norm_w=self.norm.weight,
+                            eps=float(self.norm.eps),
+                            output_gate_type=getattr(self, "output_gate_type", "sigmoid"),
+                            emit_spec_state=False,
+                        )
+                        cache[0] = res.committed_conv_state
+                        cache[1] = res.committed_state
+                        if _VERIFY_CAPTURE.get():
+                            cache._mtplx_verify_rows = (
+                                res.capture.qkv,
+                                res.capture.k,
+                                res.capture.k,
+                                res.capture.v,
+                                res.capture.a,
+                                res.capture.b,
+                            )
+                        cache.advance(S)
+                        return _linear(self.out_proj, res.y.reshape(B, S, -1))
             if S > 1 and getattr(self, "_mtplx_gdn_rows", None):
                 # Launch cut gdn_rows (class A, proved on this layer's own
                 # weights at install): the conv, both gates, the recurrence,
@@ -4452,6 +4497,20 @@ def verify_capture_scope():
         yield
     finally:
         _VERIFY_CAPTURE.reset(token)
+
+
+_DEFERRED_GDN_PREV_KEEP: contextvars.ContextVar[Optional[mx.array]] = (
+    contextvars.ContextVar("mtplx_deferred_gdn_prev_keep", default=None)
+)
+
+
+@contextlib.contextmanager
+def deferred_gdn_verify_scope(prev_keep: Optional[mx.array]):
+    token = _DEFERRED_GDN_PREV_KEEP.set(prev_keep)
+    try:
+        yield
+    finally:
+        _DEFERRED_GDN_PREV_KEEP.reset(token)
 
 
 @contextlib.contextmanager
@@ -9504,6 +9563,7 @@ class Qwen4ExpTextModel(nn.Module):
         keep_tokens: int,
         verified_tokens: int,
         committed_tokens: int | None = None,
+        defer_gdn: bool = False,
     ) -> bool:
         """Repair-free commit of a speculative verify window.
 
@@ -9542,10 +9602,12 @@ class Qwen4ExpTextModel(nn.Module):
             # which is the freeze after every fully accepted copy block
             # (2026-09-02 receipt: 138 of 181 blocks fully accepted on a
             # 3.5k re-emission turn). Drop the stashed rows and return.
+            # When defer_gdn=True, keep _mtplx_verify_rows intact so the next
+            # deferred verify step replays the kept rows in registers.
             for entry in cache:
                 if entry is None:
                     continue
-                if getattr(entry, "_mtplx_verify_rows", None) is not None:
+                if not defer_gdn and getattr(entry, "_mtplx_verify_rows", None) is not None:
                     entry._mtplx_verify_rows = None
                 if getattr(entry, "_mtplx_verify_ple", None) is not None:
                     entry._mtplx_verify_ple = None
@@ -9573,7 +9635,7 @@ class Qwen4ExpTextModel(nn.Module):
                     return self._refuse_commit(i, "ple_snapshot_short")
                 rows = getattr(entry, "_mtplx_verify_rows", None)
                 if (
-                    _PLE_COMMIT_FROM_ROWS
+                    (_PLE_COMMIT_FROM_ROWS or defer_gdn)
                     and rows is not None
                     and rows[0].shape[1] == verified_tokens
                     and pre[1] is not None
@@ -9683,7 +9745,7 @@ class Qwen4ExpTextModel(nn.Module):
             for kind, i, payload in plan
             if kind in ("gdn", "ple_rows")
         ]
-        if gdn_plan:
+        if gdn_plan and not defer_gdn:
             from ..engine.commit_qwen4 import commit_recurrent
 
             replayed = commit_recurrent(
@@ -10449,6 +10511,7 @@ class Model(nn.Module):
         keep_tokens: int,
         verified_tokens: int,
         committed_tokens: int | None = None,
+        defer_gdn: bool = False,
     ) -> bool:
         return self.language_model.model.commit_verified_window(
             cache,
@@ -10456,6 +10519,7 @@ class Model(nn.Module):
             keep_tokens=keep_tokens,
             verified_tokens=verified_tokens,
             committed_tokens=committed_tokens,
+            defer_gdn=defer_gdn,
         )
 
     # -- weight plumbing ---------------------------------------------------

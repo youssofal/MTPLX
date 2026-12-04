@@ -20121,6 +20121,13 @@ def generate_mtpk(
         if accepted_count == len(draft_tokens):
             committed = [primary] + draft_tokens
             tokens.extend(draft_tokens)
+            if (
+                compiled_verify_bank is not None
+                and compiled_verify_bank.can_defer_gdn_commit()
+            ):
+                compiled_verify_bank.defer_gdn_commit(cache, verified_token_count)
+                if lazy_bonus_verify:
+                    compiled_verify_bank.flush_deferred_gdn(cache)
             if _mtp_history_uses_committed_cache(mtp_history_policy):
                 assert mtp_cache is not None and cycle_mtp_offset is not None
                 if qsa_mtp_precompute_active:
@@ -20452,13 +20459,38 @@ def generate_mtpk(
             and before_verify is not None
         ):
             started_commit = time.perf_counter()
-            committed_from_capture = rt.model.commit_verified_window(
-                cache,
-                before_verify.states,
-                keep_tokens=committed_prefix_len,
-                verified_tokens=verified_token_count,
-                committed_tokens=len(tokens),
+            defer_gdn_now = (
+                compiled_verify_bank is not None
+                and compiled_verify_bank.can_defer_gdn_commit()
             )
+            if defer_gdn_now:
+                committed_from_capture = rt.model.commit_verified_window(
+                    cache,
+                    before_verify.states,
+                    keep_tokens=committed_prefix_len,
+                    verified_tokens=verified_token_count,
+                    committed_tokens=len(tokens),
+                    defer_gdn=True,
+                )
+                if committed_from_capture:
+                    if not compiled_verify_bank.defer_gdn_commit(
+                        cache, committed_prefix_len
+                    ):
+                        committed_from_capture = rt.model.commit_verified_window(
+                            cache,
+                            before_verify.states,
+                            keep_tokens=committed_prefix_len,
+                            verified_tokens=verified_token_count,
+                            committed_tokens=len(tokens),
+                        )
+            else:
+                committed_from_capture = rt.model.commit_verified_window(
+                    cache,
+                    before_verify.states,
+                    keep_tokens=committed_prefix_len,
+                    verified_tokens=verified_token_count,
+                    committed_tokens=len(tokens),
+                )
             elapsed_commit = time.perf_counter() - started_commit
             if committed_from_capture:
                 capture_commit_time += elapsed_commit
