@@ -235,14 +235,9 @@ def test_apply_profile_env_preserves_mtp_history_policy_override() -> None:
 
     previous = apply_profile_env("sustained", environ=environ)
 
-    assert previous["MTPLX_MTP_HISTORY_POLICY"] == "committed"
+    assert "MTPLX_MTP_HISTORY_POLICY" not in previous
     assert environ["MTPLX_MTP_HISTORY_POLICY"] == "committed"
-    assert (
-        profile_env_status("sustained", environ=environ)["MTPLX_MTP_HISTORY_POLICY"][
-            "ok"
-        ]
-        is True
-    )
+    assert "MTPLX_MTP_HISTORY_POLICY" not in profile_env_status("sustained", environ=environ)
 
     restore_profile_env(previous, environ=environ)
     assert environ["MTPLX_MTP_HISTORY_POLICY"] == "committed"
@@ -326,7 +321,7 @@ def test_sustained_profile_is_native_mtp_long_context_path() -> None:
     assert profile.env_dict()["MTPLX_LONG_CONTEXT_MTP_DEPTH_POLICY"] == "off"
     assert profile.env_dict()["MTPLX_LONG_CONTEXT_MTP_DEPTH_THRESHOLD"] == "98304"
     assert profile.env_dict()["MTPLX_LONG_CONTEXT_MTP_DEPTH"] == "3"
-    assert profile.env_dict()["MTPLX_MTP_HISTORY_POLICY"] == "committed"
+    assert "MTPLX_MTP_HISTORY_POLICY" not in profile.env_dict()
     assert profile.env_dict()["MTPLX_LAZY_MTP_HISTORY_APPEND"] == "1"
     assert profile.env_dict()["MTPLX_DROP_EVENTS"] == "1"
     assert profile.env_dict()["MTPLX_SKIP_VERIFY_SNAPSHOT"] == "1"

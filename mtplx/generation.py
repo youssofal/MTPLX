@@ -6,7 +6,7 @@ optimized runtime can tighten the same contracts after the MTP-1 gates pass.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -1763,17 +1764,75 @@ def _mtp_history_uses_committed_cache(policy: str) -> bool:
 
 
 def _mtp_history_last_window_tokens() -> int:
-    return max(1, _env_int("MTPLX_MTP_HISTORY_LAST_WINDOW", 8192))
+    from mtplx.backends.family_settings import QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS
+
+    return max(
+        1,
+        _env_int("MTPLX_MTP_HISTORY_LAST_WINDOW", QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS),
+    )
 
 
-def _resolve_mtp_history_policy(requested_policy: str, prompt_tokens: int) -> str:
+def _runtime_indexer_budget(rt: Any) -> int:
+    """Return the QSA sparse indexer budget (> 0) for ``rt``, or 0 for non-QSA models."""
+    candidates: list[Any] = [getattr(rt, "indexer_budget", None)]
+    model = getattr(rt, "model", None)
+    if model is not None:
+        text = getattr(model, "language_model", None)
+        for owner in (text, model):
+            if owner is None:
+                continue
+            args = getattr(owner, "args", None)
+            if args is not None:
+                candidates.append(getattr(args, "indexer_budget", None))
+            cfg = getattr(owner, "config", None)
+            if isinstance(cfg, Mapping):
+                candidates.append(cfg.get("indexer_budget"))
+                nested = cfg.get("text_config")
+                if isinstance(nested, Mapping):
+                    candidates.append(nested.get("indexer_budget"))
+    rt_cfg = getattr(rt, "config", None)
+    if isinstance(rt_cfg, Mapping):
+        candidates.append(rt_cfg.get("indexer_budget"))
+        nested = rt_cfg.get("text_config")
+        if isinstance(nested, Mapping):
+            candidates.append(nested.get("indexer_budget"))
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            return val
+    return 0
+
+
+def _resolve_mtp_history_policy(
+    requested_policy: str,
+    prompt_tokens: int,
+    *,
+    indexer_budget: int = 0,
+) -> str:
+    from mtplx.backends.family_settings import QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT
+
     requested = _normalize_mtp_history_policy(requested_policy)
-    env_policy = os.environ.get("MTPLX_MTP_HISTORY_POLICY")
+    env_policy = (os.environ.get("MTPLX_MTP_HISTORY_POLICY") or "").strip()
     # Honor the env-var override whenever the caller requested either the
     # product default "committed" or the auto-resolution path. This keeps
-    # diagnostic history-policy overrides reachable from the server hot path.
+    # diagnostic history-policy overrides reachable from the server hot path
+    # (including explicit MTPLX_MTP_HISTORY_POLICY=committed forcing full history).
     if env_policy and requested in ("committed", "auto"):
         requested = _normalize_mtp_history_policy(env_policy)
+        if requested != "auto":
+            return requested
+    if (
+        requested == "committed"
+        and not env_policy
+        and int(indexer_budget or 0) > 0
+        and int(prompt_tokens) >= QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT
+    ):
+        return "last_window"
     if requested != "auto":
         return requested
     threshold = max(
@@ -2297,7 +2356,7 @@ def _attach_runtime_diagnostics(
     stats.prefill_stock_cache_only_calls = int(
         counters.get("prefill_stock_cache_only_calls", 0)
     )
-    stats.prefill_omlx_external_enabled = _prefill_omlx_external_enabled()
+    stats.prefill_omlx_external_enabled = _prefill_external_compat_enabled()
     stats.prefill_omlx_external_calls = int(
         counters.get("prefill_omlx_external_calls", 0)
     )
@@ -2506,12 +2565,14 @@ def _assert_safe_long_context_prefill(prompt_tokens: int) -> None:
     )
 
 
-def _prefill_omlx_external_enabled() -> bool:
-    return _env_truthy("MTPLX_PREFILL_OMLX_EXTERNAL")
+def _prefill_external_compat_enabled() -> bool:
+    return _env_truthy("MTPLX_PREFILL_EXTERNAL_CACHE_ONLY") or _env_truthy(
+        "MTPLX_PREFILL_OMLX_EXTERNAL"
+    )
 
 
 def _prefill_external_cache_only_enabled() -> bool:
-    return _prefill_omlx_external_enabled() or _prefill_stock_cache_only_enabled()
+    return _prefill_external_compat_enabled() or _prefill_stock_cache_only_enabled()
 
 
 def _prefill_external_emit_logits_enabled() -> bool:
@@ -2544,7 +2605,7 @@ def _prefill_cache_only_forward(
     _runtime_count(rt, "prefill_external_cache_only_calls")
     if _prefill_stock_cache_only_enabled():
         _runtime_count(rt, "prefill_stock_cache_only_calls")
-    if _prefill_omlx_external_enabled():
+    if _prefill_external_compat_enabled():
         _runtime_count(rt, "prefill_omlx_external_calls")
     if not _prefill_external_emit_logits_enabled():
         return rt.forward_ar(
@@ -4129,6 +4190,14 @@ def _lazy_bonus_verify_min_depth() -> int:
         return 2
 
 
+def _lazy_bonus_verify_active(depth: int, lazy_target_distributions: bool) -> bool:
+    return (
+        _lazy_bonus_verify_enabled()
+        and not lazy_target_distributions
+        and depth >= _lazy_bonus_verify_min_depth()
+    )
+
+
 def _omit_speculative_bonus_enabled() -> bool:
     return _env_truthy("MTPLX_OMIT_SPECULATIVE_BONUS")
 
@@ -4710,14 +4779,167 @@ def _ensure_v3_dense_wiring(rt: MTPLXRuntime, compute_mode: Any) -> dict[str, An
         }
 
 
+def _fwht_last_axis(x: mx.array) -> mx.array:
+    """Normalized Sylvester Walsh-Hadamard transform along the last axis (self-inverse)."""
+    d = int(x.shape[-1])
+    if d <= 1 or (d & (d - 1)) != 0:
+        raise ValueError(f"FWHT requires power-of-2 last dimension, got {d}")
+    return mx.hadamard_transform(x.astype(mx.float32), scale=1.0 / math.sqrt(d))
+
+
+_ROT_K5V4_UNPACK_CACHE: dict[int, tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]] = {}
+
+
+def _rot_k5v4_unpack_tables(
+    d: int,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    cached = _ROT_K5V4_UNPACK_CACHE.get(d)
+    if cached is not None:
+        return cached
+    k_words = (d * 5) // 32
+    w0_list = [(kk * 5) // 32 for kk in range(d)]
+    off_list = [(kk * 5) % 32 for kk in range(d)]
+    w1_list = [min(k_words - 1, w + 1) for w in w0_list]
+    cross_list = [o > 27 for o in off_list]
+    rsh_list = [(32 - o) if o > 27 else 0 for o in off_list]
+    tables = (
+        mx.array(w0_list, dtype=mx.int32),
+        mx.array(w1_list, dtype=mx.int32),
+        mx.array(off_list, dtype=mx.uint32),
+        mx.array(rsh_list, dtype=mx.uint32),
+        mx.array(cross_list),
+        mx.arange(0, 32, 4, dtype=mx.uint32),
+    )
+    _ROT_K5V4_UNPACK_CACHE[d] = tables
+    return tables
+
+
+def _tiered_rot_physical_indices(tiered: Any, start: int, end: int) -> mx.array | None:
+    page_size = int(getattr(tiered, "page_size", 0) or 0)
+    page_table = getattr(tiered, "page_table", None)
+    if page_size <= 0 or page_table is None:
+        return None
+    pt = [int(p) for p in page_table.tolist()]
+    if pt == list(range(len(pt))):
+        return None
+    return mx.array(
+        [pt[t // page_size] * page_size + (t % page_size) for t in range(start, end)],
+        dtype=mx.int32,
+    )
+
+
+def _dequantize_tiered_rot_slice(
+    tiered: Any,
+    start: int,
+    end: int,
+    out_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array]:
+    """Dequantize and inverse-WHT logical slice ``[start, end)`` of ``TieredRotKVCache``.
+
+    Transforms K and V sequentially via fused ``mx.hadamard_transform`` and
+    casts each to ``out_dtype`` immediately so FP32 scratch never holds both K
+    and V or multi-stage butterfly intermediates simultaneously.
+    Returns ``(k, v)`` of shape ``[Hkv, end - start, D]`` in ``out_dtype``.
+    """
+    start = int(start)
+    end = int(end)
+    t_len = end - start
+    hkv = int(tiered.num_kv_heads)
+    d = int(tiered.head_dim)
+    if t_len <= 0:
+        empty = mx.zeros((hkv, 0, d), dtype=out_dtype)
+        return empty, empty
+
+    phys_idx = _tiered_rot_physical_indices(tiered, start, end)
+
+    def _slice_t(arr: mx.array) -> mx.array:
+        if phys_idx is not None:
+            return mx.take(arr, phys_idx, axis=1)
+        return arr[:, start:end]
+
+    kv_mode = str(getattr(tiered.profile, "kv_mode", ""))
+    if kv_mode == "rot_int8":
+        if (
+            tiered.k_rot_i8 is None
+            or tiered.k_scales_f32 is None
+            or tiered.v_rot_u8 is None
+            or tiered.v_scales_f32 is None
+        ):
+            raise RuntimeError("TieredRotKVCache rot_int8 buffers missing for non-empty quant_len")
+        k_rot = _slice_t(tiered.k_rot_i8).astype(mx.float32) * _slice_t(
+            tiered.k_scales_f32
+        ).astype(mx.float32)[..., None]
+        k_out = _fwht_last_axis(k_rot).astype(out_dtype)
+        del k_rot
+
+        v_rot = (_slice_t(tiered.v_rot_u8).astype(mx.float32) - 128.0) * _slice_t(
+            tiered.v_scales_f32
+        ).astype(mx.float32)[..., None]
+        v_out = _fwht_last_axis(v_rot).astype(out_dtype)
+        del v_rot
+        return k_out, v_out
+    if kv_mode == "rot_k5v4":
+        if (
+            tiered.k_packed_5b is None
+            or tiered.k_scales_f16 is None
+            or tiered.k_zeros_f16 is None
+            or tiered.v_packed_4b is None
+            or tiered.v_scales_f16 is None
+            or tiered.v_zeros_f16 is None
+        ):
+            raise RuntimeError("TieredRotKVCache rot_k5v4 buffers missing for non-empty quant_len")
+        gsize = int(getattr(tiered.profile, "kv_group_size", 32) or 32)
+        num_groups = d // gsize
+        w0_idx, w1_idx, off_arr, rsh_arr, cross_arr, v_shifts = _rot_k5v4_unpack_tables(d)
+
+        kp = _slice_t(tiered.k_packed_5b)
+        ks = _slice_t(tiered.k_scales_f16).astype(mx.float32)
+        kz = _slice_t(tiered.k_zeros_f16).astype(mx.float32)
+        lo = mx.take(kp, w0_idx, axis=-1) >> off_arr
+        hi = mx.where(
+            cross_arr,
+            mx.take(kp, w1_idx, axis=-1) << rsh_arr,
+            mx.array(0, dtype=mx.uint32),
+        )
+        qk = ((lo | hi) & mx.array(0x1F, dtype=mx.uint32)).astype(mx.float32)
+        k_rot = (
+            qk.reshape(hkv, t_len, num_groups, gsize) * ks[..., None] + kz[..., None]
+        ).reshape(hkv, t_len, d)
+        k_out = _fwht_last_axis(k_rot).astype(out_dtype)
+        del kp, ks, kz, lo, hi, qk, k_rot
+
+        vp = _slice_t(tiered.v_packed_4b)
+        vs = _slice_t(tiered.v_scales_f16).astype(mx.float32)
+        vz = _slice_t(tiered.v_zeros_f16).astype(mx.float32)
+        qv = (
+            ((vp[..., None] >> v_shifts) & mx.array(0xF, dtype=mx.uint32))
+            .reshape(hkv, t_len, d)
+            .astype(mx.float32)
+        )
+        v_rot = (
+            qv.reshape(hkv, t_len, num_groups, gsize) * vs[..., None] + vz[..., None]
+        ).reshape(hkv, t_len, d)
+        v_out = _fwht_last_axis(v_rot).astype(out_dtype)
+        del vp, vs, vz, qv, v_rot
+        return k_out, v_out
+    raise ValueError(f"Unsupported TieredRotKVCache kv_mode for dequantize: {kv_mode!r}")
+
+
 class _SModeTieredRotKVCacheAdapter:
     """Adapter exposing ``mtplx.smode.TieredRotKVCache`` under MLX-LM's KVCache interface."""
 
     def __init__(self, tiered_cache: Any) -> None:
         self.tiered = tiered_cache
-        self.offset: int = 0
+        self.offset: int = int(getattr(tiered_cache, "total_tokens", 0) or 0)
         self._last_k: mx.array | None = None
         self._last_v: mx.array | None = None
+
+    def _resolved_dtype(self) -> mx.Dtype:
+        if self.tiered.tail_k is not None:
+            return self.tiered.tail_k.dtype
+        if self._last_k is not None:
+            return self._last_k.dtype
+        return mx.bfloat16
 
     def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
         # keys/values arrive as [B=1, Hkv, T_new, D]; TieredRotKVCache takes [Hkv, T_new, D].
@@ -4727,22 +4949,139 @@ class _SModeTieredRotKVCacheAdapter:
         self._last_v = values
         return keys, values
 
+    def _clear_quant_buffers(self) -> None:
+        self.tiered.quant_len = 0
+        self.tiered.page_table = None
+        self.tiered.k_rot_i8 = None
+        self.tiered.k_scales_f32 = None
+        self.tiered.v_rot_u8 = None
+        self.tiered.v_scales_f32 = None
+        self.tiered.k_packed_5b = None
+        self.tiered.k_scales_f16 = None
+        self.tiered.k_zeros_f16 = None
+        self.tiered.v_packed_4b = None
+        self.tiered.v_scales_f16 = None
+        self.tiered.v_zeros_f16 = None
+
+    def _slice_quant_buffers(self, keep_q: int) -> None:
+        keep_q = int(keep_q)
+        if keep_q <= 0:
+            self._clear_quant_buffers()
+            return
+        phys_idx = _tiered_rot_physical_indices(self.tiered, 0, keep_q)
+
+        def _cut(arr: Any) -> Any:
+            if arr is None:
+                return None
+            if phys_idx is not None:
+                return mx.take(arr, phys_idx, axis=1)
+            return arr[:, :keep_q]
+
+        if str(getattr(self.tiered.profile, "kv_mode", "")) == "rot_int8":
+            self.tiered.k_rot_i8 = _cut(self.tiered.k_rot_i8)
+            self.tiered.k_scales_f32 = _cut(self.tiered.k_scales_f32)
+            self.tiered.v_rot_u8 = _cut(self.tiered.v_rot_u8)
+            self.tiered.v_scales_f32 = _cut(self.tiered.v_scales_f32)
+        else:
+            self.tiered.k_packed_5b = _cut(self.tiered.k_packed_5b)
+            self.tiered.k_scales_f16 = _cut(self.tiered.k_scales_f16)
+            self.tiered.k_zeros_f16 = _cut(self.tiered.k_zeros_f16)
+            self.tiered.v_packed_4b = _cut(self.tiered.v_packed_4b)
+            self.tiered.v_scales_f16 = _cut(self.tiered.v_scales_f16)
+            self.tiered.v_zeros_f16 = _cut(self.tiered.v_zeros_f16)
+        self.tiered.quant_len = keep_q
+        page_size = int(getattr(self.tiered, "page_size", 0) or 0)
+        if page_size > 0:
+            self.tiered.page_table = mx.arange(keep_q // page_size, dtype=mx.int32)
+        else:
+            self.tiered.page_table = None
+
     def trim(self, n: int) -> int:
         n_trim = max(0, int(n))
         if n_trim == 0:
             return 0
-        tail_len = self.tiered.tail_len
-        trimmed = min(n_trim, tail_len)
-        if trimmed > 0 and self.tiered.tail_k is not None and self.tiered.tail_v is not None:
-            new_tail = tail_len - trimmed
+        tail_len = int(self.tiered.tail_len)
+        t_trim = min(n_trim, tail_len)
+        out_dtype = self._resolved_dtype()
+        if t_trim > 0 and self.tiered.tail_k is not None and self.tiered.tail_v is not None:
+            new_tail = tail_len - t_trim
             if new_tail > 0:
                 self.tiered.tail_k = self.tiered.tail_k[:, :new_tail, :]
                 self.tiered.tail_v = self.tiered.tail_v[:, :new_tail, :]
             else:
                 self.tiered.tail_k = None
                 self.tiered.tail_v = None
-            self.offset = int(self.tiered.total_tokens)
-        return trimmed
+        rem = n_trim - t_trim
+        q_trim = 0
+        cur_q = int(self.tiered.quant_len)
+        if rem > 0 and cur_q > 0:
+            q_trim = min(rem, cur_q)
+            new_q = cur_q - q_trim
+            if new_q <= 0:
+                self._clear_quant_buffers()
+            else:
+                page_size = int(getattr(self.tiered, "page_size", 0) or 0)
+                if page_size > 0 and (new_q % page_size) != 0:
+                    aligned_q = (new_q // page_size) * page_size
+                    rem_k, rem_v = _dequantize_tiered_rot_slice(
+                        self.tiered, aligned_q, new_q, out_dtype
+                    )
+                    self._slice_quant_buffers(aligned_q)
+                    self.tiered.tail_k = rem_k
+                    self.tiered.tail_v = rem_v
+                else:
+                    self._slice_quant_buffers(new_q)
+        self.offset = int(self.tiered.total_tokens)
+        return t_trim + q_trim
+
+    def to_standard_kv_cache(self, *, chunk_tokens: int = 1024) -> Any:
+        """Demote this tiered rotated cache into a standard 4D ``KVCache``.
+
+        Dequantizes and inverse-WHTs quantized tokens in bounded chunks
+        (default 1,024 tokens) and materializes each chunk in ``out_dtype``
+        before advancing, capping FP32 scratch during banking demotion.
+        """
+        from mlx_lm.models.cache import KVCache
+
+        kv = KVCache()
+        total = int(self.tiered.total_tokens)
+        if total <= 0:
+            return kv
+        out_dtype = self._resolved_dtype()
+        parts_k: list[mx.array] = []
+        parts_v: list[mx.array] = []
+        q_len = int(self.tiered.quant_len)
+        if q_len > 0:
+            step = max(1, int(chunk_tokens))
+            for start in range(0, q_len, step):
+                end = min(q_len, start + step)
+                qk, qv = _dequantize_tiered_rot_slice(
+                    self.tiered, start, end, out_dtype
+                )
+                mx.eval(qk, qv)
+                parts_k.append(qk)
+                parts_v.append(qv)
+        if (
+            self.tiered.tail_k is not None
+            and self.tiered.tail_v is not None
+            and int(self.tiered.tail_len) > 0
+        ):
+            tk = self.tiered.tail_k
+            tv = self.tiered.tail_v
+            if tk.dtype != out_dtype:
+                tk = tk.astype(out_dtype)
+            if tv.dtype != out_dtype:
+                tv = tv.astype(out_dtype)
+            parts_k.append(tk)
+            parts_v.append(tv)
+        if not parts_k:
+            return kv
+        full_k = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=1)
+        full_v = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=1)
+        kv.keys = full_k[None, ...]
+        kv.values = full_v[None, ...]
+        kv.offset = int(full_k.shape[1])
+        return kv
 
     def is_trimmable(self) -> bool:
         return True
@@ -4754,6 +5093,28 @@ class _SModeTieredRotKVCacheAdapter:
     @property
     def state(self):
         return (self.tiered.tail_k, self.tiered.tail_v)
+
+
+def _demote_tiered_rot_kv_cache_for_bank(cache: list[Any] | None) -> list[Any] | None:
+    """Demote ``_SModeTieredRotKVCacheAdapter`` layers to standard 4D ``KVCache`` before banking.
+
+    Returns ``None`` if any adapter fails to convert so callers skip banking safely
+    instead of storing a partial 3D tail.
+    """
+    if cache is None:
+        return None
+    if not any(isinstance(entry, _SModeTieredRotKVCacheAdapter) for entry in cache):
+        return cache
+    demoted: list[Any] = []
+    for entry in cache:
+        if isinstance(entry, _SModeTieredRotKVCacheAdapter):
+            try:
+                demoted.append(entry.to_standard_kv_cache())
+            except Exception:
+                return None
+        else:
+            demoted.append(entry)
+    return demoted
 
 
 class _SModeRequestSession:
@@ -4785,6 +5146,23 @@ class _SModeRequestSession:
         w4a8_min_env = os.environ.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN")
         kv_tail_env = os.environ.get("MTPLX_SMODE_KV_TAIL_TOKENS")
         kwargs: dict[str, Any] = {"model_type": model_type}
+        model_path_obj = getattr(rt, "model_path", None)
+        if model_path_obj is not None:
+            try:
+                model_name_str = Path(model_path_obj).name
+                if model_name_str:
+                    kwargs["model_name"] = model_name_str
+            except Exception:
+                pass
+        if getattr(text, "mtp", None) is not None or bool(getattr(rt, "mtp_enabled", False)):
+            kwargs["has_mtp"] = True
+        num_experts_raw = getattr(text_args, "num_experts", None)
+        if num_experts_raw is not None:
+            try:
+                if int(num_experts_raw) > 0:
+                    kwargs["num_experts"] = int(num_experts_raw)
+            except (TypeError, ValueError):
+                pass
         idx_heads = getattr(text_args, "indexer_n_heads", None)
         if idx_heads is not None:
             try:
@@ -4818,12 +5196,19 @@ class _SModeRequestSession:
         self.small_batch_dense_w4a8_calls: int = 0
         self.small_batch_dense_w4a8_errors: int = 0
 
-        # Tiered Rotated KV state (P1-8 short-turn bypass below crossover)
-        self.tiered_rot_kv_active: bool = (self.prompt_len + self.max_tokens) > int(
-            self.profile.kv_crossover_tokens
+        # Tiered Rotated KV state — shared single eligibility helper used by
+        # both scheduler/admission budgeting and runtime conversion so the 64K
+        # S-Mode compiled-verify fence cannot disagree with memory pricing.
+        from .backends.family_settings import smode_tiered_rot_kv_eligible
+
+        self.tiered_rot_kv_active: bool = smode_tiered_rot_kv_eligible(
+            prompt_len=self.prompt_len,
+            max_tokens=self.max_tokens,
+            compute_mode=self.compute_mode,
+            profile=self.profile,
         )
         self.tiered_kv_adapters: dict[int, _SModeTieredRotKVCacheAdapter] = {}
-        if not self.tiered_rot_kv_active:
+        if (self.prompt_len + self.max_tokens) <= int(self.profile.kv_crossover_tokens):
             from .smode.profile import record_smode_short_turn_bypass
 
             record_smode_short_turn_bypass()
@@ -5227,25 +5612,19 @@ class _SModeRequestSession:
 
     def maybe_convert_cache_to_tiered_rot_kv(self, cache: list[Any]) -> bool:
         """Convert full-attention KVCache layers into TieredRotKVCache adapters past crossover."""
-        if not self.tiered_rot_kv_active or not cache:
+        if not cache:
             return False
-        # Law 2 fence on M5 NAX: replacing native KVCache with TieredRotKVCache
-        # bypasses compiled verify graphbanks (51.6 -> 16.4 tok/s at 4K on 27B
-        # while saving < 0.05 GB). Preserve compiled verify below 64K on M5 NAX
-        # unless MTPLX_SMODE_KV_CROSSOVER or MTPLX_SMODE_TIERED_KV_MIN_CONTEXT
-        # explicitly opts into an earlier crossover.
-        from .engine.contracts import ChipTier
+        from .backends.family_settings import smode_tiered_rot_kv_eligible
 
-        if (
-            self.profile.chip_tier == ChipTier.M5_NAX
-            and not (os.environ.get("MTPLX_SMODE_KV_CROSSOVER") or "").strip()
+        if not smode_tiered_rot_kv_eligible(
+            prompt_len=self.prompt_len,
+            max_tokens=self.max_tokens,
+            compute_mode=self.compute_mode,
+            profile=self.profile,
         ):
-            try:
-                min_ctx = int(os.environ.get("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT") or "65536")
-            except ValueError:
-                min_ctx = 65536
-            if int(self.prompt_len) < min_ctx:
-                return False
+            self.tiered_rot_kv_active = False
+            return False
+        self.tiered_rot_kv_active = True
         text = getattr(self.rt.model, "language_model", self.rt.model)
         inner = getattr(text, "model", text)
         layers = list(getattr(inner, "layers", []) or [])
@@ -5486,6 +5865,10 @@ class _SModeRequestSession:
             "compute_mode": _compute_mode_label(self.compute_mode),
             "active": True,
             "profile_digest": self.profile.profile_digest,
+            "family_recipe_id": str(getattr(self.profile, "family_recipe_id", "generic_dense")),
+            "speculation_strategy": str(getattr(self.profile, "speculation_strategy", "")),
+            "kv_quant_runtime_enabled": bool(getattr(self.profile, "kv_quant_runtime_enabled", False)),
+            "kv_quant_runtime_policy": str(getattr(self.profile, "kv_quant_runtime_policy", "")),
             "vision_precision": str(self.profile.vision_precision),
             "vision_tower_untouched": (
                 "untouched" in str(self.profile.vision_precision).lower()
@@ -6561,6 +6944,284 @@ def _resize_restored_qsa_buffers(
     return int(layers) - int(left)
 
 
+def _contiguous_slice(arr: Any) -> Any:
+    if arr is None:
+        return None
+    contig = getattr(mx, "contiguous", None)
+    if callable(contig):
+        return contig(arr)
+    return mx.array(arr)
+
+
+def _mtp_layers_for_runtime(rt: Any) -> list[Any]:
+    model = getattr(rt, "model", None)
+    if model is None:
+        return []
+    for holder in (model, getattr(model, "language_model", None)):
+        if holder is None:
+            continue
+        mtp = getattr(holder, "mtp", None)
+        if mtp is not None:
+            layers = getattr(mtp, "layers", None)
+            if layers:
+                return list(layers)
+    return []
+
+
+def _extract_rope_inv_freq(attn_or_indexer: Any) -> tuple[mx.array | None, bool]:
+    """Return ``(inv_freq, traditional)`` for an attention or QSA indexer module."""
+    if attn_or_indexer is None:
+        return None, False
+    inv_freq = getattr(attn_or_indexer, "_inv_freq", None)
+    if inv_freq is not None:
+        return inv_freq, False
+    rope = getattr(attn_or_indexer, "rope", None)
+    if rope is None:
+        return None, False
+    freqs = getattr(rope, "_freqs", None)
+    if freqs is not None:
+        return (1.0 / freqs.astype(mx.float32)), bool(getattr(rope, "traditional", False))
+    dims = getattr(rope, "dims", None)
+    base = getattr(rope, "base", None)
+    if dims and base:
+        scale = float(getattr(rope, "scale", 1.0) or 1.0)
+        exponents = mx.arange(0, int(dims), 2, dtype=mx.float32) / float(dims)
+        inv = scale / (float(base) ** exponents)
+        return inv, bool(getattr(rope, "traditional", False))
+    return None, False
+
+
+def _shift_rope_keys(
+    x: mx.array,
+    inv_freq: mx.array,
+    shift_rows: int,
+    *,
+    traditional: bool = False,
+) -> mx.array:
+    """Re-anchor already-RoPE-rotated keys by ``-shift_rows`` (pure unit rotation).
+
+    Because ``R(-shift) @ R(p) = R(p - shift)`` (and any YaRN ``attention_scaling``
+    is already baked into ``x``), this maps kept keys from ``[shift_rows, off)``
+    to zero-based local positions ``[0, off - shift_rows)`` while preserving any
+    unrotated partial-RoPE pass-through dimensions. Float64 angles prevent phase
+    drift when ``shift_rows`` reaches 128K-1M tokens.
+    """
+    shift = int(shift_rows)
+    if shift == 0:
+        return x
+    half = int(inv_freq.shape[0])
+    rot = 2 * half
+    if half <= 0 or rot > int(x.shape[-1]):
+        return x
+    inv_np = np.array(inv_freq.astype(mx.float32), dtype=np.float64)
+    angles = (-np.float64(shift)) * inv_np
+    cos_h = mx.array(np.cos(angles).astype(np.float32)).reshape(
+        (1,) * (x.ndim - 1) + (half,)
+    )
+    sin_h = mx.array(np.sin(angles).astype(np.float32)).reshape(
+        (1,) * (x.ndim - 1) + (half,)
+    )
+    x_rope = x[..., :rot]
+    x_pass = x[..., rot:]
+    if traditional:
+        x1 = x_rope[..., 0::2].astype(mx.float32)
+        x2 = x_rope[..., 1::2].astype(mx.float32)
+        lo = (x1 * cos_h - x2 * sin_h).astype(x.dtype)
+        hi = (x2 * cos_h + x1 * sin_h).astype(x.dtype)
+        rotated = mx.stack([lo, hi], axis=-1).reshape(x_rope.shape)
+    else:
+        x1 = x_rope[..., :half].astype(mx.float32)
+        x2 = x_rope[..., half:].astype(mx.float32)
+        lo = (x1 * cos_h - x2 * sin_h).astype(x.dtype)
+        hi = (x2 * cos_h + x1 * sin_h).astype(x.dtype)
+        rotated = mx.concatenate([lo, hi], axis=-1)
+    if int(x_pass.shape[-1]) == 0:
+        return rotated
+    return mx.concatenate([rotated, x_pass], axis=-1)
+
+
+def _repool_qsa_local_blocks(
+    raw_keys: mx.array | None,
+    indexer: Any,
+    nb_kept: int,
+    ratio: int,
+) -> mx.array | None:
+    """Re-pool unrotated retained QSA ``raw_keys`` at zero-based positions ``0, ratio, ...``."""
+    if raw_keys is None or indexer is None or nb_kept <= 0:
+        return None
+    k_norm = getattr(indexer, "k_layernorm", None)
+    inv_freq = getattr(indexer, "_inv_freq", None)
+    if k_norm is None or inv_freq is None:
+        return None
+    head_dim = int(raw_keys.shape[-1])
+    if int(raw_keys.shape[1]) < nb_kept * ratio:
+        return None
+    fresh = raw_keys[:, : nb_kept * ratio, :].reshape(1, nb_kept, ratio, head_dim)
+    pooled = mx.mean(fresh.astype(mx.float32), axis=2).astype(raw_keys.dtype)
+    pooled = k_norm(pooled)
+    half = int(inv_freq.shape[0])
+    rot = 2 * half
+    if half <= 0 or rot > head_dim:
+        return pooled
+    scaling = float(getattr(indexer, "_rope_attention_scaling", 1.0) or 1.0)
+    starts = mx.arange(0, nb_kept, dtype=mx.int32) * int(ratio)
+    angles = starts.astype(mx.float32)[:, None] * inv_freq.astype(mx.float32)[None, :]
+    cos_h = mx.cos(angles)
+    sin_h = mx.sin(angles)
+    if scaling != 1.0:
+        cos_h = cos_h * scaling
+        sin_h = sin_h * scaling
+    cos_h = cos_h[None, :, :]
+    sin_h = sin_h[None, :, :]
+    x_rope = pooled[..., :rot]
+    x_pass = pooled[..., rot:]
+    x1 = x_rope[..., :half].astype(mx.float32)
+    x2 = x_rope[..., half:].astype(mx.float32)
+    lo = (x1 * cos_h - x2 * sin_h).astype(pooled.dtype)
+    hi = (x2 * cos_h + x1 * sin_h).astype(pooled.dtype)
+    rotated = mx.concatenate([lo, hi], axis=-1)
+    if int(x_pass.shape[-1]) == 0:
+        return rotated
+    return mx.concatenate([rotated, x_pass], axis=-1)
+
+
+def _window_restored_mtp_history_cache(
+    rt: MTPLXRuntime,
+    mtp_history_cache: Any,
+    *,
+    max_rows: int,
+    mtp_position_mode: str = "cache",
+) -> tuple[Any, int]:
+    """Return a fresh tail-windowed copy of a restored MTP history cache.
+
+    Used when a restored session-bank entry crosses into ``last_window``
+    territory (e.g. a 131,071-token entry extended to 131,072 tokens). Never
+    mutates ``mtp_history_cache`` in place so any ``lease_back`` anchor still
+    holds the intact bank entry if suffix prefill aborts. Target KV cache is
+    untouched. Re-anchors RoPE positions of kept keys and QSA pooled blocks by
+    ``-drop_rows`` (re-pooling unrotated ``raw_keys`` directly when available)
+    when ``mtp_position_mode != "absolute"`` so zero-based cache offsets
+    preserve exact relative RoPE positions. Returns ``(windowed_cache, dropped_rows)``.
+    """
+    if mtp_history_cache is None:
+        return None, 0
+    cur_rows = _mtp_cache_offset(mtp_history_cache)
+    keep_limit = max(0, int(max_rows))
+    if cur_rows <= keep_limit:
+        return mtp_history_cache, 0
+    if keep_limit == 0:
+        return rt.make_mtp_cache(), cur_rows
+
+    align = 1
+    for entry in mtp_history_cache:
+        if hasattr(entry, "ratio") and hasattr(entry, "raw_keys"):
+            align = math.lcm(align, max(1, int(getattr(entry, "ratio", 1) or 1)))
+
+    raw_drop = cur_rows - keep_limit
+    drop_rows = ((raw_drop + align - 1) // align) * align
+    if drop_rows >= cur_rows:
+        return rt.make_mtp_cache(), cur_rows
+
+    fresh_cache = rt.make_mtp_cache()
+    if not isinstance(fresh_cache, (list, tuple)) or len(fresh_cache) != len(mtp_history_cache):
+        return fresh_cache, cur_rows
+
+    reanchor_rope = str(mtp_position_mode or "cache").strip().lower() != "absolute"
+    mtp_layers = _mtp_layers_for_runtime(rt) if reanchor_rope else []
+
+    to_eval: list[Any] = []
+    for layer_idx, (src, dst) in enumerate(zip(mtp_history_cache, fresh_cache)):
+        layer = mtp_layers[layer_idx] if layer_idx < len(mtp_layers) else None
+        layer_attn = getattr(layer, "self_attn", None) if layer is not None else None
+        if hasattr(src, "kv") and hasattr(src, "raw_keys") and hasattr(src, "pooled"):
+            ratio = max(1, int(getattr(src, "ratio", 1) or 1))
+            off = int(getattr(src, "offset", cur_rows))
+            keys = getattr(src.kv, "keys", None)
+            values = getattr(src.kv, "values", None)
+            if keys is None or values is None or drop_rows >= off:
+                continue
+            kept_k = _contiguous_slice(keys[:, :, drop_rows:off, :])
+            kept_v = _contiguous_slice(values[:, :, drop_rows:off, :])
+            raw = src.raw_keys
+            kept_raw = None if raw is None else _contiguous_slice(raw[:, drop_rows:off, :])
+            src_nb = min(int(getattr(src, "pooled_len", 0) or 0), off // ratio)
+            drop_blocks = drop_rows // ratio
+            kept_nb = max(0, src_nb - drop_blocks)
+            kept_pooled = (
+                None
+                if src.pooled is None or kept_nb <= 0
+                else _contiguous_slice(src.pooled[:, drop_blocks:src_nb, :])
+            )
+            if reanchor_rope and layer_attn is not None:
+                attn_inv_freq, attn_trad = _extract_rope_inv_freq(layer_attn)
+                if attn_inv_freq is not None:
+                    kept_k = _contiguous_slice(
+                        _shift_rope_keys(
+                            kept_k, attn_inv_freq, drop_rows, traditional=attn_trad
+                        )
+                    )
+                indexer = getattr(layer_attn, "indexer", None)
+                if kept_nb > 0 and indexer is not None:
+                    rep = (
+                        _repool_qsa_local_blocks(kept_raw, indexer, kept_nb, ratio)
+                        if getattr(src, "position_ids", None) is None
+                        else None
+                    )
+                    if rep is not None:
+                        kept_pooled = _contiguous_slice(rep)
+                    elif kept_pooled is not None:
+                        idx_inv_freq, idx_trad = _extract_rope_inv_freq(indexer)
+                        if idx_inv_freq is not None:
+                            kept_pooled = _contiguous_slice(
+                                _shift_rope_keys(
+                                    kept_pooled,
+                                    idx_inv_freq,
+                                    drop_rows,
+                                    traditional=idx_trad,
+                                )
+                            )
+            to_eval.extend(x for x in (kept_k, kept_v, kept_raw, kept_pooled) if x is not None)
+            dst.state = (kept_k, kept_v, kept_raw, kept_pooled)
+            if getattr(src, "position_ids", None) is not None:
+                kept_pos = _contiguous_slice(src.position_ids[:, drop_rows:off])
+                if reanchor_rope:
+                    kept_pos = _contiguous_slice(kept_pos - int(drop_rows))
+                dst.position_ids = kept_pos
+                to_eval.append(kept_pos)
+            vision_end = int(getattr(src, "_vision_table_end", 0) or 0)
+            if vision_end > drop_rows:
+                dst._vision_table_end = vision_end - drop_rows
+        elif hasattr(src, "keys") and hasattr(src, "values"):
+            off = int(getattr(src, "offset", cur_rows))
+            keys = src.keys
+            values = src.values
+            if keys is None or values is None or drop_rows >= off:
+                continue
+            kept_k = _contiguous_slice(keys[:, :, drop_rows:off, :])
+            kept_v = _contiguous_slice(values[:, :, drop_rows:off, :])
+            if reanchor_rope and layer_attn is not None:
+                attn_inv_freq, attn_trad = _extract_rope_inv_freq(layer_attn)
+                if attn_inv_freq is not None:
+                    kept_k = _contiguous_slice(
+                        _shift_rope_keys(
+                            kept_k, attn_inv_freq, drop_rows, traditional=attn_trad
+                        )
+                    )
+            to_eval.extend((kept_k, kept_v))
+            if hasattr(dst, "state"):
+                dst.state = (kept_k, kept_v)
+            else:
+                dst.keys = kept_k
+                dst.values = kept_v
+                dst.offset = int(off - drop_rows)
+        else:
+            return rt.make_mtp_cache(), cur_rows
+
+    if to_eval:
+        _eval(*to_eval)
+    return fresh_cache, drop_rows
+
+
 def _prefill_restored_prompt_suffix(
     rt: MTPLXRuntime,
     restored: Any,
@@ -6569,6 +7230,8 @@ def _prefill_restored_prompt_suffix(
     base_hidden_variant: str,
     mtp_hidden_variant: str,
     mtp_history_policy: str,
+    mtp_position_mode: str = "cache",
+    history_window_tokens: int | None = None,
     abort_check: Callable[[], bool] | None = None,
     chunk_callback: Callable[[dict[str, Any]], None] | None = None,
     tokens_total: int | None = None,
@@ -6747,12 +7410,40 @@ def _prefill_restored_prompt_suffix(
         except Exception:
             pass
 
+    use_absolute_positions = mtp_position_mode == "absolute"
+    history_start_in_suffix = (
+        max(0, len(suffix) - max(1, int(history_window_tokens)))
+        if history_window_tokens is not None and mtp_history_policy == "last_window"
+        else 0
+    )
+
     def append_history(
         hidden_states: Any, token_ids: list[int], window_start: int = 0
     ) -> None:
         nonlocal mtp_history_time
         if not use_committed_mtp or not token_ids:
             return
+        slice_start = max(0, history_start_in_suffix - int(window_start))
+        if slice_start >= len(token_ids):
+            return
+        if slice_start > 0:
+            token_ids = token_ids[slice_start:]
+            hidden_states = hidden_states[
+                :, slice_start : slice_start + len(token_ids), :
+            ]
+            window_start = int(window_start) + slice_start
+        abs_token_index = int(cached_tokens) + int(window_start)
+        pos_offset: int | None = None
+        if use_absolute_positions:
+            pos_offset = abs_token_index
+        elif history_window_tokens is not None and mtp_history_policy == "last_window":
+            pos_offset = max(0, abs_token_index - 1)
+        draft_rows_target: int | None = None
+        if history_window_tokens is not None and mtp_history_policy == "last_window":
+            draft_rows_target = max(
+                _mtp_cache_offset(restored.mtp_history_cache) + len(token_ids),
+                min(int(history_window_tokens), max(1, int(tokens_total) - 1)),
+            )
         mtp_history_time += _append_mtp_history(
             rt,
             restored.mtp_history_cache,
@@ -6760,8 +7451,10 @@ def _prefill_restored_prompt_suffix(
             token_ids,
             phase="prefill",
             mtp_hidden_variant=mtp_hidden_variant,
+            position_offset=pos_offset,
             force_eval=True,
             input_embeddings=_history_window_embeddings(token_ids, window_start),
+            rows_target=draft_rows_target,
         )
         _check_postcommit_abort(abort_check)
 
@@ -7206,6 +7899,8 @@ def _restore_near_prefix_prompt_state(
     base_hidden_variant: str,
     mtp_hidden_variant: str,
     mtp_history_policy: str,
+    mtp_history_window_tokens: int = 0,
+    mtp_position_mode: str = "cache",
     session_bank: Any,
     template_hash: str | None,
     draft_head_identity: str | None,
@@ -7659,6 +8354,24 @@ def _restore_near_prefix_prompt_state(
                 ),
             )
             if not suffix:
+                active_mtp_cache = mtp_history_cache
+                mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
+                if (
+                    mtp_history_policy == "last_window"
+                    and int(mtp_history_window_tokens or 0) > 0
+                    and active_mtp_cache is not None
+                ):
+                    active_mtp_cache, _ = _window_restored_mtp_history_cache(
+                        rt,
+                        active_mtp_cache,
+                        max_rows=int(mtp_history_window_tokens),
+                        mtp_position_mode=mtp_position_mode,
+                    )
+                    final_mtp_rows = _mtp_cache_offset(active_mtp_cache)
+                    dropped_total = max(0, (len(prompt_ids) - 1) - final_mtp_rows)
+                    mtp_history_position_base = (
+                        1 if mtp_position_mode == "absolute" else 0
+                    ) + dropped_total
                 entry.hits += 1
                 entry.last_access_s = time.time()
                 repage_time = _maybe_repage_target_prefill_cache(rt, cache)
@@ -7667,11 +8380,13 @@ def _restore_near_prefix_prompt_state(
                     trunk_cache=cache,
                     logits=logits[:, -1, :],
                     hidden=hidden[:, -1:, :] if hidden is not None else None,
-                    committed_mtp_cache=mtp_history_cache,
+                    committed_mtp_cache=active_mtp_cache,
                     token_prefix=as_token_tuple(prompt_ids),
                     prompt_eval_time_s=repair_time + repage_time,
                     cache_restore_time_s=total_cache_restore_time_s,
                     mtp_history_policy=mtp_history_policy,
+                    mtp_history_window_tokens=int(mtp_history_window_tokens or 0),
+                    mtp_history_position_base=mtp_history_position_base,
                     cached_tokens=restore_point,
                     suffix_tokens=0,
                     cache_hit=True,
@@ -7723,14 +8438,43 @@ def _restore_near_prefix_prompt_state(
             # its hits.
             banked = None if ssd_cache_hit else entry
             entry = None
+            active_mtp_cache = mtp_history_cache
+            mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
+            window_for_suffix: int | None = None
+            restored_for_suffix = restored
+            if (
+                mtp_history_policy == "last_window"
+                and int(mtp_history_window_tokens or 0) > 0
+                and active_mtp_cache is not None
+            ):
+                window_for_suffix = int(mtp_history_window_tokens)
+                suffix_history_rows = (
+                    len(suffix) if restored.hidden is not None else max(0, len(suffix) - 1)
+                )
+                active_mtp_cache, _ = _window_restored_mtp_history_cache(
+                    rt,
+                    active_mtp_cache,
+                    max_rows=max(0, window_for_suffix - suffix_history_rows),
+                    mtp_position_mode=mtp_position_mode,
+                )
+                restored_for_suffix = SimpleNamespace(
+                    entry=restored.entry,
+                    cache=restored.cache,
+                    logits=restored.logits,
+                    hidden=restored.hidden,
+                    mtp_history_cache=active_mtp_cache,
+                    restore_mode=restored.restore_mode,
+                )
             suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
                 _prefill_restored_prompt_suffix(
                     rt,
-                    restored,
+                    restored_for_suffix,
                     suffix,
                     base_hidden_variant=base_hidden_variant,
                     mtp_hidden_variant=mtp_hidden_variant,
                     mtp_history_policy=mtp_history_policy,
+                    mtp_position_mode=mtp_position_mode,
+                    history_window_tokens=window_for_suffix,
                     abort_check=abort_check,
                     chunk_callback=chunk_callback,
                     tokens_total=len(prompt_ids),
@@ -7745,6 +8489,12 @@ def _restore_near_prefix_prompt_state(
                     plan_ids=prompt_ids,
                 )
             )
+            if window_for_suffix is not None and active_mtp_cache is not None:
+                final_mtp_rows = _mtp_cache_offset(active_mtp_cache)
+                dropped_total = max(0, (len(prompt_ids) - 1) - final_mtp_rows)
+                mtp_history_position_base = (
+                    1 if mtp_position_mode == "absolute" else 0
+                ) + dropped_total
             if banked is not None:
                 banked.hits += 1
                 banked.last_access_s = time.time()
@@ -7753,12 +8503,14 @@ def _restore_near_prefix_prompt_state(
                 trunk_cache=cache,
                 logits=suffix_logits,
                 hidden=suffix_hidden,
-                committed_mtp_cache=mtp_history_cache,
+                committed_mtp_cache=active_mtp_cache,
                 token_prefix=as_token_tuple(prompt_ids),
                 prompt_eval_time_s=repair_time + suffix_time + mtp_history_time,
                 prompt_mtp_history_time_s=mtp_history_time,
                 cache_restore_time_s=total_cache_restore_time_s,
                 mtp_history_policy=mtp_history_policy,
+                mtp_history_window_tokens=int(mtp_history_window_tokens or 0),
+                mtp_history_position_base=mtp_history_position_base,
                 cached_tokens=restore_point,
                 suffix_tokens=len(suffix),
                 cache_hit=True,
@@ -9081,6 +9833,7 @@ def restore_or_prefill_prompt_state(
     mtp_history_policy = _resolve_mtp_history_policy(
         mtp_history_policy,
         len(prompt_ids),
+        indexer_budget=_runtime_indexer_budget(rt),
     )
     if not rt.mtp_enabled and _mtp_history_uses_committed_cache(mtp_history_policy):
         # Target-only AR runtimes (e.g. laguna_ar) carry no MTP head, so a
@@ -9220,23 +9973,29 @@ def restore_or_prefill_prompt_state(
                 has_mtp = mtp_snapshot is not None
             snapshot_done = time.perf_counter()
             put_timing: dict[str, object] = {}
-            entry = session_bank.put(
-                runtime=rt,
-                token_ids=list(bank_key_ids if bank_key_ids is not None else prompt_ids),
-                cache=state.trunk_cache,
-                logits=state.logits,
-                hidden=state.hidden,
-                hidden_variant=base_hidden_variant,
-                session_id=session_id,
-                template_hash=template_hash,
-                mtp_history_policy=mtp_history_policy,
-                draft_head_identity=draft_head_identity,
-                policy_fingerprint=policy_fingerprint,
-                snapshot_epoch=len(prompt_ids),
-                mtp_snapshot_epoch=len(prompt_ids) if has_mtp else None,
-                timing_out=put_timing,
-                **bank_fields,
-            )
+            cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(state.trunk_cache)
+            if cache_to_bank is None:
+                entry = None
+            else:
+                if cache_to_bank is not state.trunk_cache and bank_fields.get("keep_live_ref"):
+                    bank_fields = dict(bank_fields, keep_live_ref=False)
+                entry = session_bank.put(
+                    runtime=rt,
+                    token_ids=list(bank_key_ids if bank_key_ids is not None else prompt_ids),
+                    cache=cache_to_bank,
+                    logits=state.logits,
+                    hidden=state.hidden,
+                    hidden_variant=base_hidden_variant,
+                    session_id=session_id,
+                    template_hash=template_hash,
+                    mtp_history_policy=mtp_history_policy,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                    snapshot_epoch=len(prompt_ids),
+                    mtp_snapshot_epoch=len(prompt_ids) if has_mtp else None,
+                    timing_out=put_timing,
+                    **bank_fields,
+                )
             put_done = time.perf_counter()
             state.prefill_store_snapshot = _prefill_store_result(
                 entry,
@@ -9444,6 +10203,8 @@ def restore_or_prefill_prompt_state(
                 base_hidden_variant=base_hidden_variant,
                 mtp_hidden_variant=mtp_hidden_variant,
                 mtp_history_policy=mtp_history_policy,
+                mtp_history_window_tokens=mtp_history_window_tokens,
+                mtp_position_mode=mtp_position_mode,
                 session_bank=session_bank,
                 template_hash=template_hash,
                 draft_head_identity=draft_head_identity,
@@ -9559,6 +10320,24 @@ def restore_or_prefill_prompt_state(
                     flush=True,
                 )
             if not suffix:
+                active_mtp_cache = restored.mtp_history_cache
+                mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
+                if (
+                    mtp_history_policy == "last_window"
+                    and int(mtp_history_window_tokens or 0) > 0
+                    and active_mtp_cache is not None
+                ):
+                    active_mtp_cache, _ = _window_restored_mtp_history_cache(
+                        rt,
+                        active_mtp_cache,
+                        max_rows=int(mtp_history_window_tokens),
+                        mtp_position_mode=mtp_position_mode,
+                    )
+                    final_mtp_rows = _mtp_cache_offset(active_mtp_cache)
+                    dropped_total = max(0, (len(prompt_ids) - 1) - final_mtp_rows)
+                    mtp_history_position_base = (
+                        1 if mtp_position_mode == "absolute" else 0
+                    ) + dropped_total
                 repage_time = _maybe_repage_target_prefill_cache(
                     rt, restored.cache
                 )
@@ -9566,12 +10345,13 @@ def restore_or_prefill_prompt_state(
                     trunk_cache=restored.cache,
                     logits=restored.logits,
                     hidden=restored.hidden,
-                    committed_mtp_cache=restored.mtp_history_cache,
+                    committed_mtp_cache=active_mtp_cache,
                     token_prefix=prompt_tuple,
                     prompt_eval_time_s=repage_time,
                     cache_restore_time_s=restore_elapsed_s,
                     mtp_history_policy=mtp_history_policy,
                     mtp_history_window_tokens=mtp_history_window_tokens,
+                    mtp_history_position_base=mtp_history_position_base,
                     cached_tokens=restored.entry.prefix_len,
                     suffix_tokens=0,
                     cache_hit=True,
@@ -9637,14 +10417,45 @@ def restore_or_prefill_prompt_state(
                         for token in prompt_ids[: restored.entry.prefix_len]
                         if token == pad_id
                     )
+                active_mtp_cache = restored.mtp_history_cache
+                mtp_history_position_base = 1 if mtp_position_mode == "absolute" else 0
+                window_for_suffix: int | None = None
+                restored_for_suffix = restored
+                if (
+                    mtp_history_policy == "last_window"
+                    and int(mtp_history_window_tokens or 0) > 0
+                    and active_mtp_cache is not None
+                ):
+                    window_for_suffix = int(mtp_history_window_tokens)
+                    suffix_history_rows = (
+                        len(suffix)
+                        if restored.hidden is not None
+                        else max(0, len(suffix) - 1)
+                    )
+                    active_mtp_cache, _ = _window_restored_mtp_history_cache(
+                        rt,
+                        active_mtp_cache,
+                        max_rows=max(0, window_for_suffix - suffix_history_rows),
+                        mtp_position_mode=mtp_position_mode,
+                    )
+                    restored_for_suffix = SimpleNamespace(
+                        entry=restored.entry,
+                        cache=restored.cache,
+                        logits=restored.logits,
+                        hidden=restored.hidden,
+                        mtp_history_cache=active_mtp_cache,
+                        restore_mode=restored.restore_mode,
+                    )
                 suffix_logits, suffix_hidden, suffix_time, mtp_history_time = (
                     _prefill_restored_prompt_suffix(
                         rt,
-                        restored,
+                        restored_for_suffix,
                         suffix,
                         base_hidden_variant=base_hidden_variant,
                         mtp_hidden_variant=mtp_hidden_variant,
                         mtp_history_policy=mtp_history_policy,
+                        mtp_position_mode=mtp_position_mode,
+                        history_window_tokens=window_for_suffix,
                         abort_check=abort_check,
                         chunk_callback=prefill_callback,
                         tokens_total=len(prompt_ids),
@@ -9657,6 +10468,12 @@ def restore_or_prefill_prompt_state(
                         plan_ids=prompt_ids,
                     )
                 )
+                if window_for_suffix is not None and active_mtp_cache is not None:
+                    final_mtp_rows = _mtp_cache_offset(active_mtp_cache)
+                    dropped_total = max(0, (len(prompt_ids) - 1) - final_mtp_rows)
+                    mtp_history_position_base = (
+                        1 if mtp_position_mode == "absolute" else 0
+                    ) + dropped_total
             except BaseException:
                 if lease_back is not None:
                     lease_back.give_back()
@@ -9665,13 +10482,14 @@ def restore_or_prefill_prompt_state(
                 trunk_cache=restored.cache,
                 logits=suffix_logits,
                 hidden=suffix_hidden,
-                committed_mtp_cache=restored.mtp_history_cache,
+                committed_mtp_cache=active_mtp_cache,
                 token_prefix=prompt_tuple,
                 prompt_eval_time_s=suffix_time + mtp_history_time,
                 prompt_mtp_history_time_s=mtp_history_time,
                 cache_restore_time_s=restore_elapsed_s,
                 mtp_history_policy=mtp_history_policy,
                 mtp_history_window_tokens=mtp_history_window_tokens,
+                mtp_history_position_base=mtp_history_position_base,
                 cached_tokens=restored.entry.prefix_len,
                 suffix_tokens=len(suffix),
                 cache_hit=True,
@@ -9695,6 +10513,8 @@ def restore_or_prefill_prompt_state(
             base_hidden_variant=base_hidden_variant,
             mtp_hidden_variant=mtp_hidden_variant,
             mtp_history_policy=mtp_history_policy,
+            mtp_history_window_tokens=mtp_history_window_tokens,
+            mtp_position_mode=mtp_position_mode,
             session_bank=session_bank,
             template_hash=template_hash,
             draft_head_identity=draft_head_identity,
@@ -9834,6 +10654,11 @@ def restore_or_prefill_prompt_state(
                         else None
                     ),
                     input_embeddings=history_embeddings,
+                    rows_target=(
+                        len(history_token_ids)
+                        if mtp_history_policy == "last_window"
+                        else None
+                    ),
                 )
                 prompt_eval_time += prompt_history_time
     else:
@@ -11498,6 +12323,11 @@ def _prefill_committed_mtp_history_streaming(
                         ),
                         force_eval=True,
                         input_embeddings=history_embeddings,
+                        rows_target=(
+                            max(1, min(len(prompt_ids) - 1, int(history_window_tokens)))
+                            if history_window_tokens is not None
+                            else None
+                        ),
                     )
                     _check_postcommit_abort(abort_check)
             _inforward_started = time.perf_counter()
@@ -11764,6 +12594,7 @@ def _append_mtp_history(
     position_offset: int | None = None,
     force_eval: bool = False,
     input_embeddings: mx.array | None = None,
+    rows_target: int | None = None,
 ) -> float:
     if not token_ids:
         return 0.0
@@ -11778,7 +12609,12 @@ def _append_mtp_history(
             mtp_cache if mtp_cache is not None else (),
             window_tokens=len(token_ids),
         )
-    with attention_phase(phase), draft_history_scope():
+    rows_ctx = (
+        prefill_rows_scope(int(rows_target))
+        if rows_target is not None and int(rows_target) > 0
+        else contextlib.nullcontext()
+    )
+    with rows_ctx, attention_phase(phase), draft_history_scope():
         hidden = rt.update_mtp_cache(
             hidden_states,
             mx.array([token_ids]),
@@ -12101,25 +12937,31 @@ def _commit_ar_prompt_state(
             bank_ids = vision_bank_key_ids(prompt_ids, vision_splice)
             if bank_ids is None:
                 raise ValueError("An image prompt requires content-keyed cache IDs")
-        entry = session_bank.put(
-            runtime=rt,
-            token_ids=bank_ids,
-            cache=prompt_state.trunk_cache,
-            logits=prompt_state.logits,
-            hidden=prompt_state.hidden,
-            hidden_variant=_resolve_runtime_base_hidden_variant(rt, None),
-            session_id=session_id,
-            template_hash=template_hash,
-            mtp_history_policy=prompt_state.mtp_history_policy,
-            draft_head_identity=draft_head_identity,
-            policy_fingerprint=policy_fingerprint,
-            snapshot_epoch=len(prompt_ids),
-            mtp_snapshot_epoch=(
-                len(prompt_ids) if committed_mtp_cache is not None else None
-            ),
-            timing_out=put_timing,
-            **bank_fields,
-        )
+        cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
+        if cache_to_bank is None:
+            entry = None
+        else:
+            if cache_to_bank is not prompt_state.trunk_cache and bank_fields.get("keep_live_ref"):
+                bank_fields = dict(bank_fields, keep_live_ref=False)
+            entry = session_bank.put(
+                runtime=rt,
+                token_ids=bank_ids,
+                cache=cache_to_bank,
+                logits=prompt_state.logits,
+                hidden=prompt_state.hidden,
+                hidden_variant=_resolve_runtime_base_hidden_variant(rt, None),
+                session_id=session_id,
+                template_hash=template_hash,
+                mtp_history_policy=prompt_state.mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                snapshot_epoch=len(prompt_ids),
+                mtp_snapshot_epoch=(
+                    len(prompt_ids) if committed_mtp_cache is not None else None
+                ),
+                timing_out=put_timing,
+                **bank_fields,
+            )
         put_done = time.perf_counter()
         return {
             "stored": entry is not None,
@@ -12151,6 +12993,39 @@ def _commit_ar_prompt_state(
         }
 
 
+_BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES = 16
+
+
+def _get_block_draft_ring_cache(rt: Any) -> OrderedDict[tuple[int, int], Any] | None:
+    store = getattr(rt, "_mtplx_block_draft_ring_cache", None)
+    if isinstance(store, OrderedDict):
+        return store
+    if isinstance(store, dict):
+        migrated: OrderedDict[tuple[int, int], Any] = OrderedDict(store)
+        while len(migrated) > _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES:
+            migrated.popitem(last=False)
+        try:
+            setattr(rt, "_mtplx_block_draft_ring_cache", migrated)
+        except Exception:
+            pass
+        return migrated
+    return None
+
+
+def _put_block_draft_ring_cache(rt: Any, key: tuple[int, int], ring: Any) -> None:
+    store = _get_block_draft_ring_cache(rt)
+    if store is None:
+        store = OrderedDict()
+        try:
+            setattr(rt, "_mtplx_block_draft_ring_cache", store)
+        except Exception:
+            return
+    store[key] = ring
+    store.move_to_end(key)
+    while len(store) > _BLOCK_DRAFT_RING_CACHE_MAX_ENTRIES:
+        store.popitem(last=False)
+
+
 @_with_prefill_context_tokens
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
@@ -12170,10 +13045,36 @@ def _maybe_generate_block_draft(
     smode_session: Any | None,
     constraint: Any | None,
     first_token_logprobs_top_k: int | None,
+    repetition_stop: bool = False,
+    loop_guard: bool = False,
+    thinking_guard: ThinkingGuardConfig | None = None,
+    session_bank: Any | None = None,
+    session_id: str | None = None,
+    session_restore_mode: str = "clone",
+    session_template_hash: str | None = None,
+    session_draft_head_identity: str | None = None,
+    session_policy_fingerprint: str | None = None,
+    mtp_history_policy: str = "cycle",
+    capture_final_state: bool = False,
+    commit_prompt_state_to_bank: bool = False,
+    store_prefix_snapshot: bool | None = None,
+    abort_check: Callable[[], bool] | None = None,
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when configured."""
 
+    # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
+    # or safety-guarded decode loops (repetition_stop, loop_guard, thinking_guard).
+    if mode == "ar" or not getattr(rt, "mtp_enabled", True):
+        return None
     if constraint is not None or first_token_logprobs_top_k is not None or client_controls(sampler):
+        return None
+    if bool(repetition_stop):
+        return None
+    if thinking_guard is not None and bool(getattr(thinking_guard, "enabled", False)):
+        return None
+    if loop_guard_config_from_env(
+        bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
+    ).enabled:
         return None
     from .block_draft import (
         generate_block_draft,
@@ -12189,6 +13090,189 @@ def _maybe_generate_block_draft(
     effective_stops = (
         _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
     )
+    effective_history_policy = (
+        _resolve_mtp_history_policy(
+            mtp_history_policy,
+            len(prompt_ids),
+            indexer_budget=_runtime_indexer_budget(rt),
+        )
+        if (mode == "mtp" and getattr(rt, "mtp_enabled", False))
+        else "cycle"
+    )
+
+    bank_key_ids: list[int] | None = list(prompt_ids)
+    if vision_splice is not None and session_bank is not None:
+        from .vision.splice import inside_image, vision_bank_key_ids
+
+        bank_key_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+    else:
+        inside_image = None  # type: ignore[assignment]
+
+    restored_cache = None
+    restored_length = 0
+    restored_logits = None
+    restored_ring = None
+    cache_restore_time_s = 0.0
+    cache_source: str | None = None
+    ssd_cache_hit = False
+    ssd_cached_tokens = 0
+    ssd_restore_s = 0.0
+    base_hidden_variant = (
+        _resolve_runtime_base_hidden_variant(rt, None)
+        if session_bank is not None
+        else None
+    )
+
+    if session_bank is not None and bank_key_ids is not None and len(prompt_ids) > 0:
+        restore_started = time.perf_counter()
+        bank_match_ids = as_token_tuple(bank_key_ids)
+        restore_cache_factory = _session_restore_cache_factory(rt)
+        policies_to_try = [effective_history_policy]
+        if "cycle" not in policies_to_try:
+            policies_to_try.append("cycle")
+        restored = None
+        for pol in policies_to_try:
+            try:
+                cand = session_bank.restore(
+                    rt,
+                    bank_match_ids,
+                    mode=session_restore_mode,
+                    session_id=session_id,
+                    hidden_variant=base_hidden_variant,
+                    template_hash=session_template_hash,
+                    mtp_history_policy=pol,
+                    draft_head_identity=session_draft_head_identity,
+                    policy_fingerprint=session_policy_fingerprint,
+                    cache_factory=restore_cache_factory,
+                )
+            except Exception:
+                cand = None
+            if cand is not None and getattr(cand, "cache", None) is not None:
+                restored = cand
+                break
+        cache_restore_time_s = time.perf_counter() - restore_started
+        if restored is not None:
+            cand_len = int(getattr(getattr(restored, "entry", None), "prefix_len", 0) or 0)
+            cand_logits = getattr(restored, "logits", None)
+            safe_vision = (
+                vision_splice is None
+                or inside_image is None
+                or not inside_image(bank_key_ids, cand_len)
+            )
+            ring_store = _get_block_draft_ring_cache(rt)
+            ring_key = (
+                (cand_len, hash(tuple(bank_key_ids[:cand_len])))
+                if cand_len > 0
+                else None
+            )
+            cand_ring = (
+                ring_store.get(ring_key)
+                if ring_store is not None and ring_key is not None
+                else None
+            )
+            if cand_ring is not None and ring_store is not None and ring_key is not None:
+                ring_store.move_to_end(ring_key)
+            if (
+                safe_vision
+                and 0 < cand_len <= len(prompt_ids)
+                and (
+                    cand_len < len(prompt_ids)
+                    or (cand_logits is not None and cand_ring is not None)
+                )
+            ):
+                restored_cache = restored.cache
+                restored_length = cand_len
+                restored_logits = cand_logits
+                restored_ring = cand_ring
+                cache_source = str(
+                    getattr(restored, "restore_mode", session_restore_mode)
+                    or session_restore_mode
+                )
+                if "ssd" in cache_source:
+                    ssd_cache_hit = True
+                    ssd_cached_tokens = cand_len
+                    ssd_restore_s = cache_restore_time_s
+
+    prompt_gdn_boundaries: list[Any] = []
+    # Resolve prompt-storage eligibility ONCE (honoring both per-request
+    # store_prefix_snapshot and the global MTPLX_SESSION_STORE_ON_PREFILL gate)
+    # so both the bank snapshot write and the prompt ring clone skip cleanly
+    # whenever storage is disabled or refused.
+    prompt_store_enabled = (
+        _store_on_prefill_env_enabled()
+        if store_prefix_snapshot is None
+        else bool(store_prefix_snapshot)
+    )
+    has_unrestored_prompt = bool(
+        session_bank is not None
+        and bank_key_ids is not None
+        and len(prompt_ids) > 0
+        and restored_length < len(prompt_ids)
+    )
+    want_prompt_storage = bool(
+        has_unrestored_prompt
+        and (commit_prompt_state_to_bank or capture_final_state)
+        and prompt_store_enabled
+    )
+    want_prompt_prefill_hook = bool(
+        has_unrestored_prompt and (want_prompt_storage or capture_final_state)
+    )
+
+    prompt_snapshot_stored = False
+
+    def _on_prompt_prefilled(prompt_cache: list[Any], prompt_last_logits: mx.array) -> None:
+        nonlocal prompt_snapshot_stored
+        if not want_prompt_prefill_hook:
+            return
+        try:
+            if _cache_has_recurrent_entries(prompt_cache):
+                prompt_gdn_boundaries.append(
+                    (len(prompt_ids), snapshot_untrimmable_cache(prompt_cache), None)
+                )
+        except Exception:
+            pass
+        if want_prompt_storage and session_bank is not None and bank_key_ids is not None:
+            try:
+                bank_prompt_cache = _demote_tiered_rot_kv_cache_for_bank(prompt_cache)
+                if bank_prompt_cache is not None:
+                    put_entry = session_bank.put(
+                        runtime=rt,
+                        token_ids=list(bank_key_ids),
+                        cache=bank_prompt_cache,
+                        logits=prompt_last_logits.reshape(1, -1),
+                        hidden=None,
+                        hidden_variant=base_hidden_variant,
+                        keep_live_ref=False,
+                        session_id=session_id,
+                        template_hash=session_template_hash,
+                        mtp_history_policy=effective_history_policy,
+                        draft_head_identity=session_draft_head_identity,
+                        policy_fingerprint=session_policy_fingerprint,
+                        snapshot_epoch=len(prompt_ids),
+                        gdn_boundaries=list(prompt_gdn_boundaries),
+                    )
+                    prompt_snapshot_stored = put_entry is not None
+            except Exception:
+                prompt_snapshot_stored = False
+
+    def _on_prompt_ring_ready(ring: Any) -> None:
+        if (
+            not want_prompt_storage
+            or not prompt_snapshot_stored
+            or bank_key_ids is None
+            or not callable(getattr(ring, "clone", None))
+        ):
+            return
+        try:
+            prompt_key = (len(bank_key_ids), hash(tuple(bank_key_ids)))
+            _put_block_draft_ring_cache(rt, prompt_key, ring.clone())
+        except Exception:
+            pass
+
+    final_state_sink: dict[str, Any] = {}
+    want_final_state = bool(
+        capture_final_state and session_bank is not None and bank_key_ids is not None
+    )
     bd = generate_block_draft(
         rt,
         prompt_ids,
@@ -12200,14 +13284,68 @@ def _maybe_generate_block_draft(
         token_callback=token_callback,
         vision_splice=vision_splice,
         smode_session=smode_session,
+        restored_cache=restored_cache,
+        restored_length=restored_length,
+        restored_logits=restored_logits,
+        restored_ring=restored_ring,
+        abort_check=abort_check,
+        capture_final_state=want_final_state,
+        final_state_out=final_state_sink if want_final_state else None,
+        on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
+        on_prompt_ring_ready=_on_prompt_ring_ready if want_prompt_storage else None,
     )
+
+    final_state: GenerationFinalState | None = None
+    if (
+        want_final_state
+        and final_state_sink.get("trunk_cache") is not None
+        and final_state_sink.get("logits") is not None
+        and bd.tokens
+        and bd.finish_reason != "cancelled"
+    ):
+        demoted_final_cache = _demote_tiered_rot_kv_cache_for_bank(
+            final_state_sink["trunk_cache"]
+        )
+        if demoted_final_cache is not None:
+            final_state = GenerationFinalState(
+                final_trunk_cache=demoted_final_cache,
+                final_logits=final_state_sink["logits"],
+                final_hidden=None,
+                final_committed_mtp_cache=None,
+                generated_token_ids=tuple(int(t) for t in bd.tokens),
+                safe_to_commit=True,
+                finish_reason=str(bd.finish_reason),
+                mtp_history_policy=effective_history_policy,
+                prompt_gdn_boundaries=tuple(prompt_gdn_boundaries),
+            )
+            final_ring = final_state_sink.get("ring")
+            if final_ring is not None and bank_key_ids is not None:
+                full_ids = tuple(bank_key_ids) + tuple(int(t) for t in bd.tokens)
+                try:
+                    _put_block_draft_ring_cache(
+                        rt,
+                        (len(full_ids), hash(full_ids)),
+                        final_ring,
+                    )
+                except Exception:
+                    pass
+
+    new_prefill_tokens = max(0, int(bd.prompt_tokens) - int(restored_length))
     if prefill_callback is not None:
         try:
             prefill_callback(
                 {
+                    "phase": "completed",
                     "prefill_time_s": float(bd.prefill_s),
                     "prompt_tokens": int(bd.prompt_tokens),
-                    "cached_tokens": 0,
+                    "tokens_total": int(bd.prompt_tokens),
+                    "cached_tokens": int(restored_length),
+                    "new_prefill_tokens": int(new_prefill_tokens),
+                    "cache_hit": bool(restored_length > 0),
+                    "cache_source": cache_source,
+                    "ssd_cache_hit": bool(ssd_cache_hit),
+                    "ssd_cached_tokens": int(ssd_cached_tokens),
+                    "ssd_restore_s": float(ssd_restore_s),
                 }
             )
         except Exception:
@@ -12225,6 +13363,16 @@ def _maybe_generate_block_draft(
         decode_tok_s=decode_tok_s,
         end_to_end_tok_s=e2e_tok_s,
         prompt_target_prefill_time_s=float(bd.prefill_s),
+        prompt_eval_time_s=float(bd.prefill_s),
+        cache_restore_time_s=float(cache_restore_time_s),
+        cached_tokens=int(restored_length),
+        new_prefill_tokens=int(new_prefill_tokens),
+        session_cache_hit=bool(restored_length > 0),
+        cache_source=cache_source,
+        ssd_cache_hit=bool(ssd_cache_hit),
+        ssd_cached_tokens=int(ssd_cached_tokens),
+        ssd_restore_s=float(ssd_restore_s),
+        ssd_suffix_tokens=int(new_prefill_tokens) if ssd_cache_hit else 0,
         verify_calls=int(bd.rounds),
         accepted_drafts=int(bd.accepted_drafts),
         draft_time_s=float(bd.propose_s),
@@ -12248,6 +13396,9 @@ def _maybe_generate_block_draft(
                 "native_verify_rounds": int(bd.native_verify_rounds),
                 "compiled_verify_rounds": int(bd.compiled_verify_rounds),
                 "eager_verify_rounds": int(bd.eager_verify_rounds),
+                "fused_round_native_rounds": int(bd.extra.get("fused_round_native_rounds", 0)),
+                "verify_width_counts": dict(bd.extra.get("verify_width_counts") or {}),
+                "cached_tokens": int(restored_length),
                 "exactness_class": str(bd.exactness_class),
                 "vision_active": bool(bd.vision_active),
                 "rope_delta": bd.rope_delta,
@@ -12271,6 +13422,7 @@ def _maybe_generate_block_draft(
         text=str(bd.text),
         stats=stats,
         finish_reason=str(bd.finish_reason),
+        final_state=final_state,
     )
 
 
@@ -12365,6 +13517,20 @@ def generate_ar(
         smode_session=_smode_session,
         constraint=constraint,
         first_token_logprobs_top_k=first_token_logprobs_top_k,
+        repetition_stop=repetition_stop,
+        loop_guard=loop_guard,
+        thinking_guard=thinking_guard,
+        session_bank=session_bank,
+        session_id=session_id,
+        session_restore_mode=session_restore_mode,
+        session_template_hash=session_template_hash,
+        session_draft_head_identity=session_draft_head_identity,
+        session_policy_fingerprint=session_policy_fingerprint,
+        mtp_history_policy="cycle",
+        capture_final_state=capture_final_state,
+        commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+        store_prefix_snapshot=store_prefix_snapshot,
+        abort_check=abort_check,
     )
     if _block_draft_ar_out is not None:
         return _block_draft_ar_out
@@ -12793,17 +13959,21 @@ def generate_ar(
                 tail_result[0] if isinstance(tail_result, tuple) else tail_result
             )
             _eval(tail_logits)
-            final_state = GenerationFinalState(
-                final_trunk_cache=cache,
-                final_logits=tail_logits[:, -1, :],
-                final_hidden=None,
-                final_committed_mtp_cache=None,
-                generated_token_ids=tuple(int(token) for token in tokens),
-                safe_to_commit=True,
-                finish_reason=finish_reason,
-                mtp_history_policy=prompt_state.mtp_history_policy,
-                prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
-            )
+            demoted_ar_cache = _demote_tiered_rot_kv_cache_for_bank(cache)
+            if demoted_ar_cache is not None:
+                final_state = GenerationFinalState(
+                    final_trunk_cache=demoted_ar_cache,
+                    final_logits=tail_logits[:, -1, :],
+                    final_hidden=None,
+                    final_committed_mtp_cache=None,
+                    generated_token_ids=tuple(int(token) for token in tokens),
+                    safe_to_commit=True,
+                    finish_reason=finish_reason,
+                    mtp_history_policy=prompt_state.mtp_history_policy,
+                    prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
+                )
+            else:
+                final_state = None
         except Exception as exc:  # capture only — never lose a finished response
             final_state = None
             events.append({"final_state_capture_error": str(exc)})
@@ -13833,6 +15003,20 @@ def generate_mtpk(
         smode_session=_smode_session,
         constraint=constraint,
         first_token_logprobs_top_k=first_token_logprobs_top_k,
+        repetition_stop=repetition_stop,
+        loop_guard=loop_guard,
+        thinking_guard=thinking_guard,
+        session_bank=session_bank,
+        session_id=session_id,
+        session_restore_mode=session_restore_mode,
+        session_template_hash=session_template_hash,
+        session_draft_head_identity=session_draft_head_identity,
+        session_policy_fingerprint=session_policy_fingerprint,
+        mtp_history_policy=mtp_history_policy,
+        capture_final_state=capture_final_state,
+        commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+        store_prefix_snapshot=store_prefix_snapshot,
+        abort_check=abort_check,
     )
     if _block_draft_mtp_out is not None:
         return _block_draft_mtp_out
@@ -14418,25 +15602,34 @@ def generate_mtpk(
                 }
             commit_snapshot_done = time.perf_counter()
             commit_put_timing: dict[str, object] = {}
-            entry = session_bank.put(
-                runtime=rt,
-                token_ids=list(bank_commit_ids),
-                cache=prompt_state.trunk_cache,
-                logits=prompt_state.logits,
-                hidden=prompt_state.hidden,
-                hidden_variant=base_hidden_variant,
-                session_id=session_id,
-                template_hash=session_template_hash,
-                mtp_history_policy=prompt_state.mtp_history_policy,
-                draft_head_identity=session_draft_head_identity,
-                policy_fingerprint=session_policy_fingerprint,
-                snapshot_epoch=len(prompt_ids),
-                mtp_snapshot_epoch=len(prompt_ids)
-                if prompt_state.committed_mtp_cache is not None
-                else None,
-                timing_out=commit_put_timing,
-                **prompt_bank_fields,
-            )
+            cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
+            if cache_to_bank is None:
+                entry = None
+            else:
+                if (
+                    cache_to_bank is not prompt_state.trunk_cache
+                    and prompt_bank_fields.get("keep_live_ref")
+                ):
+                    prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
+                entry = session_bank.put(
+                    runtime=rt,
+                    token_ids=list(bank_commit_ids),
+                    cache=cache_to_bank,
+                    logits=prompt_state.logits,
+                    hidden=prompt_state.hidden,
+                    hidden_variant=base_hidden_variant,
+                    session_id=session_id,
+                    template_hash=session_template_hash,
+                    mtp_history_policy=prompt_state.mtp_history_policy,
+                    draft_head_identity=session_draft_head_identity,
+                    policy_fingerprint=session_policy_fingerprint,
+                    snapshot_epoch=len(prompt_ids),
+                    mtp_snapshot_epoch=len(prompt_ids)
+                    if prompt_state.committed_mtp_cache is not None
+                    else None,
+                    timing_out=commit_put_timing,
+                    **prompt_bank_fields,
+                )
             put_done = time.perf_counter()
             prompt_prefix_bank_commit = {
                 "stored": entry is not None,
@@ -14806,7 +15999,7 @@ def generate_mtpk(
         adaptive_policy = _adaptive_ev_depth.AdaptiveEVDepthController.from_seed_cache(
             model_id=str(
                 getattr(rt, "model_id", "")
-                or getattr(getattr(rt, "model", None), "model_type", "unknown")
+                or getattr(rt.model, "model_type", "unknown")
             ),
             sampler_kind=_adaptive_ev_depth.sampler_kind_key(
                 sampler.temperature, top_p=sampler.top_p, top_k=sampler.top_k
@@ -18809,7 +20002,7 @@ def generate_mtpk(
         # keep the two in sync (and see the stock loop's own comment).
         _greedy_chain_used = False
         _qwen4_round_verified = False
-        _qwen4_round_before_verify = None
+        _qwen4_round_pre_verify = None
         _qwen4_round_snap_elapsed = 0.0
         _qwen4_round_elapsed_s = 0.0
         _qwen4_round_verify_route = ""
@@ -18855,11 +20048,7 @@ def generate_mtpk(
             and not qsa_mtp_precompute_active
             and a3b_target_prefix_route is None
             and not target_prefix_verify
-            and not (
-                _lazy_bonus_verify_enabled()
-                and not lazy_target_distributions
-                and cycle_depth >= _lazy_bonus_verify_min_depth()
-            )
+            and not _lazy_bonus_verify_active(cycle_depth, lazy_target_distributions)
         ):
             _q4r_plan = _sampled_chain_plan if _q4r_is_sampled else None
             _q4r_key = (
@@ -18974,7 +20163,7 @@ def generate_mtpk(
                         _q4r_source = int(_q4r_tok)
                     if _q4r_res.verified:
                         _qwen4_round_verified = True
-                        _qwen4_round_before_verify = _q4r_snap
+                        _qwen4_round_pre_verify = _q4r_snap
                         _qwen4_round_snap_elapsed = _q4r_snap_dt
                         _qwen4_round_elapsed_s = _q4r_dt
                         _qwen4_round_verify_route = (
@@ -20106,35 +21295,36 @@ def generate_mtpk(
         )
 
         before_verify = None
-        if _qwen4_round_verified:
-            before_verify = _qwen4_round_before_verify
-            if _qwen4_round_snap_elapsed > 0.0:
-                snapshot_time += _qwen4_round_snap_elapsed
-                _add_timing(event, "snapshot", _qwen4_round_snap_elapsed)
-            elif _skip_verify_snapshot() and not family_capture_commit_active:
-                event["snapshot"] = "skipped_capture_commit_required"
-        elif a3b_target_prefix_route is None:
-            # The family capture lane commits by replaying the GDN recurrences
-            # from the pre-verify snapshot (commit_verified_window), so it needs
-            # that snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT -- the same
-            # rule the block round applies above. The lazy snapshot is
-            # zero-copy, so honouring the skip here only removes the commit's
-            # input and forces the rollback + re-forward fallback.
-            if _skip_verify_snapshot() and not family_capture_commit_active:
-                event["snapshot"] = "skipped_capture_commit_required"
+        if a3b_target_prefix_route is None:
+            if _qwen4_round_verified:
+                before_verify = _qwen4_round_pre_verify
+                if _qwen4_round_snap_elapsed > 0.0:
+                    snapshot_time += _qwen4_round_snap_elapsed
+                    _add_timing(event, "snapshot", _qwen4_round_snap_elapsed)
+                elif _skip_verify_snapshot() and not family_capture_commit_active:
+                    event["snapshot"] = "skipped_capture_commit_required"
             else:
-                started = time.perf_counter()
-                # The family capture lane only rebinds cache slots (never
-                # setitem-mutates), so zero-copy lazy views are COW-safe and
-                # skip the per-round eager clone of every GDN state.
-                before_verify = (
-                    snapshot_untrimmable_cache_lazy(cache)
-                    if family_capture_commit_active
-                    else snapshot_untrimmable_cache(cache)
-                )
-                elapsed_snapshot = time.perf_counter() - started
-                snapshot_time += elapsed_snapshot
-                _add_timing(event, "snapshot", elapsed_snapshot)
+                # The family capture lane commits by replaying the GDN recurrences
+                # from the pre-verify snapshot (commit_verified_window), so it needs
+                # that snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT -- the same
+                # rule the block round applies above. The lazy snapshot is
+                # zero-copy, so honouring the skip here only removes the commit's
+                # input and forces the rollback + re-forward fallback.
+                if _skip_verify_snapshot() and not family_capture_commit_active:
+                    event["snapshot"] = "skipped_capture_commit_required"
+                else:
+                    started = time.perf_counter()
+                    # The family capture lane only rebinds cache slots (never
+                    # setitem-mutates), so zero-copy lazy views are COW-safe and
+                    # skip the per-round eager clone of every GDN state.
+                    before_verify = (
+                        snapshot_untrimmable_cache_lazy(cache)
+                        if family_capture_commit_active
+                        else snapshot_untrimmable_cache(cache)
+                    )
+                    elapsed_snapshot = time.perf_counter() - started
+                    snapshot_time += elapsed_snapshot
+                    _add_timing(event, "snapshot", elapsed_snapshot)
         lazy_bonus_verify_min_depth = _lazy_bonus_verify_min_depth()
         lazy_bonus_verify_requested = _lazy_bonus_verify_enabled()
         omit_speculative_bonus = _omit_bonus_enabled
@@ -22348,22 +23538,26 @@ def generate_mtpk(
             else "unknown"
         )
     if capture_final_state:
-        final_state = GenerationFinalState(
-            final_trunk_cache=cache,
-            final_logits=logits,
-            final_hidden=hidden,
-            final_committed_mtp_cache=mtp_history_cache,
-            generated_token_ids=tuple(int(token) for token in tokens),
-            safe_to_commit=pending_primary is None and repetition_result is None,
-            finish_reason=finish_reason,
-            mtp_history_policy=mtp_history_policy,
-            mtp_history_window_tokens=int(prompt_state.mtp_history_window_tokens),
-            # The LIVE base, not the prompt-state one: live resets advance it,
-            # and the bank must hand the next turn a base that matches the
-            # committed cache it stores.
-            mtp_history_position_base=int(mtp_history_position_base),
-            prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
-        )
+        demoted_mtp_cache = _demote_tiered_rot_kv_cache_for_bank(cache)
+        if demoted_mtp_cache is not None:
+            final_state = GenerationFinalState(
+                final_trunk_cache=demoted_mtp_cache,
+                final_logits=logits,
+                final_hidden=hidden,
+                final_committed_mtp_cache=mtp_history_cache,
+                generated_token_ids=tuple(int(token) for token in tokens),
+                safe_to_commit=pending_primary is None and repetition_result is None,
+                finish_reason=finish_reason,
+                mtp_history_policy=mtp_history_policy,
+                mtp_history_window_tokens=int(prompt_state.mtp_history_window_tokens),
+                # The LIVE base, not the prompt-state one: live resets advance it,
+                # and the bank must hand the next turn a base that matches the
+                # committed cache it stores.
+                mtp_history_position_base=int(mtp_history_position_base),
+                prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
+            )
+        else:
+            final_state = None
     reject_path_counts, repair_time_by_reject_depth = _reject_repair_breakdown(events)
     _forkev_snapshot: dict[str, object] = {}
     if _forkev is not None:

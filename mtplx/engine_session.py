@@ -204,6 +204,19 @@ def _default_per_session_max_bytes() -> int:
     return DEFAULT_PER_SESSION_MAX_BYTES
 
 
+def _is_ngram_table_filename(name: str) -> bool:
+    """True for single-file or sharded/per-layer n-gram PLE sidecar safetensors."""
+    from mtplx.memory_plan import NGRAM_TABLE_FILENAME
+
+    return name == NGRAM_TABLE_FILENAME or (
+        name.endswith(".safetensors")
+        and (
+            name.startswith("ngram-table-shard-")
+            or name.startswith("ngram-table-layer-")
+        )
+    )
+
+
 def model_weights_bytes(model_path: Any) -> int | None:
     """Total bytes of the model's safetensors shards (weights actually wired
     into memory), following symlink wrappers. None when unknown.
@@ -214,20 +227,18 @@ def model_weights_bytes(model_path: Any) -> int | None:
     scan undercounted those (or returned None outright), silently skewing
     the RAM-aware session-bank budget this number feeds.
 
-    The Flash-Next n-gram sidecar (~30 GiB) is excluded by name: it streams
-    from SSD, so only touched pages become resident and they are
-    reclaimable file-backed pages, not wired weight. Counting it here was
-    the 2026-08-28 defect chain (false MODEL DOES NOT FIT, 30G-pessimistic
-    window and bank on 128G Macs)."""
-    from mtplx.memory_plan import NGRAM_TABLE_FILENAME
-
+    The Flash-Next n-gram sidecar (~30 GiB, single or sharded) is excluded by
+    name: it streams from SSD unless ``post_weight_load`` pins it in GPU RAM
+    (which the server adds back explicitly via ``_gpu_ple_resident_bytes``).
+    Counting streamed SSD pages here was the 2026-08-28 defect chain (false
+    MODEL DOES NOT FIT, 30G-pessimistic window and bank on 128G Macs)."""
     try:
         root = Path(str(model_path))
         if not root.is_dir():
             return None
         total = 0
         for shard in root.rglob("*.safetensors"):
-            if shard.name == NGRAM_TABLE_FILENAME:
+            if _is_ngram_table_filename(shard.name):
                 continue
             try:
                 total += shard.stat().st_size
@@ -239,14 +250,21 @@ def model_weights_bytes(model_path: Any) -> int | None:
 
 
 def ngram_table_bytes(model_path: Any) -> int:
-    """Size of the Flash-Next n-gram sidecar next to the weights (0 when
-    absent). Kept separate from ``model_weights_bytes``: it streams from SSD
-    and is never a commitment."""
-    from mtplx.memory_plan import NGRAM_TABLE_FILENAME
-
+    """Size of the Flash-Next / Qwen4 n-gram sidecar files next to the weights
+    (0 when absent). Kept separate from ``model_weights_bytes``: streamed
+    tables are never a wired commitment (GPU-pinned tables are added back)."""
     try:
-        table = Path(str(model_path)) / NGRAM_TABLE_FILENAME
-        return table.stat().st_size if table.is_file() else 0
+        root = Path(str(model_path))
+        if not root.is_dir():
+            return 0
+        total = 0
+        for entry in root.iterdir():
+            if entry.is_file() and _is_ngram_table_filename(entry.name):
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    continue
+        return total
     except Exception:
         return 0
 

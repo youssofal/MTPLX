@@ -631,11 +631,10 @@ SUSTAINED_PREFILL_ENV = {
     "MTPLX_LONG_CONTEXT_MTP_DEPTH_POLICY": "off",
     "MTPLX_LONG_CONTEXT_MTP_DEPTH_THRESHOLD": "98304",
     "MTPLX_LONG_CONTEXT_MTP_DEPTH": "3",
-    # Real OpenCode/Pi app runs showed that the 16k auto flip to an 8k
-    # MTP-history window can crater acceptance and long-context decode speed.
-    # Keep the full committed history in the product path; "auto" remains an
-    # explicit diagnostic override.
-    "MTPLX_MTP_HISTORY_POLICY": "committed",
+    # Keep the default committed policy unset in the profile env so explicit
+    # operator MTPLX_MTP_HISTORY_POLICY=committed overrides remain distinct from
+    # the profile default and >=128K QSA prompts can auto-window to 8,192 rows
+    # while <128K and non-QSA models still default to committed.
     "MTPLX_MTP_HISTORY_LAST_WINDOW": "8192",
     "MTPLX_MTP_HISTORY_LAST_WINDOW_THRESHOLD": "16384",
     "MTPLX_DYNAMIC_PAGED_KV": "1",

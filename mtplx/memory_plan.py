@@ -32,10 +32,45 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 GIB = 1024**3
+
+
+def parse_memory_limit_bytes(raw: str | None) -> int | None:
+    """Parse ``MTPLX_MEMORY_LIMIT_BYTES`` (plain integer bytes or TiB/GiB/MiB/KiB suffix)."""
+
+    if not raw:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text.isdigit():
+        val = int(text)
+        return val if val > 0 else None
+    for suffix, mult in (
+        ("tib", 1024**4),
+        ("tb", 1024**4),
+        ("t", 1024**4),
+        ("gib", 1024**3),
+        ("gb", 1024**3),
+        ("g", 1024**3),
+        ("mib", 1024**2),
+        ("mb", 1024**2),
+        ("m", 1024**2),
+        ("kib", 1024),
+        ("kb", 1024),
+        ("k", 1024),
+    ):
+        if text.endswith(suffix):
+            try:
+                val = int(float(text[: -len(suffix)].strip()) * mult)
+                return val if val > 0 else None
+            except ValueError:
+                return None
+    return None
 
 # The server's Metal memory-limit default (_apply_metal_memory_caps reads
 # usable_engine_bytes): min(ram, max(8 GiB, 75% of ram), 192 GiB), and from
@@ -279,8 +314,12 @@ _QWEN4_FAMILY_DEFAULTS: dict[str, dict[str, Any]] = {
 
 
 def normalize_compute_mode(compute_mode: Any) -> str:
-    """Normalize a ComputeMode enum, SModeProfile, or wire string to lossless/smode_std/smode_extreme."""
+    """Normalize a ComputeMode enum, SModeProfile, mapping, or wire string to lossless/smode_std/smode_extreme."""
     if compute_mode is None:
+        return "lossless"
+    if isinstance(compute_mode, Mapping):
+        if "compute_mode" in compute_mode:
+            return normalize_compute_mode(compute_mode.get("compute_mode"))
         return "lossless"
     nested = getattr(compute_mode, "compute_mode", None)
     if nested is not None and nested is not compute_mode:
@@ -306,8 +345,12 @@ def normalize_compute_mode(compute_mode: Any) -> str:
 
 
 def normalize_kv_mode(kv_mode: Any) -> str | None:
-    """Normalize an S-Mode kv_mode, KvLayout, or SModeProfile to lossless/rot_int8/rot_k5v4, or None."""
+    """Normalize an S-Mode kv_mode, KvLayout, SModeProfile, or mapping to lossless/rot_int8/rot_k5v4, or None."""
     if kv_mode is None:
+        return None
+    if isinstance(kv_mode, Mapping):
+        if "kv_mode" in kv_mode:
+            return normalize_kv_mode(kv_mode.get("kv_mode"))
         return None
     nested = getattr(kv_mode, "kv_mode", None)
     if nested is not None and nested is not kv_mode:
@@ -331,15 +374,49 @@ def normalize_kv_mode(kv_mode: Any) -> str | None:
     return aliases.get(raw)
 
 
+def _extract_kv_quant_runtime_enabled(obj: Any) -> bool | None:
+    """Return explicit ``kv_quant_runtime_enabled`` bool from a profile object or mapping, else None."""
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        val = obj.get("kv_quant_runtime_enabled")
+        return None if val is None else bool(val)
+    if hasattr(obj, "kv_quant_runtime_enabled"):
+        val = getattr(obj, "kv_quant_runtime_enabled")
+        return None if val is None else bool(val)
+    return None
+
+
+def _runtime_kv_quant_disabled(obj: Any) -> bool:
+    """True when ``obj`` is an SModeProfile or mapping with ``kv_quant_runtime_enabled=False``."""
+    if obj is None:
+        return False
+    if isinstance(obj, Mapping):
+        return obj.get("kv_quant_runtime_enabled") is False
+    return (
+        hasattr(obj, "kv_quant_runtime_enabled")
+        and not bool(getattr(obj, "kv_quant_runtime_enabled"))
+    )
+
+
 def _resolve_effective_kv_mode(compute_mode: Any, kv_mode: Any = None) -> str:
     """Resolve the effective KV storage mode from ``compute_mode`` and optional ``kv_mode``."""
-    explicit_kv = (
-        normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
-        if kv_mode is None and hasattr(compute_mode, "kv_mode")
-        else normalize_kv_mode(kv_mode)
-    )
-    if explicit_kv is not None:
-        return explicit_kv
+    if kv_mode is not None:
+        if _runtime_kv_quant_disabled(kv_mode):
+            return "lossless"
+        explicit_kv = normalize_kv_mode(kv_mode)
+        if explicit_kv is not None:
+            return explicit_kv
+    elif _runtime_kv_quant_disabled(compute_mode):
+        return "lossless"
+    elif isinstance(compute_mode, Mapping) and "kv_mode" in compute_mode:
+        explicit_kv = normalize_kv_mode(compute_mode.get("kv_mode"))
+        if explicit_kv is not None:
+            return explicit_kv
+    elif hasattr(compute_mode, "kv_mode"):
+        explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+        if explicit_kv is not None:
+            return explicit_kv
     mode = normalize_compute_mode(compute_mode)
     if mode == "smode_std":
         return "rot_int8"
@@ -355,11 +432,21 @@ def kv_byte_factor_for_mode(
     kv_mode: Any = None,
 ) -> float:
     """Resolve effective KV byte factor for a ComputeMode, S-Mode kv_mode, and legacy kv_quantization."""
-    explicit_kv = (
-        normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
-        if kv_mode is None and hasattr(compute_mode, "kv_mode")
-        else normalize_kv_mode(kv_mode)
-    )
+    explicit_kv: str | None
+    if kv_mode is not None:
+        explicit_kv = (
+            "lossless"
+            if _runtime_kv_quant_disabled(kv_mode)
+            else normalize_kv_mode(kv_mode)
+        )
+    elif _runtime_kv_quant_disabled(compute_mode):
+        explicit_kv = "lossless"
+    elif isinstance(compute_mode, Mapping) and "kv_mode" in compute_mode:
+        explicit_kv = normalize_kv_mode(compute_mode.get("kv_mode"))
+    elif hasattr(compute_mode, "kv_mode"):
+        explicit_kv = normalize_kv_mode(getattr(compute_mode, "kv_mode", None))
+    else:
+        explicit_kv = None
     mode = normalize_compute_mode(compute_mode)
     if explicit_kv is not None:
         if explicit_kv != "lossless":
@@ -641,14 +728,19 @@ def qsa_prefill_transient_bytes_per_token_from_config(
 
 
 def gdn_state_bytes_from_config(
-    config: dict | None, *, compute_mode: Any = "lossless"
+    config: dict | None,
+    *,
+    compute_mode: Any = "lossless",
+    live_state_compressed: bool = False,
 ) -> int:
     """Per-slot GDN recurrent matrix + short-conv state bytes (0 for non-GDN models).
 
-    In Lossless, state ``S[Hv, Dv, Dk]`` stays FP32 (4 B/elem) and conv tail
-    ``[kernel - 1, 2*Hk*Dk + Hv*Dv]`` stays BF16/FP16 (2 B/elem). In S-Mode,
-    ``D_v``-axis block-32 state quantization holds 32 INT8 codes + 2-byte FP16
-    scale per block (34 bytes per 32 elements).
+    Live GDN recurrent state ``S[Hv, Dv, Dk]`` remains FP32 (4 B/elem) and conv
+    tail ``[kernel - 1, 2*Hk*Dk + Hv*Dv]`` stays BF16/FP16 (2 B/elem) unless
+    live state compression is actually active on the runtime
+    (``live_state_compressed=True`` under S-Mode, where ``D_v``-axis block-32
+    state quantization holds 32 INT8 codes + 2-byte FP16 scale per block: 34
+    bytes per 32 elements).
     """
     if not isinstance(config, dict):
         return 0
@@ -672,7 +764,7 @@ def gdn_state_bytes_from_config(
     conv_width = 2 * k_heads * k_dim + v_heads * v_dim
     conv_bytes = max(0, conv_k - 1) * conv_width * 2
     mode = normalize_compute_mode(compute_mode)
-    if mode == "lossless":
+    if mode == "lossless" or not live_state_compressed:
         state_bytes = v_heads * v_dim * k_dim * 4
     else:
         # Block-32 along D_v: 34 bytes per 32 elements (32 int8 + 1 fp16 scale).
@@ -682,12 +774,20 @@ def gdn_state_bytes_from_config(
 
 
 def gdn_undo_snapshot_bytes_from_config(
-    config: dict | None, *, compute_mode: Any = "lossless", speculative: bool = True
+    config: dict | None,
+    *,
+    compute_mode: Any = "lossless",
+    speculative: bool = True,
+    live_state_compressed: bool = False,
 ) -> int:
     """Per-slot pre-round GDN undo snapshot bytes for speculative/pipelined rollback (P2-10)."""
     if not speculative:
         return 0
-    return gdn_state_bytes_from_config(config, compute_mode=compute_mode)
+    return gdn_state_bytes_from_config(
+        config,
+        compute_mode=compute_mode,
+        live_state_compressed=live_state_compressed,
+    )
 
 
 def coarse_draft_vocab_bytes_from_config(
@@ -1861,9 +1961,12 @@ def _profile_to_config_and_meta(
         )
         raw_mode = model_profile.compute_mode if compute_mode is None else compute_mode
         mode = normalize_compute_mode(raw_mode)
+        raw_kv = model_profile.kv_mode if kv_mode is None else kv_mode
+        kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
+        kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
             raw_mode,
-            kv_mode=model_profile.kv_mode if kv_mode is None else kv_mode,
+            kv_mode=raw_kv,
         )
         resolved_fused_qsa = (
             _is_qwen4_fused_qsa_family(model_profile.config)
@@ -1873,6 +1976,8 @@ def _profile_to_config_and_meta(
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
+            "kv_mode_explicit": kv_mode_explicit,
+            "kv_quant_runtime_enabled": kv_runtime_flag,
             "kv_layout": model_profile.kv_layout,
             "profile_digest": model_profile.profile_digest,
             "has_mtp": model_profile.has_mtp,
@@ -1890,57 +1995,76 @@ def _profile_to_config_and_meta(
         }
         return dict(model_profile.config), weights, meta
 
-    if isinstance(model_profile, dict):
+    if isinstance(model_profile, Mapping):
+        profile_dict = dict(model_profile)
         weights = int(
             model_weights_bytes
             if model_weights_bytes is not None
             else (
-                model_profile.get("model_weights_bytes")
-                or model_profile.get("weights_bytes")
+                profile_dict.get("model_weights_bytes")
+                or profile_dict.get("weights_bytes")
                 or 0
             )
         )
         raw_mode = (
-            model_profile.get("compute_mode", "lossless")
+            profile_dict.get("compute_mode", "lossless")
             if compute_mode is None
             else compute_mode
         )
         mode = normalize_compute_mode(raw_mode)
-        resolved_kv = _resolve_effective_kv_mode(
-            raw_mode,
-            kv_mode=model_profile.get("kv_mode") if kv_mode is None else kv_mode,
+        kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
+        if kv_runtime_flag is None:
+            kv_runtime_flag = _extract_kv_quant_runtime_enabled(profile_dict)
+        if kv_mode is None:
+            # A serialized SModeProfile dict carries both kv_mode and
+            # kv_quant_runtime_enabled=False; never treat that serialized
+            # profile field as an explicit user KV override.
+            raw_kv = (
+                None
+                if _runtime_kv_quant_disabled(profile_dict)
+                else profile_dict.get("kv_mode")
+            )
+        else:
+            raw_kv = kv_mode
+        kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
+        resolved_kv = (
+            "lossless"
+            if (raw_kv is None and kv_runtime_flag is False)
+            else _resolve_effective_kv_mode(raw_mode, kv_mode=raw_kv)
         )
-        raw_fused_qsa = model_profile.get("fused_qsa_sparse_flash")
+        raw_fused_qsa = profile_dict.get("fused_qsa_sparse_flash")
         if raw_fused_qsa is None:
             resolved_fused_qsa = (
-                _model_type_from_config(model_profile) in _FUSED_QSA_DICT_DEFAULT_TYPES
-                and _qsa_geometry(model_profile) is not None
+                _model_type_from_config(profile_dict) in _FUSED_QSA_DICT_DEFAULT_TYPES
+                and _qsa_geometry(profile_dict) is not None
             )
         else:
             resolved_fused_qsa = bool(raw_fused_qsa)
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
-            "kv_layout": str(model_profile.get("kv_layout") or "token_major"),
-            "profile_digest": str(model_profile.get("profile_digest") or ""),
-            "has_mtp": model_profile.get("has_mtp"),
-            "has_coarse_draft_vocab": bool(model_profile.get("has_coarse_draft_vocab", False)),
-            "coarse_draft_vocab_bits": int(model_profile.get("coarse_draft_vocab_bits", 3)),
+            "kv_mode_explicit": kv_mode_explicit,
+            "kv_quant_runtime_enabled": kv_runtime_flag,
+            "kv_layout": str(profile_dict.get("kv_layout") or "token_major"),
+            "profile_digest": str(profile_dict.get("profile_digest") or ""),
+            "has_mtp": profile_dict.get("has_mtp"),
+            "has_coarse_draft_vocab": bool(profile_dict.get("has_coarse_draft_vocab", False)),
+            "coarse_draft_vocab_bits": int(profile_dict.get("coarse_draft_vocab_bits", 3)),
             "coarse_draft_vocab_group_size": int(
-                model_profile.get("coarse_draft_vocab_group_size", 64)
+                profile_dict.get("coarse_draft_vocab_group_size", 64)
             ),
-            "has_gdn_undo_snapshot": bool(model_profile.get("has_gdn_undo_snapshot", True)),
-            "model_max_context": model_profile.get("model_max_context"),
+            "has_gdn_undo_snapshot": bool(profile_dict.get("has_gdn_undo_snapshot", True)),
+            "model_max_context": profile_dict.get("model_max_context"),
             "page_size_tokens": int(
-                model_profile.get("page_size_tokens", DEFAULT_KV_PAGE_SIZE_TOKENS)
+                profile_dict.get("page_size_tokens", DEFAULT_KV_PAGE_SIZE_TOKENS)
             ),
-            "cow_tail_pages": int(model_profile.get("cow_tail_pages", 1)),
+            "cow_tail_pages": int(profile_dict.get("cow_tail_pages", 1)),
             "fused_qsa_sparse_flash": resolved_fused_qsa,
-            "sparse_crossover_tokens": model_profile.get("sparse_crossover_tokens"),
-            "kv_bytes_per_token_override": model_profile.get("kv_bytes_per_token_override"),
-            "fixed_cache_bytes_override": model_profile.get("fixed_cache_bytes_override"),
+            "sparse_crossover_tokens": profile_dict.get("sparse_crossover_tokens"),
+            "kv_bytes_per_token_override": profile_dict.get("kv_bytes_per_token_override"),
+            "fixed_cache_bytes_override": profile_dict.get("fixed_cache_bytes_override"),
         }
-        return dict(model_profile), weights, meta
+        return profile_dict, weights, meta
 
     # Duck-type C1 ExecutionProfile without creating a hard import cycle.
     if hasattr(model_profile, "model_type") and hasattr(model_profile, "hidden_size"):
@@ -1985,9 +2109,12 @@ def _profile_to_config_and_meta(
             if hasattr(kv_layout_attr, "wire_name")
             else str(kv_layout_attr)
         )
+        raw_kv = getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode
+        kv_runtime_flag = _extract_kv_quant_runtime_enabled(raw_mode)
+        kv_mode_explicit = raw_kv is not None and not _runtime_kv_quant_disabled(raw_kv)
         resolved_kv = _resolve_effective_kv_mode(
             raw_mode,
-            kv_mode=getattr(model_profile, "kv_mode", None) if kv_mode is None else kv_mode,
+            kv_mode=raw_kv,
         )
         fused_attr = getattr(model_profile, "fused_qsa_sparse_flash", None)
         resolved_fused_qsa = (
@@ -1996,6 +2123,8 @@ def _profile_to_config_and_meta(
         meta = {
             "compute_mode": mode,
             "kv_mode": resolved_kv,
+            "kv_mode_explicit": kv_mode_explicit,
+            "kv_quant_runtime_enabled": kv_runtime_flag,
             "kv_layout": kv_layout_str,
             "profile_digest": str(getattr(model_profile, "profile_digest", "")),
             "has_mtp": int(getattr(model_profile, "mtp_layers", 0)) > 0,
@@ -2205,21 +2334,31 @@ def plan_unified_admission(
         if meta["kv_bytes_per_token_override"] is not None
         else (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN)
     )
+    is_qsa = _qsa_geometry(config) is not None
+    # QSA models disable runtime KV quantization (runtime allocates full
+    # BF16/FP16 KV rather than TieredRotKVCache). Charge honest full-width KV
+    # unless a caller explicitly overrides kv_mode or runtime KV quant is ON.
+    effective_kv_mode = resolved_kv_mode
+    if (
+        (is_qsa or meta.get("kv_quant_runtime_enabled") is False)
+        and not meta.get("kv_mode_explicit", False)
+        and meta.get("kv_quant_runtime_enabled") is not True
+    ):
+        effective_kv_mode = "lossless"
     kv_effective = max(
         1,
-        int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=resolved_kv_mode)),
+        int(kv_raw * kv_byte_factor_for_mode(mode, kv_mode=effective_kv_mode)),
     )
-    is_qsa = _qsa_geometry(config) is not None
     qsa_aux_pt = qsa_aux_bytes_per_token_from_config(
         config,
         has_mtp=meta["has_mtp"],
         compute_mode=mode,
-        kv_mode=resolved_kv_mode,
+        kv_mode=effective_kv_mode,
     )
     mtp_hist_pt = mtp_history_bytes_per_token_from_config(
         config,
         compute_mode=mode,
-        kv_mode=resolved_kv_mode,
+        kv_mode=effective_kv_mode,
     )
 
     per_slot_gdn = (

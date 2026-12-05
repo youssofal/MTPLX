@@ -11,7 +11,7 @@ Their code, the launch lanes and the server's Anthropic and Responses endpoints 
 
 from __future__ import annotations
 
-V3_AGENT_CLIENTS = False
+V3_AGENT_CLIENTS = True
 
 _V3_CLIENT_NAMES = {
     "claude-code": "Claude Code",

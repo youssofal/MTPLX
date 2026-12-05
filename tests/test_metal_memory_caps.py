@@ -417,3 +417,52 @@ def test_wired_limit_under_the_system_limit_is_untouched(monkeypatch):
     assert "wired_limit_requested_bytes" not in result
     # The 128 GB desktop default (90 GiB, G5) still covers the 83.3 GiB floor.
     assert calls == [("memory", 90 * GiB), ("wired", floor)]
+
+
+def test_parse_metal_memory_size_bytes_matches_memory_plan_iec_suffixes(monkeypatch):
+    assert openai._parse_metal_memory_size_bytes("16GiB", 1) == 16 * GiB
+    assert openai._parse_metal_memory_size_bytes("16777216KiB", 1) == 16 * GiB
+    assert openai._parse_metal_memory_size_bytes("512MiB", 1) == 512 * 1024**2
+    assert openai._parse_metal_memory_size_bytes("1.5TiB", 1) == int(1.5 * 1024**4)
+    monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", "16GiB")
+    assert openai._explicit_memory_limit_bytes() == 16 * GiB
+    monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", "16777216KiB")
+    assert openai._explicit_memory_limit_bytes() == 16 * GiB
+
+
+def test_gpu_ple_resident_bytes_dedups_shared_tables_and_excludes_sharded_sidecar(tmp_path):
+    from mtplx.engine_session import model_weights_bytes, ngram_table_bytes
+
+    (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"w" * 1000)
+    (tmp_path / "ngram-table-shard-00001-of-00002.safetensors").write_bytes(b"n" * 400)
+    (tmp_path / "ngram-table-shard-00002-of-00002.safetensors").write_bytes(b"n" * 600)
+    assert model_weights_bytes(tmp_path) == 1000
+    assert ngram_table_bytes(tmp_path) == 1000
+
+    shared_weight = object()
+    unique_weight = object()
+    layers = [
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    _gpu_ple_table=SimpleNamespace(weight=shared_weight, table_bytes=4 * GiB)
+                )
+            )
+        ),
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    _gpu_ple_table=SimpleNamespace(weight=shared_weight, table_bytes=4 * GiB)
+                )
+            )
+        ),
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    _gpu_ple_table=SimpleNamespace(weight=unique_weight, table_bytes=2 * GiB)
+                )
+            )
+        ),
+    ]
+    fake_vlm = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)))
+    assert openai._gpu_ple_resident_bytes(fake_vlm) == 6 * GiB

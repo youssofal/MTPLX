@@ -66,6 +66,304 @@ KV_MODE_ROT_K5V4: str = "rot_k5v4"
 QSA_INDEX_MODE_OFF: str = "off"
 QSA_INDEX_MODE_ROT_INT8: str = "rot_int8"
 
+SPECULATION_DFLASH2: str = "dflash2_block_draft"
+SPECULATION_NATIVE_MTP: str = "native_mtp"
+SPECULATION_AUTOREGRESSIVE: str = "autoregressive"
+
+KV_RUNTIME_POLICY_OFF_LOSSLESS: str = "off_lossless"
+KV_RUNTIME_POLICY_OFF_QSA: str = "off_qsa_fixed_budget"
+KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE: str = "above_64k_or_ram_pressure"
+
+DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT: int = 65536
+
+
+@dataclass(frozen=True)
+class SModeFamilyRecipe:
+    """Per-model-family S-Mode lever & speculation categorization.
+
+    Each family declares explicitly which speed/memory levers actually win on
+    real hardware (and which stay OFF because they add overhead without decode
+    speedup — e.g. KV quantization on QSA models with a fixed 2,048-token
+    decode budget, or dense W4A8 verify patching on widened HC MoEs).
+    """
+
+    recipe_id: str
+    attention_class: str
+    primary_speculation: str
+    fallback_speculation: str
+    kv_quant_runtime_enabled: bool
+    kv_quant_runtime_policy: str
+    kv_compiled_verify_min_context: int
+    q4_verify_packs_enabled: bool
+    qsa_index_rot8_enabled: bool
+    moe_prefill_w4a8_enabled: bool
+    small_batch_dense_w4a8_enabled: bool
+    gdn_dv_compress_enabled: bool
+    rationale: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recipe_id": self.recipe_id,
+            "attention_class": self.attention_class,
+            "primary_speculation": self.primary_speculation,
+            "fallback_speculation": self.fallback_speculation,
+            "kv_quant_runtime_enabled": self.kv_quant_runtime_enabled,
+            "kv_quant_runtime_policy": self.kv_quant_runtime_policy,
+            "kv_compiled_verify_min_context": self.kv_compiled_verify_min_context,
+            "q4_verify_packs_enabled": self.q4_verify_packs_enabled,
+            "qsa_index_rot8_enabled": self.qsa_index_rot8_enabled,
+            "moe_prefill_w4a8_enabled": self.moe_prefill_w4a8_enabled,
+            "small_batch_dense_w4a8_enabled": self.small_batch_dense_w4a8_enabled,
+            "gdn_dv_compress_enabled": self.gdn_dv_compress_enabled,
+            "rationale": self.rationale,
+        }
+
+
+SMODE_FAMILY_RECIPES: dict[str, SModeFamilyRecipe] = {
+    "qwen4_moe": SModeFamilyRecipe(
+        recipe_id="qwen4_moe",
+        attention_class=MODEL_FAMILY_QSA_SPARSE,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_NATIVE_MTP,
+        kv_quant_runtime_enabled=False,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=True,
+        qsa_index_rot8_enabled=True,
+        moe_prefill_w4a8_enabled=True,
+        small_batch_dense_w4a8_enabled=False,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen4-35B-A3B uses DFlash2 block drafting (fallback native MTP) + Q4 verify "
+            "packs + QSA rot-INT8 scorer; runtime KV quant stays OFF because QSA caps "
+            "decode reads at 2,048 tokens."
+        ),
+    ),
+    "qwen4_exp": SModeFamilyRecipe(
+        recipe_id="qwen4_exp",
+        attention_class=MODEL_FAMILY_QSA_SPARSE,
+        primary_speculation=SPECULATION_NATIVE_MTP,
+        fallback_speculation=SPECULATION_DFLASH2,
+        kv_quant_runtime_enabled=False,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=True,
+        qsa_index_rot8_enabled=True,
+        moe_prefill_w4a8_enabled=True,
+        small_batch_dense_w4a8_enabled=False,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.8-Flash-Next uses compiled 1-CB native MTP by default + QSA rot-INT8 "
+            "scorer + Q4 verify packs where RAM fits; runtime KV quant stays OFF because "
+            "QSA caps decode reads at 2,048 tokens."
+        ),
+    ),
+    "qwen4": SModeFamilyRecipe(
+        recipe_id="qwen4",
+        attention_class=MODEL_FAMILY_QSA_SPARSE,
+        primary_speculation=SPECULATION_NATIVE_MTP,
+        fallback_speculation=SPECULATION_DFLASH2,
+        kv_quant_runtime_enabled=False,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_QSA,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=True,
+        qsa_index_rot8_enabled=True,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen4 Dense uses native MTP / DFlash2 + QSA rot-INT8 scorer; runtime KV "
+            "quant stays OFF for decode speed (reserved for 262K-1M capacity planning)."
+        ),
+    ),
+    "qwen3_8": SModeFamilyRecipe(
+        recipe_id="qwen3_8",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_NATIVE_MTP,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.8-27B (Full-KV, 65.5 KB/tok) uses DFlash2 + small-batch dense W4A8; "
+            "tiered rot-INT8 KV engages above 64K (or RAM pressure) on all chips M1-M5 "
+            "so compiled verify stays fast below 64K."
+        ),
+    ),
+    "qwen3_6_moe": SModeFamilyRecipe(
+        recipe_id="qwen3_6_moe",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_NATIVE_MTP,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=True,
+        small_batch_dense_w4a8_enabled=False,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.6-35B-A3B (Full-KV MoE, 20.5 KB/tok) uses DFlash2 + MoE prefill W4A8; "
+            "tiered rot-INT8 KV engages above 64K (or RAM pressure) to preserve compiled verify."
+        ),
+    ),
+    "qwen3_6": SModeFamilyRecipe(
+        recipe_id="qwen3_6",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_NATIVE_MTP,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.6 Dense uses DFlash2 + small-batch dense W4A8; tiered rot-INT8 KV "
+            "engages above 64K (or low-RAM pressure) across M1-M5."
+        ),
+    ),
+    "qwen3_5_moe": SModeFamilyRecipe(
+        recipe_id="qwen3_5_moe",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_NATIVE_MTP,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=True,
+        small_batch_dense_w4a8_enabled=False,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.5 MoE (Full-KV) uses DFlash2 + MoE prefill W4A8; tiered rot-INT8 KV "
+            "engages above 64K (or RAM pressure) across M1-M5."
+        ),
+    ),
+    "qwen3_5": SModeFamilyRecipe(
+        recipe_id="qwen3_5",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_AUTOREGRESSIVE,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=True,
+        rationale=(
+            "Qwen3.5 Dense uses DFlash2 + small-batch dense W4A8; tiered rot-INT8 KV "
+            "engages above 64K (or low-RAM pressure) across M1-M5."
+        ),
+    ),
+    "inkling": SModeFamilyRecipe(
+        recipe_id="inkling",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_AUTOREGRESSIVE,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=False,
+        rationale=(
+            "Inkling-2-Mini uses DFlash2 + temporal_order_kv fast lane; tiered rot-INT8 "
+            "KV engages above 64K (or RAM pressure)."
+        ),
+    ),
+    "generic_dense": SModeFamilyRecipe(
+        recipe_id="generic_dense",
+        attention_class=MODEL_FAMILY_DENSE_FULL_KV,
+        primary_speculation=SPECULATION_DFLASH2,
+        fallback_speculation=SPECULATION_AUTOREGRESSIVE,
+        kv_quant_runtime_enabled=True,
+        kv_quant_runtime_policy=KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE,
+        kv_compiled_verify_min_context=DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT,
+        q4_verify_packs_enabled=False,
+        qsa_index_rot8_enabled=False,
+        moe_prefill_w4a8_enabled=False,
+        small_batch_dense_w4a8_enabled=True,
+        gdn_dv_compress_enabled=False,
+        rationale=(
+            "Generic Full-KV model uses tiered rot-INT8 KV above 64K (or RAM pressure) "
+            "and small-batch dense W4A8."
+        ),
+    ),
+}
+
+
+def _normalize_family_token(raw: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+
+
+def resolve_smode_family_recipe(
+    model_type: str,
+    *,
+    has_qsa: bool | None = None,
+    indexer_n_heads: int = 0,
+    num_recurrent_layers: int | None = None,
+    model_name: str | None = None,
+    has_mtp: bool | None = None,
+    num_experts: int | None = None,
+) -> SModeFamilyRecipe:
+    """Resolve the explicit per-family S-Mode recipe for ``model_type``."""
+    mt = _normalize_family_token(model_type)
+    mn = _normalize_family_token(model_name)
+    is_moe = (
+        ("moe" in mt)
+        or ("moe" in mn)
+        or ("a3b" in mn)
+        or (num_experts is not None and int(num_experts) > 1)
+    )
+    if "flash_next" in mt or "flash_next" in mn or mt in ("qwen4_exp", "qwen4_exp_text"):
+        return SMODE_FAMILY_RECIPES["qwen4_exp"]
+    if (
+        mt in ("qwen4_moe", "qwen4_moe_text")
+        or (mt.startswith("qwen4") and is_moe)
+        or ("qwen4" in mn and is_moe)
+    ):
+        return SMODE_FAMILY_RECIPES["qwen4_moe"]
+    if mt == "qwen4" or mt.startswith("qwen4_") or "qwen4" in mn:
+        return SMODE_FAMILY_RECIPES["qwen4"]
+    if mt.startswith("qwen3_8") or "bonsai" in mt or "qwen3_8" in mn or "bonsai" in mn:
+        return SMODE_FAMILY_RECIPES["qwen3_8"]
+    if mt.startswith("qwen3_6") or "qwen3_6" in mn:
+        return SMODE_FAMILY_RECIPES["qwen3_6_moe" if is_moe else "qwen3_6"]
+    if mt.startswith("qwen3_5") and is_moe:
+        return SMODE_FAMILY_RECIPES["qwen3_5_moe"]
+    if mt.startswith("qwen3_5"):
+        # Installed Qwen3.8-27B packs ship with model_type="qwen3_5_text" and a
+        # native MTP head (mtp_num_hidden_layers >= 1), whereas Qwen3.5 dense
+        # has no native MTP head.
+        if has_mtp is True and "qwen3_5" not in mn:
+            return SMODE_FAMILY_RECIPES["qwen3_8"]
+        return SMODE_FAMILY_RECIPES["qwen3_5"]
+    if mt.startswith("mimo"):
+        return SMODE_FAMILY_RECIPES["qwen3_5"]
+    if "inkling" in mt or "inkling" in mn:
+        return SMODE_FAMILY_RECIPES["inkling"]
+    family = _infer_model_family(mt, has_qsa=has_qsa, indexer_n_heads=indexer_n_heads)
+    if family == MODEL_FAMILY_QSA_SPARSE:
+        return SMODE_FAMILY_RECIPES["qwen4_moe" if is_moe else "qwen4"]
+    has_gdn = _infer_has_gdn(mt, num_recurrent_layers=num_recurrent_layers)
+    if has_gdn:
+        return SMODE_FAMILY_RECIPES["qwen3_5_moe" if is_moe else "qwen3_5"]
+    return SMODE_FAMILY_RECIPES["generic_dense"]
+
 _QSA_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
     "qwen4",
     "qwen4_exp",
@@ -427,6 +725,13 @@ class SModeProfile:
     relaxed_spec_kl_budget: float = 0.0
     relaxed_spec_kl_receipt_required: bool = False
     vision_precision: str = VISION_PRECISION_BF16_UNTOUCHED
+    family_recipe_id: str = "generic_dense"
+    speculation_strategy: str = SPECULATION_DFLASH2
+    fallback_speculation_strategy: str = SPECULATION_AUTOREGRESSIVE
+    kv_quant_runtime_enabled: bool = False
+    kv_quant_runtime_policy: str = KV_RUNTIME_POLICY_OFF_LOSSLESS
+    kv_compiled_verify_min_context: int = DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT
+    q4_verify_packs_enabled: bool = False
     schema_version: int = SMODE_SCHEMA_VERSION
     bank_schema_version: int = BANK_SCHEMA_VERSION
     profile_digest: str = ""
@@ -471,6 +776,8 @@ class SModeProfile:
                 or self.small_batch_dense_w4a8_enabled
                 or self.gdn_state_bits != 0
                 or self.relaxed_spec_accept_enabled
+                or self.kv_quant_runtime_enabled
+                or self.q4_verify_packs_enabled
             ):
                 raise ValueError(
                     "ComputeMode.LOSSLESS forbids enabling any S-Mode lossy lever"
@@ -500,6 +807,11 @@ class SModeProfile:
     @property
     def is_extreme(self) -> bool:
         return self.compute_mode == ComputeMode.SMODE_EXTREME
+
+    @property
+    def effective_runtime_kv_mode(self) -> str:
+        """KV mode actually allocated at runtime (``lossless`` when runtime KV quant is OFF)."""
+        return self.kv_mode if self.kv_quant_runtime_enabled else KV_MODE_LOSSLESS
 
     @property
     def active_levers(self) -> tuple[str, ...]:
@@ -558,6 +870,13 @@ class SModeProfile:
             "relaxed_spec_kl_budget": float(self.relaxed_spec_kl_budget),
             "relaxed_spec_kl_receipt_required": bool(self.relaxed_spec_kl_receipt_required),
             "vision_precision": self.vision_precision,
+            "family_recipe_id": self.family_recipe_id,
+            "speculation_strategy": self.speculation_strategy,
+            "fallback_speculation_strategy": self.fallback_speculation_strategy,
+            "kv_quant_runtime_enabled": bool(self.kv_quant_runtime_enabled),
+            "kv_quant_runtime_policy": self.kv_quant_runtime_policy,
+            "kv_compiled_verify_min_context": int(self.kv_compiled_verify_min_context),
+            "q4_verify_packs_enabled": bool(self.q4_verify_packs_enabled),
         }
 
     def compute_digest(self) -> str:
@@ -588,6 +907,9 @@ def build_smode_profile(
     has_qsa: bool | None = None,
     indexer_n_heads: int = 0,
     num_recurrent_layers: int | None = None,
+    model_name: str | None = None,
+    has_mtp: bool | None = None,
+    num_experts: int | None = None,
     chip_tier: ChipTier | None = None,
     is_dual_die: bool | None = None,
     vision_is_fp16_sibling: bool = False,
@@ -602,6 +924,15 @@ def build_smode_profile(
         model_type, has_qsa=has_qsa, indexer_n_heads=indexer_n_heads
     )
     has_gdn = _infer_has_gdn(model_type, num_recurrent_layers=num_recurrent_layers)
+    recipe = resolve_smode_family_recipe(
+        model_type,
+        has_qsa=has_qsa,
+        indexer_n_heads=indexer_n_heads,
+        num_recurrent_layers=num_recurrent_layers,
+        model_name=model_name,
+        has_mtp=has_mtp,
+        num_experts=num_experts,
+    )
 
     if chip_tier is None or is_dual_die is None:
         if mode == ComputeMode.LOSSLESS and "mlx.core" not in sys.modules:
@@ -652,6 +983,13 @@ def build_smode_profile(
             relaxed_spec_kl_budget=0.0,
             relaxed_spec_kl_receipt_required=False,
             vision_precision=vision_prec,
+            family_recipe_id=recipe.recipe_id,
+            speculation_strategy=recipe.primary_speculation,
+            fallback_speculation_strategy=recipe.fallback_speculation,
+            kv_quant_runtime_enabled=False,
+            kv_quant_runtime_policy=KV_RUNTIME_POLICY_OFF_LOSSLESS,
+            kv_compiled_verify_min_context=recipe.kv_compiled_verify_min_context,
+            q4_verify_packs_enabled=False,
         )
 
     is_extreme = mode == ComputeMode.SMODE_EXTREME
@@ -666,13 +1004,14 @@ def build_smode_profile(
     kv_layout = KvLayout.TIERED_ROT_K5V4 if is_extreme else KvLayout.TIERED_ROT8
 
     if family == MODEL_FAMILY_QSA_SPARSE:
-        # QSA models (Flash-Next, Qwen4 Dense & MoE): sparse attention cuts KV
-        # reads to indexer_budget (2048) during decode, NOT KV storage across
-        # long contexts (e.g. 262K-1M on Qwen4-27B). Under S-Mode, enable BOTH
-        # INT8 rotated QSA pooled-key mirror & scorer AND compressed tiered
-        # rotated KV storage (rot_int8 ~1.94x in Standard, rot_k5v4 ~2.90x in
-        # Extreme) alongside prefill W4A8, Dv-axis GDN state compression, and
-        # Extreme T4 relaxed speculative acceptance.
+        # QSA models (Flash-Next, Qwen4 Dense & MoE): sparse attention already
+        # caps decode KV reads at indexer_budget (2,048 tokens), so runtime KV
+        # quantization stays OFF (kv_quant_runtime_enabled=False; runtime
+        # allocates full BF16/FP16 KV, and memory_plan prices full-width KV
+        # whenever kv_quant_runtime_enabled is False unless kv_mode is
+        # explicitly overridden). Active speed levers: QSA rot-INT8 scorer,
+        # Q4 verify packs, GDN Dv-axis state compression, and MoE prefill W4A8
+        # (for MoE trunks).
         return SModeProfile(
             compute_mode=mode,
             model_family=family,
@@ -689,8 +1028,8 @@ def build_smode_profile(
             qsa_index_group_size=32,
             prefill_w4a8_enabled=True,
             prefill_w4a8_min_prompt_len=int(prefill_w4a8_min_prompt_len),
-            moe_w4a8_enabled=True,
-            small_batch_dense_w4a8_enabled=True,
+            moe_w4a8_enabled=bool(recipe.moe_prefill_w4a8_enabled),
+            small_batch_dense_w4a8_enabled=bool(recipe.small_batch_dense_w4a8_enabled),
             gdn_state_bits=gdn_bits,
             gdn_state_axis="dv",
             gdn_state_block_size=32,
@@ -699,11 +1038,20 @@ def build_smode_profile(
             relaxed_spec_kl_budget=DEFAULT_RELAXED_SPEC_KL_BUDGET if is_extreme else 0.0,
             relaxed_spec_kl_receipt_required=is_extreme,
             vision_precision=vision_prec,
+            family_recipe_id=recipe.recipe_id,
+            speculation_strategy=recipe.primary_speculation,
+            fallback_speculation_strategy=recipe.fallback_speculation,
+            kv_quant_runtime_enabled=bool(recipe.kv_quant_runtime_enabled),
+            kv_quant_runtime_policy=recipe.kv_quant_runtime_policy,
+            kv_compiled_verify_min_context=recipe.kv_compiled_verify_min_context,
+            q4_verify_packs_enabled=bool(recipe.q4_verify_packs_enabled),
         )
 
-    # Dense & Full-KV models (4B, 9B, 27B, 35B-A3B, Inkling, Gemma 4):
-    # Tiered rotated INT8 KV (Standard) or K5V4 KV (Extreme) + prefill W4A8 +
-    # Dv-axis GDN state compression (+ Extreme T4 relaxed speculative acceptance).
+    # Dense & Full-KV models (4B, 9B, 27B, 35B-A3B, Inkling):
+    # Tiered rotated INT8 KV (Standard) or K5V4 KV (Extreme) engages past
+    # kv_compiled_verify_min_context (64K across ALL chips M1-M5, or under RAM
+    # pressure) so normal-context compiled verify never regresses, alongside
+    # family-appropriate W4A8 and Dv-axis GDN state compression.
     return SModeProfile(
         compute_mode=mode,
         model_family=family,
@@ -720,8 +1068,8 @@ def build_smode_profile(
         qsa_index_group_size=32,
         prefill_w4a8_enabled=True,
         prefill_w4a8_min_prompt_len=int(prefill_w4a8_min_prompt_len),
-        moe_w4a8_enabled=True,
-        small_batch_dense_w4a8_enabled=True,
+        moe_w4a8_enabled=bool(recipe.moe_prefill_w4a8_enabled),
+        small_batch_dense_w4a8_enabled=bool(recipe.small_batch_dense_w4a8_enabled),
         gdn_state_bits=gdn_bits,
         gdn_state_axis="dv",
         gdn_state_block_size=32,
@@ -730,23 +1078,45 @@ def build_smode_profile(
         relaxed_spec_kl_budget=DEFAULT_RELAXED_SPEC_KL_BUDGET if is_extreme else 0.0,
         relaxed_spec_kl_receipt_required=is_extreme,
         vision_precision=vision_prec,
+        family_recipe_id=recipe.recipe_id,
+        speculation_strategy=recipe.primary_speculation,
+        fallback_speculation_strategy=recipe.fallback_speculation,
+        kv_quant_runtime_enabled=bool(recipe.kv_quant_runtime_enabled),
+        kv_quant_runtime_policy=recipe.kv_quant_runtime_policy,
+        kv_compiled_verify_min_context=recipe.kv_compiled_verify_min_context,
+        q4_verify_packs_enabled=bool(recipe.q4_verify_packs_enabled),
     )
 
 
 def build_smode_profile_from_execution_profile(
     exec_profile: ExecutionProfile,
     *,
+    model_name: str | None = None,
+    has_mtp: bool | None = None,
+    num_experts: int | None = None,
     chip_tier: ChipTier | None = None,
     is_dual_die: bool | None = None,
     vision_is_fp16_sibling: bool = False,
 ) -> SModeProfile:
     """Derive the matching ``SModeProfile`` from a frozen C1 ``ExecutionProfile``."""
+    resolved_has_mtp = (
+        has_mtp
+        if has_mtp is not None
+        else (
+            True
+            if int(getattr(exec_profile, "mtp_layers", 0) or 0) > 0
+            else None
+        )
+    )
     return build_smode_profile(
         exec_profile.compute_mode,
         model_type=exec_profile.model_type,
         has_qsa=exec_profile.indexer_n_heads > 0,
         indexer_n_heads=exec_profile.indexer_n_heads,
         num_recurrent_layers=exec_profile.num_recurrent_layers,
+        model_name=model_name,
+        has_mtp=resolved_has_mtp,
+        num_experts=num_experts,
         chip_tier=chip_tier,
         is_dual_die=is_dual_die,
         vision_is_fp16_sibling=vision_is_fp16_sibling,
@@ -974,6 +1344,7 @@ def kl_divergence_from_logits(
 
 __all__ = [
     "ALLOWED_VISION_PRECISIONS",
+    "DEFAULT_COMPILED_VERIFY_KV_MIN_CONTEXT",
     "DEFAULT_KV_TAIL_TOKENS",
     "DEFAULT_PREFILL_W4A8_MIN_PROMPT_LEN",
     "DEFAULT_RELAXED_SPEC_EXTREME_TAU",
@@ -982,15 +1353,23 @@ __all__ = [
     "KV_MODE_LOSSLESS",
     "KV_MODE_ROT_INT8",
     "KV_MODE_ROT_K5V4",
+    "KV_RUNTIME_POLICY_ABOVE_64K_OR_PRESSURE",
+    "KV_RUNTIME_POLICY_OFF_LOSSLESS",
+    "KV_RUNTIME_POLICY_OFF_QSA",
     "MODEL_FAMILY_DENSE_FULL_KV",
     "MODEL_FAMILY_QSA_SPARSE",
     "PrefillW4A8RefusedError",
     "QSA_INDEX_MODE_OFF",
     "QSA_INDEX_MODE_ROT_INT8",
     "RelaxedAcceptanceReceipt",
+    "SMODE_FAMILY_RECIPES",
     "SMODE_SCHEMA_VERSION",
     "SModeDisabledError",
+    "SModeFamilyRecipe",
     "SModeProfile",
+    "SPECULATION_AUTOREGRESSIVE",
+    "SPECULATION_DFLASH2",
+    "SPECULATION_NATIVE_MTP",
     "V3_KERNEL_DIR",
     "VISION_PRECISION_BF16_UNTOUCHED",
     "VISION_PRECISION_FP16_UNTOUCHED",
@@ -1008,6 +1387,7 @@ __all__ = [
     "record_smode_refused_decode_w4a8",
     "record_smode_short_turn_bypass",
     "reset_smode_telemetry",
+    "resolve_smode_family_recipe",
     "select_kv_num_splits",
     "smode_bytes_allocated",
     "smode_pipelines_built",

@@ -26,8 +26,9 @@ Pure data and arithmetic: no MLX import, no server import.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 MEASURED = "measured"
 INHERITED = "inherited-27B-era, unmeasured"
@@ -171,6 +172,12 @@ _EV_PRIORS_QWEN4_MOE: dict[str, Any] = {
 }
 _COPY_LANE_QWEN4_MOE = dict(FAST_COPY_LANE_QWEN4_MOE)
 
+#: Ultra-long context threshold (128K tokens) where QSA models auto-window
+#: committed MTP head prefill history to ``QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS``.
+QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT: int = 131_072
+#: Window size (tokens) for auto-windowed QSA MTP head prefill history.
+QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS: int = 8_192
+
 #: Unified V3 fast-lane policy table for Flash-Next (``qwen4_exp``) and
 #: Qwen4 MoE (``qwen4_moe``, incl. Qwen4-35B-A3B). Consumed by
 #: :func:`fast_lane_env_stamp` so both families share every proven fast lane
@@ -187,6 +194,8 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
         "mtp_history_policy": "committed",
+        "mtp_history_auto_window_min_context": QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT,
+        "mtp_history_auto_window_tokens": QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS,
         "verify_strategy": "batched",
         "adaptive_depth_policy": "none",
     },
@@ -199,6 +208,8 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
         "mtp_history_policy": "committed",
+        "mtp_history_auto_window_min_context": QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT,
+        "mtp_history_auto_window_tokens": QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS,
         "verify_strategy": "batched",
         "adaptive_depth_policy": "none",
     },
@@ -211,6 +222,8 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
         "mtp_history_policy": "committed",
+        "mtp_history_auto_window_min_context": QSA_MTP_HISTORY_AUTO_WINDOW_MIN_CONTEXT,
+        "mtp_history_auto_window_tokens": QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS,
         "verify_strategy": "batched",
         "adaptive_depth_policy": "none",
     },
@@ -841,6 +854,10 @@ def fast_lane_env_stamp(
     if TENSOR_UNIT_GPU in have:
         stamp["MTPLX_HC_PREFILL_NAX"] = "1"
         stamp["MTPLX_QSA_NAX_HALF2"] = "1"
+        # On tensor-unit GPUs (M5+), qsa_nax_half2_tokens beats dense-masked
+        # head-chunked SDPA right past the 2048 dense QSA budget (794 vs 1014
+        # launches, -1.34 ms at 4K) with identical sparse semantics.
+        stamp["MTPLX_QSA_GATHER_MIN_CONTEXT"] = "2048"
     return stamp
 
 
@@ -913,3 +930,92 @@ def explain_rows(family: str | None, config: dict | None = None) -> list[dict[st
             }
         rows.append(row)
     return rows
+
+
+#: Law 2 compiled-verify fence: below 64K tokens dense S-Mode requests keep
+#: native full-width KVCache so compiled verify graphbanks never regress,
+#: unless explicitly overridden via ``MTPLX_SMODE_KV_CROSSOVER`` or
+#: ``MTPLX_SMODE_TIERED_KV_MIN_CONTEXT``.
+DEFAULT_SMODE_COMPILED_VERIFY_KV_MIN_CONTEXT: int = 65_536
+
+
+def smode_tiered_rot_kv_eligible(
+    *,
+    prompt_len: int,
+    max_tokens: int = 0,
+    profile: Any | None = None,
+    compute_mode: Any | None = None,
+    kv_quant_runtime_enabled: bool | None = None,
+    kv_compiled_verify_min_context: int | None = None,
+    kv_crossover_tokens: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Single source of truth for S-Mode runtime tiered rotated KV eligibility.
+
+    Consults ``profile.kv_quant_runtime_enabled``, ``kv_crossover_tokens``,
+    ``kv_compiled_verify_min_context`` (64K default), and explicit env overrides
+    (``MTPLX_SMODE_KV_CROSSOVER``, ``MTPLX_SMODE_TIERED_KV_MIN_CONTEXT``).
+    Shared by both admission/budgeting (``V3SchedulerConfig.from_memory_plan``)
+    and runtime conversion (``_SModeRequestSession.maybe_convert_cache_to_tiered_rot_kv``)
+    so admission never under-prices full-width KV kept below the 64K fence.
+    """
+    source = os.environ if env is None else env
+    eff_profile = (
+        profile
+        if profile is not None
+        else (compute_mode if hasattr(compute_mode, "kv_quant_runtime_enabled") else None)
+    )
+    raw_mode = (
+        getattr(eff_profile, "compute_mode", None)
+        if compute_mode is None
+        else getattr(compute_mode, "compute_mode", compute_mode)
+    )
+    mode_str = str(getattr(raw_mode, "wire_name", raw_mode) or "").strip().lower()
+    if mode_str in ("", "lossless", "none", "0", "off", "false"):
+        return False
+
+    crossover_env = str(source.get("MTPLX_SMODE_KV_CROSSOVER") or "").strip()
+    has_explicit_crossover = bool(crossover_env)
+
+    if kv_quant_runtime_enabled is None:
+        runtime_enabled = bool(getattr(eff_profile, "kv_quant_runtime_enabled", True))
+    else:
+        runtime_enabled = bool(kv_quant_runtime_enabled)
+    if not runtime_enabled and not has_explicit_crossover:
+        return False
+
+    if kv_crossover_tokens is not None:
+        crossover = int(kv_crossover_tokens)
+    elif has_explicit_crossover:
+        try:
+            crossover = int(crossover_env)
+        except ValueError:
+            crossover = int(getattr(eff_profile, "kv_crossover_tokens", 0) or 0)
+    else:
+        crossover = int(getattr(eff_profile, "kv_crossover_tokens", 0) or 0)
+    total_ctx = int(prompt_len) + max(0, int(max_tokens))
+    if crossover > 0 and total_ctx <= crossover:
+        return False
+
+    if not has_explicit_crossover:
+        if kv_compiled_verify_min_context is not None:
+            default_min_ctx = int(kv_compiled_verify_min_context)
+        else:
+            raw_prof_min = getattr(eff_profile, "kv_compiled_verify_min_context", None)
+            default_min_ctx = (
+                DEFAULT_SMODE_COMPILED_VERIFY_KV_MIN_CONTEXT
+                if raw_prof_min is None
+                else int(raw_prof_min)
+            )
+        raw_min = str(source.get("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT") or "").strip()
+        if raw_min:
+            try:
+                min_ctx = int(raw_min)
+            except ValueError:
+                min_ctx = default_min_ctx
+        else:
+            min_ctx = default_min_ctx
+        if int(prompt_len) < min_ctx:
+            return False
+
+    return True
