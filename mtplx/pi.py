@@ -400,6 +400,7 @@ def merge_pi_provider_config(
     fresh: dict[str, Any],
     *,
     refresh_window: bool = True,
+    live_text_only: bool = False,
 ) -> dict[str, Any]:
     """User-preserving merge of the MTPLX provider block (#282 clobber fix).
 
@@ -482,11 +483,15 @@ def merge_pi_provider_config(
         for index, entry in enumerate(result_models):
             if isinstance(entry, dict) and str(entry.get("id")) == fresh_id:
                 merged_model = _fill_missing_deep(entry, fresh_model)
-                # ``input`` upgrade rule (see docstring): the engine's
-                # positive vision knowledge wins; its absence never
-                # downgrades a user-taught value.
+                # ``input`` upgrade/downgrade rule (SYNC PAIR: PiIntegration.mergedProviderConfig):
+                # the engine's positive vision knowledge wins; an explicit live
+                # ``vision == False`` (``live_text_only``) drops stale ``"image"``
+                # so Pi does not send images to a running text-only server; an
+                # unknown/offline probe never downgrades a user-taught value.
                 fresh_input = fresh_model.get("input")
-                if isinstance(fresh_input, list) and "image" in fresh_input:
+                if live_text_only or (
+                    isinstance(fresh_input, list) and "image" in fresh_input
+                ):
                     merged_model["input"] = fresh_input
                 if refresh_window and _window_fields_written_by_mtplx(entry):
                     merged_model["contextWindow"] = fresh_model.get("contextWindow")
@@ -505,6 +510,7 @@ def merge_pi_models_config(
     provider_config: dict[str, Any],
     provider_id: str = PI_PROVIDER_ID,
     refresh_window: bool = True,
+    live_text_only: bool = False,
 ) -> dict[str, Any]:
     """Merge or create a Pi ``models.json`` payload.
 
@@ -523,6 +529,7 @@ def merge_pi_models_config(
         providers.get(str(provider_id)),
         provider_config,
         refresh_window=refresh_window,
+        live_text_only=live_text_only,
     )
     payload["providers"] = providers
     return payload
@@ -575,29 +582,56 @@ def pi_lists_model(
     )
 
 
+def _synced_pi_input(existing_input: Any, *, live_vision: bool) -> list[str]:
+    """Compute Pi's model ``input`` list for an authoritative ``live_vision``."""
+    cleaned = (
+        [item for item in existing_input if isinstance(item, str)]
+        if isinstance(existing_input, list)
+        else []
+    )
+    if not live_vision:
+        filtered = [item for item in cleaned if item != "image"]
+        return filtered if filtered else ["text"]
+    out = list(cleaned)
+    if "text" not in out:
+        out.insert(0, "text")
+    if "image" not in out:
+        out.append("image")
+    return out
+
+
 def refresh_pi_models_window(
     model_id: str,
     window: int,
     *,
     path: str | Path | None = None,
     provider_id: str = PI_PROVIDER_ID,
+    live_vision: bool | None = None,
 ) -> dict[str, Any]:
-    """Give MTPLX's own Pi entry for ``model_id`` the window the server serves.
+    """Give MTPLX's own Pi entry for ``model_id`` the window (and live vision
+    capability) the server serves.
 
     That window (``served_execution_window``) exists only once the model is
     loaded, so the CLI's Pi handoff calls this after startup, as the app
     re-syncs Pi once its daemon answers. Only a pair MTPLX wrote changes;
     the entry's other fields, other models and a pair the user edited stay.
+    When ``live_vision`` is explicitly ``True`` or ``False`` (from the live
+    server's ``/health`` ``vision.enabled``), the entry's ``input`` list is
+    updated accordingly (even when ``window <= 0``); when ``None``, existing
+    ``input`` values are preserved untouched.
     """
 
     config_path = pi_models_json_path(path)
+    has_window = int(window) > 0
     result: dict[str, Any] = {
         "config_path": str(config_path),
         "context_window": int(window),
         "written": False,
+        "window_updated": False,
+        "vision_updated": False,
         "backup_path": None,
     }
-    if int(window) <= 0 or not config_path.exists():
+    if (not has_window and live_vision is None) or not config_path.exists():
         return result
     existing, _existing_text = load_config_file(config_path)
     providers = existing.get("providers")
@@ -605,22 +639,105 @@ def refresh_pi_models_window(
     models = provider.get("models") if isinstance(provider, dict) else None
     if not isinstance(models, list):
         return result
-    refreshed = [
-        {**entry, "contextWindow": int(window), "maxTokens": int(window)}
-        if isinstance(entry, dict)
-        and str(entry.get("id")) == str(model_id)
-        and _window_fields_written_by_mtplx(entry)
-        else entry
-        for entry in models
-    ]
+    matched_entry: dict[str, Any] | None = None
+    for entry in models:
+        if isinstance(entry, dict) and str(entry.get("id")) == str(model_id):
+            matched_entry = entry
+            break
+    mtplx_owned = bool(
+        matched_entry is not None and _window_fields_written_by_mtplx(matched_entry)
+    )
+    window_updated = False
+    vision_updated = False
+    refreshed: list[Any] = []
+    for entry in models:
+        if isinstance(entry, dict) and str(entry.get("id")) == str(model_id):
+            updated = dict(entry)
+            if has_window and _window_fields_written_by_mtplx(entry):
+                if (
+                    updated.get("contextWindow") != int(window)
+                    or updated.get("maxTokens") != int(window)
+                ):
+                    window_updated = True
+                updated["contextWindow"] = int(window)
+                updated["maxTokens"] = int(window)
+            if live_vision is not None:
+                synced_input = _synced_pi_input(
+                    updated.get("input"), live_vision=bool(live_vision)
+                )
+                if updated.get("input") != synced_input:
+                    vision_updated = True
+                updated["input"] = synced_input
+            refreshed.append(updated)
+        else:
+            refreshed.append(entry)
     merged = {
         **existing,
         "providers": {**providers, provider_id: {**provider, "models": refreshed}},
     }
     written, backup_path = _write_models_json(config_path, existing, merged)
     result["written"] = written
+    result["window_updated"] = window_updated
+    result["vision_updated"] = vision_updated
     result["backup_path"] = str(backup_path) if backup_path is not None else None
+    if matched_entry is not None and has_window:
+        ext_path = pi_request_policy_extension_path(config_path)
+        if mtplx_owned:
+            if written or ext_path.exists():
+                write_pi_request_policy_extension(
+                    model_id=model_id,
+                    uncapped=True,
+                    injected_max_tokens=int(window),
+                    path=config_path,
+                )
+        elif ext_path.exists():
+            # User-owned window/cap pair: disable managed cap stripping without
+            # touching models.json (or overwriting a user-owned extension).
+            raw_max = matched_entry.get("maxTokens")
+            fallback_cap = (
+                int(raw_max)
+                if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+                else int(window)
+            )
+            write_pi_request_policy_extension(
+                model_id=model_id,
+                uncapped=False,
+                injected_max_tokens=fallback_cap,
+                path=config_path,
+            )
     return result
+
+
+def _entry_mtplx_owned_window(
+    model_id: str,
+    written_provider: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(mtplx_owned, entry)`` for ``model_id`` in ``written_provider``."""
+
+    for entry in written_provider.get("models") or []:
+        if isinstance(entry, dict) and str(entry.get("id")) == str(model_id):
+            return _window_fields_written_by_mtplx(entry), entry
+    return True, None
+
+
+def _generated_max_tokens(
+    model_id: str,
+    written_provider: dict[str, Any],
+    fresh_provider: dict[str, Any],
+) -> int:
+    """Output ceiling Pi generates for ``model_id`` (SYNC PAIR: ``PiIntegration.generatedMaxTokens``).
+
+    On pre-daemon writes with ``keep_window=True``, ``models.json`` keeps an
+    earlier launch's MTPLX-written ``contextWindow``/``maxTokens`` pair; the
+    request-policy extension must strip that kept ``maxTokens`` value (what Pi
+    actually serializes) rather than the fresh guess. A user-edited pair is
+    their explicit cap and is never stripped.
+    """
+
+    mtplx_owned, entry = _entry_mtplx_owned_window(model_id, written_provider)
+    if mtplx_owned and entry is not None:
+        return int(entry["maxTokens"])
+    return int(fresh_provider["models"][0]["maxTokens"])
 
 
 def write_pi_models_config(
@@ -635,6 +752,8 @@ def write_pi_models_config(
     max_tokens: int | None = PI_DEFAULT_MAX_TOKENS,
     vision: bool = False,
     keep_window: bool = False,
+    live_vision: bool | None = None,
+    live_text_only: bool = False,
 ) -> dict[str, Any]:
     """Write the MTPLX provider into Pi's config and return a handoff payload.
 
@@ -653,6 +772,12 @@ def write_pi_models_config(
         # moved or written.
         existing, _existing_text = load_config_file(config_path)
 
+    effective_live_text_only = bool(live_text_only or live_vision is False)
+    effective_vision = (
+        False
+        if effective_live_text_only
+        else (True if live_vision is True else bool(vision))
+    )
     provider_config = build_pi_provider_config(
         base_url=base_url,
         model_id=model_id,
@@ -660,29 +785,32 @@ def write_pi_models_config(
         api_key=api_key,
         context_window=context_window,
         max_tokens=max_tokens,
-        vision=vision,
+        vision=effective_vision,
     )
     merged = merge_pi_models_config(
         existing,
         provider_config=provider_config,
         provider_id=provider_id,
         refresh_window=not keep_window,
+        live_text_only=effective_live_text_only,
     )
     config_path.parent.mkdir(parents=True, exist_ok=True)
     written, backup_path = _write_models_json(config_path, existing, merged)
+    written_provider = merged["providers"][str(provider_id)]
+    mtplx_owned, written_entry = _entry_mtplx_owned_window(model_id, written_provider)
     # With keep_window the file may keep another window than the one passed.
-    written_window = next(
-        (
-            entry.get("contextWindow")
-            for entry in merged["providers"][str(provider_id)].get("models") or []
-            if isinstance(entry, dict) and str(entry.get("id")) == str(model_id)
-        ),
-        None,
+    written_window = (
+        written_entry.get("contextWindow")
+        if isinstance(written_entry, dict)
+        else None
     )
+    effective_uncapped = (max_tokens is None) and mtplx_owned
     request_policy_extension_path = write_pi_request_policy_extension(
         model_id=model_id,
-        uncapped=max_tokens is None,
-        injected_max_tokens=int(provider_config["models"][0]["maxTokens"]),
+        uncapped=effective_uncapped,
+        injected_max_tokens=_generated_max_tokens(
+            model_id, written_provider, provider_config
+        ),
         path=config_path,
     )
     settings_extension_path = write_pi_settings_extension(config_path)
@@ -702,6 +830,6 @@ def write_pi_models_config(
         "no_hidden_max_tokens": max_tokens is None,
         "request_policy_extension_path": str(request_policy_extension_path),
         "settings_extension_path": str(settings_extension_path),
-        "uncapped_request_policy": max_tokens is None,
+        "uncapped_request_policy": effective_uncapped,
         "written": written,
     }

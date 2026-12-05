@@ -334,6 +334,131 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
     ),
+    # Qwen 4 35B-A3B (MTPLX 3): the released Qwen 4 mixture-of-experts trunk
+    # (256 routed experts, 8 active), a qwen4_moe checkpoint with its MTP head,
+    # the full BF16 vision tower and an n-gram table that streams from SSD.
+    # Mirrors MTPLXModelOption.swift byte-for-byte.
+    CatalogModel(
+        id="qwen4-35b-a3b-bare-speed",
+        display_name="Qwen 4 35B-A3B Bare Speed",
+        detail=(
+            "Quickest burst chat speeds. Lower quality and slower on long "
+            "coding tasks."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        size_bytes=35_374_832_271,
+        peak_memory_gib=32.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-bare-speed",
+            "Qwen4 35B-A3B Bare Speed",
+            "Qwen 4 Bare Speed",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+    ),
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-speed",
+        display_name="Qwen 4 35B-A3B Optimized Speed",
+        detail=(
+            "4-bit dynamic quant. Great coding speeds and good quality."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+        size_bytes=37_447_459_022,
+        peak_memory_gib=36.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-speed",
+            "Qwen4 35B-A3B Optimized Speed",
+            "Qwen 4 Optimized Speed",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+    ),
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-quality",
+        display_name="Qwen 4 35B-A3B Optimized Quality",
+        detail=(
+            "8-bit dynamic quant. Good coding speeds and perfect quality."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+        size_bytes=52_224_663_340,
+        peak_memory_gib=64.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-quality",
+            "Qwen4 35B-A3B Optimized Quality",
+            "Qwen 4 Optimized Quality",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
+    ),
+    # Qwen 4 35B-A3B FP16 precision siblings: the same quantized packs, every
+    # 16-bit tensor cast bf16 -> fp16, so M1 and M2 Macs (no native bf16) run
+    # the identical model. The legacy tier's face of the trio.
+    CatalogModel(
+        id="qwen4-35b-a3b-bare-speed-fp16",
+        display_name="Qwen 4 35B-A3B Bare Speed FP16",
+        detail=(
+            "Quickest burst chat speeds. Lower quality and slower on long "
+            "coding tasks. FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
+        size_bytes=35_374_836_970,
+        peak_memory_gib=32.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-bare-speed-fp16",
+            "Qwen4 35B-A3B Bare Speed FP16",
+            "Qwen 4 Bare Speed FP16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+    ),
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-speed-fp16",
+        display_name="Qwen 4 35B-A3B Optimized Speed FP16",
+        detail=(
+            "4-bit dynamic quant. Great coding speeds and good quality. "
+            "FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+        size_bytes=37_447_464_092,
+        peak_memory_gib=36.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-speed-fp16",
+            "Qwen4 35B-A3B Optimized Speed FP16",
+            "Qwen 4 Optimized Speed FP16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+    ),
+    CatalogModel(
+        id="qwen4-35b-a3b-optimized-quality-fp16",
+        display_name="Qwen 4 35B-A3B Optimized Quality FP16",
+        detail=(
+            "8-bit dynamic quant. Good coding speeds and perfect quality. "
+            "FP16 build for M1 and M2 Macs."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
+        size_bytes=52_224_669_477,
+        peak_memory_gib=64.0,
+        recommended_tiers=frozenset({LEGACY_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-optimized-quality-fp16",
+            "Qwen4 35B-A3B Optimized Quality FP16",
+            "Qwen 4 Optimized Quality FP16",
+        ),
+        vision_required=True,
+        expected_vision_tensors=_QWEN3_VL_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_F16,
+    ),
     # Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
     # Qwen4-generation preview (GDN hybrid MoE + Qwen Sparse Attention +
     # n-gram memory sidecar). The 32 GB n-gram table streams from SSD by
@@ -887,6 +1012,19 @@ def _is_qualified_repo_ref(text: str, folder: Path) -> bool:
     return True
 
 
+def _hf_cache_repo_id(text: str) -> str | None:
+    """Extract ``owner/repo`` from an enclosing HF Hub ``models--<owner>--<repo>`` dir."""
+
+    for part in Path(text).expanduser().parts:
+        if part.startswith("models--"):
+            rest = part[len("models--") :]
+            if "--" in rest:
+                owner, repo = rest.split("--", 1)
+                if owner and repo:
+                    return f"{owner}/{repo}"
+    return None
+
+
 def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
     """Match a model reference (id, HF repo, HF URL, path, alias) to the catalog."""
 
@@ -904,6 +1042,16 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
         if "://" in text:
             return None
         qualified_repo = _is_qualified_repo_ref(text, folder)
+    if not qualified_repo:
+        cache_repo_id = _hf_cache_repo_id(text)
+        if cache_repo_id is not None:
+            norm_cache_repo = _normalized(cache_repo_id)
+            for model in OFFICIAL_CATALOG:
+                if norm_cache_repo == _normalized(model.hf_model_id):
+                    if model.id in PACK_IDENTITIES and folder.is_dir() and pack_identity_problem(folder, model):
+                        continue
+                    return model
+            return None
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
     for model in OFFICIAL_CATALOG:
@@ -913,9 +1061,12 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
             _normalized(model.hf_model_id),
             *(_normalized(alias) for alias in model.aliases),
         }
-        matched = normalized in candidates if qualified_repo else (
-            normalized in candidates or basename in candidates
-        )
+        if qualified_repo:
+            matched = normalized in candidates
+        else:
+            repo_basename = _normalized(model.hf_model_id.rsplit("/", 1)[-1])
+            basename_candidates = candidates | {repo_basename}
+            matched = normalized in candidates or basename in basename_candidates
         if matched:
             # A folder under a pack's name is that pack only if it says so (PACK_IDENTITIES).
             if model.id in PACK_IDENTITIES and folder.is_dir() and pack_identity_problem(folder, model):

@@ -148,7 +148,13 @@ def _patch_config(path: Path) -> bool:
 
     config = json.loads(path.read_text(encoding="utf-8"))
     touched = False
-    for section in (config, config.get("text_config"), config.get("vision_config"), config.get("mtp_config")):
+    for section in (
+        config,
+        config.get("text_config"),
+        config.get("vision_config"),
+        config.get("mtp_config"),
+        config.get("block_drafting"),
+    ):
         if not isinstance(section, dict):
             continue
         for key in _FLOAT_TYPE_KEYS:
@@ -282,6 +288,9 @@ def derive(
                 _clone(item, target)
                 copied.append(str(relative))
         config_patched = _patch_config(partial / "config.json")
+        block_drafter_config = partial / "block_drafter" / "config.json"
+        if block_drafter_config.is_file():
+            config_patched = _patch_config(block_drafter_config) or config_patched
         if inkling:
             from .forge_inkling import REVISION, stamp_fp16_variant
 

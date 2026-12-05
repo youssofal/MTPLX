@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import difflib
 import hashlib
 import json
+import math
 import os
 import platform
 import random
@@ -158,6 +160,7 @@ from mtplx.server_urls import (
     is_wildcard_bind,
     local_url_for_bind,
     network_url_for_bind,
+    url_host,
 )
 from mtplx.kv_quant import paged_kv_quant_mode_from_env
 from mtplx.runtime_options import (
@@ -1213,6 +1216,58 @@ def _apply_model_contract_depth_default(
     )
 
 
+# Qwen 4 35B-A3B serve packs (MTPLX v3: released qwen4_moe + FP16 siblings for
+# M1/M2 Macs). Kept in sync with mtplx/model_catalog.py and Swift MTPLXModelOption.
+QWEN4_35B_A3B_BARE_SPEED_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-bare-speed"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-optimized-speed"
+QWEN4_35B_A3B_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-optimized-quality"
+QWEN4_35B_A3B_BARE_SPEED_FP16_PUBLIC_MODEL_ID = "mtplx-qwen4-35b-a3b-bare-speed-fp16"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID = (
+    "mtplx-qwen4-35b-a3b-optimized-speed-fp16"
+)
+QWEN4_35B_A3B_OPTIMIZED_QUALITY_FP16_PUBLIC_MODEL_ID = (
+    "mtplx-qwen4-35b-a3b-optimized-quality-fp16"
+)
+QWEN4_35B_A3B_BARE_SPEED_HF_MODEL_ID = "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed"
+QWEN4_35B_A3B_OPTIMIZED_SPEED_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+)
+QWEN4_35B_A3B_OPTIMIZED_QUALITY_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality"
+)
+QWEN4_35B_A3B_BARE_SPEED_FP16_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16"
+)
+QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16"
+)
+QWEN4_35B_A3B_OPTIMIZED_QUALITY_FP16_HF_MODEL_ID = (
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16"
+)
+_QWEN4_35B_A3B_PACK_SPECS = (
+    (QWEN4_35B_A3B_BARE_SPEED_PUBLIC_MODEL_ID, QWEN4_35B_A3B_BARE_SPEED_HF_MODEL_ID),
+    (
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_HF_MODEL_ID,
+    ),
+    (
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_HF_MODEL_ID,
+    ),
+    (
+        QWEN4_35B_A3B_BARE_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_BARE_SPEED_FP16_HF_MODEL_ID,
+    ),
+    (
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
+    ),
+    (
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_FP16_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_FP16_HF_MODEL_ID,
+    ),
+)
+
 # Quantized 27B flagships whose measured default profile is turbo. This is
 # the same launch rule the macOS app applies in MTPLXCommandBuilder
 # (Speed/Quality/Speed-FP16 -> turbo): NAX verify kernels +22-40% chat decode
@@ -1285,6 +1340,21 @@ _TURBO_DEFAULT_PUBLIC_MODEL_IDS = frozenset(
         # in the confirm triple.
         FLASH_NEXT_BARE_SPEED_PUBLIC_MODEL_ID,
         FLASH_NEXT_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        # Qwen 4 35B-A3B serve packs (BF16 for M3-M5 + FP16 siblings for M1/M2).
+        # Include both canonical public model ids and sanitized HF repo basenames
+        # so pre-download and post-download CLI launches both resolve turbo.
+        QWEN4_35B_A3B_BARE_SPEED_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_BARE_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_SPEED_FP16_PUBLIC_MODEL_ID,
+        QWEN4_35B_A3B_OPTIMIZED_QUALITY_FP16_PUBLIC_MODEL_ID,
+        "qwen4-35b-a3b-mtplx-bare-speed",
+        "qwen4-35b-a3b-mtplx-optimized-speed",
+        "qwen4-35b-a3b-mtplx-optimized-quality",
+        "qwen4-35b-a3b-mtplx-bare-speed-fp16",
+        "qwen4-35b-a3b-mtplx-optimized-speed-fp16",
+        "qwen4-35b-a3b-mtplx-optimized-quality-fp16",
     }
 )
 
@@ -2852,7 +2922,14 @@ def _build_doctor_report(args: Any) -> dict[str, Any]:
             diag_port = 8000
     else:
         diag_port = 8000
-    health = _http_json(f"http://{host}:{diag_port}/health", timeout=1.0)
+    health_url = f"http://{host}:{diag_port}/health"
+    health = (
+        _http_json(health_url, timeout=1.0, api_key=api_key)
+        if api_key
+        else _http_json(health_url, timeout=1.0)
+    )
+    if isinstance(health, Mapping) and isinstance(health.get("overdrive"), Mapping):
+        report["overdrive"] = dict(health["overdrive"])
     report["compiled_verify"] = _compiled_verify_fence_report(args, health)
     report["diagnostics"] = build_diagnostics_payload(
         model_cache=getattr(args, "model_cache", None),
@@ -2978,6 +3055,65 @@ def _doctor_explain_family_settings(health: dict[str, Any] | None) -> dict[str, 
     return {"model": model_ref, "family": family, "rows": explain_rows(family, config)}
 
 
+def _format_overdrive_status_line(overdrive: Mapping[str, Any]) -> str | None:
+    """Format `/health` ``overdrive`` telemetry for ``mtplx status`` / ``doctor``."""
+
+    def _text(key: str) -> str | None:
+        raw = overdrive.get(key)
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        return cleaned or None
+
+    def _number(key: str) -> float | None:
+        raw = overdrive.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        return val if math.isfinite(val) else None
+
+    mode = _text("mode")
+    active_tier = _text("active_tier")
+    gpu_freq_mhz = _number("gpu_freq_mhz")
+    die_temp_c = _number("die_temp_c")
+    fan_rpm_val = _number("fan_rpm")
+    fan_rpm = int(round(fan_rpm_val)) if fan_rpm_val is not None else None
+    guard_state = _text("thermal_guard_state")
+    chassis_class = _text("chassis_class")
+    supported = (
+        overdrive.get("supported")
+        if isinstance(overdrive.get("supported"), bool)
+        else None
+    )
+    reason = _text("reason")
+
+    if supported is False:
+        detail = f" ({reason})" if reason else ""
+        return f"overdrive (experimental): unsupported{detail}"
+
+    parts: list[str] = []
+    if mode:
+        parts.append(mode)
+    if active_tier:
+        parts.append(f"active={active_tier}")
+    if gpu_freq_mhz is not None:
+        parts.append(f"{gpu_freq_mhz:.0f} MHz")
+    if die_temp_c is not None:
+        parts.append(f"{die_temp_c:.1f} C")
+    if fan_rpm is not None:
+        parts.append(f"{fan_rpm} RPM")
+    if guard_state:
+        parts.append(f"guard={guard_state.replace('_', ' ')}")
+    if chassis_class:
+        parts.append(chassis_class)
+    if not parts and not reason:
+        return None
+    summary = " · ".join(parts) if parts else "reported"
+    if reason:
+        summary = f"{summary} ({reason})"
+    return f"overdrive (experimental): {summary}"
+
+
 def _render_doctor_report(args: Any, report: dict[str, Any]) -> int:
     if isinstance(report.get("explain"), dict):
         from mtplx.lane_explain import render_explain_lines
@@ -3004,6 +3140,11 @@ def _render_doctor_report(args: Any, report: dict[str, Any]) -> int:
                 f"<= {fence.get('max_context_tokens')} tokens "
                 f"({fence.get('max_context_source')})"
             )
+        overdrive = report.get("overdrive")
+        if isinstance(overdrive, Mapping):
+            overdrive_line = _format_overdrive_status_line(overdrive)
+            if overdrive_line:
+                print(overdrive_line)
         if report.get("bundle"):
             print(f"bundle: {report['bundle']['bundle_dir']}")
             print(f"zip: {report['bundle']['bundle_zip']}")
@@ -3039,6 +3180,11 @@ def _render_doctor_report(args: Any, report: dict[str, Any]) -> int:
             f"{'available' if thermal.get('available') else 'not configured'}"
             f" ({selected.get('kind') or 'none'})"
         )
+        overdrive = report.get("overdrive")
+        if isinstance(overdrive, Mapping):
+            overdrive_line = _format_overdrive_status_line(overdrive)
+            if overdrive_line:
+                print(overdrive_line)
         structured = next(
             (
                 check
@@ -3173,6 +3319,7 @@ def _render_doctor_report(args: Any, report: dict[str, Any]) -> int:
 
 
 def cmd_inspect_model_public(args: Any) -> int:
+    as_json = bool(getattr(args, "json", False))
     model_args = list(getattr(args, "model_args", []) or [])
     if model_args and model_args[0] == "model":
         model_args = model_args[1:]
@@ -3182,15 +3329,30 @@ def cmd_inspect_model_public(args: Any) -> int:
         or (model_args[0] if model_args else None)
     )
     if len(model_args) > 1:
-        raise SystemExit("inspect accepts exactly one model path/repo id")
+        message = "inspect accepts exactly one model path/repo id"
+        if as_json:
+            _print({"error": "invalid_arguments", "detail": message})
+            return 2
+        raise SystemExit(message)
     if not model:
-        raise SystemExit("inspect requires MODEL or --model MODEL")
+        message = "inspect requires MODEL or --model MODEL"
+        if as_json:
+            _print({"error": "invalid_arguments", "detail": message})
+            return 2
+        raise SystemExit(message)
     try:
-        inspection = inspect_model(model).to_dict()
+        if as_json:
+            with contextlib.redirect_stdout(sys.stderr):
+                inspection = inspect_model(model).to_dict()
+        else:
+            inspection = inspect_model(model).to_dict()
     except Exception as exc:
-        _print({"error": "inspect failed", "model": model, "detail": str(exc)})
+        if as_json:
+            _print({"error": "inspect failed", "model": model, "detail": str(exc)})
+        else:
+            print(f"error: inspect failed for {model}: {exc}", file=sys.stderr)
         return 1
-    if getattr(args, "json", False):
+    if as_json:
         _print(inspection)
     else:
         _print_inspect_human(inspection)
@@ -6876,36 +7038,622 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
     return 1 if failed else 0
 
 
-def cmd_list_public(args: Any) -> int:
+def _normalize_model_key(value: str) -> str:
+    return value.strip().lower().replace("\\", "/").replace("--", "/")
+
+
+def _app_synthetic_model_ids(repo_id: str, dir_name: str) -> tuple[str, ...]:
+    """Mirror MTPLXModelOption synthetic ids for cross-surface settings parity."""
+
+    ids: list[str] = []
+    cleaned_repo = repo_id.strip()
+    if cleaned_repo:
+        safe_custom = cleaned_repo.lower().replace("/", "--").replace("_", "-")
+        ids.append(f"custom-{safe_custom}")
+    cleaned_dir = dir_name.strip()
+    if cleaned_dir:
+        safe_local = re.sub(r"[^a-z0-9.-]+", "-", cleaned_dir.lower())
+        if safe_local:
+            ids.append(f"local-{safe_local}")
+            ids.append(f"forged-{safe_local}")
+    return tuple(ids)
+
+
+def _model_row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute canonical id, display name, and match keys for a cached model row."""
+
+    from mtplx.hf_loader import safe_model_name
+    from mtplx.model_catalog import (
+        PACK_IDENTITIES,
+        catalog_model_matching,
+        pack_identity_problem,
+    )
+
+    raw_path = str(row.get("path") or "")
+    path = Path(raw_path) if raw_path else Path()
+    repo_id = str(row.get("repo_id") or path.name)
+    dir_name = path.name if raw_path and path.parent.name != "snapshots" else ""
+    if "/" in repo_id and not repo_id.startswith(("/", "./", "../", "~")):
+        catalog = catalog_model_matching(repo_id)
+        if (
+            catalog is not None
+            and raw_path
+            and catalog.id in PACK_IDENTITIES
+            and path.is_dir()
+            and pack_identity_problem(path, catalog)
+        ):
+            catalog = None
+    else:
+        catalog = (
+            catalog_model_matching(path) if raw_path else None
+        ) or catalog_model_matching(repo_id)
+
+    canonical_id = catalog.id if catalog is not None else repo_id
+    display_name = catalog.display_name if catalog is not None else repo_id
+
+    primary_raw: list[str] = [canonical_id, repo_id, safe_model_name(repo_id)]
+    if dir_name:
+        primary_raw.append(dir_name)
+    primary_raw.extend(_app_synthetic_model_ids(repo_id, dir_name))
+    if raw_path:
+        primary_raw.append(raw_path)
+        try:
+            primary_raw.append(str(path.resolve(strict=False)))
+        except OSError:
+            pass
+    if catalog is not None:
+        primary_raw.extend([catalog.id, catalog.hf_model_id, catalog.display_name])
+        primary_raw.extend(catalog.aliases)
+
+    exact_keys: set[str] = set()
+    norm_keys: set[str] = set()
+    for item in primary_raw:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        exact_keys.add(text.lower())
+        norm_keys.add(_normalize_model_key(text))
+
+    short_keys: set[str] = set()
+    if "/" in repo_id:
+        short_keys.add(repo_id.split("/", 1)[1].strip().lower())
+    if "--" in dir_name:
+        short_keys.add(dir_name.split("--", 1)[1].strip().lower())
+    short_keys.discard("")
+
+    return {
+        "id": canonical_id,
+        "name": display_name,
+        "repo_id": repo_id,
+        "dir_name": dir_name,
+        "path": raw_path,
+        "exact_keys": exact_keys,
+        "norm_keys": norm_keys,
+        "short_keys": short_keys,
+        "cleanup_identifiers": tuple(dict.fromkeys(x for x in primary_raw if str(x).strip())),
+    }
+
+
+def _identity_matches_token(identity: Mapping[str, Any], token: str) -> bool:
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered in identity["exact_keys"]:
+        return True
+    return _normalize_model_key(cleaned) in identity["norm_keys"]
+
+
+def _arrange_models_with_settings(
+    rows: list[dict[str, Any]],
+    *,
+    hidden_models: list[str],
+    model_order: list[str],
+) -> list[dict[str, Any]]:
+    """Enrich and order cached model rows according to shared settings.json."""
+
+    enriched: list[tuple[int, int, int, dict[str, Any]]] = []
+    for orig_index, raw_row in enumerate(rows):
+        identity = _model_row_identity(raw_row)
+        is_hidden = any(
+            _identity_matches_token(identity, token) for token in hidden_models
+        )
+        order_index: int | None = None
+        for idx, token in enumerate(model_order):
+            if _identity_matches_token(identity, token):
+                order_index = idx
+                break
+        item = dict(raw_row)
+        item["id"] = identity["id"]
+        item["name"] = identity["name"]
+        item["hidden"] = is_hidden
+        item["order_index"] = order_index
+        group = 0 if order_index is not None else 1
+        sort_pos = order_index if order_index is not None else orig_index
+        enriched.append((group, sort_pos, orig_index, item))
+
+    enriched.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return [entry[3] for entry in enriched]
+
+
+def _resolve_model_selector(
+    ref: str,
+    rows: list[dict[str, Any]],
+    *,
+    allow_catalog_fallback: bool = True,
+    extra_candidates: Iterable[str] = (),
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve a model selector by id, repo_id, slug, dir name, or basename.
+
+    Returns ``(resolved, error_payload)``.
+    """
+
+    from mtplx.model_catalog import catalog_model_matching
+
+    cleaned = str(ref or "").strip()
+    if not cleaned:
+        return None, {
+            "error": "invalid_model",
+            "model": ref,
+            "detail": "model identifier must not be empty",
+            "suggestions": [],
+        }
+
+    identities = [(row, _model_row_identity(row)) for row in rows]
+
+    def _dedupe_by_id(
+        matches: list[tuple[dict[str, Any], dict[str, Any]]],
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        seen: set[str] = set()
+        unique: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for row, ident in matches:
+            key = str(ident["id"]).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append((row, ident))
+        return unique
+
+    primary_matches = _dedupe_by_id(
+        [pair for pair in identities if _identity_matches_token(pair[1], cleaned)]
+    )
+    if len(primary_matches) == 1:
+        row, ident = primary_matches[0]
+        return {**ident, "row": row, "installed": True}, None
+    if len(primary_matches) > 1:
+        candidates = [ident["id"] for _, ident in primary_matches]
+        return None, {
+            "error": "ambiguous_model",
+            "model": cleaned,
+            "detail": (
+                f"model selector {cleaned!r} matches multiple models: "
+                + ", ".join(candidates)
+            ),
+            "suggestions": candidates,
+        }
+
+    lowered = cleaned.lower()
+    norm = _normalize_model_key(cleaned)
+    short_matches = _dedupe_by_id(
+        [
+            pair
+            for pair in identities
+            if lowered in pair[1]["short_keys"] or norm in pair[1]["short_keys"]
+        ]
+    )
+    if len(short_matches) == 1:
+        row, ident = short_matches[0]
+        return {**ident, "row": row, "installed": True}, None
+    if len(short_matches) > 1:
+        candidates = [ident["id"] for _, ident in short_matches]
+        return None, {
+            "error": "ambiguous_model",
+            "model": cleaned,
+            "detail": (
+                f"model selector {cleaned!r} matches multiple models: "
+                + ", ".join(candidates)
+            ),
+            "suggestions": candidates,
+        }
+
+    if allow_catalog_fallback:
+        catalog = catalog_model_matching(cleaned)
+        if catalog is not None:
+            exact = {
+                catalog.id.lower(),
+                catalog.hf_model_id.lower(),
+                catalog.display_name.lower(),
+                *(a.lower() for a in catalog.aliases),
+            }
+            norm_set = {_normalize_model_key(v) for v in exact}
+            return {
+                "id": catalog.id,
+                "name": catalog.display_name,
+                "repo_id": catalog.hf_model_id,
+                "dir_name": "",
+                "path": "",
+                "exact_keys": exact,
+                "norm_keys": norm_set,
+                "short_keys": set(),
+                "cleanup_identifiers": (catalog.id, catalog.hf_model_id),
+                "row": None,
+                "installed": False,
+            }, None
+
+    for candidate in extra_candidates:
+        c_str = str(candidate or "").strip()
+        if not c_str:
+            continue
+        if c_str.lower() == lowered or _normalize_model_key(c_str) == norm:
+            return {
+                "id": c_str,
+                "name": c_str,
+                "repo_id": c_str,
+                "dir_name": "",
+                "path": "",
+                "exact_keys": {c_str.lower()},
+                "norm_keys": {_normalize_model_key(c_str)},
+                "short_keys": set(),
+                "cleanup_identifiers": (c_str,),
+                "row": None,
+                "installed": False,
+            }, None
+
+    # Build crisp suggestions from installed models and any extra candidates.
+    suggestion_pool: dict[str, str] = {}
+    for _, ident in identities:
+        canonical = str(ident["id"])
+        for alias in (
+            canonical,
+            str(ident["repo_id"]),
+            str(ident["dir_name"]),
+            *ident["short_keys"],
+        ):
+            text = alias.strip()
+            if text:
+                suggestion_pool.setdefault(text.lower(), canonical)
+    for extra in extra_candidates:
+        text = str(extra or "").strip()
+        if text:
+            suggestion_pool.setdefault(text.lower(), text)
+
+    close_keys = difflib.get_close_matches(
+        lowered, list(suggestion_pool.keys()), n=3, cutoff=0.45
+    )
+    suggestions: list[str] = []
+    for key in close_keys:
+        target_id = suggestion_pool[key]
+        if target_id not in suggestions:
+            suggestions.append(target_id)
+    if not suggestions and identities:
+        suggestions = list(dict.fromkeys(str(ident["id"]) for _, ident in identities))[:3]
+
+    detail = f"model not found: {cleaned!r}"
+    if suggestions:
+        if close_keys:
+            detail += f"; did you mean {suggestions[0]!r}?"
+        else:
+            detail += "; available: " + ", ".join(suggestions)
+    return None, {
+        "error": "model_not_found",
+        "model": cleaned,
+        "detail": detail,
+        "suggestions": suggestions,
+    }
+
+
+def _load_cached_model_rows(args: Any, *, quiet_stdout: bool = False) -> tuple[tuple[Path, ...], list[dict[str, Any]]]:
     from mtplx.hf_loader import list_cached_models, model_library_roots
+
+    def _collect() -> tuple[tuple[Path, ...], list[dict[str, Any]]]:
+        roots = model_library_roots(
+            getattr(args, "cache_dir", None),
+            search_dirs=getattr(args, "model_search_dirs", None),
+        )
+        rows = [
+            row.to_dict()
+            for row in list_cached_models(
+                cache_dir=getattr(args, "cache_dir", None),
+                search_dirs=getattr(args, "model_search_dirs", None),
+            )
+        ]
+        return roots, rows
+
+    if quiet_stdout:
+        with contextlib.redirect_stdout(sys.stderr):
+            return _collect()
+    return _collect()
+
+
+def _cmd_models_hide(args: Any) -> int:
+    from mtplx.app_settings import (
+        app_settings_path,
+        read_hidden_models,
+        write_hidden_models,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    _roots, rows = _load_cached_model_rows(args, quiet_stdout=as_json)
+    resolved, error = _resolve_model_selector(
+        args.model, rows, allow_catalog_fallback=True
+    )
+    if error is not None or resolved is None:
+        if as_json:
+            _print({"action": "hide", **(error or {"error": "model_not_found"})})
+        else:
+            print(f"mtplx models hide: {(error or {}).get('detail')}", file=sys.stderr)
+        return 1
+
+    canonical_id = str(resolved["id"])
+    current = read_hidden_models()
+    already_hidden = any(
+        _identity_matches_token(resolved, token) for token in current
+    )
+    if not already_hidden:
+        try:
+            updated = write_hidden_models([*current, canonical_id])
+        except (OSError, ValueError) as exc:
+            if as_json:
+                _print(
+                    {
+                        "action": "hide",
+                        "error": "settings_write_failed",
+                        "detail": str(exc),
+                        "model": canonical_id,
+                    }
+                )
+            else:
+                print(f"mtplx models hide: {exc}", file=sys.stderr)
+            return 1
+    else:
+        updated = current
+
+    payload = {
+        "action": "hide",
+        "id": canonical_id,
+        "name": resolved["name"],
+        "hidden": True,
+        "already_hidden": already_hidden,
+        "installed": bool(resolved.get("installed")),
+        "hidden_models": updated,
+        "settings_path": str(app_settings_path()),
+    }
+    if as_json:
+        _print(payload)
+    elif already_hidden:
+        print(f"Already hidden: {canonical_id}")
+    else:
+        print(
+            f"Hidden {canonical_id} ({resolved['name']}). "
+            f"Run `mtplx models unhide {shlex.quote(canonical_id)}` to show it again."
+        )
+    return 0
+
+
+def _cmd_models_unhide(args: Any) -> int:
+    from mtplx.app_settings import (
+        app_settings_path,
+        read_hidden_models,
+        write_hidden_models,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    _roots, rows = _load_cached_model_rows(args, quiet_stdout=as_json)
+    current = read_hidden_models()
+    resolved, error = _resolve_model_selector(
+        args.model,
+        rows,
+        allow_catalog_fallback=True,
+        extra_candidates=current,
+    )
+    if error is not None or resolved is None:
+        if as_json:
+            _print({"action": "unhide", **(error or {"error": "model_not_found"})})
+        else:
+            print(f"mtplx models unhide: {(error or {}).get('detail')}", file=sys.stderr)
+        return 1
+
+    canonical_id = str(resolved["id"])
+    remaining = [
+        token for token in current if not _identity_matches_token(resolved, token)
+    ]
+    was_hidden = len(remaining) != len(current)
+    if was_hidden:
+        try:
+            updated = write_hidden_models(remaining)
+        except (OSError, ValueError) as exc:
+            if as_json:
+                _print(
+                    {
+                        "action": "unhide",
+                        "error": "settings_write_failed",
+                        "detail": str(exc),
+                        "model": canonical_id,
+                    }
+                )
+            else:
+                print(f"mtplx models unhide: {exc}", file=sys.stderr)
+            return 1
+    else:
+        updated = current
+
+    payload = {
+        "action": "unhide",
+        "id": canonical_id,
+        "name": resolved["name"],
+        "hidden": False,
+        "was_hidden": was_hidden,
+        "hidden_models": updated,
+        "settings_path": str(app_settings_path()),
+    }
+    if as_json:
+        _print(payload)
+    elif was_hidden:
+        print(f"Unhid {canonical_id}.")
+    else:
+        print(f"Not hidden: {canonical_id}")
+    return 0
+
+
+def _cmd_models_reorder(args: Any) -> int:
+    from mtplx.app_settings import app_settings_path, write_model_order
+
+    as_json = bool(getattr(args, "json", False))
+    reset = bool(getattr(args, "reset", False))
+    raw_refs = list(getattr(args, "reorder_models", None) or [])
+
+    if reset and raw_refs:
+        message = "--reset cannot be combined with model names"
+        if as_json:
+            _print({"action": "reorder", "error": "invalid_arguments", "detail": message})
+        else:
+            print(f"mtplx models reorder: {message}", file=sys.stderr)
+        return 2
+    if not reset and not raw_refs:
+        message = "pass one or more model ids, or --reset to clear custom order"
+        if as_json:
+            _print({"action": "reorder", "error": "invalid_arguments", "detail": message})
+        else:
+            print(f"mtplx models reorder: {message}", file=sys.stderr)
+        return 2
+
+    if reset:
+        try:
+            written = write_model_order([])
+        except (OSError, ValueError) as exc:
+            if as_json:
+                _print(
+                    {
+                        "action": "reorder",
+                        "error": "settings_write_failed",
+                        "detail": str(exc),
+                    }
+                )
+            else:
+                print(f"mtplx models reorder: {exc}", file=sys.stderr)
+            return 1
+        payload = {
+            "action": "reorder",
+            "reset": True,
+            "model_order": written,
+            "settings_path": str(app_settings_path()),
+        }
+        if as_json:
+            _print(payload)
+        else:
+            print("Cleared custom model order.")
+        return 0
+
+    _roots, rows = _load_cached_model_rows(args, quiet_stdout=as_json)
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for ref in raw_refs:
+        resolved, error = _resolve_model_selector(
+            ref, rows, allow_catalog_fallback=True
+        )
+        if error is not None or resolved is None:
+            if as_json:
+                _print({"action": "reorder", **(error or {"error": "model_not_found"})})
+            else:
+                print(
+                    f"mtplx models reorder: {(error or {}).get('detail')}",
+                    file=sys.stderr,
+                )
+            return 1
+        canonical_id = str(resolved["id"])
+        if canonical_id not in seen:
+            seen.add(canonical_id)
+            ordered_ids.append(canonical_id)
+
+    try:
+        written = write_model_order(ordered_ids)
+    except (OSError, ValueError) as exc:
+        if as_json:
+            _print(
+                {
+                    "action": "reorder",
+                    "error": "settings_write_failed",
+                    "detail": str(exc),
+                }
+            )
+        else:
+            print(f"mtplx models reorder: {exc}", file=sys.stderr)
+        return 1
+
+    payload = {
+        "action": "reorder",
+        "reset": False,
+        "model_order": written,
+        "settings_path": str(app_settings_path()),
+    }
+    if as_json:
+        _print(payload)
+    else:
+        print("Updated model order:")
+        for index, model_id in enumerate(written, start=1):
+            print(f"  {index}. {model_id}")
+    return 0
+
+
+def cmd_list_public(args: Any) -> int:
+    action = getattr(args, "models_action", None)
+    if action == "hide":
+        return _cmd_models_hide(args)
+    if action == "unhide":
+        return _cmd_models_unhide(args)
+    if action == "reorder":
+        return _cmd_models_reorder(args)
+    if action in {"delete", "rm"}:
+        return _cmd_delete_cached_model(args, command_label="mtplx models delete")
 
     update_targets = getattr(args, "update", None)
     if update_targets is not None:
         return _cmd_models_update(args, update_targets)
     if getattr(args, "check", False):
         return _cmd_models_check(args)
-    roots = model_library_roots(
-        args.cache_dir, search_dirs=getattr(args, "model_search_dirs", None)
-    )
-    models = [
-        row.to_dict()
-        for row in list_cached_models(
-            cache_dir=args.cache_dir,
-            search_dirs=getattr(args, "model_search_dirs", None),
-        )
-    ]
+
+    from mtplx.app_settings import read_hidden_models, read_model_order
     from mtplx.model_folders import folders_report
 
-    folders = folders_report(args.cache_dir, search_dirs=getattr(args, "model_search_dirs", None))
+    as_json = bool(getattr(args, "json", False))
+    show_all = bool(getattr(args, "all", False))
+    roots, raw_models = _load_cached_model_rows(args, quiet_stdout=as_json)
+    if as_json:
+        with contextlib.redirect_stdout(sys.stderr):
+            folders = folders_report(
+                getattr(args, "cache_dir", None),
+                search_dirs=getattr(args, "model_search_dirs", None),
+            )
+    else:
+        folders = folders_report(
+            getattr(args, "cache_dir", None),
+            search_dirs=getattr(args, "model_search_dirs", None),
+        )
+
+    hidden_models = read_hidden_models()
+    model_order = read_model_order()
+    arranged = _arrange_models_with_settings(
+        raw_models,
+        hidden_models=hidden_models,
+        model_order=model_order,
+    )
+    hidden_rows = [row for row in arranged if row.get("hidden")]
+    visible_rows = [row for row in arranged if not row.get("hidden")]
+    displayed = arranged if show_all else visible_rows
+
     payload = {
         "cache_dir": str(roots[0]),
         "model_roots": [str(root) for root in roots],
         # Every folder, connected or not: a drive that is unplugged is listed
         # as not connected instead of its packs silently disappearing.
         "model_folders": folders,
-        "models": models,
+        "models": displayed,
+        "hidden_count": len(hidden_rows),
+        "hidden_models": hidden_models,
+        "model_order": model_order,
+        "showing_all": show_all,
     }
-    if getattr(args, "json", False):
+    if as_json:
         _print(payload)
     else:
         print("MTPLX models")
@@ -6913,15 +7661,27 @@ def cmd_list_public(args: Any) -> int:
         for row in folders:
             if not row.get("available"):
                 print(_folder_line(row).strip())
-        if not models:
-            print("no cached models")
-        for row in models:
+        if not displayed:
+            if hidden_rows and not show_all:
+                print("no visible cached models")
+            else:
+                print("no cached models")
+        for row in displayed:
+            id_suffix = (
+                f"  ({row.get('id')})"
+                if row.get("id") and row.get("id") != row.get("repo_id")
+                else ""
+            )
+            hidden_tag = "  [hidden]" if row.get("hidden") else ""
             print(
-                f"- {row.get('repo_id')}  "
+                f"- {row.get('repo_id')}{id_suffix}  "
                 f"{_format_bytes(row.get('size_bytes'))}  "
                 f"contract={str(bool(row.get('has_runtime_contract'))).lower()}"
+                f"{hidden_tag}"
             )
             print(f"  {row.get('path')}")
+        if hidden_rows and not show_all:
+            print(f"{len(hidden_rows)} hidden — pass --all to show")
     return 0
 
 
@@ -7122,12 +7882,56 @@ def cmd_clients_public(args: Any) -> int:
     return 0
 
 
-def cmd_remove_public(args: Any) -> int:
+def _preview_settings_cleanup(
+    identifiers: Iterable[str],
+) -> dict[str, Any]:
+    from mtplx.app_settings import read_app_settings
+
+    settings = read_app_settings()
+    if settings is None:
+        return {
+            "would_update": False,
+            "would_remove_from_hidden": [],
+            "would_remove_from_order": [],
+        }
+    exact_keys: set[str] = set()
+    norm_keys: set[str] = set()
+    for raw in identifiers:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        exact_keys.add(text.lower())
+        norm_keys.add(_normalize_model_key(text))
+
+    def _matches(entry: str) -> bool:
+        return (
+            entry.strip().lower() in exact_keys
+            or _normalize_model_key(entry) in norm_keys
+        )
+
+    hidden_hits = [e for e in settings.hidden_models if _matches(e)]
+    order_hits = [e for e in settings.model_order if _matches(e)]
+    return {
+        "would_update": bool(hidden_hits or order_hits),
+        "would_remove_from_hidden": hidden_hits,
+        "would_remove_from_order": order_hits,
+    }
+
+
+def _cmd_delete_cached_model(args: Any, *, command_label: str) -> int:
+    from mtplx.app_settings import remove_model_from_settings
     from mtplx.hf_loader import (
         directory_size_bytes,
+        model_library_roots,
         remove_cached_model,
         resolve_cached_model_target,
     )
+
+    as_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    yes = bool(getattr(args, "yes", False))
+    missing_ok = bool(getattr(args, "missing_ok", False))
+    raw_ref = str(getattr(args, "model", "") or "").strip()
 
     # A typed --cache-dir names the one folder to act on, so additional
     # folders that only come from MTPLX_MODEL_DIRS or the config file cannot
@@ -7137,30 +7941,179 @@ def cmd_remove_public(args: Any) -> int:
     # typed --model-search-dir asks for those folders to be considered.
     cli_flags = getattr(args, "_cli_flags", None) or set()
     explicit_root = "cache-dir" in cli_flags and "model-search-dir" not in cli_flags
+    cache_dir = getattr(args, "cache_dir", None)
+    search_dirs = getattr(args, "model_search_dirs", None)
+
+    resolved_ref = raw_ref
     # Resolve through the same containment fence the remover uses, so a
     # traversal ref is refused before we offer to delete anything.
     try:
         repo_id, target = resolve_cached_model_target(
-            args.model,
-            cache_dir=args.cache_dir,
-            search_dirs=getattr(args, "model_search_dirs", None),
+            resolved_ref,
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
             explicit_root=explicit_root,
         )
     except (OSError, ValueError) as exc:
-        if getattr(args, "json", False):
+        if as_json:
             _print({"error": "remove failed", "model": args.model, "detail": str(exc)})
             return 2
-        print(f"mtplx remove: {exc}", file=sys.stderr)
+        print(f"{command_label}: {exc}", file=sys.stderr)
         return 1
-    if (target.exists() or target.is_symlink()) and not getattr(args, "yes", False):
-        size_bytes = 0 if target.is_symlink() else directory_size_bytes(target)
-        size = _format_bytes(size_bytes)
-        if not sys.stdin.isatty():
-            print(
-                f"mtplx remove: refusing to delete {target} ({size}) without "
-                "confirmation; pass --yes to remove it non-interactively",
-                file=sys.stderr,
+
+    # If the literal ref didn't match an installed folder directly, allow
+    # resolving by catalog id or unambiguous basename within the cached library,
+    # then re-validate through resolve_cached_model_target's containment fence.
+    if not (target.exists() or target.is_symlink()):
+        _roots, cached_rows = _load_cached_model_rows(args, quiet_stdout=as_json)
+        selector_rows = (
+            [row for row in cached_rows if row.get("is_primary")]
+            if explicit_root
+            else cached_rows
+        )
+        matched, _err = _resolve_model_selector(
+            raw_ref, selector_rows, allow_catalog_fallback=False
+        )
+        if matched is not None and matched.get("dir_name"):
+            candidate_ref = str(matched["dir_name"])
+            try:
+                repo_id, target = resolve_cached_model_target(
+                    candidate_ref,
+                    cache_dir=cache_dir,
+                    search_dirs=search_dirs,
+                    explicit_root=explicit_root,
+                )
+                resolved_ref = candidate_ref
+            except (OSError, ValueError) as exc:
+                if as_json:
+                    _print(
+                        {
+                            "error": "remove failed",
+                            "model": args.model,
+                            "detail": str(exc),
+                        }
+                    )
+                    return 2
+                print(f"{command_label}: {exc}", file=sys.stderr)
+                return 1
+
+    # Defense-in-depth containment check: target must sit strictly inside the
+    # primary models directory (never the root itself, never outside it).
+    primary_root = model_library_roots(
+        cache_dir, search_dirs=search_dirs
+    )[0].resolve(strict=False)
+    target_parent = target.parent.resolve(strict=False)
+    contained = target != primary_root and target_parent == primary_root
+    if contained and not target.is_symlink():
+        try:
+            contained = (
+                os.path.commonpath(
+                    [str(primary_root), str(target.resolve(strict=False))]
+                )
+                == str(primary_root)
             )
+        except ValueError:
+            contained = False
+    if not contained:
+        msg = (
+            f"refusing to remove {target}: target is outside models directory "
+            f"{primary_root}"
+        )
+        if as_json:
+            _print({"error": "remove failed", "model": args.model, "detail": msg})
+            return 2
+        print(f"{command_label}: {msg}", file=sys.stderr)
+        return 1
+
+    identity = _model_row_identity(
+        {"repo_id": repo_id, "path": str(target)}
+    )
+    canonical_id = str(identity["id"])
+    cleanup_ids = (*identity["cleanup_identifiers"], raw_ref, resolved_ref)
+
+    exists = target.exists() or target.is_symlink()
+    if not exists:
+        _roots, cached_rows = _load_cached_model_rows(args, quiet_stdout=as_json)
+        _m, not_found_err = _resolve_model_selector(
+            raw_ref, cached_rows, allow_catalog_fallback=False
+        )
+        suggestions = list((not_found_err or {}).get("suggestions") or [])
+        payload: dict[str, Any] = {
+            "id": canonical_id,
+            "repo_id": repo_id,
+            "path": str(target),
+            "removed": False,
+            "size_bytes_removed": 0,
+        }
+        if dry_run:
+            payload["dry_run"] = True
+            payload["would_remove"] = False
+        if suggestions:
+            payload["suggestions"] = suggestions
+        if as_json:
+            _print(payload)
+        else:
+            heading = "MTPLX models delete" if "models" in command_label else "MTPLX remove"
+            print(heading)
+            print(f"model: {repo_id}")
+            print(f"path: {target}")
+            print("removed: false")
+            if suggestions:
+                print(f"did you mean: {', '.join(suggestions)}")
+        return 0 if missing_ok else 1
+
+    size_bytes = 0 if target.is_symlink() else directory_size_bytes(target)
+    size = _format_bytes(size_bytes)
+
+    if dry_run:
+        cleanup_preview = _preview_settings_cleanup(cleanup_ids)
+        payload = {
+            "action": "delete",
+            "dry_run": True,
+            "id": canonical_id,
+            "repo_id": repo_id,
+            "path": str(target),
+            "size_bytes": size_bytes,
+            "would_remove": True,
+            "removed": False,
+            "size_bytes_removed": 0,
+            "settings_cleanup": cleanup_preview,
+        }
+        if as_json:
+            _print(payload)
+        else:
+            print("MTPLX models delete (dry run)")
+            print(f"model: {repo_id} ({canonical_id})")
+            print(f"path: {target}")
+            print(f"would remove: {size}")
+            if cleanup_preview["would_update"]:
+                print(
+                    "would clean settings.json: "
+                    f"hidden={cleanup_preview['would_remove_from_hidden']}, "
+                    f"order={cleanup_preview['would_remove_from_order']}"
+                )
+        return 0
+
+    if not yes:
+        if not sys.stdin.isatty():
+            detail = (
+                f"refusing to delete {target} ({size}) without confirmation; "
+                "pass --yes to remove it non-interactively"
+            )
+            if as_json:
+                _print(
+                    {
+                        "error": "confirmation_required",
+                        "detail": detail,
+                        "id": canonical_id,
+                        "repo_id": repo_id,
+                        "path": str(target),
+                        "size_bytes": size_bytes,
+                        "removed": False,
+                    }
+                )
+            else:
+                print(f"{command_label}: {detail}", file=sys.stderr)
             return 1
         print("MTPLX remove")
         print(f"model: {repo_id}")
@@ -7168,17 +8121,30 @@ def cmd_remove_public(args: Any) -> int:
         print(f"size: {size}")
         answer = input("Delete this cached model? [y/N] ").strip().lower()
         if answer not in {"y", "yes"}:
-            print("aborted: nothing was removed")
+            if as_json:
+                _print(
+                    {
+                        "aborted": True,
+                        "id": canonical_id,
+                        "repo_id": repo_id,
+                        "path": str(target),
+                        "removed": False,
+                        "size_bytes_removed": 0,
+                    }
+                )
+            else:
+                print("aborted: nothing was removed")
             return 1
+
     try:
         result = remove_cached_model(
-            args.model,
-            cache_dir=args.cache_dir,
-            search_dirs=getattr(args, "model_search_dirs", None),
+            resolved_ref,
+            cache_dir=cache_dir,
+            search_dirs=search_dirs,
             explicit_root=explicit_root,
         )
     except (OSError, ValueError) as exc:
-        if getattr(args, "json", False):
+        if as_json:
             _print(
                 {
                     "error": "remove failed",
@@ -7189,17 +8155,40 @@ def cmd_remove_public(args: Any) -> int:
         else:
             print(f"error: remove failed: {exc}", file=sys.stderr)
         return 2
-    if getattr(args, "json", False):
-        _print(result)
+
+    settings_cleanup: dict[str, Any] = {
+        "updated": False,
+        "removed_from_hidden": [],
+        "removed_from_order": [],
+    }
+    if result.get("removed"):
+        try:
+            settings_cleanup = remove_model_from_settings(cleanup_ids)
+        except (OSError, ValueError) as exc:
+            settings_cleanup["warning"] = str(exc)
+
+    result_payload = {
+        **result,
+        "id": canonical_id,
+        "settings_cleanup": settings_cleanup,
+    }
+    if as_json:
+        _print(result_payload)
     else:
         print("MTPLX remove")
         print(f"model: {result.get('repo_id')}")
         print(f"path: {result.get('path')}")
         if result.get("removed"):
             print(f"removed: {_format_bytes(result.get('size_bytes_removed'))}")
+            if settings_cleanup.get("updated"):
+                print("cleaned references from settings.json")
         else:
             print("removed: false")
-    return 0 if result["removed"] or args.missing_ok else 1
+    return 0 if result["removed"] or missing_ok else 1
+
+
+def cmd_remove_public(args: Any) -> int:
+    return _cmd_delete_cached_model(args, command_label="mtplx remove")
 
 
 def _cmd_bench_run(args: Any) -> int:
@@ -9704,6 +10693,37 @@ def _runtime_mode_display(
     return f"{profile_name} {mode}"
 
 
+def _resolve_overdrive_mode(args: Any) -> tuple[str, bool]:
+    """Resolve Experimental Overdrive mode: CLI flag > settings.json > env > off.
+
+    Returns ``(mode, explicit_off)`` where ``explicit_off`` is True when the
+    user explicitly passed ``--overdrive off`` or ``settings.json`` explicitly
+    persists ``overdrive_mode = "off"`` so any inherited
+    ``MTPLX_OVERDRIVE_MODE`` environment variable is cleared from child
+    processes.
+    """
+
+    from mtplx.app_settings import (
+        DEFAULT_OVERDRIVE_MODE,
+        OVERDRIVE_MODE_ENV,
+        normalize_overdrive_mode,
+        read_app_settings,
+        validate_overdrive_mode,
+    )
+
+    explicit = getattr(args, "overdrive", None)
+    if explicit is not None:
+        mode = validate_overdrive_mode(explicit)
+        return mode, mode == DEFAULT_OVERDRIVE_MODE
+    settings = read_app_settings()
+    if settings is not None and "overdrive_mode" in settings.raw:
+        return settings.overdrive_mode, settings.overdrive_mode == DEFAULT_OVERDRIVE_MODE
+    env_raw = os.environ.get(OVERDRIVE_MODE_ENV)
+    if env_raw is not None and str(env_raw).strip():
+        return normalize_overdrive_mode(env_raw), False
+    return DEFAULT_OVERDRIVE_MODE, False
+
+
 def _print_serve_start_banner(args: Any) -> None:
     from mtplx.version import DISPLAY_VERSION
     from mtplx.ui import render_banner, render_startup_panel
@@ -9724,6 +10744,10 @@ def _print_serve_start_banner(args: Any) -> None:
     chat_url = _chat_url(host, port)
     api_key = getattr(args, "api_key", None)
     api_note = "API key required" if api_key else "API key: leave blank for localhost"
+    try:
+        overdrive_mode, _ = _resolve_overdrive_mode(args)
+    except ValueError:
+        overdrive_mode = "off"
 
     extra_lines: list[tuple[str, str]] = [
         ("Listening", bind_label(host, port)),
@@ -9731,6 +10755,25 @@ def _print_serve_start_banner(args: Any) -> None:
         ("Warmup", f"{warmup_tokens} tokens"),
         ("Auth", api_note),
     ]
+    if overdrive_mode != "off":
+        extra_lines.append(("Overdrive", f"{overdrive_mode} (experimental)"))
+
+    if not sys.stdout.isatty():
+        rows = [
+            ("Model", model_label),
+            ("Profile", profile_name),
+            ("Mode", mode_label),
+            ("API", api_url),
+            ("Browser", chat_url),
+            *extra_lines,
+        ]
+        _print_serve_start_line(f"MTPLX {DISPLAY_VERSION}")
+        for label, value in rows:
+            _print_serve_start_line(f"{label}  {value}")
+        _print_serve_start_line(
+            "switch models: mtplx start --fresh  (or mtplx start --model <repo-or-id>)"
+        )
+        return
 
     render_banner()
     render_startup_panel(
@@ -9831,6 +10874,7 @@ def _serve_dry_run_payload(
     generation_mode: str,
     cmd: list[str],
     env: dict[str, str],
+    overdrive_mode: str = "off",
 ) -> dict[str, Any]:
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
@@ -9848,6 +10892,7 @@ def _serve_dry_run_payload(
         "api_base_url": f"{base_url}/v1",
         "chat_url": _chat_url(host, port),
         "fan_mode": str(getattr(args, "fan_mode", "default") or "default"),
+        "overdrive_mode": str(overdrive_mode or "off"),
         "generation_mode": str(generation_mode),
         "depth": int(getattr(args, "depth", 3)),
         "argv": argv,
@@ -9862,6 +10907,10 @@ def _serve_dry_run_payload(
 def _print_serve_dry_run_human(payload: dict[str, Any]) -> None:
     _print_serve_start_line("MTPLX serve dry run")
     _print_serve_start_line(f"Model: {payload['model']}")
+    if payload.get("overdrive_mode") not in (None, "", "off"):
+        _print_serve_start_line(
+            f"Overdrive (experimental): {payload['overdrive_mode']}"
+        )
     _print_serve_start_line(f"OpenAI API Base URL: {payload['api_base_url']}")
     _print_serve_start_line("Server command:")
     _print_serve_start_line(f"  {payload['server_command']}")
@@ -9893,7 +10942,7 @@ def _serve_should_onboard(args: Any) -> bool:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     cli_flags = getattr(args, "_cli_flags", set()) or set()
-    if {"model", "model-id", "profile", "max", "fan-mode"} & set(cli_flags):
+    if {"model", "model-id", "profile", "max", "fan-mode", "overdrive"} & set(cli_flags):
         return False
     return True
 
@@ -10020,6 +11069,15 @@ def _model_ref_from_public_model_id(model_id: str | None) -> str | None:
         Path(
             FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID
         ).name.lower(): FLASH_NEXT_OPTIMIZED_SPEED_HF_MODEL_ID,
+        **{
+            key: hf_id
+            for public_id, hf_id in _QWEN4_35B_A3B_PACK_SPECS
+            for key in (
+                public_id.lower(),
+                hf_id.lower(),
+                Path(hf_id).name.lower(),
+            )
+        },
         "qwen3.6-35b-a3b-mtplx-official4-cyankiwimtp-cleanrecipe": QWEN36_35B_OPTIMIZED_SPEED_HF_MODEL_ID,
     }
     for candidate in lookup_keys:
@@ -10101,22 +11159,59 @@ def _resolve_runtime_options_on_args(
 
 def cmd_serve_public(args: Any) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
-    quiet_json = dry_run and bool(getattr(args, "json", False))
+    json_output = bool(getattr(args, "json", False))
+    quiet_json = json_output
+
+    def _emit_serve_error(
+        error_code: str,
+        message: str,
+        *,
+        extra: dict[str, Any] | None = None,
+        hints: Iterable[str] = (),
+    ) -> None:
+        if json_output:
+            payload: dict[str, Any] = {"error": error_code, "detail": message}
+            if extra:
+                payload.update(extra)
+            hint_list = [str(h) for h in hints if str(h).strip()]
+            if hint_list:
+                payload["hints"] = hint_list
+            _print(payload)
+            return
+        _print_serve_start_line(f"error: {message}")
+        for hint in hints:
+            _print_serve_start_line(str(hint))
+
     agent_rewrites = getattr(args, "agent_rewrites", None)
     if agent_rewrites:
         # The server child inherits os.environ; the env var is the single
         # source of truth so in-process helpers and the spawned daemon agree.
         os.environ["MTPLX_AGENT_REWRITES"] = str(agent_rewrites)
+    runtime_option_lines: list[str] = []
     runtime_options_error = _resolve_runtime_options_on_args(
         args,
-        printer=_print_serve_start_line,
+        printer=(
+            runtime_option_lines.append
+            if json_output
+            else _print_serve_start_line
+        ),
     )
     if runtime_options_error is not None:
+        if json_output:
+            detail = "; ".join(
+                line.removeprefix("error: ").strip() for line in runtime_option_lines
+            ) or "invalid runtime options"
+            _emit_serve_error("invalid_runtime_options", detail)
         return runtime_options_error
     try:
         fan_mode = _fan_mode_from_args(args)
     except ValueError as exc:
-        _print_serve_start_line(f"error: {exc}")
+        _emit_serve_error("invalid_fan_mode", str(exc))
+        return 2
+    try:
+        overdrive_mode, explicit_overdrive_off = _resolve_overdrive_mode(args)
+    except ValueError as exc:
+        _emit_serve_error("invalid_overdrive_mode", str(exc))
         return 2
     api_key = getattr(args, "api_key", None)
     keyless_network = bool(getattr(args, "no_auth", False)) and bool(
@@ -10132,7 +11227,7 @@ def cmd_serve_public(args: Any) -> int:
             "host": getattr(args, "host", None),
             "trusted_network_opt_out": "mtplx serve --no-auth --trust-network",
         }
-        if getattr(args, "json", False):
+        if json_output:
             _print(payload)
         else:
             print(
@@ -10151,7 +11246,10 @@ def cmd_serve_public(args: Any) -> int:
         return 2
     if getattr(args, "jit", False):
         if dry_run:
-            _print_serve_start_line("error: --jit cannot be combined with --dry-run")
+            _emit_serve_error(
+                "invalid_options",
+                "--jit cannot be combined with --dry-run",
+            )
             return 2
         from mtplx.server.jit_router import run_jit_router
 
@@ -10216,8 +11314,15 @@ def cmd_serve_public(args: Any) -> int:
         args.fan_mode = FAN_MODE_MAX if args.max else "default"
         args.open_browser = bool(choice.get("open_browser"))
         args._onboarded = True
-    depth_error = _validate_public_depth(args, printer=_print_serve_start_line)
+    depth_lines: list[str] = []
+    depth_error = _validate_public_depth(
+        args,
+        printer=depth_lines.append if json_output else _print_serve_start_line,
+    )
     if depth_error is not None:
+        if json_output:
+            detail = depth_lines[0].removeprefix("error: ").strip() if depth_lines else "invalid --depth"
+            _emit_serve_error("invalid_depth", detail, hints=depth_lines[1:])
         return depth_error
     generation_mode = _generation_mode_from_args(args)
     fan_mode = _fan_mode_from_args(args)
@@ -10225,8 +11330,11 @@ def cmd_serve_public(args: Any) -> int:
         generation_mode == GENERATION_MODE_MTP
         and getattr(args, "load_mtp", True) is False
     ):
-        _print_serve_start_line("error: --generation-mode mtp requires --load-mtp")
-        _print_serve_start_line("try: mtplx serve --generation-mode ar --no-load-mtp")
+        _emit_serve_error(
+            "invalid_generation_mode",
+            "--generation-mode mtp requires --load-mtp",
+            hints=("try: mtplx serve --generation-mode ar --no-load-mtp",),
+        )
         return 2
     args.model_id = _public_model_id_for_args(
         args,
@@ -10399,7 +11507,7 @@ def cmd_serve_public(args: Any) -> int:
                     "Use the existing server, or stop that terminal with Ctrl-C to restart."
                 )
                 return 0
-        _print_serve_start_line(f"error: port {int(args.port)} is already in use")
+        busy_hints: list[str] = []
         try:
             from mtplx.daemon_client import classify_port_occupant, port_busy_advice
 
@@ -10408,10 +11516,9 @@ def cmd_serve_public(args: Any) -> int:
                 int(getattr(args, "port", 8000)),
                 api_key=api_key,
             )
-            for line in port_busy_advice(occupant, port=int(args.port)):
-                _print_serve_start_line(line)
+            busy_hints.extend(port_busy_advice(occupant, port=int(args.port)))
         except Exception:
-            _print_serve_start_line("try: mtplx status")
+            busy_hints.append("try: mtplx status")
         server_command = _server_command_name(args)
         # Include --profile in the retry advice only when it carries real
         # signal (explicit flag or a non-default from user config). Echoing
@@ -10434,8 +11541,17 @@ def cmd_serve_public(args: Any) -> int:
             else ""
         )
         max_arg = " --max" if bool(getattr(args, "max", False)) else ""
-        _print_serve_start_line(
+        busy_hints.append(
             f"try: mtplx {server_command}{profile_arg}{max_arg} --port {int(args.port) + 1}"
+        )
+        _emit_serve_error(
+            "port_in_use",
+            f"port {int(args.port)} is already in use",
+            extra={
+                "host": str(getattr(args, "host", "127.0.0.1")),
+                "port": int(args.port),
+            },
+            hints=busy_hints,
         )
         return 2
     profile = get_profile(_resolved_default_profile_name(args))
@@ -10499,7 +11615,11 @@ def cmd_serve_public(args: Any) -> int:
         yes=bool(getattr(args, "yes", False)),
     )
     if gate_exit is not None:
-        _print_model_gate_error(inspection, printer=_print_serve_start_line)
+        _print_model_gate_error(
+            inspection,
+            printer=_print_serve_start_line,
+            json_output=json_output,
+        )
         return gate_exit
     retrieval_exit = _validate_retrieval_models(args)
     if retrieval_exit is not None:
@@ -10507,7 +11627,7 @@ def cmd_serve_public(args: Any) -> int:
     mode_exit = _apply_runtime_compatibility_mode(
         args,
         inspection,
-        printer=_print_serve_start_line,
+        printer=(lambda line: print(line, file=sys.stderr)) if quiet_json else _print_serve_start_line,
     )
     if mode_exit is not None:
         return mode_exit
@@ -10896,6 +12016,8 @@ def cmd_serve_public(args: Any) -> int:
         cmd.append("--no-stats-footer")
     if getattr(args, "strict_warmup", False):
         cmd.append("--strict-warmup")
+    if overdrive_mode != "off":
+        cmd.extend(["--overdrive", overdrive_mode])
     raw_s_mode = getattr(args, "s_mode", None)
     resolved_s_mode_wire: str | None = None
     explicit_s_mode_off = False
@@ -10912,6 +12034,10 @@ def cmd_serve_public(args: Any) -> int:
         elif parsed_s_mode == ComputeMode.LOSSLESS:
             explicit_s_mode_off = True
     child_env_base = os.environ.copy()
+    if overdrive_mode != "off":
+        child_env_base["MTPLX_OVERDRIVE_MODE"] = overdrive_mode
+    elif explicit_overdrive_off:
+        child_env_base.pop("MTPLX_OVERDRIVE_MODE", None)
     if resolved_s_mode_wire is not None:
         child_env_base["MTPLX_COMPUTE_MODE"] = resolved_s_mode_wire
     elif explicit_s_mode_off:
@@ -10951,8 +12077,9 @@ def cmd_serve_public(args: Any) -> int:
             generation_mode=generation_mode,
             cmd=cmd,
             env=child_env_base,
+            overdrive_mode=overdrive_mode,
         )
-        if bool(getattr(args, "json", False)):
+        if json_output:
             _print(payload)
         else:
             _print_serve_dry_run_human(payload)
@@ -12693,7 +13820,22 @@ def _quickstart_generate(
 
 
 def _public_model_id_for_ref(model_ref: str, *, default_model_id: str) -> str:
-    return public_model_id_for_ref(model_ref, default_model_id=default_model_id)
+    inferred = public_model_id_for_ref(model_ref, default_model_id=default_model_id)
+    text = str(model_ref or "").strip()
+    if text:
+        lowered = text.lower().replace("--", "/")
+        basename = (Path(text).name or text.split("/")[-1]).lower()
+        for public_id, hf_id in _QWEN4_35B_A3B_PACK_SPECS:
+            hf_lower = hf_id.lower()
+            hf_name = Path(hf_id).name.lower()
+            if (
+                lowered == hf_lower
+                or lowered == public_id.lower()
+                or basename == hf_name
+                or inferred == hf_name
+            ):
+                return public_id
+    return inferred
 
 
 def _public_model_id_for_args(args: Any, model_ref: str | None) -> str:
@@ -13308,6 +14450,16 @@ def _fan_mode_command_suffix(args: Any) -> str:
     return f"--fan-mode {shlex.quote(mode)} "
 
 
+def _overdrive_command_suffix(args: Any) -> str:
+    try:
+        mode, _ = _resolve_overdrive_mode(args)
+    except ValueError:
+        return ""
+    if mode != "off":
+        return f"--overdrive {shlex.quote(mode)} "
+    return ""
+
+
 def _server_sampler_command_suffix(args: Any, *, include_draft: bool) -> str:
     parts: list[str] = []
     for attr, flag in (
@@ -13354,7 +14506,7 @@ def _quickstart_openwebui_payload(
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
     model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
-    base = f"http://{_connect_host_for_bind(host)}:{port}"
+    base = f"http://{url_host(_connect_host_for_bind(host))}:{port}"
     context_window = _inspection_context_window(inspection, args=args)
     return {
         "integration": "openwebui",
@@ -13370,6 +14522,7 @@ def _quickstart_openwebui_payload(
             f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
+            f"{_overdrive_command_suffix(args)}"
             f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
             f"{_batching_command_suffix(args)} "
             f"{_server_sampler_command_suffix(args, include_draft=True)} "
@@ -13416,7 +14569,7 @@ def _quickstart_pi_payload(
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
     model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
-    base_url = f"http://{_connect_host_for_bind(host)}:{port}/v1"
+    base_url = f"http://{url_host(_connect_host_for_bind(host))}:{port}/v1"
     api_key = str(getattr(args, "api_key", None) or PI_LOCAL_API_KEY)
     pi_temperature = _pi_sampler_temperature(args)
     pi_top_p = _pi_sampler_top_p(args)
@@ -13440,7 +14593,7 @@ def _quickstart_pi_payload(
     )
     payload = {
         "integration": "pi",
-        "server_url": f"http://{_connect_host_for_bind(host)}:{port}",
+        "server_url": f"http://{url_host(_connect_host_for_bind(host))}:{port}",
         "base_url": base_url,
         "api_base_url": base_url,
         "model_id": model_id,
@@ -13464,6 +14617,7 @@ def _quickstart_pi_payload(
             f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
             f"--profile {_resolved_default_profile_name(args)} "
             f"{_fan_mode_command_suffix(args)}"
+            f"{_overdrive_command_suffix(args)}"
             f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
             f"{_batching_command_suffix(args)} "
             f"--default-temperature {pi_temperature} "
@@ -13521,7 +14675,7 @@ def _live_server_capabilities(
     source. Unreachable (or keyed off) answers ``{}`` and callers keep the
     pack-metadata fallback (#472).
     """
-    base = f"http://{_connect_host_for_bind(str(host))}:{int(port)}"
+    base = f"http://{url_host(_connect_host_for_bind(str(host)))}:{int(port)}"
     health = _http_json(base + "/health", timeout=timeout, api_key=api_key)
     if not isinstance(health, dict) or not health.get("ok"):
         return {}
@@ -13561,7 +14715,9 @@ def _model_vision_enabled(model_ref: str) -> bool:
 
 
 #: Clients `mtplx start` sets from the server's window (``/health`` ``execution_window``) before they open.
-_CLIENTS_SET_FROM_SERVED_WINDOW = frozenset({"pi", "opencode", "claude-code", "codex"})
+_CLIENTS_SET_FROM_SERVED_WINDOW = frozenset(
+    {"pi", "opencode", "claude-code", "codex", "deepseek-harness"}
+)
 
 
 def _model_config_declared_context_window(
@@ -13710,7 +14866,7 @@ def _quickstart_opencode_payload(
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
     model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
-    base_url = f"http://{_connect_host_for_bind(host)}:{port}/v1"
+    base_url = f"http://{url_host(_connect_host_for_bind(host))}:{port}/v1"
     context_window = _inspection_context_window(inspection, args=args)
     reasoning_mode = _reasoning_mode(args, default="auto")
     # The resolved public id is the fallback ref so inspection-less lanes
@@ -13798,7 +14954,7 @@ def _quickstart_opencode_payload(
     )
     payload = {
         "integration": "opencode",
-        "server_url": f"http://{_connect_host_for_bind(host)}:{port}",
+        "server_url": f"http://{url_host(_connect_host_for_bind(host))}:{port}",
         "base_url": base_url,
         "api_base_url": base_url,
         "model_id": model_id,
@@ -13838,6 +14994,7 @@ def _quickstart_opencode_payload(
                 f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
                 f"--profile {_resolved_default_profile_name(args)} "
                 f"{_fan_mode_command_suffix(args)}"
+                f"{_overdrive_command_suffix(args)}"
                 f"{'--no-mtp ' if generation_mode == GENERATION_MODE_AR else ''}"
                 f"{api_key_suffix}"
                 f"{_batching_command_suffix(args)} "
@@ -13972,7 +15129,7 @@ def _quickstart_hermes_payload(
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
     model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
-    server_url = f"http://{_connect_host_for_bind(host)}:{port}"
+    server_url = f"http://{url_host(_connect_host_for_bind(host))}:{port}"
     base_url = server_url.rstrip("/") + "/v1"
     api_key = str(getattr(args, "api_key", None) or HERMES_LOCAL_API_KEY)
     workspace_path = _hermes_workspace_path(args)
@@ -14010,6 +15167,7 @@ def _quickstart_hermes_payload(
             f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))}",
             f"--profile {_resolved_default_profile_name(args)}",
             _fan_mode_command_suffix(args).strip(),
+            _overdrive_command_suffix(args).strip(),
             "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
             api_key_suffix.strip(),
             _batching_command_suffix(args, always_include_scheduler=True).strip(),
@@ -14219,19 +15377,34 @@ def _explicit_max_response_tokens(args: Any) -> int | None:
     return int(value)
 
 
+def _health_live_vision(health: dict[str, Any]) -> bool | None:
+    """Extract authoritative live vision flag from ``/health`` (or ``None``)."""
+    if not isinstance(health, dict):
+        return None
+    vision_block = health.get("vision")
+    if isinstance(vision_block, dict) and vision_block.get("enabled") is not None:
+        return bool(vision_block.get("enabled"))
+    return None
+
+
 def _quickstart_sync_client_window(
     client: str,
     health: dict[str, Any],
     *,
     model_id: str,
     requested_output: int | None = None,
+    live_vision: bool | None = None,
 ) -> None:
-    """Give Pi or OpenCode the window a running server serves.
+    """Give Pi or OpenCode the window (and Pi live vision state) a running server serves.
 
     The config written before the handoff has only a guess at the window.
     ``/health`` ``execution_window`` is the server's
     ``served_execution_window``, the value the app configures both clients
     from; a server too old to publish it leaves the config as written.
+    For Pi, an explicit ``/health`` ``vision.enabled`` value (``True`` or
+    ``False``) is synced into the entry's ``input`` list even when
+    ``window <= 0`` so attaching an existing entry to a text-only server
+    drops stale ``"image"``.
     ``requested_output`` is the answer cap the user typed for this launch
     (OpenCode only): the running server was started without it, so only
     OpenCode's request can carry it.
@@ -14239,14 +15412,23 @@ def _quickstart_sync_client_window(
 
     served = health.get("execution_window")
     window = int(served.get("tokens") or 0) if isinstance(served, dict) else 0
-    if window <= 0:
+    if live_vision is None:
+        live_vision = _health_live_vision(health)
+    if client == "pi":
+        if window <= 0 and live_vision is None:
+            return
+    elif window <= 0:
         return
     label = "Pi" if client == "pi" else "OpenCode"
     try:
         if client == "pi":
             from mtplx.pi import refresh_pi_models_window
 
-            result = refresh_pi_models_window(model_id, window)
+            result = refresh_pi_models_window(
+                model_id,
+                window,
+                live_vision=live_vision,
+            )
         else:
             from mtplx.opencode import refresh_opencode_window
 
@@ -14256,7 +15438,7 @@ def _quickstart_sync_client_window(
     except (InvalidConfigFile, OSError) as exc:
         _print_serve_start_line(f"Could not set the {label} window: {exc}")
         return
-    if result["written"]:
+    if result.get("window_updated", result["written"]) and window > 0:
         _print_serve_start_line(
             f"{label} window set to the {window:,} tokens this server serves."
         )
@@ -14275,7 +15457,7 @@ def _quickstart_attach_client(
     resolved, then finds a server already answering on the port, and the
     client opens on the model that server serves (``model_id``, from
     ``/health``). When the config already lists that model (OpenCode: and
-    selects it), its entry takes the served window
+    selects it), its entry takes the served window and live vision state
     (:func:`_quickstart_sync_client_window`). Otherwise the client's own
     writer registers it with that window, and OpenCode selects it, as a
     launch of that model would: the client never opens on a model its config
@@ -14299,18 +15481,22 @@ def _quickstart_attach_client(
         )
     except (InvalidConfigFile, OSError) as exc:
         raise SystemExit(_client_config_refusal(label, exc)) from exc
+    live_vision = _health_live_vision(health)
     if ready:
         _quickstart_sync_client_window(
-            client, health, model_id=model_id, requested_output=requested_output
+            client,
+            health,
+            model_id=model_id,
+            requested_output=requested_output,
+            live_vision=live_vision,
         )
         return
     served = health.get("execution_window")
     served_window = int(served.get("tokens") or 0) if isinstance(served, dict) else 0
-    vision_block = health.get("vision")
-    vision = isinstance(vision_block, dict) and bool(vision_block.get("enabled"))
+    vision = bool(live_vision)
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
-    base_url = f"http://{_connect_host_for_bind(host)}:{port}/v1"
+    base_url = f"http://{url_host(_connect_host_for_bind(host))}:{port}/v1"
     try:
         if client == "pi":
             from mtplx.pi import (
@@ -14329,6 +15515,7 @@ def _quickstart_attach_client(
                 context_window=served_window
                 or int(health.get("context_window") or PI_DEFAULT_CONTEXT_WINDOW),
                 vision=vision,
+                live_vision=live_vision,
                 keep_window=served_window <= 0,
             )
         else:
@@ -14606,6 +15793,8 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("precision", None),
         # Load-time opt-in compute mode (None -> lossless default; never enabled silently).
         ("s_mode", None),
+        # Experimental GPU clock & thermal governor (None -> reads settings.json, defaults to off).
+        ("overdrive", None),
         # None = "the flag was not given", so the child falls back to
         # MTPLX_NGRAM_PREWARM / the default. Forwarding it as True here would
         # make every `mtplx start` overrule a shell-set value.
@@ -14978,7 +16167,7 @@ def _quickstart_agent_client_payload(
 
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
-    server_url = f"http://{_connect_host_for_bind(host)}:{port}"
+    server_url = f"http://{url_host(_connect_host_for_bind(host))}:{port}"
     model_id = _public_model_id_for_args(args, str(getattr(args, "model", "")))
     window = context_window or _inspection_context_window(inspection, args=args)
     plan = agent_clients.build_plan(
@@ -15061,6 +16250,7 @@ def _quickstart_agent_client_payload(
                 f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))}",
                 f"--profile {_resolved_default_profile_name(args)}",
                 _fan_mode_command_suffix(args).strip(),
+                _overdrive_command_suffix(args).strip(),
                 "--no-mtp" if _generation_mode_from_args(args) == GENERATION_MODE_AR else "",
                 _batching_command_suffix(args, always_include_scheduler=True).strip(),
             )
@@ -15356,7 +16546,7 @@ def _quickstart_run_dashboard(
 
 # Targets that spawn a local server and therefore need a usable port.
 _QUICKSTART_SPAWNING_TARGETS = frozenset(
-    {"openwebui", "pi", "opencode", "hermes", "dashboard"}
+    {"openwebui", "pi", "opencode", "hermes", "dashboard", *AGENT_CLIENT_TARGETS}
 )
 
 # Targets that hand a client to a server. OpenCode and Hermes listen
@@ -16272,16 +17462,46 @@ def _quickstart_apply_tuned_depth(
 
 def cmd_quickstart_public(args: Any) -> int:
     raw_target = getattr(args, "target", None)
+    json_output = bool(getattr(args, "json", False))
+
+    def _emit_start_error(
+        error_code: str,
+        message: str,
+        *,
+        hints: Iterable[str] = (),
+    ) -> None:
+        if json_output:
+            payload: dict[str, Any] = {"error": error_code, "detail": message}
+            hint_list = [str(h) for h in hints if str(h).strip()]
+            if hint_list:
+                payload["hints"] = hint_list
+            _print(payload)
+            return
+        _quickstart_line(f"error: {message}")
+        for hint in hints:
+            _quickstart_line(str(hint))
+
+    runtime_option_lines: list[str] = []
     runtime_options_error = _resolve_runtime_options_on_args(
         args,
-        printer=_quickstart_line,
+        printer=runtime_option_lines.append if json_output else _quickstart_line,
     )
     if runtime_options_error is not None:
+        if json_output:
+            detail = "; ".join(
+                line.removeprefix("error: ").strip() for line in runtime_option_lines
+            ) or "invalid runtime options"
+            _emit_start_error("invalid_runtime_options", detail)
         return runtime_options_error
     try:
         fan_mode = _fan_mode_from_args(args)
     except ValueError as exc:
-        _quickstart_line(f"error: {exc}")
+        _emit_start_error("invalid_fan_mode", str(exc))
+        return 2
+    try:
+        overdrive_mode, _ = _resolve_overdrive_mode(args)
+    except ValueError as exc:
+        _emit_start_error("invalid_overdrive_mode", str(exc))
         return 2
 
     # Start is the most common reason fans get blasted, so this is the
@@ -16318,6 +17538,7 @@ def cmd_quickstart_public(args: Any) -> int:
     args._explicit_depth = has_explicit_depth
     has_explicit_max = "max" in cli_flags
     has_explicit_fan_mode = "fan-mode" in cli_flags
+    has_explicit_overdrive = "overdrive" in cli_flags
     has_prompt = bool(getattr(args, "prompt", None))
     is_dry_run = bool(getattr(args, "dry_run", False))
     is_yes = bool(getattr(args, "yes", False))
@@ -16337,6 +17558,7 @@ def cmd_quickstart_public(args: Any) -> int:
                 or has_explicit_profile_flag
                 or has_explicit_max
                 or has_explicit_fan_mode
+                or has_explicit_overdrive
             )
         )
     )
@@ -16483,15 +17705,23 @@ def cmd_quickstart_public(args: Any) -> int:
     else:
         target = raw_target
     if target not in QUICKSTART_TARGETS:
-        _quickstart_line(f"error: unknown start target: {raw_target}")
-        _quickstart_line(f"try: {_start_invocation(args)}")
-        _quickstart_line(f"try: {_start_invocation(args, ' cli')}")
+        _emit_start_error(
+            "unknown_start_target",
+            f"unknown start target: {raw_target}",
+            hints=(
+                f"try: {_start_invocation(args)}",
+                f"try: {_start_invocation(args, ' cli')}",
+            ),
+        )
         return 2
     from mtplx import release_gates
 
     if not release_gates.offered(target):
         # Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3: one line, nothing started.
-        _quickstart_line(release_gates.arrives_in_v3(target))
+        if json_output:
+            _emit_start_error("target_unavailable", release_gates.arrives_in_v3(target))
+        else:
+            _quickstart_line(release_gates.arrives_in_v3(target))
         return 2
     if target == "opencode" and "port" not in cli_flags:
         args.port = 18083
@@ -16513,8 +17743,15 @@ def cmd_quickstart_public(args: Any) -> int:
         )
         if terminal_probe_exit is not None:
             return terminal_probe_exit
-    depth_error = _validate_public_depth(args, printer=_quickstart_line)
+    depth_lines: list[str] = []
+    depth_error = _validate_public_depth(
+        args,
+        printer=depth_lines.append if json_output else _quickstart_line,
+    )
     if depth_error is not None:
+        if json_output:
+            detail = depth_lines[0].removeprefix("error: ").strip() if depth_lines else "invalid --depth"
+            _emit_start_error("invalid_depth", detail, hints=depth_lines[1:])
         return depth_error
     model, download = _quickstart_choose_model(args, target=target)
     default_selection = getattr(args, "_mtplx_default_model_selection", None)
@@ -16570,6 +17807,7 @@ def cmd_quickstart_public(args: Any) -> int:
             "profile": _resolved_default_profile_name(args, model),
             "generation_mode": _generation_mode_from_args(args),
             "max": bool(getattr(args, "max", False)),
+            "overdrive_mode": overdrive_mode,
             "download_if_missing": download,
             "window": _start_window_preview(dry_run_inspection, args=args, target=target),
             "default_model_selection": default_selection,
@@ -16629,6 +17867,10 @@ def cmd_quickstart_public(args: Any) -> int:
             _quickstart_line(
                 f"generation: {_generation_mode_label(payload['generation_mode'])}"
             )
+            if payload.get("overdrive_mode") not in (None, "", "off"):
+                _quickstart_line(
+                    f"overdrive (experimental): {payload['overdrive_mode']}"
+                )
             _quickstart_line(f"download if missing: {str(download).lower()}")
             if target != "terminal":
                 _quickstart_line(f"window: {payload['window']['note']}")
@@ -16649,10 +17891,26 @@ def cmd_quickstart_public(args: Any) -> int:
                     f"then: write Hermes profile -> start local server -> run {hermes['launch_command']}"
                 )
             elif target in AGENT_CLIENT_TARGETS and agent_client["surface"] == "desktop":
-                _quickstart_line(
-                    "then: start local server -> open the Codex app as MTPLX's own copy "
-                    f"({agent_client['desktop']['folder']}); `--cli` for the Codex CLI"
-                )
+                if target == "codex":
+                    _quickstart_line(
+                        "then: start local server -> open the Codex app as MTPLX's own copy "
+                        f"({agent_client['desktop']['folder']}); `--cli` for the Codex CLI"
+                    )
+                elif target == "claude-code":
+                    _quickstart_line(
+                        "then: start local server -> open the Claude app as MTPLX's own copy "
+                        f"({agent_client['desktop']['folder']}); `--cli` for the Claude Code CLI"
+                    )
+                elif target == "deepseek-harness":
+                    _quickstart_line(
+                        "then: start local server -> open DeepSeek Harness in the browser "
+                        f"({agent_client['desktop']['folder']}); `--cli` for the DeepSeek CLI"
+                    )
+                else:
+                    _quickstart_line(
+                        f"then: start local server -> open {agent_client['display_name']} "
+                        f"({agent_client['desktop']['folder']}); `--cli` for the CLI"
+                    )
             elif target in AGENT_CLIENT_TARGETS:
                 _quickstart_line(
                     "then: start local server -> open "
@@ -17318,7 +18576,7 @@ def cmd_integrate_public(args: Any) -> int:
         # Codex and DeepSeek Harness arrive in MTPLX 3; Claude Code's connect (2.12.3's) stays.
         print(release_gates.arrives_in_v3(action))
         return 2
-    server_url = f"http://{args.host}:{args.port}"
+    server_url = f"http://{url_host(str(args.host))}:{int(args.port)}"
     api_base_url = server_url.rstrip("/") + "/v1"
     cli_flags = getattr(args, "_cli_flags", set()) or set()
     raw_model_id = getattr(args, "model_id", None)
@@ -17552,7 +18810,7 @@ def cmd_integrate_public(args: Any) -> int:
                 ),
                 enable_thinking=reasoning_policy.supported,
                 vision=vision,
-                reasoning_effort=reasoning_policy.default_effort,
+                reasoning_effort=reasoning_policy.agent_effort,
                 reasoning_effort_levels=(
                     tuple(reasoning_policy.effort_levels)
                     if reasoning_policy.supported
@@ -17580,7 +18838,7 @@ def cmd_integrate_public(args: Any) -> int:
                 context_window=context_window,
                 enable_thinking=reasoning_policy.supported,
                 vision=vision,
-                reasoning_effort=reasoning_policy.default_effort,
+                reasoning_effort=reasoning_policy.agent_effort,
                 reasoning_effort_levels=(
                     tuple(reasoning_policy.effort_levels)
                     if reasoning_policy.supported

@@ -400,7 +400,7 @@ def test_a_hyper_connection_trunk_gets_its_three_packs_and_their_fp16_siblings()
     assert [pack.kind for pack in packs] == three + [kind + " FP16" for kind in three]  # parents first
     assert [pack.half_floats for pack in packs] == [False] * 3 + [True] * 3
     assert all(pack.recipe["ngram"] == {"bits": 4, "group_size": 32} for pack in packs)
-    assert [pack.recipe["recommended_profile"] for pack in packs] == ["turbo", "turbo", "sustained"] * 2
+    assert [pack.recipe["recommended_profile"] for pack in packs] == ["turbo", "turbo", "turbo"] * 2
     assert packs[3].share_of_source == pytest.approx(0.35 * day_zero.FP16_SIBLING_SHARE_OF_PARENT)
 
 
@@ -495,7 +495,7 @@ def test_a_speed_pack_of_a_model_with_a_new_name_is_stamped_turbo_by_its_recipe(
 
     assert forge._recommended_profile_stamp(pack, best_depth=3, recipe={}) == "sustained"  # what a new name got before
     assert forge._recommended_profile_stamp(pack, best_depth=3, recipe=dict(speed)) == "turbo"
-    assert forge._recommended_profile_stamp(pack, best_depth=2, recipe=dict(quality)) == "sustained"
+    assert forge._recommended_profile_stamp(pack, best_depth=2, recipe=dict(quality)) == "turbo"
     assert forge._recommended_profile_stamp(pack, best_depth=0, recipe=dict(speed)) == "stable"  # no depth won
     assert forge._recommended_profile_stamp(pack, best_depth=3, recipe={"recommended_profile": "fastest"}) == "sustained"
 

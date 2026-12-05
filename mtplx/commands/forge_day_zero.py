@@ -115,7 +115,7 @@ HYPER_TRUNK_RECIPES: Mapping[str, Mapping[str, Any]] = {
         "ngram": _NGRAM_TABLE,
         "qwen4_mtp_bits": 8,
         "qwen4_qsa_8bit": True,
-        "recommended_profile": "sustained",
+        "recommended_profile": "turbo",
     },
 }
 DETAILS = {

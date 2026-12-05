@@ -7800,9 +7800,9 @@ def test_serve_native_ar_only_requires_no_mtp_and_unloads_runtime(
     degraded.dry_run = True
     degraded.json = True
     assert public.cmd_serve_public(degraded) == 0
-    degraded_out = capsys.readouterr().out
-    assert "target-only AR architecture -> mtp_off" in degraded_out
-    degraded_payload = json.loads(degraded_out[degraded_out.index("{") :])
+    degraded_captured = capsys.readouterr()
+    assert "target-only AR architecture -> mtp_off" in degraded_captured.err
+    degraded_payload = json.loads(degraded_captured.out)
     assert "--generation-mode ar" in degraded_payload["server_command"]
     assert "--no-load-mtp" in degraded_payload["server_command"]
 

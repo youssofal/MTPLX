@@ -45,10 +45,10 @@ def _no_installed_qwen38(monkeypatch):
     monkeypatch.setattr(default_models_module, "_QWEN38_OPTIMIZED_SPEED_FP16_LOCAL_CANDIDATES", ())
 
 
-def test_catalog_has_thirty_two_unique_entries():
+def test_catalog_has_thirty_eight_unique_entries():
     ids = [model.id for model in OFFICIAL_CATALOG]
-    assert len(ids) == len(set(ids)) == 32
-    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 32
+    assert len(ids) == len(set(ids)) == 38
+    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 38
 
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
@@ -772,4 +772,26 @@ def test_catalog_model_matching_does_not_hijack_third_party_repos_and_handles_hf
         "https://huggingface.co/Youssofal/Gemma4-MTPLX-Optimized-Speed/tree/main"
     )
     assert matched is not None and matched.id == "gemma4-optimized-speed"
+
+
+def test_catalog_model_matching_bare_local_qwen4_pack_and_strict_owner_checks():
+    # Local bare-name pack directory resolves to exact official catalog entry.
+    bare = catalog_model_matching("~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Bare-Speed")
+    assert bare is not None and bare.id == "qwen4-35b-a3b-bare-speed"
+
+    # Official HF Hub snapshot cache path matches.
+    hf_official = catalog_model_matching(
+        "/Users/u/.cache/huggingface/hub/models--Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed/snapshots/abc123"
+    )
+    assert hf_official is not None and hf_official.id == "qwen4-35b-a3b-bare-speed"
+
+    # Qualified third-party refs (org/repo, org--repo, HF cache, HF URL) MUST NOT hijack!
+    for third_party in (
+        "alice/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        "/Users/u/.mtplx/models/alice--Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        "/Users/u/.cache/huggingface/hub/models--alice--Qwen4-35B-A3B-MTPLX-Bare-Speed/snapshots/abc123",
+        "https://huggingface.co/alice/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+    ):
+        assert catalog_model_matching(third_party) is None, third_party
+
 

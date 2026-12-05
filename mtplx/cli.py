@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from .app_settings import OVERDRIVE_MODE_CHOICES
 from .batching.state import SchedulerMode
 from .constants import DEFAULT_RUNTIME_MODEL_DIR
 from .fan_mode import FAN_MODE_CHOICES
@@ -138,7 +140,7 @@ PUBLIC_COMMAND_GROUPS = (
     (
         "Models",
         (
-            ("models", "List models in the local MTPLX cache"),
+            ("models", "List, hide, reorder, update, or delete local models"),
             ("pull", "Download a model into the cache"),
             ("remove", "Remove a cached model (confirms first; --yes to skip)"),
             ("inspect", "Check whether a model is MTPLX-compatible"),
@@ -274,7 +276,7 @@ def _shell_banner_already_shown() -> bool:
 
 
 def _help_banner_prefix() -> str:
-    if _shell_banner_already_shown():
+    if _shell_banner_already_shown() or not sys.stdout.isatty():
         return ""
     return f"{_ascii_banner()}\n\n"
 
@@ -397,6 +399,8 @@ Useful controls:
   --no-mtp                  Use target-only AR generation; MTP can be turned back on
   --ssd-session-cache MODE  SessionBank SSD cache: on (default), write-only, or off
   --paged-kv-quant MODE     Paged KV cache quantization: off (default), q8, or q4
+  --overdrive MODE          [Experimental] GPU clock & thermal governor: off (default),
+                            balanced, or max
   --reasoning-effort LEVEL  Reasoning effort level (auto, xhigh, high, medium, low)
   --ngram-prewarm BUDGET    Pre-read streamed n-gram table (auto, all, off, or GiB)
   --prompt TEXT             (cli) Ask once and exit instead of opening chat
@@ -676,12 +680,27 @@ def _parser_command_names(parser: argparse.ArgumentParser) -> set[str]:
     return set()
 
 
-def _print_unknown_command(command: str, known: set[str] | None = None) -> int:
-    print(f"Unknown command: {_command(command)}\n")
+def _print_unknown_command(
+    command: str,
+    known: set[str] | None = None,
+    *,
+    json_output: bool = False,
+) -> int:
     # Match against every registered subcommand, not just the curated help
     # lists: a typo of a hidden command deserves the same nudge as a typo of
     # `status`. One suggestion only — a wall of near-misses is noise.
     suggestions = difflib.get_close_matches(command, sorted(known or ()), n=1)
+    if json_output:
+        payload: dict[str, object] = {
+            "error": "unknown_command",
+            "command": command,
+            "detail": f"Unknown command: {command}",
+        }
+        if suggestions:
+            payload["suggestion"] = suggestions[0]
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 2
+    print(f"Unknown command: {_command(command)}\n")
     if suggestions:
         print(f"Did you mean {_command(suggestions[0])}?\n")
     print("Try:")
@@ -846,6 +865,18 @@ def _add_fan_mode_args(parser: argparse._ActionsContainer, *, max_help: str) -> 
         help="Fan policy: default (macOS), smart (boost during decode), or max.",
     )
     group.add_argument("--max", action="store_true", help=max_help)
+
+
+def _add_overdrive_arg(parser: argparse._ActionsContainer) -> None:
+    parser.add_argument(
+        "--overdrive",
+        choices=OVERDRIVE_MODE_CHOICES,
+        default=None,
+        help=(
+            "[Experimental] GPU clock & thermal governor mode: off (default), "
+            "balanced, or max. Omit to use settings.json (defaults to off)."
+        ),
+    )
 
 
 def _add_bridge_prompt_args(
@@ -3115,6 +3146,29 @@ def _cmd_session_bank(args: argparse.Namespace) -> int:
     return 0 if result["exact"] else 2
 
 
+_JSON_PARSE_ERRORS = False
+
+
+def _has_json_flag_token(raw_args: list[str]) -> bool:
+    for token in raw_args:
+        if token == "--":
+            return False
+        if token == "--json":
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def _json_parse_errors_context(enabled: bool):
+    global _JSON_PARSE_ERRORS
+    previous = _JSON_PARSE_ERRORS
+    _JSON_PARSE_ERRORS = bool(enabled)
+    try:
+        yield
+    finally:
+        _JSON_PARSE_ERRORS = previous
+
+
 class _FlagRecordingArgumentParser(argparse.ArgumentParser):
     """Root parser that always records which flags were actually typed.
 
@@ -3124,6 +3178,22 @@ class _FlagRecordingArgumentParser(argparse.ArgumentParser):
     keeps that signal correct for every caller (cli.main, tests, and
     programmatic invocations), not just the console entry point.
     """
+
+    def error(self, message: str):  # type: ignore[override]
+        if _JSON_PARSE_ERRORS:
+            print(
+                json.dumps(
+                    {
+                        "error": "invalid_arguments",
+                        "detail": str(message),
+                        "usage": self.format_usage().strip(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            self.exit(2)
+        super().error(message)
 
     def parse_args(self, args=None, namespace=None):  # type: ignore[override]
         raw = list(sys.argv[1:]) if args is None else list(args)
@@ -3342,6 +3412,7 @@ def build_parser() -> argparse.ArgumentParser:
         start_server_group,
         max_help="Alias for --fan-mode max (Sustained Max with sustained profile).",
     )
+    _add_overdrive_arg(start_server_group)
     _add_advanced_argument(
         start_server_group,
         "--max-idle-min",
@@ -3589,8 +3660,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_p = sub.add_parser("status", help="Check whether MTPLX is ready to run")
     status_p.add_argument("--project-root", default=".")
+    status_p.add_argument("--host", default="127.0.0.1")
+    status_p.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Server port to probe (default: 8000, or auto-discovered with --deep).",
+    )
     status_p.add_argument("--model-cache")
     _add_model_search_dir_args(status_p)
+    _add_client_auth_args(status_p)
     status_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
@@ -4038,10 +4117,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     models_p = sub.add_parser(
         "models",
-        help="List locally cached MTPLX models; check for and apply pack updates",
+        help="List, hide, reorder, update, or delete local MTPLX models",
+        description=(
+            "List and manage locally cached MTPLX models. Ordering and visibility "
+            "are shared with the MTPLX macOS app via settings.json."
+        ),
     )
     models_p.add_argument("--cache-dir")
     _add_model_search_dir_args(models_p)
+    models_p.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Include hidden models in the listing",
+    )
     models_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
@@ -4069,7 +4158,114 @@ def build_parser() -> argparse.ArgumentParser:
         "--installed-path",
         help="With one --update REPO: update this exact installed pack directory",
     )
-    models_p.set_defaults(func=cmd_list_public)
+    models_sub = models_p.add_subparsers(
+        dest="models_action",
+        metavar="{list,hide,unhide,reorder,delete}",
+    )
+
+    def _add_models_shared_sub_args(sub_parser: argparse.ArgumentParser) -> None:
+        sub_parser.add_argument(
+            "--cache-dir",
+            default=argparse.SUPPRESS,
+            help="Override the model cache directory.",
+        )
+        sub_parser.add_argument(
+            "--model-search-dir",
+            dest="model_search_dirs",
+            action="append",
+            default=argparse.SUPPRESS,
+            help="Additional read-only model library root (repeatable).",
+        )
+        sub_parser.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Emit machine-readable JSON",
+        )
+
+    models_list_p = models_sub.add_parser(
+        "list",
+        help="List locally cached models (respects custom order and hidden models)",
+    )
+    models_list_p.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include hidden models in the listing",
+    )
+    _add_models_shared_sub_args(models_list_p)
+    models_list_p.set_defaults(func=cmd_list_public)
+
+    models_hide_p = models_sub.add_parser(
+        "hide",
+        help="Hide a model from the default model list and app dropdown",
+    )
+    models_hide_p.add_argument(
+        "model",
+        help="Model id, Hugging Face repo id, slug, or cached directory name",
+    )
+    _add_models_shared_sub_args(models_hide_p)
+    models_hide_p.set_defaults(func=cmd_list_public)
+
+    models_unhide_p = models_sub.add_parser(
+        "unhide",
+        help="Unhide a previously hidden model",
+    )
+    models_unhide_p.add_argument(
+        "model",
+        help="Model id, Hugging Face repo id, slug, or cached directory name",
+    )
+    _add_models_shared_sub_args(models_unhide_p)
+    models_unhide_p.set_defaults(func=cmd_list_public)
+
+    models_reorder_p = models_sub.add_parser(
+        "reorder",
+        help="Set explicit display order for models (or --reset to restore default)",
+    )
+    models_reorder_p.add_argument(
+        "reorder_models",
+        nargs="*",
+        metavar="MODEL",
+        help="Ordered model ids, slugs, or cached directory names shown first",
+    )
+    models_reorder_p.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear custom model order and restore default ordering",
+    )
+    _add_models_shared_sub_args(models_reorder_p)
+    models_reorder_p.set_defaults(func=cmd_list_public)
+
+    models_delete_p = models_sub.add_parser(
+        "delete",
+        aliases=["rm"],
+        help="Safely delete a cached model directory under the local models root",
+    )
+    models_delete_p.add_argument(
+        "model",
+        help="Model id, Hugging Face repo id, slug, or cached directory name",
+    )
+    models_delete_p.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip the delete confirmation prompt (required in non-interactive mode)",
+    )
+    models_delete_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview what would be deleted without removing files or editing settings",
+    )
+    models_delete_p.add_argument(
+        "--missing-ok",
+        action="store_true",
+        help="Exit 0 if the model is already absent",
+    )
+    _add_models_shared_sub_args(models_delete_p)
+    models_delete_p.set_defaults(func=cmd_list_public)
+
+    models_p.set_defaults(func=cmd_list_public, models_action=None)
 
     env_p = sub.add_parser("env", help="Print reproducible environment snapshot")
     env_p.add_argument("--project-root", default=".")
@@ -4766,6 +4962,12 @@ def build_parser() -> argparse.ArgumentParser:
     list_p.add_argument("--cache-dir")
     _add_model_search_dir_args(list_p)
     list_p.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Include hidden models in the listing",
+    )
+    list_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
     list_p.set_defaults(func=cmd_list_public)
@@ -4778,7 +4980,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_search_dir_args(remove_p)
     remove_p.add_argument("--missing-ok", action="store_true")
     remove_p.add_argument(
-        "--yes", action="store_true", help="Skip the delete confirmation prompt"
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip the delete confirmation prompt",
+    )
+    remove_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview what would be removed without deleting files",
     )
     remove_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
@@ -5108,6 +5318,7 @@ def build_parser() -> argparse.ArgumentParser:
         serve_server_group,
         max_help="Alias for --fan-mode max for the server lifetime.",
     )
+    _add_overdrive_arg(serve_server_group)
     _add_advanced_argument(
         serve_server_group,
         "--require-max-fans",
@@ -6680,9 +6891,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     command_names = _parser_command_names(parser)
     if raw_args[0] not in command_names and not raw_args[0].startswith("-"):
-        return _print_unknown_command(raw_args[0], command_names)
+        return _print_unknown_command(
+            raw_args[0],
+            command_names,
+            json_output=_has_json_flag_token(raw_args[1:]),
+        )
     raw_args = _normalize_s_mode_argv(raw_args)
-    args = parser.parse_args(raw_args)
+    with _json_parse_errors_context(_has_json_flag_token(raw_args)):
+        args = parser.parse_args(raw_args)
     from .config import apply_user_config
 
     try:
