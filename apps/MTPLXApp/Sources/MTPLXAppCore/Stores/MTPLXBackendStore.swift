@@ -266,6 +266,10 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Current fan mode reported by the daemon. `nil`
     /// when no fan_mode endpoint has been called yet this session.
     @Published public private(set) var currentFanMode: String? = nil
+    /// Set when the last fan mode choice was saved but the running engine
+    /// did not apply it (an older engine fences fan writes while Overdrive
+    /// is active). Nil once a choice is applied live.
+    @Published public private(set) var fanModeApplyNotice: String? = nil
     /// Last `/v1/mtplx/thermal/status` response — includes detection
     /// (whether thermalforge is installed) and the underlying fan
     /// summary. UI uses `detection.available` to decide whether to
@@ -539,6 +543,7 @@ public final class MTPLXBackendStore: ObservableObject {
         browserAuthSession: URLSession? = nil
     ) {
         self.configuration = configuration
+        self.lastSyncedModelArrangement = PersistedModelArrangement(configuration)
         self.settingsStore = settingsStore
         self.browserAuthSession = browserAuthSession
         self.commandBuilder = commandBuilder
@@ -596,6 +601,7 @@ public final class MTPLXBackendStore: ObservableObject {
             try? settingsStore.save(loaded)
         }
         configuration = loaded
+        lastSyncedModelArrangement = PersistedModelArrangement(loaded)
         seedLiveSettingsFromConfiguration(loaded)
         supervisor.setAutomaticRestartEnabled(loaded.automaticDaemonRestart)
         settingsRecoveryNotice = result.recovery
@@ -1869,7 +1875,38 @@ public final class MTPLXBackendStore: ObservableObject {
                 activePortFallback = nil
             }
         }
+        // The model-menu lists the app did not touch are the file's, not
+        // this process's copy: `mtplx models hide` may have written them
+        // since the app last read the file.
+        toPersist = settingsStore.mergingExternalModelArrangement(
+            into: toPersist,
+            lastSynced: lastSyncedModelArrangement
+        )
         try settingsStore.save(toPersist)
+        adoptModelArrangement(PersistedModelArrangement(toPersist))
+    }
+
+    /// The model-menu lists (`hidden_models`, `model_order`) as the app last
+    /// loaded them from or wrote them to `settings.json`. A list that still
+    /// equals this was not edited in the app since.
+    private var lastSyncedModelArrangement: PersistedModelArrangement
+
+    private func adoptModelArrangement(_ arrangement: PersistedModelArrangement) {
+        if let hidden = arrangement.hiddenModels, configuration.hiddenModels != hidden {
+            configuration.hiddenModels = hidden
+        }
+        if let order = arrangement.modelOrder, configuration.modelOrder != order {
+            configuration.modelOrder = order
+        }
+        lastSyncedModelArrangement = PersistedModelArrangement(configuration)
+    }
+
+    /// Re-read the model-menu lists from `settings.json`, so the model
+    /// manager opens on what `mtplx models hide|show|order` wrote while the
+    /// app was running. Every app edit of these lists is saved at once, so
+    /// there is never an unsaved in-app edit for this to replace.
+    public func refreshModelArrangementFromDisk() {
+        adoptModelArrangement(settingsStore.persistedModelArrangement())
     }
 
     /// How long a foreign-looking port is re-probed before it is moved
@@ -4653,6 +4690,7 @@ public final class MTPLXBackendStore: ObservableObject {
         let previous = currentFanMode
         let fanMode = MTPLXFanMode.normalized(mode)
         let canonicalMode = fanMode.rawValue
+        if persistSelection { fanModeApplyNotice = nil }
         if !canApplyFanModeLive {
             guard isCurrent?() ?? true else { return }
             if persistSelection {
@@ -4696,6 +4734,9 @@ public final class MTPLXBackendStore: ObservableObject {
                 next.pinFansAtMaxOnStart = modeToPersist == .max
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
+                if !result.verified, reportedMode != fanMode, configuration.overdriveMode.isEnabled {
+                    fanModeApplyNotice = tr("Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts.")
+                }
             }
         } catch {
             guard isCurrent?() ?? true else { return }
@@ -4807,11 +4848,28 @@ public final class MTPLXBackendStore: ObservableObject {
         return restored
     }
 
-    private static func restoreFanModeWithLocalThermalforge() async -> Bool {
-        await Task.detached(priority: .utility) {
+    /// True inside an XCTest process. The fan restore drives real AppleSMC
+    /// hardware, so a test run must never reach it: every store a test
+    /// built without a `localFanRestorer` used to reset the Mac's fans.
+    nonisolated static var isRunningUnderXCTest: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    /// `candidates` and `marker` default to the real helper paths and the
+    /// real `~/.mtplx/max-active.json`; tests pass their own.
+    nonisolated static func restoreFanModeWithLocalThermalforge(
+        candidates: [String]? = nil,
+        marker: URL? = nil,
+        hardwareAllowed: Bool = !isRunningUnderXCTest
+    ) async -> Bool {
+        guard hardwareAllowed else { return false }
+        return await Task.detached(priority: .utility) {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let marker = URL(fileURLWithPath: "\(home)/.mtplx/max-active.json")
-            let candidates = [
+            let marker = marker ?? URL(fileURLWithPath: "\(home)/.mtplx/max-active.json")
+            let candidates = candidates ?? [
                 "\(home)/.mtplx/bin/thermalforge",
                 "/opt/homebrew/bin/thermalforge",
                 "/usr/local/bin/thermalforge"
@@ -5099,9 +5157,11 @@ public final class MTPLXBackendStore: ObservableObject {
         guard isCurrent() else { return false }
         let handoffID = UUID()
         let launch = await deepSeekHarnessIntegration.launch(
+            host: configuration.host,
             port: configuration.port,
             apiKey: activeAPIKey,
-            workspace: PiIntegration.resolvedWorkspacePath(configuration: configuration)
+            workspace: PiIntegration.resolvedWorkspacePath(configuration: configuration),
+            executablePath: configuration.executablePath
         )
         if let pid = launch.processID {
             launchedDeepSeekHarnessServers.insert(pid)
@@ -5165,7 +5225,8 @@ public final class MTPLXBackendStore: ObservableObject {
             if target == .openCode {
                 let result = try openCodeIntegration.sync(
                     configuration: configuration,
-                    servedWindow: served
+                    servedWindow: served,
+                    liveVision: health?.vision?.enabled
                 )
                 if result.didChange {
                     await supervisor.logs.append(
@@ -5177,7 +5238,8 @@ public final class MTPLXBackendStore: ObservableObject {
             if target == .pi {
                 let result = try piIntegration.sync(
                     configuration: configuration,
-                    servedWindow: served
+                    servedWindow: served,
+                    liveVision: health?.vision?.enabled
                 )
                 if result.didChange {
                     await supervisor.logs.append(
@@ -5533,7 +5595,8 @@ public final class MTPLXBackendStore: ObservableObject {
                 let desktop = await agentCLIIntegration.launchClaudeDesktop(
                     app: app,
                     baseURL: baseURL,
-                    apiKey: activeAPIKey
+                    apiKey: activeAPIKey,
+                    toolSearch: health?.servesAnthropicToolSearch ?? true
                 )
                 await supervisor.logs.append(
                     "Claude desktop handoff \(desktop.action.rawValue): \(desktop.detail); command: \(desktop.command)",
@@ -5619,6 +5682,7 @@ public final class MTPLXBackendStore: ObservableObject {
             baseURL: baseURL,
             apiKey: activeAPIKey,
             servedWindow: health?.executionWindow,
+            toolSearch: health?.servesAnthropicToolSearch ?? true,
             isCurrent: isCurrent
         )
         guard isCurrent() else {

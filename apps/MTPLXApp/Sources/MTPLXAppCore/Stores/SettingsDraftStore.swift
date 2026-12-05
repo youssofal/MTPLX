@@ -158,6 +158,9 @@ public final class SettingsDraftStore: ObservableObject {
         result.tunedControlRecord = source.tunedControlRecord
         result.tunedControlRecordsByModel = source.tunedControlRecordsByModel
         result.customModels = source.customModels
+        // The model menu saves hiding and ordering the moment they change.
+        result.hiddenModels = source.hiddenModels
+        result.modelOrder = source.modelOrder
         result.huggingFaceHandle = source.huggingFaceHandle
         return result
     }

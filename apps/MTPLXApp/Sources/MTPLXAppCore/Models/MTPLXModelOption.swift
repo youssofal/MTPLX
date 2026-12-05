@@ -6,7 +6,12 @@ import os
 public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// Match the engine's vision-spec probe: metadata and actual tower weights,
     /// never a model-name guess. The picker resolves downloaded aliases first.
-    static func supportsVision(model: String) -> Bool {
+    ///
+    /// `liveVision` is the running daemon's own answer (`/health`
+    /// `vision.enabled`) for this model; when the caller has it, it wins over
+    /// anything read from disk.
+    static func supportsVision(model: String, liveVision: Bool? = nil) -> Bool {
+        if let liveVision { return liveVision }
         let explicitPath = NSString(string: model).expandingTildeInPath
         let path = FileManager.default.fileExists(atPath: explicitPath)
             ? explicitPath : (MTPLXModelOption.option(matching: model)?.installedLocalPath ?? model)
@@ -15,10 +20,55 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }
             return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         }
-        guard object("config.json")?["vision_config"] is [String: Any],
-              let weights = object("model.safetensors.index.json")?["weight_map"] as? [String: String]
-        else { return false }
-        return weights.keys.contains { $0.hasPrefix("vision_tower.") || $0.hasPrefix("model.visual.") }
+        guard object("config.json")?["vision_config"] is [String: Any] else { return false }
+        if let weights = object("model.safetensors.index.json")?["weight_map"] as? [String: String] {
+            return weights.keys.contains(where: Self.isVisionTensorName)
+        }
+        // No index: a single-file pack. The engine finds the tower in the
+        // safetensors header (artifacts._VISION_TENSOR_PREFIXES); so does this.
+        return Self.singleFileWeightsDeclareVision(in: directory)
+    }
+
+    /// Engine twin: artifacts._VISION_TENSOR_PREFIXES.
+    private static func isVisionTensorName(_ name: String) -> Bool {
+        name.hasPrefix("vision_tower.") || name.hasPrefix("model.visual.") || name.hasPrefix("visual.")
+    }
+
+    /// Largest safetensors header this probe will read. A 27B pack's header
+    /// is a few hundred KB; the format's own ceiling is 100 MB.
+    static let safetensorsHeaderReadLimit = 16 * 1024 * 1024
+
+    /// Tensor names from a safetensors file's header: the 8-byte
+    /// little-endian header length, then that many bytes of UTF-8 JSON.
+    /// Reads the header only, never tensor data; nil when the file is not a
+    /// safetensors file or its header is larger than `limit`.
+    static func safetensorsTensorNames(
+        at url: URL,
+        limit: Int = safetensorsHeaderReadLimit
+    ) -> [String]? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let prefix = try? handle.read(upToCount: 8), prefix.count == 8 else { return nil }
+        let length = prefix.enumerated().reduce(UInt64(0)) { $0 | (UInt64($1.element) << (8 * UInt64($1.offset))) }
+        guard length > 0, length <= UInt64(limit),
+              let header = try? handle.read(upToCount: Int(length)), header.count == Int(length),
+              let object = (try? JSONSerialization.jsonObject(with: header)) as? [String: Any]
+        else { return nil }
+        return object.keys.filter { $0 != "__metadata__" }
+    }
+
+    /// `model.safetensors` when present, else the folder's other
+    /// `.safetensors` files, header only.
+    private static func singleFileWeightsDeclareVision(in directory: URL) -> Bool {
+        let fm = FileManager.default
+        var candidates = [directory.appendingPathComponent("model.safetensors")]
+        let others = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.lowercased().hasSuffix(".safetensors") && $0 != "model.safetensors" }
+            .sorted()
+        candidates.append(contentsOf: others.map { directory.appendingPathComponent($0) })
+        return candidates.contains { url in
+            safetensorsTensorNames(at: url)?.contains(where: isVisionTensorName) ?? false
+        }
     }
 
     public var id: String
@@ -331,14 +381,16 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// The checkpoint architecture the native engine's sites key on: the
     /// `model_type` of the pack's config.json (`qwen4_exp` for Flash-Next,
-    /// `qwen3_5_moe` for 35B-A3B, `qwen3_5` for dense 4B/9B/27B,
-    /// `inkling2_loop` for Inkling 2 Mini). Named only where the catalog's
-    /// name or installed config says it for sure; nil means no claim, so no
-    /// V3 badge.
+    /// `qwen4_moe` for Qwen4-35B-A3B, `qwen3_5_moe` for Qwen 3.6 35B-A3B,
+    /// `qwen3_5` for dense 4B/9B/27B, `inkling2_loop` for Inkling 2 Mini).
+    /// Named only where the catalog's name or installed config says it for
+    /// sure; nil means no claim, so no V3 badge.
     public var checkpointArchitecture: String? {
         if let config = localCheckpointConfig {
             let type = config["model_type"] as? String
             if type == "qwen3_5_text" { return "qwen3_5" }
+            if type == "qwen4_text" { return Qwen4Family.dense }
+            if type == "qwen4_moe_text" { return Qwen4Family.moe }
             return type
         }
         return denseVerifyShape == nil ? Self.checkpointArchitecture(for: hfModelID) : "qwen3_5"
@@ -374,8 +426,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     static func checkpointArchitecture(for model: String) -> String? {
         let name = Self.normalized(model).replacingOccurrences(of: "_", with: "-")
-        if name.contains("flash-next") || name.contains("flashnext") {
-            return "qwen4_exp"
+        // The Qwen 4 generation before the "35b-a3b" test below: Qwen4-35B-A3B
+        // carries that token too, and is a qwen4_moe checkpoint, never the
+        // Qwen 3.6 one (qwen3_5_moe).
+        if let qwen4 = Qwen4Family.family(forHint: name) {
+            return qwen4
         }
         if name.contains("35b-a3b") {
             return "qwen3_5_moe"
@@ -483,8 +538,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return try perform()
     }
 
+    /// Qwen 4 packs ship the Hugging Face tokenizer under
+    /// `tokenizer-compat/` and a tiktoken model at the root (engine twins:
+    /// hf_loader REQUIRED files, qwen4_encoder tokenizer.json lookup).
+    private static let tokenizerJSONRelativePaths = [
+        "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
+    ]
+
+    private static func hasTokenizerJSON(at url: URL) -> Bool {
+        tokenizerJSONRelativePaths.contains { isNonEmptyRegularFile(at: url.appendingPathComponent($0)) }
+    }
+
     private static let tokenizerFileNames = [
         "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
         "tokenizer_config.json",
         "tokenizer.model",
         "spiece.model",
@@ -501,7 +569,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     private static func repoRequiresQwenMTPLXPayload(_ repoID: String) -> Bool {
         let lower = repoID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasPrefix("youssofal/qwen3.") && lower.contains("mtplx")
+        return (lower.hasPrefix("youssofal/qwen3.") || lower.hasPrefix("youssofal/qwen4"))
+            && lower.contains("mtplx")
     }
 
     /// Extracts `"owner/repo"` when `rawPath` is a Hugging Face Hub cache repo
@@ -807,13 +876,21 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             }
         }
 
+        // A declared external n-gram table (Qwen4-35B: 12.8 GB, outside the
+        // weight index) is a load requirement: without it the first lookup
+        // fails.
+        if !Self.hasDeclaredNgramSidecar(at: url) {
+            return false
+        }
+
         // Official Qwen / Flash-Next MTPLX packs: require `config.json`,
-        // `tokenizer.json`, a complete weight set (either indexed shards via
+        // `tokenizer.json` (at the root, or under `tokenizer-compat/` as
+        // every Qwen4-35B pack ships it), a complete weight set (either indexed shards via
         // `model.safetensors.index.json` OR an unsharded single-file
         // `model.safetensors`), valid JSON `mtplx_runtime.json`, AND an MTP
         // sidecar (or embedded MTP tensors).
         if let effectiveRepoID, Self.repoRequiresQwenMTPLXPayload(effectiveRepoID) {
-            guard Self.isNonEmptyRegularFile(at: url.appendingPathComponent("tokenizer.json")),
+            guard Self.hasTokenizerJSON(at: url),
                   Self.hasCompleteWeightSet(at: url),
                   Self.isNonEmptyRegularFile(at: url.appendingPathComponent("mtplx_runtime.json")),
                   Self.readJSONObject(at: url.appendingPathComponent("mtplx_runtime.json").path) != nil,
@@ -1074,6 +1151,116 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
 
         return true
+    }
+
+    /// False only when the pack declares an n-gram table that is not on disk.
+    /// Engine twin: qwen4_exp `post_weight_load`, which reads the file
+    /// `mlx_lm_extra_tensors.ngram_file` names (`ngram-table.safetensors`
+    /// when `text_config.ngram_sidecar` is set without a name) or the
+    /// `ngram-table-*` shard and per-layer forms.
+    private static func hasDeclaredNgramSidecar(at url: URL) -> Bool {
+        var declared: String?
+        var required = false
+        for fileName in ["config.json", "mtplx_runtime.json"] {
+            guard let json = Self.readJSONObject(at: url.appendingPathComponent(fileName).path) else {
+                continue
+            }
+            if let value = (json["mlx_lm_extra_tensors"] as? [String: Any])?["ngram_file"] as? String,
+               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                declared = declared ?? value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if (json["text_config"] as? [String: Any])?["ngram_sidecar"] as? Bool == true
+                || json["ngram_sidecar"] as? Bool == true
+            {
+                required = true
+            }
+        }
+        guard declared != nil || required else { return true }
+        let singleFilePresent = Self.isNonEmptyRegularFile(
+            at: url.appendingPathComponent(declared ?? "ngram-table.safetensors")
+        )
+        // The engine reads the split forms ahead of the single file, so one
+        // empty or missing piece breaks the load even beside a whole table.
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+        let split = names.filter { name in
+            (name.hasPrefix("ngram-table-shard-") || name.hasPrefix("ngram-table-layer-"))
+                && name.hasSuffix(".safetensors")
+        }
+        guard !split.isEmpty else { return singleFilePresent }
+        guard split.allSatisfy({ Self.isNonEmptyRegularFile(at: url.appendingPathComponent($0)) }) else {
+            return false
+        }
+        var sharedShards: [String] = []
+        var layerShards: [Int: [String]] = [:]
+        var layersOnDisk = Set<Int>()
+        for name in split {
+            let stem = String(name.dropLast(".safetensors".count))
+            if stem.hasPrefix("ngram-table-shard-") {
+                sharedShards.append(String(stem.dropFirst("ngram-table-shard-".count)))
+                continue
+            }
+            let rest = stem.dropFirst("ngram-table-layer-".count)
+            let digits = rest.prefix { $0.isNumber }
+            guard let layer = Int(digits) else { continue }
+            let tail = rest.dropFirst(digits.count)
+            if tail.isEmpty {
+                layersOnDisk.insert(layer)
+            } else if tail.hasPrefix("-shard-") {
+                layersOnDisk.insert(layer)
+                layerShards[layer, default: []].append(String(tail.dropFirst("-shard-".count)))
+            }
+        }
+        guard Self.isCompleteShardSet(sharedShards),
+              layerShards.values.allSatisfy(Self.isCompleteShardSet)
+        else {
+            return false
+        }
+        // A shared shard set or the single file serves every layer; per-layer
+        // files alone must cover each layer the config names.
+        if !sharedShards.isEmpty || singleFilePresent { return true }
+        if let declaredLayers = Self.declaredNgramLayers(at: url) {
+            return declaredLayers.isSubset(of: layersOnDisk)
+        }
+        return !layersOnDisk.isEmpty
+    }
+
+    /// True when the shard suffixes of one table leave no gap:
+    /// `00001-of-00003` names need all of 1...3, plain numbers need an
+    /// unbroken run from 0 or 1.
+    private static func isCompleteShardSet(_ suffixes: [String]) -> Bool {
+        guard !suffixes.isEmpty else { return true }
+        var indices = Set<Int>()
+        var totals = Set<Int>()
+        for suffix in suffixes {
+            let parts = suffix.components(separatedBy: "-of-")
+            if parts.count == 2, let index = Int(parts[0]), let total = Int(parts[1]) {
+                indices.insert(index)
+                totals.insert(total)
+            } else if parts.count == 1, let index = Int(suffix) {
+                indices.insert(index)
+            } else {
+                // A name with no number in it carries no count to check.
+                return true
+            }
+        }
+        if !totals.isEmpty {
+            guard totals.count == 1, let total = totals.first, total >= 1 else { return false }
+            return indices == Set(1...total)
+        }
+        guard let first = indices.min(), let last = indices.max(), first <= 1 else { return false }
+        return indices.count == last - first + 1
+    }
+
+    /// Zero-based layers that carry n-gram rows, from the one-based
+    /// `ple_layer_ids` the engine reads; nil when the config names none.
+    private static func declaredNgramLayers(at url: URL) -> Set<Int>? {
+        guard let json = Self.readJSONObject(at: url.appendingPathComponent("config.json").path) else {
+            return nil
+        }
+        let raw = (json["text_config"] as? [String: Any])?["ple_layer_ids"] ?? json["ple_layer_ids"]
+        guard let ids = raw as? [NSNumber], !ids.isEmpty else { return nil }
+        return Set(ids.map { $0.intValue - 1 })
     }
 
     private static func hasMTPSidecar(at url: URL) -> Bool {
@@ -1723,6 +1910,138 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             sizeBytes: 29_973_199_603,
             // Same packs and tensor bytes as the parent; peak carried over.
             peakMemoryGiB: 33.0,
+            recommendedFor: [.legacyApple]
+        ),
+        // Qwen 4 35B-A3B (MTPLX 3): the released Qwen 4 mixture-of-experts
+        // trunk (256 routed experts, 8 active), a qwen4_moe checkpoint with
+        // its MTP head, the full BF16 vision tower and an n-gram table that
+        // streams from SSD. Sizes are the exact byte sum of each built pack
+        // folder (2026-12-04 build, measured 2026-12-05; the cards' download
+        // totals agree). No serving high-water mark is recorded for
+        // these packs yet, so `peakMemoryGiB` is the unified-memory floor each
+        // pack's card states (32 / 36 / 64 GB), which offers a pack exactly
+        // where its card does; a measured peak replaces it when one exists.
+        // The catalog rows only: the recommendation order belongs to
+        // model_catalog.recommended_catalog_ids and follows it.
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-bare-speed",
+            displayName: "Qwen 4 35B-A3B Bare Speed",
+            shortName: "Qwen 4 35B-A3B Bare Speed",
+            localizedDetailKey: "Quickest burst chat speeds. Lower quality and slower on long coding tasks.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-bare-speed",
+                "Qwen4 35B-A3B Bare Speed",
+                "Qwen 4 Bare Speed",
+            ],
+            sizeBytes: 35_374_832_271,
+            peakMemoryGiB: 32.0,
+            recommendedFor: [.modernApple]
+        ),
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-optimized-speed",
+            displayName: "Qwen 4 35B-A3B Optimized Speed",
+            shortName: "Qwen 4 35B-A3B Optimized Speed",
+            localizedDetailKey: "4-bit dynamic quant. Great coding speeds and good quality.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-optimized-speed",
+                "Qwen4 35B-A3B Optimized Speed",
+                "Qwen 4 Optimized Speed",
+            ],
+            sizeBytes: 37_447_459_022,
+            peakMemoryGiB: 36.0,
+            recommendedFor: [.modernApple]
+        ),
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-optimized-quality",
+            displayName: "Qwen 4 35B-A3B Optimized Quality",
+            shortName: "Qwen 4 35B-A3B Optimized Quality",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-optimized-quality",
+                "Qwen4 35B-A3B Optimized Quality",
+                "Qwen 4 Optimized Quality",
+            ],
+            sizeBytes: 52_224_663_340,
+            peakMemoryGiB: 64.0,
+            recommendedFor: [.modernApple]
+        ),
+        // Qwen 4 35B-A3B FP16 precision siblings: the same quantized packs,
+        // every 16-bit tensor cast bf16 -> fp16, so M1 and M2 Macs (no native
+        // bf16) run the identical model. The legacy tier's face of the trio,
+        // as the Qwen 3.8 FP16 siblings are.
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-bare-speed-fp16",
+            displayName: "Qwen 4 35B-A3B Bare Speed FP16",
+            shortName: "Qwen 4 35B-A3B Bare Speed FP16",
+            localizedDetailKey: "Quickest burst chat speeds. Lower quality and slower on long coding tasks. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-bare-speed-fp16",
+                "Qwen4 35B-A3B Bare Speed FP16",
+                "Qwen 4 Bare Speed FP16",
+            ],
+            sizeBytes: 35_374_836_970,
+            // Same packs and tensor bytes as the parent; floor carried over.
+            peakMemoryGiB: 32.0,
+            recommendedFor: [.legacyApple]
+        ),
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-optimized-speed-fp16",
+            displayName: "Qwen 4 35B-A3B Optimized Speed FP16",
+            shortName: "Qwen 4 35B-A3B Optimized Speed FP16",
+            localizedDetailKey: "4-bit dynamic quant. Great coding speeds and good quality. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-optimized-speed-fp16",
+                "Qwen4 35B-A3B Optimized Speed FP16",
+                "Qwen 4 Optimized Speed FP16",
+            ],
+            sizeBytes: 37_447_464_092,
+            // Same packs and tensor bytes as the parent; floor carried over.
+            peakMemoryGiB: 36.0,
+            recommendedFor: [.legacyApple]
+        ),
+        MTPLXModelOption(
+            id: "qwen4-35b-a3b-optimized-quality-fp16",
+            displayName: "Qwen 4 35B-A3B Optimized Quality FP16",
+            shortName: "Qwen 4 35B-A3B Optimized Quality FP16",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality. FP16 build for M1 and M2 Macs.",
+            hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
+            localCandidates: [
+                "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
+                "~/.mtplx/models/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
+            ],
+            aliases: [
+                "mtplx-qwen4-35b-a3b-optimized-quality-fp16",
+                "Qwen4 35B-A3B Optimized Quality FP16",
+                "Qwen 4 Optimized Quality FP16",
+            ],
+            sizeBytes: 52_224_669_477,
+            // Same packs and tensor bytes as the parent; floor carried over.
+            peakMemoryGiB: 64.0,
             recommendedFor: [.legacyApple]
         ),
         // Qwen 3.8 Flash-Next (day-0 native, 2026-08-26): the 125B-A6B
@@ -2741,6 +3060,12 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("flash-next") || normalized.contains("flashnext") {
             return "qwen4_exp"
         }
+        // The released Qwen 4 families (qwen4, qwen4_moe) by name, before any
+        // Qwen 3.x token: "Qwen4-35B-A3B" names a qwen4_moe pack and must
+        // never reach the 3.6-era contract, or "unknown".
+        if let qwen4 = Qwen4Family.family(forHint: normalized) {
+            return qwen4
+        }
         if isBonsaiFamilyHint(normalized) || matchesQwen38VersionToken(normalized) {
             return "qwen3_8"
         }
@@ -2845,22 +3170,27 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return nil
         }
 
+        let config = readJSONObject(at: url.appendingPathComponent("config.json").path)
+        // The qwen4-next architecture id is shared by Flash-Next and the
+        // released Qwen 4 packs; the checkpoint's own model_type tells them
+        // apart, so it is asked before the architecture id answers.
+        let checkpointQwen4 = stringValue(config?["model_type"]).flatMap(Qwen4Family.family(forHint:))
         if let runtime = MTPLXRuntimeMetadata.read(at: url.appendingPathComponent("mtplx_runtime.json").path) {
             if let archFamily = modelFamily(forArchitectureID: runtime.archId) {
-                return archFamily
+                return archFamily == Qwen4Family.flashNext ? (checkpointQwen4 ?? archFamily) : archFamily
             }
         }
 
-        guard let config = readJSONObject(at: url.appendingPathComponent("config.json").path) else {
+        guard let config else {
             return nil
         }
         if let archFamily = modelFamily(forArchitectureID: stringValue(config["arch_id"]) ?? stringValue(config["architecture_id"])) {
-            return archFamily
+            return archFamily == Qwen4Family.flashNext ? (checkpointQwen4 ?? archFamily) : archFamily
         }
         if let mtpArch = (config["mtp"] as? [String: Any]).flatMap({ stringValue($0["arch_id"]) ?? stringValue($0["architecture_id"]) ?? stringValue($0["mtp_arch"]) }),
            let archFamily = modelFamily(forArchitectureID: mtpArch)
         {
-            return archFamily
+            return archFamily == Qwen4Family.flashNext ? (checkpointQwen4 ?? archFamily) : archFamily
         }
         if let modelType = stringValue(config["model_type"]) {
             let family = modelFamilyFromHint(modelType)
@@ -2962,10 +3292,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
-        if normalized.contains("qwen4_exp") || normalized.contains("qwen4-exp")
-            || normalized.contains("flash-next") || normalized.contains("flash_next")
-        {
-            return "qwen4_exp"
+        // qwen4_exp / Flash-Next, qwen4_moe (`qwen4_moe`, `qwen4_moe_text`,
+        // "Qwen4-35B") and qwen4 (`qwen4`, `qwen4_text`), in that order.
+        if let qwen4 = Qwen4Family.family(forHint: normalized) {
+            return qwen4
         }
         if isBonsaiFamilyHint(normalized) { return "qwen3_8" }
         if normalized.range(

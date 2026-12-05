@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 import MTPLXAppCore
 
@@ -309,6 +311,361 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertTrue(
             ModelPickerOverlay.isValidLocalFolderInstall(at: manualLaguna.path),
             "manual local Laguna folder without .mtplx-source.json must be accepted in Add Folder"
+        )
+    }
+
+    // MARK: - Manage mode: the stored order and the hidden list
+
+    /// Four rows a user added, in catalog order, with `current` in use.
+    private func makeRows(
+        _ repos: [String] = ["Org/Alpha", "Org/Bravo", "Org/Charlie", "Org/Delta"],
+        current: String = "Org/Alpha"
+    ) throws -> [ModelPickerPreparedOption] {
+        let options = try repos.map { try XCTUnwrap(MTPLXModelOption.customHuggingFaceModel(repoID: $0)) }
+        return options.map {
+            ModelPickerPreparedOption(option: $0, currentModel: current, customModels: options)
+        }
+    }
+
+    func testWithNothingStoredTheListIsTheCatalogAndNothingIsHidden() throws {
+        let rows = try makeRows()
+        let layout = ModelPickerLayout(rows: rows, configuration: MTPLXAppConfiguration())
+        XCTAssertEqual(layout.listed, rows)
+        XCTAssertEqual(layout.hidden, [])
+        XCTAssertEqual(layout.listed.filter(\.selected).map(\.id), [rows[0].id])
+    }
+
+    func testTheNormalListFollowsTheStoredOrder() throws {
+        let rows = try makeRows()
+        var configuration = MTPLXAppConfiguration()
+        configuration.modelOrder = [rows[3].id, rows[1].id]
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(
+            layout.listed.map(\.id),
+            [rows[3].id, rows[1].id, rows[0].id, rows[2].id],
+            "ordered rows first, the rest in catalog order"
+        )
+        XCTAssertEqual(layout.hidden, [])
+    }
+
+    func testHiddenRowsLeaveTheNormalListAndAreKeptForManageMode() throws {
+        let rows = try makeRows()
+        var configuration = MTPLXAppConfiguration()
+        configuration.hiddenModels = [rows[2].id, rows[1].id]
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(layout.listed.map(\.id), [rows[0].id, rows[3].id])
+        XCTAssertEqual(layout.hidden.map(\.id), [rows[1].id, rows[2].id])
+        // Nothing is dropped: every row is in exactly one of the two lists.
+        XCTAssertEqual(
+            Set(layout.listed.map(\.id)).union(layout.hidden.map(\.id)),
+            Set(rows.map(\.id))
+        )
+        XCTAssertEqual(layout.listed.count + layout.hidden.count, rows.count)
+    }
+
+    func testTheModelInUseIsListedEvenWhenTheStoredListHidesIt() throws {
+        let rows = try makeRows(current: "Org/Charlie")
+        let inUse = try XCTUnwrap(rows.first(where: \.selected))
+        var configuration = MTPLXAppConfiguration()
+        configuration.hiddenModels = [inUse.id, rows[0].id]
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertTrue(layout.listed.contains(inUse), "the model in use never disappears from the menu")
+        XCTAssertEqual(layout.hidden.map(\.id), [rows[0].id])
+        XCTAssertFalse(layout.arrangement.canHide(inUse.id))
+        XCTAssertTrue(layout.arrangement.isFlaggedHidden(inUse.id))
+        XCTAssertNil(layout.arrangement.hiddenModels(hiding: inUse.id, stored: configuration.hiddenModels))
+    }
+
+    func testShowingAHiddenRowAgainReturnsItToTheNormalList() throws {
+        let rows = try makeRows()
+        var configuration = MTPLXAppConfiguration()
+        configuration.hiddenModels = [rows[1].id, rows[3].id]
+        configuration.hiddenModels = ModelPickerLayout(rows: rows, configuration: configuration)
+            .arrangement
+            .hiddenModels(showing: rows[1].id, stored: configuration.hiddenModels)
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(layout.listed.map(\.id), [rows[0].id, rows[1].id, rows[2].id])
+        XCTAssertEqual(layout.hidden.map(\.id), [rows[3].id])
+    }
+
+    func testStoredIDsWithNoRowAreIgnoredForDisplayAndKeptWhenTheOrderIsSaved() throws {
+        let rows = try makeRows()
+        var configuration = MTPLXAppConfiguration()
+        configuration.modelOrder = ["local:/Volumes/Away/model", rows[2].id]
+        configuration.hiddenModels = ["local:/Volumes/Away/other"]
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(layout.listed.map(\.id), [rows[2].id, rows[0].id, rows[1].id, rows[3].id])
+        XCTAssertEqual(layout.hidden, [])
+
+        let order = try XCTUnwrap(
+            layout.arrangement.modelOrder(moving: rows[0].id, by: -1, stored: configuration.modelOrder)
+        )
+        XCTAssertEqual(
+            order,
+            [rows[0].id, rows[2].id, rows[1].id, rows[3].id, "local:/Volumes/Away/model"],
+            "the model on the drive that is away keeps a place for its return"
+        )
+    }
+
+    func testAMoveSavedToTheConfigurationIsWhatTheListShowsNext() throws {
+        let rows = try makeRows()
+        var configuration = MTPLXAppConfiguration()
+        configuration.hiddenModels = [rows[1].id]
+        let before = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(before.listed.map(\.id), [rows[0].id, rows[2].id, rows[3].id])
+
+        // Drag the last listed row onto the first.
+        configuration.modelOrder = try XCTUnwrap(
+            before.arrangement.modelOrder(moving: rows[3].id, onto: rows[0].id, stored: configuration.modelOrder)
+        )
+        let after = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(after.listed.map(\.id), [rows[3].id, rows[0].id, rows[2].id])
+        XCTAssertEqual(after.hidden.map(\.id), [rows[1].id], "reordering never shows or hides a row")
+
+        // The lists survive the settings file.
+        let decoded = try JSONDecoder().decode(
+            MTPLXAppConfiguration.self,
+            from: JSONEncoder().encode(configuration)
+        )
+        XCTAssertEqual(ModelPickerLayout(rows: rows, configuration: decoded), after)
+    }
+
+    // MARK: - Manage mode: lists shared with `mtplx models`
+
+    /// `mtplx models hide Org/Bravo` writes the repo, not the menu's row
+    /// id. The menu hides the same model, and showing it again from the
+    /// menu clears that entry.
+    func testAnEntryWrittenByTheCommandLineHidesTheSameRow() throws {
+        let rows = try makeRows()
+        XCTAssertTrue(rows[1].id.hasPrefix("custom-"), "the menu's own id for an added model")
+        XCTAssertEqual(rows[1].storedNames, ["Org/Bravo"])
+
+        var configuration = MTPLXAppConfiguration()
+        configuration.hiddenModels = ["Org/Bravo"]
+        configuration.modelOrder = ["org/delta", "Org--Charlie"]
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(layout.hidden.map(\.id), [rows[1].id])
+        XCTAssertEqual(layout.listed.map(\.id), [rows[3].id, rows[2].id, rows[0].id])
+
+        configuration.hiddenModels = layout.arrangement.hiddenModels(
+            showing: rows[1].id,
+            stored: configuration.hiddenModels
+        )
+        XCTAssertEqual(configuration.hiddenModels, [])
+        XCTAssertEqual(ModelPickerLayout(rows: rows, configuration: configuration).hidden, [])
+    }
+
+    func testAnInstalledRowAnswersToItsFolderAndFolderName() throws {
+        let directory = temporaryDirectory().appendingPathComponent("My-Local-Build", isDirectory: true)
+        try makeCompleteModelFolder(at: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let option = MTPLXModelOption(
+            id: "custom-installed",
+            displayName: "Installed Custom",
+            shortName: "Installed Custom",
+            detail: "Test model",
+            hfModelID: "Foo/Installed",
+            localCandidates: [directory.path]
+        )
+        let row = ModelPickerPreparedOption(option: option, currentModel: "Other/Model", customModels: [option])
+        let installedPath = try XCTUnwrap(row.installedPath)
+        XCTAssertEqual(row.storedNames, ["Foo/Installed", installedPath, "My-Local-Build"])
+
+        for entry in ["custom-installed", "Foo/Installed", "foo--installed", installedPath, "My-Local-Build"] {
+            let layout = ModelPickerLayout(rows: [row], modelOrder: [], hiddenModels: [entry])
+            XCTAssertEqual(layout.hidden, [row], entry)
+            XCTAssertEqual(layout.listed, [], entry)
+        }
+        let unrelated = ModelPickerLayout(rows: [row], modelOrder: [], hiddenModels: ["Foo/Other"])
+        XCTAssertEqual(unrelated.listed, [row])
+    }
+
+    /// A folder found in a model library is a row with the id
+    /// `local:<path>`. Hiding it from the menu writes the path, the name
+    /// `mtplx models` knows it by, and the menu reads it back.
+    func testAFolderFoundInALibraryIsStoredByItsPath() throws {
+        let folder = "/Volumes/Models/Found-Build"
+        let found = ModelPickerPreparedOption(
+            option: MTPLXModelOption(
+                id: "local:\(folder)",
+                displayName: "Found-Build",
+                shortName: "Found-Build",
+                detail: "Local MTPLX model in a configured library.",
+                hfModelID: folder,
+                localCandidates: []
+            ),
+            currentModel: "Other/Model",
+            customModels: []
+        )
+        XCTAssertEqual(found.storedName, folder)
+        let added = try XCTUnwrap(makeRows(["Org/Alpha"]).first)
+        XCTAssertNil(added.storedName, "every other row is stored by its id")
+
+        let rows = [added, found]
+        var configuration = MTPLXAppConfiguration()
+        let layout = ModelPickerLayout(rows: rows, configuration: configuration)
+        configuration.hiddenModels = try XCTUnwrap(
+            layout.arrangement.hiddenModels(hiding: found.id, stored: configuration.hiddenModels)
+        )
+        XCTAssertEqual(configuration.hiddenModels, [folder])
+        let hidden = ModelPickerLayout(rows: rows, configuration: configuration)
+        XCTAssertEqual(hidden.hidden, [found])
+        XCTAssertEqual(hidden.listed, [added])
+
+        // An entry an earlier build wrote under the row's own id still reads.
+        let legacy = ModelPickerLayout(rows: rows, modelOrder: [], hiddenModels: ["local:\(folder)"])
+        XCTAssertEqual(legacy.hidden, [found])
+    }
+
+    // MARK: - Manage mode: the row's control grid
+
+    /// Every manage-mode row draws its controls on one grid that ends on
+    /// the row inset, so the eyes of all rows share an axis and so do the
+    /// trash cans, whether or not a row has something to delete.
+    @MainActor
+    func testManageRowControlsShareOneGridAcrossRowStates() throws {
+        let width: CGFloat = 448
+        let inset = ModelRowView.horizontalInset
+        let side = ModelManagerRowView.controlSide
+        // Trailing slot: delete. The slot before it (2 pt gap): hide or show.
+        let removalSlot = (width - inset - side)...(width - inset)
+        let eyeSlot = (width - inset - 2 * side - 2)...(width - inset - side - 2)
+
+        let states: [(name: String, row: ModelManagerRowView, hasRemoval: Bool)] = [
+            ("listed, downloaded", managerRow(removal: .download {}), true),
+            ("listed, nothing to delete", managerRow(removal: .none), false),
+            ("listed, added by the user", managerRow(removal: .pickerEntry {}), true),
+            ("in use", managerRow(inUse: true, removal: .protectedInUse), true),
+            ("hidden", managerRow(hidden: true, removal: .download {}), true),
+            ("in use, stored as hidden", managerRow(inUse: true, flaggedHidden: true, removal: .none), false),
+        ]
+        for state in states {
+            let image = try render(state.row, width: width)
+            XCTAssertEqual(image.height, ModelManagerRowView.height, accuracy: 0.5, state.name)
+
+            let eye = try XCTUnwrap(image.ink(inColumns: eyeSlot), "\(state.name): no hide or show control")
+            XCTAssertEqual(eye.midX, eyeSlot.lowerBound + side / 2, accuracy: 1.5, "\(state.name): eye off its axis")
+            XCTAssertEqual(eye.midY, ModelManagerRowView.height / 2, accuracy: 1.5, state.name)
+
+            let removal = image.ink(inColumns: removalSlot)
+            if state.hasRemoval {
+                let removal = try XCTUnwrap(removal, "\(state.name): no delete control")
+                XCTAssertEqual(
+                    removal.midX, removalSlot.lowerBound + side / 2, accuracy: 1.5,
+                    "\(state.name): delete off its axis"
+                )
+            } else {
+                XCTAssertNil(removal, "\(state.name): the delete slot must stay empty")
+            }
+        }
+    }
+
+    /// A listed row offers the arrows; a hidden row has no place to move
+    /// in, so its arrows are gone and only show-again and delete remain.
+    @MainActor
+    func testOnlyListedRowsOfferTheArrows() throws {
+        let width: CGFloat = 448
+        let inset = ModelRowView.horizontalInset
+        let side = ModelManagerRowView.controlSide
+        // The two arrow slots sit before the eye and the trash.
+        let arrowSlots = (width - inset - 4 * side - 6)...(width - inset - 2 * side - 4)
+
+        let listed = try render(managerRow(removal: .download {}), width: width)
+        XCTAssertNotNil(listed.ink(inColumns: arrowSlots), "a listed row shows its arrows")
+
+        let hidden = try render(managerRow(hidden: true, removal: .download {}), width: width)
+        XCTAssertNil(hidden.ink(inColumns: arrowSlots), "a hidden row shows no arrows")
+    }
+
+    @MainActor
+    private func managerRow(
+        inUse: Bool = false,
+        hidden: Bool = false,
+        flaggedHidden: Bool? = nil,
+        removal: ModelManagerRowView.Removal
+    ) -> ModelManagerRowView {
+        ModelManagerRowView(
+            // A short name, so the title and its chip end well before the
+            // control grid the tests measure.
+            displayName: "Bonsai",
+            isInstalled: true,
+            inUse: inUse,
+            hidden: hidden,
+            flaggedHidden: flaggedHidden ?? hidden,
+            canMoveUp: true,
+            canMoveDown: true,
+            removal: removal,
+            removing: false,
+            disabled: false,
+            motionEnabled: false,
+            moveUp: {},
+            moveDown: {},
+            toggleHidden: {}
+        )
+    }
+
+    private struct RenderedRow {
+        let pixels: [UInt8]
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let stride: Int
+        let scale: CGFloat
+
+        var height: CGFloat { CGFloat(pixelHeight) / scale }
+
+        /// The bounding box, in points, of what is drawn between two x
+        /// positions, or nil when nothing is. A disabled control is drawn
+        /// faint, so the threshold is low.
+        func ink(inColumns columns: ClosedRange<CGFloat>) -> CGRect? {
+            let lower = max(0, Int((columns.lowerBound * scale).rounded()))
+            let upper = min(pixelWidth, Int((columns.upperBound * scale).rounded()))
+            var minX = Int.max, maxX = Int.min, minY = Int.max, maxY = Int.min
+            for y in 0..<pixelHeight {
+                for x in lower..<upper where pixels[y * stride + x * 4 + 3] >= 24 {
+                    minX = min(minX, x)
+                    maxX = max(maxX, x)
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+                }
+            }
+            guard minX <= maxX else { return nil }
+            return CGRect(
+                x: CGFloat(minX) / scale,
+                y: CGFloat(minY) / scale,
+                width: CGFloat(maxX - minX + 1) / scale,
+                height: CGFloat(maxY - minY + 1) / scale
+            )
+        }
+    }
+
+    @MainActor
+    private func render(_ row: ModelManagerRowView, width: CGFloat) throws -> RenderedRow {
+        let scale: CGFloat = 4
+        let renderer = ImageRenderer(content: row.frame(width: width))
+        renderer.scale = scale
+        let image = try XCTUnwrap(renderer.cgImage, "ImageRenderer produced no image")
+        let context = try XCTUnwrap(CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let stride = context.bytesPerRow
+        let data = try XCTUnwrap(context.data)
+        let buffer = UnsafeBufferPointer(
+            start: data.bindMemory(to: UInt8.self, capacity: stride * image.height),
+            count: stride * image.height
+        )
+        return RenderedRow(
+            pixels: Array(buffer),
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            stride: stride,
+            scale: scale
         )
     }
 

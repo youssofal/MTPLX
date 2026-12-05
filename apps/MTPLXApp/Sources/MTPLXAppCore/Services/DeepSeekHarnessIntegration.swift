@@ -63,13 +63,20 @@ public struct DeepSeekHarnessIntegration: Sendable {
         self.runner = runner ?? Self.run
     }
 
-    /// `mtplx connect deepseek-harness` for the daemon on `port`. `surface`:
-    /// "web" or "terminal" for this launch, nil for the saved choice.
-    public static func arguments(port: Int, workspace: String, surface: String?) -> [String] {
+    /// `mtplx connect deepseek-harness` for the daemon bound to `host` on
+    /// `port`. `surface`: "web" or "terminal" for this launch, nil for the
+    /// saved choice. A wildcard or localhost bind connects over loopback; a
+    /// daemon bound to one LAN address is only reachable at that address.
+    public static func arguments(
+        host: String = "127.0.0.1",
+        port: Int,
+        workspace: String,
+        surface: String?
+    ) -> [String] {
         var arguments = [
             "connect", clientID,
             "--open", "--json",
-            "--host", "127.0.0.1",
+            "--host", MTPLXServerURLs.connectHost(forBind: host),
             "--port", String(port),
             "--api-key-env", "MTPLX_API_KEY",
             "--workspace", workspace,
@@ -111,16 +118,21 @@ public struct DeepSeekHarnessIntegration: Sendable {
         )
     }
 
-    /// Opens DeepSeek Harness on the daemon at `port`.
+    /// Opens DeepSeek Harness on the daemon bound to `host` at `port`.
     public func launch(
+        host: String = "127.0.0.1",
         port: Int,
         apiKey: String?,
         workspace: String,
-        surface: String? = nil
+        surface: String? = nil,
+        executablePath: String? = nil
     ) async -> LaunchResult {
-        let arguments = Self.arguments(port: port, workspace: workspace, surface: surface)
+        let arguments = Self.arguments(host: host, port: port, workspace: workspace, surface: surface)
         let command = (["mtplx"] + arguments).joined(separator: " ")
+        // Settings -> Executable path, resolved as the daemon's own launch
+        // resolves it, so the harness opens through the CLI that serves.
         guard let executable = try? MTPLXCommandBuilder.resolveInstalledExecutable(
+            explicitPath: executablePath,
             environment: processEnvironment
         ) else {
             return LaunchResult(

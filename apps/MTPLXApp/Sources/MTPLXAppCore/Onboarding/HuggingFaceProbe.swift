@@ -624,7 +624,7 @@ public struct HuggingFaceProbe: Sendable {
             return OtherModelProbe(
                 verdict: .probeFailed,
                 hfRepo: repo,
-                message: tr("GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@", pointer),
+                message: tr("GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@", pointer),
                 diagnostic: "gguf_repo"
             )
         }

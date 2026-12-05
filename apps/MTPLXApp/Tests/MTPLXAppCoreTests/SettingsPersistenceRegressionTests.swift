@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import os
 
 @testable import MTPLXAppCore
 
@@ -154,6 +155,67 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
         XCTAssertTrue(backend.configuration.pinFansAtMaxOnStart)
         XCTAssertEqual(try settingsStore.load().fanMode, "max")
         XCTAssertEqual(backend.currentFanMode, "default")
+        await supervisor.stop(graceSeconds: 0)
+    }
+
+    /// An engine that fences fan writes while Overdrive is active answers
+    /// "not applied, still <previous>". The choice is saved; Settings says
+    /// it waits for a restart rather than reading as live.
+    func testALiveFanModeRefusedUnderOverdriveSaysItAppliesOnRestart() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settingsStore = MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json"))
+        let sleeper = try makeExecutable(named: "sleep-daemon", in: root, script: "#!/bin/sh\nsleep 30\n")
+        let supervisor = DaemonSupervisor()
+        defer { Task { await supervisor.stop(graceSeconds: 0) } }
+        _ = try await supervisor.start(
+            command: DaemonCommand(executableURL: sleeper, arguments: []),
+            healthBaseURL: URL(string: "http://127.0.0.1:9")!,
+            probeHealth: false
+        )
+        var initial = MTPLXAppConfiguration(
+            model: "inkling2-mini-optimized-speed",
+            port: 19_914,
+            fanMode: "smart"
+        )
+        initial.overdriveMode = .balanced
+        try settingsStore.save(initial)
+        let fenced = OSAllocatedUnfairLock(initialState: true)
+        let backend = MTPLXBackendStore(
+            configuration: initial,
+            settingsStore: settingsStore,
+            supervisor: supervisor,
+            fanModeSetter: { _, mode, _, _ in
+                fenced.withLock { $0 }
+                    ? FanModeResponse(verified: false, currentMode: "smart")
+                    : FanModeResponse(verified: true, currentMode: mode)
+            }
+        )
+        let snap = supervisor.supervisionSnapshot()
+        backend.applySupervisorSnapshot(
+            DaemonSupervisionSnapshot(
+                revision: snap.revision,
+                state: .running,
+                restartStatus: .runningAfterRestart(attempt: 1),
+                restartCount: 0,
+                lifecycleEpoch: snap.lifecycleEpoch,
+                recoveryGeneration: 0
+            )
+        )
+
+        try await backend.setFanMode(MTPLXFanMode.max.rawValue)
+        XCTAssertEqual(try settingsStore.load().fanMode, "max")
+        XCTAssertEqual(backend.currentFanMode, "smart")
+        XCTAssertEqual(
+            backend.fanModeApplyNotice,
+            "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts."
+        )
+
+        // An engine that applies it live leaves nothing to say.
+        fenced.withLock { $0 = false }
+        try await backend.setFanMode(MTPLXFanMode.max.rawValue)
+        XCTAssertEqual(backend.currentFanMode, "max")
+        XCTAssertNil(backend.fanModeApplyNotice)
         await supervisor.stop(graceSeconds: 0)
     }
 

@@ -812,7 +812,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
               "id": "Jackrong/Qwopus3.6-27B-Coder-MTP-GGUF",
               "tags": [
                 "gguf",
-                "llama.cpp",
+                "text-generation",
                 "base_model:Jackrong/Qwopus3.6-27B-Coder",
                 "base_model:quantized:Jackrong/Qwopus3.6-27B-Coder"
               ],
@@ -827,6 +827,8 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         XCTAssertTrue(result.message.contains("GGUF"))
         XCTAssertTrue(result.message.contains("made from Jackrong/Qwopus3.6-27B-Coder."))
         XCTAssertFalse(result.message.lowercased().contains("not found"))
+        // The message names the format and what MTPLX runs, no other engine.
+        XCTAssertTrue(result.message.contains("MTPLX runs MLX models, not GGUF files."), result.message)
     }
 
     func testProbeDetectsGGUFFromSiblingsAndPointsAtSourceGenerically() async {

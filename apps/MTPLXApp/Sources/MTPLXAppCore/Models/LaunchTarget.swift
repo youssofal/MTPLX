@@ -31,11 +31,11 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
 
     // MARK: Release switch
 
-    /// Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3 (the founder, 22 November 2026). Off, the
-    /// Start button, the client-opening settings and the settings search show none of them, and a saved choice
-    /// of one falls back to Chat; their code stays. The CLI's twin is `V3_AGENT_CLIENTS` in
-    /// mtplx/release_gates.py: turn both on together.
-    public static let v3AgentClients = false
+    /// Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3 (the founder, 22 November 2026), and this is
+    /// MTPLX 3: on. Off (MTPLX 2.13), the Start button, the client-opening settings and the settings search
+    /// show none of them, and a saved choice of one falls back to Chat. The CLI's twin is `V3_AGENT_CLIENTS`
+    /// in mtplx/release_gates.py: the two are turned together.
+    public static let v3AgentClients = true
 
     /// Whether this release offers the target to pick (tests pass the switch to cover both states).
     public func isOffered(v3AgentClients: Bool = LaunchTarget.v3AgentClients) -> Bool {

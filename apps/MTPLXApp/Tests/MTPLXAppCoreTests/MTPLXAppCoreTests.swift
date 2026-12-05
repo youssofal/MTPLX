@@ -5525,7 +5525,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         {
           "$schema": "https://opencode.ai/config.json",
           "provider": {
-            "lmstudio": {"name": "keep me"},
+            "other-provider": {"name": "keep me"},
             "mtplx": {"options": {"baseURL": "http://127.0.0.1:18119/v1"}}
           },
           "plugin": ["/tmp/keep-plugin.js", "/tmp/mtplx-session-headers.js", "\(legacyPluginURL.path)"],
@@ -5575,7 +5575,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(root["small_model"]?.stringValue, "mtplx/mtplx-qwen36-27b-optimized-speed")
 
         let providers = try XCTUnwrap(root["provider"]?.objectValue)
-        XCTAssertNotNil(providers["lmstudio"])
+        XCTAssertNotNil(providers["other-provider"])
         let mtplx = try XCTUnwrap(providers["mtplx"]?.objectValue)
         let options = try XCTUnwrap(mtplx["options"]?.objectValue)
         XCTAssertEqual(options["baseURL"]?.stringValue, "http://127.0.0.1:8000/v1")
@@ -6057,10 +6057,14 @@ final class MTPLXAppCoreTests: XCTestCase {
                 "const mtplxModelID = \"mtplx-qwen36-27b-optimized-speed\";"
             )
         )
+        // The ceiling the extension strips is the maxTokens advertised
+        // above, the value Pi serializes on each request (SYNC PAIR:
+        // mtplx/pi.py write_pi_models_config injected_max_tokens).
         XCTAssertTrue(
-            extensionSource.contains("const mtplxPiInjectedDefaultMaxTokens = 16384;")
+            extensionSource.contains("const mtplxPiInjectedDefaultMaxTokens = 131072;")
         )
         XCTAssertTrue(extensionSource.contains("x-mtplx-session-id"))
+        XCTAssertTrue(extensionSource.contains("x-mtplx-client-entry-id"))
 
         // A repeat sync with an unchanged configuration must not report a
         // change: both the config and the extension are content-compared.

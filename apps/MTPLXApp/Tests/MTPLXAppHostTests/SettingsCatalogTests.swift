@@ -40,12 +40,22 @@ final class SettingsCatalogTests: XCTestCase {
         }
     }
 
-    func testTheOpeningsOfMTPLX3ClientsAreNotShown() {
-        // Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3 (LaunchTarget.v3AgentClients).
+    func testTheOpeningsOfMTPLX3ClientsAreShown() {
+        // Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3 (LaunchTarget.v3AgentClients, on).
+        XCTAssertTrue(LaunchTarget.v3AgentClients)
         for item in [SettingsItem.claudeCodeOpensIn, .codexOpensIn, .deepseekHarnessOpensIn] {
-            XCTAssertFalse(item.isOffered, "\(item)")
+            XCTAssertTrue(item.isOffered, "\(item)")
+            XCTAssertEqual(item.group, .openIn, "\(item)")
+            XCTAssertFalse(item.label.isEmpty, "\(item)")
         }
-        XCTAssertEqual(SettingsGroupID.openIn.items, [.piOpensIn, .openCodeOpensIn, .hermesOpensIn])
+        XCTAssertEqual(
+            SettingsGroupID.openIn.items,
+            [.piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn, .deepseekHarnessOpensIn]
+        )
+        // Each follows its Start target, so the switch still hides them together.
+        XCTAssertFalse(LaunchTarget.claudeCode.isOffered(v3AgentClients: false))
+        XCTAssertFalse(LaunchTarget.codex.isOffered(v3AgentClients: false))
+        XCTAssertFalse(LaunchTarget.deepseekHarness.isOffered(v3AgentClients: false))
     }
 
     func testDeadExperimentalMTPCohortsToggleIsHiddenFromSettings() {
@@ -55,6 +65,49 @@ final class SettingsCatalogTests: XCTestCase {
         let search = SettingsSearch(query: "cohorts")
         XCTAssertFalse(search.matches(SettingsGroupID.batching))
         XCTAssertFalse(search.hasMatches(.performance))
+    }
+
+    func testOverdriveSitsRightBelowFanModeInCooling() {
+        XCTAssertTrue(SettingsItem.overdriveMode.isOffered)
+        XCTAssertEqual(SettingsItem.overdriveMode.section, .cooling)
+        XCTAssertEqual(SettingsItem.overdriveMode.group, .fans)
+        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .overdriveMode, .thermalPolling])
+        XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .overdriveMode, .thermalPolling])
+        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive Mode")
+    }
+
+    func testOverdriveHelpSaysWhatItDoesAndHowItBacksOff() throws {
+        let caption = try XCTUnwrap(SettingsItem.overdriveMode.caption)
+        // Per-Mac clock tiers, the thermal step-down, the return to Apple's
+        // defaults, and when the change takes effect.
+        XCTAssertTrue(caption.contains("GPU clock tier for this Mac"), caption)
+        XCTAssertTrue(caption.contains("steps it down as the Mac warms"), caption)
+        XCTAssertTrue(caption.contains("Apple's defaults return on their own"), caption)
+        XCTAssertTrue(caption.contains("temperatures rise or MTPLX stops"), caption)
+        XCTAssertTrue(caption.contains("Applies when MTPLX restarts"), caption)
+    }
+
+    func testOverdriveIsFoundByTheWordsAUserWouldType() {
+        for query in ["overdrive", "Overdrive Mode", "gpu", "GPU", "clock", "thermal", "mhz", "experimental", "gpu clock"] {
+            XCTAssertTrue(SettingsSearch(query: query).matches(.overdriveMode), query)
+        }
+        let search = SettingsSearch(query: "overdrive")
+        XCTAssertTrue(search.hasMatches(.cooling))
+        XCTAssertTrue(search.matches(SettingsGroupID.fans))
+        XCTAssertFalse(search.matches(.fanMode), "the search lands on Overdrive, not on every Cooling row")
+        for section in SettingsSection.allCases where section != .cooling {
+            XCTAssertFalse(search.hasMatches(section), "\(section)")
+        }
+        // "thermal" finds every Cooling row that is about heat.
+        XCTAssertTrue(SettingsSearch(query: "thermal").matches(.fanMode))
+        XCTAssertTrue(SettingsSearch(query: "thermal").matches(.thermalPolling))
+    }
+
+    func testOverdriveLabelIsTranslated() {
+        L10n.activate(.german)
+        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive-Modus")
+        XCTAssertTrue(SettingsSearch(query: "Overdrive-Modus").matches(.overdriveMode))
+        L10n.activate(.english)
     }
 
     func testEmptySearchShowsEverything() {

@@ -58,7 +58,10 @@ public enum ChatReasoningPolicy {
 
     private static func defaultMode(forFamily rawFamily: String?) -> String? {
         switch rawFamily?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "qwen3_5", "qwen3_6", "qwen3_8", "qwen", "step", "gemma4":
+        // Every Qwen generation the app serves thinks by default, the Qwen 4
+        // one included (qwen4, qwen4_moe: Qwen4-35B-A3B, and Flash-Next's
+        // qwen4_exp): the engine's codecs all carry default_mode "auto".
+        case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp", "qwen", "step", "gemma4":
             return "auto"
         default:
             return nil

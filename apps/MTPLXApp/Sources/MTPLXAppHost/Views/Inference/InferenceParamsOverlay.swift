@@ -55,6 +55,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let healthContextWindow: Int?
     let dashboardContextWindow: Int?
     let currentFanMode: String?
+    let fanModeApplyNotice: String?
     let activeComputeMode: MTPLXComputeMode
 
     @MainActor
@@ -68,6 +69,7 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         healthContextWindow = backend.health?.contextWindow
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
+        fanModeApplyNotice = backend.fanModeApplyNotice
         activeComputeMode = backend.activeComputeMode
     }
 }
@@ -580,6 +582,13 @@ struct InferenceParamsOverlay: View, Equatable {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlHoverLift(motionEnabled: motionEnabled)
+            // Saved but not applied live: say so instead of reading as verified.
+            if let notice = snapshot.fanModeApplyNotice {
+                Text(notice)
+                    .font(.caption2)
+                    .foregroundStyle(Brand.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -678,17 +687,28 @@ struct InferenceParamsOverlay: View, Equatable {
         MTPLXCommandBuilder.defaultReasoningMode(for: selectedLaunchTarget)
     }
     private var fallbackDisplayName: String {
-        switch selectedModelFamily {
+        Self.fallbackDisplayName(forFamily: selectedModelFamily)
+    }
+    /// The four family fallbacks below are what the panel shows and saves
+    /// while no daemon is there to publish `model_controls`. Static and keyed
+    /// on the family alone so they can be checked against the engine's
+    /// family contract without building the view.
+    static func fallbackDisplayName(forFamily family: String) -> String {
+        switch family {
         case "gemma4": return tr("Gemma assistant MTP")
         case "step": return tr("Step experimental MTP")
-        case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4_exp": return tr("Qwen native MTP")
+        case "qwen3_5", "qwen3_6", "qwen3_8", "qwen4", "qwen4_moe", "qwen4_exp":
+            return tr("Qwen native MTP")
         case "glm": return tr("GLM MTP")
         case "deepseek": return tr("DeepSeek MTP")
         default: return tr("Custom model")
         }
     }
     private var fallbackSamplingDefaults: SamplingDefaults {
-        switch selectedModelFamily {
+        Self.fallbackSamplingDefaults(forFamily: selectedModelFamily)
+    }
+    static func fallbackSamplingDefaults(forFamily family: String) -> SamplingDefaults {
+        switch family {
         case "gemma4":
             return SamplingDefaults(
                 temperature: 1.0,
@@ -710,15 +730,16 @@ struct InferenceParamsOverlay: View, Equatable {
                 topK: 20,
                 familyDefaultReason: tr("Qwen 3.8 native sampler")
             )
-        case "qwen4_exp":
-            // Flash-Next ships the same official thinking-mode triple as the
-            // 27B (engine QWEN4_EXP_SAMPLER_DEFAULTS); without this arm the
+        case "qwen4", "qwen4_moe", "qwen4_exp":
+            // The whole Qwen 4 generation (Qwen 4, Qwen4-35B-A3B, Flash-Next)
+            // ships the official thinking-mode triple (engine
+            // QWEN4_EXP_SAMPLER_DEFAULTS, 1.0/0.95/20); without this arm the
             // overlay fell to the 3.6-era 0.6 coding sampler whenever the
             // daemon was down and could persist 0.6 over the engine's 1.0.
             return SamplingDefaults(
-                temperature: 1.0,
-                topP: 0.95,
-                topK: 20,
+                temperature: Qwen4Family.temperature,
+                topP: Qwen4Family.topP,
+                topK: Qwen4Family.topK,
                 familyDefaultReason: tr("Native MTP sampler")
             )
         default:
@@ -731,7 +752,10 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
     private var fallbackDraftControl: DraftControl {
-        switch selectedModelFamily {
+        Self.fallbackDraftControl(forFamily: selectedModelFamily)
+    }
+    static func fallbackDraftControl(forFamily family: String) -> DraftControl {
+        switch family {
         case "gemma4":
             return DraftControl(
                 supported: true,
@@ -764,6 +788,21 @@ struct InferenceParamsOverlay: View, Equatable {
                 unit: "depth",
                 valueLabels: ["D1", "D2", "D3"]
             )
+        case "qwen4_moe":
+            // Engine QWEN4_MOE_DRAFT_SEMANTICS: depth 2 is the family
+            // default (each extra verify row wakes more routed experts).
+            // The ceiling stays at the D3 every Qwen fallback offers; the
+            // daemon's own range replaces it once it is up.
+            return DraftControl(
+                supported: true,
+                requestField: "depth",
+                displayLabel: "Draft depth",
+                defaultValue: Qwen4Family.moeDefaultDepth,
+                minimum: 1,
+                maximum: 3,
+                unit: "depth",
+                valueLabels: ["D1", "D2", "D3"]
+            )
         default:
             return DraftControl(
                 supported: true,
@@ -778,7 +817,13 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
     private var fallbackReasoningPolicy: ReasoningPolicy {
-        switch selectedModelFamily {
+        Self.fallbackReasoningPolicy(
+            forFamily: selectedModelFamily,
+            model: snapshot.configuration.model
+        )
+    }
+    static func fallbackReasoningPolicy(forFamily family: String, model: String) -> ReasoningPolicy {
+        switch family {
         case "gemma4":
             return ReasoningPolicy(
                 supported: true,
@@ -792,9 +837,21 @@ struct InferenceParamsOverlay: View, Equatable {
                 parser: "qwen3",
                 defaultMode: "auto",
                 historyPolicy: "preserve_when_enabled",
-                effortLevels: OpenCodeIntegration.reasoningEffortLevels(forModelID: snapshot.configuration.model) ?? [],
+                effortLevels: OpenCodeIntegration.reasoningEffortLevels(forModelID: model) ?? [],
                 // Engine QWEN3_8 and BONSAI2 codecs: both default to medium.
                 defaultEffort: "medium"
+            )
+        case "qwen4", "qwen4_moe":
+            // Released Qwen 4 (engine QWEN4_REASONING_CODEC): its own compact
+            // think-tag codec and a ladder with no "medium" (xhigh / high /
+            // low / off, default high). Flash-Next below keeps its own.
+            return ReasoningPolicy(
+                supported: true,
+                parser: "qwen4",
+                defaultMode: "auto",
+                historyPolicy: "preserve_when_enabled",
+                effortLevels: Qwen4Family.releasedEffortLevels,
+                defaultEffort: Qwen4Family.releasedDefaultEffort
             )
         case "qwen4_exp":
             // Same think-tag codec as the 27B lane; the Flash-Next family
@@ -804,11 +861,11 @@ struct InferenceParamsOverlay: View, Equatable {
                 parser: "qwen3",
                 defaultMode: "auto",
                 historyPolicy: "preserve_when_enabled",
-                effortLevels: ["xhigh", "medium", "low"],
-                defaultEffort: "xhigh"
+                effortLevels: Qwen4Family.flashNextEffortLevels,
+                defaultEffort: Qwen4Family.flashNextDefaultEffort
             )
         case "step", "unknown":
-            if selectedModelFamily == "step" {
+            if family == "step" {
                 return ReasoningPolicy(
                     supported: true,
                     parser: "step3p5",
@@ -1467,9 +1524,22 @@ struct InferenceParamsOverlay: View, Equatable {
 
     private func commitFanMode() {
         let canonical = MTPLXFanMode.normalized(fanMode)
-        Task {
-            try? await backend.setFanMode(canonical.rawValue)
+        Task { @MainActor in
+            let verified = await Self.applyFanMode(canonical, backend: backend)
+            // A newer pick owns the picker; an older answer must not move it.
+            guard MTPLXFanMode.normalized(fanMode) == canonical else { return }
+            fanMode = verified.rawValue
         }
+    }
+
+    /// Sends the pick and returns the mode the picker should show: what the
+    /// engine verified while it runs, otherwise the saved choice. A refusal
+    /// (Overdrive owns the fans) or a failed call comes back as the mode
+    /// still in force, never the pick.
+    @MainActor
+    static func applyFanMode(_ mode: MTPLXFanMode, backend: MTPLXBackendStore) async -> MTPLXFanMode {
+        try? await backend.setFanMode(mode.rawValue)
+        return backend.effectiveFanMode
     }
 
     /// Prefill is live-mutable: the daemon picks up the new chunk size

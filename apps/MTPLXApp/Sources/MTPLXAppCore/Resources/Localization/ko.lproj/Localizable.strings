@@ -648,7 +648,7 @@
 "Generation mode" = "생성 모드";
 "Generation working set" = "생성 작업 세트";
 "Get Started" = "시작하기";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "GGUF 저장소는 지원되지 않습니다: GGUF는 llama.cpp 형식이며 MTPLX는 MLX 모델을 실행합니다. %@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "GGUF 저장소는 지원되지 않습니다: MTPLX는 GGUF 파일이 아닌 MLX 모델을 실행합니다. %@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU 코어";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "미스 · 누적 %@";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ 소스가 감지되었습니다(vLLM/SGLang 형식). Forge가 본문을 MLX-affine으로 변환하고 MTP 사이드카를 추출합니다.";
 "engine fallback" = "엔진 폴백";
 "Fans boost during generation, then return to auto." = "팬은 생성 중에 가속된 후 자동으로 돌아갑니다.";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "%2$@ 라운드 중 %1$@ 네이티브";
 "native engine %@" = "네이티브 엔진: %@";
 "native engine off" = "네이티브 엔진 꺼짐";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "기본값 (플래그 없음)";
 "Restarting…" = "재시작 중…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "시계 방향으로 돌려 S-모드 또는 S-모드 익스트림을 선택하세요. 기본값은 끄기(무손실)입니다.";
+"Apple's default GPU clock. Nothing is changed." = "Apple의 기본 GPU 클럭입니다. 아무것도 변경되지 않습니다.";
+"The middle clock tier for this Mac, stepping down as it warms." = "이 Mac의 중간 클럭 단계이며, 온도가 오르면 단계적으로 낮아집니다.";
+"The highest clock tier for this Mac, stepping down as it warms." = "이 Mac의 최고 클럭 단계이며, 온도가 오르면 단계적으로 낮아집니다.";
+"Manage models" = "모델 관리";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "행을 다른 행 위로 드래그하거나 화살표를 사용해 순서를 바꾸십시오. 숨긴 모델은 디스크에 그대로 남습니다.";
+"Show hidden models" = "숨긴 모델 보기";
+"Hidden" = "숨김";
+"Couldn't save the model list. Try again." = "모델 목록을 저장하지 못했습니다. 다시 시도하십시오.";
+"The model in use always stays in the list." = "사용 중인 모델은 항상 목록에 남습니다.";
+"Move %@ up" = "%@ 위로 이동";
+"Move %@ down" = "%@ 아래로 이동";
+"Show %@ in the list" = "%@ 목록에 표시";
+"Hide %@ from the list" = "%@ 목록에서 숨기기";
+"Overdrive Mode" = "Overdrive 모드";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "이 Mac에 맞는 GPU 클럭 단계를 선택하고 Mac이 뜨거워지면 단계적으로 낮춥니다. 온도가 오르거나 MTPLX가 중지되면 Apple 기본값으로 자동 복귀합니다. MTPLX를 다시 시작하면 적용됩니다.";
+"Experimental" = "실험적";
+"Floor" = "하한";
+"Mid" = "중간";
+"Overdrive is not available on this Mac." = "이 Mac에서는 Overdrive를 사용할 수 없습니다.";
+"GPU clock" = "GPU 클럭";
+"Die temperature" = "다이 온도";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Mac Studio 같은 데스크탑 Mac은 냉각 여유가 더 커서 발열 보호가 개입할 일이 거의 없습니다.";
+"Thermal guard" = "발열 보호";
+"Inactive" = "비활성";
+"Stepped down to %@" = "%@ 단계로 낮춤";
+"Back on Apple's defaults" = "Apple 기본값으로 복귀";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive가 활성 상태인 동안에는 Overdrive가 팬을 제어합니다. 팬 모드가 저장되었으며 MTPLX를 다시 시작하면 적용됩니다.";

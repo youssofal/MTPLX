@@ -26,7 +26,9 @@ final class Release2114CatalogTests: XCTestCase {
                 XCTAssertEqual(MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: hardware))?.id, firstID)
             }
         }
-        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 32)
+        // 32 through 2.13, plus the Qwen 4 35B-A3B trio and its FP16 siblings (MTPLX 3). They are
+        // catalog rows only: the recommendation rows above are unchanged.
+        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 38)
     }
 
     func testBonsaiBoundCanMoveWithoutDroppingTheOption() {

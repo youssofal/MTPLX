@@ -89,13 +89,20 @@ extension View {
 struct SettingsRowText: View {
     let label: String
     let caption: String?
+    /// A short tag beside the label, for a setting that is not a plain
+    /// one ("Experimental").
+    var badge: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Brand.typeBody)
-                .fixedSize(horizontal: false, vertical: true)
+            if let badge, !badge.isEmpty {
+                HStack(alignment: .center, spacing: 7) {
+                    labelText
+                    SettingsRowBadge(text: badge)
+                }
+            } else {
+                labelText
+            }
             if let caption, !caption.isEmpty {
                 Text(caption)
                     .font(.system(size: 11))
@@ -103,6 +110,40 @@ struct SettingsRowText: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private var labelText: some View {
+        Text(label)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Brand.typeBody)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The tag beside a row's label: small capitals in the warning tone on a
+/// faint plate of the same tone, squared like the V3 badge. It marks the
+/// row without competing with the control beside it.
+struct SettingsRowBadge: View {
+    let text: String
+
+    var body: some View {
+        Text(text.uppercased())
+            .font(.system(size: 9, weight: .heavy, design: .monospaced))
+            .tracking(1.1)
+            .foregroundStyle(Brand.warning)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Brand.warning.opacity(0.12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(Brand.warning.opacity(0.45), lineWidth: Brand.hairline)
+                    }
+            }
+            .accessibilityLabel(text)
     }
 }
 
@@ -112,6 +153,8 @@ struct SettingsRow<Control: View>: View {
     let item: SettingsItem
     /// Replaces the catalog's help when it depends on the Mac or model.
     var caption: String? = nil
+    /// A short tag beside the label (`SettingsRowBadge`).
+    var badge: String? = nil
     var layout: SettingsRowLayout = .trailing
     @ViewBuilder let control: Control
 
@@ -123,13 +166,13 @@ struct SettingsRow<Control: View>: View {
                 switch layout {
                 case .trailing:
                     HStack(alignment: .center, spacing: 16) {
-                        SettingsRowText(label: item.label, caption: caption ?? item.caption)
+                        SettingsRowText(label: item.label, caption: caption ?? item.caption, badge: badge)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         control
                     }
                 case .stacked:
                     VStack(alignment: .leading, spacing: 10) {
-                        SettingsRowText(label: item.label, caption: caption ?? item.caption)
+                        SettingsRowText(label: item.label, caption: caption ?? item.caption, badge: badge)
                         control
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }

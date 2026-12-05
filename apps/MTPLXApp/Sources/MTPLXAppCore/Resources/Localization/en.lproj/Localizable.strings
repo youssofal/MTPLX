@@ -648,7 +648,7 @@
 "Generation mode" = "Generation mode";
 "Generation working set" = "Generation working set";
 "Get Started" = "Get Started";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU Cores";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "miss · %@ total";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar.";
 "engine fallback" = "engine fallback";
 "Fans boost during generation, then return to auto." = "Fans boost during generation, then return to auto.";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "native %@ of %@ rounds";
 "native engine %@" = "native engine %@";
 "native engine off" = "native engine off";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "Default (no flag)";
 "Restarting…" = "Restarting…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default.";
+"Apple's default GPU clock. Nothing is changed." = "Apple's default GPU clock. Nothing is changed.";
+"The middle clock tier for this Mac, stepping down as it warms." = "The middle clock tier for this Mac, stepping down as it warms.";
+"The highest clock tier for this Mac, stepping down as it warms." = "The highest clock tier for this Mac, stepping down as it warms.";
+"Manage models" = "Manage models";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk.";
+"Show hidden models" = "Show hidden models";
+"Hidden" = "Hidden";
+"Couldn't save the model list. Try again." = "Couldn't save the model list. Try again.";
+"The model in use always stays in the list." = "The model in use always stays in the list.";
+"Move %@ up" = "Move %@ up";
+"Move %@ down" = "Move %@ down";
+"Show %@ in the list" = "Show %@ in the list";
+"Hide %@ from the list" = "Hide %@ from the list";
+"Overdrive Mode" = "Overdrive Mode";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts.";
+"Experimental" = "Experimental";
+"Floor" = "Floor";
+"Mid" = "Mid";
+"Overdrive is not available on this Mac." = "Overdrive is not available on this Mac.";
+"GPU clock" = "GPU clock";
+"Die temperature" = "Die temperature";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in.";
+"Thermal guard" = "Thermal guard";
+"Inactive" = "Inactive";
+"Stepped down to %@" = "Stepped down to %@";
+"Back on Apple's defaults" = "Back on Apple's defaults";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts.";

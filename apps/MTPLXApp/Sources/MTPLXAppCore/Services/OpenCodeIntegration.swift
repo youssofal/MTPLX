@@ -249,10 +249,14 @@ public struct OpenCodeIntegration: Sendable {
     /// write before the daemon starts) the limits already written for this
     /// model are kept, so a launch never rewrites them twice; a model with no
     /// limits yet gets the window setting.
+    ///
+    /// `liveVision` is that daemon's `/health` `vision.enabled`: with it, image
+    /// input follows what the engine loaded, not what the pack's files say.
     @discardableResult
     public func sync(
         configuration: MTPLXAppConfiguration,
-        servedWindow: ServedExecutionWindow? = nil
+        servedWindow: ServedExecutionWindow? = nil,
+        liveVision: Bool? = nil
     ) throws -> OpenCodeConfigResult {
         let modelID = Self.modelID(for: configuration.model)
         let modelReference = "mtplx/\(modelID)"
@@ -277,7 +281,7 @@ public struct OpenCodeIntegration: Sendable {
                 baseURL: baseURL,
                 apiKey: configuration.apiKey,
                 limits: limits,
-                vision: MTPLXModelOption.supportsVision(model: configuration.model),
+                vision: MTPLXModelOption.supportsVision(model: configuration.model, liveVision: liveVision),
                 reasoningEffort: Self.resolvedReasoningEffort(
                     forModelID: modelID,
                     configuredEffort: configuration.reasoningEffort
@@ -512,6 +516,26 @@ public struct OpenCodeIntegration: Sendable {
            let servedID = option.aliases.first {
             return servedID
         }
+        // Qwen 4 35B-A3B: each official pack serves "mtplx-<catalog id>",
+        // the `served_model_id` its mtplx_runtime.json carries (FP16 siblings
+        // included). Any other Qwen 4 name keeps its own sanitized id: the
+        // generic branches below would claim "qwen" + "optimized-speed" for
+        // the Qwen 3.6 27B, an id the daemon does not serve for these packs.
+        if let option = MTPLXModelOption.option(matching: model),
+           option.id.hasPrefix("qwen4-35b-a3b-") {
+            return "mtplx-\(option.id)"
+        }
+        // The id the pack itself states, ahead of anything read from the
+        // folder's name: an official pack opened through a renamed folder
+        // ("workbench") still serves its stamped id, and with it its family's
+        // effort ladder (engine twin: default_models._public_model_id_from_metadata,
+        // which the daemon consults before any name).
+        if let stamped = stampedModelID(inModelDirectory: model) {
+            return stamped
+        }
+        if Qwen4Family.isReleased(Qwen4Family.family(forHint: model)) {
+            return sanitizedModelID(from: model)
+        }
         let lower = model.lowercased()
         if lower.contains("gemma4") || lower.contains("gemma-4") {
             return "gemma4-mtplx-optimized-speed"
@@ -593,6 +617,38 @@ public struct OpenCodeIntegration: Sendable {
         return sanitizedModelID(from: model)
     }
 
+    /// `public_model_id`, else `served_model_id`, else `model_id` from the
+    /// `mtplx_runtime.json` in `model` when `model` is a folder on disk, as the
+    /// daemon sanitizes it (default_models._sanitize_public_model_id).
+    static func stampedModelID(inModelDirectory model: String) -> String? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~") else { return nil }
+        let runtimeURL = URL(fileURLWithPath: NSString(string: trimmed).expandingTildeInPath)
+            .appendingPathComponent("mtplx_runtime.json")
+        guard let data = try? Data(contentsOf: runtimeURL),
+              let runtime = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        for key in ["public_model_id", "served_model_id", "model_id"] {
+            guard let raw = runtime[key] as? String,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { continue }
+            let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "_", with: "-")
+            let sanitized = lowered
+                .replacingOccurrences(of: "[^a-z0-9.-]+", with: "-", options: .regularExpression)
+                .replacingOccurrences(of: "-{2,}", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-."))
+            guard !sanitized.isEmpty else { return nil }
+            // Bonsai packs stamped with the retired id serve the current one.
+            if sanitized == "mtplx-bonsai-38-27b-optimized-speed" {
+                return "mtplx-bonsai-2-27b-optimized-speed"
+            }
+            return sanitized
+        }
+        return nil
+    }
+
     private static func sanitizedModelID(from model: String) -> String {
         let lastComponent = URL(fileURLWithPath: model).lastPathComponent
         let seed = lastComponent.isEmpty ? model : lastComponent
@@ -665,9 +721,17 @@ public struct OpenCodeIntegration: Sendable {
         // carry "Qwen3.8-Flash-Next" and would otherwise be claimed by the
         // 27B codec below (engine twin: descriptors._QWEN4_PREVIEW_MARKER
         // routes flash-next away first).
-        if lower.contains("flash-next") || lower.contains("flash_next") || lower.contains("qwen4") {
+        // Released Qwen 4 (qwen4, qwen4_moe: Qwen4-35B-A3B) has its own
+        // ladder, with no "medium" (QWEN4_REASONING_CODEC). Flash-Next keeps
+        // the Qwen 3.8 triple.
+        switch Qwen4Family.family(forHint: modelID) {
+        case Qwen4Family.flashNext?:
             // QWEN4_EXP_REASONING_CODEC: same official effort triple.
-            return ["xhigh", "medium", "low"]
+            return Qwen4Family.flashNextEffortLevels
+        case .some:
+            return Qwen4Family.releasedEffortLevels
+        case nil:
+            break
         }
         if MTPLXModelOption.modelFamily(for: modelID) == "qwen3_8" {
             // QWEN3_8_REASONING_CODEC: official reasoning_effort levels.
@@ -687,14 +751,21 @@ public struct OpenCodeIntegration: Sendable {
         if MTPLXModelOption.modelFamily(for: modelID) == "inkling2" {
             return "high"
         }
-        if lower.contains("flash-next") || lower.contains("flash_next") || lower.contains("qwen4") {
+        switch Qwen4Family.family(forHint: modelID) {
+        case Qwen4Family.flashNext?:
             // Agent-lane default is medium (engine codec default_agent_effort):
             // the 2026-08-28 wall-clock A/B on the identical multifile coding
             // task measured xhigh 150.2s vs medium 44.2s with the same correct
             // output. Chat surfaces keep the family chat default (xhigh); the
             // OpenCode effort picker still offers xhigh per request. Checked
             // before the 3.8 markers, which the pack names also contain.
-            return "medium"
+            return Qwen4Family.flashNextAgentEffort
+        case .some:
+            // QWEN4_REASONING_CODEC default_agent_effort: high. "medium" is
+            // not on this ladder (the server would map it to high and log it).
+            return Qwen4Family.releasedDefaultEffort
+        case nil:
+            break
         }
         if MTPLXModelOption.modelFamily(for: modelID) == "qwen3_8" {
             // QWEN3_8_REASONING_CODEC default: medium (strict max-fan A/B,

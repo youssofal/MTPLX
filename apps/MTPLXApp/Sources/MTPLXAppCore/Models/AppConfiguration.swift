@@ -392,6 +392,25 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// on the context window and accepts paging instead of refusing the
     /// request. Off is the shipped default: the fit clamp stays.
     public var allowSwap: Bool
+    /// Models the user hid from the top-left model menu's normal list. The
+    /// list is shared with `mtplx models hide`: the app writes the menu's
+    /// row id (`MTPLXModelOption.id`), the command line writes the catalog
+    /// id or the repo or folder name, and `ModelPickerArrangement` reads
+    /// either. The model in use is always listed, hidden or not, and the
+    /// menu's manage mode lists every hidden model so it can be shown
+    /// again. Hiding never touches the files on disk.
+    public var hiddenModels: [String]
+    /// The user's own order for the model menu, in the same names as
+    /// `hiddenModels`. Rows it does not name (a model added later) follow
+    /// in catalog order; entries that name no row right now (a model on a
+    /// drive that is not connected) keep their place for when it returns.
+    public var modelOrder: [String]
+    /// Experimental Overdrive: the GPU clock tier and thermal governor the
+    /// daemon runs with (`mtplx serve --overdrive balanced|max`). Off is the
+    /// shipped default and sends no flag (a 2.12.0 runtime has none); the
+    /// launch unsets MTPLX_OVERDRIVE_MODE instead, so an inherited tier never
+    /// outranks the switch.
+    public var overdriveMode: MTPLXOverdriveMode
 
     public init(
         executablePath: String? = nil,
@@ -469,7 +488,10 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         huggingFaceHandle: String? = nil,
         hfEndpoint: String? = nil,
         memoryLimitGB: Int? = nil,
-        allowSwap: Bool = false
+        allowSwap: Bool = false,
+        hiddenModels: [String] = [],
+        modelOrder: [String] = [],
+        overdriveMode: MTPLXOverdriveMode = .off
     ) {
         self.executablePath = executablePath
         self.model = model
@@ -558,6 +580,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.hfEndpoint = hfEndpoint
         self.memoryLimitGB = Self.normalizedMemoryLimitGB(memoryLimitGB)
         self.allowSwap = allowSwap
+        self.hiddenModels = Self.normalizedModelIDList(hiddenModels)
+        self.modelOrder = Self.normalizedModelIDList(modelOrder)
+        self.overdriveMode = overdriveMode
     }
 
     /// Whether this launch owes the user the one-time language prompt:
@@ -845,6 +870,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case hfEndpoint = "hf_endpoint"
         case memoryLimitGB = "memory_limit_gb"
         case allowSwap = "allow_swap"
+        case hiddenModels = "hidden_models"
+        case modelOrder = "model_order"
+        case overdriveMode = "overdrive_mode"
     }
 
     /// Field-lenient decoder. A missing key falls back to the default, and
@@ -972,7 +1000,34 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         additionalModelDirectories = container.lenientDecodeArrayIfPresent(
             of: String.self, forKey: .additionalModelDirectories, issues: issues
         ) ?? defaults.additionalModelDirectories
+        // A wrong-typed list falls back to empty (nothing hidden, catalog
+        // order) and a wrong-typed entry is skipped while its siblings load.
+        hiddenModels = Self.normalizedModelIDList(
+            container.lenientDecodeArrayIfPresent(of: String.self, forKey: .hiddenModels, issues: issues) ?? []
+        )
+        modelOrder = Self.normalizedModelIDList(
+            container.lenientDecodeArrayIfPresent(of: String.self, forKey: .modelOrder, issues: issues) ?? []
+        )
+        // Read as a string and normalized, so a value this build does not
+        // know (a tier from a newer build, a typo) fails closed to Off
+        // instead of failing the field or the file.
+        overdriveMode = MTPLXOverdriveMode.normalized(field(String.self, .overdriveMode))
         sanitizeLaunchCriticalFields()
+    }
+
+    /// Model-menu id lists as they are stored: trimmed, no empty entries,
+    /// each id once, first occurrence kept. Order is the user's and is
+    /// never sorted.
+    public static func normalizedModelIDList(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(raw.count)
+        for entry in raw {
+            let id = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            result.append(id)
+        }
+        return result
     }
 
     /// Engine-launchable allowlists. SYNC PAIR: mtplx/profiles.py
@@ -1468,15 +1523,31 @@ public struct DaemonCommand: Equatable, Sendable {
     public var executableURL: URL
     public var arguments: [String]
     public var environment: [String: String]
+    /// Variables the child must start without, whatever the app's own
+    /// process inherited. `environment` is merged over the app's
+    /// environment at spawn, so leaving a key out of it does not unset it.
+    public var unsetEnvironmentKeys: Set<String>
 
     public init(
         executableURL: URL,
         arguments: [String],
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        unsetEnvironmentKeys: Set<String> = []
     ) {
         self.executableURL = executableURL
         self.arguments = arguments
         self.environment = environment
+        self.unsetEnvironmentKeys = unsetEnvironmentKeys
+    }
+
+    /// The environment the spawned daemon sees: the command's variables over
+    /// the inherited ones, less every key the command unsets.
+    public func childEnvironment(inheriting inherited: [String: String]) -> [String: String] {
+        var merged = inherited.merging(environment) { _, new in new }
+        for key in unsetEnvironmentKeys {
+            merged.removeValue(forKey: key)
+        }
+        return merged
     }
 }
 

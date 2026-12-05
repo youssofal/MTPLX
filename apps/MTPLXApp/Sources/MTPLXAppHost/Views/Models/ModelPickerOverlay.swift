@@ -8,6 +8,12 @@ import MTPLXAppCore
 //
 // Top-left model selector. It mirrors the inference popover language:
 // notch, raised surface, monospaced section labels, and row reveal.
+//
+// The pencil in the header switches the list into manage mode, where rows
+// are reordered (drag one onto another, or the arrows), hidden from the
+// normal list, shown again, and deleted. Order and hiding are saved the
+// moment they change (`model_order`, `hidden_models`); what is listed and
+// in what order is decided by `ModelPickerArrangement`.
 
 struct ModelPickerOverlay: View, Equatable {
     let backend: MTPLXBackendStore
@@ -71,6 +77,10 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var checkingCustomRepo: Bool = false
     @State private var removalCandidate: ModelRemovalCandidate?
     @State private var removingModelID: String?
+    /// Manage mode: the list reorders, hides and deletes instead of picking.
+    @State private var managing: Bool = false
+    /// The row a dragged row is held over, drawn as the place it would take.
+    @State private var dropTargetID: String?
     @State private var preparedRows: [ModelPickerPreparedOption] = []
     @State private var preparedRowsSignature: ModelPickerCatalogSignature?
     @State private var prepareRowsTask: Task<Void, Never>?
@@ -83,6 +93,7 @@ struct ModelPickerOverlay: View, Equatable {
     private let popoverWidth: CGFloat = 448
     private let modelListMaxHeight: CGFloat = 340
     private let modelRowEstimatedHeight: CGFloat = 76
+    private let managerHiddenHeaderHeight: CGFloat = 30
     private let cornerRadius: CGFloat = Motion.overlayCornerRadius
     private let topOffset: CGFloat = 50
     private let leadingOffset: CGFloat = 152
@@ -192,31 +203,44 @@ struct ModelPickerOverlay: View, Equatable {
 
     @ViewBuilder
     private var popoverSurface: some View {
-        let rows = preparedRows
+        let layout = ModelPickerLayout(rows: preparedRows, configuration: configuration)
+        let rows = layout.listed
         VStack(alignment: .leading, spacing: 0) {
             header
-            if modelPackUpdateNeedsRestart != nil || !availablePackUpdates.isEmpty {
+            if !managing, modelPackUpdateNeedsRestart != nil || !availablePackUpdates.isEmpty {
                 modelUpdatesBanner
             }
             sectionDivider(precedesRow: 1)
-            ScrollView(.vertical, showsIndicators: rows.count > 4) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        modelRow(row, visible: rowsVisibleCount > index)
-                        if index < rows.count - 1 {
-                            sectionDivider(precedesRow: index + 2)
+            if managing {
+                managerList(layout)
+                    .transition(.opacity)
+            } else {
+                ScrollView(.vertical, showsIndicators: rows.count > 4) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                            modelRow(row, visible: rowsVisibleCount > index)
+                            if index < rows.count - 1 {
+                                sectionDivider(precedesRow: index + 2)
+                            }
                         }
                     }
+                    .frame(width: popoverWidth, alignment: .leading)
                 }
-                .frame(width: popoverWidth, alignment: .leading)
+                .frame(height: modelListHeight(for: rows.count))
+                .transition(.opacity)
+                if !layout.hidden.isEmpty {
+                    // The list's footer: a slim band between two hairlines.
+                    sectionDivider(precedesRow: rows.count + 1)
+                    hiddenModelsHint(count: layout.hidden.count, visible: rowsVisibleCount > rows.count)
+                }
+                sectionDivider(precedesRow: rows.count + 1)
+                addModelRow(visible: rowsVisibleCount > rows.count)
             }
-            .frame(height: modelListHeight(for: rows.count))
-            sectionDivider(precedesRow: rows.count + 1)
-            addModelRow(visible: rowsVisibleCount > rows.count)
             if let errorMessage {
                 errorBar(errorMessage)
             }
         }
+        .animation(motionEnabled ? .smooth(duration: 0.20) : nil, value: managing)
         // Clip the content stack to the popover's rounded shape so the
         // edge-to-edge row fills (selection + hover) naturally follow
         // the curve at the top/bottom rows instead of poking past it.
@@ -237,19 +261,244 @@ struct ModelPickerOverlay: View, Equatable {
 
     @ViewBuilder
     private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(tr("Model"))
-                .font(.system(.callout, design: .rounded).weight(.semibold))
-                .foregroundStyle(Brand.typeBody)
-            Text(restartHint)
-                .font(.caption2)
-                .foregroundStyle(Brand.typeTertiary)
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(managing ? tr("Manage models") : tr("Model"))
+                    .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .foregroundStyle(Brand.typeBody)
+                Text(managing
+                    ? tr("Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk.")
+                    : restartHint)
+                    .font(.caption2)
+                    .foregroundStyle(Brand.typeTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            ModelManagerToggle(managing: managing, motionEnabled: motionEnabled) {
+                setManaging(!managing)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
         .padding(.bottom, 8)
         .opacity(headerVisible ? 1 : 0)
         .offset(y: headerVisible ? 0 : -6)
+    }
+
+    private func setManaging(_ on: Bool) {
+        dropTargetID = nil
+        guard on != managing else { return }
+        if on {
+            // `mtplx models hide|show|order` may have run since the app read
+            // settings.json: manage the lists as they are on disk.
+            backend.refreshModelArrangementFromDisk()
+            // The add form and its verdict belong to the normal list.
+            addRowExpanded = false
+            customProbe = nil
+            customRepoFocused = false
+        }
+        errorMessage = nil
+        managing = on
+    }
+
+    /// The normal list's note that some models are out of sight. It opens
+    /// manage mode, where every hidden model is listed and can be shown
+    /// again, so a hidden model never looks like a deleted one.
+    @ViewBuilder
+    private func hiddenModelsHint(count: Int, visible: Bool) -> some View {
+        HiddenModelsHint(count: count, motionEnabled: motionEnabled) {
+            setManaging(true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .frame(width: popoverWidth, alignment: .leading)
+        .opacity(visible ? 1 : 0)
+        .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: visible)
+    }
+
+    // MARK: - Manage mode
+
+    /// Every model in one list: the listed rows in their order with the
+    /// reorder, hide and delete controls, then the hidden rows, dimmed,
+    /// under their own heading with the control that shows them again.
+    @ViewBuilder
+    private func managerList(_ layout: ModelPickerLayout) -> some View {
+        let listed = layout.listed
+        let hidden = layout.hidden
+        let total = listed.count + hidden.count
+        ScrollView(.vertical, showsIndicators: total > 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(listed) { row in
+                    managerRow(row, layout: layout)
+                    if row.id != listed.last?.id {
+                        managerDivider
+                    }
+                }
+                if !hidden.isEmpty {
+                    managerHiddenHeader(count: hidden.count)
+                    ForEach(hidden) { row in
+                        managerRow(row, layout: layout)
+                        if row.id != hidden.last?.id {
+                            managerDivider
+                        }
+                    }
+                }
+            }
+            .frame(width: popoverWidth, alignment: .leading)
+            .animation(
+                motionEnabled ? .spring(response: 0.30, dampingFraction: 0.86) : nil,
+                value: layout.arrangement
+            )
+        }
+        .frame(height: managerListHeight(listed: listed.count, hidden: hidden.count))
+    }
+
+    private var managerDivider: some View {
+        Rectangle()
+            .fill(Brand.separator)
+            .frame(height: 0.5)
+    }
+
+    @ViewBuilder
+    private func managerHiddenHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: 9, weight: .semibold))
+            Text(tr("Hidden").uppercased())
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .tracking(1.5)
+            Text(verbatim: "\(count)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+        }
+        .foregroundStyle(Brand.typeTertiary)
+        .padding(.horizontal, 14)
+        .frame(width: popoverWidth, height: managerHiddenHeaderHeight, alignment: .leading)
+        .background(Brand.wash.opacity(0.03))
+        .overlay(alignment: .top) { managerDivider }
+        .overlay(alignment: .bottom) { managerDivider }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private func managerRow(_ row: ModelPickerPreparedOption, layout: ModelPickerLayout) -> some View {
+        let arrangement = layout.arrangement
+        let isHidden = arrangement.isHidden(row.id)
+        let busy = applyingModelID != nil || removingModelID != nil || isTransitioning
+        let removalReference = row.installedPath.flatMap {
+            backend.cachedModelReference(forInstalledPath: $0)
+        }
+        ModelManagerRowView(
+            displayName: row.displayName,
+            isInstalled: row.isInstalled,
+            isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
+            inUse: row.selected,
+            hidden: isHidden,
+            flaggedHidden: arrangement.isFlaggedHidden(row.id),
+            canMoveUp: arrangement.canMove(row.id, by: -1),
+            canMoveDown: arrangement.canMove(row.id, by: 1),
+            removal: managerRemoval(row, removalReference: removalReference),
+            removing: removingModelID == row.id,
+            dropTargeted: dropTargetID == row.id,
+            disabled: busy,
+            motionEnabled: motionEnabled,
+            moveUp: { moveModel(row.id, by: -1) },
+            moveDown: { moveModel(row.id, by: 1) },
+            toggleHidden: { setModel(row.id, hidden: !arrangement.isFlaggedHidden(row.id)) }
+        )
+        // A listed row is dragged onto another listed row to take its
+        // place. The dragged id travels with the drag, so a drop is only
+        // ever acted on for a row this list really holds.
+        .modifier(ModelManagerRowDrag(
+            rowID: row.id,
+            displayName: row.displayName,
+            enabled: !isHidden && !busy,
+            dropTargetID: $dropTargetID,
+            drop: { dragged in moveModel(dragged, onto: row.id) }
+        ))
+    }
+
+    private func managerRemoval(
+        _ row: ModelPickerPreparedOption,
+        removalReference: String?
+    ) -> ModelManagerRowView.Removal {
+        if let installedPath = row.installedPath, let removalReference {
+            // The model in use keeps its files: the same rule the normal
+            // list applies by leaving its trash out.
+            guard !row.selected else { return .protectedInUse }
+            return .download {
+                removalCandidate = ModelRemovalCandidate(
+                    modelID: row.id,
+                    repoID: removalReference,
+                    displayName: row.displayName,
+                    installedPath: installedPath,
+                    approximateSizeBytes: row.option.sizeBytes
+                )
+            }
+        }
+        if row.canRemoveFromPicker {
+            return .pickerEntry { pendingRemoveID = row.id }
+        }
+        return .none
+    }
+
+    private func managerListHeight(listed: Int, hidden: Int) -> CGFloat {
+        let rows = CGFloat(max(listed + hidden, 1)) * ModelManagerRowView.height
+        let header = hidden > 0 ? managerHiddenHeaderHeight : 0
+        return min(modelListMaxHeight, rows + header)
+    }
+
+    /// The arrangement as it stands, from the same rows and the same saved
+    /// lists the list is drawn from.
+    private var currentArrangement: ModelPickerArrangement {
+        ModelPickerLayout(rows: preparedRows, configuration: backend.configuration).arrangement
+    }
+
+    private func moveModel(_ id: String, by offset: Int) {
+        let stored = backend.configuration.modelOrder
+        guard let order = currentArrangement.modelOrder(moving: id, by: offset, stored: stored) else { return }
+        saveModelOrder(order)
+    }
+
+    @discardableResult
+    private func moveModel(_ id: String, onto target: String) -> Bool {
+        let stored = backend.configuration.modelOrder
+        guard let order = currentArrangement.modelOrder(moving: id, onto: target, stored: stored) else {
+            return false
+        }
+        saveModelOrder(order)
+        return true
+    }
+
+    private func saveModelOrder(_ order: [String]) {
+        var next = backend.configuration
+        guard next.modelOrder != order else { return }
+        next.modelOrder = order
+        saveArrangement(next)
+    }
+
+    private func setModel(_ id: String, hidden: Bool) {
+        var next = backend.configuration
+        let arrangement = currentArrangement
+        if hidden {
+            guard let list = arrangement.hiddenModels(hiding: id, stored: next.hiddenModels) else { return }
+            next.hiddenModels = list
+        } else {
+            next.hiddenModels = arrangement.hiddenModels(showing: id, stored: next.hiddenModels)
+        }
+        guard next.hiddenModels != backend.configuration.hiddenModels else { return }
+        saveArrangement(next)
+    }
+
+    private func saveArrangement(_ next: MTPLXAppConfiguration) {
+        do {
+            try backend.saveSettings(next)
+            errorMessage = nil
+            Haptics.tick(.alignment)
+        } catch {
+            errorMessage = tr("Couldn't save the model list. Try again.")
+        }
     }
 
     private var availablePackUpdates: [ModelUpdateInfo] {
@@ -640,6 +889,8 @@ struct ModelPickerOverlay: View, Equatable {
         let previousModel = next.model
         next.rememberCustomModel(repoID: option.hfModelID)
         next.model = resolvedReference
+        // A model the user picks is one they want listed.
+        next.hiddenModels = currentArrangement.hiddenModels(showing: option.id, stored: next.hiddenModels)
         Self.normalizeModelScopedDefaults(&next, previousModel: previousModel)
         Task {
             do {
@@ -668,6 +919,11 @@ struct ModelPickerOverlay: View, Equatable {
     private func removeFromPicker(id: String) {
         var next = backend.configuration
         guard next.removeCustomModel(id: id) else { return }
+        // A model taken out of the picker leaves no hiding or ordering
+        // behind, so adding it again starts it listed.
+        let arrangement = currentArrangement
+        next.hiddenModels.removeAll { $0 == id || arrangement.rowID(for: $0) == id }
+        next.modelOrder.removeAll { $0 == id || arrangement.rowID(for: $0) == id }
         try? backend.saveSettings(next)
     }
 
@@ -721,6 +977,7 @@ struct ModelPickerOverlay: View, Equatable {
         let previousModel = next.model
         next.rememberCustomModel(repoID: option.hfModelID)
         next.model = option.resolvedReference
+        next.hiddenModels = currentArrangement.hiddenModels(showing: option.id, stored: next.hiddenModels)
         Self.normalizeModelScopedDefaults(&next, previousModel: previousModel)
         Task {
             do {
@@ -769,6 +1026,7 @@ struct ModelPickerOverlay: View, Equatable {
         let previousModel = next.model
         next.rememberLocalFolderModel(path: input)
         next.model = option.resolvedReference
+        next.hiddenModels = currentArrangement.hiddenModels(showing: option.id, stored: next.hiddenModels)
         Self.normalizeModelScopedDefaults(&next, previousModel: previousModel)
         Task {
             do {
@@ -905,6 +1163,9 @@ struct ModelPickerOverlay: View, Equatable {
 
     private func runEnterChoreography() {
         errorMessage = nil
+        // The picker always opens on the normal list.
+        managing = false
+        dropTargetID = nil
         if preparedRowsSignature == catalogSignature, !preparedRows.isEmpty {
             startEnterChoreography(rowCount: preparedRows.count + 1)
         }
@@ -1031,12 +1292,74 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         Self.matches(option: option, model: model, resolvedReference: resolvedReference)
     }
 
+    /// The name the app writes for this row into `hidden_models` and
+    /// `model_order`. A folder found in a model library has the id
+    /// `local:<path>`, which only the app knows; it is written as the path,
+    /// which `mtplx models` knows too. Every other row is written by its
+    /// id, nil here.
+    var storedName: String? {
+        let prefix = "local:"
+        guard id.hasPrefix(prefix) else { return nil }
+        let path = String(id.dropFirst(prefix.count))
+        return path.isEmpty ? nil : path
+    }
+
+    /// The names, besides the row's id, that a stored `hidden_models` or
+    /// `model_order` entry may know this row by: its Hugging Face repo and,
+    /// when it is on disk, its folder and that folder's name. These are the
+    /// names `mtplx models` writes for a model outside the catalog. Worked
+    /// out from what the row already holds; nothing is read from disk.
+    var storedNames: [String] {
+        var names = [option.hfModelID]
+        if let installedPath {
+            names.append(installedPath)
+            names.append(URL(fileURLWithPath: installedPath).lastPathComponent)
+        }
+        return names
+    }
+
     private static func matches(
         option: MTPLXModelOption,
         model: String,
         resolvedReference: String
     ) -> Bool {
         option.matches(model, resolvedReference: resolvedReference)
+    }
+}
+
+/// The picker's prepared rows split and ordered by the saved arrangement
+/// (`model_order`, `hidden_models`). The row marked selected is the model
+/// in use, which `ModelPickerArrangement` always keeps listed. A stored
+/// entry names a row by its id or by one of `storedNames`, so an entry
+/// `mtplx models hide` wrote hides the same model here.
+struct ModelPickerLayout: Equatable {
+    let arrangement: ModelPickerArrangement
+    /// Rows of the normal list, in the user's order.
+    let listed: [ModelPickerPreparedOption]
+    /// Rows kept out of the normal list. Manage mode lists them.
+    let hidden: [ModelPickerPreparedOption]
+
+    init(rows: [ModelPickerPreparedOption], configuration: MTPLXAppConfiguration) {
+        self.init(
+            rows: rows,
+            modelOrder: configuration.modelOrder,
+            hiddenModels: configuration.hiddenModels
+        )
+    }
+
+    init(rows: [ModelPickerPreparedOption], modelOrder: [String], hiddenModels: [String]) {
+        let arrangement = ModelPickerArrangement(
+            rows: rows.map {
+                ModelPickerArrangement.Row(id: $0.id, aliases: $0.storedNames, storedName: $0.storedName)
+            },
+            active: Set(rows.filter(\.selected).map(\.id)),
+            modelOrder: modelOrder,
+            hiddenModels: hiddenModels
+        )
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.arrangement = arrangement
+        self.listed = arrangement.visible.compactMap { byID[$0] }
+        self.hidden = arrangement.hidden.compactMap { byID[$0] }
     }
 }
 
@@ -1275,6 +1598,401 @@ private struct ModelRowRemovalAccessory: View {
         .contentShape(Rectangle())
         .onHover { zoneHovered = $0 }
         .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: revealed)
+    }
+}
+
+// MARK: - ModelManagerToggle
+//
+// The header's way into and out of manage mode: a pencil on the same
+// hairline disc as the "Add a model" plus while the list is the normal one,
+// a filled "Done" capsule while it is being managed.
+
+struct ModelManagerToggle: View {
+    let managing: Bool
+    let motionEnabled: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if managing {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(tr("Done"))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundStyle(Brand.onAccent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(Capsule(style: .continuous).fill(Brand.accentChrome))
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                } else {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hovering ? Brand.typeBody : Brand.typeSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle()
+                                .fill(Brand.wash.opacity(hovering ? 0.08 : 0.04))
+                                .overlay(Circle().stroke(Brand.separator, lineWidth: 0.5))
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(motionEnabled ? .spring(response: 0.26, dampingFraction: 0.86) : nil, value: managing)
+        .animation(motionEnabled ? .smooth(duration: 0.14) : nil, value: hovering)
+        .help(managing ? tr("Done") : tr("Manage models"))
+        .accessibilityLabel(managing ? tr("Done") : tr("Manage models"))
+    }
+}
+
+// MARK: - HiddenModelsHint
+//
+// The quiet pill under the normal list when some models are hidden: a
+// struck eye and the count, in the tertiary tone on a hairline capsule. It
+// is a button, and opens manage mode.
+
+struct HiddenModelsHint: View {
+    let count: Int
+    let motionEnabled: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(tr("%lld hidden", count))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .tracking(0.4)
+            }
+            .foregroundStyle(hovering ? Brand.typeSecondary : Brand.typeTertiary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Brand.wash.opacity(hovering ? 0.07 : 0.04))
+                    .overlay(Capsule(style: .continuous).strokeBorder(Brand.separator, lineWidth: 0.5))
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(motionEnabled ? .smooth(duration: 0.14) : nil, value: hovering)
+        .help(tr("Show hidden models"))
+        .accessibilityHint(tr("Show hidden models"))
+    }
+}
+
+// MARK: - ModelManagerRowView
+//
+// One row of manage mode. It never switches models: a row here is arranged,
+// not picked. Left to right: the grip (the whole row drags), the name over
+// the same status chip the normal list shows, then the controls on one fixed
+// grid so every eye and every trash share an axis down the list: up, down,
+// hide or show, delete. The chip sits under the name, not beside it, so a
+// long name keeps the width the controls leave it.
+//
+// A hidden row keeps its name at half strength under the "Hidden" heading
+// and carries a struck eye, which shows it again. The model in use wears the
+// selection check; its eye and its trash are disabled and say why.
+
+struct ModelManagerRowView: View {
+    static let height: CGFloat = 54
+    /// Side of one control in the trailing grid.
+    static let controlSide: CGFloat = 24
+
+    /// What the row's delete control does.
+    enum Removal {
+        /// Nothing to delete: a catalog model that is not downloaded.
+        case none
+        /// Downloaded files: asks first, then frees the disk space.
+        case download(() -> Void)
+        /// A model the user added that has no files here: asks first, then
+        /// takes it out of the picker.
+        case pickerEntry(() -> Void)
+        /// The model in use. Its files stay until another model is in use.
+        case protectedInUse
+    }
+
+    let displayName: String
+    let isInstalled: Bool
+    var isOnDisconnectedDrive = false
+    /// The model the app is set to run: never hidden, never deleted here.
+    let inUse: Bool
+    /// Out of the normal list right now.
+    let hidden: Bool
+    /// Named in `hidden_models`. Differs from `hidden` only for the model
+    /// in use, which stays listed in spite of a stored entry.
+    let flaggedHidden: Bool
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let removal: Removal
+    let removing: Bool
+    /// A dragged row is held over this one.
+    var dropTargeted = false
+    let disabled: Bool
+    let motionEnabled: Bool
+    let moveUp: () -> Void
+    let moveDown: () -> Void
+    let toggleHidden: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Brand.typeTertiary)
+                .opacity(hidden ? 0 : (hovering ? 1 : 0.55))
+                .frame(width: 14)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 7) {
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(inUse ? Brand.typeHi : Brand.typeBody)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(displayName)
+                    if inUse {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .symbolRenderingMode(.monochrome)
+                            .foregroundStyle(Brand.accentChrome)
+                            .help(tr("The model in use always stays in the list."))
+                            .accessibilityLabel(tr("The model in use always stays in the list."))
+                    }
+                }
+                statusBadge
+            }
+            .opacity(hidden ? 0.5 : 1)
+            Spacer(minLength: 6)
+            controls
+        }
+        .padding(.horizontal, ModelRowView.horizontalInset)
+        .frame(height: Self.height)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background {
+            ZStack {
+                if hovering {
+                    Brand.wash.opacity(0.04)
+                }
+                if dropTargeted {
+                    Brand.accentChrome.opacity(0.14)
+                }
+            }
+        }
+        .overlay {
+            if dropTargeted {
+                Rectangle()
+                    .strokeBorder(Brand.accentChrome.opacity(0.7), lineWidth: 1)
+            }
+        }
+        .onHover { hovering = $0 }
+        .animation(motionEnabled ? .smooth(duration: 0.14) : nil, value: hovering)
+        .animation(motionEnabled ? .smooth(duration: 0.14) : nil, value: dropTargeted)
+        .animation(motionEnabled ? .smooth(duration: 0.18) : nil, value: hidden)
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        HStack(spacing: 2) {
+            if !hidden {
+                ModelManagerIconButton(
+                    systemImage: "chevron.up",
+                    label: tr("Move %@ up", displayName),
+                    disabled: disabled || !canMoveUp,
+                    action: moveUp
+                )
+                ModelManagerIconButton(
+                    systemImage: "chevron.down",
+                    label: tr("Move %@ down", displayName),
+                    disabled: disabled || !canMoveDown,
+                    action: moveDown
+                )
+            }
+            visibilityControl
+            removalControl
+        }
+    }
+
+    @ViewBuilder
+    private var visibilityControl: some View {
+        if flaggedHidden {
+            ModelManagerIconButton(
+                systemImage: "eye.slash",
+                label: tr("Show %@ in the list", displayName),
+                disabled: disabled,
+                action: toggleHidden
+            )
+        } else if inUse {
+            ModelManagerIconButton(
+                systemImage: "eye",
+                label: tr("The model in use always stays in the list."),
+                disabled: true,
+                action: {}
+            )
+        } else {
+            ModelManagerIconButton(
+                systemImage: "eye",
+                label: tr("Hide %@ from the list", displayName),
+                disabled: disabled,
+                action: toggleHidden
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var removalControl: some View {
+        if removing {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.7)
+                .tint(Brand.typeBody)
+                .frame(width: Self.controlSide, height: Self.controlSide)
+        } else {
+            switch removal {
+            case .none:
+                // An empty slot, so the eyes of every row stay on one axis.
+                Color.clear
+                    .frame(width: Self.controlSide, height: Self.controlSide)
+                    .accessibilityHidden(true)
+            case .download(let action):
+                ModelManagerIconButton(
+                    systemImage: "trash",
+                    tint: Brand.danger,
+                    label: tr("Remove the %@ download", displayName),
+                    help: tr("Remove downloaded files"),
+                    disabled: disabled,
+                    action: action
+                )
+            case .pickerEntry(let action):
+                ModelManagerIconButton(
+                    systemImage: "minus.circle",
+                    label: tr("Remove from picker"),
+                    disabled: disabled,
+                    action: action
+                )
+            case .protectedInUse:
+                ModelManagerIconButton(
+                    systemImage: "trash",
+                    label: tr("Switch to another model before removing this download."),
+                    disabled: true,
+                    action: {}
+                )
+            }
+        }
+    }
+
+    /// The normal list's status chip, unchanged.
+    @ViewBuilder
+    private var statusBadge: some View {
+        let tint = isInstalled ? Brand.accentChrome : Brand.warning
+        let label = isInstalled ? tr("Installed") : (isOnDisconnectedDrive ? tr("Not connected") : tr("HF"))
+        Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint.opacity(0.9))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .strokeBorder(tint.opacity(0.35), lineWidth: 0.5)
+            )
+    }
+}
+
+/// One control of a manage-mode row: a 24 pt glyph button with a hover
+/// wash. Disabled it stays in place, dimmed, and its help still says why.
+private struct ModelManagerIconButton: View {
+    let systemImage: String
+    var tint: Color = Brand.typeSecondary
+    /// Read by VoiceOver, and shown as the tooltip unless `help` is set.
+    let label: String
+    var help: String? = nil
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .semibold))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(tint)
+                .frame(width: ModelManagerRowView.controlSide, height: ModelManagerRowView.controlSide)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Brand.wash.opacity(hovering && !disabled ? 0.08 : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.3 : 1)
+        .onHover { hovering = $0 }
+        .help(help ?? label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Drag and drop for a listed manage-mode row: the row drags by its id and
+/// accepts another listed row's id, which then takes this row's place. The
+/// id arrives with the drop itself, so nothing is moved for a drag that was
+/// abandoned or that came from somewhere else.
+private struct ModelManagerRowDrag: ViewModifier {
+    let rowID: String
+    let displayName: String
+    let enabled: Bool
+    @Binding var dropTargetID: String?
+    let drop: (String) -> Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .draggable(rowID) {
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Brand.typeHi)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Brand.raisedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(Brand.separatorStrong, lineWidth: 0.75)
+                                )
+                        )
+                }
+                .dropDestination(for: String.self) { items, _ in
+                    dropTargetID = nil
+                    guard let dragged = items.first else { return false }
+                    return drop(dragged)
+                } isTargeted: { targeted in
+                    if targeted {
+                        dropTargetID = rowID
+                    } else if dropTargetID == rowID {
+                        dropTargetID = nil
+                    }
+                }
+        } else {
+            content
+        }
     }
 }
 

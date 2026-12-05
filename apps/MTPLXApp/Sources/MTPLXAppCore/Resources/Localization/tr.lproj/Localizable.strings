@@ -648,7 +648,7 @@
 "Generation mode" = "Üretim modu";
 "Generation working set" = "Üretim çalışma kümesi";
 "Get Started" = "Başlayın";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "GGUF depoları desteklenmiyor: GGUF llama.cpp biçimidir, MTPLX ise MLX modellerini çalıştırır. %@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "GGUF depoları desteklenmiyor: MTPLX GGUF dosyalarını değil, MLX modellerini çalıştırır. %@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU çekirdekleri";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "ıska · toplam %@";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQ kaynağı algılandı (vLLM/SGLang biçimi). Forge gövdeyi MLX-affine biçimine dönüştürecek ve MTP yan dosyasını çıkaracak.";
 "engine fallback" = "motor yedeğe düştü";
 "Fans boost during generation, then return to auto." = "Fanlar üretim sırasında hızlanır, sonra otomatiğe döner.";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "%2$@ turun %1$@ kadarı yerel";
 "native engine %@" = "yerel motor: %@";
 "native engine off" = "yerel motor kapalı";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "Varsayılan (bayraksız)";
 "Restarting…" = "Yeniden başlatılıyor…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "S-Modu veya S-Modu Ekstrem için saat yönünde çevirin. Varsayılan olarak kesinlikle kapalıdır (kayıpsız).";
+"Apple's default GPU clock. Nothing is changed." = "Apple'ın varsayılan GPU saat hızı. Hiçbir şey değiştirilmez.";
+"The middle clock tier for this Mac, stepping down as it warms." = "Bu Mac için orta saat kademesi; Mac ısındıkça düşer.";
+"The highest clock tier for this Mac, stepping down as it warms." = "Bu Mac için en yüksek saat kademesi; Mac ısındıkça düşer.";
+"Manage models" = "Modelleri yönet";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "Yeniden sıralamak için bir satırı başka bir satırın üzerine sürükleyin veya okları kullanın. Gizli modeller diskte kalır.";
+"Show hidden models" = "Gizli modelleri göster";
+"Hidden" = "Gizli";
+"Couldn't save the model list. Try again." = "Model listesi kaydedilemedi. Tekrar deneyin.";
+"The model in use always stays in the list." = "Kullanılan model her zaman listede kalır.";
+"Move %@ up" = "%@ öğesini yukarı taşı";
+"Move %@ down" = "%@ öğesini aşağı taşı";
+"Show %@ in the list" = "%@ öğesini listede göster";
+"Hide %@ from the list" = "%@ öğesini listeden gizle";
+"Overdrive Mode" = "Overdrive modu";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "Bu Mac için bir GPU saat kademesi seçer ve Mac ısındıkça düşürür. Sıcaklık yükselirse veya MTPLX durursa Apple'ın varsayılanları kendiliğinden geri gelir. MTPLX yeniden başlatıldığında uygulanır.";
+"Experimental" = "Deneysel";
+"Floor" = "Taban";
+"Mid" = "Orta";
+"Overdrive is not available on this Mac." = "Overdrive bu Mac'te kullanılamıyor.";
+"GPU clock" = "GPU saat hızı";
+"Die temperature" = "Çip sıcaklığı";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Mac Studio gibi masaüstü Mac'lerde daha fazla soğutma payı vardır; bu nedenle termal korumanın devreye girmesi nadiren gerekir.";
+"Thermal guard" = "Termal koruma";
+"Inactive" = "Etkin değil";
+"Stepped down to %@" = "%@ kademesine düşürüldü";
+"Back on Apple's defaults" = "Apple varsayılanlarına dönüldü";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive etkinken fanları o yönetir. Fan modu kaydedildi; MTPLX yeniden başlatıldığında uygulanır.";

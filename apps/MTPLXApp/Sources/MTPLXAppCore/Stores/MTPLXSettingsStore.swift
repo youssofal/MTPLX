@@ -41,6 +41,22 @@ public struct SettingsLoadResult: Sendable {
     }
 }
 
+/// The two model-menu lists of `settings.json` (`hidden_models`,
+/// `model_order`), each nil where it is not stated.
+public struct PersistedModelArrangement: Equatable, Sendable {
+    public var hiddenModels: [String]?
+    public var modelOrder: [String]?
+
+    public init(hiddenModels: [String]?, modelOrder: [String]?) {
+        self.hiddenModels = hiddenModels
+        self.modelOrder = modelOrder
+    }
+
+    public init(_ configuration: MTPLXAppConfiguration) {
+        self.init(hiddenModels: configuration.hiddenModels, modelOrder: configuration.modelOrder)
+    }
+}
+
 public struct MTPLXSettingsStore: Sendable {
     public enum ModelFolderSharing: Sendable {
         /// The app's real settings file shares its model folders with the
@@ -193,6 +209,47 @@ public struct MTPLXSettingsStore: Sendable {
         }
         try FileManager.default.moveItem(at: settingsURL, to: destination)
         return destination
+    }
+
+    /// The model-menu lists as `settings.json` holds them right now. Each is
+    /// nil when the file does not state it (no file, an unreadable file, a
+    /// missing or wrong-typed key), so a caller never mistakes "not stated"
+    /// for "empty". `mtplx models hide|show|order` writes these two keys
+    /// while the app is open.
+    public func persistedModelArrangement() -> PersistedModelArrangement {
+        guard let data = try? Data(contentsOf: settingsURL),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return PersistedModelArrangement(hiddenModels: nil, modelOrder: nil) }
+        func list(_ key: String) -> [String]? {
+            guard let raw = object[key] as? [Any] else { return nil }
+            return MTPLXAppConfiguration.normalizedModelIDList(raw.compactMap { $0 as? String })
+        }
+        return PersistedModelArrangement(
+            hiddenModels: list("hidden_models"),
+            modelOrder: list("model_order")
+        )
+    }
+
+    /// `configuration` with the model-menu lists the app did not edit taken
+    /// from disk. A save writes the whole file, so a list the app merely
+    /// carried along would otherwise overwrite what `mtplx models hide` wrote
+    /// since the app last read it. `lastSynced` is what the app last loaded or
+    /// wrote: a list that still equals it was not edited in the app, and the
+    /// file's version of it is kept; one that differs is the user's edit here
+    /// and is written.
+    public func mergingExternalModelArrangement(
+        into configuration: MTPLXAppConfiguration,
+        lastSynced: PersistedModelArrangement
+    ) -> MTPLXAppConfiguration {
+        let onDisk = persistedModelArrangement()
+        var merged = configuration
+        if let disk = onDisk.hiddenModels, configuration.hiddenModels == lastSynced.hiddenModels {
+            merged.hiddenModels = disk
+        }
+        if let disk = onDisk.modelOrder, configuration.modelOrder == lastSynced.modelOrder {
+            merged.modelOrder = disk
+        }
+        return merged
     }
 
     public func save(_ configuration: MTPLXAppConfiguration) throws {

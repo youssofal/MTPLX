@@ -630,7 +630,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
         next.executableURL = command.executableURL
         next.arguments = command.arguments
         next.environment = MTPLXCommandBuilder.appSubprocessEnvironment(
-            environment: ProcessInfo.processInfo.environment.merging(command.environment) { _, new in new }
+            environment: command.childEnvironment(inheriting: ProcessInfo.processInfo.environment)
         )
 
         let stdout = Pipe()

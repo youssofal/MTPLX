@@ -1441,7 +1441,15 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// macOS thermal pressure as the engine samples it, read leniently (the
     /// Live tab's heat notice reads it).
     public var thermalPressure: ThermalPressureHealth?
+    /// The experimental GPU clock and thermal governor's live state, read
+    /// leniently (Settings › Cooling shows it). Nil from a daemon that does
+    /// not report it.
+    public var overdrive: OverdriveHealth?
     public var vision: VisionCapability?
+    /// Whether the server can serve Claude's tool search for the model it
+    /// has loaded (`/health` `anthropic_tool_search`), read leniently. Nil
+    /// from a daemon that does not report it.
+    public var anthropicToolSearch: AnthropicToolSearchHealth?
     /// The Metal memory limit the engine configured: the line its memory
     /// guard measures against (`/health` `metal_memory_caps`).
     public var metalMemoryCaps: MetalMemoryCaps?
@@ -1770,6 +1778,15 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return String(format: "%.3f J/tok", jpt)
     }
 
+    /// What Claude Code and the Claude app are told about tool search
+    /// (`ENABLE_TOOL_SEARCH`, `toolSearchEnabled`): off only when the server
+    /// says outright that it cannot serve it. A server that does not say (an
+    /// older one) gets it on, as `mtplx start claude-code` reads the same
+    /// field (`health.get("anthropic_tool_search") is not False`).
+    public var servesAnthropicToolSearch: Bool {
+        anthropicToolSearch?.supported != false
+    }
+
     public struct VisionCapability: Codable, Equatable, Sendable {
         public var enabled: Bool
         public var formats: [String]?
@@ -1813,7 +1830,9 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case startup
         case thermal
         case thermalPressure = "thermal_pressure"
+        case overdrive
         case vision
+        case anthropicToolSearch = "anthropic_tool_search"
         case metalMemoryCaps = "metal_memory_caps"
         case nativeEngine = "native_engine"
         case nativeEngineActive = "native_engine_active"
@@ -1831,6 +1850,32 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case energySource = "energy_source"
         case energyJoules = "energy_joules"
         case energyJoulesPerToken = "energy_joules_per_token"
+    }
+}
+
+/// `/health` `anthropic_tool_search`: a bare true or false. Read on its own
+/// and never throwing, so a value of an unexpected type reads as "not said"
+/// and cannot make `/health` undecodable: the liveness watchdog would count a
+/// live daemon as gone.
+public struct AnthropicToolSearchHealth: Codable, Equatable, Sendable {
+    /// Nil when the daemon sent something other than true or false.
+    public var supported: Bool?
+
+    public init(supported: Bool? = nil) {
+        self.supported = supported
+    }
+
+    public init(from decoder: Decoder) {
+        supported = try? decoder.singleValueContainer().decode(Bool.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let supported {
+            try container.encode(supported)
+        } else {
+            try container.encodeNil()
+        }
     }
 }
 

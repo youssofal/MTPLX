@@ -89,7 +89,9 @@ public struct AgentCLIIntegration: Sendable {
     static let claudeCodeMaxOutputTokensCap = 128_000
     /// Claude Code sends every MCP tool definition in full to a host that is
     /// not Anthropic's unless tool search is on (820 tools made a 254,636-token
-    /// first prompt); the server keeps deferred tools out of the prompt.
+    /// first prompt); the server keeps deferred tools out of the prompt. On
+    /// only where the server can write a loaded tool in the served template's
+    /// own encoding (`/health` `anthropic_tool_search`); "false" otherwise.
     static let claudeCodeToolSearch = "true"
     /// Appended to Claude Code's system prompt (`--append-system-prompt`), the
     /// same text as `mtplx/agent_clients.py`: its own prompt says only that
@@ -147,7 +149,10 @@ public struct AgentCLIIntegration: Sendable {
 
     /// `apiKey` is the key the server requires (nil for an open localhost
     /// server). It travels in the environment or in the 0600 settings file,
-    /// never on the command line.
+    /// never on the command line. `toolSearch` is the server's `/health`
+    /// `anthropic_tool_search` (Claude Code only): off, `ENABLE_TOOL_SEARCH`
+    /// is "false" and every tool is sent up front, as
+    /// `mtplx.agent_clients.claude_code_env(tool_search=False)` writes it.
     public static func plan(
         client: AgentCLIClient,
         baseURL: String,
@@ -155,7 +160,8 @@ public struct AgentCLIIntegration: Sendable {
         contextWindow: Int?,
         apiKey: String?,
         settingsPath: String,
-        executable: String? = nil
+        executable: String? = nil,
+        toolSearch: Bool = true
     ) -> AgentCLIPlan {
         let root = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
         let key = apiKey.flatMap { $0.isEmpty ? nil : $0 } ?? localAPIKey
@@ -173,7 +179,7 @@ public struct AgentCLIIntegration: Sendable {
                 "CLAUDE_CODE_SUBAGENT_MODEL": modelID,
                 "API_TIMEOUT_MS": claudeCodeAPITimeoutMS,
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                "ENABLE_TOOL_SEARCH": claudeCodeToolSearch,
+                "ENABLE_TOOL_SEARCH": toolSearch ? claudeCodeToolSearch : "false",
             ]
             if let contextWindow,
                let outputTokens = claudeCodeOutputTokens(contextWindow: contextWindow) {
@@ -366,13 +372,15 @@ public struct AgentCLIIntegration: Sendable {
     }
 
     /// The plan for the running daemon: its address, its key, the model it
-    /// serves and the window it executes (`/health` `execution_window`).
+    /// serves, the window it executes (`/health` `execution_window`) and
+    /// whether it can serve tool search (`/health` `anthropic_tool_search`).
     public func plan(
         client: AgentCLIClient,
         configuration: MTPLXAppConfiguration,
         baseURL: URL,
         apiKey: String?,
-        servedWindow: ServedExecutionWindow?
+        servedWindow: ServedExecutionWindow?,
+        toolSearch: Bool = true
     ) -> AgentCLIPlan {
         Self.plan(
             client: client,
@@ -380,7 +388,8 @@ public struct AgentCLIIntegration: Sendable {
             modelID: OpenCodeIntegration.modelID(for: configuration.model),
             contextWindow: servedWindow.flatMap { $0.tokens > 0 ? $0.tokens : nil },
             apiKey: apiKey,
-            settingsPath: claudeCodeSettingsURL.path
+            settingsPath: claudeCodeSettingsURL.path,
+            toolSearch: toolSearch
         )
     }
 
@@ -391,6 +400,7 @@ public struct AgentCLIIntegration: Sendable {
         baseURL: URL,
         apiKey: String?,
         servedWindow: ServedExecutionWindow?,
+        toolSearch: Bool = true,
         isCurrent: (() -> Bool)? = nil
     ) async -> AgentCLILaunchResult {
         let plan = plan(
@@ -398,7 +408,8 @@ public struct AgentCLIIntegration: Sendable {
             configuration: configuration,
             baseURL: baseURL,
             apiKey: apiKey,
-            servedWindow: servedWindow
+            servedWindow: servedWindow,
+            toolSearch: toolSearch
         )
         let command = Self.displayCommand(plan)
         func result(

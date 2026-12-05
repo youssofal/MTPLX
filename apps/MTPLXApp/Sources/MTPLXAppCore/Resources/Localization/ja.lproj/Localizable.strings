@@ -648,7 +648,7 @@
 "Generation mode" = "生成モード";
 "Generation working set" = "生成ワーキングセット";
 "Get Started" = "始める";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "GGUFリポジトリはサポートされていません: GGUFはllama.cppのフォーマットであり、MTPLXはMLXモデルを実行します。%@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "GGUFリポジトリはサポートされていません: MTPLXはMLXモデルを実行し、GGUFファイルは実行しません。%@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPUコア";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "ミス · 累計 %@";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "AWQソース（vLLM/SGLang形式）を検出しました。Forgeが本体をMLX-affineに変換し、MTPサイドカーを抽出します。";
 "engine fallback" = "エンジンのフォールバック";
 "Fans boost during generation, then return to auto." = "生成中にファンをブーストし、終了後に自動に戻します。";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "%2$@ ラウンド中 %1$@ がネイティブ";
 "native engine %@" = "ネイティブエンジン: %@";
 "native engine off" = "ネイティブエンジン オフ";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "デフォルト（フラグなし）";
 "Restarting…" = "再起動中…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "時計回りに回すと Sモード または Sモード 極限になります。デフォルトは厳格にオフ（ロスレス）です。";
+"Apple's default GPU clock. Nothing is changed." = "Apple 標準の GPU クロックです。何も変更されません。";
+"The middle clock tier for this Mac, stepping down as it warms." = "この Mac 向けの中間クロック段です。温度が上がると段階的に下がります。";
+"The highest clock tier for this Mac, stepping down as it warms." = "この Mac 向けの最高クロック段です。温度が上がると段階的に下がります。";
+"Manage models" = "モデルを管理";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "行を別の行にドラッグするか、矢印を使って並べ替えます。非表示のモデルはディスクに残ります。";
+"Show hidden models" = "非表示のモデルを表示";
+"Hidden" = "非表示";
+"Couldn't save the model list. Try again." = "モデル一覧を保存できませんでした。もう一度お試しください。";
+"The model in use always stays in the list." = "使用中のモデルは常に一覧に表示されます。";
+"Move %@ up" = "%@ を上へ移動";
+"Move %@ down" = "%@ を下へ移動";
+"Show %@ in the list" = "%@ を一覧に表示";
+"Hide %@ from the list" = "%@ を一覧から非表示";
+"Overdrive Mode" = "Overdrive モード";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "この Mac に合った GPU クロック段を選び、Mac の温度が上がると段階的に下げます。温度が上昇した場合や MTPLX が停止した場合は、自動的に Apple の標準設定に戻ります。MTPLX の再起動後に適用されます。";
+"Experimental" = "実験的";
+"Floor" = "下限";
+"Mid" = "中間";
+"Overdrive is not available on this Mac." = "この Mac では Overdrive を利用できません。";
+"GPU clock" = "GPU クロック";
+"Die temperature" = "ダイ温度";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Mac Studio などのデスクトップ Mac は冷却に余裕があるため、サーマルガードが作動することはほとんどありません。";
+"Thermal guard" = "サーマルガード";
+"Inactive" = "非アクティブ";
+"Stepped down to %@" = "%@ まで低下";
+"Back on Apple's defaults" = "Apple の標準設定に復帰";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive が有効な間は Overdrive がファンを制御します。ファンモードは保存され、MTPLX の再起動時に適用されます。";

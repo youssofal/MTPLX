@@ -287,10 +287,14 @@ public struct PiIntegration: Sendable {
     /// earlier are brought to what the engine executes; without it (the write
     /// before the daemon starts) existing window fields are left alone, so a
     /// launch never rewrites them twice.
+    ///
+    /// `liveVision` is that daemon's `/health` `vision.enabled`: with it, image
+    /// input follows what the engine loaded, not what the pack's files say.
     @discardableResult
     public func sync(
         configuration: MTPLXAppConfiguration,
-        servedWindow: ServedExecutionWindow? = nil
+        servedWindow: ServedExecutionWindow? = nil,
+        liveVision: Bool? = nil
     ) throws -> PiConfigResult {
         let modelID = Self.modelID(for: configuration.model)
         let modelReference = "\(Self.providerID)/\(modelID)"
@@ -313,20 +317,21 @@ public struct PiIntegration: Sendable {
         let existingRoot = try loadRoot()
         var root = existingRoot ?? [:]
         var providers = root["providers"]?.objectValue ?? [:]
-        providers[Self.providerID] = .object(
-            Self.mergedProviderConfig(
-                existing: providers[Self.providerID],
-                fresh: Self.providerConfig(
-                    modelID: modelID,
-                    baseURL: baseURL,
-                    apiKey: apiKey,
-                    contextWindow: contextWindow,
-                    vision: MTPLXModelOption.supportsVision(model: configuration.model),
-                    reasoningEnabled: OpenCodeIntegration.reasoningEnabled(forModelID: modelID)
-                ),
-                refreshManagedWindow: servedWindow != nil
-            )
+        let freshProvider = Self.providerConfig(
+            modelID: modelID,
+            baseURL: baseURL,
+            apiKey: apiKey,
+            contextWindow: contextWindow,
+            vision: MTPLXModelOption.supportsVision(model: configuration.model, liveVision: liveVision),
+            reasoningEnabled: OpenCodeIntegration.reasoningEnabled(forModelID: modelID)
         )
+        let mergedProvider = Self.mergedProviderConfig(
+            existing: providers[Self.providerID],
+            fresh: freshProvider,
+            refreshManagedWindow: servedWindow != nil,
+            liveTextOnly: liveVision == false
+        )
+        providers[Self.providerID] = .object(mergedProvider)
         root["providers"] = .object(providers)
 
         let encoder = JSONEncoder()
@@ -343,7 +348,14 @@ public struct PiIntegration: Sendable {
             .appendingPathComponent(Self.requestPolicyExtensionName)
         let extensionDidChange = try Self.installManagedExtensionFile(
             at: extensionURL,
-            source: Self.requestPolicyExtensionSource(modelID: modelID)
+            source: Self.requestPolicyExtensionSource(
+                modelID: modelID,
+                injectedMaxTokens: Self.generatedMaxTokens(
+                    modelID: modelID,
+                    written: mergedProvider,
+                    fresh: freshProvider
+                ) ?? contextWindow
+            )
         )
         let mirrorDidChange = try Self.installManagedExtensionFile(
             at: extensionURL.deletingLastPathComponent().appendingPathComponent("mtplx-settings-sync.ts"),
@@ -385,10 +397,12 @@ public struct PiIntegration: Sendable {
     /// The MTPLX-owned Pi extension both writers install (byte-identical to
     /// `mtplx.pi.build_pi_request_policy_extension_source` with
     /// `uncapped=True`; both compare content before rewriting, so the lanes
-    /// never fight). It gives MTPLX Pi's real session id and strips exactly
-    /// Pi's generated 16,384 output ceiling for the configured model while
-    /// leaving explicit user caps alone. Regenerated with the current model
-    /// id on every sync — a stale model pin here silently disarms both hooks.
+    /// never fight). It gives MTPLX Pi's real session id and the id of the
+    /// session's current entry, and strips exactly the output ceiling Pi
+    /// generates for the configured model (the `maxTokens` MTPLX advertises
+    /// for it) while leaving explicit user caps alone. Regenerated with the
+    /// current model id and window on every sync — a stale pin here silently
+    /// disarms both hooks.
     static func settingsExtensionSource() -> String {
         """
         // MTPLX-managed settings mirror. Remove this marker to take ownership.
@@ -467,7 +481,49 @@ public struct PiIntegration: Sendable {
         """
     }
 
-    static func requestPolicyExtensionSource(modelID: String) -> String {
+    /// Pi's fallback output ceiling for a model whose metadata omits
+    /// `maxTokens` (mtplx/pi.py PI_INJECTED_DEFAULT_MAX_TOKENS). MTPLX's
+    /// model entry always carries `maxTokens`, so the extension is built
+    /// with that advertised value instead.
+    static let piLegacyInjectedMaxTokens = 16_384
+
+    /// The `maxTokens` MTPLX advertises in a fresh provider block
+    /// (mtplx/pi.py `provider_config["models"][0]["maxTokens"]`).
+    static func advertisedMaxTokens(_ provider: [String: JSONValue]) -> Int? {
+        provider["models"]?.arrayValue?.first?.objectValue?["maxTokens"]?.intValue
+    }
+
+    /// The output ceiling Pi generates for this model: the `maxTokens` it
+    /// reads from the provider block being written, which it serializes as
+    /// `max_tokens` on every request. That is the fresh value, except on the
+    /// write before the daemon starts, which keeps the window pair MTPLX
+    /// wrote on an earlier launch: the extension then has to strip that kept
+    /// value, the one Pi will send, or nothing is stripped until the daemon
+    /// publishes its window. A pair the user edited is their cap and is never
+    /// the value stripped.
+    static func generatedMaxTokens(
+        modelID: String,
+        written: [String: JSONValue],
+        fresh: [String: JSONValue]
+    ) -> Int? {
+        let entry = written["models"]?.arrayValue?
+            .compactMap(\.objectValue)
+            .first { $0["id"]?.stringValue == modelID }
+        if let entry, windowFieldsWereWrittenByMTPLX(entry),
+           let maxTokens = entry["maxTokens"]?.intValue {
+            return maxTokens
+        }
+        return advertisedMaxTokens(fresh)
+    }
+
+    /// `injectedMaxTokens` is the ceiling to strip: the model's advertised
+    /// `maxTokens`. With the legacy 16,384 baked in, Pi's serialized
+    /// `max_tokens` (the whole context window) was never removed, and every
+    /// request reached the server capped at the window instead of uncapped.
+    static func requestPolicyExtensionSource(
+        modelID: String,
+        injectedMaxTokens: Int = piLegacyInjectedMaxTokens
+    ) -> String {
         """
         // MTPLX-managed Pi extension. MTPLX keeps this file up to
         // date on every sync. To take ownership (or disable it), edit it and delete
@@ -475,7 +531,7 @@ public struct PiIntegration: Sendable {
         // the mtplx identifiers below are gone from it.
         const mtplxModelID = "\(modelID)";
         const mtplxUncapped = true;
-        const mtplxPiInjectedDefaultMaxTokens = 16384;
+        const mtplxPiInjectedDefaultMaxTokens = \(injectedMaxTokens);
 
         export default function (pi: any) {
           pi.on("before_provider_headers", (event: any, ctx: any) => {
@@ -488,6 +544,8 @@ public struct PiIntegration: Sendable {
             event.headers["x-mtplx-session-id"] = String(
               ctx.sessionManager.getSessionId(),
             );
+            const leaf = ctx.sessionManager.getLeafId();
+            if (leaf) event.headers["x-mtplx-client-entry-id"] = String(leaf);
           });
 
           pi.on("before_provider_request", (event: any) => {
@@ -573,24 +631,43 @@ public struct PiIntegration: Sendable {
     /// User-preserving merge of the MTPLX provider block (#282 clobber fix,
     /// mirrors `mtplx.pi.merge_pi_provider_config`). MTPLX owns the
     /// connection identity — baseUrl/api/apiKey/authHeader and the
-    /// x-mtplx-client header — because ports move between launches. Every
+    /// x-mtplx-client header — because ports move between launches, and the
+    /// `compat` keys it writes, its transport contract with Pi. Every
     /// other key the user edited wins; model entries merge by id, and
     /// user-added models or fields (vision input, custom thinkingLevelMap,
     /// explicit maxTokens) survive a sync untouched. With
     /// `refreshManagedWindow`, a contextWindow/maxTokens pair MTPLX wrote
-    /// (`windowFieldsWereWrittenByMTPLX`) takes the served window.
+    /// (`windowFieldsWereWrittenByMTPLX`) takes the served window. With
+    /// `liveTextOnly` (the daemon's `/health` reported `vision.enabled ==
+    /// false`), the active model's `input` drops a stale "image".
     static func mergedProviderConfig(
         existing: JSONValue?,
         fresh: [String: JSONValue],
-        refreshManagedWindow: Bool = false
+        refreshManagedWindow: Bool = false,
+        liveTextOnly: Bool = false
     ) -> [String: JSONValue] {
         guard let existingObject = existing?.objectValue else { return fresh }
         var defaults = fresh
         defaults.removeValue(forKey: "models")
         defaults.removeValue(forKey: "headers")
+        defaults.removeValue(forKey: "compat")
         var merged = fillMissingDeep(existing: existingObject, defaults: defaults)
         for key in ["baseUrl", "api", "apiKey", "authHeader"] {
             if let value = fresh[key] { merged[key] = value }
+        }
+        // `compat` says which wire fields the server supports: MTPLX's
+        // contract with Pi, not a user preference, so a block an older MTPLX
+        // wrote must not outlive the engine that wrote it. A 2.9.x-era
+        // `supportsReasoningEffort: false` survived every sync as a "user
+        // value" and switched Pi's effort dial off after an upgrade. MTPLX's
+        // keys win; compat keys the user added stay. SYNC PAIR: mtplx/pi.py
+        // merge_pi_provider_config.
+        var compat = existingObject["compat"]?.objectValue ?? [:]
+        for (key, value) in fresh["compat"]?.objectValue ?? [:] {
+            compat[key] = value
+        }
+        if !compat.isEmpty {
+            merged["compat"] = .object(compat)
         }
         var headers: [String: JSONValue] = [:]
         if let existingHeaders = existingObject["headers"]?.objectValue {
@@ -624,7 +701,11 @@ public struct PiIntegration: Sendable {
             }) {
                 let existingEntry = resultModels[index].objectValue ?? [:]
                 var entry = fillMissingDeep(existing: existingEntry, defaults: freshObject)
-                if freshObject["input"]?.arrayValue?.contains(.string("image")) == true {
+                // `liveTextOnly`: the running engine said it loaded no vision
+                // tower, so a kept "image" would let Pi send images it refuses.
+                if liveTextOnly
+                    || freshObject["input"]?.arrayValue?.contains(.string("image")) == true
+                {
                     entry["input"] = freshObject["input"]
                 }
                 if refreshManagedWindow, Self.windowFieldsWereWrittenByMTPLX(existingEntry) {
@@ -703,8 +784,9 @@ public struct PiIntegration: Sendable {
                     // real context ceiling: Pi clamps each request to the
                     // room its prompt leaves, and the server caps each answer
                     // to the memory actually free. The request-policy
-                    // extension strips only Pi's generated 16,384 leftover,
-                    // so an explicit user cap still passes through untouched.
+                    // extension strips exactly this advertised value from
+                    // the wire (it is built with it), so an explicit user
+                    // cap, any other number, still passes through untouched.
                     "maxTokens": .number(Double(contextWindow)),
                     "cost": .object([
                         "input": .number(0),

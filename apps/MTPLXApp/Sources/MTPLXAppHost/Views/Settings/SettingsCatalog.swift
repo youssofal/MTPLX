@@ -153,7 +153,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case agentWorkspace
     case hermes
     // Cooling
-    case fanMode, thermalPolling
+    case fanMode, overdriveMode, thermalPolling
     // Advanced
     case executablePath, streamCadence, stallWatchdog
     case embeddingModels, rerankerModels, retrievalIdle, retrievalResident
@@ -193,7 +193,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
-        case .fanMode, .thermalPolling: return .fans
+        case .fanMode, .overdriveMode, .thermalPolling: return .fans
         case .executablePath, .streamCadence, .stallWatchdog: return .engine
         case .embeddingModels, .rerankerModels, .retrievalIdle, .retrievalResident: return .retrieval
         case .logs, .settingsFile: return .diagnostics
@@ -250,6 +250,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return tr("Agent workspace")
         case .hermes: return "Hermes"
         case .fanMode: return tr("Fan Mode")
+        case .overdriveMode: return tr("Overdrive Mode")
         case .thermalPolling: return tr("Enable thermal polling")
         case .executablePath: return tr("Executable path")
         case .streamCadence: return tr("Stream cadence")
@@ -313,6 +314,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return tr("Pi and Hermes terminal tools start in this folder.")
         case .hermes: return tr("Agent handoff, tools, and gateway state.")
         case .fanMode: return tr("Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.")
+        case .overdriveMode: return tr("Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts.")
         case .thermalPolling: return tr("Required to verify fan ramp before benchmarks.")
         case .executablePath: return tr("Defaults to mtplx in PATH if blank.")
         case .streamCadence: return nil
@@ -368,6 +370,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
         case .fanMode: return ["fan", "max", "smart", "thermal"]
+        case .overdriveMode: return ["overdrive", "gpu", "clock", "thermal", "mhz", "frequency", "governor", "tier", "experimental"]
         case .thermalPolling: return ["fan", "rpm", "thermal", "monitor"]
         case .executablePath: return ["cli", "binary", "path"]
         case .streamCadence: return ["refresh", "interval", "ms", "dashboard"]

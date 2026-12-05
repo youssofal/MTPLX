@@ -648,7 +648,7 @@
 "Generation mode" = "生成模式";
 "Generation working set" = "生成工作集";
 "Get Started" = "开始使用";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "不支持 GGUF 仓库：GGUF 是 llama.cpp 的格式，而 MTPLX 运行 MLX 模型。%@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "不支持 GGUF 仓库：MTPLX 运行 MLX 模型，而不是 GGUF 文件。%@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "GPU 核心";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "未命中 · 累计 %@";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "检测到 AWQ 源（vLLM/SGLang 格式）。Forge 会将主体转换为 MLX-affine 并提取 MTP 边车文件。";
 "engine fallback" = "引擎回退";
 "Fans boost during generation, then return to auto." = "风扇在生成期间提升转速，随后恢复自动。";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "%2$@ 轮中 %1$@ 轮为原生";
 "native engine %@" = "原生引擎：%@";
 "native engine off" = "原生引擎已关闭";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "默认（无参数）";
 "Restarting…" = "正在重启…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "顺时针旋转可切换至 S 模式或 S 模式极限版。默认严格关闭（无损）。";
+"Apple's default GPU clock. Nothing is changed." = "Apple 默认的 GPU 时钟频率。不做任何更改。";
+"The middle clock tier for this Mac, stepping down as it warms." = "适合这台 Mac 的中间频率档位，会随温度升高逐级降低。";
+"The highest clock tier for this Mac, stepping down as it warms." = "适合这台 Mac 的最高频率档位，会随温度升高逐级降低。";
+"Manage models" = "管理模型";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "将一行拖到另一行上即可重新排序，也可以使用箭头。隐藏的模型仍保留在磁盘上。";
+"Show hidden models" = "显示隐藏的模型";
+"Hidden" = "已隐藏";
+"Couldn't save the model list. Try again." = "无法保存模型列表。请重试。";
+"The model in use always stays in the list." = "正在使用的模型始终保留在列表中。";
+"Move %@ up" = "上移 %@";
+"Move %@ down" = "下移 %@";
+"Show %@ in the list" = "在列表中显示 %@";
+"Hide %@ from the list" = "从列表中隐藏 %@";
+"Overdrive Mode" = "Overdrive 模式";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "为这台 Mac 选择一个 GPU 时钟频率档位，并在 Mac 升温时逐级降低。温度升高或 MTPLX 停止时，会自动恢复 Apple 的默认设置。MTPLX 重新启动后生效。";
+"Experimental" = "实验性";
+"Floor" = "下限";
+"Mid" = "中间";
+"Overdrive is not available on this Mac." = "这台 Mac 无法使用 Overdrive。";
+"GPU clock" = "GPU 时钟频率";
+"Die temperature" = "芯片温度";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Mac Studio 等台式 Mac 的散热余量更大，因此温控保护很少需要介入。";
+"Thermal guard" = "温控保护";
+"Inactive" = "未启用";
+"Stepped down to %@" = "已降至%@";
+"Back on Apple's defaults" = "已恢复 Apple 默认设置";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive 启用期间由它控制风扇。风扇模式已保存，将在 MTPLX 重新启动时生效。";

@@ -648,7 +648,7 @@
 "Generation mode" = "Mode pembuatan";
 "Generation working set" = "Working set pembuatan";
 "Get Started" = "Mulai";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "Repo GGUF tidak didukung: GGUF adalah format llama.cpp dan MTPLX menjalankan model MLX. %@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "Repo GGUF tidak didukung: MTPLX menjalankan model MLX, bukan file GGUF. %@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "Core GPU";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "miss · %@ total";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Sumber AWQ terdeteksi (format vLLM/SGLang). Forge akan mengonversi badan model ke MLX-affine dan mengekstrak sidecar MTP.";
 "engine fallback" = "mesin beralih ke jalur cadangan";
 "Fans boost during generation, then return to auto." = "Kipas meningkat selama pembuatan, lalu kembali ke otomatis.";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "native %@ dari %@ putaran";
 "native engine %@" = "mesin native: %@";
 "native engine off" = "mesin native mati";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "Bawaan (tanpa flag)";
 "Restarting…" = "Memulai ulang…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Putar searah jarum jam untuk Mode S atau Mode S Ekstrem. Nonaktif secara bawaan (tanpa rugi).";
+"Apple's default GPU clock. Nothing is changed." = "Clock GPU bawaan Apple. Tidak ada yang diubah.";
+"The middle clock tier for this Mac, stepping down as it warms." = "Tingkat clock menengah untuk Mac ini, yang turun saat Mac memanas.";
+"The highest clock tier for this Mac, stepping down as it warms." = "Tingkat clock tertinggi untuk Mac ini, yang turun saat Mac memanas.";
+"Manage models" = "Kelola model";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "Seret satu baris ke baris lain untuk mengurutkan ulang, atau gunakan panah. Model tersembunyi tetap ada di disk.";
+"Show hidden models" = "Tampilkan model tersembunyi";
+"Hidden" = "Tersembunyi";
+"Couldn't save the model list. Try again." = "Tidak dapat menyimpan daftar model. Coba lagi.";
+"The model in use always stays in the list." = "Model yang sedang digunakan selalu tetap ada di daftar.";
+"Move %@ up" = "Pindahkan %@ ke atas";
+"Move %@ down" = "Pindahkan %@ ke bawah";
+"Show %@ in the list" = "Tampilkan %@ di daftar";
+"Hide %@ from the list" = "Sembunyikan %@ dari daftar";
+"Overdrive Mode" = "Mode Overdrive";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "Memilih tingkat clock GPU untuk Mac ini dan menurunkannya saat Mac memanas. Pengaturan bawaan Apple kembali dengan sendirinya jika suhu naik atau MTPLX berhenti. Berlaku saat MTPLX dimulai ulang.";
+"Experimental" = "Eksperimental";
+"Floor" = "Dasar";
+"Mid" = "Tengah";
+"Overdrive is not available on this Mac." = "Overdrive tidak tersedia di Mac ini.";
+"GPU clock" = "Clock GPU";
+"Die temperature" = "Suhu chip";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Mac desktop seperti Mac Studio memiliki ruang pendinginan lebih besar, sehingga pelindung termal jarang perlu bertindak.";
+"Thermal guard" = "Pelindung termal";
+"Inactive" = "Tidak aktif";
+"Stepped down to %@" = "Diturunkan ke %@";
+"Back on Apple's defaults" = "Kembali ke bawaan Apple";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive mengendalikan kipas selama aktif. Mode kipas disimpan; berlaku saat MTPLX dimulai ulang.";

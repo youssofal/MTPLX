@@ -238,18 +238,20 @@ final class SettingsRecoveryTests: XCTestCase {
     }
 
     @MainActor
-    func testASavedTargetThisReleaseDoesNotOfferResumesAtChat() throws {
-        // Claude Code, Codex and DeepSeek Harness arrive in MTPLX 3; a settings file from a build that offered
-        // them must not leave the Start button (or "launch on open") on one.
-        for hidden in [LaunchTarget.claudeCode, .codex, .deepseekHarness] {
+    func testASavedMTPLX3ClientTargetIsKept() throws {
+        // Claude Code, Codex and DeepSeek Harness are offered in MTPLX 3 (LaunchTarget.v3AgentClients), so a
+        // saved choice of one stays the Start button's target. A target a release does not offer still falls
+        // back to Chat: the rule is `isOffered()`, checked in both states by ReleaseGateTests.
+        XCTAssertTrue(LaunchTarget.v3AgentClients)
+        for offered in [LaunchTarget.claudeCode, .codex, .deepseekHarness] {
             let settingsStore = makeStore()
             try write("""
-            {"last_launch_target": "\(hidden.rawValue)", "onboarding_completed_at": \(onboardingStamp)}
+            {"last_launch_target": "\(offered.rawValue)", "onboarding_completed_at": \(onboardingStamp)}
             """, to: settingsStore)
             let backend = MTPLXBackendStore(settingsStore: settingsStore)
             backend.loadPersistedSettings()
-            XCTAssertEqual(backend.configuration.lastLaunchTarget, LaunchTarget.chat.rawValue, hidden.rawValue)
-            XCTAssertEqual(try settingsStore.load().lastLaunchTarget, LaunchTarget.chat.rawValue)
+            XCTAssertEqual(backend.configuration.lastLaunchTarget, offered.rawValue, offered.rawValue)
+            XCTAssertEqual(try settingsStore.load().lastLaunchTarget, offered.rawValue)
         }
         let settingsStore = makeStore()
         try write("""

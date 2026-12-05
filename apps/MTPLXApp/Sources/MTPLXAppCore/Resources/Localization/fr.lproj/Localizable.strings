@@ -648,7 +648,7 @@
 "Generation mode" = "Mode de génération";
 "Generation working set" = "Ensemble de travail de génération";
 "Get Started" = "Démarrer";
-"GGUF repos aren't supported: GGUF is llama.cpp's format and MTPLX runs MLX models. %@" = "Les dépôts GGUF ne sont pas pris en charge : GGUF est le format de llama.cpp et MTPLX exécute des modèles MLX. %@";
+"GGUF repos aren't supported: MTPLX runs MLX models, not GGUF files. %@" = "Les dépôts GGUF ne sont pas pris en charge : MTPLX exécute des modèles MLX, pas des fichiers GGUF. %@";
 "GLM" = "GLM";
 "GLM MTP" = "GLM MTP";
 "GPU Cores" = "Cœurs GPU";
@@ -1892,10 +1892,8 @@
 "miss · %@ total" = "échec · %@ total";
 
 /* V3 badge, precision dial, and client integration strings */
-"AWQ source detected (vLLM/SGLang format). Forge will convert the body to MLX-affine and extract the MTP sidecar." = "Source AWQ détectée (format vLLM/SGLang). Forge convertira le corps en affinité MLX et extraira le conteneur MTP.";
 "engine fallback" = "repli du moteur";
 "Fans boost during generation, then return to auto." = "Les ventilateurs accélèrent pendant la génération, puis reviennent en automatique.";
-"HF / vLLM" = "HF / vLLM";
 "native %@ of %@ rounds" = "natif sur %@ de %@ tours";
 "native engine %@" = "moteur natif : %@";
 "native engine off" = "moteur natif désactivé";
@@ -1951,3 +1949,30 @@
 "Default (no flag)" = "Par défaut (sans option)";
 "Restarting…" = "Redémarrage…";
 "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default." = "Tournez dans le sens horaire pour Mode S ou Mode S Extrême. Strictement désactivé (sans perte) par défaut.";
+"Apple's default GPU clock. Nothing is changed." = "L'horloge GPU par défaut d'Apple. Rien n'est modifié.";
+"The middle clock tier for this Mac, stepping down as it warms." = "Le palier d'horloge intermédiaire pour ce Mac, qui redescend à mesure qu'il chauffe.";
+"The highest clock tier for this Mac, stepping down as it warms." = "Le palier d'horloge le plus élevé pour ce Mac, qui redescend à mesure qu'il chauffe.";
+"Manage models" = "Gérer les modèles";
+"Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk." = "Faites glisser une ligne sur une autre pour réorganiser, ou utilisez les flèches. Les modèles masqués restent sur le disque.";
+"Show hidden models" = "Afficher les modèles masqués";
+"Hidden" = "Masqués";
+"Couldn't save the model list. Try again." = "Impossible d'enregistrer la liste des modèles. Réessayez.";
+"The model in use always stays in the list." = "Le modèle en cours d'utilisation reste toujours dans la liste.";
+"Move %@ up" = "Monter %@";
+"Move %@ down" = "Descendre %@";
+"Show %@ in the list" = "Afficher %@ dans la liste";
+"Hide %@ from the list" = "Masquer %@ de la liste";
+"Overdrive Mode" = "Mode Overdrive";
+"Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts." = "Choisit un palier d'horloge GPU pour ce Mac et le réduit à mesure que le Mac chauffe. Les réglages par défaut d'Apple reviennent d'eux-mêmes si les températures montent ou si MTPLX s'arrête. S'applique au redémarrage de MTPLX.";
+"Experimental" = "Expérimental";
+"Floor" = "Plancher";
+"Mid" = "Milieu";
+"Overdrive is not available on this Mac." = "Overdrive n'est pas disponible sur ce Mac.";
+"GPU clock" = "Horloge GPU";
+"Die temperature" = "Température de la puce";
+"Desktop Macs such as Mac Studio have more cooling headroom, so the thermal guard rarely needs to step in." = "Les Mac de bureau comme le Mac Studio disposent d'une plus grande marge de refroidissement, la protection thermique a donc rarement besoin d'intervenir.";
+"Thermal guard" = "Protection thermique";
+"Inactive" = "Inactive";
+"Stepped down to %@" = "Réduite à %@";
+"Back on Apple's defaults" = "Retour aux réglages d'Apple";
+"Overdrive controls the fans while it is active. Fan mode saved; it applies when MTPLX restarts." = "Overdrive contrôle les ventilateurs tant qu'il est actif. Mode ventilateur enregistré ; il s'applique au redémarrage de MTPLX.";

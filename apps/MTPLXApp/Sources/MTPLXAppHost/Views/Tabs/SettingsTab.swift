@@ -423,7 +423,8 @@ private struct SettingsTabContent: View {
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
         }
-        if draft.enableThermalPolling != saved.enableThermalPolling {
+        if draft.enableThermalPolling != saved.enableThermalPolling
+            || draft.overdriveMode != saved.overdriveMode {
             sections.insert(.cooling)
         }
         if draft.executablePath != saved.executablePath
@@ -1058,6 +1059,35 @@ private struct SettingsTabContent: View {
                     }
                 }
             }
+            // Experimental Overdrive, right under Fan Mode. A launch
+            // setting: it is saved with the page and applies when MTPLX
+            // restarts, like S-Mode.
+            SettingsRow(item: .overdriveMode, badge: tr("Experimental")) {
+                Picker(tr("Overdrive Mode"), selection: $drafts.draft.overdriveMode) {
+                    ForEach(MTPLXOverdriveMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            SettingsInfoRow(item: .overdriveMode) {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+                    ForEach(MTPLXOverdriveMode.allCases, id: \.self) { mode in
+                        let selected = mode == draftConfig.overdriveMode
+                        GridRow {
+                            Text(mode.title)
+                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
+                            Text(mode.help)
+                                .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            SettingsOverdriveTelemetryRow(backend: backend)
             SettingsToggleRow(item: .thermalPolling, isOn: $drafts.draft.enableThermalPolling)
             SettingsCoolingFanStatusRow(
                 backend: backend,
@@ -1930,7 +1960,8 @@ private struct SettingsTabContent: View {
                 try await backend.setFanMode(mode.rawValue)
                 projection.refreshNow()
                 drafts.commitImmediateFanMode(backend.effectiveFanMode)
-                drafts.lastSaveError = nil
+                // Saved but not applied live: say so instead of reading as verified.
+                drafts.lastSaveError = backend.fanModeApplyNotice
             } catch {
                 projection.refreshNow()
                 drafts.commitImmediateFanMode(backend.effectiveFanMode)

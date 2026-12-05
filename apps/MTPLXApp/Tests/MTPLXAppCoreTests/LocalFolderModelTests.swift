@@ -187,7 +187,7 @@ final class LocalFolderModelTests: XCTestCase {
     }
 
     func testPickerCatalogFoldsACatalogNamedFolderIntoTheCatalogRow() throws {
-        // LM Studio layout: <root>/<org>/<repo>. The basename is the catalog
+        // Nested layout: <root>/<org>/<repo>. The basename is the catalog
         // model's folder name, so this is that model at another location.
         let folder = try makeCompleteModelFolder(named: "Qwen3.8-27B-MTPLX-Optimized-Speed")
         defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }

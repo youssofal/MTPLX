@@ -6,6 +6,8 @@ public enum MTPLXCommandBuilderError: Error, Equatable {
 
 public struct MTPLXCommandBuilder: Sendable {
     public var environment: [String: String]
+    /// The app's own argv, read for `--mtplx-app-settings`.
+    public var arguments: [String]
 
     public static let homebrewInstallCommand = "brew install youssofal/mtplx/mtplx"
     private static let localRuntimeInfoKey = "MTPLXLocalRuntimeWrapperPath"
@@ -41,8 +43,12 @@ public struct MTPLXCommandBuilder: Sendable {
         "PIP_",
     ]
 
-    public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+    public init(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = CommandLine.arguments
+    ) {
         self.environment = environment
+        self.arguments = arguments
     }
 
     public static func missingRuntimeMessage() -> String {
@@ -350,6 +356,13 @@ public struct MTPLXCommandBuilder: Sendable {
         if fanMode == .max {
             arguments.append("--require-max-fans")
         }
+        // Experimental Overdrive (GPU clock tier + thermal governor). An
+        // enabled tier rides on argv. Off sends no flag, so a runtime that
+        // predates `--overdrive` (2.12.0) still starts ordinary Chat; Off is
+        // held instead by removing MTPLX_OVERDRIVE_MODE from the child's
+        // environment below, so an inherited `max` cannot raise the clock
+        // under a switch that reads Off.
+        arguments.append(contentsOf: configuration.overdriveMode.cliArguments)
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
@@ -441,6 +454,24 @@ public struct MTPLXCommandBuilder: Sendable {
             environment["MTPLX_APP_PRESET_FLAGS"] = flags.joined(separator: ",")
         }
         environment["MTPLX_MANAGED_CLIENT_CONTROLS"] = configuration.controlClientSettings ? "app" : "client"
+        // Off carries no `--overdrive` flag (see above), so the daemon would
+        // read MTPLX_OVERDRIVE_MODE. Remove it here and from whatever the
+        // app's own process inherited (`unsetEnvironmentKeys`).
+        var unsetEnvironmentKeys: Set<String> = []
+        if !configuration.overdriveMode.isEnabled {
+            environment.removeValue(forKey: MTPLXOverdriveMode.environmentKey)
+            unsetEnvironmentKeys.insert(MTPLXOverdriveMode.environmentKey)
+        }
+        // An app started on another settings file (`--mtplx-app-settings`)
+        // names it to the daemon, which otherwise reads the default file:
+        // with Off sending no flag, that file's Overdrive tier would win.
+        // Every runtime since 2.12 reads this variable.
+        if let settingsURL = MTPLXSettingsStore.settingsURLOverride(
+            environment: self.environment,
+            arguments: self.arguments
+        ) {
+            environment["MTPLX_APP_SETTINGS_PATH"] = settingsURL.path
+        }
         if resolved.pagedKVQuantization != "off" {
             environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"] = resolved.pagedKVQuantization
         }
@@ -464,7 +495,8 @@ public struct MTPLXCommandBuilder: Sendable {
         return DaemonCommand(
             executableURL: executableURL,
             arguments: arguments,
-            environment: environment
+            environment: environment,
+            unsetEnvironmentKeys: unsetEnvironmentKeys
         )
     }
 
@@ -1042,9 +1074,13 @@ struct ResolvedDaemonArgs {
         // 19k tokens of context (ABBA pairs, the stopped third draft buys
         // nothing on that family), while the 27B pair is a tie. So an unset
         // switch launches Flash-Next at the chosen depth for every target,
-        // and the switch still turns the policy on explicitly.
+        // and the switch still turns the policy on explicitly. The released
+        // Qwen 4 families (qwen4, qwen4_moe: Qwen4-35B-A3B) have no
+        // single-depth compiled lock (family_settings compiled_verify_depths
+        // is None for both), so they keep the target's preset policy like
+        // every other family: only Flash-Next gives it up.
         let familyKeepsPresetPolicy =
-            MTPLXModelOption.modelFamily(for: configuration.model) != "qwen4_exp"
+            MTPLXModelOption.modelFamily(for: configuration.model) != Qwen4Family.flashNext
         if isAROnly {
             adaptivePolicy = nil
             adaptiveMinDepth = nil
@@ -1307,6 +1343,8 @@ private enum ModelLaunchFamily {
     case qwen35_9BOptimizedSpeed
     case qwen38_27B
     case flashNext
+    case qwen4Released
+    case qwen4MoEReleased
     case gemma4
     case step
     case hy3
@@ -1361,6 +1399,15 @@ private enum ModelLaunchFamily {
             || family == "qwen4_exp"
         {
             return .flashNext
+        }
+        // Released Qwen 4 (qwen4, qwen4_moe: Qwen4-35B-A3B), by family, so a
+        // renamed or symlinked pack is still claimed. Before every Qwen 3.x
+        // test and before the generic fall-through: "35b-a3b" in the name
+        // must never route a Qwen 4 pack to the 3.6-era 35B contract, and an
+        // unrecognised name must not land on the custom-model lane, which
+        // strips the coding-agent tool and template defaults.
+        if Qwen4Family.isReleased(family) {
+            return family == Qwen4Family.moe ? .qwen4MoEReleased : .qwen4Released
         }
         // Bonsai shares qwen3_8 behavior, but its ternary pack has not earned
         // the dense affine pack's hardcoded Turbo promotion. Like the CLI,
@@ -1567,6 +1614,19 @@ private struct TargetPreset {
             return applyingQwen38_27BDefaults()
         case .flashNext:
             return applyingFlashNextDefaults()
+        case .qwen4Released:
+            return applyingQwen4ReleasedDefaults()
+        case .qwen4MoEReleased:
+            // Engine QWEN4_MOE_DRAFT_SEMANTICS: depth 2 is the family's
+            // measured default (each extra verify row wakes more routed
+            // experts). OpenCode's literal depth 3 is a dense-Qwen decision;
+            // inherited here it would reach `mtplx serve` as an explicit
+            // `--depth 3` and replace the pack default the offline controls
+            // show. Cleared, the engine picks the depth, as on every other
+            // target. A compatible per-model tune still applies.
+            var preset = applyingQwen4ReleasedDefaults()
+            preset.depth = nil
+            return preset
         case .qwenDefault:
             return self
         case .gemma4:
@@ -1731,6 +1791,33 @@ private struct TargetPreset {
         // zero-flag boot path on those targets (they never carry the
         // Settings sampler — targetCarriesSettingsSampler); chat-lane
         // targets still carry a user-set Settings sampler unchanged.
+        preset.temperature = nil
+        preset.topP = nil
+        preset.topK = nil
+        preset.draftTemperature = nil
+        preset.draftTopP = nil
+        preset.draftTopK = nil
+        return preset
+    }
+
+    /// Released Qwen 4 (qwen4, qwen4_moe: Qwen4-35B-A3B). The engine's family
+    /// contract owns everything a launch could pin: the official sampler
+    /// (QWEN4_EXP_SAMPLER_DEFAULTS, 1.0/0.95/20) and the pack's stamped draft
+    /// sampler, the Qwen 4 reasoning codec (QWEN4_REASONING_CODEC, which the
+    /// daemon selects by family; it is not a `--reasoning-parser` choice) and
+    /// its default effort (high). So the app passes none of them, as
+    /// `mtplx serve` with no flags does (launch_lane.SAMPLER_OWNING_FAMILIES).
+    ///
+    /// The slots are cleared, not just left alone: the OpenCode and Hermes
+    /// presets pre-fill the 3.6-era coding sampler (0.6) and Pi its
+    /// top-p/top-k, and an inherited value reaches `mtplx serve` as an
+    /// explicit flag that replaces the family's 1.0. The coding-agent
+    /// environment, tool prompt mode and chat template profile stay exactly
+    /// as the target set them, the block `mtplx start <client>` exports for
+    /// every family. A sampler the user set in Settings still rides on the
+    /// chat-lane targets.
+    private func applyingQwen4ReleasedDefaults() -> TargetPreset {
+        var preset = self
         preset.temperature = nil
         preset.topP = nil
         preset.topK = nil

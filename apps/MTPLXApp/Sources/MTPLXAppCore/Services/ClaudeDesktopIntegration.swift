@@ -58,9 +58,10 @@ public enum ClaudeDesktopIntegration {
     /// app's own `toolSearchEnabled`: without it the app sends every MCP tool
     /// up front at a gateway (17 Nov, the founder's config: 901 tools and
     /// 307,363 prompt tokens on Flash-Next, past its window; with it 34 tools
-    /// and 41,582 tokens). The app does not read the server's
-    /// `anthropic_tool_search` yet, so it always asks for it, as an older
-    /// server's clients did.
+    /// and 41,582 tokens). It is the server's `/health`
+    /// `anthropic_tool_search`: a server that says it cannot serve tool
+    /// search gets `false`, and one that does not say (an older server)
+    /// gets `true`, as its clients always did.
     public static func plan(
         appPath: String,
         baseURL: String,
@@ -112,13 +113,15 @@ extension AgentCLIIntegration {
     public func launchClaudeDesktop(
         app: ClaudeDesktopApp,
         baseURL: URL,
-        apiKey: String?
+        apiKey: String?,
+        toolSearch: Bool = true
     ) async -> AgentCLILaunchResult {
         let plan = ClaudeDesktopIntegration.plan(
             appPath: app.path,
             baseURL: baseURL.absoluteString,
             apiKey: apiKey,
-            userData: claudeDesktopUserData.path
+            userData: claudeDesktopUserData.path,
+            toolSearch: toolSearch
         )
         let command = plan.argv.map(Self.shellQuote).joined(separator: " ")
         func result(_ action: AgentCLILaunchAction, _ detail: String) -> AgentCLILaunchResult {
