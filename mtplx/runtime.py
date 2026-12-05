@@ -1219,6 +1219,9 @@ _INTREE_MODEL_CLASS_LOADERS: dict[str, Callable[[], tuple[type, type]]] = {
     # text_config.model_type for multimodal checkpoints, and text-only
     # re-exports carry it at top level. Same trunk, same classes.
     "qwen4_exp_text": _qwen4_exp_model_classes,
+    # Qwen4-MoE (Qwen4-35B-A3B) shares the qwen4_exp backend (GDN+QSA+PLE+HC)
+    "qwen4_moe": _qwen4_exp_model_classes,
+    "qwen4_moe_text": _qwen4_exp_model_classes,
     # Prism ML's rotated ternary packs of the Qwen3.5-family trunk (Ternary
     # Bonsai 2 27B). A stock loader would run them without the activation
     # transform and return wrong output, so the model_type is owned here.
@@ -1350,9 +1353,15 @@ def _pinned_chat_template_text(model_path: Path) -> str | None:
 
     Returns None when the file is absent or empty. The file is only read, never
     mutated — its sha256 is load-bearing for artifact-integrity checks.
+    Checks both model root and tokenizer-compat/ directories.
     """
 
+    # Check model root first
     jinja = model_path / "chat_template.jinja"
+    if not jinja.exists():
+        # Check tokenizer-compat/ directory (used by Qwen4 and others)
+        compat_dir = model_path / "tokenizer-compat"
+        jinja = compat_dir / "chat_template.jinja"
     if not jinja.exists():
         return None
     text = jinja.read_text(encoding="utf-8")
@@ -1537,6 +1546,36 @@ def restore_qwen3_pretokenizer(
 def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     from mlx_lm.utils import load_tokenizer
 
+    # Try with trust_remote_code=True first for custom tokenizers (e.g. Qwen4)
+    try:
+        from transformers import AutoTokenizer
+        # Check if tokenizer_config.json indicates a custom tokenizer class
+        tcfg_path = model_path / "tokenizer_config.json"
+        tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.exists() else {}
+        auto_map = tcfg.get("auto_map", {})
+        needs_trust = "AutoTokenizer" in auto_map or tcfg.get("tokenizer_class") in {"Qwen4Tokenizer", "Qwen2Tokenizer"}
+        if needs_trust:
+            tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+            from mlx_lm.tokenizer_utils import TokenizerWrapper
+            eos = config.get("eos_token_id")
+            if eos is None:
+                eos = (config.get("text_config") or {}).get("eos_token_id")
+            if isinstance(eos, int):
+                eos_ids = [eos]
+            elif isinstance(eos, (list, tuple)):
+                eos_ids = list(eos)
+            else:
+                eos_ids = None
+            wrapped = TokenizerWrapper(tokenizer, eos_token_ids=eos_ids, chat_template=None)
+            _repair_included_chat_template(wrapped, model_path)
+            restore_qwen3_pretokenizer(wrapped, model_path, config)
+            return wrapped
+    except Exception as exc:
+        logger.warning(
+            "[tokenizer] trust_remote_code tokenizer load failed (%s); falling back",
+            exc,
+        )
+
     try:
         tokenizer = load_tokenizer(model_path)
     except Exception as exc:  # noqa: BLE001 - transformers raises several strict-config errors
@@ -1552,7 +1591,14 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
     from mlx_lm.tokenizer_utils import TokenizerWrapper
     from transformers import PreTrainedTokenizerFast
 
+    # Check for tokenizer files in tokenizer-compat/ if not in root
+    tokenizer_json = model_path / "tokenizer.json"
     tcfg_path = model_path / "tokenizer_config.json"
+    if not tokenizer_json.exists():
+        compat_dir = model_path / "tokenizer-compat"
+        if (compat_dir / "tokenizer.json").exists():
+            tokenizer_json = compat_dir / "tokenizer.json"
+            tcfg_path = compat_dir / "tokenizer_config.json"
     tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.exists() else {}
     passthrough = {
         key: tcfg[key]
@@ -1560,7 +1606,7 @@ def _load_tokenizer_resilient(model_path: Path, config: dict[str, Any]) -> Any:
         if key in tcfg
     }
     hf_tokenizer = PreTrainedTokenizerFast(
-        tokenizer_file=str(model_path / "tokenizer.json"),
+        tokenizer_file=str(tokenizer_json),
         **passthrough,
     )
     chat_template = tcfg.get("chat_template")

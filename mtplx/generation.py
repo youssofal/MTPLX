@@ -401,10 +401,17 @@ def refresh_env_flags() -> dict[str, bool]:
     global _QWEN4_DRAFT_K20_PRESCATTER, _QWEN4_BLOCK_VERIFY
     _QWEN4_DRAFT_K20_PRESCATTER = _qwen4_draft_k20_prescatter_enabled()
     _QWEN4_BLOCK_VERIFY = _qwen4_block_verify_enabled()
-    return {
+    receipt = {
         "MTPLX_QWEN4_DRAFT_K20_PRESCATTER": bool(_QWEN4_DRAFT_K20_PRESCATTER),
         "MTPLX_QWEN4_BLOCK_VERIFY": bool(_QWEN4_BLOCK_VERIFY),
     }
+    # Also refresh PLE prefill lookahead flags (qwen4_exp / qwen4_moe)
+    try:
+        from mtplx import ple_prefill_lookahead as _ple_lookahead
+        receipt.update(_ple_lookahead.refresh_env_flags())
+    except Exception:
+        pass
+    return receipt
 
 def _family_capture_commit_enabled() -> bool:
     """qwen4_exp layer-owned capture-commit (``MTPLX_FAMILY_CAPTURE_COMMIT``).

@@ -352,6 +352,27 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "Flash-Next Optimized Quality",
         ),
     ),
+    # Qwen4-MoE (Qwen4-35B-A3B) — 256 experts, top-8, shared experts, GDN+QSA+PLE+HC
+    CatalogModel(
+        id="qwen4-35b-a3b-bare-speed",
+        display_name="Qwen 4 35B-A3B Bare Speed",
+        detail=(
+            "Flat 4-bit quantization. Qwen4-MoE with 256 experts, top-8 routing, "
+            "Gated DeltaNet, Qwen Sparse Attention, and SSD-streamed n-gram memory."
+        ),
+        hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+        # Estimated: 35B params at 4-bit + 10M n-gram table at 4-bit + MTP head
+        size_bytes=23_000_000_000,
+        # Weights ~17.5 GB + MTP ~1 GB resident (n-gram on SSD) plus KV/working headroom
+        peak_memory_gib=28.0,
+        recommended_tiers=frozenset({MODERN_TIER}),
+        aliases=(
+            "mtplx-qwen4-35b-a3b-bare-speed",
+            "Qwen4-35B-A3B-MTPLX-Bare-Speed",
+            "Qwen 4 35B-A3B Bare Speed",
+            "Qwen4-MoE Bare Speed",
+        ),
+    ),
     CatalogModel(
         id="bonsai-2-27b-optimized-speed",
         display_name="Bonsai 2 27B Optimized Speed",
@@ -611,6 +632,7 @@ _MODERN_TOP_RECOMMENDATION_IDS = (
     "flash-next-bare-speed",
     "flash-next-optimized-speed",
     "flash-next-optimized-quality",
+    "qwen4-35b-a3b-bare-speed",
     "optimized-speed-v2",
     "optimized-speed",
     "optimized-quality",
@@ -665,6 +687,8 @@ _INKLING_SOURCE = "thinkingmachines/Inkling-2-Mini"
 # name alone served them as the catalog pack. The upstream revision is not
 # pinned: a pack rebuilt from new weights moves it, and an older app would then
 # refuse the new download. Mirrors MTPLXModelOption.packIdentities.
+_QWEN4_MOE_SOURCE = "Qwen/Qwen4-35B-A3B"
+
 PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-bare-speed": PackIdentity(_INKLING_SOURCE, "bare-speed"),
     "inkling2-mini-optimized-speed": PackIdentity(_INKLING_SOURCE, "speed"),
@@ -672,6 +696,7 @@ PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-bare-speed-fp16": PackIdentity(_INKLING_SOURCE, "bare-speed", "fp16"),
     "inkling2-mini-optimized-speed-fp16": PackIdentity(_INKLING_SOURCE, "speed", "fp16"),
     "inkling2-mini-optimized-quality-fp16": PackIdentity(_INKLING_SOURCE, "quality", "fp16"),
+    "qwen4-35b-a3b-bare-speed": PackIdentity(_QWEN4_MOE_SOURCE, "bare-speed"),
 }
 
 
@@ -721,6 +746,7 @@ _FLASH_NEXT_IDS = (
     "flash-next-bare-speed",
     "flash-next-optimized-speed",
     "flash-next-optimized-quality",
+    "qwen4-35b-a3b-bare-speed",
 )
 
 

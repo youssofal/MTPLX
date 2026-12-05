@@ -73,6 +73,7 @@ from mtplx.runtime_options import qwen4_opdiet_enabled, qwen4_verify_glue_enable
 
 @dataclass
 class TextArgs(BaseModelArgs):
+    # Accept both qwen4_exp_text (Flash-Next) and qwen4_moe_text (Qwen4-35B-A3B)
     model_type: str = "qwen4_exp_text"
     hidden_size: int = 2560
     num_hidden_layers: int = 48
@@ -151,6 +152,7 @@ class TextArgs(BaseModelArgs):
             self.mrope_interleaved = bool(
                 self.rope_parameters.get("mrope_interleaved", self.mrope_interleaved)
             )
+        # layer_types: use explicit config if provided (qwen4_moe), else auto-generate
         if self.layer_types is None:
             self.layer_types = [
                 "linear_attention"
@@ -160,7 +162,11 @@ class TextArgs(BaseModelArgs):
             ]
         # The shipped config says "full_attention"; those layers carry the
         # indexer whenever the QSA fields are set.
-        self.ple_layer_ids = sorted(set(self.ple_layer_ids or []))
+        # ple_layer_ids in HF config are 1-indexed; convert to 0-indexed for internal use
+        if self.ple_layer_ids:
+            self.ple_layer_ids = sorted(set(max(0, int(x) - 1) for x in self.ple_layer_ids))
+        else:
+            self.ple_layer_ids = []
         if self.ple_embed_dim is None:
             self.ple_embed_dim = self.hidden_size
 
@@ -2614,6 +2620,8 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
         for m in (_LAYER_MLP_RE.match(k) for k in list(out))
         if m is not None
     ]
+    # hidden_size is model-wide (same for all layers): from TextArgs in language_model
+    k_in = model.language_model.args.hidden_size
     for prefix, idx in layer_hits:
         layer = model.layers[idx]
         for sub, cat_axis in (("switch_mlp", 1), ("shared_expert", 0)):
@@ -2628,7 +2636,6 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
                 continue  # bf16/tiny checkpoints: stock path
             if (gb is None) != (ub is None):
                 continue
-            k_in = 2560  # gate/up input dim = hidden for both blocks
             group_size = k_in // gs.shape[-1]
             bits = (gw.shape[-1] * 32) // k_in
             if gb is None:
@@ -6270,8 +6277,9 @@ class DecoderLayer(nn.Module):
         self.mlp = SparseMoeBlock(args)
         self.attn_hyper_connection = GatedResidual(args)
         self.mlp_hyper_connection = GatedResidual(args)
-        if (layer_idx + 1) in args.ple_layer_ids:
-            self.ple = PLELayer(args, args.ple_layer_ids.index(layer_idx + 1))
+        # ple_layer_ids are now 0-indexed (converted in TextArgs.__post_init__)
+        if layer_idx in args.ple_layer_ids:
+            self.ple = PLELayer(args, args.ple_layer_ids.index(layer_idx))
         self._hc = args.hc_count
 
     def __call__(self, hidden, *, input_ids, ssm_mask, cache):
@@ -6999,6 +7007,7 @@ class Qwen4ExpMTP(nn.Module):
 
 @dataclass
 class ModelArgs(BaseModelArgs):
+    # Accept both qwen4_exp (Flash-Next) and qwen4_moe (Qwen4-35B-A3B)
     model_type: str = "qwen4_exp"
     text_config: dict = field(default_factory=dict)
 
@@ -7360,19 +7369,16 @@ def _tree_get(module: nn.Module, dotted: str):
 
 
 def is_qwen4_exp_mtp_config(config: dict) -> bool:
-    """Does this artifact belong to the Flash-Next family?
+    """Does this artifact belong to the Flash-Next / Qwen4-MoE family?
 
-    The family always exports its draft head as an ``mtp.safetensors``
-    sidecar and the shipped configs carry no usable declaration field
-    (``mtp``/``mtp_num_hidden_layers`` arrive null), so weight presence is
-    decided by :meth:`Model.attach_mtp` at inject time — mirroring the
-    DeepSeek-V4 "weight presence is decided later" convention.
+    Both qwen4_exp (Flash-Next) and qwen4_moe (Qwen4-35B-A3B) share the same
+    backend and MTP sidecar convention (mtp.safetensors).
     """
     cfg = config or {}
     mt = str(cfg.get("model_type") or "").lower()
     tc = cfg.get("text_config") or {}
     tmt = str(tc.get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    return any(x in (mt, tmt) for x in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
 
 
 def inject_qwen4_exp_mtp_support(

@@ -242,7 +242,7 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
     ),
     "qwen4-next": ArchitectureSupport(
         arch_id="qwen4-next",
-        display_name="Qwen4 preview / Qwen3.8-Flash-Next",
+        display_name="Qwen4 preview / Qwen3.8-Flash-Next / Qwen4-MoE",
         family="qwen",
         backend="qwen4_exp",
         support_level="experimental-native-contract-gated",
@@ -250,18 +250,25 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
         can_run_verified=True,
         # The real T-0 strings (config landed 2026-08-26 15:00 UTC):
         # model_type qwen4_exp / qwen4_exp_text, Qwen4ExpForConditionalGeneration.
+        # Qwen4-MoE (Qwen4-35B-A3B) model_type qwen4_moe / qwen4_moe_text,
+        # Qwen4MoeForConditionalGeneration. Both share the qwen4_exp backend
+        # (GDN + QSA + PLE + HC + MTP).
         # The speculative pre-drop aliases (qwen4/qwen3_8/qwen3_9) are gone —
         # qwen3_8-shaped names must never be swallowed into this family (#268).
         aliases=(
             "qwen4_exp",
             "qwen4_exp_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
             "Qwen4ExpForConditionalGeneration",
             "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
         ),
         config_markers=(),
         family_gate="mlx-lm-ar",
         references=(
             "https://modelscope.cn/models/Qwen/Qwen3.8-Flash-Next",
+            "https://huggingface.co/Qwen/Qwen4-35B-A3B",
         ),
         notes=(
             "Qwen4-generation preview family (GDN hybrid MoE + Qwen Sparse "
@@ -270,7 +277,8 @@ ARCHITECTURE_CATALOG: dict[str, ArchitectureSupport] = {
             "trunk (QSA indexer + SSD-streamed n-gram sidecar with QD16 "
             "prefetch) and the native MTP draft head attached from the "
             "pack's self-describing mtp.safetensors, driven through the "
-            "standard speculative lane."
+            "standard speculative lane. Includes Qwen4-MoE (Qwen4-35B-A3B) "
+            "variant with 256 experts, top-8 routing, and shared experts."
         ),
     ),
     "deepseek-v3-mtp": ArchitectureSupport(
@@ -1272,7 +1280,7 @@ _DECLARED_MODULES_LOWERED = {
 # deliberately absent: its runnability is decided by the pinned-artifact
 # geometry/sidecar gate on its catalog row (supply-chain fence), never by
 # model_type alone.
-_INTREE_MODEL_TYPES = {"deepseek_v4", "inkling2_loop", "qwen4_exp", "qwen4_exp_text"}
+_INTREE_MODEL_TYPES = {"deepseek_v4", "inkling2_loop", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
 
 # Families whose catalog family_gate is an artifact-integrity fence (pinned
 # geometry + pinned sidecars). A gate failure here refuses outright and is

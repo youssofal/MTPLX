@@ -1074,47 +1074,31 @@ def _server_runtime_env_overrides(
             for key in ("MTPLX_COMPILED_GDN", "MTPLX_QWEN4EXP_COMPILE"):
                 if os.environ.get(key) is None:
                     overrides.setdefault(key, "1")
-        if _served_model_is_qwen4_fixed_m4(args):
-            # Flash-Next speed lane (PR #391 ports by davidtai), default ON
-            # for the one measured fixed-M4 geometry since 2026-09-02
-            # (PR-VERDICTS.md receipts: A/B/A 63.8 tok/s against main's
-            # 54.7 / 59.8; 100k 57.3 vs 48.5). "When unset" only: an
-            # explicit operator export, including =0, wins via the pop loop
-            # below, and a pack contract value is carried unchanged. The
-            # two gates that are consumed at model LOAD and refuse a
-            # mismatched pack loudly (the stage-3 combine tail pins every
-            # MoE layer's group sizes, FR-Spec prunes the native Q8/g64
-            # lm_head) are pack-checked from config.json here, so a catalog
-            # pack outside their contract boots on the rest of the lane
-            # instead of dying at load.
+        # Enable PLE prefill lookahead and session-bank optimizations for
+        # both Flash-Next (qwen4_exp fixed-M4) and Qwen4-MoE (qwen4_moe),
+        # which share the PLE n-gram SSD streaming architecture.
+        qwen4_ple_arch = _served_model_is_qwen4_fixed_m4(args) or _served_model_is_qwen4_moe(args)
+        if qwen4_ple_arch:
+            # Flash-Next / Qwen4-MoE speed lane: PLE n-gram SSD streaming
+            # with lookahead overlap, session-bank boundary snapshots.
+            # Shared lane defaults for both Flash-Next and qwen4_moe
             lane_defaults = [
                 "MTPLX_QWEN4_BATCHED_TARGET_DISTRIBUTIONS",
-                "MTPLX_QWEN4_FIXED_M4_VERIFY",
                 "MTPLX_QWEN4_COMPILED_MTP_PREPARE",
                 "MTPLX_QWEN4_RELAXED_DRAFT_TIES",
-                # 2026-09-03 ports from PR #391 by davidtai, measured on the
-                # same geometry (outputs/hyper-review-20260903): the exact op
-                # diet in the compiled verifier, block verification in the
-                # accept loop, and the two prefill overlaps (PLE n-gram rows
-                # for chunk k+1 gathered under chunk k, the first chunk's
-                # rows gathered at request arrival). The session-bank pair
-                # keeps a re-rendered agent turn on its boundary snapshots
-                # instead of a cold re-prefill.
+                # PLE n-gram SSD streaming with lookahead overlap: worker
+                # thread gathers chunk k+1 rows while chunk k forward runs.
                 "MTPLX_QWEN4_OPDIET",
-                # MTPLX_QWEN4_BLOCK_VERIFY is deliberately NOT stamped. The
-                # exact block law (qwen4_block_verify.py) and the standard
-                # verify are both distribution-exact; on the 2026-09-16
-                # overnight A/B (founder's 45k-token xhigh reasoning turn,
-                # Flash-Next Optimized Speed, alternating boots, max fans)
-                # the block lane accepted 2.90 draft tokens per round against
-                # 3.00 for the standard verify and 3.01 for 2.11.2, a 3.5%
-                # loss the 8.8k-token code receipt of 2026-09-08 (a tie) did
-                # not show. It stays an opt-in export.
+                # PLE prefill lookahead: overlap SSD gather with forward.
                 "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD",
                 "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY",
+                # Session-bank boundary snapshots for prefix reuse.
                 "MTPLX_SESSION_BANK_SHED_BOUNDARIES",
                 "MTPLX_SESSION_BANK_PROTECTED_TERMINAL",
             ]
+            # Fixed-M4 verify is geometry-specific; only for Flash-Next fixed-M4.
+            if _served_model_is_qwen4_fixed_m4(args):
+                lane_defaults.append("MTPLX_QWEN4_FIXED_M4_VERIFY")
             if _qwen4_port_opt_in(
                 overrides, "MTPLX_FUSED_GATE_UP"
             ) and _served_model_pack_is_stage3_geometry(args):
@@ -1357,6 +1341,7 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
+    """Detect both qwen4_exp (Flash-Next) and qwen4_moe (Qwen4-35B-A3B) families."""
     try:
         with open(Path(str(args.model)) / "config.json", "rb") as fh:
             cfg = json.load(fh)
@@ -1364,7 +1349,60 @@ def _served_model_type_is_qwen4_exp(args: argparse.Namespace) -> bool:
         return False
     mt = str(cfg.get("model_type") or "").lower()
     tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
-    return "qwen4_exp" in (mt, tmt) or "qwen4_exp_text" in (mt, tmt)
+    return any(x in (mt, tmt) for x in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
+
+
+def _tokenizer_is_qwen4_moe(tokenizer: Any) -> bool:
+    """Detect Qwen4-MoE tokenizers robustly.
+
+    The tokenizer wrapper used by MTPLX does not always carry ``model_type``,
+    so we also consult an attribute stamped at model load time and fall back
+    to reading ``config.json`` from the tokenizer's recorded path.
+    """
+    if tokenizer is None:
+        return False
+    try:
+        stamped = getattr(tokenizer, "is_qwen4_moe", None)
+        if stamped is not None:
+            return bool(stamped)
+    except Exception:
+        pass
+    try:
+        model_type = str(getattr(tokenizer, "model_type", "") or "").lower()
+        text_config = getattr(tokenizer, "text_config", {}) or {}
+        text_model_type = ""
+        if isinstance(text_config, dict):
+            text_model_type = str(text_config.get("model_type") or "").lower()
+        elif hasattr(text_config, "model_type"):
+            text_model_type = str(getattr(text_config, "model_type") or "").lower()
+        if "qwen4_moe" in (model_type, text_model_type) or "qwen4_moe_text" in (
+            model_type,
+            text_model_type,
+        ):
+            return True
+    except Exception:
+        pass
+    # Fall back to config.json on disk using any recorded path.
+    for attr in ("name_or_path", "_name_or_path"):
+        try:
+            path_text = str(getattr(tokenizer, attr, "") or "")
+        except Exception:
+            path_text = ""
+        if not path_text:
+            continue
+        try:
+            from pathlib import Path
+
+            candidate = Path(path_text)
+            if candidate.is_dir():
+                cfg = json.loads((candidate / "config.json").read_text(encoding="utf-8"))
+                mt = str(cfg.get("model_type") or "").lower()
+                tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
+                if "qwen4_moe" in (mt, tmt) or "qwen4_moe_text" in (mt, tmt):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 _QWEN4_PORT_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -1452,6 +1490,20 @@ def _served_model_is_qwen4_fixed_m4(args: argparse.Namespace) -> bool:
     from mtplx.qwen4_fixed_verify import is_qwen4_fixed_verify_config
 
     return is_qwen4_fixed_verify_config(config)
+
+
+def _served_model_is_qwen4_moe(args: argparse.Namespace) -> bool:
+    """Detect Qwen4-MoE (qwen4_moe / qwen4_moe_text) models that share the
+    PLE n-gram SSD streaming architecture with Flash-Next."""
+    try:
+        with open(Path(str(args.model)) / "config.json", "rb") as fh:
+            config = json.load(fh)
+    except Exception:
+        return False
+    mt = str(config.get("model_type") or "").lower()
+    tc = config.get("text_config") or {}
+    tmt = str(tc.get("model_type") or "").lower()
+    return "qwen4_moe" in (mt, tmt) or "qwen4_moe_text" in (mt, tmt)
 
 
 def _served_model_config(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -3888,6 +3940,14 @@ class ServerState:
                 note_limit(int(pinned_limit))
         self.backend_descriptor = descriptor_from_runtime(self.runtime, args)
         args.backend_id = self.backend_descriptor.backend_id
+        # Stamp qwen4_moe identity on the tokenizer so chat-template rendering
+        # can detect it even when the wrapper hides model_type.
+        try:
+            if getattr(self.runtime, "tokenizer", None) is not None:
+                _is_q4 = _served_model_type_is_qwen4_exp(args)
+                self.runtime.tokenizer.is_qwen4_moe = _is_q4
+        except Exception as exc:
+            _startup_line(f"[qwen4] stamp failed: {exc}")
         if self.backend_descriptor.uses_draft_lm_head:
             _startup_line("[5/6] Installing native-MTP draft head")
         else:
@@ -15191,6 +15251,15 @@ def _render_messages_with_chat_template(
     tools: list[dict[str, Any]] | None,
     template_observability: dict[str, Any] | None = None,
 ) -> str | None:
+    # Check if this is a qwen4_moe model - use native template like Ollama
+    is_qwen4_moe = _tokenizer_is_qwen4_moe(tokenizer)
+    
+    # For qwen4_moe, use native template like Ollama - disable MTPLX thinking
+    if is_qwen4_moe:
+        enable_thinking = False
+        preserve_thinking = False
+        reasoning_effort = None
+    
     template_kwargs: dict[str, Any] = {
         "tokenize": False,
         "add_generation_prompt": add_generation_prompt,
@@ -17387,6 +17456,9 @@ def _encode_messages_uncached(
     if tools and _append_forced_tool_choice_sentinel(normalized, tool_choice=tool_choice):
         if template_observability is not None:
             template_observability["forced_tool_choice_sentinel_injected"] = True
+    # Check if this is a qwen4_moe model - use native template like Ollama
+    is_qwen4_moe = _tokenizer_is_qwen4_moe(tokenizer)
+    
     if gemma4_encoding:
         if template_observability is not None:
             template_observability["backend_chat_encoding"] = "gemma4"
@@ -17405,6 +17477,26 @@ def _encode_messages_uncached(
             reasoning_effort=reasoning_effort,
             add_generation_prompt=add_generation_prompt,
             preserve_thinking=not strip_assistant_reasoning_history,
+            tools=native_tools,
+        )
+    
+    # For qwen4_moe, use native template like Ollama - disable MTPLX chat template
+    if is_qwen4_moe:
+        if template_observability is not None:
+            template_observability["backend_chat_encoding"] = "qwen4_moe_native"
+        native_tools = (
+            tools
+            if effective_tool_prompt_mode == _TOOL_PROMPT_MODE_NATIVE and tools
+            else None
+        )
+        # Use native template like Ollama - disable MTPLX chat template
+        return encode_chat_messages(
+            tokenizer,
+            normalized,
+            enable_thinking=False,  # Disable MTPLX thinking, use native
+            reasoning_effort=None,
+            add_generation_prompt=add_generation_prompt,
+            preserve_thinking=False,  # Use native thinking
             tools=native_tools,
         )
     template_tools = _template_tools_for_prompt_mode(
@@ -35534,7 +35626,8 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 request_observability={"warmup": True},
             ),
             batch_key="startup.warmup",
-        ).result()
+        )
+        generated = generated.result()
     except BaseException as exc:
         status.update(
             {
@@ -39046,6 +39139,8 @@ def _thinking_enabled_for_request(
     *,
     allow_client_controls: bool = True,
 ) -> bool:
+    if _served_model_type_is_qwen4_exp(getattr(state, "args", None)):
+        return False
     if _reasoning_parser_for_state(state) == "none":
         return False
     requested = request.enable_thinking
