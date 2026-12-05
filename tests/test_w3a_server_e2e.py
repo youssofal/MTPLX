@@ -455,8 +455,11 @@ def _encode_with_think_tags(tok: SyntheticQwen4Tokenizer, text: str) -> list[int
 # --------------------------------- 1. All 6 Qwen4 Spellings x All 4 Endpoints
 
 
-@pytest.mark.parametrize("model_type", sorted(QWEN4_ALL_MODEL_TYPES))
-def test_qwen4_all_six_model_types_across_all_four_endpoints(
+@pytest.mark.parametrize(
+    "model_type",
+    sorted(openai._QWEN4_RELEASED_MODEL_TYPE_SPELLINGS),
+)
+def test_qwen4_released_model_types_across_all_four_endpoints(
     model_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     captured: list[list[int]] = []
@@ -516,6 +519,35 @@ def test_qwen4_all_six_model_types_across_all_four_endpoints(
     assert m_latest["qwen4_encoder_active"] is True
     assert m_latest["qwen4_model_type"] == model_type
     assert m_latest["resolved_reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text"])
+def test_flash_next_exp_model_types_are_not_hijacked_into_qwen4_encoder(
+    model_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[list[int]] = []
+    state = _build_synthetic_state(model_type=model_type)
+    monkeypatch.setattr(
+        openai,
+        "_run_generation",
+        _make_stub_generation(captured, lambda _i, _p, _k: "<think>plan</think>OK"),
+    )
+    app = openai.create_app(state)
+    client = TestClient(app)
+
+    r_chat = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": state.model_id,
+            "messages": [{"role": "user", "content": "Hello Flash-Next"}],
+            "reasoning_effort": "medium",
+        },
+    )
+    assert r_chat.status_code == 200, r_chat.text
+    chat_body = r_chat.json()
+    assert chat_body["choices"][0]["message"]["content"] == "OK"
+    assert not chat_body["mtplx_stats"].get("qwen4_encoder_active")
+    assert openai._qwen4_model_type_for_state(state) is None
 
 
 # ---------------- 2. All 5 Agent Clients on BOTH Qwen 3.x AND Qwen4
@@ -1108,9 +1140,9 @@ def test_concurrent_ragged_swarm_b4_non_hol_prefix_coalesce_and_zero_env_mutatio
 
     app = openai.create_app(state)
     with TestClient(app) as client:
-        long_user_text = "LONG_CONTEXT_BLOCK " * 220  # ~4200 tokens (>2 prefill chunks at M5 Max 2048 cap)
+        long_user_text = "LONG_CONTEXT_BLOCK " * 260  # ~5000 tokens (>4096 prefill chunk cap on M5 Max)
         short_user_text = "Quick 1K ping."
-        shared_system_text = "SHARED_AGENT_SYSTEM_PROMPT_RULES " * 80  # ~2640 tokens (>2048 chunk cap -> in-flight coalescing!)
+        shared_system_text = "SHARED_AGENT_SYSTEM_PROMPT_RULES " * 150  # ~4950 tokens (>4096 chunk cap -> in-flight coalescing!)
 
         def _post_req(payload: dict[str, Any], headers: dict[str, str] | None = None):
             return client.post("/v1/chat/completions", json=payload, headers=headers or {})
@@ -1367,6 +1399,7 @@ def test_live_c6_runtime_receipt_and_ioreport_telemetry_on_health_metrics_and_re
     finally:
         verdict_table.reset_serving_pipeline_counters()
 
+    smode_built_before = int(health_before.get("smode_pipelines_built", 0) or 0)
     # Complete a request and check full C6 receipt on response mtplx_stats AND /metrics.
     r = client.post(
         "/v1/chat/completions",
@@ -1381,7 +1414,7 @@ def test_live_c6_runtime_receipt_and_ioreport_telemetry_on_health_metrics_and_re
     assert stats["native_engine_active"] is expected_active
     assert stats["native_engine_version"] == expected_version
     assert stats["compute_mode"] == "lossless"
-    assert stats["smode_pipelines_built"] == 0
+    assert stats["smode_pipelines_built"] == smode_built_before
     assert stats["pipelines_created_while_serving"] == 0
     assert stats["profile_digest"] == state.execution_profile_digest
     assert stats["energy_source"] in {"ioreport", "unavailable"}
@@ -1425,7 +1458,7 @@ def test_qwen4_streaming_pi_turn1_records_reasoning_for_turn2_splice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: list[list[int]] = []
-    state = _build_synthetic_state(model_type="qwen4_exp")
+    state = _build_synthetic_state(model_type="qwen4_moe")
     replies = [
         "<think>streamed secret plan beta-77</think>Streamed answer 99.",
         "<think>second turn</think>Confirmed 99.",

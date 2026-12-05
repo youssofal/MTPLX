@@ -1603,3 +1603,555 @@ def test_constrained_single_lane_mac_serializes_cleanly_at_b1():
     assert sched.stats.peak_active_lanes == 1
     assert set(sched.stats.batch_histogram.keys()) == {1}
 
+
+def test_smode_64k_fence_shared_between_admission_and_runtime_kv_conversion(monkeypatch):
+    """A 16 GiB Mac at 32K under S-Mode keeps dense KV full-width below the 64K
+    compiled-verify fence, so BOTH admission/budgeting AND runtime conversion
+    price full-width KV (matching lossless), while >=64K or an explicit override
+    enables compressed KV on both sides."""
+    from types import SimpleNamespace
+
+    from mtplx.backends.family_settings import smode_tiered_rot_kv_eligible
+    from mtplx.engine.contracts import ComputeMode
+    from mtplx.generation import _SModeRequestSession
+    from mtplx.memory_plan import ModelMemoryProfile, plan_unified_admission
+    from mtplx.smode.profile import build_smode_profile
+
+    monkeypatch.delenv("MTPLX_SMODE_KV_CROSSOVER", raising=False)
+    monkeypatch.delenv("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT", raising=False)
+
+    # Dense full-KV 27B-class profile on a 16 GiB Mac at 32K context.
+    dense_27b = ModelMemoryProfile(
+        model_weights_bytes=int(8.23 * GIB),
+        kv_bytes_per_token_override=65_536,  # 2.0 GiB full-width KV at 32K
+    )
+    smode_profile = build_smode_profile(ComputeMode.SMODE_STANDARD)
+    fake_rt = SimpleNamespace(model=SimpleNamespace(layers=[]))
+
+    # Below 64K fence (32K): shared helper says False, runtime skips conversion,
+    # and scheduler admission prices full-width KV (same as lossless)!
+    assert smode_tiered_rot_kv_eligible(
+        prompt_len=32_768, max_tokens=0, compute_mode="smode_std"
+    ) is False
+    assert smode_tiered_rot_kv_eligible(
+        prompt_len=32_768, max_tokens=256, profile=smode_profile
+    ) is False
+
+    session_32k = _SModeRequestSession(
+        fake_rt,
+        ComputeMode.SMODE_STANDARD,
+        prompt_len=32_768,
+        max_tokens=256,
+    )
+    assert session_32k.tiered_rot_kv_active is False
+    assert session_32k.maybe_convert_cache_to_tiered_rot_kv([SimpleNamespace(keys=None, values=None)]) is False
+
+    cfg_32k_smode = V3SchedulerConfig.from_memory_plan(
+        ram_gb=16,
+        model_profile=dense_27b,
+        context_len=32_768,
+        compute_mode="smode_std",
+        device_profile=device_work_profile_for_chip("m4"),
+    )
+    cfg_32k_lossless = V3SchedulerConfig.from_memory_plan(
+        ram_gb=16,
+        model_profile=dense_27b,
+        context_len=32_768,
+        compute_mode="lossless",
+        device_profile=device_work_profile_for_chip("m4"),
+    )
+    assert cfg_32k_smode.admission_budget is not None
+    assert cfg_32k_lossless.admission_budget is not None
+    assert (
+        cfg_32k_smode.admission_budget.kv_bytes_per_token_effective
+        == cfg_32k_lossless.admission_budget.kv_bytes_per_token_effective
+        == 65_536
+    )
+    assert (
+        cfg_32k_smode.admission_budget.committed_kv_bytes
+        == cfg_32k_lossless.admission_budget.committed_kv_bytes
+    )
+
+    # At >=64K (65,536): fence opens -> BOTH eligibility & scheduler price compressed KV.
+    assert smode_tiered_rot_kv_eligible(
+        prompt_len=65_536, max_tokens=0, compute_mode="smode_std"
+    ) is True
+    cfg_64k_smode = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=dense_27b,
+        context_len=65_536,
+        compute_mode="smode_std",
+        device_profile=device_work_profile_for_chip("m5_max"),
+    )
+    cfg_64k_lossless = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=dense_27b,
+        context_len=65_536,
+        compute_mode="lossless",
+        device_profile=device_work_profile_for_chip("m5_max"),
+    )
+    assert (
+        cfg_64k_smode.admission_budget.kv_bytes_per_token_effective
+        < cfg_64k_lossless.admission_budget.kv_bytes_per_token_effective
+    )
+
+    # Explicit MTPLX_SMODE_TIERED_KV_MIN_CONTEXT=32768 override unlocks 32K compressed pricing.
+    monkeypatch.setenv("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT", "32768")
+    assert smode_tiered_rot_kv_eligible(
+        prompt_len=32_768, max_tokens=0, compute_mode="smode_std"
+    ) is True
+    cfg_32k_override = V3SchedulerConfig.from_memory_plan(
+        ram_gb=16,
+        model_profile=dense_27b,
+        context_len=32_768,
+        compute_mode="smode_std",
+        device_profile=device_work_profile_for_chip("m4"),
+    )
+    assert (
+        cfg_32k_override.admission_budget.kv_bytes_per_token_effective
+        < cfg_32k_lossless.admission_budget.kv_bytes_per_token_effective
+    )
+    expected_compressed = plan_unified_admission(
+        total_ram_bytes=16 * GIB,
+        model_profile=dense_27b,
+        context_len=32_768,
+        lanes=cfg_32k_override.max_lanes,
+        compute_mode="smode_std",
+        chunk_size=cfg_32k_override.prefill_chunk_tokens,
+    )
+    assert (
+        cfg_32k_override.admission_budget.kv_bytes_per_token_effective
+        == expected_compressed.kv_bytes_per_token_effective
+    )
+
+
+def test_from_memory_plan_resolves_prefill_chunk_width_before_lane_sizing_and_admission():
+    """V3SchedulerConfig.from_memory_plan resolves the RAM-capped prefill chunk
+    width BEFORE calling recommended_max_lanes and plan_unified_admission so
+    M5 Max 4096-token chunking prices its full 4096 transient peak (~64 MiB
+    above 2048) in lane sizing, admission, and dispatch."""
+    from mtplx.memory_plan import ModelMemoryProfile, plan_unified_admission
+
+    m5_max = device_work_profile_for_chip("Apple M5 Max")
+    assert m5_max.max_prefill_chunk_tokens == 4096
+    profile = ModelMemoryProfile(
+        model_weights_bytes=20 * GIB,
+        config={"hidden_size": 4096},
+        kv_bytes_per_token_override=65_536,
+    )
+
+    cfg_128g = V3SchedulerConfig.from_memory_plan(
+        ram_gb=128,
+        model_profile=profile,
+        context_len=8192,
+        device_profile=m5_max,
+    )
+    assert cfg_128g.prefill_chunk_tokens == 4096
+    assert cfg_128g.admission_budget is not None
+    expected_4096 = plan_unified_admission(
+        total_ram_bytes=128 * GIB,
+        model_profile=profile,
+        context_len=8192,
+        lanes=cfg_128g.max_lanes,
+        chunk_size=4096,
+    )
+    expected_2048 = plan_unified_admission(
+        total_ram_bytes=128 * GIB,
+        model_profile=profile,
+        context_len=8192,
+        lanes=cfg_128g.max_lanes,
+        chunk_size=2048,
+    )
+    assert (
+        cfg_128g.admission_budget.transient_peak_bytes
+        == expected_4096.transient_peak_bytes
+    )
+    assert (
+        cfg_128g.admission_budget.transient_peak_bytes
+        > expected_2048.transient_peak_bytes
+    )
+
+    # <64 GB RAM caps chunk_size to 2048 BEFORE both lane sizing and admission.
+    profile_36g = ModelMemoryProfile(
+        model_weights_bytes=8 * GIB,
+        config={"hidden_size": 4096},
+        kv_bytes_per_token_override=24_576,
+    )
+    cfg_36g = V3SchedulerConfig.from_memory_plan(
+        ram_gb=36,
+        model_profile=profile_36g,
+        context_len=8192,
+        device_profile=m5_max,
+    )
+    assert cfg_36g.prefill_chunk_tokens == 2048
+    expected_36g = plan_unified_admission(
+        total_ram_bytes=36 * GIB,
+        model_profile=profile_36g,
+        context_len=8192,
+        lanes=cfg_36g.max_lanes,
+        chunk_size=2048,
+    )
+    assert (
+        cfg_36g.admission_budget.transient_peak_bytes
+        == expected_36g.transient_peak_bytes
+    )
+
+
+def test_smode_per_slot_kv_rate_respects_64k_fence_on_128k_scheduler(monkeypatch):
+    """A 128K-configured S-Mode scheduler must price each slot using THAT slot's
+    actual context length against smode_tiered_rot_kv_eligible: 32K slots below
+    the 64K fence reserve full-width 65,536 B/tok (2.00 GiB), while >=64K slots
+    reserve compressed 36,044 B/tok."""
+    from dataclasses import replace
+
+    from mtplx.memory_plan import ModelMemoryProfile
+
+    monkeypatch.delenv("MTPLX_SMODE_KV_CROSSOVER", raising=False)
+    monkeypatch.delenv("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT", raising=False)
+
+    dense_27b = ModelMemoryProfile(
+        model_weights_bytes=int(16.0 * GIB),
+        kv_bytes_per_token_override=65_536,
+    )
+    cfg_128k = V3SchedulerConfig.from_memory_plan(
+        ram_gb=64,
+        model_profile=dense_27b,
+        context_len=131_072,
+        compute_mode="smode_std",
+        device_profile=device_work_profile_for_chip("m5_max"),
+        enable_prefix_coalescing=False,
+    )
+    assert cfg_128k.smode_kv_fence_enabled is True
+    assert cfg_128k.kv_bytes_per_token == 36_044
+    assert cfg_128k.compressed_kv_bytes_per_token == 36_044
+    assert cfg_128k.full_width_kv_bytes_per_token == 65_536
+
+    # Per-slot rate helper respects the 64K fence per slot!
+    assert cfg_128k.kv_bytes_per_token_for_slot(32_768, 0) == 65_536
+    assert cfg_128k.kv_bytes_per_token_for_slot(65_535, 256) == 65_536
+    assert cfg_128k.kv_bytes_per_token_for_slot(65_536, 0) == 36_044
+    assert cfg_128k.kv_bytes_per_token_for_slot(131_072, 0) == 36_044
+
+    # Live scheduler enforces full-width 2.00 GiB per 32K slot: under a 3.5 GiB
+    # budget, two 32K slots (4.00 GiB actual) CANNOT co-admit (peak_active_lanes == 1),
+    # whereas each single 32K slot reserves 2.00 GiB (+ fixed_slot_bytes) and completes.
+    tight_budget = int(3.5 * GIB) + 2 * cfg_128k.fixed_slot_bytes
+    cfg_tight = replace(
+        cfg_128k,
+        max_lanes=4,
+        total_kv_budget_bytes=tight_budget,
+        prefill_chunk_tokens=32_768,
+    )
+    clock = VirtualClock()
+    hooks = DeterministicV3Hooks(clock=clock)
+    sched = V3ContinuousScheduler(config=cfg_tight, hooks=hooks, clock=clock)
+
+    s1 = sched.submit(V3RequestSpec(request_id="req-32k-a", prompt_ids=[1] * 32_768, max_tokens=1))
+    s2 = sched.submit(V3RequestSpec(request_id="req-32k-b", prompt_ids=[2] * 32_768, max_tokens=1))
+    sched.step()
+    assert len(sched._active) == 1
+    assert s1.reserved_bytes == (32_768 + 1) * 65_536 + cfg_tight.fixed_slot_bytes
+    assert s2.phase == RequestPhase.QUEUED
+    sched.run_until_idle()
+    assert s1.phase == RequestPhase.FINISHED and s2.phase == RequestPhase.FINISHED
+    assert sched.stats.peak_active_lanes == 1
+
+    # A 64K slot on the SAME 128K scheduler reserves compressed 36,044 B/tok.
+    s64 = sched.submit(V3RequestSpec(request_id="req-64k", prompt_ids=[3] * 65_536, max_tokens=1))
+    sched.step()
+    assert s64.reserved_bytes == (65_536 + 1) * 36_044 + cfg_tight.fixed_slot_bytes
+    sched.run_until_idle()
+    assert s64.phase == RequestPhase.FINISHED
+
+
+def test_serialized_dense_smode_profile_to_dict_respects_64k_fence_qwen38_27b(monkeypatch):
+    """Installed Qwen3.8-27B (32 GiB Mac / 32K prompt) MUST charge identical
+    full-width 2.00 GiB KV (65,536 B/tok) whether passed as SModeProfile object,
+    merged profile.to_dict(), or compute_mode=profile.to_dict() — never treating
+    serialized profile kv_mode as an explicit user override that bypasses the 64K fence."""
+    from mtplx.engine.contracts import ChipTier, ComputeMode
+    from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
+    from mtplx.smode.profile import build_smode_profile
+
+    monkeypatch.delenv("MTPLX_SMODE_KV_CROSSOVER", raising=False)
+    monkeypatch.delenv("MTPLX_SMODE_TIERED_KV_MIN_CONTEXT", raising=False)
+
+    # Installed Qwen3.8-27B dense full-KV geometry (64L, 16 full-attn, 4 KV heads, D=256 -> 65,536 B/tok).
+    qwen38_27b_cfg = {
+        "model_type": "qwen3_5_text",
+        "hidden_size": 5120,
+        "num_hidden_layers": 64,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "vocab_size": 248320,
+        "mtp_num_hidden_layers": 1,
+    }
+    weights_27b = int(16.0 * GIB)
+    assert dense_kv_bytes_per_token_from_config(qwen38_27b_cfg) == 65_536
+
+    dev_m4 = device_work_profile_for_chip("Apple M4 Max")
+    for mode_enum in (ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME):
+        prof = build_smode_profile(
+            mode_enum,
+            model_type="qwen3_5_text",
+            has_mtp=True,
+            model_name="Qwen3.8-27B",
+            chip_tier=ChipTier.M3_M4,
+            is_dual_die=False,
+        )
+        assert prof.family_recipe_id == "qwen3_8"
+        assert prof.kv_quant_runtime_enabled is True
+        assert prof.kv_compiled_verify_min_context == 65_536
+        prof_dict = prof.to_dict()
+        assert prof_dict["kv_mode"] != "lossless"
+
+        cfg_obj = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            compute_mode=prof,
+            device_profile=dev_m4,
+        )
+        cfg_merged = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            device_profile=dev_m4,
+        )
+        cfg_cm_dict = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            compute_mode=prof_dict,
+            device_profile=dev_m4,
+        )
+
+        for cfg in (cfg_obj, cfg_merged, cfg_cm_dict):
+            assert cfg.admission_budget is not None
+            assert cfg.admission_budget.kv_bytes_per_token_effective == 65_536
+            assert cfg.admission_budget.committed_kv_bytes == cfg.max_lanes * 2 * GIB
+            assert cfg.admission_budget.committed_kv_bytes // cfg.max_lanes == 2 * GIB
+            assert cfg.kv_bytes_per_token == cfg_obj.kv_bytes_per_token
+            assert cfg.max_lanes == cfg_obj.max_lanes
+            assert cfg.smode_kv_fence_enabled is True
+            assert cfg.full_width_kv_bytes_per_token == cfg_obj.full_width_kv_bytes_per_token
+            assert cfg.compressed_kv_bytes_per_token == cfg_obj.compressed_kv_bytes_per_token
+            assert cfg.compressed_kv_bytes_per_token < cfg.full_width_kv_bytes_per_token
+
+        # Single-lane (max_lanes_override=1) charges exact 2.00 GiB KV for both forms.
+        cfg_1l_obj = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            compute_mode=prof,
+            max_lanes_override=1,
+            device_profile=dev_m4,
+        )
+        cfg_1l_merged = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            max_lanes_override=1,
+            device_profile=dev_m4,
+        )
+        assert cfg_1l_obj.admission_budget.committed_kv_bytes == 2 * GIB
+        assert cfg_1l_merged.admission_budget.committed_kv_bytes == 2 * GIB
+
+        # At >= 64K (65,536), both SModeProfile object and merged profile.to_dict()
+        # price identical compressed KV and STILL price 32K slots at full width!
+        cfg_64k_obj = V3SchedulerConfig.from_memory_plan(
+            ram_gb=64,
+            model_profile={**qwen38_27b_cfg, "model_weights_bytes": weights_27b},
+            context_len=65_536,
+            compute_mode=prof,
+            device_profile=dev_m4,
+        )
+        cfg_64k_merged = V3SchedulerConfig.from_memory_plan(
+            ram_gb=64,
+            model_profile={**qwen38_27b_cfg, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=65_536,
+            device_profile=dev_m4,
+        )
+        assert (
+            cfg_64k_merged.admission_budget.kv_bytes_per_token_effective
+            == cfg_64k_obj.admission_budget.kv_bytes_per_token_effective
+            < 65_536
+        )
+        assert cfg_64k_merged.kv_bytes_per_token_for_slot(32_768, 0) == cfg_64k_obj.kv_bytes_per_token_for_slot(32_768, 0)
+        assert cfg_64k_merged.kv_bytes_per_token_for_slot(32_768, 0) > cfg_64k_merged.kv_bytes_per_token_for_slot(65_536, 0)
+
+        # Explicit caller kv_mode kwarg STILL overrides below 64K when explicitly requested.
+        cfg_explicit = V3SchedulerConfig.from_memory_plan(
+            ram_gb=32,
+            model_profile={**qwen38_27b_cfg, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=32_768,
+            kv_mode="rot_int8",
+            device_profile=dev_m4,
+        )
+        assert cfg_explicit.admission_budget.kv_bytes_per_token_effective == 36_044
+        assert cfg_explicit.smode_kv_fence_enabled is False
+
+
+def test_cancel_during_final_prefill_callback_never_stalls_subsequent_request():
+    """Astra C2 R2 P0 #1: Cancelling slot A inside its final prefill callback
+    must never requeue A onto _decode_ready or stall a subsequent request B past
+    max_decode_pause_s."""
+
+    for cancel_mode in ("scheduler_cancel", "cancel_event_only"):
+        clock = VirtualClock()
+        released: list[int] = []
+        sched_box: dict[str, V3ContinuousScheduler] = {}
+
+        class _CancelInFinalPrefillHooks:
+            def prefill_chunk(self, slot, *, token_budget, context):
+                del context
+                rem = slot.remaining_prefill_tokens
+                take = min(rem, int(token_budget))
+                done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+                if slot.request_id == "req-A" and done:
+                    if cancel_mode == "scheduler_cancel":
+                        sched_box["sched"].cancel("req-A")
+                    else:
+                        slot.cancel_event.set()
+                return V3PrefillStepResult(
+                    tokens_consumed=take,
+                    done_prefill=done,
+                    first_token_emitted=done,
+                    finished=False,
+                )
+
+            def decode_microbatch(self, microbatch, *, contexts):
+                del contexts
+                return [
+                    V3DecodeStepResult(
+                        slot_id=s.slot_id,
+                        generated_tokens=1,
+                        emitted_token_ids=(100 + s.tokens_generated,),
+                    )
+                    for s in microbatch.slots
+                ]
+
+            def postcommit(self, slot, *, context):
+                del slot, context
+
+            def on_slot_released(self, slot):
+                released.append(int(slot.slot_id))
+
+        cfg = V3SchedulerConfig(
+            max_lanes=4,
+            prefill_chunk_tokens=32,
+            max_decode_pause_s=0.1,
+            enable_cow_prefix=False,
+            enable_prefix_coalescing=False,
+        )
+        sched = V3ContinuousScheduler(
+            config=cfg,
+            hooks=_CancelInFinalPrefillHooks(),
+            clock=clock,
+        )
+        sched_box["sched"] = sched
+
+        slot_a = sched.submit(
+            V3RequestSpec(
+                request_id="req-A",
+                prompt_ids=tuple(range(32)),
+                max_tokens=8,
+            )
+        )
+        assert sched.step() is True
+        assert slot_a.phase == RequestPhase.CANCELLED
+        assert slot_a.stop_reason == StopReason.CANCELLED
+        assert sched.snapshot()["decode_ready"] == 0
+        assert slot_a.slot_id in released
+
+        # Advance past max_decode_pause_s; a leaked zombie on _decode_ready would
+        # force _choose_next_action() into "decode" forever and starve req-B at 0 tokens.
+        clock.advance(5.0)
+
+        slot_b = sched.submit(
+            V3RequestSpec(
+                request_id="req-B",
+                prompt_ids=tuple(range(64)),
+                max_tokens=4,
+            )
+        )
+        sched.run_until_idle(max_steps=64)
+        assert slot_b.phase == RequestPhase.FINISHED
+        assert slot_b.prompt_tokens_done == 64
+        assert slot_b.tokens_generated == 4
+        assert sched.snapshot()["decode_ready"] == 0
+        assert not sched.has_pending_work()
+
+
+def test_decode_microbatch_single_slot_cancel_exception_never_fails_innocent_peer():
+    """Astra C2 R2 P1 #1 (scheduler defense in depth): If decode_microbatch raises
+    a per-slot cancellation error when only slot A is cancelled, slot A ends
+    CANCELLED while uncancelled peer B continues and finishes cleanly."""
+
+    class _StreamCancelled(RuntimeError):
+        pass
+
+    clock = VirtualClock()
+    cancelled_once = {"done": False}
+    released: list[int] = []
+
+    class _HookWithSingleSlotCancelError:
+        def prefill_chunk(self, slot, *, token_budget, context):
+            del context
+            take = min(slot.remaining_prefill_tokens, int(token_budget))
+            done = (slot.prompt_tokens_done + take) >= slot.prompt_len
+            return V3PrefillStepResult(
+                tokens_consumed=take,
+                done_prefill=done,
+                first_token_emitted=done,
+                finished=False,
+            )
+
+        def decode_microbatch(self, microbatch, *, contexts):
+            del contexts
+            if len(microbatch.slots) == 2 and not cancelled_once["done"]:
+                cancelled_once["done"] = True
+                microbatch.slots[0].cancel_event.set()
+                raise _StreamCancelled("slot A cancelled mid-decode")
+            return [
+                V3DecodeStepResult(
+                    slot_id=s.slot_id,
+                    generated_tokens=1,
+                    emitted_token_ids=(200 + s.tokens_generated,),
+                )
+                for s in microbatch.slots
+            ]
+
+        def postcommit(self, slot, *, context):
+            del slot, context
+
+        def on_slot_released(self, slot):
+            released.append(int(slot.slot_id))
+
+    cfg = V3SchedulerConfig(
+        max_lanes=4,
+        prefill_chunk_tokens=64,
+        enable_cow_prefix=False,
+        enable_prefix_coalescing=False,
+    )
+    sched = V3ContinuousScheduler(
+        config=cfg,
+        hooks=_HookWithSingleSlotCancelError(),
+        clock=clock,
+    )
+    sa = sched.submit(V3RequestSpec(request_id="slot-A", prompt_ids=(1, 2, 3, 4), max_tokens=5))
+    sb = sched.submit(V3RequestSpec(request_id="slot-B", prompt_ids=(5, 6, 7, 8), max_tokens=5))
+
+    sched.run_until_idle(max_steps=64)
+    assert cancelled_once["done"] is True
+    assert sa.phase == RequestPhase.CANCELLED
+    assert sa.stop_reason == StopReason.CANCELLED
+    assert sa.slot_id in released
+    assert sb.phase == RequestPhase.FINISHED
+    assert sb.cancel_event.is_set() is False
+    assert sb.error is None
+    assert sb.tokens_generated == 5
+
+

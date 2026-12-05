@@ -24,7 +24,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Mapping
+from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
@@ -96,6 +96,7 @@ class ResponsesConversion:
     response_fields: dict[str, Any]
     custom_tool_names: set[str]
     namespace_functions: dict[str, NamespaceFunction]
+    inlined_tool_names: frozenset[str] = field(default_factory=frozenset)
 
 
 def unsupported(message: str) -> ResponsesProtocolError:
@@ -299,17 +300,15 @@ def _namespace_chat_name(namespace: str, name: str, used: set[str]) -> str:
     return candidate
 
 
-def convert_tools(tools: list[dict[str, Any]] | None) -> ToolConversion:
-    """Convert client tools without rejecting hosted entries yet.
-
-    Keeping hosted-tool detection in the result makes the contract testable:
-    all function and namespace definitions are validated/flattened before the
-    caller rejects the hosted capability that MTPLX cannot execute.
-    """
+def _convert_tools_with_ranges(
+    tools: list[dict[str, Any]] | None,
+) -> tuple[ToolConversion, list[tuple[int, int]]]:
+    """Convert client tools and return per-input-tool slices into ``chat_tools``."""
 
     if tools is None:
-        return ToolConversion(chat_tools=None)
+        return ToolConversion(chat_tools=None), []
     converted: list[dict[str, Any]] = []
+    ranges: list[tuple[int, int]] = []
     custom_names: set[str] = set()
     namespace_functions: dict[str, NamespaceFunction] = {}
     namespace_flat_names: dict[tuple[str, str], str] = {}
@@ -341,16 +340,19 @@ def convert_tools(tools: list[dict[str, Any]] | None) -> ToolConversion:
         if tool_type in {"function", "custom"}
     }
     for index, tool in enumerate(tools):
+        start = len(converted)
         field_name = f"tools[{index}]"
         if not isinstance(tool, Mapping):
             raise unsupported(f"{field_name} must be an object")
         tool_type = str(tool.get("type") or "").strip().lower()
         if tool_type == "function":
             converted.append(_function_chat_tool(tool, field_name=field_name))
+            ranges.append((start, len(converted)))
             continue
         if tool_type == "custom":
             converted.append(_custom_chat_tool(tool, field_name=field_name))
             custom_names.add(str(tool.get("name") or "").strip())
+            ranges.append((start, len(converted)))
             continue
         if tool_type == "namespace":
             unknown = sorted(set(tool) - {"type", "name", "description", "tools"})
@@ -408,17 +410,82 @@ def convert_tools(tools: list[dict[str, Any]] | None) -> ToolConversion:
                 identity = NamespaceFunction(namespace=namespace, name=nested_name)
                 namespace_functions[flat_name] = identity
                 namespace_flat_names[pair] = flat_name
+            ranges.append((start, len(converted)))
             continue
         if not tool_type:
             raise unsupported(f"{field_name}.type is required")
         hosted.append(tool_type)
-    return ToolConversion(
-        chat_tools=converted,
-        top_level_tool_names=top_level_names,
-        custom_tool_names=custom_names,
-        namespace_functions=namespace_functions,
-        namespace_flat_names=namespace_flat_names,
-        hosted_tool_types=sorted(set(hosted)),
+        ranges.append((start, len(converted)))
+    return (
+        ToolConversion(
+            chat_tools=converted,
+            top_level_tool_names=top_level_names,
+            custom_tool_names=custom_names,
+            namespace_functions=namespace_functions,
+            namespace_flat_names=namespace_flat_names,
+            hosted_tool_types=sorted(set(hosted)),
+        ),
+        ranges,
+    )
+
+
+def convert_tools(tools: list[dict[str, Any]] | None) -> ToolConversion:
+    """Convert client tools without rejecting hosted entries yet.
+
+    Keeping hosted-tool detection in the result makes the contract testable:
+    all function and namespace definitions are validated/flattened before the
+    caller rejects the hosted capability that MTPLX cannot execute.
+    """
+
+    conversion, _ranges = _convert_tools_with_ranges(tools)
+    return conversion
+
+
+def _extract_reasoning_item_text(item: Mapping[str, Any]) -> str:
+    """Extract readable summary/content text from a ``type == "reasoning"`` item.
+
+    Opaque ``encrypted_content`` payloads are ignored cleanly; readable text
+    parts in ``content`` or ``summary`` (e.g. ``reasoning_text`` /
+    ``summary_text``) are returned so replayed Codex turns never HTTP 400.
+    """
+
+    for field_name in ("content", "summary"):
+        raw = item.get(field_name)
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                return text
+        elif isinstance(raw, list):
+            parts: list[str] = []
+            for part in raw:
+                if isinstance(part, str):
+                    if part.strip():
+                        parts.append(part.strip())
+                elif isinstance(part, Mapping):
+                    text_val = part.get("text")
+                    if isinstance(text_val, str) and text_val.strip():
+                        parts.append(text_val.strip())
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+
+def _inline_additional_tools_block(chat_tools: Sequence[Mapping[str, Any]]) -> str:
+    """Format mid-thread ``additional_tools`` in-place as a tool-definition block.
+
+    Matches MTPLX's inline ``<tools>`` JSON-lines encoding so adding tools mid-
+    thread appends a developer/system turn in place without rewriting the
+    leading ``<tools>`` prefix cache.
+    """
+
+    lines = [
+        json.dumps(dict(tool), sort_keys=True, ensure_ascii=False)
+        for tool in chat_tools
+    ]
+    return (
+        "You now have access to the following functions:\n\n<tools>\n"
+        + "\n".join(lines)
+        + "\n</tools>"
     )
 
 
@@ -426,6 +493,7 @@ def _input_to_chat_messages(
     input_value: Any,
     *,
     namespace_flat_names: Mapping[tuple[str, str], str],
+    inlined_tools_by_index: Mapping[int, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     if isinstance(input_value, str):
         return [{"role": "user", "content": input_value}]
@@ -434,12 +502,30 @@ def _input_to_chat_messages(
 
     messages: list[dict[str, Any]] = []
     seen_function_calls: set[str] = set()
+    pending_reasoning: list[str] = []
     for index, item in enumerate(input_value):
         if not isinstance(item, Mapping):
             raise unsupported(f"input[{index}] must be an object")
         item_type = str(item.get("type") or "message").strip().lower()
+        if item_type == "reasoning":
+            extracted = _extract_reasoning_item_text(item)
+            if extracted:
+                pending_reasoning.append(extracted)
+            continue
         if item_type == "additional_tools":
-            # Declared with the request's tools (see _additional_tools).
+            pending_reasoning.clear()
+            inlined = (
+                inlined_tools_by_index.get(index)
+                if inlined_tools_by_index is not None
+                else None
+            )
+            if inlined:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": _inline_additional_tools_block(inlined),
+                    }
+                )
             continue
         if item_type in {"function_call", "custom_tool_call"}:
             call_id = str(item.get("call_id") or "").strip()
@@ -486,14 +572,24 @@ def _input_to_chat_messages(
                 # assistant turns, every tool call in the history reads as
                 # "announce, end the turn", and the model copies it: Codex
                 # agents stopped after 10 to 25 tool calls (#603).
+                if pending_reasoning and not messages[-1].get("reasoning_content"):
+                    messages[-1]["reasoning_content"] = "\n\n".join(pending_reasoning)
+                pending_reasoning.clear()
                 messages[-1].setdefault("tool_calls", []).append(tool_call)
             else:
-                messages.append(
-                    {"role": "assistant", "content": "", "tool_calls": [tool_call]}
-                )
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [tool_call],
+                }
+                if pending_reasoning:
+                    assistant_msg["reasoning_content"] = "\n\n".join(pending_reasoning)
+                    pending_reasoning.clear()
+                messages.append(assistant_msg)
             seen_function_calls.add(call_id)
             continue
         if item_type in {"function_call_output", "custom_tool_call_output"}:
+            pending_reasoning.clear()
             call_id = str(item.get("call_id") or "").strip()
             if not call_id:
                 raise unsupported(f"input[{index}] {item_type} requires call_id")
@@ -520,33 +616,27 @@ def _input_to_chat_messages(
             role = "system"
         if role not in {"system", "user", "assistant"}:
             raise unsupported(f"input[{index}].role={role!r} is not supported")
-        messages.append(
-            {
-                "role": role,
-                "content": (_content_to_chat if role == "user" else _text)(
-                    item.get("content"), field_name=f"input[{index}].content"
-                ),
-            }
-        )
+        msg: dict[str, Any] = {
+            "role": role,
+            "content": (_content_to_chat if role == "user" else _text)(
+                item.get("content"), field_name=f"input[{index}].content"
+            ),
+        }
+        if role == "assistant" and pending_reasoning:
+            msg["reasoning_content"] = "\n\n".join(pending_reasoning)
+        pending_reasoning.clear()
+        messages.append(msg)
     if not messages:
         raise unsupported("input must contain at least one supported item")
     return messages
 
 
-def _additional_tools(input_value: Any) -> list[dict[str, Any]]:
-    """Tools an ``additional_tools`` input item adds during a thread.
-
-    A client that keeps its prompt prefix stable adds tools with a developer
-    item instead of changing ``tools`` and replays that item in its place on
-    every later request (the Codex desktop app does). The chat template lists
-    every tool up front, so these join the request's tools, in item order:
-    each request of the thread declares the same list and its prefix stays
-    reusable.
-    """
+def _additional_tool_groups(input_value: Any) -> list[tuple[int, list[dict[str, Any]]]]:
+    """Return ``[(input_index, [tool_dicts...]), ...]`` for each ``additional_tools`` item."""
 
     if not isinstance(input_value, list):
         return []
-    tools: list[dict[str, Any]] = []
+    groups: list[tuple[int, list[dict[str, Any]]]] = []
     for index, item in enumerate(input_value):
         if not isinstance(item, Mapping):
             continue
@@ -562,7 +652,24 @@ def _additional_tools(input_value: Any) -> list[dict[str, Any]]:
             isinstance(tool, Mapping) for tool in declared
         ):
             raise unsupported(f"input[{index}].tools must be a list of tool objects")
-        tools.extend(dict(tool) for tool in declared)
+        groups.append((index, [dict(tool) for tool in declared]))
+    return groups
+
+
+def _additional_tools(input_value: Any) -> list[dict[str, Any]]:
+    """Tools an ``additional_tools`` input item adds during a thread.
+
+    A client that keeps its prompt prefix stable adds tools with a developer
+    item instead of changing ``tools`` and replays that item in its place on
+    every later request (the Codex desktop app does). These are inlined in
+    place as a developer/system ``<tools>`` block so the leading ``<tools>``
+    prefix cache stays untouched while parser ``tool_specs`` still recognizes
+    every added tool.
+    """
+
+    tools: list[dict[str, Any]] = []
+    for _index, declared in _additional_tool_groups(input_value):
+        tools.extend(declared)
     return tools
 
 
@@ -683,10 +790,23 @@ def _reasoning_to_chat(reasoning: Any) -> tuple[str | None, str | None]:
     if raw_effort is None:
         return None, None
     requested = str(raw_effort).strip().lower()
-    if requested not in {"auto", "low", "medium", "high", "xhigh"}:
+    if requested not in {
+        "auto",
+        "off",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    }:
         raise unsupported(
-            "reasoning.effort must be one of: auto, low, medium, high, xhigh"
+            "reasoning.effort must be one of: auto, off, none, minimal, low, medium, high, xhigh"
         )
+    if requested in {"off", "none"}:
+        return "off", "off"
+    if requested == "minimal":
+        return "low", "low"
     # RequestPolicy resolves this vocabulary against the loaded backend. Keep
     # only the client request here so observability cannot claim an effective
     # level before family policy has accepted, clamped, or rejected it.
@@ -799,18 +919,53 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
             "max_output_tokens, max_tokens, and max_completion_tokens disagree"
         )
 
-    added_tools = _additional_tools(request.input)
-    tool_conversion = convert_tools(
-        [*(request.tools or []), *added_tools]
-        if added_tools
-        else request.tools
+    base_tools = list(request.tools or [])
+    additional_groups = _additional_tool_groups(request.input)
+    added_tools = [tool for _idx, group in additional_groups for tool in group]
+    tool_conversion, raw_tool_ranges = _convert_tools_with_ranges(
+        [*base_tools, *added_tools] if added_tools else request.tools
     )
+    inlined_tools_by_index: dict[int, list[dict[str, Any]]] = {}
+    inlined_tool_names: set[str] = set()
+    if additional_groups and tool_conversion.chat_tools is not None:
+        raw_cursor = len(base_tools)
+        for input_idx, group in additional_groups:
+            group_converted: list[dict[str, Any]] = []
+            for _raw_tool in group:
+                start, end = raw_tool_ranges[raw_cursor]
+                raw_cursor += 1
+                group_converted.extend(tool_conversion.chat_tools[start:end])
+            if group_converted:
+                inlined_tools_by_index[input_idx] = group_converted
+                for converted_tool in group_converted:
+                    fn = converted_tool.get("function")
+                    if isinstance(fn, Mapping) and fn.get("name"):
+                        inlined_tool_names.add(str(fn["name"]))
     messages = _input_to_chat_messages(
         request.input,
         namespace_flat_names=tool_conversion.namespace_flat_names,
+        inlined_tools_by_index=inlined_tools_by_index or None,
     )
+    first_message_is_inlined_tools = False
+    if isinstance(request.input, list) and inlined_tools_by_index:
+        for idx, item in enumerate(request.input):
+            if not isinstance(item, Mapping):
+                break
+            itype = str(item.get("type") or "message").strip().lower()
+            if itype == "reasoning":
+                continue
+            if itype == "additional_tools":
+                if idx in inlined_tools_by_index:
+                    first_message_is_inlined_tools = True
+                    break
+                continue
+            break
     if request.instructions is not None:
-        if messages and messages[0]["role"] == "system":
+        if (
+            messages
+            and messages[0]["role"] == "system"
+            and not first_message_is_inlined_tools
+        ):
             messages[0]["content"] = (
                 f"{request.instructions}\n\n{messages[0].get('content') or ''}"
             )
@@ -880,11 +1035,18 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
         "stream": bool(request.stream),
         "tools": tool_conversion.chat_tools,
         "tool_choice": _tool_choice_to_chat(request.tool_choice, tool_conversion),
-        "parallel_tool_calls": request.parallel_tool_calls,
+        "parallel_tool_calls": (
+            True if request.parallel_tool_calls is None else request.parallel_tool_calls
+        ),
         "response_format": response_format,
         "metadata": metadata or None,
         "user": request.user,
         "reasoning_effort": reasoning_effort,
+        **(
+            {"enable_thinking": False}
+            if reasoning_effort == "off"
+            else {}
+        ),
         "suppress_stats_footer": True,
     }
     return ResponsesConversion(
@@ -892,6 +1054,7 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
         response_fields=response_fields(request),
         custom_tool_names=tool_conversion.custom_tool_names,
         namespace_functions=tool_conversion.namespace_functions,
+        inlined_tool_names=frozenset(inlined_tool_names),
     )
 
 

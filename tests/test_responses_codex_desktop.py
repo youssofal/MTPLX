@@ -67,7 +67,7 @@ def _additional_tools():
     }
 
 
-def test_additional_tools_join_the_declared_tools_and_render_no_message():
+def test_additional_tools_join_the_declared_tools_and_render_in_place():
     body = {
         "model": "m",
         "tools": [
@@ -79,7 +79,12 @@ def test_additional_tools_join_the_declared_tools_and_render_no_message():
     conversion = _translate(body)
     names = [tool["function"]["name"] for tool in conversion.chat["tools"]]
     assert names[0] == "exec_command" and len(names) == 3
-    assert [message["role"] for message in conversion.chat["messages"]] == ["user"]
+    # Additional tools are inlined in-place as a system/developer <tools> block
+    # (preserving the leading <tools> prefix cache!) while staying in parser tool_specs.
+    assert [message["role"] for message in conversion.chat["messages"]] == ["system", "user"]
+    inlined_content = conversion.chat["messages"][0]["content"]
+    assert "<tools>" in inlined_content and "</tools>" in inlined_content
+    assert conversion.inlined_tool_names == frozenset(names[1:])
     # The freeform tool in the namespace comes back as a custom call with its
     # namespace, the function as a function call with its namespace.
     flat = {identity.name: chat for chat, identity in conversion.namespace_functions.items()}
@@ -100,9 +105,10 @@ def test_additional_tools_join_the_declared_tools_and_render_no_message():
     ]
     assert calls[0]["input"] == "x"
     # The same item replayed on the next request declares the same tools in
-    # the same order, so the thread's prefix stays reusable.
+    # the same order and keeps the exact inlined prefix message.
     again = _translate({**body, "input": [_additional_tools(), _user("hi"), _user("more")]})
     assert [t["function"]["name"] for t in again.chat["tools"]] == names
+    assert again.chat["messages"][:2] == conversion.chat["messages"]
 
 
 def test_additional_tools_must_come_from_the_developer_with_a_tool_list():

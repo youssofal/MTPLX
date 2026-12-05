@@ -1048,3 +1048,406 @@ def test_gpu_batched_qsa_cache_midflight_join_matches_serial() -> None:
     for b in range(3):
         assert out_seqs[b] == serial_toks[b], (b, out_seqs[b], serial_toks[b])
 
+
+@gpu
+def test_gpu_vision_compiled_decode_preserves_mrope_positions_and_straddling_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compiled decode after an image with zero RoPE delta MUST:
+    1. Keep cache.position_ids in lockstep (no stale [0, 0, 0] holes).
+    2. Pool any block straddling the image-table boundary with its actual
+       first-token 3-axis M-RoPE coordinates.
+    3. Produce pooled keys matching pure eager across compiled decode -> eager
+       follow-up prefill (max abs diff < 1e-3)."""
+    text_args = qwen4_exp.TextArgs(
+        hidden_size=128,
+        head_dim=64,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        rope_parameters={
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 1.0,
+            "mrope_section": [8, 12, 12],
+        },
+    )
+    mx.random.seed(7510)
+    indexer = qwen4_exp.QSAIndexer(text_args)
+    indexer.set_dtype(mx.bfloat16)
+    mx.eval(indexer.parameters())
+
+    # 10-token vision prompt (table_len=10, delta=0): block 2 = [8, 9, 10, 11]
+    # straddles the image-table boundary at index 10; token 8 has spatial
+    # 3-axis coordinates (t=2, h=5, w=9) distinct from sequential [8, 8, 8].
+    table = mx.array(
+        [
+            [0, 1, 1, 1, 1, 1, 2, 2, 2, 2],
+            [0, 1, 1, 2, 2, 3, 4, 4, 5, 5],
+            [0, 1, 2, 1, 2, 3, 7, 8, 9, 10],
+        ],
+        dtype=mx.int32,
+    )
+    h_prefill = (mx.random.normal((1, 10, 128)) * 0.5).astype(mx.bfloat16)
+    h_dec = [(mx.random.normal((1, 1, 128)) * 0.5).astype(mx.bfloat16) for _ in range(8)]
+    h_followup = (mx.random.normal((1, 6, 128)) * 0.5).astype(mx.bfloat16)
+    mx.eval(table, h_prefill, *h_dec, h_followup)
+
+    real_compiled = indexer._call_rows_compiled
+
+    def _run_sequence(compiled_enabled: bool) -> tuple[qwen4_exp.QSACache, list[int]]:
+        from mtplx.attention_context import attention_phase, vision_rope
+
+        monkeypatch.setenv("MTPLX_COMPILED_QSA_INDEXER", "1" if compiled_enabled else "0")
+        monkeypatch.setenv("MTPLX_FUSED_QSA_INDEXER", "1")
+        cache = qwen4_exp.QSACache(compress_ratio=4)
+        compiled_positions: list[int] = []
+
+        def _spy_compiled(hidden, pos_start, c, qk_rows, *, mode):
+            compiled_positions.append(int(pos_start))
+            return real_compiled(hidden, pos_start, c, qk_rows, mode=mode)
+
+        monkeypatch.setattr(indexer, "_call_rows_compiled", _spy_compiled)
+
+        with vision_rope(table, 0):
+            # 1. Eager vision prefill (tokens 0..9 -> 2 pooled blocks + tail [8, 9]).
+            with attention_phase("prefill"):
+                indexer(h_prefill, 0, cache)
+            cache.kv.offset = 10
+            # 2. Decode steps 10..17: steps 10..14 stay eager so compiled 1D-RoPE
+            #    re-pooling never clobbers image block 1 or straddling block 2;
+            #    steps 15, 16, 17 run compiled and MUST keep position_ids updated.
+            for step, h_step in enumerate(h_dec):
+                pos = 10 + step
+                indexer(h_step, pos, cache)
+                cache.kv.offset = pos + 1
+            # 3. Eager follow-up prefill (tokens 18..23 -> completes blocks 4 and 5,
+            #    reading cache.position_ids[:, 16] written during compiled decode!).
+            monkeypatch.setenv("MTPLX_COMPILED_QSA_INDEXER", "0")
+            with attention_phase("prefill"):
+                indexer(h_followup, 18, cache)
+            cache.kv.offset = 24
+        mx.eval(cache.pooled, cache.position_ids)
+        return cache, compiled_positions
+
+    cache_eager, eager_compiled_pos = _run_sequence(compiled_enabled=False)
+    cache_comp, comp_compiled_pos = _run_sequence(compiled_enabled=True)
+
+    assert eager_compiled_pos == []
+    # Steps 10..14 protect image block 1 & straddling block 2; steps 15, 16, 17
+    # run compiled and record exact position_ids for eager follow-up prefill at 18.
+    assert comp_compiled_pos == [15, 16, 17]
+    assert cache_comp.position_ids is not None
+    assert np.array_equal(
+        np.asarray(cache_comp.position_ids[:, :24]),
+        np.asarray(cache_eager.position_ids[:, :24]),
+    )
+    assert cache_comp.pooled_len == cache_eager.pooled_len == 6
+    max_diff = float(
+        np.abs(
+            np.asarray(cache_comp.pooled[:, :6, :].astype(mx.float32))
+            - np.asarray(cache_eager.pooled[:, :6, :].astype(mx.float32))
+        ).max()
+    )
+    assert max_diff < 1e-3, f"vision compiled decode -> eager follow-up pooled max_diff={max_diff:.4f}"
+
+
+@gpu
+def test_gpu_qsa_write_pooled_skips_eager_f32_mirror_at_direct_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_qsa_pooled_direct_min_blocks() defaults to 4096 across all RAM sizes, and
+    QSACache.write_pooled skips building the eager FP32 pooled_f32_t mirror once
+    nb_total >= 4096 while pooled_f32_view still rebuilds lazily on demand."""
+    monkeypatch.delenv("MTPLX_QWEN4_QSA_POOLED_DIRECT_MIN_BLOCKS", raising=False)
+    monkeypatch.delenv("MTPLX_QWEN4_QSA_POOLED_DIRECT", raising=False)
+
+    assert qwen4_exp._qsa_pooled_direct_min_blocks(16 * GIB) == 4096
+    assert qwen4_exp._qsa_pooled_direct_min_blocks(128 * GIB) == 4096
+
+    cache = qwen4_exp.QSACache(compress_ratio=4)
+    blocks = (mx.random.normal((1, 4096, 16)) * 0.5).astype(mx.bfloat16)
+    mx.eval(blocks)
+    cache.write_pooled(blocks, 0, 4096)
+
+    assert cache.pooled_len == 4096
+    assert cache.pooled_f32_t is None
+
+    # Lazy rebuild still works identically whenever a fallback path requests it.
+    view = cache.pooled_f32_view(4096)
+    mx.eval(view)
+    assert tuple(view.shape) == (1, 1, 16, 4096)
+    assert view.dtype == mx.float32
+    expected = mx.swapaxes(blocks.astype(mx.float32), 1, 2)[:, None]
+    mx.eval(expected)
+    assert np.array_equal(np.asarray(view), np.asarray(expected))
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_gpu_commit_verified_window_batched_gdn_kernel_parity_bf16_and_fp16(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: mx.Dtype,
+) -> None:
+    """commit_verified_window_batched engages gdn_batched_commit ON by default
+    and matches the eager per-slot rollback path for B=4, S=4, keep=[1, 2, 4, 3]."""
+    model = _tiny_qwen4_model(
+        indexer_budget=32,
+        indexer_compress_ratio=4,
+        with_mtp=False,
+        with_ple=False,
+        seed=1201,
+    )
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+
+    prompts = [
+        [10 + i for i in range(12)],
+        [30 + i for i in range(16)],
+        [50 + i for i in range(20)],
+        [70 + i for i in range(14)],
+    ]
+    verify_ids = mx.array(
+        [[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34], [41, 42, 43, 44]],
+        dtype=mx.int32,
+    )
+    next_ids = mx.array([[5], [6], [7], [8]], dtype=mx.int32)
+    keeps = [1, 2, 4, 3]
+
+    def _run_commit(use_kernel: bool):
+        monkeypatch.setenv("MTPLX_QWEN4_GDN_BATCHED_COMMIT", "1" if use_kernel else "0")
+        qwen4_exp.reset_v3_route_counters()
+        caches = []
+        for p in prompts:
+            c = model.make_cache()
+            lg = model(mx.array([p], dtype=mx.int32), cache=c)
+            mx.eval(lg)
+            caches.append(c)
+        batch = qwen4_exp.merge_qwen4_caches(caches)
+        snap = qwen4_exp.snapshot_qwen4_batch_states(batch)
+        tok = qwen4_exp._VERIFY_CAPTURE.set(True)
+        try:
+            lg_v = model(verify_ids, cache=batch)
+            mx.eval(lg_v)
+        finally:
+            qwen4_exp._VERIFY_CAPTURE.reset(tok)
+        ok = model.model.commit_verified_window_batched(
+            batch, snap, keep_tokens_per_slot=keeps, verified_tokens=4
+        )
+        assert ok is True
+        lg_next = model(next_ids, cache=batch)
+        mx.eval(lg_next)
+        return batch, lg_next, qwen4_exp.v3_route_counters()
+
+    batch_kern, lg_kern, counters_kern = _run_commit(use_kernel=True)
+    batch_eager, lg_eager, counters_eager = _run_commit(use_kernel=False)
+
+    assert counters_kern.get("gdn_batched_commit", 0) > 0
+    assert counters_eager.get("gdn_batched_commit", 0) == 0
+
+    for entry_k, entry_e in zip(batch_kern, batch_eager):
+        if isinstance(entry_k, qwen4_exp.BatchedQSACache):
+            assert entry_k.offsets == entry_e.offsets
+            continue
+        mx.eval(entry_k[0], entry_k[1], entry_e[0], entry_e[1])
+        conv_diff = float(
+            np.abs(
+                np.asarray(entry_k[0].astype(mx.float32))
+                - np.asarray(entry_e[0].astype(mx.float32))
+            ).max()
+        )
+        ssm_diff = float(
+            np.abs(
+                np.asarray(entry_k[1].astype(mx.float32))
+                - np.asarray(entry_e[1].astype(mx.float32))
+            ).max()
+        )
+        assert conv_diff < 1e-3, f"GDN batched commit conv diff ({dtype}): {conv_diff:.3e}"
+        assert ssm_diff < 1e-3, f"GDN batched commit ssm diff ({dtype}): {ssm_diff:.3e}"
+
+    logits_diff = float(
+        np.abs(
+            np.asarray(lg_kern.astype(mx.float32)) - np.asarray(lg_eager.astype(mx.float32))
+        ).max()
+    )
+    assert logits_diff < 2e-2, f"Post-commit decode logits diff ({dtype}): {logits_diff:.3e}"
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize(
+    "batch_size,seq_len",
+    [(4, 3), (8, 1), (4, 4), (8, 4)],
+)
+def test_gpu_hc_verify_read_batched_parity_b4_and_b8_bf16_and_fp16(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: mx.Dtype,
+    batch_size: int,
+    seq_len: int,
+) -> None:
+    """hc_verify_read unlocks batched B>1 verify widths up to hc_verify_read.MAX_ROWS
+    via flatten/reshape (engaging at B=4,S=3 -> 12 and B=8,S=1 -> 8, and up to 64
+    when MAX_ROWS allows) while matching eager parity at B=4,S=4 and B=8,S=4 for
+    both BF16 & FP16."""
+    from mtplx.attention_context import attention_phase
+    from mtplx.kernels import hc_verify_read
+
+    monkeypatch.delenv(hc_verify_read.ENV, raising=False)
+    monkeypatch.delenv("MTPLX_FUSED_HC", raising=False)
+
+    model = _tiny_qwen4_model(
+        indexer_budget=32,
+        indexer_compress_ratio=4,
+        with_mtp=False,
+        with_ple=False,
+        seed=1300 + batch_size * 10 + seq_len,
+    )
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+
+    rows = batch_size * seq_len
+    hc_verify_read.reset_for_tests()
+    try:
+        info = hc_verify_read.install(model.model, rows=(4,))
+        if not info.get("installed"):
+            pytest.skip(f"hc_verify_read unavailable on this GPU: {info.get('disabled_reason')}")
+
+        reader = model.model.layers[0].attn_hyper_connection
+        mx.random.seed(1350 + batch_size * 10 + seq_len)
+        x = (mx.random.normal((batch_size, seq_len, reader.hc_count * reader.hidden_size)) * 0.5).astype(dtype)
+        mx.eval(x)
+
+        caches_fast = [model.make_cache() for _ in range(batch_size)]
+        caches_ref = [model.make_cache() for _ in range(batch_size)]
+        for b in range(batch_size):
+            p = mx.array([[10 + b * 7 + t for t in range(8)]], dtype=mx.int32)
+            mx.eval(model(p, cache=caches_fast[b]), model(p, cache=caches_ref[b]))
+        batch_fast = qwen4_exp.merge_qwen4_caches(caches_fast)
+        batch_ref = qwen4_exp.merge_qwen4_caches(caches_ref)
+        step_ids = mx.array(
+            [[20 + b * seq_len + s for s in range(seq_len)] for b in range(batch_size)],
+            dtype=mx.int32,
+        )
+
+        with attention_phase("decode_verify"):
+            lg_fast = model(step_ids, cache=batch_fast)
+            m_fast, w_fast, i_fast = reader(x)
+        mx.eval(lg_fast, m_fast, w_fast, i_fast)
+
+        eng = hc_verify_read.engagement()
+        if rows <= hc_verify_read.MAX_ROWS:
+            assert (hc_verify_read.EAGER_VERIFY, rows) in eng["engaged_eager"], eng
+
+        # Eager reference with hc_verify_read disabled.
+        monkeypatch.setenv(hc_verify_read.ENV, "0")
+        with attention_phase("decode_verify"):
+            lg_ref = model(step_ids, cache=batch_ref)
+            m_ref, w_ref, i_ref = reader(x)
+        mx.eval(lg_ref, m_ref, w_ref, i_ref)
+
+        assert tuple(m_fast.shape) == (batch_size, seq_len, reader.hidden_size)
+        assert tuple(w_fast.shape) == tuple(x.shape)
+        assert tuple(i_fast.shape) == (batch_size, seq_len, reader.hc_count)
+        m_diff = float(np.abs(np.asarray(m_fast.astype(mx.float32)) - np.asarray(m_ref.astype(mx.float32))).max())
+        i_diff = float(np.abs(np.asarray(i_fast.astype(mx.float32)) - np.asarray(i_ref.astype(mx.float32))).max())
+        lg_diff = float(np.abs(np.asarray(lg_fast.astype(mx.float32)) - np.asarray(lg_ref.astype(mx.float32))).max())
+        assert m_diff < 5e-3, f"GatedResidual mixed diff ({dtype}, B={batch_size}, S={seq_len}): {m_diff:.3e}"
+        assert i_diff < 5e-3, f"GatedResidual inject diff ({dtype}, B={batch_size}, S={seq_len}): {i_diff:.3e}"
+        assert lg_diff < 5e-2, f"Batched model logits diff ({dtype}, B={batch_size}, S={seq_len}): {lg_diff:.3e}"
+        if rows <= hc_verify_read.MAX_ROWS:
+            # Class A bit-exact parity on GatedResidual when hc_verify_read serves!
+            assert np.array_equal(np.asarray(m_fast.view(mx.uint16)), np.asarray(m_ref.view(mx.uint16)))
+            assert np.array_equal(np.asarray(i_fast.view(mx.uint16)), np.asarray(i_ref.view(mx.uint16)))
+    finally:
+        hc_verify_read.reset_for_tests()
+
+
+@gpu
+@pytest.mark.parametrize("phase", ["decode", "decode_verify"])
+@pytest.mark.parametrize(
+    "batch_size,seq_len",
+    [(2, 1), (9, 1), (4, 3), (8, 4)],
+)
+def test_gpu_hc_verify_read_batched_decode_and_verify_phases_no_value_error_exact_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    batch_size: int,
+    seq_len: int,
+) -> None:
+    """Real installed HC at B=2,S=1, B=9,S=1, B=4,S=3 (<= EAGER_MAX_ROWS) and
+    B=8,S=4 (> EAGER_MAX_ROWS fallback) works cleanly in BOTH attention_phase('decode')
+    and attention_phase('decode_verify') with zero ValueError and exact stock parity."""
+    from mtplx.attention_context import attention_phase
+    from mtplx.kernels import hc_verify_read
+
+    monkeypatch.delenv(hc_verify_read.ENV, raising=False)
+    monkeypatch.delenv("MTPLX_FUSED_HC", raising=False)
+
+    dtype = mx.bfloat16
+    model = _tiny_qwen4_model(
+        indexer_budget=32,
+        indexer_compress_ratio=4,
+        with_mtp=False,
+        with_ple=False,
+        seed=2100 + batch_size * 10 + seq_len + (0 if phase == "decode" else 1),
+    )
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+
+    rows = batch_size * seq_len
+    hc_verify_read.reset_for_tests()
+    try:
+        info = hc_verify_read.install(model.model, rows=(4,))
+        if not info.get("installed"):
+            pytest.skip(f"hc_verify_read unavailable on this GPU: {info.get('disabled_reason')}")
+
+        reader = model.model.layers[0].attn_hyper_connection
+        mx.random.seed(2200 + batch_size * 10 + seq_len)
+        x = (mx.random.normal((batch_size, seq_len, reader.hc_count * reader.hidden_size)) * 0.5).astype(dtype)
+        block = (mx.random.normal((batch_size, seq_len, reader.hidden_size)) * 0.5).astype(dtype)
+        gates = mx.random.uniform(0.0, 2.0, (batch_size, seq_len, reader.hc_count)).astype(dtype)
+        mx.eval(x, block, gates)
+
+        caches_fast = [model.make_cache() for _ in range(batch_size)]
+        caches_ref = [model.make_cache() for _ in range(batch_size)]
+        for b in range(batch_size):
+            p = mx.array([[10 + b * 5 + t for t in range(8)]], dtype=mx.int32)
+            mx.eval(model(p, cache=caches_fast[b]), model(p, cache=caches_ref[b]))
+        batch_fast = qwen4_exp.merge_qwen4_caches(caches_fast)
+        batch_ref = qwen4_exp.merge_qwen4_caches(caches_ref)
+        step_ids = mx.array(
+            [[20 + b * seq_len + s for s in range(seq_len)] for b in range(batch_size)],
+            dtype=mx.int32,
+        )
+
+        with attention_phase(phase):
+            lg_fast = model(step_ids, cache=batch_fast)
+            m_fast, w_fast, i_fast = reader(x)
+            mp_fast, wp_fast, ip_fast = reader(x, pending=(block, gates))
+        mx.eval(lg_fast, m_fast, w_fast, i_fast, mp_fast, wp_fast, ip_fast)
+
+        eng = hc_verify_read.engagement()
+        if rows <= hc_verify_read.EAGER_MAX_ROWS:
+            assert (hc_verify_read.EAGER_VERIFY, rows) in eng["engaged_eager"], (phase, rows, eng)
+        else:
+            assert (hc_verify_read.EAGER_VERIFY, rows) not in eng["engaged_eager"], (phase, rows, eng)
+
+        monkeypatch.setenv(hc_verify_read.ENV, "0")
+        with attention_phase(phase):
+            lg_ref = model(step_ids, cache=batch_ref)
+            m_ref, w_ref, i_ref = reader(x)
+            mp_ref, wp_ref, ip_ref = reader(x, pending=(block, gates))
+        mx.eval(lg_ref, m_ref, w_ref, i_ref, mp_ref, wp_ref, ip_ref)
+
+        assert np.array_equal(np.asarray(m_fast.view(mx.uint16)), np.asarray(m_ref.view(mx.uint16)))
+        assert np.array_equal(np.asarray(w_fast.view(mx.uint16)), np.asarray(w_ref.view(mx.uint16)))
+        assert np.array_equal(np.asarray(i_fast.view(mx.uint16)), np.asarray(i_ref.view(mx.uint16)))
+        assert np.array_equal(np.asarray(mp_fast.view(mx.uint16)), np.asarray(mp_ref.view(mx.uint16)))
+        assert np.array_equal(np.asarray(wp_fast.view(mx.uint16)), np.asarray(wp_ref.view(mx.uint16)))
+        assert np.array_equal(np.asarray(ip_fast.view(mx.uint16)), np.asarray(ip_ref.view(mx.uint16)))
+        lg_diff = float(np.abs(np.asarray(lg_fast.astype(mx.float32)) - np.asarray(lg_ref.astype(mx.float32))).max())
+        assert lg_diff < 5e-2, f"Batched model logits diff ({phase}, B={batch_size}, S={seq_len}): {lg_diff:.3e}"
+    finally:
+        hc_verify_read.reset_for_tests()
+

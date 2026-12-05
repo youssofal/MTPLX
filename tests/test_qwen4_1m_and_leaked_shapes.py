@@ -902,20 +902,26 @@ def test_memory_plan_smode_kv_mode_wiring_and_lossless_invariance() -> None:
     p_lossless = build_smode_profile(
         ComputeMode.LOSSLESS, model_type="qwen4", chip_tier=ChipTier.M5_NAX, is_dual_die=False
     )
-    p_std = build_smode_profile(
+    p_qsa_std = build_smode_profile(
         ComputeMode.SMODE_STANDARD, model_type="qwen4", chip_tier=ChipTier.M5_NAX, is_dual_die=False
     )
-    p_ext = build_smode_profile(
+    p_qsa_ext = build_smode_profile(
         ComputeMode.SMODE_EXTREME, model_type="qwen4", chip_tier=ChipTier.M5_NAX, is_dual_die=False
+    )
+    p_dense_std = build_smode_profile(
+        ComputeMode.SMODE_STANDARD, model_type="qwen3_8", chip_tier=ChipTier.M5_NAX, is_dual_die=False
+    )
+    p_dense_ext = build_smode_profile(
+        ComputeMode.SMODE_EXTREME, model_type="qwen3_8", chip_tier=ChipTier.M5_NAX, is_dual_die=False
     )
 
     # Profile unwrapping & kv_mode normalization
     assert normalize_compute_mode(p_lossless) == "lossless"
-    assert normalize_compute_mode(p_std) == "smode_std"
-    assert normalize_compute_mode(p_ext) == "smode_extreme"
+    assert normalize_compute_mode(p_qsa_std) == "smode_std"
+    assert normalize_compute_mode(p_qsa_ext) == "smode_extreme"
     assert normalize_kv_mode(p_lossless) == "lossless"
-    assert normalize_kv_mode(p_std) == "rot_int8"
-    assert normalize_kv_mode(p_ext) == "rot_k5v4"
+    assert normalize_kv_mode(p_qsa_std) == "rot_int8"
+    assert normalize_kv_mode(p_qsa_ext) == "rot_k5v4"
     assert normalize_kv_mode(KvLayout.TIERED_ROT8) == "rot_int8"
     assert normalize_kv_mode(KvLayout.TIERED_ROT_K5V4) == "rot_k5v4"
 
@@ -923,10 +929,23 @@ def test_memory_plan_smode_kv_mode_wiring_and_lossless_invariance() -> None:
     assert kv_byte_factor_for_mode() == 1.0
     assert kv_byte_factor_for_mode("lossless") == 1.0
     assert kv_byte_factor_for_mode(p_lossless) == 1.0
+    # Explicit kv_mode keeps compressed factors intact.
     assert kv_byte_factor_for_mode(kv_mode="rot_int8") == KV_MODE_BYTE_FACTOR["rot_int8"] == COMPUTE_MODE_KV_FACTOR["smode_std"]
     assert kv_byte_factor_for_mode(kv_mode="rot_k5v4") == KV_MODE_BYTE_FACTOR["rot_k5v4"] == COMPUTE_MODE_KV_FACTOR["smode_extreme"]
-    assert kv_byte_factor_for_mode(p_std) == COMPUTE_MODE_KV_FACTOR["smode_std"]
-    assert kv_byte_factor_for_mode(p_ext) == COMPUTE_MODE_KV_FACTOR["smode_extreme"]
+    # Dense full-KV profiles (kv_quant_runtime_enabled=True) get compressed KV pricing.
+    assert p_dense_std.kv_quant_runtime_enabled is True
+    assert p_dense_ext.kv_quant_runtime_enabled is True
+    assert kv_byte_factor_for_mode(p_dense_std) == COMPUTE_MODE_KV_FACTOR["smode_std"]
+    assert kv_byte_factor_for_mode(p_dense_ext) == COMPUTE_MODE_KV_FACTOR["smode_extreme"]
+    # QSA profiles disable runtime KV quant (kv_quant_runtime_enabled=False), so
+    # capacity pricing honestly charges full-width 1.0x KV unless kv_mode is overridden.
+    assert p_qsa_std.kv_quant_runtime_enabled is False
+    assert p_qsa_ext.kv_quant_runtime_enabled is False
+    assert p_qsa_std.effective_runtime_kv_mode == KV_MODE_LOSSLESS
+    assert p_qsa_ext.effective_runtime_kv_mode == KV_MODE_LOSSLESS
+    assert kv_byte_factor_for_mode(p_qsa_std) == 1.0
+    assert kv_byte_factor_for_mode(p_qsa_ext) == 1.0
+    assert kv_byte_factor_for_mode(p_qsa_std, kv_mode="rot_int8") == COMPUTE_MODE_KV_FACTOR["smode_std"]
 
     # Default plan_memory() vs explicit compute_mode="lossless", kv_mode="lossless" bit-identical
     base_plan = plan_memory(
@@ -949,9 +968,9 @@ def test_memory_plan_smode_kv_mode_wiring_and_lossless_invariance() -> None:
 
 
 def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
-    """Prove 32 GB Mac running Qwen4-27B unlocks 262K+ under S-Mode vs Lossless lockout."""
+    """Prove 32 GB Mac full-KV 27B unlocks 262K+ under S-Mode while QSA honestly prices full KV."""
     cfg_27b = _qwen4_27b_dense_config(max_position_embeddings=CONTEXT_1M)
-    weights_27b_4bit = 16_000_000_000  # ~16 GB (~14.9 GiB) 4-bit Qwen4-27B weights
+    weights_27b_4bit = 16_000_000_000  # ~16 GB (~14.9 GiB) 4-bit 27B weights
     kv_bpt = dense_kv_bytes_per_token_from_config(cfg_27b)
     assert kv_bpt == 65_536
 
@@ -987,8 +1006,9 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
     assert p_ext_24g.kv_mode == KV_MODE_ROT_K5V4
 
     # 2. Under standard 32 GB Mac raised wired_limit (28 GiB usable, 4 GiB OS headroom):
-    #    Lossless is STILL locked out of 262K (~144K max), whereas BOTH S-Mode Standard
-    #    AND S-Mode Extreme fit 262,144+ tokens cleanly!
+    #    Dense full-KV 27B (qwen3_8, kv_quant_runtime_enabled=True) lifts from <262K
+    #    to >=262K in BOTH Standard and Extreme, whereas QSA (kv_quant_runtime_enabled=False)
+    #    honestly prices full-width KV so small Macs never over-admit!
     p_loss_28g = plan_memory(
         total_ram_bytes=32 * GIB,
         model_weights_bytes=weights_27b_4bit,
@@ -997,7 +1017,33 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
         wired_limit_bytes=28 * GIB,
         model_max_context=CONTEXT_1M,
     )
-    p_std_28g = plan_memory(
+    p_dense_std_28g = plan_memory(
+        total_ram_bytes=32 * GIB,
+        model_weights_bytes=weights_27b_4bit,
+        kv_bytes_per_token=kv_bpt,
+        compute_mode=build_smode_profile(
+            ComputeMode.SMODE_STANDARD,
+            model_type="qwen3_8",
+            chip_tier=ChipTier.M5_NAX,
+            is_dual_die=False,
+        ),
+        wired_limit_bytes=28 * GIB,
+        model_max_context=CONTEXT_1M,
+    )
+    p_dense_ext_28g = plan_memory(
+        total_ram_bytes=32 * GIB,
+        model_weights_bytes=weights_27b_4bit,
+        kv_bytes_per_token=kv_bpt,
+        compute_mode=build_smode_profile(
+            ComputeMode.SMODE_EXTREME,
+            model_type="qwen3_8",
+            chip_tier=ChipTier.M5_NAX,
+            is_dual_die=False,
+        ),
+        wired_limit_bytes=28 * GIB,
+        model_max_context=CONTEXT_1M,
+    )
+    p_qsa_std_28g = plan_memory(
         total_ram_bytes=32 * GIB,
         model_weights_bytes=weights_27b_4bit,
         kv_bytes_per_token=kv_bpt,
@@ -1010,26 +1056,18 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
         wired_limit_bytes=28 * GIB,
         model_max_context=CONTEXT_1M,
     )
-    p_ext_28g = plan_memory(
-        total_ram_bytes=32 * GIB,
-        model_weights_bytes=weights_27b_4bit,
-        kv_bytes_per_token=kv_bpt,
-        compute_mode=build_smode_profile(
-            ComputeMode.SMODE_EXTREME,
-            model_type="qwen4",
-            chip_tier=ChipTier.M5_NAX,
-            is_dual_die=False,
-        ),
-        wired_limit_bytes=28 * GIB,
-        model_max_context=CONTEXT_1M,
-    )
     assert p_loss_28g.context_window_fit < CONTEXT_262K
-    assert p_std_28g.context_window_fit >= CONTEXT_262K
-    assert p_ext_28g.context_window_fit >= CONTEXT_262K * 1.5
+    assert p_dense_std_28g.context_window_fit >= CONTEXT_262K
+    assert p_dense_ext_28g.context_window_fit >= CONTEXT_262K * 1.5
+    assert p_qsa_std_28g.kv_mode == KV_MODE_LOSSLESS
+    assert p_qsa_std_28g.kv_bytes_per_token_effective == kv_bpt
+    assert p_qsa_std_28g.context_window_fit == p_loss_28g.context_window_fit
 
-    # 3. Unified physical admission (including QSA aux + GDN state + GDN undo + COW tail
-    #    + fused tiled QSA sparse flash) at 262,144 tokens on 32 GB Mac:
-    #    Lossless is REFUSED (admitted=False), S-Mode Extreme is ADMITTED (admitted=True)!
+    # 3. Unified physical admission at 262,144 tokens on 32 GB Mac:
+    #    - QSA models where runtime disables KV quant MUST charge full-width KV
+    #      (e.g. 5.00 GiB on Qwen4-35B-A3B at 262K, NEVER 2.75 GiB!), while still
+    #      compressing QSA pooled-key mirror and GDN state.
+    #    - Explicit kv_mode="rot_k5v4" (or dense full-KV models) still applies compressed KV.
     profile_27b = ModelMemoryProfile(
         model_weights_bytes=weights_27b_4bit,
         config=cfg_27b,
@@ -1043,27 +1081,191 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
         compute_mode="lossless",
         wired_limit_bytes=28 * GIB,
     )
-    adm_std = plan_unified_admission(
+    adm_qsa_std = plan_unified_admission(
         total_ram_bytes=32 * GIB,
         model_profile=profile_27b,
         context_len=CONTEXT_262K,
         compute_mode="smode_std",
         wired_limit_bytes=28 * GIB,
     )
-    adm_ext = plan_unified_admission(
+    adm_ext_explicit_kv = plan_unified_admission(
         total_ram_bytes=32 * GIB,
         model_profile=profile_27b,
         context_len=CONTEXT_262K,
         compute_mode="smode_extreme",
+        kv_mode=KV_MODE_ROT_K5V4,
         wired_limit_bytes=28 * GIB,
     )
     assert adm_loss.admitted is False
     assert adm_loss.committed_kv_bytes == 16 * GIB
-    assert adm_std.committed_kv_bytes < adm_loss.committed_kv_bytes * 0.60
-    assert adm_ext.committed_kv_bytes < adm_loss.committed_kv_bytes * 0.36
-    assert adm_ext.admitted is True
-    assert adm_ext.committed_qsa_aux_bytes < adm_loss.committed_qsa_aux_bytes
-    assert adm_ext.committed_gdn_bytes < adm_loss.committed_gdn_bytes
+    # QSA default runtime disables KV quant -> honest 16 GiB KV, NOT 8.8 GiB!
+    assert adm_qsa_std.committed_kv_bytes == 16 * GIB
+    assert adm_qsa_std.admitted is False
+    assert adm_qsa_std.committed_qsa_aux_bytes < adm_loss.committed_qsa_aux_bytes
+    # Live GDN recurrent state stays FP32 unless runtime live compression is active.
+    assert adm_qsa_std.committed_gdn_bytes == adm_loss.committed_gdn_bytes
+    # Explicit kv_mode override still compresses KV when requested.
+    assert adm_ext_explicit_kv.committed_kv_bytes < adm_loss.committed_kv_bytes * 0.36
+    assert adm_ext_explicit_kv.admitted is True
+
+    # Honest 262K Qwen4-35B-A3B pricing: 10 full layers * 2 * 2 * 256 * 2 B = 20,480 B/tok -> 5.00 GiB!
+    # Must NEVER price 2.75 GiB when runtime allocates 5.00 GiB!
+    profile_35b_qsa = ModelMemoryProfile(
+        model_weights_bytes=int(20.0 * GIB),
+        config=_qwen4_35b_a3b_1118_config(),
+        has_mtp=True,
+        fused_qsa_sparse_flash=True,
+    )
+    p_35b_smode = build_smode_profile(
+        ComputeMode.SMODE_STANDARD,
+        model_type="qwen4_moe",
+        chip_tier=ChipTier.M5_NAX,
+        is_dual_die=False,
+    )
+    for cm in ("smode_std", p_35b_smode):
+        adm_35b = plan_unified_admission(
+            total_ram_bytes=32 * GIB,
+            model_profile=profile_35b_qsa,
+            context_len=CONTEXT_262K,
+            compute_mode=cm,
+        )
+        assert adm_35b.committed_kv_bytes == 5 * GIB
+        assert adm_35b.kv_bytes_per_token_effective == 20_480
+        # 20 GiB weights + 5 GiB KV + transients > 24 GiB 32 GB Mac envelope -> MUST refuse!
+        assert adm_35b.admitted is False
+
+    # Dense full-KV 27B (no QSA indexer) retains compressed S-Mode KV pricing in plan_unified_admission.
+    dense_27b_cfg = dict(cfg_27b)
+    dense_27b_cfg["text_config"] = {
+        k: v
+        for k, v in cfg_27b["text_config"].items()
+        if not k.startswith("indexer_")
+    }
+    dense_27b_cfg["model_type"] = "qwen3_8"
+    dense_27b_cfg["text_config"]["model_type"] = "qwen3_8_text"
+    dense_profile_27b = ModelMemoryProfile(
+        model_weights_bytes=weights_27b_4bit,
+        config=dense_27b_cfg,
+        has_mtp=True,
+    )
+    adm_dense_std = plan_unified_admission(
+        total_ram_bytes=32 * GIB,
+        model_profile=dense_profile_27b,
+        context_len=CONTEXT_262K,
+        compute_mode="smode_std",
+        wired_limit_bytes=28 * GIB,
+    )
+    adm_dense_ext = plan_unified_admission(
+        total_ram_bytes=32 * GIB,
+        model_profile=dense_profile_27b,
+        context_len=CONTEXT_262K,
+        compute_mode="smode_extreme",
+        wired_limit_bytes=28 * GIB,
+    )
+    assert adm_dense_std.committed_kv_bytes < 16 * GIB * 0.60
+    assert adm_dense_ext.committed_kv_bytes < 16 * GIB * 0.36
+    assert adm_dense_ext.admitted is True
+
+
+def test_profile_to_dict_merge_preserves_kv_quant_runtime_disabled_and_honest_gdn() -> None:
+    """Merging SModeProfile.to_dict() into a config dict must yield the exact same
+    full-width KV budget as passing the SModeProfile object directly (never treating
+    the serialized profile's kv_mode as an explicit user override when
+    kv_quant_runtime_enabled is False), and live GDN state stays 1.0x FP32 by default."""
+    cfg_27b = _qwen4_27b_dense_config()
+    weights_27b = int(16.0 * GIB)
+    kv_bpt_27b = dense_kv_bytes_per_token_from_config(cfg_27b)
+    assert kv_bpt_27b == 65_536
+
+    for mode_enum in (ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME):
+        prof = build_smode_profile(
+            mode_enum,
+            model_type="qwen4",
+            chip_tier=ChipTier.M5_NAX,
+            is_dual_die=False,
+        )
+        assert prof.kv_quant_runtime_enabled is False
+        prof_dict = prof.to_dict()
+        assert prof_dict["kv_quant_runtime_enabled"] is False
+        assert prof_dict["kv_mode"] != KV_MODE_LOSSLESS
+
+        # 1. Passing SModeProfile object directly vs merging profile.to_dict() into config dict
+        #    vs passing profile.to_dict() as compute_mode -> all must charge full 16.00 GiB KV!
+        adm_obj = plan_unified_admission(
+            total_ram_bytes=32 * GIB,
+            model_profile={**cfg_27b, "model_weights_bytes": weights_27b},
+            context_len=CONTEXT_262K,
+            compute_mode=prof,
+            wired_limit_bytes=28 * GIB,
+        )
+        adm_merged = plan_unified_admission(
+            total_ram_bytes=32 * GIB,
+            model_profile={**cfg_27b, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=CONTEXT_262K,
+            wired_limit_bytes=28 * GIB,
+        )
+        adm_cm_dict = plan_unified_admission(
+            total_ram_bytes=32 * GIB,
+            model_profile=ModelMemoryProfile(
+                model_weights_bytes=weights_27b,
+                config=cfg_27b,
+                fused_qsa_sparse_flash=True,
+            ),
+            context_len=CONTEXT_262K,
+            compute_mode=prof_dict,
+            wired_limit_bytes=28 * GIB,
+        )
+        assert adm_obj.committed_kv_bytes == 16 * GIB
+        assert adm_merged.committed_kv_bytes == adm_obj.committed_kv_bytes == 16 * GIB
+        assert adm_cm_dict.committed_kv_bytes == adm_obj.committed_kv_bytes == 16 * GIB
+        assert adm_merged.kv_bytes_per_token_effective == adm_obj.kv_bytes_per_token_effective == kv_bpt_27b
+        assert adm_merged.committed_qsa_aux_bytes == adm_obj.committed_qsa_aux_bytes
+        assert adm_merged.committed_gdn_bytes == adm_obj.committed_gdn_bytes
+        assert adm_merged.admitted is False
+        assert adm_obj.admitted is False
+
+        # plan_memory with profile.to_dict() matches SModeProfile object identically.
+        pm_obj = plan_memory(
+            total_ram_bytes=32 * GIB,
+            model_weights_bytes=weights_27b,
+            kv_bytes_per_token=kv_bpt_27b,
+            compute_mode=prof,
+            wired_limit_bytes=28 * GIB,
+            model_max_context=CONTEXT_1M,
+        )
+        pm_dict = plan_memory(
+            total_ram_bytes=32 * GIB,
+            model_weights_bytes=weights_27b,
+            kv_bytes_per_token=kv_bpt_27b,
+            compute_mode=prof_dict,
+            wired_limit_bytes=28 * GIB,
+            model_max_context=CONTEXT_1M,
+        )
+        assert pm_dict.kv_mode == KV_MODE_LOSSLESS
+        assert pm_dict.kv_bytes_per_token_effective == pm_obj.kv_bytes_per_token_effective == kv_bpt_27b
+        assert pm_dict.context_window_fit == pm_obj.context_window_fit
+
+        # Explicit caller kv_mode override STILL works even when profile.to_dict() is merged.
+        adm_override = plan_unified_admission(
+            total_ram_bytes=32 * GIB,
+            model_profile={**cfg_27b, **prof_dict, "model_weights_bytes": weights_27b},
+            context_len=CONTEXT_262K,
+            kv_mode=KV_MODE_ROT_K5V4,
+            wired_limit_bytes=28 * GIB,
+        )
+        assert adm_override.committed_kv_bytes < 16 * GIB * 0.36
+
+    # Live GDN state pricing: 1.0x FP32 by default unless live_state_compressed=True.
+    gdn_loss = gdn_state_bytes_from_config(cfg_27b, compute_mode="lossless")
+    gdn_std_default = gdn_state_bytes_from_config(cfg_27b, compute_mode="smode_std")
+    gdn_ext_default = gdn_state_bytes_from_config(cfg_27b, compute_mode="smode_extreme")
+    gdn_std_live_comp = gdn_state_bytes_from_config(
+        cfg_27b, compute_mode="smode_std", live_state_compressed=True
+    )
+    assert gdn_loss > 0
+    assert gdn_std_default == gdn_loss
+    assert gdn_ext_default == gdn_loss
+    assert 0 < gdn_std_live_comp < gdn_loss
 
 
 @pytest.mark.parametrize(

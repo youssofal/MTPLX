@@ -497,28 +497,44 @@ def _build_qwen4_segments(
     segments: list[Qwen4Segment] = []
 
     # 1. System preamble turn: reasoning effort directive + optional tool definitions.
+    # Emit each tool schema line and the newline right after TOOL_CALL_OPEN as
+    # dedicated segments (matching official encoding_qwen4.py) so BPE cannot merge
+    # `\n{`, `}\n{`, `}\n<`, or `\n<` across protocol boundaries and Turn N+1
+    # prefix-cache token IDs stay byte-identical with Turn N generation.
     segments.append(Qwen4Segment("control", IM_START))
-    preamble = f"system\n{resolved_effort.system_directive}"
+    segments.append(Qwen4Segment("text", "system\n"))
+    segments.append(Qwen4Segment("text", resolved_effort.system_directive))
     if tools:
-        tool_json_block = _format_tool_schema_lines(tools)
+        segments.append(Qwen4Segment("text", "\n\n"))
         segments.append(
             Qwen4Segment(
                 "text",
-                preamble
-                + "\n\n# Tools\n\n"
-                + "You may call one or more functions to assist with the user query.\n\n"
-                + "You are provided with function signatures within <tools></tools> XML tags:\n"
-                + "<tools>\n"
-                + f"{tool_json_block}\n"
-                + "</tools>\n\n"
-                + "If you choose to call a function, use exactly this format:\n",
+                "# Tools\n\n"
+                "You may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n"
+                "<tools>\n",
+            )
+        )
+        for tool in tools:
+            segments.append(
+                Qwen4Segment(
+                    "text",
+                    json.dumps(_normalize_tool_spec(tool), ensure_ascii=False),
+                )
+            )
+            segments.append(Qwen4Segment("text", "\n"))
+        segments.append(
+            Qwen4Segment(
+                "text",
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
             )
         )
         segments.append(Qwen4Segment("control", TOOL_CALL_OPEN))
+        segments.append(Qwen4Segment("text", "\n"))
         segments.append(
             Qwen4Segment(
                 "text",
-                "\n<function={function-name}>\n"
+                "<function={function-name}>\n"
                 "<parameter={parameter-name}>\n"
                 "{parameter-value}\n"
                 "</parameter>\n"
@@ -526,8 +542,6 @@ def _build_qwen4_segments(
             )
         )
         segments.append(Qwen4Segment("control", TOOL_CALL_CLOSE))
-    else:
-        segments.append(Qwen4Segment("text", preamble))
     segments.append(Qwen4Segment("control", IM_END))
     segments.append(Qwen4Segment("text", "\n"))
 
@@ -602,7 +616,8 @@ def _build_qwen4_segments(
                         continue
                     call = _normalize_tool_call(raw_call)
                     segments.append(Qwen4Segment("control", TOOL_CALL_OPEN, is_assistant=True))
-                    body_parts = [f"\n<function={call['name']}>\n"]
+                    segments.append(Qwen4Segment("text", "\n", is_assistant=True))
+                    body_parts = [f"<function={call['name']}>\n"]
                     for param_name, param_value in call["arguments"].items():
                         rendered_value = (
                             param_value
