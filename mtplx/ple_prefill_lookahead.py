@@ -236,6 +236,34 @@ def strict_enabled() -> bool:
     )
 
 
+def refresh_env_flags() -> dict[str, bool]:
+    """Re-read the env flags that were cached at import time.
+
+    Called by :func:`mtplx.runtime_options.refresh_env_flags` via
+    :func:`mtplx.generation.refresh_env_flags` after the server stamps
+    the model family's runtime env (which happens after this module
+    was imported). Returns the live values as a receipt.
+    """
+
+    global _EARLY_ENABLED_CACHE, _ENABLED_CACHE, _STRICT_ENABLED_CACHE
+    # Invalidate the lru_cache by calling the underlying functions directly
+    early_enabled.cache_clear()
+    enabled.cache_clear()
+    strict_enabled.cache_clear()
+    # Also clear the row gather cache if it exists
+    try:
+        from mtplx.ple_row_gather import enabled as _row_gather_enabled
+        if hasattr(_row_gather_enabled, 'cache_clear'):
+            _row_gather_enabled.cache_clear()
+    except Exception:
+        pass
+    return {
+        "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY": early_enabled(),
+        "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD": enabled(),
+        "MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD_STRICT": strict_enabled(),
+    }
+
+
 _WARNED: set[str] = set()
 
 

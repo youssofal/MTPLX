@@ -1279,7 +1279,7 @@ def model_family_from_inspection(
     if backend_id == "inkling2_loop" or re.search(r"inkling[-_ ]?2[-_ ]mini", text, re.IGNORECASE):
         return "inkling2"
     if backend_id == "qwen4_exp" or _QWEN4_PREVIEW_MARKER.search(text):
-        # Qwen4-generation preview (Qwen3.8-Flash-Next). Own family key so
+        # Qwen4-generation preview (Qwen3.8-Flash-Next / Qwen4-MoE). Own family key so
         # sampler/draft/reasoning policy never rides the dense-27B qwen3_8
         # contract (#268 kept them apart by exclusion; this is the positive
         # identity).
@@ -1342,7 +1342,7 @@ def tune_policy_for_model(
     if family == "step":
         return STEP3P5_MTP_DESCRIPTOR.tune_policy
     if family == "qwen4_exp":
-        # Qwen 3.8 Flash-Next: backend qwen4_exp, can_run_verified=True, packs
+        # Qwen 3.8 Flash-Next / Qwen4-MoE: backend qwen4_exp, can_run_verified=True, packs
         # record mtp_depth_max 3. The allowlist stopped at qwen3_8, so tune
         # called the model unsupported.
         return TunePolicy(
