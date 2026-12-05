@@ -32,6 +32,7 @@ from mtplx.kernels.v3_affine_panel import (
     _v3_preamble,
     detect_device_profile,
     select_split_k,
+    supports_simdgroup_bfloat8x8,
 )
 
 CUT = "v3_dense_mlp"
@@ -67,13 +68,13 @@ struct V3DensePanelTg {
 };                                       // Total = 4,736 B (4.625 KiB <= 18 KiB)
 #else
 struct V3DensePanelTg {
-  mtplx_io_t x[kDenseBM * kDenseBK];     // 2,048 B
-  mtplx_io_t q[kDenseBN * kDenseBK];     // 4,096 B
-  float c8x8[kDenseNumSGs * 64u];        // 1,024 B
-  float x_sum[kDenseBM];                 //   128 B
-  float scale[kDenseBN];                 //   256 B
-  float bias[kDenseBN];                  //   256 B
-};                                       // Total = 7,808 B (7.625 KiB <= 18 KiB)
+  mtplx_sg_elem_t x[kDenseBM * kDenseBK];  // 2,048 B (16-bit) or 4,096 B (M1/M2 BF16->FP32)
+  mtplx_sg_elem_t q[kDenseBN * kDenseBK];  // 4,096 B (16-bit) or 8,192 B (M1/M2 BF16->FP32)
+  float c8x8[kDenseNumSGs * 64u];          // 1,024 B
+  float x_sum[kDenseBM];                   //   128 B
+  float scale[kDenseBN];                   //   256 B
+  float bias[kDenseBN];                    //   256 B
+};                                         // Total = 7,808 B (7.625 KiB) or 13,952 B (13.625 KiB) <= 18 KiB
 #endif
 
 static_assert(sizeof(V3DensePanelTg) <= kMoePanelMaxTgBytes,
@@ -483,7 +484,11 @@ _PANEL_DENSE_GATE_UP_BODY = """
       if (lm < m_valid && (k0 + lane) < k_end) {
         xv = float(x[uint64_t(m_tile + lm) * uint64_t(desc.K) + uint64_t(k0 + lane)]);
       }
+#if MTPLX_HAS_METAL4_MPP
       tg.x[lm * kDenseBK + lane] = mtplx_io_t(xv);
+#else
+      tg.x[lm * kDenseBK + lane] = mtplx_sg_elem_t(xv);
+#endif
       const float rsum = simd_sum(xv);
       if (lane == 0u) tg.x_sum[lm] = rsum;
     }
@@ -509,7 +514,7 @@ _PANEL_DENSE_GATE_UP_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[ln * kDenseBK + lane] = uint8_t(qv);
 #else
-      tg.q[ln * kDenseBK + lane] = mtplx_io_t(qv);
+      tg.q[ln * kDenseBK + lane] = mtplx_sg_elem_t(qv);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -576,7 +581,7 @@ _PANEL_DENSE_GATE_UP_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[ln * kDenseBK + lane] = uint8_t(qv);
 #else
-      tg.q[ln * kDenseBK + lane] = mtplx_io_t(qv);
+      tg.q[ln * kDenseBK + lane] = mtplx_sg_elem_t(qv);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -740,7 +745,11 @@ _PANEL_DENSE_DOWN_BODY = """
       if (lm < m_valid && (k0 + lane) < k_end) {
         xv = float(x[uint64_t(m_tile + lm) * uint64_t(desc.K) + uint64_t(k0 + lane)]);
       }
+#if MTPLX_HAS_METAL4_MPP
       tg.x[lm * kDenseBK + lane] = mtplx_io_t(xv);
+#else
+      tg.x[lm * kDenseBK + lane] = mtplx_sg_elem_t(xv);
+#endif
       const float rsum = simd_sum(xv);
       if (lane == 0u) tg.x_sum[lm] = rsum;
     }
@@ -765,7 +774,7 @@ _PANEL_DENSE_DOWN_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[ln * kDenseBK + lane] = uint8_t(qv);
 #else
-      tg.q[ln * kDenseBK + lane] = mtplx_io_t(qv);
+      tg.q[ln * kDenseBK + lane] = mtplx_sg_elem_t(qv);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -916,7 +925,7 @@ _DENSE_DOWN_REDUCE_BODY = """
 @lru_cache(maxsize=128)
 def _gemv_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int, rows_tile: int, split_out: int):
     tag = f"{_dtype_tag(dtype)}_b{bits}_g{gs}_r{rows_tile}_sp{split_out}"
-    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out) + _DENSE_DESC_ONLY
+    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out, need_sg8x8=False) + _DENSE_DESC_ONLY
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_gemv_swiglu_{tag}",
         input_names=["x", "gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b", "desc_u32"],
@@ -929,7 +938,7 @@ def _gemv_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int, rows_tile: int, sp
 @lru_cache(maxsize=128)
 def _gemv_down_kernel(dtype: mx.Dtype, bits: int, gs: int, rows_tile: int, split_out: int):
     tag = f"{_dtype_tag(dtype)}_b{bits}_g{gs}_r{rows_tile}_sp{split_out}"
-    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out) + _DENSE_DESC_ONLY
+    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out, need_sg8x8=False) + _DENSE_DESC_ONLY
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_gemv_down_{tag}",
         input_names=["x", "down_w", "down_s", "down_b", "residual", "desc_u32"],
@@ -939,10 +948,29 @@ def _gemv_down_kernel(dtype: mx.Dtype, bits: int, gs: int, rows_tile: int, split
     )
 
 
-@lru_cache(maxsize=32)
-def _panel_gate_up_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
-    tag = f"{'mpp' if use_mpp else 'simd'}_{_dtype_tag(dtype)}_sp{split_out}"
-    header = _v3_preamble(use_mpp=use_mpp, dtype=dtype, split_out=split_out) + _DENSE_PANEL_TG
+@lru_cache(maxsize=64)
+def _panel_gate_up_kernel(
+    use_mpp: bool,
+    dtype: mx.Dtype,
+    split_out: int,
+    sg_bfloat_ok: bool = True,
+):
+    mode_tag = (
+        "mpp"
+        if use_mpp
+        else ("simd_f32" if (dtype == mx.bfloat16 and not sg_bfloat_ok) else "simd")
+    )
+    tag = f"{mode_tag}_{_dtype_tag(dtype)}_sp{split_out}"
+    header = (
+        _v3_preamble(
+            use_mpp=use_mpp,
+            dtype=dtype,
+            split_out=split_out,
+            need_sg8x8=True,
+            sg_bfloat_ok=sg_bfloat_ok,
+        )
+        + _DENSE_PANEL_TG
+    )
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_panel_swiglu_{tag}",
         input_names=["x", "gate_w", "gate_s", "gate_b", "up_w", "up_s", "up_b", "desc_u32"],
@@ -952,10 +980,29 @@ def _panel_gate_up_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
     )
 
 
-@lru_cache(maxsize=32)
-def _panel_down_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
-    tag = f"{'mpp' if use_mpp else 'simd'}_{_dtype_tag(dtype)}_sp{split_out}"
-    header = _v3_preamble(use_mpp=use_mpp, dtype=dtype, split_out=split_out) + _DENSE_PANEL_TG
+@lru_cache(maxsize=64)
+def _panel_down_kernel(
+    use_mpp: bool,
+    dtype: mx.Dtype,
+    split_out: int,
+    sg_bfloat_ok: bool = True,
+):
+    mode_tag = (
+        "mpp"
+        if use_mpp
+        else ("simd_f32" if (dtype == mx.bfloat16 and not sg_bfloat_ok) else "simd")
+    )
+    tag = f"{mode_tag}_{_dtype_tag(dtype)}_sp{split_out}"
+    header = (
+        _v3_preamble(
+            use_mpp=use_mpp,
+            dtype=dtype,
+            split_out=split_out,
+            need_sg8x8=True,
+            sg_bfloat_ok=sg_bfloat_ok,
+        )
+        + _DENSE_PANEL_TG
+    )
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_panel_down_{tag}",
         input_names=["x", "down_w", "down_s", "down_b", "residual", "desc_u32"],
@@ -967,7 +1014,7 @@ def _panel_down_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
 
 @lru_cache(maxsize=8)
 def _dense_swiglu_reduce_kernel(dtype: mx.Dtype):
-    header = _v3_preamble(use_mpp=False, dtype=dtype) + _DENSE_DESC_ONLY
+    header = _v3_preamble(use_mpp=False, dtype=dtype, need_sg8x8=False) + _DENSE_DESC_ONLY
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_swiglu_splitk_reduce_{_dtype_tag(dtype)}",
         input_names=["partials", "desc_u32"],
@@ -979,7 +1026,7 @@ def _dense_swiglu_reduce_kernel(dtype: mx.Dtype):
 
 @lru_cache(maxsize=8)
 def _dense_down_reduce_kernel(dtype: mx.Dtype):
-    header = _v3_preamble(use_mpp=False, dtype=dtype) + _DENSE_DESC_ONLY
+    header = _v3_preamble(use_mpp=False, dtype=dtype, need_sg8x8=False) + _DENSE_DESC_ONLY
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_dense_down_splitk_reduce_{_dtype_tag(dtype)}",
         input_names=["partials", "residual", "desc_u32"],
@@ -1108,10 +1155,11 @@ def dense_gate_up_swiglu(
         profile=prof,
         split_k_override=split_k,
     )
+    sg_bf16_ok = supports_simdgroup_bfloat8x8(prof.architecture)
     desc = _make_dense_desc(m_rows, k_dim, n_dim, bits, group_size, eff_split_k)
     grid = (n_tiles * 128, m_tiles, eff_split_k)
     if eff_split_k == 1:
-        out_2d = _panel_gate_up_kernel(eff_mpp, dtype, 0)(
+        out_2d = _panel_gate_up_kernel(eff_mpp, dtype, 0, sg_bf16_ok)(
             inputs=[x_2d, gate_w, gate_s, gate_b, up_w, up_s, up_b, desc],
             grid=grid,
             threadgroup=(128, 1, 1),
@@ -1120,7 +1168,7 @@ def dense_gate_up_swiglu(
         )[0]
         return out_2d.reshape(*lead_shape, n_dim)
 
-    partials = _panel_gate_up_kernel(eff_mpp, dtype, 1)(
+    partials = _panel_gate_up_kernel(eff_mpp, dtype, 1, sg_bf16_ok)(
         inputs=[x_2d, gate_w, gate_s, gate_b, up_w, up_s, up_b, desc],
         grid=grid,
         threadgroup=(128, 1, 1),
@@ -1223,10 +1271,11 @@ def dense_down_residual(
         profile=prof,
         split_k_override=split_k,
     )
+    sg_bf16_ok = supports_simdgroup_bfloat8x8(prof.architecture)
     desc = _make_dense_desc(m_rows, k_dim, n_dim, bits, group_size, eff_split_k, flags=flags)
     grid = (n_tiles * 128, m_tiles, eff_split_k)
     if eff_split_k == 1:
-        out_2d = _panel_down_kernel(eff_mpp, dtype, 0)(
+        out_2d = _panel_down_kernel(eff_mpp, dtype, 0, sg_bf16_ok)(
             inputs=[x_2d, down_w, down_s, down_b, res_buf, desc],
             grid=grid,
             threadgroup=(128, 1, 1),
@@ -1235,7 +1284,7 @@ def dense_down_residual(
         )[0]
         return out_2d.reshape(*lead_shape, n_dim)
 
-    partials = _panel_down_kernel(eff_mpp, dtype, 1)(
+    partials = _panel_down_kernel(eff_mpp, dtype, 1, sg_bf16_ok)(
         inputs=[x_2d, down_w, down_s, down_b, res_buf, desc],
         grid=grid,
         threadgroup=(128, 1, 1),
@@ -1305,11 +1354,52 @@ def dense_mlp_forward(
 
 
 def _probe_v3_dense_mlp() -> str | None:
+    """Real 1-tile compile+eval parity probe across GEMV and panel dense MLP paths."""
+    import mlx.nn as nn
+
     try:
         _load_v3_common_header()
+        m, k_dim, inter = 4, 64, 64
+        bits, gs = 4, 32
+        keys = mx.random.split(mx.random.key(6302), 5)
+        gate_f = mx.random.normal((inter, k_dim), key=keys[0]) * 0.25
+        up_f = mx.random.normal((inter, k_dim), key=keys[1]) * 0.25
+        down_f = mx.random.normal((k_dim, inter), key=keys[2]) * 0.25
+        x_f = mx.random.normal((m, k_dim), key=keys[3]) * 0.5
+        res_f = mx.random.normal((m, k_dim), key=keys[4]) * 0.25
+
+        for dtype in SUPPORTED_DTYPES:
+            gw, gs_a, gb = mx.quantize(gate_f.astype(dtype), group_size=gs, bits=bits)
+            uw, us_a, ub = mx.quantize(up_f.astype(dtype), group_size=gs, bits=bits)
+            dw, ds_a, db = mx.quantize(down_f.astype(dtype), group_size=gs, bits=bits)
+            x_d = x_f.astype(dtype)
+            res_d = res_f.astype(dtype)
+            g_ref = mx.quantized_matmul(x_d, gw, gs_a, gb, transpose=True, group_size=gs, bits=bits, mode="affine")
+            u_ref = mx.quantized_matmul(x_d, uw, us_a, ub, transpose=True, group_size=gs, bits=bits, mode="affine")
+            h_ref = (nn.silu(g_ref) * u_ref).astype(dtype)
+            want = (
+                mx.quantized_matmul(h_ref, dw, ds_a, db, transpose=True, group_size=gs, bits=bits, mode="affine")
+                + res_d
+            ).astype(dtype)
+            for mode in ("decode", "panel"):
+                got = dense_mlp_forward(
+                    x_d,
+                    (gw, gs_a, gb, bits, gs),
+                    (uw, us_a, ub, bits, gs),
+                    (dw, ds_a, db, bits, gs),
+                    residual=res_d,
+                    mode=mode,
+                    split_k=1,
+                )
+                mx.eval(want, got)
+                if not bool(mx.all(mx.isfinite(got)).item()):
+                    return f"v3_dense_mlp probe non-finite output ({dtype}, {mode})"
+                diff = float(mx.max(mx.abs(want.astype(mx.float32) - got.astype(mx.float32))).item())
+                if diff > 0.125:
+                    return f"v3_dense_mlp probe parity error={diff:.4g} ({dtype}, {mode})"
         return None
     except Exception as exc:
-        return f"v3 dense MLP header unavailable: {exc}"
+        return f"v3 dense MLP probe failed: {type(exc).__name__}: {exc}"
 
 
 launch_cuts.register(

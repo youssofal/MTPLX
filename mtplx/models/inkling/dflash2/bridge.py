@@ -24,9 +24,10 @@ from time import perf_counter
 from typing import Any, Callable, Iterable, Sequence
 
 import mlx.core as mx
-from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, BatchRotatingKVCache, KVCache, RotatingKVCache
 import numpy as np
 
+from ..model import temporal_order_kv
 from .config import DFlash2Config, resolve_dflash2_dir
 from .kernels import verify_tree_sampled_gpu
 from .model import ContextKv, DFlash2Drafter, _AUTO_DRAFT_HEAD
@@ -346,11 +347,10 @@ def compact_tree_kv_and_conv(
     for visit in range(num_visits):
         kv = target_cache[2 * visit]
         conv = target_cache[2 * visit + 1]
-        if isinstance(kv, RotatingKVCache):
+        if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)):
             # Multi-row verify appended ``total`` rows onto chronological buffer.
             # Extract pre-anchor window + chosen path rows in chronological order.
-            full_k = kv._temporal_order(kv.keys)
-            full_v = kv._temporal_order(kv.values)
+            full_k, full_v = temporal_order_kv(kv)
             cur_len = int(full_k.shape[2])
             pre_len = cur_len - total
             pre_k = full_k[:, :, :pre_len, :]
@@ -360,13 +360,23 @@ def compact_tree_kv_and_conv(
             sel_v = full_v[:, :, idx, :]
             merged_k = mx.concatenate([pre_k, sel_k], axis=2)
             merged_v = mx.concatenate([pre_v, sel_v], axis=2)
-            if int(merged_k.shape[2]) > kv.max_size:
+            dropped = max(0, int(merged_k.shape[2]) - kv.max_size)
+            if dropped > 0:
                 merged_k = merged_k[:, :, -kv.max_size :, :]
                 merged_v = merged_v[:, :, -kv.max_size :, :]
             kv.keys = mx.contiguous(merged_k)
             kv.values = mx.contiguous(merged_v)
             kv.offset = kv.offset - (total - kept)
             kv._idx = int(kv.keys.shape[2])
+            if hasattr(kv, "rotated"):
+                kv.rotated = False
+            if hasattr(kv, "_offset"):
+                kv._offset = kv._offset - (total - kept)
+            if isinstance(kv, BatchRotatingKVCache) and dropped > 0:
+                kv.left_padding = mx.maximum(
+                    kv.left_padding - dropped,
+                    mx.array(0, dtype=kv.left_padding.dtype),
+                )
         elif isinstance(kv, KVCache):
             pre_len = int(kv.offset) - total
             if rows != list(range(kept)):

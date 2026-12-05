@@ -435,7 +435,54 @@ _ADVICE = {
 }
 
 
-def madvise_choice() -> tuple[str, int]:
+_MADVISE_FULL_RESIDENCY_MIN_RAM_BYTES = 64 * 1024**3
+
+
+def _can_hold_full_table_in_ubc(
+    *,
+    total_ram_bytes: int | None = None,
+    table_bytes: int | None = None,
+) -> bool:
+    """True only when unified RAM can hold full PLE table residency in UBC.
+
+    On <= 64 GiB Macs (24/32/36/48/64 GB) or when the table cannot fit inside
+    available unified buffer cache, ``MADV_NORMAL`` triggers XNU sequential
+    readahead around hash-scattered misses and thrashes UBC; keep
+    ``MADV_RANDOM`` there.
+    """
+
+    ram = total_ram_bytes
+    if ram is None:
+        try:
+            from mtplx.memory_plan import detect_total_ram_bytes
+
+            ram = detect_total_ram_bytes()
+        except Exception:
+            ram = None
+    if ram is None or int(ram) <= _MADVISE_FULL_RESIDENCY_MIN_RAM_BYTES:
+        return False
+    eff_ram = int(ram)
+    from mtplx.memory_plan import parse_memory_limit_bytes
+
+    cap = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+    if cap is not None:
+        eff_ram = min(eff_ram, cap)
+        if eff_ram <= _MADVISE_FULL_RESIDENCY_MIN_RAM_BYTES:
+            return False
+    if table_bytes is not None and int(table_bytes) > 0:
+        if int(table_bytes) > eff_ram // 2:
+            return False
+        free_b, _src = free_memory_bytes()
+        if free_b is not None and int(table_bytes) > int(free_b):
+            return False
+    return True
+
+
+def madvise_choice(
+    *,
+    total_ram_bytes: int | None = None,
+    table_bytes: int | None = None,
+) -> tuple[str, int]:
     """Which ``madvise`` advice the n-gram maps should carry, and why.
 
     The shipped advice is ``MADV_RANDOM``, on the argument that the rows are
@@ -445,7 +492,10 @@ def madvise_choice() -> tuple[str, int]:
     MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY the mapping faults are exactly the two
     cases readahead helps: the ascending-order pre-touch of the whole prompt's
     rows, and the vectorised gather's residual faults on a partly-cold table.
-    So the flag flips it to the kernel default.
+    So the flag flips it to the kernel default ONLY when system RAM can hold
+    full-table UBC residency (> 64 GiB and table fits in UBC); on <= 64 GiB
+    Macs it keeps ``MADV_RANDOM`` to prevent XNU sequential readahead from
+    thrashing UBC.
 
     ``MTPLX_QWEN4_NGRAM_MADVISE=random|normal|sequential`` overrides either
     way, so the choice is A/B-able without a code change.  It is applied once,
@@ -459,7 +509,13 @@ def madvise_choice() -> tuple[str, int]:
                 f"{MADVISE_ENV} must be one of {sorted(_ADVICE)}, got {raw!r}"
             )
         return raw, _ADVICE[raw]
-    name = "normal" if enabled() else "random"
+    if enabled() and _can_hold_full_table_in_ubc(
+        total_ram_bytes=total_ram_bytes,
+        table_bytes=table_bytes,
+    ):
+        name = "normal"
+    else:
+        name = "random"
     return name, _ADVICE[name]
 
 
@@ -1028,6 +1084,7 @@ def estimate_engine_growth_bytes(model_dir) -> tuple[int, str]:
         from mtplx.memory_plan import (
             NGRAM_TABLE_FILENAME,
             detect_total_ram_bytes,
+            parse_memory_limit_bytes,
             usable_engine_bytes,
         )
 
@@ -1035,9 +1092,9 @@ def estimate_engine_growth_bytes(model_dir) -> tuple[int, str]:
         if not total:
             return 0, "ram_unknown"
         budget = int(usable_engine_bytes(int(total)))
-        cap = os.environ.get("MTPLX_MEMORY_LIMIT_BYTES", "").strip()
-        if cap.isdigit() and int(cap) > 0:
-            budget = int(cap)
+        cap = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+        if cap is not None:
+            budget = cap
         weights = 0
         for f in Path(model_dir).glob("*.safetensors"):
             if f.name == NGRAM_TABLE_FILENAME:
@@ -1260,11 +1317,12 @@ def estimate_kv_reservation_bytes(model_dir, context_tokens: int) -> tuple[int, 
     per_token = dense_kv_bytes_per_token_from_config(config)
     if not per_token:
         return 0, "config_uninformative"
-    quant = (
-        os.environ.get("MTPLX_VLLM_METAL_PAGED_KV_QUANT")
-        or os.environ.get("MTPLX_PAGED_KV_QUANT")
-        or "off"
-    ).strip().lower()
+    try:
+        from mtplx.kv_quant import paged_kv_quant_mode_from_env
+
+        quant = paged_kv_quant_mode_from_env()
+    except Exception:
+        quant = (os.environ.get("MTPLX_PAGED_KV_QUANT") or "off").strip().lower()
     factor = KV_QUANT_BYTE_FACTOR.get(quant, 1.0)
     aux = qsa_aux_bytes_per_token_from_config(config) or 0
     total = int(tokens * (per_token * factor + aux))

@@ -412,6 +412,16 @@ def vision_qsa_enabled() -> bool:
     return os.environ.get("MTPLX_QWEN4_VISION_QSA", "1") != "0"
 
 
+def _vision_rope_table_len(vrope: Optional[tuple[object, int]]) -> int:
+    """Return the M-RoPE table token span length for an active vision_rope_state."""
+    if vrope is None:
+        return 0
+    table, _delta = vrope
+    if table is None:
+        return 0
+    return int(table.shape[1]) if getattr(table, "ndim", 0) >= 2 else 0
+
+
 def _vision_position_cos_sin(positions, inv_freq, axes, scaling=1.0):
     """Share image positions between attention and its QSA indexer.
 
@@ -604,11 +614,33 @@ def _apply_partial_rope_batched(
 #: Block threshold (>= 16K tokens at ratio 4) from which _verify_select_fused
 #: and _select_eager bypass pooled_f32_view via BF16-direct pooled_block_scores
 #: + hierarchical block_topk_select + dense_mask_for_context (5.12x DRAM cut).
+# Above 16K context (4,096 pooled blocks), switch from pooled_f32_view +
+# tensor-unit matmul to the BF16-direct pooled_block_scores kernel on all Macs
+# so write_pooled never allocates or maintains an eager FP32 mirror at long
+# contexts (5.12x DRAM cut; Class A bit-identical).
 _QSA_POOLED_DIRECT_MIN_BLOCKS = 4096
+_QSA_POOLED_DIRECT_MIN_BLOCKS_SMALL_RAM = 4096
+_QSA_POOLED_DIRECT_MIN_BLOCKS_MID_RAM = 4096
+
+
+def _qsa_pooled_direct_min_blocks(total_ram_bytes: Optional[int] = None) -> int:
+    del total_ram_bytes
+    raw = os.environ.get("MTPLX_QWEN4_QSA_POOLED_DIRECT_MIN_BLOCKS")
+    if raw is not None and raw.strip():
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return _QSA_POOLED_DIRECT_MIN_BLOCKS
 
 
 def _qsa_pooled_direct_enabled() -> bool:
     raw = (os.environ.get("MTPLX_QWEN4_QSA_POOLED_DIRECT") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _gdn_batched_commit_enabled() -> bool:
+    raw = (os.environ.get("MTPLX_QWEN4_GDN_BATCHED_COMMIT") or "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
 
 
@@ -916,11 +948,25 @@ class SigmoidRMSNormGated(nn.Module):
         self.eps = eps
 
     def __call__(self, hidden_states: mx.array, gate: Optional[mx.array] = None):
+        if gate is not None and _gdn_rms_norm_gated_fused_applies(
+            hidden_states, self.weight, gate
+        ):
+            # Prefill width: single-pass fused RMSNorm + LUT sigmoid gate
+            # (mtplx.kernels.gdn_gated_norm.rms_norm_gated).
+            from mtplx.kernels.gdn_gated_norm import rms_norm_gated
+
+            return rms_norm_gated(
+                hidden_states,
+                self.weight,
+                gate,
+                eps=self.eps,
+                activation="sigmoid",
+            )
         x = mx.fast.rms_norm(hidden_states, self.weight, self.eps)
         if gate is None:
             return x.astype(hidden_states.dtype)
         if _gdn_gated_norm_fused_applies(hidden_states, x, gate):
-            # Prefill width: the gate below as one bit-identical pass
+            # Prefill width fallback: the gate below as one bit-identical pass
             # (mtplx.kernels.gdn_gated_norm).
             from mtplx.kernels.gdn_gated_norm import sigmoid_gate
 
@@ -940,6 +986,18 @@ class SiLURMSNormGated(nn.Module):
         self.eps = eps
 
     def __call__(self, hidden_states: mx.array, gate: Optional[mx.array] = None):
+        if gate is not None and _gdn_rms_norm_gated_fused_applies(
+            hidden_states, self.weight, gate
+        ):
+            from mtplx.kernels.gdn_gated_norm import rms_norm_gated
+
+            return rms_norm_gated(
+                hidden_states,
+                self.weight,
+                gate,
+                eps=self.eps,
+                activation="silu",
+            )
         x = mx.fast.rms_norm(hidden_states, self.weight, self.eps)
         if gate is None:
             return x.astype(hidden_states.dtype)
@@ -953,6 +1011,28 @@ class SiLURMSNormGated(nn.Module):
 
 #: GDN norms over at least this many rows take the fused sigmoid gate.
 _GDN_GATED_NORM_MIN_ROWS = 32
+
+
+def _gdn_rms_norm_gated_fused_applies(hidden_states, weight, gate) -> bool:
+    """Single-pass fused RMSNorm + sigmoid/silu gate for prefill-width GDN norms
+    (on by default; ``MTPLX_QWEN4_GDN_GATED_NORM=0`` keeps the stock expression)."""
+
+    from mtplx.kernels import gdn_gated_norm
+
+    if not gdn_gated_norm.enabled():
+        return False
+    if (
+        hidden_states.dtype not in (mx.bfloat16, mx.float16)
+        or gate.dtype != hidden_states.dtype
+        or hidden_states.ndim < 3
+    ):
+        return False
+    rows = 1
+    for dim in hidden_states.shape[:-2]:
+        rows *= int(dim)
+    if rows < _GDN_GATED_NORM_MIN_ROWS or current_attention_phase() != "prefill":
+        return False
+    return gdn_gated_norm.rms_norm_gated_eligible(hidden_states, weight, gate)
 
 
 def _gdn_gated_norm_fused_applies(hidden_states, x, gate) -> bool:
@@ -1994,23 +2074,40 @@ class GatedResidual(nn.Module):
         # The verify-width read (mtplx.kernels.hc_verify_read) reproduces the
         # stock chain bit for bit in the contexts its probes proved on this
         # GPU, each at its own widths: a compiled step body (the fused
-        # lowering), the eager verify forward, and the eager one-row decode
-        # forward (whose inject gate is the standalone sigmoid).  Returns the
-        # context that serves this call, or None.
-        context = hc_verify_read.call_context()
-        if context is None:
+        # lowering), the eager verify forward (single-stream and batched B > 1
+        # up to 64 rows), and the eager one-row decode forward (whose inject
+        # gate is the standalone sigmoid).  Returns the context that serves
+        # this call, or None.
+        if not hc_verify_read.switched_on():
             return None
         rows = 1
         for s in hyper_input.shape[:-1]:
-            rows *= s
+            rows *= int(s)
         if not hc_verify_read.MIN_ROWS <= rows <= hc_verify_read.MAX_ROWS:
+            return None
+        context = hc_verify_read.call_context()
+        # Unlock hc_verify_read for concurrent batched forwards
+        # (B > 1, 2 <= B*S <= EAGER_MAX_ROWS) outside prefill (both decode and
+        # decode_verify); rows above EAGER_MAX_ROWS fall back cleanly to stock.
+        is_batched_decode_or_verify = (
+            hyper_input.ndim >= 3
+            and int(hyper_input.shape[0]) > 1
+            and 2 <= rows <= hc_verify_read.EAGER_MAX_ROWS
+            and current_attention_phase() != "prefill"
+        )
+        if is_batched_decode_or_verify and context in (None, hc_verify_read.EAGER_PLAIN):
+            context = hc_verify_read.EAGER_VERIFY
+        if context is None:
+            return None
+        if context == hc_verify_read.EAGER_PLAIN and rows > 1:
+            # The plain inject gate in hc_verify_read.read_rows is a 1-row lowering.
             return None
         if rows == 1 and self._stream_kernels_fit and (_fused_hc_enabled() or _fused_hc_v3_enabled()):
             # The pack's own one-row read keeps one row: it is what ships
             # there.  (A pack its kernels do not fit has none, and takes this
             # read at one row where the probes proved it.)
             return None
-        if context != hc_verify_read.COMPILED and _fused_hc_enabled():
+        if context != hc_verify_read.COMPILED and _fused_hc_enabled() and rows <= 8:
             # An operator's eager read (1 to 8 rows) keeps its eager calls.
             return None
         return context if self._verify_rows_read_applies(hyper_input, pending, context, rows) else None
@@ -2134,8 +2231,15 @@ class GatedResidual(nn.Module):
                 )
                 hc_verify_read.note_engaged(rows, context)
                 return mixed.reshape(*lead, self.hidden_size)
+        # Flatten [B, S, hc*H] -> [1, B*S, hc*H] -> [rows, hc*H] for the
+        # batched verify read and reshape back to (*lead, ...).
+        # plain_inject is strictly a 1-row lowering in hc_verify_read.read_rows;
+        # multi-row EAGER_VERIFY (including batched B > 1 in decode &
+        # decode_verify) uses the fused verify inject gate (plain_inject=False).
+        flat_hyper = hyper_input.reshape(1, rows, self.hc_count * self.hidden_size)
+        plain_inject = context == hc_verify_read.EAGER_PLAIN and rows == 1
         mixed, written, inject = hc_verify_read.read_rows(
-            hyper_input.reshape(rows, self.hc_count * self.hidden_size),
+            flat_hyper.reshape(rows, self.hc_count * self.hidden_size),
             self.hc_norm.weight,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
@@ -2145,7 +2249,7 @@ class GatedResidual(nn.Module):
             hc=self.hc_count,
             eps=self.hc_norm.eps,
             sigmoid=hc_verify_read.installed_sigmoid(),
-            plain_inject=context == hc_verify_read.EAGER_PLAIN,
+            plain_inject=plain_inject,
         )
         hc_verify_read.note_engaged(rows, context)
         mixed = mixed.reshape(*lead, self.hidden_size)
@@ -2256,7 +2360,11 @@ class GatedResidual(nn.Module):
         if "block_inject_weight" not in self:
             return mixed_input
         logits = self.block_inject_weight(normed)
-        if current_attention_phase() == "decode_verify":
+        if current_attention_phase() == "decode_verify" or (
+            hyper_input.ndim >= 3
+            and int(hyper_input.shape[0]) > 1
+            and current_attention_phase() != "prefill"
+        ):
             inject = _verify_inject(logits, self.hc_count)
         else:
             inject = 2.0 * mx.sigmoid(logits / self.hc_count)
@@ -3772,7 +3880,7 @@ def _attention_epilogue_takes_parts(gate_heads: mx.array) -> bool:
     as shipped)."""
 
     if current_attention_phase() != "decode_verify" or not (
-        gate_heads.dtype == mx.bfloat16 or in_compiled_step_body()
+        gate_heads.dtype in (mx.bfloat16, mx.float16) or in_compiled_step_body()
     ):
         return False
     from mtplx.kernels import launch_cuts, qsa_epilogue
@@ -4939,6 +5047,11 @@ class QSACache:
         # so re-pooling an incomplete group after rejection uses each block's
         # original group-start (t, h, w) coordinates.
         self.position_ids: Optional[mx.array] = None
+        # Highest token offset backed by non-sequential 3-axis M-RoPE coordinates
+        # (from vision_rope_state table or explicit positions3), so compiled
+        # decode never pools a block straddling the image-table boundary with
+        # sequential 1D coordinates.
+        self._vision_table_end: int = 0
         # Bounded speculative-round boundary snapshots (O(ratio) tail state per
         # open round) so rollback across group boundaries or crop-to-0 restores
         # exact raw keys, M-RoPE positions, and pooled blocks.
@@ -5053,24 +5166,48 @@ class QSACache:
                 grown[:, : self.raw_keys.shape[1], :] = self.raw_keys
             self.raw_keys = grown
         self.raw_keys[:, start:end, :] = keys
+        self.record_position_ids(start, length, positions3=positions3)
 
-        # Maintain 3-axis M-RoPE positions whenever vision/M-RoPE is active
-        # or already tracked on this cache.
+    def record_position_ids(
+        self,
+        start: int,
+        length: int,
+        positions3: Optional[mx.array] = None,
+    ) -> None:
+        """Maintain tracked 3-axis M-RoPE position IDs for ``[start, start + length)``.
+
+        Called by both eager ``write_raw`` and compiled indexer commits so
+        compiled decode past an image with zero RoPE delta never leaves
+        ``[0, 0, 0]`` holes in ``self.position_ids`` for a later eager prefill.
+        """
+        start = int(start)
+        length = int(length)
+        if length <= 0:
+            return
+        end = start + length
         vrope = vision_rope_state() if positions3 is None else None
-        if positions3 is not None or vrope is not None or self.position_ids is not None:
-            if self.position_ids is None and start > 0:
-                # Backfill any earlier sequential prefix before the first media span.
-                self._ensure_position_ids_capacity(end)
-                self.position_ids[:, :start] = self._positions3_for_span(0, start, vrope)
-            else:
-                self._ensure_position_ids_capacity(end)
-            if positions3 is not None:
-                pos_arr = positions3.astype(mx.int32)
-                if pos_arr.ndim == 3:
-                    pos_arr = pos_arr[:, 0, :]
-                self.position_ids[:, start:end] = pos_arr
-            else:
-                self.position_ids[:, start:end] = self._positions3_for_span(start, length, vrope)
+        if positions3 is not None:
+            if end > self._vision_table_end:
+                self._vision_table_end = end
+        elif vrope is not None:
+            tlen = _vision_rope_table_len(vrope)
+            if tlen > self._vision_table_end:
+                self._vision_table_end = tlen
+        if positions3 is None and vrope is None and self.position_ids is None:
+            return
+        if self.position_ids is None and start > 0:
+            # Backfill any earlier sequential prefix before the first media span.
+            self._ensure_position_ids_capacity(end)
+            self.position_ids[:, :start] = self._positions3_for_span(0, start, vrope)
+        else:
+            self._ensure_position_ids_capacity(end)
+        if positions3 is not None:
+            pos_arr = positions3.astype(mx.int32)
+            if pos_arr.ndim == 3:
+                pos_arr = pos_arr[:, 0, :]
+            self.position_ids[:, start:end] = pos_arr
+        else:
+            self.position_ids[:, start:end] = self._positions3_for_span(start, length, vrope)
 
     def write_pooled(self, blocks: mx.array, nb_start: int, nb_total: int) -> None:
         if self._spec_stack and self.pooled is not None:
@@ -5093,27 +5230,32 @@ class QSACache:
                 grown[:, : self.pooled.shape[1], :] = self.pooled
             self.pooled = grown
         self.pooled[:, nb_start:nb_total, :] = blocks
-        # Keep the fp32-transposed mirror in lockstep (same capacity). When
-        # the mirror is absent (fresh cache, or dropped by a state restore)
-        # it must seed from the pooled buffer's CONTENT — zeros would blank
-        # every previously valid block's scores (caught by the state
-        # round-trip gate).
-        cap_blocks = self.pooled.shape[1]
-        if self.pooled_f32_t is None:
-            self.pooled_f32_t = mx.swapaxes(self.pooled.astype(mx.float32), 1, 2)[
-                :, None
-            ]
-        elif self.pooled_f32_t.shape[3] < cap_blocks:
-            grown_t = mx.zeros((1, 1, blocks.shape[2], cap_blocks), mx.float32)
-            grown_t[..., : self.pooled_f32_t.shape[3]] = self.pooled_f32_t
-            self.pooled_f32_t = grown_t
-            self.pooled_f32_t[..., nb_start:nb_total] = mx.swapaxes(
-                blocks.astype(mx.float32), 1, 2
-            )[:, None]
+        # Skip the eager fp32-transposed mirror once direct Metal scoring owns
+        # the layer (nb_total >= _qsa_pooled_direct_min_blocks()); pooled_f32_view
+        # still rebuilds it lazily if any fallback consumer requests it.
+        if (
+            _qsa_pooled_direct_enabled()
+            and _is_gpu_metal_context()
+            and int(nb_total) >= _qsa_pooled_direct_min_blocks()
+        ):
+            self.pooled_f32_t = None
         else:
-            self.pooled_f32_t[..., nb_start:nb_total] = mx.swapaxes(
-                blocks.astype(mx.float32), 1, 2
-            )[:, None]
+            cap_blocks = self.pooled.shape[1]
+            if self.pooled_f32_t is None:
+                self.pooled_f32_t = mx.swapaxes(self.pooled.astype(mx.float32), 1, 2)[
+                    :, None
+                ]
+            elif self.pooled_f32_t.shape[3] < cap_blocks:
+                grown_t = mx.zeros((1, 1, blocks.shape[2], cap_blocks), mx.float32)
+                grown_t[..., : self.pooled_f32_t.shape[3]] = self.pooled_f32_t
+                self.pooled_f32_t = grown_t
+                self.pooled_f32_t[..., nb_start:nb_total] = mx.swapaxes(
+                    blocks.astype(mx.float32), 1, 2
+                )[:, None]
+            else:
+                self.pooled_f32_t[..., nb_start:nb_total] = mx.swapaxes(
+                    blocks.astype(mx.float32), 1, 2
+                )[:, None]
         self.pooled_len = nb_total
 
     def pooled_f32_view(self, nb: int) -> mx.array:
@@ -5468,6 +5610,7 @@ class QSACache:
         # Restored snapshots stay 4-leaf — the state contract is unchanged.
         self.pooled_f32_t = None
         self.position_ids = None
+        self._vision_table_end = 0
         self._spec_stack = []
         self._reserved_raw_capacity = 0 if raw is None else int(raw.shape[1])
         self._reserved_pooled_capacity = 0 if pooled is None else int(pooled.shape[1])
@@ -5962,8 +6105,26 @@ class QSAIndexer(nn.Module):
 
         return float32_operand(math.sqrt(self.head_dim))
 
-    def _uses_vision_positions(self) -> bool:
-        return vision_qsa_enabled() and self._mrope_axes is not None and vision_rope_state() is not None
+    def _uses_vision_positions(self, pos_start: Optional[int] = None) -> bool:
+        if not (vision_qsa_enabled() and self._mrope_axes is not None):
+            return False
+        vrope = vision_rope_state()
+        if vrope is None:
+            return False
+        if pos_start is None:
+            return True
+        return int(pos_start) < _vision_rope_table_len(vrope)
+
+    def _vision_rope_delta_for_span(self, pos_start: int) -> int:
+        """Equal-axes M-RoPE delta once ``pos_start`` is strictly past the image table."""
+        if not (vision_qsa_enabled() and self._mrope_axes is not None):
+            return 0
+        vrope = vision_rope_state()
+        if vrope is None:
+            return 0
+        if int(pos_start) >= _vision_rope_table_len(vrope):
+            return int(vrope[1])
+        return 0
 
     def _pool_keys_eager(
         self,
@@ -5979,6 +6140,7 @@ class QSAIndexer(nn.Module):
         pooled = mx.mean(fresh.astype(mx.float32), axis=2).astype(fresh.dtype)
         pooled = self.k_layernorm(pooled)
         starts = mx.arange(nb_old, nb_total, dtype=mx.int32) * self.ratio
+        span_start = nb_old * self.ratio
         if (
             cache is not None
             and cache.position_ids is not None
@@ -5989,12 +6151,14 @@ class QSAIndexer(nn.Module):
             cos, sin = _mrope_cos_sin(pos3, self._inv_freq, self._mrope_axes)
             cos = _yarn_amplitude(cos, self._rope_attention_scaling)
             sin = _yarn_amplitude(sin, self._rope_attention_scaling)
-        elif self._uses_vision_positions():
+        elif self._uses_vision_positions(span_start):
             cos, sin = _vision_position_cos_sin(
                 starts, self._inv_freq, self._mrope_axes, self._rope_attention_scaling,
             )
         else:
-            cos, sin = _rope_cos_sin(starts, self._inv_freq, self._rope_attention_scaling)
+            rope_delta = self._vision_rope_delta_for_span(span_start)
+            rope_starts = starts + rope_delta if rope_delta else starts
+            cos, sin = _rope_cos_sin(rope_starts, self._inv_freq, self._rope_attention_scaling)
         return _apply_partial_rope(pooled[:, :, None, :], cos, sin)[:, :, 0, :]
 
     def select_tree_mask(
@@ -6226,8 +6390,9 @@ class QSAIndexer(nn.Module):
         norm_weight: mx.array,
         *,
         expected_ndim: int,
+        pos_start: Optional[int] = None,
     ) -> bool:
-        if self._uses_vision_positions() or not _fused_qsa_indexer_enabled():
+        if self._uses_vision_positions(pos_start) or not _fused_qsa_indexer_enabled():
             return False
         from mtplx.kernels.qsa_indexer_prepare import (
             qsa_indexer_prepare_supported,
@@ -6247,12 +6412,16 @@ class QSAIndexer(nn.Module):
         nb_old = min(cache.pooled_len, nb_total)
         if nb_total > nb_old:
             fresh = cache.raw_keys[:, nb_old * self.ratio : nb_total * self.ratio, :]
+            span_start = nb_old * self.ratio
+            rope_delta = self._vision_rope_delta_for_span(span_start)
             if (
                 cache.position_ids is None
+                and (rope_delta == 0 or (rope_delta % self.ratio) == 0)
                 and self._prepare_kernel_supported(
                     fresh,
                     self.k_layernorm.weight,
                     expected_ndim=3,
+                    pos_start=span_start,
                 )
             ):
                 from mtplx.kernels.qsa_indexer_prepare import (
@@ -6263,7 +6432,7 @@ class QSAIndexer(nn.Module):
                     fresh,
                     self.k_layernorm.weight,
                     self._inv_freq,
-                    block_start=nb_old,
+                    block_start=nb_old + (rope_delta // self.ratio),
                     compress_ratio=self.ratio,
                     eps=self.rms_norm_eps,
                     attention_scaling=self._rope_attention_scaling,
@@ -6495,7 +6664,7 @@ class QSAIndexer(nn.Module):
         )
         use_pooled_direct = (
             _qsa_pooled_direct_enabled()
-            and int(nb_total) >= _QSA_POOLED_DIRECT_MIN_BLOCKS
+            and int(nb_total) >= _qsa_pooled_direct_min_blocks()
             and pooled is not None
             and pooled.ndim == 3
             and int(pooled.shape[0]) == 1
@@ -6612,7 +6781,7 @@ class QSAIndexer(nn.Module):
 
         use_pooled_direct = (
             _qsa_pooled_direct_enabled()
-            and int(nb_total) >= _QSA_POOLED_DIRECT_MIN_BLOCKS
+            and int(nb_total) >= _qsa_pooled_direct_min_blocks()
             and 1 <= int(S) <= 32
             and not (0 < tile < S)
             and pooled is not None
@@ -7000,14 +7169,15 @@ class QSAIndexer(nn.Module):
         the fixed lane calls ``_prepare_queries_plain`` directly.
         """
 
-        if self._uses_vision_positions():
+        if self._uses_vision_positions(pos_start):
             q = self.q_layernorm(q)
             positions = pos_start + mx.arange(q.shape[1], dtype=mx.int32)
             cos, sin = _vision_position_cos_sin(
                 positions, self._inv_freq, self._mrope_axes, self._rope_attention_scaling,
             )
             return _apply_partial_rope(q, cos, sin)
-        return self._prepare_queries_plain(q, pos_start)
+        rope_start = pos_start + self._vision_rope_delta_for_span(pos_start)
+        return self._prepare_queries_plain(q, rope_start)
 
     def _prepare_queries_plain(self, q: mx.array, pos_start) -> mx.array:
         """RMSNorm and partial RoPE at ``pos_start + row``. Reads no context.
@@ -7042,6 +7212,7 @@ class QSAIndexer(nn.Module):
             q,
             self.q_layernorm.weight,
             expected_ndim=4,
+            pos_start=pos_start,
         ):
             return self._prepare_queries_eager(q, pos_start)
 
@@ -7049,11 +7220,12 @@ class QSAIndexer(nn.Module):
             qsa_indexer_prepare_queries_metal,
         )
 
+        rope_start = pos_start + self._vision_rope_delta_for_span(pos_start)
         return qsa_indexer_prepare_queries_metal(
             q,
             self.q_layernorm.weight,
             self._inv_freq,
-            pos_start=pos_start,
+            pos_start=rope_start,
             eps=self.rms_norm_eps,
             attention_scaling=self._rope_attention_scaling,
         )
@@ -7120,7 +7292,11 @@ class QSAIndexer(nn.Module):
     ) -> bool:
         """Static eligibility check; dispatched graph failures are not hidden."""
 
-        if self._uses_vision_positions() or not (_fused_qsa_indexer_enabled() and _compiled_qsa_indexer_enabled()):
+        if (
+            self._uses_vision_positions(pos_start)
+            or self._vision_rope_delta_for_span(pos_start) != 0
+            or not (_fused_qsa_indexer_enabled() and _compiled_qsa_indexer_enabled())
+        ):
             return False
         if not mx.metal.is_available() or mx.default_device() != mx.gpu:
             return False
@@ -7215,6 +7391,19 @@ class QSAIndexer(nn.Module):
         pooled_frontier = min(cache.pooled_len, logical_blocks)
         max_new_blocks = (int(source.shape[1]) + self.ratio - 1) // self.ratio
         if logical_blocks - pooled_frontier > max_new_blocks:
+            return False
+        # The compiled indexer re-pools a fixed trailing window starting at
+        # block_start = min(max(logical_blocks - max_new_blocks, 0), pooled_frontier)
+        # using sequential 1D RoPE. Keep eager whenever that rewrite window
+        # starts inside the M-RoPE image table (protecting both straddling
+        # blocks and the last image-table block from 1D-RoPE overwrite).
+        rewrite_block_start = min(
+            max(logical_blocks - max_new_blocks, 0), pooled_frontier
+        )
+        rewrite_first_tok = rewrite_block_start * self.ratio
+        if self._uses_vision_positions(rewrite_first_tok) or rewrite_first_tok < int(
+            getattr(cache, "_vision_table_end", 0) or 0
+        ):
             return False
 
         # Preserve the variable-width decode-gather experiment in the eager
@@ -7386,6 +7575,10 @@ class QSAIndexer(nn.Module):
         cache.raw_keys = result.raw_keys
         cache.pooled = result.pooled
         cache.pooled_len = logical_blocks
+        # Keep tracked 3-axis M-RoPE coordinates in lockstep with compiled raw
+        # key writes so a subsequent eager prefill never reads stale [0,0,0]
+        # coordinates after compiled decode with zero RoPE delta.
+        cache.record_position_ids(pos_start, rows)
         # The compiled graph rebuilt ``pooled`` wholesale, so the eager lane's
         # fp32-transposed mirror is stale; drop it and let pooled_f32_view
         # rebuild lazily on the next eager read.
@@ -8338,8 +8531,18 @@ class Attention(nn.Module):
         # every request of the process replays. ``pos_start`` stays the KV
         # index for the masks, the selection and the writes below.
         fixed = bool(getattr(cache, "fixed_capacity", False))
-        rope_start = cache.rope_offset if fixed else pos_start
         vrope = None if fixed else vision_rope_state()
+        vrope_overlaps = (
+            vrope is not None
+            and self._mrope_axes is not None
+            and int(pos_start) < _vision_rope_table_len(vrope)
+        )
+        if fixed:
+            rope_start = cache.rope_offset
+        elif vrope is not None and self._mrope_axes is not None and not vrope_overlaps:
+            rope_start = pos_start + int(vrope[1])
+        else:
+            rope_start = pos_start
         # Launch cut qsa_draft_rows: a one-row step past 32K rows asks the
         # indexer for its selection instead of a mask.
         draft_rows = (
@@ -8383,7 +8586,7 @@ class Attention(nn.Module):
         k_head_major = False
         if (
             _qsa_dense_verify_fused_enabled()
-            and vrope is None
+            and not vrope_overlaps
             and B == 1
             and 1 <= int(S) <= 16
             and not self.training
@@ -8413,15 +8616,11 @@ class Attention(nn.Module):
         else:
             q = self.q_norm(q)
             k = self.k_norm(k)
-            if vrope is not None and self._mrope_axes is not None:
+            if vrope_overlaps and self._mrope_axes is not None:
                 # Vision request on a stock cache: image tokens rope at (t, h, w)
                 # grid positions from the request's M-RoPE table; spans past the
-                # table (decode continuation) are equal-axes at sequence_index +
-                # delta, which is plain rope shifted by delta. Table and delta are
-                # derived per request from content, so nothing new rides banked
-                # cache state. (A fixed bank carries that same delta as its rotary
-                # origin for the life of the request and drops it at demotion.)
-                # The choice is per row: a chunk may straddle the end of the table.
+                # table (decode continuation / Turn 2..N follow-ups) use plain
+                # equal-axes rope at sequence_index + delta above/below.
                 table, delta = vrope
                 cos, sin = _vision_chunk_cos_sin(
                     table,
@@ -8432,7 +8631,7 @@ class Attention(nn.Module):
                     self._mrope_axes,
                     self._rope_attention_scaling,
                 )
-            elif vrope is None and self._verify_glue_rope(int(S)):
+            elif not vrope_overlaps and self._verify_glue_rope(int(S)):
                 # MTPLX_QWEN4_VERIFY_GLUE item 'qsa_rope': the table build and
                 # both rotations as ONE dispatch. Same arithmetic, same order --
                 # the install probe proved it bit-exact against whichever stock
@@ -9101,10 +9300,21 @@ class _SidecarGather:
         self._fd = None
 
         multi_shard = shard_specs is not None and len(shard_specs) > 1
+        table_bytes = 0
+        specs_for_size = shard_specs if shard_specs is not None else [{"entries": entries}]
+        for sp in specs_for_size:
+            for _nm, (inf, _ds) in sp["entries"].items():
+                table_bytes += int(inf["data_offsets"][1]) - int(inf["data_offsets"][0])
+        if (
+            not (os.environ.get("MTPLX_QWEN4_NGRAM_MADVISE") or "").strip()
+            and self.madvise_applied == "normal"
+            and table_bytes > 0
+        ):
+            self.madvise_applied, _advice_value = madvise_choice(table_bytes=table_bytes)
         try:
-            hot_mb = int(os.environ.get("MTPLX_NGRAM_HOT_MB", "1024"))
+            hot_mb = int(os.environ.get("MTPLX_NGRAM_HOT_MB", "128"))
         except ValueError:
-            hot_mb = 1024
+            hot_mb = 128
 
         if multi_shard:
             # Multi-shard segmented PLE table: SegmentedPLETable owns all shard
@@ -9155,14 +9365,11 @@ class _SidecarGather:
                 print(f"[qwen4_exp] ngram row layout: interleaved ({record[1]} bytes/row)", flush=True)
 
         if multi_shard or (_v3_ple_segmented_enabled() and self.row_layout != "interleaved"):
-            # Build SegmentedPLETable for maxBufferLength-safe segmentation,
-            # (size + mtime_ns + inode + header_digest) revision tracking,
-            # per-table budget leasing, and (layer_idx, shard_idx) isolation.
-            table_bytes = 0
-            specs_for_size = shard_specs if shard_specs is not None else [{"entries": entries}]
-            for sp in specs_for_size:
-                for _nm, (inf, _ds) in sp["entries"].items():
-                    table_bytes += int(inf["data_offsets"][1]) - int(inf["data_offsets"][0])
+            # Build SegmentedPLETable for (size + mtime_ns + inode + header_digest)
+            # PLEFileRevision tracking, per-table budget leasing, and
+            # (layer_idx, shard_idx) isolation.  For single-file tables, keep
+            # whole-file CPU mmaps + QD16 pread pool + FlatPLEHotCache instead
+            # of segmenting at 2 GiB (which forced 192-384 mincore(2) syscalls/round).
             hot_budget = max(0, hot_mb) * 2**20
             eff_req_lease = (
                 int(requested_lease_bytes)
@@ -9201,7 +9408,6 @@ class _SidecarGather:
                 )
             self._use_segmented_gather = bool(
                 multi_shard
-                or self._segmented_table.segment_count() > len(self._segmented_table.segments_by_map)
                 or self._verify_revision_on_gather
             )
             _v3_route_count("ple_segmented_attach")
@@ -9215,21 +9421,77 @@ class _SidecarGather:
             self._pool = ThreadPoolExecutor(
                 max_workers=16, thread_name_prefix="ngram-prefetch"
             )
-        # Hot-row LRU: raw row bytes per map, keyed by row id. Row
-        # popularity is Zipf (common n-grams recur constantly) even though
-        # row PLACEMENT is hash-uniform, so a bounded RAM-held hot set
-        # serves most decode gathers with zero pread and zero memmap touch
-        # — and keeps its speed when macOS reclaims the file's page cache
-        # under memory pressure. All access is on the single generation
-        # thread (stage()/forward); the pread pool only warms pages and
-        # never touches this dict. MTPLX_NGRAM_HOT_MB sizes it
-        # (default 1024; 0 disables).
-        self._hot = OrderedDict()
+        # Bounded fixed-memory FlatPLEHotCache (direct-mapped contiguous NumPy
+        # buffers — zero OrderedDict / per-row Python object / NumPy-view RAM
+        # leak).  Row popularity is Zipf even though row placement is
+        # hash-uniform, so decode gathers hit FlatPLEHotCache first and only
+        # issue QD16 pread on misses.  MTPLX_NGRAM_HOT_MB sizes it (default
+        # 128 MiB; 0 disables).
         self._hot_row_bytes = max(1, sum(rb for _, rb in self._row_meta))
-        self._hot_cap_rows = (max(0, hot_mb) * 2**20) // self._hot_row_bytes
+        self._hot_table_rows = 0
+        for _nm, (mm_obj, _dt) in self._maps.items():
+            if mm_obj is not None and getattr(mm_obj, "ndim", 0) >= 1:
+                self._hot_table_rows = max(self._hot_table_rows, int(mm_obj.shape[0]))
+        if self._hot_table_rows == 0 and self._segmented_table is not None:
+            self._hot_table_rows = int(getattr(self._segmented_table, "total_rows", 0) or 0)
+        self._flat_hot = None
+        self._hot = None
+        self._hot_cap_rows_val = 0
+        entry_bytes = 8 + self._hot_row_bytes
+        effective_hot_bytes = max(0, hot_mb) * 2**20
+        seg_lease = getattr(self._segmented_table, "lease", None) if self._segmented_table is not None else None
+        if seg_lease is not None and getattr(seg_lease, "granted_bytes", None) is not None:
+            effective_hot_bytes = min(effective_hot_bytes, max(0, int(seg_lease.granted_bytes)))
+        raw_cap = effective_hot_bytes // entry_bytes
+        self._init_flat_hot_cache(raw_cap)
         self.hot_hits = 0
         self.hot_misses = 0
         self.prewarm_at_load = self._prewarm_table(path)
+
+    def _init_flat_hot_cache(self, requested_rows: int) -> None:
+        req = int(requested_rows)
+        if req <= 0:
+            self._flat_hot = None
+            self._hot = None
+            self._hot_cap_rows_val = 0
+            return
+        from mtplx.kernels.ple_fast_decode import FlatPLEHotCache
+
+        table_rows = int(getattr(self, "_hot_table_rows", 0) or 0)
+        if table_rows > 0 and req >= table_rows:
+            cap = 1 << max(1, (table_rows - 1).bit_length())
+        else:
+            cap = 1 << max(0, req.bit_length() - 1)
+        self._flat_hot = FlatPLEHotCache.from_sidecar(self, capacity_rows=cap)
+        self._hot = self._flat_hot
+        self._hot_cap_rows_val = self._flat_hot.capacity
+
+    @property
+    def _hot_cap_rows(self) -> int:
+        return int(getattr(self, "_hot_cap_rows_val", 0))
+
+    @_hot_cap_rows.setter
+    def _hot_cap_rows(self, value: int) -> None:
+        from collections import OrderedDict
+
+        req = max(0, int(value))
+        if isinstance(getattr(self, "_hot", None), OrderedDict):
+            self._hot_cap_rows_val = req
+            return
+        if req == 0:
+            self._flat_hot = None
+            self._hot = None
+            self._hot_cap_rows_val = 0
+            return
+        cap = 1 << max(0, req.bit_length() - 1)
+        if self._flat_hot is not None and self._flat_hot.capacity == cap:
+            self._hot_cap_rows_val = cap
+            return
+        from mtplx.kernels.ple_fast_decode import FlatPLEHotCache
+
+        self._flat_hot = FlatPLEHotCache.from_sidecar(self, capacity_rows=cap)
+        self._hot = self._flat_hot
+        self._hot_cap_rows_val = self._flat_hot.capacity
 
     def verify_revisions(self, *, check_header_digest: bool = False) -> None:
         if self._segmented_table is not None:
@@ -9326,6 +9588,10 @@ class _SidecarGather:
     def clear_hot_cache(self) -> int:
         """Drop every RAM-held row between independent benchmark runs."""
 
+        if self._hot is None:
+            self.hot_hits = 0
+            self.hot_misses = 0
+            return 0
         cleared = len(self._hot)
         self._hot.clear()
         self.hot_hits = 0
@@ -9539,7 +9805,42 @@ class _SidecarGather:
                     else:
                         self._warm(uniq)
             return gather_matrices(maps, uniq, inverse, names)
+        from mtplx.kernels.ple_fast_decode import FlatPLEHotCache
+
         hot = self._hot
+        if isinstance(hot, FlatPLEHotCache):
+            hits_before = hot.hits
+            misses_before = hot.misses
+
+            def _fetch_misses(miss_np, req_names):
+                pending = getattr(self, "_warm_pending", None)
+                miss_list = miss_np.tolist()
+                unasked = (
+                    [int(r) for r in miss_list if int(r) not in pending]
+                    if pending
+                    else miss_list
+                )
+                if unasked:
+                    if self._pool is not None and self._fd is not None:
+                        self._warm(
+                            miss_np
+                            if len(unasked) == len(miss_list)
+                            else np.asarray(unasked, dtype=np.int64)
+                        )
+                    else:
+                        self._advise_rows(unasked)
+                fetched = {
+                    name: np.ascontiguousarray(self._maps[name][0][miss_np])
+                    for name in req_names
+                }
+                if pending:
+                    pending.difference_update(int(r) for r in miss_list)
+                return fetched
+
+            mats = hot.gather(uniq, _fetch_misses, names)
+            self.hot_hits += hot.hits - hits_before
+            self.hot_misses += hot.misses - misses_before
+            return {name: mats[name][inverse] for name in names}
         miss = [int(r) for r in uniq if int(r) not in hot]
         if miss:
             miss_np = np.asarray(miss, dtype=np.int64)
@@ -9671,7 +9972,7 @@ class _SidecarGather:
         import numpy as np
 
         flat = np.asarray(flat, dtype=np.int64).reshape(-1)
-        if not self._hot_cap_rows or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
+        if not self._hot_cap_rows or self._hot is None or not 0 < flat.size <= self._HOT_PATH_MAX_ROWS:
             return 0
         hot = self._hot
         # Owner-thread state, like the cache: rows whose read was started and
@@ -10212,7 +10513,11 @@ class NGramEmbedding(nn.Module):
                     heads_per_ngram=int(self.heads_per_ngram),
                 )
                 flat = rows.reshape(-1)
-                emb = _pfd.fast_sidecar_gather_rows(sidecar, flat)
+                emb = _pfd.fast_sidecar_gather_rows(
+                    sidecar,
+                    flat,
+                    hot_cache=getattr(sidecar, "_flat_hot", None),
+                )
             else:
                 rows, new_hist = self._rows_np(ids_np, prev_np)
                 flat = rows.reshape(-1)
@@ -10321,6 +10626,41 @@ class NGramEmbedding(nn.Module):
         ngram_ids = mx.concatenate(blocks, axis=-1)[:, -S:]
         emb = self.ngram_embedding(ngram_ids)
         return emb.reshape(B, S, -1)
+
+
+@lru_cache(maxsize=16)
+def _compiled_ple_prefill_gvn(eps: float):
+    """Fused PLE prefill gate+norm: computes ``(sigmoid(gate), norm_conv(sigmoid(gate) * value))``
+    without keeping the ``[B, S, hc * H]`` gated product live across the conv tail."""
+
+    def _gvn(value: mx.array, gate: mx.array, norm_conv_weight: mx.array):
+        gate_sig = mx.sigmoid(gate)
+        gv = value[..., None, :] * gate_sig
+        normed = mx.fast.rms_norm(gv, None, eps)
+        gvn = mx.flatten(normed, -2, -1) * norm_conv_weight
+        return gate_sig, gvn
+
+    return mx.compile(_gvn, shapeless=True)
+
+
+@lru_cache(maxsize=8)
+def _compiled_ple_prefill_tail(kernel_size: int):
+    """Fused PLE prefill dilated depthwise conv + SiLU + inline residual ``gate_sig * value``."""
+
+    k_taps = int(kernel_size)
+
+    def _tail(value: mx.array, gate_sig: mx.array, *taps_and_weights: mx.array):
+        taps = taps_and_weights[:k_taps]
+        ws = taps_and_weights[k_taps:]
+        acc = taps[0].astype(mx.float32) * ws[0].astype(mx.float32)
+        for k in range(1, k_taps):
+            acc = acc + taps[k].astype(mx.float32) * ws[k].astype(mx.float32)
+        conv_dtype = mx.result_type(value.dtype, taps[0].dtype, ws[0].dtype)
+        conv_silu = nn.silu(acc.astype(conv_dtype))
+        gv = mx.flatten(value[..., None, :] * gate_sig, -2, -1)
+        return gv + conv_silu
+
+    return mx.compile(_tail, shapeless=True)
 
 
 class PLELayer(nn.Module):
@@ -10448,6 +10788,41 @@ class PLELayer(nn.Module):
         query = query.reshape(*query.shape[:-1], self.hc_count, self.hidden_size)
         gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.hidden_size)
         gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+        if (
+            not self.training
+            and current_attention_phase() != "decode_verify"
+            and hidden.ndim == 3
+            and int(hidden.shape[1]) > 16
+            and self.conv_kernel_size >= 1
+            and hidden.dtype in (mx.bfloat16, mx.float16)
+        ):
+            B, S, C = (int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2]))
+            gate_sig, gvn = _compiled_ple_prefill_gvn(float(self.norm_conv.eps))(
+                value, gate, self.norm_conv.weight
+            )
+            if cache is not None and cache[self.CONV_IDX] is not None:
+                state = cache[self.CONV_IDX]
+            else:
+                state = mx.zeros((B, self.conv_state_len, C), dtype=gvn.dtype)
+            window = mx.concatenate([state, gvn], axis=1)
+            if capture:
+                for edge, ngram_tail in capture.items():
+                    _record_boundary_capture(
+                        cache,
+                        edge,
+                        "ple",
+                        (
+                            mx.contiguous(window[:, edge : edge + self.conv_state_len, :]),
+                            ngram_tail,
+                        ),
+                    )
+            if cache is not None and self.conv_state_len > 0:
+                cache[self.CONV_IDX] = window[:, -self.conv_state_len :, :]
+            K = int(self.conv_kernel_size)
+            D = int(self.conv_dilation)
+            taps = tuple(window[:, k * D : k * D + S, :] for k in range(K))
+            ws = tuple(self.conv_weight[:, k, 0] for k in range(K))
+            return _compiled_ple_prefill_tail(K)(value, gate_sig, *taps, *ws)
         # value * sigmoid(gate) under the verify gate contract: inside the
         # compiled verifier's trace this sigmoid fuses with the multiply, and
         # MLX 0.32.2's fused bfloat16 sigmoid differs from its standalone one
@@ -10569,6 +10944,7 @@ class Qwen4ExpTextModel(nn.Module):
             ) or (qwen4_env is not None and qwen4_env.strip().lower() in truthy_env)
         self._decode_runs = None
         self._decode_run_fns = {}
+        self._decode_run_fns_max = 64
 
     def ple_prefill_lookahead(self, token_ids, spans):
         """Request-scoped PLE n-gram lookahead for a chunked prefill.
@@ -10709,6 +11085,37 @@ class Qwen4ExpTextModel(nn.Module):
                 return self._forward(inputs, cache, input_embeddings, taps)
         return self._forward(inputs, cache, input_embeddings, taps)
 
+    def _maybe_extend_hc_batched_verify(self, dtype: Any, total_rows: int) -> None:
+        if (
+            total_rows < 2
+            or total_rows > hc_verify_read.EAGER_MAX_ROWS
+            or not hc_verify_read.switched_on()
+            or hc_verify_read._PROBING[0]
+        ):
+            return
+        state = hc_verify_read._STATE
+        if not state.get("installed") or state.get("dtype") != dtype:
+            return
+        if not self.layers:
+            return
+        geom = (self.args.hc_count, self.args.hidden_size, self.args.hc_lowrank)
+        if state.get("geometry") != geom:
+            return
+        if total_rows in hc_verify_read.context_rows(hc_verify_read.EAGER_VERIFY):
+            return
+        attempted = self.__dict__.get("_hc_batched_verify_attempted")
+        if attempted is None:
+            attempted = set()
+            object.__setattr__(self, "_hc_batched_verify_attempted", attempted)
+        key = (id(state.get("sigmoid")), dtype, total_rows)
+        if key in attempted:
+            return
+        attempted.add(key)
+        try:
+            hc_verify_read.extend(self, (total_rows,), hc_verify_read.EAGER_VERIFY)
+        except Exception:
+            pass
+
     def _forward(self, inputs, cache=None, input_embeddings=None, taps=None):
         """``taps`` maps layer indices to slots this forward fills with those
         layers' widened outputs (a block drafter reads them); a forward asked
@@ -10718,6 +11125,15 @@ class Qwen4ExpTextModel(nn.Module):
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         if cache is None:
             cache = [None] * len(self.layers)
+        if (
+            h.ndim == 3
+            and int(h.shape[0]) > 1
+            and current_attention_phase() != "prefill"
+            and not in_compiled_step_body()
+        ):
+            self._maybe_extend_hc_batched_verify(
+                h.dtype, int(h.shape[0]) * int(h.shape[1])
+            )
         ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
         if self._ple_stage_idxs and _COMPILED_VERIFY_PLE.get() is None:
             for ple_idx in self._ple_stage_idxs:
@@ -10726,12 +11142,13 @@ class Qwen4ExpTextModel(nn.Module):
         h = mx.tile(h, (1, 1, self.args.hc_count))
         if (
             # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
-            # depth ceiling 3): mx.compile keys its trace cache on input
-            # shapes, so each S gets one retrace then C++ replay, and the
-            # GDN states are S-invariant so the same run fns serve all
-            # widths. Prefill and masked/padded forwards stay eager.
+            # depth ceiling 3) across solo (B=1) and concurrent cohorts
+            # (B=2..16): each (run, capture, B) compiles once and replays in
+            # C++, removing ~15-20ms/step of Python graph-build overhead on
+            # concurrent decode rounds while GDN state shapes stay S-invariant.
+            # Prefill and masked/padded forwards stay eager.
             1 <= h.shape[1] <= 4
-            and h.shape[0] == 1
+            and 1 <= h.shape[0] <= 16
             and taps is None
             and ssm_mask is None
             and _DEFERRED_GDN_PREV_KEEP.get() is None
@@ -10845,18 +11262,27 @@ class Qwen4ExpTextModel(nn.Module):
 
         return mx.compile(step)
 
-    def _get_run_fn(self, idxs, capture: bool):
-        key = (idxs, bool(capture))
-        fn = self._decode_run_fns.get(key)
-        if fn is None:
-            fn = self._compiled_run_fn(idxs, capture=capture)
+    def _get_run_fn(self, idxs, capture: bool, batch_size: int = 1):
+        key = (idxs, bool(capture), int(batch_size))
+        fn = self._decode_run_fns.pop(key, None)
+        if fn is not None:
             self._decode_run_fns[key] = fn
+            return fn
+        fn = self._compiled_run_fn(idxs, capture=capture)
+        cap = int(getattr(self, "_decode_run_fns_max", 64) or 64)
+        if len(self._decode_run_fns) >= cap:
+            try:
+                self._decode_run_fns.pop(next(iter(self._decode_run_fns)))
+            except StopIteration:
+                pass
+        self._decode_run_fns[key] = fn
         return fn
 
     def _decode_layers_compiled(self, h, inputs, cache):
         if self._decode_runs is None:
             self._decode_runs = self._build_decode_runs()
         capture = _VERIFY_CAPTURE.get()
+        batch_size = int(h.shape[0])
         for kind, payload in self._decode_runs:
             if kind == "eager":
                 i = payload
@@ -10881,7 +11307,7 @@ class Qwen4ExpTextModel(nn.Module):
                         h, input_ids=inputs, ssm_mask=None, cache=cache[i]
                     )
                 continue
-            out = self._get_run_fn(idxs, capture)(h, *flat)
+            out = self._get_run_fn(idxs, capture, batch_size)(h, *flat)
             h = out[0]
             k = 1
             for i in idxs:
@@ -11241,36 +11667,75 @@ class Qwen4ExpTextModel(nn.Module):
             qkv, q, k, v, a, b_arr = rows
             gdn = layer.linear_attn
             n_keep = gdn.conv_kernel_size - 1
-            new_conv_parts = []
-            new_ssm_parts = []
-            for slot_b, keep_b in enumerate(keeps):
-                if keep_b == S:
-                    new_conv_parts.append(entry[0][slot_b : slot_b + 1])
-                    new_ssm_parts.append(entry[1][slot_b : slot_b + 1])
-                    continue
-                conv_pre_b = (
-                    pre[0][slot_b : slot_b + 1]
-                    if pre[0] is not None
-                    else mx.zeros((1, n_keep, qkv.shape[2]), dtype=qkv.dtype)
+            use_batched_kernel = False
+            if _gdn_batched_commit_enabled() and not gdn.training:
+                from mtplx.kernels.gdn_batched_commit import (
+                    gdn_batched_commit,
+                    gdn_batched_commit_supported,
                 )
-                ssm_pre_b = None if pre[1] is None else pre[1][slot_b : slot_b + 1]
-                _, ssm_b = gated_delta_update(
-                    q[slot_b : slot_b + 1, :keep_b],
-                    k[slot_b : slot_b + 1, :keep_b],
-                    v[slot_b : slot_b + 1, :keep_b],
-                    a[slot_b : slot_b + 1, :keep_b],
-                    b_arr[slot_b : slot_b + 1, :keep_b],
-                    gdn.A_log,
-                    gdn.dt_bias,
-                    ssm_pre_b,
-                    None,
-                    use_kernel=not gdn.training,
+
+                conv_pre = pre[0]
+                ssm_pre = pre[1]
+                conv_post = entry[0]
+                ssm_post = entry[1]
+                state_dtype = (
+                    ssm_post.dtype
+                    if ssm_post is not None
+                    else (ssm_pre.dtype if ssm_pre is not None else k.dtype)
                 )
-                conv_in_b = mx.concatenate([conv_pre_b, qkv[slot_b : slot_b + 1, :keep_b]], axis=1)
-                new_conv_parts.append(mx.contiguous(conv_in_b[:, -n_keep:, :]))
-                new_ssm_parts.append(ssm_b)
-            entry[0] = mx.concatenate(new_conv_parts, axis=0)
-            entry[1] = mx.concatenate(new_ssm_parts, axis=0)
+                if gdn_batched_commit_supported(
+                    k, v, a, b_arr, qkv, ssm_dtype=state_dtype, n_keep=n_keep
+                ):
+                    new_conv, new_ssm = gdn_batched_commit(
+                        k,
+                        v,
+                        a,
+                        b_arr,
+                        gdn.A_log,
+                        gdn.dt_bias,
+                        qkv,
+                        conv_pre,
+                        ssm_pre,
+                        keeps,
+                        conv_post=conv_post,
+                        ssm_post=ssm_post,
+                        n_keep=n_keep,
+                    )
+                    entry[0] = new_conv
+                    entry[1] = new_ssm
+                    _v3_route_count("gdn_batched_commit")
+                    use_batched_kernel = True
+            if not use_batched_kernel:
+                new_conv_parts = []
+                new_ssm_parts = []
+                for slot_b, keep_b in enumerate(keeps):
+                    if keep_b == S:
+                        new_conv_parts.append(entry[0][slot_b : slot_b + 1])
+                        new_ssm_parts.append(entry[1][slot_b : slot_b + 1])
+                        continue
+                    conv_pre_b = (
+                        pre[0][slot_b : slot_b + 1]
+                        if pre[0] is not None
+                        else mx.zeros((1, n_keep, qkv.shape[2]), dtype=qkv.dtype)
+                    )
+                    ssm_pre_b = None if pre[1] is None else pre[1][slot_b : slot_b + 1]
+                    _, ssm_b = gated_delta_update(
+                        q[slot_b : slot_b + 1, :keep_b],
+                        k[slot_b : slot_b + 1, :keep_b],
+                        v[slot_b : slot_b + 1, :keep_b],
+                        a[slot_b : slot_b + 1, :keep_b],
+                        b_arr[slot_b : slot_b + 1, :keep_b],
+                        gdn.A_log,
+                        gdn.dt_bias,
+                        ssm_pre_b,
+                        None,
+                        use_kernel=not gdn.training,
+                    )
+                    conv_in_b = mx.concatenate([conv_pre_b, qkv[slot_b : slot_b + 1, :keep_b]], axis=1)
+                    new_conv_parts.append(mx.contiguous(conv_in_b[:, -n_keep:, :]))
+                    new_ssm_parts.append(ssm_b)
+                entry[0] = mx.concatenate(new_conv_parts, axis=0)
+                entry[1] = mx.concatenate(new_ssm_parts, axis=0)
             entry._mtplx_verify_rows = None
 
             if getattr(layer, "ple", None) is not None:
@@ -11968,9 +12433,11 @@ class Model(nn.Module):
         )
         from mtplx.kernels.ple_gpu_resident import (
             GpuResidentPLETable,
+            _extract_embedding_params,
             gpu_ple_admission_decision,
         )
         sidecar = None
+        gpu_tables_by_target: dict[tuple[str, ...], GpuResidentPLETable] = {}
         for idx, layer in enumerate(self.layers):
             if "ple" not in layer:
                 continue
@@ -11990,9 +12457,34 @@ class Model(nn.Module):
                 continue
             ple_emb = layer.ple.ple_embedding
             table = ple_emb.ngram_embedding
-            admission = gpu_ple_admission_decision(target, weights_bytes)
-            if admission.admitted:
+            can_gpu_ple = all(
+                hasattr(ple_emb, attr)
+                for attr in (
+                    "layer_multipliers",
+                    "ngram_heads_vocab_sizes",
+                    "ngram_heads_offsets",
+                )
+            )
+            target_key = (
+                tuple(str(Path(p).resolve()) for p in target)
+                if isinstance(target, (list, tuple))
+                else (str(Path(target).resolve()),)
+            )
+            if can_gpu_ple and target_key in gpu_tables_by_target:
+                shared_gpu = gpu_tables_by_target[target_key]
+                gpu_table = shared_gpu.with_embedding(ple_emb, eval_now=True)
+                ple_emb._gpu_ple_table = gpu_table
+                ple_emb._v3_pack = gpu_table.pin_arrays()
+                continue
+            admission = (
+                gpu_ple_admission_decision(target, weights_bytes)
+                if can_gpu_ple
+                else None
+            )
+            if admission is not None and admission.admitted:
                 gpu_table = GpuResidentPLETable.from_safetensors(target, ple_emb)
+                gpu_tables_by_target[target_key] = gpu_table
+                weights_bytes += int(gpu_table.table_bytes)
                 ple_emb._gpu_ple_table = gpu_table
                 ple_emb._v3_pack = gpu_table.pin_arrays()
                 print(

@@ -17,6 +17,7 @@ from mlx_lm.models.qwen3_next import swiglu
 
 from .attention_context import current_attention_phase
 from .kernels import a3b_whole_moe as kernel_module
+from .kernels.qwen4_stream_dtype import specialize
 from .moe_packed_projections import (
     PackedGateUpMLP,
     PackedSwitchGLU,
@@ -24,6 +25,10 @@ from .moe_packed_projections import (
     _PackedQuantizedProjection,
 )
 from .qwen_row_owned_router import _qwen_row_owned_route_unchecked
+
+
+_SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
+_FP16_KERNELS: dict[str, Any] = {}
 
 
 A3BWholeMoeVariant = Literal[
@@ -66,6 +71,7 @@ class A3BWholeMoeBinding:
     shared_gate_up: ProjectionStorage
     shared_down: ProjectionStorage
     shared_scalar_gate: ProjectionStorage
+    dtype: Any = mx.bfloat16
 
 
 @dataclass(frozen=True)
@@ -115,7 +121,8 @@ _STATS: dict[str, Any] = {
 }
 
 
-def _validated_contract() -> dict[str, Any]:
+def _validated_contract(dtype: Any = mx.bfloat16) -> dict[str, Any]:
+    tag = "fp16" if dtype == mx.float16 else "bf16"
     return {
         "model": "Qwen3.6-35B-A3B",
         "hidden_size": 2048,
@@ -138,16 +145,16 @@ def _validated_contract() -> dict[str, Any]:
             },
         },
         "mtp": {
-            "router": "dense_bf16_[256,2048]",
+            "router": f"dense_{tag}_[256,2048]",
             "routed_gate_up": "affine_q4_group32_[256,1024,256]",
             "routed_down": "affine_q4_group32_[256,2048,64]",
-            "shared_gate_up": "dense_bf16_[1024,2048]",
-            "shared_down": "dense_bf16_[2048,512]",
-            "shared_scalar_gate": "dense_bf16_[1,2048]",
+            "shared_gate_up": f"dense_{tag}_[1024,2048]",
+            "shared_down": f"dense_{tag}_[2048,512]",
+            "shared_scalar_gate": f"dense_{tag}_[1,2048]",
             "routes": {"M1": "accepted_row_owned_router_combine"},
         },
-        "materialized_activation": "bf16_[M,9,512]",
-        "eliminated": ("bf16_[M,8,2048]", "bf16_[M,2048]_shared"),
+        "materialized_activation": f"{tag}_[M,9,512]",
+        "eliminated": (f"{tag}_[M,8,2048]", f"{tag}_[M,2048]_shared"),
         "prefill": "packed_stock",
     }
 
@@ -265,6 +272,7 @@ def _require_quantized(
     group_size: int,
     weight_shape: tuple[int, ...],
     metadata_shape: tuple[int, ...],
+    expected_dtype: Any = mx.bfloat16,
 ) -> ProjectionStorage:
     _require_no_additive_bias(module, label=label)
     if (
@@ -286,8 +294,8 @@ def _require_quantized(
         or _shape(scales) != metadata_shape
         or _shape(biases) != metadata_shape
         or weight.dtype != mx.uint32
-        or scales.dtype != mx.bfloat16
-        or biases.dtype != mx.bfloat16
+        or scales.dtype != expected_dtype
+        or biases.dtype != expected_dtype
     ):
         raise A3BWholeMoeConfigError(
             f"{label} storage does not match the exact packed tensor contract"
@@ -300,19 +308,20 @@ def _require_dense(
     *,
     label: str,
     weight_shape: tuple[int, ...],
+    expected_dtype: Any = mx.bfloat16,
 ) -> ProjectionStorage:
     _require_no_additive_bias(module, label=label)
     weight = getattr(module, "weight", None)
     if (
         weight is None
         or _shape(weight) != weight_shape
-        or weight.dtype != mx.bfloat16
+        or weight.dtype != expected_dtype
         or int(getattr(module, "bits", 0) or 0) != 0
         or getattr(module, "scales", None) is not None
         or getattr(module, "biases", None) is not None
     ):
         raise A3BWholeMoeConfigError(
-            f"{label} must be dense BF16 with shape {weight_shape}"
+            f"{label} must be dense BF16/FP16 with shape {weight_shape}"
         )
     return ProjectionStorage(weight=weight)
 
@@ -346,7 +355,13 @@ def _require_exact_packed_owners(
         )
 
 
-def _require_common_block(block: Any, *, label: str, norm_weight: Any) -> None:
+def _require_common_block(
+    block: Any,
+    *,
+    label: str,
+    norm_weight: Any,
+    expected_dtype: Any | None = None,
+) -> Any:
     block_type = type(block)
     if hasattr(block_type, "_mtplx_a3b_whole_moe_route") or hasattr(
         block_type, "_mtplx_a3b_router_route"
@@ -375,16 +390,28 @@ def _require_common_block(block: Any, *, label: str, norm_weight: Any) -> None:
     if (
         norm_weight is None
         or _shape(norm_weight) != (2048,)
-        or norm_weight.dtype != mx.bfloat16
+        or norm_weight.dtype not in _SUPPORTED_DTYPES
+        or (expected_dtype is not None and norm_weight.dtype != expected_dtype)
     ):
         raise A3BWholeMoeConfigError(
-            f"{label} requires BF16 hidden width 2048 ownership"
+            f"{label} requires BF16 hidden (or FP16) width 2048 ownership"
         )
+    return norm_weight.dtype
 
 
-def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
+def _target_binding(
+    block: Any,
+    *,
+    norm_weight: Any,
+    expected_dtype: Any | None = None,
+) -> A3BWholeMoeBinding:
     label = "target whole-MoE"
-    _require_common_block(block, label=label, norm_weight=norm_weight)
+    stream_dtype = _require_common_block(
+        block,
+        label=label,
+        norm_weight=norm_weight,
+        expected_dtype=expected_dtype,
+    )
     _require_exact_packed_owners(
         block,
         label=label,
@@ -403,6 +430,7 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(256, 512),
             metadata_shape=(256, 32),
+            expected_dtype=stream_dtype,
         ),
         routed_gate_up=_require_quantized(
             switch.gate_up_proj,
@@ -411,6 +439,7 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(256, 1024, 256),
             metadata_shape=(256, 1024, 32),
+            expected_dtype=stream_dtype,
         ),
         routed_down=_require_quantized(
             switch.down_proj,
@@ -419,6 +448,7 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(256, 2048, 64),
             metadata_shape=(256, 2048, 8),
+            expected_dtype=stream_dtype,
         ),
         shared_gate_up=_require_quantized(
             shared.gate_up_proj,
@@ -427,6 +457,7 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(1024, 256),
             metadata_shape=(1024, 32),
+            expected_dtype=stream_dtype,
         ),
         shared_down=_require_quantized(
             shared.down_proj,
@@ -435,6 +466,7 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(2048, 64),
             metadata_shape=(2048, 8),
+            expected_dtype=stream_dtype,
         ),
         shared_scalar_gate=_require_quantized(
             block.shared_expert_gate,
@@ -443,13 +475,25 @@ def _target_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=64,
             weight_shape=(1, 512),
             metadata_shape=(1, 32),
+            expected_dtype=stream_dtype,
         ),
+        dtype=stream_dtype,
     )
 
 
-def _mtp_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
+def _mtp_binding(
+    block: Any,
+    *,
+    norm_weight: Any,
+    expected_dtype: Any | None = None,
+) -> A3BWholeMoeBinding:
     label = "MTP whole-MoE"
-    _require_common_block(block, label=label, norm_weight=norm_weight)
+    stream_dtype = _require_common_block(
+        block,
+        label=label,
+        norm_weight=norm_weight,
+        expected_dtype=expected_dtype,
+    )
     _require_exact_packed_owners(
         block,
         label=label,
@@ -465,6 +509,7 @@ def _mtp_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             block.gate,
             label="MTP router",
             weight_shape=(256, 2048),
+            expected_dtype=stream_dtype,
         ),
         routed_gate_up=_require_quantized(
             switch.gate_up_proj,
@@ -473,6 +518,7 @@ def _mtp_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=32,
             weight_shape=(256, 1024, 256),
             metadata_shape=(256, 1024, 64),
+            expected_dtype=stream_dtype,
         ),
         routed_down=_require_quantized(
             switch.down_proj,
@@ -481,22 +527,27 @@ def _mtp_binding(block: Any, *, norm_weight: Any) -> A3BWholeMoeBinding:
             group_size=32,
             weight_shape=(256, 2048, 64),
             metadata_shape=(256, 2048, 16),
+            expected_dtype=stream_dtype,
         ),
         shared_gate_up=_require_dense(
             shared.gate_up_proj,
             label="MTP shared gate/up",
             weight_shape=(1024, 2048),
+            expected_dtype=stream_dtype,
         ),
         shared_down=_require_dense(
             shared.down_proj,
             label="MTP shared down",
             weight_shape=(2048, 512),
+            expected_dtype=stream_dtype,
         ),
         shared_scalar_gate=_require_dense(
             block.shared_expert_gate,
             label="MTP shared scalar gate",
             weight_shape=(1, 2048),
+            expected_dtype=stream_dtype,
         ),
+        dtype=stream_dtype,
     )
 
 
@@ -562,11 +613,22 @@ def prepare_a3b_whole_moe(
         raise A3BWholeMoeConfigError(
             "whole-MoE target/MTP layer ownership does not match A3B topology"
         )
+    first_norm = getattr(
+        getattr(target_layers[0], "post_attention_layernorm", None),
+        "weight",
+        None,
+    )
+    expected_dtype = (
+        first_norm.dtype
+        if first_norm is not None and first_norm.dtype in _SUPPORTED_DTYPES
+        else None
+    )
     plan = A3BWholeMoeInstallPlan(
         target_bindings=tuple(
             _target_binding(
                 layer.mlp,
                 norm_weight=layer.post_attention_layernorm.weight,
+                expected_dtype=expected_dtype,
             )
             for layer in target_layers
         ),
@@ -574,10 +636,12 @@ def prepare_a3b_whole_moe(
             _mtp_binding(
                 layer.mlp,
                 norm_weight=layer.post_attention_layernorm.weight,
+                expected_dtype=expected_dtype,
             )
             for layer in mtp_layers
         ),
     )
+    plan_dtype = plan.target_bindings[0].dtype
     _STATS.update(
         {
             "enabled": True,
@@ -587,13 +651,431 @@ def prepare_a3b_whole_moe(
             "target_blocks": len(plan.target_bindings),
             "mtp_blocks": 0,
             "accepted_mtp_blocks": len(plan.mtp_bindings),
-            "validated_contract": _validated_contract(),
+            "validated_contract": _validated_contract(plan_dtype),
             "selfcheck_lanes": {},
             "selfcheck_dmax": {},
             "selfcheck_components": {},
         }
     )
     return plan
+
+
+def _build_fp16_kernel(
+    key: str,
+    *,
+    input_names: list[str],
+    output_names: list[str],
+):
+    kernel = _FP16_KERNELS.get(key)
+    if kernel is None:
+        source = specialize(kernel_module.all_whole_moe_sources()[key], mx.float16)
+        if key.endswith("_stage1_finalizer"):
+            # Guard write-after-read hazards on threadgroup simd_values[0]
+            # across simdgroups (e.g. simdgroup 0 writing local_sum while
+            # simdgroups 1..7 still read simd_values[0] as row_maximum).
+            source = source.replace(
+                "float row_maximum = simd_max(maximum_candidate);",
+                "float row_maximum = simd_max(maximum_candidate);\n"
+                "            threadgroup_barrier(mem_flags::mem_threadgroup);",
+            ).replace(
+                "float probability = metal::exp(local_logit - simd_values[0]);",
+                "float row_max_val = simd_values[0];\n"
+                "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                "            float probability = metal::exp(local_logit - row_max_val);",
+            ).replace(
+                "float row_sum = simd_sum(sum_candidate);",
+                "float row_sum = simd_sum(sum_candidate);\n"
+                "            threadgroup_barrier(mem_flags::mem_threadgroup);",
+            )
+        kernel = mx.fast.metal_kernel(
+            name=f"mtplx_a3b_whole_moe_{key}_f16",
+            input_names=input_names,
+            output_names=output_names,
+            source=source,
+            ensure_row_contiguous=True,
+        )
+        _FP16_KERNELS[key] = kernel
+    return kernel
+
+
+def _fp16_launch_target_m2_stage1(
+    projection_kernel: Any,
+    finalizer_kernel: Any,
+    value: Any,
+    binding: A3BWholeMoeBinding,
+    *,
+    rows: int = 2,
+):
+    router = binding.router
+    shared_gate_projection = binding.shared_scalar_gate
+    router_logits, shared_gate = projection_kernel(
+        inputs=[
+            value,
+            router.weight,
+            router.scales,
+            router.biases,
+            shared_gate_projection.weight,
+            shared_gate_projection.scales,
+            shared_gate_projection.biases,
+        ],
+        grid=(
+            kernel_module.STAGE1_PROJECTION_THREADGROUPS * kernel_module.STAGE1_THREADS,
+            1,
+            1,
+        ),
+        threadgroup=(kernel_module.STAGE1_THREADS, 1, 1),
+        output_shapes=[(rows, kernel_module.EXPERTS), (rows, 1)],
+        output_dtypes=[mx.float16, mx.float16],
+    )
+    expert_ids, route_scores = finalizer_kernel(
+        inputs=[router_logits],
+        grid=(kernel_module.STAGE1_THREADS, 1, 1),
+        threadgroup=(kernel_module.STAGE1_THREADS, 1, 1),
+        output_shapes=[(rows, kernel_module.TOP_K), (rows, kernel_module.TOP_K)],
+        output_dtypes=[mx.uint32, mx.float16],
+    )
+    return expert_ids, route_scores, shared_gate
+
+
+def _fp16_launch_target_stage2(
+    kernel: Any,
+    value: Any,
+    expert_ids: Any,
+    binding: A3BWholeMoeBinding,
+    *,
+    rows: int,
+):
+    (activations,) = kernel(
+        inputs=kernel_module._target_stage2_inputs(value, expert_ids, binding),
+        grid=(kernel_module.STAGE2_THREADGROUPS * kernel_module.TILED_THREADS, 1, 1),
+        threadgroup=(kernel_module.TILED_THREADS, 1, 1),
+        output_shapes=[
+            (rows, kernel_module.ACTIVATION_SLOTS, kernel_module.INTERMEDIATE)
+        ],
+        output_dtypes=[mx.float16],
+    )
+    return activations
+
+
+def _fp16_launch_target_stage3(
+    kernel: Any,
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+    *,
+    rows: int,
+):
+    (output,) = kernel(
+        inputs=kernel_module._target_stage3_inputs(
+            activations, expert_ids, route_scores, shared_gate, binding
+        ),
+        grid=(kernel_module.STAGE3_THREADGROUPS * kernel_module.TILED_THREADS, 1, 1),
+        threadgroup=(kernel_module.TILED_THREADS, 1, 1),
+        output_shapes=[(rows, kernel_module.HIDDEN)],
+        output_dtypes=[mx.float16],
+    )
+    return output
+
+
+def _fp16_launch_mtp_stage3(
+    kernel: Any,
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+):
+    routed_down = binding.routed_down
+    (output,) = kernel(
+        inputs=[
+            activations,
+            expert_ids,
+            route_scores,
+            shared_gate,
+            routed_down.weight,
+            routed_down.scales,
+            routed_down.biases,
+            binding.shared_down.weight,
+        ],
+        grid=(kernel_module.STAGE3_THREADGROUPS * kernel_module.TILED_THREADS, 1, 1),
+        threadgroup=(kernel_module.TILED_THREADS, 1, 1),
+        output_shapes=[(1, kernel_module.HIDDEN)],
+        output_dtypes=[mx.float16],
+    )
+    return output
+
+
+def _target_m2_stage1_dispatch(value: Any, binding: A3BWholeMoeBinding):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m2_stage1(value, binding)
+    return _fp16_launch_target_m2_stage1(
+        _build_fp16_kernel(
+            "target_m2_stage1_projection",
+            input_names=kernel_module._TARGET_STAGE1_INPUT_NAMES,
+            output_names=kernel_module._TARGET_M2_STAGE1_PROJECTION_OUTPUT_NAMES,
+        ),
+        _build_fp16_kernel(
+            "target_m2_stage1_finalizer",
+            input_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_INPUT_NAMES,
+            output_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_OUTPUT_NAMES,
+        ),
+        value,
+        binding,
+        rows=2,
+    )
+
+
+def _target_m2_stage2_dispatch(value: Any, expert_ids: Any, binding: A3BWholeMoeBinding):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m2_stage2(value, expert_ids, binding)
+    return _fp16_launch_target_stage2(
+        _build_fp16_kernel(
+            "target_m2_stage2",
+            input_names=kernel_module._TARGET_STAGE2_INPUT_NAMES,
+            output_names=kernel_module._STAGE2_OUTPUT_NAMES,
+        ),
+        value,
+        expert_ids,
+        binding,
+        rows=2,
+    )
+
+
+def _target_m2r1_stage2_dispatch(
+    value: Any, expert_ids: Any, binding: A3BWholeMoeBinding
+):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m2r1_stage2(value, expert_ids, binding)
+    return _fp16_launch_target_stage2(
+        _build_fp16_kernel(
+            "target_m2r1_stage2",
+            input_names=kernel_module._TARGET_STAGE2_INPUT_NAMES,
+            output_names=kernel_module._STAGE2_OUTPUT_NAMES,
+        ),
+        value,
+        expert_ids,
+        binding,
+        rows=1,
+    )
+
+
+def _target_m1_stage3_dispatch(
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m1_stage3(
+            activations, expert_ids, route_scores, shared_gate, binding
+        )
+    return _fp16_launch_target_stage3(
+        _build_fp16_kernel(
+            "target_m1_stage3",
+            input_names=kernel_module._TARGET_STAGE3_INPUT_NAMES,
+            output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+        ),
+        activations,
+        expert_ids,
+        route_scores,
+        shared_gate,
+        binding,
+        rows=1,
+    )
+
+
+def _target_m2_stage3_dispatch(
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m2_stage3(
+            activations, expert_ids, route_scores, shared_gate, binding
+        )
+    return _fp16_launch_target_stage3(
+        _build_fp16_kernel(
+            "target_m2_stage3",
+            input_names=kernel_module._TARGET_STAGE3_INPUT_NAMES,
+            output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+        ),
+        activations,
+        expert_ids,
+        route_scores,
+        shared_gate,
+        binding,
+        rows=2,
+    )
+
+
+def _target_m2r1_stage3_dispatch(
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+):
+    if binding.dtype != mx.float16:
+        return kernel_module.target_m2r1_stage3(
+            activations, expert_ids, route_scores, shared_gate, binding
+        )
+    return _fp16_launch_target_stage3(
+        _build_fp16_kernel(
+            "target_m2r1_stage3",
+            input_names=kernel_module._TARGET_STAGE3_INPUT_NAMES,
+            output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+        ),
+        activations,
+        expert_ids,
+        route_scores,
+        shared_gate,
+        binding,
+        rows=1,
+    )
+
+
+def _mtp_m1_stage3_dispatch(
+    activations: Any,
+    expert_ids: Any,
+    route_scores: Any,
+    shared_gate: Any,
+    binding: A3BWholeMoeBinding,
+):
+    if binding.dtype != mx.float16:
+        return kernel_module.mtp_m1_stage3(
+            activations, expert_ids, route_scores, shared_gate, binding
+        )
+    return _fp16_launch_mtp_stage3(
+        _build_fp16_kernel(
+            "mtp_m1_stage3",
+            input_names=kernel_module._MTP_STAGE3_INPUT_NAMES,
+            output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+        ),
+        activations,
+        expert_ids,
+        route_scores,
+        shared_gate,
+        binding,
+    )
+
+
+def _bind_fp16_target_m2(binding: A3BWholeMoeBinding):
+    stage1_projection_kernel = _build_fp16_kernel(
+        "target_m2_stage1_projection",
+        input_names=kernel_module._TARGET_STAGE1_INPUT_NAMES,
+        output_names=kernel_module._TARGET_M2_STAGE1_PROJECTION_OUTPUT_NAMES,
+    )
+    stage1_finalizer_kernel = _build_fp16_kernel(
+        "target_m2_stage1_finalizer",
+        input_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_INPUT_NAMES,
+        output_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_OUTPUT_NAMES,
+    )
+    stage2_kernel = _build_fp16_kernel(
+        "target_m2_stage2",
+        input_names=kernel_module._TARGET_STAGE2_INPUT_NAMES,
+        output_names=kernel_module._STAGE2_OUTPUT_NAMES,
+    )
+    stage3_kernel = _build_fp16_kernel(
+        "target_m2_stage3",
+        input_names=kernel_module._TARGET_STAGE3_INPUT_NAMES,
+        output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+    )
+
+    def call(value: Any):
+        expert_ids, route_scores, shared_gate = _fp16_launch_target_m2_stage1(
+            stage1_projection_kernel,
+            stage1_finalizer_kernel,
+            value,
+            binding,
+            rows=2,
+        )
+        activations = _fp16_launch_target_stage2(
+            stage2_kernel, value, expert_ids, binding, rows=2
+        )
+        output = _fp16_launch_target_stage3(
+            stage3_kernel,
+            activations,
+            expert_ids,
+            route_scores,
+            shared_gate,
+            binding,
+            rows=2,
+        )
+        return output.reshape(1, 2, 2048)
+
+    return call
+
+
+def _bind_fp16_target_m3(binding: A3BWholeMoeBinding):
+    stage1_projection_kernel = _build_fp16_kernel(
+        "target_m3_stage1_projection",
+        input_names=kernel_module._TARGET_STAGE1_INPUT_NAMES,
+        output_names=kernel_module._TARGET_M2_STAGE1_PROJECTION_OUTPUT_NAMES,
+    )
+    stage1_finalizer_kernel = _build_fp16_kernel(
+        "target_m3_stage1_finalizer",
+        input_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_INPUT_NAMES,
+        output_names=kernel_module._TARGET_M2_STAGE1_FINALIZER_OUTPUT_NAMES,
+    )
+    stage2_kernel = _build_fp16_kernel(
+        "target_m3_stage2",
+        input_names=kernel_module._TARGET_STAGE2_INPUT_NAMES,
+        output_names=kernel_module._STAGE2_OUTPUT_NAMES,
+    )
+    stage3_kernel = _build_fp16_kernel(
+        "target_m3_stage3",
+        input_names=kernel_module._TARGET_STAGE3_INPUT_NAMES,
+        output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+    )
+
+    def call(value: Any):
+        expert_ids, route_scores, shared_gate = _fp16_launch_target_m2_stage1(
+            stage1_projection_kernel,
+            stage1_finalizer_kernel,
+            value,
+            binding,
+            rows=3,
+        )
+        activations = _fp16_launch_target_stage2(
+            stage2_kernel, value, expert_ids, binding, rows=3
+        )
+        output = _fp16_launch_target_stage3(
+            stage3_kernel,
+            activations,
+            expert_ids,
+            route_scores,
+            shared_gate,
+            binding,
+            rows=3,
+        )
+        return output.reshape(1, 3, 2048)
+
+    return call
+
+
+def _bind_fp16_mtp_m1_stage3(binding: A3BWholeMoeBinding):
+    kernel = _build_fp16_kernel(
+        "mtp_m1_stage3",
+        input_names=kernel_module._MTP_STAGE3_INPUT_NAMES,
+        output_names=kernel_module._STAGE3_OUTPUT_NAMES,
+    )
+
+    def call(activations, expert_ids, route_scores, shared_gate):
+        return _fp16_launch_mtp_stage3(
+            kernel,
+            activations,
+            expert_ids,
+            route_scores,
+            shared_gate,
+            binding,
+        )
+
+    return call
 
 
 def _row_owned_stage1_unchecked(
@@ -605,10 +1087,17 @@ def _row_owned_stage1_unchecked(
     """Run exact row-owned routing and the independent shared scalar gate."""
 
     probabilities = mx.softmax(binding.block.gate(value), axis=-1, precise=True)
-    expert_ids, route_scores = _qwen_row_owned_route_unchecked(
-        probabilities,
-        rows=rows,
-    )
+    if binding.dtype == mx.bfloat16:
+        expert_ids, route_scores = _qwen_row_owned_route_unchecked(
+            probabilities,
+            rows=rows,
+        )
+    else:
+        expert_ids, route_scores = _qwen_row_owned_route_unchecked(
+            probabilities,
+            rows=rows,
+            stream_dtype=binding.dtype,
+        )
     shared_gate = binding.block.shared_expert_gate(value)
     return (
         expert_ids.reshape(rows, 8),
@@ -691,10 +1180,10 @@ def _target_m1_route(binding: A3BWholeMoeBinding) -> Callable[[Any], Any]:
             binding,
             rows=1,
         )
-        activations = kernel_module.target_m2r1_stage2(
+        activations = _target_m2r1_stage2_dispatch(
             value, expert_ids, binding
         )
-        return kernel_module.target_m2r1_stage3(
+        return _target_m2r1_stage3_dispatch(
             activations,
             expert_ids,
             route_scores,
@@ -708,6 +1197,8 @@ def _target_m1_route(binding: A3BWholeMoeBinding) -> Callable[[Any], Any]:
 def _target_m2_route(binding: A3BWholeMoeBinding) -> Callable[[Any], Any]:
     """Bind the three exact one-read target-M2 stages at construction."""
 
+    if binding.dtype == mx.float16:
+        return _bind_fp16_target_m2(binding)
     return kernel_module.bind_target_m2(binding)
 
 
@@ -721,13 +1212,19 @@ def _target_m3_route(binding: A3BWholeMoeBinding) -> Callable[[Any], Any]:
     rows, extended to the 3-row ``[primary, d1, d2]`` verify geometry.
     """
 
+    if binding.dtype == mx.float16:
+        return _bind_fp16_target_m3(binding)
     return kernel_module.bind_target_m3(binding)
 
 
 def _mtp_m1_route(binding: A3BWholeMoeBinding) -> Callable[[Any], Any]:
     """Bind exact MTP M1 row routing, packed gate/up, and fused down."""
 
-    stage3 = kernel_module.bind_mtp_m1_stage3(binding)
+    stage3 = (
+        _bind_fp16_mtp_m1_stage3(binding)
+        if binding.dtype == mx.float16
+        else kernel_module.bind_mtp_m1_stage3(binding)
+    )
 
     def call(value: Any):
         expert_ids, route_scores, shared_gate, activations = (
@@ -750,7 +1247,7 @@ def _check_whole_moe_m1_m2_row_parity(binding: A3BWholeMoeBinding) -> float:
     value = (
         mx.sin(fixture * 0.013) * 0.25
         + mx.cos(fixture * 0.007) * 0.0625
-    ).astype(mx.bfloat16)
+    ).astype(binding.dtype)
     m2_out = _target_m2_route(binding)(value)
     m1_route = _target_m1_route(binding)
     row0 = m1_route(value[:, 0:1, :])
@@ -774,7 +1271,7 @@ def _check_whole_moe_m1_m3_row_parity(binding: A3BWholeMoeBinding) -> float:
     value = (
         mx.sin(fixture * 0.013) * 0.25
         + mx.cos(fixture * 0.007) * 0.0625
-    ).astype(mx.bfloat16)
+    ).astype(binding.dtype)
     m3_out = _target_m3_route(binding)(value)
     m1_route = _target_m1_route(binding)
     row0 = m1_route(value[:, 0:1, :])
@@ -799,7 +1296,7 @@ def _check_whole_moe_m2_m3_prefix_parity(binding: A3BWholeMoeBinding) -> float:
     value = (
         mx.sin(fixture * 0.013) * 0.25
         + mx.cos(fixture * 0.007) * 0.0625
-    ).astype(mx.bfloat16)
+    ).astype(binding.dtype)
     m3_out = _target_m3_route(binding)(value)
     m2_out = _target_m2_route(binding)(value[:, 0:2, :])
     mx.eval(m3_out, m2_out)
@@ -853,28 +1350,38 @@ def _check_whole_moe_lane(
     value = (
         mx.sin(fixture * 0.013) * 0.25
         + mx.cos(fixture * 0.007) * 0.0625
-    ).astype(mx.bfloat16)
+    ).astype(binding.dtype)
 
     if binding.variant == "target_q8g64_q4g64":
         stage3 = (
-            kernel_module.target_m1_stage3
+            _target_m1_stage3_dispatch
             if rows == 1
-            else kernel_module.target_m2_stage3
+            else _target_m2_stage3_dispatch
         )
         route = _target_m1_route(binding) if rows == 1 else _target_m2_route(binding)
     else:
-        stage3 = kernel_module.mtp_m1_stage3
+        stage3 = _mtp_m1_stage3_dispatch
         route = _mtp_m1_route(binding)
 
     if binding.variant == "target_q8g64_q4g64" and rows == 2:
-        expert_ids, route_scores, shared_gate = (
-            kernel_module.target_m2_stage1(value, binding)
-        )
-        activations = kernel_module.target_m2_stage2(
-            value,
-            expert_ids,
-            binding,
-        )
+        if binding.dtype == mx.float16:
+            expert_ids, route_scores, shared_gate = (
+                _target_m2_stage1_dispatch(value, binding)
+            )
+            activations = _target_m2_stage2_dispatch(
+                value,
+                expert_ids,
+                binding,
+            )
+        else:
+            expert_ids, route_scores, shared_gate = (
+                kernel_module.target_m2_stage1(value, binding)
+            )
+            activations = kernel_module.target_m2_stage2(
+                value,
+                expert_ids,
+                binding,
+            )
     else:
         expert_ids, route_scores, shared_gate, activations = (
             _packed_stage12_unchecked(value, binding, rows=rows)
@@ -1179,7 +1686,9 @@ def install_a3b_whole_moe(
             "target_blocks": len(plan.target_bindings),
             "mtp_blocks": 0,
             "accepted_mtp_blocks": len(plan.mtp_bindings),
-            "validated_contract": _validated_contract(),
+            "validated_contract": _validated_contract(
+                plan.target_bindings[0].dtype if plan.target_bindings else mx.bfloat16
+            ),
             "selfcheck_lanes": installed_lanes,
             "selfcheck_dmax": {
                 **{

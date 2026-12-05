@@ -46,11 +46,22 @@ class A3BGDNPostconvConfigError(RuntimeError):
     """The exact A3B GDN post-conv lane could not be installed."""
 
 
+_A3B_GDN_POSTCONV_DTYPE_BY_NAME = {
+    "bfloat16": mx.bfloat16,
+    "float16": mx.float16,
+}
+_A3B_GDN_POSTCONV_NAME_BY_DTYPE = {
+    mx.bfloat16: "bfloat16",
+    mx.float16: "float16",
+}
+
+
 @dataclass(frozen=True)
 class A3BGDNPostconvInstallPlan:
     """Externally validated A3B GDN ownership awaiting its self-check."""
 
     gdns: tuple[Any, ...]
+    input_dtype: mx.Dtype = mx.bfloat16
 
 
 @dataclass(frozen=True)
@@ -72,7 +83,7 @@ class A3BGDNPostconvFactory:
     b3_t2_implementations: tuple[Callable[..., Any], ...] = ()
 
 
-def _a3b_gdn_postconv_contract() -> dict[str, Any]:
+def _a3b_gdn_postconv_contract(input_dtype: mx.Dtype = mx.bfloat16) -> dict[str, Any]:
     return {
         "batch": 1,
         "logical_m": [1, 2, 3],
@@ -97,7 +108,7 @@ def _a3b_gdn_postconv_contract() -> dict[str, Any]:
             },
         },
         "state_shape": [1, 32, 128, 128],
-        "input_dtype": "bfloat16",
+        "input_dtype": _A3B_GDN_POSTCONV_NAME_BY_DTYPE.get(input_dtype, "bfloat16"),
         "state_dtype": "float32",
         "key_heads": 16,
         "value_heads": 32,
@@ -156,6 +167,8 @@ def _validate_a3b_quant_projection(
     name: str,
     scales_shape: tuple[int, ...],
     layer_index: int,
+    *,
+    expected_dtype: mx.Dtype = mx.bfloat16,
 ) -> None:
     projection = getattr(gdn, name, None)
     scales = getattr(projection, "scales", None)
@@ -164,7 +177,7 @@ def _validate_a3b_quant_projection(
         or int(getattr(projection, "group_size", -1)) != 64
         or getattr(projection, "mode", None) != "affine"
         or tuple(getattr(scales, "shape", ())) != scales_shape
-        or getattr(scales, "dtype", None) != mx.bfloat16
+        or getattr(scales, "dtype", None) != expected_dtype
     ):
         _fail_a3b_gdn_postconv_configuration(
             "A3B GDN postconv projection_quantization mismatch for "
@@ -202,9 +215,11 @@ def prepare_a3b_gdn_postconv(
         _fail_a3b_gdn_postconv_configuration(
             "A3B GDN postconv topology requires the exact A3B model"
         )
-    if text_config.get("dtype") != "bfloat16":
+    config_dtype_name = text_config.get("dtype")
+    expected_dtype = _A3B_GDN_POSTCONV_DTYPE_BY_NAME.get(config_dtype_name)
+    if expected_dtype is None:
         _fail_a3b_gdn_postconv_configuration(
-            "A3B GDN postconv config_dtype requires bfloat16"
+            "A3B GDN postconv config_dtype requires bfloat16 or float16"
         )
 
     text_model = getattr(model, "language_model", None)
@@ -290,24 +305,37 @@ def prepare_a3b_gdn_postconv(
                     "A3B GDN postconv parameter_shape mismatch for "
                     f"{parameter_name} at GDN layer {index}"
                 )
-            if getattr(node, "dtype", None) != mx.bfloat16:
+            node_dtype = getattr(node, "dtype", None)
+            if node_dtype not in _A3B_GDN_POSTCONV_NAME_BY_DTYPE:
                 _fail_a3b_gdn_postconv_configuration(
-                    "A3B GDN postconv parameter_dtype requires BF16 for "
+                    "A3B GDN postconv parameter_dtype requires BF16 or FP16 for "
                     f"{parameter_name} at GDN layer {index}"
                 )
-        _validate_a3b_quant_projection(gdn, "in_proj_qkv", (8192, 32), index)
-        _validate_a3b_quant_projection(gdn, "in_proj_a", (32, 32), index)
-        _validate_a3b_quant_projection(gdn, "in_proj_b", (32, 32), index)
+            if node_dtype != expected_dtype:
+                _fail_a3b_gdn_postconv_configuration(
+                    "A3B GDN postconv config_dtype mismatch for "
+                    f"{parameter_name} at GDN layer {index}: "
+                    f"got {node_dtype}, expected {expected_dtype}"
+                )
+        _validate_a3b_quant_projection(
+            gdn, "in_proj_qkv", (8192, 32), index, expected_dtype=expected_dtype
+        )
+        _validate_a3b_quant_projection(
+            gdn, "in_proj_a", (32, 32), index, expected_dtype=expected_dtype
+        )
+        _validate_a3b_quant_projection(
+            gdn, "in_proj_b", (32, 32), index, expected_dtype=expected_dtype
+        )
 
     _GDN_POSTCONV_STATS.update(
         {
             "installation_status": "awaiting_selfcheck",
             "installation_error": None,
             "gdn_layers": 30,
-            "validated_contract": _a3b_gdn_postconv_contract(),
+            "validated_contract": _a3b_gdn_postconv_contract(expected_dtype),
         }
     )
-    return A3BGDNPostconvInstallPlan(gdns=tuple(gdns))
+    return A3BGDNPostconvInstallPlan(gdns=tuple(gdns), input_dtype=expected_dtype)
 
 
 def install_a3b_gdn_postconv(
@@ -340,12 +368,18 @@ def install_a3b_gdn_postconv(
                 else f" for the {implementation} route"
             )
         )
+    extra_kwargs = (
+        {}
+        if plan.input_dtype == mx.bfloat16
+        else {"input_dtype": plan.input_dtype}
+    )
     factory = A3BGDNPostconvFactory(
         m1_implementations=tuple(
             partial(
                 m1_apply,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
+                **extra_kwargs,
             )
             for gdn in plan.gdns
         ),
@@ -354,6 +388,7 @@ def install_a3b_gdn_postconv(
                 m2_apply,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
+                **extra_kwargs,
             )
             for gdn in plan.gdns
         ),
@@ -362,6 +397,7 @@ def install_a3b_gdn_postconv(
                 m3_apply,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
+                **extra_kwargs,
             )
             for gdn in plan.gdns
         ),
@@ -370,6 +406,7 @@ def install_a3b_gdn_postconv(
                 b8_t2_apply,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
+                **extra_kwargs,
             )
             for gdn in plan.gdns
         ),
@@ -378,6 +415,7 @@ def install_a3b_gdn_postconv(
                 b3_t2_apply,
                 A_log=gdn.A_log,
                 dt_bias=gdn.dt_bias,
+                **extra_kwargs,
             )
             for gdn in plan.gdns
         ),
@@ -2310,12 +2348,13 @@ def _a3b_compiled_target_gdn_postconv_m1_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed A3B compiled-target M1 recurrence with TGY4."""
     return _linear_gated_delta_from_conv_inline_g_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 1],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2327,7 +2366,7 @@ def _a3b_compiled_target_gdn_postconv_m1_tgy4(
         grid=(32, 128, 32),
         threadgroup=(32, 4, 1),
         output_shapes=[(1, 1, 32, 128), (1, 1, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2339,12 +2378,13 @@ def _a3b_compiled_target_gdn_postconv_m2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed A3B compiled-target M2 recurrence with TGY4."""
     return _linear_gated_delta_from_conv_inline_g_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2356,7 +2396,7 @@ def _a3b_compiled_target_gdn_postconv_m2_tgy4(
         grid=(32, 128, 32),
         threadgroup=(32, 4, 1),
         output_shapes=[(1, 2, 32, 128), (1, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2368,12 +2408,13 @@ def _a3b_compiled_target_gdn_postconv_b8_t2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed eight-row A3B M2 recurrence with TGY4."""
     return _linear_gated_delta_from_conv_inline_g_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2385,7 +2426,7 @@ def _a3b_compiled_target_gdn_postconv_b8_t2_tgy4(
         grid=(32, 128, 256),
         threadgroup=(32, 4, 1),
         output_shapes=[(8, 2, 32, 128), (8, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2397,6 +2438,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed three-row A3B M2 recurrence with TGY4.
 
@@ -2407,7 +2449,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_tgy4(
     return _linear_gated_delta_from_conv_inline_g_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2419,7 +2461,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_tgy4(
         grid=(32, 128, 96),
         threadgroup=(32, 4, 1),
         output_shapes=[(3, 2, 32, 128), (3, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2431,6 +2473,7 @@ def _apply_enabled_a3b_gdn_postconv_m1_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M1/TGY4 route."""
     return _a3b_compiled_target_gdn_postconv_m1_tgy4(
@@ -2440,6 +2483,7 @@ def _apply_enabled_a3b_gdn_postconv_m1_tgy4(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2451,6 +2495,7 @@ def _apply_enabled_a3b_gdn_postconv_m2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M2/TGY4 route."""
     return _a3b_compiled_target_gdn_postconv_m2_tgy4(
@@ -2460,6 +2505,7 @@ def _apply_enabled_a3b_gdn_postconv_m2_tgy4(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2471,6 +2517,7 @@ def _apply_enabled_a3b_gdn_postconv_b8_t2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed eight-row A3B M2/TGY4 route."""
     return _a3b_compiled_target_gdn_postconv_b8_t2_tgy4(
@@ -2480,6 +2527,7 @@ def _apply_enabled_a3b_gdn_postconv_b8_t2_tgy4(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2491,6 +2539,7 @@ def _apply_enabled_a3b_gdn_postconv_b3_t2_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed three-row A3B M2/TGY4 route."""
     return _a3b_compiled_target_gdn_postconv_b3_t2_tgy4(
@@ -2500,6 +2549,7 @@ def _apply_enabled_a3b_gdn_postconv_b3_t2_tgy4(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2511,12 +2561,13 @@ def _a3b_compiled_target_gdn_postconv_m1_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed A3B compiled-target M1 recurrence with the C1 headquarter kernel."""
     return _linear_gated_delta_from_conv_headquarter_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 1],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2530,7 +2581,7 @@ def _a3b_compiled_target_gdn_postconv_m1_headquarter(
         grid=(256, 4, 32),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, 1, 32, 128), (1, 1, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2542,12 +2593,13 @@ def _a3b_compiled_target_gdn_postconv_m2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed A3B compiled-target M2 recurrence with the C1 headquarter kernel."""
     return _linear_gated_delta_from_conv_headquarter_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2561,7 +2613,7 @@ def _a3b_compiled_target_gdn_postconv_m2_headquarter(
         grid=(256, 4, 32),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, 2, 32, 128), (1, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2573,12 +2625,13 @@ def _a3b_compiled_target_gdn_postconv_b8_t2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed eight-row A3B M2 recurrence with headquarter."""
     return _linear_gated_delta_from_conv_headquarter_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2592,7 +2645,7 @@ def _a3b_compiled_target_gdn_postconv_b8_t2_headquarter(
         grid=(256, 4, 256),
         threadgroup=(256, 1, 1),
         output_shapes=[(8, 2, 32, 128), (8, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2604,6 +2657,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the fixed three-row A3B M2 recurrence with headquarter.
 
@@ -2613,7 +2667,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_headquarter(
     return _linear_gated_delta_from_conv_headquarter_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 2],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2627,7 +2681,7 @@ def _a3b_compiled_target_gdn_postconv_b3_t2_headquarter(
         grid=(256, 4, 96),
         threadgroup=(256, 1, 1),
         output_shapes=[(3, 2, 32, 128), (3, 2, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2639,6 +2693,7 @@ def _apply_enabled_a3b_gdn_postconv_m1_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M1 headquarter route."""
     return _a3b_compiled_target_gdn_postconv_m1_headquarter(
@@ -2648,6 +2703,7 @@ def _apply_enabled_a3b_gdn_postconv_m1_headquarter(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2659,6 +2715,7 @@ def _apply_enabled_a3b_gdn_postconv_m2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M2 headquarter route."""
     return _a3b_compiled_target_gdn_postconv_m2_headquarter(
@@ -2668,6 +2725,7 @@ def _apply_enabled_a3b_gdn_postconv_m2_headquarter(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2679,6 +2737,7 @@ def _apply_enabled_a3b_gdn_postconv_b8_t2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed eight-row A3B M2 headquarter route."""
     return _a3b_compiled_target_gdn_postconv_b8_t2_headquarter(
@@ -2688,6 +2747,7 @@ def _apply_enabled_a3b_gdn_postconv_b8_t2_headquarter(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2699,6 +2759,7 @@ def _apply_enabled_a3b_gdn_postconv_b3_t2_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed three-row A3B M2 headquarter route."""
     return _a3b_compiled_target_gdn_postconv_b3_t2_headquarter(
@@ -2708,6 +2769,7 @@ def _apply_enabled_a3b_gdn_postconv_b3_t2_headquarter(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2719,6 +2781,7 @@ def _a3b_compiled_target_gdn_postconv_m3_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the A3B compiled-target M3 (k=2, 3-row) recurrence with TGY4.
 
@@ -2729,7 +2792,7 @@ def _a3b_compiled_target_gdn_postconv_m3_tgy4(
     return _linear_gated_delta_from_conv_inline_g_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 3],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2741,7 +2804,7 @@ def _a3b_compiled_target_gdn_postconv_m3_tgy4(
         grid=(32, 128, 32),
         threadgroup=(32, 4, 1),
         output_shapes=[(1, 3, 32, 128), (1, 3, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2753,12 +2816,13 @@ def _a3b_compiled_target_gdn_postconv_m3_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Launch the A3B compiled-target M3 (k=2, 3-row) recurrence with headquarter."""
     return _linear_gated_delta_from_conv_headquarter_kernel(
         inputs=[conv_out, a, b, A_log, dt_bias, state, 3],
         template=[
-            ("InT", mx.bfloat16),
+            ("InT", input_dtype),
             ("StT", mx.float32),
             ("Dk", 128),
             ("Dv", 128),
@@ -2772,7 +2836,7 @@ def _a3b_compiled_target_gdn_postconv_m3_headquarter(
         grid=(256, 4, 32),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, 3, 32, 128), (1, 3, 32, 128, 128)],
-        output_dtypes=[mx.bfloat16, mx.float32],
+        output_dtypes=[input_dtype, mx.float32],
     )
 
 
@@ -2784,6 +2848,7 @@ def _apply_enabled_a3b_gdn_postconv_m3_tgy4(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M3/TGY4 route (k=2)."""
     return _a3b_compiled_target_gdn_postconv_m3_tgy4(
@@ -2793,6 +2858,7 @@ def _apply_enabled_a3b_gdn_postconv_m3_tgy4(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 
@@ -2804,6 +2870,7 @@ def _apply_enabled_a3b_gdn_postconv_m3_headquarter(
     *,
     A_log: mx.array,
     dt_bias: mx.array,
+    input_dtype: mx.Dtype = mx.bfloat16,
 ):
     """Execute the construction-installed exact A3B M3 headquarter route (k=2)."""
     return _a3b_compiled_target_gdn_postconv_m3_headquarter(
@@ -2813,6 +2880,7 @@ def _apply_enabled_a3b_gdn_postconv_m3_headquarter(
         state,
         A_log=A_log,
         dt_bias=dt_bias,
+        input_dtype=input_dtype,
     )
 
 

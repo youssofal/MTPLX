@@ -77,6 +77,7 @@ from typing import Any, NamedTuple, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
 from mtplx.kernels.qwen4_stream_dtype import (
     SUPPORTED_STREAM_DTYPES as SUPPORTED_DTYPES,
@@ -1938,7 +1939,11 @@ def route_logits_shared(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=64)
+def _route_tail_max_tg_threads() -> int:
+    """Cap threadgroup size to 512 on non-NAX GPUs (M1-M4) to avoid M1/M2 TG aborts."""
+    return 1024 if nax_detect.nax_available() else 512
+
+
 def _route_tail_grouped_kernel(
     rows: int,
     num_experts: int,
@@ -1946,6 +1951,33 @@ def _route_tail_grouped_kernel(
     norm_topk: bool,
     has_shared: bool,
     dtype: Any,
+    max_tg_threads: Optional[int] = None,
+):
+    cap = (
+        _route_tail_max_tg_threads()
+        if max_tg_threads is None
+        else int(max_tg_threads)
+    )
+    return _route_tail_grouped_kernel_cached(
+        int(rows),
+        int(num_experts),
+        int(top_k),
+        bool(norm_topk),
+        bool(has_shared),
+        dtype,
+        cap,
+    )
+
+
+@lru_cache(maxsize=128)
+def _route_tail_grouped_kernel_cached(
+    rows: int,
+    num_experts: int,
+    top_k: int,
+    norm_topk: bool,
+    has_shared: bool,
+    dtype: Any,
+    max_tg_threads: int,
 ):
     """Single-launch fused softmax + stable top-K + renorm + gate lookup + CSR grouping.
 
@@ -1956,18 +1988,20 @@ def _route_tail_grouped_kernel(
     """
 
     m, e, k = int(rows), int(num_experts), int(top_k)
+    cap = int(max_tg_threads)
     p = m * k
     use_1sg_per_row = (
         e % 32 == 0
         and 32 <= e <= 256
         and 1 <= m <= 32
+        and m * 32 <= cap
         and p <= m * 32
     )
     use_bitmask_csr = (
         use_1sg_per_row
         and p <= 64
         and e <= 256
-        and max(m * 32, e) <= 1024
+        and max(m * 32, e) <= cap
     )
     if use_bitmask_csr:
         total_threads = max(m * 32, e)
@@ -2306,10 +2340,10 @@ def _route_tail_grouped_kernel(
 
     row_threads = e // 4
     row_warps = row_threads // 32
-    rows_per_pass = min(m, 1024 // row_threads)
+    rows_per_pass = min(m, cap // row_threads)
     total_threads = rows_per_pass * row_threads
     total_simds = total_threads // 32
-    assert e % 128 == 0 and row_threads <= 1024 and e < 65536 and p <= total_threads
+    assert e % 128 == 0 and row_threads <= cap and e < 65536 and p <= total_threads
 
     renorm_code = """
             bfloat total = bfloat(0.0f);
@@ -2523,8 +2557,9 @@ def _route_tail_grouped_kernel(
         output_names.append("shared_factor")
     output_names.extend(["unique_experts", "pair_offsets", "pair_indices", "num_unique"])
     sh_tag = "sh" if has_shared else "nosh"
+    tg_tag = "" if cap >= 1024 else f"_tg{cap}"
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_route_tail_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_route_tail_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{tg_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
         header=specialize(_ROUTE_TAIL_HEADER, dtype),
@@ -2555,15 +2590,22 @@ def route_tail_grouped(
     pairs = rows * k
     has_shared = shared_logits is not None and gate_tbl is not None
 
+    max_tg_threads = _route_tail_max_tg_threads()
     row_threads = num_experts // 4
     if (
         num_experts % 128 == 0
         and num_experts < 65536
-        and 32 <= row_threads <= 1024
-        and pairs <= min(rows, 1024 // row_threads) * row_threads
+        and 32 <= row_threads <= max_tg_threads
+        and pairs <= min(rows, max_tg_threads // row_threads) * row_threads
     ):
         kernel, total_threads = _route_tail_grouped_kernel(
-            rows, num_experts, k, bool(norm_topk_prob), has_shared, dtype
+            rows,
+            num_experts,
+            k,
+            bool(norm_topk_prob),
+            has_shared,
+            dtype,
+            max_tg_threads,
         )
         inputs = [logits, shared_logits, gate_tbl] if has_shared else [logits]
         out_shapes = [(rows, k), (rows, k)]
@@ -4696,6 +4738,22 @@ def _probe() -> Optional[str]:
     mx.eval(got_rh, want_rh)
     if not launch_cuts.bits_equal(want_rh, got_rh):
         return "coalesced routed GLU differs from stock gather_qmm + silu"
+    # Verify wide E=512, M=8 single-TG route_tail_grouped dispatch (tests the
+    # 512-thread non-NAX cap on M1/M2 and 1024-thread NAX path on M5).
+    for probe_dtype in SUPPORTED_DTYPES:
+        rt_logits = (mx.random.normal((8, 512), key=keys[4]) * 1.5).astype(probe_dtype)
+        rt_ids, rt_scores, _, rt_groups = route_tail_grouped(
+            rt_logits, None, None, top_k=10, norm_topk_prob=True
+        )
+        ref_gates = mx.softmax(rt_logits, axis=-1, precise=True)
+        ref_ids = mx.argpartition(ref_gates, kth=-10, axis=-1)[..., -10:].astype(mx.uint32)
+        ref_scores = mx.take_along_axis(ref_gates, ref_ids, axis=-1)
+        ref_scores = (ref_scores / ref_scores.sum(axis=-1, keepdims=True)).astype(probe_dtype)
+        mx.eval(rt_ids, rt_scores, rt_groups.num_unique, ref_ids, ref_scores)
+        if not launch_cuts.bits_equal(ref_ids, rt_ids):
+            return f"route_tail_grouped (e=512, m=8, {probe_dtype}) expert_ids differ from stock"
+        if not launch_cuts.bits_equal(ref_scores, rt_scores):
+            return f"route_tail_grouped (e=512, m=8, {probe_dtype}) route_scores differ from stock"
     return None
 
 

@@ -26,22 +26,29 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-#: The fallback's masked value: ``finfo(bfloat16).min`` (a fully masked row
-#: attends uniformly, it does not produce NaN).
+#: The fallback's masked value per 16-bit dtype: ``finfo(bfloat16).min`` and
+#: ``finfo(float16).min`` (a fully masked row attends uniformly without NaN).
 _MASKED = -3.3895313892515355e38
+_MASKED_F16 = -65504.0
+_SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
 
 def dense_band_eligible(q: mx.array, k: mx.array, mask) -> bool:
     """The calls whose stock SDPA is MLX's unfused fallback, and nothing else.
 
     Head dim 256 (no fused MLX kernel), more than 8 query rows (the vector
-    kernel's band), bf16, GQA with equal q/v head dims, and a boolean
+    kernel's band), bf16 or fp16, GQA with equal q/v head dims, and a boolean
     ``[1, 1, S, T]`` mask.  Metadata only.
     """
 
     if not isinstance(mask, mx.array) or mask.dtype != mx.bool_:
         return False
-    if q.ndim != 4 or k.ndim != 4 or q.dtype != mx.bfloat16 or k.dtype != mx.bfloat16:
+    if (
+        q.ndim != 4
+        or k.ndim != 4
+        or q.dtype not in _SUPPORTED_DTYPES
+        or k.dtype != q.dtype
+    ):
         return False
     B, Hq, S, D = (int(d) for d in q.shape)
     Hkv, T = int(k.shape[1]), int(k.shape[2])
@@ -73,12 +80,24 @@ def dense_band_sdpa(q, k, v, *, scale: float, mask: mx.array) -> mx.array:
         q = q.reshape(B, Hkv, rep, S, D)
         k = mx.expand_dims(k, 2)
         v = mx.expand_dims(v, 2)
-    additive = mx.where(
-        mask.reshape(S, T),
-        mx.array(0.0, dtype=q.dtype),
-        mx.array(_MASKED, dtype=q.dtype),
-    )
-    scores = mx.addmm(additive, q, mx.swapaxes(k, -1, -2))
+    if q.dtype == mx.float16:
+        # In FP16, finfo(float16).min is -65504 with ULP=32, so additive
+        # addmm (-65504 + negative_score) overflows to -inf and produces NaN on
+        # fully masked rows. Apply an exact post-dot select so masked entries
+        # always receive exact -65504.0 (matching stock MLX bit-for-bit).
+        scores = mx.matmul(q, mx.swapaxes(k, -1, -2))
+        scores = mx.where(
+            mask.reshape(S, T),
+            scores,
+            mx.array(_MASKED_F16, dtype=mx.float16),
+        )
+    else:
+        additive = mx.where(
+            mask.reshape(S, T),
+            mx.array(0.0, dtype=q.dtype),
+            mx.array(_MASKED, dtype=q.dtype),
+        )
+        scores = mx.addmm(additive, q, mx.swapaxes(k, -1, -2))
     probs = mx.softmax(scores, axis=-1, precise=True)
     out = mx.matmul(probs, v)
     if rep > 1:

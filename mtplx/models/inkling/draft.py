@@ -400,8 +400,9 @@ class DraftBlock(nn.Module):
             )
         key, value = entry.state
         if self.window:
-            key = entry._temporal_order(entry.keys)[:, :, -self.window :]
-            value = entry._temporal_order(entry.values)[:, :, -self.window :]
+            key, value = temporal_order_kv(entry)
+            key = key[:, :, -self.window :]
+            value = value[:, :, -self.window :]
         q_rows, k_rows, v_rows = self.project_qkv(x)
         q = self.rotate(
             self.normalize(q_rows.transpose(0, 2, 1, 3), "self_attn.q_norm"), entry.offset

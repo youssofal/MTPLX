@@ -41,8 +41,8 @@ def test_the_module_uses_it_only_for_prefill_width(monkeypatch):
     norm = qwen4_exp.SigmoidRMSNormGated(128)
     norm.set_dtype(mx.bfloat16)
     calls = []
-    real = gn.sigmoid_gate
-    monkeypatch.setattr(gn, "sigmoid_gate", lambda *a: calls.append(1) or real(*a))
+    real = gn.rms_norm_gated
+    monkeypatch.setattr(gn, "rms_norm_gated", lambda *a, **kw: calls.append(1) or real(*a, **kw))
     monkeypatch.delenv("MTPLX_QWEN4_GDN_GATED_NORM", raising=False)
     wide = mx.random.normal((1, 64, 48, 128)).astype(mx.bfloat16)
     gate = mx.random.normal((1, 64, 48, 128)).astype(mx.bfloat16)
@@ -59,3 +59,64 @@ def test_the_module_uses_it_only_for_prefill_width(monkeypatch):
     with attention_phase("verify"):
         norm(wide, gate)
     assert calls == [1]
+
+
+@pytest.mark.parametrize("dv", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.parametrize("fp32_weight", [False, True])
+def test_rms_norm_gated_general_head_dims_bit_identical(dv, dtype, activation, fp32_weight):
+    """Single-pass rms_norm_gated matches stock MLX reduction order bit-for-bit
+    across Dv=64, 128, 256 for both FP16 and BF16 (matching and FP32 weight)."""
+    import mlx.nn as nn
+    import mtplx.kernels.gdn_gated_norm as gn
+
+    mx.random.seed(1000 + dv + (1 if dtype == mx.float16 else 0) + (10 if fp32_weight else 0))
+    rows, heads = 40, 4
+    w_dtype = mx.float32 if fp32_weight else dtype
+    x = (mx.random.normal((1, rows, heads, dv)) * 1.75).astype(dtype)
+    w = (1.0 + 0.1 * mx.random.normal((dv,))).astype(w_dtype)
+    gate = (mx.random.normal((1, rows, heads, dv)) * 2.5).astype(dtype)
+    mx.eval(x, w, gate)
+
+    assert gn.rms_norm_gated_eligible(x, w, gate)
+    got = gn.rms_norm_gated(x, w, gate, eps=1e-6, activation=activation)
+    rn = mx.fast.rms_norm(x, w, 1e-6)
+    g = mx.sigmoid(gate.astype(mx.float32)) if activation == "sigmoid" else nn.silu(gate.astype(mx.float32))
+    want = (g * rn.astype(mx.float32)).astype(dtype)
+    assert np.array_equal(_bits(got), _bits(want)), f"mismatch at Dv={dv} dtype={dtype} act={activation} fp32w={fp32_weight}"
+
+
+def test_rms_norm_gated_selfcheck_exercises_kernel_and_fails_closed(monkeypatch):
+    """First-use selfcheck exercises rms_norm_gated directly and disables
+    eligibility cleanly if a broken kernel ever drifts from stock MLX."""
+    import mtplx.kernels.gdn_gated_norm as gn
+
+    gn.reset_selfcheck_for_tests()
+    try:
+        res = gn.selfcheck_rms_norm_gated(
+            dtypes=(mx.float16, mx.bfloat16),
+            head_dims=(64, 128, 256),
+            force=True,
+        )
+        assert all(res.values()) and len(res) == 6, res
+
+        # Simulate a broken kernel returning perturbed values -> must fail closed.
+        gn.reset_selfcheck_for_tests()
+        real_raw = gn._rms_norm_gated_raw_kernel()
+
+        def _bad_call(**kwargs):
+            out = real_raw(**kwargs)[0]
+            return [out + mx.array(0.25, dtype=out.dtype)]
+
+        bad_res = gn.selfcheck_rms_norm_gated(
+            dtypes=(mx.float16,), head_dims=(64,), force=True, kernel=_bad_call
+        )
+        assert bad_res == {(mx.float16, 64): False}
+
+        x = mx.ones((1, 40, 4, 64), dtype=mx.float16)
+        w = mx.ones((64,), dtype=mx.float16)
+        gate = mx.ones((1, 40, 4, 64), dtype=mx.float16)
+        assert gn.rms_norm_gated_eligible(x, w, gate) is False
+    finally:
+        gn.reset_selfcheck_for_tests()

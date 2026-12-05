@@ -115,18 +115,38 @@ def _static_device_facts() -> tuple[str, int, bool, int]:
     return arch, cores, dual_die, target_min_tgs
 
 
+def gpu_generation(architecture: str | None = None) -> int:
+    """Parse Apple GPU generation number (e.g. ``applegpu_g13g`` -> 13, ``g17s`` -> 17; 0 if unknown)."""
+    arch = (
+        architecture
+        if architecture is not None
+        else (nax_detect.gpu_architecture() or "")
+    ).strip().lower()
+    match = re.search(r"g(\d+)", arch)
+    if match is None:
+        match = re.search(r"(\d{2})[pgsd]?$", arch)
+    return int(match.group(1)) if match is not None else 0
+
+
+def supports_simdgroup_bfloat8x8(architecture: str | None = None) -> bool:
+    """True on Apple9+ (M3/M4/M5, gpu_gen >= 15) where Metal supports ``simdgroup_bfloat8x8``."""
+    return gpu_generation(architecture) >= 15
+
+
 def detect_device_profile(
     *,
     gpu_cores_override: int | None = None,
     dual_die_override: bool | None = None,
     use_mpp_override: bool | None = None,
+    architecture_override: str | None = None,
 ) -> V3DeviceProfile:
     """Return current hardware profile (honoring ``MTPLX_FORCE_GPU_FAMILY_FALLBACK``)."""
     arch, default_cores, default_dual, default_target = _static_device_facts()
+    eff_arch = str(architecture_override) if architecture_override is not None else arch
     nax_mpp = bool(use_mpp_override) if use_mpp_override is not None else nax_detect.nax_available()
     if gpu_cores_override is None and dual_die_override is None:
         return V3DeviceProfile(
-            architecture=arch,
+            architecture=eff_arch,
             gpu_cores=default_cores,
             dual_die=default_dual,
             nax_mpp=nax_mpp,
@@ -141,7 +161,7 @@ def detect_device_profile(
     else:
         target_min_tgs = max(32, cores * 2)
     return V3DeviceProfile(
-        architecture=arch,
+        architecture=eff_arch,
         gpu_cores=cores,
         dual_die=dual_die,
         nax_mpp=nax_mpp,
@@ -193,8 +213,23 @@ def v3_shader_sources() -> dict[str, Path]:
     }
 
 
-def _v3_preamble(*, use_mpp: bool, dtype: mx.Dtype, split_out: int = 0) -> str:
-    """Build Metal header incorporating ``mtplx_v3_common.h`` and target path toggle."""
+def _v3_preamble(
+    *,
+    use_mpp: bool,
+    dtype: mx.Dtype,
+    split_out: int = 0,
+    need_sg8x8: bool = False,
+    sg_bfloat_ok: bool | None = None,
+) -> str:
+    """Build Metal header incorporating ``mtplx_v3_common.h`` and target path toggle.
+
+    Omits ``mtplx_sg8x8_t`` completely when ``need_sg8x8=False`` (GEMV and
+    split-K reduce kernels) so Apple7/Apple8 GPUs (M1/M2) never see
+    ``simdgroup_bfloat8x8``. For panel kernels with ``dtype == mx.bfloat16`` on
+    Apple7/Apple8 (``gpu_gen < 15``), falls back to ``simdgroup_float8x8`` with
+    FP32 staging (13.625 KiB TG <= 18 KiB); ``float16`` keeps ``simdgroup_half8x8``
+    across all Apple Silicon generations.
+    """
     common_text = _load_v3_common_header()
     # Strip #include <metal_stdlib> duplicate guard issues safely: MLX already includes metal_stdlib.
     if not use_mpp:
@@ -205,16 +240,34 @@ def _v3_preamble(*, use_mpp: bool, dtype: mx.Dtype, split_out: int = 0) -> str:
             1,
         )
     io_type = "bfloat" if dtype == mx.bfloat16 else "half"
-    sg_type = "simdgroup_bfloat8x8" if dtype == mx.bfloat16 else "simdgroup_half8x8"
+    sg_block = ""
+    if need_sg8x8:
+        if dtype == mx.float16:
+            sg_type = "simdgroup_half8x8"
+            sg_elem_type = "half"
+        else:
+            allow_bf16_sg = (
+                supports_simdgroup_bfloat8x8()
+                if sg_bfloat_ok is None
+                else bool(sg_bfloat_ok)
+            )
+            if allow_bf16_sg:
+                sg_type = "simdgroup_bfloat8x8"
+                sg_elem_type = "bfloat"
+            else:
+                sg_type = "simdgroup_float8x8"
+                sg_elem_type = "float"
+        sg_block = f"""#if !MTPLX_HAS_METAL4_MPP
+typedef {sg_type} mtplx_sg8x8_t;
+typedef {sg_elem_type} mtplx_sg_elem_t;
+#endif
+"""
     helpers = f"""
 #define MTPLX_SPLIT_OUT {int(split_out)}
 using namespace metal;
 using namespace mtplx;
 typedef {io_type} mtplx_io_t;
-#if !MTPLX_HAS_METAL4_MPP
-typedef {sg_type} mtplx_sg8x8_t;
-#endif
-
+{sg_block}
 template <typename Ptr>
 inline float4 mtplx_load4_f32(Ptr p) {{
   return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
@@ -320,13 +373,13 @@ struct V3MoePanelTg {
 };                                       // Total = 4,736 B (4.625 KiB <= 18 KiB)
 #else
 struct V3MoePanelTg {
-  mtplx_io_t x[kPanelBM * kPanelBK];     // 2,048 B
-  mtplx_io_t q[kPanelBN * kPanelBK];     // 4,096 B (exact integer codes in [0..255])
-  float c8x8[kPanelNumSGs * 64u];        // 1,024 B (per-simdgroup 8x8 FP32 staging)
-  float x_sum[kPanelBM];                 //   128 B
-  float scale[kPanelBN];                 //   256 B
-  float bias[kPanelBN];                  //   256 B
-};                                       // Total = 7,808 B (7.625 KiB <= 18 KiB)
+  mtplx_sg_elem_t x[kPanelBM * kPanelBK];  // 2,048 B (16-bit) or 4,096 B (M1/M2 BF16->FP32)
+  mtplx_sg_elem_t q[kPanelBN * kPanelBK];  // 4,096 B (16-bit) or 8,192 B (M1/M2 BF16->FP32)
+  float c8x8[kPanelNumSGs * 64u];          // 1,024 B (per-simdgroup 8x8 FP32 staging)
+  float x_sum[kPanelBM];                   //   128 B
+  float scale[kPanelBN];                   //   256 B
+  float bias[kPanelBN];                    //   256 B
+};                                         // Total = 7,808 B (7.625 KiB) or 13,952 B (13.625 KiB) <= 18 KiB
 #endif
 
 static_assert(sizeof(V3MoePanelTg) <= kMoePanelMaxTgBytes,
@@ -430,7 +483,11 @@ _PANEL_LINEAR_BODY = """
           x_val = float(x[uint64_t(x_row_idx) * uint64_t(desc.hidden_dim) + uint64_t(gk)]);
         }
       }
+#if MTPLX_HAS_METAL4_MPP
       tg.x[local_m * kPanelBK + lane] = mtplx_io_t(x_val);
+#else
+      tg.x[local_m * kPanelBK + lane] = mtplx_sg_elem_t(x_val);
+#endif
       const float row_sum = simd_sum(x_val);
       if (lane == 0u) {
         tg.x_sum[local_m] = row_sum;
@@ -460,7 +517,7 @@ _PANEL_LINEAR_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[local_n * kPanelBK + lane] = uint8_t(q_val);
 #else
-      tg.q[local_n * kPanelBK + lane] = mtplx_io_t(q_val);
+      tg.q[local_n * kPanelBK + lane] = mtplx_sg_elem_t(q_val);
 #endif
     }
 
@@ -697,7 +754,11 @@ _PANEL_GATE_UP_SWIGLU_BODY = """
           x_val = float(x[uint64_t(row_idx) * uint64_t(desc.hidden_dim) + uint64_t(gk)]);
         }
       }
+#if MTPLX_HAS_METAL4_MPP
       tg.x[local_m * kPanelBK + lane] = mtplx_io_t(x_val);
+#else
+      tg.x[local_m * kPanelBK + lane] = mtplx_sg_elem_t(x_val);
+#endif
       const float row_sum = simd_sum(x_val);
       if (lane == 0u) {
         tg.x_sum[local_m] = row_sum;
@@ -728,7 +789,7 @@ _PANEL_GATE_UP_SWIGLU_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[local_n * kPanelBK + lane] = uint8_t(q_val);
 #else
-      tg.q[local_n * kPanelBK + lane] = mtplx_io_t(q_val);
+      tg.q[local_n * kPanelBK + lane] = mtplx_sg_elem_t(q_val);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -800,7 +861,7 @@ _PANEL_GATE_UP_SWIGLU_BODY = """
 #if MTPLX_HAS_METAL4_MPP
       tg.q[local_n * kPanelBK + lane] = uint8_t(q_val);
 #else
-      tg.q[local_n * kPanelBK + lane] = mtplx_io_t(q_val);
+      tg.q[local_n * kPanelBK + lane] = mtplx_sg_elem_t(q_val);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1209,9 +1270,28 @@ def _dtype_tag(dtype: mx.Dtype) -> str:
 
 
 @lru_cache(maxsize=64)
-def _panel_linear_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
-    tag = f"{'mpp' if use_mpp else 'simd'}_{_dtype_tag(dtype)}_sp{int(split_out)}"
-    header = _v3_preamble(use_mpp=use_mpp, dtype=dtype, split_out=split_out) + _PANEL_TG_STRUCT
+def _panel_linear_kernel(
+    use_mpp: bool,
+    dtype: mx.Dtype,
+    split_out: int,
+    sg_bfloat_ok: bool = True,
+):
+    mode_tag = (
+        "mpp"
+        if use_mpp
+        else ("simd_f32" if (dtype == mx.bfloat16 and not sg_bfloat_ok) else "simd")
+    )
+    tag = f"{mode_tag}_{_dtype_tag(dtype)}_sp{int(split_out)}"
+    header = (
+        _v3_preamble(
+            use_mpp=use_mpp,
+            dtype=dtype,
+            split_out=split_out,
+            need_sg8x8=True,
+            sg_bfloat_ok=sg_bfloat_ok,
+        )
+        + _PANEL_TG_STRUCT
+    )
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_panel_linear_{tag}",
         input_names=[
@@ -1232,7 +1312,7 @@ def _panel_linear_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
 
 @lru_cache(maxsize=16)
 def _panel_splitk_reduce_kernel(dtype: mx.Dtype):
-    header = _v3_preamble(use_mpp=False, dtype=dtype)
+    header = _v3_preamble(use_mpp=False, dtype=dtype, need_sg8x8=False)
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_panel_splitk_reduce_{_dtype_tag(dtype)}",
         input_names=["out_partials", "router_weights", "desc_u32"],
@@ -1243,9 +1323,28 @@ def _panel_splitk_reduce_kernel(dtype: mx.Dtype):
 
 
 @lru_cache(maxsize=64)
-def _panel_gate_up_swiglu_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int):
-    tag = f"{'mpp' if use_mpp else 'simd'}_{_dtype_tag(dtype)}_sp{int(split_out)}"
-    header = _v3_preamble(use_mpp=use_mpp, dtype=dtype, split_out=split_out) + _PANEL_TG_STRUCT
+def _panel_gate_up_swiglu_kernel(
+    use_mpp: bool,
+    dtype: mx.Dtype,
+    split_out: int,
+    sg_bfloat_ok: bool = True,
+):
+    mode_tag = (
+        "mpp"
+        if use_mpp
+        else ("simd_f32" if (dtype == mx.bfloat16 and not sg_bfloat_ok) else "simd")
+    )
+    tag = f"{mode_tag}_{_dtype_tag(dtype)}_sp{int(split_out)}"
+    header = (
+        _v3_preamble(
+            use_mpp=use_mpp,
+            dtype=dtype,
+            split_out=split_out,
+            need_sg8x8=True,
+            sg_bfloat_ok=sg_bfloat_ok,
+        )
+        + _PANEL_TG_STRUCT
+    )
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_panel_swiglu_{tag}",
         input_names=[
@@ -1268,7 +1367,7 @@ def _panel_gate_up_swiglu_kernel(use_mpp: bool, dtype: mx.Dtype, split_out: int)
 
 @lru_cache(maxsize=16)
 def _swiglu_splitk_reduce_kernel(dtype: mx.Dtype):
-    header = _v3_preamble(use_mpp=False, dtype=dtype)
+    header = _v3_preamble(use_mpp=False, dtype=dtype, need_sg8x8=False)
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_swiglu_splitk_reduce_{_dtype_tag(dtype)}",
         input_names=["out_partials", "desc_u32"],
@@ -1281,7 +1380,7 @@ def _swiglu_splitk_reduce_kernel(dtype: mx.Dtype):
 @lru_cache(maxsize=128)
 def _decode_gate_up_swiglu_kernel(dtype: mx.Dtype, bits: int, group_size: int, split_out: int):
     tag = f"{_dtype_tag(dtype)}_b{int(bits)}_g{int(group_size)}_sp{int(split_out)}"
-    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out)
+    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out, need_sg8x8=False)
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_decode_swiglu_{tag}",
         input_names=[
@@ -1304,7 +1403,7 @@ def _decode_gate_up_swiglu_kernel(dtype: mx.Dtype, bits: int, group_size: int, s
 @lru_cache(maxsize=128)
 def _decode_down_reduce_kernel(dtype: mx.Dtype, bits: int, group_size: int, split_out: int):
     tag = f"{_dtype_tag(dtype)}_b{int(bits)}_g{int(group_size)}_sp{int(split_out)}"
-    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out)
+    header = _v3_preamble(use_mpp=False, dtype=dtype, split_out=split_out, need_sg8x8=False)
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_decode_down_reduce_{tag}",
         input_names=[
@@ -1325,7 +1424,7 @@ def _decode_down_reduce_kernel(dtype: mx.Dtype, bits: int, group_size: int, spli
 
 @lru_cache(maxsize=16)
 def _down_splitk_reduce_kernel(dtype: mx.Dtype):
-    header = _v3_preamble(use_mpp=False, dtype=dtype)
+    header = _v3_preamble(use_mpp=False, dtype=dtype, need_sg8x8=False)
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_moe_down_splitk_reduce_{_dtype_tag(dtype)}",
         input_names=["out_partials", "residual", "desc_u32"],
@@ -1460,9 +1559,10 @@ def moe_affine_panel_linear(
         split_k=eff_split_k,
     )
 
+    sg_bf16_ok = supports_simdgroup_bfloat8x8(prof.architecture)
     grid = (n_tiles * 128, max_m_tiles, num_experts * eff_split_k)
     if eff_split_k == 1:
-        out_flat = _panel_linear_kernel(eff_mpp, dtype, 0)(
+        out_flat = _panel_linear_kernel(eff_mpp, dtype, 0, sg_bf16_ok)(
             inputs=[x_2d, w_packed, scales, biases, sorted_picks, expert_offsets, rw_f32, desc],
             grid=grid,
             threadgroup=(128, 1, 1),
@@ -1471,7 +1571,7 @@ def moe_affine_panel_linear(
         )[0]
         return out_flat.reshape(num_rows, top_k, out_dim)
 
-    partials = _panel_linear_kernel(eff_mpp, dtype, 1)(
+    partials = _panel_linear_kernel(eff_mpp, dtype, 1, sg_bf16_ok)(
         inputs=[x_2d, w_packed, scales, biases, sorted_picks, expert_offsets, rw_f32, desc],
         grid=grid,
         threadgroup=(128, 1, 1),
@@ -1603,9 +1703,10 @@ def moe_affine_gate_up_swiglu(
         flags=0,
         split_k=eff_split_k,
     )
+    sg_bf16_ok = supports_simdgroup_bfloat8x8(prof.architecture)
     grid = (n_tiles * 128, max_m_tiles, num_experts * eff_split_k)
     if eff_split_k == 1:
-        out_flat = _panel_gate_up_swiglu_kernel(eff_mpp, dtype, 0)(
+        out_flat = _panel_gate_up_swiglu_kernel(eff_mpp, dtype, 0, sg_bf16_ok)(
             inputs=[x_2d, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_picks, expert_offsets, desc],
             grid=grid,
             threadgroup=(128, 1, 1),
@@ -1614,7 +1715,7 @@ def moe_affine_gate_up_swiglu(
         )[0]
         return out_flat.reshape(num_rows, top_k, inter_dim)
 
-    partials = _panel_gate_up_swiglu_kernel(eff_mpp, dtype, 1)(
+    partials = _panel_gate_up_swiglu_kernel(eff_mpp, dtype, 1, sg_bf16_ok)(
         inputs=[x_2d, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_picks, expert_offsets, desc],
         grid=grid,
         threadgroup=(128, 1, 1),
@@ -1805,11 +1906,62 @@ def moe_affine_swiglu_block(
 
 
 def _probe_v3_affine_panel() -> str | None:
+    """Real 1-tile compile+eval parity probe across decode GEMV and panel paths."""
+    import mlx.nn as nn
+
     try:
         _load_v3_common_header()
+        m, k_dim, inter, num_experts, top_k = 4, 64, 64, 4, 2
+        bits, gs = 4, 32
+        keys = mx.random.split(mx.random.key(6301), 6)
+        gate_f = mx.random.normal((num_experts, inter, k_dim), key=keys[0]) * 0.25
+        up_f = mx.random.normal((num_experts, inter, k_dim), key=keys[1]) * 0.25
+        down_f = mx.random.normal((num_experts, k_dim, inter), key=keys[2]) * 0.25
+        x_f = mx.random.normal((m, k_dim), key=keys[3]) * 0.5
+        eids = mx.array([[0, 1], [1, 2], [2, 3], [0, 3]], dtype=mx.uint32)
+        rw = mx.full((m, top_k), 0.5, dtype=mx.float32)
+
+        for dtype in SUPPORTED_DTYPES:
+            gw, gs_a, gb = mx.quantize(gate_f.astype(dtype), group_size=gs, bits=bits)
+            uw, us_a, ub = mx.quantize(up_f.astype(dtype), group_size=gs, bits=bits)
+            dw, ds_a, db = mx.quantize(down_f.astype(dtype), group_size=gs, bits=bits)
+            x_d = x_f.astype(dtype)
+            g_ref = mx.gather_qmm(
+                x_d[:, None, None, :], gw, gs_a, gb,
+                rhs_indices=eids, transpose=True, group_size=gs, bits=bits, mode="affine",
+            )
+            u_ref = mx.gather_qmm(
+                x_d[:, None, None, :], uw, us_a, ub,
+                rhs_indices=eids, transpose=True, group_size=gs, bits=bits, mode="affine",
+            )
+            h_ref = (nn.silu(g_ref) * u_ref).reshape(m, top_k, 1, inter)
+            d_ref = mx.gather_qmm(
+                h_ref, dw, ds_a, db,
+                rhs_indices=eids, transpose=True, group_size=gs, bits=bits, mode="affine",
+            ).reshape(m, top_k, k_dim)
+            want = mx.sum(d_ref.astype(mx.float32) * rw[:, :, None], axis=1).astype(dtype)
+            for mode in ("decode", "panel"):
+                got = moe_affine_swiglu_block(
+                    x_d,
+                    gate_proj=(gw, gs_a, gb),
+                    up_proj=(uw, us_a, ub),
+                    down_proj=(dw, ds_a, db),
+                    topk_expert_ids=eids,
+                    router_weights=rw,
+                    bits=bits,
+                    group_size=gs,
+                    mode=mode,
+                    split_k=1,
+                )
+                mx.eval(want, got)
+                if not bool(mx.all(mx.isfinite(got)).item()):
+                    return f"v3_affine_panel probe non-finite output ({dtype}, {mode})"
+                diff = float(mx.max(mx.abs(want.astype(mx.float32) - got.astype(mx.float32))).item())
+                if diff > 0.125:
+                    return f"v3_affine_panel probe parity error={diff:.4g} ({dtype}, {mode})"
         return None
     except Exception as exc:
-        return f"v3 affine panel shader source unavailable: {exc}"
+        return f"v3 affine panel probe failed: {type(exc).__name__}: {exc}"
 
 
 launch_cuts.register(
@@ -1831,10 +1983,12 @@ __all__ = [
     "V3DeviceProfile",
     "build_expert_csr_gpu",
     "detect_device_profile",
+    "gpu_generation",
     "moe_affine_down_reduce",
     "moe_affine_gate_up_swiglu",
     "moe_affine_panel_linear",
     "moe_affine_swiglu_block",
     "select_split_k",
+    "supports_simdgroup_bfloat8x8",
     "v3_shader_sources",
 ]

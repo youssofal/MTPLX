@@ -41,13 +41,12 @@ _NATIVE_SDPA_DIMS = (72,)
 _NATIVE_SDPA_STATE: dict = {"passed": None, "detail": ""}
 _SDPA_HEADS_ENV = "MTPLX_VISION_SDPA_HEADS"
 
-# Vision tower weights ship under one of two checkpoint prefixes. mlx-vlm's
-# qwen3_5/qwen3_6 layout uses ``vision_tower.*``; HF's
-# Qwen3_5MoeForConditionalGeneration layout (qwen3_5_moe multimodal
-# checkpoints) uses ``model.visual.*``. compressed_tensors._mlx_key remaps
-# the latter to ``vision_tower.*`` for the trunk; the vision module must
-# recognise both.
-_VISION_PREFIXES = ("vision_tower.", "model.visual.")
+# Vision tower weights ship under one of three checkpoint prefixes: the
+# native qwen3_5/qwen3_6 layout uses ``vision_tower.*``; HF's
+# Qwen3_5MoeForConditionalGeneration layout uses ``model.visual.*``; some
+# single-file / converted checkpoints ship ``visual.*`` directly. Keep in sync
+# with ``MTPLXModelOption.isVisionTensorName`` in the macOS app.
+_VISION_PREFIXES = ("vision_tower.", "model.visual.", "visual.")
 
 
 def resolve_vision_prefix(weight_map: dict) -> str | None:
@@ -102,7 +101,15 @@ def checkpoint_weight_map(path: str | Path) -> dict[str, str] | None:
         weight_map = index.get("weight_map") if isinstance(index, dict) else None
         return weight_map if isinstance(weight_map, dict) else None
     weight_map = {}
-    for shard in sorted(model_dir.glob("model*.safetensors")):
+    candidates = sorted(
+        {
+            *model_dir.glob("model*.safetensors"),
+            *model_dir.glob("weights*.safetensors"),
+        }
+    )
+    if not candidates:
+        candidates = sorted(model_dir.glob("*.safetensors"))
+    for shard in candidates:
         keys = _safetensors_header_keys(shard)
         if keys is None:
             return None
@@ -607,7 +614,7 @@ class Qwen3VLVisionTower(nn.Module):
         if prefix is None:
             raise ValueError(
                 f"{model_dir} has no vision tower tensors "
-                f"(neither vision_tower.* nor model.visual.*)"
+                f"(neither vision_tower.*, model.visual.*, nor visual.*)"
             )
         shards = sorted(
             {shard for key, shard in weight_map.items() if key.startswith(prefix)}

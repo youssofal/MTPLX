@@ -918,7 +918,7 @@ class _M4PairedRoutedGluResidualTailDecoderLayer(DecoderLayer):
                     cache=cache,
                     tap_prev_out=tap_prev_out,
                 )
-        if rows <= 8 and hidden.dtype == mx.bfloat16:
+        if rows <= 8 and hidden.dtype in _STREAM_DTYPES:
             from .kernels import moe_rows
 
             served = moe_rows.form_for(self, rows)

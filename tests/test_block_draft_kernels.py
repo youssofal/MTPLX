@@ -279,3 +279,49 @@ def test_ring_gqa_shared4_kernel_parity(causal: bool, block_size: int) -> None:
     got_np = np.array(got.astype(mx.float32))[0].reshape(block_size, hq, d)
     max_err = float(np.max(np.abs(got_np - ref)))
     assert max_err < 2e-2, f"causal={causal} block_size={block_size} max_err={max_err}"
+
+
+@pytest.mark.parametrize("width", [20, 64])
+@pytest.mark.parametrize("nucleus", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+def test_sampled_chain_walk_matches_python_draft_chain(width: int, nucleus: bool, independent: bool):
+    from mtplx.block_draft.kernels import sampled_chain_walk
+    from mtplx.sampling import apply_top_p_top_k, softmax
+
+    rng = np.random.default_rng(100 + width + (10 if nucleus else 0) + (1 if independent else 0))
+    drafts = 7
+    anchor = 42
+    cands = rng.integers(0, 248320, size=(drafts, width), dtype=np.int32)
+    table = rng.normal(0.0, 2.5, size=(drafts, width, width)).astype(np.float32)
+    us = rng.random(drafts).astype(np.float32)
+    temp, top_p = 0.6, 0.92
+
+    b_ids, q_p = sampled_chain_walk(
+        mx.array([[anchor]], dtype=mx.int32),
+        mx.array(cands, dtype=mx.int32),
+        mx.array(table, dtype=mx.float32),
+        mx.array(us, dtype=mx.float32),
+        mx.array([1.0 / temp, top_p, 1.0 if nucleus else 0.0], dtype=mx.float32),
+        independent=independent,
+    )
+    mx.eval(b_ids, q_p)
+    got_ids = np.array(b_ids)[0].tolist()
+    got_q = np.array(q_p, dtype=np.float64)
+
+    ref_ids = [anchor]
+    ref_qs = []
+    sender = 0
+    for r in range(drafts):
+        lg = table[r, 0 if independent else sender]
+        pr = softmax(lg, temperature=temp)
+        if nucleus:
+            pr = apply_top_p_top_k(pr, top_p=top_p, top_k=0)
+        cdf = np.cumsum(pr, dtype=np.float64)
+        hits = np.flatnonzero((pr > 0.0) & (cdf > float(us[r])))
+        pick = int(hits[0]) if hits.size else int(np.flatnonzero(pr > 0.0)[-1])
+        ref_ids.append(int(cands[r, pick]))
+        ref_qs.append(pr)
+        sender = pick
+    ref_q = np.stack(ref_qs, axis=0)
+    assert float(np.max(np.abs(got_q - ref_q))) < 1e-5
+    assert got_ids == ref_ids

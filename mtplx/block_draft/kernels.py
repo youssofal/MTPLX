@@ -474,6 +474,113 @@ _GREEDY_CHAIN_WALK_SRC = r"""
 """
 
 
+_SAMPLED_CHAIN_WALK_SRC = r"""
+    // Single-simdgroup sampled chain walk over [DRAFTS, WIDTH, WIDTH] float32 logits.
+    // Matches Python draft_chain (temperature softmax, optional top-p nucleus,
+    // exact CDF draw from uniforms[r]), returning block_ids [1, DRAFTS+1] and
+    // q_probs [DRAFTS, WIDTH] so target verify runs in the exact same single CB.
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float s_p[64];
+    threadgroup int s_ord[64];
+
+    if (lane == 0u) {
+        block_ids[0] = anchor_id[0];
+    }
+    const float inv_temp = sampler_params[0];
+    const float top_p = sampler_params[1];
+    const bool do_nucleus = (sampler_params[2] > 0.5f) && (top_p > 0.0f) && (top_p < 1.0f);
+
+    int sender = 0;
+    for (int r = 0; r < DRAFTS; ++r) {
+        const int eff_sender = (INDEPENDENT != 0) ? 0 : sender;
+        const int row_base = (r * WIDTH + eff_sender) * WIDTH;
+
+        float l0 = -1e38f;
+        float l1 = -1e38f;
+        const int w0 = int(lane);
+        const int w1 = int(lane) + 32;
+        if (w0 < WIDTH) {
+            const float raw = table[row_base + w0];
+            if (metal::isfinite(raw)) l0 = raw;
+        }
+        if (w1 < WIDTH) {
+            const float raw = table[row_base + w1];
+            if (metal::isfinite(raw)) l1 = raw;
+        }
+        float max_l = simd_max(metal::max(l0, l1));
+
+        float e0 = (w0 < WIDTH && l0 > -1e37f) ? metal::exp((l0 - max_l) * inv_temp) : 0.0f;
+        float e1 = (w1 < WIDTH && l1 > -1e37f) ? metal::exp((l1 - max_l) * inv_temp) : 0.0f;
+        if (!metal::isfinite(e0)) e0 = 0.0f;
+        if (!metal::isfinite(e1)) e1 = 0.0f;
+        const float sum_e = simd_sum(e0 + e1);
+        const bool bad_sum = (!(sum_e > 0.0f) || !metal::isfinite(sum_e));
+        const float inv_sum = bad_sum ? (1.0f / float(WIDTH)) : (1.0f / sum_e);
+
+        if (w0 < WIDTH) s_p[w0] = bad_sum ? inv_sum : (e0 * inv_sum);
+        if (w1 < WIDTH) s_p[w1] = bad_sum ? inv_sum : (e1 * inv_sum);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        int pick = 0;
+        if (lane == 0u) {
+            if (do_nucleus) {
+                for (int i = 0; i < WIDTH; ++i) {
+                    s_ord[i] = i;
+                }
+                for (int i = 1; i < WIDTH; ++i) {
+                    const int key_idx = s_ord[i];
+                    const float key_p = s_p[key_idx];
+                    int j = i - 1;
+                    while (j >= 0 && (s_p[s_ord[j]] < key_p || (s_p[s_ord[j]] == key_p && s_ord[j] > key_idx))) {
+                        s_ord[j + 1] = s_ord[j];
+                        --j;
+                    }
+                    s_ord[j + 1] = key_idx;
+                }
+                float cum_before = 0.0f;
+                float kept_sum = 0.0f;
+                for (int i = 0; i < WIDTH; ++i) {
+                    const int idx = s_ord[i];
+                    const float pw = s_p[idx];
+                    if (i == 0 || cum_before < top_p) {
+                        kept_sum += pw;
+                    } else {
+                        s_p[idx] = 0.0f;
+                    }
+                    cum_before += pw;
+                }
+                if (kept_sum > 0.0f && metal::isfinite(kept_sum)) {
+                    const float inv_k = 1.0f / kept_sum;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        s_p[i] *= inv_k;
+                    }
+                }
+            }
+            const float u = uniforms[r];
+            float cdf = 0.0f;
+            int chosen = -1;
+            int last_nz = 0;
+            for (int w = 0; w < WIDTH; ++w) {
+                const float pw = s_p[w];
+                if (pw > 0.0f) {
+                    last_nz = w;
+                    cdf += pw;
+                    if (chosen < 0 && cdf > u) {
+                        chosen = w;
+                    }
+                }
+            }
+            pick = (chosen >= 0) ? chosen : last_nz;
+            block_ids[r + 1] = candidate_ids[r * WIDTH + pick];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (w0 < WIDTH) q_probs[r * WIDTH + w0] = s_p[w0];
+        if (w1 < WIDTH) q_probs[r * WIDTH + w1] = s_p[w1];
+        sender = simd_broadcast_first(pick);
+    }
+"""
+
+
 @lru_cache(maxsize=64)
 def _ring_gqa_kernel(scale_lit: str):
     src = _RING_GQA_SRC.replace("SCALE_LIT", scale_lit)
@@ -539,10 +646,23 @@ def _greedy_chain_walk_kernel():
     )
 
 
+@lru_cache(maxsize=1)
+def _sampled_chain_walk_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_sampled_chain_walk",
+        input_names=["anchor_id", "candidate_ids", "table", "uniforms", "sampler_params"],
+        output_names=["block_ids", "q_probs"],
+        header=_METAL_HEADER,
+        source=_SAMPLED_CHAIN_WALK_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 _RING_GQA_SHARED4_SRC = r"""
     // Grid: ((NUM_HEADS / 4) * 256, BLOCK_SIZE, 1), TG: (256, 1, 1) = 8 SGs.
     // 4 Q heads sharing 1 KV head x 1 Q row per TG -> 4x less KV DRAM traffic,
-    // vectorized uint2 (4 bf16/lane) loads, 1-barrier parallel 4-SG reduction.
+    // vectorized uint2 (4 bf16/fp16 per lane via vec<T, 4>) loads, 1-barrier
+    // parallel 4-SG reduction.
     constexpr uint NSG = 8u;
     constexpr uint HPT = 4u;
     constexpr uint HEAD_DIM = 128u;
@@ -566,7 +686,7 @@ _RING_GQA_SHARED4_SRC = r"""
     #pragma clang loop unroll(full)
     for (uint g = 0u; g < HPT; ++g) {
         const uint qb = (q_row * uint(NUM_HEADS) + (head0 + g)) * HEAD_DIM + d0;
-        qv[g] = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(q + qb))) * scale_log2e;
+        qv[g] = float4(as_type<vec<T, 4>>(*(const device uint2*)(q + qb))) * scale_log2e;
         acc[g] = float4(0.0f);
         mv[g] = -1e38f;
         lv[g] = 0.0f;
@@ -593,8 +713,8 @@ _RING_GQA_SHARED4_SRC = r"""
             if (slot < 0) slot += int(RING_CAP);
             for (int step = s_begin; step < s_end; ++step) {
                 const uint kb = ring_head_base + uint(slot) * HEAD_DIM + d0;
-                const float4 kf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(ring_k + kb)));
-                const float4 vf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(ring_v + kb)));
+                const float4 kf = float4(as_type<vec<T, 4>>(*(const device uint2*)(ring_k + kb)));
+                const float4 vf = float4(as_type<vec<T, 4>>(*(const device uint2*)(ring_v + kb)));
                 #pragma clang loop unroll(full)
                 for (uint g = 0u; g < HPT; ++g) {
                     const float4 prod = qv[g] * kf;
@@ -616,8 +736,8 @@ _RING_GQA_SHARED4_SRC = r"""
         const uint b_limit = (CAUSAL != 0) ? (q_row + 1u) : uint(BLOCK_SIZE);
         for (uint b = 0u; b < b_limit; ++b) {
             const uint bb = (b * uint(NUM_KV_HEADS) + kv_head) * HEAD_DIM + d0;
-            const float4 kf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(block_k + bb)));
-            const float4 vf = float4(as_type<vec<bfloat, 4>>(*(const device uint2*)(block_v + bb)));
+            const float4 kf = float4(as_type<vec<T, 4>>(*(const device uint2*)(block_k + bb)));
+            const float4 vf = float4(as_type<vec<T, 4>>(*(const device uint2*)(block_v + bb)));
             #pragma clang loop unroll(full)
             for (uint g = 0u; g < HPT; ++g) {
                 const float4 prod = qv[g] * kf;
@@ -685,7 +805,7 @@ _RING_GQA_SHARED4_SRC = r"""
             }
         }
         const uint ob = (q_row * uint(NUM_HEADS) + (head0 + g)) * HEAD_DIM + d0;
-        const vec<bfloat, 4> res = vec<bfloat, 4>(sum_v * inv_l);
+        const vec<T, 4> res = vec<T, 4>(sum_v * inv_l);
         *(device uint2*)(out + ob) = as_type<uint2>(res);
     }
 """
@@ -742,11 +862,12 @@ def ring_gqa_attention(
     bk_in = block_k if block_k.dtype == dtype else block_k.astype(dtype)
     bv_in = block_v if block_v.dtype == dtype else block_v.astype(dtype)
 
-    if dtype == mx.bfloat16 and head_dim == 128 and gqa_ratio >= 4 and (gqa_ratio % 4) == 0:
+    if dtype in (mx.bfloat16, mx.float16) and head_dim == 128 and gqa_ratio >= 4 and (gqa_ratio % 4) == 0:
         head_groups = num_heads // 4
         return _ring_gqa_shared4_kernel(f"{eff_scale:.9e}f")(
             inputs=[q, k_in, v_in, bk_in, bv_in, ring_start, ring_end, pos],
             template=[
+                ("T", dtype),
                 ("NUM_HEADS", num_heads),
                 ("NUM_KV_HEADS", num_kv_heads),
                 ("GQA_RATIO", gqa_ratio),
@@ -926,6 +1047,45 @@ def greedy_chain_walk(
     )[0]
 
 
+def sampled_chain_walk(
+    anchor_id: mx.array,
+    candidate_ids: mx.array,
+    table: mx.array,
+    uniforms: mx.array,
+    sampler_params: mx.array,
+    *,
+    independent: bool = False,
+) -> tuple[mx.array, mx.array]:
+    """Single-launch 32-thread sampled transition chain walk for 1-CB fused sampled rounds.
+
+    Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32)`` matching Python
+    ``draft_chain`` semantics for ``WIDTH <= 64``.
+    """
+
+    drafts = int(candidate_ids.shape[0])
+    width = int(candidate_ids.shape[1])
+    if width <= 0 or width > 64:
+        raise ValueError(f"sampled_chain_walk supports 1 <= width <= 64, got {width}")
+    a_in = anchor_id.astype(mx.int32) if anchor_id.dtype != mx.int32 else anchor_id
+    c_in = candidate_ids.astype(mx.int32) if candidate_ids.dtype != mx.int32 else candidate_ids
+    t_in = table.astype(mx.float32) if table.dtype != mx.float32 else table
+    u_in = uniforms.astype(mx.float32) if uniforms.dtype != mx.float32 else uniforms
+    p_in = sampler_params.astype(mx.float32) if sampler_params.dtype != mx.float32 else sampler_params
+    block_ids, q_probs = _sampled_chain_walk_kernel()(
+        inputs=[a_in, c_in, t_in, u_in, p_in],
+        template=[
+            ("DRAFTS", drafts),
+            ("WIDTH", width),
+            ("INDEPENDENT", 1 if independent else 0),
+        ],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, drafts + 1), (drafts, width)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
+    return block_ids, q_probs
+
+
 def metal_propose_kernels_available(
     head_dim: int,
     dtype: mx.Dtype,
@@ -949,4 +1109,5 @@ __all__ = [
     "metal_propose_kernels_available",
     "qkv_split_norm_rope",
     "ring_gqa_attention",
+    "sampled_chain_walk",
 ]

@@ -85,7 +85,7 @@ _FLASH_NEXT_HIDDEN = 2560
 # Bump when a probe's dtype/geometry contract changes so stale passing entries
 # from an older probe (e.g. a BF16 probe cached under a float16 key) cannot
 # bypass re-validation.
-_SELFCHECK_CACHE_VERSION = 2
+_SELFCHECK_CACHE_VERSION = 3
 
 _K = 1024  # satisfies every lane's K divisibility contract (%256 for m16)
 _N = 1024  # satisfies N%32 (m16/msg) and N%4 (ksplit)
@@ -282,7 +282,7 @@ def _check_qmm_lane(mx, fn, m: int, bits: int, group_size: int, dtype) -> float:
 def _check_qwen_row_owned_router(mx, dtype) -> float:
     """Require bitwise stock routing for every installed M1-M16 row count."""
 
-    if dtype != mx.bfloat16:
+    if dtype not in (mx.bfloat16, mx.float16):
         return float("inf")
     from .qwen_row_owned_router import qwen_row_owned_route
 
@@ -309,7 +309,7 @@ def _check_qwen_row_owned_router(mx, dtype) -> float:
 def _check_qwen_combine_tail_m1_m2(mx, dtype) -> float:
     """Require bitwise stock arithmetic for every installed combine shape."""
 
-    if dtype != mx.bfloat16:
+    if dtype not in (mx.bfloat16, mx.float16):
         return float("inf")
     from .qwen_row_owned_router import (
         qwen_combine_tail_m1,
@@ -340,7 +340,11 @@ def _check_qwen_combine_tail_m1_m2(mx, dtype) -> float:
             axis=-1,
         ).astype(dtype)
         stock = (routed * scores[..., None]).sum(axis=-2)
-        candidate = entrypoint(routed, scores)
+        candidate = (
+            entrypoint(routed, scores)
+            if dtype == mx.bfloat16
+            else entrypoint(routed, scores, stream_dtype=dtype)
+        )
         mx.eval(stock, candidate)
         if tuple(candidate.shape) != (1, rows, 2048):
             return float("inf")
@@ -431,7 +435,7 @@ def _check_fused_gdn_norm_gate(mx, dtype) -> float:
 
 def _check_gdn_postconv_inline_g(mx, dtype) -> float:
     """Compare the exact A3B M1/M2 stock captures with their fixed routes."""
-    if dtype != mx.bfloat16:
+    if dtype not in (mx.bfloat16, mx.float16):
         return float("inf")
 
     from .gdn_capture import (
@@ -441,10 +445,10 @@ def _check_gdn_postconv_inline_g(mx, dtype) -> float:
     )
 
     conv_values = mx.arange(2 * 8192, dtype=mx.float32).reshape(1, 2, 8192)
-    conv_out = (mx.sin(conv_values * 0.013) * 0.5).astype(mx.bfloat16)
+    conv_out = (mx.sin(conv_values * 0.013) * 0.5).astype(dtype)
     gate_values = mx.arange(64, dtype=mx.float32).reshape(1, 2, 32)
-    a = (mx.sin(gate_values * 0.11) * 0.5).astype(mx.bfloat16)
-    b = (mx.cos(gate_values * 0.07) * 0.5).astype(mx.bfloat16)
+    a = (mx.sin(gate_values * 0.11) * 0.5).astype(dtype)
+    b = (mx.cos(gate_values * 0.07) * 0.5).astype(dtype)
     state_values = mx.arange(32 * 128 * 128, dtype=mx.float32).reshape(
         1, 32, 128, 128
     )
@@ -465,6 +469,12 @@ def _check_gdn_postconv_inline_g(mx, dtype) -> float:
         (1, _a3b_compiled_target_gdn_postconv_m1_tgy4),
         (2, _a3b_compiled_target_gdn_postconv_m2_tgy4),
     )
+    route_kwargs: dict[str, Any] = {
+        "A_log": gdn.A_log,
+        "dt_bias": gdn.dt_bias,
+    }
+    if dtype != mx.bfloat16:
+        route_kwargs["input_dtype"] = dtype
     differences = []
     for logical_m, route in routes:
         route_conv = conv_out[:, :logical_m]
@@ -494,8 +504,7 @@ def _check_gdn_postconv_inline_g(mx, dtype) -> float:
             route_a,
             route_b,
             state,
-            A_log=gdn.A_log,
-            dt_bias=gdn.dt_bias,
+            **route_kwargs,
         )
         mx.eval(ref_out, ref_states, out, states)
         if tuple(out.shape) != tuple(ref_out.shape) or tuple(states.shape) != tuple(
@@ -513,7 +522,7 @@ def _check_gdn_postconv_inline_g(mx, dtype) -> float:
 
 def _check_gdn_postconv_headquarter(mx, dtype) -> float:
     """Compare the exact A3B M1/M2 stock captures with the C1 headquarter routes."""
-    if dtype != mx.bfloat16:
+    if dtype not in (mx.bfloat16, mx.float16):
         return float("inf")
 
     from .gdn_capture import (
@@ -523,10 +532,10 @@ def _check_gdn_postconv_headquarter(mx, dtype) -> float:
     )
 
     conv_values = mx.arange(2 * 8192, dtype=mx.float32).reshape(1, 2, 8192)
-    conv_out = (mx.sin(conv_values * 0.013) * 0.5).astype(mx.bfloat16)
+    conv_out = (mx.sin(conv_values * 0.013) * 0.5).astype(dtype)
     gate_values = mx.arange(64, dtype=mx.float32).reshape(1, 2, 32)
-    a = (mx.sin(gate_values * 0.11) * 0.5).astype(mx.bfloat16)
-    b = (mx.cos(gate_values * 0.07) * 0.5).astype(mx.bfloat16)
+    a = (mx.sin(gate_values * 0.11) * 0.5).astype(dtype)
+    b = (mx.cos(gate_values * 0.07) * 0.5).astype(dtype)
     state_values = mx.arange(32 * 128 * 128, dtype=mx.float32).reshape(
         1, 32, 128, 128
     )
@@ -547,6 +556,12 @@ def _check_gdn_postconv_headquarter(mx, dtype) -> float:
         (1, _a3b_compiled_target_gdn_postconv_m1_headquarter),
         (2, _a3b_compiled_target_gdn_postconv_m2_headquarter),
     )
+    route_kwargs: dict[str, Any] = {
+        "A_log": gdn.A_log,
+        "dt_bias": gdn.dt_bias,
+    }
+    if dtype != mx.bfloat16:
+        route_kwargs["input_dtype"] = dtype
     differences = []
     for logical_m, route in routes:
         route_conv = conv_out[:, :logical_m]
@@ -576,8 +591,7 @@ def _check_gdn_postconv_headquarter(mx, dtype) -> float:
             route_a,
             route_b,
             state,
-            A_log=gdn.A_log,
-            dt_bias=gdn.dt_bias,
+            **route_kwargs,
         )
         mx.eval(ref_out, ref_states, out, states)
         if tuple(out.shape) != tuple(ref_out.shape) or tuple(states.shape) != tuple(

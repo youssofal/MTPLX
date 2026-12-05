@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
 import os
 from functools import partial
+from pathlib import Path
 from types import MethodType
 from typing import Any
 
@@ -85,29 +87,247 @@ def _no_ngram_aux(self: Any, input_ids, cache) -> mx.array:
     return aux
 
 
+class _CompiledVerifyPLEHook:
+    """Per-layer traced-embedding provider for multi-layer SSD PLE inside ``mx.compile``."""
+
+    __slots__ = ("embedding", "context_len", "eos_id")
+
+    def __init__(self, embedding: mx.array, *, context_len: int, eos_id: int) -> None:
+        self.embedding = embedding
+        self.context_len = int(context_len)
+        self.eos_id = int(eos_id)
+
+    def forward_cache(
+        self, input_ids: mx.array, cache: Any, state_idx: int
+    ) -> mx.array:
+        ids = input_ids.astype(mx.int64)
+        bsz = int(ids.shape[0])
+        if cache is not None and cache[state_idx] is not None:
+            prev = cache[state_idx]
+        else:
+            prev = mx.full((bsz, self.context_len), self.eos_id, dtype=mx.int64)
+        if cache is not None:
+            cache[state_idx] = mx.concatenate([prev, ids], axis=1)[
+                :, -self.context_len :
+            ]
+        return self.embedding
+
+
+def _hashable_revision_key(rev: Any) -> Any:
+    if rev is None:
+        return None
+    if hasattr(rev, "header_digest"):
+        return (
+            str(getattr(rev, "path", "")),
+            int(getattr(rev, "size_bytes", 0)),
+            int(getattr(rev, "mtime_ns", 0)),
+            int(getattr(rev, "inode", 0)),
+            str(getattr(rev, "header_digest", "")),
+            str(getattr(rev, "format_kind", "")),
+        )
+    try:
+        hash(rev)
+        return rev
+    except TypeError:
+        return repr(rev)
+
+
+def _ple_sidecar_identity(sidecar: Any) -> tuple[Any, ...]:
+    """Stable identity key for an SSD PLE sidecar (deduplicates independent attachments)."""
+    bits = int(getattr(sidecar, "bits", 0) or 0)
+    group_size = int(getattr(sidecar, "group_size", 0) or 0)
+    seg_table = getattr(sidecar, "_segmented_table", None)
+    if seg_table is not None:
+        segs_by_map = getattr(seg_table, "segments_by_map", None)
+        if isinstance(segs_by_map, dict) and segs_by_map:
+            seg_sig = tuple(
+                (
+                    str(name),
+                    tuple(
+                        (
+                            str(Path(seg.path).resolve()),
+                            _hashable_revision_key(getattr(seg, "revision", None)),
+                            int(getattr(seg, "row_start", 0)),
+                            int(getattr(seg, "row_end", 0)),
+                            int(getattr(seg, "byte_offset", 0)),
+                            int(getattr(seg, "byte_length", 0)),
+                            str(getattr(seg, "dtype_tag", "")),
+                        )
+                        for seg in segs
+                    ),
+                )
+                for name, segs in sorted(segs_by_map.items())
+            )
+            return ("segmented", bits, group_size, seg_sig)
+        revs = getattr(seg_table, "revisions", None)
+        if isinstance(revs, dict) and revs:
+            rev_sig = tuple(
+                sorted(
+                    (str(Path(k).resolve()), _hashable_revision_key(v))
+                    for k, v in revs.items()
+                )
+            )
+            return ("revisions", bits, group_size, rev_sig)
+
+    maps = getattr(sidecar, "_maps", None)
+    if isinstance(maps, dict) and maps:
+        map_sig: list[tuple[Any, ...]] = []
+        for name, entry in sorted(maps.items()):
+            arr = entry[0] if isinstance(entry, tuple) and len(entry) >= 1 else entry
+            dtype_tag = entry[1] if isinstance(entry, tuple) and len(entry) >= 2 else ""
+            fname = getattr(arr, "filename", None)
+            if not fname:
+                map_sig = []
+                break
+            try:
+                canon = str(Path(fname).resolve())
+            except OSError:
+                canon = str(fname)
+            map_sig.append(
+                (
+                    str(name),
+                    canon,
+                    int(getattr(arr, "offset", 0) or 0),
+                    tuple(int(d) for d in getattr(arr, "shape", ())),
+                    str(dtype_tag),
+                )
+            )
+        if map_sig:
+            row_meta = tuple(
+                (int(off), int(rb))
+                for off, rb in (getattr(sidecar, "_row_meta", None) or ())
+            )
+            return ("memmap", bits, group_size, tuple(map_sig), row_meta)
+
+    for attr in ("path", "_path", "revision"):
+        val = getattr(sidecar, attr, None)
+        if val is not None:
+            if attr in ("path", "_path"):
+                try:
+                    val = str(Path(val).resolve())
+                except Exception:
+                    val = str(val)
+            else:
+                val = _hashable_revision_key(val)
+            rev = _hashable_revision_key(getattr(sidecar, "revision", None))
+            return ("attr", bits, group_size, attr, val, rev)
+
+    return ("id", id(sidecar))
+
+
+def _non_gpu_ple_layer_indices(inner: Any) -> tuple[int, ...]:
+    """Return PLE layer indices that are not served by a GPU-resident table."""
+    layers = getattr(inner, "layers", None) or ()
+    stage_idxs = getattr(inner, "_ple_stage_idxs", None)
+    if stage_idxs is not None:
+        raw_idxs = tuple(
+            int(i)
+            for i in stage_idxs
+            if 0 <= int(i) < len(layers) and getattr(layers[int(i)], "ple", None) is not None
+        )
+    else:
+        stage_idx = getattr(inner, "_ple_stage_idx", None)
+        if stage_idx is not None and 0 <= int(stage_idx) < len(layers):
+            raw_idxs = (
+                (int(stage_idx),)
+                if getattr(layers[int(stage_idx)], "ple", None) is not None
+                else ()
+            )
+        else:
+            raw_idxs = tuple(
+                i for i, layer in enumerate(layers) if getattr(layer, "ple", None) is not None
+            )
+    out: list[int] = []
+    for idx in raw_idxs:
+        ple = getattr(layers[idx], "ple", None)
+        ple_emb = getattr(ple, "ple_embedding", None) if ple is not None else None
+        if ple_emb is None:
+            continue
+        gpu_tbl = getattr(ple_emb, "_gpu_ple_table", None)
+        if gpu_tbl is not None and not isinstance(gpu_tbl, _CompiledVerifyPLEHook):
+            continue
+        out.append(idx)
+    return tuple(out)
+
+
+def _fixed_verify_ple_layer_signature(inner: Any, layer_index: int) -> tuple[Any, ...]:
+    ple = inner.layers[int(layer_index)].ple
+    ple_emb = ple.ple_embedding
+    ngram_emb = ple_emb.ngram_embedding
+    sidecar = getattr(ngram_emb, "_sidecar", None)
+    mult, sizes, offs = ple_emb._np_consts()
+    table_key = (
+        ("sidecar", _ple_sidecar_identity(sidecar))
+        if sidecar is not None
+        else ("in_memory", id(ngram_emb))
+    )
+    return (
+        table_key,
+        int(ple_emb.eos_id),
+        int(ple_emb.ngram_size),
+        int(ple_emb.heads_per_ngram),
+        tuple(np.asarray(mult, dtype=np.int64).reshape(-1).tolist()),
+        tuple(np.asarray(sizes, dtype=np.int64).reshape(-1).tolist()),
+        tuple(np.asarray(offs, dtype=np.int64).reshape(-1).tolist()),
+    )
+
+
+def _fixed_verify_ple_layer_groups(inner: Any) -> tuple[tuple[int, ...], ...]:
+    """Group non-GPU PLE layers sharing identical backing table + hash parameters."""
+    idxs = _non_gpu_ple_layer_indices(inner)
+    if not idxs:
+        return ()
+    if len(idxs) == 1:
+        return ((idxs[0],),)
+    grouped: OrderedDict[tuple[Any, ...], list[int]] = OrderedDict()
+    for idx in idxs:
+        sig = _fixed_verify_ple_layer_signature(inner, idx)
+        grouped.setdefault(sig, []).append(idx)
+    return tuple(tuple(members) for members in grouped.values())
+
+
 def _prepare_compiled_verify_aux(self: Any, input_ids, cache) -> mx.array | None:
-    """Materialize the host-backed PLE embedding before graph dispatch (if present)."""
+    """Materialize host-backed PLE embedding(s) before graph dispatch (if present)."""
 
     inner = _inner(self)
-    stage_idx = getattr(inner, "_ple_stage_idx", None)
-    if stage_idx is None:
+    groups = _fixed_verify_ple_layer_groups(inner)
+    if not groups:
         return None
-    layer_index = int(stage_idx)
-    ple = inner.layers[layer_index].ple
-    entry = cache[layer_index]
-    previous = entry[ple.NGRAM_IDX]
-    embedding = ple.ple_embedding._graph_path(
-        input_ids,
-        None,
-        ple.NGRAM_IDX,
-        prev=previous,
-    )
-    # The SSD sidecar returns a lazy dequantization graph whose inputs are
-    # host-acquired row payloads.  It must cross the materialization boundary
-    # before becoming an explicit input to mx.compile; otherwise MLX sees the
-    # row graph's cache leaves as uncaptured inputs to the verifier graph.
-    mx.eval(embedding)
-    return embedding
+    if len(groups) == 1:
+        layer_index = groups[0][0]
+        ple = inner.layers[layer_index].ple
+        entry = cache[layer_index]
+        previous = entry[ple.NGRAM_IDX]
+        embedding = ple.ple_embedding._graph_path(
+            input_ids,
+            None,
+            ple.NGRAM_IDX,
+            prev=previous,
+        )
+        # The SSD sidecar returns a lazy dequantization graph whose inputs are
+        # host-acquired row payloads.  It must cross the materialization boundary
+        # before becoming an explicit input to mx.compile; otherwise MLX sees the
+        # row graph's cache leaves as uncaptured inputs to the verifier graph.
+        mx.eval(embedding)
+        return embedding
+
+    group_embeddings: list[mx.array] = []
+    for group in groups:
+        layer_index = group[0]
+        ple = inner.layers[layer_index].ple
+        entry = cache[layer_index]
+        previous = entry[ple.NGRAM_IDX]
+        group_embeddings.append(
+            ple.ple_embedding._graph_path(
+                input_ids,
+                None,
+                ple.NGRAM_IDX,
+                prev=previous,
+            )
+        )
+    stacked = mx.stack(group_embeddings, axis=0)
+    mx.eval(stacked)
+    return stacked
 
 
 class _FixedM4SidecarAux:
@@ -181,6 +401,39 @@ class _FixedM4SidecarAux:
         )
 
 
+class _FixedM4MultiSidecarAux:
+    """Construction-bound host row gather for multi-group distinct-hash SSD PLE layers."""
+
+    __slots__ = ("_count_cache", "_group_auxes")
+
+    def __init__(self, group_auxes: tuple[_FixedM4SidecarAux, ...], *, count_cache=None):
+        self._group_auxes = tuple(group_auxes)
+        self._count_cache = count_cache
+
+    def prefetch(self, host_input_prefix, completion_tokens, committed_count) -> int:
+        return sum(
+            aux.prefetch(host_input_prefix, completion_tokens, committed_count)
+            for aux in self._group_auxes
+        )
+
+    def __call__(
+        self,
+        _input_ids,
+        host_input_ids,
+        completion_tokens,
+        committed_count,
+    ) -> mx.array:
+        if self._count_cache is not None:
+            from .kernels import expert_count
+
+            expert_count.harvest_cache(self._count_cache)
+        embs = [
+            aux(_input_ids, host_input_ids, completion_tokens, committed_count)
+            for aux in self._group_auxes
+        ]
+        return mx.stack(embs, axis=0)
+
+
 def _fixed_m4_previous_tokens(
     prompt_tail: tuple[int, int], completion_tokens, committed_count: int
 ) -> tuple[int, int]:
@@ -196,14 +449,15 @@ def _fixed_m4_previous_tokens(
     return prompt_tail
 
 
-def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
-    """Validate and bind the sidecar gather once after prefill (any Qwen4 geometry)."""
-
-    inner = _inner(self)
-    stage_idx = getattr(inner, "_ple_stage_idx", None)
-    if stage_idx is None:
-        return None
-    layer_index = int(stage_idx)
+def _build_single_group_fixed_m4_aux(
+    inner: Any,
+    cache: Any,
+    prompt_ids: Any,
+    group: tuple[int, ...],
+    *,
+    count_cache=None,
+) -> _FixedM4SidecarAux:
+    layer_index = int(group[0])
     ple = inner.layers[layer_index].ple
     embedding = ple.ple_embedding
     sidecar = embedding.ngram_embedding._sidecar
@@ -250,14 +504,22 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
         [int(embedding.eos_id), int(embedding.eos_id)]
         + [int(token) for token in prompt_ids[-2:]]
     )[-2:]
-    device_history = tuple(
-        int(token)
-        for token in np.asarray(previous, dtype=np.int64).reshape(-1)
-    )
-    if device_history != prompt_tail:
-        raise ValueError(
-            "qwen4 fixed-M4 prompt history does not match the prefetched cache"
+    for member_idx in group:
+        member_ple = inner.layers[int(member_idx)].ple
+        member_prev = cache[int(member_idx)][member_ple.NGRAM_IDX]
+        if tuple(member_prev.shape) != (1, 2) or member_prev.dtype != mx.int64:
+            raise ValueError(
+                f"qwen4 fixed-M4 sidecar auxiliary history mismatch at layer {member_idx}: "
+                f"{(tuple(member_prev.shape), member_prev.dtype)}"
+            )
+        device_history = tuple(
+            int(token)
+            for token in np.asarray(member_prev, dtype=np.int64).reshape(-1)
         )
+        if device_history != prompt_tail:
+            raise ValueError(
+                "qwen4 fixed-M4 prompt history does not match the prefetched cache"
+            )
     fast_ple = os.environ.get("MTPLX_PLE_FAST_DECODE", "0").strip().lower() in {
         "1",
         "true",
@@ -288,16 +550,37 @@ def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
             heads_per_ngram=int(embedding.heads_per_ngram),
         )
         gather_fn = sidecar.gather_np
-    from .kernels import expert_count
-
     return _FixedM4SidecarAux(
         prompt_tail=prompt_tail,
         rows=rows,
         gather=gather_fn,
         output_dim=int(inner.args.ple_embed_dim),
         prefetch=getattr(sidecar, "prefetch_rows_np", None),
-        count_cache=cache if expert_count.enabled() else None,
+        count_cache=count_cache,
     )
+
+
+def _build_fixed_m4_compiled_verify_aux(self: Any, cache, prompt_ids):
+    """Validate and bind the sidecar gather once after prefill (any Qwen4 geometry)."""
+
+    inner = _inner(self)
+    groups = _fixed_verify_ple_layer_groups(inner)
+    if not groups:
+        return None
+    from .kernels import expert_count
+
+    count_cache = cache if expert_count.enabled() else None
+    if len(groups) == 1:
+        return _build_single_group_fixed_m4_aux(
+            inner, cache, prompt_ids, groups[0], count_cache=count_cache
+        )
+    group_auxes = tuple(
+        _build_single_group_fixed_m4_aux(
+            inner, cache, prompt_ids, group, count_cache=None
+        )
+        for group in groups
+    )
+    return _FixedM4MultiSidecarAux(group_auxes, count_cache=count_cache)
 
 
 def _sidecar_storage_problem(sidecar: Any) -> str:
@@ -319,7 +602,21 @@ def _sidecar_storage_problem(sidecar: Any) -> str:
     group = int(sidecar.group_size)
     if (bits, group) != STAGED_NGRAM_LAYOUT:
         return f"{bits} bits in groups of {group}; the staged gather is validated at {STAGED_NGRAM_LAYOUT}"
-    columns = {name: (int(sidecar._maps[name][0].shape[1]), sidecar._maps[name][1]) for name in sidecar._maps}
+    columns: dict[str, tuple[int, str]] = {}
+    seg_table = getattr(sidecar, "_segmented_table", None)
+    seg_meta = getattr(seg_table, "segments_by_map", None) if seg_table is not None else None
+    for name, (mm_obj, dt_str) in sidecar._maps.items():
+        if mm_obj is not None:
+            columns[name] = (int(mm_obj.shape[1]), dt_str)
+        elif seg_meta and seg_meta.get(name):
+            seg0 = seg_meta[name][0]
+            itemsize = 4 if dt_str == "U32" else 2
+            row_bytes = int(getattr(seg0, "row_bytes", 0) or 0)
+            if row_bytes <= 0 or (row_bytes % itemsize) != 0:
+                return f"invalid sharded row_bytes for {name}"
+            columns[name] = (row_bytes // itemsize, dt_str)
+        else:
+            return f"missing storage metadata for {name}"
     if set(columns) != {"weight", "scales", "biases"}:
         return f"arrays {sorted(columns)}"
     (words, word_type), (scales, scale_type), (biases, bias_type) = (columns[name] for name in ("weight", "scales", "biases"))
@@ -350,14 +647,40 @@ def _forward_ar_capture(
 
     counting = expert_count.begin()  # None unless MTPLX_QWEN4_EXPERT_COUNT is set
     expert_ids = None
+    installed_ple_hooks: list[Any] = []
+    scope_aux: mx.array | None = compiled_aux
     try:
-        with verify_capture_scope(), compiled_verify_ple_scope(compiled_aux):
+        if compiled_aux is not None:
+            groups = _fixed_verify_ple_layer_groups(text.model)
+            if len(groups) > 1:
+                if compiled_aux.ndim != 4 or int(compiled_aux.shape[0]) != len(groups):
+                    raise ValueError(
+                        f"qwen4 fixed-M4 multi-PLE aux shape mismatch: "
+                        f"expected ({len(groups)}, B, S, D), got {tuple(compiled_aux.shape)}"
+                    )
+                for g_idx, group in enumerate(groups):
+                    g_emb = compiled_aux[g_idx]
+                    for layer_idx in group:
+                        ple_emb = text.model.layers[layer_idx].ple.ple_embedding
+                        if getattr(ple_emb, "_gpu_ple_table", None) is None:
+                            ple_emb._gpu_ple_table = _CompiledVerifyPLEHook(
+                                g_emb,
+                                context_len=int(ple_emb.context_len),
+                                eos_id=int(ple_emb.eos_id),
+                            )
+                            installed_ple_hooks.append(ple_emb)
+                # Keep _COMPILED_VERIFY_PLE non-None so TextModel._forward skips host
+                # staging inside mx.compile while each layer reads its per-group hook.
+                scope_aux = compiled_aux[0]
+        with verify_capture_scope(), compiled_verify_ple_scope(scope_aux):
             logits, hidden = text(
                 input_ids,
                 cache=cache,
                 return_hidden=True,
             )
     finally:
+        for ple_emb in installed_ple_hooks:
+            ple_emb._gpu_ple_table = None
         if counting is not None:
             expert_ids = expert_count.end(counting, len(text.model.layers))
 
@@ -462,22 +785,20 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
         extra.append((index, names))
 
     runtime.forward_ar_capture = MethodType(_forward_ar_capture, runtime)
-    all_gpu_ple = bool(ple) and all(
-        getattr(layers[idx].ple.ple_embedding, "_gpu_ple_table", None) is not None
-        for idx in ple
-    )
-    if not ple or all_gpu_ple:
+    non_gpu_ple = _non_gpu_ple_layer_indices(inner)
+    if not non_gpu_ple:
         runtime.prepare_compiled_verify_aux = MethodType(_no_ngram_aux, runtime)
     else:
         runtime.prepare_compiled_verify_aux = MethodType(
             _prepare_compiled_verify_aux, runtime
         )
-        if len(ple) == 1:
-            ple_embedding = layers[ple[0]].ple.ple_embedding
-            if ple_embedding.ngram_embedding._sidecar is not None:
-                runtime.build_fixed_m4_compiled_verify_aux = MethodType(
-                    _build_fixed_m4_compiled_verify_aux, runtime
-                )
+        if all(
+            layers[idx].ple.ple_embedding.ngram_embedding._sidecar is not None
+            for idx in non_gpu_ple
+        ):
+            runtime.build_fixed_m4_compiled_verify_aux = MethodType(
+                _build_fixed_m4_compiled_verify_aux, runtime
+            )
     runtime.commit_compiled_verify_captures = MethodType(
         _commit_compiled_verify_captures, runtime
     )

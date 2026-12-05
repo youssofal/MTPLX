@@ -97,7 +97,8 @@ def test_eligibility_is_the_fallback_regime_only():
     assert dense_band_eligible(q, k, mask)
     assert not dense_band_eligible(q[:, :, :8], k, mask[:, :, :8])          # vector-kernel band
     assert not dense_band_eligible(q[..., :128], k[..., :128], mask)        # MLX has a fused kernel
-    assert not dense_band_eligible(q.astype(mx.float16), k.astype(mx.float16), mask)
+    assert dense_band_eligible(q.astype(mx.float16), k.astype(mx.float16), mask)
+    assert not dense_band_eligible(q.astype(mx.float32), k.astype(mx.float32), mask)
     assert not dense_band_eligible(q, k, None)
     assert not dense_band_eligible(q, k, mask.astype(mx.bfloat16))          # additive masks stay stock
     assert not dense_band_eligible(q, k, mx.broadcast_to(mask, (1, 24, 16, 512)))
@@ -117,3 +118,30 @@ def test_the_model_switch_is_opt_in_and_prefill_only(monkeypatch):
     for phase in (None, "verify", "decode"):
         with attention_phase(phase):
             assert not qwen4_exp._qsa_dense_band_sdpa_applies(q, k, mask)
+
+
+def test_fp16_32row_fully_masked_negative_dot_product_zero_nans_matches_stock():
+    """FP16 dense-band SDPA must not overflow (-65504 + negative_score -> -inf -> NaN)."""
+    S, T, hq, hkv, d = 32, 256, 24, 2, 256
+    # Choose aligned opposing Q and K so scaled dot products sit well below -32
+    # (specifically triggering -65504 + (-32) = -inf under additive FP16 addmm!).
+    q = mx.full((1, hq, S, d), 2.5, dtype=mx.float16)
+    k = mx.full((1, hkv, T, d), -2.5, dtype=mx.float16)
+    mx.random.seed(901)
+    v = (mx.random.normal((1, hkv, T, d)) * 0.5).astype(mx.float16)
+
+    mask_np = np.ones((1, 1, S, T), dtype=bool)
+    mask_np[:, :, 0, :] = False        # fully-masked row (previously produced NaN!)
+    mask_np[:, :, 1::2, : T // 2] = False
+    mask = mx.array(mask_np)
+    scale = d ** -0.5
+
+    assert dense_band_eligible(q, k, mask)
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    got = dense_band_sdpa(q, k, v, scale=scale, mask=mask)
+    mx.eval(want, got)
+    got_f32 = np.asarray(got.astype(mx.float32))
+    assert got.dtype == mx.float16
+    assert not np.isnan(got_f32).any(), "NaN on FP16 32-row fully-masked prefill"
+    assert not np.isinf(got_f32).any(), "Inf on FP16 32-row fully-masked prefill"
+    assert np.array_equal(_bits(got), _bits(want))

@@ -212,9 +212,11 @@ class V3RoundCoordinator:
 
     @staticmethod
     def _logits_dtype_code(arr: mx.array) -> int:
-        if arr.dtype == mx.float16:
-            return 0
+        # Matches native/engine/v3_round_builder.h:202 & v3_round_builder.mm:40,65-72:
+        # 0: BF16 uint16_t (0xFF80), 1: FP16 half (-INFINITY), 2: FP32 float.
         if arr.dtype == mx.bfloat16:
+            return 0
+        if arr.dtype == mx.float16:
             return 1
         return 2
 

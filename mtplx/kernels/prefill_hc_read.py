@@ -95,6 +95,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mtplx import nax_detect
+from mtplx.kernels.qwen4_stream_dtype import SUPPORTED_STREAM_DTYPES
 
 __all__ = [
     "mix_fused_enabled",
@@ -397,6 +398,7 @@ def _fused_mix(owner, small, normed):
     from mtplx.kernels import hc_prefill
 
     hc, hidden, rank = _require_owner_geometry(owner)
+    dtype = normed.dtype
     width = hc * hidden
     rows = int(normed.size // width)
     sgs = _MIX_SIMDGROUPS
@@ -406,14 +408,14 @@ def _fused_mix(owner, small, normed):
             small.reshape(rows, rank),
             owner.input_mix_weight_up.weight,
             normed.reshape(rows, width),
-            hc_prefill._sigmoid_table(),
+            hc_prefill._sigmoid_table(dtype),
             rows,
         ],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("KD", rank), ("SGS", sgs)],
+        template=[("T", dtype), ("HC", hc), ("H", hidden), ("KD", rank), ("SGS", sgs)],
         grid=(((cols + sgs - 1) // sgs) * 32 * sgs, (rows + 31) // 32, 1),
         threadgroup=(32 * sgs, 1, 1),
         output_shapes=[(*normed.shape[:-1], hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )
     return out
 
@@ -479,15 +481,16 @@ def _folded_write_norm(owner, hyper, block_out, inject):
     from mtplx.kernels import hc_prefill
 
     hc, hidden, _rank = _require_owner_geometry(owner)
+    dtype = hyper.dtype
     groups = hyper.size // hidden
     threads = hc_prefill._norm_tg_threads(hidden)
     normed, stream = _write_norm_kernel()(
         inputs=[hyper, owner.hc_norm.weight, owner.hc_norm.eps, block_out, inject],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("TG_THREADS", threads)],
+        template=[("T", dtype), ("HC", hc), ("H", hidden), ("TG_THREADS", threads)],
         grid=(groups * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[hyper.shape, hyper.shape],
-        output_dtypes=[mx.bfloat16, mx.bfloat16],
+        output_dtypes=[dtype, dtype],
     )
     return stream, normed
 
@@ -1030,6 +1033,7 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
     from mtplx.kernels import hc_prefill
 
     hc, hidden, rank = _require_owner_geometry(owner)
+    dtype = hyper_input.dtype
     width = hc * hidden
     rows = int(hyper_input.size // width)
     lead = tuple(hyper_input.shape[:-1])
@@ -1051,19 +1055,19 @@ def _one_pass_read(owner, hyper_input, pending, fold: bool):
         down_weight,
         owner.block_inject_weight.weight if has_inject else down_weight,
         owner.input_mix_weight_up.weight,
-        hc_prefill._sigmoid_table(),
+        hc_prefill._sigmoid_table(dtype),
         rows,
     ]
     shapes = [(*lead, hidden), (*lead, hc) if has_inject else (1,)]
-    dtypes = [mx.bfloat16, mx.bfloat16]
+    dtypes = [dtype, dtype]
     if write:
         inputs += [pending[0], pending[1]]
         shapes.append(hyper_input.shape)
-        dtypes.append(mx.bfloat16)
+        dtypes.append(dtype)
     out = _one_pass_kernel(write)(
         inputs=inputs,
         template=[
-            ("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("ND", rank), ("NI", hc if has_inject else 0),
+            ("T", dtype), ("HC", hc), ("H", hidden), ("ND", rank), ("NI", hc if has_inject else 0),
             ("PART", _split_k(rows, hc=hc, hidden=hidden, rank=rank)), ("TNF", tn),
         ],
         grid=(32 * simdgroups, (rows + 31) // 32, 1),
@@ -1117,11 +1121,12 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
 
     scale_kernel, down_kernel, mix_kernel = _on_load_kernels()
     hc, hidden, rank = _require_owner_geometry(owner)
+    dtype = hyper_input.dtype
     width = hc * hidden
     rows = int(hyper_input.size // width)
     groups = rows * hc
     lead = tuple(hyper_input.shape[:-1])
-    template = [("T", mx.bfloat16), ("HC", hc), ("H", hidden)]
+    template = [("T", dtype), ("HC", hc), ("H", hidden)]
     threads = hc_prefill._norm_tg_threads(hidden)
     has_inject = "block_inject_weight" in owner
     columns = hc if has_inject else 0
@@ -1146,11 +1151,11 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
     if inline:
         inputs = [stream.reshape(rows, width), owner.hc_norm.eps, owner.hc_norm.weight, down_weight, inject_weight, rows]
         shapes = [*product_shapes, (groups,)]
-        dtypes = [mx.bfloat16, mx.bfloat16, mx.float32]
+        dtypes = [dtype, dtype, mx.float32]
         if write:
             inputs += [pending[0], pending[1]]
             shapes.append(hyper_input.shape)
-            dtypes.append(mx.bfloat16)
+            dtypes.append(dtype)
         out = _reduce_down_kernel(write)(inputs=inputs, output_shapes=shapes, output_dtypes=dtypes, **product)
         down, inject_pre, scale = out[0], out[1], out[2]
         if write:
@@ -1164,7 +1169,7 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
                 grid=(groups * threads, 1, 1),
                 threadgroup=(threads, 1, 1),
                 output_shapes=[(groups,), hyper_input.shape],
-                output_dtypes=[mx.float32, mx.bfloat16],
+                output_dtypes=[mx.float32, dtype],
             )
         else:
             (scale,) = scale_kernel(
@@ -1178,7 +1183,7 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
         down, inject_pre = down_kernel(
             inputs=[stream.reshape(rows, width), scale, owner.hc_norm.weight, down_weight, inject_weight, rows],
             output_shapes=product_shapes,
-            output_dtypes=[mx.bfloat16, mx.bfloat16],
+            output_dtypes=[dtype, dtype],
             **product,
         )
     small = nn.silu(down / owner.hc_count)
@@ -1192,14 +1197,14 @@ def _on_load_read(owner, hyper_input, pending, fold: bool, inline: bool = False)
             stream.reshape(rows, width),
             scale,
             owner.hc_norm.weight,
-            hc_prefill._sigmoid_table(),
+            hc_prefill._sigmoid_table(dtype),
             rows,
         ],
         template=[*template, ("KD", rank), ("SGS", sgs)],
         grid=(((cols + sgs - 1) // sgs) * 32 * sgs, (rows + 31) // 32, 1),
         threadgroup=(32 * sgs, 1, 1),
         output_shapes=[(*lead, hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )
     if not has_inject:
         return (mixed,)
@@ -1299,10 +1304,11 @@ def _serves(owner, hyper_input, pending) -> bool:
     width = hc * hidden
     if hc_prefill._geometry(hyper_input.shape, hc, hidden) is None:
         return False
-    if hyper_input.dtype != mx.bfloat16 or not mx.metal.is_available() or mx.default_device() != mx.gpu:
+    dtype = hyper_input.dtype
+    if dtype not in SUPPORTED_STREAM_DTYPES or not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return False
     norm = owner.hc_norm
-    if norm.weight.dtype != mx.bfloat16 or norm.weight.shape != (width,) or norm.group_size != hidden:
+    if norm.weight.dtype != dtype or norm.weight.shape != (width,) or norm.group_size != hidden:
         return False
     projections = [
         (owner.input_mix_weight_down, (rank, width)),
@@ -1313,12 +1319,12 @@ def _serves(owner, hyper_input, pending) -> bool:
     for proj, shape in projections:
         if hasattr(proj, "scales") or getattr(proj, "bias", None) is not None:
             return False
-        if proj.weight.dtype != mx.bfloat16 or proj.weight.shape != shape:
+        if proj.weight.dtype != dtype or proj.weight.shape != shape:
             return False
     if pending is not None:
         block_out, inject = pending
         lead = tuple(hyper_input.shape[:-1])
-        if block_out.dtype != mx.bfloat16 or inject.dtype != mx.bfloat16:
+        if block_out.dtype != dtype or inject.dtype != dtype:
             return False
         if tuple(block_out.shape) != lead + (hidden,) or tuple(inject.shape) != lead + (hc,):
             return False
@@ -1419,7 +1425,7 @@ def switch_read(owner, hyper_input, pending=None):
             lean,
             ours,
             lambda: _shipped_read(owner, hyper_input, pending),
-            key=(hc, hidden, rank, rows, pending is not None, folded, has_inject),
+            key=(hc, hidden, rank, rows, pending is not None, folded, has_inject, hyper_input.dtype),
         )
         if passed:
             out = first if first is not None else ours()
@@ -1441,7 +1447,7 @@ def switch_read(owner, hyper_input, pending=None):
             "write_fold",
             lambda: _folded_write_norm(owner, hyper_input, block_out, inject_in),
             lambda: _shipped_write_norm(owner, hyper_input, block_out, inject_in),
-            key=(hc, hidden),
+            key=(hc, hidden, hyper_input.dtype),
         )
         if first is not None:
             stream, normed = first
@@ -1465,7 +1471,7 @@ def switch_read(owner, hyper_input, pending=None):
             "mix_fused",
             lambda: (_fused_mix(owner, small, normed),),
             lambda: (_shipped_mix(owner, small, normed),),
-            key=(hc, hidden, rank),
+            key=(hc, hidden, rank, hyper_input.dtype),
         )
         if first is not None:
             (mixed,) = first

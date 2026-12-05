@@ -313,13 +313,14 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
         "MTPLX_ROW_STABLE_QPRODUCT": "1",
         "MTPLX_QWEN4_DEFERRED_GDN_COMMIT": "1",
         "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
+        "MTPLX_QWEN4_ROUND_PROGRAM": "0",
         "MTPLX_QWEN4_MTP_ADVANCE": "1",
         "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
         "MTPLX_METAL_TOPK_SAMPLER": "1",
         "MTPLX_PLE_GPU": "auto",
         "MTPLX_PLE_FAST_DECODE": "1",
         "MTPLX_QSA_DENSE_VERIFY_FUSED": "1",
-        "MTPLX_QSA_GATHER_MIN_CONTEXT": "4096",
+        "MTPLX_QSA_GATHER_MIN_CONTEXT": "2048",
         "MTPLX_FRSPEC_PACK_BITS": "4",
         "MTPLX_HC_PREFILL_NAX": "1",
         "MTPLX_QSA_NAX_HALF2": "1",
@@ -340,6 +341,7 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
     assert portable_stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
     assert portable_stamp["MTPLX_QWEN4_QPRODUCT"] == "1"
     assert portable_stamp["MTPLX_FRSPEC_PACK_BITS"] == "4"
+    assert portable_stamp["MTPLX_QSA_GATHER_MIN_CONTEXT"] == "4096"
 
 
 # ---------------------------------------------------------------------------

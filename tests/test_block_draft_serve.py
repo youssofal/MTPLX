@@ -1937,7 +1937,8 @@ def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch
     adapter.flush_deferred_gdn()
     assert toks == ar_tokens
 
-    # 3) Sampled path exercises fused propose_with_observe + adaptive M=4/M=8 with PLE.
+    # 3) Sampled path exercises 1-CB fused sampled round + adaptive M=4/M=8 + final_state capture with PLE.
+    sink_fused: dict = {}
     res_s = generate_block_draft(
         rt,
         prompt,
@@ -1947,6 +1948,265 @@ def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch
         seed=7,
         stop_token_ids=frozenset(),
         verify_quiet=False,
+        capture_final_state=True,
+        final_state_out=sink_fused,
     )
     assert len(res_s.tokens) == 16
     assert res_s.native_verify_rounds > 0
+    assert res_s.extra["fused_round_native_rounds"] > 0
+    assert sink_fused.get("trunk_cache") is not None
+    assert sink_fused.get("logits") is not None
+    assert sink_fused.get("ring") is not None
+    assert sink_fused["ring"].end == len(prompt) + len(res_s.tokens)
+
+
+def test_power_of_two_qsa_capacity_growth_helper():
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+
+    fn = BlockDraftTargetAdapter._next_power_of_two_bucket
+    assert fn(2056, 2048, base_step=2048) == 4096
+    assert fn(4104, 4096, base_step=2048) == 8192
+    assert fn(8200, 8192, base_step=2048) == 16384
+    assert fn(16392, 16384, base_step=2048) == 32768
+    # Above 32K, step growth caps at +16384 to avoid 2x memory spikes on 24-48 GB Macs.
+    assert fn(32776, 32768, base_step=2048) == 49152
+    assert fn(49160, 49152, base_step=2048) == 65536
+    assert fn(65544, 65536, base_step=2048) == 81920
+    # Respects context_window upper clamp when provided.
+    assert fn(32776, 32768, base_step=2048, context_window=40000) == 40000
+    assert fn(16392, 16384, base_step=2048, context_window=20000) == 20000
+    # Non-power-of-two starting cap snaps cleanly to next power-of-two multiple.
+    assert fn(6152, 6144, base_step=2048) == 8192
+
+
+def test_block_draft_warm_prefix_restore_matches_cold_bit_for_bit(tmp_path, monkeypatch):
+    """Turn 2 warm restore (demoted target cache + cloned ring) matches cold AR bit-for-bit."""
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    rt = _build_widened_qwen4_runtime(tmp_path, seed=313, hc_count=4)
+    drafter = _make_drafter(
+        "pairwise",
+        seed=314,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=8,
+        window=16,
+        is_causal=True,
+        candidates=4,
+    )
+    drafter_rt = FastBlockDrafterRuntime(drafter, TargetHead(rt.model))
+    prompt_t1 = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+
+    final_sink: dict = {}
+    res_t1 = generate_block_draft(
+        rt,
+        prompt_t1,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=14,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+        capture_final_state=True,
+        final_state_out=final_sink,
+    )
+    assert res_t1.tokens == _greedy_ar_reference(rt.model, prompt_t1, 14)
+    assert final_sink.get("trunk_cache") is not None
+    assert final_sink.get("logits") is not None
+    assert final_sink.get("ring") is not None
+    assert final_sink["length"] == len(prompt_t1) + len(res_t1.tokens)
+    assert final_sink["ring"].end == final_sink["length"]
+
+    # Turn 2 appends a new tool-result suffix and restores Turn 1's target cache + ring.
+    suffix_t2 = [11, 19, 5, 42, 7]
+    prompt_t2 = prompt_t1 + list(res_t1.tokens) + suffix_t2
+    final_sink_t2: dict = {}
+    res_t2 = generate_block_draft(
+        rt,
+        prompt_t2,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=14,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+        restored_cache=final_sink["trunk_cache"],
+        restored_length=final_sink["length"],
+        restored_logits=final_sink["logits"],
+        restored_ring=final_sink["ring"],
+        capture_final_state=True,
+        final_state_out=final_sink_t2,
+    )
+    assert res_t2.tokens == _greedy_ar_reference(rt.model, prompt_t2, 14)
+    assert final_sink_t2.get("trunk_cache") is not None
+    assert final_sink_t2.get("ring") is not None
+    assert final_sink_t2["ring"].end == final_sink_t2["length"]
+
+    # Turn 3 appends a LARGE suffix exceeding drafter context_window (16):
+    # prompt_taps covers only the trailing 16 tokens [end-16, end), superseding
+    # the restored ring rather than failing with a non-contiguous ring gap.
+    large_suffix = [((i * 7 + 3) % 60) + 2 for i in range(28)]
+    prompt_t3 = prompt_t2 + list(res_t2.tokens) + large_suffix
+    final_sink_t3: dict = {}
+    res_t3 = generate_block_draft(
+        rt,
+        prompt_t3,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=14,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+        restored_cache=final_sink_t2["trunk_cache"],
+        restored_length=final_sink_t2["length"],
+        restored_logits=final_sink_t2["logits"],
+        restored_ring=final_sink_t2["ring"],
+        capture_final_state=True,
+        final_state_out=final_sink_t3,
+    )
+    res_t3_cold = generate_block_draft(
+        rt,
+        prompt_t3,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=14,
+        seed=0,
+        stop_token_ids=frozenset(),
+        verify_quiet=False,
+    )
+    assert res_t3.tokens == res_t3_cold.tokens
+    assert final_sink_t3.get("trunk_cache") is not None
+    assert final_sink_t3.get("ring") is not None
+    assert final_sink_t3["ring"].end == final_sink_t3["length"]
+
+
+def test_block_draft_abort_check_stops_cleanly(tmp_path):
+    rt = _build_widened_qwen4_runtime(tmp_path, seed=315, hc_count=4)
+    drafter = _make_drafter(
+        "pairwise",
+        seed=316,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        num_target_layers=4,
+        tap_layers=[0, 2],
+        block_size=4,
+        window=12,
+        is_causal=True,
+        candidates=4,
+    )
+    drafter_rt = FastBlockDrafterRuntime(drafter, TargetHead(rt.model))
+    prompt = [3, 9, 4, 22, 17, 8]
+
+    # Abort immediately during prefill -> empty cancelled result.
+    res_pre = generate_block_draft(
+        rt,
+        prompt,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=16,
+        abort_check=lambda: True,
+    )
+    assert res_pre.finish_reason == "cancelled"
+    assert res_pre.tokens == []
+
+    # Abort after 1 decode check -> stops well before max_tokens.
+    calls = {"n": 0}
+
+    def _abort_after_prefill() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    res_dec = generate_block_draft(
+        rt,
+        prompt,
+        drafter_rt=drafter_rt,
+        sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0),
+        max_tokens=64,
+        stop_token_ids=frozenset(),
+        abort_check=_abort_after_prefill,
+    )
+    assert res_dec.finish_reason == "cancelled"
+    assert 1 <= len(res_dec.tokens) < 64
+
+
+def test_qsa_dense_capacity_growth_and_demote_preserve_full_offset() -> None:
+    """When block-draft generation grows past initial dense_capacity while
+    remaining inside the bucketed physical QSA capacity (e.g. prompt=6451,
+    dense_capacity=7476, capacity=8192, decode->8016), neither
+    _ensure_verify_capacity nor TensorOffsetQSACache.demote(compact=True) may
+    truncate the KV/raw_keys/pooled arrays below the materialized offset."""
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+    from mtplx.graphbank import FixedM4CapacityPlan, promote_kv_cache_offsets
+    from mtplx.models.qwen4_exp import QSACache
+
+    c = QSACache(compress_ratio=4)
+    c.kv.keys = mx.zeros((1, 2, 6656, 16), dtype=mx.bfloat16)
+    c.kv.values = mx.zeros((1, 2, 6656, 16), dtype=mx.bfloat16)
+    c.kv.offset = 6451
+    c.raw_keys = mx.zeros((1, 6656, 16), dtype=mx.bfloat16)
+    c.pooled = mx.zeros((1, 6656 // 4, 16), dtype=mx.bfloat16)
+    c.pooled_len = 6451 // 4
+    c.indexer_budget = 2048
+
+    cache = [c]
+    qsa_plan = FixedM4CapacityPlan.for_request(2048, width=8)
+    qsa_plan.dense_bucket = 2048
+    _promoted, failures = promote_kv_cache_offsets(
+        cache,
+        reserve_tokens=2048,
+        preserve_paged=True,
+        qsa_capacity_bucket=2048,
+        qsa_capacity_plan=qsa_plan,
+        dense_capacity_step=2048,
+    )
+    assert not failures
+    q = cache[0]
+    assert q.capacity == 8192
+    assert q.dense_capacity < 8016
+
+    # 1. Direct demote() safety net when offset > dense_capacity <= capacity.
+    q.kv.cache[2] = mx.array([8016], dtype=mx.int32)
+    demoted = q.demote(compact=True)
+    assert demoted.offset == 8016
+    assert int(demoted.kv.keys.shape[2]) >= 8016
+    assert int(demoted.raw_keys.shape[1]) >= 8016
+    assert demoted.pooled_len == 8016 // 4
+
+    # 2. _ensure_verify_capacity advances dense_capacity in place & updates signature.
+    c2 = QSACache(compress_ratio=4)
+    c2.kv.keys = mx.zeros((1, 2, 6656, 16), dtype=mx.bfloat16)
+    c2.kv.values = mx.zeros((1, 2, 6656, 16), dtype=mx.bfloat16)
+    c2.kv.offset = 6451
+    c2.raw_keys = mx.zeros((1, 6656, 16), dtype=mx.bfloat16)
+    c2.pooled = mx.zeros((1, 6656 // 4, 16), dtype=mx.bfloat16)
+    c2.pooled_len = 6451 // 4
+    c2.indexer_budget = 2048
+    cache2 = [c2]
+    promote_kv_cache_offsets(
+        cache2,
+        reserve_tokens=2048,
+        preserve_paged=True,
+        qsa_capacity_bucket=2048,
+        qsa_capacity_plan=qsa_plan,
+        dense_capacity_step=2048,
+    )
+    q2 = cache2[0]
+    adapter = object.__new__(BlockDraftTargetAdapter)
+    adapter.cache = cache2
+    adapter._state_plan = [(0, "qsa", 5)]
+    adapter.length = 7472
+    adapter._context_window = 262144
+    sig_before = adapter._cache_capacity_signature()
+    grew = adapter._ensure_verify_capacity(8)
+    assert grew is True
+    assert q2.dense_capacity >= 7480
+    assert q2.capacity == 8192  # grew dense_capacity in place without reallocating!
+    assert adapter._cache_capacity_signature() != sig_before
+

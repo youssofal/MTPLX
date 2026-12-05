@@ -89,13 +89,30 @@ inline float in_place(uint quad) {
     return static_cast<float>(int(quad & (0xFu << (4 * J))));
 }
 
-template <int SPAN, typename T>
-inline void load_x_vec(const device T* src, thread T* dst) {
+inline uint2 load_uint2(const device uint32_t* p) {
+    return *reinterpret_cast<const device uint2*>(p);
+}
+
+inline uint2 load_uint2(const constant uint32_t* p) {
+    return *reinterpret_cast<const constant uint2*>(p);
+}
+
+template <typename T>
+inline vec<T, 4> load_vec4(const device T* p) {
+    return *reinterpret_cast<const device vec<T, 4>*>(p);
+}
+
+template <typename T>
+inline vec<T, 4> load_vec4(const constant T* p) {
+    return *reinterpret_cast<const constant vec<T, 4>*>(p);
+}
+
+template <int SPAN, typename T, typename XPtr>
+inline void load_x_vec(XPtr src, thread T* dst) {
     if constexpr (SPAN % 4 == 0) {
-        const device vec<T, 4>* s4 = reinterpret_cast<const device vec<T, 4>*>(src);
         #pragma unroll
         for (int i = 0; i < SPAN / 4; ++i) {
-            const vec<T, 4> v = s4[i];
+            const vec<T, 4> v = load_vec4<T>(src + 4 * i);
             dst[4 * i + 0] = v[0];
             dst[4 * i + 1] = v[1];
             dst[4 * i + 2] = v[2];
@@ -116,8 +133,8 @@ inline auto meet_half_reg(const thread T* v, thread float* out) {
     return v[0] + v[1] + v[2] + v[3];
 }
 
-template <int SPAN, int BITS, typename T, bool WIDE>
-inline float take_vec(const device T* src, thread float* out) {
+template <int SPAN, int BITS, typename T, bool WIDE, typename XPtr>
+inline float take_vec(XPtr src, thread float* out) {
     T reg[SPAN];
     load_x_vec<SPAN, T>(src, reg);
     float total = 0.0f;
@@ -151,11 +168,11 @@ inline float take_vec(const device T* src, thread float* out) {
     return total;
 }
 
-template <int SPAN, int BITS>
-inline void unpack_block(const device uint32_t* words, thread float* out) {
+template <int SPAN, int BITS, typename WPtr>
+inline void unpack_block(WPtr words, thread float* out) {
     if constexpr (BITS == 4) {
         if constexpr (SPAN == 16) {
-            const uint2 w2 = *reinterpret_cast<const device uint2*>(words);
+            const uint2 w2 = load_uint2(words);
             const uint q0 = w2.x & 0xFFFFu;
             const uint q1 = w2.x >> 16;
             const uint q2 = w2.y & 0xFFFFu;
@@ -180,7 +197,7 @@ inline void unpack_block(const device uint32_t* words, thread float* out) {
         }
     } else {
         if constexpr (SPAN == 8) {
-            const uint2 w2 = *reinterpret_cast<const device uint2*>(words);
+            const uint2 w2 = load_uint2(words);
             out[0] = static_cast<float>(uchar(w2.x));
             out[1] = static_cast<float>(uchar(w2.x >> 8));
             out[2] = static_cast<float>(uchar(w2.x >> 16));
@@ -232,13 +249,14 @@ inline float lane_term(
 // MODE == 0: full-block unpack (all VPT weights unpacked before iterating CHUNK).
 template <
     int CHUNK, int MODE, int NR, int K, int N, int BITS, int G, int VPT,
-    bool WIDE, bool ALIGNED_N, typename T, typename O, typename S
+    bool WIDE, bool ALIGNED_N, typename T, typename O, typename S,
+    typename XPtr, typename WPtr, typename SPtr, typename BPtr
 >
 inline void run_chunk(
-    const device T* x_chunk,
-    const device uint32_t* const thread (&w_row_base)[NR],
-    const device S* const thread (&s_row_base)[NR],
-    const device S* const thread (&b_row_base)[NR],
+    XPtr x_chunk,
+    const thread WPtr* w_row_base,
+    const thread SPtr* s_row_base,
+    const thread BPtr* b_row_base,
     device O* out_chunk,
     uint row0,
     uint lane
@@ -270,9 +288,9 @@ inline void run_chunk(
             for (int ro = 0; ro < NR; ++ro) {
                 sc[ro] = static_cast<float>(s_row_base[ro][g_off]);
                 bi[ro] = static_cast<float>(b_row_base[ro][g_off]);
-                const device uint32_t* wp = w_row_base[ro] + w_off;
+                WPtr wp = w_row_base[ro] + w_off;
                 if constexpr (WPL == 2) {
-                    const uint2 w2 = *reinterpret_cast<const device uint2*>(wp);
+                    const uint2 w2 = load_uint2(wp);
                     pk[ro][0] = w2.x;
                     pk[ro][1] = w2.y;
                 } else {
@@ -312,10 +330,9 @@ inline void run_chunk(
                 }
                 #pragma unroll
                 for (int r = 0; r < CHUNK; ++r) {
-                    const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
+                    const vec<T, 4> xv = load_vec4<T>(
                         x_chunk + size_t(r) * K + x_off + 4 * q
                     );
-                    const vec<T, 4> xv = *xp;
                     float x0, x1, x2, x3;
                     if constexpr (BITS == 4) {
                         if constexpr (WIDE) {
@@ -380,7 +397,7 @@ inline void run_chunk(
             }
             #pragma unroll
             for (int r = 0; r < CHUNK; ++r) {
-                const device T* xs = x_chunk + size_t(r) * K + x_off;
+                XPtr xs = x_chunk + size_t(r) * K + x_off;
                 float xt[VPT];
                 const float tot = take_vec<VPT, BITS, T, WIDE>(xs, xt);
                 #pragma unroll
@@ -434,9 +451,9 @@ _SOURCE = r"""
     const int lane_w_off = lane_col * BITS / 32;
     const int lane_g_off = lane_col / G;
 
-    const device uint32_t* w_row_base[NR];
-    const device S* s_row_base[NR];
-    const device S* b_row_base[NR];
+    metal::remove_const_t<decltype(codes)> w_row_base[NR];
+    metal::remove_const_t<decltype(scales)> s_row_base[NR];
+    metal::remove_const_t<decltype(biases)> b_row_base[NR];
     #pragma unroll
     for (int ro = 0; ro < NR; ++ro) {
         const size_t row = ALIGNED_N

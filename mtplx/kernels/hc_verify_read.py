@@ -69,14 +69,14 @@ import numpy as np
 
 ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
 
-#: Rows the read serves: verify windows. One row keeps its own lanes (the
-#: 8-bit v3 read, or the library's one-vector gemv). The library serves these
-#: projections with its wide product up to 15 rows (three passes of five
-#: vectors) and with a tiled GEMM above, so 15 is where this read's parent
-#: ends: the copy lane's 9 and 13 row windows are inside (``extend``), its 17
-#: and 25 row windows keep the stock chain.
+#: Rows the read serves: verify windows up to 15 rows (where MLX serves these
+#: projections with its wide product ``GemvWide``; above 15 rows MLX switches
+#: to tiled GEMM, which has different accumulation order and is therefore not
+#: this read's Class A bit-exact parent). One row keeps its own lanes (the
+#: 8-bit v3 read, or the library's one-vector gemv).
 MIN_ROWS = 1
 MAX_ROWS = 15
+_COMPILED_WIDE_GEMV_MAX_ROWS = 15
 
 #: Where a read runs (``launch_cuts.CONTEXTS``).  The kernels are the same in
 #: all three; what differs is the inject gate's lowering: fused in a compiled
@@ -91,8 +91,8 @@ from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants the
     call_context,
 )
 _EAGER_PHASE = {EAGER_VERIFY: "decode_verify", EAGER_PLAIN: "ar_decode"}
-#: Eager reads are served at decode widths only (prefill chunks keep their own lanes).
-EAGER_MAX_ROWS = 8
+#: Eager verify reads are served only where GemvWide is the true parent (<= 15 rows).
+EAGER_MAX_ROWS = 15
 
 #: Threads per threadgroup for all three kernels (issue #400: at most 256).
 _THREADS = 256
@@ -555,7 +555,7 @@ _UP_SOURCE = r"""
     if (t < (uint)ROWS) {
         T total = T(0);
         for (int s = 0; s < HC; ++s) {
-            const T gate = hc_sigmoid(raw[t * HC + s], sigmoid + 65536);
+            const T gate = hc_sigmoid(raw[(size_t)t * HC + s], sigmoid + 65536);
             const T product = gate * normed[(size_t)t * HCD + (size_t)s * D + c];
             // The small column reduce starts every stream's lane from +0 and
             // then adds the lanes in ascending stream order.
@@ -1320,7 +1320,7 @@ def _stock_read(module: Any, context: str, x, block, gates, pending: bool):
 
 
 def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str = COMPILED) -> Optional[str]:
-    """Fused read against the stock chain of ``context`` on ``module``'s weights."""
+    """Fused read against the real full-width stock chain of ``context`` on ``module``'s weights."""
 
     hc, width, lowrank = _module_geometry(module)
     dtype = module.hc_norm.weight.dtype
@@ -1336,6 +1336,9 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
 
+    # Always compare against the real full-width stock chain for ``rows`` (never
+    # sliced GEMV chunks): above 15 rows MLX's stock path runs tiled GEMM, which
+    # differs from GemvWide and must honestly fail Class A bit-equality.
     reference = _stock_read(module, context, x, block, gates, pending)
     if not combine:
         reference = (reference, None, None)
@@ -1493,7 +1496,11 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
     mixer = getattr(model, "hyper_connection_mixer", None)
     reader = layers[0].attn_hyper_connection
     hc, _width, lowrank = _STATE["geometry"]
-    top = MAX_ROWS if context == COMPILED else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
+    top = (
+        _COMPILED_WIDE_GEMV_MAX_ROWS
+        if context == COMPILED
+        else (1 if context == EAGER_PLAIN else EAGER_MAX_ROWS)
+    )
     seed = 20261110 + 1000 * CONTEXTS.index(context)
     for width in asked:
         if width in context_rows(context):
@@ -1501,7 +1508,7 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
         if not MIN_ROWS <= width <= top:
             report["declined"][width] = (
                 f"outside {MIN_ROWS}..{top}: the library's wide product is not the parent"
-                if context == COMPILED
+                if context in (COMPILED, EAGER_VERIFY)
                 else f"outside {MIN_ROWS}..{top}"
             )
             continue

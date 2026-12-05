@@ -301,15 +301,42 @@ class FlatPLEHotCache:
         )
         specs: dict[str, tuple[int, np.dtype]] = {}
         seg_table = getattr(sidecar, "_segmented_table", None)
+        sidecar_maps = getattr(sidecar, "_maps", None)
         if getattr(sidecar, "_use_segmented_gather", False) and seg_table is not None:
             for name in map_names:
                 seg0 = seg_table.segments_by_map[name][0]
                 specs[name] = (int(seg0.cols), seg0.np_dtype)
-        else:
+        elif sidecar_maps is not None and all(
+            name in sidecar_maps and sidecar_maps[name][0] is not None for name in map_names
+        ):
             for name in map_names:
-                mm = sidecar._maps[name][0]
+                mm = sidecar_maps[name][0]
                 specs[name] = (int(mm.shape[1]), mm.dtype)
+        elif seg_table is not None:
+            for name in map_names:
+                seg0 = seg_table.segments_by_map[name][0]
+                specs[name] = (int(seg0.cols), seg0.np_dtype)
+        else:
+            raise RuntimeError(f"Cannot infer FlatPLEHotCache specs for maps {map_names}")
         return cls(capacity_rows, specs)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return int(np.count_nonzero(self._keys >= 0))
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __contains__(self, row: object) -> bool:
+        try:
+            row_i = int(row)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        if row_i < 0:
+            return False
+        slot = row_i & int(self._mask)
+        with self._lock:
+            return int(self._keys[slot]) == row_i
 
     @property
     def memory_bytes(self) -> int:
@@ -443,13 +470,16 @@ def _direct_memmap_fetch(
     names: Sequence[str],
     *,
     verify_revision: bool = False,
+    _already_verified: bool = False,
 ) -> dict[str, np.ndarray]:
     """Vectorized C-level memmap fetch bypassing ``mincore``, ``np.unique``, and LRU."""
 
     seg_table = getattr(sidecar, "_segmented_table", None)
     use_seg = bool(getattr(sidecar, "_use_segmented_gather", False) and seg_table is not None)
-    do_verify = bool(verify_revision or getattr(sidecar, "_verify_revision_on_gather", False))
-    if use_seg and do_verify:
+    do_verify = (not _already_verified) and bool(
+        verify_revision or getattr(sidecar, "_verify_revision_on_gather", False)
+    )
+    if do_verify and seg_table is not None:
         seg_table.verify_revisions()
 
     # Single-file planar/interleaved/segmented sidecars already hold a contiguous
@@ -535,16 +565,29 @@ def fast_gather_sidecar_rows_np(
         if names is not None
         else (("weight",) if int(sidecar.bits) == 0 else ("weight", "scales", "biases"))
     )
+    do_verify = bool(verify_revision or getattr(sidecar, "_verify_revision_on_gather", False))
+    if do_verify:
+        seg_table = getattr(sidecar, "_segmented_table", None)
+        if seg_table is not None:
+            seg_table.verify_revisions()
     if hot_cache is not None:
         return hot_cache.gather(
             flat_arr,
             lambda miss_rows, req_names: _direct_memmap_fetch(
-                sidecar, miss_rows, req_names, verify_revision=verify_revision
+                sidecar,
+                miss_rows,
+                req_names,
+                verify_revision=False,
+                _already_verified=do_verify,
             ),
             map_names,
         )
     return _direct_memmap_fetch(
-        sidecar, flat_arr, map_names, verify_revision=verify_revision
+        sidecar,
+        flat_arr,
+        map_names,
+        verify_revision=False,
+        _already_verified=do_verify,
     )
 
 
@@ -1084,9 +1127,10 @@ def _ple_norm_gate_norm_kernel(
     dtype: mx.Dtype,
 ):
     inv_sqrt_h = 1.0 / math.sqrt(float(hidden_size))
-    # Match MLX rms_single_row threadgroup geometry (N_READS=4 contiguous elements/thread,
-    # up to 1024 threads = 32 simdgroups) for exact reduction parity and single-pass loads.
-    tg_threads = min(1024, max(32, ((hidden_size + 127) // 128) * 32))
+    # Match MLX rms_single_row threadgroup geometry (N_READS=4 contiguous elements/thread),
+    # clamped to <= 512 threads (16 simdgroups) so Apple M1 GPUs (704-thread ceiling under
+    # high register pressure) never fail pipeline threadgroup validation.
+    tg_threads = min(512, max(32, ((hidden_size + 127) // 128) * 32))
     num_sg = tg_threads // 32
     header = (
         _METAL_HEADER

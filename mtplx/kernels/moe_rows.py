@@ -53,6 +53,12 @@ from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
 from mtplx.kernels import qwen4_m4_routed_glu as _glu
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
+from mtplx.kernels.qwen4_stream_dtype import (
+    SUPPORTED_STREAM_DTYPES,
+    check_stream_dtype,
+    kernel_suffix,
+    specialize,
+)
 
 CUT = launch_cuts.WIDTHS_CUT
 TOP_K = 10
@@ -115,6 +121,20 @@ def _geom_of(
     return _shared.geometry_of(block, layer=layer, hc_count=hc)
 
 
+def _block_dtype(block: Any) -> Any:
+    """Return the block's 16-bit stream dtype (bfloat16 or float16)."""
+
+    shared = getattr(block, "shared_expert", None)
+    scales = getattr(shared, "gu_scales", None)
+    if scales is not None and scales.dtype in SUPPORTED_STREAM_DTYPES:
+        return scales.dtype
+    gate = getattr(block, "gate", None)
+    g_scales = getattr(gate, "scales", None)
+    if g_scales is not None and g_scales.dtype in SUPPORTED_STREAM_DTYPES:
+        return g_scales.dtype
+    return mx.bfloat16
+
+
 @lru_cache(maxsize=None)
 def _glu_kernel(
     routed_group: int = 32,
@@ -122,21 +142,25 @@ def _glu_kernel(
     hidden: int = HIDDEN,
     top_k: int = TOP_K,
     intermediate: int = INTERMEDIATE,
+    dtype: Any = mx.bfloat16,
 ):
+    dtype = check_stream_dtype(dtype, "moe_rows")
     rg, h, tk, i = int(routed_group), int(hidden), int(top_k), int(intermediate)
     name = "mtplx_moe_rows_paired_routed_glu"
     if rg != 32:
         name = f"{name}_g{rg}"
     if (h, tk, i) != (HIDDEN, TOP_K, INTERMEDIATE):
         name = f"{name}_h{h}_k{tk}_i{i}"
+    name += kernel_suffix(dtype)
     return mx.fast.metal_kernel(
         name=name,
         input_names=["value", "weights", "scales", "biases", "expert_ids", "silu_table"],
         output_names=["routed_h"],
-        header=_glu._header_for(
-            rows=4, top_k=tk, hidden=h, intermediate=i, group_size=rg
+        header=specialize(
+            _glu._header_for(rows=4, top_k=tk, hidden=h, intermediate=i, group_size=rg),
+            dtype,
         ),
-        source=_edited(_glu._SOURCE, _GLU_EDITS, "routed gate and up"),
+        source=specialize(_edited(_glu._SOURCE, _GLU_EDITS, "routed gate and up"), dtype),
         ensure_row_contiguous=True,
     )
 
@@ -155,15 +179,16 @@ def routed_glu(
     top_k: int = TOP_K,
     intermediate: int = INTERMEDIATE,
 ):
+    dtype = check_stream_dtype(x.dtype, "moe_rows")
     h, tk, i = int(hidden), int(top_k), int(intermediate)
     (routed_h,) = _glu_kernel(
-        int(routed_group), hidden=h, top_k=tk, intermediate=i
+        int(routed_group), hidden=h, top_k=tk, intermediate=i, dtype=dtype
     )(
         inputs=[x, weights, scales, biases, expert_ids, table],
         grid=(i // _glu.OUTPUTS_PER_THREADGROUP * _glu.THREADS, int(rows) * tk, 1),
         threadgroup=(_glu.THREADS, 1, 1),
         output_shapes=[(int(rows), tk, i)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )
     return routed_h
 
@@ -187,7 +212,9 @@ def _down_kernel(
     k: int = INTERMEDIATE,
     shared_inter: int = INTERMEDIATE,
     hc_count: int = 4,
+    dtype: Any = mx.bfloat16,
 ):
+    dtype = check_stream_dtype(dtype, "moe_rows")
     h, tk, ki, si, hc = int(hidden), int(top_k), int(k), int(shared_inter), int(hc_count)
     if merged:
         source = _edited(
@@ -221,13 +248,16 @@ def _down_kernel(
         f"_h{h}_k{tk}_d{ki}_si{si}_hc{hc}" if merged else f"_h{h}_k{tk}_d{ki}_hc{hc}"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail{suffix}{geom_suffix}",
+        name=f"mtplx_moe_rows_routed_down_{'shared_' if merged else ''}residual_tail{suffix}{geom_suffix}{kernel_suffix(dtype)}",
         input_names=names,
         output_names=["output"],
-        header=_stage3_k.routed_down_header(
-            packing.routed_group, rows=4, top_k=tk, k=ki, hidden=h
+        header=specialize(
+            _stage3_k.routed_down_header(
+                packing.routed_group, rows=4, top_k=tk, k=ki, hidden=h
+            ),
+            dtype,
         ),
-        source=source,
+        source=specialize(source, dtype),
         ensure_row_contiguous=True,
     )
 
@@ -241,6 +271,7 @@ def _routed_down(
     *,
     geom: _shared.MoeGeometry = _shared.DEFAULT_GEOMETRY,
 ):
+    dtype = check_stream_dtype(inputs[0].dtype, "moe_rows")
     psg = _stage3_k.routed_down_parallel_simdgroups(geom.top_k)
     threads = 32 * (psg + 1) if merged else 32 * psg
     (output,) = _down_kernel(
@@ -251,12 +282,13 @@ def _routed_down(
         k=geom.inter,
         shared_inter=geom.shared_inter,
         hc_count=geom.hc_count,
+        dtype=dtype,
     )(
         inputs=inputs,
         grid=(geom.hidden // 4 * threads, int(rows), 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(int(rows), geom.hc_count * geom.hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )
     return output.reshape(*shape)
 
@@ -281,7 +313,9 @@ def _logits_kernel(
     hidden: int = HIDDEN,
     num_experts: int = _route.NUM_EXPERTS,
     intermediate: int = INTERMEDIATE,
+    dtype: Any = mx.bfloat16,
 ):
+    dtype = check_stream_dtype(dtype, "moe_rows")
     r, sb, h, e, i = int(rows), int(shared_bits), int(hidden), int(num_experts), int(intermediate)
     source = _shared.logits_shared_source(
         sb, rows=r, hidden=h, num_experts=e, intermediate=i
@@ -289,15 +323,15 @@ def _logits_kernel(
     suffix = "" if sb == 8 else f"_s{sb}"
     geom_suffix = "" if (h, e, i) == (HIDDEN, _route.NUM_EXPERTS, INTERMEDIATE) else f"_h{h}_e{e}_i{i}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_route_logits_shared_r{r}{suffix}{geom_suffix}",
+        name=f"mtplx_moe_rows_route_logits_shared_r{r}{suffix}{geom_suffix}{kernel_suffix(dtype)}",
         input_names=[
             "x", "router_weights", "router_scales", "router_biases",
             "gate_weights", "gate_scales", "gate_biases",
             "gu_weights", "gu_scales", "gu_biases", "silu_table",
         ],
         output_names=["logits", "shared_logits", "shared_h"],
-        header=_route._LOGITS_HEADER,
-        source=source,
+        header=specialize(_route._LOGITS_HEADER, dtype),
+        source=specialize(source, dtype),
         ensure_row_contiguous=True,
     )
 
@@ -310,14 +344,15 @@ def _tail(
     num_experts: int = _route.NUM_EXPERTS,
     top_k: int = TOP_K,
 ):
+    dtype = check_stream_dtype(logits.dtype, "moe_rows")
     e, tk = int(num_experts), int(top_k)
     grid, threadgroup = _route.tail_geometry(rows=int(rows), num_experts=e)
-    return _shared.route_tail_kernel(logits.dtype, num_experts=e, top_k=tk)(
+    return _shared.route_tail_kernel(dtype, num_experts=e, top_k=tk)(
         inputs=[logits, shared_logits],
         grid=grid,
         threadgroup=threadgroup,
         output_shapes=[(int(rows), tk), (int(rows), tk), (int(rows),)],
-        output_dtypes=[mx.uint32, mx.bfloat16, mx.bfloat16],
+        output_dtypes=[mx.uint32, dtype, dtype],
     )
 
 
@@ -594,9 +629,11 @@ def _joined_down_kernel(
     k: int = INTERMEDIATE,
     shared_inter: int = INTERMEDIATE,
     hc_count: int = 4,
+    dtype: Any = mx.bfloat16,
 ):
     """``group_size`` and ``bits`` are the shared down pack's; ``routed_group`` the routed down pack's."""
 
+    dtype = check_stream_dtype(dtype, "moe_rows")
     templates, why = _qmv_templates()
     if templates is None:
         raise RuntimeError(why)
@@ -625,8 +662,11 @@ def _joined_down_kernel(
         if source.count(before) != 1:
             raise RuntimeError("the routed-down source changed; an edit of the one-row form no longer applies once")
         source = source.replace(before, after)
-    header = _stage3_k.routed_down_header(
-        routed_group, rows=4, top_k=tk, k=ki, hidden=h
+    header = specialize(
+        _stage3_k.routed_down_header(
+            routed_group, rows=4, top_k=tk, k=ki, hidden=h
+        ),
+        dtype,
     ) + templates + (
         f"constant int JOINED_DK = {si};\n"
         f"constant int JOINED_DOUT = {h};\n"
@@ -638,7 +678,7 @@ def _joined_down_kernel(
     geom_suffix = "" if is_default else f"_h{h}_k{tk}_d{ki}_si{si}_hc{hc}"
     fast_suffix = "_fast" if use_fast_shared else ""
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}{routed_suffix}{geom_suffix}{fast_suffix}",
+        name=f"mtplx_moe_rows_routed_down_shared_one_row_g{int(group_size)}_b{int(bits)}{routed_suffix}{geom_suffix}{fast_suffix}{kernel_suffix(dtype)}",
         input_names=[
             "routed_h", "weights", "scales", "biases", "expert_ids", "route_scores",
             "shared_h", "shared_weights", "shared_scales", "shared_biases",
@@ -646,7 +686,7 @@ def _joined_down_kernel(
         ],
         output_names=["output", "shared_raw"],
         header=header,
-        source=source,
+        source=specialize(source, dtype),
         ensure_row_contiguous=True,
     )
 
@@ -672,6 +712,7 @@ def _joined_routed_down(
     *,
     geom: _shared.MoeGeometry = _shared.DEFAULT_GEOMETRY,
 ):
+    dtype = check_stream_dtype(inputs[0].dtype, "moe_rows")
     proj = block.shared_expert.down_proj
     routed_group = int(block.switch_mlp.down_proj.group_size)
     threads = _shared.down_threads_for(geom.top_k)
@@ -684,12 +725,13 @@ def _joined_routed_down(
         k=geom.inter,
         shared_inter=geom.shared_inter,
         hc_count=geom.hc_count,
+        dtype=dtype,
     )(
         inputs=inputs,
         grid=(geom.hidden // 4 * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[(1, geom.hc_count * geom.hidden), (geom.hidden,)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16],
+        output_dtypes=[dtype, dtype],
     )
     return output.reshape(*shape)
 
@@ -713,6 +755,7 @@ def _joined_probe(
     hidden: int = HIDDEN,
     num_experts: int = _route.NUM_EXPERTS,
     shared_inter: int = INTERMEDIATE,
+    dtypes: tuple[Any, ...] = SUPPORTED_STREAM_DTYPES,
 ) -> Optional[str]:
     """None when the joined launch gives the library's bits on random packs here, compiled and eager."""
 
@@ -732,38 +775,40 @@ def _joined_probe(
 
     # (shared group, shared bits, router group, router bits): uniform packs, and
     # Bare Speed's 8-bit router beside its 4-bit shared expert.
-    for group_size, bits, router_group, router_bits in ((64, 8, 64, 8), (32, 4, 32, 4), (64, 4, 64, 8)):
-        for seed in (1, 2):
-            keys = mx.random.split(mx.random.key(9100 + seed + bits + (router_bits != bits)), 4)
-            packs = []
-            for key, rows in zip(keys[:3], (e, 1, 2 * si)):
-                g, b = (router_group, router_bits) if rows == e else (group_size, bits)
-                dense = mx.random.normal((rows, h), key=key) * 0.05
-                weight, scales, biases = mx.quantize(dense, group_size=g, bits=b)
-                packs.append(_Pack(weight, scales.astype(mx.bfloat16), biases.astype(mx.bfloat16), g, b))
-            x = (mx.random.normal((1, 1, h), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(mx.bfloat16)
+    for dtype in dtypes:
+        dtype = check_stream_dtype(dtype, "moe_rows")
+        for group_size, bits, router_group, router_bits in ((64, 8, 64, 8), (32, 4, 32, 4), (64, 4, 64, 8)):
+            for seed in (1, 2):
+                keys = mx.random.split(mx.random.key(9100 + seed + bits + (router_bits != bits)), 4)
+                packs = []
+                for key, rows in zip(keys[:3], (e, 1, 2 * si)):
+                    g, b = (router_group, router_bits) if rows == e else (group_size, bits)
+                    dense = mx.random.normal((rows, h), key=key) * 0.05
+                    weight, scales, biases = mx.quantize(dense, group_size=g, bits=b)
+                    packs.append(_Pack(weight, scales.astype(dtype), biases.astype(dtype), g, b))
+                x = (mx.random.normal((1, 1, h), key=keys[3]) * (2.0 if seed == 1 else 30.0)).astype(dtype)
 
-            class _Block:
-                gate, shared_expert_gate, shared_expert = packs
+                class _Block:
+                    gate, shared_expert_gate, shared_expert = packs
 
-                class switch_mlp:  # noqa: N801 - only its down pack's fields are read
-                    down_proj = packs[0]
+                    class switch_mlp:  # noqa: N801 - only its down pack's fields are read
+                        down_proj = packs[0]
 
-            _Block.shared_expert.down_proj = packs[0]
-            fields = [(pack.weight, pack.scales, pack.biases) for pack in packs]
-            for context in (launch_cuts.COMPILED, launch_cuts.EAGER_PLAIN):
-                silu, _gates = _tables(context)
-                want = _in_context(
-                    context,
-                    lambda a: _library_one_row(
-                        a, *fields, group_size=group_size, bits=bits, router_group=router_group, router_bits=router_bits
-                    ),
-                    x,
-                )
-                got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, h), silu), x)
-                for name, left, right in zip(("router logits", "shared gate logit", "shared activation"), want, got):
-                    if not launch_cuts.bits_equal(left, right):
-                        return f"{name} differs from the library's product ({bits}-bit, {context})"
+                _Block.shared_expert.down_proj = packs[0]
+                fields = [(pack.weight, pack.scales, pack.biases) for pack in packs]
+                for context in (launch_cuts.COMPILED, launch_cuts.EAGER_PLAIN):
+                    silu, _gates = _tables(context, dtype)
+                    want = _in_context(
+                        context,
+                        lambda a: _library_one_row(
+                            a, *fields, group_size=group_size, bits=bits, router_group=router_group, router_bits=router_bits
+                        ),
+                        x,
+                    )
+                    got = _in_context(context, lambda a: joined_logits(_Block, a.reshape(1, h), silu), x)
+                    for name, left, right in zip(("router logits", "shared gate logit", "shared activation"), want, got):
+                        if not launch_cuts.bits_equal(left, right):
+                            return f"{name} differs from the library's product ({dtype}, {bits}-bit, {context})"
     return None
 
 
@@ -780,43 +825,46 @@ launch_cuts.register(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=2)
-def gate_table(fused: bool) -> mx.array:
-    """The shared gate's sigmoid at every bfloat16 input, in one lowering."""
+@lru_cache(maxsize=4)
+def gate_table(fused: bool, dtype: Any = mx.bfloat16) -> mx.array:
+    """The shared gate's sigmoid at every 16-bit input of ``dtype``, in one lowering."""
 
     from mtplx.kernels import hc_verify_read
 
-    table = hc_verify_read.sigmoid_table(mx.bfloat16)
+    dtype = check_stream_dtype(dtype, "moe_rows")
+    table = hc_verify_read.sigmoid_table(dtype)
     half = mx.contiguous(table[: 1 << 16] if fused else table[1 << 16 :])
     mx.eval(half)
     return half
 
 
-def _tables(context: str):
+def _tables(context: str, dtype: Any = mx.bfloat16):
+    dtype = check_stream_dtype(dtype, "moe_rows")
     compiled = context == launch_cuts.COMPILED
-    silu = _shared.silu_table(True if _shared._tables_agree() else compiled)
-    return silu, gate_table(context != launch_cuts.EAGER_PLAIN)
+    silu = _shared.silu_table(True if _shared._tables_agree(dtype) else compiled, dtype)
+    return silu, gate_table(context != launch_cuts.EAGER_PLAIN, dtype)
 
 
-def _tables_check() -> Optional[str]:
+def _tables_check(dtype: Any = mx.bfloat16) -> Optional[str]:
     """Each gate table against the stock lowering that reads it, at every input."""
 
     from mtplx.attention_context import attention_phase
     from mtplx.attention_math import attention_gate
 
-    values = _shared._all_values()
-    other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), mx.bfloat16)
+    dtype = check_stream_dtype(dtype, "moe_rows")
+    values = _shared._all_values(dtype)
+    other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), dtype)
     finite = mx.abs(values.astype(mx.float32)) < float("inf")
     for fused, phase in ((True, "decode_verify"), (False, "ar_decode")):
         with attention_phase(phase):
             want = attention_gate(other, values)
-        got = (gate_table(fused).astype(mx.float32) * other.astype(mx.float32)).astype(mx.bfloat16)
+        got = (gate_table(fused, dtype).astype(mx.float32) * other.astype(mx.float32)).astype(dtype)
         nan = mx.logical_or(mx.isnan(want.astype(mx.float32)), mx.isnan(got.astype(mx.float32)))
         same = mx.view(want, mx.uint16) == mx.view(got, mx.uint16)
         ok = mx.all(mx.logical_or(mx.logical_or(same, nan), mx.logical_not(finite)))
         mx.eval(ok)
         if not bool(ok.item()):
-            return f"the shared gate no longer matches its table ({phase})"
+            return f"the shared gate no longer matches its table ({dtype}, {phase})"
     return None
 
 
@@ -828,10 +876,11 @@ def _tables_check() -> Optional[str]:
 def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context: str, form: str) -> mx.array:
     """The streams after the expert block: ``x`` is ``[1, rows, hidden]``."""
 
+    dtype = check_stream_dtype(x.dtype, "moe_rows")
     geom = _geom_of(block, inject=inject)
     rows = int(x.size // geom.hidden)
     flat = x.reshape(rows, geom.hidden)
-    silu, gates = _tables(context)
+    silu, gates = _tables(context, dtype)
     router, gate, gu, down, shared_down = _shared._block_packs(block)
     routed = block.switch_mlp
     packing = _packing_of(block)
@@ -845,13 +894,14 @@ def forward(block: Any, x: mx.array, hyper: mx.array, inject: mx.array, context:
             hidden=geom.hidden,
             num_experts=geom.num_experts,
             intermediate=geom.shared_inter,
+            dtype=dtype,
         )(
             inputs=[flat, *router, *gate, *gu, silu],
             template=[("VEC_LANES", vec_lanes)],
             grid=(threads * total_blocks, 1, 1),
             threadgroup=(threads, 1, 1),
             output_shapes=[(rows, geom.num_experts), (rows,), (rows, geom.shared_inter)],
-            output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+            output_dtypes=[dtype, dtype, dtype],
         )
     elif form in ("joined", "joined_front"):
         launch_cuts.engaged(JOINED_CUT)
@@ -932,10 +982,11 @@ def _probe_case(
     geom: Optional[_shared.MoeGeometry] = None,
 ) -> Optional[str]:
     g = geom or _geom_of(block)
+    dtype = _block_dtype(block)
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, rows, g.hidden), key=keys[0]) * 2.0).astype(mx.bfloat16)
-    hyper = mx.random.normal((1, rows, g.hc_count * g.hidden), key=keys[1]).astype(mx.bfloat16)
-    inject = mx.random.normal((1, rows, g.hc_count), key=keys[2]).astype(mx.bfloat16)
+    x = (mx.random.normal((1, rows, g.hidden), key=keys[0]) * 2.0).astype(dtype)
+    hyper = mx.random.normal((1, rows, g.hc_count * g.hidden), key=keys[1]).astype(dtype)
+    inject = mx.random.normal((1, rows, g.hc_count), key=keys[2]).astype(dtype)
     want = _in_context(context, lambda a, b, c: _stock(block, a, b, c), x, hyper, inject)
     got = _in_context(context, lambda a, b, c: forward(block, a, b, c, context, form), x, hyper, inject)
     if not launch_cuts.bits_equal(want, got):
@@ -970,8 +1021,9 @@ def install(layers) -> dict[str, Any]:
     if not bound or len(bound) != len(layers):
         report["declined"]["all"] = "the four-row expert lane with its shared rows is not on every layer"
         return report
+    stream_dtype = _block_dtype(layers[0].mlp)
     try:
-        why = _tables_check()
+        why = _tables_check(stream_dtype)
     except Exception as exc:  # noqa: BLE001 - a table that cannot be checked leaves the stock block serving
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
@@ -1075,10 +1127,11 @@ def _draft_case(
     from mtplx.attention_context import attention_phase
 
     g = geom or _geom_of(block)
+    dtype = _block_dtype(block)
     keys = mx.random.split(mx.random.key(seed), 3)
-    x = (mx.random.normal((1, 1, g.hidden), key=keys[0]) * 2.0).astype(mx.bfloat16)
-    hyper = mx.random.normal((1, 1, g.hc_count * g.hidden), key=keys[1]).astype(mx.bfloat16)
-    inject = mx.random.normal((1, 1, g.hc_count), key=keys[2]).astype(mx.bfloat16)
+    x = (mx.random.normal((1, 1, g.hidden), key=keys[0]) * 2.0).astype(dtype)
+    hyper = mx.random.normal((1, 1, g.hc_count * g.hidden), key=keys[1]).astype(dtype)
+    inject = mx.random.normal((1, 1, g.hc_count), key=keys[2]).astype(dtype)
     with attention_phase("unknown"):
         want = _stock(block, x, hyper, inject)
         got = forward(block, x, hyper, inject, launch_cuts.EAGER_PLAIN, "joined")
@@ -1141,7 +1194,7 @@ def draft_form(layer: Any, rows: int, dtype) -> Optional[str]:
 
     if rows != 1 or getattr(layer, _DRAFT_ATTR, None) is None:
         return None
-    if dtype != mx.bfloat16 or not launch_cuts.requested(DRAFT_CUT):
+    if dtype not in SUPPORTED_STREAM_DTYPES or not launch_cuts.requested(DRAFT_CUT):
         return None
     from mtplx.attention_context import current_attention_phase
     from mtplx.compile_state import in_compiled_step_body

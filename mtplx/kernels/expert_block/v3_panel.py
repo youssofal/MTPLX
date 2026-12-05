@@ -181,7 +181,15 @@ _DECODE_DOWN_SHARED_BODY = """
 @lru_cache(maxsize=64)
 def _decode_down_shared_kernel(dtype: mx.Dtype, r_bits: int, r_gs: int, s_bits: int, s_gs: int):
     tag = f"{v3_affine_panel._dtype_tag(dtype)}_rb{r_bits}g{r_gs}_sb{s_bits}g{s_gs}"
-    header = v3_affine_panel._v3_preamble(use_mpp=False, dtype=dtype, split_out=0) + _DOWN_SHARED_HEADER
+    header = (
+        v3_affine_panel._v3_preamble(
+            use_mpp=False,
+            dtype=dtype,
+            split_out=0,
+            need_sg8x8=False,
+        )
+        + _DOWN_SHARED_HEADER
+    )
     return mx.fast.metal_kernel(
         name=f"mtplx_v3_eb_down_shared_{tag}",
         input_names=[
@@ -359,7 +367,7 @@ def forward_v3_panel(
             res_cast = h if h.dtype == g.dtype else h.astype(g.dtype)
             res_buf = mx.contiguous(res_cast.reshape(rows, g.hidden))
         else:
-            res_buf = v3_affine_panel._dummy_residual(g.dtype)
+            res_buf = v3_affine_panel._dummy_res_buf(g.dtype)
 
         r_bits = g.routed_down.packing.bits
         r_gs = g.routed_down.packing.group
@@ -468,7 +476,7 @@ launch_cuts.register(
     CUT,
     "C",
     "route expert_block through V3 pure-Metal affine grouped panel (M5 MPP & M1-M4 SIMD, split-K)",
-    lambda: None,
+    v3_affine_panel._probe_v3_affine_panel,
 )
 
 __all__ = [

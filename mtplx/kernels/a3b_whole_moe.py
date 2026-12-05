@@ -103,22 +103,26 @@ def _stage1_source(*, target: bool, rows: int) -> str:
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float maximum_candidate = lane < 8 ? simd_values[lane] : -INFINITY;
-        float row_maximum = simd_max(maximum_candidate);
+        float max_val = simd_max(maximum_candidate);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_gid == 0 && lane == 0) {
-            simd_values[0] = row_maximum;
+            simd_values[0] = max_val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float probability = metal::exp(local_logit - simd_values[0]);
+        float row_max_val = simd_values[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float probability = metal::exp(local_logit - row_max_val);
         float local_sum = simd_sum(probability);
         if (lane == 0) {
             simd_values[simd_gid] = local_sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sum_candidate = lane < 8 ? simd_values[lane] : 0.0f;
-        float row_sum = simd_sum(sum_candidate);
+        float sum_val = simd_sum(sum_candidate);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_gid == 0 && lane == 0) {
-            simd_values[0] = row_sum;
+            simd_values[0] = sum_val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         probabilities[row * EXPERTS + tid] = bfloat(
@@ -330,22 +334,26 @@ def _target_m2_stage1_finalizer_source() -> str:
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float maximum_candidate = lane < 8 ? simd_values[lane] : -INFINITY;
-            float row_maximum = simd_max(maximum_candidate);
+            float max_val = simd_max(maximum_candidate);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd_gid == 0 && lane == 0) {
-                simd_values[0] = row_maximum;
+                simd_values[0] = max_val;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float probability = metal::exp(local_logit - simd_values[0]);
+            float row_max_val = simd_values[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float probability = metal::exp(local_logit - row_max_val);
             float local_sum = simd_sum(probability);
             if (lane == 0) {
                 simd_values[simd_gid] = local_sum;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float sum_candidate = lane < 8 ? simd_values[lane] : 0.0f;
-            float row_sum = simd_sum(sum_candidate);
+            float sum_val = simd_sum(sum_candidate);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd_gid == 0 && lane == 0) {
-                simd_values[0] = row_sum;
+                simd_values[0] = sum_val;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             probabilities[row * EXPERTS + tid] = bfloat(

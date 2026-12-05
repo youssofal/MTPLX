@@ -197,11 +197,81 @@ _FIRST = r"""
         threadgroup_position_in_grid, threadgroups_per_grid, thread_index_in_simdgroup, lists, counts, LIST_MAX);
 """
 
+#: Pass-2 reduction threadgroup size (16 simdgroups = 512 threads, M1-M5 safe).
+#: Each simdgroup evaluates two logical BN=32 groups (g0=sg, g1=sg+16) in the
+#: exact arithmetic order of MLX's 32-simdgroup sdpa_vector_2pass_2, producing
+#: bit-identical results while respecting M1's 512-thread threadgroup limit.
+_PASS2_TG_THREADS = 512
+
 _SECOND = r"""
-    threadgroup float outputs[1024];
-    mtplx_sdpa_vector_2pass_2<T, 256>(
-        partials, sums, maxs, out, blocks, threadgroup_position_in_grid, threadgroups_per_grid,
-        simdgroup_index_in_threadgroup, thread_index_in_simdgroup, outputs);
+    constexpr int BN = 32;
+    constexpr int BD = 32;
+    constexpr int D = 256;
+    constexpr int elem_per_thread = D / BD;
+    typedef float U;
+
+    thread U o0[elem_per_thread] = {0};
+    thread U o1[elem_per_thread] = {0};
+    threadgroup U outputs[BN * BD];
+
+    const int head_idx = (int)threadgroup_position_in_grid.x;
+    const int q_seq_idx = (int)threadgroup_position_in_grid.y;
+    const int q_offset = head_idx * (int)threadgroups_per_grid.y + q_seq_idx;
+    const uint g0 = simdgroup_index_in_threadgroup;
+    const uint g1 = g0 + 16u;
+    const uint simd_lid = thread_index_in_simdgroup;
+
+    const device T* p0 =
+        partials + size_t(q_offset) * size_t(blocks) * D + size_t(g0) * D + simd_lid * elem_per_thread;
+    const device T* p1 =
+        partials + size_t(q_offset) * size_t(blocks) * D + size_t(g1) * D + simd_lid * elem_per_thread;
+    const device float* s_ptr = sums + size_t(q_offset) * size_t(blocks);
+    const device float* m_ptr = maxs + size_t(q_offset) * size_t(blocks);
+    device T* out_base = out + size_t(q_offset) * D;
+
+    U sum_exp_score = 0.0f;
+    U max_score = Limits<U>::finite_min;
+
+    for (int b = 0; b < blocks / BN; ++b) {
+        max_score = max(max_score, m_ptr[simd_lid + BN * b]);
+    }
+    max_score = simd_max(max_score);
+
+    for (int b = 0; b < blocks / BN; ++b) {
+        U factor = fast::exp(m_ptr[simd_lid + BN * b] - max_score);
+        sum_exp_score += factor * s_ptr[simd_lid + BN * b];
+    }
+    sum_exp_score = simd_sum(sum_exp_score);
+
+    for (int b = 0; b < blocks / BN; ++b) {
+        U f0 = fast::exp(m_ptr[g0] - max_score);
+        U f1 = fast::exp(m_ptr[g1] - max_score);
+        for (int i = 0; i < elem_per_thread; i++) {
+            o0[i] += f0 * static_cast<U>(p0[i]);
+            o1[i] += f1 * static_cast<U>(p1[i]);
+        }
+        m_ptr += BN;
+        p0 += BN * D;
+        p1 += BN * D;
+    }
+
+    for (int i = 0; i < elem_per_thread; i++) {
+        outputs[simd_lid * BD + g0] = o0[i];
+        outputs[simd_lid * BD + g1] = o1[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o0[i] = simd_sum(outputs[g0 * BD + simd_lid]);
+        o0[i] = sum_exp_score == 0 ? o0[i] : (o0[i] / sum_exp_score);
+        o1[i] = simd_sum(outputs[g1 * BD + simd_lid]);
+        o1[i] = sum_exp_score == 0 ? o1[i] : (o1[i] / sum_exp_score);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (simd_lid == 0) {
+        for (int i = 0; i < elem_per_thread; i++) {
+            out_base[g0 * elem_per_thread + i] = static_cast<T>(o0[i]);
+            out_base[g1 * elem_per_thread + i] = static_cast<T>(o1[i]);
+        }
+    }
 """
 
 
@@ -320,8 +390,8 @@ def attention(q: mx.array, keys: mx.array, values: mx.array, selected: mx.array,
         inputs=[partials, sums, maxs],
         output_shapes=[(hq * HEAD_DIM,)],
         output_dtypes=[q.dtype],
-        grid=(hq * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(hq * _PASS2_TG_THREADS, 1, 1),
+        threadgroup=(_PASS2_TG_THREADS, 1, 1),
         template=[("T", q.dtype)],
     )
     return out.reshape(1, hq, 1, HEAD_DIM)
@@ -364,11 +434,15 @@ def qsa_draft_rows_dispatch_geometry(
         "list_max": list_max,
         "pass1_tgs": p1_tgs,
         "pass2_tgs": p2_tgs,
+        "pass2_tg_threads": _PASS2_TG_THREADS,
         "max_grid_dim_tgs": max_tg,
         "within_metal_grid_limit": max_tg <= 65535,
         "max_kv_elem_offset": hkv * total * int(head_dim),
         "uses_size_t_offsets": True,
     }
+
+
+_SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
 
 def wanted(n_heads: int, n_kv_heads: int, head_dim: int, dtype, total: int) -> bool:
@@ -380,7 +454,7 @@ def wanted(n_heads: int, n_kv_heads: int, head_dim: int, dtype, total: int) -> b
         return False
     if int(head_dim) != HEAD_DIM or not _supported_gqa(n_heads, n_kv_heads):
         return False
-    if dtype != mx.bfloat16:
+    if dtype not in _SUPPORTED_DTYPES:
         return False
     return launch_cuts.serves(CUT)
 
@@ -415,12 +489,21 @@ def serves(q: mx.array, keys: mx.array, values: mx.array, total: int) -> bool:
         return False
     if not _supported_gqa(int(q.shape[1]), int(keys.shape[1])):
         return False
-    if q.dtype != mx.bfloat16 or keys.dtype != mx.bfloat16 or values.dtype != mx.bfloat16:
+    if (
+        q.dtype not in _SUPPORTED_DTYPES
+        or keys.dtype != q.dtype
+        or values.dtype != q.dtype
+    ):
         return False
     return launch_cuts.serves(CUT)
 
 
-def _probe_gqa(gqa: int, totals: tuple[int, ...], rng) -> Optional[str]:
+def _probe_gqa(
+    gqa: int,
+    totals: tuple[int, ...],
+    rng,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> Optional[str]:
     import numpy as np
 
     hkv, hq = 1, int(gqa)
@@ -430,9 +513,9 @@ def _probe_gqa(gqa: int, totals: tuple[int, ...], rng) -> Optional[str]:
             return f"{blocks} blocks at {total} rows (GQA={hq}) is not a multiple of the ratio"
         key = mx.random.key(int(total) + 17 * hq)
         k1, k2, k3 = mx.random.split(key, 3)
-        keys = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=mx.bfloat16, key=k1)
-        values = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=mx.bfloat16, key=k2)
-        q = mx.random.normal((1, hq, 1, HEAD_DIM), dtype=mx.bfloat16, key=k3)
+        keys = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=dtype, key=k1)
+        values = mx.random.normal((1, hkv, total, HEAD_DIM), dtype=dtype, key=k2)
+        q = mx.random.normal((1, hq, 1, HEAD_DIM), dtype=dtype, key=k3)
         whole = total // 4
         chosen = np.sort(rng.choice(whole, 512, replace=False)).astype(np.int32)
         tail_start = whole * 4
@@ -474,6 +557,9 @@ def _probe() -> Optional[str]:
         err = _probe_gqa(gqa, _EXTRA_GQA_PROBE_KEYS, rng)
         if err is not None:
             return err
+    err = _probe_gqa(GQA, _EXTRA_GQA_PROBE_KEYS, rng, dtype=mx.float16)
+    if err is not None:
+        return err
     return None
 
 

@@ -941,6 +941,37 @@ def test_should_use_gpu_ple_env_override_and_safety_guards(monkeypatch):
     assert default_gpu_ple_headroom_bytes(512 * GIB) == 16 * GIB
 
 
+def test_gpu_ple_admission_memory_limit_kib_gib_raw_bytes_match(monkeypatch):
+    """MTPLX_MEMORY_LIMIT_BYTES delegates to memory_plan.parse_memory_limit_bytes so
+    KiB/MiB/GiB/KB/MB/GB and raw byte integers yield identical admission decisions."""
+
+    monkeypatch.delenv("MTPLX_PLE_GPU", raising=False)
+    sidecar = _mock_sidecar(11.9)
+    weights = int(round(20.2 * GIB))
+
+    # 16 GiB limit expressed in KiB, MiB, GiB, GB, G, and raw bytes -> identical rejection.
+    decisions_16g = []
+    for raw in ("16777216KiB", "16777216KB", "16384MiB", "16GiB", "16GB", "16G", str(16 * GIB)):
+        monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", raw)
+        d = gpu_ple_admission_decision(sidecar, weights, 128 * GIB, kv_bytes=4 * GIB)
+        assert d.working_set_bytes == 16 * GIB, raw
+        assert d.admitted is False, raw
+        assert d.reason == "exceeds_working_set", raw
+        decisions_16g.append(d)
+    assert all(d == decisions_16g[0] for d in decisions_16g[1:])
+
+    # 64 GiB limit expressed in KiB, GiB, and raw bytes -> identical admission.
+    decisions_64g = []
+    for raw in ("67108864KiB", "64GiB", str(64 * GIB)):
+        monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", raw)
+        d = gpu_ple_admission_decision(sidecar, weights, 128 * GIB, kv_bytes=4 * GIB)
+        assert d.working_set_bytes == 64 * GIB, raw
+        assert d.admitted is True, raw
+        assert d.reason == "admitted_auto", raw
+        decisions_64g.append(d)
+    assert all(d == decisions_64g[0] for d in decisions_64g[1:])
+
+
 @_NEED_GPU
 def test_gpu_ple_prefill_large_s_and_empty_s():
     """Verify prefill S=257 (>16) and empty S=0 work cleanly and bit-exactly."""

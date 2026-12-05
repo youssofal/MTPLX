@@ -745,3 +745,40 @@ def test_the_rehearsal_architecture_is_what_mlx_reports_when_set():
         pytest.skip("run under the rehearsal switch to exercise this")
     assert gpu_architecture() == forced
     assert hc_verify_read.device_route(forced)[0]
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_probe_case_tests_real_full_width_parent_and_extend_declines_above_15(dtype):
+    """Item 4: _probe_case always compares against the real full-width stock parent
+    (never sliced GemvWide), and extend() declines widths > 15 where MLX runs Steel GEMM."""
+    assert hc_verify_read.MAX_ROWS == 15
+    assert hc_verify_read.EAGER_MAX_ROWS == 15
+
+    reader = _residual(dtype=dtype, seed=41)
+    mixer = _residual(dtype=dtype, combine=False, seed=42)
+
+    # At rows <= 15, _probe_case passes bit-exact against real full-width stock parent.
+    assert hc_verify_read._probe_case(
+        reader, 15, True, 41, context=hc_verify_read.EAGER_VERIFY
+    ) is None
+
+    # At rows=32, MLX runs tiled Steel GEMM instead of GemvWide, so the honest full-width
+    # _probe_case detects the discrepancy rather than passing against a sliced parent.
+    mismatch = hc_verify_read._probe_case(
+        reader, 32, True, 41, context=hc_verify_read.EAGER_VERIFY
+    )
+    assert mismatch is not None and "differs from the stock chain" in mismatch
+
+    from mtplx.nax_detect import gpu_architecture
+
+    if hc_verify_read.device_route(gpu_architecture())[0]:
+        fake_model = SimpleNamespace(
+            layers=[SimpleNamespace(attn_hyper_connection=reader)],
+            hyper_connection_mixer=mixer,
+        )
+        rep = hc_verify_read.install(fake_model, rows=(4,))
+        assert rep["installed"] is True, rep
+        ext = hc_verify_read.extend(fake_model, (8, 12, 15, 16, 32), hc_verify_read.EAGER_VERIFY)
+        assert ext["added"] == [8, 12, 15], ext
+        assert set(ext["declined"]) == {16, 32}, ext
+

@@ -37,6 +37,7 @@ from mtplx.memory_plan import (
     GIB,
     detect_total_ram_bytes,
     os_headroom_floor_bytes,
+    parse_memory_limit_bytes,
 )
 
 __all__ = [
@@ -251,6 +252,12 @@ class GPUPLEAdmission:
         }
 
 
+def _parse_memory_limit_bytes(raw: Optional[str]) -> Optional[int]:
+    """Parse ``MTPLX_MEMORY_LIMIT_BYTES`` via the unified ``memory_plan`` parser."""
+
+    return parse_memory_limit_bytes(raw)
+
+
 def gpu_ple_admission_decision(
     sidecar: Any,
     weights_bytes: int,
@@ -267,7 +274,9 @@ def gpu_ple_admission_decision(
     Admission rule in ``auto`` mode:
         ``weights_bytes + table_bytes + headroom_bytes + kv_bytes <= working_set_bytes``
     plus ``max_tensor_bytes <= max_buffer_length`` (when known) so no single
-    GPU buffer ever exceeds Metal's hardware limit.
+    GPU buffer ever exceeds Metal's hardware limit.  Honors
+    ``MTPLX_MEMORY_LIMIT_BYTES`` when ``working_set_bytes`` is not explicitly
+    overridden by the caller.
     """
 
     mode = parse_ple_gpu_mode(env_override)
@@ -283,6 +292,10 @@ def gpu_ple_admission_decision(
         if working_set_bytes is not None
         else recommended_working_set_bytes(ram)
     )
+    if working_set_bytes is None:
+        env_limit = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+        if env_limit is not None:
+            eff_ws = min(eff_ws, env_limit) if eff_ws > 0 else env_limit
     eff_headroom = (
         max(0, int(headroom_bytes))
         if headroom_bytes is not None
@@ -1077,6 +1090,39 @@ class GpuResidentPLETable:
             if self.scales is not None and self.biases is not None
             else 0
         )
+
+    def with_embedding(self, embedding: Any, *, eval_now: bool = True) -> "GpuResidentPLETable":
+        """Create a view sharing this table's GPU ``weight``/``scales``/``biases`` buffers
+        with another PLE layer's hash parameters (zero multi-GiB GPU buffer duplication).
+        """
+        mult, sizes, offs, eos_id, ngram_size, heads_per_ngram = (
+            _extract_embedding_params(embedding)
+        )
+        m_in, sz_in, of_in, _param_dt = _normalize_param_arrays(mult, sizes, offs)
+        view = object.__new__(type(self))
+        view.bits = self.bits
+        view.group_size = self.group_size
+        view.eos_id = int(eos_id)
+        view.ngram_size = int(ngram_size)
+        view.context_len = view.ngram_size - 1
+        view.heads_per_ngram = int(heads_per_ngram)
+        view.total_heads = view.context_len * view.heads_per_ngram
+        view.source_path = self.source_path
+        view.load_kind = "shared_gpu_table"
+        view.mult = mx.contiguous(m_in)
+        view.sizes = mx.contiguous(sz_in)
+        view.offs = mx.contiguous(of_in)
+        view.weight = self.weight
+        view.scales = self.scales
+        view.biases = self.biases
+        view.src_dtype = self.src_dtype
+        view.head_dim = self.head_dim
+        view.rows = self.rows
+        view.ple_embed_dim = view.total_heads * view.head_dim
+        view.table_bytes = self.table_bytes
+        if eval_now:
+            mx.eval(view.mult, view.sizes, view.offs)
+        return view
 
     @classmethod
     def from_safetensors(

@@ -1630,6 +1630,22 @@ class TensorOffsetQSACache:
             entry.pooled_len = min(int(self.pooled.shape[1]), offset // self.ratio)
             return entry
         entry.kv = self.kv.demote()
+        if offset > self.dense_capacity:
+            # Never slice a live QSA bank below its materialized token offset
+            # (e.g. when decode grew past the initial dense_capacity grant while
+            # staying within the bucketed physical capacity).
+            self.dense_capacity = min(
+                self.capacity,
+                max(
+                    offset,
+                    self._bank_capacity(
+                        offset,
+                        self.ratio,
+                        self.kv.step,
+                        rows_gather=self.fixed_rows_gather,
+                    ),
+                ),
+            )
         entry.kv.keys, entry.kv.values = self.attention_kv(entry.kv.keys, entry.kv.values, 1)
         entry.raw_keys = self._fixed_bank(self.raw_keys, self.dense_capacity, 1)
         entry.pooled = self.selector_pooled(self.pooled, 1)

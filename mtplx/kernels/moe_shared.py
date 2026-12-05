@@ -78,7 +78,12 @@ from mtplx.kernels import launch_cuts
 from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
-from mtplx.kernels.qwen4_stream_dtype import kernel_suffix, specialize
+from mtplx.kernels.qwen4_stream_dtype import (
+    SUPPORTED_STREAM_DTYPES,
+    check_stream_dtype,
+    kernel_suffix,
+    specialize,
+)
 
 CUT = "moe_shared"
 
@@ -442,11 +447,13 @@ def _logits_shared_kernel(
     hidden: int = HIDDEN,
     num_experts: int = _route.NUM_EXPERTS,
     intermediate: int = INTERMEDIATE,
+    dtype: Any = mx.bfloat16,
 ):
+    dtype = check_stream_dtype(dtype, "moe_shared")
     h, e, i = int(hidden), int(num_experts), int(intermediate)
     geom_suffix = "" if (h, e, i) == (HIDDEN, _route.NUM_EXPERTS, INTERMEDIATE) else f"_h{h}_e{e}_i{i}"
     return mx.fast.metal_kernel(
-        name="mtplx_moe_route_logits_shared" + _bits_suffix(shared_bits) + geom_suffix,
+        name="mtplx_moe_route_logits_shared" + _bits_suffix(shared_bits) + geom_suffix + kernel_suffix(dtype),
         input_names=[
             "x",
             "router_weights",
@@ -461,9 +468,10 @@ def _logits_shared_kernel(
             "silu_table",
         ],
         output_names=["logits", "shared_logits", "shared_h"],
-        header=_route._LOGITS_HEADER,
-        source=logits_shared_source(
-            shared_bits, hidden=h, num_experts=e, intermediate=i
+        header=specialize(_route._LOGITS_HEADER, dtype),
+        source=specialize(
+            logits_shared_source(shared_bits, hidden=h, num_experts=e, intermediate=i),
+            dtype,
         ),
         ensure_row_contiguous=True,
     )
@@ -501,6 +509,7 @@ def route_shared(
     ``shared_bits`` is the width of the last two.
     """
 
+    dtype = check_stream_dtype(x.dtype, "moe_shared")
     rows = int(x.shape[0])
     h = int(x.shape[-1]) if hidden is None else int(hidden)
     e = int(router[0].shape[0]) if num_experts is None else int(num_experts)
@@ -510,14 +519,14 @@ def route_shared(
         vec_lanes, num_experts=e, intermediate=i
     )
     logits, shared_logits, shared_h = _logits_shared_kernel(
-        int(shared_bits), hidden=h, num_experts=e, intermediate=i
+        int(shared_bits), hidden=h, num_experts=e, intermediate=i, dtype=dtype
     )(
         inputs=[x, *router, *gate, *gu, table],
         template=[("VEC_LANES", int(vec_lanes))],
         grid=grid,
         threadgroup=threadgroup,
         output_shapes=[(rows, e), (rows,), (rows, i)],
-        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+        output_dtypes=[dtype, dtype, dtype],
     )
     tail_grid, tail_threadgroup = _route.tail_geometry(rows=rows, num_experts=e)
     expert_ids, route_scores, shared_factor = route_tail_kernel(
@@ -527,7 +536,7 @@ def route_shared(
         grid=tail_grid,
         threadgroup=tail_threadgroup,
         output_shapes=[(rows, k), (rows, k), (rows,)],
-        output_dtypes=[mx.uint32, mx.bfloat16, mx.bfloat16],
+        output_dtypes=[mx.uint32, dtype, dtype],
     )
     return expert_ids, route_scores, shared_factor, shared_h
 
@@ -720,13 +729,15 @@ def _routed_down_shared_kernel(
     k: int = INTERMEDIATE,
     shared_inter: int = INTERMEDIATE,
     hc_count: int = 4,
+    dtype: Any = mx.bfloat16,
 ):
+    dtype = check_stream_dtype(dtype, "moe_shared")
     packing = _packing.ExpertPacking(int(routed_group), int(shared_bits))
     h, tk, ki, si, hc = int(hidden), int(top_k), int(k), int(shared_inter), int(hc_count)
     is_default = (h, tk, ki, si, hc) == (HIDDEN, TOP_K, INTERMEDIATE, INTERMEDIATE, 4)
     geom_suffix = "" if is_default else f"_h{h}_k{tk}_d{ki}_si{si}_hc{hc}"
     return mx.fast.metal_kernel(
-        name="mtplx_moe_routed_down_shared_residual_tail" + _packing.suffix(packing) + geom_suffix,
+        name="mtplx_moe_routed_down_shared_residual_tail" + _packing.suffix(packing) + geom_suffix + kernel_suffix(dtype),
         input_names=[
             "routed_h",
             "weights",
@@ -743,11 +754,17 @@ def _routed_down_shared_kernel(
             "inject",
         ],
         output_names=["output"],
-        header=_stage3_k.routed_down_header(
-            packing.routed_group, rows=ROWS, top_k=tk, k=ki, hidden=h
+        header=specialize(
+            _stage3_k.routed_down_header(
+                packing.routed_group, rows=ROWS, top_k=tk, k=ki, hidden=h
+            ),
+            dtype,
         ),
-        source=routed_down_shared_source(
-            packing.shared_bits, top_k=tk, k=ki, hidden=h, shared_inter=si, hc_count=hc
+        source=specialize(
+            routed_down_shared_source(
+                packing.shared_bits, top_k=tk, k=ki, hidden=h, shared_inter=si, hc_count=hc
+            ),
+            dtype,
         ),
         ensure_row_contiguous=True,
     )
@@ -771,6 +788,7 @@ def routed_down_shared(
     and the shared down packs, packed as ``packing`` says.
     """
 
+    dtype = check_stream_dtype(hyper.dtype, "moe_shared")
     rows = int(routed_h.shape[0])
     top_k = int(routed_h.shape[1])
     k = int(routed_h.shape[2])
@@ -787,6 +805,7 @@ def routed_down_shared(
         k=k,
         shared_inter=shared_inter,
         hc_count=hc_count,
+        dtype=dtype,
     )(
         inputs=[
             routed_h,
@@ -802,7 +821,7 @@ def routed_down_shared(
         grid=grid,
         threadgroup=threadgroup,
         output_shapes=[(rows, hc_count * hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )
     return output.reshape(*hyper.shape)
 
@@ -818,38 +837,42 @@ def _stock_activation(gate: mx.array, up: mx.array) -> mx.array:
     return nn.silu(gate) * up
 
 
-def _all_values() -> mx.array:
-    return mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), mx.bfloat16)
+def _all_values(dtype: Any = mx.bfloat16) -> mx.array:
+    dtype = check_stream_dtype(dtype, "moe_shared")
+    return mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), dtype)
 
 
-@lru_cache(maxsize=2)
-def silu_table(compiled: bool) -> mx.array:
-    """``silu(gate)`` as the block's activation computes it, at every bfloat16 input.
+@lru_cache(maxsize=4)
+def silu_table(compiled: bool, dtype: Any = mx.bfloat16) -> mx.array:
+    """``silu(gate)`` as the block's activation computes it, at every 16-bit input of ``dtype``.
 
     Made by the activation itself with ``up`` at one.  ``compiled`` picks the
     lowering inside a compiled step (the two operations fuse); the other is the
     eager one.
     """
 
-    values = _all_values()
-    ones = mx.ones((1 << 16,), dtype=mx.bfloat16)
+    dtype = check_stream_dtype(dtype, "moe_shared")
+    values = _all_values(dtype)
+    ones = mx.ones((1 << 16,), dtype=dtype)
     fn = mx.compile(_stock_activation) if compiled else _stock_activation
     table = fn(values, ones)
     mx.eval(table)
     return table
 
 
-@lru_cache(maxsize=1)
-def _tables_agree() -> bool:
-    a = mx.view(silu_table(True), mx.uint16)
-    b = mx.view(silu_table(False), mx.uint16)
+@lru_cache(maxsize=2)
+def _tables_agree(dtype: Any = mx.bfloat16) -> bool:
+    dtype = check_stream_dtype(dtype, "moe_shared")
+    a = mx.view(silu_table(True, dtype), mx.uint16)
+    b = mx.view(silu_table(False, dtype), mx.uint16)
     return bool(mx.all(a == b).item())
 
 
-def _table_for_call() -> mx.array:
+def _table_for_call(dtype: Any = mx.bfloat16) -> mx.array:
     from mtplx.compile_state import in_compiled_step_body
 
-    return silu_table(True if _tables_agree() else bool(in_compiled_step_body()))
+    dtype = check_stream_dtype(dtype, "moe_shared")
+    return silu_table(True if _tables_agree(dtype) else bool(in_compiled_step_body()), dtype)
 
 
 def _stock_shared_h(x: mx.array, gu, compiled: bool, shared_bits: int = BITS) -> mx.array:
@@ -886,9 +909,10 @@ def _stock_shared_down(shared_h: mx.array, shared_down, shared_bits: int = BITS)
     ).reshape(rows, hidden)
 
 
-def _pack(key, rows: int, columns: int, *, bits: int, group: int, spread: float):
+def _pack(key, rows: int, columns: int, *, bits: int, group: int, spread: float, dtype: Any = mx.bfloat16):
     """A random affine pack ``(weight, scales, biases)`` in MLX's layout."""
 
+    dtype = check_stream_dtype(dtype, "moe_shared")
     keys = mx.random.split(key, 3)
     per_word = 32 // bits
     words = mx.zeros((rows, columns // per_word), dtype=mx.uint32)
@@ -896,8 +920,8 @@ def _pack(key, rows: int, columns: int, *, bits: int, group: int, spread: float)
     for position in range(per_word):
         words = words | (values[:, position::per_word] << (bits * position))
     span = spread * (0.7 + 0.6 * mx.random.uniform(shape=(rows, columns // group), key=keys[1]))
-    scales = (2.0 * span / float((1 << bits) - 1)).astype(mx.bfloat16)
-    biases = (-span * (0.9 + 0.2 * mx.random.uniform(shape=(rows, columns // group), key=keys[2]))).astype(mx.bfloat16)
+    scales = (2.0 * span / float((1 << bits) - 1)).astype(dtype)
+    biases = (-span * (0.9 + 0.2 * mx.random.uniform(shape=(rows, columns // group), key=keys[2]))).astype(dtype)
     mx.eval(words, scales, biases)
     return words, scales, biases
 
@@ -925,6 +949,7 @@ def _check_packs(
     kernel's arithmetic does not depend on where its activations came from).
     """
 
+    dtype = check_stream_dtype(x.dtype, "moe_shared")
     shared_bits = int(packing.shared_bits)
     rows = int(x.shape[0])
     hidden = int(x.shape[-1])
@@ -949,8 +974,8 @@ def _check_packs(
         top_k=tk,
     )
     want_ids, want_scores, want_factor = stock_route(x, *router, *gate)
-    for compiled in ((True,) if _tables_agree() else (True, False)):
-        table = silu_table(compiled)
+    for compiled in ((True,) if _tables_agree(dtype) else (True, False)):
+        table = silu_table(compiled, dtype)
         ids, scores, factor, shared_h = route_shared(
             x,
             router,
@@ -981,7 +1006,7 @@ def _check_packs(
                 reps = (inter + shared_inter - 1) // shared_inter
                 base_h = mx.tile(want_h, (1, reps))[:, :inter]
             routed_h = mx.repeat(base_h[:, None, :], tk, axis=1)
-            routed_h = (routed_h.astype(mx.float32) * (1.0 + 0.125 * mx.arange(tk)[None, :, None])).astype(mx.bfloat16)
+            routed_h = (routed_h.astype(mx.float32) * (1.0 + 0.125 * mx.arange(tk)[None, :, None])).astype(dtype)
         use_ids = want_ids if expert_ids is None else expert_ids
         use_scores = want_scores if route_scores is None else route_scores
         stock_tail = _stage3_k.bind_routed_down_residual_tail(
@@ -1014,23 +1039,24 @@ def _check_packs(
 def _probe() -> Optional[str]:
     """The table at every input, then both kernels on random packs at the real shapes.
 
-    The packs are Optimized Speed's; another packing or geometry is probed on
-    random packs of its own once, when a model carrying it is installed
+    The packs are Optimized Speed's; another packing, geometry or stream dtype is
+    probed on random packs of its own once, when a model carrying it is installed
     (``_probe_packing``).
     """
 
-    for compiled in (True, False):
-        values = _all_values()
-        other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), mx.bfloat16)
-        fn = mx.compile(_stock_activation) if compiled else _stock_activation
-        want = fn(values, other)
-        got = (silu_table(compiled).astype(mx.float32) * other.astype(mx.float32)).astype(mx.bfloat16)
-        nan = mx.logical_or(mx.isnan(want.astype(mx.float32)), mx.isnan(got.astype(mx.float32)))
-        same = mx.view(want, mx.uint16) == mx.view(got, mx.uint16)
-        ok = mx.all(mx.logical_or(same, nan))
-        mx.eval(ok)
-        if not bool(ok.item()):
-            return f"the activation no longer matches its table ({'compiled' if compiled else 'eager'})"
+    for dtype in SUPPORTED_STREAM_DTYPES:
+        for compiled in (True, False):
+            values = _all_values(dtype)
+            other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), dtype)
+            fn = mx.compile(_stock_activation) if compiled else _stock_activation
+            want = fn(values, other)
+            got = (silu_table(compiled, dtype).astype(mx.float32) * other.astype(mx.float32)).astype(dtype)
+            nan = mx.logical_or(mx.isnan(want.astype(mx.float32)), mx.isnan(got.astype(mx.float32)))
+            same = mx.view(want, mx.uint16) == mx.view(got, mx.uint16)
+            ok = mx.all(mx.logical_or(same, nan))
+            mx.eval(ok)
+            if not bool(ok.item()):
+                return f"the activation no longer matches its table ({dtype}, {'compiled' if compiled else 'eager'})"
     return _random_pack_cases(_packing.OPTIMIZED_SPEED)
 
 
@@ -1038,9 +1064,11 @@ def _random_pack_cases(
     packing: _packing.ExpertPacking,
     *,
     geom: MoeGeometry = DEFAULT_GEOMETRY,
+    dtype: Any = mx.bfloat16,
 ) -> Optional[str]:
     """Both kernels against the seven-launch form on random packs of ``packing`` and ``geom``."""
 
+    dtype = check_stream_dtype(dtype, "moe_shared")
     sb, rg = int(packing.shared_bits), int(packing.routed_group)
     h, e, tk, ki, si, hc = (
         int(geom.hidden),
@@ -1054,25 +1082,25 @@ def _random_pack_cases(
     for seed in range(3):
         keys = mx.random.split(mx.random.key(4100 + seed), 12)
         scale = (0.25, 1.0, 6.0)[seed]
-        x = (mx.random.normal((ROWS, h), key=keys[0]) * scale).astype(mx.bfloat16)
-        router = _pack(keys[1], e, h, bits=8, group=64, spread=0.05)
-        gate = _pack(keys[2], 1, h, bits=sb, group=64, spread=0.05)
-        gu = _pack(keys[3], 2 * si, h, bits=sb, group=64, spread=0.03)
-        shared_down = _pack(keys[4], h, si, bits=sb, group=64, spread=0.05)
-        weight, scales, biases = _pack(keys[5], experts * h, ki, bits=4, group=rg, spread=0.05)
+        x = (mx.random.normal((ROWS, h), key=keys[0]) * scale).astype(dtype)
+        router = _pack(keys[1], e, h, bits=8, group=64, spread=0.05, dtype=dtype)
+        gate = _pack(keys[2], 1, h, bits=sb, group=64, spread=0.05, dtype=dtype)
+        gu = _pack(keys[3], 2 * si, h, bits=sb, group=64, spread=0.03, dtype=dtype)
+        shared_down = _pack(keys[4], h, si, bits=sb, group=64, spread=0.05, dtype=dtype)
+        weight, scales, biases = _pack(keys[5], experts * h, ki, bits=4, group=rg, spread=0.05, dtype=dtype)
         down = (weight, scales, biases)
         expert_ids = mx.random.randint(0, experts, (ROWS, tk), key=keys[6]).astype(mx.uint32)
-        route_scores = mx.softmax(mx.random.normal((ROWS, tk), key=keys[7]), axis=-1).astype(mx.bfloat16)
-        hyper = (mx.random.normal((1, ROWS, hc * h), key=keys[8]) * scale).astype(mx.bfloat16)
-        inject = mx.random.normal((1, ROWS, hc), key=keys[9]).astype(mx.bfloat16)
-        routed_h = (mx.random.normal((ROWS, tk, ki), key=keys[10]) * scale).astype(mx.bfloat16)
+        route_scores = mx.softmax(mx.random.normal((ROWS, tk), key=keys[7]), axis=-1).astype(dtype)
+        hyper = (mx.random.normal((1, ROWS, hc * h), key=keys[8]) * scale).astype(dtype)
+        inject = mx.random.normal((1, ROWS, hc), key=keys[9]).astype(dtype)
+        routed_h = (mx.random.normal((ROWS, tk, ki), key=keys[10]) * scale).astype(dtype)
         for vec_lanes in _route.VEC_LANES_CHOICES:
             why = _check_packs(
                 x, router, gate, gu, down, shared_down, expert_ids, route_scores, hyper, inject,
                 vec_lanes=vec_lanes, routed_h=routed_h, packing=packing, top_k=tk,
             )
             if why is not None:
-                return f"{why} (random packs {tuple(packing)}, geom {tuple(geom)}, seed {seed}, vector lanes {vec_lanes})"
+                return f"{why} (random packs {tuple(packing)}, geom {tuple(geom)}, dtype {dtype}, seed {seed}, vector lanes {vec_lanes})"
     return None
 
 
@@ -1080,11 +1108,12 @@ def _random_pack_cases(
 def _probe_packing(
     packing: _packing.ExpertPacking,
     geom: MoeGeometry = DEFAULT_GEOMETRY,
+    dtype: Any = mx.bfloat16,
 ) -> Optional[str]:
-    """``_probe``'s random-pack cases for a packing or geometry other than default, once a process."""
+    """``_probe``'s random-pack cases for a packing, geometry or dtype other than default, once a process."""
 
     try:
-        return _random_pack_cases(packing, geom=geom)
+        return _random_pack_cases(packing, geom=geom, dtype=dtype)
     except Exception as exc:  # noqa: BLE001 - a kernel that cannot build leaves the stock form serving
         return f"probe raised {type(exc).__name__}: {exc}"
 
@@ -1154,13 +1183,16 @@ def _contract(block: Any) -> Optional[str]:
             return f"routing geometry (hidden={hidden}, num_experts={num_experts}, top_k={top_k}) is unsupported"
         if tuple(router.weight.shape) != (num_experts, hidden // 4):
             return f"router weight is {tuple(router.weight.shape)}, want {(num_experts, hidden // 4)}"
+    stream_dtype = shared.gu_scales.dtype
+    if stream_dtype not in SUPPORTED_STREAM_DTYPES:
+        return f"shared gate+up scales dtype is {stream_dtype}, want one of {SUPPORTED_STREAM_DTYPES}"
     shapes = (
         (shared.gu_weight, (2 * shared_inter, hidden // per_word), mx.uint32),
-        (shared.gu_scales, (2 * shared_inter, hidden // GROUP_SIZE), mx.bfloat16),
-        (shared.gu_biases, (2 * shared_inter, hidden // GROUP_SIZE), mx.bfloat16),
+        (shared.gu_scales, (2 * shared_inter, hidden // GROUP_SIZE), stream_dtype),
+        (shared.gu_biases, (2 * shared_inter, hidden // GROUP_SIZE), stream_dtype),
         (down.weight, (hidden, shared_inter // per_word), mx.uint32),
-        (down.scales, (hidden, shared_inter // GROUP_SIZE), mx.bfloat16),
-        (down.biases, (hidden, shared_inter // GROUP_SIZE), mx.bfloat16),
+        (down.scales, (hidden, shared_inter // GROUP_SIZE), stream_dtype),
+        (down.biases, (hidden, shared_inter // GROUP_SIZE), stream_dtype),
     )
     for array, shape, dtype in shapes:
         if tuple(array.shape) != shape or array.dtype != dtype:
@@ -1189,20 +1221,26 @@ def install(layers, *, routed_glu, vec_lanes: Optional[int]) -> dict[str, Any]:
         why = _contract(block)
         packing = None
         geom = None
+        stream_dtype = mx.bfloat16
         if why is None:
             try:
                 packing = _packing.of_block(block)
                 geom = geometry_of(block, layer)
+                stream_dtype = check_stream_dtype(block.shared_expert.gu_scales.dtype, "moe_shared")
             except ValueError as exc:
                 why = str(exc)
-        if why is None and (packing != _packing.OPTIMIZED_SPEED or geom != DEFAULT_GEOMETRY):
-            why = _probe_packing(packing, geom)
+        if why is None and (
+            packing != _packing.OPTIMIZED_SPEED
+            or geom != DEFAULT_GEOMETRY
+            or stream_dtype != mx.bfloat16
+        ):
+            why = _probe_packing(packing, geom, stream_dtype)
         if why is None:
             router, gate, gu, down, shared_down = _block_packs(block)
             keys = mx.random.split(mx.random.key(7700 + index), 3)
-            x = (mx.random.normal((ROWS, geom.hidden), key=keys[0]) * 2.0).astype(mx.bfloat16)
-            hyper = mx.random.normal((1, ROWS, geom.hc_count * geom.hidden), key=keys[1]).astype(mx.bfloat16)
-            inject = mx.random.normal((1, ROWS, geom.hc_count), key=keys[2]).astype(mx.bfloat16)
+            x = (mx.random.normal((ROWS, geom.hidden), key=keys[0]) * 2.0).astype(stream_dtype)
+            hyper = mx.random.normal((1, ROWS, geom.hc_count * geom.hidden), key=keys[1]).astype(stream_dtype)
+            inject = mx.random.normal((1, ROWS, geom.hc_count), key=keys[2]).astype(stream_dtype)
             # The routed activations of this layer's own experts on this input.
             ids, _scores, _factor = _route.bind(
                 vec_lanes=vec_lanes,
@@ -1241,6 +1279,7 @@ def serves(block: Any) -> bool:
 def forward(block: Any, rows: mx.array, routed_glu, hyper: mx.array, inject: mx.array) -> mx.array:
     """The expert block at the verify width in four launches."""
 
+    dtype = check_stream_dtype(rows.dtype, "moe_shared")
     vec_lanes = int(getattr(block, _ATTR))
     packing = getattr(block, _PACKING_ATTR, None) or _packing.OPTIMIZED_SPEED
     geom = geometry_of(block, hc_count=int(inject.shape[-1]))
@@ -1250,7 +1289,7 @@ def forward(block: Any, rows: mx.array, routed_glu, hyper: mx.array, inject: mx.
         router,
         gate,
         gu,
-        _table_for_call(),
+        _table_for_call(dtype),
         vec_lanes=vec_lanes,
         shared_bits=packing.shared_bits,
         hidden=geom.hidden,
@@ -1268,10 +1307,10 @@ def forward(block: Any, rows: mx.array, routed_glu, hyper: mx.array, inject: mx.
         routed_h,
         down,
         expert_ids,
-        route_scores.astype(mx.bfloat16),
+        route_scores.astype(dtype),
         shared_h,
         shared_down,
-        shared_factor.astype(mx.bfloat16),
+        shared_factor.astype(dtype),
         hyper,
         inject,
         packing=packing,

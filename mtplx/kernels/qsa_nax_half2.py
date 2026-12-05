@@ -60,9 +60,11 @@ from mtplx import nax_detect
 
 __all__ = [
     "ENV_SWITCH",
+    "PAIR_ENV_SWITCH",
     "available",
     "choose_n_splits",
     "enabled",
+    "pair_enabled",
     "qsa_masked_sdpa_ballot",
     "qsa_nax_half2",
     "qsa_nax_half2_supported",
@@ -73,6 +75,7 @@ __all__ = [
 ]
 
 ENV_SWITCH = "MTPLX_QSA_NAX_HALF2"
+PAIR_ENV_SWITCH = "MTPLX_QSA_NAX_HALF2_PAIR"
 _OFF_VALUES = frozenset({"0", "off", "false", "no"})
 _LOG2E = 1.4426950408889634
 _NAX_DTYPES = (mx.bfloat16, mx.float16)
@@ -81,6 +84,7 @@ _ALL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 _LOCK = Lock()
 _STATS: dict[str, int] = {
     "nax_block_calls": 0,
+    "nax_paired_calls": 0,
     "nax_token_calls": 0,
     "ballot_calls": 0,
     "splitk_calls": 0,
@@ -102,6 +106,12 @@ def _bump(key: str) -> None:
 def enabled() -> bool:
     """Whether the ``half2`` NAX QSA path is enabled (default ON)."""
     raw = (os.environ.get(ENV_SWITCH) or "1").strip().lower()
+    return raw not in _OFF_VALUES
+
+
+def pair_enabled() -> bool:
+    """Whether paired-query NAX QSA prefill (``GQA <= 8``) is enabled (default ON)."""
+    raw = (os.environ.get(PAIR_ENV_SWITCH) or "1").strip().lower()
     return raw not in _OFF_VALUES
 
 
@@ -179,11 +189,16 @@ def choose_n_splits(
 # Kernel 1: Parameterized FP16 Hi+Lo (half2) NAX QSA Sparse Attention
 # ---------------------------------------------------------------------------
 
-def _build_nax_half2_header(head_dim: int, split_mode: bool) -> str:
+def _build_nax_half2_header(
+    head_dim: int,
+    split_mode: bool,
+    pair_mode: bool = False,
+) -> str:
     num_sgs = 2 if head_dim >= 128 else 1
     half_dim = head_dim // num_sgs
     out_groups = half_dim // 32
     split_flag = 1 if split_mode else 0
+    pair_flag = 1 if pair_mode else 0
     if out_groups not in (2, 4, 8):
         raise ValueError(f"unsupported head_dim={head_dim} for NAX half2 (out_groups={out_groups})")
     return f"""
@@ -198,6 +213,7 @@ using namespace metal;
 #define QSA_H2_HALF_DIM {half_dim}
 #define QSA_H2_OUT_GROUPS {out_groups}
 #define QSA_H2_SPLIT {split_flag}
+#define QSA_H2_PAIR {pair_flag}
 
 inline short2 qsa_h2_nax_coord(ushort lane) {{
     const short quad = short(lane >> 2);
@@ -212,11 +228,21 @@ struct QSAH2Wide8 {{
 }};
 
 template <typename E>
-inline QSAH2Wide8<E> qsa_h2_load8(const device E* base, uint at, uint stride, bool unit_aligned) {{
+inline vec<E, 4> qsa_h2_load4(const device E* p) {{
+    return *reinterpret_cast<const device vec<E, 4>*>(p);
+}}
+
+template <typename E>
+inline vec<E, 4> qsa_h2_load4(const constant E* p) {{
+    return *reinterpret_cast<const constant vec<E, 4>*>(p);
+}}
+
+template <typename E, typename Ptr>
+inline QSAH2Wide8<E> qsa_h2_load8(Ptr base, uint at, uint stride, bool unit_aligned) {{
     QSAH2Wide8<E> out;
     if (unit_aligned) {{
-        const vec<E, 4> lo = *reinterpret_cast<const device vec<E, 4>*>(base + at);
-        const vec<E, 4> hi = *reinterpret_cast<const device vec<E, 4>*>(base + at + 4u);
+        const vec<E, 4> lo = qsa_h2_load4<E>(base + at);
+        const vec<E, 4> hi = qsa_h2_load4<E>(base + at + 4u);
         QSA_H2_UNROLL for (short i = 0; i < 4; ++i) {{
             out.e[i] = lo[i];
             out.e[4 + i] = hi[i];
@@ -229,11 +255,41 @@ inline QSAH2Wide8<E> qsa_h2_load8(const device E* base, uint at, uint stride, bo
     return out;
 }}
 
+#if QSA_H2_PAIR
+#define QSA_H2_PAIR_ADVANCE(BASE, REM, CID, CURB, OK_BASE, ID_BASE, COMP)         \\
+    {{                                                                            \\
+        while ((REM) == 0u && (BASE) < k_len) {{                                  \\
+            const int slot_i = (BASE) + int(lane);                                \\
+            bool ok = false;                                                      \\
+            int cand = 0x7fffffff;                                                \\
+            if (slot_i < k_len) {{                                                \\
+                if (bool(idx_valid[(OK_BASE) + size_t(slot_i) * ok_k_stride])) {{ \\
+                    const int v = int(idx_buf[(ID_BASE) + size_t(slot_i) * id_k_stride]); \\
+                    if (v >= 0 && v < (COMP) && v * BLOCK_TOKENS < cap) {{        \\
+                        ok = true;                                                \\
+                        cand = v;                                                 \\
+                    }}                                                            \\
+                }}                                                                \\
+            }}                                                                    \\
+            (CID) = cand;                                                         \\
+            (REM) = uint(simd_vote::vote_t(simd_ballot(ok)));                     \\
+            (BASE) += 32;                                                         \\
+        }}                                                                        \\
+        if ((REM) != 0u) {{                                                       \\
+            const uint lsb = metal::ctz(REM);                                     \\
+            (REM) &= ((REM) - 1u);                                                \\
+            (CURB) = simd_shuffle((CID), ushort(lsb));                            \\
+        }} else {{                                                                \\
+            (CURB) = 0x7fffffff;                                                  \\
+        }}                                                                        \\
+    }}
+#endif
+
 #define QSA_H2_PV_GROUP(GROUP, DEST)                                                \\
     {{                                                                              \\
         const uint g_at = uint((GROUP) * 32) * v_step;                              \\
-        const QSAH2Wide8<T> v0 = qsa_h2_load8(v_lane, v_at0 + g_at, v_step, v_vec); \\
-        const QSAH2Wide8<T> v1 = qsa_h2_load8(v_lane, v_at1 + g_at, v_step, v_vec); \\
+        const QSAH2Wide8<T> v0 = qsa_h2_load8<T>(v_lane, v_at0 + g_at, v_step, v_vec); \\
+        const QSAH2Wide8<T> v1 = qsa_h2_load8<T>(v_lane, v_at1 + g_at, v_step, v_vec); \\
         QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {{                     \\
             const short at = (elem >> 2) * 8 + (elem & 3);                          \\
             pv_b[at] = v0.e[elem];                                                  \\
@@ -245,8 +301,8 @@ inline QSAH2Wide8<E> qsa_h2_load8(const device E* base, uint at, uint stride, bo
         }}                                                                          \\
         mm_pv.run(pv_a, pv_b, DEST);                                                \\
         if (has_hi_half) {{                                                         \\
-            const QSAH2Wide8<T> v2 = qsa_h2_load8(v_lane, v_at2 + g_at, v_step, v_vec); \\
-            const QSAH2Wide8<T> v3 = qsa_h2_load8(v_lane, v_at3 + g_at, v_step, v_vec); \\
+            const QSAH2Wide8<T> v2 = qsa_h2_load8<T>(v_lane, v_at2 + g_at, v_step, v_vec); \\
+            const QSAH2Wide8<T> v3 = qsa_h2_load8<T>(v_lane, v_at3 + g_at, v_step, v_vec); \\
             QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {{                 \\
                 const short at = (elem >> 2) * 8 + (elem & 3);                      \\
                 pv_b[at] = v2.e[elem];                                              \\
@@ -315,6 +371,29 @@ _NAX_HALF2_SOURCE = r"""
     const int cap = int(k_shape[2]);
     const int rows = int(q_shape[2]);
     const int k_len = int(idx_buf_shape[2]);
+
+#if QSA_H2_PAIR
+    (void)split;
+    const int kv_head = work % kv_heads;
+    const int pair_idx = work / kv_heads;
+    const int r0 = pair_idx * 2;
+    const int r1 = r0 + 1;
+    const bool has_r1 = (r1 < rows);
+    const int q_head_base = kv_head * GQA;
+
+    const int pos_start = int(params[0]);
+    const int total_tokens = int(params[1]);
+    const int query_pos0 = pos_start + r0;
+    const int complete_blocks0 = (query_pos0 + 1) / BLOCK_TOKENS;
+    const int tail_start0 = complete_blocks0 * BLOCK_TOKENS;
+    const int tail_count0 = metal::max(0, metal::min(query_pos0 + 1, total_tokens) - tail_start0);
+    const int query_pos1 = pos_start + r1;
+    const int complete_blocks1 = has_r1 ? ((query_pos1 + 1) / BLOCK_TOKENS) : 0;
+    const int tail_start1 = complete_blocks1 * BLOCK_TOKENS;
+    const int tail_count1 = has_r1
+        ? metal::max(0, metal::min(query_pos1 + 1, total_tokens) - tail_start1)
+        : 0;
+#else
     const int gqa_tiles = (GQA + 15) / 16;
 
     const int gqa_tile = work % gqa_tiles;
@@ -346,6 +425,7 @@ _NAX_HALF2_SOURCE = r"""
 
     const int t_beg = (N_SPLITS == 1) ? 0 : ((split * total_tiles) / N_SPLITS);
     const int t_end = (N_SPLITS == 1) ? total_tiles : (((split + 1) * total_tiles) / N_SPLITS);
+#endif
 
     const short2 sc = qsa_h2_nax_coord(lane);
 
@@ -419,25 +499,28 @@ _NAX_HALF2_SOURCE = r"""
     const bool v_vec = (v_step == 1u) && ((uint(v_strides[0]) & 3u) == 0u) && ((uint(v_strides[1]) & 3u) == 0u) && ((uint(v_strides[2]) & 3u) == 0u);
 
     const int lane_dim = half_base + 2 * int(sc.x);
-    const device T* k_lane = k + (size_t(batch) * size_t(k_strides[0]) +
+    auto k_lane = k + (size_t(batch) * size_t(k_strides[0]) +
         size_t(kv_head) * size_t(k_strides[1]) +
         size_t(lane_dim) * size_t(k_strides[3]));
-    const device T* v_lane = v + (size_t(batch) * size_t(v_strides[0]) +
+    auto v_lane = v + (size_t(batch) * size_t(v_strides[0]) +
         size_t(kv_head) * size_t(v_strides[1]) +
         size_t(lane_dim) * size_t(v_strides[3]));
 
     T q_frag[QK_STEPS][16];
+#if QSA_H2_PAIR
+    const int h_local = int(sc.y);
     QSA_H2_UNROLL for (int step = 0; step < QK_STEPS; ++step) {
         QSA_H2_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
-            const int m_row = int(sc.y) + int(row_part) * 8;
+            const bool active = (h_local < GQA) && (row_part == 0 || has_r1);
             QSAH2Wide8<T> loaded;
-            if (m_row < live_heads) {
-                const int q_head = q_head_base + m_row;
-                const device T* q_lane = q + (size_t(batch) * size_t(q_strides[0]) +
+            if (active) {
+                const int q_head = q_head_base + h_local;
+                const int q_row = (row_part == 0) ? r0 : r1;
+                auto q_lane = q + (size_t(batch) * size_t(q_strides[0]) +
                     size_t(q_head) * size_t(q_strides[1]) +
-                    size_t(row) * size_t(q_strides[2]) +
+                    size_t(q_row) * size_t(q_strides[2]) +
                     size_t(lane_dim) * size_t(q_strides[3]));
-                loaded = qsa_h2_load8(q_lane, uint(step * 32) * q_step, q_step, q_vec);
+                loaded = qsa_h2_load8<T>(q_lane, uint(step * 32) * q_step, q_step, q_vec);
             } else {
                 QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {
                     loaded.e[elem] = T(0);
@@ -448,13 +531,29 @@ _NAX_HALF2_SOURCE = r"""
             }
         }
     }
-
-    const size_t id_row_base = size_t(batch) * size_t(idx_buf_strides[0]) +
-        size_t(row) * size_t(idx_buf_strides[1]);
-    const size_t ok_row_base = size_t(batch) * size_t(idx_valid_strides[0]) +
-        size_t(row) * size_t(idx_valid_strides[1]);
-    const size_t id_k_stride = size_t(idx_buf_strides[2]);
-    const size_t ok_k_stride = size_t(idx_valid_strides[2]);
+#else
+    QSA_H2_UNROLL for (int step = 0; step < QK_STEPS; ++step) {
+        QSA_H2_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
+            const int m_row = int(sc.y) + int(row_part) * 8;
+            QSAH2Wide8<T> loaded;
+            if (m_row < live_heads) {
+                const int q_head = q_head_base + m_row;
+                auto q_lane = q + (size_t(batch) * size_t(q_strides[0]) +
+                    size_t(q_head) * size_t(q_strides[1]) +
+                    size_t(row) * size_t(q_strides[2]) +
+                    size_t(lane_dim) * size_t(q_strides[3]));
+                loaded = qsa_h2_load8<T>(q_lane, uint(step * 32) * q_step, q_step, q_vec);
+            } else {
+                QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {
+                    loaded.e[elem] = T(0);
+                }
+            }
+            QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {
+                q_frag[step][(elem >> 2) * 8 + row_part * 4 + (elem & 3)] = loaded.e[elem];
+            }
+        }
+    }
+#endif
 
     float row_max[2] = {-1.0e38f, -1.0e38f};
     float row_sum[2] = {0.0f, 0.0f};
@@ -462,6 +561,94 @@ _NAX_HALF2_SOURCE = r"""
 
     // Compact 4 KiB TG exchange maximizes resident TGs per GPU core on Apple Silicon.
     threadgroup float exchange[2 * EXCHANGE];
+
+#if QSA_H2_PAIR
+    const int safe_r1 = has_r1 ? r1 : r0;
+    const size_t id_row0_base = size_t(batch) * size_t(idx_buf_strides[0]) +
+        size_t(r0) * size_t(idx_buf_strides[1]);
+    const size_t ok_row0_base = size_t(batch) * size_t(idx_valid_strides[0]) +
+        size_t(r0) * size_t(idx_valid_strides[1]);
+    const size_t id_row1_base = size_t(batch) * size_t(idx_buf_strides[0]) +
+        size_t(safe_r1) * size_t(idx_buf_strides[1]);
+    const size_t ok_row1_base = size_t(batch) * size_t(idx_valid_strides[0]) +
+        size_t(safe_r1) * size_t(idx_valid_strides[1]);
+    const size_t id_k_stride = size_t(idx_buf_strides[2]);
+    const size_t ok_k_stride = size_t(idx_valid_strides[2]);
+
+    int base0 = 0;
+    uint rem0 = 0u;
+    int cid0 = 0x7fffffff;
+    int b0 = 0x7fffffff;
+    QSA_H2_PAIR_ADVANCE(base0, rem0, cid0, b0, ok_row0_base, id_row0_base, complete_blocks0)
+
+    int base1 = has_r1 ? 0 : k_len;
+    uint rem1 = 0u;
+    int cid1 = 0x7fffffff;
+    int b1 = 0x7fffffff;
+    if (has_r1) {
+        QSA_H2_PAIR_ADVANCE(base1, rem1, cid1, b1, ok_row1_base, id_row1_base, complete_blocks1)
+    }
+
+    const int local_blk = int(lane) / BLOCK_TOKENS;
+    const int within = int(lane) - local_blk * BLOCK_TOKENS;
+    bool pair_done = false;
+    while (!pair_done) {
+        bool slot_ok0 = false;
+        bool slot_ok1 = false;
+        int slot_tok = 0;
+        if (b0 != 0x7fffffff || b1 != 0x7fffffff) {
+            for (int s = 0; s < TILE_BLOCKS; ++s) {
+                if (b0 == 0x7fffffff && b1 == 0x7fffffff) {
+                    break;
+                }
+                const int bid = metal::min(b0, b1);
+                const bool in0 = (b0 == bid);
+                const bool in1 = (b1 == bid);
+                if (local_blk == s) {
+                    const int t = bid * BLOCK_TOKENS + within;
+                    if (t < cap) {
+                        slot_ok0 = in0;
+                        slot_ok1 = in1;
+                        slot_tok = t;
+                    }
+                }
+                if (in0) {
+                    QSA_H2_PAIR_ADVANCE(base0, rem0, cid0, b0, ok_row0_base, id_row0_base, complete_blocks0)
+                }
+                if (in1) {
+                    QSA_H2_PAIR_ADVANCE(base1, rem1, cid1, b1, ok_row1_base, id_row1_base, complete_blocks1)
+                }
+            }
+        } else {
+            pair_done = true;
+            const int t = tail_start0 + int(lane);
+            if (t >= 0 && t < total_tokens && t < cap) {
+                if (int(lane) < tail_count0) {
+                    slot_ok0 = true;
+                    slot_tok = t;
+                }
+                if (has_r1 && complete_blocks1 == complete_blocks0 && int(lane) < tail_count1) {
+                    slot_ok1 = true;
+                    slot_tok = t;
+                }
+            }
+        }
+
+        const uint tile_mask0 = uint(simd_vote::vote_t(simd_ballot(slot_ok0)));
+        const uint tile_mask1 = uint(simd_vote::vote_t(simd_ballot(slot_ok1)));
+        const uint tile_mask = tile_mask0 | tile_mask1;
+        if (tile_mask == 0u) {
+            continue;
+        }
+        const int first_valid_tok = simd_shuffle(slot_tok, ushort(metal::ctz(tile_mask)));
+        const int safe_tok = (slot_ok0 || slot_ok1) ? slot_tok : first_valid_tok;
+#else
+    const size_t id_row_base = size_t(batch) * size_t(idx_buf_strides[0]) +
+        size_t(row) * size_t(idx_buf_strides[1]);
+    const size_t ok_row_base = size_t(batch) * size_t(idx_valid_strides[0]) +
+        size_t(row) * size_t(idx_valid_strides[1]);
+    const size_t id_k_stride = size_t(idx_buf_strides[2]);
+    const size_t ok_k_stride = size_t(idx_valid_strides[2]);
 
     for (int tile_index = t_beg; tile_index < t_end; ++tile_index) {
         bool slot_ok = false;
@@ -510,6 +697,7 @@ _NAX_HALF2_SOURCE = r"""
         }
         const int first_valid_tok = simd_shuffle(slot_tok, ushort(metal::ctz(tile_mask)));
         const int safe_tok = slot_ok ? slot_tok : first_valid_tok;
+#endif
 
         const uint tok0 = uint(simd_shuffle(safe_tok, ushort(sc.y)));
         const uint tok1 = uint(simd_shuffle(safe_tok, ushort(sc.y + 8)));
@@ -534,10 +722,10 @@ _NAX_HALF2_SOURCE = r"""
                 qk_a[elem] = q_frag[step][elem];
             }
             const uint d_off = uint(step * 32) * k_step;
-            const QSAH2Wide8<T> l0 = qsa_h2_load8(k_lane, k_at0 + d_off, k_step, k_vec);
-            const QSAH2Wide8<T> l1 = qsa_h2_load8(k_lane, k_at1 + d_off, k_step, k_vec);
-            const QSAH2Wide8<T> l2 = qsa_h2_load8(k_lane, k_at2 + d_off, k_step, k_vec);
-            const QSAH2Wide8<T> l3 = qsa_h2_load8(k_lane, k_at3 + d_off, k_step, k_vec);
+            const QSAH2Wide8<T> l0 = qsa_h2_load8<T>(k_lane, k_at0 + d_off, k_step, k_vec);
+            const QSAH2Wide8<T> l1 = qsa_h2_load8<T>(k_lane, k_at1 + d_off, k_step, k_vec);
+            const QSAH2Wide8<T> l2 = qsa_h2_load8<T>(k_lane, k_at2 + d_off, k_step, k_vec);
+            const QSAH2Wide8<T> l3 = qsa_h2_load8<T>(k_lane, k_at3 + d_off, k_step, k_vec);
             QSA_H2_UNROLL for (short elem = 0; elem < 8; ++elem) {
                 const short dst_base = (elem >> 2) * 16 + (elem & 3);
                 qk_b[dst_base + 0] = l0.e[elem];
@@ -571,14 +759,20 @@ _NAX_HALF2_SOURCE = r"""
         float probabilities[16];
         float correction[2];
         QSA_H2_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
+#if QSA_H2_PAIR
+            const bool live_row = (int(sc.y) < GQA) && (row_part == 0 || has_r1);
+            const uint row_tile_mask = (row_part == 0) ? tile_mask0 : tile_mask1;
+#else
             const int m_row = int(sc.y) + int(row_part) * 8;
             const bool live_row = m_row < live_heads;
+            const uint row_tile_mask = tile_mask;
+#endif
             float tile_max = -1.0e38f;
             QSA_H2_UNROLL for (short n_half = 0; n_half < 2; ++n_half) {
                 QSA_H2_UNROLL for (short col = 0; col < 4; ++col) {
                     const short at = n_half * 8 + row_part * 4 + col;
                     const uint bit = uint(n_half) * 16u + uint(sc.x) + uint(col);
-                    const bool tok_ok = ((tile_mask >> bit) & 1u) != 0u;
+                    const bool tok_ok = ((row_tile_mask >> bit) & 1u) != 0u;
                     const float score = (live_row && tok_ok)
                         ? (scores[at] * score_scale_log2)
                         : -1.0e38f;
@@ -652,7 +846,33 @@ _NAX_HALF2_SOURCE = r"""
     }
 
     const int q_heads = int(q_shape[1]);
-#if !QSA_H2_SPLIT
+#if QSA_H2_PAIR
+    QSA_H2_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
+        const int h_local = int(sc.y);
+        if (h_local >= GQA || (row_part == 1 && !has_r1)) {
+            continue;
+        }
+        const int q_head = q_head_base + h_local;
+        const int out_row = (row_part == 0) ? r0 : r1;
+        const float inv_sum = (row_sum[row_part] > 0.0f) ? (1.0f / row_sum[row_part]) : 0.0f;
+        const size_t out_base =
+            (((size_t(batch) * size_t(q_heads) + size_t(q_head)) * size_t(rows) + size_t(out_row))
+                * size_t(HEAD_DIM))
+            + size_t(half_base);
+        QSA_H2_STORE_DIRECT(0, out_0)
+        QSA_H2_STORE_DIRECT(1, out_1)
+#if QSA_H2_OUT_GROUPS >= 4
+        QSA_H2_STORE_DIRECT(2, out_2)
+        QSA_H2_STORE_DIRECT(3, out_3)
+#endif
+#if QSA_H2_OUT_GROUPS >= 8
+        QSA_H2_STORE_DIRECT(4, out_4)
+        QSA_H2_STORE_DIRECT(5, out_5)
+        QSA_H2_STORE_DIRECT(6, out_6)
+        QSA_H2_STORE_DIRECT(7, out_7)
+#endif
+    }
+#elif !QSA_H2_SPLIT
     QSA_H2_UNROLL for (short row_part = 0; row_part < 2; ++row_part) {
         const int m_row = int(sc.y) + int(row_part) * 8;
         if (m_row >= live_heads) {
@@ -945,14 +1165,14 @@ _BALLOT_SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=8)
-def _nax_half2_kernel(head_dim: int, split_mode: bool):
-    suffix = "split" if split_mode else "direct"
+@lru_cache(maxsize=16)
+def _nax_half2_kernel(head_dim: int, split_mode: bool, pair_mode: bool = False):
+    suffix = "split" if split_mode else ("pair" if pair_mode else "direct")
     return mx.fast.metal_kernel(
         name=f"mtplx_qsa_nax_half2_d{head_dim}_{suffix}",
         input_names=["q", "k", "v", "idx_buf", "idx_valid", "params"],
         output_names=["o_part", "ml_part"] if split_mode else ["out"],
-        header=_build_nax_half2_header(head_dim, split_mode),
+        header=_build_nax_half2_header(head_dim, split_mode, pair_mode=pair_mode),
         source=_NAX_HALF2_SOURCE,
         ensure_row_contiguous=False,
     )
@@ -1070,6 +1290,7 @@ def _dispatch_nax_half2(
     compress_ratio: int,
     output_dtype: mx.Dtype,
     n_splits: int | None,
+    paired: bool | None = None,
 ) -> mx.array:
     b, hq, rows, hd = (int(x) for x in queries.shape)
     hkv = int(keys.shape[1])
@@ -1078,14 +1299,53 @@ def _dispatch_nax_half2(
     k_len = int(idx_3d.shape[2])
     tile_blocks = 32 // compress_ratio
     total_tiles = ((k_len + tile_blocks - 1) // tile_blocks + 1) if token_mode == 0 else ((k_len + 31) // 32)
+    pair_eligible = (token_mode == 0) and (gqa <= 8) and (rows >= 2)
+    pair_rows = (rows + 1) // 2
+    if paired is True:
+        use_pair = pair_eligible
+    elif paired is False:
+        use_pair = False
+    elif pair_eligible and pair_enabled():
+        if n_splits is not None:
+            use_pair = int(n_splits) <= 1
+        else:
+            auto_splits = choose_n_splits(rows, hkv, gqa_tiles, total_tiles, batch=b)
+            use_pair = (auto_splits == 1) or (b * pair_rows * hkv >= 32)
+    else:
+        use_pair = False
+
+    threads = 64 if hd >= 128 else 32
+    scale_log2_bits = _f32_bits(float(scale) * _LOG2E)
+
+    if use_pair:
+        _bump("nax_paired_calls")
+        template = [
+            ("T", queries.dtype),
+            ("OUT_T", output_dtype),
+            ("GQA", gqa),
+            ("BLOCK_TOKENS", compress_ratio),
+            ("TOKEN_MODE", 0),
+            ("N_SPLITS", 1),
+            ("SCALE_LOG2_BITS", scale_log2_bits),
+        ]
+        grid = (threads, pair_rows * hkv, b)
+        tg = (threads, 1, 1)
+        (out,) = _nax_half2_kernel(hd, False, pair_mode=True)(
+            inputs=[queries, keys, values, idx_3d, valid_3d, params],
+            template=template,
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(b, hq, rows, hd)],
+            output_dtypes=[output_dtype],
+        )
+        return out
+
     splits = (
         int(n_splits)
         if n_splits is not None
         else choose_n_splits(rows, hkv, gqa_tiles, total_tiles, batch=b)
     )
     splits = max(1, min(splits, max(1, total_tiles)))
-    threads = 64 if hd >= 128 else 32
-    scale_log2_bits = _f32_bits(float(scale) * _LOG2E)
 
     template = [
         ("T", queries.dtype),
@@ -1100,7 +1360,7 @@ def _dispatch_nax_half2(
     tg = (threads, 1, 1)
 
     if splits == 1:
-        (out,) = _nax_half2_kernel(hd, False)(
+        (out,) = _nax_half2_kernel(hd, False, pair_mode=False)(
             inputs=[queries, keys, values, idx_3d, valid_3d, params],
             template=template,
             grid=grid,
@@ -1111,7 +1371,7 @@ def _dispatch_nax_half2(
         return out
 
     _bump("splitk_calls")
-    o_part, ml_part = _nax_half2_kernel(hd, True)(
+    o_part, ml_part = _nax_half2_kernel(hd, True, pair_mode=False)(
         inputs=[queries, keys, values, idx_3d, valid_3d, params],
         template=template,
         grid=grid,
@@ -1301,14 +1561,18 @@ def qsa_nax_half2(
     compress_ratio: int = 4,
     output_dtype: mx.Dtype | None = None,
     n_splits: int | None = None,
+    paired: bool | None = None,
     allow_fallback: bool = True,
 ) -> mx.array:
     """Block-sparse QSA attention using FP16 Hi+Lo (``half2``) packed-K NAX MMA.
 
     Supports arbitrary ``(B, Hq, Hkv, D, K_blk, compress_ratio)`` geometries,
     both host-int and device-array ``pos_start``/``total_tokens``, ``mx.compile``,
-    and ``ReplaySite``.  Falls back cleanly to ``qsa_masked_sdpa_ballot`` on
-    M1-M4 GPUs or FP32 inputs.
+    and ``ReplaySite``.  When ``GQA <= 8`` and ``rows >= 2`` at prefill widths,
+    automatically packs two adjacent query tokens into rows ``0..7`` and ``8..15``
+    of one 16-row NAX tile and walks the sorted union of their block selections
+    on the fly.  Falls back cleanly to ``qsa_masked_sdpa_ballot`` on M1-M4 GPUs
+    or FP32 inputs.
     """
     if not math.isfinite(float(scale)) or float(scale) <= 0.0:
         raise ValueError(f"scale must be finite and positive, got {scale}")
@@ -1336,6 +1600,7 @@ def qsa_nax_half2(
             compress_ratio=int(compress_ratio),
             output_dtype=out_dtype,
             n_splits=n_splits,
+            paired=paired,
         )
 
     if not allow_fallback:

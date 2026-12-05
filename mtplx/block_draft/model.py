@@ -62,8 +62,20 @@ class TargetHead:
     def embed(self, token_ids: mx.array) -> mx.array:
         return self._embed(token_ids)
 
+    @staticmethod
+    def _head_stream_dtype(head: Any, fallback: mx.Dtype) -> mx.Dtype:
+        scales = getattr(head, "scales", None)
+        if isinstance(scales, mx.array) and scales.dtype in (mx.float16, mx.bfloat16):
+            return scales.dtype
+        weight = getattr(head, "weight", None)
+        if isinstance(weight, mx.array) and weight.dtype in (mx.float16, mx.bfloat16):
+            return weight.dtype
+        return fallback
+
     def logits(self, rows: mx.array) -> mx.array:
-        return self._head.as_linear(rows) if self._tied else self._head(rows)
+        target_dt = self._head_stream_dtype(self._head, rows.dtype)
+        rows_in = rows if rows.dtype == target_dt else rows.astype(target_dt)
+        return self._head.as_linear(rows_in) if self._tied else self._head(rows_in)
 
     def rows(self, token_ids: mx.array) -> mx.array:
         """Dense head rows for ``token_ids`` (any shape), in float32."""
@@ -299,34 +311,44 @@ class _CodeBridge(nn.Module):
     def __call__(self, out: mx.array, layer: int, anchor: mx.array, next_norm: nn.RMSNorm):
         """One write after ``layer``: returns ``(next layer's input, new stream, stash)``."""
 
-        raw = out.astype(mx.bfloat16)
+        stream_dtype = out.dtype if out.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16
+        raw = out if out.dtype == stream_dtype else out.astype(stream_dtype)
         f = raw.astype(mx.float32)
         rms = mx.sqrt(mx.maximum(mx.mean(f * f, axis=-1), _F32_TINY))  # [1, T]
-        normalized = (f / (rms[..., None] + self.eps)).astype(mx.bfloat16)
-        projected = (normalized @ self.read[layer].T).astype(mx.float32)
+        normalized = (f / (rms[..., None] + self.eps)).astype(stream_dtype)
+        read_w = self.read[layer]
+        if read_w.dtype != stream_dtype:
+            read_w = read_w.astype(stream_dtype)
+        projected = (normalized @ read_w.T).astype(mx.float32)
         length = mx.sqrt(mx.sum(projected * projected, axis=-1, keepdims=True))
-        codes = (math.sqrt(self.code_size) * projected / (length + self.eps)).astype(mx.bfloat16)
-        anchor_code = self._exact_codes(anchor).astype(mx.bfloat16).reshape(1, 1, -1)
+        codes = (math.sqrt(self.code_size) * projected / (length + self.eps)).astype(stream_dtype)
+        anchor_code = self._exact_codes(anchor).astype(stream_dtype).reshape(1, 1, -1)
         codes = mx.concatenate([anchor_code, codes[:, 1:]], axis=1)
 
         # Row t's gate reads its own code and its left neighbour's; the bias
         # joins in float32, after the three products are rounded.
-        own_gate = codes @ self.gate.weight.T
-        sender_gate = codes @ self.sender_gate.weight.T
-        value = codes @ self.value.weight.T
+        gate_w = self.gate.weight if self.gate.weight.dtype == stream_dtype else self.gate.weight.astype(stream_dtype)
+        sg_w = self.sender_gate.weight if self.sender_gate.weight.dtype == stream_dtype else self.sender_gate.weight.astype(stream_dtype)
+        val_w = self.value.weight if self.value.weight.dtype == stream_dtype else self.value.weight.astype(stream_dtype)
+        own_gate = codes @ gate_w.T
+        sender_gate = codes @ sg_w.T
+        value = codes @ val_w.T
         gate = mx.sigmoid(
             own_gate[:, 1:].astype(mx.float32)
             + sender_gate[:, :-1].astype(mx.float32)
             + self.gate.bias.astype(mx.float32)
         )
         message = gate * value[:, :-1].astype(mx.float32)
-        message = mx.concatenate([mx.zeros_like(message[:, :1]), message], axis=1).astype(mx.bfloat16)
-        delta = (message @ self.write[layer].T).astype(mx.float32)
-        written = (f + rms[..., None] * delta).astype(mx.bfloat16)  # the anchor row's message is zero
+        message = mx.concatenate([mx.zeros_like(message[:, :1]), message], axis=1).astype(stream_dtype)
+        write_w = self.write[layer]
+        if write_w.dtype != stream_dtype:
+            write_w = write_w.astype(stream_dtype)
+        delta = (message @ write_w.T).astype(mx.float32)
+        written = (f + rms[..., None] * delta).astype(stream_dtype)  # the anchor row's message is zero
 
         x = written.astype(mx.float32)
-        unit = (x * mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + next_norm.eps)).astype(mx.bfloat16)
-        normed = (unit.astype(mx.float32) * next_norm.weight.astype(mx.float32)).astype(mx.bfloat16)
+        unit = (x * mx.rsqrt(mx.mean(x * x, axis=-1, keepdims=True) + next_norm.eps)).astype(stream_dtype)
+        normed = (unit.astype(mx.float32) * next_norm.weight.astype(mx.float32)).astype(stream_dtype)
         stash = (f[0], rms[0], own_gate[0].astype(mx.float32))
         return normed, written, stash
 
@@ -372,7 +394,11 @@ class BlockDrafter(nn.Module):
     def observe(self, ring: ContextRing, taps: mx.array, position: int) -> None:
         """Add committed positions ``position ..`` (their concatenated taps) to ``ring``."""
 
-        context = self.hidden_norm(self.fc(taps.reshape(1, -1, taps.shape[-1])))
+        drafter_dt = self.hidden_norm.weight.dtype
+        taps_3d = taps.reshape(1, -1, taps.shape[-1])
+        if drafter_dt in (mx.bfloat16, mx.float16) and taps_3d.dtype != drafter_dt:
+            taps_3d = taps_3d.astype(drafter_dt)
+        context = self.hidden_norm(self.fc(taps_3d))
         pairs = [layer.self_attn.key_value(context, position) for layer in self.layers]
         ring.append([k for k, _ in pairs], [v for _, v in pairs], position)
 
@@ -399,6 +425,9 @@ class BlockDrafter(nn.Module):
         position = ring.end
         block = mx.array([[anchor] + [spec.mask_token_id] * spec.drafts_per_block], dtype=mx.int32)
         h = target.embed(block)
+        drafter_dt = self.hidden_norm.weight.dtype
+        if drafter_dt in (mx.bfloat16, mx.float16) and h.dtype != drafter_dt:
+            h = h.astype(drafter_dt)
         x, residual = self.layers[0].input_layernorm(h), h
         stash = None
         anchor_id = block[0, 0]
@@ -500,14 +529,19 @@ def load_block_drafter(
     quant_bits: int | None = None,
     quant_group_size: int = 64,
     quantize_selector: bool = False,
+    target_dtype: mx.Dtype | None = None,
 ) -> BlockDrafter:
     """Load an MTPLX-trained (or compatible) block drafter with strict name and shape checks.
 
     Supports pre-quantized checkpoints (via ``config.json`` ``quantization`` or
     ``.scales`` tensors) as well as on-the-fly quantization controlled by
     ``quant_bits`` or ``MTPLX_BLOCK_DRAFTER_BITS`` (``4``/``8``; ``0``/``16``
-    keeps high precision). Defaults to ``quant_bits=None`` so unquantized
-    checkpoints keep their original precision unless requested.
+    keeps high precision). When ``target_dtype`` (``mx.float16`` or
+    ``mx.bfloat16``) is provided, casts all floating drafter weights, scales,
+    biases, norms, gated convolutions, selector projections, and code-bridge
+    tensors to ``target_dtype`` before optional quantization so FP16 targets
+    never promote ``StaticContextRing`` to FP32 or drop NAX Q4 / shared-4
+    drafter attention.
     """
 
     root = Path(path)
@@ -521,6 +555,19 @@ def load_block_drafter(
     if not tensors:
         raise FileNotFoundError(f"no weights in {root}")
     named = _our_names(tensors, spec)
+    if target_dtype is not None and target_dtype in (mx.float16, mx.bfloat16):
+        named = {
+            name: (
+                tensor.astype(target_dtype)
+                if (
+                    isinstance(tensor, mx.array)
+                    and mx.issubdtype(tensor.dtype, mx.floating)
+                    and tensor.dtype != target_dtype
+                )
+                else tensor
+            )
+            for name, tensor in named.items()
+        }
     prequant = prepare_prequantized_drafter(drafter, raw_config, named)
     drafter.load_weights(list(named.items()), strict=True)
     mx.eval(drafter.parameters())

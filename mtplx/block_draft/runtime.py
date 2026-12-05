@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import mlx.core as mx
@@ -33,6 +33,7 @@ from .kernels import (
     metal_propose_kernels_available,
     qkv_split_norm_rope,
     ring_gqa_attention,
+    sampled_chain_walk,
 )
 from .model import BlockDrafter, BlockProposal, TargetHead
 from .quantize import drafter_quantization_info
@@ -208,6 +209,29 @@ class StaticContextRing:
         self.end = 0
         self.initialized = False
 
+    def clone(self) -> "StaticContextRing":
+        """Return an isolated private-buffer clone safe for in-place Metal replay."""
+
+        from ..engine.site import private_copy
+
+        out = StaticContextRing.__new__(StaticContextRing)
+        out.num_layers = self.num_layers
+        out.num_kv_heads = self.num_kv_heads
+        out.head_dim = self.head_dim
+        out.capacity = self.capacity
+        out.bounded = self.bounded
+        out.window = self.window
+        out.dtype = self.dtype
+        out.start = self.start
+        out.end = self.end
+        out.initialized = self.initialized
+        out.allocations = self.allocations
+        out.keys = [private_copy(k) for k in self.keys]
+        out.values = [private_copy(v) for v in self.values]
+        if out.keys or out.values:
+            mx.eval(*out.keys, *out.values)
+        return out
+
     def grow_to(self, needed: int) -> None:
         """Grow an unbounded ring to the next power-of-2 capacity >= ``needed``."""
 
@@ -276,6 +300,7 @@ class FastBlockDrafterRuntime:
 
         self._extra_pins: list[mx.array] = []
         self._extra_pin_ids: set[int] = set()
+        self._shared_pins: dict[tuple[Any, ...], mx.array] = {}
         self._fused_qkv: list[Any | None] = []
         self._fused_kv: list[Any | None] = []
         self._fused_gu: list[Any | None] = []
@@ -323,6 +348,20 @@ class FastBlockDrafterRuntime:
                 fresh.append(arr)
         if fresh:
             mx.eval(*fresh)
+
+    def _get_or_pin(
+        self,
+        key: tuple[Any, ...],
+        factory: Callable[[], mx.array],
+    ) -> mx.array:
+        """Share geometry-dependent constant pins across compiled programs (bounded pins)."""
+        cached = self._shared_pins.get(key)
+        if cached is not None:
+            return cached
+        arr = factory()
+        self._shared_pins[key] = arr
+        self._register_pins([arr])
+        return arr
 
     def _all_pins(self) -> list[mx.array]:
         arrays: list[mx.array] = []
@@ -461,17 +500,29 @@ class FastBlockDrafterRuntime:
         )
 
     def _infer_kv_dtype(self, taps_dtype: mx.Dtype) -> mx.Dtype:
-        """Match the exact dtype produced by ``drafter.observe`` for ``taps_dtype``."""
+        """Keep ring KV in the drafter's native stream dtype (never promote fp16+bf16 to fp32)."""
 
+        norm_dtype = self.drafter.hidden_norm.weight.dtype
+        if norm_dtype in (mx.bfloat16, mx.float16):
+            return norm_dtype
         fc = self.drafter.fc
-        fc_dtype = fc.scales.dtype if hasattr(fc, "scales") else fc.weight.dtype
+        fc_has_scales = hasattr(fc, "scales")
+        fc_dtype = (
+            fc.scales.dtype
+            if (fc_has_scales and mx.issubdtype(fc.scales.dtype, mx.floating))
+            else (taps_dtype if fc_has_scales else fc.weight.dtype)
+        )
         norm_dtype = self.drafter.hidden_norm.weight.dtype
         k_proj = self.drafter.layers[0].self_attn.k_proj
-        k_dtype = k_proj.scales.dtype if hasattr(k_proj, "scales") else k_proj.weight.dtype
-        # mx.quantized_matmul preserves activation dtype; dense Linear promotes.
-        ctx_dtype = taps_dtype if hasattr(fc, "scales") else mx.result_type(taps_dtype, fc_dtype)
+        k_has_scales = hasattr(k_proj, "scales")
+        k_dtype = (
+            k_proj.scales.dtype
+            if (k_has_scales and mx.issubdtype(k_proj.scales.dtype, mx.floating))
+            else (taps_dtype if k_has_scales else k_proj.weight.dtype)
+        )
+        ctx_dtype = taps_dtype if fc_has_scales else mx.result_type(taps_dtype, fc_dtype)
         ctx_dtype = mx.result_type(ctx_dtype, norm_dtype)
-        out_dtype = ctx_dtype if hasattr(k_proj, "scales") else mx.result_type(ctx_dtype, k_dtype)
+        out_dtype = ctx_dtype if k_has_scales else mx.result_type(ctx_dtype, k_dtype)
         return out_dtype
 
     def _get_observe_fn(
@@ -488,9 +539,14 @@ class FastBlockDrafterRuntime:
 
         drafter = self.drafter
         n_layers = self.spec.num_layers
-        row_offsets = mx.arange(int(rows), dtype=mx.int32)
-        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
-        mx.eval(row_offsets, cap_arr)
+        row_offsets = self._get_or_pin(
+            ("arange_i32", int(rows)),
+            lambda r=int(rows): mx.arange(r, dtype=mx.int32),
+        )
+        cap_arr = self._get_or_pin(
+            ("scalar_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.array(rc, dtype=mx.int32),
+        )
         use_fused_kv = (
             self._fused_kernels_enabled
             and metal_propose_kernels_available(int(self.spec.head_dim), ring_dtype)
@@ -498,6 +554,8 @@ class FastBlockDrafterRuntime:
         fused_kv = tuple(self._fused_kv)
 
         def observe_step(taps_3d: mx.array, pos_arr: mx.array, *flat_kv: mx.array):
+            if ring_dtype in (mx.bfloat16, mx.float16) and taps_3d.dtype != ring_dtype:
+                taps_3d = taps_3d.astype(ring_dtype)
             fc_mod = drafter.fc
             if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
                 fc_out = mx.quantized_matmul(
@@ -614,6 +672,8 @@ class FastBlockDrafterRuntime:
                 mx.async_eval(*ring.keys, *ring.values)
             self.observe_compiled += 1
         else:
+            if ring.dtype in (mx.bfloat16, mx.float16) and taps_3d.dtype != ring.dtype:
+                taps_3d = taps_3d.astype(ring.dtype)
             context = self.drafter.hidden_norm(self.drafter.fc(taps_3d))
             cap = ring.capacity
             start_slot = pos % cap
@@ -707,35 +767,52 @@ class FastBlockDrafterRuntime:
             drafts_per_block = block_size - 1
         vocab_size = self._effective_vocab_size()
 
-        mask_ids = mx.full((1, drafts_per_block), int(spec.mask_token_id), dtype=mx.int32)
-        slot_arange = mx.arange(int(ring_cap), dtype=mx.int32)
-        block_arange = mx.arange(block_size, dtype=mx.int32)
-        ring_cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
+        mask_ids = self._get_or_pin(
+            ("mask_ids", drafts_per_block, int(spec.mask_token_id)),
+            lambda d=drafts_per_block, mid=int(spec.mask_token_id): mx.full(
+                (1, d), mid, dtype=mx.int32
+            ),
+        )
+        slot_arange = self._get_or_pin(
+            ("arange_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.arange(rc, dtype=mx.int32),
+        )
+        block_arange = self._get_or_pin(
+            ("arange_i32", block_size),
+            lambda bs=block_size: mx.arange(bs, dtype=mx.int32),
+        )
+        ring_cap_arr = self._get_or_pin(
+            ("scalar_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.array(rc, dtype=mx.int32),
+        )
         sees_block_per_layer = tuple(
-            (block_arange[None, :] <= block_arange[:, None])
-            if layer.causal
-            else mx.ones((block_size, block_size), dtype=mx.bool_)
+            self._get_or_pin(
+                ("sees_block", block_size, bool(layer.causal)),
+                (
+                    (lambda ba=block_arange: ba[None, :] <= ba[:, None])
+                    if layer.causal
+                    else (lambda bs=block_size: mx.ones((bs, bs), dtype=mx.bool_))
+                ),
+            )
             for layer in spec.layers
         )
         window_arrs = tuple(
-            mx.array(int(layer.window), dtype=mx.int32) if layer.window is not None else None
+            self._get_or_pin(
+                ("scalar_i32", int(layer.window)),
+                lambda w=int(layer.window): mx.array(w, dtype=mx.int32),
+            )
+            if layer.window is not None
+            else None
             for layer in spec.layers
         )
         full_vocab_arange = (
-            mx.arange(vocab_size, dtype=mx.uint32) if width >= vocab_size else None
+            self._get_or_pin(
+                ("arange_u32", vocab_size),
+                lambda vs=vocab_size: mx.arange(vs, dtype=mx.uint32),
+            )
+            if width >= vocab_size
+            else None
         )
-
-        pins: list[mx.array] = [
-            mask_ids,
-            slot_arange,
-            block_arange,
-            ring_cap_arr,
-            *sees_block_per_layer,
-            *(w for w in window_arrs if w is not None),
-        ]
-        if full_vocab_arange is not None:
-            pins.append(full_vocab_arange)
-        self._register_pins(pins)
 
         _metal_topk_ready = False
         _metal_topk_mod = None
@@ -913,6 +990,8 @@ class FastBlockDrafterRuntime:
         ):
             block = mx.concatenate([anchor_id_arr, mask_ids], axis=1)
             h = target.embed(block)
+            if ring_dtype in (mx.bfloat16, mx.float16) and h.dtype != ring_dtype:
+                h = h.astype(ring_dtype)
             x, residual = drafter.layers[0].input_layernorm(h), h
             anchor_id = anchor_id_arr[0, 0]
 
@@ -986,7 +1065,9 @@ class FastBlockDrafterRuntime:
                 return ids, vals
 
             if compact_head is not None and compact_ids is not None:
-                logits = _call_draft_proj(compact_head, rows)
+                c_dt = TargetHead._head_stream_dtype(compact_head, rows.dtype)
+                rows_for_compact = rows if rows.dtype == c_dt else rows.astype(c_dt)
+                logits = _call_draft_proj(compact_head, rows_for_compact)
                 if int(logits.shape[-1]) != int(compact_ids.shape[0]):
                     raise ValueError(
                         f"compact_head output width {int(logits.shape[-1])} does not match "
@@ -1052,10 +1133,18 @@ class FastBlockDrafterRuntime:
         )
         drafts_per_block = p_block_size - 1
 
-        row_offsets = mx.arange(block_size, dtype=mx.int32)
-        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
-        zero_i32 = mx.array(0, dtype=mx.int32)
-        self._register_pins([row_offsets, cap_arr, zero_i32])
+        row_offsets = self._get_or_pin(
+            ("arange_i32", block_size),
+            lambda bs=block_size: mx.arange(bs, dtype=mx.int32),
+        )
+        cap_arr = self._get_or_pin(
+            ("scalar_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.array(rc, dtype=mx.int32),
+        )
+        zero_i32 = self._get_or_pin(
+            ("scalar_i32", 0),
+            lambda: mx.array(0, dtype=mx.int32),
+        )
 
         propose_step = self._build_propose_callable(
             ring_cap, width, ring_dtype, block_size_override=p_block_size
@@ -1080,6 +1169,8 @@ class FastBlockDrafterRuntime:
             ring_end_arr: mx.array,
             *flat_ring_kv: mx.array,
         ) -> tuple[mx.array, ...]:
+            if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
+                prev_taps_3d = prev_taps_3d.astype(ring_dtype)
             fc_mod = drafter.fc
             if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
                 fc_out = mx.quantized_matmul(
@@ -1166,6 +1257,142 @@ class FastBlockDrafterRuntime:
 
         return observe_propose_greedy
 
+    def build_fused_observe_propose_sampled_callable(
+        self,
+        *,
+        ring_cap: int,
+        width: int,
+        ring_dtype: mx.Dtype,
+        propose_block_size: int | None = None,
+    ):
+        """Pure-MLX fused ``observe(block_size rows) + propose + sampled chain walk``.
+
+        Returns ``(block_ids [1, p_block_size] int32, candidate_ids [D, W] int32,
+        q_probs [D, W] float32, *updated_kv)`` for composition with target verify
+        inside ONE single-CB ``ReplaySite("block_draft.round")`` program for
+        sampled (temperature > 0) requests (Class B distribution-exact).
+        """
+
+        spec = self.spec
+        drafter = self.drafter
+        n_layers = int(spec.num_layers)
+        block_size = int(spec.block_size)
+        p_block_size = (
+            block_size if propose_block_size is None else int(propose_block_size)
+        )
+
+        row_offsets = self._get_or_pin(
+            ("arange_i32", block_size),
+            lambda bs=block_size: mx.arange(bs, dtype=mx.int32),
+        )
+        cap_arr = self._get_or_pin(
+            ("scalar_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.array(rc, dtype=mx.int32),
+        )
+
+        propose_step = self._build_propose_callable(
+            ring_cap, width, ring_dtype, block_size_override=p_block_size
+        )
+        use_fused_kv = (
+            self._fused_kernels_enabled
+            and metal_propose_kernels_available(int(spec.head_dim), ring_dtype)
+        )
+        fused_kv = tuple(self._fused_kv)
+        is_independent = spec.head is ProposalHead.INDEPENDENT
+
+        def observe_propose_sampled(
+            prev_taps_3d: mx.array,
+            prev_pos_arr: mx.array,
+            anchor_id_arr: mx.array,
+            pos_arr: mx.array,
+            ring_start_arr: mx.array,
+            ring_end_arr: mx.array,
+            uniforms_arr: mx.array,
+            sampler_params_arr: mx.array,
+            *flat_ring_kv: mx.array,
+        ) -> tuple[mx.array, ...]:
+            if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
+                prev_taps_3d = prev_taps_3d.astype(ring_dtype)
+            fc_mod = drafter.fc
+            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
+                fc_out = mx.quantized_matmul(
+                    prev_taps_3d,
+                    fc_mod.weight,
+                    fc_mod.scales,
+                    getattr(fc_mod, "biases", None),
+                    transpose=True,
+                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
+                    bits=int(getattr(fc_mod, "bits", 4) or 4),
+                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
+                )
+            else:
+                fc_out = fc_mod(prev_taps_3d)
+            context = drafter.hidden_norm(fc_out)
+            slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
+                1, 1, block_size, 1
+            )
+            updated_kv: list[mx.array] = []
+            for idx in range(n_layers):
+                kv_mod = fused_kv[idx] if use_fused_kv else None
+                if kv_mod is not None:
+                    attn = drafter.layers[idx].self_attn
+                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
+                        kv_out = mx.quantized_matmul(
+                            context,
+                            kv_mod.weight,
+                            kv_mod.scales,
+                            getattr(kv_mod, "biases", None),
+                            transpose=True,
+                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
+                            bits=int(getattr(kv_mod, "bits", 4) or 4),
+                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
+                        )
+                    else:
+                        kv_out = kv_mod(context)
+                    k_new, v_new = kv_split_norm_rope(
+                        kv_out,
+                        attn.k_norm.weight,
+                        prev_pos_arr,
+                        num_kv_heads=attn.kv_heads,
+                        head_dim=attn.head_dim,
+                        rms_eps=float(attn.k_norm.eps),
+                        rope_base=float(attn.rope_base),
+                    )
+                else:
+                    k_new, v_new = drafter.layers[idx].self_attn.key_value(context, prev_pos_arr)
+                k_buf = flat_ring_kv[2 * idx]
+                v_buf = flat_ring_kv[2 * idx + 1]
+                if k_new.dtype != ring_dtype:
+                    k_new = k_new.astype(ring_dtype)
+                if v_new.dtype != ring_dtype:
+                    v_new = v_new.astype(ring_dtype)
+                updated_kv.append(mx.put_along_axis(k_buf, slots_4d, k_new, axis=2))
+                updated_kv.append(mx.put_along_axis(v_buf, slots_4d, v_new, axis=2))
+
+            candidate_ids, table = propose_step(
+                anchor_id_arr,
+                pos_arr,
+                ring_start_arr,
+                ring_end_arr,
+                *updated_kv,
+            )
+            block_ids, q_probs = sampled_chain_walk(
+                anchor_id_arr,
+                candidate_ids,
+                table,
+                uniforms_arr,
+                sampler_params_arr,
+                independent=is_independent,
+            )
+            return (
+                block_ids.astype(mx.int32),
+                candidate_ids.astype(mx.int32),
+                q_probs.astype(mx.float32),
+                *updated_kv,
+            )
+
+        return observe_propose_sampled
+
     def _build_observe_propose_callable(
         self,
         *,
@@ -1181,9 +1408,14 @@ class FastBlockDrafterRuntime:
         drafter = self.drafter
         n_layers = int(spec.num_layers)
         n_obs = int(observe_rows)
-        row_offsets = mx.arange(n_obs, dtype=mx.int32)
-        cap_arr = mx.array(int(ring_cap), dtype=mx.int32)
-        self._register_pins([row_offsets, cap_arr])
+        row_offsets = self._get_or_pin(
+            ("arange_i32", n_obs),
+            lambda n=n_obs: mx.arange(n, dtype=mx.int32),
+        )
+        cap_arr = self._get_or_pin(
+            ("scalar_i32", int(ring_cap)),
+            lambda rc=int(ring_cap): mx.array(rc, dtype=mx.int32),
+        )
 
         propose_step = self._build_propose_callable(
             ring_cap, width, ring_dtype, block_size_override=int(propose_block_size)
@@ -1204,6 +1436,8 @@ class FastBlockDrafterRuntime:
             *flat_ring_kv: mx.array,
         ) -> tuple[mx.array, ...]:
             prev_taps_3d = prev_taps[None] if prev_taps.ndim == 2 else prev_taps
+            if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
+                prev_taps_3d = prev_taps_3d.astype(ring_dtype)
             fc_mod = drafter.fc
             if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
                 fc_out = mx.quantized_matmul(

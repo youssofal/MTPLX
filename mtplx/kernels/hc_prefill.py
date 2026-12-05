@@ -88,16 +88,24 @@ _NORM_SOURCE = r"""
             }
         }
     } else {
-        for (uint base = t * 4u; base < H; base += TG_THREADS * 4u) {
-            for (uint i = 0; i < 4u; ++i) {
-                const float v = float(x[size_t(row) * H + base + i]);
-                total += v * v;
-            }
-        }
-        total = simd_sum(total);
+        const uint num_sg = TG_THREADS / 32u;
         if (sg == 0) partial[lane] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0) partial[sg] = total;
+        for (uint pass = 0u; pass * num_sg < 32u; ++pass) {
+            const uint lsg = pass * num_sg + sg;
+            float chunk = 0;
+            if (lsg < 32u) {
+                const uint lt = lsg * 32u + lane;
+                for (uint base = lt * 4u; base < H; base += 4096u) {
+                    for (uint i = 0; i < 4u; ++i) {
+                        const float v = float(x[size_t(row) * H + base + i]);
+                        chunk += v * v;
+                    }
+                }
+            }
+            const float sg_sum = simd_sum(chunk);
+            if (lane == 0 && lsg < 32u) partial[lsg] = sg_sum;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             total = simd_sum(partial[lane]);
@@ -155,15 +163,28 @@ def enabled() -> bool:
     return switched_on() and not lane_disabled(LANE)
 
 
-def _norm_tg_threads(hidden_size: int) -> int:
-    """Threadgroup size for grouped RMS norm: multiple of 32, <= 1024."""
+def _max_norm_tg_threads() -> int:
+    """Device threadgroup cap: 512 on non-NAX / fallback (M1-M4 safety), 1024 on NAX."""
+
+    try:
+        from mtplx import nax_detect
+
+        return 1024 if nax_detect.nax_available() else 512
+    except Exception:
+        return 512
+
+
+def _norm_tg_threads(hidden_size: int, *, max_tg_threads: int | None = None) -> int:
+    """Threadgroup size for grouped RMS norm: multiple of 32, <= device TG cap."""
 
     n4 = int(hidden_size) // 4
     if n4 <= 0:
         raise ValueError(f"hidden_size must be a positive multiple of 4, got {hidden_size}")
-    if n4 <= 1024:
+    cap = _max_norm_tg_threads() if max_tg_threads is None else int(max_tg_threads)
+    cap = max(32, min(1024, (cap // 32) * 32))
+    if n4 <= cap:
         return ((n4 + 31) // 32) * 32
-    return 1024
+    return cap
 
 
 def _geometry(shape, hc_count, hidden_size):
@@ -202,42 +223,46 @@ def _kernels():
     return norm, mix
 
 
-@lru_cache(maxsize=1)
-def _sigmoid_table():
+@lru_cache(maxsize=2)
+def _sigmoid_table(dtype=None):
     import mlx.core as mx
 
-    # One shared 128 KiB array. Lazy native evaluation uses this MLX build's
-    # sigmoid for every BF16 bit pattern, including infinities and NaNs.
+    # One shared 128 KiB array per 16-bit dtype. Lazy native evaluation uses
+    # this MLX build's sigmoid for every 16-bit pattern, including infs/NaNs.
+    if dtype is None:
+        dtype = mx.bfloat16
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
-    return mx.sigmoid(bits.view(mx.bfloat16), stream=mx.gpu)
+    return mx.sigmoid(bits.view(dtype), stream=mx.gpu)
 
 
 def _normalize(x, weight, eps, *, hc=_HC, hidden=_HIDDEN):
     import mlx.core as mx
 
+    dtype = x.dtype
     groups = x.size // hidden
     tg = _norm_tg_threads(hidden)
     return _kernels()[0](
         inputs=[x, weight, eps],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden), ("TG_THREADS", tg)],
+        template=[("T", dtype), ("HC", hc), ("H", hidden), ("TG_THREADS", tg)],
         grid=(groups * tg, 1, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[x.shape],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )[0]
 
 
 def _mix(up, normed, *, hc=_HC, hidden=_HIDDEN):
     import mlx.core as mx
 
+    dtype = up.dtype
     rows = up.size // (hc * hidden)
     return _kernels()[1](
-        inputs=[up, normed, _sigmoid_table(), rows],
-        template=[("T", mx.bfloat16), ("HC", hc), ("H", hidden)],
+        inputs=[up, normed, _sigmoid_table(dtype), rows],
+        template=[("T", dtype), ("HC", hc), ("H", hidden)],
         grid=(rows * hidden, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(*up.shape[:-1], hidden)],
-        output_dtypes=[mx.bfloat16],
+        output_dtypes=[dtype],
     )[0]
 
 
@@ -255,11 +280,17 @@ def hc_prefill_read(owner, hyper_input):
     hc = int(owner.hc_count)
     hidden = int(owner.hidden_size)
     width = hc * hidden
+    supported = tuple(
+        dt
+        for dt in (getattr(mx, "bfloat16", None), getattr(mx, "float16", None))
+        if dt is not None
+    )
+    dtype = hyper_input.dtype
     if (
-        hyper_input.dtype != mx.bfloat16
+        dtype not in supported
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
-        or owner.hc_norm.weight.dtype != mx.bfloat16
+        or owner.hc_norm.weight.dtype != dtype
         or owner.hc_norm.weight.shape != (width,)
         or owner.hc_norm.group_size != hidden
     ):
@@ -277,7 +308,7 @@ def hc_prefill_read(owner, hyper_input):
         projections.append((owner.block_inject_weight, (hc, width)))
     if any(
         hasattr(proj, "scales")
-        or proj.weight.dtype != mx.bfloat16
+        or proj.weight.dtype != dtype
         or proj.weight.shape != shape
         or getattr(proj, "bias", None) is not None
         for proj, shape in projections
