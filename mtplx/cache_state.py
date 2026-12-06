@@ -5578,6 +5578,13 @@ def restore_boundary_aux_state(
         return
     num_layers = len(cache)
     for raw_idx, layer_aux in aux_state.items():
+        if raw_idx == "reply_fold" and isinstance(layer_aux, dict):
+            from mtplx.qwen4_reply_fold import restore_reply_boundary_state
+
+            restore_reply_boundary_state(layer_aux, cache)
+            continue
+        if isinstance(raw_idx, str) and not raw_idx.lstrip("-").isdigit():
+            continue
         idx = int(raw_idx)
         if idx < 0 or idx >= num_layers or not isinstance(layer_aux, dict):
             continue

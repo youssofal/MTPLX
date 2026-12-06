@@ -6,10 +6,12 @@
 // nanobind MLX was built with and in MLX's type domain.
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
 #import "../engine/executor.h"
 #include "../engine/history_rows.h"
+#include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
 #import "../engine/v3_round_builder.h"
 
@@ -19,6 +21,7 @@
 #include <new>
 #include <stdexcept>
 
+#include "mlx/allocator.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
@@ -69,6 +72,449 @@ struct PyV3Registry {
 struct PyV3RoundBuilder {
   std::unique_ptr<V3RoundBuilder> builder;
 };
+
+struct PyPleAsyncHandle {
+  std::shared_ptr<PleAsyncTask> task;
+  bool joined = false;
+};
+
+struct PyPleSsdTable {
+  std::shared_ptr<PleSsdTable> table;
+};
+
+alignas(64) uint8_t g_ple_empty_sentinel[64] = {};
+
+nb::dlpack::dtype ple_raw_dlpack_dtype(PleDtype dt) {
+  switch (dt) {
+    case PleDtype::kU32:
+      return nb::dtype<uint32_t>();
+    case PleDtype::kBF16:
+    case PleDtype::kF16:
+    case PleDtype::kU16:
+      return nb::dtype<uint16_t>();
+    case PleDtype::kF32:
+      return nb::dtype<float>();
+    case PleDtype::kU8:
+      return nb::dtype<uint8_t>();
+  }
+  return nb::dtype<uint8_t>();
+}
+
+nb::dlpack::dtype ple_dequant_dlpack_dtype(PleDtype dt) {
+  if (dt == PleDtype::kF16) {
+    return nb::dlpack::dtype{
+        static_cast<uint8_t>(nb::dlpack::dtype_code::Float), 16, 1};
+  }
+  if (dt == PleDtype::kF32) {
+    return nb::dtype<float>();
+  }
+  // NumPy carries bfloat16 as raw uint16 bits (zero-copy .view(mx.bfloat16)).
+  return nb::dtype<uint16_t>();
+}
+
+mx::Dtype ple_mlx_float_dtype(PleDtype dt) {
+  if (dt == PleDtype::kBF16) return mx::bfloat16;
+  if (dt == PleDtype::kF16) return mx::float16;
+  if (dt == PleDtype::kF32) return mx::float32;
+  throw nb::value_error("PleSsdTable: MLX output dtype must be bf16, f16, or f32");
+}
+
+PleDtype parse_ple_dtype_arg(const std::string& name, const char* label) {
+  PleDtype dt = PleDtype::kBF16;
+  if (!ple_dtype_from_name(name, &dt)) {
+    throw nb::value_error((std::string("PleSsdTable: unsupported ") + label + ": " + name).c_str());
+  }
+  return dt;
+}
+
+PleDtype resolve_dequant_out_dtype(const PleSsdTable& tbl, nb::handle out_dtype_obj) {
+  if (out_dtype_obj.is_none()) {
+    return tbl.scales_dtype();
+  }
+  const std::string s = nb::cast<std::string>(out_dtype_obj);
+  if (s.empty() || s == "auto") {
+    return tbl.scales_dtype();
+  }
+  const PleDtype dt = parse_ple_dtype_arg(s, "out_dtype");
+  if (!ple_dtype_is_float(dt)) {
+    throw nb::value_error("PleSsdTable: out_dtype must be bf16, f16, or f32");
+  }
+  return dt;
+}
+
+nb::object wrap_ple_2d(PleAlignedBuffer&& buf, size_t rows, size_t cols, nb::dlpack::dtype dt) {
+  size_t shape[2] = {rows, cols};
+  if (rows == 0 || cols == 0) {
+    nb::ndarray<nb::numpy> arr(
+        g_ple_empty_sentinel, 2, shape, nb::handle{}, nullptr, dt, nb::device::cpu::value, 0, 'C');
+    return nb::cast(std::move(arr));
+  }
+  uint8_t* raw = buf.release();
+  nb::capsule owner(raw, [](void* p) noexcept { std::free(p); });
+  nb::ndarray<nb::numpy> arr(
+      raw, 2, shape, owner, nullptr, dt, nb::device::cpu::value, 0, 'C');
+  return nb::cast(std::move(arr));
+}
+
+char strip_format_endian(const char* fmt) noexcept {
+  if (fmt == nullptr || fmt[0] == '\0') {
+    return 'B';
+  }
+  if (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<' || fmt[0] == '>' || fmt[0] == '!') {
+    return fmt[1];
+  }
+  return fmt[0];
+}
+
+// Holds row IDs with zero-copy on C-contiguous int64/uint64 buffers and zero heap
+// allocation for <= 512 int32/uint32 elements.
+struct PleRowIdsView {
+  static constexpr size_t kStackCap = 512;
+  Py_buffer view{};
+  bool has_view = false;
+  uint64_t stack_buf[kStackCap];
+  std::vector<uint64_t> heap_buf;
+  const uint64_t* ptr = nullptr;
+  size_t count = 0;
+
+  PleRowIdsView() = default;
+  ~PleRowIdsView() { release(); }
+  PleRowIdsView(const PleRowIdsView&) = delete;
+  PleRowIdsView& operator=(const PleRowIdsView&) = delete;
+
+  void release() noexcept {
+    if (has_view) {
+      PyBuffer_Release(&view);
+      has_view = false;
+    }
+  }
+
+  static void check_integer_format(char code, Py_ssize_t itemsize, bool* is_signed) {
+    switch (code) {
+      case 'q':
+      case 'l':
+      case 'i':
+      case 'h':
+      case 'b':
+        *is_signed = true;
+        if (itemsize == 1 || itemsize == 2 || itemsize == 4 || itemsize == 8) return;
+        break;
+      case 'Q':
+      case 'L':
+      case 'I':
+      case 'H':
+      case 'B':
+        *is_signed = false;
+        if (itemsize == 1 || itemsize == 2 || itemsize == 4 || itemsize == 8) return;
+        break;
+      default:
+        break;
+    }
+    throw nb::type_error("PleSsdTable: row_ids must have an integer dtype");
+  }
+
+  static uint64_t read_elem(const uint8_t* p, Py_ssize_t itemsize, bool is_signed) {
+    if (is_signed) {
+      int64_t v = 0;
+      if (itemsize == 8) {
+        std::memcpy(&v, p, 8);
+      } else if (itemsize == 4) {
+        int32_t t = 0;
+        std::memcpy(&t, p, 4);
+        v = t;
+      } else if (itemsize == 2) {
+        int16_t t = 0;
+        std::memcpy(&t, p, 2);
+        v = t;
+      } else {
+        int8_t t = 0;
+        std::memcpy(&t, p, 1);
+        v = t;
+      }
+      if (v < 0) {
+        throw std::out_of_range("PleSsdTable: negative row_id: " + std::to_string(v));
+      }
+      return static_cast<uint64_t>(v);
+    }
+    uint64_t u = 0;
+    if (itemsize == 8) {
+      std::memcpy(&u, p, 8);
+    } else if (itemsize == 4) {
+      uint32_t t = 0;
+      std::memcpy(&t, p, 4);
+      u = t;
+    } else if (itemsize == 2) {
+      uint16_t t = 0;
+      std::memcpy(&t, p, 2);
+      u = t;
+    } else {
+      u = *p;
+    }
+    return u;
+  }
+
+  uint64_t* alloc_dst(size_t n) {
+    if (n <= kStackCap) {
+      return stack_buf;
+    }
+    heap_buf.resize(n);
+    return heap_buf.data();
+  }
+
+  void bind(nb::handle obj) {
+    if (PyObject_CheckBuffer(obj.ptr())) {
+      if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_STRIDES | PyBUF_FORMAT) != 0) {
+        throw nb::python_error();
+      }
+      has_view = true;
+      const char* fmt = view.format ? view.format : "B";
+      if (fmt[0] == '>' || fmt[0] == '!') {
+        throw nb::type_error("PleSsdTable: big-endian row_ids are not supported");
+      }
+      const char code = strip_format_endian(fmt);
+      bool is_signed = false;
+      check_integer_format(code, view.itemsize, &is_signed);
+
+      const size_t total =
+          (view.itemsize > 0) ? static_cast<size_t>(view.len / view.itemsize) : 0;
+      count = total;
+      if (total == 0) {
+        ptr = nullptr;
+        return;
+      }
+      const bool c_contig = PyBuffer_IsContiguous(&view, 'C') != 0;
+      if (c_contig && view.itemsize == 8 && (reinterpret_cast<uintptr_t>(view.buf) % 8 == 0)) {
+        // Two's complement negative int64 has bit 63 set (>= 2^63 > max off_t file size),
+        // so PleSsdTable's unsigned rid >= num_rows check catches every negative ID zero-copy.
+        ptr = reinterpret_cast<const uint64_t*>(view.buf);
+        return;
+      }
+      uint64_t* dst = alloc_dst(total);
+      const auto* base = static_cast<const uint8_t*>(view.buf);
+      if (c_contig) {
+        for (size_t i = 0; i < total; ++i) {
+          dst[i] = read_elem(base + i * static_cast<size_t>(view.itemsize), view.itemsize, is_signed);
+        }
+      } else if (view.ndim == 1) {
+        const Py_ssize_t st = view.strides[0];
+        for (size_t i = 0; i < total; ++i) {
+          dst[i] = read_elem(base + static_cast<Py_ssize_t>(i) * st, view.itemsize, is_signed);
+        }
+      } else {
+        // General N-D strided walk.
+        const int nd = view.ndim;
+        std::vector<Py_ssize_t> coord(static_cast<size_t>(nd), 0);
+        for (size_t i = 0; i < total; ++i) {
+          Py_ssize_t byte_off = 0;
+          for (int d = 0; d < nd; ++d) {
+            byte_off += coord[static_cast<size_t>(d)] * view.strides[d];
+          }
+          dst[i] = read_elem(base + byte_off, view.itemsize, is_signed);
+          for (int d = nd - 1; d >= 0; --d) {
+            if (++coord[static_cast<size_t>(d)] < view.shape[d]) break;
+            coord[static_cast<size_t>(d)] = 0;
+          }
+        }
+      }
+      ptr = dst;
+      release();
+      return;
+    }
+
+    if (PySequence_Check(obj.ptr()) && !PyUnicode_Check(obj.ptr()) && !PyBytes_Check(obj.ptr())) {
+      nb::sequence seq = nb::borrow<nb::sequence>(obj);
+      const size_t n = nb::len(seq);
+      count = n;
+      if (n == 0) {
+        ptr = nullptr;
+        return;
+      }
+      uint64_t* dst = alloc_dst(n);
+      for (size_t i = 0; i < n; ++i) {
+        nb::object item = seq[i];
+        if (PyBool_Check(item.ptr()) || !PyLong_Check(item.ptr())) {
+          throw nb::type_error("PleSsdTable: row_ids sequence elements must be ints");
+        }
+        int overflow = 0;
+        const long long v = PyLong_AsLongLongAndOverflow(item.ptr(), &overflow);
+        if (overflow < 0 || (overflow == 0 && v < 0)) {
+          throw std::out_of_range("PleSsdTable: negative row_id");
+        }
+        if (overflow > 0) {
+          const unsigned long long u = PyLong_AsUnsignedLongLong(item.ptr());
+          if (PyErr_Occurred()) {
+            PyErr_Clear();
+            throw std::out_of_range("PleSsdTable: row_id exceeds uint64 range");
+          }
+          dst[i] = static_cast<uint64_t>(u);
+        } else {
+          dst[i] = static_cast<uint64_t>(v);
+        }
+      }
+      ptr = dst;
+      return;
+    }
+
+    throw nb::type_error("PleSsdTable: row_ids must be an integer array/buffer or sequence");
+  }
+
+  std::vector<uint64_t> copy_to_vec() const {
+    if (count == 0) return {};
+    return std::vector<uint64_t>(ptr, ptr + count);
+  }
+};
+
+struct PleU32IndicesView {
+  Py_buffer view{};
+  bool has_view = false;
+  std::vector<uint32_t> heap_buf;
+  const uint32_t* ptr = nullptr;
+  size_t count = 0;
+
+  ~PleU32IndicesView() {
+    if (has_view) {
+      PyBuffer_Release(&view);
+    }
+  }
+
+  void bind(nb::handle obj) {
+    if (!PyObject_CheckBuffer(obj.ptr())) {
+      throw nb::type_error("PleSsdTable: inverse must be an integer buffer/array");
+    }
+    if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_STRIDES | PyBUF_FORMAT) != 0) {
+      throw nb::python_error();
+    }
+    has_view = true;
+    const char* fmt = view.format ? view.format : "B";
+    if (fmt[0] == '>' || fmt[0] == '!') {
+      throw nb::type_error("PleSsdTable: big-endian inverse indices are not supported");
+    }
+    bool is_signed = false;
+    PleRowIdsView::check_integer_format(strip_format_endian(fmt), view.itemsize, &is_signed);
+    count = (view.itemsize > 0) ? static_cast<size_t>(view.len / view.itemsize) : 0;
+    if (count == 0) {
+      ptr = nullptr;
+      return;
+    }
+    const bool c_contig = PyBuffer_IsContiguous(&view, 'C') != 0;
+    if (c_contig && !is_signed && view.itemsize == 4 &&
+        (reinterpret_cast<uintptr_t>(view.buf) % 4 == 0)) {
+      ptr = reinterpret_cast<const uint32_t*>(view.buf);
+      return;
+    }
+    heap_buf.resize(count);
+    const auto* base = static_cast<const uint8_t*>(view.buf);
+    if (c_contig) {
+      for (size_t i = 0; i < count; ++i) {
+        const uint64_t v =
+            PleRowIdsView::read_elem(base + i * static_cast<size_t>(view.itemsize), view.itemsize, is_signed);
+        if (v > std::numeric_limits<uint32_t>::max()) {
+          throw std::out_of_range("PleSsdTable: inverse index exceeds uint32");
+        }
+        heap_buf[i] = static_cast<uint32_t>(v);
+      }
+    } else if (view.ndim == 1) {
+      for (size_t i = 0; i < count; ++i) {
+        const uint64_t v = PleRowIdsView::read_elem(
+            base + static_cast<Py_ssize_t>(i) * view.strides[0], view.itemsize, is_signed);
+        if (v > std::numeric_limits<uint32_t>::max()) {
+          throw std::out_of_range("PleSsdTable: inverse index exceeds uint32");
+        }
+        heap_buf[i] = static_cast<uint32_t>(v);
+      }
+    } else {
+      throw nb::value_error("PleSsdTable: multi-dimensional non-contiguous inverse is not supported");
+    }
+    ptr = heap_buf.data();
+    PyBuffer_Release(&view);
+    has_view = false;
+  }
+};
+
+struct PleWritableBuf {
+  Py_buffer view{};
+  bool has_view = false;
+  uint8_t* ptr = nullptr;
+  bool provided = false;
+
+  ~PleWritableBuf() {
+    if (has_view) {
+      PyBuffer_Release(&view);
+    }
+  }
+
+  void bind(nb::handle obj, size_t expected_bytes, const char* label) {
+    if (obj.is_none()) {
+      provided = false;
+      ptr = nullptr;
+      return;
+    }
+    provided = true;
+    if (nb::isinstance<mx::array>(obj)) {
+      mx::array* a = nb::inst_ptr<mx::array>(obj);
+      if (a->status() == mx::array::Status::unscheduled) {
+        throw nb::value_error(
+            (std::string("PleSsdTable: MLX output buffer '") + label + "' must be evaluated").c_str());
+      }
+      if (!a->flags().row_contiguous) {
+        throw nb::value_error(
+            (std::string("PleSsdTable: MLX output buffer '") + label + "' must be row-contiguous").c_str());
+      }
+      if (a->nbytes() != expected_bytes) {
+        throw nb::value_error(
+            (std::string("PleSsdTable: MLX output buffer '") + label + "' nbytes mismatch: expected " +
+             std::to_string(expected_bytes) + ", got " + std::to_string(a->nbytes()))
+                .c_str());
+      }
+      if (expected_bytes == 0) {
+        ptr = nullptr;
+        return;
+      }
+      void* raw = mx::allocator::Buffer(const_cast<void*>(a->buffer().ptr())).raw_ptr();
+      if (raw == nullptr) {
+        throw nb::value_error(
+            (std::string("PleSsdTable: MLX output buffer '") + label + "' has no host pointer").c_str());
+      }
+      ptr = static_cast<uint8_t*>(raw) + a->offset();
+      return;
+    }
+    if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) {
+      throw nb::python_error();
+    }
+    has_view = true;
+    if (static_cast<size_t>(view.len) != expected_bytes) {
+      throw nb::value_error(
+          (std::string("PleSsdTable: output buffer '") + label + "' size mismatch: expected " +
+           std::to_string(expected_bytes) + " B, got " + std::to_string(view.len) + " B")
+              .c_str());
+    }
+    ptr = (expected_bytes == 0) ? nullptr : static_cast<uint8_t*>(view.buf);
+  }
+};
+
+nb::dict ple_stats_dict(const PleSsdStats& s) {
+  nb::dict out;
+  out["native_calls"] = s.native_calls;
+  out["total_rows"] = s.total_rows;
+  out["unique_rows"] = s.unique_rows;
+  out["warm_mmap_rows"] = s.warm_mmap_rows;
+  out["cold_pread_rows"] = s.cold_pread_rows;
+  out["hits_memmap"] = s.warm_mmap_rows;
+  out["reads_pread"] = s.cold_pread_rows;
+  out["coalesced_pread_calls"] = s.coalesced_pread_calls;
+  out["weight_pread_calls"] = s.weight_pread_calls;
+  out["meta_pread_calls"] = s.meta_pread_calls;
+  out["meta_warm_mmap_rows"] = s.meta_warm_mmap_rows;
+  out["meta_cold_pread_rows"] = s.meta_cold_pread_rows;
+  out["pinned_meta_bytes"] = s.pinned_meta_bytes;
+  out["async_calls"] = s.async_calls;
+  out["dequant_calls"] = s.dequant_calls;
+  out["total_gather_us"] = s.total_gather_us;
+  out["last_gather_us"] = s.last_gather_us;
+  out["pin_metadata"] = s.pin_metadata;
+  out["closed"] = s.closed;
+  return out;
+}
 
 V3CompileSpec parse_v3_compile_spec(
     const std::string& function_name,
@@ -703,6 +1149,7 @@ NB_MODULE(_engine, m) {
   m.attr("SUPPORTS_V3_ROUND_ENGINE") = true;
   m.attr("SUPPORTS_V3_METAL_REGISTRY") = true;
   m.attr("SUPPORTS_V3_TREE_COMMIT") = true;
+  m.attr("SUPPORTS_PLE_SSD_TABLE") = true;
   m.attr("V3_ABI_VERSION") = mtplx::v3_abi::kAbiVersion;
   {
     nb::dict abi_sizes;
@@ -2256,4 +2703,438 @@ NB_MODULE(_engine, m) {
           },
           "reason_code"_a,
           "reason_label"_a);
+
+  nb::class_<PyPleAsyncHandle>(m, "PleAsyncHandle")
+      .def("done", [](const PyPleAsyncHandle& h) {
+        return !h.task || h.task->finished.load(std::memory_order_acquire);
+      })
+      .def_ro("joined", &PyPleAsyncHandle::joined);
+
+  nb::class_<PyPleSsdTable>(m, "PleSsdTable")
+      .def(
+          "__init__",
+          [](PyPleSsdTable* self,
+             const std::string& path,
+             int64_t weights_offset,
+             int64_t weights_nbytes,
+             int64_t row_stride_bytes,
+             int64_t num_rows,
+             int64_t dim,
+             int64_t bits,
+             int64_t group_size,
+             int64_t scales_offset,
+             int64_t scales_nbytes,
+             int64_t biases_offset,
+             int64_t biases_nbytes,
+             const std::string& scales_dtype,
+             bool pin_metadata,
+             const std::string& scales_path,
+             const std::string& biases_path,
+             int64_t scales_stride_bytes,
+             int64_t biases_stride_bytes,
+             int madvise_mode,
+             int64_t coalesce_gap_bytes,
+             int64_t max_coalesce_span_bytes) {
+            if (weights_offset < 0 || weights_nbytes < 0 || row_stride_bytes < 0 ||
+                num_rows < 0 || dim < 0 || bits < 0 || group_size < 0 ||
+                scales_offset < 0 || scales_nbytes < 0 || biases_offset < 0 ||
+                biases_nbytes < 0 || scales_stride_bytes < 0 || biases_stride_bytes < 0 ||
+                coalesce_gap_bytes < 0 || max_coalesce_span_bytes < 0) {
+              throw nb::value_error("PleSsdTable: offsets, sizes, and counts must be non-negative");
+            }
+            if (dim > std::numeric_limits<uint32_t>::max() ||
+                bits > std::numeric_limits<uint32_t>::max() ||
+                group_size > std::numeric_limits<uint32_t>::max()) {
+              throw nb::value_error("PleSsdTable: dim, bits, and group_size must fit in uint32");
+            }
+            PleSsdConfig cfg;
+            cfg.path = path;
+            cfg.scales_path = scales_path;
+            cfg.biases_path = biases_path;
+            cfg.weights_offset = static_cast<uint64_t>(weights_offset);
+            cfg.weights_nbytes = static_cast<uint64_t>(weights_nbytes);
+            cfg.row_stride_bytes = static_cast<uint64_t>(row_stride_bytes);
+            cfg.num_rows = static_cast<uint64_t>(num_rows);
+            cfg.dim = static_cast<uint32_t>(dim);
+            cfg.bits = static_cast<uint32_t>(bits);
+            cfg.group_size = static_cast<uint32_t>(group_size);
+            cfg.scales_offset = static_cast<uint64_t>(scales_offset);
+            cfg.scales_nbytes = static_cast<uint64_t>(scales_nbytes);
+            cfg.scales_stride_bytes = static_cast<uint64_t>(scales_stride_bytes);
+            cfg.biases_offset = static_cast<uint64_t>(biases_offset);
+            cfg.biases_nbytes = static_cast<uint64_t>(biases_nbytes);
+            cfg.biases_stride_bytes = static_cast<uint64_t>(biases_stride_bytes);
+            cfg.scales_dtype = parse_ple_dtype_arg(scales_dtype, "scales_dtype");
+            cfg.pin_metadata = pin_metadata;
+            cfg.madvise_mode = madvise_mode;
+            cfg.coalesce_gap_bytes = static_cast<uint64_t>(coalesce_gap_bytes);
+            cfg.max_coalesce_span_bytes = static_cast<uint64_t>(max_coalesce_span_bytes);
+
+            std::shared_ptr<PleSsdTable> tbl;
+            {
+              nb::gil_scoped_release release;
+              tbl = PleSsdTable::open(cfg);
+            }
+            new (self) PyPleSsdTable{std::move(tbl)};
+          },
+          "path"_a,
+          "weights_offset"_a,
+          "weights_nbytes"_a,
+          "row_stride_bytes"_a,
+          "num_rows"_a,
+          "dim"_a,
+          "bits"_a,
+          "group_size"_a = 32,
+          "scales_offset"_a = 0,
+          "scales_nbytes"_a = 0,
+          "biases_offset"_a = 0,
+          "biases_nbytes"_a = 0,
+          "scales_dtype"_a = std::string("bf16"),
+          "pin_metadata"_a = true,
+          nb::kw_only(),
+          "scales_path"_a = std::string(),
+          "biases_path"_a = std::string(),
+          "scales_stride_bytes"_a = 0,
+          "biases_stride_bytes"_a = 0,
+          "madvise_mode"_a = 1,
+          "coalesce_gap_bytes"_a = 4096,
+          "max_coalesce_span_bytes"_a = 262144)
+      .def("close", [](PyPleSsdTable& self) {
+        if (self.table) {
+          nb::gil_scoped_release release;
+          self.table->close();
+        }
+      })
+      .def("__enter__", [](nb::handle self) { return nb::borrow(self); })
+      .def(
+          "__exit__",
+          [](PyPleSsdTable& self, nb::object, nb::object, nb::object) {
+            if (self.table) {
+              nb::gil_scoped_release release;
+              self.table->close();
+            }
+          },
+          "exc_type"_a = nb::none(),
+          "exc_val"_a = nb::none(),
+          "exc_tb"_a = nb::none())
+      .def_prop_ro("closed", [](const PyPleSsdTable& self) {
+        return !self.table || self.table->is_closed();
+      })
+      .def_prop_ro("num_rows", [](const PyPleSsdTable& self) { return self.table->num_rows(); })
+      .def_prop_ro("dim", [](const PyPleSsdTable& self) { return self.table->dim(); })
+      .def_prop_ro("bits", [](const PyPleSsdTable& self) { return self.table->bits(); })
+      .def_prop_ro("group_size", [](const PyPleSsdTable& self) { return self.table->group_size(); })
+      .def_prop_ro("weight_cols", [](const PyPleSsdTable& self) { return self.table->weight_cols(); })
+      .def_prop_ro("meta_cols", [](const PyPleSsdTable& self) { return self.table->meta_cols(); })
+      .def_prop_ro("scales_dtype", [](const PyPleSsdTable& self) {
+        return std::string(ple_dtype_name(self.table->scales_dtype()));
+      })
+      .def_prop_ro("pin_metadata", [](const PyPleSsdTable& self) {
+        return self.table->metadata_pinned();
+      })
+      .def_prop_ro("pinned_meta_bytes", [](const PyPleSsdTable& self) {
+        return self.table->pinned_meta_bytes();
+      })
+      .def(
+          "gather_u4_sync",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const size_t n = ids.count;
+            const bool has_meta = tbl.has_metadata();
+            PleAlignedBuffer w_buf;
+            PleAlignedBuffer s_buf;
+            PleAlignedBuffer b_buf;
+            {
+              nb::gil_scoped_release release;
+              w_buf = PleAlignedBuffer(n * tbl.weight_row_bytes());
+              if (has_meta) {
+                s_buf = PleAlignedBuffer(n * tbl.meta_row_bytes());
+                b_buf = PleAlignedBuffer(n * tbl.meta_row_bytes());
+              }
+              tbl.gather_raw_into(
+                  ids.ptr,
+                  n,
+                  w_buf.ptr,
+                  has_meta ? s_buf.ptr : nullptr,
+                  has_meta ? b_buf.ptr : nullptr);
+            }
+            nb::object py_w = wrap_ple_2d(
+                std::move(w_buf), n, tbl.weight_cols(), ple_raw_dlpack_dtype(tbl.weight_dtype()));
+            if (!has_meta) {
+              return nb::make_tuple(std::move(py_w), nb::none(), nb::none());
+            }
+            const nb::dlpack::dtype mdt = ple_raw_dlpack_dtype(tbl.scales_dtype());
+            nb::object py_s = wrap_ple_2d(std::move(s_buf), n, tbl.meta_cols(), mdt);
+            nb::object py_b = wrap_ple_2d(std::move(b_buf), n, tbl.meta_cols(), mdt);
+            return nb::make_tuple(std::move(py_w), std::move(py_s), std::move(py_b));
+          },
+          "row_ids"_a)
+      .def(
+          "gather_batch",
+          [](PyPleSsdTable& self,
+             nb::handle row_ids_obj,
+             nb::object out_weight,
+             nb::object out_scales,
+             nb::object out_biases) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const size_t n = ids.count;
+            const bool has_meta = tbl.has_metadata();
+            const size_t w_bytes = n * tbl.weight_row_bytes();
+            const size_t m_bytes = has_meta ? (n * tbl.meta_row_bytes()) : 0;
+
+            PleWritableBuf ext_w, ext_s, ext_b;
+            ext_w.bind(out_weight, w_bytes, "out_weight");
+            if (has_meta) {
+              ext_s.bind(out_scales, m_bytes, "out_scales");
+              ext_b.bind(out_biases, m_bytes, "out_biases");
+            } else if (!out_scales.is_none() || !out_biases.is_none()) {
+              throw nb::value_error("PleSsdTable: unquantized table has no scales/biases");
+            }
+
+            PleAlignedBuffer own_w, own_s, own_b;
+            {
+              nb::gil_scoped_release release;
+              if (!ext_w.provided) own_w = PleAlignedBuffer(w_bytes);
+              if (has_meta && !ext_s.provided) own_s = PleAlignedBuffer(m_bytes);
+              if (has_meta && !ext_b.provided) own_b = PleAlignedBuffer(m_bytes);
+              tbl.gather_raw_into(
+                  ids.ptr,
+                  n,
+                  ext_w.provided ? ext_w.ptr : own_w.ptr,
+                  has_meta ? (ext_s.provided ? ext_s.ptr : own_s.ptr) : nullptr,
+                  has_meta ? (ext_b.provided ? ext_b.ptr : own_b.ptr) : nullptr);
+            }
+
+            nb::object py_w = ext_w.provided
+                ? out_weight
+                : wrap_ple_2d(
+                      std::move(own_w),
+                      n,
+                      tbl.weight_cols(),
+                      ple_raw_dlpack_dtype(tbl.weight_dtype()));
+            if (!has_meta) {
+              return nb::make_tuple(std::move(py_w), nb::none(), nb::none());
+            }
+            const nb::dlpack::dtype mdt = ple_raw_dlpack_dtype(tbl.scales_dtype());
+            nb::object py_s = ext_s.provided
+                ? out_scales
+                : wrap_ple_2d(std::move(own_s), n, tbl.meta_cols(), mdt);
+            nb::object py_b = ext_b.provided
+                ? out_biases
+                : wrap_ple_2d(std::move(own_b), n, tbl.meta_cols(), mdt);
+            return nb::make_tuple(std::move(py_w), std::move(py_s), std::move(py_b));
+          },
+          "row_ids"_a,
+          "out_weight"_a = nb::none(),
+          "out_scales"_a = nb::none(),
+          "out_biases"_a = nb::none())
+      .def(
+          "gather_indexed_sync",
+          [](PyPleSsdTable& self,
+             nb::handle unique_ids_obj,
+             nb::handle inverse_obj,
+             bool include_weight,
+             bool include_scales,
+             bool include_biases) {
+            PleRowIdsView uniq;
+            uniq.bind(unique_ids_obj);
+            PleU32IndicesView inv;
+            inv.bind(inverse_obj);
+            PleSsdTable& tbl = *self.table;
+            const size_t n_out = inv.count;
+            const bool want_w = include_weight;
+            const bool want_s = include_scales && tbl.has_metadata();
+            const bool want_b = include_biases && tbl.has_metadata();
+            PleAlignedBuffer w_buf, s_buf, b_buf;
+            {
+              nb::gil_scoped_release release;
+              if (want_w) w_buf = PleAlignedBuffer(n_out * tbl.weight_row_bytes());
+              if (want_s) s_buf = PleAlignedBuffer(n_out * tbl.meta_row_bytes());
+              if (want_b) b_buf = PleAlignedBuffer(n_out * tbl.meta_row_bytes());
+              tbl.gather_indexed_into(
+                  uniq.ptr,
+                  uniq.count,
+                  inv.ptr,
+                  n_out,
+                  want_w ? w_buf.ptr : nullptr,
+                  want_s ? s_buf.ptr : nullptr,
+                  want_b ? b_buf.ptr : nullptr);
+            }
+            const nb::dlpack::dtype mdt = ple_raw_dlpack_dtype(tbl.scales_dtype());
+            nb::object py_w = want_w
+                ? wrap_ple_2d(
+                      std::move(w_buf),
+                      n_out,
+                      tbl.weight_cols(),
+                      ple_raw_dlpack_dtype(tbl.weight_dtype()))
+                : nb::none();
+            nb::object py_s = want_s
+                ? wrap_ple_2d(std::move(s_buf), n_out, tbl.meta_cols(), mdt)
+                : nb::none();
+            nb::object py_b = want_b
+                ? wrap_ple_2d(std::move(b_buf), n_out, tbl.meta_cols(), mdt)
+                : nb::none();
+            return nb::make_tuple(std::move(py_w), std::move(py_s), std::move(py_b));
+          },
+          "unique_ids"_a,
+          "inverse"_a,
+          "include_weight"_a = true,
+          "include_scales"_a = true,
+          "include_biases"_a = true)
+      .def(
+          "gather_dequant_f16_sync",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj, nb::object out_dtype_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const PleDtype out_dt = out_dtype_obj.is_none()
+                ? PleDtype::kF16
+                : resolve_dequant_out_dtype(tbl, out_dtype_obj);
+            const size_t n = ids.count;
+            PleAlignedBuffer out_buf;
+            {
+              nb::gil_scoped_release release;
+              out_buf = PleAlignedBuffer(n * static_cast<size_t>(tbl.dim()) * ple_dtype_itemsize(out_dt));
+              tbl.gather_dequant_into(ids.ptr, n, out_dt, out_buf.ptr);
+            }
+            return wrap_ple_2d(std::move(out_buf), n, tbl.dim(), ple_dequant_dlpack_dtype(out_dt));
+          },
+          "row_ids"_a,
+          "out_dtype"_a = nb::none())
+      .def(
+          "gather_dequant_bf16_sync",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const size_t n = ids.count;
+            PleAlignedBuffer out_buf;
+            {
+              nb::gil_scoped_release release;
+              out_buf = PleAlignedBuffer(n * static_cast<size_t>(tbl.dim()) * sizeof(uint16_t));
+              tbl.gather_dequant_into(ids.ptr, n, PleDtype::kBF16, out_buf.ptr);
+            }
+            return wrap_ple_2d(
+                std::move(out_buf), n, tbl.dim(), ple_dequant_dlpack_dtype(PleDtype::kBF16));
+          },
+          "row_ids"_a)
+      .def(
+          "gather_dequant_sync",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj, nb::object out_dtype_obj, nb::object out_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const PleDtype out_dt = resolve_dequant_out_dtype(tbl, out_dtype_obj);
+            const size_t n = ids.count;
+            const size_t nbytes = n * static_cast<size_t>(tbl.dim()) * ple_dtype_itemsize(out_dt);
+            PleWritableBuf ext;
+            ext.bind(out_obj, nbytes, "out");
+            PleAlignedBuffer own;
+            {
+              nb::gil_scoped_release release;
+              if (!ext.provided) own = PleAlignedBuffer(nbytes);
+              tbl.gather_dequant_into(ids.ptr, n, out_dt, ext.provided ? ext.ptr : own.ptr);
+            }
+            if (ext.provided) {
+              return out_obj;
+            }
+            return wrap_ple_2d(std::move(own), n, tbl.dim(), ple_dequant_dlpack_dtype(out_dt));
+          },
+          "row_ids"_a,
+          "out_dtype"_a = nb::none(),
+          "out"_a = nb::none())
+      .def(
+          "gather_dequant_mlx_sync",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj, nb::object out_dtype_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const PleDtype out_dt = resolve_dequant_out_dtype(tbl, out_dtype_obj);
+            const mx::Dtype mx_dt = ple_mlx_float_dtype(out_dt);
+            const size_t n = ids.count;
+            if (n > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+              throw nb::value_error("PleSsdTable: row count exceeds MLX int32 shape limit");
+            }
+            if (n == 0) {
+              tbl.gather_dequant_into(nullptr, 0, out_dt, nullptr);
+              return mx::zeros({0, static_cast<int32_t>(tbl.dim())}, mx_dt);
+            }
+            const size_t nbytes = n * static_cast<size_t>(tbl.dim()) * ple_dtype_itemsize(out_dt);
+            mx::array out({static_cast<int32_t>(n), static_cast<int32_t>(tbl.dim())}, mx_dt, nullptr, {});
+            out.set_data(mx::allocator::malloc(nbytes));
+            auto* dst = static_cast<uint8_t*>(
+                mx::allocator::Buffer(const_cast<void*>(out.buffer().ptr())).raw_ptr());
+            {
+              nb::gil_scoped_release release;
+              tbl.gather_dequant_into(ids.ptr, n, out_dt, dst);
+            }
+            out.set_status(mx::array::Status::available);
+            return out;
+          },
+          "row_ids"_a,
+          "out_dtype"_a = nb::none())
+      .def(
+          "stage_async",
+          [](PyPleSsdTable& self, nb::handle row_ids_obj, bool dequant, nb::object out_dtype_obj) {
+            PleRowIdsView ids;
+            ids.bind(row_ids_obj);
+            PleSsdTable& tbl = *self.table;
+            const PleDtype out_dt = dequant ? resolve_dequant_out_dtype(tbl, out_dtype_obj)
+                                            : tbl.scales_dtype();
+            std::vector<uint64_t> owned = ids.copy_to_vec();
+            ids.release();
+            std::shared_ptr<PleAsyncTask> task;
+            {
+              nb::gil_scoped_release release;
+              task = tbl.stage_async(std::move(owned), dequant, out_dt);
+            }
+            return PyPleAsyncHandle{std::move(task), false};
+          },
+          "row_ids"_a,
+          "dequant"_a = false,
+          "out_dtype"_a = nb::none())
+      .def(
+          "join",
+          [](PyPleSsdTable& self, PyPleAsyncHandle& handle) -> nb::object {
+            if (handle.joined || !handle.task) {
+              throw nb::value_error("PleSsdTable: async handle already joined");
+            }
+            if (handle.task->table.get() != self.table.get()) {
+              throw nb::value_error("PleSsdTable: async handle belongs to a different table");
+            }
+            handle.joined = true;
+            std::shared_ptr<PleAsyncTask> task = std::move(handle.task);
+            PleAsyncResult res;
+            {
+              nb::gil_scoped_release release;
+              res = PleSsdTable::join_async(task);
+            }
+            const PleSsdTable& tbl = *self.table;
+            if (res.dequant) {
+              return wrap_ple_2d(
+                  std::move(res.dequant_out),
+                  res.num_rows,
+                  tbl.dim(),
+                  ple_dequant_dlpack_dtype(res.out_dtype));
+            }
+            nb::object py_w = wrap_ple_2d(
+                std::move(res.weights),
+                res.num_rows,
+                tbl.weight_cols(),
+                ple_raw_dlpack_dtype(tbl.weight_dtype()));
+            if (!tbl.has_metadata()) {
+              return nb::make_tuple(std::move(py_w), nb::none(), nb::none());
+            }
+            const nb::dlpack::dtype mdt = ple_raw_dlpack_dtype(tbl.scales_dtype());
+            nb::object py_s = wrap_ple_2d(std::move(res.scales), res.num_rows, tbl.meta_cols(), mdt);
+            nb::object py_b = wrap_ple_2d(std::move(res.biases), res.num_rows, tbl.meta_cols(), mdt);
+            return nb::make_tuple(std::move(py_w), std::move(py_s), std::move(py_b));
+          },
+          "handle"_a)
+      .def("stats", [](const PyPleSsdTable& self) { return ple_stats_dict(self.table->stats()); })
+      .def("reset_stats", [](PyPleSsdTable& self) { self.table->reset_stats(); });
 }

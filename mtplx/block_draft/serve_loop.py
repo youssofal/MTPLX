@@ -73,15 +73,36 @@ from .chain import (
     target_rows,
 )
 from .depth import (
+    AcceptanceEmaWidthSelector,
     CausalDepthController,
+    adaptive_width_enabled,
     causal_depth_controller_enabled,
     get_shared_depth_stats,
+    raw_explicit_draft_width,
+    resolve_explicit_draft_width,
 )
 from .model import TargetHead, load_block_drafter
 from .probe import reduce_widened_tap
-from .quantize import resolve_quant_bits
+from .quantize import (
+    drafter_quantization_info,
+    quantize_block_drafter,
+    resolve_hadamard_h32,
+    resolve_quant_bits,
+    resolve_quant_group_size,
+)
 from .runtime import FastBlockDrafterRuntime
 from .spec import ProposalHead
+from .tree import (
+    DraftTree,
+    find_prompt_lookup_continuation,
+    resolve_tree_budget,
+    resolve_tree_max_depth,
+    retained_path_mask_u32,
+    tree_lookup_enabled,
+    tree_mode_enabled,
+    verify_tree_greedy,
+    verify_tree_stochastic,
+)
 
 BLOCK_DRAFTER_ENV = "MTPLX_BLOCK_DRAFTER"
 DEFAULT_BLOCK_DRAFTER_SUBDIR = "block_drafter"
@@ -486,18 +507,22 @@ def load_or_cached_block_drafter(
     path: str | Path,
     *,
     quant_bits: int | None = None,
-    quant_group_size: int = 64,
+    quant_group_size: int | None = None,
     quantize_selector: bool = False,
+    hadamard_h32: bool | None = None,
     use_compact_head: bool | None = None,
 ) -> FastBlockDrafterRuntime:
     """Load (or return cached) :class:`FastBlockDrafterRuntime` validated against ``rt``.
 
-    Defaults to 8-bit on widened hyper-connection trunks and 4-bit elsewhere
-    unless ``quant_bits`` or ``MTPLX_BLOCK_DRAFTER_BITS`` overrides (``0``/``16``
-    keeps high precision). Keeps full-vocabulary drafter scoring by default so
-    partial-vocab MTP heads never truncate acceptance, and automatically uses a
-    full-vocabulary 4-bit draft-only LM head copy when the target LM head is
-    8-bit+ with >= 131K rows (100% lossless target verify).
+    Defaults to affine 4-bit (``group_size=64``) unless ``quant_bits`` or
+    ``MTPLX_BLOCK_DRAFTER_BITS`` overrides (``2``, ``3``, ``4``, ``8``; ``0``/
+    ``16``/``bf16`` keeps high precision). ``MTPLX_BLOCK_DRAFTER_GROUP_SIZE``
+    overrides group size (``32``, ``64``, ``128``) when ``quant_group_size`` is
+    omitted, and ``MTPLX_BLOCK_DRAFTER_H32=1`` (or ``hadamard_h32=True``) enables
+    block-Hadamard-32 pre-rotation for low-bit accuracy. Keeps full-vocabulary
+    drafter scoring by default and falls back to a full-vocabulary 4-bit
+    draft-only LM head copy when ``compact_head`` is unavailable and the target
+    LM head is 8-bit+ with >= 65,536 rows (100% lossless target verify).
     """
 
     resolved = Path(path).expanduser().resolve()
@@ -506,21 +531,38 @@ def load_or_cached_block_drafter(
         default_bits=4,
         respect_env=True,
     )
+    effective_group_size = resolve_quant_group_size(
+        quant_group_size,
+        default_group_size=64,
+        respect_env=True,
+    )
+    effective_h32 = (
+        resolve_hadamard_h32(hadamard_h32, default=False, respect_env=True)
+        if effective_bits is not None
+        else False
+    )
     text_model = _text_model_of(rt)
     if use_compact_head is None:
         compact_flag = _env_flag(_COMPACT_HEAD_ENV, default=False)
     else:
         compact_flag = bool(use_compact_head)
+    has_frspec_attr = (
+        compact_flag
+        and getattr(text_model, "_mtplx_frspec_draft_head", None) is not None
+        and isinstance(getattr(text_model, "_mtplx_frspec_ids", None), mx.array)
+    )
     draft_head_bits_raw = (os.environ.get(_DRAFT_HEAD_BITS_ENV) or "").strip().lower()
-    use_q4_draft_head = (not compact_flag) and (draft_head_bits_raw not in _DISABLED_VALUES)
+    want_q4_draft_head = draft_head_bits_raw not in _DISABLED_VALUES
     target_dtype = _detect_target_stream_dtype(text_model)
     cache_key = (
         str(resolved),
         effective_bits,
-        int(quant_group_size),
+        int(effective_group_size),
         bool(quantize_selector),
+        bool(effective_h32),
         bool(compact_flag),
-        bool(use_q4_draft_head),
+        bool(has_frspec_attr),
+        bool(want_q4_draft_head),
         str(target_dtype),
     )
     cache: dict[tuple[Any, ...], FastBlockDrafterRuntime] | None = getattr(rt, _CACHE_ATTR, None)
@@ -532,33 +574,28 @@ def load_or_cached_block_drafter(
     # overflow to inf/NaN when downcast to FP16, whereas casting only the tiny
     # taps/embed/LM-head boundary tensors keeps StaticContextRing in BF16 (never
     # FP32), preserves 100% fused Metal / NAX Q4 speed, and keeps full acceptance.
-    drafter = load_block_drafter(
-        resolved,
-        quant_bits=0 if effective_bits is None else effective_bits,
-        quant_group_size=quant_group_size,
-        quantize_selector=quantize_selector,
-    )
-    draft_q4_lm = _get_or_build_q4_draft_lm_head(rt, text_model) if use_q4_draft_head else None
-    head: TargetHead = (
-        _QuantizedDraftTargetHead(text_model, draft_q4_lm)
-        if draft_q4_lm is not None
-        else TargetHead(text_model)
-    )
-    inner = text_model.model
-    args = getattr(text_model, "args", None)
-    hidden_size = int(
-        getattr(args, "hidden_size", 0)
-        or head.embed(mx.array([[0]], dtype=mx.int32)).shape[-1]
-    )
-    num_layers = len(inner.layers)
-    vocab_size = int(
-        getattr(args, "vocab_size", 0) or inner.embed_tokens.weight.shape[0]
-    )
-    drafter.spec.check_target(
-        hidden_size=hidden_size,
-        num_layers=num_layers,
-        vocab_size=vocab_size,
-    )
+    if hadamard_h32 is None:
+        drafter = load_block_drafter(
+            resolved,
+            quant_bits=0 if effective_bits is None else effective_bits,
+            quant_group_size=effective_group_size,
+            quantize_selector=quantize_selector,
+        )
+    else:
+        drafter = load_block_drafter(
+            resolved,
+            quant_bits=0,
+            quant_group_size=effective_group_size,
+            quantize_selector=quantize_selector,
+        )
+        if effective_bits is not None and drafter_quantization_info(drafter) is None:
+            quantize_block_drafter(
+                drafter,
+                bits=effective_bits,
+                group_size=effective_group_size,
+                quantize_selector=quantize_selector,
+                hadamard_h32=effective_h32,
+            )
 
     compact_head = None
     compact_ids = None
@@ -584,6 +621,29 @@ def load_or_cached_block_drafter(
             ):
                 compact_head = inner_head
                 compact_ids = cand_ids
+
+    use_q4_draft_head = (compact_head is None) and want_q4_draft_head
+    draft_q4_lm = _get_or_build_q4_draft_lm_head(rt, text_model) if use_q4_draft_head else None
+    head: TargetHead = (
+        _QuantizedDraftTargetHead(text_model, draft_q4_lm)
+        if draft_q4_lm is not None
+        else TargetHead(text_model)
+    )
+    inner = text_model.model
+    args = getattr(text_model, "args", None)
+    hidden_size = int(
+        getattr(args, "hidden_size", 0)
+        or head.embed(mx.array([[0]], dtype=mx.int32)).shape[-1]
+    )
+    num_layers = len(inner.layers)
+    vocab_size = int(
+        getattr(args, "vocab_size", 0) or inner.embed_tokens.weight.shape[0]
+    )
+    drafter.spec.check_target(
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        vocab_size=vocab_size,
+    )
 
     drafter_rt = FastBlockDrafterRuntime(
         drafter,
@@ -5051,6 +5111,26 @@ class BlockDraftGenerationResult(Mapping[str, Any]):
     smode_receipt: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def draft_bits(self) -> int | None:
+        return self.quant_bits
+
+    @property
+    def draft_width(self) -> int | float:
+        return self.extra.get("draft_width", self.block_size)
+
+    @property
+    def tree_active(self) -> bool:
+        return bool(self.extra.get("tree_active", False))
+
+    @property
+    def avg_accept_len(self) -> float:
+        return float(self.accepted_per_round)
+
+    @property
+    def draft_ms_per_round(self) -> float:
+        return float(self.propose_ms_per_round)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -5193,7 +5273,92 @@ def generate_block_draft(
     max_tokens = max(0, int(max_tokens))
     quant_info = drafter_rt.quantization_info
     quant_bits = int(quant_info["bits"]) if quant_info is not None else None
+    quant_group_size_val = (
+        int(quant_info["group_size"])
+        if quant_info is not None and quant_info.get("group_size") is not None
+        else None
+    )
+    quant_h32_val = bool(quant_info.get("hadamard_h32", False)) if quant_info is not None else False
     exactness = _exactness_class(draft_sampler, smode_session)
+
+    requested_draft_width = raw_explicit_draft_width()
+    explicit_draft_width = resolve_explicit_draft_width(int(spec.block_size))
+    if (
+        requested_draft_width is not None
+        and explicit_draft_width is not None
+        and explicit_draft_width != requested_draft_width
+    ):
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "MTPLX_BLOCK_DRAFT_WIDTH=%d exceeds drafter block_size=%d; clamping to %d",
+            requested_draft_width,
+            int(spec.block_size),
+            explicit_draft_width,
+        )
+    adaptive_width_on = (explicit_draft_width is None) and adaptive_width_enabled()
+    tree_active = tree_mode_enabled(default=False)
+    tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
+    tree_max_depth: int | None = resolve_tree_max_depth() if tree_active else None
+    tree_lookup_on = tree_lookup_enabled(default=True) if tree_active else False
+    tree_budget_eff: int | None = None
+    if tree_active and tree_budget_req is not None:
+        tree_budget_eff = max(2, min(int(tree_budget_req), int(spec.block_size)))
+        if tree_budget_eff < int(tree_budget_req):
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "MTPLX_BLOCK_DRAFT_TREE_BUDGET=%d exceeds drafter block_size=%d on sequential verify; clamping to %d",
+                tree_budget_req,
+                int(spec.block_size),
+                tree_budget_eff,
+            )
+
+    def _effective_draft_width(counts: Mapping[int, int]) -> int | float:
+        if counts:
+            if len(counts) == 1:
+                return int(next(iter(counts)))
+            total_r = sum(int(v) for v in counts.values())
+            if total_r > 0:
+                return round(sum(int(k) * int(v) for k, v in counts.items()) / float(total_r), 2)
+        if explicit_draft_width is not None:
+            return int(explicit_draft_width)
+        return int(spec.block_size)
+
+    def _base_draft_telemetry(
+        *,
+        counts: Mapping[int, int],
+        avg_acc: float,
+        draft_ms_rd: float,
+        verify_ms_rd: float,
+        timing_fused: bool,
+        t_rounds: int = 0,
+        t_lookup_hits: int = 0,
+        t_lookup_accepted: int = 0,
+        t_skipped_propose: int = 0,
+        t_last_mask: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "draft_bits": quant_bits,
+            "draft_group_size": quant_group_size_val,
+            "draft_hadamard_h32": quant_h32_val,
+            "draft_width": _effective_draft_width(counts),
+            "draft_width_requested": requested_draft_width,
+            "adaptive_width_active": bool(adaptive_width_on),
+            "tree_active": bool(tree_active),
+            "tree_mode": "lookup_tail" if tree_active else "off",
+            "tree_budget": tree_budget_eff,
+            "tree_budget_requested": tree_budget_req,
+            "tree_rounds": int(t_rounds),
+            "tree_lookup_hits": int(t_lookup_hits),
+            "tree_lookup_accepted": int(t_lookup_accepted),
+            "tree_skipped_propose_rounds": int(t_skipped_propose),
+            "tree_last_retained_mask_u32": t_last_mask,
+            "avg_accept_len": float(avg_acc),
+            "draft_ms_per_round": float(draft_ms_rd),
+            "verify_ms_per_round": float(verify_ms_rd),
+            "round_timing_fused": bool(timing_fused),
+        }
 
     if max_tokens == 0:
         return BlockDraftGenerationResult(
@@ -5234,6 +5399,13 @@ def generate_block_draft(
                 smode_session.receipt()
                 if smode_session is not None and callable(getattr(smode_session, "receipt", None))
                 else None
+            ),
+            extra=_base_draft_telemetry(
+                counts={},
+                avg_acc=0.0,
+                draft_ms_rd=0.0,
+                verify_ms_rd=0.0,
+                timing_fused=False,
             ),
         )
 
@@ -5330,6 +5502,13 @@ def generate_block_draft(
                     "tap_rows_captured": int(adapter.prefill_tap_rows_captured),
                     "tap_rows_skipped": int(adapter.prefill_tap_rows_skipped),
                 },
+                **_base_draft_telemetry(
+                    counts={},
+                    avg_acc=0.0,
+                    draft_ms_rd=0.0,
+                    verify_ms_rd=0.0,
+                    timing_fused=False,
+                ),
             },
         )
     first_token = _sample_single_row(last_logits, draft_sampler, rng)
@@ -5348,6 +5527,16 @@ def generate_block_draft(
     rounds = 0
     accepted_counts: list[int] = []
     width_counts: dict[int, int] = {}
+    tree_rounds = 0
+    tree_lookup_hits = 0
+    tree_lookup_accepted = 0
+    tree_skipped_propose_rounds = 0
+    tree_last_retained_mask_u32: int | None = None
+    history_tail: list[int] = (
+        [int(t) for t in prompt_ids[-8192:]] + [int(first_token)]
+        if tree_active
+        else []
+    )
     propose_s = 0.0
     verify_s = 0.0
     commit_s = 0.0
@@ -5377,7 +5566,8 @@ def generate_block_draft(
         and int(getattr(restored_ring, "held", 0)) > 0
     )
     can_fused_round = (
-        (draft_sampler.greedy or can_fused_round_sampled)
+        (not tree_active)
+        and (draft_sampler.greedy or can_fused_round_sampled)
         and adapter._can_compile_verify
         and adapter.is_widened
         and adapter._deferred_gdn_enabled
@@ -5393,16 +5583,24 @@ def generate_block_draft(
     ctx_bucket = "long" if len(prompt_ids) >= 2048 else "short"
     batched_accept_on = _env_flag(_BATCHED_ACCEPT_ENV, default=True)
     batched_accept_rounds = 0
-    # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR).
+    # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR)
+    # unless MTPLX_BLOCK_DRAFT_WIDTH or MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH overrides.
     # S-Mode (greedy + sampled) and Lossless sampled use adaptive verify depth
     # (M=4..12, clamped to block_size) across ALL context lengths.
     dynamic_width_on = (
-        int(spec.block_size) >= 6
-        and adapter.is_widened
-        and ((smode_session is not None and causal_drafter) or not draft_sampler.greedy)
-        and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
+        explicit_draft_width is None
+        and (
+            (adaptive_width_on and int(spec.block_size) >= 4)
+            or (
+                int(spec.block_size) >= 6
+                and adapter.is_widened
+                and ((smode_session is not None and causal_drafter) or not draft_sampler.greedy)
+                and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
+            )
+        )
     )
     depth_ctrl: CausalDepthController | None = None
+    ema_width_sel: AcceptanceEmaWidthSelector | None = None
     if dynamic_width_on and causal_drafter and causal_depth_controller_enabled():
         shared_stats = get_shared_depth_stats(
             rt,
@@ -5416,6 +5614,12 @@ def generate_block_draft(
             shared_stats,
             block_size=int(spec.block_size),
             fused_round=can_fused_round,
+        )
+    elif adaptive_width_on and dynamic_width_on:
+        ema_width_sel = AcceptanceEmaWidthSelector(
+            block_size=int(spec.block_size),
+            base_m4_ms=10.5 if smode_session is not None else 11.6,
+            per_row_ms=1.35,
         )
     width_ema_key = ("smode" if smode_session is not None else "lossless", ctx_bucket)
     width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None)
@@ -5539,9 +5743,15 @@ def generate_block_draft(
                     aborted = True
                     break
                 position = int(adapter.length)
-                verify_width = block_size
+                verify_width = (
+                    int(explicit_draft_width)
+                    if explicit_draft_width is not None
+                    else block_size
+                )
                 is_depth_probe = False
-                if depth_ctrl is not None:
+                if explicit_draft_width is not None:
+                    pass
+                elif depth_ctrl is not None:
                     verify_width, is_depth_probe = depth_ctrl.choose_width(
                         context_tokens=position,
                         remaining_tokens=max_tokens - len(tokens),
@@ -5598,10 +5808,18 @@ def generate_block_draft(
                     ):
                         verify_width = block_size
                         m8_seal_attempts += 1
+                elif ema_width_sel is not None:
+                    verify_width = ema_width_sel.choose_width(
+                        remaining_tokens=max_tokens - len(tokens)
+                    )
                 propose_width = (
-                    depth_ctrl.propose_width_for(verify_width)
-                    if depth_ctrl is not None
-                    else verify_width
+                    verify_width
+                    if explicit_draft_width is not None
+                    else (
+                        depth_ctrl.propose_width_for(verify_width)
+                        if depth_ctrl is not None
+                        else verify_width
+                    )
                 )
                 prev_verify_width = verify_width
                 width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
@@ -5786,6 +6004,12 @@ def generate_block_draft(
                         record_cost=(_route == "native"),
                         is_probe=is_depth_probe,
                     )
+                elif ema_width_sel is not None:
+                    ema_width_sel.observe(
+                        verify_width=verify_width,
+                        accepted=accepted,
+                        round_ms=(dt_rd * 1000.0) if _route == "native" else None,
+                    )
                 elif dynamic_width_on and _route == "native":
                     rd_ms = dt_rd * 1000.0
                     if verify_width == 4 and 4.0 <= rd_ms <= 45.0:
@@ -5815,12 +6039,22 @@ def generate_block_draft(
                 if abort_check is not None and abort_check():
                     aborted = True
                     break
-                verify_width = int(spec.block_size)
+                verify_width = (
+                    int(explicit_draft_width)
+                    if explicit_draft_width is not None
+                    else int(spec.block_size)
+                )
                 is_depth_probe = False
-                if depth_ctrl is not None:
+                if explicit_draft_width is not None:
+                    pass
+                elif depth_ctrl is not None:
                     verify_width, is_depth_probe = depth_ctrl.choose_width(
                         context_tokens=int(adapter.length),
                         remaining_tokens=max_tokens - len(tokens),
+                    )
+                elif ema_width_sel is not None:
+                    verify_width = ema_width_sel.choose_width(
+                        remaining_tokens=max_tokens - len(tokens)
                     )
                 elif dynamic_width_on and int(spec.block_size) == 8 and rounds >= 1:
                     if consec_full_short >= 3 and (max_tokens - len(tokens)) > 4:
@@ -5846,7 +6080,9 @@ def generate_block_draft(
                             hysteresis=0.04,
                         )
                 prev_verify_width = verify_width
-                if depth_ctrl is not None and causal_drafter:
+                if explicit_draft_width is not None:
+                    propose_width = verify_width if causal_drafter else int(spec.block_size)
+                elif depth_ctrl is not None and causal_drafter:
                     propose_width = depth_ctrl.propose_width_for(verify_width)
                 else:
                     propose_width = verify_width if causal_drafter else int(spec.block_size)
@@ -5854,30 +6090,76 @@ def generate_block_draft(
                 t0 = time.perf_counter()
                 if adapter._has_ssd_ple:
                     adapter.prefetch_ple_anchor(anchor)
-                if pending_obs is not None:
-                    p_taps, p_pos, p_keep = pending_obs
-                    pending_obs = None
-                    if int(p_taps.shape[0]) == propose_width:
-                        ring.end = p_pos + p_keep
-                        if (
-                            ring.bounded
-                            and ring.window is not None
-                            and (ring.end - ring.start) > ring.window
-                        ):
-                            ring.start = ring.end - ring.window
-                        proposal = drafter_rt.propose_with_observe(
-                            ring,
-                            p_taps,
-                            p_pos,
-                            anchor,
-                            candidates=candidates_arg,
-                            quiet=propose_quiet,
-                            block_size_override=propose_width,
+
+                round_tree: DraftTree | None = None
+                tree_parent_q: dict[int, SparseDistribution] | None = None
+                used_root_lookup = False
+                if tree_active:
+                    assert tree_budget_eff is not None and tree_max_depth is not None
+                    max_tree_drafts = min(tree_budget_eff - 1, tree_max_depth)
+                    root_lookup: tuple[int, ...] = (
+                        find_prompt_lookup_continuation(
+                            history_tail, max_len=max_tree_drafts
                         )
+                        if (tree_lookup_on and max_tree_drafts >= 2)
+                        else ()
+                    )
+                    if len(root_lookup) >= 2:
+                        used_root_lookup = True
+                        if pending_obs is not None:
+                            p_taps, p_pos, p_keep = pending_obs
+                            pending_obs = None
+                            drafter_rt.observe(
+                                ring, p_taps[:p_keep], position=p_pos, sync=False
+                            )
+                        active_drafts = [int(t) for t in root_lookup]
+                        active_q_rows = []
+                        extra_draft_tok_nf = None
+                        verify_width = len(active_drafts) + 1
+                        round_tree = DraftTree.from_parents(
+                            [anchor, *active_drafts],
+                            [-1, *range(len(active_drafts))],
+                            node_is_lookup=[False] + [True] * len(active_drafts),
+                            node_is_deterministic=[True] * (1 + len(active_drafts)),
+                            budget=tree_budget_eff,
+                            max_depth=tree_max_depth,
+                        )
+                        tree_lookup_hits += 1
+                        tree_skipped_propose_rounds += 1
+
+                if not used_root_lookup:
+                    if pending_obs is not None:
+                        p_taps, p_pos, p_keep = pending_obs
+                        pending_obs = None
+                        if int(p_taps.shape[0]) == propose_width:
+                            ring.end = p_pos + p_keep
+                            if (
+                                ring.bounded
+                                and ring.window is not None
+                                and (ring.end - ring.start) > ring.window
+                            ):
+                                ring.start = ring.end - ring.window
+                            proposal = drafter_rt.propose_with_observe(
+                                ring,
+                                p_taps,
+                                p_pos,
+                                anchor,
+                                candidates=candidates_arg,
+                                quiet=propose_quiet,
+                                block_size_override=propose_width,
+                            )
+                        else:
+                            drafter_rt.observe(
+                                ring, p_taps[:p_keep], position=p_pos, sync=False
+                            )
+                            proposal = drafter_rt.propose(
+                                ring,
+                                anchor,
+                                candidates=candidates_arg,
+                                quiet=propose_quiet,
+                                block_size_override=propose_width,
+                            )
                     else:
-                        drafter_rt.observe(
-                            ring, p_taps[:p_keep], position=p_pos, sync=False
-                        )
                         proposal = drafter_rt.propose(
                             ring,
                             anchor,
@@ -5885,25 +6167,63 @@ def generate_block_draft(
                             quiet=propose_quiet,
                             block_size_override=propose_width,
                         )
-                else:
-                    proposal = drafter_rt.propose(
-                        ring,
-                        anchor,
-                        candidates=candidates_arg,
-                        quiet=propose_quiet,
-                        block_size_override=propose_width,
-                    )
-                drafts, q_rows = draft_chain(proposal, draft_sampler, rng)
+                    drafts, q_rows = draft_chain(proposal, draft_sampler, rng)
+                    if tree_active:
+                        assert tree_budget_eff is not None and tree_max_depth is not None
+                        cap_d = min(verify_width - 1, tree_budget_eff - 1, tree_max_depth)
+                        active_drafts = [int(t) for t in drafts[:cap_d]]
+                        active_q_rows = q_rows[:cap_d]
+                        tail_room = min(tree_budget_eff - 1, tree_max_depth) - len(active_drafts)
+                        tail_lookup: tuple[int, ...] = (
+                            find_prompt_lookup_continuation(
+                                history_tail,
+                                suffix_tokens=active_drafts,
+                                max_len=tail_room,
+                            )
+                            if (tree_lookup_on and tail_room > 0 and active_drafts)
+                            else ()
+                        )
+                        n_drafted = len(active_drafts)
+                        if tail_lookup:
+                            active_drafts.extend(int(t) for t in tail_lookup)
+                            tree_lookup_hits += 1
+                        verify_width = len(active_drafts) + 1
+                        extra_draft_tok_nf = (
+                            int(drafts[n_drafted])
+                            if (not tail_lookup and len(drafts) > n_drafted)
+                            else None
+                        )
+                        lookup_flags = (
+                            [False] + [False] * n_drafted + [True] * len(tail_lookup)
+                        )
+                        det_flags = (
+                            [True]
+                            + [bool(draft_sampler.greedy)] * n_drafted
+                            + [True] * len(tail_lookup)
+                        )
+                        round_tree = DraftTree.from_parents(
+                            [anchor, *active_drafts],
+                            [-1, *range(len(active_drafts))],
+                            node_is_lookup=lookup_flags,
+                            node_is_deterministic=det_flags,
+                            budget=tree_budget_eff,
+                            max_depth=tree_max_depth,
+                        )
+                        if not draft_sampler.greedy:
+                            tree_parent_q = {
+                                i: active_q_rows[i] for i in range(n_drafted)
+                            }
+                    else:
+                        active_drafts = drafts[: verify_width - 1]
+                        active_q_rows = q_rows[: verify_width - 1]
+                        extra_draft_tok_nf = (
+                            int(drafts[verify_width - 1])
+                            if len(drafts) >= verify_width
+                            else None
+                        )
                 dt_prop = time.perf_counter() - t0
                 propose_s += dt_prop
 
-                active_drafts = drafts[: verify_width - 1]
-                active_q_rows = q_rows[: verify_width - 1]
-                extra_draft_tok_nf: int | None = (
-                    int(drafts[verify_width - 1])
-                    if len(drafts) >= verify_width
-                    else None
-                )
                 width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
 
                 block = [anchor, *active_drafts]
@@ -5914,9 +6234,35 @@ def generate_block_draft(
                     sampler=draft_sampler,
                     committed_tokens=len(tokens),
                 )
-                outcome = _accept_verify_step(
-                    active_drafts, active_q_rows, step, draft_sampler, rng
-                )
+                if round_tree is not None:
+                    if draft_sampler.greedy:
+                        acc_toks, acc_nodes, bonus_tok = verify_tree_greedy(
+                            round_tree, step.logits
+                        )
+                    else:
+                        acc_toks, acc_nodes, bonus_tok = verify_tree_stochastic(
+                            round_tree,
+                            tree_parent_q,
+                            step.logits,
+                            draft_sampler.temperature,
+                            draft_sampler.top_p,
+                            draft_sampler.top_k,
+                            rng,
+                        )
+                    tree_rounds += 1
+                    tree_last_retained_mask_u32 = retained_path_mask_u32(acc_nodes)
+                    tree_lookup_accepted += sum(
+                        1 for n_idx in acc_nodes[1:] if round_tree.node_is_lookup[n_idx]
+                    )
+                    outcome = ChainOutcome(
+                        accepted=len(acc_toks),
+                        next_token=int(bonus_tok),
+                        accept_probabilities=(),
+                    )
+                else:
+                    outcome = _accept_verify_step(
+                        active_drafts, active_q_rows, step, draft_sampler, rng
+                    )
                 dt_ver = time.perf_counter() - t1
                 verify_s += dt_ver
 
@@ -5937,6 +6283,10 @@ def generate_block_draft(
 
                 if token_callback is not None and emitted_chunk:
                     token_callback(emitted_chunk)
+                if tree_active and added > 0:
+                    history_tail.extend(int(t) for t in produced[:added])
+                    if len(history_tail) > 16384:
+                        history_tail = history_tail[-8192:]
 
                 rounds += 1
                 accepted_counts.append(int(outcome.accepted))
@@ -5979,7 +6329,7 @@ def generate_block_draft(
                     pending_obs = (step.taps, position, commit_keep)
                 dt_com = time.perf_counter() - t2
                 commit_s += dt_com
-                if depth_ctrl is not None:
+                if depth_ctrl is not None and not used_root_lookup:
                     depth_ctrl.observe(
                         verify_width=verify_width,
                         accepted=int(outcome.accepted),
@@ -5990,7 +6340,17 @@ def generate_block_draft(
                         record_cost=(step.route == "native"),
                         is_probe=is_depth_probe,
                     )
-                elif dynamic_width_on and step.route == "native":
+                elif ema_width_sel is not None and not used_root_lookup:
+                    ema_width_sel.observe(
+                        verify_width=verify_width,
+                        accepted=int(outcome.accepted),
+                        round_ms=(
+                            (dt_prop + dt_ver + dt_com) * 1000.0
+                            if step.route == "native"
+                            else None
+                        ),
+                    )
+                elif dynamic_width_on and step.route == "native" and not used_root_lookup:
                     ver_ms = dt_ver * 1000.0
                     fixed_ms = (dt_prop + dt_com) * 1000.0
                     if verify_width == 4 and 4.0 <= ver_ms <= 30.0:
@@ -6111,6 +6471,10 @@ def generate_block_draft(
         else None
     )
 
+    avg_accept_len = round(float(accepted_drafts) / max(1, rounds), 4)
+    propose_ms_rd = round(1000.0 * propose_s / max(1, rounds), 3)
+    verify_ms_rd = round(1000.0 * verify_s / max(1, rounds), 3)
+
     return BlockDraftGenerationResult(
         tokens=tokens,
         text=_decode_text(getattr(rt, "tokenizer", None), tokens, stop_ids),
@@ -6124,13 +6488,13 @@ def generate_block_draft(
         tokens_per_second=round(tps, 3),
         rounds=rounds,
         accepted_drafts=accepted_drafts,
-        accepted_per_round=round(float(accepted_drafts) / max(1, rounds), 4),
+        accepted_per_round=avg_accept_len,
         tokens_per_round=round(float(accepted_drafts + rounds) / max(1, rounds), 4)
         if rounds
         else 0.0,
         accepted_histogram=histogram,
-        propose_ms_per_round=round(1000.0 * propose_s / max(1, rounds), 3),
-        verify_ms_per_round=round(1000.0 * verify_s / max(1, rounds), 3),
+        propose_ms_per_round=propose_ms_rd,
+        verify_ms_per_round=verify_ms_rd,
         commit_ms_per_round=round(1000.0 * commit_s / max(1, rounds), 3),
         propose_s=round(propose_s, 6),
         verify_s=round(verify_s, 6),
@@ -6149,6 +6513,18 @@ def generate_block_draft(
         rope_delta=adapter.rope_delta,
         smode_receipt=smode_receipt,
         extra={
+            **_base_draft_telemetry(
+                counts=width_counts,
+                avg_acc=avg_accept_len,
+                draft_ms_rd=propose_ms_rd,
+                verify_ms_rd=verify_ms_rd,
+                timing_fused=bool(can_fused_round and adapter.fused_round_rounds > 0),
+                t_rounds=tree_rounds,
+                t_lookup_hits=tree_lookup_hits,
+                t_lookup_accepted=tree_lookup_accepted,
+                t_skipped_propose=tree_skipped_propose_rounds,
+                t_last_mask=tree_last_retained_mask_u32,
+            ),
             "deferred_gdn_rounds": int(adapter.deferred_gdn_rounds),
             "fused_round_rounds": int(adapter.fused_round_rounds),
             "fused_round_native_rounds": int(adapter.fused_round_native_rounds),
@@ -6171,6 +6547,9 @@ def generate_block_draft(
                 depth_ctrl.summary(context_tokens=int(adapter.length))
                 if depth_ctrl is not None
                 else None
+            ),
+            "ema_width_selector": (
+                ema_width_sel.summary() if ema_width_sel is not None else None
             ),
         },
     )

@@ -54,8 +54,8 @@ def _parts(h: dict) -> list[tuple[str, dict]]:
     ]
 
 
-def open_rows(cache: Path, source: Path, entries: dict):
-    """Return the same raw matrices with a shared record stride and one IO span."""
+def _validate_interleaved_cache(cache: Path, source: Path, entries: dict):
+    """Validate interleaved cache identity/geometry and return ``(start, rows, stride, parts)``."""
     h, start = header(cache)
     meta = h.get("__metadata__", {})
     if meta.get("format") != FORMAT or json.loads(meta["source"]) != identity(source):
@@ -69,6 +69,21 @@ def open_rows(cache: Path, source: Path, entries: dict):
     rows, stride = h["ngram.records"]["shape"]
     if cache.stat().st_size != start + rows * stride:
         raise ValueError("Interleaved n-gram cache is incomplete")
+    offset = 0
+    for _name, info in parts:
+        dtype = DTYPES[info["dtype"]]
+        shape = tuple(info["shape"])
+        if shape[0] != rows or len(shape) != 2:
+            raise ValueError("Invalid n-gram matrix shape")
+        offset += shape[1] * dtype.itemsize
+    if offset != stride:
+        raise ValueError("Invalid interleaved row stride")
+    return start, int(rows), int(stride), parts
+
+
+def open_rows(cache: Path, source: Path, entries: dict):
+    """Return the same raw matrices with a shared record stride and one IO span."""
+    start, rows, stride, parts = _validate_interleaved_cache(cache, source, entries)
     mm = np.memmap(cache, mode="r", dtype=np.uint8, offset=start, shape=(rows, stride))
     from mtplx.ple_row_gather import madvise_choice
 
@@ -81,8 +96,6 @@ def open_rows(cache: Path, source: Path, entries: dict):
     for name, info in parts:
         dtype = DTYPES[info["dtype"]]
         shape = tuple(info["shape"])
-        if shape[0] != rows or len(shape) != 2:
-            raise ValueError("Invalid n-gram matrix shape")
         maps[name] = (
             np.ndarray(
                 shape,
@@ -94,9 +107,94 @@ def open_rows(cache: Path, source: Path, entries: dict):
             info["dtype"],
         )
         offset += shape[1] * dtype.itemsize
-    if offset != stride:
-        raise ValueError("Invalid interleaved row stride")
     return maps, (start, stride)
+
+
+def open_native_rows(
+    cache: Path,
+    source: Path,
+    entries: dict,
+    *,
+    bits: int,
+    group_size: int = 32,
+    pin_metadata: bool | None = None,
+    madvise_value: int | None = None,
+):
+    """Open an interleaved cache with ``mtplx._engine.PleSsdTable`` (or ``None``).
+
+    When ``pin_metadata=True``, scales and biases are extracted and pinned in
+    contiguous unified RAM at open; when ``pin_metadata=False``, the native
+    table preserves single-IO interleaved record reads.
+    """
+    start, rows, stride, parts = _validate_interleaved_cache(cache, source, entries)
+    from mtplx.ple_row_gather import (
+        get_native_ple_ssd_cls,
+        madvise_choice,
+        pin_metadata_enabled,
+    )
+
+    cls = get_native_ple_ssd_cls()
+    if cls is None:
+        return None
+
+    tag_map = {"U32": "u32", "BF16": "bf16", "F16": "f16", "F32": "f32"}
+    part_offsets: dict[str, tuple[int, dict, int]] = {}
+    offset = 0
+    for name, info in parts:
+        dtype = DTYPES[info["dtype"]]
+        row_bytes = int(info["shape"][1]) * dtype.itemsize
+        part_offsets[name] = (start + offset, info, row_bytes)
+        offset += row_bytes
+
+    w_off, w_info, w_rb = part_offsets["weight"]
+    w_cols = int(w_info["shape"][1])
+    w_nb = 0 if rows == 0 else (rows - 1) * stride + w_rb
+    adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
+    bits_i = int(bits)
+    if bits_i == 0 or "scales" not in part_offsets or "biases" not in part_offsets:
+        return cls(
+            str(cache),
+            w_off,
+            w_nb,
+            stride,
+            rows,
+            w_cols,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            tag_map[str(w_info["dtype"])],
+            False,
+            madvise_mode=adv,
+        )
+
+    s_off, s_info, s_rb = part_offsets["scales"]
+    b_off, _b_info, b_rb = part_offsets["biases"]
+    s_nb = 0 if rows == 0 else (rows - 1) * stride + s_rb
+    b_nb = 0 if rows == 0 else (rows - 1) * stride + b_rb
+    dim = (w_cols * 32) // bits_i
+    pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+    return cls(
+        str(cache),
+        w_off,
+        w_nb,
+        stride,
+        rows,
+        dim,
+        bits_i,
+        int(group_size),
+        s_off,
+        s_nb,
+        b_off,
+        b_nb,
+        tag_map[str(s_info["dtype"])],
+        pin,
+        scales_stride_bytes=stride,
+        biases_stride_bytes=stride,
+        madvise_mode=adv,
+    )
 
 
 def convert(source: Path, output: Path, *, chunk_rows: int = 262144) -> dict:

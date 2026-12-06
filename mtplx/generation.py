@@ -6638,6 +6638,7 @@ class GenerationFinalState:
     # history too, so the generation-final commit can bank them. When the
     # admission skips the prompt-prefix commit, no other entry carries them.
     prompt_gdn_boundaries: tuple = ()
+    reply_fold_snapshot: Any | None = None
 
 
 def _finish_reason_from_tokens(
@@ -8755,6 +8756,20 @@ def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
         return None
     if turn_markers() != markers:
         configure_turn_markers(markers)
+    if not getattr(rt, "_mtplx_chatml_im_end_checked", False):
+        try:
+            _im_end = rt.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(_im_end, int) and _im_end >= 0:
+                from .checkpoint_anchors import configure_reply_end_markers, reply_end_markers
+
+                if _im_end not in reply_end_markers():
+                    configure_reply_end_markers(_im_end)
+        except (AttributeError, TypeError, KeyError, ValueError):
+            pass
+        try:
+            setattr(rt, "_mtplx_chatml_im_end_checked", True)
+        except AttributeError:
+            pass
     return user_turn_start(prompt_ids)
 
 
@@ -14154,6 +14169,8 @@ def _maybe_generate_block_draft(
             final_state_sink["trunk_cache"]
         )
         if demoted_final_cache is not None:
+            from .qwen4_reply_fold import fold_cache_reply_boundary
+
             final_state = GenerationFinalState(
                 final_trunk_cache=demoted_final_cache,
                 final_logits=final_state_sink["logits"],
@@ -14164,6 +14181,10 @@ def _maybe_generate_block_draft(
                 finish_reason=str(bd.finish_reason),
                 mtp_history_policy=effective_history_policy,
                 prompt_gdn_boundaries=tuple(prompt_gdn_boundaries),
+                reply_fold_snapshot=fold_cache_reply_boundary(
+                    demoted_final_cache,
+                    token_count=len(prompt_ids) + len(bd.tokens),
+                ),
             )
             final_ring = final_state_sink.get("ring")
             if final_ring is not None and bank_key_ids is not None:
@@ -25032,6 +25053,16 @@ def generate_mtpk(
     if capture_final_state:
         demoted_mtp_cache = _demote_tiered_rot_kv_cache_for_bank(cache)
         if demoted_mtp_cache is not None:
+            from .qwen4_reply_fold import fold_cache_reply_boundary
+
+            _reply_fold_snap = (
+                fold_cache_reply_boundary(
+                    demoted_mtp_cache,
+                    token_count=len(prompt_ids) + len(tokens),
+                )
+                if (pending_primary is None and repetition_result is None)
+                else None
+            )
             final_state = GenerationFinalState(
                 final_trunk_cache=demoted_mtp_cache,
                 final_logits=logits,
@@ -25047,6 +25078,7 @@ def generate_mtpk(
                 # committed cache it stores.
                 mtp_history_position_base=int(mtp_history_position_base),
                 prompt_gdn_boundaries=tuple(prompt_state.gdn_boundaries or ()),
+                reply_fold_snapshot=_reply_fold_snap,
             )
         else:
             final_state = None

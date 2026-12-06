@@ -37,10 +37,13 @@ an unavailable/erroring probe answers "pread".
 
 from __future__ import annotations
 
+import atexit
+from collections import OrderedDict
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 import struct
 import sys
@@ -51,6 +54,8 @@ from pathlib import Path
 __all__ = [
     "ENV_FLAG",
     "MADVISE_ENV",
+    "NATIVE_SSD_ENV",
+    "PIN_META_ENV",
     "PREFILL_WARM_ENV",
     "PREWARM_AT_LOAD_ENV",
     "PREWARM_ENV",
@@ -68,14 +73,23 @@ __all__ = [
     "PLESegment",
     "SegmentedPLETable",
     "assert_file_revision",
+    "close_cached_native_ple_tables",
     "compute_file_revision",
     "default_ple_budget_manager",
     "detect_max_buffer_length",
     "enabled",
     "gather_matrices",
+    "gather_rows_native",
+    "get_native_ple_ssd_cls",
     "last_prewarm",
     "madvise_choice",
     "mode_text",
+    "native_ple_ssd_stats",
+    "native_ssd_decline_counters",
+    "native_ssd_enabled",
+    "open_native_ple_table",
+    "open_native_ple_table_from_safetensors",
+    "pin_metadata_enabled",
     "prefill_warm_choice",
     "apply_prewarm_choice",
     "cold_map_names",
@@ -84,6 +98,7 @@ __all__ = [
     "prewarm_skipped",
     "prewarm_source",
     "record_prewarm",
+    "reset_native_ssd_decline_counters",
     "free_memory_bytes",
     "parse_prewarm_mode",
     "plan_hot_runs",
@@ -107,6 +122,8 @@ __all__ = [
 ]
 
 ENV_FLAG = "MTPLX_QWEN4_PLE_FIRST_GATHER_EARLY"
+NATIVE_SSD_ENV = "MTPLX_PLE_NATIVE_SSD"
+PIN_META_ENV = "MTPLX_PLE_PIN_META"
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"", "0", "false", "no", "off"})
@@ -265,20 +282,757 @@ def cold_map_names(memmaps: dict, rows, *, sample: int = SAMPLE_ROWS):
     return cold
 
 
-def gather_matrices(memmaps: dict, uniq, inverse, names) -> dict:
-    """The row read itself -- one NumPy fancy index per map, then un-unique.
+# ---------------------------------------------------------------------------
+# Native C++/ObjC++ SSD n-gram gather wiring (mtplx._engine.PleSsdTable)
+# ---------------------------------------------------------------------------
 
-    This is the SAME expression the shipped gather runs (`_rows_matrices` and
-    `prepare_rows_np` both call it), so "vectorised" and "pread" differ only
-    in whether the pages were warmed first: the bytes are identical by
-    construction, not by comparison.
+_NATIVE_DECLINE_LOCK = threading.Lock()
+_NATIVE_DECLINE_COUNTERS: dict[str, int] = {}
+_NATIVE_WARNED_REASONS: set[str] = set()
+
+_NATIVE_CACHE_LOCK = threading.Lock()
+_NATIVE_TABLE_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_NATIVE_TABLE_CACHE_MAX = 4
+_NATIVE_EVICTED_STATS: dict[str, float | int] = {
+    "native_calls": 0,
+    "total_rows": 0,
+    "unique_rows": 0,
+    "warm_mmap_rows": 0,
+    "cold_pread_rows": 0,
+    "coalesced_pread_calls": 0,
+    "total_gather_us": 0.0,
+    "async_calls": 0,
+    "dequant_calls": 0,
+}
+
+_SAFETENSORS_DTYPE_TO_NATIVE = {
+    "BF16": "bf16",
+    "F16": "f16",
+    "F32": "f32",
+    "U32": "u32",
+    "U16": "u16",
+    "U8": "u8",
+}
+
+
+def native_ssd_enabled() -> bool:
+    """True unless ``MTPLX_PLE_NATIVE_SSD`` explicitly opts out (ABBA switch)."""
+
+    parsed = _parse_bool_env(NATIVE_SSD_ENV)
+    return True if parsed is None else bool(parsed)
+
+
+def pin_metadata_enabled() -> bool:
+    """True unless ``MTPLX_PLE_PIN_META=0`` disables RAM pinning of scales/biases."""
+
+    parsed = _parse_bool_env(PIN_META_ENV)
+    return True if parsed is None else bool(parsed)
+
+
+def _record_native_decline(reason: str, detail: str = "") -> None:
+    """Increment decline counter and emit one loud warning per reason."""
+
+    emit = False
+    with _NATIVE_DECLINE_LOCK:
+        _NATIVE_DECLINE_COUNTERS[reason] = _NATIVE_DECLINE_COUNTERS.get(reason, 0) + 1
+        if reason not in _NATIVE_WARNED_REASONS:
+            _NATIVE_WARNED_REASONS.add(reason)
+            emit = True
+    if emit:
+        suffix = f": {detail}" if detail else ""
+        try:
+            print(
+                f"[mtplx] WARNING: native PLE SSD gather fell back to Python/NumPy "
+                f"(reason={reason}{suffix})",
+                file=sys.stderr,
+                flush=True,
+            )
+        except (OSError, ValueError):
+            pass
+
+
+def native_ssd_decline_counters() -> dict[str, int]:
+    """Copy of explicit native PLE SSD decline counters for telemetry/health."""
+
+    with _NATIVE_DECLINE_LOCK:
+        return dict(_NATIVE_DECLINE_COUNTERS)
+
+
+def reset_native_ssd_decline_counters() -> None:
+    """Clear decline counters and once-per-reason warning flags (for tests)."""
+
+    with _NATIVE_DECLINE_LOCK:
+        _NATIVE_DECLINE_COUNTERS.clear()
+        _NATIVE_WARNED_REASONS.clear()
+
+
+def get_native_ple_ssd_cls():
+    """Return ``mtplx._engine.PleSsdTable`` or ``None`` with loud decline telemetry.
+
+    Returns ``None`` silently only when ``MTPLX_PLE_NATIVE_SSD=0`` explicitly
+    opts out.  Never imports ``mlx.core`` at module load time; the native
+    module is resolved lazily on first use.
+    """
+
+    if not native_ssd_enabled():
+        return None
+    existing = sys.modules.get("mtplx._engine")
+    if existing is not None:
+        cls = getattr(existing, "PleSsdTable", None)
+        if cls is not None:
+            return cls
+        _record_native_decline(
+            "symbol_missing",
+            "loaded mtplx._engine does not export PleSsdTable; rebuild via native/build.sh",
+        )
+        return None
+    try:
+        from mtplx.engine import runtime as engine_runtime
+
+        mod = engine_runtime.native_module()
+    except Exception as exc:
+        _record_native_decline("engine_unavailable", str(exc))
+        return None
+    cls = getattr(mod, "PleSsdTable", None)
+    if cls is None:
+        _record_native_decline(
+            "symbol_missing",
+            "mtplx._engine does not export PleSsdTable; rebuild via native/build.sh",
+        )
+        return None
+    return cls
+
+
+def _accumulate_closed_stats(tbl) -> None:
+    try:
+        st = tbl.stats()
+    except Exception:
+        return
+    for key in (
+        "native_calls",
+        "total_rows",
+        "unique_rows",
+        "warm_mmap_rows",
+        "cold_pread_rows",
+        "coalesced_pread_calls",
+        "async_calls",
+        "dequant_calls",
+    ):
+        _NATIVE_EVICTED_STATS[key] = int(_NATIVE_EVICTED_STATS[key]) + int(st.get(key, 0))
+    _NATIVE_EVICTED_STATS["total_gather_us"] = float(
+        _NATIVE_EVICTED_STATS["total_gather_us"]
+    ) + float(st.get("total_gather_us", 0.0))
+
+
+def close_cached_native_ple_tables() -> int:
+    """Close and release all cached native ``PleSsdTable`` instances."""
+
+    with _NATIVE_CACHE_LOCK:
+        items = list(_NATIVE_TABLE_CACHE.values())
+        _NATIVE_TABLE_CACHE.clear()
+        for tbl in items:
+            _accumulate_closed_stats(tbl)
+            try:
+                tbl.close()
+            except Exception:
+                pass
+        return len(items)
+
+
+atexit.register(close_cached_native_ple_tables)
+
+
+def native_ple_ssd_stats() -> dict:
+    """Aggregate native PLE SSD stats across cached and closed tables."""
+
+    with _NATIVE_CACHE_LOCK:
+        totals = dict(_NATIVE_EVICTED_STATS)
+        pinned = 0
+        last_us = 0.0
+        for tbl in _NATIVE_TABLE_CACHE.values():
+            try:
+                st = tbl.stats()
+            except Exception:
+                continue
+            for key in (
+                "native_calls",
+                "total_rows",
+                "unique_rows",
+                "warm_mmap_rows",
+                "cold_pread_rows",
+                "coalesced_pread_calls",
+                "async_calls",
+                "dequant_calls",
+            ):
+                totals[key] = int(totals[key]) + int(st.get(key, 0))
+            totals["total_gather_us"] = float(totals["total_gather_us"]) + float(
+                st.get("total_gather_us", 0.0)
+            )
+            pinned += int(st.get("pinned_meta_bytes", 0))
+            last_us = float(st.get("last_gather_us", 0.0))
+        cached_count = len(_NATIVE_TABLE_CACHE)
+    totals["hits_memmap"] = totals["warm_mmap_rows"]
+    totals["reads_pread"] = totals["cold_pread_rows"]
+    totals["pinned_meta_bytes"] = pinned
+    totals["last_gather_us"] = last_us
+    totals["cached_tables"] = cached_count
+    totals["enabled"] = native_ssd_enabled()
+    totals["pin_metadata_default"] = pin_metadata_enabled()
+    totals["decline_counters"] = native_ssd_decline_counters()
+    return totals
+
+
+def _raw_dtype_tag_for_np(dtype) -> str | None:
+    import numpy as np
+
+    dt = np.dtype(dtype)
+    if dt.byteorder == ">":
+        return None
+    if dt == np.float32:
+        return "f32"
+    if dt == np.float16:
+        return "f16"
+    if dt.itemsize == 4:
+        return "u32"
+    if dt.itemsize == 2:
+        return "u16"
+    if dt.itemsize == 1:
+        return "u8"
+    return None
+
+
+def _memmap_file_extent(arr):
+    """Return file-backed extent metadata for a 2-D ``np.memmap`` or view, else ``None``."""
+
+    import numpy as np
+
+    if not isinstance(arr, np.ndarray) or arr.ndim != 2:
+        return None
+    rows, cols = int(arr.shape[0]), int(arr.shape[1])
+    itemsize = int(arr.dtype.itemsize)
+    if itemsize <= 0 or cols < 0 or rows < 0:
+        return None
+    if cols > 1 and int(arr.strides[1]) != itemsize:
+        return None
+    row_stride = int(arr.strides[0]) if rows > 1 else cols * itemsize
+    row_bytes = cols * itemsize
+    if row_stride < row_bytes:
+        return None
+
+    base = arr
+    while base is not None and not isinstance(base, np.memmap):
+        base = getattr(base, "base", None)
+    if not isinstance(base, np.memmap):
+        return None
+    filename = getattr(base, "filename", None)
+    if not filename:
+        return None
+    delta = int(arr.ctypes.data) - int(base.ctypes.data)
+    if delta < 0:
+        return None
+    offset = int(base.offset) + delta
+    if offset < 0:
+        return None
+    nbytes = 0 if rows == 0 else (rows - 1) * row_stride + row_bytes
+    return (str(filename), offset, nbytes, row_stride, rows, cols, np.dtype(arr.dtype))
+
+
+def _stat_key(path: str, stat_cache: dict[str, tuple]) -> tuple | None:
+    cached = stat_cache.get(path)
+    if cached is not None:
+        return cached
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    fp = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    stat_cache[path] = fp
+    return fp
+
+
+def _get_cached_table(cache_key: tuple, factory):
+    with _NATIVE_CACHE_LOCK:
+        tbl = _NATIVE_TABLE_CACHE.get(cache_key)
+        if tbl is not None and not tbl.closed:
+            _NATIVE_TABLE_CACHE.move_to_end(cache_key)
+            return tbl
+        if tbl is not None:
+            _NATIVE_TABLE_CACHE.pop(cache_key, None)
+    # Open outside the cache lock so metadata pread does not stall other tables.
+    created = factory()
+    with _NATIVE_CACHE_LOCK:
+        existing = _NATIVE_TABLE_CACHE.get(cache_key)
+        if existing is not None and not existing.closed:
+            _NATIVE_TABLE_CACHE.move_to_end(cache_key)
+            try:
+                created.close()
+            except Exception:
+                pass
+            return existing
+        _NATIVE_TABLE_CACHE[cache_key] = created
+        _NATIVE_TABLE_CACHE.move_to_end(cache_key)
+        while len(_NATIVE_TABLE_CACHE) > _NATIVE_TABLE_CACHE_MAX:
+            _old_key, old_tbl = _NATIVE_TABLE_CACHE.popitem(last=False)
+            _accumulate_closed_stats(old_tbl)
+            try:
+                old_tbl.close()
+            except Exception:
+                pass
+        return created
+
+
+def _infer_quant_geometry(w_cols: int, m_cols: int) -> tuple[int, int, int] | None:
+    """Pick any valid ``(dim, bits, group_size)`` matching packed raw widths."""
+
+    if w_cols <= 0 or m_cols <= 0:
+        return None
+    for bits in (4, 8, 2):
+        if (w_cols * 32) % bits != 0:
+            continue
+        dim = (w_cols * 32) // bits
+        if dim % m_cols == 0:
+            return dim, bits, dim // m_cols
+    return None
+
+
+def _resolve_quant_triplet_table(cls, extents: dict, *, pin_meta: bool, stat_cache: dict):
+    """Build or fetch a single 3-map ``PleSsdTable`` when extents form a valid triplet."""
+
+    import numpy as np
+
+    ew = extents["weight"]
+    es = extents["scales"]
+    eb = extents["biases"]
+    w_path, w_off, w_nb, w_st, w_rows, w_cols, w_dt = ew
+    s_path, s_off, s_nb, s_st, s_rows, s_cols, s_dt = es
+    b_path, b_off, b_nb, b_st, b_rows, b_cols, b_dt = eb
+    if w_rows != s_rows or w_rows != b_rows or s_cols != b_cols:
+        return None
+    if w_dt != np.uint32 or s_dt != b_dt:
+        return None
+    if s_dt == np.float32:
+        s_tag = "f32"
+    elif s_dt == np.float16:
+        s_tag = "f16"
+    elif s_dt == np.uint16:
+        s_tag = "bf16"
+    else:
+        return None
+    geom = _infer_quant_geometry(w_cols, s_cols)
+    if geom is None:
+        return None
+    dim, bits, group_size = geom
+    fp_w = _stat_key(w_path, stat_cache)
+    fp_s = _stat_key(s_path, stat_cache)
+    fp_b = _stat_key(b_path, stat_cache)
+    if fp_w is None or fp_s is None or fp_b is None:
+        return None
+    key = (
+        "triplet",
+        w_path, fp_w, w_off, w_nb, w_st,
+        s_path, fp_s, s_off, s_nb, s_st,
+        b_path, fp_b, b_off, b_nb, b_st,
+        w_rows, dim, bits, group_size, s_tag, bool(pin_meta),
+    )
+
+    def _make():
+        _name, adv = madvise_choice()
+        return cls(
+            w_path,
+            w_off,
+            w_nb,
+            w_st,
+            w_rows,
+            dim,
+            bits,
+            group_size,
+            s_off,
+            s_nb,
+            b_off,
+            b_nb,
+            s_tag,
+            bool(pin_meta),
+            scales_path="" if s_path == w_path else s_path,
+            biases_path="" if b_path == w_path else b_path,
+            scales_stride_bytes=s_st,
+            biases_stride_bytes=b_st,
+            madvise_mode=adv,
+        )
+
+    return _get_cached_table(key, _make)
+
+
+def _resolve_raw_map_table(cls, ext: tuple, *, stat_cache: dict):
+    """Build or fetch a single-map raw ``bits=0`` ``PleSsdTable``."""
+
+    path, off, nb, stride, rows, cols, dt = ext
+    tag = _raw_dtype_tag_for_np(dt)
+    if tag is None:
+        return None
+    fp = _stat_key(path, stat_cache)
+    if fp is None:
+        return None
+    key = ("raw", path, fp, off, nb, stride, rows, cols, tag)
+
+    def _make():
+        _name, adv = madvise_choice()
+        return cls(
+            path,
+            off,
+            nb,
+            stride,
+            rows,
+            cols,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            tag,
+            False,
+            madvise_mode=adv,
+        )
+
+    return _get_cached_table(key, _make)
+
+
+def open_native_ple_table(
+    path,
+    entries: dict[str, tuple[dict, int]],
+    *,
+    bits: int,
+    group_size: int = 32,
+    pin_metadata: bool | None = None,
+    madvise_value: int | None = None,
+    scales_path=None,
+    biases_path=None,
+    coalesce_gap_bytes: int = 4096,
+    max_coalesce_span_bytes: int = 262144,
+):
+    """Open a native ``_engine.PleSsdTable`` from safetensors header ``entries``.
+
+    Returns ``None`` when native SSD gather is disabled or unavailable (recording
+    a decline counter + single loud warning when unavailable).
+    """
+
+    cls = get_native_ple_ssd_cls()
+    if cls is None:
+        return None
+    w_info, w_start = entries["weight"]
+    w_shape = tuple(int(x) for x in w_info["shape"])
+    if len(w_shape) != 2:
+        raise ValueError(f"weight tensor must be 2-D, got {w_shape}")
+    num_rows, w_cols = w_shape
+    w_dtype_tag = str(w_info["dtype"])
+    w_off = int(w_start) + int(w_info["data_offsets"][0])
+    w_nb = int(w_info["data_offsets"][1]) - int(w_info["data_offsets"][0])
+
+    bits_i = int(bits)
+    gs_i = int(group_size)
+    adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
+    pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+
+    if bits_i == 0:
+        native_dt = _SAFETENSORS_DTYPE_TO_NATIVE.get(w_dtype_tag)
+        if native_dt is None:
+            raise ValueError(f"Unsupported unquantized weight dtype: {w_dtype_tag!r}")
+        itemsize = 4 if native_dt in ("u32", "f32") else (2 if native_dt in ("bf16", "f16", "u16") else 1)
+        return cls(
+            str(path),
+            w_off,
+            w_nb,
+            w_cols * itemsize,
+            num_rows,
+            w_cols,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            native_dt,
+            False,
+            madvise_mode=adv,
+            coalesce_gap_bytes=int(coalesce_gap_bytes),
+            max_coalesce_span_bytes=int(max_coalesce_span_bytes),
+        )
+
+    s_info, s_start = entries["scales"]
+    b_info, b_start = entries["biases"]
+    s_tag = _SAFETENSORS_DTYPE_TO_NATIVE.get(str(s_info["dtype"]))
+    if s_tag not in ("bf16", "f16", "f32"):
+        raise ValueError(f"Unsupported scales dtype: {s_info['dtype']!r}")
+    if str(b_info["dtype"]) != str(s_info["dtype"]):
+        raise ValueError(
+            f"scales/biases dtype mismatch: {s_info['dtype']!r} vs {b_info['dtype']!r}"
+        )
+    dim = (w_cols * 32) // bits_i
+    s_off = int(s_start) + int(s_info["data_offsets"][0])
+    s_nb = int(s_info["data_offsets"][1]) - int(s_info["data_offsets"][0])
+    b_off = int(b_start) + int(b_info["data_offsets"][0])
+    b_nb = int(b_info["data_offsets"][1]) - int(b_info["data_offsets"][0])
+    return cls(
+        str(path),
+        w_off,
+        w_nb,
+        w_cols * 4,
+        num_rows,
+        dim,
+        bits_i,
+        gs_i,
+        s_off,
+        s_nb,
+        b_off,
+        b_nb,
+        s_tag,
+        pin,
+        scales_path="" if scales_path is None else str(scales_path),
+        biases_path="" if biases_path is None else str(biases_path),
+        madvise_mode=adv,
+        coalesce_gap_bytes=int(coalesce_gap_bytes),
+        max_coalesce_span_bytes=int(max_coalesce_span_bytes),
+    )
+
+
+def open_native_ple_table_from_safetensors(
+    path,
+    *,
+    pin_metadata: bool | None = None,
+    madvise_value: int | None = None,
+    bits: int | None = None,
+    group_size: int | None = None,
+    prefix: str = "ngram.",
+):
+    """Read only the 8-byte length prefix + JSON header and open ``PleSsdTable``."""
+
+    p = Path(path)
+    with p.open("rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header prefix in {p}")
+        hdr_len = int(struct.unpack("<Q", raw_len)[0])
+        if hdr_len <= 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} in {p}")
+        hdr_bytes = fh.read(hdr_len)
+        if len(hdr_bytes) != hdr_len:
+            raise ValueError(f"Truncated safetensors JSON header in {p}")
+    hdr = json.loads(hdr_bytes.decode("utf-8"))
+    data_start = 8 + hdr_len
+    meta = hdr.get("__metadata__") or {}
+
+    if "ngram.records" in hdr and meta.get("format") == "mtplx_ngram_rows_v1":
+        cls = get_native_ple_ssd_cls()
+        if cls is None:
+            return None
+        parts = json.loads(meta["parts"])
+        rows, stride = (int(x) for x in hdr["ngram.records"]["shape"])
+        offsets: dict[str, tuple[int, dict]] = {}
+        cur = 0
+        for name, info in parts:
+            dt_tag = str(info["dtype"])
+            itemsize = 4 if dt_tag in ("U32", "F32") else (2 if dt_tag in ("BF16", "F16", "U16") else 1)
+            offsets[name] = (data_start + cur, info)
+            cur += int(info["shape"][1]) * itemsize
+        w_off, w_info = offsets["weight"]
+        w_cols = int(w_info["shape"][1])
+        has_sb = "scales" in offsets and "biases" in offsets
+        eff_bits = int(meta.get("ngram_bits", 4 if has_sb else 0)) if bits is None else int(bits)
+        eff_gs = int(meta.get("ngram_group_size", 32)) if group_size is None else int(group_size)
+        adv = madvise_choice()[1] if madvise_value is None else int(madvise_value)
+        pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+        w_item = 4 if eff_bits > 0 else (4 if w_info["dtype"] in ("U32", "F32") else 2)
+        w_nb = 0 if rows == 0 else (rows - 1) * stride + w_cols * w_item
+        if not has_sb or eff_bits == 0:
+            ndt = _SAFETENSORS_DTYPE_TO_NATIVE[str(w_info["dtype"])]
+            return cls(
+                str(p), w_off, w_nb, stride, rows, w_cols, 0, 1,
+                0, 0, 0, 0, ndt, False, madvise_mode=adv,
+            )
+        s_off, s_info = offsets["scales"]
+        b_off, b_info = offsets["biases"]
+        s_tag = _SAFETENSORS_DTYPE_TO_NATIVE[str(s_info["dtype"])]
+        m_item = 4 if s_tag == "f32" else 2
+        m_cols = int(s_info["shape"][1])
+        m_nb = 0 if rows == 0 else (rows - 1) * stride + m_cols * m_item
+        dim = (w_cols * 32) // eff_bits
+        if group_size is None and "ngram_group_size" not in meta and m_cols > 0 and dim % m_cols == 0:
+            eff_gs = dim // m_cols
+        return cls(
+            str(p), w_off, w_nb, stride, rows, dim, eff_bits, eff_gs,
+            s_off, m_nb, b_off, m_nb, s_tag, pin,
+            scales_stride_bytes=stride, biases_stride_bytes=stride, madvise_mode=adv,
+        )
+
+    entries: dict[str, tuple[dict, int]] = {}
+    for name in ("weight", "scales", "biases"):
+        key = prefix + name
+        if key in hdr:
+            entries[name] = (hdr[key], data_start)
+    if "weight" not in entries:
+        raise ValueError(f"Safetensors file {p} missing {prefix + 'weight'!r}")
+    has_sb = "scales" in entries and "biases" in entries
+    if bits is None:
+        raw_bits = meta.get("ngram_bits")
+        if raw_bits is not None:
+            eff_bits = int(raw_bits)
+        elif has_sb:
+            raw_dim = meta.get("dim")
+            w_cols = int(entries["weight"][0]["shape"][1])
+            eff_bits = (w_cols * 32) // int(raw_dim) if raw_dim else 4
+        else:
+            eff_bits = 0
+    else:
+        eff_bits = int(bits)
+    if group_size is None:
+        raw_gs = meta.get("ngram_group_size")
+        if raw_gs is not None:
+            eff_gs = int(raw_gs)
+        elif has_sb and eff_bits > 0:
+            dim = (int(entries["weight"][0]["shape"][1]) * 32) // eff_bits
+            eff_gs = dim // int(entries["scales"][0]["shape"][1])
+        else:
+            eff_gs = 32
+    else:
+        eff_gs = int(group_size)
+    return open_native_ple_table(
+        p,
+        entries,
+        bits=eff_bits,
+        group_size=eff_gs,
+        pin_metadata=pin_metadata,
+        madvise_value=madvise_value,
+    )
+
+
+def _match_orig_dtype(arr, orig_dtype):
+    import numpy as np
+
+    tgt = np.dtype(orig_dtype)
+    if arr.dtype == tgt:
+        return arr
+    return arr.view(tgt)
+
+
+def gather_rows_native(
+    memmaps: dict,
+    flat_rows,
+    names=None,
+    *,
+    pin_metadata: bool | None = None,
+) -> dict:
+    """Gather ``flat_rows`` via zero-GIL native ``PleSsdTable`` when file-backed.
+
+    Falls back cleanly to NumPy fancy indexing with explicit decline telemetry
+    if ``_engine.PleSsdTable`` is unavailable.
     """
 
     import numpy as np
 
+    req_names = tuple(memmaps.keys()) if names is None else tuple(names)
+    flat = np.ascontiguousarray(np.asarray(flat_rows, dtype=np.int64).reshape(-1))
+    if not req_names:
+        return {}
+    if flat.size == 0:
+        return {
+            name: np.empty((0, int(memmaps[name].shape[1])), dtype=memmaps[name].dtype)
+            for name in req_names
+        }
+    extents = {name: _memmap_file_extent(memmaps[name]) for name in req_names}
+    if all(v is not None for v in extents.values()):
+        cls = get_native_ple_ssd_cls()
+        if cls is not None:
+            pin = pin_metadata_enabled() if pin_metadata is None else bool(pin_metadata)
+            stat_cache: dict[str, tuple] = {}
+            try:
+                if set(req_names) == {"weight", "scales", "biases"}:
+                    tbl = _resolve_quant_triplet_table(
+                        cls, extents, pin_meta=pin, stat_cache=stat_cache
+                    )
+                    if tbl is not None:
+                        w_out, s_out, b_out = tbl.gather_u4_sync(flat)
+                        raw_map = {"weight": w_out, "scales": s_out, "biases": b_out}
+                        return {
+                            name: _match_orig_dtype(raw_map[name], memmaps[name].dtype)
+                            for name in req_names
+                        }
+                out = {}
+                ok = True
+                for name in req_names:
+                    tbl = _resolve_raw_map_table(cls, extents[name], stat_cache=stat_cache)
+                    if tbl is None:
+                        ok = False
+                        break
+                    w_out, _s, _b = tbl.gather_u4_sync(flat)
+                    out[name] = _match_orig_dtype(w_out, memmaps[name].dtype)
+                if ok:
+                    return out
+            except IndexError:
+                raise
+            except Exception as exc:
+                _record_native_decline("gather_error", repr(exc))
+    uniq, inverse = np.unique(flat, return_inverse=True)
     return {
         name: np.ascontiguousarray(memmaps[name][uniq])[inverse]
-        for name in names
+        for name in req_names
+    }
+
+
+def gather_matrices(memmaps: dict, uniq, inverse, names) -> dict:
+    """Gather deduplicated rows and scatter by ``inverse`` (Class A bit-exact).
+
+    Routes file-backed ``np.memmap`` tables (both planar single/multi-file and
+    interleaved record views) through zero-GIL ``mtplx._engine.PleSsdTable``
+    with optional RAM-pinned scales/biases unless ``MTPLX_PLE_NATIVE_SSD=0``.
+    In-memory arrays and explicit opt-outs run the equivalent NumPy expression.
+    """
+
+    import numpy as np
+
+    req_names = tuple(names)
+    if not req_names:
+        return {}
+    extents = {name: _memmap_file_extent(memmaps[name]) for name in req_names}
+    if all(v is not None for v in extents.values()):
+        cls = get_native_ple_ssd_cls()
+        if cls is not None:
+            pin = pin_metadata_enabled()
+            stat_cache: dict[str, tuple] = {}
+            try:
+                if set(req_names) == {"weight", "scales", "biases"}:
+                    tbl = _resolve_quant_triplet_table(
+                        cls, extents, pin_meta=pin, stat_cache=stat_cache
+                    )
+                    if tbl is not None:
+                        w_out, s_out, b_out = tbl.gather_indexed_sync(
+                            uniq, inverse, True, True, True
+                        )
+                        raw_map = {"weight": w_out, "scales": s_out, "biases": b_out}
+                        return {
+                            name: _match_orig_dtype(raw_map[name], memmaps[name].dtype)
+                            for name in req_names
+                        }
+                out = {}
+                ok = True
+                for name in req_names:
+                    tbl = _resolve_raw_map_table(cls, extents[name], stat_cache=stat_cache)
+                    if tbl is None:
+                        ok = False
+                        break
+                    w_out, _s, _b = tbl.gather_indexed_sync(
+                        uniq, inverse, True, False, False
+                    )
+                    out[name] = _match_orig_dtype(w_out, memmaps[name].dtype)
+                if ok:
+                    return out
+            except IndexError:
+                raise
+            except Exception as exc:
+                _record_native_decline("gather_error", repr(exc))
+
+    return {
+        name: np.ascontiguousarray(memmaps[name][uniq])[inverse]
+        for name in req_names
     }
 
 
@@ -1822,10 +2576,48 @@ class PLESegment:
         self._madvise_value = madvise_value
         self._memmap = None
         self._fd: int | None = None
+        self._native_table = None
 
     @property
     def isolation_key(self) -> tuple[int, int, str, int]:
         return (self.layer_idx, self.shard_idx, self.map_name, self.segment_idx)
+
+    def native_table(self):
+        """Lazily open a segment-scoped raw ``PleSsdTable`` (or ``None``)."""
+
+        if self._native_table is not None and not self._native_table.closed:
+            return self._native_table
+        cls = get_native_ple_ssd_cls()
+        if cls is None:
+            return None
+        tag = _SAFETENSORS_DTYPE_TO_NATIVE.get(self.dtype_tag)
+        if tag is None:
+            tag = _raw_dtype_tag_for_np(self.np_dtype)
+        if tag is None:
+            return None
+        adv = MADV_RANDOM if self._madvise_value is None else int(self._madvise_value)
+        try:
+            self._native_table = cls(
+                self.path,
+                self.byte_offset,
+                self.byte_length,
+                self.row_bytes,
+                self.num_rows,
+                self.cols,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                tag,
+                False,
+                madvise_mode=adv,
+            )
+        except Exception as exc:
+            _record_native_decline("segment_open_failed", repr(exc))
+            self._native_table = None
+        return self._native_table
 
     def memmap(self):
         """Lazily open the read-only NumPy memmap for this segment only."""
@@ -1873,6 +2665,12 @@ class PLESegment:
         return arr
 
     def close(self) -> None:
+        if self._native_table is not None:
+            try:
+                self._native_table.close()
+            except Exception:
+                pass
+            self._native_table = None
         if self._memmap is not None:
             try:
                 handle = getattr(self._memmap, "_mmap", None)
@@ -1965,6 +2763,7 @@ class SegmentedPLETable:
         self.revision_checks = 0
         self.revision_failures = 0
         self.segment_gathers = 0
+        self.native_gathers = 0
         self.vectorized_gathers = 0
         self.advised_gathers = 0
         self.pread_gathers = 0
@@ -2194,6 +2993,26 @@ class SegmentedPLETable:
                 local_rows = uniq[mask] - seg.row_start
                 self.segment_gathers += 1
 
+                native_tbl = seg.native_table() if native_ssd_enabled() else None
+                if native_tbl is not None:
+                    before_cold = int(native_tbl.stats()["cold_pread_rows"])
+                    try:
+                        gathered, _s, _b = native_tbl.gather_u4_sync(local_rows)
+                    except IndexError:
+                        raise
+                    except Exception as exc:
+                        raise PLEFileRevisionError(
+                            f"Native pread failure on {seg.path} segment {seg.isolation_key}: {exc}"
+                        ) from exc
+                    after_cold = int(native_tbl.stats()["cold_pread_rows"])
+                    self.native_gathers += 1
+                    if after_cold > before_cold:
+                        self.pread_gathers += 1
+                    else:
+                        self.vectorized_gathers += 1
+                    result_uniq[mask] = _match_orig_dtype(gathered, seg.np_dtype)
+                    continue
+
                 if warm_mode == "pread":
                     self.pread_gathers += 1
                     result_uniq[mask] = seg.read_rows_pread(local_rows)
@@ -2226,6 +3045,7 @@ class SegmentedPLETable:
             "revision_checks": self.revision_checks,
             "revision_failures": self.revision_failures,
             "segment_gathers": self.segment_gathers,
+            "native_gathers": self.native_gathers,
             "vectorized_gathers": self.vectorized_gathers,
             "advised_gathers": self.advised_gathers,
             "pread_gathers": self.pread_gathers,

@@ -58,7 +58,7 @@ image's rows, ``vision.splice.inside_image``).
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
 #: Cell width of the absolute grid, in tokens.
@@ -187,6 +187,123 @@ def turn_markers() -> tuple[int, tuple[int, ...], tuple[int, ...], int] | None:
     return _TURN_MARKERS
 
 
+def reply_end_checkpoint_enabled() -> bool:
+    """``MTPLX_REPLY_BOUNDARY_FOLD=0`` disables assistant reply-end anchoring."""
+    raw = str(os.environ.get("MTPLX_REPLY_BOUNDARY_FOLD", "1")).strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+#: Token IDs that close a ChatML turn (typically ``(<|im_end|> id,)``),
+#: registered once by the runtime owning the tokenizer so multi-turn sessions
+#: can pin exact assistant reply-end boundaries without carrying a tokenizer.
+_REPLY_END_MARKERS: tuple[int, ...] | None = None
+
+
+def configure_reply_end_markers(
+    markers: int | Sequence[int] | None,
+) -> None:
+    global _REPLY_END_MARKERS
+    if markers is None:
+        _REPLY_END_MARKERS = None
+    elif isinstance(markers, int):
+        _REPLY_END_MARKERS = (int(markers),)
+    else:
+        parsed = tuple(sorted({int(t) for t in markers if int(t) >= 0}))
+        _REPLY_END_MARKERS = parsed or None
+
+
+def reply_end_markers() -> tuple[int, ...] | None:
+    return _REPLY_END_MARKERS
+
+
+def _resolve_end_ids(
+    end_token_ids: int | Sequence[int] | None,
+) -> tuple[int, ...] | None:
+    if end_token_ids is not None:
+        if isinstance(end_token_ids, int):
+            return (int(end_token_ids),) if end_token_ids >= 0 else None
+        parsed = tuple(sorted({int(t) for t in end_token_ids if int(t) >= 0}))
+        return parsed or None
+    return _REPLY_END_MARKERS
+
+
+def assistant_reply_end_positions(
+    tokens: Sequence[int] | None,
+    *,
+    limit: int | None = None,
+    min_position: int = 0,
+    end_token_ids: int | Sequence[int] | None = None,
+    turn_marker_override: tuple[int, tuple[int, ...], tuple[int, ...], int] | None = None,
+) -> tuple[int, ...]:
+    """Return ascending 1-based boundary positions right after assistant ``<|im_end|>``.
+
+    Position ``p`` means ``tokens[p - 1]`` is a closing ``<|im_end|>`` token,
+    so ``tokens[:p]`` spans the exact completed assistant reply (including its
+    closing stop token). When ChatML turn markers are configured (or provided
+    via ``turn_marker_override``), only ``<|im_end|>`` tokens closing an
+    ``<|im_start|>assistant`` turn are emitted. Without turn markers, matches
+    closing tokens strictly after ``min_position`` (e.g. ``len(prompt_ids)``).
+    """
+    if not reply_end_checkpoint_enabled() or not tokens:
+        return ()
+    resolved_ends = _resolve_end_ids(end_token_ids)
+    if not resolved_ends:
+        return ()
+    end = len(tokens) if limit is None else max(0, min(len(tokens), int(limit)))
+    floor = max(0, int(min_position))
+    if end <= floor:
+        return ()
+    end_set = frozenset(resolved_ends)
+    markers = turn_marker_override if turn_marker_override is not None else _TURN_MARKERS
+    positions: list[int] = []
+    if markers is not None:
+        start_id, _user_ids, assistant_ids, _tool_id = markers
+        alen = len(assistant_ids)
+        in_assistant = False
+        i = 0
+        while i < end:
+            tok = int(tokens[i])
+            if tok == int(start_id):
+                role_end = i + 1 + alen
+                if role_end <= end and tuple(
+                    int(tokens[j]) for j in range(i + 1, role_end)
+                ) == tuple(int(t) for t in assistant_ids):
+                    in_assistant = True
+                    i = role_end
+                    continue
+                in_assistant = False
+            elif in_assistant and tok in end_set:
+                pos = i + 1
+                if pos > floor:
+                    positions.append(pos)
+                in_assistant = False
+            i += 1
+        return tuple(positions)
+    for i in range(floor, end):
+        if int(tokens[i]) in end_set:
+            positions.append(i + 1)
+    return tuple(positions)
+
+
+def last_assistant_reply_end(
+    tokens: Sequence[int] | None,
+    *,
+    limit: int | None = None,
+    min_position: int = 0,
+    end_token_ids: int | Sequence[int] | None = None,
+    turn_marker_override: tuple[int, tuple[int, ...], tuple[int, ...], int] | None = None,
+) -> int | None:
+    """Return the newest assistant reply-end position (``<|im_end|>`` + 1), or None."""
+    positions = assistant_reply_end_positions(
+        tokens,
+        limit=limit,
+        min_position=min_position,
+        end_token_ids=end_token_ids,
+        turn_marker_override=turn_marker_override,
+    )
+    return positions[-1] if positions else None
+
+
 def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -> int | None:
     """The position of the first token of the answer to the last real user
     message in ``tokens[:limit]`` (a ChatML user turn that is not a tool
@@ -271,6 +388,7 @@ class AnchorPlan:
     grid_tokens: int = GRID_TOKENS
     system_end: int | None = None
     turn_start: int | None = None
+    reply_end: int | None = None
 
     def admits(self, position: int) -> bool:
         position = int(position)
@@ -373,6 +491,7 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
     )
     protected: list[int] = []
     for position in (
+        plan.reply_end if reply_end_checkpoint_enabled() else None,
         below_limit[-1] if below_limit else None,
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
@@ -429,6 +548,68 @@ class CheckpointSink(list):
 
     def retain(self) -> None:
         self[:] = retain_checkpoints(self, self.plan)
+
+    def pin_reply_end(self, position: int) -> None:
+        """Pin an assistant reply-end checkpoint in this sink's retention plan."""
+        pos = int(position)
+        if pos > 0 and self.admits(pos):
+            self.plan = replace(self.plan, reply_end=pos)
+
+
+def register_reply_end_boundary(
+    records: list[Any],
+    position: int,
+    snapshot: Any,
+    hidden: Any = None,
+    *,
+    plan: AnchorPlan | None = None,
+    reply_fold: Any | None = None,
+    boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
+) -> list[Any]:
+    """Record and pin an assistant reply-end checkpoint (e.g. right after ``<|im_end|>``).
+
+    Replaces any older checkpoint at the same ``position``, updates ``reply_end``
+    on ``CheckpointSink`` (or applies ``retain_checkpoints`` when ``plan`` is
+    given), and optionally attaches a serialized ``ReplyFoldSnapshot`` to
+    ``boundary_aux_state[position]``. Respects image-span admission rules and
+    ``MTPLX_REPLY_BOUNDARY_FOLD=0``.
+    """
+    pos = int(position)
+    if pos <= 0 or not reply_end_checkpoint_enabled():
+        return list(records)
+    active_plan = records.plan if isinstance(records, CheckpointSink) else plan
+    if active_plan is not None and not active_plan.admits(pos):
+        return list(records)
+    record = (pos, snapshot, hidden)
+    replaced = False
+    for idx, existing in enumerate(records):
+        if int(existing[0]) == pos:
+            records[idx] = record
+            replaced = True
+            break
+    if not replaced:
+        records.append(record)
+    if isinstance(records, CheckpointSink):
+        records.pin_reply_end(pos)
+        records.retain()
+        result: list[Any] = records
+    elif plan is not None:
+        updated_plan = replace(plan, reply_end=pos)
+        retained = retain_checkpoints(records, updated_plan)
+        records[:] = retained
+        result = records
+    else:
+        records.sort(key=lambda item: int(item[0]))
+        result = records
+    if reply_fold is not None and boundary_aux_state is not None:
+        from .qwen4_reply_fold import REPLY_FOLD_AUX_KEY
+
+        slot = dict(boundary_aux_state.get(pos) or {})
+        slot[REPLY_FOLD_AUX_KEY] = (
+            reply_fold.to_dict() if hasattr(reply_fold, "to_dict") else reply_fold
+        )
+        boundary_aux_state[pos] = slot
+    return result
 
 
 def checkpoint_coverage(

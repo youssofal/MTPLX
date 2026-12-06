@@ -23,6 +23,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import os
+import struct
 from typing import Any, Callable
 
 import mlx.core as mx
@@ -36,6 +39,101 @@ ROWS = 4
 HIDDEN = 2560
 TOP_K = 10
 THREADS = 256
+M1_MAX_THREADS = 704
+MAX_METAL_GRID_TGS = 65535
+
+#: Env gate for fused deferred HC residual combine + grouped RMSNorm (default ON).
+DEFERRED_COMBINE_ENV = "MTPLX_QWEN4_DEFERRED_COMBINE"
+_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_SUPPORTED_STREAM_DTYPES = (mx.bfloat16, mx.float16)
+
+_DEFERRED_COMBINE_STATS: dict[str, int] = {
+    "hits": 0,
+    "skips_disabled": 0,
+    "skips_unsupported": 0,
+    "flushes_ple": 0,
+    "flushes_tap": 0,
+    "flushes_final": 0,
+    "flushes_boundary": 0,
+}
+
+
+def deferred_combine_enabled() -> bool:
+    """Return True unless ``MTPLX_QWEN4_DEFERRED_COMBINE`` explicitly disables it."""
+
+    raw = os.environ.get(DEFERRED_COMBINE_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in _OFF_VALUES
+
+
+def deferred_combine_explicitly_enabled() -> bool:
+    """Return True when ``MTPLX_QWEN4_DEFERRED_COMBINE`` is explicitly set truthy."""
+
+    raw = os.environ.get(DEFERRED_COMBINE_ENV)
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in _OFF_VALUES
+
+
+def deferred_combine_stats() -> dict[str, int]:
+    """Return process-lifetime deferred combine + HC RMSNorm dispatch counters."""
+
+    return dict(_DEFERRED_COMBINE_STATS)
+
+
+def reset_deferred_combine_stats() -> None:
+    """Zero deferred combine + HC RMSNorm dispatch counters (tests & diagnostics)."""
+
+    for key in _DEFERRED_COMBINE_STATS:
+        _DEFERRED_COMBINE_STATS[key] = 0
+
+
+def record_deferred_combine_event(key: str) -> None:
+    """Increment one module-level deferred combine counter (trace/dispatch time only)."""
+
+    _DEFERRED_COMBINE_STATS[key] = _DEFERRED_COMBINE_STATS.get(key, 0) + 1
+
+
+def deferred_combine_supported(
+    hyper: Any,
+    branch: Any,
+    inject: Any,
+    gamma: Any,
+    *,
+    hidden: int,
+    hc_count: int,
+) -> bool:
+    """Check shape, dtype, threadgroup ceiling, and Metal grid bounds for deferred combine."""
+
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return False
+    hidden_i, hc_i = int(hidden), int(hc_count)
+    if hidden_i <= 0 or hc_i < 1 or (hidden_i + THREADS - 1) // THREADS > 32:
+        return False
+    if THREADS > M1_MAX_THREADS:
+        return False
+    dtype = getattr(hyper, "dtype", None)
+    if dtype not in _SUPPORTED_STREAM_DTYPES:
+        return False
+    if (
+        getattr(branch, "dtype", None) != dtype
+        or getattr(inject, "dtype", None) != dtype
+        or getattr(gamma, "dtype", None) != dtype
+    ):
+        return False
+    stream_width = hc_i * hidden_i
+    total = int(hyper.size)
+    if total <= 0 or total % stream_width != 0:
+        return False
+    rows_i = total // stream_width
+    if rows_i > MAX_METAL_GRID_TGS or hc_i > MAX_METAL_GRID_TGS:
+        return False
+    return (
+        int(branch.size) == rows_i * hidden_i
+        and int(inject.size) == rows_i * hc_i
+        and int(gamma.size) == stream_width
+    )
 
 #: Compiled kernels per (kernel, stream dtype); BF16 keeps the original names.
 _KERNELS: dict[tuple[str, Any], Any] = {}
@@ -817,22 +915,214 @@ def deferred_combine_hc_norm_source(
     One threadgroup of 256 threads (8 simdgroups, well below M1's 704-thread
     ceiling) owns one ``(stream, row)`` pair, updates ``updated_hyper`` with
     exact two-rounding 16-bit parity, keeps the updated values in registers,
-    reduces ``sum(v * v)`` deterministically in FP32, and emits ``normed`` in
-    the same single dispatch (zero extra read of ``[rows, hc_count, hidden]``).
+    reduces ``sum(v * v)`` in MLX's exact 4-wide virtual-lane single-row
+    RMSNorm order (for ``hidden <= 4096`` divisible by 4, covering 35B
+    ``2048`` and Flash-Next ``2560``) with ``metal::precise::divide`` and
+    ``metal::precise::rsqrt``, and emits ``normed`` in the same single dispatch
+    (zero extra read of ``[rows, hc_count, hidden]``).
     """
 
     hidden_i, hc_i = int(hidden), int(hc_count)
     if hidden_i <= 0 or hc_i < 1:
         raise ValueError(f"invalid deferred combine shape: hidden={hidden_i}, hc_count={hc_i}")
+    if THREADS > M1_MAX_THREADS:
+        raise ValueError(f"threadgroup {THREADS} exceeds M1 ceiling {M1_MAX_THREADS}")
+    if hidden_i <= 4096 and hidden_i % 4 == 0:
+        vlanes = hidden_i // 4
+        rounds = (vlanes + THREADS - 1) // THREADS
+        vsgs = (vlanes + 31) // 32
+        gamma_expr = (
+            f"(float(gamma[(size_t)stream * HIDDEN + e]) + float({float(weight_offset)!r}f))"
+            if float(weight_offset) != 0.0
+            else "float(gamma[(size_t)stream * HIDDEN + e])"
+        )
+        return f"""
+    using namespace metal;
+    constexpr uint HIDDEN = {hidden_i}u;
+    constexpr uint HC = {hc_i}u;
+    constexpr uint TG = {THREADS}u;
+    constexpr uint VL = {vlanes}u;
+    constexpr uint ROUNDS = {rounds}u;
+    constexpr uint VS = {vsgs}u;
+    constexpr float EPS = {float(eps)!r}f;
+
+    const uint stream = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float partial[32];
+    threadgroup float inv_scale[1];
+
+    const float inj = float(inject[(size_t)row * HC + stream]);
+    const size_t stream_base = ((size_t)row * HC + stream) * HIDDEN;
+    const size_t branch_base = (size_t)row * HIDDEN;
+
+    bfloat vals[ROUNDS][4];
+    float sums[ROUNDS];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        float total = 0.0f;
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat prod = bfloat(float(branch[branch_base + e]) * inj);
+                const bfloat upd = bfloat(float(hyper[stream_base + e]) + float(prod));
+                updated_hyper[stream_base + e] = upd;
+                vals[k][i] = upd;
+                const float fv = float(upd);
+                total += fv * fv;
+            }}
+        }}
+        sums[k] = total;
+    }}
+
+    if (sg == 0u) {{
+        partial[lane] = 0.0f;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const float s = simd_sum(sums[k]);
+        const uint vs = sg + (TG / 32u) * k;
+        if (lane == 0u && vs < VS) {{
+            partial[vs] = s;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        const float total_ss = simd_sum(partial[lane]);
+        if (lane == 0u) {{
+            inv_scale[0] = metal::precise::rsqrt(
+                metal::precise::divide(total_ss, float(HIDDEN)) + EPS
+            );
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = inv_scale[0];
+
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat scaled = bfloat(float(vals[k][i]) * inv_rms);
+                normed[stream_base + e] = bfloat(float(scaled) * {gamma_expr});
+            }}
+        }}
+    }}
+    """
+
+    if hidden_i <= 8192 and hidden_i % 4 == 0:
+        pass_values = 4096
+        passes = (hidden_i + pass_values - 1) // pass_values
+        rounds = 4  # 256 threads x 4 rounds = 1,024 virtual lanes matching looped RMSNorm
+        gamma_expr = (
+            f"(float(gamma[(size_t)stream * HIDDEN + e]) + float({float(weight_offset)!r}f))"
+            if float(weight_offset) != 0.0
+            else "float(gamma[(size_t)stream * HIDDEN + e])"
+        )
+        return f"""
+    using namespace metal;
+    constexpr uint HIDDEN = {hidden_i}u;
+    constexpr uint HC = {hc_i}u;
+    constexpr uint TG = {THREADS}u;
+    constexpr uint PASS_VALUES = {pass_values}u;
+    constexpr uint PASSES = {passes}u;
+    constexpr uint ROUNDS = {rounds}u;
+    constexpr float EPS = {float(eps)!r}f;
+
+    const uint stream = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float partial[32];
+    threadgroup float inv_scale[1];
+
+    const float inj = float(inject[(size_t)row * HC + stream]);
+    const size_t stream_base = ((size_t)row * HC + stream) * HIDDEN;
+    const size_t branch_base = (size_t)row * HIDDEN;
+
+    bfloat vals[ROUNDS][PASSES][4];
+    float sums[ROUNDS];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        float total = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint p = 0u; p < PASSES; ++p) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = p * PASS_VALUES + v * 4u + i;
+                if (e < HIDDEN) {{
+                    const bfloat prod = bfloat(float(branch[branch_base + e]) * inj);
+                    const bfloat upd = bfloat(float(hyper[stream_base + e]) + float(prod));
+                    updated_hyper[stream_base + e] = upd;
+                    vals[k][p][i] = upd;
+                    const float fv = float(upd);
+                    total += fv * fv;
+                }}
+            }}
+        }}
+        sums[k] = total;
+    }}
+
+    if (sg == 0u) {{
+        partial[lane] = 0.0f;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const float s = simd_sum(sums[k]);
+        if (lane == 0u) {{
+            partial[sg + (TG / 32u) * k] = s;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        const float total_ss = simd_sum(partial[lane]);
+        if (lane == 0u) {{
+            inv_scale[0] = metal::precise::rsqrt(
+                metal::precise::divide(total_ss, float(HIDDEN)) + EPS
+            );
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = inv_scale[0];
+
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        #pragma clang loop unroll(full)
+        for (uint p = 0u; p < PASSES; ++p) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = p * PASS_VALUES + v * 4u + i;
+                if (e < HIDDEN) {{
+                    const bfloat scaled = bfloat(float(vals[k][p][i]) * inv_rms);
+                    normed[stream_base + e] = bfloat(float(scaled) * {gamma_expr});
+                }}
+            }}
+        }}
+    }}
+    """
+
     elems_per_thread = (hidden_i + THREADS - 1) // THREADS
     if elems_per_thread > 32:
         raise ValueError(
             f"hidden={hidden_i} exceeds register tile capacity ({32 * THREADS})"
         )
     gamma_expr = (
-        f"(float(gamma[stream * HIDDEN + d]) + float({float(weight_offset)!r}f))"
+        f"(float(gamma[(size_t)stream * HIDDEN + d]) + float({float(weight_offset)!r}f))"
         if float(weight_offset) != 0.0
-        else "float(gamma[stream * HIDDEN + d])"
+        else "float(gamma[(size_t)stream * HIDDEN + d])"
     )
     return f"""
     using namespace metal;
@@ -851,7 +1141,7 @@ def deferred_combine_hc_norm_source(
 
     threadgroup float sg_sum[NSG];
 
-    const float inj = float(inject[row * HC + stream]);
+    const float inj = float(inject[(size_t)row * HC + stream]);
     const size_t stream_base = ((size_t)row * HC + stream) * HIDDEN;
     const size_t branch_base = (size_t)row * HIDDEN;
 
@@ -880,7 +1170,9 @@ def deferred_combine_hc_norm_source(
 
     const float cand = (lane < NSG) ? sg_sum[lane] : 0.0f;
     const float total_ss = simd_sum(cand);
-    const float inv_rms = metal::rsqrt(total_ss / float(HIDDEN) + EPS);
+    const float inv_rms = metal::precise::rsqrt(
+        metal::precise::divide(total_ss, float(HIDDEN)) + EPS
+    );
 
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < EPT; ++i) {{
@@ -917,16 +1209,32 @@ def bind_deferred_combine_hc_norm(
     """
 
     hidden_i, hc_i = int(hidden), int(hc_count)
+    eps_f, off_f = float(eps), float(weight_offset)
     src = deferred_combine_hc_norm_source(
-        hidden=hidden_i, hc_count=hc_i, eps=eps, weight_offset=weight_offset
+        hidden=hidden_i, hc_count=hc_i, eps=eps_f, weight_offset=off_f
     )
     hdr = "#include <metal_simdgroup>\n#include <metal_stdlib>\n"
-    off_tag = "" if float(weight_offset) == 0.0 else f"_off{str(weight_offset).replace('.', 'p')}"
-    kname = f"mtplx_qwen4_deferred_combine_hc_norm_h{hidden_i}_hc{hc_i}{off_tag}"
+    off_tag = (
+        ""
+        if off_f == 0.0
+        else f"_off{str(off_f).replace('-', 'm').replace('.', 'p')}"
+    )
+    eps_tag = (
+        ""
+        if eps_f == 1e-6
+        else f"_e{struct.unpack('<I', struct.pack('<f', eps_f))[0]:08x}"
+    )
+    kname = f"mtplx_qwen4_deferred_combine_hc_norm_h{hidden_i}_hc{hc_i}{off_tag}{eps_tag}"
 
     def run(branch, hyper, inject, gamma):
         dtype = hyper.dtype
         rows_i = int(hyper.size // (hc_i * hidden_i))
+        if rows_i == 0:
+            return hyper, hyper
+        if rows_i > MAX_METAL_GRID_TGS or hc_i > MAX_METAL_GRID_TGS:
+            raise ValueError(
+                f"deferred_combine_hc_norm grid ({hc_i}, {rows_i}) exceeds Metal {MAX_METAL_GRID_TGS} TG limit"
+            )
         grid, threadgroup = deferred_combine_hc_norm_launch_geometry(
             rows=rows_i, hc_count=hc_i
         )
@@ -937,7 +1245,7 @@ def bind_deferred_combine_hc_norm(
             output_names=["updated_hyper", "normed"],
             header_text=hdr,
             source_text=src,
-            cache_tag=(float(eps), float(weight_offset)),
+            cache_tag=(eps_f, off_f),
         )
         updated_hyper, normed = kernel(
             inputs=[branch.reshape(rows_i, hidden_i), hyper, inject, gamma],
@@ -951,7 +1259,26 @@ def bind_deferred_combine_hc_norm(
     return run
 
 
+@lru_cache(maxsize=64)
+def cached_deferred_combine_hc_norm(
+    hidden: int,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+) -> Callable[[Any, Any, Any, Any], tuple[mx.array, mx.array]]:
+    """Cached wrapper around :func:`bind_deferred_combine_hc_norm` (zero per-call formatting)."""
+
+    return bind_deferred_combine_hc_norm(
+        hidden=int(hidden),
+        hc_count=int(hc_count),
+        eps=float(eps),
+        weight_offset=float(weight_offset),
+    )
+
+
 __all__ = [
+    "DEFERRED_COMBINE_ENV",
+    "M1_MAX_THREADS",
     "add_residual_source",
     "bind",
     "bind_add_residual",
@@ -959,9 +1286,16 @@ __all__ = [
     "bind_residual_tail",
     "bind_routed_down_reduce",
     "bind_routed_down_residual_tail",
+    "cached_deferred_combine_hc_norm",
+    "deferred_combine_enabled",
+    "deferred_combine_explicitly_enabled",
     "deferred_combine_hc_norm_launch_geometry",
     "deferred_combine_hc_norm_source",
+    "deferred_combine_stats",
+    "deferred_combine_supported",
     "launch_geometry",
+    "record_deferred_combine_event",
+    "reset_deferred_combine_stats",
     "residual_launch_geometry",
     "residual_source",
     "routed_down_header",

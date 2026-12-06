@@ -1157,6 +1157,25 @@ def fast_sidecar_gather_rows(
 
     flat_arr = np.asarray(flat, dtype=np.int64).reshape(-1)
     bits = int(sidecar.bits)
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    if (
+        native_ssd is not None
+        and hot_cache is None
+        and not verify_revision
+        and bits in (2, 4, 8)
+        and int(flat_arr.size) <= 512
+        and str(dequant_backend).strip().lower() in ("auto", "cpu")
+        and callable(getattr(native_ssd, "gather_dequant_mlx_sync", None))
+        and not getattr(native_ssd, "closed", False)
+    ):
+        src_tag_n = _sidecar_src_tag(sidecar, bits)
+        src_dt_n = mx.bfloat16 if src_tag_n == "BF16" else mx.float16
+        tgt_dt_n = src_dt_n if out_dtype is None else out_dtype
+        dt_str = "bfloat16" if tgt_dt_n == mx.bfloat16 else ("float16" if tgt_dt_n == mx.float16 else None)
+        if dt_str is not None:
+            flat_c = np.ascontiguousarray(flat_arr, dtype=np.int64)
+            arr = native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
+            return arr if out_shape is None else arr.reshape(out_shape)
     names = ("weight",) if bits == 0 else ("weight", "scales", "biases")
     mats = fast_gather_sidecar_rows_np(
         sidecar,

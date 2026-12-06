@@ -140,6 +140,10 @@ class TextArgs(BaseModelArgs):
     ngram_sidecar: bool = False
     # Optional explicit packed-expert orientation override ("hf_linear" or "bmm_transposed").
     expert_layout: Optional[str] = None
+    # Optional frequency-split mixed-precision vocabulary metadata (embed_tokens / lm_head)
+    # and block-Hadamard rotation metadata written by Forge v5 recipes.
+    split_vocab: Optional[Dict[str, Any]] = None
+    hadamard: Optional[Dict[str, Any]] = None
 
     # Rope
     rope_parameters: Optional[Dict[str, Any]] = None
@@ -1956,6 +1960,26 @@ def _verify_inject(logits: mx.array, hc_count: int) -> mx.array:
     return 2.0 * mx.sigmoid(logits / hc_count)
 
 
+@mx.compile
+def _verify_silu_div(logits: mx.array, hc_count: int) -> mx.array:
+    # Fuses divide + sigmoid + multiply into one dispatch for eager
+    # decode_verify fallback reads (e.g. M=16 block-drafter verify or non-wide
+    # GPUs), matching the compiled verifier's exact fast-exp SiLU lowering.
+    return nn.silu(logits / hc_count)
+
+
+def _deferred_combine_enabled() -> bool:
+    from mtplx.kernels.qwen4_m4_stage3 import deferred_combine_enabled
+
+    return deferred_combine_enabled()
+
+
+def _record_deferred_combine_event(key: str) -> None:
+    from mtplx.kernels.qwen4_m4_stage3 import record_deferred_combine_event
+
+    record_deferred_combine_event(key)
+
+
 class GatedResidual(nn.Module):
     """The Gated Residual read/write mixer (hyper-connections)."""
 
@@ -2333,12 +2357,54 @@ class GatedResidual(nn.Module):
             fused = prefill_hc_read.switch_read(self, hyper_input, pending)
             if fused is not None:
                 return fused
+        normed = None
         if pending is not None:
             served = self._v3_pending_read(hyper_input, pending)
             if served is not None:
                 return served
-            hyper_input = _hyper_residual_write(hyper_input, *pending)
-        if self._v3_read_applies(hyper_input):
+            will_take_full_read = (
+                self._v3_read_applies(hyper_input)
+                or self._fused_read_applies(hyper_input)
+                or (
+                    hyper_input.ndim == 3
+                    and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS
+                    and hyper_input.dtype == mx.bfloat16
+                    and not hasattr(self.input_mix_weight_down, "scales")
+                    and _hc_prefill_read_enabled()
+                )
+            )
+            if not will_take_full_read and not hc_verify_read.is_probing():
+                from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
+
+                phase_active = (
+                    in_compiled_step_body()
+                    or current_attention_phase() in ("ar_decode", "decode_verify", "prefill")
+                    or _stage3_k.deferred_combine_explicitly_enabled()
+                )
+                if phase_active:
+                    if _stage3_k.deferred_combine_enabled():
+                        branch_in, inject_in = pending
+                        if isinstance(self.hc_norm, GroupedRMSNorm) and _stage3_k.deferred_combine_supported(
+                            hyper_input,
+                            branch_in,
+                            inject_in,
+                            self.hc_norm.weight,
+                            hidden=self.hidden_size,
+                            hc_count=self.hc_count,
+                        ):
+                            hyper_input, normed = _stage3_k.cached_deferred_combine_hc_norm(
+                                self.hidden_size,
+                                self.hc_count,
+                                eps=float(self.hc_norm.eps),
+                            )(branch_in, hyper_input, inject_in, self.hc_norm.weight)
+                            _stage3_k.record_deferred_combine_event("hits")
+                        else:
+                            _stage3_k.record_deferred_combine_event("skips_unsupported")
+                    else:
+                        _stage3_k.record_deferred_combine_event("skips_disabled")
+            if normed is None:
+                hyper_input = _hyper_residual_write(hyper_input, *pending)
+        if normed is None and self._v3_read_applies(hyper_input):
             from mtplx.kernels.hyper_connection_v3 import fused_hyper_read_v3
 
             x2 = hyper_input.reshape(-1)
@@ -2353,7 +2419,7 @@ class GatedResidual(nn.Module):
             mixed = mixed.reshape(*hyper_input.shape[:-1], self.hidden_size)
             inject = inject.reshape(*hyper_input.shape[:-1], self.hc_count)
             return mixed, hyper_input, inject
-        if self._fused_read_applies(hyper_input):
+        if normed is None and self._fused_read_applies(hyper_input):
             from mtplx.kernels.hyper_connection import fused_hyper_read
 
             combine = "block_inject_weight" in self
@@ -2373,7 +2439,8 @@ class GatedResidual(nn.Module):
             inject = inject.reshape(*hyper_input.shape[:-1], self.hc_count)
             return mixed, hyper_input, inject
         if (
-            hyper_input.ndim == 3
+            normed is None
+            and hyper_input.ndim == 3
             and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS
             and _hc_prefill_read_enabled()
         ):
@@ -2382,8 +2449,17 @@ class GatedResidual(nn.Module):
             prefill = hc_prefill_read(self, hyper_input)
             if prefill is not None:
                 return prefill
-        normed = self.hc_norm(hyper_input)
-        mix = nn.silu(self.input_mix_weight_down(normed) / self.hc_count)
+        if normed is None:
+            normed = self.hc_norm(hyper_input)
+        down_out = self.input_mix_weight_down(normed)
+        if (
+            current_attention_phase() == "decode_verify"
+            and not in_compiled_step_body()
+            and not hc_verify_read.is_probing()
+        ):
+            mix = _verify_silu_div(down_out, self.hc_count)
+        else:
+            mix = nn.silu(down_out / self.hc_count)
         mix = mx.sigmoid(self.input_mix_weight_up(mix))
         mix = mix.reshape(*mix.shape[:-1], self.hc_count, self.hidden_size)
         grouped = normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
@@ -8480,15 +8556,27 @@ def _qsa_prefill_gather_attention(
         token_idx = mx.concatenate([tok_blocks, tail_tok], axis=1)
         token_ok = mx.concatenate([blocks_ok, tail_ok], axis=1)
         token_idx = mx.where(token_ok, token_idx, mx.array(0, dtype=mx.int32))
-        out_t = _qsa_rows_gather_attention(
-            q[:, :, r0:r1],
-            keys,
-            values,
-            token_idx,
-            token_ok,
-            scale,
-            _qsa_stock_rows_gather_kv,
-        )
+        from mtplx.kernels import launch_cuts, qsa_rows_attend
+
+        q_t = q[:, :, r0:r1]
+        if (
+            qsa_rows_attend.paired_prefill_enabled()
+            and launch_cuts.serves(qsa_rows_attend.CUT)
+            and qsa_rows_attend.paired_geometry_served(q_t, keys, token_idx, ratio)
+        ):
+            out_t = qsa_rows_attend.paired_prefill_token_attention(
+                q_t, keys, values, token_idx, token_ok, scale
+            )
+        else:
+            out_t = _qsa_rows_gather_attention(
+                q_t,
+                keys,
+                values,
+                token_idx,
+                token_ok,
+                scale,
+                _qsa_stock_rows_gather_kv,
+            )
         mx.eval(out_t)
         _owner_progress_tick()
         outputs.append(out_t)
@@ -9210,7 +9298,7 @@ class Attention(nn.Module):
                         total_tokens=T,
                         scale=self.scale,
                     )
-                from mtplx.kernels import qsa_nax_half2
+                from mtplx.kernels import qsa_nax_half2, qsa_rows_attend
 
                 if qsa_nax_half2.qsa_nax_half2_supported(
                     q,
@@ -9229,6 +9317,7 @@ class Attention(nn.Module):
                         total_tokens=T,
                         scale=self.scale,
                         compress_ratio=self.indexer.ratio,
+                        paired=qsa_rows_attend.paired_prefill_override(),
                     )
                 return qsa_prefill_flash(
                     q,
@@ -9689,7 +9778,10 @@ class _SidecarGather:
         self._verify_revision_on_gather = bool(verify_revision_on_gather)
         self._segmented_table = None
         self._use_segmented_gather = False
+        self._native_ssd = None
+        self.native_gathers = 0
         self._fd = None
+        orig_path = path
 
         multi_shard = shard_specs is not None and len(shard_specs) > 1
         table_bytes = 0
@@ -9838,6 +9930,35 @@ class _SidecarGather:
         self._init_flat_hot_cache(raw_cap)
         self.hot_hits = 0
         self.hot_misses = 0
+        if not multi_shard:
+            from mtplx.ple_row_gather import native_ssd_enabled, open_native_ple_table
+
+            if native_ssd_enabled():
+                try:
+                    if self.row_layout == "interleaved":
+                        from mtplx.ngram_row_layout import open_native_rows
+
+                        self._native_ssd = open_native_rows(
+                            path,
+                            orig_path,
+                            entries,
+                            bits=bits,
+                            group_size=group_size,
+                            madvise_value=_advice_value,
+                        )
+                    else:
+                        self._native_ssd = open_native_ple_table(
+                            path,
+                            entries,
+                            bits=bits,
+                            group_size=group_size,
+                            madvise_value=_advice_value,
+                        )
+                except Exception as exc:
+                    from mtplx.ple_row_gather import _record_native_decline
+
+                    _record_native_decline("sidecar_open_error", repr(exc))
+                    self._native_ssd = None
         self.prewarm_at_load = self._prewarm_table(path)
 
     def _init_flat_hot_cache(self, requested_rows: int) -> None:
@@ -9897,17 +10018,45 @@ class _SidecarGather:
             "layer_idx": self.layer_idx,
             "row_layout": self.row_layout,
             "use_segmented_gather": self._use_segmented_gather,
+            "native_gathers": self.native_gathers,
             "vectorized_gathers": self.vectorized_gathers,
             "pread_gathers": self.pread_gathers,
             "advised_gathers": self.advised_gathers,
             "hot_hits": self.hot_hits,
             "hot_misses": self.hot_misses,
         }
+        if self._native_ssd is not None:
+            try:
+                base["native_ssd"] = self._native_ssd.stats()
+            except Exception:
+                base["native_ssd"] = {"closed": True}
         if self._segmented_table is not None:
             base["segmented"] = self._segmented_table.receipt()
         return base
 
+    def _native_gather_mats(self, flat, names) -> dict:
+        import numpy as np
+
+        flat_c = np.ascontiguousarray(np.asarray(flat, dtype=np.int64).reshape(-1))
+        w_out, s_out, b_out = self._native_ssd.gather_u4_sync(flat_c)
+        self.native_gathers += 1
+        raw_map = {"weight": w_out, "scales": s_out, "biases": b_out}
+        out = {}
+        for name in names:
+            arr = raw_map[name]
+            mm = self._maps[name][0]
+            if mm is not None and arr.dtype != mm.dtype:
+                arr = arr.view(mm.dtype)
+            out[name] = arr
+        return out
+
     def close(self) -> None:
+        if self._native_ssd is not None:
+            try:
+                self._native_ssd.close()
+            except Exception:
+                pass
+            self._native_ssd = None
         if self._segmented_table is not None:
             self._segmented_table.close()
         if self._fd is not None:
@@ -10091,6 +10240,24 @@ class _SidecarGather:
             return (int(len(uniq)), mats)
         if 0 < len(uniq) <= self._HOT_PATH_MAX_ROWS and self._hot_cap_rows:
             return None
+        native_ssd = self._native_ssd
+        if (
+            native_ssd is not None
+            and not getattr(native_ssd, "closed", False)
+            and set(names).issubset({"weight"} if self.bits == 0 else {"weight", "scales", "biases"})
+        ):
+            before_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+            mats = self._native_gather_mats(flat, names)
+            after_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+            if after_cold > before_cold:
+                self.pread_gathers += 1
+            else:
+                self.vectorized_gathers += 1
+            if record is not None:
+                record["path"] = "native_ssd"
+                record["rows"] = int(len(uniq))
+                record["resident_fraction"] = None
+            return (int(len(uniq)), mats)
         maps = {name: self._maps[name][0] for name in names}
         path = "pread"
         fraction = None
@@ -10160,8 +10327,26 @@ class _SidecarGather:
                 verify_revision=self._verify_revision_on_gather,
             )
 
+        native_ssd = self._native_ssd
+        native_ok = (
+            native_ssd is not None
+            and not getattr(native_ssd, "closed", False)
+            and set(names).issubset({"weight"} if self.bits == 0 else {"weight", "scales", "biases"})
+        )
+        if native_ok and not self._hot_cap_rows:
+            return self._native_gather_mats(flat, names)
+
         uniq, inverse = np.unique(flat, return_inverse=True)
         if not (0 < len(uniq) <= self._HOT_PATH_MAX_ROWS and self._hot_cap_rows):
+            if native_ok:
+                before_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+                mats = self._native_gather_mats(flat, names)
+                after_cold = int(native_ssd.stats().get("cold_pread_rows", 0))
+                if after_cold > before_cold:
+                    self.pread_gathers += 1
+                else:
+                    self.vectorized_gathers += 1
+                return mats
             from mtplx.ple_row_gather import (
                 cold_map_names,
                 enabled as _vectorized_enabled,
@@ -10206,6 +10391,16 @@ class _SidecarGather:
 
             def _fetch_misses(miss_np, req_names):
                 pending = getattr(self, "_warm_pending", None)
+                if (
+                    native_ok
+                    and set(req_names).issubset(
+                        {"weight"} if self.bits == 0 else {"weight", "scales", "biases"}
+                    )
+                ):
+                    fetched = self._native_gather_mats(miss_np, req_names)
+                    if pending:
+                        pending.difference_update(int(r) for r in miss_np.tolist())
+                    return fetched
                 miss_list = miss_np.tolist()
                 unasked = (
                     [int(r) for r in miss_list if int(r) not in pending]
@@ -10425,6 +10620,25 @@ class _SidecarGather:
             rows = mx.array(mats["weight"])
             return rows.view(mx.bfloat16 if dt == "BF16" else mx.float16)
         names = ("weight", "scales", "biases")
+        native_ssd = self._native_ssd
+        if (
+            prepared is None
+            and native_ssd is not None
+            and not self._use_segmented_gather
+            and not self._hot_cap_rows
+            and self.bits in (2, 4, 8)
+            and not getattr(native_ssd, "closed", False)
+            and callable(getattr(native_ssd, "gather_dequant_mlx_sync", None))
+        ):
+            import numpy as np
+
+            flat_c = np.ascontiguousarray(np.asarray(flat, dtype=np.int64).reshape(-1))
+            if flat_c.size <= 512:
+                dt_tag = self._maps["scales"][1]
+                dt_str = "bfloat16" if dt_tag == "BF16" else ("float16" if dt_tag == "F16" else None)
+                if dt_str is not None:
+                    self.native_gathers += 1
+                    return native_ssd.gather_dequant_mlx_sync(flat_c, dt_str)
         mats = (
             self._rows_matrices(flat, names) if prepared is None else prepared
         )
@@ -11110,6 +11324,384 @@ class NGramEmbedding(nn.Module):
         return emb.reshape(B, S, -1)
 
 
+PLE_TWO_CLOSURE_PREFILL_ENV = "MTPLX_PLE_TWO_CLOSURE_PREFILL"
+_PLE_TWO_CLOSURE_OFF = frozenset({"0", "off", "false", "no"})
+_PLE_TWO_CLOSURE_STATS: dict[str, int] = {
+    "metal_hits": 0,
+    "compiled_fallback": 0,
+    "skips_disabled": 0,
+}
+
+
+def _ple_two_closure_prefill_enabled() -> bool:
+    """True unless ``MTPLX_PLE_TWO_CLOSURE_PREFILL`` is explicitly turned off (default ON)."""
+
+    raw = os.environ.get(PLE_TWO_CLOSURE_PREFILL_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in _PLE_TWO_CLOSURE_OFF
+
+
+def ple_two_closure_prefill_stats() -> dict[str, int]:
+    """Return process-lifetime 2-closure PLE prefill counters."""
+
+    return dict(_PLE_TWO_CLOSURE_STATS)
+
+
+def reset_ple_two_closure_prefill_stats() -> None:
+    """Zero 2-closure PLE prefill counters (tests & diagnostics)."""
+
+    for key in _PLE_TWO_CLOSURE_STATS:
+        _PLE_TWO_CLOSURE_STATS[key] = 0
+
+
+def _round_to_stream_f32(val: float, dtype: mx.Dtype) -> float:
+    """Round a Python float to BF16 or FP16 IEEE round-to-nearest-even (pure CPU, no eval)."""
+
+    import struct
+
+    if dtype == mx.float16:
+        import numpy as np
+
+        return float(np.float16(val))
+    bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    rounded = (bits + rounding_bias) & 0xFFFF0000
+    return float(struct.unpack("<f", struct.pack("<I", rounded))[0])
+
+
+@lru_cache(maxsize=32)
+def _ple_sqrt_h_operand(hidden_size: int, dtype: mx.Dtype) -> mx.array:
+    """1-element device float32 holding ``T(sqrt(hidden_size))`` so Metal cannot
+    constant-fold ``precise::divide(float(dot), sqrt_h)`` into a 16-bit reciprocal."""
+
+    return mx.array([_round_to_stream_f32(math.sqrt(float(hidden_size)), dtype)], dtype=mx.float32)
+
+
+@lru_cache(maxsize=32)
+def _ple_prefill_gate_gvn_kernel(
+    hidden_size: int,
+    hc_count: int,
+    eps_k: float,
+    eps_q: float,
+    eps_c: float,
+    dtype: mx.Dtype,
+):
+    """Closure 1 (TG=256 <= 704): fuses ``norm_key`` + ``norm_query`` + gate dot
+    + signed-sqrt + precise ``sigmoid`` + ``value * gate_sig`` + ``norm_conv``
+    in registers without writing intermediate ``[B, S, hc * H]`` tensors to DRAM."""
+
+    import struct
+
+    from mtplx.kernels.qwen4_stream_dtype import kernel_suffix, specialize
+
+    h_i, hc_i = int(hidden_size), int(hc_count)
+    tg = 256
+    vlanes = h_i // 4
+    rounds = (vlanes + tg - 1) // tg
+    vsgs = (vlanes + 31) // 32
+    eps_gate = _round_to_stream_f32(1.0e-6, dtype)
+    ek, eq, ec = float(eps_k), float(eps_q), float(eps_c)
+    eps_tag = ""
+    if (ek, eq, ec) != (1e-6, 1e-6, 1e-6):
+        hk = struct.unpack("<I", struct.pack("<f", ek))[0]
+        hq = struct.unpack("<I", struct.pack("<f", eq))[0]
+        hc_bits = struct.unpack("<I", struct.pack("<f", ec))[0]
+        eps_tag = f"_e{hk:08x}_{hq:08x}_{hc_bits:08x}"
+    src = f"""
+    using namespace metal;
+    constexpr uint HIDDEN = {h_i}u;
+    constexpr uint HC = {hc_i}u;
+    constexpr uint TG = {tg}u;
+    constexpr uint NSG = TG / 32u;
+    constexpr uint VL = {vlanes}u;
+    constexpr uint ROUNDS = {rounds}u;
+    constexpr uint VS = {vsgs}u;
+    constexpr float EPS_K = {ek!r}f;
+    constexpr float EPS_Q = {eq!r}f;
+    constexpr float EPS_C = {ec!r}f;
+    constexpr float EPS_GATE = {eps_gate!r}f;
+
+    const uint stream = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float partial_k[32];
+    threadgroup float partial_q[32];
+    threadgroup bfloat partial_dot[32];
+    threadgroup float scalars[3];
+
+    const size_t stream_base = ((size_t)row * HC + stream) * HIDDEN;
+    const size_t val_base = (size_t)row * HIDDEN;
+    const size_t w_base = (size_t)stream * HIDDEN;
+
+    bfloat k_vals[ROUNDS][4];
+    bfloat q_vals[ROUNDS][4];
+    float k_sums[ROUNDS];
+    float q_sums[ROUNDS];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        float tk = 0.0f;
+        float tq = 0.0f;
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat kv = key_raw[stream_base + e];
+                const bfloat qv = hidden[stream_base + e];
+                k_vals[k][i] = kv;
+                q_vals[k][i] = qv;
+                const float fk = float(kv);
+                const float fq = float(qv);
+                tk += fk * fk;
+                tq += fq * fq;
+            }}
+        }}
+        k_sums[k] = tk;
+        q_sums[k] = tq;
+    }}
+
+    if (sg == 0u) {{
+        partial_k[lane] = 0.0f;
+        partial_q[lane] = 0.0f;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const float sk = simd_sum(k_sums[k]);
+        const float sq = simd_sum(q_sums[k]);
+        const uint vs = sg + NSG * k;
+        if (lane == 0u && vs < VS) {{
+            partial_k[vs] = sk;
+            partial_q[vs] = sq;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        const float tot_k = simd_sum(partial_k[lane]);
+        const float tot_q = simd_sum(partial_q[lane]);
+        if (lane == 0u) {{
+            scalars[0] = metal::precise::rsqrt(
+                metal::precise::divide(tot_k, float(HIDDEN)) + EPS_K
+            );
+            scalars[1] = metal::precise::rsqrt(
+                metal::precise::divide(tot_q, float(HIDDEN)) + EPS_Q
+            );
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_k = scalars[0];
+    const float inv_q = scalars[1];
+
+    bfloat dot_sums[ROUNDS];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        bfloat dt = bfloat(0.0f);
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat kn = bfloat(
+                    float(bfloat(float(k_vals[k][i]) * inv_k)) * float(nk_w[w_base + e])
+                );
+                const bfloat qn = bfloat(
+                    float(bfloat(float(q_vals[k][i]) * inv_q)) * float(nq_w[w_base + e])
+                );
+                const bfloat prod = bfloat(float(kn) * float(qn));
+                dt = bfloat(float(prod) + float(dt));
+            }}
+        }}
+        dot_sums[k] = dt;
+    }}
+    if (sg == 0u) {{
+        partial_dot[lane] = bfloat(0.0f);
+        partial_k[lane] = 0.0f;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const bfloat sd = simd_sum(dot_sums[k]);
+        const uint vs = sg + NSG * k;
+        if (lane == 0u && vs < VS) {{
+            partial_dot[vs] = sd;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        const bfloat dot_t = simd_sum(partial_dot[lane]);
+        if (lane == 0u) {{
+            const bfloat g_div_t = bfloat(metal::precise::divide(float(dot_t), sqrt_h_buf[0]));
+            const float g_div = float(g_div_t);
+            const float g_abs = metal::fabs(g_div);
+            const float g_clamped = metal::max(g_abs, EPS_GATE);
+            const float g_sgn = (g_div > 0.0f) ? 1.0f : ((g_div < 0.0f) ? -1.0f : 0.0f);
+            const bfloat g_val = bfloat(float(bfloat(metal::precise::sqrt(g_clamped))) * g_sgn);
+            const bfloat ge = metal::precise::exp(metal::abs(g_val));
+            const bfloat sy = metal::precise::divide(bfloat(1), bfloat(1) + ge);
+            const bfloat g_sig = (g_val < bfloat(0)) ? sy : (bfloat(1) - sy);
+            gate_sig[(size_t)row * HC + stream] = g_sig;
+            scalars[2] = float(g_sig);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gs_f = scalars[2];
+
+    float c_sums[ROUNDS];
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        float tc = 0.0f;
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat gv = bfloat(float(value[val_base + e]) * gs_f);
+                k_vals[k][i] = gv;
+                const float fg = float(gv);
+                tc += fg * fg;
+            }}
+        }}
+        c_sums[k] = tc;
+    }}
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const float sc = simd_sum(c_sums[k]);
+        const uint vs = sg + NSG * k;
+        if (lane == 0u && vs < VS) {{
+            partial_k[vs] = sc;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {{
+        const float tot_c = simd_sum(partial_k[lane]);
+        if (lane == 0u) {{
+            scalars[0] = metal::precise::rsqrt(
+                metal::precise::divide(tot_c, float(HIDDEN)) + EPS_C
+            );
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_c = scalars[0];
+
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < ROUNDS; ++k) {{
+        const uint v = tid + TG * k;
+        if (v < VL) {{
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {{
+                const uint e = v * 4u + i;
+                const bfloat scaled = bfloat(float(k_vals[k][i]) * inv_c);
+                gvn[stream_base + e] = bfloat(float(scaled) * float(nc_w[w_base + e]));
+            }}
+        }}
+    }}
+    """
+    hdr = "#include <metal_simdgroup>\n#include <metal_stdlib>\n"
+    return mx.fast.metal_kernel(
+        name=f"mtplx_ple_prefill_gate_gvn_h{h_i}_hc{hc_i}{eps_tag}{kernel_suffix(dtype)}",
+        input_names=["key_raw", "hidden", "value", "nk_w", "nq_w", "nc_w", "sqrt_h_buf"],
+        output_names=["gate_sig", "gvn"],
+        header=specialize(hdr, dtype),
+        source=specialize(src, dtype),
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=32)
+def _ple_prefill_conv_tail_kernel(
+    hidden_size: int,
+    hc_count: int,
+    kernel_size: int,
+    dilation: int,
+    has_state: bool,
+    add_hidden: bool,
+    dtype: mx.Dtype,
+):
+    """Closure 2 (TG=256 <= 704): dilated depthwise conv directly over
+    ``(state, gvn)`` with zero ``mx.concatenate`` window copy + precise SiLU +
+    inline ``value * gate_sig`` + optional inline ``+ hidden`` residual add."""
+
+    from mtplx.kernels.qwen4_stream_dtype import kernel_suffix, specialize
+
+    h_i, hc_i = int(hidden_size), int(hc_count)
+    c_i = h_i * hc_i
+    k_i, d_i = int(kernel_size), int(dilation)
+    state_len = (k_i - 1) * d_i
+    hs_flag = 1 if (has_state and state_len > 0) else 0
+    ah_flag = 1 if add_hidden else 0
+    if state_len > 0:
+        tap_expr = (
+            "const bfloat tap = (pos < STATE_LEN) "
+            "? state[((size_t)b * STATE_LEN + pos) * CHANS + col] "
+            ": gvn[((size_t)b * seq_len + (pos - STATE_LEN)) * CHANS + col];"
+            if hs_flag
+            else "const bfloat tap = (pos < STATE_LEN) "
+            "? bfloat(0.0f) "
+            ": gvn[((size_t)b * seq_len + (pos - STATE_LEN)) * CHANS + col];"
+        )
+    else:
+        tap_expr = "const bfloat tap = gvn[((size_t)b * seq_len + pos) * CHANS + col];"
+    out_expr = (
+        "out[(size_t)row * CHANS + col] = bfloat(float(hidden[(size_t)row * CHANS + col]) + float(ple_val));"
+        if ah_flag
+        else "out[(size_t)row * CHANS + col] = ple_val;"
+    )
+    src = f"""
+    using namespace metal;
+    constexpr uint HIDDEN = {h_i}u;
+    constexpr uint HC = {hc_i}u;
+    constexpr uint CHANS = {c_i}u;
+    constexpr uint K_TAPS = {k_i}u;
+    constexpr uint DIL = {d_i}u;
+    constexpr uint STATE_LEN = {state_len}u;
+
+    const uint col = threadgroup_position_in_grid.x * 256u + thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    if (col >= CHANS) {{
+        return;
+    }}
+    const uint seq_len = (uint)gvn_shape[1];
+    const uint b = row / seq_len;
+    const uint s = row - b * seq_len;
+
+    float acc = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < K_TAPS; ++k) {{
+        const uint pos = s + k * DIL;
+        {tap_expr}
+        acc += float(tap) * float(conv_w[(size_t)col * K_TAPS + k]);
+    }}
+    const bfloat conv_t = bfloat(acc);
+    const bfloat ce = metal::precise::exp(metal::abs(conv_t));
+    const bfloat sy = metal::precise::divide(bfloat(1), bfloat(1) + ce);
+    const bfloat c_sig = (conv_t < bfloat(0)) ? sy : (bfloat(1) - sy);
+    const bfloat conv_silu = conv_t * c_sig;
+    const uint stream = col / HIDDEN;
+    const uint d = col - stream * HIDDEN;
+    const bfloat gv = bfloat(
+        float(value[(size_t)row * HIDDEN + d]) * float(gate_sig[(size_t)row * HC + stream])
+    );
+    const bfloat ple_val = bfloat(float(gv) + float(conv_silu));
+    {out_expr}
+    """
+    hdr = "#include <metal_stdlib>\n"
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_ple_prefill_tail_h{h_i}_hc{hc_i}_k{k_i}_d{d_i}"
+            f"_st{hs_flag}_ah{ah_flag}{kernel_suffix(dtype)}"
+        ),
+        input_names=["value", "gate_sig", "gvn", "conv_w", "state", "hidden"],
+        output_names=["out"],
+        header=specialize(hdr, dtype),
+        source=specialize(src, dtype),
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=16)
 def _compiled_ple_prefill_gvn(eps: float):
     """Fused PLE prefill gate+norm: computes ``(sigmoid(gate), norm_conv(sigmoid(gate) * value))``
@@ -11202,7 +11794,197 @@ class PLELayer(nn.Module):
         )
         return nn.silu(out[:, -S:, :])
 
-    def __call__(self, hidden: mx.array, input_ids: mx.array, cache) -> mx.array:
+    def forward_two_closure_prefill(
+        self,
+        hidden: mx.array,
+        input_ids: mx.array,
+        cache,
+        *,
+        emb: Optional[mx.array] = None,
+        capture: Optional[dict] = None,
+        add_to_hidden: bool = False,
+    ) -> mx.array:
+        """2-closure PLE prefill avoiding intermediate ``[B, S, hc * H]`` DRAM round-trips.
+
+        Closure 1 fuses ``norm_key`` + ``norm_query`` + gate dot + signed-sqrt
+        + ``sigmoid`` + ``value * gate_sig`` + ``norm_conv`` into a single Metal
+        dispatch (256 threads/TG <= 704). Closure 2 runs the dilated depthwise
+        conv directly over ``(state, gvn)`` with zero ``mx.concatenate`` window
+        copy, plus inline ``SiLU``, ``value * gate_sig``, and optional residual
+        ``+ hidden``. Safe for any odd/even ``S >= 1`` (including ``S < conv_state_len``).
+        """
+
+        if emb is None:
+            emb = self.ple_embedding(input_ids, cache, self.NGRAM_IDX).astype(hidden.dtype)
+        B, S, C = (int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2]))
+        dtype = hidden.dtype
+        rows_total = B * S
+        prev_state = (
+            cache[self.CONV_IDX]
+            if cache is not None and cache[self.CONV_IDX] is not None
+            else None
+        )
+        can_metal = (
+            _is_gpu_metal_context()
+            and dtype in (mx.bfloat16, mx.float16)
+            and rows_total >= 1
+            and rows_total <= 65535
+            and self.hc_count <= 65535
+            and (C + 255) // 256 <= 65535
+            and self.hidden_size <= 4096
+            and self.hidden_size % 4 == 0
+            and C == self.hc_count * self.hidden_size
+            and self.conv_kernel_size >= 1
+            and isinstance(self.norm_key, GroupedRMSNorm)
+            and isinstance(self.norm_query, GroupedRMSNorm)
+            and isinstance(self.norm_conv, GroupedRMSNorm)
+            and self.norm_key.weight.dtype == dtype
+            and self.norm_query.weight.dtype == dtype
+            and self.norm_conv.weight.dtype == dtype
+            and self.conv_weight.dtype == dtype
+            and (prev_state is None or prev_state.dtype == dtype)
+        )
+        if can_metal:
+            key_raw = self.key_proj(emb)
+            value = self.value_proj(emb)
+            if key_raw.dtype == dtype and value.dtype == dtype:
+                c1 = _ple_prefill_gate_gvn_kernel(
+                    self.hidden_size,
+                    self.hc_count,
+                    float(self.norm_key.eps),
+                    float(self.norm_query.eps),
+                    float(self.norm_conv.eps),
+                    dtype,
+                )
+                gate_sig_flat, gvn_flat = c1(
+                    inputs=[
+                        key_raw.reshape(rows_total, C),
+                        hidden.reshape(rows_total, C),
+                        value.reshape(rows_total, self.hidden_size),
+                        self.norm_key.weight,
+                        self.norm_query.weight,
+                        self.norm_conv.weight,
+                        _ple_sqrt_h_operand(self.hidden_size, dtype),
+                    ],
+                    grid=(self.hc_count * 256, rows_total, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(rows_total, self.hc_count), (rows_total, C)],
+                    output_dtypes=[dtype, dtype],
+                )
+                gvn = gvn_flat.reshape(B, S, C)
+                state_len = int(self.conv_state_len)
+                if capture and state_len > 0:
+                    cap_state = (
+                        prev_state
+                        if prev_state is not None
+                        else mx.zeros((B, state_len, C), dtype=dtype)
+                    )
+                    for edge, ngram_tail in capture.items():
+                        edge_end = edge + state_len
+                        if edge >= state_len:
+                            cap_slice = gvn[:, edge - state_len : edge_end - state_len, :]
+                        elif edge_end <= state_len:
+                            cap_slice = cap_state[:, edge:edge_end, :]
+                        else:
+                            cap_slice = mx.concatenate(
+                                [cap_state[:, edge:, :], gvn[:, : edge_end - state_len, :]],
+                                axis=1,
+                            )
+                        _record_boundary_capture(
+                            cache,
+                            edge,
+                            "ple",
+                            (mx.contiguous(cap_slice), ngram_tail),
+                        )
+                elif capture:
+                    empty = mx.zeros((B, 0, C), dtype=dtype)
+                    for edge, ngram_tail in capture.items():
+                        _record_boundary_capture(cache, edge, "ple", (empty, ngram_tail))
+                if cache is not None and state_len > 0:
+                    if S >= state_len:
+                        cache[self.CONV_IDX] = gvn[:, -state_len:, :]
+                    else:
+                        base_state = (
+                            prev_state
+                            if prev_state is not None
+                            else mx.zeros((B, state_len, C), dtype=dtype)
+                        )
+                        cache[self.CONV_IDX] = mx.concatenate(
+                            [base_state[:, S:, :], gvn], axis=1
+                        )
+                has_state = prev_state is not None and state_len > 0
+                dummy = mx.zeros((1,), dtype=dtype)
+                c2 = _ple_prefill_conv_tail_kernel(
+                    self.hidden_size,
+                    self.hc_count,
+                    int(self.conv_kernel_size),
+                    int(self.conv_dilation),
+                    has_state,
+                    bool(add_to_hidden),
+                    dtype,
+                )
+                tgs_x = (C + 255) // 256
+                (out_flat,) = c2(
+                    inputs=[
+                        value.reshape(rows_total, self.hidden_size),
+                        gate_sig_flat,
+                        gvn,
+                        self.conv_weight.reshape(C, int(self.conv_kernel_size)),
+                        prev_state if has_state else dummy,
+                        hidden.reshape(rows_total, C) if add_to_hidden else dummy,
+                    ],
+                    grid=(tgs_x * 256, rows_total, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(rows_total, C)],
+                    output_dtypes=[dtype],
+                )
+                _PLE_TWO_CLOSURE_STATS["metal_hits"] += 1
+                return out_flat.reshape(B, S, C)
+
+        _PLE_TWO_CLOSURE_STATS["compiled_fallback"] += 1
+        key = self.norm_key(self.key_proj(emb))
+        key = key.reshape(*key.shape[:-1], self.hc_count, self.hidden_size)
+        value = self.value_proj(emb)
+        query = self.norm_query(hidden)
+        query = query.reshape(*query.shape[:-1], self.hc_count, self.hidden_size)
+        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.hidden_size)
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+        gate_sig, gvn = _compiled_ple_prefill_gvn(float(self.norm_conv.eps))(
+            value, gate, self.norm_conv.weight
+        )
+        if prev_state is not None:
+            state = prev_state
+        else:
+            state = mx.zeros((B, self.conv_state_len, C), dtype=gvn.dtype)
+        window = mx.concatenate([state, gvn], axis=1)
+        if capture:
+            for edge, ngram_tail in capture.items():
+                _record_boundary_capture(
+                    cache,
+                    edge,
+                    "ple",
+                    (
+                        mx.contiguous(window[:, edge : edge + self.conv_state_len, :]),
+                        ngram_tail,
+                    ),
+                )
+        if cache is not None and self.conv_state_len > 0:
+            cache[self.CONV_IDX] = window[:, -self.conv_state_len :, :]
+        K = int(self.conv_kernel_size)
+        D = int(self.conv_dilation)
+        taps = tuple(window[:, k * D : k * D + S, :] for k in range(K))
+        ws = tuple(self.conv_weight[:, k, 0] for k in range(K))
+        out = _compiled_ple_prefill_tail(K)(value, gate_sig, *taps, *ws)
+        return (hidden + out) if add_to_hidden else out
+
+    def __call__(
+        self,
+        hidden: mx.array,
+        input_ids: mx.array,
+        cache,
+        *,
+        add_to_hidden: bool = False,
+    ) -> mx.array:
         capture = None
         capture_at = _boundary_capture_offsets(
             int(input_ids.shape[1]), int(input_ids.shape[0]), cache
@@ -11262,14 +12044,7 @@ class PLELayer(nn.Module):
             )
             if cache is not None:
                 cache[self.CONV_IDX] = new_conv_state
-            return ple_out
-        key = self.norm_key(self.key_proj(emb))
-        key = key.reshape(*key.shape[:-1], self.hc_count, self.hidden_size)
-        value = self.value_proj(emb)
-        query = self.norm_query(hidden)
-        query = query.reshape(*query.shape[:-1], self.hc_count, self.hidden_size)
-        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.hidden_size)
-        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+            return (hidden + ple_out) if add_to_hidden else ple_out
         if (
             not self.training
             and current_attention_phase() != "decode_verify"
@@ -11278,33 +12053,23 @@ class PLELayer(nn.Module):
             and self.conv_kernel_size >= 1
             and hidden.dtype in (mx.bfloat16, mx.float16)
         ):
-            B, S, C = (int(hidden.shape[0]), int(hidden.shape[1]), int(hidden.shape[2]))
-            gate_sig, gvn = _compiled_ple_prefill_gvn(float(self.norm_conv.eps))(
-                value, gate, self.norm_conv.weight
-            )
-            if cache is not None and cache[self.CONV_IDX] is not None:
-                state = cache[self.CONV_IDX]
-            else:
-                state = mx.zeros((B, self.conv_state_len, C), dtype=gvn.dtype)
-            window = mx.concatenate([state, gvn], axis=1)
-            if capture:
-                for edge, ngram_tail in capture.items():
-                    _record_boundary_capture(
-                        cache,
-                        edge,
-                        "ple",
-                        (
-                            mx.contiguous(window[:, edge : edge + self.conv_state_len, :]),
-                            ngram_tail,
-                        ),
-                    )
-            if cache is not None and self.conv_state_len > 0:
-                cache[self.CONV_IDX] = window[:, -self.conv_state_len :, :]
-            K = int(self.conv_kernel_size)
-            D = int(self.conv_dilation)
-            taps = tuple(window[:, k * D : k * D + S, :] for k in range(K))
-            ws = tuple(self.conv_weight[:, k, 0] for k in range(K))
-            return _compiled_ple_prefill_tail(K)(value, gate_sig, *taps, *ws)
+            if _ple_two_closure_prefill_enabled():
+                return self.forward_two_closure_prefill(
+                    hidden,
+                    input_ids,
+                    cache,
+                    emb=emb,
+                    capture=capture,
+                    add_to_hidden=add_to_hidden,
+                )
+            _PLE_TWO_CLOSURE_STATS["skips_disabled"] += 1
+        key = self.norm_key(self.key_proj(emb))
+        key = key.reshape(*key.shape[:-1], self.hc_count, self.hidden_size)
+        value = self.value_proj(emb)
+        query = self.norm_query(hidden)
+        query = query.reshape(*query.shape[:-1], self.hc_count, self.hidden_size)
+        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.hidden_size)
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
         # value * sigmoid(gate) under the verify gate contract: inside the
         # compiled verifier's trace this sigmoid fuses with the multiply, and
         # MLX 0.32.2's fused bfloat16 sigmoid differs from its standalone one
@@ -11312,7 +12077,8 @@ class PLELayer(nn.Module):
         # reference must take the same lowering.
         gated = attention_gate(value[..., None, :], gate)
         gated = gated.reshape(*hidden.shape)
-        return gated + self._short_conv(self.norm_conv(gated), cache, capture)
+        ple_out = gated + self._short_conv(self.norm_conv(gated), cache, capture)
+        return (hidden + ple_out) if add_to_hidden else ple_out
 
 
 class DecoderLayer(nn.Module):
@@ -11334,11 +12100,28 @@ class DecoderLayer(nn.Module):
             self.ple = PLELayer(args, args.ple_layer_ids.index(layer_idx + 1))
         self._hc = args.hc_count
 
-    def __call__(self, hidden, *, input_ids, ssm_mask, cache, tap_prev_out=None):
+    def __call__(
+        self,
+        hidden,
+        *,
+        input_ids,
+        ssm_mask,
+        cache,
+        tap_prev_out=None,
+        pending=None,
+        defer_combine: bool = False,
+    ):
         if "ple" in self:
-            hidden = hidden + self.ple(hidden, input_ids, cache)
+            if pending is not None:
+                hidden = _hyper_residual_write(hidden, *pending)
+                pending = None
+                _record_deferred_combine_event("flushes_ple")
+            if type(self.ple) is PLELayer:
+                hidden = self.ple(hidden, input_ids, cache, add_to_hidden=True)
+            else:
+                hidden = hidden + self.ple(hidden, input_ids, cache)
 
-        mixed, hyper, inject = self.attn_hyper_connection(hidden)
+        mixed, hyper, inject = self.attn_hyper_connection(hidden, pending=pending)
         if tap_prev_out is not None:
             tap_prev_out[0] = mixed
         if self.is_linear:
@@ -11346,7 +12129,7 @@ class DecoderLayer(nn.Module):
         else:
             block_out = self.self_attn(mixed, cache)
         # The attention write rides into the MLP read, which folds it into its
-        # norm pass at verify widths and writes it first everywhere else.
+        # norm pass via hc_verify_read / prefill_nax / deferred_combine_hc_norm.
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
@@ -11356,16 +12139,26 @@ class DecoderLayer(nn.Module):
                 from mtplx.kernels import moe_grouped_verify
 
                 if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+                    down_mode = getattr(
+                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
+                    )
+                    if defer_combine:
+                        block_out = moe_grouped_verify.forward(
+                            self.mlp,
+                            mixed,
+                            down_mode=down_mode,
+                        )
+                        return hyper, (block_out, inject)
                     return moe_grouped_verify.forward(
                         self.mlp,
                         mixed,
                         hyper,
                         inject,
-                        down_mode=getattr(
-                            self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                        ),
+                        down_mode=down_mode,
                     )
         block_out = self.mlp(mixed)
+        if defer_combine:
+            return hyper, (block_out, inject)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
 
@@ -11386,11 +12179,36 @@ class DecoderLayer(nn.Module):
         self.linear_attn(mixed, ssm_mask, cache)
 
 
+def _resolve_split_vocab_spec(split_vocab: Optional[Dict[str, Any]], suffix: str):
+    """Return ``SplitPrecisionVocabSpec`` for ``suffix`` if enabled in config."""
+    if not isinstance(split_vocab, dict) or not split_vocab.get("enabled"):
+        return None
+    modules = split_vocab.get("modules")
+    if not isinstance(modules, dict):
+        return None
+    entry = None
+    for key, val in modules.items():
+        if key == suffix or key.endswith(f".{suffix}"):
+            entry = val
+            break
+    if not isinstance(entry, dict):
+        return None
+    from mtplx.kernels.split_lm_head import SplitPrecisionVocabSpec
+
+    return SplitPrecisionVocabSpec.from_dict(entry)
+
+
 class Qwen4ExpTextModel(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
         self.args = args
-        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+        embed_spec = _resolve_split_vocab_spec(args.split_vocab, "embed_tokens")
+        if embed_spec is not None:
+            from mtplx.kernels.split_lm_head import SplitPrecisionEmbedding
+
+            self.embed_tokens = SplitPrecisionEmbedding(embed_spec)
+        else:
+            self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
         self.ssm_idx = (
@@ -11702,15 +12520,26 @@ class Qwen4ExpTextModel(nn.Module):
                 capture = _VERIFY_CAPTURE.get()
                 midloop = _prefill_midloop_eval_layers(int(h.shape[1]))
                 last = len(self.layers) - 1
+                total_rows = int(h.shape[0]) * int(h.shape[1])
+                defer_active = (
+                    _deferred_combine_enabled()
+                    and _is_gpu_metal_context()
+                    and h.dtype in (mx.bfloat16, mx.float16)
+                    and 1 <= total_rows <= 4096
+                )
+                pending = None
                 for index, (layer, c) in enumerate(zip(self.layers, cache)):
                     handle = pending_ple_handles.pop(index, None)
                     if handle is not None:
                         layer.ple.ple_embedding.finish_stage_overlap(handle)
-                    if (
-                        capture
-                        and c is not None
-                        and getattr(layer, "ple", None) is not None
-                    ):
+                    layer_has_ple = getattr(layer, "ple", None) is not None
+                    if pending is not None and (layer_has_ple or type(layer) is not DecoderLayer):
+                        h = _hyper_residual_write(h, *pending)
+                        pending = None
+                        _record_deferred_combine_event(
+                            "flushes_ple" if layer_has_ple else "flushes_boundary"
+                        )
+                    if capture and c is not None and layer_has_ple:
                         c._mtplx_verify_ple = (h, inputs)
                     # When the caller requests pre-reduced taps (``taps["_reduced"]``)
                     # and this layer has no PLE pre-add, capture the already-computed
@@ -11721,21 +12550,78 @@ class Qwen4ExpTextModel(nn.Module):
                         want_reduced
                         and index > 0
                         and (index - 1) in taps
-                        and getattr(layer, "ple", None) is None
+                        and not layer_has_ple
                     )
+                    next_layer = self.layers[index + 1] if index < last else None
+                    next_has_ple = (
+                        next_layer is not None
+                        and getattr(next_layer, "ple", None) is not None
+                    )
+                    capture_needed = taps is not None and index in taps
+                    midloop_flush = bool(
+                        midloop and index < last and (index + 1) % midloop == 0
+                    )
+                    layer_is_base = type(layer) is DecoderLayer
+                    can_defer = (
+                        defer_active
+                        and layer_is_base
+                        and index < last
+                        and type(next_layer) is DecoderLayer
+                        and not next_has_ple
+                        and not capture_needed
+                        and not midloop_flush
+                        and (index + 1) not in pending_ple_handles
+                    )
+                    if defer_active and layer_is_base and not can_defer and index < last:
+                        if next_has_ple:
+                            _record_deferred_combine_event("flushes_ple")
+                        elif capture_needed:
+                            _record_deferred_combine_event("flushes_tap")
+                        else:
+                            _record_deferred_combine_event("flushes_boundary")
                     if reuse_prev_tap:
                         tap_slot: list[Any] = [None]
-                        h = layer(
+                        if layer_is_base:
+                            out_l = layer(
+                                h,
+                                input_ids=inputs,
+                                ssm_mask=ssm_mask,
+                                cache=c,
+                                tap_prev_out=tap_slot,
+                                pending=pending,
+                                defer_combine=can_defer,
+                            )
+                            if can_defer:
+                                h, pending = out_l
+                            else:
+                                h, pending = out_l, None
+                        else:
+                            h = layer(
+                                h,
+                                input_ids=inputs,
+                                ssm_mask=ssm_mask,
+                                cache=c,
+                                tap_prev_out=tap_slot,
+                            )
+                            pending = None
+                        if tap_slot[0] is not None:
+                            taps[index - 1] = tap_slot[0]
+                    elif layer_is_base:
+                        out_l = layer(
                             h,
                             input_ids=inputs,
                             ssm_mask=ssm_mask,
                             cache=c,
-                            tap_prev_out=tap_slot,
+                            pending=pending,
+                            defer_combine=can_defer,
                         )
-                        if tap_slot[0] is not None:
-                            taps[index - 1] = tap_slot[0]
+                        if can_defer:
+                            h, pending = out_l
+                        else:
+                            h, pending = out_l, None
                     else:
                         h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
+                        pending = None
                     if (index + 1) in pending_ple_handles:
                         # Kick Layer 0's work onto Metal now so GPU computes while
                         # the host finishes joining Layer 1's SSD PLE pread.
@@ -11748,10 +12634,16 @@ class Qwen4ExpTextModel(nn.Module):
                         )
                         if not next_can_reuse:
                             taps[index] = h
-                    if midloop and index < last and (index + 1) % midloop == 0:
+                    if midloop_flush:
                         mx.async_eval(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
                         )
+                if pending is not None:
+                    h = _hyper_residual_write(h, *pending)
+                    pending = None
+                    _record_deferred_combine_event("flushes_final")
+                elif defer_active and self.layers:
+                    _record_deferred_combine_event("flushes_final")
         finally:
             for leftover in pending_ple_handles.values():
                 leftover.cancel()
@@ -11788,39 +12680,106 @@ class Qwen4ExpTextModel(nn.Module):
             runs.append(("run", tuple(cur)))
         return runs
 
-    def _compiled_run_fn(self, idxs, capture: bool = False):
+    def _compiled_run_fn(
+        self,
+        idxs,
+        capture: bool = False,
+        *,
+        defer_active: bool = False,
+        has_pending_in: bool = False,
+        defer_out: bool = False,
+    ):
         layers = [self.layers[i] for i in idxs]
+        last_li = len(layers) - 1
 
-        def step(h, *flat):
+        def step(h, *args):
+            if has_pending_in:
+                pending = (args[0], args[1])
+                flat = args[2:]
+            else:
+                pending = None
+                flat = args
             out_states = []
             rows = []
             k = 0
-            for layer in layers:
+            for li, layer in enumerate(layers):
                 c = ArraysCache(size=2)
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
+                layer_is_base = type(layer) is DecoderLayer
+                can_defer = (
+                    defer_active
+                    and layer_is_base
+                    and (
+                        (li < last_li and type(layers[li + 1]) is DecoderLayer)
+                        or (li == last_li and defer_out)
+                    )
+                )
                 # A traced body: the decode-width lanes read the compiled
                 # lowering's tables here (mtplx.kernels.launch_cuts) and
                 # row-stable greedy verify must defer mx.eval proofs outside trace.
                 with _launch_cuts_traced_body(), compiled_step_body():
-                    h = layer(h, input_ids=None, ssm_mask=None, cache=c)
+                    if layer_is_base:
+                        out_l = layer(
+                            h,
+                            input_ids=None,
+                            ssm_mask=None,
+                            cache=c,
+                            pending=pending,
+                            defer_combine=can_defer,
+                        )
+                        if can_defer:
+                            h, pending = out_l
+                        else:
+                            h, pending = out_l, None
+                    else:
+                        if pending is not None:
+                            h = _hyper_residual_write(h, *pending)
+                            pending = None
+                        h = layer(h, input_ids=None, ssm_mask=None, cache=c)
                 out_states.extend((c[0], c[1]))
                 if capture:
                     # __call__ ran under the capture scope during THIS trace,
-                    # so the temp cache carries the tracer rows — surface
+                    # so the temp cache carries the tracer rows -- surface
                     # them as compiled outputs.
                     rows.extend(c._mtplx_verify_rows)
+            if defer_out and pending is not None:
+                return (h, pending[0], pending[1], *out_states, *rows)
+            if pending is not None:
+                h = _hyper_residual_write(h, *pending)
             return (h, *out_states, *rows)
 
         return mx.compile(step)
 
-    def _get_run_fn(self, idxs, capture: bool, batch_size: int = 1):
-        key = (idxs, bool(capture), int(batch_size))
+    def _get_run_fn(
+        self,
+        idxs,
+        capture: bool,
+        batch_size: int = 1,
+        *,
+        defer_active: bool = False,
+        has_pending_in: bool = False,
+        defer_out: bool = False,
+    ):
+        key = (
+            idxs,
+            bool(capture),
+            int(batch_size),
+            bool(defer_active),
+            bool(has_pending_in),
+            bool(defer_out),
+        )
         fn = self._decode_run_fns.pop(key, None)
         if fn is not None:
             self._decode_run_fns[key] = fn
             return fn
-        fn = self._compiled_run_fn(idxs, capture=capture)
+        fn = self._compiled_run_fn(
+            idxs,
+            capture=capture,
+            defer_active=defer_active,
+            has_pending_in=has_pending_in,
+            defer_out=defer_out,
+        )
         cap = int(getattr(self, "_decode_run_fns_max", 64) or 64)
         if len(self._decode_run_fns) >= cap:
             try:
@@ -11835,18 +12794,56 @@ class Qwen4ExpTextModel(nn.Module):
             self._decode_runs = self._build_decode_runs()
         capture = _VERIFY_CAPTURE.get()
         batch_size = int(h.shape[0])
+        last_layer_idx = len(self.layers) - 1
+        defer_active = (
+            _deferred_combine_enabled()
+            and _is_gpu_metal_context()
+            and h.dtype in (mx.bfloat16, mx.float16)
+        )
+
+        def _next_accepts_pending(layer_idx: int) -> bool:
+            if not defer_active or layer_idx >= last_layer_idx:
+                return False
+            if pending_ple_handles and (layer_idx + 1) in pending_ple_handles:
+                return False
+            nxt = self.layers[layer_idx + 1]
+            return type(nxt) is DecoderLayer and getattr(nxt, "ple", None) is None
+
+        pending = None
         for kind, payload in self._decode_runs:
             if kind == "eager":
                 i = payload
+                layer = self.layers[i]
                 if pending_ple_handles:
                     handle = pending_ple_handles.pop(i, None)
                     if handle is not None:
-                        self.layers[i].ple.ple_embedding.finish_stage_overlap(handle)
-                if capture and getattr(self.layers[i], "ple", None) is not None:
+                        layer.ple.ple_embedding.finish_stage_overlap(handle)
+                layer_has_ple = getattr(layer, "ple", None) is not None
+                if pending is not None and (layer_has_ple or type(layer) is not DecoderLayer):
+                    h = _hyper_residual_write(h, *pending)
+                    pending = None
+                    _record_deferred_combine_event(
+                        "flushes_ple" if layer_has_ple else "flushes_boundary"
+                    )
+                if capture and layer_has_ple:
                     cache[i]._mtplx_verify_ple = (h, inputs)
-                h = self.layers[i](
-                    h, input_ids=inputs, ssm_mask=None, cache=cache[i]
-                )
+                if type(layer) is DecoderLayer:
+                    can_defer = _next_accepts_pending(i)
+                    out_l = layer(
+                        h,
+                        input_ids=inputs,
+                        ssm_mask=None,
+                        cache=cache[i],
+                        pending=pending,
+                        defer_combine=can_defer,
+                    )
+                    if can_defer:
+                        h, pending = out_l
+                    else:
+                        h, pending = out_l, None
+                else:
+                    h = layer(h, input_ids=inputs, ssm_mask=None, cache=cache[i])
+                    pending = None
                 if pending_ple_handles and (i + 1) in pending_ple_handles:
                     mx.async_eval(h)
                 continue
@@ -11861,15 +12858,58 @@ class Qwen4ExpTextModel(nn.Module):
                 flat.extend((s0, s1))
             if not usable:
                 for i in idxs:
-                    h = self.layers[i](
-                        h, input_ids=inputs, ssm_mask=None, cache=cache[i]
-                    )
+                    layer = self.layers[i]
+                    if type(layer) is DecoderLayer:
+                        can_defer = _next_accepts_pending(i)
+                        out_l = layer(
+                            h,
+                            input_ids=inputs,
+                            ssm_mask=None,
+                            cache=cache[i],
+                            pending=pending,
+                            defer_combine=can_defer,
+                        )
+                        if can_defer:
+                            h, pending = out_l
+                        else:
+                            h, pending = out_l, None
+                    else:
+                        if pending is not None:
+                            h = _hyper_residual_write(h, *pending)
+                            pending = None
+                            _record_deferred_combine_event("flushes_boundary")
+                        h = layer(h, input_ids=inputs, ssm_mask=None, cache=cache[i])
+                        pending = None
                 if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
                     mx.async_eval(h)
                 continue
-            out = self._get_run_fn(idxs, capture, batch_size)(h, *flat)
+            first_is_base = type(self.layers[idxs[0]]) is DecoderLayer
+            if pending is not None and not first_is_base:
+                h = _hyper_residual_write(h, *pending)
+                pending = None
+                _record_deferred_combine_event("flushes_boundary")
+            has_pending_in = pending is not None
+            defer_out = (
+                type(self.layers[idxs[-1]]) is DecoderLayer
+                and _next_accepts_pending(idxs[-1])
+            )
+            fn = self._get_run_fn(
+                idxs,
+                capture,
+                batch_size,
+                defer_active=defer_active,
+                has_pending_in=has_pending_in,
+                defer_out=defer_out,
+            )
+            call_args = (pending[0], pending[1], *flat) if has_pending_in else tuple(flat)
+            out = fn(h, *call_args)
             h = out[0]
-            k = 1
+            if defer_out:
+                pending = (out[1], out[2])
+                k = 3
+            else:
+                pending = None
+                k = 1
             for i in idxs:
                 cache[i][0] = out[k]
                 cache[i][1] = out[k + 1]
@@ -11880,6 +12920,10 @@ class Qwen4ExpTextModel(nn.Module):
                     k += 6
             if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
                 mx.async_eval(h)
+        if pending is not None:
+            h = _hyper_residual_write(h, *pending)
+            pending = None
+            _record_deferred_combine_event("flushes_final")
         return h
 
     def clear_verify_capture(self, cache) -> None:
@@ -12389,7 +13433,13 @@ class TextModel(nn.Module):
         self.args = args
         self.model = Qwen4ExpTextModel(args)
         if not args.tie_word_embeddings:
-            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+            head_spec = _resolve_split_vocab_spec(args.split_vocab, "lm_head")
+            if head_spec is not None:
+                from mtplx.kernels.split_lm_head import SplitPrecisionLMHead
+
+                self.lm_head = SplitPrecisionLMHead(head_spec)
+            else:
+                self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         object.__setattr__(self, "_mtp_draft_head_logits", self._head_logits)
 
     def __call__(
@@ -12654,6 +13704,8 @@ class ModelArgs(BaseModelArgs):
     model_type: str = "qwen4_exp"
     text_config: dict = field(default_factory=dict)
     eos_token_id: Union[int, List[int], None] = None
+    split_vocab: Optional[Dict[str, Any]] = None
+    hadamard: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, params):
@@ -12663,6 +13715,8 @@ class ModelArgs(BaseModelArgs):
                 model_type=raw.get("model_type", "qwen4_exp"),
                 text_config=raw,
                 eos_token_id=raw.get("eos_token_id"),
+                split_vocab=raw.get("split_vocab"),
+                hadamard=raw.get("hadamard"),
             )
         return super().from_dict(raw)
 
@@ -12687,6 +13741,10 @@ class Model(nn.Module):
             text_config["model_type"] = args.model_type
         if "eos_token_id" not in text_config and args.eos_token_id is not None:
             text_config["eos_token_id"] = args.eos_token_id
+        if "split_vocab" not in text_config and args.split_vocab is not None:
+            text_config["split_vocab"] = args.split_vocab
+        if "hadamard" not in text_config and args.hadamard is not None:
+            text_config["hadamard"] = args.hadamard
         self.language_model = TextModel(TextArgs.from_dict(text_config))
 
     def __call__(

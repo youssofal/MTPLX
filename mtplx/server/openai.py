@@ -38944,6 +38944,23 @@ def _generation_final_bank_values(
     boundaries = _generation_final_prompt_boundaries(
         final_state, prompt_ids=prompt_ids, final_token_ids=values["token_ids"]
     )
+    rf_snap = getattr(final_state, "reply_fold_snapshot", None)
+    if rf_snap is not None and len(values["token_ids"]) == int(rf_snap.token_count):
+        from mtplx.cache_state import snapshot_untrimmable_cache
+        from mtplx.checkpoint_anchors import register_reply_end_boundary
+
+        aux_map: dict[int, dict[Any, Any]] = {}
+        register_reply_end_boundary(
+            boundaries,
+            int(rf_snap.token_count),
+            snapshot_untrimmable_cache(values["cache"]),
+            values["hidden"],
+            reply_fold=rf_snap,
+            boundary_aux_state=aux_map,
+        )
+        if aux_map:
+            values["boundary_aux_state"] = aux_map
+        values["pinned_boundaries"] = (int(rf_snap.token_count),)
     if boundaries:
         values["gdn_boundaries"] = boundaries
     boundary_logits = _generation_final_prompt_boundary_logits(
@@ -39431,10 +39448,9 @@ def _store_generation_final_history_snapshot(
             **bank_values,
             **bank_metadata,
         )
-        if "boundary_logits" in put_kwargs and not _callable_accepts_keyword(
-            bank.put, "boundary_logits"
-        ):
-            put_kwargs.pop("boundary_logits", None)
+        for _opt_kw in ("boundary_logits", "boundary_aux_state", "pinned_boundaries"):
+            if _opt_kw in put_kwargs and not _callable_accepts_keyword(bank.put, _opt_kw):
+                put_kwargs.pop(_opt_kw, None)
         # The bank's own per-phase receipt (trunk snapshot, entry build,
         # cold-tier dispatch, settle dispatch); test doubles without the
         # keyword keep their exact contract.
@@ -45174,10 +45190,9 @@ def _run_generation_steps(
                 final_state,
                 token_count=len(bank_token_ids),
             )
-            if "boundary_logits" in bank_values and not _callable_accepts_keyword(
-                session_bank.put, "boundary_logits"
-            ):
-                bank_values.pop("boundary_logits", None)
+            for _opt_kw in ("boundary_logits", "boundary_aux_state", "pinned_boundaries"):
+                if _opt_kw in bank_values and not _callable_accepts_keyword(session_bank.put, _opt_kw):
+                    bank_values.pop(_opt_kw, None)
             final_entry = session_bank.put(
                 runtime=state.runtime,
                 token_ids=bank_token_ids,

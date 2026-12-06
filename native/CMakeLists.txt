@@ -84,6 +84,7 @@ nanobind_add_module(
   ${CMAKE_CURRENT_LIST_DIR}/engine/recorder.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/executor.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/limits.mm
+  ${CMAKE_CURRENT_LIST_DIR}/engine/ple_ssd.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/v3_metal_registry.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/v3_round_builder.mm)
 

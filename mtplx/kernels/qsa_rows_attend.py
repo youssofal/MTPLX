@@ -51,6 +51,7 @@ these kernels call, or whose GPU picks other kernels for the stock products
 from __future__ import annotations
 
 import logging
+import os
 import re
 from functools import lru_cache
 from typing import Any, Optional
@@ -63,6 +64,46 @@ _LOG = logging.getLogger(__name__)
 _NAX_SPLIT_PROVED: bool = False
 _NAX_SPLIT_PROVED_DTYPES: set[Any] = set()
 _DECLINE_COUNTERS: dict[str, int] = {}
+
+#: Env toggle for paired-query QSA prefill (``PAIR=1`` on M5+/NAX, paired
+#: ``GEMVKernel`` reuse on non-NAX gather tier). Default ON; set ``=0`` for ABBA.
+PAIRED_PREFILL_ENV = "MTPLX_QSA_PAIRED_PREFILL"
+_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_PAIRED_PREFILL_STATS: dict[str, int] = {
+    "nax_paired": 0,
+    "nax_unpaired": 0,
+    "gemv_paired": 0,
+    "fallback_gather": 0,
+}
+
+
+def paired_prefill_override() -> Optional[bool]:
+    """Return explicit ``MTPLX_QSA_PAIRED_PREFILL`` override, or ``None`` when unset."""
+
+    raw = os.environ.get(PAIRED_PREFILL_ENV)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() not in _OFF_VALUES
+
+
+def paired_prefill_enabled() -> bool:
+    """True unless ``MTPLX_QSA_PAIRED_PREFILL`` is explicitly set off (default ON)."""
+
+    override = paired_prefill_override()
+    return True if override is None else override
+
+
+def paired_prefill_stats() -> dict[str, int]:
+    """Return process-lifetime paired-query QSA prefill dispatch counters."""
+
+    return dict(_PAIRED_PREFILL_STATS)
+
+
+def reset_paired_prefill_stats() -> None:
+    """Zero paired-query QSA prefill dispatch counters."""
+
+    for key in _PAIRED_PREFILL_STATS:
+        _PAIRED_PREFILL_STATS[key] = 0
 
 
 def nax_split_proved(dtype: Any = None) -> bool:
@@ -314,6 +355,79 @@ _BATCHED_VALUES_SOURCE = r"""
 """
 
 
+# Paired-query Class-A scores kernel: each threadgroup owns two adjacent query
+# rows (2*p, 2*p+1) for one K/V head. When both rows select the same 4-token KV
+# block at slot ``first``, both run back-to-back against the exact same bank
+# pointer while keeping MLX's identical GEMVKernel accumulation order (odd ROWS
+# safe via ``has_r1``, dynamic row count from ``q_shape[2]``, TG = 128 <= 704).
+_PAIRED_SCORES_SOURCE = r"""
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint pair = threadgroup_position_in_grid.y;
+    const uint group = threadgroup_position_in_grid.z;
+    const uint rows_dyn = (uint)q_shape[2];
+    const uint pair_rows = (rows_dyn + 1u) >> 1;
+    const uint kvh = pair / pair_rows;
+    const uint p_idx = pair - kvh * pair_rows;
+    const uint r0 = p_idx << 1;
+    const uint r1 = r0 + 1u;
+    const bool has_r1 = (r1 < rows_dyn);
+    const int first = int(tile) * 16 + int(sg) * 4;
+    if (first >= SELECTED || r0 >= rows_dyn) {
+        return;
+    }
+    threadgroup float no_memory[1];
+    const device T* no_bias = nullptr;
+    const size_t capacity = (size_t)keys_shape[2];
+    const size_t kvh_base = (size_t)kvh * capacity;
+    const size_t tok0 = (size_t)token_idx[(size_t)r0 * SELECTED + first];
+    const device T* mat0 = keys + (kvh_base + tok0) * DIM;
+    if (has_r1) {
+        const size_t tok1 = (size_t)token_idx[(size_t)r1 * SELECTED + first];
+        if (tok0 == tok1) {
+            for (uint j = 0; j < SCORE_HEADS; ++j) {
+                const size_t head_base = (size_t)(kvh * REP + group * SCORE_HEADS + j) * rows_dyn;
+                const size_t slot0 = head_base + r0;
+                const size_t slot1 = head_base + r1;
+                GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+                    mat0, q + slot0 * DIM, no_bias, scores + slot0 * SELECTED + first,
+                    DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+                    uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+                GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+                    mat0, q + slot1 * DIM, no_bias, scores + slot1 * SELECTED + first,
+                    DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+                    uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+            }
+            return;
+        }
+        for (uint j = 0; j < SCORE_HEADS; ++j) {
+            const size_t slot0 = (size_t)(kvh * REP + group * SCORE_HEADS + j) * rows_dyn + r0;
+            GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+                mat0, q + slot0 * DIM, no_bias, scores + slot0 * SELECTED + first,
+                DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+                uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+        }
+        const device T* mat1 = keys + (kvh_base + tok1) * DIM;
+        for (uint j = 0; j < SCORE_HEADS; ++j) {
+            const size_t slot1 = (size_t)(kvh * REP + group * SCORE_HEADS + j) * rows_dyn + r1;
+            GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+                mat1, q + slot1 * DIM, no_bias, scores + slot1 * SELECTED + first,
+                DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+                uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+        }
+        return;
+    }
+    for (uint j = 0; j < SCORE_HEADS; ++j) {
+        const size_t slot0 = (size_t)(kvh * REP + group * SCORE_HEADS + j) * rows_dyn + r0;
+        GEMVKernel<T, 4, 1, 1, 32, 4, 4, false>::run(
+            mat0, q + slot0 * DIM, no_bias, scores + slot0 * SELECTED + first,
+            DIM, 4, DIM, 1.0f, 0.0f, 0, no_memory,
+            uint3(0, 0, 0), uint3(lane, 0, 0), 0u, lane);
+    }
+"""
+
+
 def _library_source(loop_barrier: bool = True) -> str:
     source, reason = _library_templates(loop_barrier)
     if source is None:
@@ -381,6 +495,18 @@ def _batched_values_kernel(heads: int, kv_heads: int, rows: int, selected: int, 
     )
 
 
+@lru_cache(maxsize=None)
+def _paired_scores_kernel(heads: int, kv_heads: int, selected: int, dim: int, score_heads: int):
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_rows_pscores_h{heads}_k{kv_heads}_s{selected}_d{dim}_p{score_heads}",
+        input_names=["q", "keys", "token_idx"],
+        output_names=["scores"],
+        header=_library_source() + _constants(heads, kv_heads, 1, selected, dim, score_heads),
+        source=_PAIRED_SCORES_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
 def scores(
     q: mx.array,
     keys: mx.array,
@@ -431,6 +557,181 @@ def values(
         output_dtypes=[dtype],
     )
     return out
+
+
+def paired_scores(
+    q: mx.array,
+    keys: mx.array,
+    token_idx: mx.array,
+    *,
+    heads_per_thread: Optional[int] = None,
+) -> mx.array:
+    """Paired-query ``matmul(q, gathered K^T)`` for any ``rows >= 1``: ``[1, H_kv, rep, S, K]``.
+
+    Pairs adjacent query rows ``(2*p, 2*p+1)`` inside one threadgroup (TG=128)
+    so matching 4-token KV blocks are reused immediately with Class A bit-exact
+    ``GEMVKernel`` accumulation order. Handles odd ``rows`` cleanly.
+    """
+
+    _, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep) if heads_per_thread is None else int(heads_per_thread)
+    pair_rows = (rows + 1) // 2
+    tgs_x = (selected + 15) // 16
+    tgs_y = kv_heads * pair_rows
+    tgs_z = rep // hpt
+    if max(tgs_x, tgs_y, tgs_z) > MAX_METAL_GRID_TGS:
+        raise ValueError(
+            f"paired_scores grid {(tgs_x, tgs_y, tgs_z)} exceeds Metal {MAX_METAL_GRID_TGS} threadgroup limit"
+        )
+    (out,) = _paired_scores_kernel(heads, kv_heads, selected, dim, hpt)(
+        inputs=[q, keys, token_idx],
+        template=[("T", q.dtype)],
+        grid=(tgs_x * 128, tgs_y, tgs_z),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, kv_heads, rep, rows, selected)],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
+def paired_geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int) -> bool:
+    """Return True when ``paired_scores`` + ``values`` serves ``rows >= 1`` within Metal grid limits."""
+
+    if q.ndim != 4 or keys.ndim != 4 or token_idx.ndim != 2:
+        return False
+    batch, heads, rows, dim = (int(v) for v in q.shape)
+    kv_heads = int(keys.shape[1])
+    selected = int(token_idx.shape[-1])
+    if batch != 1 or int(keys.shape[0]) != 1 or rows < 1:
+        return False
+    if kv_heads <= 0 or heads == kv_heads or heads % kv_heads != 0:
+        return False
+    rep = heads // kv_heads
+    hpt = _score_heads_for_gqa(rep)
+    tgs_scores_x = (selected + 15) // 16
+    tgs_scores_y = kv_heads * ((rows + 1) // 2)
+    tgs_values_y = heads * rows
+    return (
+        q.dtype in _SUPPORTED
+        and keys.dtype == q.dtype
+        and int(ratio) == RATIO
+        and int(token_idx.shape[0]) == rows
+        and rep % hpt == 0
+        and selected % RATIO == 0
+        and selected >= 2 * RATIO
+        and dim % (4 * VALUE_COLUMNS_PER_THREAD * VALUE_SIMDGROUPS) == 0
+        and dim % 128 == 0
+        and int(keys.shape[2]) % RATIO == 0
+        and int(keys.shape[2]) >= RATIO
+        and max(tgs_scores_x, tgs_scores_y, tgs_values_y) <= MAX_METAL_GRID_TGS
+    )
+
+
+def paired_prefill_token_attention(
+    q: mx.array,
+    keys: mx.array,
+    bank_values: mx.array,
+    token_idx: mx.array,
+    token_ok: mx.array,
+    scale: float,
+) -> mx.array:
+    """Zero-copy paired-query token-list attention (Class A bit-exact with stock gather)."""
+
+    from mtplx.float32_operand import float32_operand
+
+    heads = int(q.shape[1])
+    raw = paired_scores(q, keys, token_idx)
+    scaled = raw.astype(mx.float32) * float32_operand(scale)
+    scaled = mx.where(token_ok[None, None, None], scaled, mx.array(-mx.inf, dtype=mx.float32))
+    probs = mx.softmax(scaled, axis=-1)
+    _PAIRED_PREFILL_STATS["gemv_paired"] += 1
+    return values(probs, bank_values, token_idx, heads=heads, dtype=q.dtype)
+
+
+def paired_prefill_attention(
+    q: mx.array,
+    keys: mx.array,
+    bank_values: mx.array,
+    block_ids: mx.array,
+    block_valid: mx.array,
+    *,
+    pos_start: int,
+    total_tokens: int,
+    scale: float,
+    compress_ratio: int = RATIO,
+    paired: Optional[bool] = None,
+    tile_rows: int = 64,
+    check_device: bool = True,
+) -> mx.array:
+    """Dispatch paired-query ``PAIR=1`` QSA prefill attention across M5+/NAX and portable GPUs.
+
+    On M5+ tensor-unit GPUs (when ``qsa_nax_half2`` is available and supports
+    the geometry), routes to :func:`mtplx.kernels.qsa_nax_half2.qsa_nax_half2`
+    with ``paired`` governed by the explicit argument or
+    ``MTPLX_QSA_PAIRED_PREFILL`` (default ON for ``GQA <= 8, rows >= 2``).
+    On non-NAX Macs (M1-M4 or when NAX is disabled), uses tiled Class-A
+    bit-exact :func:`paired_prefill_token_attention` directly from the KV bank
+    with zero gathered K/V copies, falling back to ``stock_attention`` only if
+    Metal templates or geometry are unavailable.
+    """
+
+    from mtplx.kernels import qsa_nax_half2
+
+    use_paired = paired_prefill_override() if paired is None else bool(paired)
+    if qsa_nax_half2.qsa_nax_half2_supported(
+        q, keys, bank_values, compress_ratio=compress_ratio, check_device=check_device
+    ):
+        before_paired = qsa_nax_half2.stats()["nax_paired_calls"]
+        out = qsa_nax_half2.qsa_nax_half2(
+            q,
+            keys,
+            bank_values,
+            block_ids,
+            block_valid,
+            pos_start=pos_start,
+            total_tokens=total_tokens,
+            scale=scale,
+            compress_ratio=compress_ratio,
+            paired=use_paired,
+        )
+        did_pair = qsa_nax_half2.stats()["nax_paired_calls"] > before_paired
+        _PAIRED_PREFILL_STATS["nax_paired" if did_pair else "nax_unpaired"] += 1
+        return out
+
+    rows_i = int(q.shape[2])
+    ratio_i = int(compress_ratio)
+    step = max(1, int(tile_rows))
+    arange_ratio = mx.arange(ratio_i, dtype=mx.int32)
+    tpl_ok = _library_templates()[0] is not None and mx.metal.is_available() and mx.default_device() == mx.gpu
+    outputs = []
+    for r0 in range(0, rows_i, step):
+        r1 = min(r0 + step, rows_i)
+        qpos = mx.arange(int(pos_start) + r0, int(pos_start) + r1, dtype=mx.int32)
+        nb_q = (qpos + 1) // ratio_i
+        ids_t = block_ids[r0:r1].astype(mx.int32)
+        ok_t = block_valid[r0:r1].astype(mx.bool_) & (ids_t >= 0) & (ids_t < nb_q[:, None])
+        tok_blocks = (ids_t[:, :, None] * ratio_i + arange_ratio).reshape(r1 - r0, -1)
+        blocks_ok = mx.repeat(ok_t, ratio_i, axis=1)
+        tail_tok = nb_q[:, None] * ratio_i + arange_ratio
+        tail_ok = (tail_tok <= qpos[:, None]) & (tail_tok < int(total_tokens))
+        token_idx = mx.concatenate([tok_blocks, tail_tok], axis=1)
+        token_ok = mx.concatenate([blocks_ok, tail_ok], axis=1)
+        token_idx = mx.where(token_ok, token_idx, mx.array(0, dtype=mx.int32))
+        q_t = q[:, :, r0:r1]
+        if (
+            use_paired is not False
+            and tpl_ok
+            and paired_geometry_served(q_t, keys, token_idx, ratio_i)
+        ):
+            out_t = paired_prefill_token_attention(q_t, keys, bank_values, token_idx, token_ok, scale)
+        else:
+            _PAIRED_PREFILL_STATS["fallback_gather"] += 1
+            out_t = stock_attention(q_t, keys, bank_values, token_idx, token_ok, scale)
+        outputs.append(out_t)
+    return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
 
 
 def batched_scores(

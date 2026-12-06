@@ -3766,3 +3766,144 @@ def commit_captured_rows(
             if trim:
                 entry.trim(trim)
     return True
+
+
+def extract_gdn_reply_boundary_states(
+    cache: list[Any],
+    captures: dict[int, dict[str, Any]] | None = None,
+    *,
+    fold_rows: int = 0,
+    retained_row_mask: Any | None = None,
+) -> tuple[dict[int, mx.array], dict[int, mx.array]]:
+    """Extract contiguous ``(conv_states, ssm_states)`` at a reply boundary.
+
+    Supports already-committed caches (``captures=None`` or ``fold_rows=0``),
+    linear ``conv_states``/``states`` captures, GDN ``tape`` replay captures,
+    and tree-masked speculative captures via :mod:`mtplx.qwen4_reply_fold`.
+    """
+    from .qwen4_reply_fold import (
+        _fold_single_gdn_layer,
+        _read_gdn_pair,
+        extract_qwen4_cache_topology,
+    )
+
+    gdn_idxs, _ple_idxs, _qsa_idxs = extract_qwen4_cache_topology(cache)
+    cap_map = {
+        int(k): v
+        for k, v in (captures or {}).items()
+        if isinstance(k, int) and isinstance(v, dict)
+    }
+    conv_out: dict[int, mx.array] = {}
+    ssm_out: dict[int, mx.array] = {}
+    for layer_idx in sorted(set(gdn_idxs) | set(cap_map)):
+        entry = cache[layer_idx] if 0 <= layer_idx < len(cache) else None
+        prior_conv, prior_ssm = (
+            _read_gdn_pair(entry) if entry is not None else (None, None)
+        )
+        out_conv, out_ssm, _ = _fold_single_gdn_layer(
+            prior_conv,
+            prior_ssm,
+            cap_map.get(layer_idx),
+            int(fold_rows),
+            retained_row_mask,
+        )
+        if out_conv is not None:
+            conv_out[layer_idx] = out_conv
+        if out_ssm is not None:
+            ssm_out[layer_idx] = out_ssm
+    return conv_out, ssm_out
+
+
+def commit_captured_reply_fold(
+    cache: list[Any],
+    captures: dict[int, dict[str, Any]] | None,
+    keep_tokens: int,
+    verified_tokens: int,
+    *,
+    token_count: int | None = None,
+    retained_row_mask: Any | None = None,
+    ple_accepted_rows: Any | None = None,
+    ple_accepted_token_ids: Any | None = None,
+    qsa_new_keys: dict[int, mx.array] | None = None,
+    qsa_new_position_ids: dict[int, mx.array] | None = None,
+    qsa_indexers: Any | None = None,
+    block_size: int = 4,
+    eos_id: int = 0,
+    commit_prefix: bool = True,
+) -> Any | None:
+    """Commit the accepted verify suffix and return its :class:`ReplyFoldSnapshot`.
+
+    Returns None when ``MTPLX_REPLY_BOUNDARY_FOLD=0`` or when ``cache`` holds
+    no recurrent/PLE/QSA state. For contiguous prefixes (``retained_row_mask is
+    None``) with ``commit_prefix=True`` and standard ``conv_states`` captures,
+    delegates live cache mutation to :func:`commit_captured_prefix` first and
+    then snapshots the exact boundary; for tree-masked or un-committed captures,
+    folds directly without extra forwards.
+    """
+    from .qwen4_reply_fold import (
+        fold_cache_reply_boundary,
+        reply_boundary_fold_enabled,
+        restore_reply_boundary_state,
+    )
+
+    if not reply_boundary_fold_enabled():
+        return None
+    keep = int(keep_tokens)
+    verified = int(verified_tokens)
+    if keep < 0 or keep > verified:
+        return None
+    clean_caps = (
+        {
+            int(k): v
+            for k, v in captures.items()
+            if isinstance(k, int) and isinstance(v, dict)
+        }
+        if isinstance(captures, dict)
+        else None
+    )
+    if (
+        commit_prefix
+        and retained_row_mask is None
+        and qsa_new_keys is None
+        and captures is not None
+        and keep > 0
+        and commit_captured_prefix(cache, captures, keep, verified)
+    ):
+        has_ple_fold = (
+            ple_accepted_rows is not None or ple_accepted_token_ids is not None
+        )
+        snap = fold_cache_reply_boundary(
+            cache,
+            token_count=token_count,
+            fold_rows=keep if has_ple_fold else 0,
+            gdn_captures=None,
+            ple_accepted_rows=ple_accepted_rows,
+            ple_accepted_token_ids=ple_accepted_token_ids,
+            qsa_new_keys=None,
+            qsa_new_position_ids=qsa_new_position_ids,
+            qsa_indexers=qsa_indexers,
+            block_size=block_size,
+            eos_id=eos_id,
+            respect_env=False,
+        )
+        if snap is not None and (has_ple_fold or snap.qsa_completed_blocks):
+            restore_reply_boundary_state(snap, cache)
+        return snap
+    snap = fold_cache_reply_boundary(
+        cache,
+        token_count=token_count,
+        fold_rows=keep,
+        retained_row_mask=retained_row_mask,
+        gdn_captures=clean_caps,
+        ple_accepted_rows=ple_accepted_rows,
+        ple_accepted_token_ids=ple_accepted_token_ids,
+        qsa_new_keys=qsa_new_keys,
+        qsa_new_position_ids=qsa_new_position_ids,
+        qsa_indexers=qsa_indexers,
+        block_size=block_size,
+        eos_id=eos_id,
+        respect_env=False,
+    )
+    if snap is not None and commit_prefix:
+        restore_reply_boundary_state(snap, cache)
+    return snap

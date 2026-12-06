@@ -1497,6 +1497,11 @@ class OverlappedPLEStageHandle:
     prev_np: np.ndarray
     future: Optional[Future]
     started_s: float
+    _native_ssd: Any = None
+    _native_handle: Any = None
+    _native_rows: Optional[np.ndarray] = None
+    _native_new_hist: Optional[np.ndarray] = None
+    _native_map_names: tuple[str, ...] = ()
     _result: Optional[tuple[np.ndarray, np.ndarray, Optional[dict[str, np.ndarray]]]] = None
     _done: bool = False
 
@@ -1504,6 +1509,10 @@ class OverlappedPLEStageHandle:
         fut = self.future
         if fut is not None and not self._done:
             fut.cancel()
+            self._done = True
+        elif self._native_handle is not None and not self._done:
+            self._native_handle = None
+            self._native_ssd = None
             self._done = True
 
 
@@ -1569,8 +1578,39 @@ def start_overlapped_ple_stage(
         if callable(names_fn)
         else (("weight",) if int(getattr(sidecar, "bits", 0) or 0) == 0 else ("weight", "scales", "biases"))
     )
-    pool = _ple_overlap_executor() if executor is None else executor
     batch_size, seq_len = int(ids_np.shape[0]), int(ids_np.shape[1])
+    native_ssd = getattr(sidecar, "_native_ssd", None)
+    if (
+        native_ssd is not None
+        and executor is None
+        and callable(getattr(native_ssd, "stage_async", None))
+        and callable(getattr(native_ssd, "join", None))
+        and not getattr(native_ssd, "closed", False)
+    ):
+        hot_cap = int(getattr(sidecar, "_hot_cap_rows", 0) or 0)
+        hot_max = int(getattr(sidecar, "_HOT_PATH_MAX_ROWS", 0) or 0)
+        est_rows = batch_size * seq_len * int(getattr(ple_embedding, "num_heads", 8) or 8)
+        if not hot_cap or est_rows > hot_max:
+            rows, new_hist = ple_embedding._rows_np(ids_np, prev_np)
+            flat = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
+            if flat.size > 0 and (not hot_cap or flat.size > hot_max):
+                nh = native_ssd.stage_async(flat, False)
+                return OverlappedPLEStageHandle(
+                    ple_idx=int(ple_idx),
+                    state_idx=int(state_idx),
+                    batch_size=batch_size,
+                    seq_len=seq_len,
+                    ids_np=ids_np,
+                    prev_np=prev_np,
+                    future=None,
+                    started_s=float(started_s),
+                    _native_ssd=native_ssd,
+                    _native_handle=nh,
+                    _native_rows=rows,
+                    _native_new_hist=new_hist,
+                    _native_map_names=map_names,
+                )
+    pool = _ple_overlap_executor() if executor is None else executor
     fut = pool.submit(
         _overlap_worker,
         ple_embedding._rows_np,
@@ -1597,6 +1637,23 @@ def join_overlapped_ple_stage(
     """Wait on ``handle`` right before Layer ``ple_idx`` executes (zero polling)."""
     if handle._done and handle._result is not None:
         return handle._result
+    if handle._native_handle is not None and handle._native_ssd is not None:
+        raw_out = handle._native_ssd.join(handle._native_handle)
+        handle._native_handle = None
+        handle._native_ssd = None
+        if isinstance(raw_out, tuple) and len(raw_out) == 3:
+            w_arr, s_arr, b_arr = raw_out
+            full_map = {"weight": w_arr, "scales": s_arr, "biases": b_arr}
+            prepared_mats: Optional[dict[str, np.ndarray]] = {
+                k: full_map[k] for k in handle._native_map_names if k in full_map and full_map[k] is not None
+            }
+        else:
+            prepared_mats = {"weight": raw_out}
+        assert handle._native_rows is not None and handle._native_new_hist is not None
+        result = (handle._native_rows, handle._native_new_hist, prepared_mats)
+        handle._result = result
+        handle._done = True
+        return result
     if handle.future is None:
         raise RuntimeError("OverlappedPLEStageHandle has no active future")
     result = handle.future.result()

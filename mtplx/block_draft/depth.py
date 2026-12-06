@@ -42,6 +42,9 @@ from typing import Any
 ENV_CAUSAL_DEPTH: str = "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"
 ENV_EXTRA_PROBE_ROW: str = "MTPLX_BLOCK_DRAFTER_EXTRA_PROBE_ROW"
 ENV_DEPTH_CANDIDATES: str = "MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"
+ENV_DRAFT_WIDTH: str = "MTPLX_BLOCK_DRAFT_WIDTH"
+ENV_ADAPTIVE_WIDTH: str = "MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH"
+SUPPORTED_SWEEP_WIDTHS: tuple[int, ...] = (4, 6, 8, 12, 16)
 
 NUM_CONTEXT_BUCKETS: int = 4
 DEFAULT_MIN_WIDTH: int = 4
@@ -67,7 +70,60 @@ _AFTER_FULL_PRIORS: tuple[float, ...] = (0.91, 0.86, 0.82)
 _AFTER_FULL_TAIL: float = 0.78
 
 _FALSY = frozenset({"0", "false", "no", "off", "disabled"})
+_TRUTHY = frozenset({"1", "true", "yes", "on", "enabled"})
+_WIDTH_AUTO = frozenset({"", "0", "off", "none", "auto", "false", "no", "disabled"})
 _SHARED_STATS_ATTR = "_mtplx_block_draft_shared_depth_stats"
+
+
+def raw_explicit_draft_width(*, respect_env: bool = True) -> int | None:
+    """Return requested linear draft width ``M in (4, 6, 8, 12, 16)`` from env, or ``None``."""
+    if not respect_env:
+        return None
+    raw = (os.environ.get(ENV_DRAFT_WIDTH) or "").strip().lower()
+    if raw in _WIDTH_AUTO:
+        return None
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid {ENV_DRAFT_WIDTH}={raw!r}; expected one of {SUPPORTED_SWEEP_WIDTHS}"
+        ) from exc
+    if val not in SUPPORTED_SWEEP_WIDTHS:
+        raise ValueError(
+            f"unsupported {ENV_DRAFT_WIDTH}={val}; expected one of {SUPPORTED_SWEEP_WIDTHS}"
+        )
+    return val
+
+
+def resolve_explicit_draft_width(
+    block_size: int | None = None,
+    *,
+    respect_env: bool = True,
+) -> int | None:
+    """Resolve explicit linear draft width ``M``, clamped to ``block_size`` when provided."""
+    val = raw_explicit_draft_width(respect_env=respect_env)
+    if val is None:
+        return None
+    if block_size is not None:
+        bs = max(2, int(block_size))
+        return max(2, min(val, bs))
+    return val
+
+
+def adaptive_width_enabled(*, respect_env: bool = True) -> bool:
+    """True when ``MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH=1`` enables acceptance-EMA sweep."""
+    if not respect_env:
+        return False
+    raw = (os.environ.get(ENV_ADAPTIVE_WIDTH) or "").strip().lower()
+    if not raw:
+        return False
+    if raw in _TRUTHY:
+        return True
+    if raw in _FALSY:
+        return False
+    raise ValueError(
+        f"invalid {ENV_ADAPTIVE_WIDTH}={raw!r}; expected 1/0/true/false"
+    )
 
 
 def causal_depth_controller_enabled() -> bool:
@@ -104,6 +160,12 @@ def default_depth_candidates(
 ) -> tuple[int, ...]:
     """Resolve sorted candidate verify widths ``M`` inside ``[2, block_size]``."""
     bs = max(2, int(block_size))
+    explicit_w = resolve_explicit_draft_width(bs)
+    if explicit_w is not None:
+        return (explicit_w,)
+    if adaptive_width_enabled():
+        sweep = tuple(w for w in SUPPORTED_SWEEP_WIDTHS if 2 <= w <= bs)
+        return sweep if sweep else (bs,)
     raw = (os.environ.get(ENV_DEPTH_CANDIDATES) or "").strip()
     if raw:
         parsed: set[int] = set()
@@ -468,7 +530,12 @@ class CausalDepthController:
         acceptance (100%), so the unverified ``+1`` probe row stays off.
         """
         vw = int(verify_width)
-        if self.allow_extra_probe_row and self.greedy and vw < self.block_size:
+        if (
+            self.allow_extra_probe_row
+            and self.greedy
+            and len(self.candidates) > 1
+            and vw < self.block_size
+        ):
             return vw + 1
         return vw
 
@@ -700,15 +767,123 @@ class CausalDepthController:
         }
 
 
+class AcceptanceEmaWidthSelector:
+    """Unbiased right-censored geometric acceptance-EMA width selector over ``(4, 6, 8, 12, 16)``.
+
+    Used when ``MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH=1`` selects verify widths
+    outside :class:`CausalDepthController` (e.g. non-causal block drafters).
+    Uses ``E[tok | M] = sum_{k=0}^{M-1} p_hat^k`` where ``p_hat = s_ema / (s_ema + f_ema)``
+    is unbiased under right censoring at every truncation width ``D = M - 1``.
+    """
+
+    def __init__(
+        self,
+        *,
+        block_size: int,
+        candidates: Sequence[int] | None = None,
+        decay: float = 0.85,
+        hysteresis: float = 0.04,
+        base_m4_ms: float = 10.5,
+        per_row_ms: float = 1.35,
+        initial_width: int = 4,
+    ) -> None:
+        self.block_size = max(2, int(block_size))
+        raw_cands = SUPPORTED_SWEEP_WIDTHS if candidates is None else candidates
+        cands = tuple(sorted({int(w) for w in raw_cands if 2 <= int(w) <= self.block_size}))
+        self.candidates: tuple[int, ...] = cands if cands else (self.block_size,)
+        self._decay = min(0.99, max(0.1, float(decay)))
+        self._hysteresis = max(0.0, float(hysteresis))
+        self._base_m4_ms = max(0.5, float(base_m4_ms))
+        self._per_row_ms = max(0.05, float(per_row_ms))
+        self._s_ema: float = 3.0
+        self._f_ema: float = 1.0
+        self.p_hat: float = 0.75
+        self._cost_ema: dict[int, float] = {
+            w: max(0.5, self._base_m4_ms + self._per_row_ms * float(w - 4))
+            for w in self.candidates
+        }
+        self._cost_samples: dict[int, int] = {w: 0 for w in self.candidates}
+        self.current_width: int = (
+            int(initial_width) if int(initial_width) in self.candidates else self.candidates[0]
+        )
+        self.rounds: int = 0
+
+    def expected_tokens(self, width: int) -> float:
+        p = self.p_hat
+        w = max(1, int(width))
+        if abs(1.0 - p) < 1e-6:
+            return float(w)
+        return (1.0 - (p**w)) / (1.0 - p)
+
+    def choose_width(self, *, remaining_tokens: int) -> int:
+        if len(self.candidates) == 1:
+            return self.candidates[0]
+        if int(remaining_tokens) <= self.candidates[0]:
+            return self.candidates[0]
+        scores = {
+            w: self.expected_tokens(w) / max(0.2, self._cost_ema[w])
+            for w in self.candidates
+        }
+        best_w = max(self.candidates, key=lambda w: (scores[w], -w))
+        cur_score = scores.get(self.current_width, 0.0)
+        if best_w != self.current_width and scores[best_w] <= cur_score * (1.0 + self._hysteresis):
+            return self.current_width
+        self.current_width = best_w
+        return best_w
+
+    def observe(
+        self,
+        *,
+        verify_width: int,
+        accepted: int,
+        round_ms: float | None = None,
+    ) -> float:
+        vw = int(verify_width)
+        max_drafts = max(1, vw - 1)
+        k = max(0, min(int(accepted), max_drafts))
+        fail = 0.0 if k >= max_drafts else 1.0
+        self._s_ema = self._decay * self._s_ema + float(k)
+        self._f_ema = self._decay * self._f_ema + fail
+        denom = self._s_ema + self._f_ema
+        raw_p = (self._s_ema / denom) if denom > 1e-9 else 0.75
+        self.p_hat = min(0.985, max(0.05, raw_p))
+        if (
+            round_ms is not None
+            and vw in self._cost_ema
+            and math.isfinite(float(round_ms))
+            and 0.2 <= float(round_ms) <= 500.0
+        ):
+            n = self._cost_samples[vw]
+            alpha = 0.5 if n == 0 else max(0.15, 1.0 / float(n + 1))
+            self._cost_ema[vw] = (1.0 - alpha) * self._cost_ema[vw] + alpha * float(round_ms)
+            self._cost_samples[vw] = n + 1
+        self.current_width = vw if vw in self.candidates else self.current_width
+        self.rounds += 1
+        return self.p_hat
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "candidates": list(self.candidates),
+            "p_hat": round(self.p_hat, 4),
+            "current_width": int(self.current_width),
+            "rounds": int(self.rounds),
+            "cost_ema_ms": {str(w): round(self._cost_ema[w], 3) for w in self.candidates},
+        }
+
+
 __all__ = [
     "ACCEPT_WINDOW",
+    "AcceptanceEmaWidthSelector",
     "CausalDepthController",
     "ConditionedAcceptanceRates",
     "ContextCostTable",
     "DEFAULT_MAX_WIDTH",
     "DEFAULT_MIN_WIDTH",
+    "ENV_ADAPTIVE_WIDTH",
     "ENV_CAUSAL_DEPTH",
     "ENV_DEPTH_CANDIDATES",
+    "ENV_DRAFT_WIDTH",
     "ENV_EXTRA_PROBE_ROW",
     "NUM_CONTEXT_BUCKETS",
     "OWN_DECAY",
@@ -716,10 +891,14 @@ __all__ = [
     "PROBE_GAP",
     "SETTLE_CYCLES",
     "STALE_MS",
+    "SUPPORTED_SWEEP_WIDTHS",
     "SharedDepthStats",
+    "adaptive_width_enabled",
     "causal_depth_controller_enabled",
     "context_bucket",
     "default_depth_candidates",
     "extra_probe_row_enabled",
     "get_shared_depth_stats",
+    "raw_explicit_draft_width",
+    "resolve_explicit_draft_width",
 ]

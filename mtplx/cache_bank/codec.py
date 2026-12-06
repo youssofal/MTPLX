@@ -13,6 +13,12 @@ import numpy as np
 
 from mtplx.cache_state import CacheSnapshot
 
+# v3 added interior recurrent boundaries; v4 adds optional reply_fold_snapshots
+# and preserves mixed int/str keys inside boundary_aux_state. Legacy v3 specs
+# without codec_version or reply_fold_snapshots decode cleanly.
+CODEC_SCHEMA_VERSION = 4
+LEGACY_CODEC_SCHEMA_VERSION = 3
+
 
 _MLX_TO_NUMPY_DTYPE: dict[str, Any] = {
     "bool": np.bool_,
@@ -94,7 +100,9 @@ class DecodedPayload:
     mtp_history_snapshot_prefix_len: int | None = None
     pinned_boundary_positions: tuple[int, ...] = ()
     pinned_preamble: bool = False
-    boundary_aux_state: dict[int, dict[str, Any]] = field(default_factory=dict)
+    boundary_aux_state: dict[int, dict[Any, Any]] = field(default_factory=dict)
+    reply_fold_snapshots: dict[int, Any] = field(default_factory=dict)
+    codec_version: int = LEGACY_CODEC_SCHEMA_VERSION
 
 
 class ColdEncodeInterrupted(RuntimeError):
@@ -512,6 +520,35 @@ class _StagingTreeCodec(TreeCodec):
         }
 
 
+def _normalize_reply_fold_map(
+    reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None,
+) -> dict[int, dict[str, Any]]:
+    if not reply_fold_snapshots:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    if isinstance(reply_fold_snapshots, dict):
+        items = list(reply_fold_snapshots.items())
+    else:
+        items = [
+            (
+                int(getattr(snap, "token_count", snap.get("token_count", 0) if isinstance(snap, dict) else 0)),
+                snap,
+            )
+            for snap in reply_fold_snapshots
+            if snap is not None
+        ]
+    for raw_pos, snap in items:
+        if snap is None:
+            continue
+        pos = int(raw_pos)
+        if pos <= 0:
+            continue
+        encoded_val = snap.to_dict() if hasattr(snap, "to_dict") else snap
+        if isinstance(encoded_val, dict) and encoded_val:
+            out[pos] = encoded_val
+    return out
+
+
 def build_payload_spec(
     codec: TreeCodec,
     *,
@@ -523,12 +560,14 @@ def build_payload_spec(
     has_recurrent: bool | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
-    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
+    boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
+    reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """The payload spec structure, shared by the staged and streaming
     encoders (cold_tier.put_entry vs cold_tier.spill_entry) so the two can
     never drift into incompatible on-disk formats."""
     spec: dict[str, Any] = {
+        "codec_version": CODEC_SCHEMA_VERSION,
         "cache_snapshot": {
             "states": codec.encode(cache_snapshot.states),
             "meta_states": codec.encode(cache_snapshot.meta_states),
@@ -576,6 +615,12 @@ def build_payload_spec(
                 encoded_aux[str(pos)] = codec.encode(aux_val)
         if encoded_aux:
             spec["boundary_aux_state"] = encoded_aux
+    norm_reply_fold = _normalize_reply_fold_map(reply_fold_snapshots)
+    if norm_reply_fold:
+        spec["reply_fold_snapshots"] = {
+            str(pos): codec.encode(norm_reply_fold[pos])
+            for pos in sorted(norm_reply_fold)
+        }
     return spec
 
 
@@ -593,7 +638,8 @@ def stage_payload(
     on_unit: Callable[[str, float, int], None] | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
-    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
+    boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
+    reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
 ) -> StagedPayload:
     """Copy a snapshot's MLX tensors into immutable CPU bytes on the owner thread.
 
@@ -618,6 +664,7 @@ def stage_payload(
         pinned_boundary_positions=pinned_boundary_positions,
         pinned_preamble=pinned_preamble,
         boundary_aux_state=boundary_aux_state,
+        reply_fold_snapshots=reply_fold_snapshots,
     )
     return StagedPayload(
         tree=tree,
@@ -754,6 +801,7 @@ def encode_staged_payload(
     tree = staged.tree
     cache_node = tree["cache_snapshot"]
     spec: dict[str, Any] = {
+        "codec_version": int(tree.get("codec_version", CODEC_SCHEMA_VERSION)),
         "cache_snapshot": {
             "states": _walk_node(cache_node["states"]),
             "meta_states": _walk_node(cache_node["meta_states"]),
@@ -791,6 +839,12 @@ def encode_staged_payload(
             str(pos_key): _walk_node(raw_aux[pos_key])
             for pos_key in sorted(raw_aux, key=lambda k: int(k))
         }
+    raw_fold = tree.get("reply_fold_snapshots")
+    if isinstance(raw_fold, dict) and raw_fold:
+        spec["reply_fold_snapshots"] = {
+            str(pos_key): _walk_node(raw_fold[pos_key])
+            for pos_key in sorted(raw_fold, key=lambda k: int(k))
+        }
     return EncodedPayload(
         spec=spec,
         tensors=tensors,
@@ -813,7 +867,8 @@ def encode_payload(
     reuse: dict[tuple, dict[str, Any]] | None = None,
     pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
     pinned_preamble: bool = False,
-    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
+    boundary_aux_state: dict[int, dict[Any, Any]] | None = None,
+    reply_fold_snapshots: dict[int, Any] | list[Any] | tuple[Any, ...] | None = None,
 ) -> EncodedPayload:
     codec = TreeCodec(
         block_size=block_size,
@@ -833,6 +888,7 @@ def encode_payload(
         pinned_boundary_positions=pinned_boundary_positions,
         pinned_preamble=pinned_preamble,
         boundary_aux_state=boundary_aux_state,
+        reply_fold_snapshots=reply_fold_snapshots,
     )
     return EncodedPayload(
         spec=spec,
@@ -844,16 +900,24 @@ def encode_payload(
     )
 
 
+def _restore_aux_key(key: Any) -> Any:
+    if isinstance(key, int) and not isinstance(key, bool):
+        return key
+    if isinstance(key, str) and key.lstrip("-").isdigit():
+        return int(key)
+    return key
+
+
 def _decode_boundary_aux_map(
     spec: dict[str, Any],
     read_tensor: Callable[[str], bytes],
     *,
     only_positions: set[int] | None = None,
-) -> dict[int, dict[str, Any]]:
+) -> dict[int, dict[Any, Any]]:
     raw_aux = spec.get("boundary_aux_state")
     if not isinstance(raw_aux, dict) or not raw_aux:
         return {}
-    out: dict[int, dict[str, Any]] = {}
+    out: dict[int, dict[Any, Any]] = {}
     for raw_pos, aux_spec in raw_aux.items():
         try:
             pos = int(raw_pos)
@@ -863,7 +927,32 @@ def _decode_boundary_aux_map(
             continue
         val = decode_tree(aux_spec, read_tensor)
         if isinstance(val, dict) and val:
-            out[pos] = {int(k): v for k, v in val.items()}
+            out[pos] = {_restore_aux_key(k): v for k, v in val.items()}
+    return out
+
+
+def _decode_reply_fold_map(
+    spec: dict[str, Any],
+    read_tensor: Callable[[str], bytes],
+    *,
+    only_positions: set[int] | None = None,
+) -> dict[int, Any]:
+    raw_fold = spec.get("reply_fold_snapshots")
+    if not isinstance(raw_fold, dict) or not raw_fold:
+        return {}
+    from mtplx.qwen4_reply_fold import ReplyFoldSnapshot
+
+    out: dict[int, Any] = {}
+    for raw_pos, fold_spec in raw_fold.items():
+        try:
+            pos = int(raw_pos)
+        except (TypeError, ValueError):
+            continue
+        if only_positions is not None and pos not in only_positions:
+            continue
+        val = decode_tree(fold_spec, read_tensor)
+        if isinstance(val, dict) and val:
+            out[pos] = ReplyFoldSnapshot.from_dict(val)
     return out
 
 
@@ -894,6 +983,7 @@ def decode_payload(
         sorted({int(p) for p in (spec.get("pinned_boundary_positions") or ()) if int(p) > 0})
     )
     boundary_aux_state = _decode_boundary_aux_map(spec, read_tensor)
+    reply_fold_snapshots = _decode_reply_fold_map(spec, read_tensor)
     decoded = DecodedPayload(
         cache_snapshot=cache_snapshot,
         logits=decode_tree(spec["logits"], read_tensor),
@@ -904,6 +994,8 @@ def decode_payload(
         pinned_boundary_positions=pinned_positions,
         pinned_preamble=bool(spec.get("pinned_preamble", False)),
         boundary_aux_state=boundary_aux_state,
+        reply_fold_snapshots=reply_fold_snapshots,
+        codec_version=int(spec.get("codec_version", LEGACY_CODEC_SCHEMA_VERSION)),
     )
     _eval_decoded_arrays(decoded)
     return decoded
@@ -1017,6 +1109,10 @@ def decode_payload_prefix(
         boundary_aux_state=_decode_boundary_aux_map(
             spec, read_tensor, only_positions=keep_aux_positions
         ),
+        reply_fold_snapshots=_decode_reply_fold_map(
+            spec, read_tensor, only_positions=keep_aux_positions
+        ),
+        codec_version=int(spec.get("codec_version", LEGACY_CODEC_SCHEMA_VERSION)),
     )
     _eval_decoded_arrays(decoded)
     return decoded
@@ -1034,6 +1130,8 @@ def _collect_arrays(value: Any, arrays: list[Any]) -> None:
     elif isinstance(value, dict):
         for item in value.values():
             _collect_arrays(item, arrays)
+    elif callable(getattr(value, "iter_arrays", None)):
+        arrays.extend(value.iter_arrays())
 
 
 def _eval_decoded_arrays(decoded: DecodedPayload) -> None:
@@ -1053,6 +1151,7 @@ def _eval_decoded_arrays(decoded: DecodedPayload) -> None:
         decoded.mtp_history_snapshot,
         decoded.gdn_boundaries,
         getattr(decoded, "boundary_aux_state", None),
+        getattr(decoded, "reply_fold_snapshots", None),
     ):
         _collect_arrays(part, arrays)
     if arrays:
