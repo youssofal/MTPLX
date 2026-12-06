@@ -30,6 +30,7 @@ import importlib.util
 import re
 import webbrowser
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -3318,8 +3319,97 @@ def _render_doctor_report(args: Any, report: dict[str, Any]) -> int:
     return 0
 
 
+_VISION_FAMILY_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_vl",
+    "qwen4",
+    "inkling2_loop",
+)
+
+
+def _inspect_vision_gate(
+    model_ref: str,
+    inspection: dict[str, Any],
+    *,
+    unsafe_force_unverified: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed Law 1 vision integrity gate for ``mtplx inspect``."""
+    from mtplx.model_catalog import catalog_model_matching
+
+    vision = inspection.get("vision")
+    vision_dict = vision if isinstance(vision, dict) else {}
+    declared = bool(vision_dict.get("declared"))
+    catalog = catalog_model_matching(model_ref)
+    if catalog is None and inspection.get("model_dir"):
+        catalog = catalog_model_matching(str(inspection["model_dir"]))
+
+    model_type = str(inspection.get("model_type") or "").strip().lower()
+    architecture = str(inspection.get("architecture") or "").strip().lower()
+    family_sig = str(inspection.get("family_signature") or "").strip().lower()
+    is_vision_family = (
+        any(model_type.startswith(prefix) for prefix in _VISION_FAMILY_MODEL_TYPE_PREFIXES)
+        or any(family_sig.startswith(prefix) for prefix in _VISION_FAMILY_MODEL_TYPE_PREFIXES)
+        or any(
+            token in architecture
+            for token in ("qwen3_5", "qwen3vl", "qwen3_vl", "qwen4", "inkling2loop", "inkling2_loop")
+        )
+    )
+
+    if catalog is not None and not catalog.vision_required and not declared:
+        return {"required": False, "ok": True, "forced": False, "reason": None}
+
+    required = bool((catalog is not None and catalog.vision_required) or declared or is_vision_family)
+    if not required:
+        return {"required": False, "ok": True, "forced": False, "reason": None}
+
+    tower_tensors = int(vision_dict.get("tower_tensors") or 0)
+    expected = (
+        catalog.expected_vision_tensors
+        if (catalog is not None and catalog.expected_vision_tensors)
+        else vision_dict.get("expected_tower_tensors")
+    )
+    missing_count = int(vision_dict.get("missing_expected_count") or 0)
+    header_error = vision_dict.get("header_error")
+    dtypes = {str(d).upper() for d in (vision_dict.get("dtypes") or ()) if d}
+
+    reason: str | None = None
+    if tower_tensors <= 0:
+        reason = "vision_tensors_missing: vision-family pack has 0 vision tower tensors"
+    elif header_error:
+        reason = f"vision_header_error: {header_error}"
+    elif missing_count > 0:
+        reason = f"vision_tensors_incomplete: missing {missing_count} expected vision tensor(s)"
+    elif isinstance(expected, int) and expected > 0 and tower_tensors < expected:
+        reason = (
+            f"vision_tensors_incomplete: found {tower_tensors} of "
+            f"{expected} expected vision tensors"
+        )
+    elif (
+        catalog is not None
+        and catalog.expected_vision_dtypes
+        and dtypes
+        and not dtypes.issubset({d.upper() for d in catalog.expected_vision_dtypes})
+    ):
+        reason = (
+            f"vision_dtype_mismatch: found {sorted(dtypes)}, "
+            f"expected {sorted(catalog.expected_vision_dtypes)}"
+        )
+    elif not declared:
+        reason = "vision_config_missing: vision-family pack is missing vision_config"
+
+    return {
+        "required": True,
+        "ok": reason is None,
+        "forced": bool(reason is not None and unsafe_force_unverified),
+        "reason": reason,
+        "tower_tensors": tower_tensors,
+        "expected_tower_tensors": expected,
+    }
+
+
 def cmd_inspect_model_public(args: Any) -> int:
     as_json = bool(getattr(args, "json", False))
+    unsafe_force = bool(getattr(args, "unsafe_force_unverified", False))
     model_args = list(getattr(args, "model_args", []) or [])
     if model_args and model_args[0] == "model":
         model_args = model_args[1:]
@@ -3352,12 +3442,58 @@ def cmd_inspect_model_public(args: Any) -> int:
         else:
             print(f"error: inspect failed for {model}: {exc}", file=sys.stderr)
         return 1
+    compatibility = inspection.get("compatibility")
+    if not isinstance(compatibility, dict):
+        compatibility = {}
+        inspection["compatibility"] = compatibility
+    vision_gate = _inspect_vision_gate(
+        str(model),
+        inspection,
+        unsafe_force_unverified=unsafe_force,
+    )
+    inspection["vision_gate"] = vision_gate
+    try:
+        from mtplx.hf_loader import repo_id_from_model_ref
+        from mtplx.model_updates import optional_drafter_status
+
+        model_dir_raw = inspection.get("model_dir") or model
+        model_dir_path = Path(str(model_dir_raw)).expanduser()
+        inspection["optional_drafter"] = (
+            optional_drafter_status(
+                model_dir_path,
+                repo_id=repo_id_from_model_ref(str(model)),
+                model_type=str(
+                    inspection.get("model_type")
+                    or inspection.get("recommended_backend")
+                    or ""
+                )
+                or None,
+            )
+            if model_dir_path.is_dir()
+            else None
+        )
+    except Exception:
+        inspection.setdefault("optional_drafter", None)
+    vision_failed = bool(vision_gate["required"] and not vision_gate["ok"])
+    if vision_failed and unsafe_force:
+        print(
+            f"[mtplx] WARNING: --unsafe-force-unverified bypassing vision integrity gate: "
+            f"{vision_gate['reason']}",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif vision_failed:
+        compatibility["can_run"] = False
+        compatibility["vision_error"] = vision_gate["reason"]
+        if int(compatibility.get("exit_code", 0) or 0) == 0:
+            compatibility["exit_code"] = 2
     if as_json:
         _print(inspection)
     else:
         _print_inspect_human(inspection)
-    compatibility = inspection.get("compatibility") or {}
-    exit_code = int(compatibility.get("exit_code", 0))
+    exit_code = int(compatibility.get("exit_code", 0) or 0)
+    if vision_failed and not unsafe_force:
+        return exit_code if exit_code != 0 else 2
     if args.require_mtp or getattr(args, "strict_exit_code", True):
         return exit_code
     return 0
@@ -3401,6 +3537,12 @@ def _print_inspect_human(inspection: dict[str, Any]) -> None:
     message = compatibility.get("message")
     if message:
         print(f"message: {message}")
+    vision_gate = inspection.get("vision_gate")
+    if isinstance(vision_gate, dict) and vision_gate.get("required") and not vision_gate.get("ok"):
+        status_label = "FORCED (--unsafe-force-unverified)" if vision_gate.get("forced") else "FAILED"
+        print(f"vision_gate: {status_label} ({vision_gate.get('reason')})")
+        if not vision_gate.get("forced"):
+            print("hint: pass --unsafe-force-unverified to inspect without failing on missing vision tensors")
 
 
 def cmd_stop_public(args: Any) -> int:
@@ -6804,15 +6946,41 @@ def cmd_pull_public(args: Any) -> int:
         if hasattr(args, "download_backend"):
             pull_kwargs["download_backend"] = args.download_backend
         result = pull_model(model, **pull_kwargs)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         finalize()
+        from mtplx.hf_loader import pull_error_metadata
+
+        meta = pull_error_metadata(exc, default_phase="download")
         if progress_json:
-            emit_progress_json({"event": "cancelled", "model": model})
+            emit_progress_json(
+                {
+                    "event": "cancelled",
+                    "model": model,
+                    "phase": meta["phase"],
+                    "file": meta["file"],
+                    "elapsed_since_last_bytes_s": meta["elapsed_since_last_bytes_s"],
+                    "http_status": None,
+                    "cancel_origin": meta["cancel_origin"] or "signal_or_interrupt",
+                }
+            )
+        elif json_mode:
+            _print(
+                {
+                    "error": "cancelled",
+                    "model": model,
+                    "detail": "download cancelled",
+                    **meta,
+                }
+            )
         else:
             print("download cancelled")
         return 130
     except Exception as exc:
         finalize()
+        from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
+
+        clean_detail = sanitize_download_text(str(exc))
+        meta = pull_error_metadata(exc, default_phase="download")
         hint = _pull_failure_hint(exc)
         if progress_json:
             emit_progress_json(
@@ -6820,19 +6988,33 @@ def cmd_pull_public(args: Any) -> int:
                     "event": "failed",
                     "error": "pull_failed",
                     "model": model,
-                    "message": str(exc),
-                    "detail": str(exc),
+                    "message": clean_detail,
+                    "detail": clean_detail,
+                    "phase": meta["phase"],
+                    "file": meta["file"],
+                    "elapsed_since_last_bytes_s": meta["elapsed_since_last_bytes_s"],
+                    "http_status": meta["http_status"],
+                    "cancel_origin": meta["cancel_origin"],
                 }
             )
         elif json_mode:
-            payload = {"error": "pull failed", "model": model, "detail": str(exc)}
+            payload = {
+                "error": "pull failed",
+                "model": model,
+                "detail": clean_detail,
+                "phase": meta["phase"],
+                "file": meta["file"],
+                "elapsed_since_last_bytes_s": meta["elapsed_since_last_bytes_s"],
+                "http_status": meta["http_status"],
+                "cancel_origin": meta["cancel_origin"],
+            }
             if hint:
                 payload["hint"] = hint
             _print(payload)
         else:
             print("error: pull failed")
             print(f"model: {model}")
-            print(f"detail: {exc}")
+            print(f"detail: {clean_detail}")
             if hint:
                 print(f"hint: {hint}")
         return 1
@@ -6863,6 +7045,7 @@ def _cmd_models_check(args: Any) -> int:
     from mtplx.hf_loader import model_library_roots
     from mtplx.model_updates import (
         ENGINE_VERSION,
+        STATE_REPAIR_NEEDED,
         STATE_UPDATE_AVAILABLE,
         check_model_updates,
     )
@@ -6876,12 +7059,16 @@ def _cmd_models_check(args: Any) -> int:
     )
     stale = [row for row in rows if row.state == STATE_UPDATE_AVAILABLE]
     writable_stale = [row for row in stale if row.is_primary]
+    repairs = [row for row in rows if row.state == STATE_REPAIR_NEEDED]
+    writable_repairs = [row for row in repairs if row.is_primary]
     payload = {
         "cache_dir": str(roots[0]),
         "model_roots": [str(root) for root in roots],
         "engine_version": ENGINE_VERSION,
         "updates_available": len(stale),
         "automatic_updates_available": len(writable_stale),
+        "repairs_needed": len(repairs),
+        "automatic_repairs_needed": len(writable_repairs),
         "models": [row.to_dict() for row in rows],
     }
     if getattr(args, "json", False):
@@ -6899,15 +7086,41 @@ def _cmd_models_check(args: Any) -> int:
         if row.update_bytes:
             line += f"  ({_format_bytes(row.update_bytes)})"
         print(line)
+        if row.state == STATE_REPAIR_NEEDED and row.changed_files:
+            print(f"  repair files: {', '.join(row.changed_files)}")
         if row.note:
             print(f"  {row.note}")
         if row.state == "engine-update-required" and row.min_engine_version:
             print(f"  requires MTPLX >= {row.min_engine_version}")
-    if writable_stale:
-        print(f"updates available: {len(writable_stale)}; run: mtplx models --update")
-    elif stale:
+        opt = row.optional_drafter
+        if isinstance(opt, dict) and opt.get("available"):
+            if opt.get("installed"):
+                print(f"  optional drafter ({opt.get('kind')}): installed")
+            elif opt.get("config_only"):
+                print(
+                    f"  optional drafter ({opt.get('kind')}): missing weights; "
+                    f"run: {opt.get('install_command')}"
+                )
+            else:
+                size_note = (
+                    f" ({_format_bytes(opt.get('approx_bytes'))})"
+                    if opt.get("approx_bytes")
+                    else ""
+                )
+                print(
+                    f"  optional drafter ({opt.get('kind')}): available{size_note}; "
+                    f"run: {opt.get('install_command')}"
+                )
+    if writable_stale or writable_repairs:
+        parts = []
+        if writable_stale:
+            parts.append(f"updates available: {len(writable_stale)}")
+        if writable_repairs:
+            parts.append(f"repairs needed: {len(writable_repairs)}")
+        print(f"{'; '.join(parts)}; run: mtplx models --update")
+    elif stale or repairs:
         print(
-            "updates exist only in read-only search roots; select one explicitly "
+            "updates/repairs exist only in read-only search roots; select one explicitly "
             "with --cache-dir to update it"
         )
     else:
@@ -6915,8 +7128,113 @@ def _cmd_models_check(args: Any) -> int:
     return 0
 
 
+def _cmd_models_install_drafter(args: Any, target: str) -> int:
+    from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
+    from mtplx.model_updates import install_optional_drafter
+
+    json_mode = bool(getattr(args, "json", False))
+    progress_json = bool(getattr(args, "progress_json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    def emit_progress_json(event: dict[str, Any]) -> None:
+        print(json.dumps(event, sort_keys=True), flush=True)
+
+    callback = None
+    finalize: Callable[[], None] = lambda: None  # noqa: E731
+    if not dry_run:
+        if progress_json:
+            callback = emit_progress_json
+            emit_progress_json({"event": "resolving", "target": target})
+        elif not json_mode:
+            callback, finalize = _rich_download_progress_callback(repo_id=target)
+
+    try:
+        result = install_optional_drafter(
+            target,
+            cache_dir=getattr(args, "cache_dir", None),
+            search_dirs=getattr(args, "model_search_dirs", None),
+            dry_run=dry_run,
+            progress_callback=callback,
+            progress_interval_s=0.4 if callback else 10.0,
+        )
+    except KeyboardInterrupt as exc:
+        finalize()
+        meta = pull_error_metadata(exc, default_phase="download")
+        if progress_json:
+            emit_progress_json(
+                {
+                    "event": "cancelled",
+                    "target": target,
+                    **meta,
+                    "cancel_origin": meta["cancel_origin"] or "signal_or_interrupt",
+                }
+            )
+        elif json_mode:
+            _print(
+                {
+                    "error": "cancelled",
+                    "target": target,
+                    "detail": "drafter download cancelled",
+                    **meta,
+                }
+            )
+        else:
+            print("drafter download cancelled", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        finalize()
+        clean_detail = sanitize_download_text(str(exc))
+        meta = pull_error_metadata(exc, default_phase="download")
+        if progress_json:
+            emit_progress_json(
+                {
+                    "event": "failed",
+                    "error": "install_drafter_failed",
+                    "target": target,
+                    "message": clean_detail,
+                    "detail": clean_detail,
+                    **meta,
+                }
+            )
+        elif json_mode:
+            _print(
+                {
+                    "error": "install_drafter_failed",
+                    "target": target,
+                    "detail": clean_detail,
+                    **meta,
+                }
+            )
+        else:
+            print(f"error: failed to install drafter for {target}: {clean_detail}", file=sys.stderr)
+        return 1
+    finalize()
+    if progress_json:
+        emit_progress_json({"event": "result", **result})
+    elif json_mode:
+        _print(result)
+    elif dry_run:
+        print("MTPLX optional drafter install (dry run)")
+        print(f"model: {result.get('model_path')}")
+        print(f"kind: {result.get('kind')}")
+        print(f"drafter repo: {result.get('drafter_repo_id')}")
+        print(f"destination: {result.get('destination')}")
+        if result.get("approx_bytes"):
+            print(f"approx size: {_format_bytes(result.get('approx_bytes'))}")
+        print(f"already installed: {str(bool(result.get('already_installed'))).lower()}")
+        print("trunk re-download: false (delta drafter only)")
+    else:
+        print(f"Installed optional {result.get('kind')} drafter ({result.get('drafter_repo_id')})")
+        print(f"destination: {result.get('destination')}")
+        if result.get("size_bytes") is not None:
+            print(f"size: {_format_bytes(result.get('size_bytes'))}")
+    return 0
+
+
 def _cmd_models_update(args: Any, targets: list[str]) -> int:
+    from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
     from mtplx.model_updates import (
+        STATE_REPAIR_NEEDED,
         STATE_UPDATE_AVAILABLE,
         check_model_updates,
         fetch_models_manifest,
@@ -6954,7 +7272,7 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
         tasks = [
             (row.repo_id, str(row.path))
             for row in rows
-            if row.state == STATE_UPDATE_AVAILABLE and row.is_primary
+            if row.state in {STATE_UPDATE_AVAILABLE, STATE_REPAIR_NEEDED} and row.is_primary
         ]
         repos = [repo for repo, _path in tasks]
         if not tasks:
@@ -7000,22 +7318,46 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
                 progress_callback=callback,
                 progress_interval_s=0.4 if callback else 10.0,
             )
+        except KeyboardInterrupt as exc:
+            finalize()
+            meta = pull_error_metadata(exc, default_phase="download")
+            if progress_json:
+                emit_progress_json(
+                    {
+                        "event": "cancelled",
+                        "model": repo,
+                        **meta,
+                        "cancel_origin": meta["cancel_origin"] or "signal_or_interrupt",
+                    }
+                )
+            elif json_mode:
+                _print({"error": "cancelled", "model": repo, "updated": results, **meta})
+            else:
+                print("update cancelled")
+            return 130
         except Exception as exc:
             finalize()
             failed = True
-            results.append({"repo_id": repo, "error": str(exc)})
+            clean_detail = sanitize_download_text(str(exc))
+            meta = pull_error_metadata(exc, default_phase="download")
+            results.append({"repo_id": repo, "error": clean_detail, **meta})
             if progress_json:
                 emit_progress_json(
                     {
                         "event": "failed",
                         "error": "update_failed",
                         "model": repo,
-                        "message": str(exc),
-                        "detail": str(exc),
+                        "message": clean_detail,
+                        "detail": clean_detail,
+                        "phase": meta["phase"],
+                        "file": meta["file"],
+                        "elapsed_since_last_bytes_s": meta["elapsed_since_last_bytes_s"],
+                        "http_status": meta["http_status"],
+                        "cancel_origin": meta["cancel_origin"],
                     }
                 )
             elif not json_mode:
-                print(f"error: update failed for {repo}: {exc}")
+                print(f"error: update failed for {repo}: {clean_detail}")
             continue
         finalize()
         row = {
@@ -7606,6 +7948,9 @@ def cmd_list_public(args: Any) -> int:
     if action in {"delete", "rm"}:
         return _cmd_delete_cached_model(args, command_label="mtplx models delete")
 
+    install_drafter_target = getattr(args, "install_drafter", None)
+    if install_drafter_target is not None:
+        return _cmd_models_install_drafter(args, str(install_drafter_target))
     update_targets = getattr(args, "update", None)
     if update_targets is not None:
         return _cmd_models_update(args, update_targets)
@@ -10662,8 +11007,26 @@ def _fmt_metric(value: Any, *, digits: int) -> str:
     return "n/a"
 
 
+_JSON_PROGRESS_TO_STDERR: ContextVar[bool] = ContextVar(
+    "mtplx_json_progress_to_stderr", default=False
+)
+
+
+@contextlib.contextmanager
+def _route_human_progress_to_stderr(enabled: bool) -> Iterable[None]:
+    if not enabled:
+        yield
+        return
+    token = _JSON_PROGRESS_TO_STDERR.set(True)
+    try:
+        yield
+    finally:
+        _JSON_PROGRESS_TO_STDERR.reset(token)
+
+
 def _print_serve_start_line(text: str = "") -> None:
-    print(text, flush=True)
+    stream = sys.stderr if _JSON_PROGRESS_TO_STDERR.get() else sys.stdout
+    print(text, file=stream, flush=True)
 
 
 _PROFILE_SHORT_SUMMARIES = {
@@ -10875,6 +11238,9 @@ def _serve_dry_run_payload(
     cmd: list[str],
     env: dict[str, str],
     overdrive_mode: str = "off",
+    speculation: str = "auto",
+    attention_quant: str = "auto",
+    ngram_table: str = "auto",
 ) -> dict[str, Any]:
     host = str(getattr(args, "host", "127.0.0.1"))
     port = int(getattr(args, "port", 8000))
@@ -10893,6 +11259,9 @@ def _serve_dry_run_payload(
         "chat_url": _chat_url(host, port),
         "fan_mode": str(getattr(args, "fan_mode", "default") or "default"),
         "overdrive_mode": str(overdrive_mode or "off"),
+        "speculation": str(speculation or "auto"),
+        "attention_quant": str(attention_quant or "auto"),
+        "ngram_table": str(ngram_table or "auto"),
         "generation_mode": str(generation_mode),
         "depth": int(getattr(args, "depth", 3)),
         "argv": argv,
@@ -11157,7 +11526,321 @@ def _resolve_runtime_options_on_args(
     return None
 
 
+def _effective_requested_compute_mode(args: Any) -> str:
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    raw = getattr(args, "s_mode", None)
+    if raw is not None and str(raw).strip():
+        return parse_compute_mode(raw).wire_name
+    env_raw = os.environ.get("MTPLX_COMPUTE_MODE")
+    if env_raw is not None and env_raw.strip():
+        try:
+            return parse_compute_mode(env_raw).wire_name
+        except Exception:
+            pass
+    return ComputeMode.LOSSLESS.wire_name
+
+
+def _health_compute_mode(health: Mapping[str, Any]) -> str:
+    from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+    receipt = health.get("runtime_receipt")
+    candidates = [
+        health.get("compute_mode"),
+        receipt.get("compute_mode") if isinstance(receipt, Mapping) else None,
+        health.get("s_mode"),
+    ]
+    for raw in candidates:
+        if raw is not None and str(raw).strip():
+            try:
+                return parse_compute_mode(raw).wire_name
+            except Exception:
+                return str(raw).strip().lower()
+    return ComputeMode.LOSSLESS.wire_name
+
+
+def _health_speculation_mode(health: Mapping[str, Any]) -> str | None:
+    from mtplx.profiles import normalize_speculation_mode
+
+    receipt = health.get("runtime_receipt")
+    for raw in (
+        health.get("speculation"),
+        health.get("speculation_mode"),
+        receipt.get("speculation") if isinstance(receipt, Mapping) else None,
+    ):
+        if raw is not None and str(raw).strip():
+            try:
+                return normalize_speculation_mode(raw)
+            except Exception:
+                return str(raw).strip().lower().replace("_", "-")
+    if health.get("block_drafter_active") is True:
+        return "block-drafter"
+    return None
+
+
+def _normalize_model_identity_token(value: str | None) -> str:
+    text = str(value or "").strip()
+    if text.lower().startswith("mtplx/"):
+        text = text[6:]
+    return text.casefold()
+
+
+def _model_identities_compatible(
+    *,
+    requested_ref: str | None,
+    requested_id: str | None,
+    actual_model: str | None,
+    actual_model_path: str | None,
+) -> bool:
+    req_ref = str(requested_ref or "").strip()
+    req_id = str(requested_id or "").strip()
+    act_model = str(actual_model or "").strip()
+    act_path = str(actual_model_path or "").strip()
+
+    if req_ref and act_path:
+        try:
+            if Path(req_ref).expanduser().resolve(strict=False) == Path(act_path).expanduser().resolve(strict=False):
+                return True
+        except OSError:
+            if req_ref == act_path:
+                return True
+
+    if not act_model:
+        return True
+
+    act_tokens = {_normalize_model_identity_token(act_model)}
+    if act_path:
+        try:
+            from mtplx.default_models import public_model_id_for_ref
+
+            act_tokens.add(_normalize_model_identity_token(public_model_id_for_ref(act_path)))
+        except Exception:
+            pass
+    try:
+        from mtplx.default_models import public_model_id_for_ref
+
+        act_tokens.add(_normalize_model_identity_token(public_model_id_for_ref(act_model)))
+    except Exception:
+        pass
+    act_tokens.discard("")
+
+    req_tokens: set[str] = set()
+    if req_id:
+        req_tokens.add(_normalize_model_identity_token(req_id))
+    if req_ref:
+        req_tokens.add(_normalize_model_identity_token(req_ref))
+        try:
+            from mtplx.default_models import public_model_id_for_ref
+
+            req_tokens.add(_normalize_model_identity_token(public_model_id_for_ref(req_ref)))
+        except Exception:
+            pass
+        req_path = Path(req_ref).expanduser()
+        if req_path.name:
+            req_tokens.add(_normalize_model_identity_token(req_path.name))
+    req_tokens.discard("")
+    if not req_tokens:
+        return True
+    return bool(req_tokens & act_tokens)
+
+
+def _check_running_server_compatibility(
+    args: Any,
+    health: Mapping[str, Any],
+    *,
+    host: str,
+    port: int,
+    runtime_model: str | None = None,
+    client: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a structured mismatch payload if the server at ``host:port`` is incompatible."""
+
+    if not isinstance(health, Mapping) or not health.get("ok"):
+        return None
+    cli_flags = set(getattr(args, "_cli_flags", set()) or set())
+    adopted_running = bool(getattr(args, "_running_server_model", False))
+    model_explicit = (
+        bool(getattr(args, "_model_explicit", False))
+        or "model" in cli_flags
+        or "model-id" in cli_flags
+    ) and not adopted_running
+
+    startup = health.get("startup")
+    actual_model_raw = (
+        health.get("model") or health.get("model_id") or health.get("served_model_id")
+    )
+    actual_model = str(actual_model_raw).strip() if actual_model_raw else None
+    actual_model_path_raw = health.get("model_path") or (
+        startup.get("model_path") if isinstance(startup, Mapping) else None
+    )
+    actual_model_path = (
+        str(actual_model_path_raw).strip() if actual_model_path_raw else None
+    )
+
+    requested_ref = str(runtime_model or getattr(args, "model", "") or "").strip() or None
+    requested_id = str(getattr(args, "model_id", "") or "").strip() or None
+    if requested_ref and not requested_id:
+        try:
+            requested_id = _public_model_id_for_args(args, requested_ref)
+        except Exception:
+            requested_id = requested_ref
+    requested_display = requested_id or requested_ref
+
+    mismatches: list[str] = []
+    detail_parts: list[str] = []
+
+    if model_explicit and actual_model:
+        if not _model_identities_compatible(
+            requested_ref=requested_ref,
+            requested_id=requested_id,
+            actual_model=actual_model,
+            actual_model_path=actual_model_path,
+        ):
+            mismatches.append("model")
+            detail_parts.append(
+                f"model mismatch (running {actual_model!r}, requested {requested_display!r})"
+            )
+
+    actual_compute_mode = _health_compute_mode(health)
+    requested_compute_mode = _effective_requested_compute_mode(args)
+    if actual_compute_mode != requested_compute_mode:
+        mismatches.append("compute_mode")
+        detail_parts.append(
+            f"compute_mode mismatch (running {actual_compute_mode!r}, requested {requested_compute_mode!r})"
+        )
+
+    raw_spec = str(getattr(args, "speculation", "auto") or "auto").strip()
+    spec_explicit = "speculation" in cli_flags or raw_spec.lower() not in {"", "auto"}
+    requested_spec: str | None = None
+    actual_spec = _health_speculation_mode(health)
+    if spec_explicit:
+        from mtplx.profiles import normalize_speculation_mode
+
+        try:
+            requested_spec = normalize_speculation_mode(raw_spec)
+        except Exception:
+            requested_spec = raw_spec.lower().replace("_", "-")
+        if requested_spec != "auto" and actual_spec is not None and actual_spec != requested_spec:
+            mismatches.append("speculation")
+            detail_parts.append(
+                f"speculation mismatch (running {actual_spec!r}, requested {requested_spec!r})"
+            )
+
+    if not mismatches:
+        return None
+
+    client_suffix = f" {client}" if client and client != "terminal" else (" cli" if client == "terminal" else "")
+    hints = [
+        f"try: mtplx stop --port {int(port)}",
+        f"try: mtplx start{client_suffix} --port {int(port) + 1}",
+    ]
+    detail = (
+        f"MTPLX server already running on port {int(port)} does not match the request: "
+        + "; ".join(detail_parts)
+        + "."
+    )
+    return {
+        "error": "running_server_mismatch",
+        "detail": detail,
+        "host": str(host),
+        "port": int(port),
+        "client": client,
+        "mismatches": mismatches,
+        "actual": {
+            "model": actual_model,
+            "model_path": actual_model_path,
+            "compute_mode": actual_compute_mode,
+            "speculation": actual_spec,
+        },
+        "requested": {
+            "model": requested_display,
+            "model_path": requested_ref,
+            "compute_mode": requested_compute_mode,
+            "speculation": requested_spec if spec_explicit else None,
+        },
+        "actual_model": actual_model,
+        "requested_model": requested_display,
+        "actual_compute_mode": actual_compute_mode,
+        "requested_compute_mode": requested_compute_mode,
+        "actual_speculation": actual_spec,
+        "requested_speculation": requested_spec if spec_explicit else None,
+        "hints": hints,
+    }
+
+
+def _emit_running_server_mismatch(
+    mismatch: Mapping[str, Any],
+    *,
+    json_output: bool,
+    printer: Callable[[str], None],
+) -> int:
+    if json_output:
+        _print(dict(mismatch))
+        return 2
+    printer(f"error: {mismatch['detail']}")
+    printer(
+        f"  running:   model={mismatch.get('actual_model') or 'unknown'} "
+        f"compute_mode={mismatch.get('actual_compute_mode') or 'unknown'} "
+        f"port={mismatch.get('port')}"
+    )
+    printer(
+        f"  requested: model={mismatch.get('requested_model') or 'default'} "
+        f"compute_mode={mismatch.get('requested_compute_mode') or 'unknown'} "
+        f"port={mismatch.get('port')}"
+    )
+    if mismatch.get("requested_speculation") is not None and "speculation" in (
+        mismatch.get("mismatches") or ()
+    ):
+        printer(
+            f"  speculation: running={mismatch.get('actual_speculation') or 'unknown'} "
+            f"requested={mismatch.get('requested_speculation')}"
+        )
+    for hint in mismatch.get("hints") or ():
+        printer(str(hint))
+    return 2
+
+
+def _preflight_occupied_port_compatibility(
+    args: Any,
+    *,
+    target: str,
+    runtime_model: str | None = None,
+) -> int | None:
+    """Refuse incompatible occupied-port handoffs BEFORE writing client config."""
+
+    host = str(getattr(args, "host", "127.0.0.1"))
+    port = int(getattr(args, "port", 8000))
+    if not _port_is_busy(host, port):
+        return None
+    api_key = getattr(args, "api_key", None)
+    base = _server_url(host, port)
+    health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
+    if not isinstance(health, Mapping) or not health.get("ok"):
+        return None
+    mismatch = _check_running_server_compatibility(
+        args,
+        health,
+        host=host,
+        port=port,
+        runtime_model=runtime_model,
+        client=target,
+    )
+    if mismatch is None:
+        return None
+    return _emit_running_server_mismatch(
+        mismatch,
+        json_output=bool(getattr(args, "json", False)),
+        printer=_quickstart_line,
+    )
+
+
 def cmd_serve_public(args: Any) -> int:
+    json_output = bool(getattr(args, "json", False))
+    with _route_human_progress_to_stderr(json_output):
+        return _cmd_serve_public_impl(args)
+
+
+def _cmd_serve_public_impl(args: Any) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     json_output = bool(getattr(args, "json", False))
     quiet_json = json_output
@@ -11351,13 +12034,21 @@ def cmd_serve_public(args: Any) -> int:
     if not dry_run and _port_is_busy(
         str(getattr(args, "host", "127.0.0.1")), int(getattr(args, "port", 8000))
     ):
+        busy_host = str(getattr(args, "host", "127.0.0.1"))
+        busy_port = int(getattr(args, "port", 8000))
         if bool(getattr(args, "quickstart_pi", False)):
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
+            base = _server_url(busy_host, busy_port)
             health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
             if health.get("ok"):
+                mismatch = _check_running_server_compatibility(
+                    args, health, host=busy_host, port=busy_port, client="pi"
+                )
+                if mismatch is not None:
+                    return _emit_running_server_mismatch(
+                        mismatch,
+                        json_output=json_output,
+                        printer=_print_serve_start_line,
+                    )
                 from mtplx.pi import pi_launch_command, pi_model_ref
 
                 model_id = (
@@ -11378,21 +12069,24 @@ def cmd_serve_public(args: Any) -> int:
                 )
                 return 0
         if bool(getattr(args, "quickstart_openwebui", False)):
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
+            base = _server_url(busy_host, busy_port)
             health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
             if health.get("ok"):
+                mismatch = _check_running_server_compatibility(
+                    args, health, host=busy_host, port=busy_port, client="openwebui"
+                )
+                if mismatch is not None:
+                    return _emit_running_server_mismatch(
+                        mismatch,
+                        json_output=json_output,
+                        printer=_print_serve_start_line,
+                    )
                 model_id = (
                     health.get("model")
                     or getattr(args, "model_id", None)
                     or DEFAULT_PUBLIC_MODEL_ID
                 )
-                chat_url = _chat_url(
-                    str(getattr(args, "host", "127.0.0.1")),
-                    int(getattr(args, "port", 8000)),
-                )
+                chat_url = _chat_url(busy_host, busy_port)
                 _print_serve_start_line("MTPLX is already running.")
                 _print_serve_start_line(f"Chat URL: {chat_url}")
                 _print_serve_start_line(f"OpenAI API Base URL: {base}/v1")
@@ -11405,12 +12099,18 @@ def cmd_serve_public(args: Any) -> int:
                 )
                 return 0
         if bool(getattr(args, "quickstart_opencode", False)):
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
+            base = _server_url(busy_host, busy_port)
             health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
             if health.get("ok"):
+                mismatch = _check_running_server_compatibility(
+                    args, health, host=busy_host, port=busy_port, client="opencode"
+                )
+                if mismatch is not None:
+                    return _emit_running_server_mismatch(
+                        mismatch,
+                        json_output=json_output,
+                        printer=_print_serve_start_line,
+                    )
                 model_id = (
                     health.get("model")
                     or getattr(args, "model_id", None)
@@ -11436,12 +12136,18 @@ def cmd_serve_public(args: Any) -> int:
                 return 0
         agent_client = str(getattr(args, "quickstart_agent_client", "") or "").strip()
         if agent_client:
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
+            base = _server_url(busy_host, busy_port)
             health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
             if health.get("ok"):
+                mismatch = _check_running_server_compatibility(
+                    args, health, host=busy_host, port=busy_port, client=agent_client
+                )
+                if mismatch is not None:
+                    return _emit_running_server_mismatch(
+                        mismatch,
+                        json_output=json_output,
+                        printer=_print_serve_start_line,
+                    )
                 _open_agent_client_on_running_server(
                     args, health, client=agent_client, api_key=api_key
                 )
@@ -11450,12 +12156,18 @@ def cmd_serve_public(args: Any) -> int:
                 )
                 return 0
         if bool(getattr(args, "quickstart_hermes", False)):
-            base = _server_url(
-                str(getattr(args, "host", "127.0.0.1")),
-                int(getattr(args, "port", 8000)),
-            )
+            base = _server_url(busy_host, busy_port)
             health = _http_json(base + "/health", timeout=1.5, api_key=api_key)
             if health.get("ok"):
+                mismatch = _check_running_server_compatibility(
+                    args, health, host=busy_host, port=busy_port, client="hermes"
+                )
+                if mismatch is not None:
+                    return _emit_running_server_mismatch(
+                        mismatch,
+                        json_output=json_output,
+                        printer=_print_serve_start_line,
+                    )
                 command = str(getattr(args, "hermes_launch_command", "") or "").strip()
                 model_id = (
                     health.get("model")
@@ -12049,6 +12761,46 @@ def cmd_serve_public(args: Any) -> int:
             getattr(args, "paged_kv_quantization", "off") or "off"
         )
     )
+    from mtplx.profiles import (
+        NON_LOSSLESS_ATTENTION_QUANT_MODES,
+        ngram_table_to_ple_gpu_env,
+        normalize_attention_quant,
+        normalize_ngram_table_mode,
+        normalize_speculation_mode,
+    )
+
+    serve_cli_flags = set(getattr(args, "_cli_flags", ()) or ())
+    speculation_mode = normalize_speculation_mode(getattr(args, "speculation", "auto"))
+    attention_quant_mode = normalize_attention_quant(getattr(args, "attention_quant", "auto"))
+    ngram_table_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "auto"))
+    if attention_quant_mode in NON_LOSSLESS_ATTENTION_QUANT_MODES and not getattr(
+        args, "_attention_quant_warned", False
+    ):
+        print(
+            f"[mtplx] WARNING: --attention-quant {attention_quant_mode} is non-lossless "
+            "(opt-in quantized verify attention; use 'exact' or 'auto' for lossless default).",
+            file=sys.stderr,
+            flush=True,
+        )
+        setattr(args, "_attention_quant_warned", True)
+    if (
+        "speculation" in serve_cli_flags
+        or speculation_mode != "auto"
+        or "MTPLX_SPECULATION_MODE" not in child_env_base
+    ):
+        child_env_base["MTPLX_SPECULATION_MODE"] = speculation_mode
+    if (
+        "attention-quant" in serve_cli_flags
+        or attention_quant_mode != "auto"
+        or "MTPLX_ATTENTION_QUANT" not in child_env_base
+    ):
+        child_env_base["MTPLX_ATTENTION_QUANT"] = attention_quant_mode
+    if (
+        "ngram-table" in serve_cli_flags
+        or ngram_table_mode != "auto"
+        or "MTPLX_PLE_GPU" not in child_env_base
+    ):
+        child_env_base["MTPLX_PLE_GPU"] = ngram_table_to_ple_gpu_env(ngram_table_mode)
     _apply_ram_session_cache_env(child_env_base, args)
     if memory_budget is not None and str(memory_budget).strip():
         child_env_base["MTPLX_MEMORY_BUDGET"] = str(memory_budget).strip()
@@ -12078,6 +12830,9 @@ def cmd_serve_public(args: Any) -> int:
             cmd=cmd,
             env=child_env_base,
             overdrive_mode=overdrive_mode,
+            speculation=speculation_mode,
+            attention_quant=attention_quant_mode,
+            ngram_table=ngram_table_mode,
         )
         if json_output:
             _print(payload)
@@ -12834,7 +13589,8 @@ def cmd_chat_public(args: Any) -> int:
 
 
 def _quickstart_line(text: str = "") -> None:
-    print(text, flush=True)
+    stream = sys.stderr if _JSON_PROGRESS_TO_STDERR.get() else sys.stdout
+    print(text, file=stream, flush=True)
 
 
 def _start_command_name(args: Any) -> str:
@@ -13899,6 +14655,15 @@ def _batching_command_suffix(
     paged_kv_quantization = str(getattr(args, "paged_kv_quantization", "off") or "off")
     if paged_kv_quantization != "off":
         parts.extend(["--paged-kv-quantization", shlex.quote(paged_kv_quantization)])
+    speculation = str(getattr(args, "speculation", "auto") or "auto")
+    if speculation != "auto":
+        parts.extend(["--speculation", shlex.quote(speculation)])
+    attention_quant = str(getattr(args, "attention_quant", "auto") or "auto")
+    if attention_quant != "auto":
+        parts.extend(["--attention-quant", shlex.quote(attention_quant)])
+    ngram_table = str(getattr(args, "ngram_table", "auto") or "auto")
+    if ngram_table != "auto":
+        parts.extend(["--ngram-table", shlex.quote(ngram_table)])
     if getattr(args, "precision", None):
         parts.extend(["--precision", shlex.quote(str(args.precision))])
     return (" " + " ".join(parts)) if parts else ""
@@ -14591,6 +15356,47 @@ def _quickstart_pi_payload(
         context_window=context_window,
         vision=vision_enabled,
     )
+    generation_mode = _generation_mode_from_args(args)
+    adaptive_suffix = (
+        _adaptive_command_suffix(args)
+        if generation_mode != GENERATION_MODE_AR
+        else ""
+    )
+    pi_s_mode_suffix = ""
+    raw_s_mode = getattr(args, "s_mode", None)
+    if raw_s_mode is not None:
+        try:
+            from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+            parsed_mode = parse_compute_mode(raw_s_mode)
+            if parsed_mode == ComputeMode.SMODE_STANDARD:
+                pi_s_mode_suffix = "--s-mode"
+            elif parsed_mode == ComputeMode.SMODE_EXTREME:
+                pi_s_mode_suffix = "--s-mode=extreme"
+        except Exception:
+            pass
+    pi_server_command = " ".join(
+        part
+        for part in (
+            f"mtplx serve --host {host} --port {port}",
+            f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))}",
+            f"--profile {_resolved_default_profile_name(args)}",
+            _fan_mode_command_suffix(args).strip(),
+            _overdrive_command_suffix(args).strip(),
+            pi_s_mode_suffix,
+            "--no-mtp" if generation_mode == GENERATION_MODE_AR else "",
+            _batching_command_suffix(args).strip(),
+            adaptive_suffix.strip(),
+            f"--default-temperature {pi_temperature}",
+            f"--default-top-p {pi_top_p} --top-k {pi_top_k}",
+            f"--preserve-thinking {pi_preserve_thinking}",
+            _reasoning_command_suffix(args).strip(),
+            _bridge_prompt_command_suffix(args).strip(),
+            api_key_command_suffix.strip(),
+            "--no-stats-footer",
+        )
+        if part
+    )
     payload = {
         "integration": "pi",
         "server_url": f"http://{url_host(_connect_host_for_bind(host))}:{port}",
@@ -14612,21 +15418,7 @@ def _quickstart_pi_payload(
             "/stats",
             "/help",
         ],
-        "server_command": (
-            f"mtplx serve --host {host} --port {port} "
-            f"--model {shlex.quote(str(getattr(args, 'model', DEFAULT_RUNTIME_MODEL_DIR)))} "
-            f"--profile {_resolved_default_profile_name(args)} "
-            f"{_fan_mode_command_suffix(args)}"
-            f"{_overdrive_command_suffix(args)}"
-            f"{'--no-mtp ' if _generation_mode_from_args(args) == GENERATION_MODE_AR else ''}"
-            f"{_batching_command_suffix(args)} "
-            f"--default-temperature {pi_temperature} "
-            f"--default-top-p {pi_top_p} --top-k {pi_top_k} "
-            f"--preserve-thinking {pi_preserve_thinking} "
-            f"{_reasoning_command_suffix(args)} "
-            f"{_bridge_prompt_command_suffix(args)} "
-            f"{api_key_command_suffix}--no-stats-footer"
-        ),
+        "server_command": pi_server_command,
         "pi_steps": [
             f"Pi config: {pi_models_json_path()}",
             f"Model in Pi: {pi_model_ref(model_id)}",
@@ -15746,6 +16538,13 @@ def _resolve_max_idle_min(args: Any, default: int = 15) -> int:
 
 def _with_server_policy_args(target: Any, source: Any) -> Any:
     setattr(target, "_cli_flags", getattr(source, "_cli_flags", set()) or set())
+    setattr(target, "_model_explicit", bool(getattr(source, "_model_explicit", False)))
+    setattr(
+        target,
+        "_running_server_model",
+        bool(getattr(source, "_running_server_model", False)),
+    )
+    setattr(target, "json", bool(getattr(source, "json", False)))
     # The config-pin marker must survive the quickstart -> serve handoff or
     # the child would re-promote over a config.toml profile pin.
     setattr(
@@ -15789,6 +16588,10 @@ def _with_server_policy_args(target: Any, source: Any) -> Any:
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),
         ("paged_kv_quantization", "off"),
+        # V3 runtime control knobs (INTERFACE.md §1): identical defaults across serve and start.
+        ("speculation", "auto"),
+        ("attention_quant", "auto"),
+        ("ngram_table", "auto"),
         # The dial (mtplx/precision.py); None: the server's default, Quality.
         ("precision", None),
         # Load-time opt-in compute mode (None -> lossless default; never enabled silently).
@@ -15910,6 +16713,11 @@ def _quickstart_run_openwebui(
     args: Any, *, runtime_model: str, inspection: dict[str, Any]
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
+    mismatch_rc = _preflight_occupied_port_compatibility(
+        args, target="openwebui", runtime_model=runtime_model
+    )
+    if mismatch_rc is not None:
+        return mismatch_rc
     _quickstart_print_openwebui_handoff(args, runtime_model=runtime_model)
     open_dashboard = bool(getattr(args, "open_dashboard", False))
     serve_args = SimpleNamespace(
@@ -15959,6 +16767,11 @@ def _quickstart_run_pi(
         from mtplx.pi import PI_LOCAL_API_KEY
 
         args.api_key = PI_LOCAL_API_KEY
+    mismatch_rc = _preflight_occupied_port_compatibility(
+        args, target="pi", runtime_model=runtime_model
+    )
+    if mismatch_rc is not None:
+        return mismatch_rc
     pi = _quickstart_pi_payload(args, write_config=True, inspection=inspection)
     _quickstart_print_pi_handoff(args, runtime_model=runtime_model, pi=pi)
     pi_temperature = _pi_sampler_temperature(args)
@@ -16008,6 +16821,11 @@ def _quickstart_run_opencode(
     args: Any, *, runtime_model: str, inspection: dict[str, Any]
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
+    mismatch_rc = _preflight_occupied_port_compatibility(
+        args, target="opencode", runtime_model=runtime_model
+    )
+    if mismatch_rc is not None:
+        return mismatch_rc
     opencode_tool_prompt_mode = _inspection_tool_prompt_mode(args, inspection)
     opencode_chat_template_profile = str(
         getattr(args, "chat_template_profile", OPENCODE_CHAT_TEMPLATE_PROFILE_DEFAULT)
@@ -16076,6 +16894,11 @@ def _quickstart_run_hermes(
     model_id = _quickstart_served_model_id(args, runtime_model)
     if not getattr(args, "api_key", None):
         args.api_key = HERMES_LOCAL_API_KEY
+    mismatch_rc = _preflight_occupied_port_compatibility(
+        args, target="hermes", runtime_model=runtime_model
+    )
+    if mismatch_rc is not None:
+        return mismatch_rc
     hermes = _quickstart_hermes_payload(
         args,
         write_config=True,
@@ -16307,6 +17130,11 @@ def _quickstart_run_agent_client(
     args: Any, *, client: str, runtime_model: str, inspection: dict[str, Any]
 ) -> int:
     model_id = _quickstart_served_model_id(args, runtime_model)
+    mismatch_rc = _preflight_occupied_port_compatibility(
+        args, target=client, runtime_model=runtime_model
+    )
+    if mismatch_rc is not None:
+        return mismatch_rc
     payload = _quickstart_agent_client_payload(args, client=client, inspection=inspection)
     if client == "deepseek-harness":
         where = (
@@ -16597,8 +17425,20 @@ def _quickstart_use_running_server(
     if not daemons:
         return
     daemon = daemons[0]
+    daemon_health = getattr(daemon, "health", None)
+    if not isinstance(daemon_health, Mapping):
+        daemon_health = {
+            "ok": True,
+            "model": getattr(daemon, "model", None),
+            "model_path": getattr(daemon, "model_path", None),
+        }
+    mismatch = _check_running_server_compatibility(
+        args, daemon_health, host=host, port=daemon.port, client=target
+    )
     explicit = bool(getattr(args, "_model_explicit", False))
     if daemon.port != own_port:
+        if mismatch is not None:
+            return
         if explicit and not _daemon_runs_model(daemon, str(getattr(args, "model", "") or "")):
             return
         _quickstart_line(
@@ -16609,6 +17449,11 @@ def _quickstart_use_running_server(
             f"Using it instead of loading a second copy of the model on port {own_port}."
         )
         args.port = daemon.port
+    elif mismatch is not None:
+        # Leave args.model intact so the downstream occupied-port guard reports
+        # the exact mismatch rather than silently adopting the wrong daemon.
+        args._attached_running_port = daemon.port
+        return
     args._attached_running_port = daemon.port
     model_path = str(daemon.model_path or "")
     if not explicit and model_path and Path(model_path).is_dir():
@@ -17030,10 +17875,25 @@ def _terminal_chat_attach_guard(args: Any, *, runtime_model: str) -> int | None:
             return _refuse_parallel_load_beside_loading_daemon(daemon, loading_model)
         return None
     same_model = _daemon_runs_model(daemon, runtime_model)
+    daemon_health = getattr(daemon, "health", None)
+    if not isinstance(daemon_health, Mapping):
+        daemon_health = {
+            "ok": True,
+            "model": getattr(daemon, "model", None),
+            "model_path": getattr(daemon, "model_path", None),
+        }
+    mismatch = _check_running_server_compatibility(
+        args,
+        daemon_health,
+        host=host,
+        port=daemon.port,
+        runtime_model=runtime_model,
+        client="terminal",
+    )
     owner = "the MTPLX app" if daemon.owned_by_app else "another terminal"
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if not interactive or bool(getattr(args, "yes", False)):
-        if same_model or not bool(getattr(args, "_model_explicit", False)):
+        if mismatch is None and (same_model or not bool(getattr(args, "_model_explicit", False))):
             _quickstart_line(
                 f"MTPLX is already running (model: {daemon.model}, "
                 f"port {daemon.port}, started by {owner})."
@@ -17042,6 +17902,16 @@ def _terminal_chat_attach_guard(args: Any, *, runtime_model: str) -> int | None:
                 "Attaching to the running server instead of loading a second copy."
             )
             return _run_attach_chat_for_args(daemon, args)
+        if mismatch is not None and (
+            "compute_mode" in mismatch.get("mismatches", ())
+            or "speculation" in mismatch.get("mismatches", ())
+            or bool(getattr(args, "json", False))
+        ):
+            return _emit_running_server_mismatch(
+                mismatch,
+                json_output=bool(getattr(args, "json", False)),
+                printer=_quickstart_line,
+            )
         _quickstart_line(
             f"error: an MTPLX server is already running on port {daemon.port} "
             f"with model {daemon.model}"
@@ -17461,6 +18331,12 @@ def _quickstart_apply_tuned_depth(
 
 
 def cmd_quickstart_public(args: Any) -> int:
+    json_output = bool(getattr(args, "json", False))
+    with _route_human_progress_to_stderr(json_output):
+        return _cmd_quickstart_public_impl(args)
+
+
+def _cmd_quickstart_public_impl(args: Any) -> int:
     raw_target = getattr(args, "target", None)
     json_output = bool(getattr(args, "json", False))
 
@@ -17469,9 +18345,12 @@ def cmd_quickstart_public(args: Any) -> int:
         message: str,
         *,
         hints: Iterable[str] = (),
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         if json_output:
             payload: dict[str, Any] = {"error": error_code, "detail": message}
+            if extra:
+                payload.update(extra)
             hint_list = [str(h) for h in hints if str(h).strip()]
             if hint_list:
                 payload["hints"] = hint_list
@@ -17742,6 +18621,12 @@ def cmd_quickstart_public(args: Any) -> int:
             args, target=target, cli_flags=cli_flags
         )
         if terminal_probe_exit is not None:
+            if json_output:
+                _emit_start_error(
+                    "running_server_blocked",
+                    "cannot attach to or load beside the running MTPLX server (see stderr details)",
+                    extra={"target": target, "port": int(getattr(args, "port", 8000))},
+                )
             return terminal_probe_exit
     depth_lines: list[str] = []
     depth_error = _validate_public_depth(
@@ -17808,6 +18693,9 @@ def cmd_quickstart_public(args: Any) -> int:
             "generation_mode": _generation_mode_from_args(args),
             "max": bool(getattr(args, "max", False)),
             "overdrive_mode": overdrive_mode,
+            "speculation": str(getattr(args, "speculation", "auto") or "auto"),
+            "attention_quant": str(getattr(args, "attention_quant", "auto") or "auto"),
+            "ngram_table": str(getattr(args, "ngram_table", "auto") or "auto"),
             "download_if_missing": download,
             "window": _start_window_preview(dry_run_inspection, args=args, target=target),
             "default_model_selection": default_selection,
@@ -17924,8 +18812,20 @@ def cmd_quickstart_public(args: Any) -> int:
         return 0
 
     if target == "pi" and not _quickstart_require_pi_cli(args):
+        if json_output:
+            _emit_start_error(
+                "client_not_installed",
+                "Pi CLI is not installed on PATH.",
+                extra={"target": "pi"},
+            )
         return 2
     if target in AGENT_CLIENT_TARGETS and not _quickstart_require_agent_cli(args, target):
+        if json_output:
+            _emit_start_error(
+                "client_not_installed",
+                f"{target} CLI is not installed on PATH.",
+                extra={"target": target},
+            )
         return 2
 
     _quickstart_line(f"MTPLX {_start_command_name(args)}")
@@ -17968,14 +18868,35 @@ def cmd_quickstart_public(args: Any) -> int:
                 },
             }
     except KeyboardInterrupt:
-        _quickstart_line("download cancelled")
+        if json_output:
+            _emit_start_error(
+                "download_cancelled",
+                "download cancelled",
+                extra={"target": target, "model": model},
+            )
+        else:
+            _quickstart_line("download cancelled")
         return 130
     except Exception as exc:
-        _quickstart_line(f"error: {exc}")
+        if json_output:
+            _emit_start_error(
+                "model_resolution_failed",
+                str(exc),
+                extra={"target": target, "model": model},
+            )
+        else:
+            _quickstart_line(f"error: {exc}")
         return 1
     if runtime_model is None:
         if resolution.get("cancelled"):
-            _quickstart_line("download cancelled")
+            if json_output:
+                _emit_start_error(
+                    "download_cancelled",
+                    "download cancelled",
+                    extra={"target": target, "model": model},
+                )
+            else:
+                _quickstart_line("download cancelled")
             return 130
         gate_inspection = resolution.get("gate_inspection")
         if isinstance(gate_inspection, dict):
@@ -18028,13 +18949,34 @@ def cmd_quickstart_public(args: Any) -> int:
                         download=True,
                     )
                 except KeyboardInterrupt:
-                    _quickstart_line("download cancelled")
+                    if json_output:
+                        _emit_start_error(
+                            "download_cancelled",
+                            "download cancelled",
+                            extra={"target": target, "model": model},
+                        )
+                    else:
+                        _quickstart_line("download cancelled")
                     return 130
                 except Exception as exc:
-                    _quickstart_line(f"error: {exc}")
+                    if json_output:
+                        _emit_start_error(
+                            "model_resolution_failed",
+                            str(exc),
+                            extra={"target": target, "model": model},
+                        )
+                    else:
+                        _quickstart_line(f"error: {exc}")
                     return 1
         if runtime_model is None and resolution.get("cancelled"):
-            _quickstart_line("download cancelled")
+            if json_output:
+                _emit_start_error(
+                    "download_cancelled",
+                    "download cancelled",
+                    extra={"target": target, "model": model},
+                )
+            else:
+                _quickstart_line("download cancelled")
             return 130
         gate_inspection = resolution.get("gate_inspection")
         if runtime_model is None and isinstance(gate_inspection, dict):
@@ -18076,12 +19018,20 @@ def cmd_quickstart_public(args: Any) -> int:
                     json_output=bool(getattr(args, "json", False)),
                 )
                 return gate_exit
+            dl_mode_lines: list[str] = []
             mode_exit = _apply_runtime_compatibility_mode(
                 args,
                 inspection,
-                printer=_quickstart_line,
+                printer=dl_mode_lines.append if json_output else _quickstart_line,
             )
             if mode_exit is not None:
+                if json_output:
+                    _emit_start_error(
+                        "runtime_compatibility_error",
+                        "; ".join(line.removeprefix("error: ").strip() for line in dl_mode_lines)
+                        or "model is not compatible with requested runtime mode",
+                        extra={"target": target, "model": runtime_model},
+                    )
                 return mode_exit
             profile = get_profile(_resolved_default_profile_name(args))
             _apply_model_contract_depth_default(args, inspection, profile)
@@ -18132,16 +19082,26 @@ def cmd_quickstart_public(args: Any) -> int:
             if isinstance(resolution.get("error"), dict)
             else None
         )
+        missing_hints = (
+            f"try: {_start_invocation(args, ' --download')}",
+            "try: "
+            f"{_start_invocation(args, ' cli' if target == 'terminal' else '')} "
+            f"--model {shlex.quote(str(model))} --download",
+            f"try: {_start_invocation(args, ' --model /path/to/model')}",
+        )
+        if json_output:
+            _emit_start_error(
+                "model_not_available",
+                str(detail or "model is not available locally"),
+                hints=missing_hints,
+                extra={"target": target, "model": model},
+            )
+            return 1
         _quickstart_line("model is not available locally")
         if detail:
             _quickstart_line(f"detail: {detail}")
-        _quickstart_line(f"try: {_start_invocation(args, ' --download')}")
-        _quickstart_line(
-            "try: "
-            f"{_start_invocation(args, ' cli' if target == 'terminal' else '')} "
-            f"--model {shlex.quote(str(model))} --download"
-        )
-        _quickstart_line(f"try: {_start_invocation(args, ' --model /path/to/model')}")
+        for hint in missing_hints:
+            _quickstart_line(hint)
         return 1
 
     inspection, gate_exit = _model_gate(
@@ -18156,12 +19116,20 @@ def cmd_quickstart_public(args: Any) -> int:
             json_output=bool(getattr(args, "json", False)),
         )
         return gate_exit
+    mode_lines: list[str] = []
     mode_exit = _apply_runtime_compatibility_mode(
         args,
         inspection,
-        printer=_quickstart_line,
+        printer=mode_lines.append if json_output else _quickstart_line,
     )
     if mode_exit is not None:
+        if json_output:
+            _emit_start_error(
+                "runtime_compatibility_error",
+                "; ".join(line.removeprefix("error: ").strip() for line in mode_lines)
+                or "model is not compatible with requested runtime mode",
+                extra={"target": target, "model": runtime_model},
+            )
         return mode_exit
     profile = get_profile(_resolved_default_profile_name(args))
     _apply_model_contract_depth_default(args, inspection, profile)

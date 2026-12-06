@@ -539,8 +539,28 @@ def attention(
     token_idx: mx.array,
     token_ok: mx.array,
     scale: float,
+    *,
+    use_nax_split: Optional[bool] = None,
 ) -> mx.array:
-    """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies."""
+    """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies.
+
+    On Apple M5+ (``nax_available()``), routes ``2 <= S <= 15, D = 256``
+    single-sequence verify calls through :mod:`mtplx.kernels.qsa_nax_split_verify`
+    (``NSPLIT = 32`` for ``S <= 4``, ``16`` for ``S >= 5``; 2 launches instead of
+    4) unless opted out via ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` or
+    ``use_nax_split=False``.
+    """
+
+    if use_nax_split is not False:
+        from mtplx.kernels import qsa_nax_split_verify
+
+        if qsa_nax_split_verify.serves_tokens(
+            q, keys, bank_values, token_idx, token_ok, check_device=(use_nax_split is None)
+        ):
+            launch_cuts.engaged(CUT)
+            return qsa_nax_split_verify.qsa_nax_split_verify_tokens(
+                q, keys, bank_values, token_idx, token_ok, scale=scale
+            )
 
     from mtplx.float32_operand import float32_operand
 
@@ -706,7 +726,7 @@ def check(
         return stock_attention(q, k, v, idx, ok, scale)
 
     def mine(q, k, v, idx, ok):
-        return attention(q, k, v, idx, ok, scale)
+        return attention(q, k, v, idx, ok, scale, use_nax_split=False)
 
     want = (mx.compile(stock) if compiled else stock)(q, bank_k, bank_v, token_idx, token_ok)
     got = (mx.compile(mine) if compiled else mine)(q, bank_k, bank_v, token_idx, token_ok)

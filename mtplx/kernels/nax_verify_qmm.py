@@ -1,26 +1,29 @@
-"""Clean-room Apple M5+ Metal 4 NAX quantized verify projections (M = 5..12).
+"""Clean-room Apple M5+ Metal 4 NAX quantized verify projections (M = 2..16).
 
 On Apple M5+ (NAX) GPUs, scalar QMV kernels hit a floating-point ALU ceiling
-around ``M = 5..12`` while MLX's stock NAX GEMM only engages at ``M >= 13``.
-This module bridges ``M = 5..12`` with exact-nibble ``half`` Metal 4 NAX
-``matmul2d`` kernels (``BM = 8`` for ``5 <= M <= 8``, ``BM = 16`` for
-``9 <= M <= 12``; ``BK = 64``):
+during speculative verify rounds (including adaptive ``M = 4`` rounds) while
+stock tiled GEMMs engage at wider ``M``. This module covers ``M = 2..16`` with:
 
-1. ``nax_q4_matmul``: 4-bit affine (``group_size in (32, 64)``) linear projection
-   with <= 1-ULP BF16 accuracy (shifted nibble unpack avoids FP16 ``0xF000``
-   mantissa overflow).
-2. ``nax_q4_hc_up_mix``: single-launch fused NAX hyper-connection Up + Sigmoid +
-   Stream Mix (Launch 2 replacement for ``hc_verify_read_q4`` at ``M = 5..12``).
+1. ``nax_q4_matmul``: 4-bit affine (``group_size in (32, 64)``) exact-nibble
+   ``half`` Metal 4 NAX ``matmul2d`` projection (``BM = 8`` for ``2 <= M <= 8``,
+   ``BM = 16`` for ``9 <= M <= 16``; ``BK = 64``; narrow ``8x16`` tiles when
+   Apple11/M6+ narrow-tile units are detected) with <= 1-ULP BF16 accuracy.
+2. ``nax_a8_verify_matmul``: opt-in dynamic per-group INT8 activation NAX
+   ``int8_t x int8_t -> int32_t`` verify projection for 4-bit and 8-bit affine
+   packs (``MTPLX_NAX_VERIFY_INT8=1`` for ablation; 8-bit uses XOR ``0x80`` +
+   ``128 * row_sum`` exact integer bias adjustment).
 3. ``install_smode_q4_verify_packs`` / ``smode_nax_verify_scope``: opt-in S-Mode
    verify-only 4-bit ``g64`` shadow packs for 8-bit target projections
-   (``out_proj``, ``o_proj``, ``q_proj`` / ``qkv_fused``, ``lm_head``) leaving
-   original 8-bit weights untouched for prefill, vision, and Lossless.
+   (``out_proj``, ``o_proj``, ``q_proj`` / ``qkv_fused``, ``lm_head``) plus
+   4-bit ``g64`` hyper-connection verify packs (both 35B and wider trunks),
+   leaving original weights untouched for prefill, vision, and Lossless.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import re
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Iterator
@@ -32,11 +35,19 @@ from mtplx import nax_detect
 from mtplx.kernels.v3_affine_panel import _v3_preamble
 
 ENV_NAX_VERIFY = "MTPLX_NAX_VERIFY_QMM"
+ENV_NAX_MIN_ROWS = "MTPLX_NAX_VERIFY_MIN_ROWS"
+ENV_NAX_MAX_ROWS = "MTPLX_NAX_VERIFY_MAX_ROWS"
+ENV_NAX_MIN_N = "MTPLX_NAX_VERIFY_MIN_N"
+ENV_NAX_INT8 = "MTPLX_NAX_VERIFY_INT8"
+ENV_NAX_NARROW_TILES = "MTPLX_NAX_NARROW_TILES"
 ENV_SMODE_Q4_PACKS = "MTPLX_SMODE_Q4_VERIFY_PACKS"
 
-MIN_NAX_ROWS = 5
-MAX_NAX_ROWS = 12
+MIN_NAX_ROWS = 2
+MAX_NAX_ROWS = 16
+DEFAULT_MIN_N = 8192
 SUPPORTED_GROUPS = (32, 64)
+SUPPORTED_A8_GROUPS = (32, 64, 128)
+SUPPORTED_A8_BITS = (4, 8)
 SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
 _SMODE_PACK_ATTR = "_mtplx_smode_q4_pack"
@@ -50,6 +61,7 @@ _SMODE_NAX_VERIFY_ACTIVE: ContextVar[bool] = ContextVar(
 )
 
 _FALSY = frozenset({"0", "off", "false", "no", "disabled"})
+_ARCH_GEN_RE = re.compile(r"(\d{2})([pgsd])$")
 
 
 def _env_enabled(name: str, *, default: bool = True) -> bool:
@@ -57,6 +69,55 @@ def _env_enabled(name: str, *, default: bool = True) -> bool:
     if not raw:
         return default
     return raw not in _FALSY
+
+
+def _env_int(name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def resolved_min_rows() -> int:
+    """Effective minimum verify rows for NAX verify (default 2, env-overridable)."""
+    return _env_int(ENV_NAX_MIN_ROWS, MIN_NAX_ROWS, lo=1, hi=MAX_NAX_ROWS)
+
+
+def resolved_max_rows() -> int:
+    """Effective maximum verify rows for NAX verify (default 16, env-overridable)."""
+    return _env_int(ENV_NAX_MAX_ROWS, MAX_NAX_ROWS, lo=1, hi=32)
+
+
+def resolved_min_n() -> int:
+    """Effective minimum output width ``N`` for NAX verify (default 8192)."""
+    return _env_int(ENV_NAX_MIN_N, DEFAULT_MIN_N, lo=64, hi=1_048_576)
+
+
+def nax_int8_verify_enabled() -> bool:
+    """Whether opt-in INT8-activation NAX verify is enabled for ablation."""
+    return _env_enabled(ENV_NAX_INT8, default=False) and nax_verify_enabled()
+
+
+def nax_narrow_tile_available(architecture: str | None = None) -> bool:
+    """True on Apple11/M6+ NAX GPUs supporting half-height 8x16x16 narrow tiles."""
+    if not nax_detect.nax_available():
+        return False
+    raw = os.environ.get(ENV_NAX_NARROW_TILES, "").strip().lower()
+    if raw:
+        return raw not in _FALSY
+    arch = nax_detect.gpu_architecture() if architecture is None else architecture
+    if not isinstance(arch, str):
+        return False
+    match = _ARCH_GEN_RE.search(arch.lower())
+    if match is None:
+        return False
+    gen = int(match.group(1))
+    suffix = match.group(2)
+    return gen >= (19 if suffix == "p" else 18)
 
 
 def nax_verify_enabled() -> bool:
@@ -295,26 +356,36 @@ def _nax_q4_kernel(
     return kern, bn, threads, out_dtype
 
 
-def _select_q4_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
-    """Return ``(bm, n_sgs, sg_n, split_k)`` tuned on Apple M5 Max cold DRAM.
+def _select_q4_tile(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    narrow_tiles: bool | None = None,
+) -> tuple[int, int, int, int]:
+    """Return ``(bm, n_sgs, sg_n, split_k)`` tuned for ``M = 2..16`` on M5/M6 NAX.
 
-    Serialized cold-DRAM sweeps on Apple M5 Max (40-core) show ``s4x16``
-    (``BN = 64``, 128..3880 TGs for ``N >= 8192``) strictly beats ``s4x32``
-    across ``N = 8192``, ``12352``, and ``248320`` by maximizing TG occupancy
-    to hide cold DRAM latency. Narrower ``N < 8192`` shapes fall back to MLX's
-    4-bit ``qmv_wide`` in :func:`smode_verify_q4_linear` (which gets 512+ TGs
-    and avoids split-K reduction overhead).
+    All returned geometries keep ``threads = n_sgs * 32 <= 256`` (well below
+    Apple7's 704-thread ceiling). For ``M <= 8``, ``bm = 8`` halves staged ``x``
+    threadgroup SRAM; on narrow-tile GPUs (M6+), ``sg_n = 16`` matches native
+    ``8x16x16`` half-height issue rate even on wide vocabulary heads.
     """
 
     bm = 8 if m <= 8 else 16
+    use_narrow = nax_narrow_tile_available() if narrow_tiles is None else bool(narrow_tiles)
     if n >= 65536:
-        # s2x32_dk64 uses 8 KB TG memory (4 TGs/core on M5 Max) and measured
+        if bm == 8 and use_narrow:
+            # 8x16 narrow tile with 4 simdgroups (128 threads, BN=64).
+            return 8, 4, 16, 1
+        # On M5, s2x32_dk64 uses 8 KB TG memory (4 TGs/core on M5 Max) and measured
         # 790 us vs 860 us on 248K x 2048 LM heads (362 vs 332 GB/s).
         return bm, 2, 32, 1
     if n >= 12288:
         return bm, 8, 16, 1
     if n >= 8192:
         return bm, 4, 16, 1
+    if n >= 2048 and n <= 4096 and k >= 4096:
+        return bm, 4, 16, 4
     if n < 1024 and k >= 4096:
         return bm, 2, 16, 8
     return bm, 4, 16, 1
@@ -329,7 +400,9 @@ def nax_q4_supported(
     group_size: int = 64,
     bits: int = 4,
     mode: str = "affine",
-    min_n: int = 8192,
+    min_n: int | None = None,
+    min_rows: int | None = None,
+    max_rows: int | None = None,
 ) -> bool:
     if not nax_verify_enabled():
         return False
@@ -344,11 +417,14 @@ def nax_q4_supported(
     rows = 1
     for dim in x.shape[:-1]:
         rows *= int(dim)
-    if rows < MIN_NAX_ROWS or rows > MAX_NAX_ROWS:
+    eff_min_rows = resolved_min_rows() if min_rows is None else int(min_rows)
+    eff_max_rows = resolved_max_rows() if max_rows is None else int(max_rows)
+    if rows < eff_min_rows or rows > eff_max_rows:
         return False
     k = int(x.shape[-1])
     n = int(weight.shape[0])
-    if k < 64 or (k % 64) != 0 or n < int(min_n):
+    eff_min_n = resolved_min_n() if min_n is None else int(min_n)
+    if k < 64 or (k % 64) != 0 or n < eff_min_n:
         return False
     if int(weight.shape[1]) != k // 8:
         return False
@@ -388,6 +464,461 @@ def nax_q4_matmul(
         output_dtypes=[out_dtype],
     )[0]
     out2 = raw.sum(axis=0).astype(x2.dtype) if split_k > 1 else raw
+    return out2.reshape(*orig_lead, n)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Dynamic Per-Group INT8-Activation NAX Verify (W4A8 / W8A8, M=2..16)
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=16)
+def _quantize_x_a8_verify_kernel(dtype: mx.Dtype, gs: int):
+    is_bf16 = dtype == mx.bfloat16
+    elems = gs // 32
+    src = f"""
+  const uint32_t g = threadgroup_position_in_grid.x;
+  const uint32_t row = threadgroup_position_in_grid.y;
+  const uint32_t lane = thread_index_in_simdgroup;
+  const uint32_t ng = uint32_t(K) / {gs}u;
+  if (row >= uint32_t(M) || g >= ng) return;
+
+  const uint64_t base = uint64_t(row) * uint64_t(K) + uint64_t(g) * {gs}u + uint64_t(lane) * {elems}u;
+  float vals[{elems}];
+  float lmax = 0.0f;
+  bool lnan = false;
+  #pragma unroll
+  for (uint32_t e = 0u; e < {elems}u; ++e) {{
+    const float v = float(x[base + e]);
+    vals[e] = v;
+    if (isnan(v)) {{
+      lnan = true;
+    }} else {{
+      lmax = max(lmax, fabs(v));
+    }}
+  }}
+  const float gmax = simd_max(lmax);
+  const bool any_nan = simd_any(lnan);
+  const float sc = any_nan ? NAN : ((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
+  const float inv = (any_nan || gmax <= 0.0f) ? 0.0f : (127.0f / gmax);
+
+  int32_t lsum = 0;
+  #pragma unroll
+  for (uint32_t e = 0u; e < {elems}u; ++e) {{
+    int8_t q = int8_t(0);
+    if (!any_nan && inv > 0.0f) {{
+      q = int8_t(clamp(rint(vals[e] * inv), -127.0f, 127.0f));
+    }}
+    qa[base + e] = q;
+    lsum += int32_t(q);
+  }}
+  const int32_t rsum = simd_sum(lsum);
+  if (lane == 0u) {{
+    const uint64_t s_off = uint64_t(row) * uint64_t(ng) + uint64_t(g);
+    sa[s_off] = sc;
+    ra[s_off] = rsum;
+  }}
+"""
+    dt_tag = "bf16" if is_bf16 else "fp16"
+    return mx.fast.metal_kernel(
+        name=f"mtplx_nax_verify_quant_a8_{dt_tag}_g{gs}",
+        input_names=["x"],
+        output_names=["qa", "sa", "ra"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=64)
+def _nax_a8_verify_kernel(
+    dtype: mx.Dtype,
+    bits: int,
+    gs: int,
+    bm: int,
+    n_sgs: int,
+    sg_n: int,
+):
+    bn = n_sgs * sg_n
+    threads = n_sgs * 32
+    w_passes = sg_n // 16
+    is_bf16 = dtype == mx.bfloat16
+    out_t = "bfloat" if is_bf16 else "half"
+    zw = 8 if bits == 4 else 128
+
+    if bits == 4:
+        packed_k_expr = "uint32_t(K) / 8u"
+        w_unpack = """
+        const uint4 p = *(const device uint4*)(w + uint64_t(gn) * uint64_t(PACKED_K) + (k_sub >> 3u));
+        const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
+        #pragma unroll
+        for (uint32_t wi = 0u; wi < 4u; ++wi) {
+          const uint32_t word = ws[wi];
+          wdst[wi * 8u + 0u] = int8_t(int32_t((word >> 0u) & 0xFu) - 8);
+          wdst[wi * 8u + 1u] = int8_t(int32_t((word >> 4u) & 0xFu) - 8);
+          wdst[wi * 8u + 2u] = int8_t(int32_t((word >> 8u) & 0xFu) - 8);
+          wdst[wi * 8u + 3u] = int8_t(int32_t((word >> 12u) & 0xFu) - 8);
+          wdst[wi * 8u + 4u] = int8_t(int32_t((word >> 16u) & 0xFu) - 8);
+          wdst[wi * 8u + 5u] = int8_t(int32_t((word >> 20u) & 0xFu) - 8);
+          wdst[wi * 8u + 6u] = int8_t(int32_t((word >> 24u) & 0xFu) - 8);
+          wdst[wi * 8u + 7u] = int8_t(int32_t((word >> 28u) & 0xFu) - 8);
+        }"""
+    else:
+        packed_k_expr = "uint32_t(K) / 4u"
+        # Unsigned uint8 [0..255] -> signed int8 [-128..127] via XOR 0x80;
+        # compensated exactly by +128 * ra[m, g] in int32 before scale multiply.
+        w_unpack = """
+        const device uint4* wp = reinterpret_cast<const device uint4*>(
+            w + uint64_t(gn) * uint64_t(PACKED_K) + (k_sub >> 2u));
+        threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(wdst);
+        wd4[0] = wp[0] ^ uint4(0x80808080u);
+        wd4[1] = wp[1] ^ uint4(0x80808080u);"""
+
+    w_loads = []
+    for wp in range(w_passes):
+        w_loads.append(f"""
+    {{
+      const uint32_t rl = {wp * 16}u + r_local;
+      const uint32_t gn = n_tile + sg * {sg_n}u + rl;
+      threadgroup int8_t* wdst = &tg.w[sg][rl * 64u + h_idx * 32u];
+      if (gn < uint32_t(N)) {{
+        const uint32_t k_sub = k0 + h_idx * 32u;
+        {w_unpack}
+      }} else {{
+        threadgroup uint4* z4 = reinterpret_cast<threadgroup uint4*>(wdst);
+        z4[0] = uint4(0u); z4[1] = uint4(0u);
+      }}
+    }}""")
+    w_load_str = "\n".join(w_loads)
+
+    if gs == 32:
+        deq_step = f"""
+    for (uint32_t half_k = 0u; half_k < 2u; ++half_k) {{
+      const uint32_t g = (k0 + half_k * 32u) / 32u;
+      if (tid < {bm}u) {{
+        if (tid < m_valid) {{
+          const uint64_t off = uint64_t(m_tile + tid) * uint64_t(NUM_GROUPS) + uint64_t(g);
+          tg.sa[tid] = sa[off];
+          tg.ra[tid] = ra[off];
+        }} else {{
+          tg.sa[tid] = 0.0f;
+          tg.ra[tid] = 0;
+        }}
+      }}
+      for (uint32_t rl = lane; rl < {sg_n}u; rl += 32u) {{
+        const uint32_t gn = n_tile + sg * {sg_n}u + rl;
+        if (gn < uint32_t(N)) {{
+          const uint64_t woff = uint64_t(gn) * uint64_t(NUM_GROUPS) + uint64_t(g);
+          tg.sw[sg][rl] = float(scales[woff]);
+          tg.bw[sg][rl] = float(biases[woff]);
+        }} else {{
+          tg.sw[sg][rl] = 0.0f;
+          tg.bw[sg][rl] = 0.0f;
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+        if (ct.is_valid_element(i)) ct[i] = 0;
+      }}
+      if (half_k == 0u) {{
+        mm.run(sA_lo, sB_lo, ct);
+      }} else {{
+        mm.run(sA_hi, sB_hi, ct);
+      }}
+      #pragma unroll
+      for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+        if (ct.is_valid_element(i)) {{
+          const auto coord = ct.get_multidimensional_index(i);
+          const uint32_t ln = uint32_t(coord[0]);
+          const uint32_t lm = uint32_t(coord[1]);
+          const float sav = tg.sa[lm];
+          const int32_t rav = tg.ra[lm];
+          if (isnan(sav)) {{
+            acc[i] = sav;
+          }} else {{
+            const int32_t udot = ct[i] + {zw} * rav;
+            acc[i] = fma(sav, fma(tg.sw[sg][ln], float(udot), tg.bw[sg][ln] * float(rav)), acc[i]);
+          }}
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}"""
+    elif gs == 64:
+        deq_step = f"""
+    {{
+      const uint32_t g = k0 / 64u;
+      if (tid < {bm}u) {{
+        if (tid < m_valid) {{
+          const uint64_t off = uint64_t(m_tile + tid) * uint64_t(NUM_GROUPS) + uint64_t(g);
+          tg.sa[tid] = sa[off];
+          tg.ra[tid] = ra[off];
+        }} else {{
+          tg.sa[tid] = 0.0f;
+          tg.ra[tid] = 0;
+        }}
+      }}
+      for (uint32_t rl = lane; rl < {sg_n}u; rl += 32u) {{
+        const uint32_t gn = n_tile + sg * {sg_n}u + rl;
+        if (gn < uint32_t(N)) {{
+          const uint64_t woff = uint64_t(gn) * uint64_t(NUM_GROUPS) + uint64_t(g);
+          tg.sw[sg][rl] = float(scales[woff]);
+          tg.bw[sg][rl] = float(biases[woff]);
+        }} else {{
+          tg.sw[sg][rl] = 0.0f;
+          tg.bw[sg][rl] = 0.0f;
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+        if (ct.is_valid_element(i)) ct[i] = 0;
+      }}
+      mm.run(sA_lo, sB_lo, ct);
+      mm.run(sA_hi, sB_hi, ct);
+      #pragma unroll
+      for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+        if (ct.is_valid_element(i)) {{
+          const auto coord = ct.get_multidimensional_index(i);
+          const uint32_t ln = uint32_t(coord[0]);
+          const uint32_t lm = uint32_t(coord[1]);
+          const float sav = tg.sa[lm];
+          const int32_t rav = tg.ra[lm];
+          if (isnan(sav)) {{
+            acc[i] = sav;
+          }} else {{
+            const int32_t udot = ct[i] + {zw} * rav;
+            acc[i] = fma(sav, fma(tg.sw[sg][ln], float(udot), tg.bw[sg][ln] * float(rav)), acc[i]);
+          }}
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}"""
+    else:
+        # gs == 128: accumulate two 64-wide K iterations before one FP32 dequantize.
+        deq_step = f"""
+    {{
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if ((k0 & 64u) == 0u) {{
+        #pragma unroll
+        for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+          if (ct.is_valid_element(i)) ct[i] = 0;
+        }}
+      }}
+      mm.run(sA_lo, sB_lo, ct);
+      mm.run(sA_hi, sB_hi, ct);
+      if ((k0 & 64u) == 64u) {{
+        const uint32_t g = k0 / 128u;
+        if (tid < {bm}u) {{
+          if (tid < m_valid) {{
+            const uint64_t off = uint64_t(m_tile + tid) * uint64_t(NUM_GROUPS) + uint64_t(g);
+            tg.sa[tid] = sa[off];
+            tg.ra[tid] = ra[off];
+          }} else {{
+            tg.sa[tid] = 0.0f;
+            tg.ra[tid] = 0;
+          }}
+        }}
+        for (uint32_t rl = lane; rl < {sg_n}u; rl += 32u) {{
+          const uint32_t gn = n_tile + sg * {sg_n}u + rl;
+          if (gn < uint32_t(N)) {{
+            const uint64_t woff = uint64_t(gn) * uint64_t(NUM_GROUPS) + uint64_t(g);
+            tg.sw[sg][rl] = float(scales[woff]);
+            tg.bw[sg][rl] = float(biases[woff]);
+          }} else {{
+            tg.sw[sg][rl] = 0.0f;
+            tg.bw[sg][rl] = 0.0f;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+          if (ct.is_valid_element(i)) {{
+            const auto coord = ct.get_multidimensional_index(i);
+            const uint32_t ln = uint32_t(coord[0]);
+            const uint32_t lm = uint32_t(coord[1]);
+            const float sav = tg.sa[lm];
+            const int32_t rav = tg.ra[lm];
+            if (isnan(sav)) {{
+              acc[i] = sav;
+            }} else {{
+              const int32_t udot = ct[i] + {zw} * rav;
+              acc[i] = fma(sav, fma(tg.sw[sg][ln], float(udot), tg.bw[sg][ln] * float(rav)), acc[i]);
+            }}
+          }}
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}"""
+
+    src = f"""
+  constexpr uint32_t NUM_GROUPS = uint32_t(K) / {gs}u;
+  constexpr uint32_t PACKED_K = {packed_k_expr};
+  const uint32_t n_tile = threadgroup_position_in_grid.x * {bn}u;
+  const uint32_t m_tile = threadgroup_position_in_grid.y * {bm}u;
+  if (n_tile >= uint32_t(N) || m_tile >= uint32_t(M)) return;
+
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint32_t m_valid = min({bm}u, uint32_t(M) - m_tile);
+
+  struct TgMem {{
+    int8_t x[{bm * 64}];
+    int8_t w[{n_sgs}][{sg_n * 64}];
+    float sw[{n_sgs}][{sg_n}];
+    float bw[{n_sgs}][{sg_n}];
+    float sa[{bm}];
+    int32_t ra[{bm}];
+  }};
+  threadgroup TgMem tg;
+
+  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+      {bm}, {sg_n}, 32, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+
+  auto tA = tensor<threadgroup int8_t, extents<int, 64, {bm}>, tensor_inline>(&tg.x[0], extents<int, 64, {bm}>());
+  auto tB = tensor<threadgroup int8_t, extents<int, 64, {sg_n}>, tensor_inline>(&tg.w[sg][0], extents<int, 64, {sg_n}>());
+  auto sA_lo = tA.slice<32, {bm}>(0, 0);
+  auto sA_hi = tA.slice<32, {bm}>(32, 0);
+  auto sB_lo = tB.slice<32, {sg_n}>(0, 0);
+  auto sB_hi = tB.slice<32, {sg_n}>(32, 0);
+  auto ct = mm.get_destination_cooperative_tensor<decltype(sA_lo), decltype(sB_lo), int32_t>();
+
+  float acc[32];
+  #pragma unroll
+  for (uint16_t i = 0; i < 32u; ++i) {{
+    acc[i] = 0.0f;
+  }}
+
+  const uint32_t r_local = lane >> 1u;
+  const uint32_t h_idx = lane & 1u;
+
+  for (uint32_t k0 = 0u; k0 < uint32_t(K); k0 += 64u) {{
+    for (uint32_t idx = tid * 16u; idx < {bm * 64}u; idx += {threads * 16}u) {{
+      const uint32_t xr = idx >> 6u;
+      const uint32_t xc = idx & 63u;
+      threadgroup uint4* xd = reinterpret_cast<threadgroup uint4*>(&tg.x[idx]);
+      if (xr < m_valid) {{
+        *xd = *(const device uint4*)(qa + uint64_t(m_tile + xr) * uint64_t(K) + uint64_t(k0 + xc));
+      }} else {{
+        *xd = uint4(0u);
+      }}
+    }}
+    {w_load_str}
+    {deq_step}
+  }}
+
+  #pragma unroll
+  for (uint16_t i = 0; i < ct.get_capacity(); ++i) {{
+    if (ct.is_valid_element(i)) {{
+      const auto coord = ct.get_multidimensional_index(i);
+      const uint32_t gn = n_tile + sg * {sg_n}u + uint32_t(coord[0]);
+      const uint32_t gm = m_tile + uint32_t(coord[1]);
+      if (gm < uint32_t(M) && gn < uint32_t(N)) {{
+        out[uint64_t(gm) * uint64_t(N) + uint64_t(gn)] = {out_t}(acc[i]);
+      }}
+    }}
+  }}
+"""
+    dt_tag = "bf16" if is_bf16 else "fp16"
+    kern = mx.fast.metal_kernel(
+        name=f"mtplx_nax_w{bits}a8_verify_{dt_tag}_g{gs}_bm{bm}_s{n_sgs}x{sg_n}",
+        input_names=["qa", "sa", "ra", "w", "scales", "biases"],
+        output_names=["out"],
+        header=_v3_preamble(use_mpp=True, dtype=dtype),
+        source=src,
+        ensure_row_contiguous=True,
+    )
+    return kern, bn, threads
+
+
+def nax_a8_verify_supported(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    *,
+    group_size: int = 64,
+    bits: int = 4,
+    mode: str = "affine",
+    min_n: int | None = None,
+    min_rows: int | None = None,
+    max_rows: int | None = None,
+) -> bool:
+    """Eligibility predicate for INT8-activation NAX verify (W4A8 / W8A8, M=2..16)."""
+    if not nax_verify_enabled():
+        return False
+    b = int(bits)
+    gs = int(group_size)
+    if b not in SUPPORTED_A8_BITS or gs not in SUPPORTED_A8_GROUPS:
+        return False
+    if str(mode or "affine").lower() != "affine" or biases is None:
+        return False
+    if x.dtype not in SUPPORTED_DTYPES or scales.dtype != x.dtype or biases.dtype != x.dtype:
+        return False
+    if x.ndim < 2 or weight.ndim != 2 or weight.dtype != mx.uint32:
+        return False
+    rows = 1
+    for dim in x.shape[:-1]:
+        rows *= int(dim)
+    eff_min_rows = resolved_min_rows() if min_rows is None else int(min_rows)
+    eff_max_rows = resolved_max_rows() if max_rows is None else int(max_rows)
+    if rows < eff_min_rows or rows > eff_max_rows:
+        return False
+    k = int(x.shape[-1])
+    n = int(weight.shape[0])
+    eff_min_n = resolved_min_n() if min_n is None else int(min_n)
+    k_align = max(64, gs)
+    if k < k_align or (k % k_align) != 0 or n < eff_min_n:
+        return False
+    if int(weight.shape[1]) != (k * b) // 32:
+        return False
+    return int(scales.shape[0]) == n and int(scales.shape[1]) == k // gs
+
+
+def nax_a8_verify_matmul(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    *,
+    group_size: int = 64,
+    bits: int = 4,
+) -> mx.array:
+    """Compute dynamic per-group INT8-activation NAX verify projection (W4A8 / W8A8)."""
+    orig_lead = x.shape[:-1]
+    k = int(x.shape[-1])
+    m = 1
+    for dim in orig_lead:
+        m *= int(dim)
+    n = int(weight.shape[0])
+    gs = int(group_size)
+    b = int(bits)
+    x2 = x.reshape(m, k)
+    ng = k // gs
+    qkern = _quantize_x_a8_verify_kernel(x2.dtype, gs)
+    qa, sa, ra = qkern(
+        inputs=[x2],
+        template=[("M", m), ("K", k)],
+        grid=(ng * 32, m, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(m, k), (m, ng), (m, ng)],
+        output_dtypes=[mx.int8, mx.float32, mx.int32],
+    )
+    bm, n_sgs, sg_n, _split_k = _select_q4_tile(m, n, k)
+    kern, bn, threads = _nax_a8_verify_kernel(x2.dtype, b, gs, bm, n_sgs, sg_n)
+    gx = ((n + bn - 1) // bn) * threads
+    gy = (m + bm - 1) // bm
+    (out2,) = kern(
+        inputs=[qa, sa, ra, weight, scales, biases],
+        template=[("M", m), ("K", k), ("N", n)],
+        grid=(gx, gy, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(m, n)],
+        output_dtypes=[x2.dtype],
+    )
     return out2.reshape(*orig_lead, n)
 
 
@@ -574,18 +1105,18 @@ def install_smode_q4_verify_packs(rt: Any, *, group_size: int = 64) -> dict[str,
                 installed += 1
                 extra_bytes += int(pack[0].nbytes + pack[1].nbytes + pack[2].nbytes)
 
-    # Keep hc_verify_q8 on 2048-wide trunks (35B) unless MTPLX_QWEN4_HC_VERIFY_Q4=1
-    # is explicitly requested: hc_q4 saved only 0.09 ms while adding 180 MB RAM and
-    # degrading speculative drafter tap acceptance on long verbatim edits.
+    # Strictly inside opt-in S-Mode, bind 4-bit g64 hyper-connection verify
+    # packs across ALL eligible Qwen4 trunks (including 2048-wide qwen4_moe /
+    # 35B and 2560-wide qwen4_exp / Flash-Next, BF16 + FP16 siblings) unless
+    # the operator explicitly disabled MTPLX_QWEN4_HC_VERIFY_Q4=0.
     hc_q4_modules = 0
     try:
-        from mtplx.kernels.hc_verify_read_q4 import bind_model_hc_q4, hc_verify_q4_enabled
+        from mtplx.kernels.hc_verify_read_q4 import (
+            bind_model_hc_q4,
+            hc_verify_q4_smode_enabled,
+        )
 
-        hidden_size = int(getattr(getattr(inner, "args", None), "hidden_size", 0) or 0)
-        if not hidden_size and layers:
-            hm = getattr(layers[0], "attn_hyper_connection", None)
-            hidden_size = int(getattr(hm, "hidden_size", 0) or 0)
-        if hc_verify_q4_enabled() or hidden_size > 2048:
+        if hc_verify_q4_smode_enabled():
             hc_rep = bind_model_hc_q4(model, group_size=int(group_size), force=True)
             hc_q4_modules = int(hc_rep.get("modules", 0) or 0)
             extra_bytes += int(hc_rep.get("bytes", 0) or 0)
@@ -613,6 +1144,10 @@ def smode_verify_q4_linear(
     """Execute a 4-bit S-Mode verify shadow pack using the measured fastest kernel for ``M``."""
 
     w4, s4, b4, gs = pack
+    if nax_int8_verify_enabled() and nax_a8_verify_supported(
+        x, w4, s4, b4, group_size=gs, bits=4, mode="affine"
+    ):
+        return nax_a8_verify_matmul(x, w4, s4, b4, group_size=gs, bits=4)
     if nax_q4_supported(x, w4, s4, b4, group_size=gs, bits=4, mode="affine"):
         return nax_q4_matmul(x, w4, s4, b4, group_size=gs)
     return mx.quantized_matmul(
@@ -628,14 +1163,29 @@ def smode_verify_q4_linear(
 
 
 __all__ = [
+    "DEFAULT_MIN_N",
+    "ENV_NAX_INT8",
+    "ENV_NAX_MAX_ROWS",
+    "ENV_NAX_MIN_N",
+    "ENV_NAX_MIN_ROWS",
+    "ENV_NAX_NARROW_TILES",
     "ENV_NAX_VERIFY",
     "ENV_SMODE_Q4_PACKS",
     "MAX_NAX_ROWS",
     "MIN_NAX_ROWS",
+    "SUPPORTED_A8_BITS",
+    "SUPPORTED_A8_GROUPS",
     "install_smode_q4_verify_packs",
+    "nax_a8_verify_matmul",
+    "nax_a8_verify_supported",
+    "nax_int8_verify_enabled",
+    "nax_narrow_tile_available",
     "nax_q4_matmul",
     "nax_q4_supported",
     "nax_verify_enabled",
+    "resolved_max_rows",
+    "resolved_min_n",
+    "resolved_min_rows",
     "smode_nax_verify_active",
     "smode_nax_verify_scope",
     "smode_verify_q4_linear",

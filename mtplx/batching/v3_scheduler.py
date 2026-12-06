@@ -98,9 +98,11 @@ DEFAULT_MIN_COALESCE_PREFIX_TOKENS: int = 64
 #: Default per-CB target duration (ms) for interactive watchdog safety (#422).
 DEFAULT_TARGET_CB_MS: float = 8.0
 #: Default maximum decode pause before decoding preempts prefill chunks.
-DEFAULT_MAX_DECODE_PAUSE_S: float = 0.25
+DEFAULT_MAX_DECODE_PAUSE_S: float = 0.12
 #: Default short-prefill fast-track threshold (tokens).
-DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 2048
+DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
+#: Default per-chunk token cap while active decoders are waiting (prevents 250-750 ms hitches).
+DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS: int = 512
 
 
 # ----------------------------------------- Device-throughput-scaled CB caps
@@ -820,6 +822,7 @@ class V3SchedulerConfig:
     max_rows_per_microbatch: int = MAX_MICROBATCH_ROWS
     device_profile: DeviceWorkProfile = field(default_factory=detect_device_work_profile)
     prefill_chunk_tokens: int = 2048
+    active_decode_prefill_chunk_tokens: int = DEFAULT_ACTIVE_DECODE_PREFILL_CHUNK_TOKENS
     short_prefill_fast_track_tokens: int = DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS
     prefill_drr_quantum_tokens: int = 2048
     max_decode_pause_s: float = DEFAULT_MAX_DECODE_PAUSE_S
@@ -1941,24 +1944,35 @@ class V3ContinuousScheduler:
                 del self._prefix_waiting[req_id]
 
                 if outcome.status in (PrefixWaitStatus.COMPLETED, PrefixWaitStatus.CACHE_HIT):
-                    slot.prefix_matched_tokens = outcome.matched_prefix_tokens
-                    slot.prefix_restored_tokens = outcome.matched_prefix_tokens
-                    slot.prompt_tokens_done = min(slot.prompt_len, outcome.matched_prefix_tokens)
-                    slot.committed_base_offset = slot.prompt_tokens_done
-                    self.stats.prefix_matched_tokens += outcome.matched_prefix_tokens
-                    self.stats.prefix_restored_tokens += outcome.matched_prefix_tokens
-                    if outcome.lease is not None and self.config.enable_cow_prefix:
-                        slot.cow_view = CowSlotView(
-                            slot_id=slot.slot_id,
-                            generation=slot.generation,
-                            execution_profile_digest=slot.execution_profile_digest,
-                            bank_schema_version=slot.bank_schema_version,
-                            compute_mode=slot.compute_mode,
-                            kv_layout=slot.kv_layout,
-                            page_size_tokens=self.config.page_size_tokens,
-                            lease=outcome.lease,
-                            page_id_allocator=self.cow_store.allocate_private_page_id,
+                    if self.config.enable_cow_prefix:
+                        slot.prefix_matched_tokens = outcome.matched_prefix_tokens
+                        slot.prefix_restored_tokens = outcome.matched_prefix_tokens
+                        slot.prompt_tokens_done = min(slot.prompt_len, outcome.matched_prefix_tokens)
+                        slot.committed_base_offset = slot.prompt_tokens_done
+                        self.stats.prefix_matched_tokens += outcome.matched_prefix_tokens
+                        self.stats.prefix_restored_tokens += outcome.matched_prefix_tokens
+                        if outcome.lease is not None:
+                            slot.cow_view = CowSlotView(
+                                slot_id=slot.slot_id,
+                                generation=slot.generation,
+                                execution_profile_digest=slot.execution_profile_digest,
+                                bank_schema_version=slot.bank_schema_version,
+                                compute_mode=slot.compute_mode,
+                                kv_layout=slot.kv_layout,
+                                page_size_tokens=self.config.page_size_tokens,
+                                lease=outcome.lease,
+                                page_id_allocator=self.cow_store.allocate_private_page_id,
+                            )
+                    else:
+                        # Non-COW coalescing (e.g. Qwen4 SessionBank-backed restore):
+                        # release the synthetic COW lease and keep prompt_tokens_done=0
+                        # so the driver restores real KV/GDN/MTP state from SessionBank
+                        # (or safely prefills from 0 if the bank entry was evicted).
+                        outcome.release_lease()
+                        slot.metadata["_coalesced_prefix_tokens"] = int(
+                            outcome.matched_prefix_tokens
                         )
+                        slot.prefix_key = None
                     slot.prefix_ticket = None
                     slot.held_at_release_epoch = None
                     # Re-insert at front so followers that already waited finish suffix fast!
@@ -2152,23 +2166,29 @@ class V3ContinuousScheduler:
                                 if ticket.lease is not None
                                 else slot.shared_prefix_tokens
                             )
-                            slot.prefix_matched_tokens = matched
-                            slot.prefix_restored_tokens = matched
-                            slot.prompt_tokens_done = min(slot.prompt_len, matched)
-                            slot.committed_base_offset = slot.prompt_tokens_done
-                            if ticket.lease is not None and self.config.enable_cow_prefix:
-                                slot.cow_view = CowSlotView(
-                                    slot_id=self._next_slot_id,
-                                    generation=self._generation_counter,
-                                    execution_profile_digest=slot.execution_profile_digest,
-                                    bank_schema_version=slot.bank_schema_version,
-                                    compute_mode=slot.compute_mode,
-                                    kv_layout=slot.kv_layout,
-                                    page_size_tokens=self.config.page_size_tokens,
-                                    lease=ticket.lease,
-                                    page_id_allocator=self.cow_store.allocate_private_page_id,
-                                )
-                                tentative_lease_attached = True
+                            if self.config.enable_cow_prefix:
+                                slot.prefix_matched_tokens = matched
+                                slot.prefix_restored_tokens = matched
+                                slot.prompt_tokens_done = min(slot.prompt_len, matched)
+                                slot.committed_base_offset = slot.prompt_tokens_done
+                                if ticket.lease is not None:
+                                    slot.cow_view = CowSlotView(
+                                        slot_id=self._next_slot_id,
+                                        generation=self._generation_counter,
+                                        execution_profile_digest=slot.execution_profile_digest,
+                                        bank_schema_version=slot.bank_schema_version,
+                                        compute_mode=slot.compute_mode,
+                                        kv_layout=slot.kv_layout,
+                                        page_size_tokens=self.config.page_size_tokens,
+                                        lease=ticket.lease,
+                                        page_id_allocator=self.cow_store.allocate_private_page_id,
+                                    )
+                                    tentative_lease_attached = True
+                            else:
+                                if ticket.lease is not None:
+                                    ticket.lease.release()
+                                slot.metadata["_coalesced_prefix_tokens"] = int(matched)
+                                slot.prefix_key = None
 
                     # Step 2: Physical memory admission check.
                     slot_kv_bpt = self.config.kv_bytes_per_token_for_slot(
@@ -2272,24 +2292,30 @@ class V3ContinuousScheduler:
                                 if leader_ticket.lease is not None
                                 else slot.shared_prefix_tokens
                             )
-                            slot.prefix_matched_tokens = matched
-                            slot.prefix_restored_tokens = matched
-                            slot.prompt_tokens_done = min(slot.prompt_len, matched)
-                            slot.committed_base_offset = slot.prompt_tokens_done
-                            self.stats.prefix_matched_tokens += matched
-                            self.stats.prefix_restored_tokens += matched
-                            if leader_ticket.lease is not None and self.config.enable_cow_prefix:
-                                slot.cow_view = CowSlotView(
-                                    slot_id=self._next_slot_id,
-                                    generation=self._generation_counter,
-                                    execution_profile_digest=slot.execution_profile_digest,
-                                    bank_schema_version=slot.bank_schema_version,
-                                    compute_mode=slot.compute_mode,
-                                    kv_layout=slot.kv_layout,
-                                    page_size_tokens=self.config.page_size_tokens,
-                                    lease=leader_ticket.lease,
-                                    page_id_allocator=self.cow_store.allocate_private_page_id,
-                                )
+                            if self.config.enable_cow_prefix:
+                                slot.prefix_matched_tokens = matched
+                                slot.prefix_restored_tokens = matched
+                                slot.prompt_tokens_done = min(slot.prompt_len, matched)
+                                slot.committed_base_offset = slot.prompt_tokens_done
+                                self.stats.prefix_matched_tokens += matched
+                                self.stats.prefix_restored_tokens += matched
+                                if leader_ticket.lease is not None:
+                                    slot.cow_view = CowSlotView(
+                                        slot_id=self._next_slot_id,
+                                        generation=self._generation_counter,
+                                        execution_profile_digest=slot.execution_profile_digest,
+                                        bank_schema_version=slot.bank_schema_version,
+                                        compute_mode=slot.compute_mode,
+                                        kv_layout=slot.kv_layout,
+                                        page_size_tokens=self.config.page_size_tokens,
+                                        lease=leader_ticket.lease,
+                                        page_id_allocator=self.cow_store.allocate_private_page_id,
+                                    )
+                            else:
+                                if leader_ticket.lease is not None:
+                                    leader_ticket.lease.release()
+                                slot.metadata["_coalesced_prefix_tokens"] = int(matched)
+                                slot.prefix_key = None
 
                     # Step 4: Admit slot!
                     del self._waiting[idx]
@@ -2463,6 +2489,12 @@ class V3ContinuousScheduler:
                 kv_len=slot.prompt_tokens_done,
                 requested_chunk_cap=self.config.prefill_chunk_tokens,
             )
+            has_live_decoders = any(
+                not s.is_terminal and not s.cancel_event.is_set()
+                for s in self._decode_ready
+            )
+            if has_live_decoders and int(self.config.active_decode_prefill_chunk_tokens) > 0:
+                cb_chunk = min(cb_chunk, int(self.config.active_decode_prefill_chunk_tokens))
             token_budget = min(remaining, max(1, cb_chunk))
             # If this slot is a prefix leader and hasn't reached the shared prefix
             # boundary yet, align the chunk cleanly onto shared_prefix_tokens so
@@ -3038,6 +3070,12 @@ class V3ContinuousScheduler:
         engine_active: bool = True,
         engine_version: str = "0.7.0",
         native_rounds: int | None = None,
+        prefill_native_steps: int = 0,
+        prefill_total_steps: int = 0,
+        draft_native_rounds: int = 0,
+        draft_total_rounds: int = 0,
+        verify_native_rounds: int | None = None,
+        verify_total_rounds: int | None = None,
         decline_counters: Mapping[str, int] | None = None,
         actual_peak_bytes: int = 0,
         energy_source: EnergySource = EnergySource.UNAVAILABLE,
@@ -3046,29 +3084,52 @@ class V3ContinuousScheduler:
         """Populate Contract C6 ``RuntimeReceipt`` for /health, CLI, and App HUD."""
         with self._lock:
             total_rounds = self.stats.decode_rounds
+            # Never fabricate native_rounds == total_rounds when site counters were not observed.
+            observed_native = 0 if native_rounds is None else max(0, int(native_rounds))
             admitted_bytes = (
                 self.config.storage_admission.total_projected_peak_bytes
                 if self.config.storage_admission is not None
                 else int(self.config.total_kv_budget_bytes or 0)
             )
-            return RuntimeReceipt(
-                engine_active=engine_active,
-                engine_version=engine_version,
-                engine_api_version=NATIVE_API_VERSION,
-                compute_mode=self.config.compute_mode,
-                chip_tier=self.config.device_profile.chip_tier,
-                profile_digest=self.config.profile_digest,
-                total_rounds=total_rounds,
-                native_rounds=total_rounds if native_rounds is None else int(native_rounds),
-                decline_counters=dict(decline_counters or {}),
-                admitted_bytes=admitted_bytes,
-                actual_peak_bytes=max(0, int(actual_peak_bytes)),
-                prefix_matched_tokens=self.stats.prefix_matched_tokens,
-                prefix_restored_tokens=self.stats.prefix_restored_tokens,
-                prefix_recomputed_tokens=self.stats.prefix_recomputed_tokens,
-                energy_source=energy_source,
-                energy_joules=energy_joules,
-            )
+            receipt_kwargs: dict[str, Any] = {
+                "engine_active": engine_active,
+                "engine_version": engine_version,
+                "engine_api_version": NATIVE_API_VERSION,
+                "compute_mode": self.config.compute_mode,
+                "chip_tier": self.config.device_profile.chip_tier,
+                "profile_digest": self.config.profile_digest,
+                "total_rounds": total_rounds,
+                "native_rounds": observed_native,
+                "decline_counters": dict(decline_counters or {}),
+                "admitted_bytes": admitted_bytes,
+                "actual_peak_bytes": max(0, int(actual_peak_bytes)),
+                "prefix_matched_tokens": self.stats.prefix_matched_tokens,
+                "prefix_restored_tokens": self.stats.prefix_restored_tokens,
+                "prefix_recomputed_tokens": self.stats.prefix_recomputed_tokens,
+                "energy_source": energy_source,
+                "energy_joules": energy_joules,
+            }
+            optional_stage = {
+                "prefill_native_steps": max(0, int(prefill_native_steps)),
+                "prefill_total_steps": max(0, int(prefill_total_steps)),
+                "draft_native_rounds": max(0, int(draft_native_rounds)),
+                "draft_total_rounds": max(0, int(draft_total_rounds)),
+                "verify_native_rounds": (
+                    observed_native
+                    if verify_native_rounds is None
+                    else max(0, int(verify_native_rounds))
+                ),
+                "verify_total_rounds": (
+                    total_rounds
+                    if verify_total_rounds is None
+                    else max(0, int(verify_total_rounds))
+                ),
+            }
+            known_fields = getattr(RuntimeReceipt, "__dataclass_fields__", {})
+            for field_name, field_val in optional_stage.items():
+                if field_name in known_fields:
+                    receipt_kwargs[field_name] = field_val
+            return RuntimeReceipt(**receipt_kwargs)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -3129,6 +3190,7 @@ class V3ServerSchedulerAdapter:
         )
         self._pump_lock = threading.Lock()
         self._pump_scheduled = False
+        self._pump_wakeup_pending = False
         self._owner_thread_id: int | None = None
         self._pending_owner_shutdown_future: Any = None
 
@@ -3229,31 +3291,51 @@ class V3ServerSchedulerAdapter:
         if not callable(submit_fg):
             return
         with self._pump_lock:
+            self._pump_wakeup_pending = True
             if self._pump_scheduled:
                 return
             self._pump_scheduled = True
+            self._pump_wakeup_pending = False
         try:
             submit_fg(self._owner_pump, batch_key="v3.scheduler")
         except BaseException:
             with self._pump_lock:
                 self._pump_scheduled = False
+                self._pump_wakeup_pending = False
             raise
 
     def _owner_pump(self) -> None:
         self._owner_thread_id = threading.get_ident()
         made_progress = False
+        step_failed = False
         try:
-            while self.scheduler.step():
+            while True:
+                with self._pump_lock:
+                    self._pump_wakeup_pending = False
+                if not self.scheduler.step():
+                    with self._pump_lock:
+                        if self._pump_wakeup_pending and self.scheduler.has_pending_work():
+                            continue
+                    break
                 made_progress = True
                 pending = getattr(self.model_scheduler, "foreground_pending", None)
                 if callable(pending) and int(pending()) > 0:
                     break
+        except BaseException:
+            step_failed = True
+            raise
         finally:
             reschedule = False
             with self._pump_lock:
-                if made_progress and self.scheduler.has_pending_work():
+                if (
+                    not step_failed
+                    and (made_progress or self._pump_wakeup_pending)
+                    and self.scheduler.has_pending_work()
+                ):
+                    self._pump_wakeup_pending = False
                     reschedule = True
                 else:
+                    self._pump_wakeup_pending = False
                     self._pump_scheduled = False
             if reschedule:
                 submit_fg = getattr(self.model_scheduler, "submit_foreground", None)
@@ -3263,10 +3345,12 @@ class V3ServerSchedulerAdapter:
                     except BaseException:
                         with self._pump_lock:
                             self._pump_scheduled = False
+                            self._pump_wakeup_pending = False
                         raise
                 else:
                     with self._pump_lock:
                         self._pump_scheduled = False
+                        self._pump_wakeup_pending = False
 
     def build_runtime_receipt(self, **kwargs: Any) -> RuntimeReceipt:
         return self.scheduler.build_runtime_receipt(**kwargs)

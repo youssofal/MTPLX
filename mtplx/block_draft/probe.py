@@ -128,32 +128,40 @@ class TargetSession:
     def _commit(self, pending: Any, keep: int, verified: int) -> bool:
         return commit_captured_prefix(self.cache, pending, keep, verified)
 
+    def _make_tap_dict(self, layers: Sequence[int]) -> dict[Any, Any]:
+        return dict.fromkeys(layers)
+
     def prefill(
         self, prompt_ids: Sequence[int], layers: Sequence[int], tail: int
     ) -> tuple[mx.array, dict[int, mx.array]]:
         """Read the prompt; return its last row's logits and each tap layer's last ``tail`` rows."""
 
         total = len(prompt_ids)
-        tap_from = max(0, total - tail)
+        tap_from = max(0, total - max(0, int(tail)))
         tails: dict[int, list[mx.array]] = {layer: [] for layer in layers}
         logits = None
         for start in range(0, total, PREFILL_CHUNK):
             end = min(total, start + PREFILL_CHUNK)
             last = end == total
-            taps = dict.fromkeys(layers) if end > tap_from else None
+            taps = self._make_tap_dict(layers) if (layers and end > tap_from) else None
             with attention_phase("prefill"):
-                logits = self.model(
+                chunk_logits = self.model(
                     mx.array([list(prompt_ids[start:end])], dtype=mx.int32),
                     cache=self.cache,
                     emit_logits=last,
                     logits_keep=1,
                     taps=taps,
                 )
+            if last:
+                logits = chunk_logits
             fresh = []
             slice_from = max(0, tap_from - start)
-            for layer, tap in (taps or {}).items():
-                tails[layer].append(self._rows(tap[:, slice_from:, :], layer)[0])
-                fresh.append(tails[layer][-1])
+            if taps is not None:
+                for layer in layers:
+                    tap = taps.get(layer)
+                    if tap is not None:
+                        tails[layer].append(self._rows(tap[:, slice_from:, :], layer)[0])
+                        fresh.append(tails[layer][-1])
             mx.eval([entry.state for entry in self.cache], fresh, logits if last else [])
             mx.clear_cache()
         if self._finish_prefill is not None:
@@ -165,7 +173,7 @@ class TargetSession:
         """Run the target over ``block``; return per-row logits and the taps of ``layers``,
         concatenated in that order. ``commit`` must follow."""
 
-        taps = dict.fromkeys(layers)
+        taps = self._make_tap_dict(layers)
         logits, pending = self._verify_forward(mx.array([list(block)], dtype=mx.int32), taps)
         joined = mx.concatenate([self._rows(taps[layer], layer)[0] for layer in layers], axis=-1)
         mx.eval(logits, joined)
@@ -209,8 +217,15 @@ def reduce_widened_tap(
     tap: mx.array,
     *,
     hidden_size: int | None = None,
+    mode: str = "next_attn_hc",
 ) -> mx.array:
     """Reduce a widened hyper-connection tap to ``[..., hidden]``.
+
+    Default ``mode="next_attn_hc"`` reads the next layer's hyper-connection
+    mixer input (``layers[layer_idx + 1].attn_hyper_connection(tap)[0]``, or
+    ``inner.hyper_connection_mixer(tap)`` on the terminal layer). Optional
+    ``mode="stream_mean"`` averages across the widened streams strictly for
+    explicit ablation.
 
     1. If ``tap`` already has trailing width ``hidden_size`` (e.g. a
        pre-reduced verify hook returning ``mixed_a`` directly), return it
@@ -230,6 +245,10 @@ def reduce_widened_tap(
     )
     if h_dim > 0 and int(tap.shape[-1]) == h_dim:
         return tap
+    if mode == "stream_mean" and h_dim > 0 and int(tap.shape[-1]) % h_dim == 0:
+        hc = int(tap.shape[-1]) // h_dim
+        lead = tap.shape[:-1]
+        return mx.mean(tap.reshape(*lead, hc, h_dim).astype(mx.float32), axis=-2).astype(tap.dtype)
     layers = getattr(inner, "layers", ())
     if layer_idx is not None:
         next_idx = int(layer_idx) + 1
@@ -251,6 +270,9 @@ class WidenedTargetSession(TargetSession):
     family's capture scope and commits through its own replay
     (``commit_verified_window``), as the product's block rounds on this family do.
     """
+
+    def _make_tap_dict(self, layers: Sequence[int]) -> dict[Any, Any]:
+        return {**dict.fromkeys(layers), "_reduced": True}
 
     def _rows(self, tap: mx.array, layer_idx: int | None = None) -> mx.array:
         return reduce_widened_tap(

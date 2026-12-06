@@ -33,6 +33,7 @@ from typing import Any
 
 import mlx.core as mx
 
+from .hc_prefill import M1_MAX_THREADS, device_threadgroup_cap
 from .sdpa_2pass import _compute_blocks, unnormalized_partials_dtype
 
 
@@ -162,53 +163,95 @@ def _paged_reduce_kernel():
 
         typedef float U;
 
-        thread U o[elem_per_thread] = {0};
         threadgroup U outputs[BN * BD];
 
         const int head_idx = threadgroup_position_in_grid.x;
         const int q_seq_idx = threadgroup_position_in_grid.y;
-        const int q_offset = head_idx * threadgroups_per_grid.y + q_seq_idx;
-        partials += q_offset * blocks * V + simdgroup_index_in_threadgroup * V
-            + thread_index_in_simdgroup * elem_per_thread;
-        sums += q_offset * blocks;
-        maxs += q_offset * blocks;
-        out += q_offset * V + simdgroup_index_in_threadgroup * elem_per_thread;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const size_t q_offset = (size_t)head_idx * (size_t)threadgroups_per_grid.y + (size_t)q_seq_idx;
+        const size_t p_head_base = q_offset * (size_t)blocks * (size_t)V;
+        const size_t o_head_base = q_offset * (size_t)V;
+        sums += q_offset * (size_t)blocks;
+        maxs += q_offset * (size_t)blocks;
 
         U sum_exp_score = 0.0f;
         U max_score = Limits<U>::finite_min;
 
         for (int b = 0; b < blocks / BN; ++b) {
-            max_score = metal::max(max_score, maxs[thread_index_in_simdgroup + BN * b]);
+            max_score = metal::max(max_score, maxs[simd_lid + BN * b]);
         }
         max_score = simd_max(max_score);
 
         for (int b = 0; b < blocks / BN; ++b) {
-            U factor = fast::exp(maxs[thread_index_in_simdgroup + BN * b] - max_score);
-            sum_exp_score += factor * sums[thread_index_in_simdgroup + BN * b];
+            U factor = fast::exp(maxs[simd_lid + BN * b] - max_score);
+            sum_exp_score += factor * sums[simd_lid + BN * b];
         }
         sum_exp_score = simd_sum(sum_exp_score);
 
-        for (int b = 0; b < blocks / BN; ++b) {
-            U factor = fast::exp(maxs[simdgroup_index_in_threadgroup] - max_score);
-            for (int i = 0; i < elem_per_thread; ++i) {
-                o[i] += factor * static_cast<U>(partials[i]);
+        if (threads_per_threadgroup.x == 1024u) {
+            thread U o[elem_per_thread] = {0};
+            size_t p_idx = p_head_base + (size_t)simd_gid * (size_t)V + (size_t)simd_lid * elem_per_thread;
+            for (int b = 0; b < blocks / BN; ++b) {
+                U factor = fast::exp(maxs[simd_gid + BN * b] - max_score);
+                for (int i = 0; i < elem_per_thread; ++i) {
+                    o[i] += factor * static_cast<U>(partials[p_idx + i]);
+                }
+                p_idx += (size_t)BN * (size_t)V;
             }
-            maxs += BN;
-            sums += BN;
-            partials += BN * V;
-        }
 
-        for (int i = 0; i < elem_per_thread; ++i) {
-            outputs[thread_index_in_simdgroup * BD + simdgroup_index_in_threadgroup] = o[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            o[i] = simd_sum(outputs[simdgroup_index_in_threadgroup * BD + thread_index_in_simdgroup]);
-            o[i] = sum_exp_score == 0.0f ? o[i] : (o[i] / sum_exp_score);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if (thread_index_in_simdgroup == 0) {
             for (int i = 0; i < elem_per_thread; ++i) {
-                out[i] = static_cast<InT>(o[i]);
+                outputs[simd_lid * BD + simd_gid] = o[i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+                o[i] = sum_exp_score == 0.0f ? o[i] : (o[i] / sum_exp_score);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (simd_lid == 0) {
+                for (int i = 0; i < elem_per_thread; ++i) {
+                    out[o_head_base + (size_t)simd_gid * elem_per_thread + i] = static_cast<InT>(o[i]);
+                }
+            }
+        } else {
+            // Virtual-32-simdgroup reduction on 16 physical simdgroups (512 threads):
+            // preserves exact BN=32 FP32 accumulation and simd_sum order (class A).
+            constexpr int BN_PHYS = 16;
+            thread U o[2][elem_per_thread];
+            for (int p = 0; p < 2; ++p) {
+                for (int i = 0; i < elem_per_thread; ++i) {
+                    o[p][i] = 0.0f;
+                }
+                const int v_sg = int(simd_gid) + p * BN_PHYS;
+                size_t p_idx = p_head_base + (size_t)v_sg * (size_t)V + (size_t)simd_lid * elem_per_thread;
+                for (int b = 0; b < blocks / BN; ++b) {
+                    U factor = fast::exp(maxs[v_sg + BN * b] - max_score);
+                    for (int i = 0; i < elem_per_thread; ++i) {
+                        o[p][i] += factor * static_cast<U>(partials[p_idx + i]);
+                    }
+                    p_idx += (size_t)BN * (size_t)V;
+                }
+            }
+
+            for (int i = 0; i < elem_per_thread; ++i) {
+                outputs[simd_lid * BD + simd_gid] = o[0][i];
+                outputs[simd_lid * BD + simd_gid + BN_PHYS] = o[1][i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int p = 0; p < 2; ++p) {
+                    const int v_sg = int(simd_gid) + p * BN_PHYS;
+                    U red = simd_sum(outputs[v_sg * BD + simd_lid]);
+                    o[p][i] = sum_exp_score == 0.0f ? red : (red / sum_exp_score);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (simd_lid == 0) {
+                for (int p = 0; p < 2; ++p) {
+                    const int v_sg = int(simd_gid) + p * BN_PHYS;
+                    for (int i = 0; i < elem_per_thread; ++i) {
+                        out[o_head_base + (size_t)v_sg * elem_per_thread + i] = static_cast<InT>(o[p][i]);
+                    }
+                }
             }
         }
     """
@@ -356,9 +399,12 @@ def sdpa_2pass_paged_tail(
     if key_cache.dtype != queries.dtype or value_cache.dtype != queries.dtype:
         return None
 
+    tg_cap = device_threadgroup_cap()
+    max_partials_tg = 1024 if tg_cap >= 1024 else M1_MAX_THREADS
+    reduce_tg = 1024 if tg_cap >= 1024 else 512
     queries = mx.contiguous(queries)
     gqa_factor = int(hq) // hk
-    if 32 * gqa_factor * int(q_len) > 1024:
+    if 32 * gqa_factor * int(q_len) > max_partials_tg:
         return None
     window_start = 0
     if int(sliding_window) > 0:
@@ -411,8 +457,8 @@ def sdpa_2pass_paged_tail(
             ("InT", queries.dtype),
             ("V", int(vdim)),
         ],
-        grid=(int(bsz) * int(hq) * 1024, int(q_len), 1),
-        threadgroup=(1024, 1, 1),
+        grid=(int(bsz) * int(hq) * reduce_tg, int(q_len), 1),
+        threadgroup=(reduce_tg, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )
@@ -469,12 +515,15 @@ def sdpa_2pass_paged_tail_dynamic_offset(
     if key_cache.dtype != queries.dtype or value_cache.dtype != queries.dtype:
         return None
 
+    tg_cap = device_threadgroup_cap()
+    max_partials_tg = 1024 if tg_cap >= 1024 else M1_MAX_THREADS
+    reduce_tg = 1024 if tg_cap >= 1024 else 512
     queries = mx.contiguous(queries)
     gqa_factor = int(hq) // hk
-    if 32 * gqa_factor * int(q_len) > 1024:
+    if 32 * gqa_factor * int(q_len) > max_partials_tg:
         # Metal threadgroup ceiling: BD(32) x gqa x q_len rows must fit in
-        # 1024 threads — at GQA 6 that is q_len <= 5. Launching past it
-        # raises; decline instead (2026-08-26, found by the elide test).
+        # device threadgroup budget (704 on M1/M2, 1024 on M3+). Launching
+        # past it raises; decline instead (2026-08-26, found by the elide test).
         return None
     capacity = int(key_cache.shape[0]) * int(block_size)
     static_offset = int(max_offset) if max_offset is not None else capacity
@@ -526,8 +575,8 @@ def sdpa_2pass_paged_tail_dynamic_offset(
             ("InT", queries.dtype),
             ("V", int(vdim)),
         ],
-        grid=(int(bsz) * int(hq) * 1024, int(q_len), 1),
-        threadgroup=(1024, 1, 1),
+        grid=(int(bsz) * int(hq) * reduce_tg, int(q_len), 1),
+        threadgroup=(reduce_tg, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )

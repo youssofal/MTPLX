@@ -1443,6 +1443,61 @@ def _parse_semver(version: str) -> tuple[int, int, int]:
     return nums[0], nums[1], nums[2]
 
 
+def compute_stage_native_pct(native: int, total: int) -> float | None:
+    """Native share in ``[0.0, 100.0]`` for one stage, or ``None`` when ``total <= 0``."""
+    denom = int(total)
+    if denom <= 0:
+        return None
+    numer = max(0, min(int(native), denom))
+    return (100.0 * float(numer)) / float(denom)
+
+
+def compute_native_round_pct(
+    *,
+    draft_native_rounds: int = 0,
+    draft_total_rounds: int = 0,
+    verify_native_rounds: int = 0,
+    verify_total_rounds: int = 0,
+) -> float | None:
+    """Honest overall native round percentage (matches INTERFACE.md §2).
+
+    - When both draft and verify ran: ``min(draft_native_pct, verify_native_pct)``.
+    - When only verify ran (pure AR / non-speculative): ``verify_native_pct``.
+    - Otherwise (zero verify denominator): ``None`` (JSON ``null``, never ``100.0``).
+    """
+    draft_pct = compute_stage_native_pct(draft_native_rounds, draft_total_rounds)
+    verify_pct = compute_stage_native_pct(verify_native_rounds, verify_total_rounds)
+    if draft_pct is not None and verify_pct is not None:
+        return min(draft_pct, verify_pct)
+    if verify_pct is not None:
+        return verify_pct
+    return None
+
+
+def default_smode_runtime(
+    compute_mode: ComputeMode | str | int | None = None,
+    *,
+    speculation_active: str | None = None,
+    attention_quant_active: str | None = None,
+    kv_quant_active: str = "off",
+    ngram_table_active: str = "auto",
+) -> dict[str, str]:
+    """Canonical ``smode_runtime`` telemetry block for ``RuntimeReceipt``."""
+    mode = parse_compute_mode(compute_mode)
+    is_lossless = mode == ComputeMode.LOSSLESS
+    return {
+        "mode": mode.wire_name,
+        "speculation_active": str(
+            speculation_active if speculation_active is not None else ("mtp" if is_lossless else "auto")
+        ),
+        "attention_quant_active": str(
+            attention_quant_active if attention_quant_active is not None else ("exact" if is_lossless else "auto")
+        ),
+        "kv_quant_active": str(kv_quant_active or "off"),
+        "ngram_table_active": str(ngram_table_active or "auto"),
+    }
+
+
 @dataclass(frozen=True)
 class RuntimeReceipt:
     """C6: Authoritative serving receipt for /health, logs, CLI, and App HUD."""
@@ -1456,7 +1511,15 @@ class RuntimeReceipt:
     phase_operators: tuple[PhaseOperatorRecord, ...] = ()
     total_rounds: int = 0
     native_rounds: int = 0
+    prefill_native_steps: int = 0
+    prefill_total_steps: int = 0
+    draft_native_rounds: int = 0
+    draft_total_rounds: int = 0
+    verify_native_rounds: int = 0
+    verify_total_rounds: int = 0
     decline_counters: Mapping[str, int] = field(default_factory=dict)
+    smode_runtime: Mapping[str, Any] = field(default_factory=dict)
+    served_backends: tuple[str, ...] = ()
     admitted_bytes: int = 0
     actual_peak_bytes: int = 0
     prefix_matched_tokens: int = 0
@@ -1475,10 +1538,25 @@ class RuntimeReceipt:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
 
     @property
-    def native_round_pct(self) -> float:
-        if self.total_rounds <= 0:
-            return 100.0 if self.engine_active else 0.0
-        return (100.0 * float(self.native_rounds)) / float(self.total_rounds)
+    def prefill_native_pct(self) -> float | None:
+        return compute_stage_native_pct(self.prefill_native_steps, self.prefill_total_steps)
+
+    @property
+    def draft_native_pct(self) -> float | None:
+        return compute_stage_native_pct(self.draft_native_rounds, self.draft_total_rounds)
+
+    @property
+    def verify_native_pct(self) -> float | None:
+        return compute_stage_native_pct(self.verify_native_rounds, self.verify_total_rounds)
+
+    @property
+    def native_round_pct(self) -> float | None:
+        return compute_native_round_pct(
+            draft_native_rounds=self.draft_native_rounds,
+            draft_total_rounds=self.draft_total_rounds,
+            verify_native_rounds=self.verify_native_rounds,
+            verify_total_rounds=self.verify_total_rounds,
+        )
 
     @property
     def decline_count(self) -> int:
@@ -1504,6 +1582,9 @@ class RuntimeReceipt:
             if self.energy_source == EnergySource.UNAVAILABLE or self.energy_joules is None
             else float(self.energy_joules)
         )
+        round_pct_abi = (
+            float("nan") if self.native_round_pct is None else float(self.native_round_pct)
+        )
         return RuntimeReceiptABI(
             abi_version=ABI_VERSION,
             engine_api_version=int(self.engine_api_version),
@@ -1514,7 +1595,7 @@ class RuntimeReceipt:
             engine_version_major=major,
             engine_version_minor=minor,
             engine_version_patch=patch,
-            native_round_pct=self.native_round_pct,
+            native_round_pct=round_pct_abi,
             total_rounds=int(self.total_rounds),
             native_rounds=int(self.native_rounds),
             decline_count=self.decline_count,
@@ -1569,6 +1650,13 @@ class RuntimeReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         top_reason, top_count = self.top_decline_reason
+        prefill_pct = self.prefill_native_pct
+        draft_pct = self.draft_native_pct
+        verify_pct = self.verify_native_pct
+        round_pct = self.native_round_pct
+        smode_rt = default_smode_runtime(self.compute_mode)
+        if self.smode_runtime:
+            smode_rt.update({str(k): v for k, v in self.smode_runtime.items()})
         return {
             "abi_version": ABI_VERSION,
             "engine_active": bool(self.engine_active),
@@ -1578,11 +1666,22 @@ class RuntimeReceipt:
             "chip_tier": self.chip_tier.wire_name,
             "profile_digest": self.profile_digest,
             "phase_operators": [rec.to_dict() for rec in self.phase_operators],
-            "native_round_pct": round(self.native_round_pct, 4),
+            "prefill_native_steps": int(self.prefill_native_steps),
+            "prefill_total_steps": int(self.prefill_total_steps),
+            "prefill_native_pct": round(prefill_pct, 4) if prefill_pct is not None else None,
+            "draft_native_rounds": int(self.draft_native_rounds),
+            "draft_total_rounds": int(self.draft_total_rounds),
+            "draft_native_pct": round(draft_pct, 4) if draft_pct is not None else None,
+            "verify_native_rounds": int(self.verify_native_rounds),
+            "verify_total_rounds": int(self.verify_total_rounds),
+            "verify_native_pct": round(verify_pct, 4) if verify_pct is not None else None,
+            "native_round_pct": round(round_pct, 4) if round_pct is not None else None,
             "total_rounds": int(self.total_rounds),
             "native_rounds": int(self.native_rounds),
             "decline_count": self.decline_count,
             "decline_counters": {str(k): int(v) for k, v in sorted(self.decline_counters.items())},
+            "smode_runtime": smode_rt,
+            "served_backends": [str(b) for b in self.served_backends],
             "top_decline_reason": top_reason or None,
             "top_decline_reason_count": top_count,
             "admitted_bytes": int(self.admitted_bytes),
@@ -1661,6 +1760,9 @@ __all__ = [
     "StorageBackend",
     "WeightCodec",
     "abi_layout_manifest",
+    "compute_native_round_pct",
+    "compute_stage_native_pct",
+    "default_smode_runtime",
     "parse_compute_mode",
     "parse_kv_layout",
     "stable_model_type_id",

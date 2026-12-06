@@ -51,6 +51,7 @@ from functools import lru_cache
 import mlx.core as mx
 
 from ..compile_state import is_compile_trace_error
+from .hc_prefill import M1_MAX_THREADS, device_threadgroup_cap
 from .sdpa_2pass_paged import unnormalized_partials_dtype
 from .sdpa_gqa_packed import (  # shared, proven pieces
     _bail,
@@ -522,8 +523,11 @@ def sdpa_gqa_packed_tail_quant(
         return _bail("head_dim_unsupported")
     if hk <= 0 or hq % hk:
         return _bail("gqa_heads")
+    tg_cap = device_threadgroup_cap()
+    max_partials_tg = 1024 if tg_cap >= 1024 else M1_MAX_THREADS
+    reduce_tg = 1024 if tg_cap >= 1024 else 512
     gqa_factor = hq // hk
-    if 32 * gqa_factor > 1024:
+    if 32 * gqa_factor > max_partials_tg:
         return _bail("threadgroup_width")
     if queries.dtype not in (mx.bfloat16, mx.float16):
         return _bail("query_dtype")
@@ -604,8 +608,8 @@ def sdpa_gqa_packed_tail_quant(
             ("InT", queries.dtype),
             ("V", d),
         ],
-        grid=(bsz * hq * 1024, q_len, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(bsz * hq * reduce_tg, q_len, 1),
+        threadgroup=(reduce_tg, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
     )

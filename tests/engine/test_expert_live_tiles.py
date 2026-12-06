@@ -20,7 +20,7 @@ def test_install_prices_the_models_bound_expert_plan(monkeypatch):
     binding = SimpleNamespace(geometry="shape", widths=(1, 2), plans={(2, tables.EAGER): normal},
                               wide={(2, tables.COMPILED): wide})
     layer = SimpleNamespace(**{expert_block._ATTR: binding})
-    monkeypatch.setattr(live_tiles.launch_cuts, "serves", lambda cut: True)
+    monkeypatch.setenv(live_tiles.launch_cuts.ENV, live_tiles.CUT)
     monkeypatch.setattr(live_tiles, "_choice", lambda *args: 2)
     live_tiles.install([layer], proofs=None)
     assert binding.live_tiles == {

@@ -25,12 +25,29 @@ from . import sites
 from .site import ReplaySite, StateWindow
 
 VERIFY = "qwen35.verify"
+DRAFT = "qwen35.draft"
 #: The model type of the trunks ``serves`` takes, the key under which the
 #: engine's coverage list and the app's V3 badge name the expert trunk.
 MODEL_TYPE = "qwen3_5_moe"
 DENSE_MODEL_TYPE = "qwen3_5"
 DENSE_VERIFY = "qwen35.dense.verify"
 _ATTRIBUTE = "_mtplx_native_qwen35_verify_site"
+
+
+def dense_verify_shapes() -> tuple[tuple[int, int], ...]:
+    """All dense hybrid ``(hidden_size, intermediate_size)`` shapes eligible for ``qwen35.dense.verify``."""
+    from ..backends.candidate_shapes import DENSE_VERIFY_SHAPES
+
+    return DENSE_VERIFY_SHAPES
+
+
+def serves_draft(runtime: Any) -> bool:
+    """True when a loaded Qwen 3.5 / 3.6 MoE trunk (e.g. 35B-A3B) is eligible for ``qwen35.draft``."""
+    if not serves(runtime):
+        return False
+    model = getattr(runtime, "model", None)
+    text = getattr(model, "language_model", model)
+    return getattr(text, "mtp", None) is not None or callable(getattr(text, "mtp_forward", None))
 
 
 def serves(runtime: Any) -> bool:
@@ -124,16 +141,33 @@ def dense_lookup_tables(model: Any) -> list:
     return list(found.values())
 
 
+def serves_dense_shape(model: Any) -> bool:
+    """True when ``model`` is a served dense SwiGLU hybrid matching 4B, 9B, or 27B verify geometry."""
+    if not serves_dense(model):
+        return False
+    from ..backends.candidate_shapes import DENSE_VERIFY_GEOMETRIES
+
+    text = getattr(model, "language_model", model)
+    args = getattr(text, "args", None)
+    shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
+    spec = DENSE_VERIFY_GEOMETRIES.get(shape)
+    if spec is None:
+        return False
+    inner = getattr(text, "model", None)
+    layers = getattr(inner, "layers", ()) or ()
+    return len(layers) == int(spec["layers"])
+
+
 def _dense_submission_size(model: Any) -> int | None:
     """The qualified FP16 verify submits shorter buffers to overlap encoding with the GPU."""
     import mlx.core as mx
-    from ..backends.fences import DENSE_9B_SHAPE
+    from ..backends.candidate_shapes import DENSE_9B_SHAPE, DENSE_27B_SHAPE
 
     text = getattr(model, "language_model", model)
     args = getattr(text, "args", None)
     shape = (getattr(args, "hidden_size", None), getattr(args, "intermediate_size", None))
     norm = getattr(getattr(text, "model", None), "norm", None)
-    if shape == DENSE_9B_SHAPE and getattr(getattr(norm, "weight", None), "dtype", None) == mx.float16:
+    if shape in (DENSE_9B_SHAPE, DENSE_27B_SHAPE) and getattr(getattr(norm, "weight", None), "dtype", None) == mx.float16:
         return 64
     return None
 
@@ -190,4 +224,17 @@ def windows(
     return found
 
 
-__all__ = ["DENSE_MODEL_TYPE", "DENSE_VERIFY", "MODEL_TYPE", "VERIFY", "serves", "serves_dense", "verify_site", "windows"]
+__all__ = [
+    "DENSE_MODEL_TYPE",
+    "DENSE_VERIFY",
+    "DRAFT",
+    "MODEL_TYPE",
+    "VERIFY",
+    "dense_verify_shapes",
+    "serves",
+    "serves_dense",
+    "serves_dense_shape",
+    "serves_draft",
+    "verify_site",
+    "windows",
+]

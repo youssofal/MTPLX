@@ -68,6 +68,7 @@ import mlx.nn as nn
 import numpy as np
 
 ENV = "MTPLX_QWEN4_HC_VERIFY_READ"
+ENV_ROW_REUSE = "MTPLX_QWEN4_HC_VERIFY_ROW_REUSE"
 
 #: Rows the read serves: verify windows up to 15 rows (where MLX serves these
 #: projections with its wide product ``GemvWide``; above 15 rows MLX switches
@@ -114,6 +115,7 @@ _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
 
 _STATE: dict[str, Any] = {
     "installed": False,
+    "prequant_q8": False,
     "disabled_reason": None,
     "rows": (),
     "eager_rows": {EAGER_VERIFY: (), EAGER_PLAIN: ()},
@@ -643,6 +645,26 @@ def _passes(rows: int) -> tuple[int, int]:
     return passes, (rows + passes - 1) // passes
 
 
+def row_reuse_enabled() -> bool:
+    """Whether multi-row verify reuses ``w_down``/``w_up`` in a single DRAM pass.
+
+    When enabled (default ON), ``ROWS = 6..15`` sets ``NV = ROWS`` while
+    preserving ``k_lanes`` and the exact per-vector accumulation order (Class A
+    bit-identical), reading mixer weights once per threadgroup instead of
+    ``ceil(ROWS / 5)`` (2x-3x) times.
+    """
+
+    raw = (os.environ.get(ENV_ROW_REUSE) or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _effective_nv(rows: int, *, reuse: Optional[bool] = None) -> int:
+    use_reuse = row_reuse_enabled() if reuse is None else bool(reuse)
+    if use_reuse and 2 <= int(rows) <= MAX_ROWS:
+        return int(rows)
+    return _passes(rows)[1]
+
+
 def _k_lanes(rows: int, outputs: int) -> int:
     """Lanes per projection row in the library's wide gemv for this call.
 
@@ -716,17 +738,17 @@ def _gemv_source() -> str:
 
 
 @lru_cache(maxsize=None)
-def _down_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool):
+def _down_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, inject: bool, nv: int):
     header = _header(hc, width, lowrank, eps) + _COMMON + _gemv_source() + (
         f"constant constexpr int ROWS = {rows};\n"
-        f"constant constexpr int NV = {_passes(rows)[1]};\n"
+        f"constant constexpr int NV = {nv};\n"
         f"constant constexpr int KL_DOWN = {_k_lanes(rows, lowrank)};\n"
         f"constant constexpr uint DOWN_BLOCKS = {(lowrank + 3) // 4}u;\n"
         f"constant constexpr uint INJECT_BLOCKS = {(hc + 3) // 4}u;\n"
         f"constant constexpr bool INJECT = {'true' if inject else 'false'};\n"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_hc_verify_down_h{hc}_d{width}_l{lowrank}_r{rows}_i{int(inject)}",
+        name=f"mtplx_hc_verify_down_h{hc}_d{width}_l{lowrank}_r{rows}_nv{nv}_i{int(inject)}",
         input_names=["normed", "w_down", "w_inject", "sigmoid"],
         output_names=["mix", "inject", "down_raw", "inject_raw"],
         header=header,
@@ -801,7 +823,10 @@ def down_projection(normed, w_down, w_inject, sigmoid, *, hc: int, eps: float, s
         )
     else:
         blocks = (lowrank + 3) // 4 + ((hc + 3) // 4 if has_inject else 0)
-        mix, inject_out, _down_raw, _inject_raw = _down_kernel(hc, width, lowrank, float(eps), rows, has_inject)(
+        nv = _effective_nv(rows)
+        mix, inject_out, _down_raw, _inject_raw = _down_kernel(
+            hc, width, lowrank, float(eps), rows, has_inject, nv
+        )(
             inputs=inputs,
             template=[("T", dtype)],
             grid=(_GEMV_THREADS, blocks, 1),
@@ -868,15 +893,15 @@ def _register_cuts() -> None:
 
 
 @lru_cache(maxsize=None)
-def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int):
+def _up_kernel(hc: int, width: int, lowrank: int, eps: float, rows: int, nv: int):
     header = _header(hc, width, lowrank, eps) + _COMMON + _gemv_source() + (
         f"constant constexpr int ROWS = {rows};\n"
-        f"constant constexpr int NV = {_passes(rows)[1]};\n"
+        f"constant constexpr int NV = {nv};\n"
         f"constant constexpr int KL_UP = {_k_lanes(rows, hc * width)};\n"
         f"constant constexpr int UP_BLOCKS = {(hc + 3) // 4};\n"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_hc_verify_up_h{hc}_d{width}_l{lowrank}_r{rows}",
+        name=f"mtplx_hc_verify_up_h{hc}_d{width}_l{lowrank}_r{rows}_nv{nv}",
         input_names=["mix", "w_up", "normed", "sigmoid"],
         output_names=["mixed", "up_raw"],
         header=header,
@@ -1095,7 +1120,8 @@ def read_rows(
         normed, w_down, w_inject if has_inject else None, sigmoid, hc=hc, eps=float(eps), split=split
     )
 
-    mixed, _up_raw = _up_kernel(hc, width, lowrank, float(eps), rows)(
+    nv_up = _effective_nv(rows)
+    mixed, _up_raw = _up_kernel(hc, width, lowrank, float(eps), rows, nv_up)(
         inputs=[mix, w_up, normed, sigmoid],
         template=[("T", dtype)],
         grid=(_GEMV_THREADS, width, 1),
@@ -1173,6 +1199,45 @@ def _module_geometry(module: Any) -> Optional[tuple[int, int, int]]:
     return (int(module.hc_count), width, int(linears[0].weight.shape[0]))
 
 
+def _prequant_q8_geometry(module: Any) -> Optional[tuple[int, int, int]]:
+    """``(hc, width, lowrank)`` for a pre-quantized affine 8b/g64 ``GatedResidual``."""
+
+    from mtplx.kernels.hc_verify_read_q8 import is_prequantized_q8_g64_module
+
+    if not is_prequantized_q8_g64_module(module):
+        return None
+    norm = getattr(module, "hc_norm", None)
+    width = int(module.hidden_size)
+    if getattr(norm, "group_size", None) != width:
+        return None
+    try:
+        has_nw = "weight" in norm
+    except TypeError:
+        has_nw = getattr(norm, "weight", None) is not None
+    if not has_nw:
+        return None
+    return (int(module.hc_count), width, int(module.input_mix_weight_down.weight.shape[0]))
+
+
+def _prequant_q8_dtypes_match(module: Any, dtype) -> bool:
+    if module.hc_norm.weight.dtype != dtype:
+        return False
+    if module.input_mix_weight_down.scales.dtype != dtype:
+        return False
+    if module.input_mix_weight_up.scales.dtype != dtype:
+        return False
+    try:
+        has_inject = "block_inject_weight" in module
+    except TypeError:
+        has_inject = getattr(module, "block_inject_weight", None) is not None
+    if has_inject:
+        inj = module.block_inject_weight
+        inj_dt = inj.scales.dtype if getattr(inj, "scales", None) is not None else inj.weight.dtype
+        if inj_dt != dtype:
+            return False
+    return True
+
+
 def _module_dtypes_match(module: Any, dtype) -> bool:
     weights = [
         module.hc_norm.weight,
@@ -1195,13 +1260,28 @@ def context_rows(context: Optional[str]) -> tuple[int, ...]:
 def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
     """True when this read was proved for ``rows`` rows of ``module`` in ``context``.
 
-    Called while a compiled verify body is traced, once per read, and once
-    per read of an eager decode forward.
+    Accepts both unquantized BF16/FP16 mixers (proved against ``GemvWide``) and
+    pre-quantized affine ``8b/g64`` mixers carrying an attached
+    ``_q8_verify_pack`` (dispatched straight into ``hc_verify_read_q8`` without
+    re-quantization). Any quantized module lacking ``_q8_verify_pack`` or using
+    another bit/group geometry returns ``False`` and keeps the stock chain.
     """
 
     if _PROBING[0] or not _STATE["installed"] or rows not in context_rows(context):
         return False
     if dtype != _STATE["dtype"]:
+        return False
+    if getattr(module, "_q8_verify_pack", None) is not None:
+        q8_geom = _prequant_q8_geometry(module)
+        if q8_geom is not None:
+            from mtplx.kernels.hc_verify_read_q8 import hc_verify_q8_supported
+
+            return (
+                q8_geom == _STATE["geometry"]
+                and _prequant_q8_dtypes_match(module, dtype)
+                and hc_verify_q8_supported(*q8_geom, rows, dtype)
+            )
+    if _STATE["prequant_q8"]:
         return False
     if _module_geometry(module) != _STATE["geometry"]:
         return False
@@ -1374,13 +1454,118 @@ def _probe_case(module: Any, rows: int, pending: bool, seed: int, context: str =
     return None
 
 
+_Q8_PROBE_REL_RMS_BOUND = 0.025
+
+
+def _probe_case_q8(
+    module: Any,
+    pack: tuple,
+    rows: int,
+    pending: bool,
+    seed: int,
+    context: str = COMPILED,
+) -> Optional[str]:
+    """Probe pre-quantized affine 8b/g64 fused read against the stock quantized chain."""
+
+    from mtplx.kernels.hc_verify_read_q8 import hc_final_mix_q8, hc_verify_read_q8
+
+    geom = _prequant_q8_geometry(module)
+    if geom is None:
+        return "module is not a pre-quantized affine 8b/g64 hyper-connection mixer"
+    hc, width, lowrank = geom
+    dtype = module.hc_norm.weight.dtype
+    hcd = hc * width
+    keys = mx.random.split(mx.random.key(seed), 3)
+    x = (mx.random.normal((1, rows, hcd), key=keys[0]) * 1.5).astype(dtype)
+    block = (mx.random.normal((1, rows, width), key=keys[1]) * 1.0).astype(dtype)
+    gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
+    combine = "block_inject_weight" in module
+
+    reference = _stock_read(module, context, x, block, gates, pending)
+    if not combine:
+        reference = (reference, None, None)
+    ref_mixed, ref_written, ref_inject = reference
+
+    blk_2d = block.reshape(rows, width) if pending else None
+    inj_2d = gates.reshape(rows, hc) if pending else None
+    if combine:
+        mixed, written, inject = hc_verify_read_q8(
+            x.reshape(rows, hcd),
+            module.hc_norm.weight,
+            pack,
+            hc=hc,
+            hidden=width,
+            lowrank=lowrank,
+            eps=float(module.hc_norm.eps),
+            pending_block_out=blk_2d,
+            pending_inject=inj_2d,
+        )
+    else:
+        mixed = hc_final_mix_q8(
+            x.reshape(rows, hcd),
+            module.hc_norm.weight,
+            pack,
+            hc=hc,
+            hidden=width,
+            lowrank=lowrank,
+            eps=float(module.hc_norm.eps),
+            pending_block_out=blk_2d,
+            pending_inject=inj_2d,
+        )
+        written, inject = x.reshape(rows, hcd), None
+
+    pairs: list[tuple[str, mx.array, mx.array]] = [("mixed", ref_mixed.reshape(rows, width), mixed)]
+    if combine:
+        assert inject is not None
+        pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
+    for name, want, got in pairs:
+        wf = want.astype(mx.float32)
+        gf = got.astype(mx.float32)
+        finite = mx.all(mx.isfinite(gf))
+        diff = gf - wf
+        rms = mx.sqrt(mx.mean(diff * diff))
+        ref_rms = mx.sqrt(mx.mean(wf * wf))
+        mx.eval(finite, rms, ref_rms)
+        if not bool(finite.item()):
+            return f"prequant 8b/g64 {name} produced non-finite values at {rows} rows"
+        denom = max(float(ref_rms.item()), 1e-6)
+        rel = float(rms.item()) / denom
+        if rel > _Q8_PROBE_REL_RMS_BOUND:
+            return (
+                f"prequant 8b/g64 {name} relative RMS {rel:.4f} exceeds {_Q8_PROBE_REL_RMS_BOUND} "
+                f"at {rows} rows ({'with' if pending else 'without'} pending write)"
+            )
+    if combine and pending:
+        same_written = mx.array_equal(_bits(ref_written.reshape(rows, hcd)), _bits(written))
+        mx.eval(same_written)
+        if not bool(same_written.item()):
+            return f"prequant 8b/g64 written stream differs at {rows} rows"
+    return None
+
+
+def _collect_hc_modules(model: Any) -> list[Any]:
+    modules: list[Any] = []
+    for layer in list(getattr(model, "layers", ()) or ()):
+        for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+            mod = getattr(layer, attr, None)
+            if mod is not None:
+                modules.append(mod)
+    mixer = getattr(model, "hyper_connection_mixer", None)
+    if mixer is not None:
+        modules.append(mixer)
+    return modules
+
+
 def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[str] = None) -> dict:
     """Prove the read on this GPU for each width in ``rows``, then enable it.
 
     ``model`` is the text model (its ``layers`` and ``hyper_connection_mixer``
     supply the weights the probe reads). Runs at model build, outside any
-    ``mx.compile`` trace. Any difference, build failure or dispatch refusal
-    leaves the read off for the process and the stock chain serving.
+    ``mx.compile`` trace. Supports both unquantized BF16/FP16 mixers (3-launch
+    bit-exact ``GemvWide`` read) and pre-quantized affine ``8b/g64`` mixers
+    (2-launch fused ``hc_verify_read_q8`` with zero re-quantization). Any
+    difference, build failure or dispatch refusal leaves the read off for the
+    process and the stock chain serving.
     """
 
     reset_state()
@@ -1406,6 +1591,78 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
         return _off(f"widths {widths} outside {MIN_ROWS}..{MAX_ROWS}")
     if not mx.metal.is_available():
         return _off("no Metal GPU")
+
+    layers = list(getattr(model, "layers", ()) or ())
+    mixer = getattr(model, "hyper_connection_mixer", None)
+    if not layers or mixer is None:
+        return _off("the model has no hyper-connection layers")
+    reader = layers[0].attn_hyper_connection
+
+    # Direct 2-launch path for pre-quantized affine 8b/g64 mixer packs (M1-M5).
+    q8_geometry = _prequant_q8_geometry(reader)
+    if q8_geometry is not None and _prequant_q8_geometry(mixer) == q8_geometry:
+        from mtplx.kernels.hc_verify_read_q8 import (
+            hc_verify_q8_supported,
+            prepare_q8_verify_pack,
+        )
+
+        dtype = reader.hc_norm.weight.dtype
+        if dtype not in _SUPPORTED_DTYPES:
+            return _off(f"{dtype} pre-quantized 8b/g64 mixers (serve bfloat16 and float16)")
+        if not (_prequant_q8_dtypes_match(reader, dtype) and _prequant_q8_dtypes_match(mixer, dtype)):
+            return _off("mixed-dtype pre-quantized 8b/g64 hyper-connection weights")
+        if not hc_verify_q8_supported(*q8_geometry, widths[0], dtype):
+            return _off(f"pre-quantized 8b/g64 geometry {q8_geometry} unsupported")
+        try:
+            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(reader)
+            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(mixer)
+        except Exception as exc:
+            return _off(f"{type(exc).__name__}: {exc}", failure=True)
+        cases = 0
+        seed = 20260929
+        for width in widths:
+            for mod, pack, pending in (
+                (reader, reader_pack, False),
+                (reader, reader_pack, True),
+                (mixer, mixer_pack, False),
+            ):
+                cases += 1
+                _COUNTS["probe_cases"] += 1
+                seed += 1
+                try:
+                    reason = _probe_case_q8(mod, pack, width, pending, seed)
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                if reason is not None:
+                    return _off(reason, failure=True)
+        packed_count = 0
+        for mod in _collect_hc_modules(model):
+            if _prequant_q8_geometry(mod) == q8_geometry and _prequant_q8_dtypes_match(mod, dtype):
+                if getattr(mod, "_q8_verify_pack", None) is None:
+                    if mod is reader:
+                        mod._q8_verify_pack = reader_pack
+                    elif mod is mixer:
+                        mod._q8_verify_pack = mixer_pack
+                    else:
+                        mod._q8_verify_pack = prepare_q8_verify_pack(mod)
+                packed_count += 1
+        _STATE.update(
+            installed=True,
+            prequant_q8=True,
+            disabled_reason=None,
+            rows=widths,
+            dtype=dtype,
+            geometry=q8_geometry,
+            sigmoid=None,
+        )
+        print(
+            f"[mtplx] hyper-connection verify read on (pre-quantized 8b/g64, 2 launches): "
+            f"rows={widths}, dtype={dtype}, modules={packed_count}, {cases} probe cases verified",
+            flush=True,
+        )
+        report.update(engagement())
+        return report
+
     if architecture is None:
         from mtplx.nax_detect import gpu_architecture
 
@@ -1414,11 +1671,6 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
     if not ok:
         return _off(why)
 
-    layers = list(getattr(model, "layers", ()) or ())
-    mixer = getattr(model, "hyper_connection_mixer", None)
-    if not layers or mixer is None:
-        return _off("the model has no hyper-connection layers")
-    reader = layers[0].attn_hyper_connection
     geometry = _module_geometry(reader)
     if geometry is None or _module_geometry(mixer) != geometry:
         return _off("quantized or mismatched hyper-connection mixers")
@@ -1513,28 +1765,47 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
             )
             continue
         reason = None
-        if width == 1:
-            from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
+        if _STATE["prequant_q8"]:
+            from mtplx.kernels.hc_verify_read_q8 import prepare_q8_verify_pack
 
-            # The pack's own one-row kernels have Flash-Next's sizes compiled
-            # in (mtplx.backends.fences.STREAM_KERNELS); a pack they do not
-            # fit has no read of its own at one row, so this one is tried.
-            if (_fused_hc_enabled() or _fused_hc_v3_enabled()) and getattr(reader, "_stream_kernels_fit", True):
-                reason = "the pack's own one-row read (MTPLX_FUSED_HC_V3 or MTPLX_FUSED_HC) serves one row"
-            elif not one_row_supported(hc, _width, lowrank):
-                reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"
-            else:
-                reason = _gemv1_template()[1]
-        if reason is None:
-            for module, pending in ((reader, False), (reader, True), (mixer, False)):
+            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(reader)
+            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(mixer)
+            for module, pack, pending in (
+                (reader, reader_pack, False),
+                (reader, reader_pack, True),
+                (mixer, mixer_pack, False),
+            ):
                 _COUNTS["probe_cases"] += 1
                 seed += 1
                 try:
-                    reason = _probe_case(module, width, pending, seed, context)
-                except Exception as exc:  # a build failure or a refused dispatch
+                    reason = _probe_case_q8(module, pack, width, pending, seed, context)
+                except Exception as exc:
                     reason = f"{type(exc).__name__}: {exc}"
                 if reason is not None:
                     break
+        else:
+            if width == 1:
+                from mtplx.models.qwen4_exp import _fused_hc_enabled, _fused_hc_v3_enabled
+
+                # The pack's own one-row kernels have Flash-Next's sizes compiled
+                # in (mtplx.backends.fences.STREAM_KERNELS); a pack they do not
+                # fit has no read of its own at one row, so this one is tried.
+                if (_fused_hc_enabled() or _fused_hc_v3_enabled()) and getattr(reader, "_stream_kernels_fit", True):
+                    reason = "the pack's own one-row read (MTPLX_FUSED_HC_V3 or MTPLX_FUSED_HC) serves one row"
+                elif not one_row_supported(hc, _width, lowrank):
+                    reason = f"the one-row kernels do not serve hc {hc}, low rank {lowrank}"
+                else:
+                    reason = _gemv1_template()[1]
+            if reason is None:
+                for module, pending in ((reader, False), (reader, True), (mixer, False)):
+                    _COUNTS["probe_cases"] += 1
+                    seed += 1
+                    try:
+                        reason = _probe_case(module, width, pending, seed, context)
+                    except Exception as exc:  # a build failure or a refused dispatch
+                        reason = f"{type(exc).__name__}: {exc}"
+                    if reason is not None:
+                        break
         if reason is None:
             if context == COMPILED:
                 _STATE["rows"] = tuple(sorted((*_STATE["rows"], width)))
@@ -1757,6 +2028,7 @@ def engagement() -> dict:
 
     return {
         "installed": bool(_STATE["installed"]),
+        "prequant_q8": bool(_STATE["prequant_q8"]),
         "disabled_reason": _STATE["disabled_reason"],
         "rows": tuple(_STATE["rows"]),
         "eager_rows": {name: tuple(rows) for name, rows in _STATE["eager_rows"].items()},
@@ -1773,6 +2045,7 @@ def reset_state() -> None:
 
     _STATE.update(
         installed=False,
+        prequant_q8=False,
         disabled_reason=None,
         rows=(),
         eager_rows={EAGER_VERIFY: (), EAGER_PLAIN: ()},
@@ -1796,6 +2069,7 @@ __all__ = [
     "EAGER_PLAIN",
     "EAGER_VERIFY",
     "ENV",
+    "ENV_ROW_REUSE",
     "MAX_ROWS",
     "MIN_ROWS",
     "MIXER_ATTR",
@@ -1814,6 +2088,7 @@ __all__ = [
     "read_rows",
     "reset_for_tests",
     "reset_state",
+    "row_reuse_enabled",
     "serves",
     "sigmoid_table",
     "switched_on",

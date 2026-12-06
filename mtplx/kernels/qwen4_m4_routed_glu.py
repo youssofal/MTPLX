@@ -39,6 +39,7 @@ from typing import Any, Callable
 
 import mlx.core as mx
 
+from .moe_persistent_m27 import agx3_or_newer, stream_load_metal_header, stream_weight_hint_enabled
 from .qwen4_stream_dtype import kernel_suffix, specialize
 
 
@@ -95,7 +96,13 @@ _HEADER = f"""
         float bias,
         float sum) {{
         float accum = 0.0f;
-        const device ushort* ws = (const device ushort*)w;
+        const uint2 w2 = mtplx_stream_load((const device uint2*)w);
+        const ushort ws[4] = {{
+            ushort(w2.x & 0xffffu),
+            ushort(w2.x >> 16),
+            ushort(w2.y & 0xffffu),
+            ushort(w2.y >> 16),
+        }};
         for (int i = 0; i < VALUES_PER_THREAD / 4; ++i) {{
             accum +=
                 (x_thread[4 * i] * (ws[i] & 0x000f) +
@@ -200,14 +207,20 @@ _SOURCE = """
 _GROUP_LINE = "    constant constexpr uint GROUP_SIZE = 32;\n"
 
 
-def header(group_size: int = 32) -> str:
-    """The kernel header at the routed packs' group size (32 is the shipped text)."""
+def header(group_size: int = 32, *, stream_hint: bool | None = None) -> str:
+    """The kernel header at the routed packs' group size with optional AGX3 load hint."""
 
     if int(group_size) not in GROUP_SIZES:
         raise ValueError(f"routed gate/up kernel: group size {group_size} is not one of {GROUP_SIZES}")
     if _HEADER.count(_GROUP_LINE) != 1:
         raise RuntimeError("routed gate/up kernel: the header's group-size line changed")
-    return _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+    use_hint = stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
+    out = _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+    return out.replace(
+        "    using namespace metal;\n",
+        "    using namespace metal;\n" + stream_load_metal_header(use_hint),
+        1,
+    )
 
 
 def kernel_name(group_size: int = 32) -> str:
@@ -245,8 +258,9 @@ def _header_for(
     hidden: int = HIDDEN,
     intermediate: int = INTERMEDIATE,
     group_size: int = 32,
+    stream_hint: bool | None = None,
 ) -> str:
-    base = header(group_size)
+    base = header(group_size, stream_hint=stream_hint)
     if (rows, top_k, hidden, intermediate) == (ROWS, TOP_K, HIDDEN, INTERMEDIATE):
         return base
     return (
@@ -264,6 +278,7 @@ def source(
     top_k: int = TOP_K,
     hidden: int = HIDDEN,
     intermediate: int = INTERMEDIATE,
+    stream_hint: bool | None = None,
 ) -> str:
     """Return the exact paired q4 QMV and BF16 GLU source."""
 
@@ -273,6 +288,7 @@ def source(
         hidden=hidden,
         intermediate=intermediate,
         group_size=group_size,
+        stream_hint=stream_hint,
     ) + _SOURCE
 
 
@@ -313,20 +329,24 @@ def bind(
     geom = (rows_i, topk_i, hidden_i, inter_i)
     is_default = geom == (ROWS, TOP_K, HIDDEN, INTERMEDIATE)
     tag = "" if is_default else f"_r{rows_i}_k{topk_i}_h{hidden_i}_i{inter_i}"
-    hdr = _header_for(
-        rows=rows_i,
-        top_k=topk_i,
-        hidden=hidden_i,
-        intermediate=inter_i,
-        group_size=group_size_i,
-    )
 
     def _kernel(dtype):
-        key = (group_size_i, dtype) if is_default else (group_size_i, dtype, geom)
+        use_hint = stream_weight_hint_enabled()
+        hdr_live = _header_for(
+            rows=rows_i,
+            top_k=topk_i,
+            hidden=hidden_i,
+            intermediate=inter_i,
+            group_size=group_size_i,
+            stream_hint=use_hint,
+        )
+        key = (group_size_i, dtype, use_hint) if is_default else (group_size_i, dtype, geom, use_hint)
         kernel = _KERNELS.get(key)
         if kernel is None:
+            default_hint = agx3_or_newer()
+            st_tag = "" if use_hint == default_hint else ("_stream" if use_hint else "_nostream")
             kernel = mx.fast.metal_kernel(
-                name=kernel_name(group_size_i) + tag + kernel_suffix(dtype),
+                name=kernel_name(group_size_i) + tag + st_tag + kernel_suffix(dtype),
                 input_names=[
                     "value",
                     "weights",
@@ -335,7 +355,7 @@ def bind(
                     "expert_ids",
                 ],
                 output_names=["routed_h"],
-                header=specialize(hdr, dtype),
+                header=specialize(hdr_live, dtype),
                 source=specialize(_SOURCE, dtype),
                 ensure_row_contiguous=True,
             )

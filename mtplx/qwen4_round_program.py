@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -63,6 +64,7 @@ from .attention_context import (
     row_stable_verify,
 )
 from .compile_state import compiled_step_body
+from .engine import runtime as _engine_runtime
 from .engine import sites_qwen4
 from .engine.runtime import ReplayLost
 from .engine.site import ReplaySite, load_early
@@ -277,9 +279,116 @@ def round_site(rt: Any) -> ReplaySite:
         )
         site.pin_from(lambda: _pins(get_rt()))
         site.pin_before_each_recording(lambda: _live_pins(get_rt()))
+        eng = getattr(site, "_engine", None)
+        if eng is not None:
+            sites_qwen4.ensure_spin_lead(eng)
+        elif _engine_runtime._ENGINE is not None:
+            sites_qwen4.ensure_spin_lead(_engine_runtime._ENGINE)
         object.__setattr__(rt, _SITE_ATTRIBUTE, site)
         sites_qwen4._SITES.add(site)
     return site
+
+
+def _try_fast_step(
+    site: ReplaySite,
+    geometry: tuple[Any, ...],
+    inputs: list[mx.array],
+    *,
+    extra_refs: int,
+    should_stop: Callable[[], bool] | None,
+    started: float,
+) -> list[mx.array] | None:
+    """Execute a live ``qwen4.round`` program in one C++ ``Engine.step_round`` crossing.
+
+    Avoids the double nanobind crossing (``submit`` + ``collect``) on steady-state
+    live entries while falling back cleanly to ``site.begin(...)`` during warm-up,
+    recording, first-use checks, shadow checks, cancellation, or any benign decline.
+    """
+
+    if not _engine_runtime.fast_step_enabled():
+        return None
+    if _engine_runtime.mode() in ("0", "shadow"):
+        return None
+    if callable(should_stop) and should_stop():
+        return None
+    if getattr(site, "_open", None) is not None or getattr(site, "_declined", False):
+        return None
+    mixed_fn = getattr(site, "_mixed_declines", None)
+    if callable(mixed_fn) and mixed_fn():
+        return None
+    engine = getattr(site, "_engine", None)
+    if engine is None:
+        return None
+    step_fn = getattr(engine, "step_round", None)
+    if step_fn is None:
+        return None
+    entries = getattr(site, "_entries", None)
+    if not isinstance(entries, dict):
+        return None
+    layout_fn = getattr(site, "_layout_key", None)
+    layout = (
+        layout_fn(engine, inputs)
+        if callable(layout_fn)
+        else (len(inputs), engine.layout_key(inputs))
+    )
+    key = (geometry, layout)
+    entry = entries.get(key)
+    if entry is None or getattr(entry, "state", None) != "live" or entry.program is None:
+        return None
+    shadow_every = int(getattr(site, "_shadow_every", 0) or 0)
+    if shadow_every > 0 and (entry.native_runs + 1) % shadow_every == 0:
+        return None
+    sites_qwen4.ensure_spin_lead(engine)
+    try:
+        outputs, reason, _pkt, _com = step_fn(
+            entry.program,
+            inputs,
+            packet_output=-1,
+            rows=1,
+            commit_output=-1,
+            extra_refs=extra_refs,
+        )
+    except ReplayLost as exc:
+        refuse_fn = getattr(site, "_refuse", None)
+        if callable(refuse_fn):
+            refuse_fn(entry, f"replay_lost_{exc.code}", repr(exc))
+        count_fn = getattr(site, "_count", None)
+        if exc.wrote_inputs:
+            if callable(count_fn):
+                count_fn("replay_lost")
+            raise
+        if callable(count_fn):
+            count_fn(f"refused:{getattr(entry, 'refused', exc.code)}")
+        return None
+    if reason or outputs is None:
+        return None
+    if hasattr(entries, "move_to_end"):
+        entries.move_to_end(key)
+    counters = site.counters
+    if "calls" in counters:
+        counters["calls"] += 1
+    counters["native"] += 1
+    if "native_calls" in counters:
+        counters["native_calls"] += 1
+    if hasattr(entry, "calls"):
+        entry.calls += 1
+    entry.native_runs += 1
+    dispatched = counters.get("cut_dispatches")
+    if isinstance(dispatched, dict):
+        for cut, n_cut in entry.cut_dispatches.items():
+            dispatched[cut] = dispatched.get(cut, 0) + n_cut
+    try:
+        last = engine.last_run()
+    except Exception:  # noqa: BLE001 - timing accounting never breaks a round
+        last = None
+    now = time.perf_counter()
+    if last:
+        for name in ("launches", "command_buffers", "encode_ns", "gpu_ns", "cpu_ns"):
+            counters[name] += int(last.get(name, 0) or 0)
+        counters["inputs_grown"] += int(last.get("grown", 0) or 0)
+        counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
+    counters["native_wall_s"] += now - started
+    return list(outputs)
 
 
 # ---------------------------------------------------------------------------
@@ -702,38 +811,56 @@ class Qwen4RoundProgram:
                         entry.pooled = target_restore[pos + 4]
                     pos += int(n_leaves)
 
-        # 7. Consult ReplaySite("qwen4.round").
+        # 7. Consult ReplaySite("qwen4.round") — prefer 1-crossing C++ step_round
+        # when the program for (geometry, layout) is already live.
         ticket = None
+        fast_outputs: list[mx.array] | None = None
         if native_enabled():
+            _round_started = time.perf_counter()
             site = round_site(self.rt)
-            quiet = (
-                False
-                if committed is None
-                else site.quiet_start(int(committed), plan_family)
+            abort_check = getattr(compiled_verify_bank, "abort_check", None)
+            fast_outputs = _try_fast_step(
+                site,
+                geometry,
+                inputs,
+                extra_refs=1 if donate else 2,
+                should_stop=abort_check,
+                started=_round_started,
             )
-            if site.plan(geometry, quiet=quiet, family=plan_family):
-                admit = (
-                    compiled_verify_bank.capacity_plan.admit_growth
-                    if getattr(compiled_verify_bank, "capacity_plan", None) is not None
-                    else None
+            if fast_outputs is None:
+                quiet = (
+                    False
+                    if committed is None
+                    else site.quiet_start(int(committed), plan_family)
                 )
-                try:
-                    ticket = site.begin(
-                        geometry,
-                        inputs,
-                        admit=admit,
-                        extra_refs=1 if donate else 2,
-                        quiet=quiet,
-                        planned=True,
-                        windows=windows,
-                        kin=family,
-                        should_stop=getattr(compiled_verify_bank, "abort_check", None),
+                if site.plan(geometry, quiet=quiet, family=plan_family):
+                    admit = (
+                        compiled_verify_bank.capacity_plan.admit_growth
+                        if getattr(compiled_verify_bank, "capacity_plan", None) is not None
+                        else None
                     )
-                except ReplayLost:
-                    raise
+                    try:
+                        ticket = site.begin(
+                            geometry,
+                            inputs,
+                            admit=admit,
+                            extra_refs=1 if donate else 2,
+                            quiet=quiet,
+                            planned=True,
+                            windows=windows,
+                            kin=family,
+                            should_stop=abort_check,
+                            started=_round_started,
+                        )
+                    except ReplayLost:
+                        raise
 
-        native_used = bool(ticket is not None and ticket.native)
-        if native_used:
+        native_used = bool(fast_outputs is not None or (ticket is not None and ticket.native))
+        if fast_outputs is not None:
+            outputs = fast_outputs
+            inputs.clear()
+        elif native_used:
+            assert ticket is not None
             outputs = list(ticket.outputs)
             inputs.clear()
         else:

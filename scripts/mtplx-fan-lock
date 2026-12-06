@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Singleton flock max-fan lock CLI for exclusive Apple Silicon benchmark runs.
+
+Contract:
+- Holds an exclusive non-blocking ``flock`` lock so only one fan guardian runs.
+- Calls ``sudo -n ~/.mtplx/bin/thermalforge max`` directly on an interruptible
+  timer (NEVER invokes ``thermalforge watch``, which drops to idle below 60 C).
+- NEVER resets fans to ``auto`` on signal exit (``SIGTERM`` / ``SIGINT``).
+- Explicit ``restore <mode>`` hands fans back to the saved pre-lock setting.
+- Honors ``MTPLX_THERMALFORGE_FORBID_LIVE=1`` (fail closed inside test suites).
+
+Subcommands:
+  mtplx-fan-lock start [--foreground] [--interval 15]
+  mtplx-fan-lock status [--json]
+  mtplx-fan-lock stop
+  mtplx-fan-lock restore <mode> [--stop-first]
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+DEFAULT_LOCK_PATH = pathlib.Path.home() / ".mtplx" / "locks" / "thermalforge-max.lock"
+DEFAULT_PID_PATH = pathlib.Path.home() / ".mtplx" / "locks" / "thermalforge-max.pid"
+DEFAULT_LOG_PATH = pathlib.Path.home() / ".mtplx" / "logs" / "thermalforge-fan-lock.log"
+DEFAULT_TF_BIN = pathlib.Path.home() / ".mtplx" / "bin" / "thermalforge"
+ALLOWED_RESTORE_MODES = ("auto", "max", "smart", "performance", "silent")
+# Direct ThermalForge CLI verbs (never "watch").
+_MODE_TO_VERB = {
+    "auto": "auto",
+    "smart": "auto",
+    "max": "max",
+    "performance": "max",
+    "silent": "auto",
+}
+
+
+def _live_forbidden() -> bool:
+    val = os.environ.get("MTPLX_THERMALFORGE_FORBID_LIVE", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _build_tf_cmd(tf_bin: pathlib.Path, verb: str, *, use_sudo: bool) -> list[str]:
+    if verb == "watch":
+        raise ValueError("thermalforge watch is forbidden (drops fans to idle below 60 C)")
+    cmd = [str(tf_bin), verb]
+    if use_sudo:
+        cmd = ["sudo", "-n", *cmd]
+    return cmd
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_pid(pid_path: pathlib.Path) -> int | None:
+    try:
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        return int(raw) if raw else None
+    except (OSError, ValueError):
+        return None
+
+
+def _probe_lock(lock_path: pathlib.Path) -> bool:
+    """Return True if another process currently holds the exclusive flock."""
+    if not lock_path.exists():
+        return False
+    fd = os.open(str(lock_path), os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _find_watch_pids() -> list[int]:
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pgrep", "-f", "thermalforge.*watch"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    out: list[int] = []
+    me = os.getpid()
+    for line in proc.stdout.splitlines():
+        try:
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid != me:
+            out.append(pid)
+    return out
+
+
+def _run_daemon(
+    *,
+    lock_path: pathlib.Path,
+    pid_path: pathlib.Path,
+    log_path: pathlib.Path,
+    tf_bin: pathlib.Path,
+    interval_s: float,
+    use_sudo: bool,
+    max_ticks: int | None,
+) -> int:
+    if _live_forbidden():
+        print(
+            "error: MTPLX_THERMALFORGE_FORBID_LIVE is set; refusing to control live fans",
+            file=sys.stderr,
+        )
+        return 1
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        existing = _read_pid(pid_path)
+        print(f"mtplx-fan-lock: already held (pid={existing}); exiting cleanly.")
+        lock_handle.close()
+        return 0
+
+    pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        # Deliberately do NOT reset fans on exit; handback calls `restore <mode>`.
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    cmd = _build_tf_cmd(tf_bin, "max", use_sudo=use_sudo)
+    tick = 0
+    try:
+        with log_path.open("a", encoding="utf-8") as log_handle:
+            while not stop_event.is_set():
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                if tick == 0 or tick % 20 == 0 or res.returncode != 0:
+                    out_s = res.stdout.strip().replace("\n", " ")[:120]
+                    err_s = res.stderr.strip().replace("\n", " ")[:120]
+                    log_handle.write(
+                        f"{ts} tick={tick} pid={os.getpid()} rc={res.returncode} "
+                        f"out={out_s} err={err_s}\n"
+                    )
+                    log_handle.flush()
+                    if tick == 0:
+                        print(
+                            f"{ts} mtplx-fan-lock active pid={os.getpid()} rc={res.returncode}",
+                            flush=True,
+                        )
+                tick += 1
+                if max_ticks is not None and tick >= max_ticks:
+                    break
+                # Interruptible wait: wakes immediately on SIGTERM/SIGINT.
+                stop_event.wait(interval_s)
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            log_handle.write(
+                f"{ts} stopped cleanly after {tick} ticks (fans left untouched; call restore explicitly)\n"
+            )
+            log_handle.flush()
+    finally:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        lock_handle.close()
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    if _live_forbidden():
+        print(
+            "error: MTPLX_THERMALFORGE_FORBID_LIVE is set; refusing to start fan lock",
+            file=sys.stderr,
+        )
+        return 1
+    if args.interval <= 0:
+        print("usage error: --interval must be > 0", file=sys.stderr)
+        return 2
+
+    lock_path = pathlib.Path(args.lock_file).expanduser()
+    pid_path = pathlib.Path(args.pid_file).expanduser()
+    log_path = pathlib.Path(args.log_file).expanduser()
+    tf_bin = pathlib.Path(args.thermalforge_bin).expanduser()
+
+    if _probe_lock(lock_path):
+        existing = _read_pid(pid_path)
+        print(f"mtplx-fan-lock: already active (pid={existing}, lock={lock_path})")
+        return 0
+
+    if args.foreground:
+        return _run_daemon(
+            lock_path=lock_path,
+            pid_path=pid_path,
+            log_path=log_path,
+            tf_bin=tf_bin,
+            interval_s=args.interval,
+            use_sudo=not args.no_sudo,
+            max_ticks=args.max_ticks,
+        )
+
+    child_cmd = [
+        sys.executable,
+        str(pathlib.Path(__file__).resolve()),
+        "--lock-file",
+        str(lock_path),
+        "--pid-file",
+        str(pid_path),
+        "--log-file",
+        str(log_path),
+        "--thermalforge-bin",
+        str(tf_bin),
+        *(["--no-sudo"] if args.no_sudo else []),
+        "start",
+        "--foreground",
+        "--interval",
+        str(args.interval),
+    ]
+    if args.max_ticks is not None:
+        child_cmd.extend(["--max-ticks", str(args.max_ticks)])
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log_handle:
+        proc = subprocess.Popen(
+            child_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=log_handle,
+            start_new_session=True,
+            close_fds=True,
+        )
+    print(f"mtplx-fan-lock: launched pid={proc.pid} lock={lock_path} log={log_path}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    lock_path = pathlib.Path(args.lock_file).expanduser()
+    pid_path = pathlib.Path(args.pid_file).expanduser()
+    locked = _probe_lock(lock_path)
+    pid = _read_pid(pid_path)
+    alive = _pid_alive(pid) if pid is not None else False
+    watch_pids = _find_watch_pids()
+    payload = {
+        "locked": locked,
+        "pid": pid,
+        "pid_alive": alive,
+        "lock_path": str(lock_path),
+        "pid_path": str(pid_path),
+        "live_forbidden": _live_forbidden(),
+        "orphan_watch_pids": watch_pids,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        state = "LOCKED" if locked else "UNLOCKED"
+        print(f"mtplx-fan-lock: {state} pid={pid} alive={alive} lock={lock_path}")
+        if watch_pids:
+            print(f"  warning: forbidden thermalforge watch process(es) detected: {watch_pids}")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    lock_path = pathlib.Path(args.lock_file).expanduser()
+    pid_path = pathlib.Path(args.pid_file).expanduser()
+    pid = _read_pid(pid_path)
+    locked = _probe_lock(lock_path)
+    if not locked and (pid is None or not _pid_alive(pid)):
+        print("mtplx-fan-lock: not running (fans untouched).")
+        return 0
+    if pid is None or not _pid_alive(pid):
+        print(
+            f"error: lock is held ({lock_path}) but pid file ({pid_path}) has no live pid",
+            file=sys.stderr,
+        )
+        return 1
+    os.kill(pid, signal.SIGTERM)
+    print(f"mtplx-fan-lock: sent SIGTERM to pid={pid} (fans NOT reset; call restore explicitly).")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    if _live_forbidden():
+        print(
+            "error: MTPLX_THERMALFORGE_FORBID_LIVE is set; refusing to restore live fans",
+            file=sys.stderr,
+        )
+        return 1
+
+    mode = str(args.mode).strip().lower()
+    if mode not in ALLOWED_RESTORE_MODES:
+        print(
+            f"usage error: unsupported mode {mode!r}; expected one of {ALLOWED_RESTORE_MODES}",
+            file=sys.stderr,
+        )
+        return 2
+
+    lock_path = pathlib.Path(args.lock_file).expanduser()
+    if _probe_lock(lock_path):
+        if args.stop_first:
+            rc = cmd_stop(args)
+            if rc != 0:
+                return rc
+        else:
+            print(
+                f"error: fan lock is still held ({lock_path}); run 'stop' first or pass --stop-first",
+                file=sys.stderr,
+            )
+            return 1
+
+    tf_bin = pathlib.Path(args.thermalforge_bin).expanduser()
+    verb = _MODE_TO_VERB[mode]
+    cmd = _build_tf_cmd(tf_bin, verb, use_sudo=not args.no_sudo)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        print(
+            f"error: restore command failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"mtplx-fan-lock: restored mode={mode} (verb={verb})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Singleton flock max-fan guardian CLI (never uses thermalforge watch)."
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=os.environ.get("MTPLX_FAN_LOCK_PATH", str(DEFAULT_LOCK_PATH)),
+        help=f"Path to exclusive flock file (default: {DEFAULT_LOCK_PATH}).",
+    )
+    parser.add_argument(
+        "--pid-file",
+        default=os.environ.get("MTPLX_FAN_PID_PATH", str(DEFAULT_PID_PATH)),
+        help=f"Path to PID file (default: {DEFAULT_PID_PATH}).",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=os.environ.get("MTPLX_FAN_LOG_PATH", str(DEFAULT_LOG_PATH)),
+        help=f"Path to daemon log file (default: {DEFAULT_LOG_PATH}).",
+    )
+    parser.add_argument(
+        "--thermalforge-bin",
+        default=os.environ.get("MTPLX_THERMALFORGE_BIN", str(DEFAULT_TF_BIN)),
+        help=f"Path to thermalforge executable (default: {DEFAULT_TF_BIN}).",
+    )
+    parser.add_argument(
+        "--no-sudo",
+        action="store_true",
+        help="Invoke thermalforge directly without 'sudo -n' (for non-root daemon / tests).",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Acquire singleton flock and re-assert max fans.")
+    p_start.add_argument("--foreground", action="store_true", help="Run in the foreground.")
+    p_start.add_argument("--interval", type=float, default=15.0, help="Re-assert interval in seconds (default: 15).")
+    p_start.add_argument("--max-ticks", type=int, default=None, help="Optional max ticks before clean exit (testing).")
+    p_start.set_defaults(func=cmd_start)
+
+    p_status = sub.add_parser("status", help="Inspect singleton flock state (read-only).")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_stop = sub.add_parser("stop", help="Stop the fan-lock daemon without resetting fans.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_restore = sub.add_parser("restore", help="Explicitly restore saved fan mode after handback.")
+    p_restore.add_argument("mode", choices=ALLOWED_RESTORE_MODES, help="Saved pre-lock fan mode.")
+    p_restore.add_argument("--stop-first", action="store_true", help="Send SIGTERM to active lock before restoring.")
+    p_restore.set_defaults(func=cmd_restore)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -195,6 +195,8 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "inkling2-mini-optimized-speed",
         "inkling2-mini-optimized-quality",
         *trio38[1:],
+        "qwen4-35b-a3b-bare-speed",
+        "qwen4-35b-a3b-optimized-speed",
         "optimized-speed-v2",
         "optimized-speed",
         "mimo-v26-qwen-9b-optimized-speed",
@@ -209,6 +211,9 @@ def test_recommended_ids_mirror_app_ram_tiers():
     assert recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)[0] == trio38[0]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=MODERN_TIER) == [
         *trio38,
+        "qwen4-35b-a3b-optimized-speed",
+        "qwen4-35b-a3b-bare-speed",
+        "qwen4-35b-a3b-optimized-quality",
         "optimized-speed-v2",
         "optimized-speed",
         "optimized-quality",
@@ -228,6 +233,9 @@ def test_recommended_ids_mirror_app_ram_tiers():
     # siblings, same order, ahead of the 3.6 fp16 lane.
     assert recommended_catalog_ids(memory_gib=64, chip_tier=LEGACY_TIER) == [
         *trio38_fp16,
+        "qwen4-35b-a3b-optimized-speed-fp16",
+        "qwen4-35b-a3b-bare-speed-fp16",
+        "qwen4-35b-a3b-optimized-quality-fp16",
         "optimized-speed-fp16",
         # Quality on legacy silicon resolves the FP16 sibling (2.0.1,
         # 2026-07-07) so an M1/M2 quality pick gets the fp16-activation
@@ -245,6 +253,8 @@ def test_recommended_ids_mirror_app_ram_tiers():
         trio38_fp16[0],
         *inkling_fp16,
         *trio38_fp16[1:],
+        "qwen4-35b-a3b-bare-speed-fp16",
+        "qwen4-35b-a3b-optimized-speed-fp16",
         "qwen35-9b-optimized-speed-fp16",
         "optimized-speed-fp16",
         "gemma4-optimized-speed",
@@ -256,6 +266,9 @@ def test_recommended_ids_mirror_app_ram_tiers():
         memory_gib=None, chip_tier=MODERN_TIER
     ) == [
         *trio38,
+        "qwen4-35b-a3b-optimized-speed",
+        "qwen4-35b-a3b-bare-speed",
+        "qwen4-35b-a3b-optimized-quality",
         "flash-next-bare-speed",
         "flash-next-optimized-speed",
         "flash-next-optimized-quality",

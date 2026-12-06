@@ -28,6 +28,7 @@ from typing import Any, Callable
 import mlx.core as mx
 
 from . import qwen4_m4_routed_down as _down
+from .moe_persistent_m27 import agx3_or_newer, stream_load_metal_header, stream_weight_hint_enabled
 from .qwen4_stream_dtype import kernel_suffix, specialize
 
 
@@ -47,14 +48,16 @@ def _kernel(
     input_names,
     source_text,
     header_text: str | None = None,
+    output_names: list[str] | None = None,
+    cache_tag: Any = None,
 ):
-    key = (name, dtype)
+    key = (name, dtype, cache_tag) if cache_tag is not None else (name, dtype)
     kernel = _KERNELS.get(key)
     if kernel is None:
         kwargs: dict[str, Any] = {
             "name": name + kernel_suffix(dtype),
             "input_names": input_names,
-            "output_names": ["output"],
+            "output_names": output_names or ["output"],
             "source": specialize(source_text, dtype),
             "ensure_row_contiguous": True,
         }
@@ -324,6 +327,7 @@ def routed_down_header(
     top_k: int = TOP_K,
     k: int = _down.K,
     hidden: int = HIDDEN,
+    stream_hint: bool | None = None,
 ) -> str:
     """Return the exact 4-bit routed-down header matching MLX's kernel choice."""
 
@@ -333,14 +337,21 @@ def routed_down_header(
             f"routed down kernel: group size {gs} is not one of {_down.GROUP_SIZES}"
         )
     rows_i, topk_i, k_i, hidden_i = int(rows), int(top_k), int(k), int(hidden)
+    use_hint = stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     if not routed_down_uses_fast(k_i, hidden_i):
         return _down._header_for(
-            rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i, group_size=gs
+            rows=rows_i,
+            top_k=topk_i,
+            k=k_i,
+            hidden=hidden_i,
+            group_size=gs,
+            stream_hint=use_hint,
         )
     return f"""
     #include <metal_simdgroup>
     #include <metal_stdlib>
     using namespace metal;
+    {stream_load_metal_header(use_hint)}
 
     constant constexpr uint ROWS = {rows_i};
     constant constexpr uint TOP_K = {topk_i};
@@ -375,7 +386,13 @@ def routed_down_header(
         float bias,
         float sum) {{
         float accum = 0.0f;
-        const device ushort* ws = (const device ushort*)w;
+        const uint2 w2 = mtplx_stream_load((const device uint2*)w);
+        const ushort ws[4] = {{
+            ushort(w2.x & 0xffffu),
+            ushort(w2.x >> 16),
+            ushort(w2.y & 0xffffu),
+            ushort(w2.y >> 16),
+        }};
         for (int i = 0; i < VALUES_PER_THREAD / 4; ++i) {{
             accum +=
                 (x_thread[4 * i] * (ws[i] & 0x000f) +
@@ -523,9 +540,6 @@ def bind_routed_down_reduce(
         )
         + f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}"
     )
-    hdr = routed_down_header(
-        group_size_i, rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i
-    )
     src = routed_down_parallel_body(
         top_k=topk_i, k=k_i, hidden=hidden_i, residual=False
     )
@@ -541,8 +555,18 @@ def bind_routed_down_reduce(
         shared_factor,
     ):
         dtype = routed_h.dtype
+        use_hint = stream_weight_hint_enabled()
+        st_tag = "" if use_hint == agx3_or_newer() else ("_stream" if use_hint else "_nostream")
+        hdr = routed_down_header(
+            group_size_i,
+            rows=rows_i,
+            top_k=topk_i,
+            k=k_i,
+            hidden=hidden_i,
+            stream_hint=use_hint,
+        )
         kernel = _kernel(
-            kname,
+            kname + st_tag,
             dtype,
             input_names=[
                 "routed_h",
@@ -556,6 +580,7 @@ def bind_routed_down_reduce(
             ],
             header_text=hdr,
             source_text=src,
+            cache_tag=use_hint,
         )
         (output,) = kernel(
             inputs=[
@@ -625,9 +650,6 @@ def bind_routed_down_residual_tail(
         )
         + f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}_hc{hc_i}"
     )
-    hdr = routed_down_header(
-        group_size_i, rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i
-    )
     src = routed_down_parallel_body(
         top_k=topk_i, k=k_i, hidden=hidden_i, hc_count=hc_i, residual=True
     )
@@ -645,8 +667,18 @@ def bind_routed_down_residual_tail(
         inject,
     ):
         dtype = hyper.dtype
+        use_hint = stream_weight_hint_enabled()
+        st_tag = "" if use_hint == agx3_or_newer() else ("_stream" if use_hint else "_nostream")
+        hdr = routed_down_header(
+            group_size_i,
+            rows=rows_i,
+            top_k=topk_i,
+            k=k_i,
+            hidden=hidden_i,
+            stream_hint=use_hint,
+        )
         kernel = _kernel(
-            kname,
+            kname + st_tag,
             dtype,
             input_names=[
                 "routed_h",
@@ -662,6 +694,7 @@ def bind_routed_down_residual_tail(
             ],
             header_text=hdr,
             source_text=src,
+            cache_tag=use_hint,
         )
         (output,) = kernel(
             inputs=[
@@ -686,11 +719,248 @@ def bind_routed_down_residual_tail(
     return routed_down_residual_tail
 
 
+# ---------------------------------------------------------------------------
+# Fused post-FFN epilogue helpers (Class-A bit-exact, BF16 & FP16, TG = 256):
+#
+# 1. ``add_residual_source`` / ``bind_add_residual``: fuses
+#    ``block_out = T(routed_out + shared_out)`` with the multi-stream
+#    hyper-connection residual update in 1 launch (replaces 2 separate
+#    launches on unfused-shared blocks).
+# 2. ``deferred_combine_hc_norm_source`` / ``bind_deferred_combine_hc_norm``:
+#    fuses a deferred post-FFN (or post-mixer) residual combine
+#    ``hyper' = T(hyper + T(branch * inject))`` directly into the next
+#    sublayer's per-stream grouped RMSNorm (``normed = T(T(hyper' * rsqrt) * gamma)``)
+#    while keeping every updated stream element in registers -- cutting 1 full
+#    Metal dispatch (-40 on 40L 35B, -48 on 48L Flash-Next) AND 1 full
+#    ``[rows, hc_count, hidden]`` DRAM read per layer!
+# ---------------------------------------------------------------------------
+
+
+def add_residual_source(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+) -> str:
+    """Fused ``(routed_out + shared_out)`` + multi-stream HC residual write."""
+
+    rows_i, hidden_i, hc_i = int(rows), int(hidden), int(hc_count)
+    return f"""
+    using namespace metal;
+    constexpr uint ROWS = {rows_i}u;
+    constexpr uint HIDDEN = {hidden_i}u;
+    constexpr uint HC = {hc_i}u;
+
+    const uint index = thread_position_in_grid.x;
+    if (index >= ROWS * HIDDEN) {{
+        return;
+    }}
+    const uint row = index / HIDDEN;
+    const uint col = index - row * HIDDEN;
+    const bfloat block_out = bfloat(float(routed_out[index]) + float(shared_out[index]));
+    #pragma clang loop unroll(full)
+    for (uint stream = 0u; stream < HC; ++stream) {{
+        const size_t h_idx = ((size_t)row * HC + stream) * HIDDEN + col;
+        const bfloat prod = bfloat(float(block_out) * float(inject[row * HC + stream]));
+        output[h_idx] = bfloat(float(hyper[h_idx]) + float(prod));
+    }}
+    """
+
+
+def bind_add_residual(
+    *,
+    rows: int = ROWS,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+) -> Callable[[Any, Any, Any, Any], mx.array]:
+    """Bind fused ``routed_out + shared_out`` + exact HC residual write (1 dispatch)."""
+
+    rows_i, hidden_i, hc_i = int(rows), int(hidden), int(hc_count)
+    grid, threadgroup = launch_geometry(rows=rows_i, hidden=hidden_i)
+    kname = f"mtplx_qwen4_add_residual_r{rows_i}_h{hidden_i}_hc{hc_i}"
+    src = add_residual_source(rows=rows_i, hidden=hidden_i, hc_count=hc_i)
+
+    def add_residual(routed_out, shared_out, hyper, inject):
+        dtype = hyper.dtype
+        kernel = _kernel(
+            kname,
+            dtype,
+            input_names=["routed_out", "shared_out", "hyper", "inject"],
+            source_text=src,
+        )
+        (output,) = kernel(
+            inputs=[
+                routed_out.reshape(rows_i, hidden_i),
+                shared_out.reshape(rows_i, hidden_i),
+                hyper,
+                inject,
+            ],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(rows_i, hc_i * hidden_i)],
+            output_dtypes=[dtype],
+        )
+        return output.reshape(*hyper.shape)
+
+    return add_residual
+
+
+def deferred_combine_hc_norm_source(
+    *,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+) -> str:
+    """Fused deferred residual combine + next-sublayer grouped HC RMSNorm (Class A).
+
+    One threadgroup of 256 threads (8 simdgroups, well below M1's 704-thread
+    ceiling) owns one ``(stream, row)`` pair, updates ``updated_hyper`` with
+    exact two-rounding 16-bit parity, keeps the updated values in registers,
+    reduces ``sum(v * v)`` deterministically in FP32, and emits ``normed`` in
+    the same single dispatch (zero extra read of ``[rows, hc_count, hidden]``).
+    """
+
+    hidden_i, hc_i = int(hidden), int(hc_count)
+    if hidden_i <= 0 or hc_i < 1:
+        raise ValueError(f"invalid deferred combine shape: hidden={hidden_i}, hc_count={hc_i}")
+    elems_per_thread = (hidden_i + THREADS - 1) // THREADS
+    if elems_per_thread > 32:
+        raise ValueError(
+            f"hidden={hidden_i} exceeds register tile capacity ({32 * THREADS})"
+        )
+    gamma_expr = (
+        f"(float(gamma[stream * HIDDEN + d]) + float({float(weight_offset)!r}f))"
+        if float(weight_offset) != 0.0
+        else "float(gamma[stream * HIDDEN + d])"
+    )
+    return f"""
+    using namespace metal;
+    constexpr uint HIDDEN = {hidden_i}u;
+    constexpr uint HC = {hc_i}u;
+    constexpr uint TG = {THREADS}u;
+    constexpr uint NSG = TG / 32u;
+    constexpr uint EPT = {elems_per_thread}u;
+    constexpr float EPS = {float(eps)!r}f;
+
+    const uint stream = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float sg_sum[NSG];
+
+    const float inj = float(inject[row * HC + stream]);
+    const size_t stream_base = ((size_t)row * HC + stream) * HIDDEN;
+    const size_t branch_base = (size_t)row * HIDDEN;
+
+    float vals[EPT];
+    float local_ss = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < EPT; ++i) {{
+        const uint d = tid + i * TG;
+        if (d < HIDDEN) {{
+            const bfloat prod = bfloat(float(branch[branch_base + d]) * inj);
+            const bfloat upd = bfloat(float(hyper[stream_base + d]) + float(prod));
+            updated_hyper[stream_base + d] = upd;
+            const float fv = float(upd);
+            vals[i] = fv;
+            local_ss += fv * fv;
+        }} else {{
+            vals[i] = 0.0f;
+        }}
+    }}
+
+    const float warp_ss = simd_sum(local_ss);
+    if (lane == 0u) {{
+        sg_sum[sg] = warp_ss;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float cand = (lane < NSG) ? sg_sum[lane] : 0.0f;
+    const float total_ss = simd_sum(cand);
+    const float inv_rms = metal::rsqrt(total_ss / float(HIDDEN) + EPS);
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < EPT; ++i) {{
+        const uint d = tid + i * TG;
+        if (d < HIDDEN) {{
+            const bfloat scaled = bfloat(vals[i] * inv_rms);
+            normed[stream_base + d] = bfloat(float(scaled) * {gamma_expr});
+        }}
+    }}
+    """
+
+
+def deferred_combine_hc_norm_launch_geometry(
+    *,
+    rows: int = ROWS,
+    hc_count: int = 4,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return ``(grid, threadgroup)`` in threads (1 TG of 256 threads per ``(stream, row)``)."""
+
+    return ((int(hc_count) * THREADS, int(rows), 1), (THREADS, 1, 1))
+
+
+def bind_deferred_combine_hc_norm(
+    *,
+    hidden: int = HIDDEN,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+) -> Callable[[Any, Any, Any, Any], tuple[mx.array, mx.array]]:
+    """Bind the fused deferred post-FFN combine + next-layer grouped HC RMSNorm kernel.
+
+    Returns ``(updated_hyper, normed)`` in a single Metal dispatch (both shaped
+    to match ``hyper.shape``).
+    """
+
+    hidden_i, hc_i = int(hidden), int(hc_count)
+    src = deferred_combine_hc_norm_source(
+        hidden=hidden_i, hc_count=hc_i, eps=eps, weight_offset=weight_offset
+    )
+    hdr = "#include <metal_simdgroup>\n#include <metal_stdlib>\n"
+    off_tag = "" if float(weight_offset) == 0.0 else f"_off{str(weight_offset).replace('.', 'p')}"
+    kname = f"mtplx_qwen4_deferred_combine_hc_norm_h{hidden_i}_hc{hc_i}{off_tag}"
+
+    def run(branch, hyper, inject, gamma):
+        dtype = hyper.dtype
+        rows_i = int(hyper.size // (hc_i * hidden_i))
+        grid, threadgroup = deferred_combine_hc_norm_launch_geometry(
+            rows=rows_i, hc_count=hc_i
+        )
+        kernel = _kernel(
+            kname,
+            dtype,
+            input_names=["branch", "hyper", "inject", "gamma"],
+            output_names=["updated_hyper", "normed"],
+            header_text=hdr,
+            source_text=src,
+            cache_tag=(float(eps), float(weight_offset)),
+        )
+        updated_hyper, normed = kernel(
+            inputs=[branch.reshape(rows_i, hidden_i), hyper, inject, gamma],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(rows_i, hc_i * hidden_i), (rows_i, hc_i * hidden_i)],
+            output_dtypes=[dtype, dtype],
+        )
+        return updated_hyper.reshape(*hyper.shape), normed.reshape(*hyper.shape)
+
+    return run
+
+
 __all__ = [
+    "add_residual_source",
     "bind",
+    "bind_add_residual",
+    "bind_deferred_combine_hc_norm",
     "bind_residual_tail",
     "bind_routed_down_reduce",
     "bind_routed_down_residual_tail",
+    "deferred_combine_hc_norm_launch_geometry",
+    "deferred_combine_hc_norm_source",
     "launch_geometry",
     "residual_launch_geometry",
     "residual_source",

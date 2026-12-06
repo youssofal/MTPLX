@@ -111,20 +111,15 @@ fi
 mkdir -p "$OUT_ROOT" "$PYTHON_DIST" "$SITE_OUT" "$RELEASES_OUT" "$NOTES_OUT" "$SPARKLE_ARCHIVES"
 
 # Release gates: the full Python and Swift suites must be green before any
-# artifact is built or signed. MTPLX_RELEASE_SKIP_TESTS=1 exists only for
-# rehearsals of the packaging pipeline itself.
-if [[ "${MTPLX_RELEASE_SKIP_TESTS:-0}" != "1" ]]; then
-  if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-    echo "error: $ROOT/.venv is missing; create it and install '.[server,dev]' before releasing" >&2
-    exit 1
-  fi
-  echo "Release gate: pytest"
-  (cd "$ROOT" && "$ROOT/.venv/bin/python" -m pytest -q)
-  echo "Release gate: swift test"
-  (cd "$APP_ROOT" && swift test)
-else
-  echo "warning: MTPLX_RELEASE_SKIP_TESTS=1 — test gates skipped; this artifact is not release-ready" >&2
+# artifact is built or signed (no skip bypasses allowed).
+if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
+  echo "error: $ROOT/.venv is missing; create it and install '.[server,dev]' before releasing" >&2
+  exit 1
 fi
+echo "Release gate: pytest"
+(cd "$ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q)
+echo "Release gate: swift test"
+(cd "$APP_ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 swift test)
 
 # Pillar gate: live product checks against a serving daemon (vision-cache
 # survival, memory ceiling, long-output decode decay). These are the
@@ -133,51 +128,45 @@ fi
 # gate noticed). Requires a running daemon under verified max fans:
 #   MTPLX_RELEASE_PILLAR_QA_URL=http://127.0.0.1:<port> \
 #   MTPLX_RELEASE_PILLAR_QA_FAN_RPM=<measured rpm>
-# Skipping prints the same not-release-ready warning as the test gates.
 # An executable lifecycle runner can own start/stop and return freshly
 # verified RPM from `start URL` and `fan-rpm`. Start happens after Swift:
-# lifecycle tests may restore the host's real fans to automatic control.
+# unit tests must never alter live host fans.
 PILLAR_QA_RUNNER="${MTPLX_RELEASE_PILLAR_QA_RUNNER:-}"
-if [[ "${MTPLX_RELEASE_SKIP_PILLAR_QA:-0}" != "1" ]]; then
-  if [[ -z "${MTPLX_RELEASE_PILLAR_QA_URL:-}" ]]; then
-    echo "error: pillar gate needs MTPLX_RELEASE_PILLAR_QA_URL (a serving daemon under verified max fans)" >&2
-    echo "       or MTPLX_RELEASE_SKIP_PILLAR_QA=1 to skip (artifact then not release-ready)" >&2
+if [[ -z "${MTPLX_RELEASE_PILLAR_QA_URL:-}" ]]; then
+  echo "error: pillar gate needs MTPLX_RELEASE_PILLAR_QA_URL (a serving daemon under verified max fans)" >&2
+  exit 1
+fi
+PILLAR_FAN_RPM="${MTPLX_RELEASE_PILLAR_QA_FAN_RPM:-0}"
+if [[ -n "$PILLAR_QA_RUNNER" ]]; then
+  if [[ ! -x "$PILLAR_QA_RUNNER" ]]; then
+    echo "error: pillar lifecycle runner is not executable: $PILLAR_QA_RUNNER" >&2
     exit 1
   fi
-  PILLAR_FAN_RPM="${MTPLX_RELEASE_PILLAR_QA_FAN_RPM:-0}"
-  if [[ -n "$PILLAR_QA_RUNNER" ]]; then
-    if [[ ! -x "$PILLAR_QA_RUNNER" ]]; then
-      echo "error: pillar lifecycle runner is not executable: $PILLAR_QA_RUNNER" >&2
-      exit 1
-    fi
-    trap '"$PILLAR_QA_RUNNER" stop' EXIT
-    PILLAR_FAN_RPM="$("$PILLAR_QA_RUNNER" start "$MTPLX_RELEASE_PILLAR_QA_URL")"
-  fi
-  echo "Release gate: pillar QA (vision cache / memory ceiling / decode decay)"
-  "$ROOT/.venv/bin/python" "$ROOT/scripts/pillar_gate_qa.py" \
-    --base-url "$MTPLX_RELEASE_PILLAR_QA_URL" \
-    --fan-rpm-verified "$PILLAR_FAN_RPM"
-  # Agent-session gate: the coding-agent turn loop every harness drives
-  # (OpenCode, Pi, Hermes, Claude Code, Cline), judged from the engine's own
-  # receipts -- warm-turn dead time, bank hits after tool calls, hidden
-  # postcommit waits, O(1) generation-final snapshots, decode floor, stream
-  # errors. 2026-09-03: three engine defects cost a 14-minute OpenCode task
-  # 146 s and read as "decode 21 tok/s"; none was visible to a unit test or a
-  # single-request benchmark, all fail this gate.
-  echo "Release gate: agent-session QA (warm-turn dead time / bank hits / postcommit / decode floor)"
-  if [[ -n "$PILLAR_QA_RUNNER" ]]; then
-    PILLAR_FAN_RPM="$("$PILLAR_QA_RUNNER" fan-rpm)"
-  fi
-  "$ROOT/.venv/bin/python" "$ROOT/scripts/agent_session_gate.py" \
-    --base-url "$MTPLX_RELEASE_PILLAR_QA_URL" \
-    --context-tokens "${MTPLX_RELEASE_AGENT_GATE_CONTEXT_TOKENS:-40000}" \
-    --fan-rpm-verified "$PILLAR_FAN_RPM"
-  if [[ -n "$PILLAR_QA_RUNNER" ]]; then
-    "$PILLAR_QA_RUNNER" stop
-    trap - EXIT
-  fi
-else
-  echo "warning: MTPLX_RELEASE_SKIP_PILLAR_QA=1 — pillar gate skipped; this artifact is not release-ready" >&2
+  trap '"$PILLAR_QA_RUNNER" stop' EXIT
+  PILLAR_FAN_RPM="$("$PILLAR_QA_RUNNER" start "$MTPLX_RELEASE_PILLAR_QA_URL")"
+fi
+echo "Release gate: pillar QA (vision cache / memory ceiling / decode decay)"
+"$ROOT/.venv/bin/python" "$ROOT/scripts/pillar_gate_qa.py" \
+  --base-url "$MTPLX_RELEASE_PILLAR_QA_URL" \
+  --fan-rpm-verified "$PILLAR_FAN_RPM"
+# Agent-session gate: the coding-agent turn loop every harness drives
+# (OpenCode, Pi, Hermes, Claude Code, Cline), judged from the engine's own
+# receipts -- warm-turn dead time, bank hits after tool calls, hidden
+# postcommit waits, O(1) generation-final snapshots, decode floor, stream
+# errors. 2026-09-03: three engine defects cost a 14-minute OpenCode task
+# 146 s and read as "decode 21 tok/s"; none was visible to a unit test or a
+# single-request benchmark, all fail this gate.
+echo "Release gate: agent-session QA (warm-turn dead time / bank hits / postcommit / decode floor)"
+if [[ -n "$PILLAR_QA_RUNNER" ]]; then
+  PILLAR_FAN_RPM="$("$PILLAR_QA_RUNNER" fan-rpm)"
+fi
+"$ROOT/.venv/bin/python" "$ROOT/scripts/agent_session_gate.py" \
+  --base-url "$MTPLX_RELEASE_PILLAR_QA_URL" \
+  --context-tokens "${MTPLX_RELEASE_AGENT_GATE_CONTEXT_TOKENS:-40000}" \
+  --fan-rpm-verified "$PILLAR_FAN_RPM"
+if [[ -n "$PILLAR_QA_RUNNER" ]]; then
+  "$PILLAR_QA_RUNNER" stop
+  trap - EXIT
 fi
 
 submit_notarization() {

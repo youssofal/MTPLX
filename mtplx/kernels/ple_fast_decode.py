@@ -46,8 +46,10 @@ What this module provides (Class-A bit-exact gather & dequantize)
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 import math
+import os
 import sys
 import threading
 from typing import Any, Optional, Sequence
@@ -57,12 +59,18 @@ import mlx.core as mx
 import numpy as np
 
 __all__ = [
+    "AsyncPLEStager",
+    "DEFAULT_HOT_CACHE_BUDGET_MB",
     "DEFAULT_MAX_BATCH_FAST_ROWS",
     "DEFAULT_MAX_FAST_ROWS",
     "DEFAULT_MAX_FAST_SEQ_LEN",
     "FlatPLEHotCache",
     "MAX_METAL_GRID_TGS",
+    "PLE_PREFILL_MIN_ROWS",
+    "compiled_ple_prefill_gvn",
+    "compiled_ple_prefill_tail",
     "cpu_dequantize_ple_rows_np",
+    "deduplicated_pread_rows",
     "fast_decode_ple_gather",
     "fast_decode_ple_layer",
     "fast_gather_sidecar_rows_np",
@@ -74,11 +82,15 @@ __all__ = [
     "ple_dispatch_geometry",
     "ple_fast_decode_batched_eligible",
     "ple_fast_decode_eligible",
+    "ple_prefill_2closure",
+    "reverse_chunk_ranges",
 ]
 
 DEFAULT_MAX_FAST_SEQ_LEN = 16
 DEFAULT_MAX_FAST_ROWS = 256
 DEFAULT_MAX_BATCH_FAST_ROWS = 4096
+DEFAULT_HOT_CACHE_BUDGET_MB = 160.0  # 128-198 MiB default hot row cache for SSD n-gram mode
+PLE_PREFILL_MIN_ROWS = 17
 MAX_METAL_GRID_TGS = 65535
 _CTX_RING_CAPACITY = 32
 
@@ -320,6 +332,28 @@ class FlatPLEHotCache:
             raise RuntimeError(f"Cannot infer FlatPLEHotCache specs for maps {map_names}")
         return cls(capacity_rows, specs)
 
+    @classmethod
+    def from_sidecar_budget(
+        cls,
+        sidecar: Any,
+        *,
+        budget_mb: float = DEFAULT_HOT_CACHE_BUDGET_MB,
+        names: Optional[Sequence[str]] = None,
+    ) -> "FlatPLEHotCache":
+        """Build a power-of-2 direct-mapped hot cache strictly within ``budget_mb`` MiB.
+
+        Typical 128-198 MiB budgets fit ``1M-2M`` hot 4-bit n-gram rows in RAM
+        for fast SSD-streamed n-gram serving on 36 GB Macs.
+        """
+        budget_bytes = int(max(1.0, float(budget_mb)) * 1024.0 * 1024.0)
+        probe = cls.from_sidecar(sidecar, capacity_rows=1, names=names)
+        bytes_per_row = max(1, probe.memory_bytes)
+        max_rows = max(1, budget_bytes // bytes_per_row)
+        # Largest power of 2 <= max_rows so resident memory never exceeds budget_mb.
+        cap = 1 << (max_rows.bit_length() - 1)
+        specs = {name: (int(buf.shape[1]), buf.dtype) for name, buf in probe._buffers.items()}
+        return cls(cap, specs)
+
     def __len__(self) -> int:
         with self._lock:
             return int(np.count_nonzero(self._keys >= 0))
@@ -416,6 +450,258 @@ class FlatPLEHotCache:
             arr[miss_pos] = fetched[name]
             out[name] = arr
         return out
+
+
+def reverse_chunk_ranges(total_tokens: int, chunk_size: int) -> list[tuple[int, int]]:
+    """Return remainder-first ``(start, end)`` chunk spans for overlapped SSD staging.
+
+    Partitioning ``total_tokens`` from the back puts the smaller remainder chunk
+    first (e.g. ``5000`` at ``2048`` -> ``[(0, 904), (904, 2952), (2952, 5000)]``)
+    so chunk 0 requires fewer SSD seeks and lowers time-to-first-GPU-submission
+    while chunk 1 stages asynchronously alongside chunk 0 GPU prefill.
+    """
+    tot = int(total_tokens)
+    cs = int(chunk_size)
+    if tot < 0 or cs <= 0:
+        raise ValueError(f"total_tokens={tot} must be >= 0 and chunk_size={cs} must be > 0")
+    if tot == 0:
+        return []
+    rem = tot % cs
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    if rem > 0:
+        spans.append((0, rem))
+        pos = rem
+    while pos < tot:
+        spans.append((pos, pos + cs))
+        pos += cs
+    return spans
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Read exactly ``size`` bytes from ``fd`` at ``offset`` via ``os.pread``."""
+    data = os.pread(fd, size, offset)
+    if len(data) == size:
+        return data
+    chunks = [data]
+    got = len(data)
+    while got < size:
+        part = os.pread(fd, size - got, offset + got)
+        if not part:
+            raise EOFError(f"short pread at offset={offset + got}: wanted {size}, got {got}")
+        chunks.append(part)
+        got += len(part)
+    return b"".join(chunks)
+
+
+def deduplicated_pread_rows(
+    fd: int,
+    row_ids: np.ndarray,
+    *,
+    row_bytes: int,
+    base_offset: int = 0,
+    dtype: Any = np.uint8,
+    cols: Optional[int] = None,
+    executor: Optional[ThreadPoolExecutor] = None,
+    parallel_threshold: int = 16,
+) -> np.ndarray:
+    """Deduplicated, optionally parallel ``os.pread`` row gather (thread-safe, zero ``lseek``).
+
+    Deduplicates repeated hashed n-gram row IDs before issuing SSD ``pread``
+    syscalls, then scatters back into the caller's exact row order.
+    """
+    ids = np.asarray(row_ids, dtype=np.int64).reshape(-1)
+    rb = int(row_bytes)
+    dt = np.dtype(dtype)
+    if rb <= 0 or (rb % dt.itemsize) != 0:
+        raise ValueError(f"row_bytes={rb} must be positive and divisible by {dt.itemsize}")
+    n_cols = (rb // dt.itemsize) if cols is None else int(cols)
+    if n_cols * dt.itemsize != rb:
+        raise ValueError(f"cols={n_cols} * itemsize={dt.itemsize} != row_bytes={rb}")
+    n = int(ids.size)
+    if n == 0:
+        return np.empty((0, n_cols), dtype=dt)
+    if int(ids.min()) < 0:
+        raise IndexError(f"negative row id {int(ids.min())}")
+
+    uniq, inv = np.unique(ids, return_inverse=True)
+    n_uniq = int(uniq.size)
+    raw = bytearray(n_uniq * rb)
+    mv = memoryview(raw)
+    base = int(base_offset)
+
+    def _read_slice(start_i: int, end_i: int) -> None:
+        for i in range(start_i, end_i):
+            r = int(uniq[i])
+            off = base + r * rb
+            mv[i * rb : (i + 1) * rb] = _pread_exact(fd, rb, off)
+
+    if executor is not None and n_uniq >= int(parallel_threshold):
+        workers = max(1, min(8, getattr(executor, "_max_workers", 4), n_uniq))
+        step = (n_uniq + workers - 1) // workers
+        futs = [
+            executor.submit(_read_slice, i, min(n_uniq, i + step))
+            for i in range(0, n_uniq, step)
+        ]
+        for fut in futs:
+            fut.result()
+    else:
+        _read_slice(0, n_uniq)
+
+    uniq_arr = np.frombuffer(raw, dtype=dt).reshape((n_uniq, n_cols))
+    if n_uniq == n and np.array_equal(uniq, ids):
+        return uniq_arr.copy()
+    return uniq_arr[inv]
+
+
+class AsyncPLEStager:
+    """Bounded background threadpool overlapping SSD PLE row staging with GPU Layer 0."""
+
+    def __init__(self, max_workers: int = 4) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._pool = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="mtplx-ple-stage",
+        )
+        self._closed = False
+
+    def submit_gather(
+        self,
+        sidecar: Any,
+        flat_rows: np.ndarray,
+        *,
+        out_shape: Optional[tuple[int, ...]] = None,
+        out_dtype: Optional[mx.Dtype] = None,
+        hot_cache: Optional[FlatPLEHotCache] = None,
+        verify_revision: bool = False,
+    ) -> "Future[dict[str, np.ndarray]]":
+        """Stage raw sidecar row arrays on CPU while the GPU stays active on Layer 0."""
+        _ = (out_shape, out_dtype)
+        rows_copy = np.ascontiguousarray(flat_rows, dtype=np.int64).reshape(-1)
+        return self._pool.submit(
+            fast_gather_sidecar_rows_np,
+            sidecar,
+            rows_copy,
+            hot_cache=hot_cache,
+            verify_revision=verify_revision,
+        )
+
+    def submit_pread(
+        self,
+        fd: int,
+        row_ids: np.ndarray,
+        *,
+        row_bytes: int,
+        base_offset: int = 0,
+        dtype: Any = np.uint8,
+        cols: Optional[int] = None,
+    ) -> "Future[np.ndarray]":
+        """Stage deduplicated ``os.pread`` rows asynchronously on the staging pool."""
+        rows_copy = np.ascontiguousarray(row_ids, dtype=np.int64).reshape(-1)
+        return self._pool.submit(
+            deduplicated_pread_rows,
+            fd,
+            rows_copy,
+            row_bytes=row_bytes,
+            base_offset=base_offset,
+            dtype=dtype,
+            cols=cols,
+        )
+
+    @staticmethod
+    def join(future: "Future[Any]") -> Any:
+        """Await a staged future right before Layer 1 PLE gather."""
+        return future.result()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._pool.shutdown(wait=True)
+
+    def __enter__(self) -> "AsyncPLEStager":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def _ple_silu(x: mx.array) -> mx.array:
+    return x * mx.sigmoid(x)
+
+
+@lru_cache(maxsize=16)
+def compiled_ple_prefill_gvn(eps: float):
+    """Closure 1 of 2-closure PLE prefill: ``value * sigmoid(gate)`` + per-stream RMSNorm.
+
+    Returns ``(gate_sig [B, S, HC, 1], gvn [B, S, HC * H])`` without writing
+    the ``[B, S, HC * H]`` intermediate ``gated`` tensor to DRAM across conv.
+    """
+    eps_f = float(eps)
+
+    def _gvn(value: mx.array, gate: mx.array, norm_conv_weight: mx.array):
+        gate_sig = mx.sigmoid(gate)
+        gv = value[..., None, :] * gate_sig
+        normed = mx.fast.rms_norm(gv, None, eps_f)
+        gvn = mx.flatten(normed, -2, -1) * norm_conv_weight
+        return gate_sig, gvn
+
+    return mx.compile(_gvn, shapeless=True)
+
+
+@lru_cache(maxsize=8)
+def compiled_ple_prefill_tail(kernel_size: int):
+    """Closure 2 of 2-closure PLE prefill: causal dilated depthwise conv1d + SiLU + inline residual."""
+    k_taps = int(kernel_size)
+
+    def _tail(value: mx.array, gate_sig: mx.array, *taps_and_weights: mx.array):
+        taps = taps_and_weights[:k_taps]
+        ws = taps_and_weights[k_taps:]
+        acc = taps[0].astype(mx.float32) * ws[0].astype(mx.float32)
+        for k in range(1, k_taps):
+            acc = acc + taps[k].astype(mx.float32) * ws[k].astype(mx.float32)
+        conv_dtype = mx.result_type(value.dtype, taps[0].dtype, ws[0].dtype)
+        conv_silu = _ple_silu(acc.astype(conv_dtype))
+        gv = mx.flatten(value[..., None, :] * gate_sig, -2, -1)
+        return gv + conv_silu
+
+    return mx.compile(_tail, shapeless=True)
+
+
+def ple_prefill_2closure(
+    value: mx.array,
+    gate: mx.array,
+    norm_conv_weight: mx.array,
+    conv_weight: mx.array,
+    conv_state: Optional[mx.array],
+    *,
+    kernel_size: int = 4,
+    dilation: int = 3,
+    eps: float = 1e-6,
+) -> tuple[mx.array, mx.array]:
+    """2-closure PLE prefill avoiding the ``[B, S, HC * H]`` gated intermediate DRAM write.
+
+    Splits around the unfused causal history ``concatenate([state, gvn], axis=1)``:
+    1. :func:`compiled_ple_prefill_gvn` computes ``(sigmoid(gate), norm_conv(gv))``.
+    2. Unfused ``mx.concatenate([state, gvn], axis=1)`` updates trailing ``conv_state``.
+    3. :func:`compiled_ple_prefill_tail` fuses dilated depthwise conv, SiLU, and
+       recomputed ``value * gate_sig`` residual addition.
+    """
+    k_i = int(kernel_size)
+    d_i = int(dilation)
+    state_len = (k_i - 1) * d_i
+    gate_sig, gvn = compiled_ple_prefill_gvn(float(eps))(value, gate, norm_conv_weight)
+    bsz, seq_len, channels = (int(gvn.shape[0]), int(gvn.shape[1]), int(gvn.shape[2]))
+    if conv_state is None:
+        state = mx.zeros((bsz, state_len, channels), dtype=gvn.dtype)
+    else:
+        state = conv_state.astype(gvn.dtype) if conv_state.dtype != gvn.dtype else conv_state
+    window = mx.concatenate([state, gvn], axis=1)
+    new_state = window[:, -state_len:, :] if state_len > 0 else mx.zeros((bsz, 0, channels), dtype=gvn.dtype)
+    cw_2d = conv_weight.reshape((channels, k_i))
+    taps = tuple(window[:, k * d_i : k * d_i + seq_len, :] for k in range(k_i))
+    ws = tuple(cw_2d[:, k] for k in range(k_i))
+    out = compiled_ple_prefill_tail(k_i)(value, gate_sig, *taps, *ws)
+    return out, new_state
 
 
 def invalidate_segmented_view_cache(seg_table: Optional[Any] = None) -> None:
@@ -1245,8 +1531,12 @@ def _ple_norm_gate_norm_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const T sig_t = static_cast<T>(tg_scalars[2]);
+        if (tid == 0u) {
+            gate_sig_out[seq_idx * HC + g] = sig_t;
+        }
 
-        // Pass 3: gated = value * sigmoid(gate), plus exact rms_single_row sum for norm_conv.
+        // Pass 3: exact rms_single_row sum for norm_conv(value * sig_t) without
+        // writing an intermediate [B, S, HC * H] gated tensor to DRAM!
         float sum_c = 0.0f;
         for (uint r = 0u; r < H; r += TG_THREADS * N_READS) {
             const uint base = r + tid * N_READS;
@@ -1255,7 +1545,6 @@ def _ple_norm_gate_norm_kernel(
                 const uint d = base + i;
                 if (d < H) {
                     const T gv = value_in[val_off + d] * sig_t;
-                    gated_out[group_off + d] = gv;
                     const float gf = float(gv);
                     sum_c += gf * gf;
                 }
@@ -1281,14 +1570,15 @@ def _ple_norm_gate_norm_kernel(
 
         const float inv_c = tg_scalars[3];
 
-        // Pass 4: normed_gated = GroupedRMSNorm(gated) * norm_conv_w.
+        // Pass 4: normed_gated = GroupedRMSNorm(value * sig_t) * norm_conv_w
+        // (recomputes value_in * sig_t identically in registers; zero [B,S,C] read/write).
         for (uint r = 0u; r < H; r += TG_THREADS * N_READS) {
             const uint base = r + tid * N_READS;
             #pragma unroll
             for (uint i = 0u; i < N_READS; ++i) {
                 const uint d = base + i;
                 if (d < H) {
-                    const T gv = gated_out[group_off + d];
+                    const T gv = value_in[val_off + d] * sig_t;
                     normed_out[group_off + d] =
                         static_cast<T>(float(gv) * inv_c) * norm_conv_w[w_off + d];
                 }
@@ -1306,7 +1596,7 @@ def _ple_norm_gate_norm_kernel(
                 "norm_query_w",
                 "norm_conv_w",
             ],
-            output_names=["gated_out", "normed_out"],
+            output_names=["gate_sig_out", "normed_out"],
             header=header,
             source=source,
         ),
@@ -1316,16 +1606,20 @@ def _ple_norm_gate_norm_kernel(
 
 @lru_cache(maxsize=32)
 def _ple_conv_silu_add_kernel(
-    channels: int,
+    hc_count: int,
+    hidden_size: int,
     seq_len: int,
     kernel_size: int,
     dilation: int,
     dtype: mx.Dtype,
 ):
+    channels = hc_count * hidden_size
     state_len = (kernel_size - 1) * dilation
     header = (
         _METAL_HEADER
         + _EXACT_SIGMOID_HELPER
+        + f"constant constexpr uint HC = {hc_count}u;\n"
+        + f"constant constexpr uint H = {hidden_size}u;\n"
         + f"constant constexpr uint C = {channels}u;\n"
         + f"constant constexpr uint S = {seq_len}u;\n"
         + f"constant constexpr uint K = {kernel_size}u;\n"
@@ -1337,15 +1631,19 @@ def _ple_conv_silu_add_kernel(
         const uint batch = thread_position_in_grid.y;
         if (c >= C) return;
 
+        const uint g = c / H;
+        const uint h_col = c - g * H;
         const size_t state_base = (size_t)batch * STATE_LEN * C;
         const size_t seq_base = (size_t)batch * S * C;
+        const size_t val_base = (size_t)batch * S * H + h_col;
+        const size_t sig_base = (size_t)batch * S * HC + g;
 
         float w[K];
         for (uint k = 0u; k < K; ++k) {
             w[k] = float(conv_weight[(size_t)c * K + k]);
         }
 
-        // Compute dilated depthwise conv1d + silu + residual add for each output row.
+        // Compute dilated depthwise conv1d + silu + bit-exact inline (value * gate_sig) add.
         for (uint s = 0u; s < S; ++s) {
             const uint win_pos = STATE_LEN + s;
             float acc = 0.0f;
@@ -1358,7 +1656,8 @@ def _ple_conv_silu_add_kernel(
             }
             const T conv_t = static_cast<T>(acc);
             const T silu_t = conv_t * mtplx_exact_sigmoid(conv_t);
-            out[seq_base + (size_t)s * C + c] = gated_in[seq_base + (size_t)s * C + c] + silu_t;
+            const T gv = value_in[val_base + (size_t)s * H] * gate_sig_in[sig_base + (size_t)s * HC];
+            out[seq_base + (size_t)s * C + c] = gv + silu_t;
         }
 
         // Write updated trailing conv state [B, STATE_LEN, C].
@@ -1371,10 +1670,10 @@ def _ple_conv_silu_add_kernel(
     """
     return mx.fast.metal_kernel(
         name=(
-            f"mtplx_ple_conv_silu_add_c{channels}_s{seq_len}_"
+            f"mtplx_ple_conv_silu_add_hc{hc_count}_h{hidden_size}_s{seq_len}_"
             f"k{kernel_size}_d{dilation}_{_dtype_tag(dtype)}"
         ),
-        input_names=["conv_state", "normed_in", "gated_in", "conv_weight"],
+        input_names=["conv_state", "normed_in", "value_in", "gate_sig_in", "conv_weight"],
         output_names=["out", "new_state"],
         header=header,
         source=source,
@@ -1455,10 +1754,11 @@ def fused_ple_post_gather(
         raise ValueError(
             f"fused_ple_post_gather grid {(S * hc, B, 1)} exceeds Metal 65,535 threadgroup limit"
         )
-    gated, normed_gated = k1(
+    v_contig = mx.contiguous(v_in)
+    gate_sig, normed_gated = k1(
         inputs=[
             mx.contiguous(k_in),
-            mx.contiguous(v_in),
+            v_contig,
             mx.contiguous(hidden),
             mx.contiguous(nkw),
             mx.contiguous(nqw),
@@ -1467,11 +1767,11 @@ def fused_ple_post_gather(
         template=[("T", dtype)],
         grid=(S * hc * k1_tg, B, 1),
         threadgroup=(k1_tg, 1, 1),
-        output_shapes=[(B, S, C), (B, S, C)],
+        output_shapes=[(B, S, hc), (B, S, C)],
         output_dtypes=[dtype, dtype],
     )
 
-    k2 = _ple_conv_silu_add_kernel(C, S, K, dil, dtype)
+    k2 = _ple_conv_silu_add_kernel(hc, H, S, K, dil, dtype)
     tgs_c = (C + 255) // 256
     if tgs_c > MAX_METAL_GRID_TGS or B > MAX_METAL_GRID_TGS:
         raise ValueError(
@@ -1481,7 +1781,8 @@ def fused_ple_post_gather(
         inputs=[
             mx.contiguous(state_in),
             normed_gated,
-            gated,
+            v_contig,
+            gate_sig,
             mx.contiguous(cw.reshape(C, K)),
         ],
         template=[("T", dtype)],

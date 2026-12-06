@@ -41,6 +41,7 @@ THE SOFTWARE.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 
 ENV = "MTPLX_QWEN4_HC_PREFILL_READ"
@@ -163,6 +164,47 @@ def enabled() -> bool:
     return switched_on() and not lane_disabled(LANE)
 
 
+M1_MAX_THREADS = 704
+_TG_CAP_CACHE: tuple[object, int] | None = None
+
+
+def _clear_device_threadgroup_cap_cache() -> None:
+    global _TG_CAP_CACHE
+    _TG_CAP_CACHE = None
+
+
+def device_threadgroup_cap() -> int:
+    """Safe default threadgroup ceiling: 512 on M1/M2 (gpu_gen < 15), unknown, or fallback; 1024 on M3+."""
+
+    global _TG_CAP_CACHE
+    try:
+        from mtplx import nax_detect
+
+        if nax_detect.gpu_family_fallback_forced():
+            return 512
+        arch_fn = nax_detect.gpu_architecture
+        cached = _TG_CAP_CACHE
+        if cached is not None and cached[0] is arch_fn:
+            return cached[1]
+        arch = (arch_fn() or "").strip().lower()
+        match = re.search(r"g(\d+)", arch) or re.search(r"(\d{2})[pgsd]?$", arch)
+        gpu_gen = int(match.group(1)) if match is not None else 0
+        cap = 1024 if gpu_gen >= 15 else 512
+        _TG_CAP_CACHE = (arch_fn, cap)
+        return cap
+    except Exception:
+        return 512
+
+
+device_threadgroup_cap.cache_clear = _clear_device_threadgroup_cap_cache  # type: ignore[attr-defined]
+
+
+def _default_stream_dtype():
+    import mlx.core as mx
+
+    return mx.float16 if device_threadgroup_cap() < 1024 else mx.bfloat16
+
+
 def _max_norm_tg_threads() -> int:
     """Device threadgroup cap: 512 on non-NAX / fallback (M1-M4 safety), 1024 on NAX."""
 
@@ -224,15 +266,24 @@ def _kernels():
 
 
 @lru_cache(maxsize=2)
-def _sigmoid_table(dtype=None):
+def _sigmoid_table_for_dtype(dtype):
     import mlx.core as mx
 
-    # One shared 128 KiB array per 16-bit dtype. Lazy native evaluation uses
-    # this MLX build's sigmoid for every 16-bit pattern, including infs/NaNs.
-    if dtype is None:
-        dtype = mx.bfloat16
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
     return mx.sigmoid(bits.view(dtype), stream=mx.gpu)
+
+
+def _sigmoid_table(dtype=None):
+    # One shared 128 KiB array per 16-bit dtype. Lazy native evaluation uses
+    # this MLX build's sigmoid for every 16-bit pattern, including infs/NaNs.
+    # Default to float16 on M1/M2 (non-native BF16) instead of forcing bfloat16.
+    if dtype is None:
+        dtype = _default_stream_dtype()
+    return _sigmoid_table_for_dtype(dtype)
+
+
+_sigmoid_table.cache_clear = _sigmoid_table_for_dtype.cache_clear  # type: ignore[attr-defined]
+_sigmoid_table.cache_info = _sigmoid_table_for_dtype.cache_info  # type: ignore[attr-defined]
 
 
 def _normalize(x, weight, eps, *, hc=_HC, hidden=_HIDDEN):

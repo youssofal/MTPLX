@@ -45,6 +45,15 @@ import mlx.core as mx
 import numpy as np
 
 ENV = "MTPLX_QWEN4_QSA_VERIFY_SELECT"
+ENV_SINGLE_PASS = "MTPLX_QSA_SINGLE_PASS_SELECT"
+ENV_RADIX_TOPK = "MTPLX_QSA_RADIX_TOPK"
+
+#: Maximum blocks handled in registers by the single-pass multi-row radix selector
+#: (32,768 blocks = 131,072 tokens at compress ratio 4).
+SINGLE_PASS_MAX_BLOCKS = 32768
+SINGLE_PASS_MAX_ROWS = 16
+SINGLE_PASS_MAX_TOPK = 512
+_SINGLE_PASS_IQ_MAX_BYTES = 8192
 
 #: Verify windows the selection serves (the fixed bank runs verify rows only;
 #: the copy lane's compiled windows are 9 to 25 rows, added by ``extend``).
@@ -374,6 +383,690 @@ _TOKENS_BATCHED_SOURCE = r"""
 """
 
 
+# ---------------------------------------------------------------------------
+# Single-pass multi-row inline scorer + 4-pass MSB-first radix top-k selector
+# ---------------------------------------------------------------------------
+# Eliminates materializing intermediate [H, M, max_blocks] or [M, max_blocks]
+# FP32 score sheets for M = 1..16 verify rows and up to 32,768 complete blocks
+# (131,072 tokens at ratio 4). Threadgroup size is clamped <= 512 on non-NAX /
+# Apple7 GPUs and uses 1024 strictly on M5+ (nax_available()) past 16,384 blocks.
+
+_RADIX_COMMON_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+inline uint qvs_f32_order_key(float v) {
+    if (metal::isnan(v)) {
+        return 0xFFFFFFFFu;
+    }
+    const uint bits = (v == 0.0f) ? 0u : as_type<uint>(v);
+    return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
+}
+"""
+
+_SINGLE_PASS_SELECT_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+
+    const uint nb = meta[0];
+    const uint cap = pooled_shape[1];
+    const int qpos = pos[0] + int(row);
+    const int vis_i = (qpos >= 0) ? ((qpos + 1) / RATIO) : 0;
+    const uint valid_count = metal::min(nb, metal::min(cap, uint(vis_i)));
+    const uint k_eff = metal::min(uint(TOPK), valid_count);
+    const float div_val = divisor[0];
+
+#if STAGE_IQ
+    threadgroup float tg_iq[HEADS * D_DIM];
+    const size_t q_row_base = size_t(row) * size_t(HEADS) * size_t(D_DIM);
+    constexpr uint IQ_ELEMS = HEADS * D_DIM;
+    for (uint idx = tid; idx < IQ_ELEMS; idx += TG_SIZE) {
+        tg_iq[idx] = float(q[q_row_base + size_t(idx)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+    const size_t q_row_base = size_t(row) * size_t(HEADS) * size_t(D_DIM);
+#endif
+
+    // Score PER strided complete blocks inline in FP32 and encode into monotonic uint32 keys.
+    uint keys[PER];
+    for (uint j = 0u; j < PER; ++j) {
+        const uint blk = j * TG_SIZE + tid;
+        if (blk >= valid_count) {
+            keys[j] = 0u;
+            continue;
+        }
+        float acc[HEADS];
+        #pragma unroll
+        for (uint h = 0u; h < HEADS; ++h) {
+            acc[h] = 0.0f;
+        }
+        const device KT* k_ptr = pooled + size_t(blk) * size_t(D_DIM);
+        for (uint d = 0u; d < D_DIM; ++d) {
+            const float kv = float(k_ptr[d]);
+            #pragma unroll
+            for (uint h = 0u; h < HEADS; ++h) {
+#if STAGE_IQ
+                const float qv = tg_iq[h * D_DIM + d];
+#else
+                const float qv = float(q[q_row_base + size_t(h) * size_t(D_DIM) + size_t(d)]);
+#endif
+                acc[h] = metal::fma(qv, kv, acc[h]);
+            }
+        }
+        float total = 0.0f;
+        #pragma unroll
+        for (uint h = 0u; h < HEADS; ++h) {
+            const float v = acc[h];
+            const float relu = metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f);
+            total = relu + total;
+        }
+#if QSA_DIVIDE == 1
+        float score = metal::fast::divide(total, div_val);
+#elif QSA_DIVIDE == 2
+        float score = total * metal::precise::divide(1.0f, div_val);
+#elif QSA_DIVIDE == 3
+        float score = total * metal::fast::divide(1.0f, div_val);
+#else
+        float score = metal::precise::divide(total, div_val);
+#endif
+#if APPLY_TIE
+        const float blk_f = float(int(blk));
+#if QSA_FMA_TIE
+        score = metal::fma(-blk_f, TIE, score);
+#else
+        score = score - blk_f * TIE;
+#endif
+#endif
+        keys[j] = qvs_f32_order_key(score);
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup ushort sg_buf[PER * NUM_SG];
+    threadgroup uint tg_prefix;
+    threadgroup uint tg_rem;
+    threadgroup uint tg_eq_total;
+    threadgroup uint out_ids[TOPK];
+
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_rem = k_eff;
+        tg_eq_total = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4-pass MSB-first radix select (8 bits/pass) with parallel simdgroup-0 suffix sum.
+    if (k_eff > 0u) {
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            if (tid < 256u) {
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint shift = 24u - pass * 8u;
+            const uint prefix = tg_prefix;
+            for (uint j = 0u; j < PER; ++j) {
+                const uint blk = j * TG_SIZE + tid;
+                if (blk < valid_count) {
+                    const uint k = keys[j];
+                    if (pass == 0u || (k >> (shift + 8u)) == prefix) {
+                        atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0u) {
+                const uint base_b = lane * 8u;
+                uint local_c[8];
+                uint s = 0u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    const uint c = atomic_load_explicit(&hist[base_b + i], memory_order_relaxed);
+                    local_c[i] = c;
+                    s += c;
+                }
+                const uint tot = simd_sum(s);
+                const uint inc = simd_prefix_inclusive_sum(s);
+                const uint above_lane = tot - inc;
+                const uint rem = tg_rem;
+                if (above_lane < rem && rem <= above_lane + s) {
+                    uint acc_b = above_lane;
+                    for (int i = 7; i >= 0; --i) {
+                        const uint c = local_c[i];
+                        if (acc_b + c >= rem) {
+                            tg_prefix = (prefix << 8u) | (base_b + uint(i));
+                            tg_rem = rem - acc_b;
+                            break;
+                        }
+                        acc_b += c;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Exact stable index tie-breaking (drops lowest eq_skip equal-key blocks,
+    // matching stable ascending sort's final-K slice bit-for-bit).
+    ulong keep_mask = 0ul;
+    if (k_eff > 0u) {
+        const uint threshold = tg_prefix;
+        const uint eq_needed = tg_rem;
+        constexpr uint N_SLOTS = PER * NUM_SG;
+
+        for (uint j = 0u; j < PER; ++j) {
+            const uint blk = j * TG_SIZE + tid;
+            const bool is_eq = (blk < valid_count) && (keys[j] == threshold);
+            const uint cnt = simd_sum(is_eq ? 1u : 0u);
+            if (lane == 0u) {
+                sg_buf[j * NUM_SG + sg] = ushort(cnt);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            uint running = 0u;
+            for (uint base = 0u; base < N_SLOTS; base += 32u) {
+                const uint idx = base + lane;
+                const uint v = (idx < N_SLOTS) ? uint(sg_buf[idx]) : 0u;
+                const uint ex = simd_prefix_exclusive_sum(v);
+                if (idx < N_SLOTS) {
+                    sg_buf[idx] = ushort(running + ex);
+                }
+                running += simd_sum(v);
+            }
+            if (lane == 0u) {
+                tg_eq_total = running;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint eq_total = tg_eq_total;
+        const uint eq_skip = (eq_total > eq_needed) ? (eq_total - eq_needed) : 0u;
+
+        for (uint j = 0u; j < PER; ++j) {
+            const uint blk = j * TG_SIZE + tid;
+            const bool is_valid = (blk < valid_count);
+            const bool is_gt = is_valid && (keys[j] > threshold);
+            const bool is_eq = is_valid && (keys[j] == threshold);
+            const uint l_eq = simd_prefix_exclusive_sum(is_eq ? 1u : 0u);
+            const uint g_eq = uint(sg_buf[j * NUM_SG + sg]) + l_eq;
+            const bool kp = is_gt || (is_eq && (PREFER_LOWER_TIE ? (g_eq < eq_needed) : (g_eq >= eq_skip)));
+            if (kp) {
+                keep_mask |= (1ul << j);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Order-preserving prefix scatter: blk = j * TG_SIZE + tid is strictly ascending!
+        for (uint j = 0u; j < PER; ++j) {
+            const bool kp = ((keep_mask >> j) & 1ul) != 0ul;
+            const uint cnt = simd_sum(kp ? 1u : 0u);
+            if (lane == 0u) {
+                sg_buf[j * NUM_SG + sg] = ushort(cnt);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            uint running = 0u;
+            for (uint base = 0u; base < N_SLOTS; base += 32u) {
+                const uint idx = base + lane;
+                const uint v = (idx < N_SLOTS) ? uint(sg_buf[idx]) : 0u;
+                const uint ex = simd_prefix_exclusive_sum(v);
+                if (idx < N_SLOTS) {
+                    sg_buf[idx] = ushort(running + ex);
+                }
+                running += simd_sum(v);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0u; j < PER; ++j) {
+            const bool kp = ((keep_mask >> j) & 1ul) != 0ul;
+            const uint l_pos = simd_prefix_exclusive_sum(kp ? 1u : 0u);
+            if (kp) {
+                const uint dst = uint(sg_buf[j * NUM_SG + sg]) + l_pos;
+                if (dst < uint(TOPK)) {
+                    out_ids[dst] = j * TG_SIZE + tid;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#if OUT_MODE == 0
+    // "blocks": (block_ids [M, TOPK] int32, block_valid [M, TOPK] bool)
+    for (uint c = tid; c < uint(TOPK); c += TG_SIZE) {
+        const bool ok = (c < k_eff);
+        const size_t at = size_t(row) * size_t(TOPK) + size_t(c);
+        block_ids[at] = ok ? int(out_ids[c]) : 0;
+        block_valid[at] = ok;
+    }
+#elif OUT_MODE == 1
+    // "token_lists": (token_idx [M, TOPK*RATIO + RATIO] int32, token_ok bool)
+    constexpr uint BLK_SLOTS = uint(TOPK) * uint(RATIO);
+    constexpr uint WIDTH = BLK_SLOTS + uint(RATIO);
+    const size_t base = size_t(row) * size_t(WIDTH);
+    for (uint c = tid; c < WIDTH; c += TG_SIZE) {
+        int tok = 0;
+        bool ok = false;
+        if (c < BLK_SLOTS) {
+            const uint bs = c / uint(RATIO);
+            const uint wi = c - bs * uint(RATIO);
+            if (bs < k_eff) {
+                tok = int(out_ids[bs]) * RATIO + int(wi);
+                ok = true;
+            }
+        } else {
+            const uint wi = c - BLK_SLOTS;
+            tok = vis_i * RATIO + int(wi);
+            ok = (tok >= 0) && (tok <= qpos) && (tok < int(nb) * RATIO);
+        }
+        token_idx[base + size_t(c)] = ok ? tok : 0;
+        token_ok[base + size_t(c)] = ok;
+    }
+#else
+    // "dense_mask": [1, 1, M, nb * RATIO] bool (written directly in 1 launch!)
+    const size_t width = size_t(nb) * size_t(RATIO);
+    const int tail_start = vis_i * RATIO;
+    device bool* row_mask = dense_mask + size_t(row) * width;
+    for (size_t t = tid; t < width; t += TG_SIZE) {
+        const bool tail = (int64_t(t) >= int64_t(tail_start));
+        const bool causal = (int64_t(t) <= int64_t(qpos));
+        row_mask[t] = tail && causal;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint c = tid; c < k_eff; c += TG_SIZE) {
+        const size_t t0 = size_t(out_ids[c]) * size_t(RATIO);
+        for (uint wi = 0u; wi < uint(RATIO); ++wi) {
+            const size_t t = t0 + size_t(wi);
+            if (t < width && int64_t(t) <= int64_t(qpos)) {
+                row_mask[t] = true;
+            }
+        }
+    }
+#endif
+"""
+
+_RADIX_TOPK_SOURCE = r"""
+    // Direct 1-launch 4-pass MSB-first radix top-k over precomputed FP32 scores [M, NB].
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint nb = masked_shape[1];
+    const uint k_eff = metal::min(uint(TOPK), nb);
+    const device float* row_ptr = masked + size_t(row) * size_t(nb);
+
+    uint keys[PER];
+    for (uint j = 0u; j < PER; ++j) {
+        const uint blk = j * TG_SIZE + tid;
+        keys[j] = (blk < nb) ? qvs_f32_order_key(row_ptr[blk]) : 0u;
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup ushort sg_buf[PER * NUM_SG];
+    threadgroup uint tg_prefix;
+    threadgroup uint tg_rem;
+    threadgroup uint tg_eq_total;
+
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_rem = k_eff;
+        tg_eq_total = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        if (tid < 256u) {
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint shift = 24u - pass * 8u;
+        const uint prefix = tg_prefix;
+        for (uint j = 0u; j < PER; ++j) {
+            const uint blk = j * TG_SIZE + tid;
+            if (blk < nb) {
+                const uint k = keys[j];
+                if (pass == 0u || (k >> (shift + 8u)) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            const uint base_b = lane * 8u;
+            uint local_c[8];
+            uint s = 0u;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint c = atomic_load_explicit(&hist[base_b + i], memory_order_relaxed);
+                local_c[i] = c;
+                s += c;
+            }
+            const uint tot = simd_sum(s);
+            const uint inc = simd_prefix_inclusive_sum(s);
+            const uint above_lane = tot - inc;
+            const uint rem = tg_rem;
+            if (above_lane < rem && rem <= above_lane + s) {
+                uint acc_b = above_lane;
+                for (int i = 7; i >= 0; --i) {
+                    const uint c = local_c[i];
+                    if (acc_b + c >= rem) {
+                        tg_prefix = (prefix << 8u) | (base_b + uint(i));
+                        tg_rem = rem - acc_b;
+                        break;
+                    }
+                    acc_b += c;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint threshold = tg_prefix;
+    const uint eq_needed = tg_rem;
+    constexpr uint N_SLOTS = PER * NUM_SG;
+
+    for (uint j = 0u; j < PER; ++j) {
+        const uint blk = j * TG_SIZE + tid;
+        const bool is_eq = (blk < nb) && (keys[j] == threshold);
+        const uint cnt = simd_sum(is_eq ? 1u : 0u);
+        if (lane == 0u) {
+            sg_buf[j * NUM_SG + sg] = ushort(cnt);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint running = 0u;
+        for (uint base = 0u; base < N_SLOTS; base += 32u) {
+            const uint idx = base + lane;
+            const uint v = (idx < N_SLOTS) ? uint(sg_buf[idx]) : 0u;
+            const uint ex = simd_prefix_exclusive_sum(v);
+            if (idx < N_SLOTS) {
+                sg_buf[idx] = ushort(running + ex);
+            }
+            running += simd_sum(v);
+        }
+        if (lane == 0u) {
+            tg_eq_total = running;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint eq_total = tg_eq_total;
+    const uint eq_skip = (eq_total > eq_needed) ? (eq_total - eq_needed) : 0u;
+    ulong keep_mask = 0ul;
+    for (uint j = 0u; j < PER; ++j) {
+        const uint blk = j * TG_SIZE + tid;
+        const bool is_valid = (blk < nb);
+        const bool is_gt = is_valid && (keys[j] > threshold);
+        const bool is_eq = is_valid && (keys[j] == threshold);
+        const uint l_eq = simd_prefix_exclusive_sum(is_eq ? 1u : 0u);
+        const uint g_eq = uint(sg_buf[j * NUM_SG + sg]) + l_eq;
+        if (is_gt || (is_eq && g_eq >= eq_skip)) {
+            keep_mask |= (1ul << j);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < PER; ++j) {
+        const bool kp = ((keep_mask >> j) & 1ul) != 0ul;
+        const uint cnt = simd_sum(kp ? 1u : 0u);
+        if (lane == 0u) {
+            sg_buf[j * NUM_SG + sg] = ushort(cnt);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint running = 0u;
+        for (uint base = 0u; base < N_SLOTS; base += 32u) {
+            const uint idx = base + lane;
+            const uint v = (idx < N_SLOTS) ? uint(sg_buf[idx]) : 0u;
+            const uint ex = simd_prefix_exclusive_sum(v);
+            if (idx < N_SLOTS) {
+                sg_buf[idx] = ushort(running + ex);
+            }
+            running += simd_sum(v);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device uint* out_row = out_idx + size_t(row) * size_t(k_eff);
+    for (uint j = 0u; j < PER; ++j) {
+        const bool kp = ((keep_mask >> j) & 1ul) != 0ul;
+        const uint l_pos = simd_prefix_exclusive_sum(kp ? 1u : 0u);
+        if (kp) {
+            const uint dst = uint(sg_buf[j * NUM_SG + sg]) + l_pos;
+            if (dst < k_eff) {
+                out_row[dst] = j * TG_SIZE + tid;
+            }
+        }
+    }
+"""
+
+
+def _radix_tg_and_per(nb: int) -> tuple[int, int]:
+    """Choose ``(tg_size, per_thread)`` strictly respecting Apple M1 ``<= 512`` cap."""
+    from mtplx.nax_detect import nax_available
+
+    n = max(1, int(nb))
+    tg = 1024 if (n > 16384 and nax_available()) else 512
+    if not nax_available():
+        tg = min(tg, 512)
+    per = max(1, (n + tg - 1) // tg)
+    if per > 64:
+        raise ValueError(f"nb={nb} exceeds single-pass register budget (max {SINGLE_PASS_MAX_BLOCKS})")
+    return tg, per
+
+
+def _radix_topk_enabled() -> bool:
+    raw = (os.environ.get(ENV_RADIX_TOPK) or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def single_pass_enabled() -> bool:
+    """Return True unless ``MTPLX_QSA_SINGLE_PASS_SELECT=0`` disables single-pass verify select."""
+    raw = (os.environ.get(ENV_SINGLE_PASS) or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def single_pass_supported(
+    q: mx.array,
+    pooled: mx.array,
+    *,
+    topk: int,
+    nb: Optional[int] = None,
+    check_device: bool = True,
+) -> bool:
+    """True when ``single_pass_select_rows`` can score + select without score DRAM buffers."""
+    if not single_pass_enabled():
+        return False
+    if check_device and not (mx.metal.is_available() and mx.default_device() == mx.gpu):
+        return False
+    if q.ndim != 4 or pooled.ndim != 3:
+        return False
+    b, rows, heads, dim = (int(x) for x in q.shape)
+    if b != 1 or int(pooled.shape[0]) != 1 or int(pooled.shape[2]) != dim:
+        return False
+    if not (1 <= rows <= SINGLE_PASS_MAX_ROWS) or not (1 <= heads <= 32) or dim <= 0:
+        return False
+    cap = int(pooled.shape[1])
+    active_nb = cap if nb is None else int(nb)
+    if not (1 <= active_nb <= cap and active_nb <= SINGLE_PASS_MAX_BLOCKS):
+        return False
+    return 1 <= int(topk) <= SINGLE_PASS_MAX_TOPK
+
+
+@lru_cache(maxsize=64)
+def _single_pass_select_kernel(
+    heads: int,
+    head_dim: int,
+    ratio: int,
+    topk: int,
+    tg_size: int,
+    per: int,
+    out_mode: int,
+    divide: int,
+    fma_tie: bool,
+    apply_tie: bool,
+    prefer_lower_tie: bool,
+):
+    stage_iq = 1 if (heads * head_dim * 4) <= _SINGLE_PASS_IQ_MAX_BYTES else 0
+    header = (
+        _RADIX_COMMON_HEADER
+        + _header(heads, ratio, topk, divide, fma_tie)
+        + f"#define D_DIM {int(head_dim)}u\n"
+        + f"#define TG_SIZE {int(tg_size)}u\n"
+        + f"#define NUM_SG {int(tg_size // 32)}u\n"
+        + f"#define PER {int(per)}u\n"
+        + f"#define STAGE_IQ {stage_iq}\n"
+        + f"#define OUT_MODE {int(out_mode)}\n"
+        + f"#define APPLY_TIE {1 if apply_tie else 0}\n"
+        + f"#define PREFER_LOWER_TIE {'true' if prefer_lower_tie else 'false'}\n"
+    )
+    if out_mode == 0:
+        out_names = ["block_ids", "block_valid"]
+        mtag = "blk"
+    elif out_mode == 1:
+        out_names = ["token_idx", "token_ok"]
+        mtag = "tok"
+    else:
+        out_names = ["dense_mask"]
+        mtag = "msk"
+    return mx.fast.metal_kernel(
+        name=(
+            f"mtplx_qsa_verify_sp_{mtag}_h{heads}_d{head_dim}_r{ratio}_k{topk}_"
+            f"tg{tg_size}_p{per}_div{divide}_f{int(fma_tie)}_t{int(apply_tie)}_l{int(prefer_lower_tie)}"
+        ),
+        input_names=["q", "pooled", "pos", "divisor", "meta"],
+        output_names=out_names,
+        header=header,
+        source=_SINGLE_PASS_SELECT_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=64)
+def _radix_topk_kernel(topk: int, tg_size: int, per: int):
+    header = (
+        _RADIX_COMMON_HEADER
+        + f"#define TOPK {int(topk)}u\n"
+        + f"#define TG_SIZE {int(tg_size)}u\n"
+        + f"#define NUM_SG {int(tg_size // 32)}u\n"
+        + f"#define PER {int(per)}u\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"mtplx_qsa_verify_radix_topk_k{topk}_tg{tg_size}_p{per}",
+        input_names=["masked"],
+        output_names=["out_idx"],
+        header=header,
+        source=_RADIX_TOPK_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def radix_block_topk(masked: mx.array, topk: int) -> mx.array:
+    """Single-launch 4-pass MSB-first radix top-k over ``[M, NB]`` FP32 scores.
+
+    Returns ascending winning block indices ``[M, min(topk, NB)]`` ``uint32``
+    with exact stable-sort tie-breaking. Clamps ``TG <= 512`` on non-NAX GPUs.
+    """
+    if masked.ndim != 2 or masked.dtype != mx.float32:
+        raise ValueError(f"masked must be 2D float32, got {tuple(masked.shape)} {masked.dtype}")
+    rows, nb = int(masked.shape[0]), int(masked.shape[1])
+    k = min(int(topk), nb)
+    if k <= 0:
+        return mx.zeros((rows, 0), dtype=mx.uint32)
+    if nb <= k:
+        return mx.broadcast_to(mx.arange(nb, dtype=mx.uint32), (rows, nb))
+    tg, per = _radix_tg_and_per(nb)
+    tg_cap = tg  # already clamped <= 512 on non-NAX via _radix_tg_and_per
+    (out,) = _radix_topk_kernel(k, tg_cap, per)(
+        inputs=[masked],
+        grid=(tg_cap, rows, 1),
+        threadgroup=(min(tg_cap, 512) if tg_cap <= 512 else tg_cap, 1, 1),
+        output_shapes=[(rows, k)],
+        output_dtypes=[mx.uint32],
+    )
+    return out
+
+
+def single_pass_select_rows(
+    q: mx.array,
+    pooled: mx.array,
+    pos_start: Any,
+    divisor: mx.array,
+    *,
+    ratio: int,
+    topk: int,
+    nb: Optional[int] = None,
+    mode: str = "blocks",
+    apply_tie: bool = True,
+    prefer_lower_tie: bool = False,
+    divide: Optional[int] = None,
+    fma_tie: Optional[bool] = None,
+):
+    """Single-pass multi-row QSA verify indexer (zero intermediate score DRAM).
+
+    Scores all ``M = 1..16`` verify rows inline in FP32 with cooperatively
+    staged query rows, encodes monotonic ``uint32`` order keys, runs a 4-pass
+    MSB-first radix select with parallel simdgroup-0 suffix sums and exact
+    stable index tie-breaking, and emits ``"blocks"``, ``"token_lists"``, or
+    ``"dense_mask"`` in **1 Metal dispatch**.
+    """
+    mode_map = {"blocks": 0, "token_lists": 1, "dense_mask": 2}
+    if mode not in mode_map:
+        raise ValueError(f"unknown mode {mode!r}; expected one of {tuple(mode_map)}")
+    if not single_pass_supported(q, pooled, topk=topk, nb=nb, check_device=True):
+        raise ValueError(
+            f"single_pass_select_rows unsupported for q={tuple(q.shape)}, "
+            f"pooled={tuple(pooled.shape)}, topk={topk}, nb={nb}"
+        )
+    _, rows, heads, dim = (int(x) for x in q.shape)
+    active_nb = int(pooled.shape[1]) if nb is None else int(nb)
+    ratio_i = int(ratio)
+    topk_i = int(topk)
+    out_mode = mode_map[mode]
+    div_mode = int(_STATE["divide"] or 0) if divide is None else int(divide)
+    use_fma = bool(_STATE["fma"]) if fma_tie is None else bool(fma_tie)
+
+    tg, per = _radix_tg_and_per(active_nb)
+    kernel = _single_pass_select_kernel(
+        heads, dim, ratio_i, topk_i, tg, per, out_mode, div_mode, use_fma, bool(apply_tie), bool(prefer_lower_tie)
+    )
+    meta = mx.array([active_nb], dtype=mx.uint32)
+    div_f32 = divisor if divisor.dtype == mx.float32 else divisor.astype(mx.float32)
+    if out_mode == 0:
+        out_shapes = [(rows, topk_i), (rows, topk_i)]
+        out_dtypes = [mx.int32, mx.bool_]
+    elif out_mode == 1:
+        w = topk_i * ratio_i + ratio_i
+        out_shapes = [(rows, w), (rows, w)]
+        out_dtypes = [mx.int32, mx.bool_]
+    else:
+        out_shapes = [(1, 1, rows, active_nb * ratio_i)]
+        out_dtypes = [mx.bool_]
+
+    outs = kernel(
+        inputs=[q, pooled, _as_scalar_position(pos_start), div_f32.reshape((1,)), meta],
+        template=[("QT", q.dtype), ("KT", pooled.dtype)],
+        grid=(tg, rows, 1),
+        threadgroup=(min(tg, 512) if tg <= 512 else tg, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    return outs[0] if out_mode == 2 else (outs[0], outs[1])
+
+
 def _header(heads: int, ratio: int, topk: int, divide: int, fma_tie: bool) -> str:
     return (
         f"#define HEADS {int(heads)}u\n"
@@ -632,6 +1325,18 @@ def block_topk_select(
     if nb <= k:
         base = mx.arange(nb, dtype=mx.uint32)
         return mx.broadcast_to(base, lead_shape + (nb,))
+
+    if (
+        _radix_topk_enabled()
+        and masked.ndim == 2
+        and masked.dtype == mx.float32
+        and 1 <= int(masked.shape[0]) <= SINGLE_PASS_MAX_ROWS
+        and k <= SINGLE_PASS_MAX_TOPK
+        and nb <= SINGLE_PASS_MAX_BLOCKS
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        return radix_block_topk(masked, k)
 
     eff_chunk = max(int(chunk_size), 2 * k)
     if nb <= eff_chunk:
@@ -1226,9 +1931,14 @@ def reset_for_tests() -> None:
 
 __all__ = [
     "ENV",
+    "ENV_RADIX_TOPK",
+    "ENV_SINGLE_PASS",
     "MAX_METAL_GRID_TGS",
     "MAX_ROWS",
     "MIN_ROWS",
+    "SINGLE_PASS_MAX_BLOCKS",
+    "SINGLE_PASS_MAX_ROWS",
+    "SINGLE_PASS_MAX_TOPK",
     "block_scores",
     "block_topk_select",
     "dense_mask",
@@ -1240,9 +1950,13 @@ __all__ = [
     "mask_fits",
     "note_engaged",
     "pooled_block_scores",
+    "radix_block_topk",
     "reset_for_tests",
     "reset_state",
     "serves",
+    "single_pass_enabled",
+    "single_pass_select_rows",
+    "single_pass_supported",
     "switched_on",
     "token_lists",
     "verify_select_dispatch_geometry",

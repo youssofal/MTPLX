@@ -24,6 +24,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 _HEADER = """
 #include <metal_stdlib>
 using namespace metal;
@@ -37,10 +39,11 @@ _SRC_A = """
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // uint32 words per group (8 nibbles/word)
 
+    constexpr uint NUM_SG = TG / 32;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint gsid = threadgroup_position_in_grid.x * 32 + sg;  // global simd id
+    const uint gsid = threadgroup_position_in_grid.x * NUM_SG + sg;  // global simd id
     const int n_inter = n_inter_c;
     const int topk = topk_c;
     if (gsid >= (uint)(topk * n_inter)) return;
@@ -91,10 +94,11 @@ _SRC_A = """
 _SRC_B = """
     constexpr int GS = GS_DN;                 // quant group size (32/64 forges)
 
+    constexpr uint NUM_SG = TG / 32;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint d = threadgroup_position_in_grid.x * 32 + sg;
+    const uint d = threadgroup_position_in_grid.x * NUM_SG + sg;
     const int dmodel = dmodel_c;
     const int n_inter = n_inter_c;
     const int topk = topk_c;
@@ -151,10 +155,11 @@ _SRC_A_M = """
     constexpr int NGROUPS = K / GS;
     constexpr int WPG = GS / 8;               // uint32 words per group (8 nibbles/word)
 
+    constexpr uint NUM_SG = TG / 32;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint gsid = threadgroup_position_in_grid.x * 32 + sg;  // global simd id
+    const uint gsid = threadgroup_position_in_grid.x * NUM_SG + sg;  // global simd id
     const int n_inter = n_inter_c;
     const int topk = topk_c;
     const int m_rows = m_rows_c;
@@ -206,10 +211,11 @@ _SRC_A_M = """
 _SRC_B_M = """
     constexpr int GS = GS_DN;                 // quant group size (32/64 forges)
 
+    constexpr uint NUM_SG = TG / 32;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint gid = threadgroup_position_in_grid.x * 32 + sg;
+    const uint gid = threadgroup_position_in_grid.x * NUM_SG + sg;
     const int dmodel = dmodel_c;
     const int n_inter = n_inter_c;
     const int topk = topk_c;
@@ -325,9 +331,11 @@ def moe_glu_decode(
             f"group sizes must divide the dot lengths (gu {gu_group_size} over "
             f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    num_sg = tg // 32
     ka = _kernel_a()
     rows = topk * n_inter
-    tgs = (rows + 31) // 32
+    tgs = (rows + num_sg - 1) // num_sg
     (h,) = ka(
         inputs=[x, gu_w, gu_s, gu_b, experts],
         template=[
@@ -336,14 +344,15 @@ def moe_glu_decode(
             ("n_inter_c", n_inter),
             ("topk_c", topk),
             ("GS_GU", int(gu_group_size)),
+            ("TG", tg),
         ],
-        grid=(tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(topk, n_inter)],
         output_dtypes=[x.dtype],
     )
     kb = _kernel_b()
-    tgs_b = (dmodel + 31) // 32
+    tgs_b = (dmodel + num_sg - 1) // num_sg
     (y,) = kb(
         inputs=[h, dn_w, dn_s, dn_b, experts, route_w],
         template=[
@@ -352,9 +361,10 @@ def moe_glu_decode(
             ("n_inter_c", n_inter),
             ("topk_c", topk),
             ("GS_DN", int(dn_group_size)),
+            ("TG", tg),
         ],
-        grid=(tgs_b * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tgs_b * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(dmodel,)],
         output_dtypes=[x.dtype],
     )
@@ -384,9 +394,11 @@ def moe_glu_verify(
             f"group sizes must divide the dot lengths (gu {gu_group_size} over "
             f"K {k_dim}, dn {dn_group_size} over n_inter {n_inter})"
         )
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    num_sg = tg // 32
     ka = _kernel_a_m()
     rows = m_rows * topk * n_inter
-    tgs = (rows + 31) // 32
+    tgs = (rows + num_sg - 1) // num_sg
     (h,) = ka(
         inputs=[x2, gu_w, gu_s, gu_b, experts],
         template=[
@@ -396,14 +408,15 @@ def moe_glu_verify(
             ("topk_c", topk),
             ("m_rows_c", m_rows),
             ("GS_GU", int(gu_group_size)),
+            ("TG", tg),
         ],
-        grid=(tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(m_rows, topk, n_inter)],
         output_dtypes=[x2.dtype],
     )
     kb = _kernel_b_m()
-    tgs_b = (m_rows * dmodel + 31) // 32
+    tgs_b = (m_rows * dmodel + num_sg - 1) // num_sg
     (y,) = kb(
         inputs=[h, dn_w, dn_s, dn_b, experts, route_w],
         template=[
@@ -413,9 +426,10 @@ def moe_glu_verify(
             ("topk_c", topk),
             ("m_rows_c", m_rows),
             ("GS_DN", int(dn_group_size)),
+            ("TG", tg),
         ],
-        grid=(tgs_b * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tgs_b * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(m_rows, dmodel)],
         output_dtypes=[x2.dtype],
     )

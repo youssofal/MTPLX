@@ -467,9 +467,9 @@ def test_overdrive_help_is_clearly_labeled_experimental() -> None:
     serve_help = choices["serve"].format_help()
     start_help = choices["start"].format_help()
     assert "--overdrive" in serve_help
-    assert "[Experimental]" in serve_help
+    assert "orthogonal to --s-mode" in serve_help
     assert "--overdrive" in start_help
-    assert "[Experimental]" in start_help
+    assert "orthogonal to --s-mode" in start_help
 
 
 def test_serve_overdrive_defaults_settings_inheritance_and_cli_override(

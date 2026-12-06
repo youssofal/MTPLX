@@ -5,16 +5,22 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import http.client
 import importlib
 import json
 import os
+import random
 import re
 import shutil
+import socket
+import ssl
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator
+from urllib.parse import urlsplit, urlunsplit
 
 from mtplx.artifacts import _hf_repo_id_from_ref
 from mtplx.models.laguna_config import (
@@ -40,6 +46,73 @@ MTP_SIDECAR_FALLBACKS = (
     "model-mtp.safetensors",
 )
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+DEFAULT_DOWNLOAD_MAX_RETRIES = 8
+DEFAULT_RETRY_BASE_DELAY_S = 1.0
+DEFAULT_RETRY_MAX_DELAY_S = 30.0
+DEFAULT_RETRY_AFTER_CAP_S = 60.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_SIGNED_REDIRECT_403_MAX_REFRESHES = 1
+_CANCEL_WAIT_SLICE_S = 0.2
+_URL_WITH_QUERY_RE = re.compile(r"(https?://[^\s\"'<>?#]+)\?[^\s\"'<>#]*")
+_URL_USERINFO_RE = re.compile(r"(https?://)[^\s/@\"'<>]+@")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+)[A-Za-z0-9._\-~+/]+=*")
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+|\*)/(\d+|\*)$", re.IGNORECASE)
+_SHARD_PAIR_RE = re.compile(r"^(\d+)-of-(\d+)$")
+_SIGNED_QUERY_MARKERS = (
+    "x-amz-",
+    "signature=",
+    "sig=",
+    "expires=",
+    "x-goog-",
+    "token=",
+    "policy=",
+    "key-pair-id=",
+)
+_TRANSIENT_ERRNOS = frozenset(
+    code
+    for name in (
+        "ECONNRESET",
+        "ECONNABORTED",
+        "EPIPE",
+        "ETIMEDOUT",
+        "ENETDOWN",
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ECONNREFUSED",
+        "EAGAIN",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+_PERMANENT_ERRNOS = frozenset(
+    code
+    for name in ("ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS")
+    if (code := getattr(errno, name, None)) is not None
+)
+_RETRYABLE_EXC_CLASS_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "NetworkError",
+        "ReadError",
+        "WriteError",
+        "ConnectError",
+        "RemoteProtocolError",
+        "LocalProtocolError",
+        "ProtocolError",
+        "ChunkedEncodingError",
+        "IncompleteRead",
+        "RemoteDisconnected",
+        "ConnectionError",
+        "ConnectTimeoutError",
+        "ReadTimeoutError",
+        "MaxRetryError",
+        "SSLEOFError",
+    }
+)
 SOURCE_MARKER_FILE = ".mtplx-source.json"
 #: Written for the duration of a pull: which blob each file is fetched from.
 TRANSFER_MARKER_FILE = ".mtplx-transfer.json"
@@ -353,26 +426,366 @@ def _pull_validation(path: Path, repo_id: str) -> dict[str, Any]:
     }
 
 
+class DownloadCancelledError(KeyboardInterrupt):
+    """Raised when an active download or retry backoff is cancelled explicitly."""
+
+    def __init__(
+        self,
+        message: str = "download cancelled",
+        *,
+        cancel_origin: str = "cancel_event",
+        phase: str | None = None,
+        file: str | None = None,
+        elapsed_since_last_bytes_s: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cancel_origin = cancel_origin
+        self.phase = phase
+        self.file = file
+        self.elapsed_since_last_bytes_s = elapsed_since_last_bytes_s
+
+
+class PullTransferError(RuntimeError):
+    """Structured terminal download failure preserving sanitized diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: str = "download",
+        file: str | None = None,
+        http_status: int | None = None,
+        elapsed_since_last_bytes_s: float | None = None,
+        cancel_origin: str | None = None,
+        attempts: int = 1,
+    ) -> None:
+        super().__init__(sanitize_download_text(message))
+        self.phase = phase
+        self.file = file
+        self.http_status = http_status
+        self.elapsed_since_last_bytes_s = elapsed_since_last_bytes_s
+        self.cancel_origin = cancel_origin
+        self.attempts = int(attempts)
+
+
+class _ShortDownloadBodyError(RuntimeError):
+    """Premature EOF before the expected shard byte length arrived."""
+
+
+class _RangeMismatchError(RuntimeError):
+    """HTTP 206 Content-Range start offset or total did not match the partial."""
+
+
+def sanitize_download_text(text: Any) -> str:
+    """Strip signed URL query strings and credentials from error/progress strings."""
+
+    cleaned = str(text or "")
+    cleaned = _URL_WITH_QUERY_RE.sub(r"\1", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1<redacted>@", cleaned)
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _HF_TOKEN_RE.sub("hf_<redacted>", cleaned)
+    return cleaned
+
+
+def pull_error_metadata(
+    exc: BaseException,
+    *,
+    default_phase: str = "download",
+) -> dict[str, Any]:
+    """Return sanitized diagnostic metadata for terminal failed/cancelled events."""
+
+    if isinstance(exc, DownloadCancelledError):
+        return {
+            "phase": exc.phase or default_phase,
+            "file": exc.file,
+            "http_status": None,
+            "elapsed_since_last_bytes_s": (
+                round(float(exc.elapsed_since_last_bytes_s), 3)
+                if exc.elapsed_since_last_bytes_s is not None
+                else None
+            ),
+            "cancel_origin": exc.cancel_origin or "cancel_event",
+        }
+    if isinstance(exc, KeyboardInterrupt):
+        return {
+            "phase": default_phase,
+            "file": None,
+            "http_status": None,
+            "elapsed_since_last_bytes_s": None,
+            "cancel_origin": "signal_or_interrupt",
+        }
+    if isinstance(exc, PullTransferError):
+        return {
+            "phase": exc.phase or default_phase,
+            "file": exc.file,
+            "http_status": exc.http_status,
+            "elapsed_since_last_bytes_s": (
+                round(float(exc.elapsed_since_last_bytes_s), 3)
+                if exc.elapsed_since_last_bytes_s is not None
+                else None
+            ),
+            "cancel_origin": exc.cancel_origin,
+        }
+    return {
+        "phase": default_phase,
+        "file": None,
+        "http_status": _hub_status_code(exc),
+        "elapsed_since_last_bytes_s": None,
+        "cancel_origin": None,
+    }
+
+
+def _header_value_ci(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    target = name.lower()
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == target and value is not None:
+                return str(value).strip()
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        raw = getter(name)
+        if raw is None:
+            raw = getter(target)
+        if raw is not None:
+            return str(raw).strip()
+    return None
+
+
+def _parse_retry_after_seconds(
+    response: Any,
+    *,
+    cap_s: float = DEFAULT_RETRY_AFTER_CAP_S,
+) -> float | None:
+    raw = _header_value_ci(getattr(response, "headers", None), "Retry-After")
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    if parsed < 0 or parsed != parsed:  # NaN check
+        return None
+    return min(parsed, cap_s)
+
+
+def _compute_retry_delay_s(
+    attempt: int,
+    *,
+    retry_after_s: float | None = None,
+    base_s: float = DEFAULT_RETRY_BASE_DELAY_S,
+    max_s: float = DEFAULT_RETRY_MAX_DELAY_S,
+    cap_s: float = DEFAULT_RETRY_AFTER_CAP_S,
+) -> float:
+    if retry_after_s is not None:
+        return max(0.0, min(float(retry_after_s), cap_s))
+    raw = min(max_s, base_s * (2 ** max(0, int(attempt) - 1)))
+    return max(0.0, raw * random.uniform(0.75, 1.0))
+
+
+def _retry_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _check_cancel(
+    cancel_event: threading.Event | None,
+    *,
+    phase: str,
+    file_path: str | None = None,
+    last_bytes_at: float | None = None,
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        elapsed = (
+            max(0.0, time.monotonic() - last_bytes_at)
+            if last_bytes_at is not None
+            else None
+        )
+        raise DownloadCancelledError(
+            "download cancelled",
+            cancel_origin="cancel_event",
+            phase=phase,
+            file=file_path,
+            elapsed_since_last_bytes_s=elapsed,
+        )
+
+
+def _wait_retry_backoff(
+    delay_s: float,
+    *,
+    cancel_event: threading.Event | None = None,
+    phase: str = "download",
+    file_path: str | None = None,
+    last_bytes_at: float | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> None:
+    _check_cancel(
+        cancel_event,
+        phase=phase,
+        file_path=file_path,
+        last_bytes_at=last_bytes_at,
+    )
+    remaining = max(0.0, float(delay_s))
+    if remaining <= 0.0:
+        return
+    if sleep_fn is not None:
+        while remaining > 0.0:
+            _check_cancel(
+                cancel_event,
+                phase=phase,
+                file_path=file_path,
+                last_bytes_at=last_bytes_at,
+            )
+            step = min(_CANCEL_WAIT_SLICE_S, remaining)
+            sleep_fn(step)
+            remaining -= step
+        _check_cancel(
+            cancel_event,
+            phase=phase,
+            file_path=file_path,
+            last_bytes_at=last_bytes_at,
+        )
+        return
+    deadline = time.monotonic() + remaining
+    while True:
+        _check_cancel(
+            cancel_event,
+            phase=phase,
+            file_path=file_path,
+            last_bytes_at=last_bytes_at,
+        )
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            return
+        step = min(_CANCEL_WAIT_SLICE_S, left)
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=step):
+                _check_cancel(
+                    cancel_event,
+                    phase=phase,
+                    file_path=file_path,
+                    last_bytes_at=last_bytes_at,
+                )
+        else:
+            _retry_sleep(step)
+
+
+def _is_signed_redirect_403(response: Any, canonical_url: str) -> bool:
+    if response is None:
+        return False
+    status_code = getattr(response, "status_code", None)
+    if status_code != 403:
+        return False
+    history = getattr(response, "history", None)
+    if history:
+        return True
+    raw_url = getattr(response, "url", None)
+    if raw_url is None:
+        return False
+    resp_url = str(raw_url).strip()
+    if not resp_url:
+        return False
+    canon = urlsplit(str(canonical_url).strip())
+    actual = urlsplit(resp_url)
+    query_lower = actual.query.lower()
+    if any(marker in query_lower for marker in _SIGNED_QUERY_MARKERS):
+        return True
+    if canon.netloc and actual.netloc and canon.netloc.lower() != actual.netloc.lower():
+        return True
+    canon_base = urlunsplit((canon.scheme, canon.netloc, canon.path, "", ""))
+    actual_base = urlunsplit((actual.scheme, actual.netloc, actual.path, "", ""))
+    return bool(canon_base and actual_base and canon_base != actual_base)
+
+
+def _parse_content_range(raw: str) -> tuple[int, int | None, int | None] | None:
+    match = _CONTENT_RANGE_RE.fullmatch(raw.strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = None if match.group(2) == "*" else int(match.group(2))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    if end is not None and end < start:
+        return None
+    if total is not None and end is not None and end >= total:
+        return None
+    return start, end, total
+
+
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
+    cursor: BaseException | None = exc
+    while cursor is not None and id(cursor) not in seen:
+        seen.add(id(cursor))
+        yield cursor
+        cursor = cursor.__cause__ or cursor.__context__
+
+
+def _is_permanent_download_error(exc: BaseException) -> bool:
+    if isinstance(exc, (KeyboardInterrupt, SystemExit, DownloadCancelledError)):
+        return True
+    if _certificate_verify_failure(exc) is not None:
+        return True
+    status = _hub_status_code(exc)
+    if status in {401, 403, 404, 410, 451}:
+        return True
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, OSError) and item.errno in _PERMANENT_ERRNOS:
+            return True
+    return False
+
+
+def _is_retryable_download_exception(exc: BaseException) -> bool:
+    if _is_permanent_download_error(exc):
+        return False
+    status = _hub_status_code(exc)
+    if status is not None:
+        return status in RETRYABLE_HTTP_STATUS_CODES
+    if isinstance(exc, (_ShortDownloadBodyError, _RangeMismatchError)):
+        return True
+    for item in _iter_exception_chain(exc):
+        if isinstance(
+            item,
+            (
+                TimeoutError,
+                socket.timeout,
+                ConnectionError,
+                EOFError,
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ssl.SSLEOFError,
+            ),
+        ):
+            return True
+        if isinstance(item, OSError) and item.errno in _TRANSIENT_ERRNOS:
+            return True
+        if any(cls.__name__ in _RETRYABLE_EXC_CLASS_NAMES for cls in type(item).__mro__):
+            return True
+    return False
+
+
 def _require_download_disk_headroom(
     root: Path,
     *,
     total_bytes: int | None,
     started_size_bytes: int,
+    headroom_bytes: int = 5 * 1024**3,
 ) -> None:
     if total_bytes is None or total_bytes <= 0:
         return
     remaining = max(0, int(total_bytes) - max(0, int(started_size_bytes)))
-    headroom = 5 * 1024**3
+    headroom = max(0, int(headroom_bytes))
     try:
         free = int(shutil.disk_usage(root).free)
     except OSError:
         return
     required = remaining + headroom
     if free < required:
-        raise RuntimeError(
+        raise PullTransferError(
             "insufficient free disk space for model download: "
             f"need {required / 1024**3:.1f} GiB including headroom, "
-            f"have {free / 1024**3:.1f} GiB"
+            f"have {free / 1024**3:.1f} GiB",
+            phase="disk_preflight",
         )
 
 
@@ -756,6 +1169,336 @@ def _complete_unindexed_weights(path: Path) -> bool:
     return False
 
 
+def _is_complete_shard_set(suffixes: list[str]) -> bool:
+    if not suffixes:
+        return True
+    parsed: list[tuple[int, int]] = []
+    for suffix in suffixes:
+        match = _SHARD_PAIR_RE.fullmatch(suffix.strip())
+        if not match:
+            return False
+        index, total = int(match.group(1)), int(match.group(2))
+        if total <= 0 or index < 1 or index > total:
+            return False
+        parsed.append((index, total))
+    totals = {total for _idx, total in parsed}
+    if len(totals) != 1:
+        return False
+    expected_total = next(iter(totals))
+    return {idx for idx, _t in parsed} == set(range(1, expected_total + 1))
+
+
+def declared_ngram_sidecar_paths(path: Path) -> tuple[str | None, bool]:
+    """Return ``(declared_rel_path, required)`` for an external n-gram table."""
+
+    declared: str | None = None
+    required = False
+    for filename in ("config.json", "mtplx_runtime.json"):
+        data = _read_json_dict(path / filename)
+        if not isinstance(data, dict):
+            continue
+        extra = data.get("mlx_lm_extra_tensors")
+        if isinstance(extra, dict):
+            raw_ngram = extra.get("ngram_file")
+            if isinstance(raw_ngram, str) and raw_ngram.strip() and declared is None:
+                declared = raw_ngram.strip()
+        text_cfg = data.get("text_config")
+        if (isinstance(text_cfg, dict) and text_cfg.get("ngram_sidecar") is True) or (
+            data.get("ngram_sidecar") is True
+        ):
+            required = True
+    return declared, required
+
+
+def missing_ngram_sidecar_files(path: Path) -> list[str]:
+    """Fast-``stat()`` check for a declared out-of-index n-gram sidecar (matches Swift)."""
+
+    declared, required = declared_ngram_sidecar_paths(path)
+    if declared is None and not required:
+        return []
+    primary_name = declared or "ngram-table.safetensors"
+    try:
+        names = [entry.name for entry in path.iterdir()]
+    except OSError:
+        return [primary_name]
+    split = sorted(
+        name
+        for name in names
+        if (
+            name.startswith("ngram-table-shard-")
+            or name.startswith("ngram-table-layer-")
+        )
+        and name.endswith(".safetensors")
+    )
+    if not split:
+        return [] if _is_nonzero_file(path / primary_name) else [primary_name]
+    missing: list[str] = []
+    for name in split:
+        if not _is_nonzero_file(path / name):
+            missing.append(name)
+    shared_shards: list[str] = []
+    layer_shards: dict[int, list[str]] = {}
+    for name in split:
+        stem = name[: -len(".safetensors")]
+        if stem.startswith("ngram-table-shard-"):
+            shared_shards.append(stem[len("ngram-table-shard-") :])
+            continue
+        rest = stem[len("ngram-table-layer-") :]
+        digits = "".join(ch for ch in rest if ch.isdigit())
+        if not digits or not rest.startswith(digits):
+            continue
+        layer = int(digits)
+        tail = rest[len(digits) :]
+        if tail.startswith("-shard-"):
+            layer_shards.setdefault(layer, []).append(tail[len("-shard-") :])
+    if not _is_complete_shard_set(shared_shards):
+        totals = {
+            int(m.group(2))
+            for s in shared_shards
+            if (m := _SHARD_PAIR_RE.fullmatch(s.strip())) and int(m.group(2)) > 0
+        }
+        present = {
+            int(m.group(1))
+            for s in shared_shards
+            if (m := _SHARD_PAIR_RE.fullmatch(s.strip()))
+        }
+        if len(totals) == 1:
+            width = max((len(s.split("-of-")[0]) for s in shared_shards if "-of-" in s), default=5)
+            total = next(iter(totals))
+            for idx in range(1, total + 1):
+                if idx not in present:
+                    missing.append(
+                        f"ngram-table-shard-{idx:0{width}d}-of-{total:0{width}d}.safetensors"
+                    )
+        else:
+            missing.append(primary_name)
+    for layer, shards in sorted(layer_shards.items()):
+        if not _is_complete_shard_set(shards):
+            totals = {
+                int(m.group(2))
+                for s in shards
+                if (m := _SHARD_PAIR_RE.fullmatch(s.strip())) and int(m.group(2)) > 0
+            }
+            present = {
+                int(m.group(1))
+                for s in shards
+                if (m := _SHARD_PAIR_RE.fullmatch(s.strip()))
+            }
+            if len(totals) == 1:
+                width = max((len(s.split("-of-")[0]) for s in shards if "-of-" in s), default=5)
+                total = next(iter(totals))
+                for idx in range(1, total + 1):
+                    if idx not in present:
+                        missing.append(
+                            f"ngram-table-layer-{layer}-shard-{idx:0{width}d}-of-{total:0{width}d}.safetensors"
+                        )
+            else:
+                missing.append(f"ngram-table-layer-{layer}.safetensors")
+    return sorted(dict.fromkeys(missing))
+
+
+def has_declared_ngram_sidecar(path: Path) -> bool:
+    return not missing_ngram_sidecar_files(path)
+
+
+def inspect_required_pack_files(
+    path: Path,
+    *,
+    marker: dict[str, Any] | None = None,
+    remote_files: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fast-``stat()`` validation of every required file in a local pack.
+
+    Checks ``config.json``, indexed trunk shards, declared MTP sidecars,
+    out-of-index declared n-gram sidecars, and files recorded in
+    ``.mtplx-source.json`` without hashing weights on launch.
+    """
+
+    missing_files: list[str] = []
+    wrong_size_files: list[str] = []
+    details_by_path: dict[str, dict[str, Any]] = {}
+
+    if not path.is_dir():
+        return {
+            "ok": False,
+            "missing_files": ("config.json",),
+            "wrong_size_files": (),
+            "repair_files": ("config.json",),
+            "file_details": [
+                {
+                    "path": "config.json",
+                    "reason": "missing",
+                    "expected_bytes": None,
+                    "actual_bytes": None,
+                }
+            ],
+            "repair_bytes": None,
+        }
+
+    if (path / "mtplx_pair.json").is_file():
+        try:
+            from mtplx.gemma4_pair import resolve_gemma4_pair_paths
+
+            resolved_pair = resolve_gemma4_pair_paths(path)
+        except Exception:
+            resolved_pair = None
+        if not resolved_pair:
+            return {
+                "ok": False,
+                "missing_files": ("mtplx_pair.json",),
+                "wrong_size_files": (),
+                "repair_files": ("mtplx_pair.json",),
+                "file_details": [
+                    {
+                        "path": "mtplx_pair.json",
+                        "reason": "missing",
+                        "expected_bytes": None,
+                        "actual_bytes": None,
+                    }
+                ],
+                "repair_bytes": None,
+            }
+        for key in ("target_model", "assistant_model"):
+            half_raw = resolved_pair.get(key)
+            if not half_raw:
+                continue
+            half_path = Path(half_raw)
+            try:
+                prefix = str(half_path.relative_to(path))
+            except ValueError:
+                prefix = key
+            sub = inspect_required_pack_files(half_path)
+            for item in sub["file_details"]:
+                rel = f"{prefix}/{item['path']}" if prefix and prefix != "." else item["path"]
+                details_by_path[rel] = {**item, "path": rel}
+                if item["reason"] == "missing":
+                    missing_files.append(rel)
+                else:
+                    wrong_size_files.append(rel)
+
+    marker_files = (
+        marker.get("files")
+        if isinstance(marker, dict) and isinstance(marker.get("files"), dict)
+        else {}
+    )
+    remote_map = remote_files if isinstance(remote_files, dict) else {}
+
+    def _expected_size(rel: str) -> int | None:
+        for mapping in (remote_map, marker_files):
+            entry = mapping.get(rel)
+            if isinstance(entry, dict) and isinstance(entry.get("size"), int):
+                return int(entry["size"])
+        return None
+
+    def _record_issue(rel: str, reason: str, expected: int | None, actual: int | None) -> None:
+        if rel in details_by_path:
+            if details_by_path[rel]["expected_bytes"] is None and expected is not None:
+                details_by_path[rel]["expected_bytes"] = expected
+            return
+        details_by_path[rel] = {
+            "path": rel,
+            "reason": reason,
+            "expected_bytes": expected,
+            "actual_bytes": actual,
+        }
+        if reason == "missing":
+            missing_files.append(rel)
+        else:
+            wrong_size_files.append(rel)
+
+    def _check_file(rel: str, *, require_nonzero: bool = True) -> None:
+        expected = _expected_size(rel)
+        try:
+            target = _safe_destination_for_repo_file(path, RepoFile(path=rel, size_bytes=expected))
+        except RuntimeError:
+            _record_issue(rel, "missing", expected, None)
+            return
+        try:
+            if not target.is_file():
+                _record_issue(rel, "missing", expected, None)
+                return
+            actual = int(target.stat().st_size)
+        except OSError:
+            _record_issue(rel, "missing", expected, None)
+            return
+        if expected is not None and actual != expected:
+            _record_issue(rel, "wrong_size", expected, actual)
+        elif require_nonzero and actual <= 0:
+            _record_issue(rel, "empty", expected, actual)
+
+    if not (path / "mtplx_pair.json").is_file():
+        _check_file("config.json", require_nonzero=True)
+
+        indexed = _indexed_weight_files(path)
+        if indexed is not None:
+            if not indexed:
+                for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+                    if (path / index_name).is_file():
+                        _record_issue(index_name, "wrong_size", _expected_size(index_name), None)
+            else:
+                for rel in sorted(indexed):
+                    _check_file(rel, require_nonzero=True)
+
+        if _pack_declares_mtp_sidecar(path) and not _index_contains_embedded_mtp(path):
+            config = _read_json_dict(path / "config.json")
+            contract = _read_json_dict(path / "mtplx_runtime.json")
+            configured_mtp = _configured_mtp_file(contract, config)
+            if configured_mtp:
+                _check_file(configured_mtp, require_nonzero=True)
+            else:
+                candidates = _mtp_sidecar_candidates(path, contract)
+                present_candidate = next(
+                    (rel for rel in candidates if _is_nonzero_file(path / rel)),
+                    None,
+                )
+                if present_candidate is None:
+                    _check_file(candidates[0], require_nonzero=True)
+                else:
+                    _check_file(present_candidate, require_nonzero=True)
+
+        for rel in missing_ngram_sidecar_files(path):
+            _check_file(rel, require_nonzero=True)
+        declared_ngram, ngram_required = declared_ngram_sidecar_paths(path)
+        if declared_ngram or ngram_required:
+            primary_ngram = declared_ngram or "ngram-table.safetensors"
+            if (path / primary_ngram).is_file():
+                _check_file(primary_ngram, require_nonzero=True)
+
+    for rel in sorted(marker_files):
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        if rel.startswith(".") or "/." in rel:
+            continue
+        lower = rel.lower()
+        is_weight = lower.endswith((".safetensors", ".bin", ".gguf"))
+        _check_file(rel, require_nonzero=is_weight)
+
+    repair_sorted = tuple(sorted(details_by_path))
+    file_details = [details_by_path[rel] for rel in repair_sorted]
+    repair_bytes: int | None = None
+    if repair_sorted:
+        total = 0
+        all_sized = True
+        for item in file_details:
+            exp = item["expected_bytes"]
+            if isinstance(exp, int) and exp >= 0:
+                total += exp
+            else:
+                all_sized = False
+                break
+        if all_sized:
+            repair_bytes = total
+
+    return {
+        "ok": not repair_sorted,
+        "missing_files": tuple(sorted(dict.fromkeys(missing_files))),
+        "wrong_size_files": tuple(sorted(dict.fromkeys(wrong_size_files))),
+        "repair_files": repair_sorted,
+        "file_details": file_details,
+        "repair_bytes": repair_bytes,
+    }
+
+
 def cached_model_is_complete(path: Path) -> bool:
     """Return whether a Hub cache directory is ready to run.
 
@@ -781,6 +1524,8 @@ def cached_model_is_complete(path: Path) -> bool:
     else:
         trunk_ok = _complete_unindexed_weights(path)
     if not trunk_ok:
+        return False
+    if not has_declared_ngram_sidecar(path):
         return False
     if _pack_declares_mtp_sidecar(path) and not _index_contains_embedded_mtp(path):
         contract = _read_json_dict(path / "mtplx_runtime.json")
@@ -1270,9 +2015,19 @@ def validate_mtplx_model_files(path: Path) -> dict[str, Any]:
     sidecar_candidates = _mtp_sidecar_candidates(path, contract)
     if not _mtp_sidecar_exists(path, contract):
         missing.append("mtp sidecar")
+    ngram_missing = missing_ngram_sidecar_files(path)
+    for rel in ngram_missing:
+        if rel not in missing:
+            missing.append(rel)
+    required_files = list(REQUIRED_MTPLX_MODEL_FILES) + [sidecar_candidates[0]]
+    declared_ngram, ngram_required = declared_ngram_sidecar_paths(path)
+    if declared_ngram or ngram_required:
+        primary_ngram = declared_ngram or "ngram-table.safetensors"
+        if primary_ngram not in required_files:
+            required_files.append(primary_ngram)
     return {
         "ok": not missing and contract_error is None,
-        "required_files": list(REQUIRED_MTPLX_MODEL_FILES) + [sidecar_candidates[0]],
+        "required_files": required_files,
         "mtp_sidecar_candidates": sidecar_candidates,
         "missing_files": missing,
         "contract_present": contract_path.exists(),
@@ -1319,12 +2074,14 @@ def manifest_bytes_on_disk(destination: Path, repo_files: Iterable[RepoFile]) ->
             else None
         )
         try:
+            partial = target.with_name(target.name + ".incomplete")
+            use_target = False
             if target.is_file():
-                size = target.stat().st_size
-                if expected is not None and size != expected:
-                    size = 0
-            else:
-                partial = target.with_name(target.name + ".incomplete")
+                target_size = target.stat().st_size
+                if expected is None or target_size == expected:
+                    use_target = True
+                    size = target_size
+            if not use_target:
                 size = partial.stat().st_size if partial.is_file() else 0
                 if expected is not None:
                     size = min(size, expected)
@@ -1451,21 +2208,49 @@ def _recorded_marker_file_identities(
     return out
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _recorded_file_identities(
     destination: Path,
     repo_id: str,
+    *,
+    for_partial: bool = False,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Per-file identities vouched by ``.mtplx-source.json`` and ``.mtplx-transfer.json``.
 
     Completed pulls remove ``.mtplx-transfer.json`` and persist per-file blob/sha256
-    records in ``.mtplx-source.json``. Interrupted resumes write ``.mtplx-transfer.json``
-    after discarding superseded files, so transfer records overlay source records.
+    records in ``.mtplx-source.json``. When an update keeps old working finals on
+    disk while streaming replacements into ``*.incomplete``, ``.mtplx-transfer.json``
+    records ``"landed"`` with only the files whose verified replacement has actually
+    been published via ``os.replace()``. ``for_partial=True`` consults all planned
+    transfer files so ``*.incomplete`` partials resume safely; ``for_partial=False``
+    never claims the replacement identity over an unreplaced or rolled-back final.
     """
 
     identities = _recorded_marker_file_identities(destination / SOURCE_MARKER_FILE, repo_id)
-    identities.update(
-        _recorded_marker_file_identities(destination / TRANSFER_MARKER_FILE, repo_id)
-    )
+    transfer_path = destination / TRANSFER_MARKER_FILE
+    transfer_ids = _recorded_marker_file_identities(transfer_path, repo_id)
+    if not transfer_ids:
+        return identities
+    if for_partial:
+        identities.update(transfer_ids)
+        return identities
+    raw_transfer = _read_json_dict(transfer_path)
+    if isinstance(raw_transfer, dict) and "landed" in raw_transfer:
+        landed = raw_transfer.get("landed")
+        landed_set = {
+            item for item in (landed if isinstance(landed, list) else [])
+            if isinstance(item, str)
+        }
+        for rel_path, entry in transfer_ids.items():
+            if rel_path in landed_set:
+                identities[rel_path] = entry
+        return identities
+    identities.update(transfer_ids)
     return identities
 
 
@@ -1557,18 +2342,18 @@ def _predict_kept_manifest_bytes(
 
     if not destination.is_dir():
         return 0
-    recorded = _recorded_file_identities(destination, repo_id)
+    landed_recorded = _recorded_file_identities(destination, repo_id, for_partial=False)
+    partial_recorded = _recorded_file_identities(destination, repo_id, for_partial=True)
     total = 0
     for repo_file in repo_files:
         try:
             target = _safe_destination_for_repo_file(destination, repo_file)
         except RuntimeError:
             continue
-        recorded_id = recorded.get(repo_file.path)
         if target.is_file() and _landed_file_matches_repo_file(
             target,
             repo_file,
-            recorded=recorded_id,
+            recorded=landed_recorded.get(repo_file.path),
             allow_unvouched_without_digest=not discard_unvouched,
         ):
             try:
@@ -1577,7 +2362,9 @@ def _predict_kept_manifest_bytes(
                 pass
             continue
         partial = target.with_name(target.name + ".incomplete")
-        if partial.is_file() and _identity_matches_repo_file(recorded_id, repo_file):
+        if partial.is_file() and _identity_matches_repo_file(
+            partial_recorded.get(repo_file.path), repo_file
+        ):
             try:
                 total += partial.stat().st_size
             except OSError:
@@ -1677,34 +2464,44 @@ def _discard_superseded_transfers(
     repo_id: str,
     repo_files: Iterable[RepoFile],
     discard_unvouched: bool = False,
+    keep_landed: bool = True,
 ) -> None:
-    """Drop the partial and landed files that do not belong to this snapshot.
+    """Drop stale ``*.incomplete`` partials that do not belong to this snapshot.
 
-    Consults both ``.mtplx-transfer.json`` (in-flight resume) and
-    ``.mtplx-source.json`` (previous completed pull), plus content digest checks
-    (SHA-256 / Git blob SHA-1) when a landed file is unvouched, so a same-size
-    shard updated across commits is discarded and re-downloaded instead of
-    getting stamped with the new commit SHA over stale bytes.
+    By default (``keep_landed=True``), already-landed working files stay readable
+    on disk while replacements stream into sibling ``*.incomplete`` files and are
+    atomically swapped in via ``os.replace()`` only after size + digest verify.
     """
 
     if not destination.is_dir():
         return
-    recorded = _recorded_file_identities(destination, repo_id)
+    partial_recorded = _recorded_file_identities(destination, repo_id, for_partial=True)
+    landed_recorded = (
+        None
+        if keep_landed
+        else _recorded_file_identities(destination, repo_id, for_partial=False)
+    )
     for repo_file in repo_files:
         try:
             target = _safe_destination_for_repo_file(destination, repo_file)
         except RuntimeError:
             continue
         partial = target.with_name(target.name + ".incomplete")
-        recorded_id = recorded.get(repo_file.path)
-        same_identity = _identity_matches_repo_file(recorded_id, repo_file)
-        if partial.is_file() and not same_identity:
+        same_partial_identity = _identity_matches_repo_file(
+            partial_recorded.get(repo_file.path), repo_file
+        )
+        if partial.is_file() and not same_partial_identity:
             partial.unlink()
-        if target.is_file() and not _landed_file_matches_repo_file(
-            target,
-            repo_file,
-            recorded=recorded_id,
-            allow_unvouched_without_digest=not discard_unvouched,
+        if (
+            not keep_landed
+            and landed_recorded is not None
+            and target.is_file()
+            and not _landed_file_matches_repo_file(
+                target,
+                repo_file,
+                recorded=landed_recorded.get(repo_file.path),
+                allow_unvouched_without_digest=not discard_unvouched,
+            )
         ):
             target.unlink()
 
@@ -1718,8 +2515,10 @@ def _record_transfer(
 ) -> None:
     """Write the transfer marker: which blob/sha256 every file of this pull comes from.
 
-    Written once the download has created its destination, removed when the
-    pull completes, so it is only ever seen by a pull that resumes.
+    ``files`` vouches for in-flight ``*.incomplete`` partials; ``landed`` lists only
+    paths whose verified replacement has been atomically renamed onto the final file,
+    so an interrupted update never vouches for replacement bytes over an untouched
+    or rolled-back final file.
     """
 
     files: dict[str, dict[str, str]] = {}
@@ -1731,11 +2530,92 @@ def _record_transfer(
             entry["sha256"] = repo_file.sha256
         if entry:
             files[repo_file.path] = entry
-    (destination / TRANSFER_MARKER_FILE).write_text(
-        json.dumps({"repo_id": repo_id, "revision": revision, "files": files}, sort_keys=True)
-        + "\n",
-        encoding="utf-8",
+    transfer_path = destination / TRANSFER_MARKER_FILE
+    existing = _read_json_dict(transfer_path)
+    preserved_landed: list[str] = []
+    if (
+        isinstance(existing, dict)
+        and isinstance(existing.get("repo_id"), str)
+        and existing["repo_id"].casefold() == repo_id.casefold()
+        and isinstance(existing.get("landed"), list)
+        and isinstance(existing.get("files"), dict)
+    ):
+        old_files = existing["files"]
+        for rel in existing["landed"]:
+            if isinstance(rel, str) and rel in files and old_files.get(rel) == files[rel]:
+                preserved_landed.append(rel)
+    _write_json_atomic(
+        transfer_path,
+        {
+            "schema": 2,
+            "repo_id": repo_id,
+            "revision": revision,
+            "files": files,
+            "landed": sorted(set(preserved_landed)),
+        },
     )
+
+
+def _mark_transfer_file_landed(destination: Path, rel_path: str) -> None:
+    transfer_path = destination / TRANSFER_MARKER_FILE
+    payload = _read_json_dict(transfer_path)
+    if not isinstance(payload, dict):
+        return
+    landed_raw = payload.get("landed")
+    landed = [p for p in (landed_raw if isinstance(landed_raw, list) else []) if isinstance(p, str)]
+    if rel_path in landed:
+        return
+    landed.append(rel_path)
+    payload["schema"] = 2
+    payload["landed"] = sorted(set(landed))
+    _write_json_atomic(transfer_path, payload)
+
+
+def scrub_transfer_marker_for_restored(
+    destination: Path,
+    restored_paths: Iterable[str],
+) -> None:
+    """Remove rolled-back files from ``.mtplx-transfer.json`` landed/vouched state.
+
+    Guarantees a rollback never leaves a transfer marker claiming replacement
+    identity over restored pre-update bytes.
+    """
+
+    transfer_path = destination / TRANSFER_MARKER_FILE
+    payload = _read_json_dict(transfer_path)
+    if not isinstance(payload, dict):
+        return
+    restored = {str(rel) for rel in restored_paths if str(rel).strip()}
+    if not restored:
+        return
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        files = {}
+    else:
+        files = dict(files)
+    landed_raw = payload.get("landed")
+    landed = [
+        p
+        for p in (landed_raw if isinstance(landed_raw, list) else [])
+        if isinstance(p, str) and p not in restored
+    ]
+    for rel in restored:
+        try:
+            target = _safe_destination_for_repo_file(
+                destination, RepoFile(path=rel, size_bytes=None)
+            )
+            partial_exists = target.with_name(target.name + ".incomplete").is_file()
+        except RuntimeError:
+            partial_exists = False
+        if not partial_exists:
+            files.pop(rel, None)
+    if not files and not landed:
+        transfer_path.unlink(missing_ok=True)
+        return
+    payload["schema"] = 2
+    payload["files"] = files
+    payload["landed"] = sorted(set(landed))
+    _write_json_atomic(transfer_path, payload)
 
 
 def stale_transient_bytes(destination: Path, repo_files: Iterable[RepoFile]) -> tuple[int, int]:
@@ -1844,8 +2724,14 @@ def _hub_runtime() -> tuple[Any, Callable[..., str], Callable[[], Any], Callable
     )
 
 
-def _classify_pull_error(exc: BaseException, repo_id: str) -> str:
-    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+def _classify_pull_error(
+    exc: BaseException,
+    repo_id: str,
+    *,
+    status_code: int | None = None,
+) -> str:
+    if status_code is None:
+        status_code = _hub_status_code(exc)
     if status_code in {401, 403}:
         return (
             f"Hugging Face denied access to {repo_id}. "
@@ -1868,9 +2754,9 @@ def _classify_pull_error(exc: BaseException, repo_id: str) -> str:
             "keychain is used automatically and nothing else is needed. "
             # The wrapped error's own text, not the outermost wrapper's: a bug
             # report needs the line that names the certificate problem.
-            f"Details: {certificate_failure}"
+            f"Details: {sanitize_download_text(certificate_failure)}"
         )
-    return str(exc)
+    return sanitize_download_text(str(exc))
 
 
 def _certificate_verify_failure(exc: BaseException) -> BaseException | None:
@@ -2048,6 +2934,9 @@ def _download_repo_file(
     measure: Callable[[], int] | None = None,
     token: str | bool | None = None,
     recorded_identities: dict[str, tuple[str | None, str | None]] | None = None,
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[float, int]:
     if token is None:
         token = hf_token_for_download()
@@ -2062,50 +2951,189 @@ def _download_repo_file(
     ):
         return last_emit_at, last_emit_size
 
+    # Keep any existing working ``target`` readable on disk while streaming the
+    # replacement into its sibling ``*.incomplete`` path; only atomic replace
+    # once size + digest verify.
     partial = target.with_name(target.name + ".incomplete")
-    if target.exists():
-        # A size-mismatched final file is a stale version of a file that
-        # changed upstream (e.g. a repaired index gaining vision entries),
-        # not an interrupted download. Resuming from it would append the
-        # remote tail onto old content and corrupt the file, so discard it.
-        # Only a leftover *.incomplete partial may be range-resumed.
-        target.unlink()
     existing = partial.stat().st_size if partial.exists() else 0
     if expected_size is not None and existing > expected_size:
         partial.unlink()
         existing = 0
-    # The Hub publishes the sha256 of every LFS blob. Hashing the bytes as
-    # they land (the resumed prefix first) turns the size-only acceptance
-    # into an exact one without a second pass over the file.
-    digest = hashlib.sha256() if repo_file.sha256 else None
-    if digest is not None and existing > 0:
-        with partial.open("rb") as handle:
-            for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
-                digest.update(block)
 
-    def _land(landed: Path) -> None:
-        if digest is not None and digest.hexdigest() != repo_file.sha256:
+    digest: Any = None
+    hashed_bytes = -1
+
+    def _sync_digest(current_size: int) -> None:
+        nonlocal digest, hashed_bytes
+        if not repo_file.sha256:
+            digest = None
+            hashed_bytes = current_size
+            return
+        if digest is not None and hashed_bytes == current_size:
+            return
+        new_digest = hashlib.sha256()
+        seen = 0
+        if current_size > 0 and partial.exists():
+            with partial.open("rb") as handle:
+                for block in iter(lambda: handle.read(DOWNLOAD_CHUNK_SIZE), b""):
+                    new_digest.update(block)
+                    seen += len(block)
+        digest = new_digest
+        hashed_bytes = seen
+
+    def _land(landed: Path, *, last_bytes_at: float, attempts: int) -> None:
+        actual_size = landed.stat().st_size
+        _sync_digest(actual_size)
+        if digest is not None and digest.hexdigest().lower() != repo_file.sha256.strip().lower():
             landed.unlink(missing_ok=True)
-            raise RuntimeError(
+            raise PullTransferError(
                 f"corrupt download for {repo_file.path}: the bytes on disk do not "
-                "match the file on Hugging Face. The partial was discarded; run the pull again."
+                "match the file on Hugging Face. The partial was discarded; run the pull again.",
+                phase="verify",
+                file=repo_file.path,
+                elapsed_since_last_bytes_s=max(0.0, time.monotonic() - last_bytes_at),
+                attempts=attempts,
             )
         landed.replace(target)
+        _mark_transfer_file_landed(destination, repo_file.path)
 
-    headers = build_hf_headers(token=token)
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
-    url = hf_hub_url(repo_id=repo_id, filename=repo_file.path, revision=revision)
-    response_stream = _open_hub_stream(session, url, headers)
-    with response_stream as response:
-        status_code = int(getattr(response, "status_code", 200))
-        if existing > 0 and status_code == 200:
+    _sync_digest(existing)
+    max_retries = max(0, int(max_retries))
+    retries_used = 0
+    signed_403_refreshes = 0
+    last_bytes_at = time.monotonic()
+
+    while True:
+        _check_cancel(
+            cancel_event,
+            phase="download",
+            file_path=repo_file.path,
+            last_bytes_at=last_bytes_at,
+        )
+        existing = partial.stat().st_size if partial.exists() else 0
+        if expected_size is not None and existing > expected_size:
             partial.unlink(missing_ok=True)
             existing = 0
-            if digest is not None:
-                digest = hashlib.sha256()
-        elif existing > 0 and status_code == 416 and expected_size is not None and existing == expected_size:
-            _land(partial)
+        _sync_digest(existing)
+
+        headers = dict(build_hf_headers(token=token) or {})
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+        # Always reopen the canonical Hub resolve URL so expired presigned CDN
+        # redirect URLs refresh cleanly on every retry.
+        canonical_url = hf_hub_url(
+            repo_id=repo_id, filename=repo_file.path, revision=revision
+        )
+        attempt_status: int | None = None
+        retry_after_s: float | None = None
+        signed_redirect_403 = False
+        try:
+            response_stream = _open_hub_stream(session, canonical_url, headers)
+            with response_stream as response:
+                status_code = int(getattr(response, "status_code", 200))
+                attempt_status = status_code
+                retry_after_s = _parse_retry_after_seconds(response)
+                if status_code == 403 and _is_signed_redirect_403(response, canonical_url):
+                    signed_redirect_403 = True
+                    hf_raise_for_status(response)
+                    raise RuntimeError("HTTP 403 from redirected signed URL")
+                if existing > 0 and status_code == 200:
+                    partial.unlink(missing_ok=True)
+                    existing = 0
+                    if repo_file.sha256:
+                        digest = hashlib.sha256()
+                    hashed_bytes = 0
+                elif existing > 0 and status_code == 206:
+                    resp_headers = getattr(response, "headers", None)
+                    if resp_headers is not None:
+                        raw_range = _header_value_ci(resp_headers, "Content-Range")
+                        parsed_range = _parse_content_range(raw_range) if raw_range else None
+                        if parsed_range is None or parsed_range[0] != existing or (
+                            expected_size is not None
+                            and parsed_range[2] is not None
+                            and parsed_range[2] != expected_size
+                        ):
+                            partial.unlink(missing_ok=True)
+                            existing = 0
+                            digest = hashlib.sha256() if repo_file.sha256 else None
+                            hashed_bytes = 0
+                            raise _RangeMismatchError(
+                                f"invalid 206 Content-Range for {repo_file.path}: "
+                                f"expected start {headers.get('Range')}, got {raw_range!r}"
+                            )
+                elif existing > 0 and status_code == 416:
+                    if expected_size is not None and existing == expected_size:
+                        _land(
+                            partial,
+                            last_bytes_at=last_bytes_at,
+                            attempts=retries_used + 1,
+                        )
+                        return _emit_current_download_size(
+                            callback,
+                            repo_id=repo_id,
+                            destination=destination,
+                            total_bytes=total_bytes,
+                            started_at=started_at,
+                            last_emit_at=last_emit_at,
+                            last_emit_size=last_emit_size,
+                            file_path=repo_file.path,
+                            measure=measure,
+                        )
+                    partial.unlink(missing_ok=True)
+                    existing = 0
+                    digest = hashlib.sha256() if repo_file.sha256 else None
+                    hashed_bytes = 0
+                    raise _RangeMismatchError(
+                        f"HTTP 416 Range Not Satisfiable for {repo_file.path} at offset {headers.get('Range')}"
+                    )
+                elif status_code in RETRYABLE_HTTP_STATUS_CODES:
+                    hf_raise_for_status(response)
+                    raise RuntimeError(f"HTTP {status_code} for {repo_file.path}")
+                hf_raise_for_status(response)
+                mode = "ab" if existing > 0 else "wb"
+                with partial.open(mode) as handle:
+                    for chunk in _iter_response_bytes(response):
+                        _check_cancel(
+                            cancel_event,
+                            phase="download",
+                            file_path=repo_file.path,
+                            last_bytes_at=last_bytes_at,
+                        )
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
+                        hashed_bytes += len(chunk)
+                        now = time.monotonic()
+                        last_bytes_at = now
+                        if now - last_emit_at >= progress_interval_s:
+                            last_emit_at, last_emit_size = _emit_current_download_size(
+                                callback,
+                                repo_id=repo_id,
+                                destination=destination,
+                                total_bytes=total_bytes,
+                                started_at=started_at,
+                                last_emit_at=last_emit_at,
+                                last_emit_size=last_emit_size,
+                                file_path=repo_file.path,
+                                measure=measure,
+                            )
+            actual_size = partial.stat().st_size if partial.exists() else 0
+            if expected_size is not None and actual_size != expected_size:
+                if actual_size < expected_size:
+                    raise _ShortDownloadBodyError(
+                        f"incomplete download for {repo_file.path}: "
+                        f"expected {expected_size} bytes, got {actual_size}"
+                    )
+                partial.unlink(missing_ok=True)
+                digest = hashlib.sha256() if repo_file.sha256 else None
+                hashed_bytes = 0
+                raise _ShortDownloadBodyError(
+                    f"oversized download for {repo_file.path}: "
+                    f"expected {expected_size} bytes, got {actual_size}"
+                )
+            _land(partial, last_bytes_at=last_bytes_at, attempts=retries_used + 1)
             return _emit_current_download_size(
                 callback,
                 repo_id=repo_id,
@@ -2117,45 +3145,108 @@ def _download_repo_file(
                 file_path=repo_file.path,
                 measure=measure,
             )
-        hf_raise_for_status(response)
-        mode = "ab" if existing > 0 else "wb"
-        with partial.open(mode) as handle:
-            for chunk in _iter_response_bytes(response):
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                if digest is not None:
-                    digest.update(chunk)
-                now = time.monotonic()
-                if now - last_emit_at >= progress_interval_s:
-                    last_emit_at, last_emit_size = _emit_current_download_size(
-                        callback,
-                        repo_id=repo_id,
-                        destination=destination,
-                        total_bytes=total_bytes,
-                        started_at=started_at,
-                        last_emit_at=last_emit_at,
-                        last_emit_size=last_emit_size,
-                        file_path=repo_file.path,
-                        measure=measure,
+        except DownloadCancelledError:
+            raise
+        except KeyboardInterrupt as exc:
+            raise DownloadCancelledError(
+                "download cancelled",
+                cancel_origin="signal_or_interrupt",
+                phase="download",
+                file=repo_file.path,
+                elapsed_since_last_bytes_s=max(0.0, time.monotonic() - last_bytes_at),
+            ) from exc
+        except PullTransferError:
+            raise
+        except Exception as exc:
+            exc_response = getattr(exc, "response", None)
+            exc_status = _hub_status_code(exc)
+            error_status = (
+                exc_status
+                if exc_status is not None
+                else (
+                    attempt_status
+                    if attempt_status is not None and attempt_status >= 400
+                    else None
+                )
+            )
+            if retry_after_s is None and exc_response is not None:
+                retry_after_s = _parse_retry_after_seconds(exc_response)
+            if not signed_redirect_403 and exc_response is not None:
+                signed_redirect_403 = _is_signed_redirect_403(exc_response, canonical_url)
+
+            can_retry = False
+            reason_text = sanitize_download_text(
+                f"HTTP {error_status}: {exc}"
+                if error_status is not None and str(error_status) not in str(exc)
+                else str(exc) or type(exc).__name__
+            )
+            if signed_redirect_403:
+                if (
+                    signed_403_refreshes < _SIGNED_REDIRECT_403_MAX_REFRESHES
+                    and retries_used < max_retries
+                ):
+                    signed_403_refreshes += 1
+                    can_retry = True
+                    reason_text = (
+                        "HTTP 403 from signed redirect URL; refreshing canonical URL"
                     )
-    if expected_size is not None and partial.stat().st_size != expected_size:
-        raise RuntimeError(
-            f"incomplete download for {repo_file.path}: "
-            f"expected {expected_size} bytes, got {partial.stat().st_size}"
-        )
-    _land(partial)
-    return _emit_current_download_size(
-        callback,
-        repo_id=repo_id,
-        destination=destination,
-        total_bytes=total_bytes,
-        started_at=started_at,
-        last_emit_at=last_emit_at,
-        last_emit_size=last_emit_size,
-        file_path=repo_file.path,
-        measure=measure,
-    )
+            elif (
+                retries_used < max_retries
+                and (
+                    error_status in RETRYABLE_HTTP_STATUS_CODES
+                    or _is_retryable_download_exception(exc)
+                )
+                and not _is_permanent_download_error(exc)
+            ):
+                can_retry = True
+
+            now = time.monotonic()
+            stalled_s = max(0.0, now - last_bytes_at)
+            if not can_retry:
+                message = _classify_pull_error(
+                    exc, repo_id, status_code=error_status
+                )
+                raise PullTransferError(
+                    message,
+                    phase="download",
+                    file=repo_file.path,
+                    http_status=error_status,
+                    elapsed_since_last_bytes_s=stalled_s,
+                    attempts=retries_used + 1,
+                ) from exc
+
+            retries_used += 1
+            delay_s = _compute_retry_delay_s(
+                retries_used,
+                retry_after_s=retry_after_s,
+            )
+            byte_offset = partial.stat().st_size if partial.exists() else 0
+            _emit_download_progress(
+                callback,
+                {
+                    "event": "retrying",
+                    "repo_id": repo_id,
+                    "path": str(destination),
+                    "phase": "download",
+                    "file": repo_file.path,
+                    "attempt": retries_used,
+                    "max_attempts": max_retries,
+                    "byte_offset": byte_offset,
+                    "http_status": error_status,
+                    "reason": reason_text,
+                    "next_delay_s": round(delay_s, 3),
+                    "stalled_s": round(stalled_s, 3),
+                    "elapsed_s": round(now - started_at, 3),
+                },
+            )
+            _wait_retry_backoff(
+                delay_s,
+                cancel_event=cancel_event,
+                phase="download",
+                file_path=repo_file.path,
+                last_bytes_at=last_bytes_at,
+                sleep_fn=sleep_fn,
+            )
 
 
 def _resolve_download_backend(requested: str) -> tuple[str, str | None]:
@@ -2218,8 +3309,6 @@ def _download_repo_files_with_aria2(
             continue
 
         partial = target.with_name(target.name + ".incomplete")
-        if target.exists():
-            target.unlink()
         if (
             expected_size is not None
             and partial.exists()
@@ -2289,6 +3378,7 @@ def _download_repo_files_with_aria2(
             )
         target = partial.with_name(partial.name.removesuffix(".incomplete"))
         partial.replace(target)
+        _mark_transfer_file_landed(destination, download.display_name)
     return _emit_current_download_size(
         callback,
         repo_id=repo_id,
@@ -2301,6 +3391,77 @@ def _download_repo_files_with_aria2(
     )
 
 
+def _fetch_model_info_with_retry(
+    api: Any,
+    *,
+    repo_id: str,
+    revision: str | None,
+    destination: Path | None = None,
+    callback: DownloadProgressCallback | None = None,
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[Any, str | bool]:
+    started_at = time.monotonic()
+    retries_used = 0
+    max_retries = max(0, int(max_retries))
+    while True:
+        _check_cancel(cancel_event, phase="metadata", last_bytes_at=started_at)
+        try:
+            return _model_info_with_anonymous_fallback(
+                api, repo_id=repo_id, revision=revision
+            )
+        except DownloadCancelledError:
+            raise
+        except KeyboardInterrupt as exc:
+            raise DownloadCancelledError(
+                "download cancelled",
+                cancel_origin="signal_or_interrupt",
+                phase="metadata",
+                elapsed_since_last_bytes_s=max(0.0, time.monotonic() - started_at),
+            ) from exc
+        except Exception as exc:
+            status = _hub_status_code(exc)
+            now = time.monotonic()
+            stalled_s = max(0.0, now - started_at)
+            if retries_used >= max_retries or not _is_retryable_download_exception(exc):
+                raise PullTransferError(
+                    _classify_pull_error(exc, repo_id),
+                    phase="metadata",
+                    http_status=status,
+                    elapsed_since_last_bytes_s=stalled_s,
+                    attempts=retries_used + 1,
+                ) from exc
+            retries_used += 1
+            retry_after_s = _parse_retry_after_seconds(getattr(exc, "response", None))
+            delay_s = _compute_retry_delay_s(retries_used, retry_after_s=retry_after_s)
+            _emit_download_progress(
+                callback,
+                {
+                    "event": "retrying",
+                    "repo_id": repo_id,
+                    "path": str(destination) if destination is not None else None,
+                    "phase": "metadata",
+                    "file": None,
+                    "attempt": retries_used,
+                    "max_attempts": max_retries,
+                    "byte_offset": 0,
+                    "http_status": status,
+                    "reason": sanitize_download_text(str(exc) or type(exc).__name__),
+                    "next_delay_s": round(delay_s, 3),
+                    "stalled_s": round(stalled_s, 3),
+                    "elapsed_s": round(stalled_s, 3),
+                },
+            )
+            _wait_retry_backoff(
+                delay_s,
+                cancel_event=cancel_event,
+                phase="metadata",
+                last_bytes_at=started_at,
+                sleep_fn=sleep_fn,
+            )
+
+
 def _download_snapshot_with_structured_progress(
     *,
     repo_id: str,
@@ -2310,17 +3471,25 @@ def _download_snapshot_with_structured_progress(
     progress_interval_s: float,
     download_backend: str = "python",
     aria2c_path: str | None = None,
+    headroom_bytes: int = 5 * 1024**3,
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[Path, int | None]:
     HfApi, hf_hub_url, get_session, build_hf_headers, hf_raise_for_status = _hub_runtime()
-    try:
-        # The metadata call settles which credential this pull uses (the
-        # resolved token, or anonymous after a rejected stored token); every
-        # file below sends the same one.
-        info, token = _model_info_with_anonymous_fallback(
-            HfApi(), repo_id=repo_id, revision=revision
-        )
-    except Exception as exc:
-        raise RuntimeError(_classify_pull_error(exc, repo_id)) from exc
+    # The metadata call settles which credential this pull uses (the
+    # resolved token, or anonymous after a rejected stored token); every
+    # file below sends the same one.
+    info, token = _fetch_model_info_with_retry(
+        HfApi(),
+        repo_id=repo_id,
+        revision=revision,
+        destination=destination,
+        callback=progress_callback,
+        max_retries=max_retries,
+        cancel_event=cancel_event,
+        sleep_fn=sleep_fn,
+    )
     siblings = getattr(info, "siblings", None) or []
     repo_files: list[RepoFile] = []
     for sibling in siblings:
@@ -2338,7 +3507,10 @@ def _download_snapshot_with_structured_progress(
             )
         )
     if not repo_files:
-        raise RuntimeError(f"Hugging Face repo {repo_id} did not return downloadable files.")
+        raise PullTransferError(
+            f"Hugging Face repo {repo_id} did not return downloadable files.",
+            phase="metadata",
+        )
     for repo_file in repo_files:
         _safe_destination_for_repo_file(destination, repo_file)
     total_bytes = sum(
@@ -2357,14 +3529,17 @@ def _download_snapshot_with_structured_progress(
         disk_root,
         total_bytes=total_bytes,
         started_size_bytes=predicted_kept,
+        headroom_bytes=headroom_bytes,
     )
-    pre_identities = _recorded_file_identities(destination, repo_id)
+    pre_identities = _recorded_file_identities(destination, repo_id, for_partial=False)
     _discard_superseded_transfers(
         destination,
         repo_id=repo_id,
         repo_files=repo_files,
         discard_unvouched=True,
+        keep_landed=True,
     )
+    destination.mkdir(parents=True, exist_ok=True)
     _record_transfer(destination, repo_id=repo_id, revision=revision, repo_files=repo_files)
 
     session = get_session()
@@ -2396,8 +3571,14 @@ def _download_snapshot_with_structured_progress(
                 last_emit_size=last_emit_size,
                 recorded_identities=pre_identities,
             )
+        except PullTransferError:
+            raise
         except (OSError, RuntimeError, ValueError) as exc:
-            raise RuntimeError(_classify_pull_error(exc, repo_id)) from exc
+            raise PullTransferError(
+                _classify_pull_error(exc, repo_id),
+                phase="download",
+                http_status=_hub_status_code(exc),
+            ) from exc
         return destination, total_bytes
 
     for repo_file in repo_files:
@@ -2420,10 +3601,152 @@ def _download_snapshot_with_structured_progress(
                 last_emit_size=last_emit_size,
                 measure=measure,
                 recorded_identities=pre_identities,
+                max_retries=max_retries,
+                cancel_event=cancel_event,
+                sleep_fn=sleep_fn,
             )
+        except (PullTransferError, DownloadCancelledError):
+            raise
         except Exception as exc:
-            raise RuntimeError(_classify_pull_error(exc, repo_id)) from exc
+            raise PullTransferError(
+                _classify_pull_error(exc, repo_id),
+                phase="download",
+                file=repo_file.path,
+                http_status=_hub_status_code(exc),
+            ) from exc
     return destination, total_bytes
+
+
+def pull_optional_component(
+    repo_id: str,
+    *,
+    destination: Path,
+    revision: str | None = None,
+    progress_callback: DownloadProgressCallback | None = None,
+    progress_interval_s: float = 0.4,
+    download_backend: str = "python",
+    headroom_bytes: int = 512 * 1024**2,
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Download/sync an optional sidecar component (e.g. DFlash2) into ``destination``.
+
+    Uses the same resilient per-shard retry, resume, digest verification, and
+    atomic ``os.replace()`` publication as ``pull_model``, without touching or
+    re-downloading the enclosing trunk model directory.
+    """
+
+    canonical_repo = repo_id_from_model_ref(repo_id) or repo_id
+    use_system_trust_store()
+    dest = Path(destination).expanduser().absolute()
+    if dest.is_symlink():
+        raise RuntimeError(f"refusing to write optional drafter through symlink: {dest}")
+    selected_backend, aria2c_path = _resolve_download_backend(download_backend)
+    remote_sha, remote_files = _query_repo_snapshot(canonical_repo, revision=revision)
+    manifest = _repo_files_from_snapshot(remote_files)
+    download_revision = (
+        revision if _is_commit_sha(revision) else (remote_sha or revision)
+    )
+    total_bytes = (
+        sum(
+            entry["size"]
+            for entry in (remote_files or {}).values()
+            if isinstance(entry.get("size"), int) and entry["size"] > 0
+        )
+        or None
+    )
+    started_size = (
+        _predict_kept_manifest_bytes(
+            dest,
+            repo_id=canonical_repo,
+            repo_files=manifest,
+            discard_unvouched=True,
+        )
+        if manifest and dest.is_dir()
+        else 0
+    )
+    disk_root = dest.parent if dest.parent.exists() else dest
+    _require_download_disk_headroom(
+        disk_root,
+        total_bytes=total_bytes,
+        started_size_bytes=started_size,
+        headroom_bytes=headroom_bytes,
+    )
+    resumed_existing = dest.is_dir() and started_size > 0
+    dest.mkdir(parents=True, exist_ok=True)
+    _emit_download_progress(
+        progress_callback,
+        {
+            "event": "resume" if resumed_existing else "start",
+            "repo_id": canonical_repo,
+            "path": str(dest),
+            "size_bytes": started_size,
+            "total_bytes": total_bytes,
+        },
+    )
+    progress_suppression = (
+        _suppress_hf_hub_progress()
+        if progress_callback is not None
+        else contextlib.nullcontext()
+    )
+    with progress_suppression:
+        resolved, dl_total = _download_snapshot_with_structured_progress(
+            repo_id=canonical_repo,
+            revision=download_revision,
+            destination=dest,
+            progress_callback=progress_callback,
+            progress_interval_s=progress_interval_s,
+            download_backend=selected_backend,
+            aria2c_path=aria2c_path,
+            headroom_bytes=headroom_bytes,
+            max_retries=max_retries,
+            cancel_event=cancel_event,
+            sleep_fn=sleep_fn,
+        )
+    if dl_total:
+        total_bytes = dl_total
+    has_weights = any(_is_nonzero_file(p) for p in resolved.glob("*.safetensors"))
+    if not _is_nonzero_file(resolved / "config.json") or not has_weights:
+        raise PullTransferError(
+            f"downloaded optional drafter {canonical_repo} is incomplete: "
+            "missing config.json or .safetensors weight file",
+            phase="verify",
+        )
+    _write_source_marker(
+        resolved,
+        repo_id=canonical_repo,
+        revision=revision,
+        resolved_sha=remote_sha,
+        files=remote_files,
+    )
+    (resolved / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
+    final_size = (
+        manifest_bytes_on_disk(resolved, manifest)
+        if manifest
+        else _model_bytes_without_transients(resolved)
+    )
+    _emit_download_progress(
+        progress_callback,
+        {
+            "event": "complete",
+            "repo_id": canonical_repo,
+            "path": str(resolved),
+            "size_bytes": final_size,
+            "total_bytes": total_bytes or final_size,
+            "delta_bytes": max(0, final_size - started_size),
+        },
+    )
+    return {
+        "repo_id": canonical_repo,
+        "path": str(resolved),
+        "revision": revision,
+        "resolved_sha": remote_sha,
+        "resumed_existing": resumed_existing,
+        "started_size_bytes": started_size,
+        "size_bytes": final_size,
+        "delta_bytes": max(0, final_size - started_size),
+    }
 
 
 @dataclass(frozen=True)
@@ -2583,6 +3906,9 @@ def pull_model(
     force_sync: bool = False,
     destination: Path | None = None,
     download_backend: str = "python",
+    max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     repo_id = repo_id_from_model_ref(model_ref)
     if repo_id is None:
@@ -2695,6 +4021,7 @@ def pull_model(
         if not (
             candidate.exists()
             and _cached_model_ready_for_repo(candidate, repo_id)
+            and inspect_required_pack_files(candidate, marker=path_marker)["ok"]
             and _source_marker_matches(
                 candidate,
                 repo_id=repo_id,
@@ -2837,15 +4164,22 @@ def pull_model(
             started_size_bytes=predicted_started_size,
         )
         if manifest:
-            # Disk check passed: now drop files from a superseded snapshot so
-            # the resume figure counts only what this pull keeps.
+            # Disk check passed: discard only stale *.incomplete partials while
+            # keeping working landed files intact until replacements verify and
+            # atomically swap via os.replace().
             _discard_superseded_transfers(
                 destination,
                 repo_id=repo_id,
                 repo_files=manifest,
                 discard_unvouched=use_structured_pull,
+                keep_landed=True,
             )
-            started_size = manifest_bytes_on_disk(destination, manifest)
+            started_size = _predict_kept_manifest_bytes(
+                destination,
+                repo_id=repo_id,
+                repo_files=manifest,
+                discard_unvouched=use_structured_pull,
+            )
             started_disk_bytes = directory_size_bytes(destination)
         resumed_existing = destination.exists() and started_size > 0
 
@@ -2884,6 +4218,9 @@ def pull_model(
                     progress_interval_s=progress_interval_s,
                     download_backend=selected_backend,
                     aria2c_path=aria2c_path,
+                    max_retries=max_retries,
+                    cancel_event=cancel_event,
+                    sleep_fn=sleep_fn,
                 )
                 if total_bytes_from_download:
                     total_bytes = total_bytes_from_download

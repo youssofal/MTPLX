@@ -873,7 +873,10 @@ def test_round_context_eliminates_env_var_prefill_hazard_and_isolates_smode_widt
             V3RequestSpec(
                 request_id=f"smode-{i}",
                 prompt_ids=[i * 10_000 + t for t in range(plen)],
-                max_tokens=16,
+                # Keep early 1024-tok lanes decoding while 4096-tok lanes drain
+                # under the default 512-tok active-decode prefill hitch cap so
+                # all 16 lanes overlap at B=16 x W=4 = 64.
+                max_tokens=256,
                 verify_width=4,
             )
         )

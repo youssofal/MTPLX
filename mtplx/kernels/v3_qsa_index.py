@@ -31,9 +31,12 @@ Hardware scaling:
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import Any, Literal, Optional
+from typing import Any, Iterator, Literal, Optional
 
 import mlx.core as mx
 import numpy as np
@@ -41,22 +44,54 @@ import numpy as np
 from mtplx.nax_detect import dual_die_gpu, nax_available
 
 __all__ = [
+    "ENV_SMODE_KV_QUANT",
+    "ENV_SMODE_QSA_ROT8",
+    "ENV_SMODE_QSA_ROT8_INT8_DOT",
+    "ENV_SMODE_QSA_ROT8_MIN_BLOCKS",
     "MAX_METAL_GRID_TGS",
     "QSAV3Mode",
+    "QsaRot8IndexAdapter",
     "qsa_block_set_parity",
     "qsa_index_select",
     "qsa_oracle_fp32",
+    "qsa_rot8_causal_max_blocks",
+    "qsa_score_rot8",
     "qsa_score_v3",
     "qsa_topk_v3",
     "qsa_v3_dispatch_geometry",
     "qsa_v3_supported",
     "reset_route_counters",
+    "resolve_smode_rot8_kv_hook",
     "route_counters",
     "select_qsa_split_blocks",
+    "smode_qsa_rot8_active",
+    "smode_qsa_rot8_enabled",
+    "smode_qsa_rot8_scope",
+    "smode_qsa_rot8_supported",
 ]
 
 QSAV3Mode = Literal["blocks", "dense_mask", "row_tokens"]
 MAX_METAL_GRID_TGS: int = 65535  # Apple Silicon per-axis Metal threadgroup bound
+
+ENV_SMODE_QSA_ROT8: str = "MTPLX_SMODE_QSA_ROT8"
+ENV_SMODE_QSA_ROT8_INT8_DOT: str = "MTPLX_SMODE_QSA_ROT8_INT8_DOT"
+ENV_SMODE_QSA_ROT8_MIN_BLOCKS: str = "MTPLX_SMODE_QSA_ROT8_MIN_BLOCKS"
+ENV_SMODE_KV_QUANT: str = "MTPLX_SMODE_KV_QUANT"
+
+_ROT8_HEAD_DIMS = (128, 256)
+_ROT8_DEFAULT_MIN_BLOCKS = 512
+_FALSY = frozenset({"0", "false", "no", "off", "disabled", "none"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+_SMODE_QSA_ROT8_ACTIVE: ContextVar[bool] = ContextVar(
+    "mtplx_smode_qsa_rot8_active", default=False
+)
+_SMODE_QSA_ROT8_PROFILE: ContextVar[Any | None] = ContextVar(
+    "mtplx_smode_qsa_rot8_profile", default=None
+)
+_SMODE_QSA_ROT8_KV_QUANT: ContextVar[str | None] = ContextVar(
+    "mtplx_smode_qsa_rot8_kv_quant", default=None
+)
 
 _SUPPORTED_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 
@@ -64,6 +99,8 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "score_tiled_mpp": 0,
     "score_tiled_simd": 0,
     "score_decode_vec": 0,
+    "score_rot8": 0,
+    "score_rot8_fallback": 0,
     "topk_single": 0,
     "topk_split_blocks": 0,
     "topk_large_k": 0,
@@ -1452,6 +1489,8 @@ def qsa_score_v3(
     logical_blocks: int | mx.array | None = None,
     split_blocks: Optional[int] = None,
     force_simd: Optional[bool] = None,
+    rot8_mirror: Any | None = None,
+    use_rot8: Optional[bool] = None,
 ) -> mx.array:
     """Compute exact causally-masked, tie-adjusted QSA block scores ``[S, N]`` FP32.
 
@@ -1459,6 +1498,11 @@ def qsa_score_v3(
     (Flash-Next / Qwen4 MoE decode) and native-type ``16x32x32`` tiled Metal 4 MPP
     (or M1-M4 ``simdgroup_float8x8``) with resident ``Q`` for Qwen4 Dense
     (``H_idx=16, D_idx=256``) and all verify/prefill widths.
+
+    Strictly inside opt-in S-Mode (``smode_qsa_rot8_scope(True)`` with
+    ``MTPLX_SMODE_QSA_ROT8=1``, or explicit ``rot8_mirror`` / ``use_rot8=True``),
+    routes eligible head dims (128, 256) through :class:`QsaRot8Mirror` rotated
+    INT8 scoring. Default lossless mode is 100% untouched.
     """
 
     if not qsa_v3_supported(q, pooled, block_topk=1, compress_ratio=compress_ratio):
@@ -1467,6 +1511,31 @@ def qsa_score_v3(
             f"v3_qsa_score unsupported: q={tuple(q.shape)} {q.dtype}, "
             f"pooled={tuple(pooled.shape)} {pooled.dtype}, ratio={compress_ratio}"
         )
+
+    want_rot8 = (
+        bool(use_rot8)
+        if use_rot8 is not None
+        else (rot8_mirror is not None or smode_qsa_rot8_enabled())
+    )
+    if want_rot8 and smode_qsa_rot8_supported(q, pooled, logical_blocks=logical_blocks):
+        try:
+            from mtplx.compile_state import in_compiled_step_body
+
+            can_run_rot8 = (rot8_mirror is not None) or (not in_compiled_step_body())
+        except Exception:
+            can_run_rot8 = True
+        if can_run_rot8:
+            try:
+                return qsa_score_rot8(
+                    q,
+                    pooled,
+                    pos_start=pos_start,
+                    compress_ratio=compress_ratio,
+                    logical_blocks=logical_blocks,
+                    rot8_mirror=rot8_mirror,
+                )
+            except Exception:
+                _ROUTE_COUNTERS["score_rot8_fallback"] += 1
 
     S, H, D = (int(d) for d in q.shape[1:])
     N = int(pooled.shape[1])
@@ -1642,6 +1711,8 @@ def qsa_index_select(
     split_blocks: Optional[int] = None,
     topk_split_blocks: Optional[int] = None,
     force_simd: Optional[bool] = None,
+    rot8_mirror: Any | None = None,
+    use_rot8: Optional[bool] = None,
 ):
     """End-to-end pure-Metal QSA pooled-key scoring + top-k block selection."""
 
@@ -1659,6 +1730,8 @@ def qsa_index_select(
         logical_blocks=logical_blocks,
         split_blocks=split_blocks,
         force_simd=force_simd,
+        rot8_mirror=rot8_mirror,
+        use_rot8=use_rot8,
     )
     block_ids, block_valid, block_scores = qsa_topk_v3(
         scores,
@@ -1833,4 +1906,362 @@ def qsa_block_set_parity(
         "min_jaccard": float(min(jaccards)) if jaccards else 1.0,
         "mean_jaccard": float(sum(jaccards) / len(jaccards)) if jaccards else 1.0,
         "max_score_err": max_score_err,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Opt-In S-Mode Rotated INT8 QSA Indexer (QsaRot8Mirror) & Rot8 KV Hook
+# ---------------------------------------------------------------------------
+
+
+def smode_qsa_rot8_active() -> bool:
+    """True strictly inside :func:`smode_qsa_rot8_scope`."""
+    return bool(_SMODE_QSA_ROT8_ACTIVE.get())
+
+
+@contextlib.contextmanager
+def smode_qsa_rot8_scope(
+    active: bool = True,
+    *,
+    profile: Any | None = None,
+    kv_quant: str | None = None,
+) -> Iterator[None]:
+    """Activate S-Mode ``QsaRot8Mirror`` INT8 QSA indexing strictly for this block."""
+    tok_a = _SMODE_QSA_ROT8_ACTIVE.set(bool(active))
+    tok_p = _SMODE_QSA_ROT8_PROFILE.set(profile)
+    tok_k = _SMODE_QSA_ROT8_KV_QUANT.set(kv_quant)
+    try:
+        yield
+    finally:
+        _SMODE_QSA_ROT8_KV_QUANT.reset(tok_k)
+        _SMODE_QSA_ROT8_PROFILE.reset(tok_p)
+        _SMODE_QSA_ROT8_ACTIVE.reset(tok_a)
+
+
+def smode_qsa_rot8_enabled() -> bool:
+    """True when rotated INT8 QSA indexing is armed (NEVER in default lossless).
+
+    - Inside ``smode_qsa_rot8_scope(True)``: ON by default unless
+      ``MTPLX_SMODE_QSA_ROT8=0`` disables it for ablation.
+    - Outside ``smode_qsa_rot8_scope``: ON only when ``MTPLX_SMODE_QSA_ROT8=1``
+      is explicitly set.
+    """
+    raw = (os.environ.get(ENV_SMODE_QSA_ROT8) or "").strip().lower()
+    if raw in _FALSY:
+        return False
+    if raw in _TRUTHY:
+        return True
+    return smode_qsa_rot8_active()
+
+
+def _rot8_min_blocks() -> int:
+    raw = (os.environ.get(ENV_SMODE_QSA_ROT8_MIN_BLOCKS) or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return _ROT8_DEFAULT_MIN_BLOCKS
+
+
+def _rot8_use_int8_dot() -> bool:
+    raw = (os.environ.get(ENV_SMODE_QSA_ROT8_INT8_DOT) or "").strip().lower()
+    if raw in _FALSY:
+        return False
+    if raw in _TRUTHY:
+        return True
+    return nax_available()
+
+
+def smode_qsa_rot8_supported(
+    q: Any,
+    pooled: Any,
+    *,
+    logical_blocks: int | mx.array | None = None,
+    min_blocks: Optional[int] = None,
+) -> bool:
+    """Metadata-only capability predicate for ``QsaRot8Mirror`` scoring."""
+    if not mx.metal.is_available():
+        return False
+    try:
+        if mx.default_device() != mx.gpu:
+            return False
+    except Exception:
+        return False
+    if getattr(q, "ndim", 0) != 4 or getattr(pooled, "ndim", 0) != 3:
+        return False
+    if int(q.shape[0]) != 1 or int(pooled.shape[0]) != 1:
+        return False
+    d_dim = int(q.shape[3])
+    if d_dim not in _ROT8_HEAD_DIMS or int(pooled.shape[2]) != d_dim:
+        return False
+    n_cap = int(pooled.shape[1])
+    if isinstance(logical_blocks, int):
+        n_eff = min(n_cap, logical_blocks)
+    else:
+        n_eff = n_cap
+    floor = _rot8_min_blocks() if min_blocks is None else max(1, int(min_blocks))
+    return n_eff >= floor
+
+
+def qsa_rot8_causal_max_blocks(
+    num_queries: int,
+    *,
+    pos_start: int | mx.array,
+    compress_ratio: int,
+    logical_blocks: int | mx.array,
+) -> mx.array:
+    """Compute inclusive ``causal_max_block [S] int32`` matching ``QsaRot8Mirror.score``.
+
+    A block ``b`` is causally visible to query ``qpos = pos_start + r`` iff
+    ``b < min(logical_blocks, (qpos + 1) // compress_ratio)``. Because
+    ``QsaRot8Mirror.score`` masks ``b > causal_max_block[r]``, this returns
+    ``min(logical_blocks, (qpos + 1) // compress_ratio) - 1`` (``-1`` when no
+    complete block is visible).
+    """
+    s = int(num_queries)
+    ratio = int(compress_ratio)
+    if s <= 0 or ratio <= 0:
+        raise ValueError(f"num_queries={s} and compress_ratio={ratio} must be positive")
+    pos_arr = _as_i32_scalar(pos_start, "pos_start")
+    log_arr = _as_i32_scalar(logical_blocks, "logical_blocks")
+    qpos = pos_arr[0] + mx.arange(s, dtype=mx.int32)
+    comp = mx.maximum((qpos + 1) // ratio, mx.array(0, dtype=mx.int32))
+    valid_blocks = mx.minimum(comp, mx.maximum(log_arr[0], mx.array(0, dtype=mx.int32)))
+    return (valid_blocks - 1).astype(mx.int32)
+
+
+def _default_rot8_profile(profile: Any | None = None) -> Any:
+    if profile is not None:
+        return profile
+    scoped = _SMODE_QSA_ROT8_PROFILE.get()
+    if scoped is not None:
+        return scoped
+    from mtplx.engine.contracts import ComputeMode
+    from mtplx.smode.profile import resolve_smode_profile
+
+    return resolve_smode_profile(ComputeMode.SMODE_STANDARD, model_family="qwen4_moe")
+
+
+class QsaRot8IndexAdapter:
+    """Incremental per-layer wrapper around :class:`mtplx.smode.qsa_index_rot8.QsaRot8Mirror`."""
+
+    def __init__(
+        self,
+        *,
+        head_dim: int,
+        profile: Any | None = None,
+    ) -> None:
+        if int(head_dim) not in _ROT8_HEAD_DIMS:
+            raise ValueError(f"QsaRot8IndexAdapter head_dim must be in {_ROT8_HEAD_DIMS}, got {head_dim}")
+        self.head_dim = int(head_dim)
+        self._profile = profile
+        self._mirror: Any | None = None
+        self.appends: int = 0
+        self.resets: int = 0
+
+    def _ensure_mirror(self) -> Any:
+        if self._mirror is None:
+            from mtplx.smode.qsa_index_rot8 import QsaRot8Mirror
+
+            self._mirror = QsaRot8Mirror(
+                _default_rot8_profile(self._profile),
+                head_dim=self.head_dim,
+            )
+        return self._mirror
+
+    @property
+    def num_blocks(self) -> int:
+        return 0 if self._mirror is None else int(self._mirror.num_blocks)
+
+    @property
+    def memory_bytes(self) -> int:
+        return 0 if self._mirror is None else int(self._mirror.memory_bytes)
+
+    def reset(self) -> None:
+        if self._mirror is not None:
+            self._mirror = None
+            self.resets += 1
+
+    def sync_from_pooled(
+        self, pooled: mx.array, *, logical_blocks: Optional[int] = None
+    ) -> int:
+        """Incrementally quantize & append newly committed pooled blocks ``[1, N, D]``."""
+        n_cap = int(pooled.shape[1])
+        target_n = n_cap if logical_blocks is None else max(0, min(n_cap, int(logical_blocks)))
+        if target_n == 0:
+            self.reset()
+            return 0
+        mirror = self._ensure_mirror()
+        cur = int(mirror.num_blocks)
+        if target_n < cur:
+            self.reset()
+            mirror = self._ensure_mirror()
+            cur = 0
+        if target_n > cur:
+            mirror.append(pooled[:, cur:target_n, :])
+            self.appends += 1
+        return int(mirror.num_blocks)
+
+    def score(
+        self,
+        q: mx.array,
+        *,
+        pos_start: int | mx.array,
+        compress_ratio: int,
+        logical_blocks: int | mx.array | None = None,
+        output_blocks: Optional[int] = None,
+        apply_tie_break: bool = True,
+        use_int8_dot: Optional[bool] = None,
+    ) -> mx.array:
+        """Score ``q [1, S, H, D]`` against the rotated INT8 mirror -> ``[S, N]`` FP32."""
+        mirror = self._ensure_mirror()
+        s_len = int(q.shape[1])
+        m_blocks = int(mirror.num_blocks)
+        eff_log = m_blocks if logical_blocks is None else logical_blocks
+        cmb = qsa_rot8_causal_max_blocks(
+            s_len,
+            pos_start=pos_start,
+            compress_ratio=compress_ratio,
+            logical_blocks=eff_log,
+        )
+        int8_dot = _rot8_use_int8_dot() if use_int8_dot is None else bool(use_int8_dot)
+        scores = mirror.score(
+            q,
+            causal_max_block=cmb,
+            apply_tie_break=apply_tie_break,
+            use_int8_dot=int8_dot,
+        )
+        out_n = m_blocks if output_blocks is None else int(output_blocks)
+        if out_n > m_blocks:
+            pad = mx.full((s_len, out_n - m_blocks), -mx.inf, dtype=mx.float32)
+            scores = mx.concatenate([scores, pad], axis=1)
+        elif out_n < m_blocks:
+            scores = scores[:, :out_n]
+        return scores
+
+
+def qsa_score_rot8(
+    q: mx.array,
+    pooled: mx.array,
+    *,
+    pos_start: int | mx.array,
+    compress_ratio: int,
+    logical_blocks: int | mx.array | None = None,
+    rot8_mirror: Any | None = None,
+    profile: Any | None = None,
+    apply_tie_break: bool = True,
+    use_int8_dot: Optional[bool] = None,
+) -> mx.array:
+    """Compute S-Mode rotated INT8 QSA block scores ``[S, N]`` FP32 via ``QsaRot8Mirror``."""
+    s_len = int(q.shape[1])
+    d_dim = int(q.shape[3])
+    n_cap = int(pooled.shape[1])
+    int_logical = int(logical_blocks) if isinstance(logical_blocks, int) else None
+
+    if isinstance(rot8_mirror, QsaRot8IndexAdapter):
+        if int_logical is not None or rot8_mirror.num_blocks == 0:
+            rot8_mirror.sync_from_pooled(pooled, logical_blocks=int_logical)
+        scores = rot8_mirror.score(
+            q,
+            pos_start=pos_start,
+            compress_ratio=compress_ratio,
+            logical_blocks=n_cap if logical_blocks is None else logical_blocks,
+            output_blocks=n_cap,
+            apply_tie_break=apply_tie_break,
+            use_int8_dot=use_int8_dot,
+        )
+    elif rot8_mirror is not None and callable(getattr(rot8_mirror, "score", None)):
+        m_blocks = int(getattr(rot8_mirror, "num_blocks", 0) or 0)
+        if m_blocks == 0:
+            fill_n = n_cap if int_logical is None else max(0, min(n_cap, int_logical))
+            rot8_mirror.append(pooled[:, :fill_n, :])
+            m_blocks = int(rot8_mirror.num_blocks)
+        cmb = qsa_rot8_causal_max_blocks(
+            s_len,
+            pos_start=pos_start,
+            compress_ratio=compress_ratio,
+            logical_blocks=m_blocks if logical_blocks is None else logical_blocks,
+        )
+        int8_dot = _rot8_use_int8_dot() if use_int8_dot is None else bool(use_int8_dot)
+        scores = rot8_mirror.score(
+            q,
+            causal_max_block=cmb,
+            apply_tie_break=apply_tie_break,
+            use_int8_dot=int8_dot,
+        )
+        if n_cap > m_blocks:
+            pad = mx.full((s_len, n_cap - m_blocks), -mx.inf, dtype=mx.float32)
+            scores = mx.concatenate([scores, pad], axis=1)
+        elif n_cap < m_blocks:
+            scores = scores[:, :n_cap]
+    else:
+        adapter = QsaRot8IndexAdapter(head_dim=d_dim, profile=profile)
+        adapter.sync_from_pooled(pooled, logical_blocks=int_logical)
+        scores = adapter.score(
+            q,
+            pos_start=pos_start,
+            compress_ratio=compress_ratio,
+            logical_blocks=n_cap if logical_blocks is None else logical_blocks,
+            output_blocks=n_cap,
+            apply_tie_break=apply_tie_break,
+            use_int8_dot=use_int8_dot,
+        )
+    _ROUTE_COUNTERS["score_rot8"] += 1
+    return scores
+
+
+def resolve_smode_rot8_kv_hook(
+    *,
+    prompt_len: int,
+    max_tokens: int = 0,
+    kv_quant: str | None = None,
+    compute_mode: Any | None = None,
+    profile: Any | None = None,
+    tail_tokens: int = 128,
+    env: Any | None = None,
+) -> dict[str, Any]:
+    """Return a clean hook descriptor for opt-in long-context rotated INT8 KV (``kv_quant='q8'``).
+
+    Integrates with :func:`mtplx.backends.family_settings.smode_long_context_rot8_kv_config`
+    and exposes ``apply_to_cache(cache, smode_session=None)`` for S-Mode prefill
+    callers requesting ``kv_quant='q8'``. Always disabled in default lossless mode.
+    """
+    from mtplx.backends.family_settings import smode_long_context_rot8_kv_config
+
+    eff_profile = profile if profile is not None else _SMODE_QSA_ROT8_PROFILE.get()
+    eff_mode = (
+        compute_mode
+        if compute_mode is not None
+        else (
+            eff_profile
+            if eff_profile is not None
+            else ("smode_std" if smode_qsa_rot8_active() else "lossless")
+        )
+    )
+    eff_kv_quant = kv_quant if kv_quant is not None else _SMODE_QSA_ROT8_KV_QUANT.get()
+    cfg = smode_long_context_rot8_kv_config(
+        prompt_len=prompt_len,
+        max_tokens=max_tokens,
+        kv_quant=eff_kv_quant,
+        compute_mode=eff_mode,
+        profile=eff_profile,
+        tail_tokens=tail_tokens,
+        env=env,
+    )
+
+    def _apply_to_cache(cache: list[Any], *, smode_session: Any | None = None) -> bool:
+        if not cfg.get("enabled"):
+            return False
+        if smode_session is not None:
+            fn = getattr(smode_session, "maybe_convert_cache_to_tiered_rot_kv", None)
+            if callable(fn):
+                fn(cache)
+                return True
+        return False
+
+    return {
+        **cfg,
+        "qsa_rot8_enabled": smode_qsa_rot8_enabled(),
+        "apply_to_cache": _apply_to_cache,
     }

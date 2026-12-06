@@ -5494,3 +5494,129 @@ def _is_trimmable(entry: Any) -> bool:
         return bool(entry.is_trimmable())
     except Exception:
         return False
+
+
+def _clone_aux_leaf(value: Any) -> Any:
+    import numpy as np
+
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    return _clone_tree(value)
+
+
+def snapshot_boundary_aux_state(
+    cache: Any,
+    *,
+    position: int | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Capture tiny per-layer auxiliary state needed at an exact/interior boundary.
+
+    Recurrent (non-trimmable) GDN layers already capture ``(conv_state, ssm_state)``
+    inside :func:`snapshot_untrimmable_cache`. This helper preserves auxiliary
+    state carried by trimmable layers — specifically unpooled QSA indexer
+    pending raw keys (the ``offset % ratio`` tail rows) and their M-RoPE
+    ``position_ids`` / ``_vision_table_end``, explicit ``pending_keys`` buffers,
+    and any trimmable layer's ``conv_history`` / ``conv_state`` tail.
+
+    Returns an empty dict when no layer carries auxiliary state so plain KV
+    caches pay zero extra bytes.
+    """
+    aux: dict[int, dict[str, Any]] = {}
+    for idx, layer in enumerate(cache or ()):
+        if layer is None:
+            continue
+        layer_aux: dict[str, Any] = {}
+        raw_keys = getattr(layer, "raw_keys", None)
+        ratio_raw = getattr(layer, "ratio", None)
+        if raw_keys is not None and ratio_raw is not None:
+            ratio = max(1, int(ratio_raw or 1))
+            layer_off = _entry_offset(layer)
+            off = int(position) if position is not None else int(layer_off or 0)
+            tail_start = (max(0, off) // ratio) * ratio
+            raw_shape = getattr(raw_keys, "shape", ())
+            if len(raw_shape) >= 2 and tail_start < off <= int(raw_shape[1]):
+                layer_aux["qsa_pending_raw_keys"] = _clone_aux_leaf(
+                    raw_keys[:, tail_start:off, ...]
+                )
+                layer_aux["qsa_tail_start"] = int(tail_start)
+                layer_aux["qsa_offset"] = int(off)
+                layer_aux["qsa_ratio"] = int(ratio)
+            pos_ids = getattr(layer, "position_ids", None)
+            pos_shape = getattr(pos_ids, "shape", ()) if pos_ids is not None else ()
+            if len(pos_shape) >= 2 and tail_start < off <= int(pos_shape[1]):
+                layer_aux["qsa_pending_position_ids"] = _clone_aux_leaf(
+                    pos_ids[:, tail_start:off]
+                )
+            vision_end = int(getattr(layer, "_vision_table_end", 0) or 0)
+            if vision_end > 0:
+                layer_aux["qsa_vision_table_end"] = vision_end
+        pending_keys = getattr(layer, "pending_keys", None)
+        if pending_keys is not None:
+            layer_aux["pending_keys"] = _clone_aux_leaf(pending_keys)
+        if _is_trimmable(layer):
+            conv_hist = getattr(layer, "conv_history", None)
+            if conv_hist is not None:
+                layer_aux["conv_history"] = _clone_aux_leaf(conv_hist)
+            conv_state = getattr(layer, "conv_state", None)
+            if conv_state is not None:
+                layer_aux["conv_state"] = _clone_aux_leaf(conv_state)
+        if layer_aux:
+            aux[int(idx)] = layer_aux
+    return aux
+
+
+def restore_boundary_aux_state(
+    cache: Any,
+    aux_state: dict[int, dict[str, Any]] | None,
+) -> None:
+    """Restore auxiliary boundary state captured by :func:`snapshot_boundary_aux_state`.
+
+    Always clones stored arrays before installing or writing them so callers
+    never alias or mutate tensors owned by a banked entry.
+    """
+    if not aux_state or not cache:
+        return
+    num_layers = len(cache)
+    for raw_idx, layer_aux in aux_state.items():
+        idx = int(raw_idx)
+        if idx < 0 or idx >= num_layers or not isinstance(layer_aux, dict):
+            continue
+        layer = cache[idx]
+        if layer is None:
+            continue
+        if "qsa_pending_raw_keys" in layer_aux:
+            pending_raw = _clone_aux_leaf(layer_aux["qsa_pending_raw_keys"])
+            tail_start = int(layer_aux.get("qsa_tail_start", 0))
+            off = int(layer_aux.get("qsa_offset", tail_start))
+            cur_raw = getattr(layer, "raw_keys", None)
+            if (
+                cur_raw is not None
+                and len(getattr(cur_raw, "shape", ())) >= 2
+                and 0 <= tail_start < off <= int(cur_raw.shape[1])
+            ):
+                owned_raw = _clone_aux_leaf(cur_raw)
+                owned_raw[:, tail_start:off, ...] = pending_raw
+                layer.raw_keys = owned_raw
+            elif cur_raw is None and tail_start == 0:
+                layer.raw_keys = pending_raw
+        if "qsa_pending_position_ids" in layer_aux:
+            pending_pos = _clone_aux_leaf(layer_aux["qsa_pending_position_ids"])
+            tail_start = int(layer_aux.get("qsa_tail_start", 0))
+            off = int(layer_aux.get("qsa_offset", tail_start))
+            cur_pos = getattr(layer, "position_ids", None)
+            if (
+                cur_pos is not None
+                and len(getattr(cur_pos, "shape", ())) >= 2
+                and 0 <= tail_start < off <= int(cur_pos.shape[1])
+            ):
+                owned_pos = _clone_aux_leaf(cur_pos)
+                owned_pos[:, tail_start:off] = pending_pos
+                layer.position_ids = owned_pos
+        if "qsa_vision_table_end" in layer_aux and hasattr(layer, "_vision_table_end"):
+            layer._vision_table_end = int(layer_aux["qsa_vision_table_end"])
+        if "pending_keys" in layer_aux:
+            layer.pending_keys = _clone_aux_leaf(layer_aux["pending_keys"])
+        if "conv_history" in layer_aux:
+            layer.conv_history = _clone_aux_leaf(layer_aux["conv_history"])
+        if "conv_state" in layer_aux:
+            layer.conv_state = _clone_aux_leaf(layer_aux["conv_state"])

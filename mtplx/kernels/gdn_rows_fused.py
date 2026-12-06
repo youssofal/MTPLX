@@ -185,7 +185,7 @@ inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
 
 _SOURCE = r"""
     constexpr int NSG = THREADS / 32;         // simdgroups in a threadgroup
-    constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
+    const float inv_scale = metal::precise::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32u;
@@ -230,9 +230,15 @@ _SOURCE = r"""
         const float w2 = (float)cw[g * 4 + 2];
         const float w3 = (float)cw[g * 4 + 3];
         for (int s = 0; s < S; ++s) {
-            const float acc = w0 * GDN_STREAM(s, g) + w1 * GDN_STREAM(s + 1, g)
-                            + w2 * GDN_STREAM(s + 2, g) + w3 * GDN_STREAM(s + 3, g);
-            const float sv = acc / (1.0f + metal::exp(-acc));
+            // Exact sequential FMA + precise SiLU matching gdn_conv_norm._SRC_ROWS
+            // bit-for-bit across all 36 Flash-Next / 30 35B GDN layers (prevents
+            // fast-math tree reassociation / exp-rcp 1-ULP flips that rejected 2/36 layers).
+            float acc = 0.0f;
+            acc = metal::fma(w0, GDN_STREAM(s, g), acc);
+            acc = metal::fma(w1, GDN_STREAM(s + 1, g), acc);
+            acc = metal::fma(w2, GDN_STREAM(s + 2, g), acc);
+            acc = metal::fma(w3, GDN_STREAM(s + 3, g), acc);
+            const float sv = metal::precise::divide(acc, 1.0f + metal::precise::exp(-acc));
             if (i >= 2u * (uint)HD) {
                 vn[s * HD + (i - 2u * (uint)HD)] = (float)(T)sv;
                 v_out[(size_t)s * (C - 2 * QK) + (g - 2u * (uint)QK)] = (T)sv;
@@ -267,12 +273,14 @@ _SOURCE = r"""
     if (tid < 2u * (uint)HD) {
         const uint h0 = (sg / 4u) * 4u;
         for (int s = 0; s < S; ++s) {
-            const float ssum = part[s * 8 + h0] + part[s * 8 + h0 + 1]
-                             + part[s * 8 + h0 + 2] + part[s * 8 + h0 + 3];
-            const float inv = metal::rsqrt(ssum + 1e-6f);
+            float ssum = 0.0f;
+            for (uint hsg = 0u; hsg < 4u; ++hsg) {
+                ssum = metal::fma(1.0f, part[s * 8 + h0 + hsg], ssum);
+            }
+            const float inv = metal::precise::rsqrt(ssum + 1e-6f);
             const float normed = own[s] * inv;
             if (tid < (uint)HD) {
-                const T value = (T)(normed * INV_SCALE);
+                const T value = (T)(normed * inv_scale);
                 qn[s * HD + tid] = (float)value;
                 if (owner) {
                     q_out[(size_t)s * QK + hk * (uint)HD + tid] = value;
@@ -427,11 +435,8 @@ def _decay_kernel():
     )
 
 
-@lru_cache(maxsize=1)
-def serving_threads() -> int:
-    """The first layout of ``THREAD_LAYOUTS`` this GPU dispatches (0 when none does)."""
-
-    dtype = mx.bfloat16
+@lru_cache(maxsize=4)
+def _serving_threads_for(dtype: mx.Dtype) -> int:
     for threads in THREAD_LAYOUTS:
         try:
             outs = rows_step(
@@ -454,6 +459,17 @@ def serving_threads() -> int:
         except Exception:  # noqa: BLE001 - a GPU that refuses this threadgroup tries the next layout
             continue
     return 0
+
+
+def serving_threads(dtype: Optional[mx.Dtype] = None) -> int:
+    """The first layout of ``THREAD_LAYOUTS`` this GPU dispatches (0 when none does)."""
+    from mtplx.kernels import gdn_conv_norm
+
+    return _serving_threads_for(gdn_conv_norm.default_gdn_probe_dtype(dtype))
+
+
+serving_threads.cache_clear = _serving_threads_for.cache_clear  # type: ignore[attr-defined]
+serving_threads.cache_info = _serving_threads_for.cache_info  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +553,7 @@ def rows_step(
             f"inconsistent gdn_rows gate/z widths: z={z_rows.shape}, a={a_rows.shape}, b={b_rows.shape}"
         )
     if threads is None:
-        threads = serving_threads()
+        threads = serving_threads(dtype)
     kernel = _kernel(float(eps), int(threads), hv, hk, hd)
     # The two states go in as their flat reshape, read at the step MLX hands
     # the kernel: a reshape that cannot view a state flat copies it, and any
@@ -739,7 +755,7 @@ def _first_difference(want, got) -> Optional[str]:
     return None
 
 
-def _probe() -> Optional[str]:
+def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
     """None when the kernel equals the six-launch chain bit for bit here, in both contexts."""
 
     from mtplx.kernels import gdn_conv_norm
@@ -748,27 +764,28 @@ def _probe() -> Optional[str]:
     _ops, why = _library_ops()
     if why is not None:
         return why
-    if not gdn_conv_norm.device_supports_gdn_conv_norm_rows():
+    dtypes = gdn_conv_norm.gdn_probe_dtypes(dtype)
+    if not gdn_conv_norm.device_supports_gdn_conv_norm_rows(dtypes[0]):
         return "the rows kernel this cut folds is off on this GPU"
-    for dtype in _SUPPORTED_DTYPES:
-        _build_tables(dtype)
-    if not serving_threads():
+    for dt in dtypes:
+        _build_tables(dt)
+    if not serving_threads(dtypes[0]):
         return "this GPU dispatches none of the kernel's threadgroup layouts"
     for hv, hk, hd in _PROBE_GEOMETRIES:
         v_dim = hv * hd
-        for dtype in _SUPPORTED_DTYPES:
+        for dt in dtypes:
             norm = SigmoidRMSNormGated(hd)
-            norm.weight = (1.0 + 0.2 * mx.random.normal((hd,), key=mx.random.key(11))).astype(dtype)
+            norm.weight = (1.0 + 0.2 * mx.random.normal((hd,), key=mx.random.key(11))).astype(dt)
             sweep_at = 0
             for context in CONTEXTS:
                 for rows in range(MIN_ROWS, MAX_ROWS + 1):
                     # ``A_log`` in float32 at the even widths and in the element
                     # type at the odd ones: both ways a pack stores it.
-                    a_log_dtype = mx.float32 if rows % 2 == 0 else dtype
+                    a_log_dtype = mx.float32 if rows % 2 == 0 else dt
                     wide, conv_state, conv_w, A_log, dt_bias, delta = _random_case(
                         rows,
-                        dtype,
-                        7919 * rows + 131 * hv + (0 if dtype == mx.bfloat16 else 1),
+                        dt,
+                        7919 * rows + 131 * hv + (0 if dt == mx.bfloat16 else 1),
                         sweep_at,
                         a_log_dtype,
                         hv=hv,
@@ -779,7 +796,7 @@ def _probe() -> Optional[str]:
                     if hv == _HV and rows <= MIN_ROWS + 1 and context == COMPILED:
                         why = decay_check(A_log, dt_bias)
                         if why is not None:
-                            return f"{why} ({dtype}, A_log in {a_log_dtype})"
+                            return f"{why} ({dt}, A_log in {a_log_dtype})"
                     # The rows are sliced inside the function, as the layer slices
                     # its projection: the kernel reads column slices in place.
                     def chain(wide_in, conv_in, delta_in):
@@ -814,7 +831,7 @@ def _probe() -> Optional[str]:
                     got = _in_context(context, fused, wide, conv_state, delta)
                     which = _first_difference(want, got)
                     if which is not None:
-                        return f"{which} differs from the six-launch chain at {rows} rows, hv={hv}, {dtype}, {context}"
+                        return f"{which} differs from the six-launch chain at {rows} rows, hv={hv}, {dt}, {context}"
     return None
 
 
@@ -931,38 +948,49 @@ def _gdn_modules(model: Any) -> list[Any]:
 def install(model: Any) -> dict:
     """Bind every GDN layer whose own weights give the chain's bits, context by context."""
 
+    from mtplx.kernels import gdn_conv_norm
+
     report: dict[str, Any] = {"installed": False, "layers": 0, "bound": 0, "contexts": (), "reasons": {}}
     _STATE.update(report)
-    if not launch_cuts.serves(CUT):
-        return report
-    reasons: dict[str, int] = {}
     modules = _gdn_modules(model)
-    bound = 0
-    contexts: set[str] = set()
-    for index, module in enumerate(modules):
-        module._mtplx_gdn_rows = None
-        why = _static_reason(module)
-        if why is None:
-            _build_tables(module.conv1d.weight.dtype)
-            why = decay_check(module.A_log, module.dt_bias)
-        served = []
-        if why is None:
-            for context in CONTEXTS:
-                module._mtplx_gdn_rows = frozenset({context})
-                try:
-                    failed = _layer_case(module, 4, context, 6151 + 31 * index)
-                except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its chain
-                    failed = f"probe raised {type(exc).__name__}: {exc}"
-                if failed is None:
-                    served.append(context)
-                else:
-                    reasons[failed] = reasons.get(failed, 0) + 1
-        else:
-            reasons[why] = reasons.get(why, 0) + 1
-        module._mtplx_gdn_rows = frozenset(served) if served else None
-        if served:
-            bound += 1
-            contexts.update(served)
+    pack_dtype = None
+    for mod in modules:
+        conv = getattr(mod, "conv1d", None)
+        w = getattr(conv, "weight", None)
+        dt = getattr(w, "dtype", None)
+        if dt is not None and dt in _SUPPORTED_DTYPES:
+            pack_dtype = dt
+            break
+    with gdn_conv_norm.probe_dtype_scope(pack_dtype):
+        if not launch_cuts.serves(CUT):
+            return report
+        reasons: dict[str, int] = {}
+        bound = 0
+        contexts: set[str] = set()
+        for index, module in enumerate(modules):
+            module._mtplx_gdn_rows = None
+            why = _static_reason(module)
+            if why is None:
+                _build_tables(module.conv1d.weight.dtype)
+                why = decay_check(module.A_log, module.dt_bias)
+            served = []
+            if why is None:
+                for context in CONTEXTS:
+                    module._mtplx_gdn_rows = frozenset({context})
+                    try:
+                        failed = _layer_case(module, 4, context, 6151 + 31 * index)
+                    except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its chain
+                        failed = f"probe raised {type(exc).__name__}: {exc}"
+                    if failed is None:
+                        served.append(context)
+                    else:
+                        reasons[failed] = reasons.get(failed, 0) + 1
+            else:
+                reasons[why] = reasons.get(why, 0) + 1
+            module._mtplx_gdn_rows = frozenset(served) if served else None
+            if served:
+                bound += 1
+                contexts.update(served)
     report.update(
         installed=bound > 0,
         layers=len(modules),
@@ -1071,3 +1099,4 @@ def reset_for_tests() -> None:
     _STATE.update(installed=False, layers=0, bound=0, contexts=(), reasons={})
     beta_table.cache_clear()
     gate_table.cache_clear()
+    serving_threads.cache_clear()

@@ -1524,7 +1524,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 f"Dk={self.head_k_dim}, Dv={self.head_v_dim}, K={self.conv_kernel_size}",
             )
             return False
-        return device_supports_gdn_conv_norm()
+        return device_supports_gdn_conv_norm(self.conv1d.weight.dtype)
 
     def _prefill_prework_applies(self, B, S, mask, cache, qkv, conv_state) -> bool:
         if B != 1 or S < _GDN_PREFILL_PREWORK_MIN_ROWS or mask is not None:
@@ -1582,7 +1582,7 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
                 f"Dk={self.head_k_dim}, Dv={self.head_v_dim}, K={self.conv_kernel_size}",
             )
             return False
-        return device_supports_gdn_conv_norm_rows()
+        return device_supports_gdn_conv_norm_rows(self.conv1d.weight.dtype)
 
     def _fused_step_applies(self, B, S, mask, cache) -> bool:
         if B != 1 or S != 1 or mask is not None or cache is None:
@@ -2125,6 +2125,40 @@ class GatedResidual(nn.Module):
                 return False
             if tuple(inject.shape) != lead + (self.hc_count,):
                 return False
+        q4_pack = getattr(self, "_q4_verify_pack", None)
+        if q4_pack is not None:
+            from mtplx.kernels.hc_verify_read_q4 import (
+                hc_verify_q4_enabled,
+                hc_verify_q4_supported,
+            )
+            from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+            if smode_nax_verify_active() or hc_verify_q4_enabled():
+                down = getattr(self, "input_mix_weight_down", None)
+                if down is not None:
+                    q4_gs = int(getattr(self, "_q4_verify_group_size", 64))
+                    if hc_verify_q4_supported(
+                        self.hc_count,
+                        self.hidden_size,
+                        int(down.weight.shape[0]),
+                        rows,
+                        hyper_input.dtype,
+                        group_size=q4_gs,
+                    ):
+                        return True
+        q8_pack = getattr(self, "_q8_verify_pack", None)
+        if q8_pack is not None:
+            from mtplx.kernels.hc_verify_read_q8 import hc_verify_q8_supported
+
+            down = getattr(self, "input_mix_weight_down", None)
+            if down is not None and hc_verify_q8_supported(
+                self.hc_count,
+                self.hidden_size,
+                int(down.weight.shape[0]),
+                rows,
+                hyper_input.dtype,
+            ):
+                return True
         return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
 
     def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
@@ -2856,6 +2890,16 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         scores = mx.take_along_axis(gates, inds, axis=-1)
         if self.norm_topk_prob:
             scores = scores / scores.sum(axis=-1, keepdims=True)
+        # Opt-in S-Mode W4A8 prefill wraps switch_mlp.__call__ via a scoped
+        # dynamic subclass (*_SModeMoEPrefillW4A8). Calling sorted_experts()
+        # directly would silently bypass that wrapper. Default lossless mode
+        # never wraps switch_mlp, so its fused sorted_experts + combine path
+        # stays 100% untouched.
+        if _smode_moe_prefill_w4a8_active(self.switch_mlp):
+            y = self.switch_mlp(x, inds)
+            y = (y * scores[..., None]).sum(axis=-2)
+            shared = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+            return y + shared
         preweighted = _preweighted_moe_applies(self, x, inds, scores)
         y_sorted, inv_order = self.switch_mlp.sorted_experts(
             x, inds, scores=scores if preweighted else None
@@ -2869,6 +2913,15 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
             shared.reshape(rows, -1),
         )
         return out.reshape(x.shape)
+
+
+def _smode_moe_prefill_w4a8_active(switch_mlp: Any) -> bool:
+    """True strictly while an opt-in S-Mode W4A8 prefill wrapper is active on ``switch_mlp``."""
+    if current_attention_phase() != "prefill" or switch_mlp is None:
+        return False
+    return type(switch_mlp).__name__.endswith("_SModeMoEPrefillW4A8") or bool(
+        getattr(switch_mlp, "_mtplx_smode_w4a8_prefill_active", False)
+    )
 
 
 #: Forwards at least this wide (prefill chunks) take the fused MoE combine;
@@ -3574,11 +3627,13 @@ def _compiled_qsa_indexer_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-# MLX's fused vector (small-q_len) attention kernel serves at most this many
-# (query_length * heads-per-kv-group) rows per dispatch; above it, SDPA falls to
-# an unfused path that materializes the [n_heads, q_len, T] score plane and
-# GQA-expands k/v. See _verify_sdpa.
+# Conservative (M1/M2 Apple7-8 <= 704-thread, CPU, and long-KV > 8192 OOM
+# safety) small-q_len head-chunk budget. On M3-M6 GPUs with bounded dense KV
+# banks (<= 8192 / <= 4096), ``vector_sdpa_qlen_heads_limit`` raises this
+# cleanly (128 / 384, Class A exact) to eliminate Flash-Next GQA=12 chunking
+# overhead (+36 launches/rd at M=4, +84 at M=9, +276 at q_len=32).
 _VECTOR_SDPA_QLEN_HEADS_LIMIT = 32
+_VECTOR_SDPA_MAX_QLEN = 32
 
 
 def _verify_sdpa_head_chunk_enabled() -> bool:
@@ -3636,25 +3691,38 @@ def reset_verify_sdpa_head_chunk_engagement() -> None:
     _VERIFY_SDPA_HEAD_CHUNK_ENGAGED = None
 
 
-def _verify_sdpa_head_chunk_plan(q_len: int, n_q_heads: int, n_kv_heads: int):
+def _verify_sdpa_head_chunk_plan(
+    q_len: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    *,
+    kv_len: Optional[int] = None,
+    limit: Optional[int] = None,
+    chip_tier: Optional[str] = None,
+):
     """(heads_per_chunk, chunks) for the head-chunk band, or None to pass through.
 
-    Chunk only the small-q_len band the fused vector kernel declines
-    (``q_len * gqa > 32``) and that MLX would not already route to the flash
-    kernel (``q_len <= 32``); wide prefill chunks keep their single flash call.
+    Chunk only the small-q_len band (``q_len <= _VECTOR_SDPA_MAX_QLEN``) whose
+    ``q_len * gqa`` exceeds the effective per-tier limit (32 on M1/M2/CPU or
+    ``kv_len > 8192``; 128 on M3-M6 for ``kv_len <= 8192``; 384 on M3-M6 for
+    short dense banks ``kv_len <= 4096``). Wide prefill chunks (``q_len > 32``)
+    always keep their single flash/dense-band call.
     """
 
     if n_kv_heads <= 0 or n_q_heads % n_kv_heads != 0:
         return None
     gqa = n_q_heads // n_kv_heads
-    if gqa <= 0:
+    if gqa <= 0 or q_len <= 0:
         return None
-    if not (
-        q_len * gqa > _VECTOR_SDPA_QLEN_HEADS_LIMIT
-        and q_len <= _VECTOR_SDPA_QLEN_HEADS_LIMIT
-    ):
+    if limit is None:
+        from mtplx.kernels.qsa_dense_band_sdpa import vector_sdpa_qlen_heads_limit
+
+        eff_limit = vector_sdpa_qlen_heads_limit(kv_len=kv_len, chip_tier=chip_tier)
+    else:
+        eff_limit = max(_VECTOR_SDPA_QLEN_HEADS_LIMIT, int(limit))
+    if not (q_len * gqa > eff_limit and q_len <= _VECTOR_SDPA_MAX_QLEN):
         return None
-    heads_per_chunk = max(1, min(gqa, _VECTOR_SDPA_QLEN_HEADS_LIMIT // max(1, q_len)))
+    heads_per_chunk = max(1, min(gqa, eff_limit // max(1, q_len)))
     chunks = n_kv_heads * ((gqa + heads_per_chunk - 1) // heads_per_chunk)
     return heads_per_chunk, chunks
 
@@ -3851,8 +3919,9 @@ def _verify_sdpa_parts(q, k, v, *, scale, mask) -> list:
     n_q_heads = q.shape[1]
     S = q.shape[2]
     n_kv_heads = k.shape[1]
+    kv_len = int(k.shape[2])
     if _verify_sdpa_head_chunk_enabled():
-        plan = _verify_sdpa_head_chunk_plan(S, n_q_heads, n_kv_heads)
+        plan = _verify_sdpa_head_chunk_plan(S, n_q_heads, n_kv_heads, kv_len=kv_len)
         if plan is not None:
             heads_per_chunk, chunks = plan
             _record_verify_sdpa_head_chunk(S, heads_per_chunk, chunks, n_kv_heads)
@@ -3967,8 +4036,9 @@ def _verify_sdpa(q, k, v, *, scale, mask):
     n_q_heads = q.shape[1]
     S = q.shape[2]
     n_kv_heads = k.shape[1]
+    kv_len = int(k.shape[2])
     if _verify_sdpa_head_chunk_enabled():
-        plan = _verify_sdpa_head_chunk_plan(S, n_q_heads, n_kv_heads)
+        plan = _verify_sdpa_head_chunk_plan(S, n_q_heads, n_kv_heads, kv_len=kv_len)
         if plan is not None:
             heads_per_chunk, chunks = plan
             _record_verify_sdpa_head_chunk(S, heads_per_chunk, chunks, n_kv_heads)
@@ -4663,6 +4733,79 @@ def _mtp_history_cache_only_enabled() -> bool:
 
     raw = (os.environ.get("MTPLX_QWEN4_MTP_HISTORY_CACHE_ONLY") or "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+#: Lossless ultra-long-context (> 128K) attention history window for QSA MTP
+#: draft heads. Trunk layers never read this scope and always verify against
+#: the full KV cache, so output distribution exactness is strictly Class A.
+_MTP_ATTN_WINDOW_MIN_CONTEXT = 131_072
+_MTP_ATTN_WINDOW_TOKENS = 8_192
+_MTP_ATTN_WINDOW: contextvars.ContextVar[Optional[tuple[int, int]]] = (
+    contextvars.ContextVar("qwen4_exp_mtp_attn_window", default=None)
+)
+
+
+def _mtp_attention_window_config() -> Optional[tuple[int, int]]:
+    """Return ``(min_context, window_tokens)`` for MTP draft attention, or None if disabled."""
+    raw_win = (os.environ.get("MTPLX_QWEN4_MTP_ATTN_WINDOW") or "").strip()
+    if raw_win:
+        try:
+            win = int(raw_win)
+        except ValueError:
+            win = _MTP_ATTN_WINDOW_TOKENS
+    else:
+        win = _MTP_ATTN_WINDOW_TOKENS
+    if win <= 0:
+        return None
+    raw_min = (os.environ.get("MTPLX_QWEN4_MTP_ATTN_WINDOW_MIN_CONTEXT") or "").strip()
+    if raw_min:
+        try:
+            min_ctx = max(0, int(raw_min))
+        except ValueError:
+            min_ctx = _MTP_ATTN_WINDOW_MIN_CONTEXT
+    else:
+        min_ctx = _MTP_ATTN_WINDOW_MIN_CONTEXT
+    return (min_ctx, win)
+
+
+def _active_mtp_attention_window(total_tokens: int, query_rows: int = 1) -> Optional[int]:
+    """Effective trailing KV window length inside an MTP draft forward, or None."""
+    cfg = _MTP_ATTN_WINDOW.get()
+    if cfg is None:
+        return None
+    min_ctx, win = cfg
+    t_len = int(total_tokens)
+    q_len = max(1, int(query_rows))
+    if t_len <= min_ctx or win <= 0:
+        return None
+    eff_win = max(q_len, int(win))
+    return eff_win if eff_win < t_len else None
+
+
+@contextlib.contextmanager
+def mtp_attention_window_scope(
+    *,
+    min_context: Optional[int] = None,
+    window_tokens: Optional[int] = None,
+):
+    """Activate the lossless trailing MTP attention window for ``T > min_context``."""
+    if min_context is None and window_tokens is None:
+        cfg = _mtp_attention_window_config()
+    else:
+        default_cfg = _mtp_attention_window_config()
+        base_min = default_cfg[0] if default_cfg is not None else _MTP_ATTN_WINDOW_MIN_CONTEXT
+        base_win = default_cfg[1] if default_cfg is not None else _MTP_ATTN_WINDOW_TOKENS
+        eff_win = base_win if window_tokens is None else int(window_tokens)
+        eff_min = base_min if min_context is None else max(0, int(min_context))
+        cfg = (eff_min, eff_win) if eff_win > 0 else None
+    if cfg is None:
+        yield
+        return
+    token = _MTP_ATTN_WINDOW.set(cfg)
+    try:
+        yield
+    finally:
+        _MTP_ATTN_WINDOW.reset(token)
 
 
 def _qsa_cache_arrays(cache: "QSACache") -> list:
@@ -7711,6 +7854,13 @@ class QSAIndexer(nn.Module):
             # Draft-head history append: the keys and the pooled blocks are
             # in the cache; nobody will read a selection.
             return None
+        mtp_win = _active_mtp_attention_window(int(T), int(S))
+        if mtp_win is not None:
+            # Ultra-long (> 128K) lossless MTP draft window: cache raw/pooled
+            # buffers remain fully populated, while draft attention scans only
+            # the trailing ``mtp_win`` (default 8192) KV rows (skipping O(T)
+            # indexer scoring). Trunk still verifies against full KV (Class A).
+            return ("mtp_window", max(0, int(T) - int(mtp_win)))
         nb_total = 0 if pooled is None else pooled.shape[1]
 
         # Per-query complete-block counts. If every visible prefix fits inside
@@ -8692,6 +8842,23 @@ class Attention(nn.Module):
             # the caller evaluates the cache arrays instead of an output.
             return None
         T = k.shape[2]
+
+        if not fixed:
+            mtp_win_start: Optional[int] = None
+            if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window":
+                mtp_win_start = int(sel_mask[1])
+                sel_mask = None
+            elif self.indexer is None:
+                mtp_win = _active_mtp_attention_window(int(T), int(S))
+                if mtp_win is not None:
+                    mtp_win_start = max(0, int(T) - int(mtp_win))
+            if mtp_win_start is not None and 0 < mtp_win_start < int(T):
+                # RoPE already used the exact absolute pos_start above; shift
+                # only the causal mask origin into the trailing window slice.
+                k = k[:, :, mtp_win_start:, :]
+                v = v[:, :, mtp_win_start:, :]
+                pos_start = int(pos_start) - mtp_win_start
+                T = k.shape[2]
 
         if vrope is not None and not vision_qsa_enabled():
             # Diagnostic rollback only. The reference model applies QSA to
@@ -10398,7 +10565,7 @@ class NGramEmbedding(nn.Module):
         if sidecar is None:
             return 0
         total = int(np.asarray(plan_ids).reshape(-1).shape[0])
-        width = max(1, int(start))
+        width = max(int(start), 2048 if int(start) < 256 else 1)
         pieces = []
         for begin in range(int(start), total, width):
             pieces.append(
@@ -10477,6 +10644,96 @@ class NGramEmbedding(nn.Module):
             self._stage_body(input_ids, cache, state_idx)
         finally:
             _PLE_STAGE_SECONDS[0] += time.perf_counter() - started
+            _PLE_STAGE_CALLS[0] += 1
+
+    def start_stage_overlap(
+        self,
+        input_ids: mx.array,
+        cache: Optional[ArraysCache],
+        state_idx: int,
+        *,
+        ple_idx: int,
+    ):
+        """Kick off async CPU/SSD PLE row prefetch to overlap behind Layer 0.
+
+        Returns an ``OverlappedPLEStageHandle`` when launched, or ``None`` when
+        the caller should use synchronous :meth:`stage` (e.g. GPU-resident PLE,
+        no sidecar, disabled staging, or an already-active prefill lookahead).
+        """
+        import numpy as np
+
+        if getattr(self, "_gpu_ple_table", None) is not None:
+            return None
+        sidecar = self.ngram_embedding._sidecar
+        if sidecar is None or os.environ.get("MTPLX_NGRAM_STAGE", "1") == "0":
+            return None
+        from mtplx import ple_prefill_lookahead as lookahead_mod
+
+        if (
+            lookahead_mod.active_lookahead() is not None
+            or lookahead_mod.active_early_first_gather() is not None
+        ):
+            return None
+        from mtplx.kernels.ple_gpu_resident import start_overlapped_ple_stage
+
+        started = time.perf_counter()
+        try:
+            ids_np = np.asarray(input_ids, dtype=np.int64)
+            B, _S = ids_np.shape
+            if cache is not None and cache[state_idx] is not None:
+                prev_np = np.asarray(cache[state_idx], dtype=np.int64)
+            else:
+                prev_np = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
+            return start_overlapped_ple_stage(
+                self,
+                ids_np,
+                prev_np,
+                ple_idx=ple_idx,
+                state_idx=state_idx,
+                started_s=started,
+            )
+        except Exception:
+            return None
+
+    def finish_stage_overlap(self, handle) -> None:
+        """Join an in-flight Layer-0 overlapped PLE handle right before Layer ``ple_idx``."""
+        from mtplx.kernels.ple_gpu_resident import join_overlapped_ple_stage
+
+        sidecar = self.ngram_embedding._sidecar
+        if sidecar is None:
+            handle.cancel()
+            return
+        join_started = time.perf_counter()
+        try:
+            rows, new_hist, prepared = join_overlapped_ple_stage(handle)
+            B, S = handle.batch_size, handle.seq_len
+            flat = rows.reshape(-1)
+            use_fast_ple = False
+            if prepared is None and _ple_fast_decode_enabled():
+                from mtplx.kernels import ple_fast_decode as _pfd
+
+                total_heads = (int(self.ngram_size) - 1) * int(self.heads_per_ngram)
+                use_fast_ple = _pfd.ple_fast_decode_batched_eligible(B, S, total_heads)
+            if use_fast_ple:
+                emb = _pfd.fast_sidecar_gather_rows(
+                    sidecar,
+                    flat,
+                    hot_cache=getattr(sidecar, "_flat_hot", None),
+                )
+            else:
+                emb = sidecar.gather_np(flat, prepared=prepared)
+            emb = emb.reshape(B, S, -1)
+            self._staged = (B, S, emb, mx.array(new_hist), mx.array(handle.prev_np))
+        except Exception as exc:  # exact graph fallback stays available
+            if not getattr(self, "_stage_warned", False):
+                self._stage_warned = True
+                print(
+                    f"[qwen4_exp] ngram overlap staging disabled after error: {exc!r}",
+                    flush=True,
+                )
+            self._staged = None
+        finally:
+            _PLE_STAGE_SECONDS[0] += time.perf_counter() - join_started
             _PLE_STAGE_CALLS[0] += 1
 
     def _stage_body(self, input_ids, cache, state_idx):
@@ -10946,6 +11203,43 @@ class Qwen4ExpTextModel(nn.Module):
         self._decode_run_fns = {}
         self._decode_run_fns_max = 64
 
+    def ple_prefill_spans(
+        self,
+        total_tokens: int,
+        chunk_size: int,
+        *,
+        start_offset: int = 0,
+    ) -> list[tuple[int, int]]:
+        """Prefill chunk spans using remainder-first chunk 0 when SSD PLE is active.
+
+        For SSD-streamed n-gram tables (e.g. 128 GB Flash-Next and 36 GB 35B),
+        launching the smaller remainder chunk first cuts initial cold SSD seeks
+        and overlaps chunk 1's full-width PLE ``pread`` behind chunk 0's GPU work.
+        """
+        from mtplx.kernels.ple_gpu_resident import (
+            ple_remainder_first_enabled,
+            remainder_first_prefill_spans,
+        )
+
+        use_rem_first = False
+        if self._ple_stage_idx is not None and ple_remainder_first_enabled():
+            embedding = self.layers[self._ple_stage_idx].ple.ple_embedding
+            if (
+                getattr(embedding, "_gpu_ple_table", None) is None
+                and embedding.ngram_embedding._sidecar is not None
+            ):
+                use_rem_first = True
+        if use_rem_first:
+            return remainder_first_prefill_spans(
+                total_tokens, chunk_size, start_offset=start_offset
+            )
+        start = max(0, int(start_offset))
+        total = max(start, int(total_tokens))
+        width = int(chunk_size)
+        if width <= 0:
+            raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        return [(pos, min(total, pos + width)) for pos in range(start, total, width)]
+
     def ple_prefill_lookahead(self, token_ids, spans):
         """Request-scoped PLE n-gram lookahead for a chunked prefill.
 
@@ -11135,75 +11429,108 @@ class Qwen4ExpTextModel(nn.Module):
                 h.dtype, int(h.shape[0]) * int(h.shape[1])
             )
         ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
+        pending_ple_handles: dict[int, Any] = {}
         if self._ple_stage_idxs and _COMPILED_VERIFY_PLE.get() is None:
+            from mtplx.compile_state import compile_trace_active
+            from mtplx.kernels.ple_gpu_resident import ple_layer0_overlap_enabled
+
+            can_overlap = (
+                ple_layer0_overlap_enabled()
+                and not in_compiled_step_body()
+                and not compile_trace_active()
+            )
             for ple_idx in self._ple_stage_idxs:
                 ple = self.layers[ple_idx].ple
-                ple.ple_embedding.stage(inputs, cache[ple_idx], ple.NGRAM_IDX)
-        h = mx.tile(h, (1, 1, self.args.hc_count))
-        if (
-            # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
-            # depth ceiling 3) across solo (B=1) and concurrent cohorts
-            # (B=2..16): each (run, capture, B) compiles once and replays in
-            # C++, removing ~15-20ms/step of Python graph-build overhead on
-            # concurrent decode rounds while GDN state shapes stay S-invariant.
-            # Prefill and masked/padded forwards stay eager.
-            1 <= h.shape[1] <= 4
-            and 1 <= h.shape[0] <= 16
-            and taps is None
-            and ssm_mask is None
-            and _DEFERRED_GDN_PREV_KEEP.get() is None
-            and not self._gdn_compile_explicit_off
-            and self._gdn_compiled_env
-            and cache[self.ssm_idx] is not None
-        ):
-            h = self._decode_layers_compiled(h, inputs, cache)
-        else:
-            capture = _VERIFY_CAPTURE.get()
-            midloop = _prefill_midloop_eval_layers(int(h.shape[1]))
-            last = len(self.layers) - 1
-            for index, (layer, c) in enumerate(zip(self.layers, cache)):
-                if (
-                    capture
-                    and c is not None
-                    and getattr(layer, "ple", None) is not None
-                ):
-                    c._mtplx_verify_ple = (h, inputs)
-                # When the caller requests pre-reduced taps (``taps["_reduced"]``)
-                # and this layer has no PLE pre-add, capture the already-computed
-                # ``attn_hyper_connection(h)[0]`` directly (bit-identical to
-                # ``reduce_widened_tap``, saving 1 full HC read per tap layer).
-                want_reduced = bool(taps is not None and taps.get("_reduced"))
-                reuse_prev_tap = (
-                    want_reduced
-                    and index > 0
-                    and (index - 1) in taps
-                    and getattr(layer, "ple", None) is None
+                handle = (
+                    ple.ple_embedding.start_stage_overlap(
+                        inputs, cache[ple_idx], ple.NGRAM_IDX, ple_idx=ple_idx
+                    )
+                    if can_overlap and ple_idx > 0
+                    else None
                 )
-                if reuse_prev_tap:
-                    tap_slot: list[Any] = [None]
-                    h = layer(
-                        h,
-                        input_ids=inputs,
-                        ssm_mask=ssm_mask,
-                        cache=c,
-                        tap_prev_out=tap_slot,
-                    )
-                    if tap_slot[0] is not None:
-                        taps[index - 1] = tap_slot[0]
+                if handle is not None:
+                    pending_ple_handles[ple_idx] = handle
                 else:
-                    h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
-                if taps is not None and index in taps:
-                    next_can_reuse = (
+                    ple.ple_embedding.stage(inputs, cache[ple_idx], ple.NGRAM_IDX)
+        h = mx.tile(h, (1, 1, self.args.hc_count))
+        try:
+            if (
+                # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
+                # depth ceiling 3) across solo (B=1) and concurrent cohorts
+                # (B=2..16): each (run, capture, B) compiles once and replays in
+                # C++, removing ~15-20ms/step of Python graph-build overhead on
+                # concurrent decode rounds while GDN state shapes stay S-invariant.
+                # Prefill and masked/padded forwards stay eager.
+                1 <= h.shape[1] <= 4
+                and 1 <= h.shape[0] <= 16
+                and taps is None
+                and ssm_mask is None
+                and _DEFERRED_GDN_PREV_KEEP.get() is None
+                and not self._gdn_compile_explicit_off
+                and self._gdn_compiled_env
+                and cache[self.ssm_idx] is not None
+            ):
+                h = self._decode_layers_compiled(
+                    h, inputs, cache, pending_ple_handles=pending_ple_handles
+                )
+            else:
+                capture = _VERIFY_CAPTURE.get()
+                midloop = _prefill_midloop_eval_layers(int(h.shape[1]))
+                last = len(self.layers) - 1
+                for index, (layer, c) in enumerate(zip(self.layers, cache)):
+                    handle = pending_ple_handles.pop(index, None)
+                    if handle is not None:
+                        layer.ple.ple_embedding.finish_stage_overlap(handle)
+                    if (
+                        capture
+                        and c is not None
+                        and getattr(layer, "ple", None) is not None
+                    ):
+                        c._mtplx_verify_ple = (h, inputs)
+                    # When the caller requests pre-reduced taps (``taps["_reduced"]``)
+                    # and this layer has no PLE pre-add, capture the already-computed
+                    # ``attn_hyper_connection(h)[0]`` directly (bit-identical to
+                    # ``reduce_widened_tap``, saving 1 full HC read per tap layer).
+                    want_reduced = bool(taps is not None and taps.get("_reduced"))
+                    reuse_prev_tap = (
                         want_reduced
-                        and index < last
-                        and getattr(self.layers[index + 1], "ple", None) is None
+                        and index > 0
+                        and (index - 1) in taps
+                        and getattr(layer, "ple", None) is None
                     )
-                    if not next_can_reuse:
-                        taps[index] = h
-                if midloop and index < last and (index + 1) % midloop == 0:
-                    mx.async_eval(
-                        h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
-                    )
+                    if reuse_prev_tap:
+                        tap_slot: list[Any] = [None]
+                        h = layer(
+                            h,
+                            input_ids=inputs,
+                            ssm_mask=ssm_mask,
+                            cache=c,
+                            tap_prev_out=tap_slot,
+                        )
+                        if tap_slot[0] is not None:
+                            taps[index - 1] = tap_slot[0]
+                    else:
+                        h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
+                    if (index + 1) in pending_ple_handles:
+                        # Kick Layer 0's work onto Metal now so GPU computes while
+                        # the host finishes joining Layer 1's SSD PLE pread.
+                        mx.async_eval(h)
+                    if taps is not None and index in taps:
+                        next_can_reuse = (
+                            want_reduced
+                            and index < last
+                            and getattr(self.layers[index + 1], "ple", None) is None
+                        )
+                        if not next_can_reuse:
+                            taps[index] = h
+                    if midloop and index < last and (index + 1) % midloop == 0:
+                        mx.async_eval(
+                            h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
+                        )
+        finally:
+            for leftover in pending_ple_handles.values():
+                leftover.cancel()
+            pending_ple_handles.clear()
         # The MTP head consumes the pre-mixer widened stream; keep the last
         # one reachable (lazy ref, freed on the next step).
         self._last_widened = h
@@ -11278,7 +11605,7 @@ class Qwen4ExpTextModel(nn.Module):
         self._decode_run_fns[key] = fn
         return fn
 
-    def _decode_layers_compiled(self, h, inputs, cache):
+    def _decode_layers_compiled(self, h, inputs, cache, *, pending_ple_handles=None):
         if self._decode_runs is None:
             self._decode_runs = self._build_decode_runs()
         capture = _VERIFY_CAPTURE.get()
@@ -11286,11 +11613,17 @@ class Qwen4ExpTextModel(nn.Module):
         for kind, payload in self._decode_runs:
             if kind == "eager":
                 i = payload
+                if pending_ple_handles:
+                    handle = pending_ple_handles.pop(i, None)
+                    if handle is not None:
+                        self.layers[i].ple.ple_embedding.finish_stage_overlap(handle)
                 if capture and getattr(self.layers[i], "ple", None) is not None:
                     cache[i]._mtplx_verify_ple = (h, inputs)
                 h = self.layers[i](
                     h, input_ids=inputs, ssm_mask=None, cache=cache[i]
                 )
+                if pending_ple_handles and (i + 1) in pending_ple_handles:
+                    mx.async_eval(h)
                 continue
             idxs = payload
             flat = []
@@ -11306,6 +11639,8 @@ class Qwen4ExpTextModel(nn.Module):
                     h = self.layers[i](
                         h, input_ids=inputs, ssm_mask=None, cache=cache[i]
                     )
+                if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
+                    mx.async_eval(h)
                 continue
             out = self._get_run_fn(idxs, capture, batch_size)(h, *flat)
             h = out[0]
@@ -11318,6 +11653,8 @@ class Qwen4ExpTextModel(nn.Module):
                 for i in idxs:
                     cache[i]._mtplx_verify_rows = tuple(out[k : k + 6])
                     k += 6
+            if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
+                mx.async_eval(h)
         return h
 
     def clear_verify_capture(self, cache) -> None:
@@ -12036,10 +12373,13 @@ class Qwen4ExpMTP(nn.Module):
         else:
             h = self._prepare_inputs_eager(widened, tok_emb)
         # cache is the make_mtp_cache() list (runtime convention): one
-        # QSACache entry for each of the head's layers.
-        for index, layer in enumerate(self.layers):
-            layer_cache = cache[index] if cache is not None else None
-            h = layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
+        # QSACache entry for each of the head's layers. Apply the lossless
+        # trailing 8192-token attention window when context > 128K (trunk still
+        # verifies against full KV, so output exactness stays Class A).
+        with mtp_attention_window_scope():
+            for index, layer in enumerate(self.layers):
+                layer_cache = cache[index] if cache is not None else None
+                h = layer(h, input_ids=None, ssm_mask=None, cache=layer_cache)
         return h
 
     def fuse_and_run_history(

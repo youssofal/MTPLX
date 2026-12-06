@@ -96,13 +96,13 @@ qwen4_qsa_sparse_gqa_attention(
   constexpr int TDC = DC / kFragSize;
   constexpr int D_CHUNKS = D / DC;
 
-  // MTPLX addition (M3 Ultra target, issue #400): the launch is
-  // MTL::Size(32, WM, 1) and the kernel attribute is WM * 32. M2/M3 cap some
-  // kernels at 896 threads per threadgroup rather than 1024, so any future
-  // WM retune must re-open that question deliberately instead of silently
+  // MTPLX addition (issues #400, #706): the launch is
+  // MTL::Size(32, WM, 1) and the kernel attribute is WM * 32. M1 (Apple7) caps
+  // high-register pipelines at 704 threads per threadgroup, so any future WM
+  // retune must re-open that question deliberately instead of silently
   // producing an unlaunchable pipeline.
-  static_assert(WM * 32 <= 896,
-                "Threadgroup exceeds the M2/M3 896-thread ceiling.");
+  static_assert(WM * 32 <= 704,
+                "Threadgroup exceeds the M1 (Apple7) 704-thread ceiling.");
   static_assert(GQA <= H_PAD, "Qwen GQA heads must fit the padded MMA tile.");
   static_assert(TQ == 1, "Qwen sparse GQA expects one query-head tile.");
   static_assert(H_PAD % (kNWarps * kFragSize) == 0,

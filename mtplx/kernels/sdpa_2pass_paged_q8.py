@@ -48,6 +48,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import M1_MAX_THREADS, device_threadgroup_cap
 from .sdpa_2pass_paged import (  # reuse the proven pieces
     _compute_blocks,
     _paged_reduce_kernel,
@@ -216,9 +217,12 @@ def sdpa_2pass_paged_q8_tail(
     if int(offset) <= 0 or int(offset) > int(key_q.shape[0]) * int(block_size):
         return None
 
+    tg_cap = device_threadgroup_cap()
+    max_partials_tg = 1024 if tg_cap >= 1024 else M1_MAX_THREADS
+    reduce_tg = 1024 if tg_cap >= 1024 else 512
     queries = mx.contiguous(queries)
     gqa_factor = int(hq) // hk
-    if 32 * gqa_factor * int(q_len) > 1024:
+    if 32 * gqa_factor * int(q_len) > max_partials_tg:
         return None
     blocks = _compute_blocks(gqa_factor * int(q_len), int(offset))
     if blocks <= 0 or blocks % 32:
@@ -259,8 +263,8 @@ def sdpa_2pass_paged_q8_tail(
     (out,) = reduce_kernel(
         inputs=[partials, sums, maxs, int(blocks)],
         template=[("InT", queries.dtype), ("V", int(vdim))],
-        grid=(int(bsz) * int(hq) * 1024, int(q_len), 1),
-        threadgroup=(1024, 1, 1),
+        grid=(int(bsz) * int(hq) * reduce_tg, int(q_len), 1),
+        threadgroup=(reduce_tg, 1, 1),
         output_shapes=[(int(bsz), int(hq), int(q_len), int(vdim))],
         output_dtypes=[queries.dtype],
     )

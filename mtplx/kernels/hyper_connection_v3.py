@@ -25,6 +25,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 _HEADER = """
 #include <metal_stdlib>
 using namespace metal;
@@ -38,25 +40,30 @@ _SRC_R1 = """
     constexpr int K = HC * GROUP;
     constexpr int NGROUPS = K / QGS;
     constexpr int N_TOTAL = N_DOWN + HC;
+    constexpr int NUM_SG = TG / 32;
+    constexpr int NORM_PASSES = 1024 / TG;
     constexpr float INV_HC = 1.0f / float(HC);
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint n = threadgroup_position_in_grid.x * 32 + sg;
+    const uint n = threadgroup_position_in_grid.x * (uint)NUM_SG + sg;
 
     threadgroup float tg_sums[HC];
     threadgroup float tg_partial[32];
 
     // Cooperative x^2 group sums over arbitrary (HC, GROUP).
+    // Virtual-32-simdgroup loop preserves exact TG=1024 reduction order when TG=512.
     for (int g = 0; g < HC; ++g) {
-        float part = 0.0f;
-        for (int d = (int)tid; d < GROUP; d += 1024) {
-            const float xv = (float)x[g * GROUP + d];
-            part += xv * xv;
+        for (int p = 0; p < NORM_PASSES; ++p) {
+            float part = 0.0f;
+            for (int d = (int)tid + p * TG; d < GROUP; d += 1024) {
+                const float xv = (float)x[g * GROUP + d];
+                part += xv * xv;
+            }
+            float v = simd_sum(part);
+            if (lane == 0) tg_partial[(int)sg + p * NUM_SG] = v;
         }
-        float v = simd_sum(part);
-        if (lane == 0) tg_partial[sg] = v;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             float acc = simd_sum(tg_partial[lane]);
@@ -112,12 +119,13 @@ _SRC_R1 = """
 # sigmoid each, hc-mean of sigmoid * normed.
 _SRC_R2 = """
     constexpr int NG = KUP / QGS;
+    constexpr int NUM_SG = TG / 32;
     constexpr float INV_HC = 1.0f / float(HC);
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
     const uint lane = tid % 32;
-    const uint d = threadgroup_position_in_grid.x * 32 + sg;
+    const uint d = threadgroup_position_in_grid.x * (uint)NUM_SG + sg;
     if (d >= (uint)GROUP) return;
 
     float acc_mix = 0.0f;
@@ -269,9 +277,11 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
     w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = pack
     qgs = 64
     hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    num_sg = tg // 32
     r1 = _kernel_r1()
     n_total = lowrank_i + hc_i
-    n_tgs = (n_total + 31) // 32
+    n_tgs = (n_total + num_sg - 1) // num_sg
     mix, inject, rms = r1(
         inputs=[x_row, wn, w1_q, w1_s, w1_b],
         template=[
@@ -280,14 +290,15 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
             ("GROUP", hidden_i),
             ("N_DOWN", lowrank_i),
             ("QGS", qgs),
+            ("TG", tg),
         ],
-        grid=(n_tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(n_tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(lowrank_i,), (hc_i,), (hc_i,)],
         output_dtypes=[x_row.dtype, x_row.dtype, mx.float32],
     )
     r2 = _kernel_r2()
-    d_tgs = (hidden_i + 31) // 32
+    d_tgs = (hidden_i + num_sg - 1) // num_sg
     (mixed,) = r2(
         inputs=[x_row, wn, mix, rms, w2_q, w2_s, w2_b],
         template=[
@@ -296,9 +307,10 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
             ("GROUP", hidden_i),
             ("KUP", lowrank_i),
             ("QGS", qgs),
+            ("TG", tg),
         ],
-        grid=(d_tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(d_tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(hidden_i,)],
         output_dtypes=[x_row.dtype],
     )
@@ -317,21 +329,24 @@ def fused_hyper_read_v3(x_row, wn, pack, *, hc=None, hidden=None, lowrank=None):
 _PENDING_EDITS = (
     (
         "    // Cooperative x^2 group sums over arbitrary (HC, GROUP).\n"
+        "    // Virtual-32-simdgroup loop preserves exact TG=1024 reduction order when TG=512.\n"
         "    for (int g = 0; g < HC; ++g) {\n"
-        "        float part = 0.0f;\n"
-        "        for (int d = (int)tid; d < GROUP; d += 1024) {\n"
-        "            const float xv = (float)x[g * GROUP + d];\n",
+        "        for (int p = 0; p < NORM_PASSES; ++p) {\n"
+        "            float part = 0.0f;\n"
+        "            for (int d = (int)tid + p * TG; d < GROUP; d += 1024) {\n"
+        "                const float xv = (float)x[g * GROUP + d];\n",
         "    device T* xw = written_all + (size_t)threadgroup_position_in_grid.x * K;\n"
         "    // Cooperative x^2 group sums over arbitrary (HC, GROUP) with fused residual write.\n"
         "    for (int g = 0; g < HC; ++g) {\n"
         "        const T inj = inject_in[g];\n"
-        "        float part = 0.0f;\n"
-        "        for (int d = (int)tid; d < GROUP; d += 1024) {\n"
-        "            const int idx = g * GROUP + d;\n"
-        "            const T product = block_out[d] * inj;\n"
-        "            const T value = x[idx] + product;\n"
-        "            xw[idx] = value;\n"
-        "            const float xv = (float)value;\n",
+        "        for (int p = 0; p < NORM_PASSES; ++p) {\n"
+        "            float part = 0.0f;\n"
+        "            for (int d = (int)tid + p * TG; d < GROUP; d += 1024) {\n"
+        "                const int idx = g * GROUP + d;\n"
+        "                const T product = block_out[d] * inj;\n"
+        "                const T value = x[idx] + product;\n"
+        "                xw[idx] = value;\n"
+        "                const float xv = (float)value;\n",
     ),
     (
         "    if (n >= (uint)N_TOTAL) return;\n",
@@ -385,8 +400,10 @@ def fused_hyper_read_v3_pending(
     dtype = x_row.dtype
     qgs = 64
     hc_i, hidden_i, lowrank_i = _resolve_v3_geometry(x_row, pack, hc, hidden, lowrank, qgs=qgs)
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    num_sg = tg // 32
     total_width = hc_i * hidden_i
-    n_tgs = (lowrank_i + hc_i + 31) // 32
+    n_tgs = (lowrank_i + hc_i + num_sg - 1) // num_sg
     mix, inject, rms, written_all = _kernel_r1_pending()(
         inputs=[x_row, wn, w1_q, w1_s, w1_b, block_out, inject_in],
         template=[
@@ -395,15 +412,16 @@ def fused_hyper_read_v3_pending(
             ("GROUP", hidden_i),
             ("N_DOWN", lowrank_i),
             ("QGS", qgs),
+            ("TG", tg),
         ],
-        grid=(n_tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(n_tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(lowrank_i,), (hc_i,), (hc_i,), (n_tgs, total_width)],
         output_dtypes=[dtype, dtype, mx.float32, dtype],
     )
     # Threadgroup 0's copy, as a view (an integer index would be a gather launch).
     written = written_all[:1].reshape(total_width)
-    d_tgs = (hidden_i + 31) // 32
+    d_tgs = (hidden_i + num_sg - 1) // num_sg
     (mixed,) = _kernel_r2()(
         inputs=[written, wn, mix, rms, w2_q, w2_s, w2_b],
         template=[
@@ -412,9 +430,10 @@ def fused_hyper_read_v3_pending(
             ("GROUP", hidden_i),
             ("KUP", lowrank_i),
             ("QGS", qgs),
+            ("TG", tg),
         ],
-        grid=(d_tgs * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(d_tgs * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(hidden_i,)],
         output_dtypes=[dtype],
     )
@@ -554,7 +573,7 @@ def device_supports_hyper_v3(hc: int = 4, hidden: int = 2560, lowrank: int = 320
     except Exception as exc:
         print(
             "[mtplx] fused hyper read v3 disabled: this GPU cannot dispatch "
-            f"its 1024-thread pipelines for ({hc_i}, {hidden_i}, {lowrank_i}); "
+            f"its {device_threadgroup_cap()}-thread pipelines for ({hc_i}, {hidden_i}, {lowrank_i}); "
             f"using the eager chain ({exc})",
             flush=True,
         )

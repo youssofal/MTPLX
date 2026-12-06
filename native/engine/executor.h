@@ -211,6 +211,9 @@ class Program : public std::enable_shared_from_this<Program> {
   // and type of an output held here: a state leaf the program rewrites into a
   // fresh buffer every run comes back as that input on the next run.
   std::vector<uint64_t> fresh_bytes;
+  // Learned exact Metal allocation length per output buffer for O(1) lookup in
+  // Engine's 2-slot double-buffered output pool (0: unpooled / not yet learned).
+  std::vector<uint64_t> fresh_alloc_bytes;
   std::vector<uint32_t> barrier_buffers;  // buffers named by per-buffer barriers
   uint32_t barriers_recorded = 0;
   uint32_t barriers_min = 0;
@@ -423,6 +426,8 @@ class Engine {
   void set_wait_floor_ms(uint64_t ms) {
     wait_floor_ns_ = ms * 1'000'000ull;
   }
+  // Safe upper cap on spin-lead wait (2 ms) so idle CPU/power is never wasted.
+  static constexpr uint64_t kMaxSpinLeadUs = 2'000ull;
   // 0 (the default): the calling thread sleeps until Metal's completion
   // handler wakes it.  N > 0: it sleeps until N microseconds before the
   // replay is due (by the program's own smoothed time) and then watches for
@@ -430,7 +435,8 @@ class Engine {
   // time, so the wake-up of a sleeping thread is not waited for.  Costs up
   // to about 2 N microseconds of one core per replay.
   void set_spin_lead_us(uint64_t us) {
-    spin_lead_ns_ = us * 1'000ull;
+    const uint64_t clamped = us > kMaxSpinLeadUs ? kMaxSpinLeadUs : us;
+    spin_lead_ns_ = clamped * 1'000ull;
   }
   uint64_t spin_lead_us() const {
     return spin_lead_ns_ / 1'000ull;
@@ -453,9 +459,7 @@ class Engine {
     std::lock_guard lock(mutex_);
     return settle_wait_ns_;
   }
-  uint64_t pool_bytes() const {
-    return pool_bytes_.load(std::memory_order_relaxed);
-  }
+  uint64_t pool_bytes() const;
   uint64_t release_idle_temporaries();
   size_t pool_slots() const {
     return pool_slots_.load(std::memory_order_relaxed);
@@ -476,6 +480,7 @@ class Engine {
     mx::allocator::Buffer buffer{nullptr};
     uint64_t length = 0;
   };
+  struct OutputBufferPool;
 
   bool reserve_temp(size_t slot, uint64_t bytes);
 
@@ -616,6 +621,7 @@ class Engine {
   std::unordered_map<const void*, int> pin_by_buffer_;
   size_t live_pin_count_ = 0;
   std::vector<PoolSlot> pool_;
+  std::shared_ptr<OutputBufferPool> output_pool_;
   // Health may sample these while a different thread runs a program.
   std::atomic<uint64_t> pool_bytes_{0};
   std::atomic<size_t> pool_slots_{0};

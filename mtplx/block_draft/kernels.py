@@ -1086,6 +1086,179 @@ def sampled_chain_walk(
     return block_ids, q_probs
 
 
+_BATCHED_SPARSE_ACCEPT_SRC = r"""
+    // Single-simdgroup (32 threads <= 704 M1 ceiling) batched speculative
+    // rejection sampler over sparse filtered top-k distributions.
+    // Inputs:
+    //   draft_ids [D]          int32
+    //   q_ids     [D, W_Q]     int32
+    //   q_probs   [D, W_Q]     float32
+    //   p_ids     [D + 1, W_P] int32
+    //   p_probs   [D + 1, W_P] float32 (already temperature/top-p/top-k filtered)
+    //   u_accept  [D]          float32
+    //   u_sample  [1]          float32
+    // Outputs:
+    //   decision     [2] int32   (accepted, next_token)
+    //   accept_probs [D] float32 (min(1, p/q) per draft row)
+    const uint lane = thread_index_in_simdgroup;
+    int accepted = int(DRAFTS);
+    bool rejected_yet = false;
+
+    for (uint r = 0u; r < uint(DRAFTS); ++r) {
+        const int tok = draft_ids[r];
+        float p_local = 0.0f;
+        for (uint j = lane; j < uint(W_P); j += 32u) {
+            const uint off = r * uint(W_P) + j;
+            if (p_ids[off] == tok) {
+                p_local += p_probs[off];
+            }
+        }
+        float q_local = 0.0f;
+        for (uint j = lane; j < uint(W_Q); j += 32u) {
+            const uint off = r * uint(W_Q) + j;
+            if (q_ids[off] == tok) {
+                q_local += q_probs[off];
+            }
+        }
+        const float pt = simd_sum(p_local);
+        const float qt = simd_sum(q_local);
+        float alpha = 0.0f;
+        if (qt > 0.0f) {
+            alpha = min(1.0f, pt / qt);
+        } else if (pt > 0.0f) {
+            alpha = 1.0f;
+        }
+        if (lane == 0u) {
+            accept_probs[r] = alpha;
+        }
+        if (!rejected_yet && u_accept[r] >= alpha) {
+            accepted = int(r);
+            rejected_yet = true;
+        }
+    }
+
+    // Build replacement residual max(p - q, 0) (or bonus row p[D]) on lane 0..31.
+    threadgroup float tg_w[W_P];
+    threadgroup int tg_id[W_P];
+    const uint row = uint(accepted);
+    float w_sum_local = 0.0f;
+    for (uint j = lane; j < uint(W_P); j += 32u) {
+        const uint poff = row * uint(W_P) + j;
+        const int tid_v = p_ids[poff];
+        const float pv = p_probs[poff];
+        tg_id[j] = tid_v;
+        float wv = pv;
+        if (accepted < int(DRAFTS) && pv > 0.0f) {
+            float qv = 0.0f;
+            const uint qbase = row * uint(W_Q);
+            for (uint qi = 0u; qi < uint(W_Q); ++qi) {
+                if (q_ids[qbase + qi] == tid_v) {
+                    qv += q_probs[qbase + qi];
+                }
+            }
+            wv = max(pv - qv, 0.0f);
+        }
+        tg_w[j] = wv;
+        w_sum_local += wv;
+    }
+    const float w_sum = simd_sum(w_sum_local);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane == 0u) {
+        const float u = u_sample[0];
+        float total = w_sum;
+        const bool use_raw_p = (accepted < int(DRAFTS)) && !(total > 0.0f);
+        if (use_raw_p) {
+            total = 0.0f;
+            for (uint j = 0u; j < uint(W_P); ++j) {
+                const float pv = p_probs[row * uint(W_P) + j];
+                tg_w[j] = pv;
+                total += pv;
+            }
+        }
+        const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
+        float cdf = 0.0f;
+        int chosen = tg_id[0];
+        int last_nz = tg_id[0];
+        bool picked = false;
+        for (uint j = 0u; j < uint(W_P); ++j) {
+            const float pr = tg_w[j] * inv;
+            if (pr > 0.0f) {
+                last_nz = tg_id[j];
+                cdf += pr;
+                if (!picked && cdf > u) {
+                    chosen = tg_id[j];
+                    picked = true;
+                }
+            }
+        }
+        decision[0] = accepted;
+        decision[1] = picked ? chosen : last_nz;
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _batched_sparse_accept_kernel():
+    return mx.fast.metal_kernel(
+        name="mtplx_block_draft_batched_sparse_accept",
+        input_names=[
+            "draft_ids",
+            "q_ids",
+            "q_probs",
+            "p_ids",
+            "p_probs",
+            "u_accept",
+            "u_sample",
+        ],
+        output_names=["decision", "accept_probs"],
+        header=_METAL_HEADER,
+        source=_BATCHED_SPARSE_ACCEPT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def batched_sparse_accept(
+    draft_ids: mx.array,
+    q_ids: mx.array,
+    q_probs: mx.array,
+    p_ids: mx.array,
+    p_probs: mx.array,
+    u_accept: mx.array,
+    u_sample: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Single-launch 32-thread GPU stochastic rejection sampling for a block chain.
+
+    Returns ``(decision [2] int32 = (accepted, next_token), accept_probs [D] float32)``
+    with zero per-position host synchronizations (Class B distribution-exact).
+    """
+    drafts = int(draft_ids.shape[0])
+    w_q = int(q_ids.shape[1])
+    w_p = int(p_ids.shape[1])
+    if drafts <= 0 or w_q <= 0 or w_p <= 0 or w_q > 128 or w_p > 128:
+        raise ValueError(
+            f"batched_sparse_accept unsupported shapes: D={drafts}, W_Q={w_q}, W_P={w_p}"
+        )
+    u_s = u_sample.reshape(1).astype(mx.float32)
+    decision, accept_probs = _batched_sparse_accept_kernel()(
+        inputs=[
+            draft_ids.reshape(drafts).astype(mx.int32),
+            q_ids.reshape(drafts, w_q).astype(mx.int32),
+            q_probs.reshape(drafts, w_q).astype(mx.float32),
+            p_ids.reshape(drafts + 1, w_p).astype(mx.int32),
+            p_probs.reshape(drafts + 1, w_p).astype(mx.float32),
+            u_accept.reshape(drafts).astype(mx.float32),
+            u_s,
+        ],
+        template=[("DRAFTS", drafts), ("W_Q", w_q), ("W_P", w_p)],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(2,), (drafts,)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
+    return decision, accept_probs
+
+
 def metal_propose_kernels_available(
     head_dim: int,
     dtype: mx.Dtype,
@@ -1103,6 +1276,7 @@ def metal_propose_kernels_available(
 
 
 __all__ = [
+    "batched_sparse_accept",
     "gated_conv_causal",
     "greedy_chain_walk",
     "kv_split_norm_rope",

@@ -315,7 +315,6 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
         "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
         "MTPLX_QWEN4_ROUND_PROGRAM": "0",
         "MTPLX_QWEN4_MTP_ADVANCE": "1",
-        "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
         "MTPLX_METAL_TOPK_SAMPLER": "1",
         "MTPLX_PLE_GPU": "auto",
         "MTPLX_PLE_FAST_DECODE": "1",
@@ -338,10 +337,13 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
     assert portable_stamp["MTPLX_CONTEXT_COPY_K"] == "12"
     assert portable_stamp["MTPLX_QWEN4_MOE_COALESCED"] == "1"
     assert portable_stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] == "1"
-    assert portable_stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in portable_stamp
     assert portable_stamp["MTPLX_QWEN4_QPRODUCT"] == "1"
     assert portable_stamp["MTPLX_FRSPEC_PACK_BITS"] == "4"
     assert portable_stamp["MTPLX_QSA_GATHER_MIN_CONTEXT"] == "4096"
+    # Explicit hc-q8 opt-in stamps MTPLX_QWEN4_HC_VERIFY_Q8=1.
+    q8_stamp = fs.fast_lane_env_stamp(family, capabilities=(), attention_quant="hc-q8")
+    assert q8_stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
 
 
 # ---------------------------------------------------------------------------

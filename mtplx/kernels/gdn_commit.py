@@ -212,7 +212,7 @@ def replay_step(
     if keep_i == 0:
         return mx.contiguous(conv_state.reshape(3, c)), mx.contiguous(delta_state.reshape(hv, hd, hd))
     if threads is None:
-        threads = _rows.serving_threads()
+        threads = _rows.serving_threads(qkv_rows.dtype)
     # The states as their flat reshape, read at the step MLX hands the kernel,
     # never through ``mx.contiguous`` (it copies a state whose recycled buffer
     # is 16 KB larger than the state, round to round differently: see
@@ -345,7 +345,7 @@ def _keep_reason(
     return verdict or None
 
 
-def _probe() -> Optional[str]:
+def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
     """None when the kernel builds here and equals the stock replay bit for bit on a first case.
 
     The proof of what a model then serves is per layer and per count of kept
@@ -353,13 +353,16 @@ def _probe() -> Optional[str]:
     1 to 3 kept rows, and a wider window's count is checked on its first use.
     """
 
+    from mtplx.kernels import gdn_conv_norm
+
     _ops, why = _rows._library_ops()
     if why is not None:
         return why
-    if not _rows.serving_threads():
+    probe_dtype = gdn_conv_norm.default_gdn_probe_dtype(dtype)
+    if not _rows.serving_threads(probe_dtype):
         return "this GPU dispatches none of the kernel's threadgroup layouts"
     for hv, hk, hd in _rows._PROBE_GEOMETRIES:
-        why = _keep_reason(mx.bfloat16, mx.float32, 2, hv=hv, hk=hk, hd=hd)
+        why = _keep_reason(probe_dtype, mx.float32, 2, hv=hv, hk=hk, hd=hd)
         if why is not None:
             return why
     return None

@@ -3569,7 +3569,18 @@ class CompiledVerifyBank:
         )
         if not qsa_entries:
             raise RuntimeError("qwen4 fixed-M4 installation found no QSA state")
+        from .models.qwen4_exp import _qsa_score_tile_rows
+
+        _plan_bucket = int(getattr(self.capacity_plan, "bucket", 0) or 0)
         self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
+        _planned_capacity_bucket = (
+            max(self.fixed_m4_capacity_bucket, _plan_bucket)
+            if (
+                _qsa_score_tile_rows() <= 0
+                and all(int(getattr(entry, "indexer_budget", 0) or 0) > 0 for entry in qsa_entries)
+            )
+            else self.fixed_m4_capacity_bucket
+        )
         if self.capacity_plan is not None:
             self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
@@ -3671,6 +3682,7 @@ class CompiledVerifyBank:
             "capacity": min(entry.capacity for entry in qsa_entries),
             "dense_capacity": min(entry.dense_capacity for entry in qsa_entries),
             "capacity_bucket": self.fixed_m4_capacity_bucket,
+            "planned_capacity_bucket": _planned_capacity_bucket,
             "growth_tokens": _next_fixed_m4_growth_tokens(
                 initial_growth_tokens
             ),
@@ -3724,6 +3736,11 @@ class CompiledVerifyBank:
             from .engine.sites_qwen4 import verify_site
 
             self._native_site = verify_site(self.runtime)
+            # Match qwen4.draft / qwen4.mtp_advance / qwen4.round: settle
+            # transient MLX donation copies instead of tripping 64-round
+            # resting fallbacks on qwen4.verify.
+            if not getattr(self._native_site, "_settle_copies", False):
+                self._native_site._settle_copies = True
             self._native_base = self._native_site.snapshot()
             from .engine.commit_qwen4 import site_of_runtime
 
@@ -3993,9 +4010,19 @@ class CompiledVerifyBank:
         route_transition_at = dispatch["route_transition_at"]
         route_needed = (
             route_transition_at is not None
-            and required_end >= int(route_transition_at)
+            and logical_start >= int(route_transition_at)
         )
-        if not capacity_needed and not route_needed:
+        planned_bucket = int(dispatch.get("planned_capacity_bucket", 0) or 0)
+        bucket_restore_needed = (
+            planned_bucket > 0
+            and int(dispatch["capacity_bucket"]) == 0
+            and all(
+                entry.fixed_rows_gather
+                and logical_start >= int(getattr(entry, "indexer_budget", 0) or 0)
+                for entry in dispatch["qsa_entries"]
+            )
+        )
+        if not capacity_needed and not route_needed and not bucket_restore_needed:
             return
 
         qsa_entries = dispatch["qsa_entries"]
@@ -4038,6 +4065,7 @@ class CompiledVerifyBank:
                             entry.capacity_bucket = 0
                         self.fixed_m4_capacity_bucket = self.capacity_plan.bucket = 0
                         dispatch["capacity_bucket"] = 0
+                        dispatch["planned_capacity_bucket"] = 0
                     # Nothing compiled may still hold an old leaf: a shadow twin or
                     # a retained input list would keep every old layer alive until
                     # the whole transition ends.
@@ -4116,7 +4144,7 @@ class CompiledVerifyBank:
                 if logical_start < entry.indexer_budget:
                     entry.capacity_bucket = 0
                 route_changed = (
-                    entry.activate_rows_gather(required_end) or route_changed
+                    entry.activate_rows_gather(logical_start) or route_changed
                 )
             pending_route_thresholds = tuple(
                 entry.rows_gather_min_context
@@ -4128,6 +4156,26 @@ class CompiledVerifyBank:
                 if pending_route_thresholds
                 else None
             )
+            self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
+            dispatch["capacity_bucket"] = self.fixed_m4_capacity_bucket
+            if self.capacity_plan is not None:
+                self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
+        # Once past indexer_budget on rows-gather, restore the planned coarse
+        # bucket if an earlier early-gather transition zeroed it (never override
+        # a memory-admission refusal, which clears planned_capacity_bucket to 0).
+        planned_bucket = int(dispatch.get("planned_capacity_bucket", 0) or 0)
+        if (
+            planned_bucket > 0
+            and all(
+                entry.fixed_rows_gather
+                and logical_start >= int(getattr(entry, "indexer_budget", 0) or 0)
+                for entry in qsa_entries
+            )
+            and any(int(entry.capacity_bucket) == 0 for entry in qsa_entries)
+        ):
+            for entry in qsa_entries:
+                if int(entry.capacity_bucket) == 0:
+                    entry.capacity_bucket = planned_bucket
             self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
             dispatch["capacity_bucket"] = self.fixed_m4_capacity_bucket
             if self.capacity_plan is not None:
@@ -4154,10 +4202,10 @@ class CompiledVerifyBank:
         if capacity_changed:
             dispatch["growth_tokens"] = next_growth_tokens
             self.stats["fixed_m4_capacity_transitions"] += 1
-        if route_changed:
-            # Receipt refresh: the rows-gather activation may have bound the
-            # fused kernel, so the request report must not keep carrying the
-            # install-time gather label.
+        if route_changed or capacity_changed:
+            # Receipt refresh: rows-gather activation or capacity crossing 16K
+            # inside ensure_capacity may bind the fused kernel, so keep the
+            # request report synchronized.
             from .models.qwen4_exp import _qsa_stock_rows_gather_kv
 
             dispatch["kv_gather"] = (
@@ -4168,6 +4216,7 @@ class CompiledVerifyBank:
                 )
                 else "stock"
             )
+        if route_changed:
             self.stats["fixed_m4_route_transitions"] += 1
 
     def _fixed_m4_program(self, width: int):
@@ -4832,7 +4881,7 @@ class CompiledVerifyBank:
     @staticmethod
     def _native_windows(
         dispatch, width: int, *, deferred_gdn: bool = False
-    ) -> list[tuple[int, int, int, int]]:
+    ) -> list[tuple[int, ...]]:
         """The banks a verify call writes only its own rows of, for the native
         site's first-use check (``ReplaySite.begin``, ``windows``).
 
@@ -4842,20 +4891,24 @@ class CompiledVerifyBank:
         the 28 KiB a token of context costs, so the check runs on them where
         they are instead of copying them; the pooled keys (a whole bank can
         be rewritten, 64 bytes a token) and the recurrent state are copied.
+        When capture leaf counts are present on ``dispatch``, emits 5-tuples
+        including the matching ``state_output`` index so ``ReplaySite`` detects
+        MLX allocator cross-bank buffer relocations instead of permanently
+        refusing the program with ``wrote_outside_window``.
         """
+        from .qwen4_fixed_verify import fixed_m4_native_windows
 
-        windows: list[tuple[int, int, int, int]] = []
-        base = 2 + len(dispatch["rope_args"]) + (1 if deferred_gdn else 0)
-        for kind, _entry, n_leaves in dispatch["state_plan"]:
-            if kind == VERIFY_SPEC_KIND_QSA and n_leaves == 5:
-                offset = base + 2
-                windows.extend((
-                    (base, 2, offset, int(width)),  # keys [1, heads, capacity, dim]
-                    (base + 1, 2, offset, int(width)),  # values
-                    (base + 3, 1, offset, int(width)),  # raw index keys [1, capacity, dim]
-                ))
-            base += int(n_leaves)
-        return windows
+        capture_key = "deferred_capture_leaves" if deferred_gdn else "capture_leaves"
+        raw_cap = dispatch.get(capture_key)
+        first_output = (2 + int(raw_cap)) if raw_cap is not None else None
+        return fixed_m4_native_windows(
+            dispatch["state_plan"],
+            int(width),
+            rope_arg_count=len(dispatch["rope_args"]),
+            deferred_gdn=bool(deferred_gdn),
+            first_output=first_output,
+            qsa_kind=VERIFY_SPEC_KIND_QSA,
+        )
 
     def _probe_fixed_m4_donation(self, dispatch) -> None:
         """MTPLX_FIXED_M4_DONATION_PROBE=1: did the verify write land in place?
@@ -5530,8 +5583,15 @@ class CompiledVerifyBank:
             return "lane_not_proven"
         if _FIXED_M4_COPY_WINDOWS["retired"] is not None:
             return "copy_windows_retired"
-        if int(dispatch["capacity_bucket"]) <= 0 or not all(
-            entry.fixed_rows_gather for entry in dispatch["qsa_entries"]
+        qsa_entries = dispatch["qsa_entries"]
+        all_rows_gather = all(entry.fixed_rows_gather for entry in qsa_entries)
+        dense_bucketed_ok = (
+            not all_rows_gather
+            and 2 <= int(width) <= 8
+            and all(int(getattr(entry, "dense_bucket", 0) or 0) > 0 for entry in qsa_entries)
+        )
+        if int(dispatch["capacity_bucket"]) <= 0 or (
+            not all_rows_gather and not dense_bucketed_ok
         ):
             return "capacity_not_bucketed"
         from .models.qwen4_exp import verify_route_max_rows

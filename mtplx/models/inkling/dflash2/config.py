@@ -91,11 +91,11 @@ def is_dflash2_config(data: Any) -> bool:
 def dflash2_mode(default: str = "auto") -> str:
     """Resolve ``MTPLX_INKLING_DFLASH2`` into ``"auto"``, ``"on"``, or ``"off"``.
 
-    - ``"auto"`` (default): attach DFlash2 whenever ``<model_dir>/drafter/config.json``,
-      ``MTPLX_INKLING_DFLASH2_PATH``, or a locally cached ``incoai/Inkling-2-Mini-DFlash2``
-      HF snapshot is present (zero network calls); zero impact when absent.
-    - ``"on"``: same local discovery (explicitly enabled).
-    - ``"off"``: disable DFlash2 even if a sidecar exists.
+    - ``"auto"`` (default): gated on the resolved compute/speculation mode via
+      :func:`dflash2_load_requested` (stays on bundled DSpark under default
+      lossless; attaches DFlash2 under S-Mode or ``--speculation block-drafter``).
+    - ``"on"``: explicitly request local DFlash2 discovery.
+    - ``"off"``: disable DFlash2 even if S-Mode or a sidecar is present.
     """
     raw = os.environ.get(DFLASH2_MODE_ENV)
     if raw is None:
@@ -110,6 +110,97 @@ def dflash2_mode(default: str = "auto") -> str:
     raise ValueError(
         f"{DFLASH2_MODE_ENV} must be auto, on, or off; got {raw!r}"
     )
+
+
+def _is_non_lossless_compute_mode(raw: str | None) -> bool:
+    if raw is None:
+        return False
+    text = str(raw).strip()
+    if not text:
+        return False
+    try:
+        from mtplx.engine.contracts import ComputeMode, parse_compute_mode
+
+        return parse_compute_mode(text) != ComputeMode.LOSSLESS
+    except Exception:
+        norm = text.lower().replace("-", "_")
+        return norm in {"smode_std", "smode_standard", "standard", "s_mode", "smode", "smode_extreme", "extreme", "on", "1", "true"}
+
+
+def dflash2_load_requested(
+    *,
+    compute_mode: str | None = None,
+    speculation_mode: str | None = None,
+) -> tuple[bool, str]:
+    """Return ``(should_discover, reason)`` for Inkling load-time DFlash2 discovery.
+
+    Default lossless launches (``speculation=auto``, lossless compute mode,
+    ``MTPLX_INKLING_DFLASH2`` unset or ``auto``) stay on bundled DSpark
+    (``mtp.safetensors``) without importing, allocating, or warming DFlash2.
+    """
+    env_mode = dflash2_mode(default="auto")
+    if env_mode == "off":
+        return False, "env_off"
+    if env_mode == "on":
+        return True, "env_on"
+
+    raw_spec = (
+        speculation_mode
+        if speculation_mode is not None
+        else os.environ.get("MTPLX_SPECULATION_MODE")
+    )
+    if raw_spec is not None and str(raw_spec).strip():
+        norm_spec = str(raw_spec).strip().lower().replace("_", "-")
+        if norm_spec in {"block-drafter", "block", "dflash2"}:
+            return True, "speculation_block_drafter"
+        if norm_spec in {"off", "ar", "none", "mtp", "dspark"}:
+            return False, f"speculation_{norm_spec}"
+
+    raw_compute = (
+        compute_mode
+        if compute_mode is not None
+        else os.environ.get("MTPLX_COMPUTE_MODE")
+    )
+    if _is_non_lossless_compute_mode(raw_compute):
+        return True, "s_mode"
+
+    return False, "lossless_default"
+
+
+def dflash2_dir_has_weights(directory: str | os.PathLike[str]) -> bool:
+    """Return True iff ``directory`` contains readable non-zero ``.safetensors`` weights."""
+    root = Path(directory)
+    if not root.is_dir():
+        return False
+    index_path = root / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shards = {
+            name for name in weight_map.values() if isinstance(name, str) and name.strip()
+        }
+        if not shards:
+            return False
+        for name in shards:
+            shard = root / name
+            try:
+                if not (shard.is_file() and shard.stat().st_size > 0):
+                    return False
+            except OSError:
+                return False
+        return True
+    try:
+        for candidate in root.glob("*.safetensors"):
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def dflash2_quant_bits(default: int | None = 8) -> int | None:
@@ -430,7 +521,7 @@ class DFlash2Config:
             )
 
 
-def _probe_dflash2_dir(directory: Path) -> bool:
+def _probe_dflash2_dir(directory: Path, *, require_weights: bool = False) -> bool:
     cfg_path = directory / "config.json"
     if not cfg_path.is_file():
         return False
@@ -438,7 +529,11 @@ def _probe_dflash2_dir(directory: Path) -> bool:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return is_dflash2_config(data)
+    if not is_dflash2_config(data):
+        return False
+    if require_weights and not dflash2_dir_has_weights(directory):
+        return False
+    return True
 
 
 def _hf_cache_roots() -> list[Path]:
@@ -465,6 +560,7 @@ def resolve_hf_cache_snapshot(
     repo_id: str = DEFAULT_HF_REPO_ID,
     *,
     cache_roots: list[Path] | tuple[Path, ...] | None = None,
+    require_weights: bool = False,
 ) -> Path | None:
     """Resolve a locally cached Hugging Face snapshot for ``repo_id`` without network calls."""
     folder = "models--" + repo_id.replace("/", "--")
@@ -481,10 +577,14 @@ def resolve_hf_cache_snapshot(
                 rev = ""
             if rev:
                 candidate = snapshots_dir / rev
-                if _probe_dflash2_dir(candidate):
+                if _probe_dflash2_dir(candidate, require_weights=require_weights):
                     return candidate
         candidates = sorted(
-            (p for p in snapshots_dir.iterdir() if p.is_dir() and _probe_dflash2_dir(p)),
+            (
+                p
+                for p in snapshots_dir.iterdir()
+                if p.is_dir() and _probe_dflash2_dir(p, require_weights=require_weights)
+            ),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -500,6 +600,7 @@ def resolve_dflash2_dir(
     allow_hf_cache: bool = True,
     repo_id: str = DEFAULT_HF_REPO_ID,
     cache_roots: list[Path] | tuple[Path, ...] | None = None,
+    require_weights: bool = False,
 ) -> Path | None:
     """Locate a DFlash2 sidecar directory in priority order.
 
@@ -515,6 +616,8 @@ def resolve_dflash2_dir(
             raise FileNotFoundError(f"Explicit DFlash2 directory does not exist: {path}")
         if not _probe_dflash2_dir(path):
             raise ValueError(f"Directory does not contain a valid DFlash2 config.json: {path}")
+        if require_weights and not dflash2_dir_has_weights(path):
+            raise FileNotFoundError(f"DFlash2 directory is missing .safetensors weights: {path}")
         return path
 
     env_path = os.environ.get(DFLASH2_PATH_ENV, "").strip()
@@ -526,22 +629,30 @@ def resolve_dflash2_dir(
             raise FileNotFoundError(f"{DFLASH2_PATH_ENV} directory does not exist: {path}")
         if not _probe_dflash2_dir(path):
             raise ValueError(f"{DFLASH2_PATH_ENV} does not contain a valid DFlash2 config.json: {path}")
+        if require_weights and not dflash2_dir_has_weights(path):
+            raise FileNotFoundError(f"{DFLASH2_PATH_ENV} directory is missing .safetensors weights: {path}")
         return path
 
     if model_dir is not None:
         base = Path(model_dir)
         own = base / _IN_DIR_SUBDIR
-        if _probe_dflash2_dir(own):
+        if _probe_dflash2_dir(own, require_weights=require_weights):
             return own
         if base.is_dir():
             matches = [
                 child
                 for child in sorted(base.iterdir())
-                if child.is_dir() and child.name != _IN_DIR_SUBDIR and _probe_dflash2_dir(child)
+                if child.is_dir()
+                and child.name != _IN_DIR_SUBDIR
+                and _probe_dflash2_dir(child, require_weights=require_weights)
             ]
             if len(matches) == 1:
                 return matches[0]
 
     if allow_hf_cache:
-        return resolve_hf_cache_snapshot(repo_id=repo_id, cache_roots=cache_roots)
+        return resolve_hf_cache_snapshot(
+            repo_id=repo_id,
+            cache_roots=cache_roots,
+            require_weights=require_weights,
+        )
     return None

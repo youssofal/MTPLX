@@ -53,8 +53,17 @@ SAMPLER_OWNING_FAMILIES = frozenset(
 )
 SEATS_GIB: tuple[int, ...] = (16, 24, 36, 48, 64, 96, 128)
 # The families the parity matrix covers: the app, `mtplx start` and bare
-# `mtplx serve` must resolve the same lane for each (Inkling 2 Mini from 2.13).
-LANE_FAMILIES: tuple[str, ...] = ("qwen4_exp", "qwen3_8", "inkling2")
+# `mtplx serve` must resolve the same lane for each (Inkling 2 Mini from 2.13,
+# Qwen 4 MoE and Qwen 4 Dense from 3.0).
+LANE_FAMILIES: tuple[str, ...] = ("qwen4_exp", "qwen4_moe", "qwen4", "qwen3_8", "inkling2")
+
+# Default adaptive-depth policy for families whose presets run fixed static
+# depth unless the user explicitly enables an adaptive policy.
+DEFAULT_ADAPTIVE_POLICY_BY_FAMILY: dict[str, str] = {
+    "qwen4_exp": "none",
+    "qwen4_moe": "none",
+    "qwen4": "none",
+}
 
 # --- the constants two owners used to disagree on ---------------------------
 
@@ -369,8 +378,12 @@ def resolve_launch_lane(
         )
 
     # Depth and policy.
-    requested_policy = base.get("adaptive_policy", "none")
-    policy_source = "default"
+    if family_key in DEFAULT_ADAPTIVE_POLICY_BY_FAMILY:
+        requested_policy = DEFAULT_ADAPTIVE_POLICY_BY_FAMILY[family_key]
+        policy_source = "family"
+    else:
+        requested_policy = base.get("adaptive_policy", "none")
+        policy_source = "default"
     if adaptive_depth_switch is True:
         requested_policy, policy_source = "expected_value", "app switch"
     elif adaptive_depth_switch is False:

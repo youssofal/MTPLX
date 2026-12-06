@@ -36,7 +36,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
-from . import sites
+from . import sites, sites_qwen4
 from .site import ReplaySite
 
 COMMIT = "qwen4.commit"
@@ -62,7 +62,7 @@ def commit_site(model: Any) -> ReplaySite:
     # off. The layers' replays do not depend on one another: the form MLX
     # itself encodes (one concurrent pass, its barriers) lets them overlap on
     # the GPU, where the verify step's serial passes would queue them.
-    return sites.site_for(
+    site = sites.site_for(
         model,
         _ATTRIBUTE,
         COMMIT,
@@ -70,7 +70,12 @@ def commit_site(model: Any) -> ReplaySite:
         output_names=_output_name,
         fence_strided=False,
         dispatch=("concurrent", "recorded"),
+        settle_copies=True,
     )
+    eng = getattr(site, "_engine", None)
+    if eng is not None:
+        sites_qwen4.ensure_spin_lead(eng)
+    return site
 
 
 def site_of_runtime(runtime: Any) -> ReplaySite | None:

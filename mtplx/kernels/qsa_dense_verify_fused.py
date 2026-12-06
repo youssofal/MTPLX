@@ -1510,6 +1510,33 @@ def qsa_dense_verify_fused(
         kv_len_arr = mx.array([kv_i], dtype=mx.int32)
         static_len_hint = kv_i
 
+    if (
+        n_splits is None
+        and batch_size == 1
+        and not per_batch_kv
+        and static_len_hint > DEFAULT_SHORT_KV_THRESHOLD
+    ):
+        from mtplx.kernels import qsa_nax_split_verify
+
+        if qsa_nax_split_verify.serves_dense(
+            q,
+            k,
+            v,
+            gate_4d,
+            min_gqa=8,
+            min_kv_capacity=DEFAULT_SHORT_KV_THRESHOLD + 1,
+            check_device=True,
+        ):
+            return qsa_nax_split_verify.qsa_nax_split_verify_dense(
+                q,
+                k,
+                v,
+                gate_4d,
+                scale=scale_val,
+                kv_len=kv_len_arr,
+                gate_table=gate_table,
+            )
+
     splits = (
         int(n_splits)
         if n_splits is not None

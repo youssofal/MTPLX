@@ -22,6 +22,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 HC = 4
 
 _HEADER = """
@@ -31,6 +33,8 @@ using namespace metal;
 
 _SOURCE = """
     constexpr int HCD = HC * D;
+    constexpr int NUM_SG = TG / 32;
+    constexpr int NORM_PASSES = 1024 / TG;
     constexpr float EPS = 1e-6f;
     constexpr float INV_HC = 1.0f / float(HC);
 
@@ -47,14 +51,17 @@ _SOURCE = """
     device const T* xr = x + (size_t)row * HCD;
 
     // ---- 1) per-group sum of squares across arbitrary (HC, D) ----
+    // Virtual-32-simdgroup loop preserves exact TG=1024 reduction order when TG=512.
     for (int g = 0; g < HC; ++g) {
-        float ss = 0.0f;
-        for (int d = (int)tid; d < D; d += 1024) {
-            const float v = (float)xr[g * D + d];
-            ss += v * v;
+        for (int p = 0; p < NORM_PASSES; ++p) {
+            float ss = 0.0f;
+            for (int d = (int)tid + p * TG; d < D; d += 1024) {
+                const float v = (float)xr[g * D + d];
+                ss += v * v;
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) gsum[(int)sg + p * NUM_SG] = ss;
         }
-        ss = simd_sum(ss);
-        if (lane == 0) gsum[sg] = ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             const float tot = simd_sum(gsum[lane]);
@@ -66,7 +73,7 @@ _SOURCE = """
     }
 
     // ---- 2) normed = x * scale_g * gamma (bf16 boundary like the module) ----
-    for (int i = (int)tid; i < HCD; i += 1024) {
+    for (int i = (int)tid; i < HCD; i += TG) {
         const int g = i / D;
         const float nv = (float)((T)((float)xr[i] * nrm_scale[g]));
         normed[i] = (T)(nv * (float)gamma[i]);
@@ -74,7 +81,7 @@ _SOURCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- 3) down proj rows, /HC, silu ----
-    for (int orow = (int)sg; orow < R; orow += 32) {
+    for (int orow = (int)sg; orow < R; orow += NUM_SG) {
         float acc = 0.0f;
         device const T* wrow = wd + (size_t)orow * HCD;
         for (int i = (int)lane; i < HCD; i += 32) {
@@ -89,10 +96,10 @@ _SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // ---- 4) inject = 2*sigmoid((Wi @ normed)/HC) — BEFORE the mix, which
+    // ---- 4) inject = 2*sigmoid((Wi @ normed)/HC) -- BEFORE the mix, which
     // repurposes the `normed` staging below.
     if (HAS_INJECT) {
-        for (int h = (int)sg; h < HC; h += 32) {
+        for (int h = (int)sg; h < HC; h += NUM_SG) {
             float acc = 0.0f;
             device const T* irow = wi + (size_t)h * HCD;
             for (int i = (int)lane; i < HCD; i += 32) {
@@ -109,8 +116,8 @@ _SOURCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- 5a) up proj + sigmoid, gated product written back over `normed`
-    // (one simdgroup per output row: lanes stride R — coalesced wu reads)
-    for (int pos = (int)sg; pos < HCD; pos += 32) {
+    // (one simdgroup per output row: lanes stride R -- coalesced wu reads)
+    for (int pos = (int)sg; pos < HCD; pos += NUM_SG) {
         device const T* urow = wu + (size_t)pos * R;
         float a = 0.0f;
         for (int j = (int)lane; j < R; j += 32) a += mixv[j] * (float)urow[j];
@@ -125,7 +132,7 @@ _SOURCE = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- 5b) mean over the HC groups ----
-    for (int d0 = (int)tid; d0 < D; d0 += 1024) {
+    for (int d0 = (int)tid; d0 < D; d0 += TG) {
         float acc_mix = 0.0f;
         for (int h = 0; h < HC; ++h) {
             acc_mix += (float)normed[h * D + d0];
@@ -204,6 +211,7 @@ def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None, lowra
         raise ValueError(
             f"hyper_read exceeds TG capability: hc={hc}, hidden={hidden}, lowrank={lowrank_i}"
         )
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
     k = _kernel(has_inject)
     outs = k(
         inputs=[x2d, gamma, wd, wu, wi if has_inject else gamma],
@@ -213,9 +221,10 @@ def fused_hyper_read(x2d, gamma, wd, wu, wi=None, *, hc=None, hidden=None, lowra
             ("HC", hc),
             ("D", hidden),
             ("R", lowrank_i),
+            ("TG", tg),
         ],
-        grid=(1024, S, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(tg, S, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(S, hidden), (S, hc)],
         output_dtypes=[x2d.dtype, x2d.dtype],
     )

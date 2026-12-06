@@ -48,6 +48,7 @@ import mlx.core as mx
 
 from mtplx.kernels import expert_packing as _packing
 from mtplx.kernels import launch_cuts
+from mtplx.kernels import moe_persistent_m27 as _m27
 from mtplx.kernels import moe_shared as _shared
 from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
@@ -143,21 +144,27 @@ def _glu_kernel(
     top_k: int = TOP_K,
     intermediate: int = INTERMEDIATE,
     dtype: Any = mx.bfloat16,
+    stream_hint: Optional[bool] = None,
 ):
     dtype = check_stream_dtype(dtype, "moe_rows")
     rg, h, tk, i = int(routed_group), int(hidden), int(top_k), int(intermediate)
+    use_hint = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     name = "mtplx_moe_rows_paired_routed_glu"
     if rg != 32:
         name = f"{name}_g{rg}"
     if (h, tk, i) != (HIDDEN, TOP_K, INTERMEDIATE):
         name = f"{name}_h{h}_k{tk}_i{i}"
+    if use_hint != _m27.agx3_or_newer():
+        name = f"{name}_{'stream' if use_hint else 'nostream'}"
     name += kernel_suffix(dtype)
     return mx.fast.metal_kernel(
         name=name,
         input_names=["value", "weights", "scales", "biases", "expert_ids", "silu_table"],
         output_names=["routed_h"],
         header=specialize(
-            _glu._header_for(rows=4, top_k=tk, hidden=h, intermediate=i, group_size=rg),
+            _glu._header_for(
+                rows=4, top_k=tk, hidden=h, intermediate=i, group_size=rg, stream_hint=use_hint
+            ),
             dtype,
         ),
         source=specialize(_edited(_glu._SOURCE, _GLU_EDITS, "routed gate and up"), dtype),
@@ -182,12 +189,241 @@ def routed_glu(
     dtype = check_stream_dtype(x.dtype, "moe_rows")
     h, tk, i = int(hidden), int(top_k), int(intermediate)
     (routed_h,) = _glu_kernel(
-        int(routed_group), hidden=h, top_k=tk, intermediate=i, dtype=dtype
+        int(routed_group),
+        hidden=h,
+        top_k=tk,
+        intermediate=i,
+        dtype=dtype,
+        stream_hint=_m27.stream_weight_hint_enabled(),
     )(
         inputs=[x, weights, scales, biases, expert_ids, table],
         grid=(i // _glu.OUTPUTS_PER_THREADGROUP * _glu.THREADS, int(rows) * tk, 1),
         threadgroup=(_glu.THREADS, 1, 1),
         output_shapes=[(int(rows), tk, i)],
+        output_dtypes=[dtype],
+    )
+    return routed_h
+
+
+# ---------------------------------------------------------------------------
+# Single-pass non-NAX paired routed gate+up sharing pre-scaled (xv, xsum)
+# across BOTH bits=4 (g32/g64) and bits=8 (g32/g64), BF16 & FP16, TG = 64.
+# ---------------------------------------------------------------------------
+
+
+def routed_glu_single_pass_source(
+    *,
+    hidden: int = HIDDEN,
+    intermediate: int = INTERMEDIATE,
+    top_k: int = TOP_K,
+    bits: int = 4,
+    group_size: int = 64,
+    stream_hint: Optional[bool] = None,
+) -> tuple[str, str]:
+    """Return ``(header, source)`` for exact single-pass ``gate+up+SwiGLU`` (TG=64).
+
+    Computes the per-lane activation pre-scaling ``(xv, xsum)`` **once** per
+    K-block and reuses it across all 4 ``gate_proj`` rows AND all 4 paired
+    ``up_proj`` rows inside the same simdgroup (zero TG memory, zero barrier).
+    """
+
+    h, ni, tk = int(hidden), int(intermediate), int(top_k)
+    b, gs = int(bits), int(group_size)
+    if b not in (4, 8) or gs not in (32, 64):
+        raise ValueError(f"routed_glu_single_pass requires bits in (4,8), group_size in (32,64); got ({b}, {gs})")
+    fast_blk = 512 if b == 4 else 256
+    if h % fast_blk != 0 or ni % 8 != 0:
+        raise ValueError(f"unsupported single-pass routed_glu geometry: H={h}, I={ni}, bits={b}")
+    vpt = 16 if b == 4 else 8
+    wbytes = h * b // 8
+    gprow = h // gs
+    scale_div = gs // vpt
+
+    if b == 4:
+        dot_helpers = """
+    inline float sp_load_xv_xsum(const device bfloat* x, thread float* xv) {
+        float xsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 16; i += 4) {
+            const bfloat v0 = x[i], v1 = x[i + 1], v2 = x[i + 2], v3 = x[i + 3];
+            xsum += v0 + v1 + v2 + v3;
+            xv[i]     = v0;
+            xv[i + 1] = v1 / 16.0f;
+            xv[i + 2] = v2 / 256.0f;
+            xv[i + 3] = v3 / 4096.0f;
+        }
+        return xsum;
+    }
+    inline float sp_qdot(const device uchar* w, const thread float* xv, float sc, float bi, float xsum) {
+        const uint2 w2 = mtplx_stream_load((const device uint2*)w);
+        const ushort ws[4] = {
+            ushort(w2.x & 0xffffu), ushort(w2.x >> 16),
+            ushort(w2.y & 0xffffu), ushort(w2.y >> 16),
+        };
+        float acc = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            acc += (xv[4 * i]     * (ws[i] & 0x000fu) +
+                    xv[4 * i + 1] * (ws[i] & 0x00f0u) +
+                    xv[4 * i + 2] * (ws[i] & 0x0f00u) +
+                    xv[4 * i + 3] * (ws[i] & 0xf000u));
+        }
+        return sc * acc + xsum * bi;
+    }
+"""
+    else:
+        dot_helpers = """
+    inline float sp_load_xv_xsum(const device bfloat* x, thread float* xv) {
+        float xsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 8; ++i) {
+            xv[i] = x[i];
+            xsum += x[i];
+        }
+        return xsum;
+    }
+    inline float sp_qdot(const device uchar* w, const thread float* xv, float sc, float bi, float xsum) {
+        const uint2 w2 = mtplx_stream_load((const device uint2*)w);
+        float acc = 0.0f;
+        acc += xv[0] * uchar(w2.x & 0xffu);
+        acc += xv[1] * uchar((w2.x >> 8) & 0xffu);
+        acc += xv[2] * uchar((w2.x >> 16) & 0xffu);
+        acc += xv[3] * uchar((w2.x >> 24) & 0xffu);
+        acc += xv[4] * uchar(w2.y & 0xffu);
+        acc += xv[5] * uchar((w2.y >> 8) & 0xffu);
+        acc += xv[6] * uchar((w2.y >> 16) & 0xffu);
+        acc += xv[7] * uchar((w2.y >> 24) & 0xffu);
+        return sc * acc + xsum * bi;
+    }
+"""
+    hdr = f"""
+    #include <metal_simdgroup>
+    #include <metal_stdlib>
+    using namespace metal;
+    {_m27.stream_load_metal_header(stream_hint)}
+    constant constexpr uint SP_HIDDEN = {h}u;
+    constant constexpr uint SP_INTER = {ni}u;
+    constant constexpr uint SP_FUSED = {2 * ni}u;
+    constant constexpr uint SP_TOP_K = {tk}u;
+    constant constexpr uint SP_VPT = {vpt}u;
+    constant constexpr uint SP_BLK = {fast_blk}u;
+    constant constexpr uint SP_WBYTES = {wbytes}u;
+    constant constexpr uint SP_GPROW = {gprow}u;
+    constant constexpr uint SP_STEP_W = {fast_blk * b // 8}u;
+    constant constexpr uint SP_STEP_S = {fast_blk // gs}u;
+    constant constexpr uint SP_SDIV = {scale_div}u;
+    {dot_helpers}
+"""
+    src = """
+    const uint out_tile = threadgroup_position_in_grid.x;
+    const uint selected = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint out_base = out_tile * 8u + sg * 4u;
+    const uint row = selected / SP_TOP_K;
+    const uint expert = expert_ids[selected];
+
+    const device bfloat* x = value + (size_t)row * SP_HIDDEN + lane * SP_VPT;
+    const size_t ew = (size_t)expert * SP_FUSED * SP_WBYTES;
+    const size_t em = (size_t)expert * SP_FUSED * SP_GPROW;
+    const device uchar* gw = (const device uchar*)weights + ew + (size_t)out_base * SP_WBYTES + lane * 8u;
+    const device uchar* uw = (const device uchar*)weights + ew + (size_t)(SP_INTER + out_base) * SP_WBYTES + lane * 8u;
+    const device bfloat* gs_p = scales + em + (size_t)out_base * SP_GPROW + lane / SP_SDIV;
+    const device bfloat* gb_p = biases + em + (size_t)out_base * SP_GPROW + lane / SP_SDIV;
+    const device bfloat* us_p = scales + em + (size_t)(SP_INTER + out_base) * SP_GPROW + lane / SP_SDIV;
+    const device bfloat* ub_p = biases + em + (size_t)(SP_INTER + out_base) * SP_GPROW + lane / SP_SDIV;
+
+    float g_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float u_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k = 0u; k < SP_HIDDEN; k += SP_BLK) {
+        float xv[SP_VPT];
+        const float xsum = sp_load_xv_xsum(x, xv);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            g_res[j] += sp_qdot(gw + j * SP_WBYTES, xv, float(gs_p[j * SP_GPROW]), float(gb_p[j * SP_GPROW]), xsum);
+            u_res[j] += sp_qdot(uw + j * SP_WBYTES, xv, float(us_p[j * SP_GPROW]), float(ub_p[j * SP_GPROW]), xsum);
+        }
+        x += SP_BLK;
+        gw += SP_STEP_W; uw += SP_STEP_W;
+        gs_p += SP_STEP_S; gb_p += SP_STEP_S;
+        us_p += SP_STEP_S; ub_p += SP_STEP_S;
+    }
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        g_res[j] = simd_sum(g_res[j]);
+        u_res[j] = simd_sum(u_res[j]);
+    }
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const bfloat gv = bfloat(g_res[j]);
+            const bfloat uv = bfloat(u_res[j]);
+            const float silu = float(silu_table[as_type<ushort>(gv)]);
+            routed_h[(size_t)selected * SP_INTER + out_base + j] = bfloat(silu * float(uv));
+        }
+    }
+"""
+    return hdr, src
+
+
+@lru_cache(maxsize=None)
+def _routed_glu_sp_kernel(
+    hidden: int,
+    intermediate: int,
+    top_k: int,
+    bits: int,
+    group_size: int,
+    dtype: Any,
+    stream_hint: bool,
+):
+    dtype = check_stream_dtype(dtype, "moe_rows")
+    hdr, src = routed_glu_single_pass_source(
+        hidden=hidden,
+        intermediate=intermediate,
+        top_k=top_k,
+        bits=bits,
+        group_size=group_size,
+        stream_hint=stream_hint,
+    )
+    st_tag = "_st" if stream_hint else ""
+    return mx.fast.metal_kernel(
+        name=f"mtplx_moe_rows_sp_glu_h{hidden}_i{intermediate}_k{top_k}_b{bits}g{group_size}{st_tag}{kernel_suffix(dtype)}",
+        input_names=["value", "weights", "scales", "biases", "expert_ids", "silu_table"],
+        output_names=["routed_h"],
+        header=specialize(hdr, dtype),
+        source=specialize(src, dtype),
+        ensure_row_contiguous=True,
+    )
+
+
+def routed_glu_single_pass(
+    x: mx.array,
+    weights: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    expert_ids: mx.array,
+    table: mx.array,
+    rows: int,
+    *,
+    bits: int = 4,
+    group_size: int = 64,
+    hidden: int = HIDDEN,
+    top_k: int = TOP_K,
+    intermediate: int = INTERMEDIATE,
+    stream_hint: Optional[bool] = None,
+) -> mx.array:
+    """Single-pass non-NAX routed ``gate+up+SwiGLU`` sharing ``(xv, xsum)`` (Q4 & Q8)."""
+
+    dtype = check_stream_dtype(x.dtype, "moe_rows")
+    use_hint = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
+    h, tk, ni = int(hidden), int(top_k), int(intermediate)
+    (routed_h,) = _routed_glu_sp_kernel(
+        h, ni, tk, int(bits), int(group_size), dtype, use_hint
+    )(
+        inputs=[x, weights, scales, biases, expert_ids, table],
+        grid=((ni // 8) * 64, int(rows) * tk, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(int(rows), tk, ni)],
         output_dtypes=[dtype],
     )
     return routed_h
@@ -403,6 +639,121 @@ def _qmv_templates() -> tuple[Optional[str], Optional[str]]:
     return body, None
 
 
+_JOINED_PAIR_4_SOURCE = r"""        const uint first = pair * 8u + sg * 4u;
+        const uint j_wbytes = (uint)JOINED_IN / 2u;
+        const uint j_gprow = (uint)JOINED_IN / (uint)JOINED_GROUP;
+        const uint j_sdiv = (uint)JOINED_GROUP / 16u;
+        const device T* xp = x + lane * 16u;
+        const device uchar* gw = (const device uchar*)gu_weights + (size_t)first * j_wbytes + lane * 8u;
+        const device uchar* uw = (const device uchar*)gu_weights + (size_t)(JOINED_SI + first) * j_wbytes + lane * 8u;
+        const device T* gs_p = gu_scales + (size_t)first * j_gprow + lane / j_sdiv;
+        const device T* gb_p = gu_biases + (size_t)first * j_gprow + lane / j_sdiv;
+        const device T* us_p = gu_scales + (size_t)(JOINED_SI + first) * j_gprow + lane / j_sdiv;
+        const device T* ub_p = gu_biases + (size_t)(JOINED_SI + first) * j_gprow + lane / j_sdiv;
+        float g_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float u_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = 0u; k < (uint)JOINED_IN; k += 512u) {
+            float xv[16];
+            float xsum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 16u; i += 4u) {
+                const T v0 = xp[i], v1 = xp[i + 1u], v2 = xp[i + 2u], v3 = xp[i + 3u];
+                xsum += v0 + v1 + v2 + v3;
+                xv[i]      = v0;
+                xv[i + 1u] = v1 / 16.0f;
+                xv[i + 2u] = v2 / 256.0f;
+                xv[i + 3u] = v3 / 4096.0f;
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint2 gw2 = mtplx_stream_load((const device uint2*)(gw + j * j_wbytes));
+                const uint2 uw2 = mtplx_stream_load((const device uint2*)(uw + j * j_wbytes));
+                const ushort gws[4] = {
+                    ushort(gw2.x & 0xffffu), ushort(gw2.x >> 16),
+                    ushort(gw2.y & 0xffffu), ushort(gw2.y >> 16),
+                };
+                const ushort uws[4] = {
+                    ushort(uw2.x & 0xffffu), ushort(uw2.x >> 16),
+                    ushort(uw2.y & 0xffffu), ushort(uw2.y >> 16),
+                };
+                float ga = 0.0f, ua = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint p = 0u; p < 4u; ++p) {
+                    ga += (xv[4u * p]      * (gws[p] & 0x000fu) +
+                           xv[4u * p + 1u] * (gws[p] & 0x00f0u) +
+                           xv[4u * p + 2u] * (gws[p] & 0x0f00u) +
+                           xv[4u * p + 3u] * (gws[p] & 0xf000u));
+                    ua += (xv[4u * p]      * (uws[p] & 0x000fu) +
+                           xv[4u * p + 1u] * (uws[p] & 0x00f0u) +
+                           xv[4u * p + 2u] * (uws[p] & 0x0f00u) +
+                           xv[4u * p + 3u] * (uws[p] & 0xf000u));
+                }
+                g_res[j] += float(gs_p[j * j_gprow]) * ga + xsum * float(gb_p[j * j_gprow]);
+                u_res[j] += float(us_p[j * j_gprow]) * ua + xsum * float(ub_p[j * j_gprow]);
+            }
+            xp += 512u;
+            gw += 256u;
+            uw += 256u;
+            gs_p += 512u / (uint)JOINED_GROUP;
+            gb_p += 512u / (uint)JOINED_GROUP;
+            us_p += 512u / (uint)JOINED_GROUP;
+            ub_p += 512u / (uint)JOINED_GROUP;
+        }"""
+
+_JOINED_PAIR_8_SOURCE = r"""        const uint first = pair * 8u + sg * 4u;
+        const uint j_wbytes = (uint)JOINED_IN;
+        const uint j_gprow = (uint)JOINED_IN / (uint)JOINED_GROUP;
+        const uint j_sdiv = (uint)JOINED_GROUP / 8u;
+        const device T* xp = x + lane * 8u;
+        const device uchar* gw = (const device uchar*)gu_weights + (size_t)first * j_wbytes + lane * 8u;
+        const device uchar* uw = (const device uchar*)gu_weights + (size_t)(JOINED_SI + first) * j_wbytes + lane * 8u;
+        const device T* gs_p = gu_scales + (size_t)first * j_gprow + lane / j_sdiv;
+        const device T* gb_p = gu_biases + (size_t)first * j_gprow + lane / j_sdiv;
+        const device T* us_p = gu_scales + (size_t)(JOINED_SI + first) * j_gprow + lane / j_sdiv;
+        const device T* ub_p = gu_biases + (size_t)(JOINED_SI + first) * j_gprow + lane / j_sdiv;
+        float g_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float u_res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = 0u; k < (uint)JOINED_IN; k += 256u) {
+            float xv[8];
+            float xsum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
+                xv[i] = xp[i];
+                xsum += xp[i];
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint2 gw2 = mtplx_stream_load((const device uint2*)(gw + j * j_wbytes));
+                const uint2 uw2 = mtplx_stream_load((const device uint2*)(uw + j * j_wbytes));
+                float ga = 0.0f, ua = 0.0f;
+                ga += xv[0] * uchar(gw2.x & 0xffu);
+                ga += xv[1] * uchar((gw2.x >> 8) & 0xffu);
+                ga += xv[2] * uchar((gw2.x >> 16) & 0xffu);
+                ga += xv[3] * uchar((gw2.x >> 24) & 0xffu);
+                ga += xv[4] * uchar(gw2.y & 0xffu);
+                ga += xv[5] * uchar((gw2.y >> 8) & 0xffu);
+                ga += xv[6] * uchar((gw2.y >> 16) & 0xffu);
+                ga += xv[7] * uchar((gw2.y >> 24) & 0xffu);
+                ua += xv[0] * uchar(uw2.x & 0xffu);
+                ua += xv[1] * uchar((uw2.x >> 8) & 0xffu);
+                ua += xv[2] * uchar((uw2.x >> 16) & 0xffu);
+                ua += xv[3] * uchar((uw2.x >> 24) & 0xffu);
+                ua += xv[4] * uchar(uw2.y & 0xffu);
+                ua += xv[5] * uchar((uw2.y >> 8) & 0xffu);
+                ua += xv[6] * uchar((uw2.y >> 16) & 0xffu);
+                ua += xv[7] * uchar((uw2.y >> 24) & 0xffu);
+                g_res[j] += float(gs_p[j * j_gprow]) * ga + xsum * float(gb_p[j * j_gprow]);
+                u_res[j] += float(us_p[j * j_gprow]) * ua + xsum * float(ub_p[j * j_gprow]);
+            }
+            xp += 256u;
+            gw += 256u;
+            uw += 256u;
+            gs_p += 256u / (uint)JOINED_GROUP;
+            gb_p += 256u / (uint)JOINED_GROUP;
+            us_p += 256u / (uint)JOINED_GROUP;
+            ub_p += 256u / (uint)JOINED_GROUP;
+        }"""
+
 _JOINED_SOURCE = r"""
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -413,18 +764,20 @@ _JOINED_SOURCE = r"""
             JOINED_IN, JOINED_ROUTER, uint3(0, block, 0), sg, lane);
     } else if (block < JOINED_ROUTER_BLOCKS + JOINED_PAIR_BLOCKS) {
         const uint pair = block - JOINED_ROUTER_BLOCKS;
-        // this simdgroup's four gate rows, then the four up rows they pair with
-        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
-            gu_weights, gu_scales, gu_biases, x, gu_raw,
-            JOINED_IN, JOINED_GU, uint3(0, pair, 0), sg, lane);
-        qmv_fast_impl<T, JOINED_GROUP, JOINED_BITS>(
-            gu_weights, gu_scales, gu_biases, x, gu_raw,
-            JOINED_IN, JOINED_GU, uint3(0, JOINED_PAIR_BLOCKS + pair, 0), sg, lane);
+        // Single-pass shared gate+up+SwiGLU: compute pre-scaled (xv, xsum)
+        // ONCE per K-block across all 4 gate rows and all 4 paired up rows,
+        // eliminating 2x x loads and the intermediate gu_raw DRAM round-trip.
+__JOINED_PAIR_LOOP__
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            g_res[j] = simd_sum(g_res[j]);
+            u_res[j] = simd_sum(u_res[j]);
+        }
         if (lane == 0u) {
-            const uint first = pair * 8u + sg * 4u;
-            for (uint j = 0; j < 4u; ++j) {
-                const T gate_value = gu_raw[first + j];
-                const T up_value = gu_raw[JOINED_SI + first + j];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const T gate_value = T(g_res[j]);
+                const T up_value = T(u_res[j]);
                 const float silu = float(silu_table[as_type<ushort>(gate_value)]);
                 shared_h[first + j] = T(silu * float(up_value));
             }
@@ -459,6 +812,7 @@ def _joined_kernel(
     hidden: int = HIDDEN,
     num_experts: int = _route.NUM_EXPERTS,
     shared_inter: int = INTERMEDIATE,
+    stream_hint: Optional[bool] = None,
 ):
     """The joined launch; ``group_size`` and ``bits`` are the shared gate's and
     the shared gate+up pack's, ``router_*`` the router's when they differ."""
@@ -468,17 +822,19 @@ def _joined_kernel(
         raise RuntimeError(why)
     h, e, si = int(hidden), int(num_experts), int(shared_inter)
     mixed = router_group is not None and (int(router_group), int(router_bits)) != (int(group_size), int(bits))
-    source = _edited(_JOINED_SOURCE, (_JOINED_ROUTER_EDIT,), "joined launch") if mixed else _JOINED_SOURCE
+    pair_loop = _JOINED_PAIR_4_SOURCE if int(bits) == 4 else _JOINED_PAIR_8_SOURCE
+    source = _JOINED_SOURCE.replace("__JOINED_PAIR_LOOP__", pair_loop, 1)
+    if mixed:
+        source = _edited(source, (_JOINED_ROUTER_EDIT,), "joined launch")
     router_lines = (
         f"constant constexpr int JOINED_ROUTER_GROUP = {int(router_group)};\n"
         f"constant constexpr int JOINED_ROUTER_BITS = {int(router_bits)};\n"
         if mixed
         else ""
     )
-    header = templates + router_lines + (
+    header = templates + _m27.stream_load_metal_header(stream_hint) + router_lines + (
         f"constant int JOINED_IN = {h};\n"
         f"constant int JOINED_ROUTER = {e};\n"
-        f"constant int JOINED_GU = {2 * si};\n"
         f"constant int JOINED_ONE = 1;\n"
         f"constant constexpr int JOINED_GROUP = {int(group_size)};\n"
         f"constant constexpr int JOINED_BITS = {int(bits)};\n"
@@ -491,6 +847,8 @@ def _joined_kernel(
         name += f"_router_g{int(router_group)}_b{int(router_bits)}"
     if (h, e, si) != (HIDDEN, _route.NUM_EXPERTS, INTERMEDIATE):
         name += f"_h{h}_e{e}_si{si}"
+    if stream_hint is not None and bool(stream_hint) != _m27.agx3_or_newer():
+        name += "_stream" if stream_hint else "_nostream"
     return mx.fast.metal_kernel(
         name=name,
         input_names=[
@@ -498,7 +856,7 @@ def _joined_kernel(
             "gate_weights", "gate_scales", "gate_biases",
             "gu_weights", "gu_scales", "gu_biases", "silu_table",
         ],
-        output_names=["logits", "shared_logits", "shared_h", "gu_raw"],
+        output_names=["logits", "shared_logits", "shared_h"],
         header=header,
         source=source,
     )
@@ -563,9 +921,14 @@ def _joined_kernel_for(
 ):
     shared = (int(block.shared_expert_gate.group_size), int(block.shared_expert_gate.bits))
     router = (int(block.gate.group_size), int(block.gate.bits))
+    use_hint = _m27.stream_weight_hint_enabled()
     if router == shared:
-        return _joined_kernel(*shared, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter)
-    return _joined_kernel(*shared, *router, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter)
+        return _joined_kernel(
+            *shared, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter, stream_hint=use_hint
+        )
+    return _joined_kernel(
+        *shared, *router, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter, stream_hint=use_hint
+    )
 
 
 def joined_logits(block: Any, flat: mx.array, silu: mx.array):
@@ -576,15 +939,15 @@ def joined_logits(block: Any, flat: mx.array, silu: mx.array):
     num_experts = int(router[0].shape[0])
     shared_inter = int(gu[0].shape[0]) // 2
     blocks = num_experts // 8 + shared_inter // 8 + 1
-    logits, shared_logits, shared_h, _gu_raw = _joined_kernel_for(
+    logits, shared_logits, shared_h = _joined_kernel_for(
         block, hidden=hidden, num_experts=num_experts, shared_inter=shared_inter
     )(
         inputs=[flat.reshape(-1), *router, *gate, *gu, silu],
         template=[("T", flat.dtype)],
         grid=(JOINED_THREADS, blocks, 1),
         threadgroup=(JOINED_THREADS, 1, 1),
-        output_shapes=[(1, num_experts), (1,), (1, shared_inter), (2 * shared_inter,)],
-        output_dtypes=[flat.dtype] * 4,
+        output_shapes=[(1, num_experts), (1,), (1, shared_inter)],
+        output_dtypes=[flat.dtype] * 3,
     )
     return logits, shared_logits, shared_h
 

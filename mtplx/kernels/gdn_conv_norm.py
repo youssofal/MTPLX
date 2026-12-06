@@ -19,9 +19,85 @@ threadgroups spread across GPU cores, and the pipeline stays well below the
 G14-family (M2/M3) 896-thread per-pipeline register ceiling.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
+import os
+from typing import Optional
 
 import mlx.core as mx
+
+_PROBE_DTYPE_CTX: ContextVar[Optional[mx.Dtype]] = ContextVar(
+    "mtplx_gdn_probe_dtype", default=None
+)
+_SUPPORTED_GDN_DTYPES = (mx.bfloat16, mx.float16)
+
+
+def device_supports_bfloat16() -> bool:
+    """True when the active Apple GPU supports native ``bfloat16`` (M3+ / Apple9+).
+
+    Returns ``False`` on M1/M2 (``Apple7``/``Apple8``) and whenever
+    ``MTPLX_FORCE_GPU_FAMILY_FALLBACK=1`` rehearses the M1/M2 path (issue #720).
+    """
+    if (os.environ.get("MTPLX_FORCE_GPU_FAMILY_FALLBACK") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    if not mx.metal.is_available():
+        return True
+    try:
+        info = mx.device_info()
+    except Exception:
+        return True
+    if not isinstance(info, dict):
+        return True
+    from mtplx.backends.fences import classify_apple_chip_tier
+
+    spec = classify_apple_chip_tier(
+        gpu_arch=info.get("architecture"),
+        device_name=info.get("device_name"),
+    )
+    if spec is None:
+        return True
+    return bool(spec.supports_bfloat)
+
+
+def default_gdn_probe_dtype(dtype: Optional[mx.Dtype] = None) -> mx.Dtype:
+    """Resolve the single dtype to use for GDN capability / threadgroup probes."""
+    if dtype is not None:
+        return dtype
+    scoped = _PROBE_DTYPE_CTX.get()
+    if scoped is not None and scoped in _SUPPORTED_GDN_DTYPES:
+        return scoped
+    return mx.bfloat16 if device_supports_bfloat16() else mx.float16
+
+
+def gdn_probe_dtypes(dtype: Optional[mx.Dtype] = None) -> tuple[mx.Dtype, ...]:
+    """Return the exact dtype tuple GDN correctness probes should compile and check."""
+    if dtype is not None:
+        return (dtype,)
+    scoped = _PROBE_DTYPE_CTX.get()
+    if scoped is not None and scoped in _SUPPORTED_GDN_DTYPES:
+        return (scoped,)
+    if not device_supports_bfloat16():
+        return (mx.float16,)
+    return _SUPPORTED_GDN_DTYPES
+
+
+@contextmanager
+def probe_dtype_scope(dtype: Optional[mx.Dtype]):
+    """Scope GDN probes to a loaded pack's stream dtype (no-op when ``dtype`` is None)."""
+    if dtype is None or dtype not in _SUPPORTED_GDN_DTYPES:
+        yield
+        return
+    token = _PROBE_DTYPE_CTX.set(dtype)
+    try:
+        yield
+    finally:
+        _PROBE_DTYPE_CTX.reset(token)
 
 TG_THREADS = 256
 NUM_THREADGROUPS = 10240 // TG_THREADS  # 40 threadgroups (16 q/k + 24 v)
@@ -98,7 +174,7 @@ def _kernel():
 _SRC_ROWS = """
     constexpr int TG = 256;                   // aligned heads (8 simdgroups, <= G14 cap)
     constexpr int HEAD_SG = HD / 32;
-    const float inv_scale = metal::rsqrt(float(HD));
+    const float inv_scale = metal::precise::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32;
@@ -123,9 +199,9 @@ _SRC_ROWS = """
     for (int s = 0; s < S; ++s) {
         float acc = 0.0f;
         for (int t = 0; t < KSIZE; ++t) {
-            acc += w[t] * STREAM(s + t);
+            acc = metal::fma(w[t], STREAM(s + t), acc);
         }
-        const float sv = acc / (1.0f + metal::exp(-acc));
+        const float sv = metal::precise::divide(acc, 1.0f + metal::precise::exp(-acc));
         if (is_v) {
             v_out[s * (C - 2 * QK) + (c - 2 * QK)] = (T)sv;
             continue;
@@ -137,9 +213,9 @@ _SRC_ROWS = """
         const uint head_sg0 = (sg / uint(HEAD_SG)) * uint(HEAD_SG);
         float ssum = 0.0f;
         for (uint hsg = 0u; hsg < uint(HEAD_SG); ++hsg) {
-            ssum += tg_partial[head_sg0 + hsg];
+            ssum = metal::fma(1.0f, tg_partial[head_sg0 + hsg], ssum);
         }
-        const float inv = metal::rsqrt(ssum + 1e-6f);
+        const float inv = metal::precise::rsqrt(ssum + 1e-6f);
         const float normed = tg_vals[tid] * inv;
         if (c < (uint)QK) {
             q_out[s * QK + c] = (T)(normed * inv_scale);
@@ -342,21 +418,22 @@ def fused_gdn_conv_norm_rows_view(
     return q, kk, v, ns
 
 
-def _rows_view_probe():
+def _rows_view_probe(dtype: Optional[mx.Dtype] = None):
     """None when the view kernel equals the stock rows kernel bit for bit here."""
 
     from mtplx.kernels import launch_cuts
 
     if "xnew_strides[0]" not in _SRC_ROWS_VIEW or "* XS + c" not in _SRC_ROWS_VIEW or "* SS]" not in _SRC_ROWS_VIEW:
         return "the rows kernel's source no longer has the loads this cut rewrites"
-    if not device_supports_gdn_conv_norm_rows():
+    dtypes = gdn_probe_dtypes(dtype)
+    if not device_supports_gdn_conv_norm_rows(dtypes[0]):
         return "the rows kernel itself is off on this GPU"
-    for dtype in (mx.bfloat16, mx.float16):
+    for dt in dtypes:
         for rows in (2, 3, 4, 5, 6):
-            key = mx.random.key(7919 * rows + (0 if dtype == mx.bfloat16 else 1))
-            wide = (mx.random.normal((rows, 16480), key=key) * 1.7).astype(dtype)
-            state = mx.random.normal((3, 10240), key=mx.random.split(key, 2)[0]).astype(dtype)
-            cw = (mx.random.normal((10240, 4), key=mx.random.split(key, 2)[1]) * 0.5).astype(dtype)
+            key = mx.random.key(7919 * rows + (0 if dt == mx.bfloat16 else 1))
+            wide = (mx.random.normal((rows, 16480), key=key) * 1.7).astype(dt)
+            state = mx.random.normal((3, 10240), key=mx.random.split(key, 2)[0]).astype(dt)
+            cw = (mx.random.normal((10240, 4), key=mx.random.split(key, 2)[1]) * 0.5).astype(dt)
             sliced = wide[:, :10240]
             stock = _flattened_gdn_conv_norm_rows(sliced, state, cw)
             for name, rows_in in (("slice", sliced), ("flat", mx.contiguous(sliced))):
@@ -364,7 +441,7 @@ def _rows_view_probe():
                 mx.eval(*stock, *got)
                 for index, (a, b) in enumerate(zip(stock, got)):
                     if not launch_cuts.bits_equal(a, b):
-                        return f"output {index} differs at {rows} rows, {dtype}, {name} input"
+                        return f"output {index} differs at {rows} rows, {dt}, {name} input"
     return None
 
 
@@ -427,35 +504,51 @@ def fused_gdn_conv_norm(
 # safety guard in case a future toolchain rejects a dispatch.
 
 
-@lru_cache(maxsize=1)
-def device_supports_gdn_conv_norm() -> bool:
+@lru_cache(maxsize=4)
+def _device_supports_gdn_conv_norm_for(dtype: mx.Dtype) -> bool:
     try:
-        row = mx.zeros((10240,), dtype=mx.bfloat16)
-        state = mx.zeros((3, 10240), dtype=mx.bfloat16)
-        cw = mx.zeros((10240, 4), dtype=mx.bfloat16)
+        row = mx.zeros((10240,), dtype=dtype)
+        state = mx.zeros((3, 10240), dtype=dtype)
+        cw = mx.zeros((10240, 4), dtype=dtype)
         mx.eval(*fused_gdn_conv_norm(row, state, cw))
         return True
     except Exception as exc:
         print(
             "[mtplx] fused GDN conv+norm disabled: this GPU cannot dispatch "
-            f"its {TG_THREADS}-thread pipeline; using the eager chain ({exc})",
+            f"its {TG_THREADS}-thread pipeline ({dtype}); using the eager chain ({exc})",
             flush=True,
         )
         return False
 
 
-@lru_cache(maxsize=1)
-def device_supports_gdn_conv_norm_rows() -> bool:
+def device_supports_gdn_conv_norm(dtype: Optional[mx.Dtype] = None) -> bool:
+    return _device_supports_gdn_conv_norm_for(default_gdn_probe_dtype(dtype))
+
+
+device_supports_gdn_conv_norm.cache_clear = _device_supports_gdn_conv_norm_for.cache_clear  # type: ignore[attr-defined]
+device_supports_gdn_conv_norm.cache_info = _device_supports_gdn_conv_norm_for.cache_info  # type: ignore[attr-defined]
+
+
+@lru_cache(maxsize=4)
+def _device_supports_gdn_conv_norm_rows_for(dtype: mx.Dtype) -> bool:
     try:
-        rows = mx.zeros((2, 10240), dtype=mx.bfloat16)
-        state = mx.zeros((3, 10240), dtype=mx.bfloat16)
-        cw = mx.zeros((10240, 4), dtype=mx.bfloat16)
+        rows = mx.zeros((2, 10240), dtype=dtype)
+        state = mx.zeros((3, 10240), dtype=dtype)
+        cw = mx.zeros((10240, 4), dtype=dtype)
         mx.eval(*fused_gdn_conv_norm_rows(rows, state, cw))
         return True
     except Exception as exc:
         print(
             "[mtplx] fused verify-width conv+norm disabled: this GPU cannot "
-            f"dispatch its {TG_THREADS}-thread pipeline; using the eager chain ({exc})",
+            f"dispatch its {TG_THREADS}-thread pipeline ({dtype}); using the eager chain ({exc})",
             flush=True,
         )
         return False
+
+
+def device_supports_gdn_conv_norm_rows(dtype: Optional[mx.Dtype] = None) -> bool:
+    return _device_supports_gdn_conv_norm_rows_for(default_gdn_probe_dtype(dtype))
+
+
+device_supports_gdn_conv_norm_rows.cache_clear = _device_supports_gdn_conv_norm_rows_for.cache_clear  # type: ignore[attr-defined]
+device_supports_gdn_conv_norm_rows.cache_info = _device_supports_gdn_conv_norm_rows_for.cache_info  # type: ignore[attr-defined]

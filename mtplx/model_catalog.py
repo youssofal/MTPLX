@@ -53,7 +53,7 @@ INTEL_TIER = "intel"
 UNKNOWN_TIER = "unknown"
 
 _LEGACY_GENERATIONS = frozenset({"m1", "m2"})
-_MODERN_GENERATIONS = frozenset({"m3", "m4", "m5"})
+_MODERN_GENERATIONS = frozenset({"m3", "m4", "m5", "m6"})
 
 _QWEN35_4B_VISION_TENSORS = 297
 _QWEN3_VL_VISION_TENSORS = 333
@@ -81,10 +81,44 @@ class CatalogModel:
     vision_required: bool = False
     expected_vision_tensors: int | None = None
     expected_vision_dtypes: frozenset[str] = frozenset()
+    # Optional separated resident memory budgets for packs with a streamable
+    # n-gram sidecar (e.g. Qwen4-35B-A3B ~11.9 GiB table, Flash-Next ~32 GiB).
+    # Keeps `peak_memory_gib` synced with Swift while letting 36 GB Macs safely
+    # stream from SSD (~24 GiB resident) and 64+ GB Macs pin on GPU (~36 GiB).
+    ssd_resident_memory_gib: float | None = None
+    gpu_pinned_memory_gib: float | None = None
 
     @property
     def download_gib(self) -> float:
         return self.size_bytes / 1_073_741_824.0
+
+    @property
+    def effective_resident_memory_gib(self) -> float:
+        """Minimum resident memory footprint (SSD-streamed when sidecar-capable)."""
+        if self.ssd_resident_memory_gib is not None:
+            return float(self.ssd_resident_memory_gib)
+        return float(self.peak_memory_gib)
+
+    def resident_memory_gib(
+        self,
+        *,
+        ngram_table: str = "auto",
+        ram_gib: float | None = None,
+    ) -> float:
+        """Expected resident memory footprint for a given ``--ngram-table`` mode."""
+        mode = str(ngram_table or "auto").strip().lower()
+        if mode == "gpu" and self.gpu_pinned_memory_gib is not None:
+            return float(self.gpu_pinned_memory_gib)
+        if mode == "ssd" and self.ssd_resident_memory_gib is not None:
+            return float(self.ssd_resident_memory_gib)
+        if self.ssd_resident_memory_gib is not None and self.gpu_pinned_memory_gib is not None:
+            chosen = recommended_ngram_table_mode(self, ram_gib=ram_gib)
+            return float(
+                self.gpu_pinned_memory_gib
+                if chosen == "gpu"
+                else self.ssd_resident_memory_gib
+            )
+        return float(self.peak_memory_gib)
 
 
 OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
@@ -241,7 +275,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="qwen38-27b-optimized-quality",
         display_name="Qwen 3.8 27B Optimized Quality",
         detail=(
-            "8-bit dynamic quant. Good coding speeds and perfect quality."
+            "8-bit dynamic quant. Good coding speeds, closest to the original weights."
         ),
         hf_model_id="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality",
         # Exact byte sum of the published HF repo files (2026-08-15 tree API;
@@ -315,7 +349,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="qwen38-27b-optimized-quality-fp16",
         display_name="Qwen 3.8 27B Optimized Quality FP16",
         detail=(
-            "8-bit dynamic quant. Good coding speeds and perfect quality. "
+            "8-bit dynamic quant. Good coding speeds, closest to the original weights. "
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16",
@@ -348,6 +382,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
         size_bytes=35_374_832_271,
         peak_memory_gib=32.0,
+        ssd_resident_memory_gib=24.0,
+        gpu_pinned_memory_gib=36.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-bare-speed",
@@ -367,6 +403,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
         size_bytes=37_447_459_022,
         peak_memory_gib=36.0,
+        ssd_resident_memory_gib=26.0,
+        gpu_pinned_memory_gib=38.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-speed",
@@ -381,11 +419,13 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="qwen4-35b-a3b-optimized-quality",
         display_name="Qwen 4 35B-A3B Optimized Quality",
         detail=(
-            "8-bit dynamic quant. Good coding speeds and perfect quality."
+            "8-bit dynamic quant. Good coding speeds, closest to the original weights."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
         size_bytes=52_224_663_340,
         peak_memory_gib=64.0,
+        ssd_resident_memory_gib=40.0,
+        gpu_pinned_memory_gib=52.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-quality",
@@ -409,6 +449,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed-FP16",
         size_bytes=35_374_836_970,
         peak_memory_gib=32.0,
+        ssd_resident_memory_gib=24.0,
+        gpu_pinned_memory_gib=36.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-bare-speed-fp16",
@@ -429,6 +471,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16",
         size_bytes=37_447_464_092,
         peak_memory_gib=36.0,
+        ssd_resident_memory_gib=26.0,
+        gpu_pinned_memory_gib=38.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-speed-fp16",
@@ -443,12 +487,14 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="qwen4-35b-a3b-optimized-quality-fp16",
         display_name="Qwen 4 35B-A3B Optimized Quality FP16",
         detail=(
-            "8-bit dynamic quant. Good coding speeds and perfect quality. "
+            "8-bit dynamic quant. Good coding speeds, closest to the original weights. "
             "FP16 build for M1 and M2 Macs."
         ),
         hf_model_id="Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
         size_bytes=52_224_669_477,
         peak_memory_gib=64.0,
+        ssd_resident_memory_gib=40.0,
+        gpu_pinned_memory_gib=52.0,
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-qwen4-35b-a3b-optimized-quality-fp16",
@@ -476,6 +522,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         # Weights 72.6 GB + MTP 1.7 GB resident (n-gram on SSD) plus
         # KV/working headroom at the default profile.
         peak_memory_gib=78.0,
+        ssd_resident_memory_gib=78.0,
+        gpu_pinned_memory_gib=110.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-flash-next-bare-speed",
@@ -501,6 +549,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         # Weights 81.4 GB + MTP 1.7 GB resident (n-gram on SSD) plus
         # KV/working headroom at the default profile.
         peak_memory_gib=87.0,
+        ssd_resident_memory_gib=87.0,
+        gpu_pinned_memory_gib=119.0,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-flash-next-optimized-speed",
@@ -520,7 +570,10 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         # Recipe: body/MTP 8-bit group 64, BF16 structural tensors, n-gram 4-bit group 32.
         # Planner need at 128K with the n-gram table streamed from SSD (calculated,
         # not yet measured on a 256 GB Mac).
-        size_bytes=169_958_537_520, peak_memory_gib=136.4,
+        size_bytes=169_958_537_520,
+        peak_memory_gib=136.4,
+        ssd_resident_memory_gib=136.4,
+        gpu_pinned_memory_gib=168.4,
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-flash-next-optimized-quality",
@@ -847,6 +900,9 @@ _MODERN_TOP_RECOMMENDATION_IDS = (
     "qwen38-27b-optimized-speed",
     "qwen38-27b-bare-speed",
     "qwen38-27b-optimized-quality",
+    "qwen4-35b-a3b-optimized-speed",
+    "qwen4-35b-a3b-bare-speed",
+    "qwen4-35b-a3b-optimized-quality",
     "flash-next-bare-speed",
     "flash-next-optimized-speed",
     "flash-next-optimized-quality",
@@ -954,6 +1010,16 @@ def repo_folder_identity_problem(path: str | Path, repo_id: str) -> str | None:
     return pack_identity_problem(path, pack) if pack is not None else None
 
 
+# Qwen 4 35B-A3B trio (BF16 on M3-M6, FP16 siblings on M1-M2).
+# With the ~11.9 GiB n-gram table streamed from SSD, Bare-Speed holds ~24 GiB
+# resident so 36 GB Macs (27 GiB GPU working set) run comfortably without OOM/507
+# and 32 GB Macs fit in tight SSD mode; 64+ GB Macs auto-pin the table on GPU.
+_QWEN4_35B_IDS = (
+    "qwen4-35b-a3b-optimized-speed",
+    "qwen4-35b-a3b-bare-speed",
+    "qwen4-35b-a3b-optimized-quality",
+)
+
 # Flash-Next options on modern chips; Optimized Speed and Quality lead from
 # 256 GiB. Mirrors MTPLXModelOption.flashNextIDs.
 _FLASH_NEXT_IDS = (
@@ -961,6 +1027,30 @@ _FLASH_NEXT_IDS = (
     "flash-next-optimized-speed",
     "flash-next-optimized-quality",
 )
+
+
+def recommended_ngram_table_mode(
+    model: CatalogModel,
+    *,
+    ram_gib: float | None,
+) -> str:
+    """Resolve ``auto`` n-gram placement (``'gpu'`` or ``'ssd'``) for ``model``.
+
+    Mirrors ``ple_gpu_resident.gpu_ple_admission_decision`` (75% Metal working
+    set and 8-16 GiB scaled headroom, accounting for the ~3 GiB working/KV
+    allowance already included in ``gpu_pinned_memory_gib``).
+    """
+    if model.gpu_pinned_memory_gib is None or model.ssd_resident_memory_gib is None:
+        return "auto"
+    if ram_gib is None or float(ram_gib) <= 0.0:
+        return "ssd"
+    total_gib = float(ram_gib)
+    working_set_gib = total_gib * 0.75
+    headroom_gib = min(16.0, max(8.0, total_gib / 8.0))
+    weights_and_table_gib = max(0.0, float(model.gpu_pinned_memory_gib) - 3.0)
+    if (weights_and_table_gib + headroom_gib) <= working_set_gib:
+        return "gpu"
+    return "ssd"
 
 
 def catalog_model_with_id(model_id: str) -> CatalogModel | None:
@@ -1119,11 +1209,13 @@ def recommended_catalog_ids(
         "qwen38-27b-bare-speed",
         "qwen38-27b-optimized-quality",
     ]
+    trio4_35b = list(_QWEN4_35B_IDS)
     if chip_tier == LEGACY_TIER:
         trio38 = [f"{model_id}-fp16" for model_id in trio38]
+        trio4_35b = [f"{model_id}-fp16" for model_id in trio4_35b]
     if memory_gib is None or memory_gib <= 0:
         if chip_tier == LEGACY_TIER:
-            return [*trio38, speed27, quality27, speed35, balance35, "gemma4-optimized-speed", *small]
+            return [*trio38, *trio4_35b, speed27, quality27, speed35, balance35, "gemma4-optimized-speed", *small]
         return list(_MODERN_TOP_RECOMMENDATION_IDS)
     # The rebuilt 4B pair leads the sub-16GB tiers and trails every larger
     # modern tier so it stays discoverable as the fast-small pick. No fp16 4B
@@ -1145,13 +1237,18 @@ def recommended_catalog_ids(
         inkling = ["inkling2-mini-bare-speed"] if INKLING_TIGHT_MAC_OFFER and memory_gib >= 24 else []
         return [*leading[:1], *inkling, *leading[1:], *tiny_ids]
     if memory_gib < 48:
+        # Qwen 4 35B-A3B streams its ~11.9 GiB n-gram table from SSD on 32-47 GB Macs:
+        # 32-35 GB tight SSD mode offers Bare Speed (~24 GiB resident); 36-47 GB
+        # leads Qwen 4 with Bare Speed followed by Optimized Speed (~26 GiB resident).
+        qwen4_mid = [trio4_35b[1]] if memory_gib < 36 else [trio4_35b[1], trio4_35b[0]]
         if speed27_v2 is None:
             inkling16 = [f"{model_id}-fp16" for model_id in _INKLING_IDS] if INKLING_LEGACY_OFFER else []
-            return [trio38[0], *inkling16, *trio38[1:], *small, speed27, "gemma4-optimized-speed", speed35, quality27]
+            return [trio38[0], *inkling16, *trio38[1:], *qwen4_mid, *small, speed27, "gemma4-optimized-speed", speed35, quality27]
         return [
             trio38[0],
             *_INKLING_IDS,
             *trio38[1:],
+            *qwen4_mid,
             speed27_v2,
             speed27,
             *small,
@@ -1175,6 +1272,7 @@ def recommended_catalog_ids(
     return [
         *leading,
         *trio38,
+        *trio4_35b,
         *flash_next,
         *([speed27_v2] if speed27_v2 else []),
         speed27,
@@ -1206,10 +1304,12 @@ def recommended_models(
         if (model := catalog_model_with_id(model_id)) is not None
     ]
     if memory_gib is not None and memory_gib > 0:
-        # Mirrors shouldShowOfficialOption: never offer a model whose peak
-        # memory exceeds the machine.
+        # Mirrors shouldShowOfficialOption: never offer a model whose minimum
+        # resident memory (SSD-streamed when sidecar-capable) exceeds the Mac.
         models = [
-            model for model in models if memory_gib >= model.peak_memory_gib
+            model
+            for model in models
+            if memory_gib >= model.effective_resident_memory_gib
         ]
     return models
 
@@ -1242,8 +1342,10 @@ def evaluate_feasibility(
     ram_gib: float,
     disk_free_gib: float | None = None,
     downloaded_bytes: int = 0,
+    ngram_table: str = "auto",
 ) -> FeasibilityVerdict:
-    safe_memory_floor = model.peak_memory_gib * MEMORY_SAFETY_FACTOR
+    resident_gib = model.resident_memory_gib(ngram_table=ngram_table, ram_gib=ram_gib)
+    safe_memory_floor = resident_gib * MEMORY_SAFETY_FACTOR
     if disk_free_gib is not None and model.size_bytes > 0:
         remaining_gib = max(0, model.size_bytes - downloaded_bytes) / 1_073_741_824.0
         disk_required = remaining_gib + DOWNLOAD_HEADROOM_GIB
@@ -1251,7 +1353,7 @@ def evaluate_feasibility(
             return FeasibilityVerdict("insufficient_disk", needs_gib=disk_required)
     if chip_tier == INTEL_TIER:
         return FeasibilityVerdict("insufficient_memory", needs_gib=safe_memory_floor)
-    if ram_gib < model.peak_memory_gib:
+    if ram_gib < resident_gib:
         return FeasibilityVerdict("insufficient_memory", needs_gib=safe_memory_floor)
     if ram_gib < safe_memory_floor:
         return FeasibilityVerdict("tight_fit")

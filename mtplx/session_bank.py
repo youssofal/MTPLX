@@ -28,14 +28,19 @@ from .cache_state import (
     CacheSnapshot,
     _clone_tree,
     _is_trimmable,
+    restore_boundary_aux_state,
     restore_cache,
+    snapshot_boundary_aux_state,
     snapshot_cache,
     snapshot_cache_lazy_hybrid,
+    snapshot_untrimmable_cache,
 )
 from .cache_bank.codec import ColdEncodeInterrupted
 from .checkpoint_anchors import (
     AnchorPlan,
+    budget_bytes_for,
     default_tail_backoff,
+    record_nbytes,
     retain_checkpoints,
     system_segment_end,
     user_turn_start,
@@ -195,6 +200,180 @@ def build_bank_policy_fingerprint(
     return ";".join(f"{k}={v}" if v != "" else k for k, v in ordered)
 
 
+_DECODE_ONLY_FINGERPRINT_KEYS = frozenset(
+    {
+        "depth",
+        "adaptive",
+        "proposal_cache",
+        "online_hidden",
+        "generation_mode",
+    }
+)
+_MTP_STATE_FINGERPRINT_KEYS = frozenset(
+    {
+        "draft_head",
+        "mtp_history_policy",
+    }
+)
+_V3_HEADER_FINGERPRINT_KEYS = frozenset(
+    {
+        _FINGERPRINT_KEY_SCHEMA,
+        _FINGERPRINT_KEY_PROFILE,
+        _FINGERPRINT_KEY_KV_LAYOUT,
+        _FINGERPRINT_KEY_COMPUTE_MODE,
+    }
+)
+
+
+def _strip_fingerprint_keys(
+    fingerprint: str | None, drop_keys: frozenset[str]
+) -> str | None:
+    if fingerprint is None:
+        return None
+    raw = str(fingerprint)
+    if "=" not in raw:
+        return raw
+    kept: list[str] = []
+    for segment in raw.split(";"):
+        if not segment:
+            continue
+        key, sep, _value = segment.partition("=")
+        if sep and key.strip() in drop_keys:
+            continue
+        kept.append(segment)
+    return ";".join(kept)
+
+
+def derive_trunk_fingerprint(policy_fingerprint: str | None) -> str | None:
+    """Derive the trunk-KV-only identity by stripping decode-only, MTP-only,
+    and v3 snapshot header keys from a ``key=value;...`` policy fingerprint.
+
+    Opaque fingerprints without ``=`` (e.g. ``"policy-A"``) are returned
+    unchanged so exact string tests never collide.
+    """
+    return _strip_fingerprint_keys(
+        policy_fingerprint,
+        _DECODE_ONLY_FINGERPRINT_KEYS
+        | _MTP_STATE_FINGERPRINT_KEYS
+        | _V3_HEADER_FINGERPRINT_KEYS,
+    )
+
+
+def _decode_invariant_policy_fingerprint(
+    policy_fingerprint: str | None,
+) -> str | None:
+    return _strip_fingerprint_keys(policy_fingerprint, _DECODE_ONLY_FINGERPRINT_KEYS)
+
+
+def _has_decode_only_fingerprint_keys(fingerprint: str | None) -> bool:
+    if not fingerprint or "=" not in fingerprint:
+        return False
+    for segment in str(fingerprint).split(";"):
+        key, sep, _value = segment.partition("=")
+        if sep and key.strip() in _DECODE_ONLY_FINGERPRINT_KEYS:
+            return True
+    return False
+
+
+def _mtp_state_fingerprint(
+    policy_fingerprint: str | None,
+) -> tuple[tuple[str, str], ...]:
+    if not policy_fingerprint or "=" not in policy_fingerprint:
+        return ()
+    parts: dict[str, str] = {}
+    for segment in str(policy_fingerprint).split(";"):
+        key, sep, value = segment.partition("=")
+        if not sep:
+            continue
+        k = key.strip()
+        if k not in _MTP_STATE_FINGERPRINT_KEYS:
+            continue
+        v = value.strip()
+        if k == "mtp_history_policy" and v in _COMMITTED_CACHE_POLICIES:
+            v = "committed"
+        parts[k] = v
+    return tuple(sorted(parts.items()))
+
+
+def _entry_trunk_fingerprint(entry: Any) -> str | None:
+    explicit = getattr(entry, "trunk_fingerprint", None)
+    if explicit is not None:
+        return str(explicit)
+    return derive_trunk_fingerprint(getattr(entry, "policy_fingerprint", None))
+
+
+def _evaluate_fingerprint_match(
+    entry: Any,
+    *,
+    policy_fingerprint: str | None,
+    trunk_fingerprint: str | None,
+    mtp_history_policy: str | None,
+    draft_head_identity: str | None,
+) -> tuple[bool, bool]:
+    """Check trunk KV and MTP state compatibility separately.
+
+    Returns ``(trunk_ok, mtp_ok)``:
+    - When ``trunk_fingerprint`` is provided, trunk KV + GDN state matches on
+      ``trunk_fingerprint`` alone; differences in ``draft_head_identity``,
+      ``mtp_history_policy``, or MTP-only fingerprint keys yield
+      ``(True, False)`` so callers reuse trunk KV and reset only MTP state.
+    - When ``trunk_fingerprint`` is ``None``, legacy strict checks apply for
+      ``mtp_history_policy`` and ``draft_head_identity``, while purely
+      decode-only keys (``depth``, ``adaptive``, ``proposal_cache``,
+      ``online_hidden``, ``generation_mode``) inside ``policy_fingerprint``
+      never invalidate trunk KV reuse.
+    """
+    if trunk_fingerprint is not None:
+        entry_trunk = _entry_trunk_fingerprint(entry)
+        lookup_trunk = str(trunk_fingerprint)
+        if entry_trunk != lookup_trunk and (
+            entry_trunk is None
+            or _strip_fingerprint_keys(entry_trunk, _V3_HEADER_FINGERPRINT_KEYS)
+            != _strip_fingerprint_keys(lookup_trunk, _V3_HEADER_FINGERPRINT_KEYS)
+        ):
+            return False, False
+        mtp_policy_ok = mtp_history_policy is None or _mtp_history_policy_compatible(
+            getattr(entry, "mtp_history_policy", None), mtp_history_policy
+        )
+        draft_head_ok = (
+            draft_head_identity is None
+            or getattr(entry, "draft_head_identity", None) == draft_head_identity
+        )
+        entry_fp = getattr(entry, "policy_fingerprint", None)
+        mtp_fp_ok = (
+            policy_fingerprint is None
+            or entry_fp is None
+            or _mtp_state_fingerprint(entry_fp)
+            == _mtp_state_fingerprint(policy_fingerprint)
+        )
+        return True, bool(mtp_policy_ok and draft_head_ok and mtp_fp_ok)
+    if mtp_history_policy is not None and not _mtp_history_policy_compatible(
+        getattr(entry, "mtp_history_policy", None), mtp_history_policy
+    ):
+        return False, False
+    if (
+        draft_head_identity is not None
+        and getattr(entry, "draft_head_identity", None) != draft_head_identity
+    ):
+        return False, False
+    if policy_fingerprint is not None:
+        entry_fp = getattr(entry, "policy_fingerprint", None)
+        if entry_fp != policy_fingerprint:
+            if (
+                entry_fp is None
+                or entry_fp == ""
+                or policy_fingerprint == ""
+                or not (
+                    _has_decode_only_fingerprint_keys(entry_fp)
+                    or _has_decode_only_fingerprint_keys(policy_fingerprint)
+                )
+                or _decode_invariant_policy_fingerprint(entry_fp)
+                != _decode_invariant_policy_fingerprint(policy_fingerprint)
+            ):
+                return False, False
+    return True, True
+
+
 def _restore_identity_compatible(
     entry: "SessionBankEntry",
     *,
@@ -205,6 +384,7 @@ def _restore_identity_compatible(
     mtp_history_policy: str | None,
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
+    trunk_fingerprint: str | None = None,
     bank_schema_version: int | None = None,
     execution_profile_digest: str | None = None,
     kv_layout: str | None = None,
@@ -218,15 +398,6 @@ def _restore_identity_compatible(
     if hidden_variant is not None and entry.hidden_variant != hidden_variant:
         return False
     if template_hash is not None and entry.template_hash != template_hash:
-        return False
-    if mtp_history_policy is not None and not _mtp_history_policy_compatible(
-        entry.mtp_history_policy, mtp_history_policy
-    ):
-        return False
-    if (
-        draft_head_identity is not None
-        and entry.draft_head_identity != draft_head_identity
-    ):
         return False
     if (
         bank_schema_version is not None
@@ -243,10 +414,14 @@ def _restore_identity_compatible(
         return False
     if compute_mode is not None and getattr(entry, "compute_mode", None) != compute_mode:
         return False
-    if (
-        policy_fingerprint is not None
-        and entry.policy_fingerprint != policy_fingerprint
-    ):
+    trunk_ok, _mtp_ok = _evaluate_fingerprint_match(
+        entry,
+        policy_fingerprint=policy_fingerprint,
+        trunk_fingerprint=trunk_fingerprint,
+        mtp_history_policy=mtp_history_policy,
+        draft_head_identity=draft_head_identity,
+    )
+    if not trunk_ok:
         return False
     return True
 
@@ -1254,22 +1429,138 @@ def _cache_ref_trimmable_by(cache: list[Any] | None, tokens: int) -> bool:
 
 
 def _exact_restore_serves(entry: Any, identity: dict[str, Any]) -> bool:
-    """Mirror restore()'s gates for the exact-prefix entry."""
+    """Mirror restore()'s gates for an exact-prefix candidate entry."""
 
     if entry.live_ref_only and entry.cache_ref is None:
         return False
     if entry.live_ref_only and _lease_rewind_anchor(entry) is None:
         return False
-    if _live_entry_missing_mtp_state(entry):
-        return False
     if not _restore_identity_compatible(entry, **identity):
         return False
-    if (
-        entry.mtp_snapshot_epoch is not None
-        and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
-    ):
-        return False
+    _trunk_ok, mtp_ok = _evaluate_fingerprint_match(
+        entry,
+        policy_fingerprint=identity.get("policy_fingerprint"),
+        trunk_fingerprint=identity.get("trunk_fingerprint"),
+        mtp_history_policy=identity.get("mtp_history_policy"),
+        draft_head_identity=identity.get("draft_head_identity"),
+    )
+    if mtp_ok:
+        if _live_entry_missing_mtp_state(entry):
+            return False
+        if (
+            entry.mtp_snapshot_epoch is not None
+            and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
+        ):
+            return False
     return True
+
+
+def _preserve_pinned_checkpoints(
+    all_records: list[tuple[int, CacheSnapshot, Any]],
+    retained: list[tuple[int, CacheSnapshot, Any]],
+    *,
+    pinned_positions: set[int],
+    plan: AnchorPlan,
+) -> list[tuple[int, CacheSnapshot, Any]]:
+    """Ensure pinned ``system+tools`` boundary positions survive checkpoint retention
+    ahead of unpinned anchors while respecting the same byte/count budget."""
+    if not pinned_positions or not all_records:
+        return retained
+    by_pos = {
+        int(rec[0]): rec
+        for rec in all_records
+        if int(rec[0]) > 0 and plan.admits(int(rec[0]))
+    }
+    valid_pinned = sorted(pos for pos in pinned_positions if pos in by_pos)
+    if not valid_pinned:
+        return retained
+    retained_positions = {int(rec[0]) for rec in retained}
+    if all(pos in retained_positions for pos in valid_pinned):
+        return retained
+    budget = budget_bytes_for(by_pos.values(), plan)
+    kept: list[int] = []
+    spent = 0
+    for pos in valid_pinned:
+        size = record_nbytes(by_pos[pos])
+        if spent + size <= budget:
+            kept.append(pos)
+            spent += size
+    # Fill remaining budget from already-retained anchors, keeping newest first
+    # so tail divergence stays covered alongside the pinned preamble anchor.
+    for rec in reversed(retained):
+        pos = int(rec[0])
+        if pos in kept:
+            continue
+        size = record_nbytes(by_pos[pos])
+        if spent + size <= budget:
+            kept.append(pos)
+            spent += size
+    return [by_pos[pos] for pos in sorted(kept)]
+
+
+def _pinned_digest_map(
+    tokens: tuple[int, ...], positions: set[int]
+) -> dict[int, str]:
+    return {
+        int(pos): token_prefix_hash(tokens[: int(pos)])
+        for pos in positions
+        if 0 < int(pos) <= len(tokens)
+    }
+
+
+def _pinned_boundary_refcounts(
+    entries: Sequence["SessionBankEntry"],
+) -> dict[tuple[str, str | None, int, str], int]:
+    counts: dict[tuple[str, str | None, int, str], int] = {}
+    for entry in entries:
+        positions = getattr(entry, "pinned_boundary_positions", None)
+        if not positions:
+            continue
+        digests = getattr(entry, "_pinned_prefix_digests", None)
+        trunk_fp = _entry_trunk_fingerprint(entry)
+        for pos in positions:
+            p = int(pos)
+            if p <= 0 or p > entry.prefix_len:
+                continue
+            digest = (
+                digests.get(p)
+                if isinstance(digests, dict) and p in digests
+                else token_prefix_hash(entry.token_ids[:p])
+            )
+            key = (entry.model_path, trunk_fp, p, digest)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _entry_pinned_priority(
+    entry: "SessionBankEntry",
+    refcounts: dict[tuple[str, str | None, int, str], int],
+) -> tuple[bool, bool]:
+    """Higher tuple => protected longer during eviction.
+
+    Element 0: explicit standalone pinned preamble entry (``pinned_preamble``).
+    Element 1: entry is the sole resident holder of at least one pinned
+    ``system+tools`` boundary position (so redundant older copies evict LRU
+    first, while the last surviving holder stays ahead of unpinned turns).
+    """
+    is_preamble = bool(getattr(entry, "pinned_preamble", False))
+    positions = getattr(entry, "pinned_boundary_positions", None)
+    if not positions:
+        return (is_preamble, False)
+    digests = getattr(entry, "_pinned_prefix_digests", None)
+    trunk_fp = _entry_trunk_fingerprint(entry)
+    for pos in positions:
+        p = int(pos)
+        if p <= 0 or p > entry.prefix_len:
+            continue
+        digest = (
+            digests.get(p)
+            if isinstance(digests, dict) and p in digests
+            else token_prefix_hash(entry.token_ids[:p])
+        )
+        if refcounts.get((entry.model_path, trunk_fp, p, digest), 0) <= 1:
+            return (is_preamble, True)
+    return (is_preamble, False)
 
 
 @dataclass
@@ -1335,6 +1626,9 @@ class SessionBankEntry:
     mtp_history_policy: str | None = None
     draft_head_identity: str | None = None
     policy_fingerprint: str | None = None
+    # Split trunk-KV identity (weights, precision, template, vision/QSA, effort,
+    # scope) without decode-only or MTP-only knobs (depth, adaptive, draft_head).
+    trunk_fingerprint: str | None = None
     # V3 snapshot header (Contract C5 / Fable P2-3 / Astra B8):
     # Explicit bank schema version and execution profile digest (capturing KV
     # layout and immutable compute mode) prevent v2.13 or cross-mode state
@@ -1375,6 +1669,18 @@ class SessionBankEntry:
     # history resume at b without a seed re-forward — re-running token b-1
     # would advance recurrent state twice and break exactness.
     gdn_boundaries: list[tuple[int, CacheSnapshot, Any]] = field(default_factory=list)
+    # Pinned boundary token offsets (e.g. immediately after system + tools
+    # preamble) preserved ahead of unpinned checkpoints during retention,
+    # boundary shedding, and eviction so compaction keeps 100% preamble reuse.
+    pinned_boundary_positions: set[int] = field(default_factory=set)
+    # Marks a dedicated pinned preamble entry prioritized during eviction.
+    pinned_preamble: bool = False
+    # Per-boundary auxiliary state (e.g. QSA indexer pending raw keys /
+    # M-RoPE tail positions, trimmable conv history) keyed by token offset.
+    boundary_aux_state: dict[int, dict[str, Any]] = field(default_factory=dict)
+    _pinned_prefix_digests: dict[int, str] = field(
+        default_factory=dict, repr=False, compare=False
+    )
     # kvcache-v2: SSD-restored entries defer boundary decode (exact restores
     # never need them); the loader fills gdn_boundaries on first partial use.
     gdn_boundary_loader: Any = None
@@ -1440,6 +1746,9 @@ class SessionBankEntry:
 
         self.release_live_refs()
         self.gdn_boundaries = []
+        self.pinned_boundary_positions = set()
+        self.boundary_aux_state = {}
+        self._pinned_prefix_digests = {}
         self.gdn_boundary_loader = None
         if not keep_logits:
             self.logits = None
@@ -1619,6 +1928,10 @@ class SessionBankRestore:
     ssd_cached_tokens: int = 0
     ssd_restore_s: float = 0.0
     extra_state: dict[str, Any] | None = None
+    # True when trunk KV + GDN state was reused via trunk_fingerprint match
+    # while incompatible MTP state (e.g. different draft head or policy) was
+    # cleanly reset instead of triggering a full re-prefill.
+    mtp_state_reset: bool = False
 
 
 class QueuedPersistenceCancelError(RuntimeError):
@@ -2136,6 +2449,7 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int | None = None,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -2147,12 +2461,17 @@ class SessionBank:
         nbytes_override: int | None = None,
         extra_state: dict[str, Any] | None = None,
         gdn_boundaries: list[tuple[int, CacheSnapshot]] | None = None,
+        pinned_boundaries: Sequence[int] | None = None,
+        system_tools_end: int | None = None,
+        pinned_preamble: bool = False,
+        boundary_aux_state: dict[int, dict[str, Any]] | None = None,
         timing_out: dict[str, Any] | None = None,
         lease_kv_offset: int | None = None,
         lease_mtp_offset: int | None = None,
         resumed_at: int | None = None,
         boundary_logits: tuple[int, Any] | None = None,
     ) -> SessionBankEntry | None:
+        raw_policy_fp = policy_fingerprint
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -2169,6 +2488,11 @@ class SessionBank:
             for_write=True,
         )
         policy_fingerprint = eff_policy_fp
+        eff_trunk_fp = (
+            str(trunk_fingerprint)
+            if trunk_fingerprint is not None
+            else derive_trunk_fingerprint(raw_policy_fp)
+        )
         # lease_kv_offset / lease_mtp_offset: where the entry's own tokens end
         # in a leased cache that already ran past them (return_lease); by
         # default, where the cache is now.
@@ -2215,6 +2539,61 @@ class SessionBank:
         # supplies no records can inherit one. A put whose own records are all
         # shed to fit its budget stores none and reads none back (#696).
         inherited_loader = None
+        pinned_set: set[int] = {
+            int(p)
+            for p in (pinned_boundaries or ())
+            if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
+        }
+        explicit_sys_end = (
+            int(system_tools_end)
+            if system_tools_end is not None and 0 < int(system_tools_end) <= len(tokens)
+            else None
+        )
+        if explicit_sys_end is not None and _restorable_boundary(tokens, explicit_sys_end):
+            pinned_set.add(explicit_sys_end)
+        if pinned_preamble and _restorable_boundary(tokens, len(tokens)):
+            pinned_set.add(len(tokens))
+        merged_aux: dict[int, dict[str, Any]] = {}
+        if boundary_aux_state:
+            for raw_pos, aux_val in boundary_aux_state.items():
+                pos = int(raw_pos)
+                if 0 < pos <= len(tokens) and aux_val and _restorable_boundary(tokens, pos):
+                    merged_aux[pos] = _clone_tree(aux_val)
+
+        def _donor_compatible(candidate: SessionBankEntry) -> bool:
+            return _restore_identity_compatible(
+                candidate,
+                model_path=str(runtime.model_path),
+                mtp_enabled=bool(runtime.mtp_enabled),
+                hidden_variant=hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
+                bank_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
+            )
+
+        def _inherit_pinned_and_aux(donor: SessionBankEntry) -> None:
+            for p in getattr(donor, "pinned_boundary_positions", None) or ():
+                pos = int(p)
+                if 0 < pos <= len(tokens) and _restorable_boundary(tokens, pos):
+                    pinned_set.add(pos)
+            donor_aux = getattr(donor, "boundary_aux_state", None)
+            if isinstance(donor_aux, dict):
+                for raw_pos, aux_val in donor_aux.items():
+                    pos = int(raw_pos)
+                    if (
+                        0 < pos <= len(tokens)
+                        and pos not in merged_aux
+                        and aux_val
+                        and _restorable_boundary(tokens, pos)
+                    ):
+                        merged_aux[pos] = _clone_tree(aux_val)
+
         if not normalized_boundaries:
             # Same-key replacement must not lose interior boundaries: the idle
             # postcommit re-put of a prompt-boundary entry (which restores
@@ -2224,95 +2603,55 @@ class SessionBank:
             # Boundaries describe the token prefix, so an identical key keeps
             # them valid.
             prior = self._entries.get(tokens)
-            if prior is not None and _restore_identity_compatible(
-                prior,
-                model_path=str(runtime.model_path),
-                mtp_enabled=bool(runtime.mtp_enabled),
-                hidden_variant=hidden_variant,
-                template_hash=template_hash,
-                mtp_history_policy=mtp_history_policy,
-                draft_head_identity=draft_head_identity,
-                policy_fingerprint=policy_fingerprint,
-                bank_schema_version=eff_schema_ver,
-                execution_profile_digest=eff_profile_digest,
-                kv_layout=eff_kv_layout,
-                compute_mode=eff_compute_mode,
-            ):
+            if prior is not None and _donor_compatible(prior):
                 if prior.gdn_boundaries:
                     normalized_boundaries = list(prior.gdn_boundaries)
                 inherited_loader = getattr(prior, "gdn_boundary_loader", None)
+                _inherit_pinned_and_aux(prior)
             if not normalized_boundaries and inherited_loader is None:
-                # Prefix-entry inheritance (#121, 2026-07-16): boundary
-                # records describe token PREFIXES, so any stored entry that
-                # is a strict prefix of the new tokens carries records that
-                # stay valid verbatim for the new entry. Put sites that have
-                # no PromptState in scope (generation-final commits) would
-                # otherwise store boundary-less entries and push the next
-                # divergent agent turn onto the fail-closed cold path.
-                prefix_donor = self.longest_prefix(tokens)
-                if prefix_donor is not None and _restore_identity_compatible(
-                    prefix_donor,
-                    model_path=str(runtime.model_path),
-                    mtp_enabled=bool(runtime.mtp_enabled),
-                    hidden_variant=hidden_variant,
-                    template_hash=template_hash,
-                    mtp_history_policy=mtp_history_policy,
-                    draft_head_identity=draft_head_identity,
-                    policy_fingerprint=policy_fingerprint,
-                    bank_schema_version=eff_schema_ver,
-                    execution_profile_digest=eff_profile_digest,
-                    kv_layout=eff_kv_layout,
-                    compute_mode=eff_compute_mode,
-                ):
-                    # A loader-backed donor (exact SSD restore after a
-                    # restart) counts too: its records live on disk behind
-                    # the loader, and sharing the loader callable is safe —
-                    # it is a pure re-read of the donor's payload.
+                # Prefix-entry inheritance (#121, 2026-07-16): walk matching
+                # prefixes longest-first so a mismatched-effort/scope entry
+                # never hides a valid shorter prefix donor (C2).
+                prefix_donor = self.longest_prefix(tokens, predicate=_donor_compatible)
+                if prefix_donor is not None:
                     normalized_boundaries = list(prefix_donor.gdn_boundaries)
                     inherited_loader = getattr(
                         prefix_donor, "gdn_boundary_loader", None
                     )
+                    _inherit_pinned_and_aux(prefix_donor)
         else:
-            # Supplied records can lack ones only the stored prefix holds:
-            # the generation-final commit hands over the prefill's
-            # checkpoints (#637), while the prompt-end anchor lives on the
-            # prompt's lease (prompt_lease_fields), and a retry resumes from
-            # that anchor with the logits kept beside it (#661). Records
-            # describe token prefixes, so the donor's stay valid when it was
-            # written under this entry's identity (a record's hidden state
-            # follows the hidden variant); supplied ones win a shared
-            # position. A loader-backed donor is left alone: its records are
-            # not in memory to merge.
-            prefix_donor = self.longest_prefix(tokens)
-            if (
-                prefix_donor is not None
-                and prefix_donor.gdn_boundaries
-                and getattr(prefix_donor, "gdn_boundary_loader", None) is None
-                and _restore_identity_compatible(
-                    prefix_donor,
-                    model_path=str(runtime.model_path),
-                    mtp_enabled=bool(runtime.mtp_enabled),
-                    hidden_variant=hidden_variant,
-                    template_hash=template_hash,
-                    mtp_history_policy=mtp_history_policy,
-                    draft_head_identity=draft_head_identity,
-                    policy_fingerprint=policy_fingerprint,
-                    bank_schema_version=eff_schema_ver,
-                    execution_profile_digest=eff_profile_digest,
-                    kv_layout=eff_kv_layout,
-                    compute_mode=eff_compute_mode,
-                )
-            ):
-                supplied = {position for position, _state, _hidden in normalized_boundaries}
-                normalized_boundaries = sorted(
-                    normalized_boundaries
-                    + [
-                        (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-                        for r in prefix_donor.gdn_boundaries
-                        if 0 < int(r[0]) <= len(tokens) and int(r[0]) not in supplied
-                    ],
-                    key=lambda item: item[0],
-                )
+            # Merge missing checkpoints and pinned system+tools anchors from
+            # the longest identity-compatible stored prefix donor.
+            prefix_donor = self.longest_prefix(
+                tokens,
+                predicate=lambda cand: (
+                    bool(cand.gdn_boundaries or cand.pinned_boundary_positions or cand.boundary_aux_state)
+                    and getattr(cand, "gdn_boundary_loader", None) is None
+                    and _donor_compatible(cand)
+                ),
+            )
+            if prefix_donor is not None:
+                if prefix_donor.gdn_boundaries:
+                    supplied = {position for position, _state, _hidden in normalized_boundaries}
+                    normalized_boundaries = sorted(
+                        normalized_boundaries
+                        + [
+                            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
+                            for r in prefix_donor.gdn_boundaries
+                            if 0 < int(r[0]) <= len(tokens) and int(r[0]) not in supplied
+                        ],
+                        key=lambda item: item[0],
+                    )
+                _inherit_pinned_and_aux(prefix_donor)
+        detected_sys_end = (
+            explicit_sys_end if explicit_sys_end is not None else system_segment_end(tokens)
+        )
+        if (
+            detected_sys_end is not None
+            and any(int(r[0]) == detected_sys_end for r in normalized_boundaries)
+            and _restorable_boundary(tokens, detected_sys_end)
+        ):
+            pinned_set.add(int(detected_sys_end))
         if normalized_boundaries:
             # Every stored set keeps its anchors within the checkpoint budget,
             # whatever produced it (a prefill, an inheriting commit, a set
@@ -2336,17 +2675,22 @@ class SessionBank:
                 if prompt_end_pos - tail_backoff < last_img_end <= len(tokens):
                     prompt_end_pos = len(tokens)
                     tail_backoff = 0
-            normalized_boundaries = retain_checkpoints(
-                normalized_boundaries,
-                AnchorPlan(
-                    budget_bytes=self.checkpoint_budget_bytes,
-                    prompt_end=prompt_end_pos,
-                    tail_backoff=tail_backoff,
-                    restore_point=resumed_at or None,
-                    image_spans=img_spans,
-                    system_end=system_segment_end(tokens),
-                    turn_start=user_turn_start(tokens),
-                ),
+            anchor_plan = AnchorPlan(
+                budget_bytes=self.checkpoint_budget_bytes,
+                prompt_end=prompt_end_pos,
+                tail_backoff=tail_backoff,
+                restore_point=resumed_at or None,
+                image_spans=img_spans,
+                system_end=detected_sys_end,
+                turn_start=user_turn_start(tokens),
+            )
+            all_boundaries = list(normalized_boundaries)
+            retained_boundaries = retain_checkpoints(all_boundaries, anchor_plan)
+            normalized_boundaries = _preserve_pinned_checkpoints(
+                all_boundaries,
+                retained_boundaries,
+                pinned_positions=pinned_set,
+                plan=anchor_plan,
             )
         def _valid_boundary_logits(
             boundaries: list[Any],
@@ -2421,7 +2765,8 @@ class SessionBank:
                         (
                             r
                             for r in reversed(earlier_boundaries)
-                            if bl_pos is not None and int(r[0]) == bl_pos
+                            if (bl_pos is not None and int(r[0]) == bl_pos)
+                            or int(r[0]) in pinned_set
                         ),
                         earlier_boundaries[-1],
                     )
@@ -2431,10 +2776,16 @@ class SessionBank:
                 + _live_cache_nbytes(mtp_history_cache_ref)
             )
             kept_boundary_logits = _valid_boundary_logits(lease_boundaries)
+            lease_aux_map = {
+                pos: val
+                for pos, val in merged_aux.items()
+                if pos == len(tokens) or any(int(r[0]) == pos for r in lease_boundaries)
+            }
             base_aux_nbytes = (
                 _tree_nbytes(logits)
                 + _tree_nbytes(hidden)
                 + _tree_nbytes(kept_mtp_history)
+                + _tree_nbytes(lease_aux_map)
             )
             boundary_logits_nbytes = (
                 _tree_nbytes(kept_boundary_logits[1])
@@ -2465,7 +2816,15 @@ class SessionBank:
                         + boundaries_nbytes
                         > lease_budget
                     ):
-                        dropped = lease_boundaries.pop(0)
+                        drop_idx = next(
+                            (
+                                idx
+                                for idx, rec in enumerate(lease_boundaries)
+                                if int(rec[0]) not in pinned_set
+                            ),
+                            0,
+                        )
+                        dropped = lease_boundaries.pop(drop_idx)
                         boundaries_nbytes -= _snapshot_nbytes(
                             dropped[1]
                         ) + _tree_nbytes(dropped[2])
@@ -2474,6 +2833,18 @@ class SessionBank:
                         _tree_nbytes(kept_boundary_logits[1])
                         if kept_boundary_logits is not None
                         else 0
+                    )
+                    lease_aux_map = {
+                        pos: val
+                        for pos, val in merged_aux.items()
+                        if pos == len(tokens)
+                        or any(int(r[0]) == pos for r in lease_boundaries)
+                    }
+                    base_aux_nbytes = (
+                        _tree_nbytes(logits)
+                        + _tree_nbytes(hidden)
+                        + _tree_nbytes(kept_mtp_history)
+                        + _tree_nbytes(lease_aux_map)
                     )
             if lease_kv_offset is not None:
                 recorded_kv_offset: int | None = int(lease_kv_offset)
@@ -2510,6 +2881,14 @@ class SessionBank:
             else:
                 recorded_mtp_offset = None
                 recorded_mtp_is_tensor = False
+            lease_kept_positions = {int(r[0]) for r in lease_boundaries}
+            lease_pinned = {
+                p
+                for p in pinned_set
+                if p in lease_kept_positions
+                or (pinned_preamble and p == len(tokens))
+                or (not cache_has_recurrent and p <= len(tokens))
+            }
             entry = SessionBankEntry(
                 token_ids=tokens,
                 token_hash=token_prefix_hash(tokens),
@@ -2536,6 +2915,7 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=eff_trunk_fp,
                 bank_schema_version=eff_schema_ver,
                 execution_profile_digest=eff_profile_digest,
                 kv_layout=eff_kv_layout,
@@ -2557,6 +2937,10 @@ class SessionBank:
                 restore_floor_tokens=cache_restore_floor,
                 window_nbytes=cache_window_nbytes,
                 gdn_boundaries=list(lease_boundaries),
+                pinned_boundary_positions=lease_pinned,
+                pinned_preamble=bool(pinned_preamble),
+                boundary_aux_state=lease_aux_map,
+                _pinned_prefix_digests=_pinned_digest_map(tokens, lease_pinned),
                 lease_kv_offset=recorded_kv_offset,
                 lease_mtp_offset=recorded_mtp_offset,
                 lease_kv_offset_is_tensor=recorded_kv_is_tensor,
@@ -2668,12 +3052,21 @@ class SessionBank:
             if kept_boundary_logits is not None
             else 0
         )
+        kept_aux_map = {
+            pos: val
+            for pos, val in merged_aux.items()
+            if pos == len(tokens)
+            or any(int(r[0]) == pos for r in normalized_boundaries)
+            or (not cache_has_recurrent and pos in pinned_set)
+        }
+        aux_nbytes = _tree_nbytes(kept_aux_map)
         computed_nbytes = (
             _snapshot_nbytes(snapshot)
             + _tree_nbytes(logits)
             + _tree_nbytes(hidden)
             + _tree_nbytes(mtp_history_snapshot)
             + boundary_logits_nbytes
+            + aux_nbytes
             + sum(
                 _snapshot_nbytes(r[1]) + _tree_nbytes(r[2])
                 for r in normalized_boundaries
@@ -2699,7 +3092,10 @@ class SessionBank:
             and entry_nbytes > shed_budget
         ):
             kept, shed_nbytes, shed = self._shed_boundaries_to_fit(
-                normalized_boundaries, entry_nbytes, budget=shed_budget
+                normalized_boundaries,
+                entry_nbytes,
+                budget=shed_budget,
+                pinned_positions=pinned_set,
             )
             # Only apply a shed that actually rescues the entry. When the BASE
             # snapshot alone is over budget, dropping records changes nothing
@@ -2712,6 +3108,18 @@ class SessionBank:
                 ):
                     kept_boundary_logits = None
                     entry_nbytes = max(0, int(entry_nbytes) - boundary_logits_nbytes)
+                kept_b_positions = {int(r[0]) for r in normalized_boundaries}
+                new_aux_map = {
+                    pos: val
+                    for pos, val in kept_aux_map.items()
+                    if pos == len(tokens)
+                    or pos in kept_b_positions
+                    or (not cache_has_recurrent and pos in pinned_set)
+                }
+                if len(new_aux_map) != len(kept_aux_map):
+                    dropped_aux_bytes = aux_nbytes - _tree_nbytes(new_aux_map)
+                    kept_aux_map = new_aux_map
+                    entry_nbytes = max(0, int(entry_nbytes) - max(0, dropped_aux_bytes))
                 self.boundary_shed_puts += 1
                 self.boundary_shed_records += shed
                 self.eviction_log.append(
@@ -2748,6 +3156,14 @@ class SessionBank:
             )
             self._record_oversized_skip(session_id, tokens, int(entry_nbytes))
             return None
+        kept_boundary_pos_set = {int(r[0]) for r in normalized_boundaries}
+        final_pinned = {
+            p
+            for p in pinned_set
+            if p in kept_boundary_pos_set
+            or (pinned_preamble and p == len(tokens))
+            or (not cache_has_recurrent and p <= len(tokens))
+        }
         entry = SessionBankEntry(
             token_ids=tokens,
             token_hash=token_prefix_hash(tokens),
@@ -2765,6 +3181,7 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=eff_trunk_fp,
             bank_schema_version=eff_schema_ver,
             execution_profile_digest=eff_profile_digest,
             kv_layout=eff_kv_layout,
@@ -2783,6 +3200,10 @@ class SessionBank:
             window_nbytes=cache_window_nbytes,
             boundary_logits=kept_boundary_logits,
             gdn_boundaries=list(normalized_boundaries),
+            pinned_boundary_positions=final_pinned,
+            pinned_preamble=bool(pinned_preamble),
+            boundary_aux_state=kept_aux_map,
+            _pinned_prefix_digests=_pinned_digest_map(tokens, final_pinned),
             gdn_boundary_loader=(
                 inherited_loader if not normalized_boundaries else None
             ),
@@ -2815,6 +3236,7 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int | None = None,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -2823,7 +3245,14 @@ class SessionBank:
         snapshot_epoch: int = 0,
         mtp_snapshot_epoch: int | None = None,
         nbytes_override: int | None = None,
+        gdn_boundaries: list[tuple[int, CacheSnapshot, Any]] | None = None,
+        has_recurrent: bool = False,
+        pinned_boundaries: Sequence[int] | None = None,
+        system_tools_end: int | None = None,
+        pinned_preamble: bool = False,
+        boundary_aux_state: dict[int, dict[str, Any]] | None = None,
     ) -> SessionBankEntry | None:
+        raw_policy_fp = policy_fingerprint
         (
             eff_schema_ver,
             eff_profile_digest,
@@ -2840,6 +3269,11 @@ class SessionBank:
             for_write=True,
         )
         policy_fingerprint = eff_policy_fp
+        eff_trunk_fp = (
+            str(trunk_fingerprint)
+            if trunk_fingerprint is not None
+            else derive_trunk_fingerprint(raw_policy_fp)
+        )
         tokens = as_token_tuple(token_ids)
         if not tokens:
             raise ValueError("cannot store an empty prefix")
@@ -2849,11 +3283,39 @@ class SessionBank:
         self.last_put_nbytes = 0
         self.last_put_skipped_oversized_snapshot = False
         self._touch_session(session_id)
+        norm_boundaries = sorted(
+            (
+                (int(r[0]), r[1], r[2] if len(r) > 2 else None)
+                for r in (gdn_boundaries or ())
+                if 0 < int(r[0]) <= len(tokens)
+            ),
+            key=lambda item: item[0],
+        )
+        snap_aux = {
+            int(k): _clone_tree(v)
+            for k, v in (boundary_aux_state or {}).items()
+            if 0 < int(k) <= len(tokens) and v and _restorable_boundary(tokens, int(k))
+        }
+        snap_pinned = {
+            int(p)
+            for p in (pinned_boundaries or ())
+            if 0 < int(p) <= len(tokens) and _restorable_boundary(tokens, int(p))
+        }
+        if (
+            system_tools_end is not None
+            and 0 < int(system_tools_end) <= len(tokens)
+            and _restorable_boundary(tokens, int(system_tools_end))
+        ):
+            snap_pinned.add(int(system_tools_end))
+        if pinned_preamble and _restorable_boundary(tokens, len(tokens)):
+            snap_pinned.add(len(tokens))
         computed_nbytes = (
             _snapshot_nbytes(cache_snapshot)
             + _tree_nbytes(logits)
             + _tree_nbytes(hidden)
             + _tree_nbytes(mtp_history_snapshot)
+            + _tree_nbytes(snap_aux)
+            + sum(_snapshot_nbytes(r[1]) + _tree_nbytes(r[2]) for r in norm_boundaries)
         )
         entry_nbytes = int(nbytes_override if nbytes_override is not None else computed_nbytes)
         self.last_put_nbytes = int(entry_nbytes)
@@ -2891,6 +3353,7 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=eff_trunk_fp,
             bank_schema_version=eff_schema_ver,
             execution_profile_digest=eff_profile_digest,
             kv_layout=eff_kv_layout,
@@ -2902,6 +3365,12 @@ class SessionBank:
                 if mtp_snapshot_epoch is not None
                 else (int(snapshot_epoch) if mtp_history_snapshot is not None else None)
             ),
+            has_recurrent=bool(has_recurrent or norm_boundaries),
+            gdn_boundaries=norm_boundaries,
+            pinned_boundary_positions=snap_pinned,
+            pinned_preamble=bool(pinned_preamble),
+            boundary_aux_state=snap_aux,
+            _pinned_prefix_digests=_pinned_digest_map(tokens, snap_pinned),
         )
         self._enqueue_cold_entry(entry)
         self._seed_entry_hits_on_insert(tokens, entry)
@@ -2910,6 +3379,196 @@ class SessionBank:
         self._supersede_contained_prefixes(tokens)
         self._evict_if_needed(protected_tokens=tokens)
         return entry
+
+    def pin_system_tools_boundary(
+        self,
+        *,
+        runtime: MTPLXRuntime,
+        token_ids: list[int] | tuple[int, ...],
+        cache: list[Any],
+        logits: Any = None,
+        hidden: Any | None = None,
+        system_tools_end: int | None = None,
+        hidden_variant: str | None = None,
+        session_id: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        mtp_history_snapshot: Any | None = None,
+        snapshot_epoch: int | None = None,
+        mtp_snapshot_epoch: int | None = None,
+        extra_state: dict[str, Any] | None = None,
+    ) -> SessionBankEntry | None:
+        """Capture and pin a GDN + auxiliary state (conv history + QSA indexer
+        pending keys) boundary right after the ``system + tools`` preamble.
+
+        Pinned preamble boundaries are kept ahead of unpinned checkpoints
+        during retention, shedding, and entry eviction so context compaction
+        (``/compact``) hits 100% of ``system + tools``.
+        """
+        tokens = as_token_tuple(token_ids)
+        if not tokens:
+            raise ValueError("cannot pin an empty system+tools preamble")
+        pin_pos = len(tokens) if system_tools_end is None else int(system_tools_end)
+        if not (0 < pin_pos <= len(tokens)):
+            raise ValueError(
+                f"system_tools_end ({pin_pos}) must be in 1..{len(tokens)}"
+            )
+        if not _restorable_boundary(tokens, pin_pos):
+            return None
+        has_rec = any(not _is_trimmable(layer) for layer in (cache or ()))
+        boundaries: list[tuple[int, CacheSnapshot, Any]] = []
+        if has_rec and pin_pos == len(tokens):
+            boundaries.append(
+                (pin_pos, snapshot_untrimmable_cache(cache), _clone_tree(hidden))
+            )
+        aux = snapshot_boundary_aux_state(cache, position=pin_pos)
+        aux_map = {pin_pos: aux} if aux else None
+        epoch = len(tokens) if snapshot_epoch is None else int(snapshot_epoch)
+        return self.put(
+            runtime=runtime,
+            token_ids=tokens,
+            cache=cache,
+            logits=logits,
+            hidden=hidden,
+            hidden_variant=hidden_variant,
+            keep_live_ref=False,
+            session_id=session_id,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            mtp_history_snapshot=mtp_history_snapshot,
+            snapshot_epoch=epoch,
+            mtp_snapshot_epoch=mtp_snapshot_epoch,
+            extra_state=extra_state,
+            gdn_boundaries=boundaries or None,
+            pinned_boundaries=(pin_pos,),
+            system_tools_end=pin_pos,
+            pinned_preamble=(pin_pos == len(tokens)),
+            boundary_aux_state=aux_map,
+        )
+
+    def fold_reply_boundary(
+        self,
+        *,
+        runtime: MTPLXRuntime,
+        token_ids: list[int] | tuple[int, ...],
+        cache: list[Any],
+        logits: Any = None,
+        hidden: Any | None = None,
+        hidden_variant: str | None = None,
+        session_id: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+        mtp_history_snapshot: Any | None = None,
+        mtp_history_cache_ref: list[Any] | None = None,
+        snapshot_epoch: int | None = None,
+        mtp_snapshot_epoch: int | None = None,
+        keep_live_ref: bool = False,
+        extra_state: dict[str, Any] | None = None,
+        gdn_boundaries: Sequence[tuple[int, CacheSnapshot, Any]] | None = None,
+        system_tools_end: int | None = None,
+        system_tools_boundary: tuple[int, CacheSnapshot, Any] | None = None,
+        boundary_aux_state: dict[int, dict[str, Any]] | None = None,
+        timing_out: dict[str, Any] | None = None,
+    ) -> SessionBankEntry | None:
+        """Fold clean assistant reply-boundary state (KV + GDN recurrent state
+        + conv history + QSA indexer pending keys) at assistant turn end.
+
+        Avoids re-prefilling the generated assistant reply on the next turn of
+        a multi-turn tool loop while automatically inheriting any pinned
+        ``system + tools`` boundary from the session's prefix donor.
+        """
+        tokens = as_token_tuple(token_ids)
+        if not tokens:
+            raise ValueError("cannot fold an empty reply boundary")
+        reply_pos = len(tokens)
+        boundaries: list[tuple[int, CacheSnapshot, Any]] = [
+            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
+            for r in (gdn_boundaries or ())
+            if 0 < int(r[0]) <= reply_pos
+        ]
+        pinned: list[int] = []
+        if system_tools_boundary is not None:
+            stb_pos = int(system_tools_boundary[0])
+            if 0 < stb_pos <= reply_pos and _restorable_boundary(tokens, stb_pos):
+                boundaries = [r for r in boundaries if int(r[0]) != stb_pos]
+                boundaries.append(
+                    (
+                        stb_pos,
+                        system_tools_boundary[1],
+                        system_tools_boundary[2]
+                        if len(system_tools_boundary) > 2
+                        else None,
+                    )
+                )
+                pinned.append(stb_pos)
+        if system_tools_end is not None:
+            pinned.append(int(system_tools_end))
+        has_rec = any(not _is_trimmable(layer) for layer in (cache or ()))
+        if has_rec and _restorable_boundary(tokens, reply_pos):
+            boundaries = [r for r in boundaries if int(r[0]) != reply_pos]
+            boundaries.append(
+                (reply_pos, snapshot_untrimmable_cache(cache), _clone_tree(hidden))
+            )
+        aux_map: dict[int, dict[str, Any]] = {}
+        if boundary_aux_state:
+            for k, v in boundary_aux_state.items():
+                if v:
+                    aux_map[int(k)] = v
+        if _restorable_boundary(tokens, reply_pos):
+            reply_aux = snapshot_boundary_aux_state(cache, position=reply_pos)
+            if reply_aux:
+                aux_map[reply_pos] = reply_aux
+        epoch = reply_pos if snapshot_epoch is None else int(snapshot_epoch)
+        return self.put(
+            runtime=runtime,
+            token_ids=tokens,
+            cache=cache,
+            logits=logits,
+            hidden=hidden,
+            hidden_variant=hidden_variant,
+            keep_live_ref=keep_live_ref,
+            session_id=session_id,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            mtp_history_snapshot=mtp_history_snapshot,
+            mtp_history_cache_ref=mtp_history_cache_ref,
+            snapshot_epoch=epoch,
+            mtp_snapshot_epoch=mtp_snapshot_epoch,
+            extra_state=extra_state,
+            gdn_boundaries=boundaries or None,
+            pinned_boundaries=pinned or None,
+            system_tools_end=system_tools_end,
+            boundary_aux_state=aux_map or None,
+            timing_out=timing_out,
+        )
 
     def shares_ram_prefix(
         self, token_ids: list[int] | tuple[int, ...], *, min_tokens: int
@@ -2958,13 +3617,48 @@ class SessionBank:
                 best = matched
         return best
 
-    def longest_prefix(self, token_ids: list[int] | tuple[int, ...]) -> SessionBankEntry | None:
+    def iter_prefixes(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        predicate: Callable[[SessionBankEntry], bool] | None = None,
+    ) -> list[SessionBankEntry]:
+        """Return every RAM entry that is an exact token prefix of ``token_ids``,
+        ordered longest-first (most recently accessed first on a tie)."""
+        tokens = as_token_tuple(token_ids)
+        token_len = len(tokens)
+        matches = [
+            entry
+            for prefix, entry in self._entries.items()
+            if len(prefix) <= token_len and tokens[: len(prefix)] == prefix
+        ]
+        if len(matches) > 1:
+            matches.sort(
+                key=lambda entry: (
+                    entry.prefix_len,
+                    entry.last_access_s,
+                    entry.created_at_s,
+                ),
+                reverse=True,
+            )
+        if predicate is not None:
+            matches = [entry for entry in matches if predicate(entry)]
+        return matches
+
+    def longest_prefix(
+        self,
+        token_ids: list[int] | tuple[int, ...],
+        *,
+        predicate: Callable[[SessionBankEntry], bool] | None = None,
+    ) -> SessionBankEntry | None:
         tokens = as_token_tuple(token_ids)
         best: SessionBankEntry | None = None
         for prefix, entry in self._entries.items():
             if len(prefix) > len(tokens):
                 continue
             if tokens[: len(prefix)] != prefix:
+                continue
+            if predicate is not None and not predicate(entry):
                 continue
             if best is None or len(prefix) > len(best.token_ids):
                 best = entry
@@ -3068,12 +3762,18 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
     ) -> int:
         """Longest SSD entry that is a whole prefix of ``token_ids`` (0 when
         none, or without a cold tier). Manifest only: nothing is hydrated."""
         probe = getattr(self.cold_tier, "exact_prefix_len", None)
         if not callable(probe):
             return 0
+        extra_kwargs: dict[str, Any] = {}
+        if trunk_fingerprint is not None and getattr(
+            self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
+        ):
+            extra_kwargs["trunk_fingerprint"] = trunk_fingerprint
         return int(
             probe(
                 token_ids,
@@ -3084,6 +3784,7 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                **extra_kwargs,
             )
             or 0
         )
@@ -3104,6 +3805,7 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int | None = None,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -3266,6 +3968,7 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
                 bank_schema_version=eff_schema_ver,
                 execution_profile_digest=eff_profile_digest,
                 kv_layout=eff_kv_layout,
@@ -3469,6 +4172,7 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
             bank_schema_version=eff_schema_ver,
             execution_profile_digest=eff_profile_digest,
             kv_layout=eff_kv_layout,
@@ -3550,6 +4254,7 @@ class SessionBank:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int = BANK_SCHEMA_VERSION,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -3587,6 +4292,10 @@ class SessionBank:
             self.cold_tier, "SUPPORTS_MIN_RESTORE_POINT", False
         ):
             lookup_kwargs["min_restore_point"] = int(min_restore_point)
+        if trunk_fingerprint is not None and getattr(
+            self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
+        ):
+            lookup_kwargs["trunk_fingerprint"] = trunk_fingerprint
         result = lookup(
             tokens,
             model_path=model_path,
@@ -3658,14 +4367,26 @@ class SessionBank:
                     for r in record_boundaries
                 )
             )
+        cold_tokens = as_token_tuple(record.token_ids)
+        cold_pinned = {
+            int(p)
+            for p in (getattr(record, "pinned_boundary_positions", ()) or ())
+            if 0 < int(p) <= len(cold_tokens)
+        }
         entry = SessionBankEntry(
-            token_ids=as_token_tuple(record.token_ids),
+            token_ids=cold_tokens,
             token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
             has_recurrent=bool(
                 getattr(record, "has_recurrent", False)
                 or metadata.get("has_recurrent", False)
             ),
             gdn_boundaries=record_boundaries,
+            pinned_boundary_positions=cold_pinned,
+            pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
+            boundary_aux_state=dict(
+                getattr(record, "boundary_aux_state", None) or {}
+            ),
+            _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or model_path),
             mtp_enabled=bool(metadata.get("mtp_enabled", mtp_enabled)),
@@ -3679,6 +4400,10 @@ class SessionBank:
             mtp_history_policy=metadata.get("mtp_history_policy"),
             draft_head_identity=metadata.get("draft_head_identity"),
             policy_fingerprint=metadata.get("policy_fingerprint"),
+            trunk_fingerprint=(
+                metadata.get("trunk_fingerprint")
+                or derive_trunk_fingerprint(metadata.get("policy_fingerprint"))
+            ),
             bank_schema_version=record_schema,
             execution_profile_digest=record_digest,
             kv_layout=record_kv_layout,
@@ -3822,6 +4547,7 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int | None = None,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -3884,6 +4610,7 @@ class SessionBank:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
                 bank_schema_version=eff_schema_ver,
                 execution_profile_digest=eff_profile_digest,
                 kv_layout=eff_kv_layout,
@@ -3894,8 +4621,10 @@ class SessionBank:
                 mtp_cache_factory=mtp_cache_factory,
             )
 
-        entry = self.longest_prefix(token_ids)
-        if entry is None:
+        tokens = as_token_tuple(token_ids)
+        lookup_len = len(tokens)
+        candidates = self.iter_prefixes(tokens)
+        if not candidates:
             self.last_miss_reason = (
                 CacheMissReason.PREFIX_DIVERGENCE_AT_TOKEN.value
                 if self._entries
@@ -3904,211 +4633,256 @@ class SessionBank:
             if self.last_prefix_diagnostic is not None:
                 self.last_prefix_diagnostic["miss_reason"] = self.last_miss_reason
             return cold_fallback()
-        refused = entry
-        if entry.model_path != str(runtime.model_path):
-            self.last_miss_reason = CacheMissReason.MODEL_MISMATCH.value
-            return cold_fallback()
-        if hidden_variant is not None and entry.hidden_variant != hidden_variant:
-            self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
-            return cold_fallback()
-        if template_hash is not None and entry.template_hash != template_hash:
-            self.last_miss_reason = CacheMissReason.TEMPLATE_MISMATCH.value
-            return cold_fallback()
-        if mtp_history_policy is not None and not _mtp_history_policy_compatible(
-            entry.mtp_history_policy, mtp_history_policy
-        ):
-            self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
-            return cold_fallback()
-        if draft_head_identity is not None and entry.draft_head_identity != draft_head_identity:
-            self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
-            return cold_fallback()
-        header_miss = self._check_entry_v3_header(
-            entry,
-            expected_schema_version=eff_schema_ver,
-            execution_profile_digest=eff_profile_digest,
-            kv_layout=eff_kv_layout,
-            compute_mode=eff_compute_mode,
-            count_mismatch=True,
-        )
-        if header_miss is not None:
-            self.last_miss_reason = header_miss
-            return cold_fallback()
-        if policy_fingerprint is not None and entry.policy_fingerprint != policy_fingerprint:
-            self.last_miss_reason = CacheMissReason.POLICY_MISMATCH.value
-            return cold_fallback()
-        if (
-            entry.mtp_snapshot_epoch is not None
-            and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
-        ):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return cold_fallback()
-        if _live_entry_missing_mtp_state(entry):
-            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-            return cold_fallback()
-        if len(token_ids) <= entry.prefix_len and entry.extension_only:
-            # A returned lease (return_lease) has no logits for its last
-            # position: it serves prompts that extend it, never its own.
-            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-            return cold_fallback()
-        if not _session_snapshot_matches_prefix(runtime, entry.cache_snapshot, entry.prefix_len):
-            self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
-            return cold_fallback()
-        actual_restore_mode = "clone"
-        rewind_anchor: Any = False
-        # A lease is taken in place only by its own conversation; any other
-        # request is served a copy of it (``_lease_owned_by``).
-        take_lease = (
-            mode == "reference"
-            and entry.cache_ref is not None
-            and (not entry.live_ref_only or _lease_owned_by(entry, session_id))
-        )
-        lease_views = None
-        if take_lease:
-            cache = entry.cache_ref
-            # The lease lands at the FULL boundary, whatever the lookup's
-            # shape: the state a clone or a copy of this entry lands at. A
-            # lookup that extends the entry forwards prompt[prefix_len:]
-            # with no seed re-forward, so a shorter cache lets the first
-            # suffix token overwrite the final prefix position (warm lease
-            # restores decoded different bytes than cold, F39 lane
-            # 2026-08-16). An exact full-prefix lookup starts decoding from
-            # the entry's stored logits (the MTP decode start, the Gemma 4
-            # lane, the benchmark runner), so a cache trimmed to the
-            # pre-last-token slot wrote the first answer token over the last
-            # prompt token: a lease resumed an identical prompt with other
-            # tokens than a clone did (2026-09-30). The batched AR lane
-            # never inserts a full-prefix cache and looks before it takes
-            # one (server _prepare_session_bank_restore).
-            target = entry.prefix_len
-            # Validate everything before the lease is taken: a restore that
-            # fails part-way must leave the entry, and the only live copy of
-            # the conversation it holds, exactly as it was.
-            rewind_anchor = (
-                _lease_rewind_anchor(entry) if entry.live_ref_only else False
+
+        first_refused: SessionBankEntry | None = None
+        first_refusal_reason: str | None = None
+        skipped_count = 0
+
+        def _note_refusal(candidate: SessionBankEntry, reason: str) -> None:
+            nonlocal first_refused, first_refusal_reason, skipped_count
+            skipped_count += 1
+            if first_refused is None:
+                first_refused = candidate
+                first_refusal_reason = reason
+
+        # Filtered longest-first prefix walk (C2): never stop at the first
+        # unfiltered longest prefix when a shorter compatible RAM entry matches
+        # scope, policy/trunk fingerprint, image safety, and GDN lease state.
+        for entry in candidates:
+            if entry.model_path != str(runtime.model_path):
+                _note_refusal(entry, CacheMissReason.MODEL_MISMATCH.value)
+                continue
+            if hidden_variant is not None and entry.hidden_variant != hidden_variant:
+                _note_refusal(entry, CacheMissReason.POLICY_MISMATCH.value)
+                continue
+            if template_hash is not None and entry.template_hash != template_hash:
+                _note_refusal(entry, CacheMissReason.TEMPLATE_MISMATCH.value)
+                continue
+            header_miss = self._check_entry_v3_header(
+                entry,
+                expected_schema_version=eff_schema_ver,
+                execution_profile_digest=eff_profile_digest,
+                kv_layout=eff_kv_layout,
+                compute_mode=eff_compute_mode,
+                count_mismatch=False,
             )
-            mtp_ref = entry.mtp_history_cache_ref
-            if (
-                rewind_anchor is None
-                or (
-                    rewind_anchor is not False
-                    and (
-                        not _snapshot_structurally_valid(rewind_anchor[1], cache)
-                        or not _session_snapshot_matches_prefix(
-                            runtime, rewind_anchor[1], target
+            if header_miss is not None:
+                _note_refusal(entry, header_miss)
+                continue
+            trunk_ok, mtp_ok = _evaluate_fingerprint_match(
+                entry,
+                policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
+                mtp_history_policy=mtp_history_policy,
+                draft_head_identity=draft_head_identity,
+            )
+            if not trunk_ok:
+                _note_refusal(entry, CacheMissReason.POLICY_MISMATCH.value)
+                continue
+            if entry.prefix_len < lookup_len and not _restorable_boundary(
+                tokens, entry.prefix_len
+            ):
+                # Never restore an exact prefix that ends strictly inside an
+                # image span of the incoming keyed prompt.
+                _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                continue
+            if mtp_ok:
+                if (
+                    entry.mtp_snapshot_epoch is not None
+                    and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
+                ):
+                    _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
+                    continue
+                if _live_entry_missing_mtp_state(entry):
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+            if lookup_len <= entry.prefix_len and entry.extension_only:
+                # A returned lease (return_lease) has no logits for its last
+                # position: it serves prompts that extend it, never its own.
+                _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                continue
+            if not _session_snapshot_matches_prefix(
+                runtime, entry.cache_snapshot, entry.prefix_len
+            ):
+                _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
+                continue
+            actual_restore_mode = "clone"
+            rewind_anchor: Any = False
+            # A lease is taken in place only by its own conversation; any other
+            # request is served a copy of it (``_lease_owned_by``).
+            take_lease = (
+                mode == "reference"
+                and entry.cache_ref is not None
+                and (not entry.live_ref_only or _lease_owned_by(entry, session_id))
+            )
+            lease_views = None
+            if take_lease:
+                cache = entry.cache_ref
+                target = entry.prefix_len
+                # Validate everything before the lease is taken so a failed
+                # candidate leaves its live state intact and allows trying the
+                # next shorter compatible prefix.
+                rewind_anchor = (
+                    _lease_rewind_anchor(entry) if entry.live_ref_only else False
+                )
+                mtp_ref = entry.mtp_history_cache_ref if mtp_ok else None
+                if (
+                    rewind_anchor is None
+                    or (
+                        rewind_anchor is not False
+                        and (
+                            not _snapshot_structurally_valid(rewind_anchor[1], cache)
+                            or not _session_snapshot_matches_prefix(
+                                runtime, rewind_anchor[1], target
+                            )
                         )
                     )
+                    or not _cache_ref_trimmable_to(cache, target)
+                    or (
+                        mtp_ref is not None
+                        and not _cache_ref_trimmable_to(mtp_ref, _lease_mtp_rows(entry))
+                    )
+                ):
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+                entry.cache_ref = None
+                self._release_shared_leases(cache, keep=entry)
+                trimmed = _trim_cache_ref_to_tokens(cache, target)
+                if not trimmed:
+                    raise RuntimeError(
+                        "session bank lease trim failed after validation "
+                        f"(prefix_len={entry.prefix_len}, target={target})"
+                    )
+                if rewind_anchor is not False:
+                    # The lease ran past its entry (an answer decoded into it
+                    # and was never committed): restore recurrent GDN layers to
+                    # the anchor recorded at the entry's own length.
+                    restore_cache(cache, rewind_anchor[1])
+                actual_restore_mode = "reference_lease"
+            elif entry.live_ref_only:
+                # A copy of the lease at the entry's own state, as a snapshot
+                # would have served it; the lease stays with its conversation.
+                lease_views = _lease_view_snapshot(entry)
+                if lease_views is None:
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+                cache = (
+                    cache_factory() if cache_factory is not None else runtime.make_cache()
                 )
-                or not _cache_ref_trimmable_to(cache, target)
-                or (
-                    mtp_ref is not None
-                    and not _cache_ref_trimmable_to(mtp_ref, _lease_mtp_rows(entry))
+                restore_cache(
+                    cache,
+                    lease_views[0],
+                    restore_meta_state=cache_factory is None,
+                    clone_states=False,
                 )
-            ):
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return cold_fallback()
-            entry.cache_ref = None
-            self._release_shared_leases(cache, keep=entry)
-            trimmed = _trim_cache_ref_to_tokens(cache, target)
-            if not trimmed:
-                raise RuntimeError(
-                    "session bank lease trim failed after validation "
-                    f"(prefix_len={entry.prefix_len}, target={target})"
+                if not _trim_cache_ref_to_tokens(cache, entry.prefix_len):
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+            else:
+                cache = (
+                    cache_factory() if cache_factory is not None else runtime.make_cache()
                 )
-            if rewind_anchor is not False:
-                # The lease ran past its entry (an answer decoded into it and
-                # was never committed): the recurrent layers go back to the
-                # anchor recorded at the entry's own length.
-                restore_cache(cache, rewind_anchor[1])
-            actual_restore_mode = "reference_lease"
-        elif entry.live_ref_only:
-            # A copy of the lease at the entry's own state, as a snapshot
-            # would have served it; the lease stays with its conversation.
-            lease_views = _lease_view_snapshot(entry)
-            if lease_views is None:
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return cold_fallback()
-            cache = cache_factory() if cache_factory is not None else runtime.make_cache()
-            restore_cache(
-                cache,
-                lease_views[0],
-                restore_meta_state=cache_factory is None,
-                clone_states=False,
+                restore_cache(
+                    cache,
+                    entry.cache_snapshot,
+                    restore_meta_state=cache_factory is None,
+                    clone_states=not entry.lazy_kv,
+                )
+            entry_aux = getattr(entry, "boundary_aux_state", None)
+            if isinstance(entry_aux, dict):
+                aux_at_end = entry_aux.get(int(entry.prefix_len))
+                if aux_at_end:
+                    restore_boundary_aux_state(cache, aux_at_end)
+
+            mtp_history_cache = None
+            mtp_state_reset = not mtp_ok
+            if not mtp_ok:
+                # C3 split fingerprint: trunk KV + GDN state match exactly;
+                # drop only incompatible MTP state so the caller re-seeds MTP
+                # without re-prefilling the trunk.
+                if take_lease and entry.mtp_history_cache_ref is not None:
+                    entry.mtp_history_cache_ref = None
+                restored_mtp_snapshot = None
+            else:
+                if take_lease and entry.mtp_history_cache_ref is not None:
+                    mtp_history_cache = entry.mtp_history_cache_ref
+                    entry.mtp_history_cache_ref = None
+                    if not _trim_cache_ref_to_tokens(
+                        mtp_history_cache, _lease_mtp_rows(entry)
+                    ):
+                        _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                        continue
+                elif lease_views is not None and lease_views[1] is not None:
+                    mtp_history_cache = (
+                        mtp_cache_factory()
+                        if mtp_cache_factory is not None
+                        else runtime.make_mtp_cache()
+                    )
+                    restore_cache(mtp_history_cache, lease_views[1], clone_states=False)
+                    if not _trim_cache_ref_by_tokens(
+                        mtp_history_cache, _mtp_lease_advance(entry)
+                    ):
+                        _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                        continue
+                elif entry.mtp_history_snapshot is not None:
+                    mtp_history_cache = (
+                        mtp_cache_factory()
+                        if mtp_cache_factory is not None
+                        else runtime.make_mtp_cache()
+                    )
+                    restore_cache(mtp_history_cache, entry.mtp_history_snapshot)
+                elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
+                    _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
+                    continue
+                restored_mtp_snapshot = _clone_tree(entry.mtp_history_snapshot)
+
+            self._record_entry_hit(entry, source="ram")
+            if not getattr(self._maintenance, "depth", 0):
+                entry.last_access_s = time.time()
+            self.last_restore_source = "ram"
+            self.last_ssd_restore_s = 0.0
+            self.last_miss_reason = None
+            diag: dict[str, Any] = {
+                "prompt_len": lookup_len,
+                "session_id": entry.session_id,
+                "stored_prefix_len": entry.prefix_len,
+                "common_prefix_tokens": entry.prefix_len,
+                "nearest_boundary_tokens": entry.prefix_len,
+                "new_prefill_tokens": max(0, lookup_len - entry.prefix_len),
+                "miss_reason": None,
+                "restore_kind": "exact_prefix",
+            }
+            if skipped_count > 0:
+                diag["skipped_ram_candidates"] = int(skipped_count)
+            if mtp_state_reset:
+                diag["mtp_state_reset"] = True
+            self.last_prefix_diagnostic = diag
+            return SessionBankRestore(
+                entry=entry,
+                cache=cache,
+                logits=_clone_tree(entry.logits),
+                hidden=_clone_tree(entry.hidden),
+                restored_nbytes=int(
+                    entry.nbytes
+                    or entry.lease_pinned_nbytes
+                    + entry.lease_aux_nbytes
+                    or entry.oversized_nbytes
+                ),
+                restore_mode=actual_restore_mode,
+                mtp_history_snapshot=restored_mtp_snapshot,
+                mtp_history_cache=mtp_history_cache,
+                cache_source="ram",
+                extra_state=_clone_tree(entry.extra_state),
+                mtp_state_reset=mtp_state_reset,
             )
-            if not _trim_cache_ref_to_tokens(cache, entry.prefix_len):
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return cold_fallback()
-        else:
-            cache = cache_factory() if cache_factory is not None else runtime.make_cache()
-            restore_cache(
-                cache,
-                entry.cache_snapshot,
-                restore_meta_state=cache_factory is None,
-                clone_states=not entry.lazy_kv,
-            )
-        mtp_history_cache = None
-        if take_lease and entry.mtp_history_cache_ref is not None:
-            mtp_history_cache = entry.mtp_history_cache_ref
-            entry.mtp_history_cache_ref = None
-            if not _trim_cache_ref_to_tokens(mtp_history_cache, _lease_mtp_rows(entry)):
-                # Validated above when the trunk lease was taken with it; a
-                # snapshot-backed entry reaches here without that check.
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return cold_fallback()
-        elif lease_views is not None and lease_views[1] is not None:
-            mtp_history_cache = (
-                mtp_cache_factory()
-                if mtp_cache_factory is not None
-                else runtime.make_mtp_cache()
-            )
-            restore_cache(mtp_history_cache, lease_views[1], clone_states=False)
-            if not _trim_cache_ref_by_tokens(
-                mtp_history_cache, _mtp_lease_advance(entry)
-            ):
-                self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-                return cold_fallback()
-        elif entry.mtp_history_snapshot is not None:
-            mtp_history_cache = (
-                mtp_cache_factory()
-                if mtp_cache_factory is not None
-                else runtime.make_mtp_cache()
-            )
-            restore_cache(mtp_history_cache, entry.mtp_history_snapshot)
-        elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
-            self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
-            return cold_fallback()
-        self._record_entry_hit(entry, source="ram")
-        if not getattr(self._maintenance, "depth", 0):
-            entry.last_access_s = time.time()
-        self.last_restore_source = "ram"
-        self.last_ssd_restore_s = 0.0
-        lookup_len = len(as_token_tuple(token_ids))
-        self.last_prefix_diagnostic = {
-            "prompt_len": lookup_len,
-            "session_id": entry.session_id,
-            "stored_prefix_len": entry.prefix_len,
-            "common_prefix_tokens": entry.prefix_len,
-            "nearest_boundary_tokens": entry.prefix_len,
-            "new_prefill_tokens": max(0, lookup_len - entry.prefix_len),
-            "miss_reason": None,
-            "restore_kind": "exact_prefix",
-        }
-        return SessionBankRestore(
-            entry=entry,
-            cache=cache,
-            logits=_clone_tree(entry.logits),
-            hidden=_clone_tree(entry.hidden),
-            restored_nbytes=int(
-                entry.nbytes
-                or entry.lease_pinned_nbytes
-                + entry.lease_aux_nbytes
-                or entry.oversized_nbytes
-            ),
-            restore_mode=actual_restore_mode,
-            mtp_history_snapshot=_clone_tree(entry.mtp_history_snapshot),
-            mtp_history_cache=mtp_history_cache,
-            cache_source="ram",
-            extra_state=_clone_tree(entry.extra_state),
-        )
+
+        refused = first_refused
+        self.last_miss_reason = first_refusal_reason
+        if first_refusal_reason == CacheMissReason.SCHEMA_VERSION_MISMATCH.value:
+            self.schema_mismatch_rereads += 1
+        elif first_refusal_reason == CacheMissReason.PROFILE_DIGEST_MISMATCH.value:
+            self.profile_digest_mismatch_rereads += 1
+        return cold_fallback()
 
     def restore_entry_prefix_cache(
         self,
@@ -4407,6 +5181,11 @@ class SessionBank:
                 _mnt["recurrent_overwrite_s"] = (
                     time.perf_counter() - _overwrite_started
                 )
+        entry_aux = getattr(entry, "boundary_aux_state", None)
+        if isinstance(entry_aux, dict):
+            aux_at_point = entry_aux.get(int(restore_point))
+            if aux_at_point:
+                restore_boundary_aux_state(cache, aux_at_point)
 
         mtp_history_cache = None
         if take_lease and entry.mtp_history_cache_ref is not None:
@@ -4591,6 +5370,7 @@ class SessionBank:
                     "mtp_history_policy": entry.mtp_history_policy,
                     "draft_head_identity": entry.draft_head_identity,
                     "policy_fingerprint": entry.policy_fingerprint,
+                    "trunk_fingerprint": entry.trunk_fingerprint,
                     "bank_schema_version": int(entry.bank_schema_version),
                     "execution_profile_digest": entry.execution_profile_digest,
                     "kv_layout": entry.kv_layout,
@@ -4615,6 +5395,11 @@ class SessionBank:
                         int(record[0])
                         for record in (getattr(entry, "gdn_boundaries", None) or [])
                     ],
+                    "pinned_preamble": bool(getattr(entry, "pinned_preamble", False)),
+                    "pinned_boundary_positions": sorted(
+                        int(pos)
+                        for pos in (getattr(entry, "pinned_boundary_positions", None) or ())
+                    ),
                 }
                 for entry in sorted(entries, key=lambda item: item.prefix_len)
             ],
@@ -5091,6 +5876,7 @@ class SessionBank:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int = BANK_SCHEMA_VERSION,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -5122,6 +5908,11 @@ class SessionBank:
         if not callable(lookup):
             self._note_oversized_miss(session_id, token_ids)
             return None
+        cold_lookup_kwargs: dict[str, Any] = {}
+        if trunk_fingerprint is not None and getattr(
+            self.cold_tier, "SUPPORTS_TRUNK_FINGERPRINT", False
+        ):
+            cold_lookup_kwargs["trunk_fingerprint"] = trunk_fingerprint
         record = lookup(
             token_ids,
             model_path=str(runtime.model_path),
@@ -5131,6 +5922,7 @@ class SessionBank:
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            **cold_lookup_kwargs,
         )
         if record is None:
             # Read the miss reason through the cheap accessor: stats() is the
@@ -5165,13 +5957,34 @@ class SessionBank:
         ):
             self.last_miss_reason = "ssd_missing_mtp_generation_state"
             return None
+        metadata = dict(getattr(record, "metadata", {}) or {})
+        cold_mtp_ok = True
+        if trunk_fingerprint is not None:
+            cold_mtp_policy_ok = (
+                mtp_history_policy is None
+                or _mtp_history_policy_compatible(
+                    metadata.get("mtp_history_policy"), mtp_history_policy
+                )
+            )
+            cold_draft_ok = (
+                draft_head_identity is None
+                or metadata.get("draft_head_identity") == draft_head_identity
+            )
+            cold_fp = metadata.get("policy_fingerprint")
+            cold_fp_ok = (
+                policy_fingerprint is None
+                or cold_fp is None
+                or _mtp_state_fingerprint(cold_fp)
+                == _mtp_state_fingerprint(policy_fingerprint)
+            )
+            cold_mtp_ok = bool(cold_mtp_policy_ok and cold_draft_ok and cold_fp_ok)
         if (
-            mtp_history_policy in _COMMITTED_CACHE_POLICIES
+            cold_mtp_ok
+            and mtp_history_policy in _COMMITTED_CACHE_POLICIES
             and getattr(record, "mtp_history_snapshot", None) is None
         ):
             self.last_miss_reason = "ssd_missing_mtp_history"
             return None
-        metadata = dict(getattr(record, "metadata", {}) or {})
         parsed_header = parse_bank_header_from_fingerprint(
             metadata.get("policy_fingerprint"),
             default_schema_version=(
@@ -5220,14 +6033,26 @@ class SessionBank:
                     for r in record_boundaries
                 )
             )
+        cold_tokens = as_token_tuple(record.token_ids)
+        cold_pinned = {
+            int(p)
+            for p in (getattr(record, "pinned_boundary_positions", ()) or ())
+            if 0 < int(p) <= len(cold_tokens)
+        }
         entry = SessionBankEntry(
-            token_ids=as_token_tuple(record.token_ids),
+            token_ids=cold_tokens,
             token_hash=metadata.get("token_hash") or token_prefix_hash(record.token_ids),
             has_recurrent=bool(
                 getattr(record, "has_recurrent", False)
                 or metadata.get("has_recurrent", False)
             ),
             gdn_boundaries=record_boundaries,
+            pinned_boundary_positions=cold_pinned,
+            pinned_preamble=bool(getattr(record, "pinned_preamble", False)),
+            boundary_aux_state=dict(
+                getattr(record, "boundary_aux_state", None) or {}
+            ),
+            _pinned_prefix_digests=_pinned_digest_map(cold_tokens, cold_pinned),
             gdn_boundary_loader=getattr(record, "gdn_boundary_loader", None),
             model_path=str(metadata.get("model_path") or runtime.model_path),
             mtp_enabled=bool(metadata.get("mtp_enabled", runtime.mtp_enabled)),
@@ -5241,6 +6066,10 @@ class SessionBank:
             mtp_history_policy=metadata.get("mtp_history_policy"),
             draft_head_identity=metadata.get("draft_head_identity"),
             policy_fingerprint=metadata.get("policy_fingerprint"),
+            trunk_fingerprint=(
+                metadata.get("trunk_fingerprint")
+                or derive_trunk_fingerprint(metadata.get("policy_fingerprint"))
+            ),
             bank_schema_version=record_schema,
             execution_profile_digest=record_digest,
             kv_layout=record_kv_layout,
@@ -5258,7 +6087,8 @@ class SessionBank:
             ),
         )
         if (
-            entry.mtp_snapshot_epoch is not None
+            cold_mtp_ok
+            and entry.mtp_snapshot_epoch is not None
             and int(entry.mtp_snapshot_epoch) != int(entry.snapshot_epoch)
         ):
             self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
@@ -5293,11 +6123,15 @@ class SessionBank:
             restore_meta_state=cache_factory is None,
             clone_states=not one_copy,
         )
+        if entry.boundary_aux_state:
+            cold_aux_end = entry.boundary_aux_state.get(int(entry.prefix_len))
+            if cold_aux_end:
+                restore_boundary_aux_state(cache, cold_aux_end)
         # Read back from disk, the entry's floor is its restored caches'.
         entry.restore_floor_tokens = _cache_restore_floor(cache)
         entry.window_nbytes = _cache_window_nbytes(cache)
         mtp_history_cache = None
-        if entry.mtp_history_snapshot is not None:
+        if cold_mtp_ok and entry.mtp_history_snapshot is not None:
             mtp_history_cache = (
                 mtp_cache_factory()
                 if mtp_cache_factory is not None
@@ -5345,13 +6179,16 @@ class SessionBank:
             hidden=_clone_tree(entry.hidden),
             restored_nbytes=int(entry.held_nbytes or entry.nbytes),
             restore_mode="ssd_clone",
-            mtp_history_snapshot=_clone_tree(entry.mtp_history_snapshot),
+            mtp_history_snapshot=(
+                _clone_tree(entry.mtp_history_snapshot) if cold_mtp_ok else None
+            ),
             mtp_history_cache=mtp_history_cache,
             cache_source="ssd",
             ssd_cache_hit=True,
             ssd_cached_tokens=entry.prefix_len,
             ssd_restore_s=self.last_ssd_restore_s,
             extra_state=_clone_tree(entry.extra_state),
+            mtp_state_reset=not cold_mtp_ok,
         )
 
     def _expired(self, entry: SessionBankEntry, now: float) -> bool:
@@ -5466,6 +6303,7 @@ class SessionBank:
             mtp_history_policy=source.mtp_history_policy,
             draft_head_identity=source.draft_head_identity,
             policy_fingerprint=source.policy_fingerprint,
+            trunk_fingerprint=source.trunk_fingerprint,
             bank_schema_version=source.bank_schema_version,
             execution_profile_digest=source.execution_profile_digest,
             kv_layout=source.kv_layout,
@@ -5474,6 +6312,18 @@ class SessionBank:
             snapshot_epoch=position,
             mtp_snapshot_epoch=position if mtp_history_cache is not None else None,
             gdn_boundaries=[*kept, anchor],
+            pinned_boundaries=sorted(
+                int(p)
+                for p in (getattr(source, "pinned_boundary_positions", None) or ())
+                if 0 < int(p) <= position
+            )
+            or None,
+            boundary_aux_state={
+                int(k): v
+                for k, v in (getattr(source, "boundary_aux_state", None) or {}).items()
+                if 0 < int(k) <= position
+            }
+            or None,
             lease_kv_offset=int(kv_offset),
             lease_mtp_offset=mtp_offset,
         )
@@ -5615,6 +6465,7 @@ class SessionBank:
             and entry.model_path == container.model_path
             and entry.template_hash == container.template_hash
             and entry.policy_fingerprint == container.policy_fingerprint
+            and entry.trunk_fingerprint == container.trunk_fingerprint
             and entry.bank_schema_version == container.bank_schema_version
             and entry.execution_profile_digest == container.execution_profile_digest
             and entry.kv_layout == container.kv_layout
@@ -5624,19 +6475,47 @@ class SessionBank:
             and entry.hidden_variant == container.hidden_variant
         ]
         for entry in victims:
+            entry_pinned = set(getattr(entry, "pinned_boundary_positions", None) or ())
+            if getattr(entry, "pinned_preamble", False):
+                entry_pinned.add(entry.prefix_len)
             if container.has_recurrent:
                 # Token containment alone is not state coverage. A recurrent
                 # container with only a 2K checkpoint cannot replace an exact
-                # 16K entry; doing so turned Hermes' next tool turn into a
-                # 31K re-prefill. Keep the smaller entry unless every restore
-                # point it supplies is present in the container as well.
-                points = [entry.prefix_len, *(int(r[0]) for r in entry.gdn_boundaries)]
+                # 16K entry or a pinned system+tools boundary; keep the smaller
+                # entry unless every restore point it supplies is present in
+                # the container as well.
+                points = [
+                    entry.prefix_len,
+                    *(int(r[0]) for r in entry.gdn_boundaries),
+                    *entry_pinned,
+                ]
                 if entry.gdn_boundary_loader is not None or any(
                     (boundary := container.recurrent_boundary_at_or_below(point)) is None
                     or int(boundary[0]) != point
                     for point in points
                 ):
                     continue
+            if entry_pinned:
+                # Never supersede a standalone pinned preamble without carrying
+                # its pinned offset protection onto the container.
+                for p in entry_pinned:
+                    if 0 < int(p) <= container.prefix_len and _restorable_boundary(
+                        container.token_ids, int(p)
+                    ):
+                        container.pinned_boundary_positions.add(int(p))
+                        container._pinned_prefix_digests[int(p)] = token_prefix_hash(
+                            container.token_ids[: int(p)]
+                        )
+            entry_aux = getattr(entry, "boundary_aux_state", None)
+            if isinstance(entry_aux, dict):
+                for raw_pos, aux_val in entry_aux.items():
+                    pos = int(raw_pos)
+                    if (
+                        0 < pos <= container.prefix_len
+                        and pos not in container.boundary_aux_state
+                        and aux_val
+                    ):
+                        container.boundary_aux_state[pos] = _clone_tree(aux_val)
             if entry.session_id == container.session_id:
                 self._inherit_entry_hits(container, entry)
             self._evict_entry(entry, reason="superseded_by_longer_prefix")
@@ -5661,9 +6540,11 @@ class SessionBank:
         ]
         if len(entries) <= cap:
             return
+        refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
         entries.sort(
             key=lambda entry: (
                 entry.token_ids == protected_tokens,
+                *_entry_pinned_priority(entry, refcounts),
                 entry.last_access_s,
                 entry.created_at_s,
             ),
@@ -5677,6 +6558,8 @@ class SessionBank:
         boundaries: list[tuple[int, CacheSnapshot, Any]],
         entry_nbytes: int,
         budget: int | None = None,
+        *,
+        pinned_positions: Sequence[int] | set[int] | frozenset[int] | None = None,
     ) -> tuple[list[tuple[int, CacheSnapshot, Any]], int, int]:
         """Drop boundary records until the entry fits ``budget`` (by default
         its per-session budget).
@@ -5684,23 +6567,19 @@ class SessionBank:
         Returns ``(kept, nbytes, shed_count)``. ``kept`` keeps the input's
         ascending-position ordering, so callers see the same shape they passed.
 
-        Records are dropped FURTHEST-FROM-THE-TAIL first, and the newest record
-        is never dropped while any is kept. That is deliberately not
-        ``checkpoint_anchors.retain_checkpoints``'s policy, which preserves
-        deep-divergence anchors (the grid): under byte pressure the anchor is
-        the first thing that has to go, because agent divergence concentrates
-        near the prompt tail (the same reason MTPLX_GDN_BOUNDARY_TAIL_INTERVAL
-        gives the final chunk a finer grid). The trade is explicit: a
-        deep-divergence match may find no boundary at or below it and fail
-        closed to a cold prefill -- which is exactly what it does TODAY, when
-        the whole entry is refused. Shedding is never worse and is usually the
-        difference between a 0.5 s restore and a 15.8 s re-prefill.
-
-        Shedding stops at zero records: an entry whose BASE snapshot already
-        exceeds the budget is still refused by the caller, unchanged.
+        Unpinned records are dropped FURTHEST-FROM-THE-TAIL first. When
+        ``pinned_positions`` is supplied (e.g. a pinned ``system + tools``
+        boundary), pinned records are spared until every unpinned record has
+        been shed; if the entry still exceeds ``budget``, pinned records are
+        then shed furthest-from-tail first so the entry can fit without OOM.
         """
 
         budget = int(self.per_session_max_bytes if budget is None else budget)
+        pinned_set = (
+            {int(p) for p in pinned_positions}
+            if pinned_positions
+            else set()
+        )
         sizes = [
             _snapshot_nbytes(record[1]) + _tree_nbytes(record[2])
             for record in boundaries
@@ -5710,10 +6589,21 @@ class SessionBank:
         kept_sizes = list(sizes)
         shed = 0
         # kept/kept_sizes are sorted ascending by position (put normalizes
-        # them), so index 0 is the record furthest from the tail.
+        # them), so the lowest unpinned index is furthest from the tail.
         while kept and total > budget:
-            total -= kept_sizes.pop(0)
-            kept.pop(0)
+            if pinned_set:
+                drop_idx = next(
+                    (
+                        idx
+                        for idx, rec in enumerate(kept)
+                        if int(rec[0]) not in pinned_set
+                    ),
+                    0,
+                )
+            else:
+                drop_idx = 0
+            total -= kept_sizes.pop(drop_idx)
+            kept.pop(drop_idx)
             shed += 1
         return kept, int(total), int(shed)
 
@@ -5797,9 +6687,11 @@ class SessionBank:
                     ]
                     if idle:
                         candidates = idle
+            refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
             victim = min(
                 candidates,
                 key=lambda entry: (
+                    *_entry_pinned_priority(entry, refcounts),
                     entry.last_access_s,
                     -entry.held_nbytes,
                     entry.created_at_s,
@@ -5818,6 +6710,7 @@ class SessionBank:
                 victim = min(
                     candidates,
                     key=lambda entry: (
+                        *_entry_pinned_priority(entry, refcounts),
                         entry.last_access_s,
                         -entry.held_nbytes,
                         entry.created_at_s,
@@ -5888,13 +6781,15 @@ class SessionBank:
                 ]
             if not candidates:
                 break
+            refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
             victim = min(
                 candidates,
                 # Real memory pressure may take anything, but active sessions
-                # go last so the responder doesn't force a mid-run re-prefill
-                # while idle entries were available.
+                # and pinned system+tools boundaries go last while unpinned
+                # entries are available.
                 key=lambda entry: (
                     entry.session_id in active,
+                    *_entry_pinned_priority(entry, refcounts),
                     entry.last_access_s,
                     -entry.held_nbytes,
                     entry.created_at_s,
@@ -5936,6 +6831,7 @@ class SessionBank:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         bank_schema_version: int | None = None,
         execution_profile_digest: str | None = None,
         kv_layout: str | None = None,
@@ -6002,6 +6898,7 @@ class SessionBank:
             "mtp_history_policy": mtp_history_policy,
             "draft_head_identity": draft_head_identity,
             "policy_fingerprint": eff_policy_fp,
+            "trunk_fingerprint": trunk_fingerprint,
             "bank_schema_version": eff_schema_ver,
             "execution_profile_digest": eff_profile_digest,
             "kv_layout": eff_kv_layout,
@@ -6021,20 +6918,32 @@ class SessionBank:
             for entry in list(self._entries.values())
             if not self._expired(entry, now)
         ]
-        exact: SessionBankEntry | None = None
-        for entry in live:
-            prefix = entry.token_ids
-            if len(prefix) > len(tokens) or tokens[: len(prefix)] != prefix:
-                continue
-            if exact is None or len(prefix) > len(exact.token_ids):
-                exact = entry
-        exact_len = int(exact.prefix_len) if exact is not None else 0
-        exact_serves = (
-            exact is not None
-            and _exact_restore_serves(exact, identity)
-            and (exact_len < len(tokens) or not exact.extension_only)
+        exact_candidates = sorted(
+            (
+                entry
+                for entry in live
+                if len(entry.token_ids) <= len(tokens)
+                and tokens[: len(entry.token_ids)] == entry.token_ids
+            ),
+            key=lambda entry: (entry.prefix_len, entry.last_access_s, entry.created_at_s),
+            reverse=True,
         )
+        exact: SessionBankEntry | None = None
+        for cand in exact_candidates:
+            if (
+                _exact_restore_serves(cand, identity)
+                and (cand.prefix_len < len(tokens) or not cand.extension_only)
+                and (
+                    cand.prefix_len >= len(tokens)
+                    or _restorable_boundary(tokens, cand.prefix_len)
+                )
+            ):
+                exact = cand
+                break
+        exact_len = int(exact.prefix_len) if exact is not None else 0
+        exact_serves = exact is not None
         if exact_serves:
+            assert exact is not None
             take(exact, exact_len, "exact")
         if not near_prefix or len(tokens) < 2:
             return plan
@@ -7438,6 +8347,9 @@ class SessionBank:
         non_terminal = _walk(
             _non_terminal_candidates,
             lambda entry: (
+                *_entry_pinned_priority(
+                    entry, _pinned_boundary_refcounts(list(self._entries.values()))
+                ),
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,
@@ -7455,6 +8367,9 @@ class SessionBank:
             ],
             lambda entry: (
                 entry.session_id in active,
+                *_entry_pinned_priority(
+                    entry, _pinned_boundary_refcounts(list(self._entries.values()))
+                ),
                 entry.last_access_s,
                 -entry.held_nbytes,
                 entry.created_at_s,

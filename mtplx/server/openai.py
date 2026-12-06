@@ -740,36 +740,213 @@ class _StopSequenceStreamMonitor:
         return self._emit(emit)
 
 
-class _LoopFedStreamQueue:
-    """Thread-safe producer to asyncio consumer bridge for token streams.
+DEFAULT_SSE_QUEUE_MAXSIZE: int = 1024
+DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S: float = 5.0
 
-    The worker thread keeps the plain ``put(item)`` contract; items are
-    marshalled onto the event loop with ``call_soon_threadsafe`` and awaited
-    from a plain ``asyncio.Queue``. The previous design paid an
-    ``asyncio.to_thread(queue.get, ...)`` thread-pool dispatch per token —
-    a per-token executor hop on the hottest streaming path in the server.
-    Timeouts raise ``queue.Empty`` so consumer except-sites stay unchanged.
+
+def _default_sse_queue_maxsize() -> int:
+    raw = os.environ.get("MTPLX_SSE_QUEUE_MAXSIZE")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_SSE_QUEUE_MAXSIZE
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_SSE_QUEUE_MAXSIZE
+
+
+def _default_sse_backpressure_timeout_s() -> float:
+    raw = os.environ.get("MTPLX_SSE_BACKPRESSURE_TIMEOUT_S")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
+    try:
+        val = float(raw)
+        return max(0.01, val) if math.isfinite(val) else DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
+    except (TypeError, ValueError):
+        return DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
+
+
+class _LoopFedStreamQueue:
+    """Bounded thread-safe producer to asyncio consumer bridge for token streams.
+
+    Data items (``kind == "tokens"``) are capped at ``maxsize`` (default 1024,
+    configurable via ``MTPLX_SSE_QUEUE_MAXSIZE``) so a stalled or slow SSE client
+    cannot grow server RAM without bound across long streams. Control/terminal
+    items (``"done"``, ``"error"``, ``"cancelled"``, ``"committed"``, etc.)
+    bypass the token bound so teardown frames are never dropped. Calling
+    ``close()`` on stream exit drains buffered frames and wakes any blocked
+    producer immediately. Timeouts raise ``queue.Empty`` so consumer sites stay
+    unchanged.
     """
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        maxsize: int | None = None,
+        backpressure_timeout_s: float | None = None,
+        cancel_event: Event | None = None,
+    ) -> None:
         self._loop = loop
+        self._maxsize = (
+            _default_sse_queue_maxsize()
+            if maxsize is None
+            else max(0, int(maxsize))
+        )
+        self._backpressure_timeout_s = (
+            _default_sse_backpressure_timeout_s()
+            if backpressure_timeout_s is None
+            else max(0.0, float(backpressure_timeout_s))
+        )
+        self._cancel_event = cancel_event
         self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self._cond = threading.Condition()
+        self._pending_data = 0
+        self._closed = False
+        self.backpressure_waits = 0
+        self.dropped_on_close = 0
+        self.overflow_disconnects = 0
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def pending_count(self) -> int:
+        with self._cond:
+            return self._pending_data
+
+    @property
+    def closed(self) -> bool:
+        with self._cond:
+            return self._closed
+
+    def _is_cancelled(self) -> bool:
+        ev = self._cancel_event
+        return ev is not None and ev.is_set()
+
+    def _enqueue_on_loop(self, item: tuple[str, Any], is_data: bool) -> None:
+        with self._cond:
+            if self._closed:
+                if is_data and self._pending_data > 0:
+                    self._pending_data -= 1
+                    self.dropped_on_close += 1
+                    self._cond.notify_all()
+                return
+        self._queue.put_nowait(item)
+
+    def _drain_on_loop(self) -> None:
+        drained_data = 0
+        while True:
+            try:
+                kind, _payload = self._queue.get_nowait()
+                if kind == "tokens":
+                    drained_data += 1
+            except asyncio.QueueEmpty:
+                break
+        if drained_data:
+            with self._cond:
+                self._pending_data = max(0, self._pending_data - drained_data)
+                self.dropped_on_close += drained_data
+                self._cond.notify_all()
+
+    def close(self) -> None:
+        """Close the queue, discard buffered items, and unblock any waiting producer."""
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._cond.notify_all()
+        try:
+            running = None
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self._loop:
+                self._drain_on_loop()
+            else:
+                self._loop.call_soon_threadsafe(self._drain_on_loop)
+        except RuntimeError:
+            with self._cond:
+                self.dropped_on_close += self._pending_data
+                self._pending_data = 0
+                self._cond.notify_all()
 
     def put(self, item: tuple[str, Any]) -> None:
+        is_data = isinstance(item, tuple) and len(item) >= 1 and item[0] == "tokens"
+        if is_data and self._maxsize > 0:
+            on_event_loop = False
+            try:
+                on_event_loop = asyncio.get_running_loop() is self._loop
+            except RuntimeError:
+                on_event_loop = False
+            with self._cond:
+                if self._closed or self._is_cancelled():
+                    self.dropped_on_close += 1
+                    return
+                if self._pending_data >= self._maxsize:
+                    self.backpressure_waits += 1
+                    if not on_event_loop and self._backpressure_timeout_s > 0.0:
+                        deadline = time.monotonic() + self._backpressure_timeout_s
+                        while (
+                            self._pending_data >= self._maxsize
+                            and not self._closed
+                            and not self._is_cancelled()
+                        ):
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            # Wake promptly if cancel_event flips while blocked.
+                            self._cond.wait(timeout=min(rem, 0.05))
+                    if self._closed or self._is_cancelled():
+                        self.dropped_on_close += 1
+                        return
+                    if self._pending_data >= self._maxsize:
+                        self.overflow_disconnects += 1
+                        ev = self._cancel_event
+                        if ev is not None:
+                            set_origin = getattr(ev, "set_origin", None)
+                            if callable(set_origin):
+                                set_origin("sse_backpressure_overflow")
+                            else:
+                                ev.set()
+                        return
+                self._pending_data += 1
+        elif is_data:
+            with self._cond:
+                if self._closed or self._is_cancelled():
+                    self.dropped_on_close += 1
+                    return
+                self._pending_data += 1
+        else:
+            with self._cond:
+                if self._closed:
+                    return
         try:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+            self._loop.call_soon_threadsafe(self._enqueue_on_loop, item, is_data)
         except RuntimeError:
-            # Loop already closed (stream torn down). The old thread-queue
-            # silently absorbed late puts; keep that non-blocking contract.
-            pass
+            # Loop already closed (stream torn down). Release reserved slot and absorb.
+            if is_data:
+                with self._cond:
+                    if self._pending_data > 0:
+                        self._pending_data -= 1
+                    self.dropped_on_close += 1
+                    self._cond.notify_all()
 
     async def get(self, timeout: float | None = None) -> tuple[str, Any]:
         if timeout is None:
-            return await self._queue.get()
-        try:
-            return await asyncio.wait_for(self._queue.get(), timeout=timeout)
-        except TimeoutError:
-            raise Empty from None
+            item = await self._queue.get()
+        else:
+            try:
+                item = await asyncio.wait_for(self._queue.get(), timeout=timeout)
+            except TimeoutError:
+                raise Empty from None
+        if isinstance(item, tuple) and len(item) >= 1 and item[0] == "tokens":
+            with self._cond:
+                if self._pending_data > 0:
+                    self._pending_data -= 1
+                self._cond.notify()
+        return item
 
 
 def _stream_cancelled_queue_item(exc: _StreamCancelled) -> tuple[str, str]:
@@ -1353,6 +1530,78 @@ def _server_runtime_env_overrides(
     for key, value in _served_family_env_stamp(args).items():
         if not str(os.environ.get(key) or "").strip():
             overrides[key] = value
+    # Wave 1 unified CLI flags (--speculation, --attention-quant, --ngram-table).
+    # Always read defensively with default "auto" for programmatic/test namespaces.
+    from mtplx.engine.contracts import ComputeMode
+
+    resolved_mode = _resolve_server_compute_mode(args)
+    spec_mode = (
+        str(getattr(args, "speculation", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if spec_mode == "off":
+        overrides["MTPLX_SPECULATION_MODE"] = "off"
+        overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+    elif spec_mode == "mtp":
+        overrides["MTPLX_SPECULATION_MODE"] = "mtp"
+        overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+    elif spec_mode == "block-drafter":
+        overrides["MTPLX_SPECULATION_MODE"] = "block-drafter"
+    else:
+        # auto: never allow a pack/contract override to hijack lossless with block-drafter.
+        if resolved_mode == ComputeMode.LOSSLESS:
+            overrides.pop("MTPLX_BLOCK_DRAFTER", None)
+
+    attn_quant = (
+        str(getattr(args, "attention_quant", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if attn_quant == "exact":
+        overrides["MTPLX_ATTENTION_QUANT"] = "exact"
+        overrides["MTPLX_QWEN4_HC_VERIFY_Q8"] = "0"
+        overrides["MTPLX_QWEN4_HC_VERIFY_Q4"] = "0"
+        overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+    elif attn_quant == "hc-q8":
+        overrides["MTPLX_ATTENTION_QUANT"] = "hc-q8"
+        overrides["MTPLX_QWEN4_HC_VERIFY_Q8"] = "1"
+        overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
+        overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+        if resolved_mode == ComputeMode.LOSSLESS:
+            LOGGER.warning(
+                "Explicit --attention-quant hc-q8 enabled on lossless server "
+                "(approximate attention verification active; non-lossless output)."
+            )
+    elif attn_quant == "hc-q4":
+        overrides["MTPLX_ATTENTION_QUANT"] = "hc-q4"
+        overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+        overrides["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
+        overrides["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
+        if resolved_mode == ComputeMode.LOSSLESS:
+            LOGGER.warning(
+                "Explicit --attention-quant hc-q4 enabled on lossless server "
+                "(approximate attention verification active; non-lossless output)."
+            )
+    else:
+        # auto: NEVER stamp approximate HC_VERIFY_Q8/Q4 on default lossless.
+        if resolved_mode == ComputeMode.LOSSLESS:
+            overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+            overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
+            overrides.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+
+    ngram_table = (
+        str(getattr(args, "ngram_table", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if ngram_table == "gpu":
+        overrides["MTPLX_PLE_GPU"] = "1"
+    elif ngram_table == "ssd":
+        overrides["MTPLX_PLE_GPU"] = "0"
     return overrides
 
 
@@ -1420,11 +1669,21 @@ def _served_prefill_chunk_auto(args: argparse.Namespace, runtime: Any = None) ->
 
 def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
     try:
-        from mtplx.backends.family_settings import TENSOR_UNIT_GPU, fast_lane_env_stamp
+        from mtplx.backends.family_settings import (
+            TENSOR_UNIT_GPU,
+            fast_lane_env_stamp,
+            smode_env_stamp,
+        )
 
         family = _served_model_family(args)
         capabilities = (TENSOR_UNIT_GPU,) if _qwen4_tensor_unit_gpu() else ()
-        stamp = dict(fast_lane_env_stamp(family, capabilities=capabilities))
+        stamp = dict(
+            fast_lane_env_stamp(
+                family,
+                capabilities=capabilities,
+                attention_quant=getattr(args, "attention_quant", None),
+            )
+        )
         if family in {"qwen4_exp", "qwen4_moe", "qwen4"}:
             if not bool(getattr(args, "load_mtp", True)):
                 for key in (
@@ -1437,14 +1696,27 @@ def _served_family_env_stamp(args: argparse.Namespace) -> dict[str, str]:
                 from mtplx.engine.contracts import ComputeMode
 
                 mode = _resolve_server_compute_mode(args)
-                if mode == ComputeMode.SMODE_STANDARD and family != "qwen4_moe":
+                attn_quant = (
+                    str(getattr(args, "attention_quant", "auto") or "auto")
+                    .strip()
+                    .lower()
+                    .replace("_", "-")
+                )
+                if mode == ComputeMode.LOSSLESS and attn_quant in {"auto", "exact"}:
+                    # Keep default lossless strictly exact: never stamp HC_VERIFY_Q8/Q4.
                     stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
-                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
-                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
-                elif mode == ComputeMode.SMODE_EXTREME:
-                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
-                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
-                    stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
+                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4", None)
+                    stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE", None)
+                elif mode in {ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME}:
+                    smode_stamp = smode_env_stamp(
+                        family,
+                        compute_mode=mode,
+                        capabilities=capabilities,
+                        attention_quant=attn_quant,
+                    )
+                    if smode_stamp.get("MTPLX_QWEN4_HC_VERIFY_Q4") == "1":
+                        stamp.pop("MTPLX_QWEN4_HC_VERIFY_Q8", None)
+                    stamp.update(smode_stamp)
             except Exception:
                 pass
         return stamp
@@ -6056,8 +6328,6 @@ _SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
     "hidden_variant",
     "mtp_history_policy",
     "draft_head",
-    "proposal_cache",
-    "online_hidden",
     "vision_attention",
     "qsa_pooled_index",
     "mtp_batch_numerics",
@@ -21216,8 +21486,21 @@ def _native_rounds(stats: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(windows, dict)
         else 0
     )
+    eager_windows = 0
+    if isinstance(windows, dict):
+        for reason, count in (windows.get("eager") or {}).items():
+            cnt = int(count or 0)
+            if cnt > 0:
+                add(reason, cnt)
+                eager_windows += cnt
     generic_windows = int(bank.get("copy_rounds_offered", bank.get("compiled_copy_calls")) or 0)
-    add("copy_round", int(stats.get("context_copy_rounds") or 0) - compiled_windows - generic_windows)
+    add(
+        "copy_round",
+        int(stats.get("context_copy_rounds") or 0)
+        - compiled_windows
+        - eager_windows
+        - generic_windows,
+    )
     for reason, count in (bank.get("uncompiled_rounds") or {}).items():
         add(reason, count)
     for reason, count in (bank.get("fallback_reasons") or {}).items():
@@ -30388,42 +30671,371 @@ def _v3_scheduler_health_snapshot(state: Any) -> dict[str, Any] | None:
         return {"error": repr(exc)[:200]}
 
 
+_CANONICAL_SERVED_BACKENDS: tuple[str, ...] = (
+    "inkling2_loop",
+    "qwen4_exp",
+    "qwen4_moe",
+    "qwen4",
+    "qwen3_5_moe",
+    "qwen3_5",
+)
+
+
+def _served_backends_list() -> list[str]:
+    """Return all served native-engine backend identifiers (preserving canonical order)."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    try:
+        from mtplx.engine.coverage import SERVED_BACKENDS as _cov_backends
+
+        raw_cov = list(_cov_backends.keys() if isinstance(_cov_backends, Mapping) else _cov_backends)
+    except Exception:
+        raw_cov = []
+    for name in (*_CANONICAL_SERVED_BACKENDS, *raw_cov):
+        key = str(name or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    return ordered
+
+
+def _stage_native_pct(native: int, total: int) -> float | None:
+    """Return percentage in [0.0, 100.0] or None when total <= 0 (NEVER 100.0!)."""
+    if int(total) <= 0:
+        return None
+    clamped_native = max(0, min(int(native), int(total)))
+    return round((100.0 * float(clamped_native)) / float(int(total)), 4)
+
+
+def _honest_native_round_pct(
+    *,
+    draft_native_rounds: int,
+    draft_total_rounds: int,
+    verify_native_rounds: int,
+    verify_total_rounds: int,
+) -> float | None:
+    """Exact INTERFACE.md §2 native_round_pct formula (None at 0 rounds, min(draft, verify))."""
+    draft_pct = _stage_native_pct(draft_native_rounds, draft_total_rounds)
+    verify_pct = _stage_native_pct(verify_native_rounds, verify_total_rounds)
+    if draft_pct is not None and verify_pct is not None:
+        return min(draft_pct, verify_pct)
+    if verify_pct is not None:
+        return verify_pct
+    return None
+
+
+def _env_flag_truthy(name: str) -> bool:
+    raw = str(os.environ.get(name) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _build_smode_runtime_payload(
+    state: Any | None,
+    *,
+    resolved_mode: Any,
+) -> dict[str, Any]:
+    """Build honest, non-empty ``smode_runtime`` payload for /health & receipts.
+
+    Strict zero-leak invariant: NEVER imports ``mtplx.smode`` when lossless.
+    """
+    mode_wire = str(getattr(resolved_mode, "wire_name", resolved_mode) or "lossless")
+    args = getattr(state, "args", None) if state is not None else None
+    runtime = getattr(state, "runtime", None) if state is not None else None
+
+    spec_flag = (
+        str(getattr(args, "speculation", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    gen_mode = str(getattr(args, "generation_mode", "mtp") or "mtp").strip().lower()
+    mtp_enabled = bool(
+        getattr(runtime, "mtp_enabled", False)
+        if runtime is not None and hasattr(runtime, "mtp_enabled")
+        else getattr(args, "load_mtp", True)
+    )
+    bd_env = str(os.environ.get("MTPLX_BLOCK_DRAFTER") or "").strip()
+    bd_env_on = bool(bd_env) and bd_env.lower() not in {"0", "false", "no", "off", "none"}
+    bd_loaded = bool(
+        (runtime is not None and getattr(runtime, "block_drafter", None) is not None)
+        or (state is not None and getattr(state, "block_drafter_active", False))
+    )
+    if spec_flag == "off" or gen_mode == "ar":
+        speculation_active = "off"
+    elif spec_flag == "block-drafter" or (
+        spec_flag == "auto" and mode_wire != "lossless" and (bd_loaded or bd_env_on)
+    ):
+        speculation_active = "block-drafter"
+    elif spec_flag == "mtp":
+        speculation_active = "mtp" if mtp_enabled else "off"
+    elif mtp_enabled:
+        speculation_active = "mtp"
+    else:
+        speculation_active = "off"
+
+    attn_flag = (
+        str(getattr(args, "attention_quant", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    q4_on = _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4")
+    q8_on = _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8")
+    if attn_flag == "exact":
+        attention_quant_active = "exact"
+    elif attn_flag == "hc-q4" or q4_on:
+        attention_quant_active = "hc-q4"
+    elif attn_flag == "hc-q8" or q8_on:
+        attention_quant_active = "hc-q8"
+    else:
+        attention_quant_active = "exact"
+
+    kv_quant_active = str(
+        getattr(args, "paged_kv_quantization", None)
+        or _effective_paged_kv_quantization()
+        or "off"
+    ).strip().lower()
+    if kv_quant_active not in {"off", "q8", "q4"}:
+        kv_quant_active = str(_effective_paged_kv_quantization() or "off").strip().lower()
+
+    ngram_flag = (
+        str(getattr(args, "ngram_table", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    ple_env = str(os.environ.get("MTPLX_PLE_GPU") or "").strip().lower()
+    ngram_table_active: str = "off"
+    gpu_ple_detected: bool | None = None
+    has_ple_sidecar = False
+    if runtime is not None:
+        model_obj = getattr(runtime, "model", None)
+        text_obj = getattr(model_obj, "language_model", model_obj)
+        named_mods = getattr(text_obj, "named_modules", None)
+        if callable(named_mods):
+            try:
+                for _mname, mod in named_mods():
+                    if getattr(mod, "_gpu_resident_table", None) is not None or bool(
+                        getattr(mod, "gpu_resident", False)
+                    ):
+                        has_ple_sidecar = True
+                        gpu_ple_detected = True
+                        break
+                    if getattr(mod, "_sidecar", None) is not None:
+                        has_ple_sidecar = True
+                        if gpu_ple_detected is None:
+                            gpu_ple_detected = False
+            except Exception:
+                pass
+    if gpu_ple_detected is True:
+        ngram_table_active = "gpu"
+    elif gpu_ple_detected is False:
+        ngram_table_active = "ssd"
+    elif ngram_flag in {"gpu", "ssd"}:
+        ngram_table_active = ngram_flag
+    elif ple_env in {"1", "true", "yes", "on", "gpu"}:
+        ngram_table_active = "gpu"
+    elif ple_env in {"0", "false", "no", "off", "ssd"}:
+        ngram_table_active = "ssd"
+    elif has_ple_sidecar:
+        ngram_table_active = "auto"
+    else:
+        cfg = _loaded_model_config_for_state(state) or {}
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
+        if text_cfg.get("ple_layer_ids") or str(text_cfg.get("model_type") or "").lower() in {
+            "qwen4_moe",
+            "qwen4_exp",
+            "qwen4",
+        }:
+            ngram_table_active = "auto"
+
+    payload: dict[str, Any] = {
+        "mode": mode_wire,
+        "speculation_active": speculation_active,
+        "attention_quant_active": attention_quant_active,
+        "kv_quant_active": kv_quant_active,
+        "ngram_table_active": ngram_table_active,
+    }
+    ctx = getattr(state, "smode_runtime_context", None) if state is not None else None
+    if mode_wire != "lossless" and ctx is not None:
+        recipe_id = (
+            ctx.get("family_recipe_id")
+            if isinstance(ctx, Mapping)
+            else getattr(ctx, "family_recipe_id", None)
+        )
+        if recipe_id:
+            payload["family_recipe_id"] = str(recipe_id)
+    return payload
+
+
+def _classify_native_site_stage(site_name: str) -> str:
+    """Classify a native ReplaySite name into prefill / draft / verify / round."""
+    name = str(site_name or "").strip().lower()
+    if ".prefill" in name or name.endswith("_prefill"):
+        return "prefill"
+    if name.endswith(".round") or name == "round":
+        return "round"
+    if (
+        name.endswith(".draft")
+        or name.endswith(".propose")
+        or name.endswith(".dflash2_draft")
+        or name.endswith(".mtp_advance")
+    ):
+        return "draft"
+    return "verify"
+
+
+def _compute_stage_native_metrics(
+    native_health: dict[str, Any] | None,
+    *,
+    stats: dict[str, Any] | None = None,
+    v3_decode_rounds: int = 0,
+) -> dict[str, Any]:
+    """Compute honest split prefill/draft/verify native metrics & decline_counters."""
+    prefill_native = 0
+    prefill_total = 0
+    draft_native = 0
+    draft_total = 0
+    verify_native = 0
+    verify_total = 0
+    declines: dict[str, int] = {}
+    compile_count = 0
+    rerecord_count = 0
+
+    def _add_decline(reason: Any, cnt: Any) -> None:
+        c = int(cnt or 0)
+        if c > 0:
+            key = str(reason)
+            declines[key] = declines.get(key, 0) + c
+
+    if isinstance(stats, dict):
+        has_explicit_prefill = (
+            "prefill_total_steps" in stats or "prefill_native_steps" in stats
+        )
+        has_explicit_draft = (
+            "draft_total_rounds" in stats or "draft_native_rounds" in stats
+        )
+        has_explicit_verify = (
+            "verify_total_rounds" in stats or "verify_native_rounds" in stats
+        )
+        if has_explicit_prefill:
+            prefill_native = max(0, int(stats.get("prefill_native_steps") or 0))
+            prefill_total = max(prefill_native, int(stats.get("prefill_total_steps") or 0))
+        if has_explicit_draft:
+            draft_native = max(0, int(stats.get("draft_native_rounds") or 0))
+            draft_total = max(draft_native, int(stats.get("draft_total_rounds") or 0))
+        if has_explicit_verify:
+            verify_native = max(0, int(stats.get("verify_native_rounds") or 0))
+            verify_total = max(verify_native, int(stats.get("verify_total_rounds") or 0))
+        else:
+            nr = _native_rounds(stats)
+            if isinstance(nr, dict):
+                verify_total = max(0, int(nr.get("rounds") or 0))
+                verify_native = max(0, int(nr.get("native") or 0))
+                for k, v in (nr.get("mlx_reasons") or {}).items():
+                    _add_decline(k, v)
+        if isinstance(stats.get("decline_counters"), Mapping):
+            for k, v in stats["decline_counters"].items():
+                _add_decline(k, v)
+        if verify_total == 0 and int(stats.get("v3_decode_rounds") or 0) > 0:
+            # Record observed total rounds WITHOUT fabricating native_rounds == total!
+            verify_total = int(stats["v3_decode_rounds"])
+    elif isinstance(native_health, dict):
+        sites = native_health.get("sites")
+        if isinstance(sites, dict):
+            for site_name, site_data in sites.items():
+                if not isinstance(site_data, dict):
+                    continue
+                n_cnt = int(
+                    site_data.get("native_calls")
+                    if site_data.get("native_calls") is not None
+                    else (site_data.get("native") or 0)
+                )
+                n_cnt = max(0, n_cnt)
+                fb_total = 0
+                for reason, cnt in (site_data.get("fallback") or {}).items():
+                    c = max(0, int(cnt or 0))
+                    if c > 0:
+                        fb_total += c
+                        _add_decline(reason, c)
+                # Prefer explicit monotonic non-native counts if published by site.py.
+                extra_non_native = 0
+                for key_m in ("compiled_calls", "eager_calls", "resting_calls"):
+                    if site_data.get(key_m) is not None:
+                        extra_non_native += max(0, int(site_data.get(key_m) or 0))
+                s_total = n_cnt + max(fb_total, extra_non_native)
+                compile_count += max(
+                    0,
+                    int(site_data.get("programs_built") or site_data.get("compiled") or 0),
+                )
+                rerecord_count += max(
+                    0,
+                    int(
+                        site_data.get("rerecord_count")
+                        or site_data.get("programs_rerecorded")
+                        or 0
+                    ),
+                )
+                stage = _classify_native_site_stage(site_name)
+                if stage == "prefill":
+                    prefill_native += n_cnt
+                    prefill_total += s_total
+                elif stage == "draft":
+                    draft_native += n_cnt
+                    draft_total += s_total
+                elif stage == "round":
+                    # Fused single-CB round executes both draft and verify together.
+                    draft_native += n_cnt
+                    draft_total += s_total
+                    verify_native += n_cnt
+                    verify_total += s_total
+                else:
+                    verify_native += n_cnt
+                    verify_total += s_total
+        if verify_total == 0 and int(v3_decode_rounds) > 0:
+            # Record observed V3 decode rounds WITHOUT fabricating native_rounds!
+            verify_total = int(v3_decode_rounds)
+
+    prefill_pct = _stage_native_pct(prefill_native, prefill_total)
+    draft_pct = _stage_native_pct(draft_native, draft_total)
+    verify_pct = _stage_native_pct(verify_native, verify_total)
+    combined_pct = _honest_native_round_pct(
+        draft_native_rounds=draft_native,
+        draft_total_rounds=draft_total,
+        verify_native_rounds=verify_native,
+        verify_total_rounds=verify_total,
+    )
+    return {
+        "prefill_native_steps": prefill_native,
+        "prefill_total_steps": prefill_total,
+        "prefill_native_pct": prefill_pct,
+        "draft_native_rounds": draft_native,
+        "draft_total_rounds": draft_total,
+        "draft_native_pct": draft_pct,
+        "verify_native_rounds": verify_native,
+        "verify_total_rounds": verify_total,
+        "verify_native_pct": verify_pct,
+        "native_round_pct": combined_pct,
+        "total_rounds": verify_total,
+        "native_rounds": verify_native,
+        "decline_counters": dict(sorted(declines.items())),
+        "compile_count": compile_count,
+        "rerecord_count": rerecord_count,
+    }
+
+
 def _aggregate_native_round_counts(
     native_health: dict[str, Any] | None,
     *,
     stats: dict[str, Any] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Collect ``(total_rounds, native_rounds, decline_counters)`` from request or process state."""
-    if isinstance(stats, dict):
-        nr = _native_rounds(stats)
-        if isinstance(nr, dict):
-            total = int(nr.get("rounds") or 0)
-            native = int(nr.get("native") or 0)
-            reasons = {
-                str(k): int(v)
-                for k, v in (nr.get("mlx_reasons") or {}).items()
-                if int(v or 0) > 0
-            }
-            return total, native, reasons
-
-    total_rounds = 0
-    native_rounds = 0
-    declines: dict[str, int] = {}
-    if isinstance(native_health, dict):
-        sites = native_health.get("sites")
-        if isinstance(sites, dict):
-            for site_data in sites.values():
-                if not isinstance(site_data, dict):
-                    continue
-                n_cnt = int(site_data.get("native") or 0)
-                native_rounds += n_cnt
-                total_rounds += n_cnt
-                for reason, cnt in (site_data.get("fallback") or {}).items():
-                    c = int(cnt or 0)
-                    if c > 0:
-                        total_rounds += c
-                        declines[str(reason)] = declines.get(str(reason), 0) + c
-    return total_rounds, native_rounds, declines
+    metrics = _compute_stage_native_metrics(native_health, stats=stats)
+    return (
+        int(metrics["total_rounds"]),
+        int(metrics["native_rounds"]),
+        dict(metrics["decline_counters"]),
+    )
 
 
 def build_runtime_receipt(
@@ -30488,29 +31100,30 @@ def build_runtime_receipt(
         )
 
     native_health = _native_engine_health(state, status=status) if stats is None else None
-    total_rounds, native_rounds, declines = _aggregate_native_round_counts(
-        native_health, stats=stats
-    )
     v3_adapter = getattr(state, "v3_scheduler", None) if state is not None else None
+    v3_decode_rounds = 0
     prefix_matched = int(cached_tokens)
     prefix_restored = int(cached_tokens)
     prefix_recomputed = max(0, int(new_prefill_tokens))
     if v3_adapter is not None and hasattr(v3_adapter, "scheduler"):
         v3_stats = getattr(v3_adapter.scheduler, "stats", None)
         if v3_stats is not None:
-            if stats is None and total_rounds == 0 and int(v3_stats.decode_rounds) > 0:
-                total_rounds = int(v3_stats.decode_rounds)
-                native_rounds = total_rounds if engine_active else 0
+            v3_decode_rounds = max(0, int(v3_stats.decode_rounds))
             if stats is None:
                 prefix_matched = max(prefix_matched, int(v3_stats.prefix_matched_tokens))
                 prefix_restored = max(prefix_restored, int(v3_stats.prefix_restored_tokens))
                 prefix_recomputed = max(prefix_recomputed, int(v3_stats.prefix_recomputed_tokens))
     if isinstance(stats, dict):
-        if total_rounds == 0 and int(stats.get("v3_decode_rounds") or 0) > 0:
-            total_rounds = int(stats["v3_decode_rounds"])
-            native_rounds = total_rounds if engine_active else 0
         prefix_matched = max(prefix_matched, int(stats.get("v3_prefix_matched_tokens") or 0))
         prefix_restored = max(prefix_restored, int(stats.get("v3_prefix_restored_tokens") or 0))
+    stage_metrics = _compute_stage_native_metrics(
+        native_health,
+        stats=stats,
+        v3_decode_rounds=v3_decode_rounds if stats is None else 0,
+    )
+    total_rounds = int(stage_metrics["total_rounds"])
+    native_rounds = int(stage_metrics["native_rounds"])
+    declines = dict(stage_metrics["decline_counters"])
     if not engine_active and not declines:
         reason = str(status.get("native_engine_reason") or "engine_inactive")
         declines = {reason[:23]: max(1, total_rounds - native_rounds)}
@@ -30535,41 +31148,119 @@ def build_runtime_receipt(
             if storage_adm is not None:
                 admitted_bytes = int(getattr(storage_adm, "total_projected_peak_bytes", 0) or 0)
 
-    return RuntimeReceipt(
-        engine_active=engine_active,
-        engine_version=engine_version,
-        engine_api_version=engine_api,
-        compute_mode=resolved_mode,
-        chip_tier=_detect_chip_tier(),
-        profile_digest=resolved_digest,
-        total_rounds=total_rounds,
-        native_rounds=native_rounds,
-        decline_counters=declines,
-        admitted_bytes=admitted_bytes,
-        actual_peak_bytes=actual_peak,
-        prefix_matched_tokens=prefix_matched,
-        prefix_restored_tokens=prefix_restored,
-        prefix_recomputed_tokens=prefix_recomputed,
-        pipelines_created_while_serving=_pipelines_created_while_serving_count(),
-        energy_source=energy_source,
-        energy_joules=energy_joules,
+    receipt_kwargs: dict[str, Any] = {
+        "engine_active": engine_active,
+        "engine_version": engine_version,
+        "engine_api_version": engine_api,
+        "compute_mode": resolved_mode,
+        "chip_tier": _detect_chip_tier(),
+        "profile_digest": resolved_digest,
+        "total_rounds": total_rounds,
+        "native_rounds": native_rounds,
+        "decline_counters": declines,
+        "admitted_bytes": admitted_bytes,
+        "actual_peak_bytes": actual_peak,
+        "prefix_matched_tokens": prefix_matched,
+        "prefix_restored_tokens": prefix_restored,
+        "prefix_recomputed_tokens": prefix_recomputed,
+        "compile_count": int(stage_metrics["compile_count"]),
+        "rerecord_count": int(stage_metrics["rerecord_count"]),
+        "pipelines_created_while_serving": _pipelines_created_while_serving_count(),
+        "energy_source": energy_source,
+        "energy_joules": energy_joules,
+    }
+    known_fields = getattr(RuntimeReceipt, "__dataclass_fields__", {})
+    for stage_key in (
+        "prefill_native_steps",
+        "prefill_total_steps",
+        "draft_native_rounds",
+        "draft_total_rounds",
+        "verify_native_rounds",
+        "verify_total_rounds",
+    ):
+        if stage_key in known_fields:
+            receipt_kwargs[stage_key] = int(stage_metrics[stage_key])
+    if "smode_runtime" in known_fields:
+        receipt_kwargs["smode_runtime"] = _build_smode_runtime_payload(
+            state, resolved_mode=resolved_mode
+        )
+    if "served_backends" in known_fields:
+        receipt_kwargs["served_backends"] = tuple(_served_backends_list())
+    return RuntimeReceipt(**receipt_kwargs)
+
+
+def _overlay_honest_receipt_payload(
+    payload: dict[str, Any],
+    *,
+    state: Any | None,
+    stage_metrics: Mapping[str, Any],
+    resolved_mode: Any,
+) -> dict[str, Any]:
+    """Ensure ``RuntimeReceipt`` dict carries all exact INTERFACE.md §2 keys (null at 0)."""
+    out = dict(payload)
+    declines = dict(out.get("decline_counters") or stage_metrics["decline_counters"])
+    smode_rt = _build_smode_runtime_payload(state, resolved_mode=resolved_mode)
+    served = _served_backends_list()
+    out.update(
+        {
+            "prefill_native_steps": int(stage_metrics["prefill_native_steps"]),
+            "prefill_total_steps": int(stage_metrics["prefill_total_steps"]),
+            "prefill_native_pct": stage_metrics["prefill_native_pct"],
+            "draft_native_rounds": int(stage_metrics["draft_native_rounds"]),
+            "draft_total_rounds": int(stage_metrics["draft_total_rounds"]),
+            "draft_native_pct": stage_metrics["draft_native_pct"],
+            "verify_native_rounds": int(stage_metrics["verify_native_rounds"]),
+            "verify_total_rounds": int(stage_metrics["verify_total_rounds"]),
+            "verify_native_pct": stage_metrics["verify_native_pct"],
+            "native_round_pct": stage_metrics["native_round_pct"],
+            "decline_counters": declines,
+            "smode_runtime": smode_rt,
+            "served_backends": served,
+        }
     )
+    return out
 
 
 def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
     status = _native_engine_status_fields()
     native_health = _native_engine_health(state, status=status)
+    v3_adapter = getattr(state, "v3_scheduler", None) if state is not None else None
+    v3_decode_rounds = 0
+    if v3_adapter is not None and hasattr(v3_adapter, "scheduler"):
+        v3_stats = getattr(v3_adapter.scheduler, "stats", None)
+        if v3_stats is not None:
+            v3_decode_rounds = max(0, int(v3_stats.decode_rounds))
+    stage_metrics = _compute_stage_native_metrics(
+        native_health, stats=None, v3_decode_rounds=v3_decode_rounds
+    )
     receipt = build_runtime_receipt(state)
-    payload = receipt.to_dict()
+    payload = _overlay_honest_receipt_payload(
+        receipt.to_dict(),
+        state=state,
+        stage_metrics=stage_metrics,
+        resolved_mode=receipt.compute_mode,
+    )
     active_routes = list(native_health.get("serves") or [])
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
         "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
         "active_v3_routes": active_routes,
+        "served_backends": payload["served_backends"],
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
+        "prefill_native_steps": payload["prefill_native_steps"],
+        "prefill_total_steps": payload["prefill_total_steps"],
+        "prefill_native_pct": payload["prefill_native_pct"],
+        "draft_native_rounds": payload["draft_native_rounds"],
+        "draft_total_rounds": payload["draft_total_rounds"],
+        "draft_native_pct": payload["draft_native_pct"],
+        "verify_native_rounds": payload["verify_native_rounds"],
+        "verify_total_rounds": payload["verify_total_rounds"],
+        "verify_native_pct": payload["verify_native_pct"],
         "native_round_pct": payload["native_round_pct"],
+        "decline_counters": payload["decline_counters"],
+        "smode_runtime": payload["smode_runtime"],
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
         "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
@@ -30587,6 +31278,7 @@ def _request_runtime_receipt_fields(
     new_prefill_tokens: int,
     state: Any | None = None,
 ) -> dict[str, Any]:
+    stage_metrics = _compute_stage_native_metrics(None, stats=stats)
     receipt = build_runtime_receipt(
         state,
         stats=stats,
@@ -30594,14 +31286,31 @@ def _request_runtime_receipt_fields(
         cached_tokens=cached_tokens,
         new_prefill_tokens=new_prefill_tokens,
     )
-    payload = receipt.to_dict()
+    payload = _overlay_honest_receipt_payload(
+        receipt.to_dict(),
+        state=state,
+        stage_metrics=stage_metrics,
+        resolved_mode=receipt.compute_mode,
+    )
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
         "native_engine_version": payload["engine_version"] if payload["engine_active"] else None,
+        "served_backends": payload["served_backends"],
         "compute_mode": payload["compute_mode"],
         "profile_digest": payload["profile_digest"],
+        "prefill_native_steps": payload["prefill_native_steps"],
+        "prefill_total_steps": payload["prefill_total_steps"],
+        "prefill_native_pct": payload["prefill_native_pct"],
+        "draft_native_rounds": payload["draft_native_rounds"],
+        "draft_total_rounds": payload["draft_total_rounds"],
+        "draft_native_pct": payload["draft_native_pct"],
+        "verify_native_rounds": payload["verify_native_rounds"],
+        "verify_total_rounds": payload["verify_total_rounds"],
+        "verify_native_pct": payload["verify_native_pct"],
         "native_round_pct": payload["native_round_pct"],
+        "decline_counters": payload["decline_counters"],
+        "smode_runtime": payload["smode_runtime"],
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
         "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
@@ -30718,12 +31427,153 @@ def _qwen4_batch_mtp_enabled() -> bool:
 
 
 def _qwen4_cohort_wait_seconds() -> float:
-    raw = os.environ.get("MTPLX_QWEN4_COHORT_WAIT_MS", "2")
+    raw = os.environ.get("MTPLX_QWEN4_COHORT_WAIT_MS", "8")
     try:
         ms = float(raw)
     except (TypeError, ValueError):
-        ms = 2.0
+        ms = 8.0
     return max(0.0, ms / 1000.0)
+
+
+def _serial_v3_yield_steps_per_round() -> int:
+    raw = os.environ.get("MTPLX_SERIAL_V3_YIELD_STEPS", "1")
+    try:
+        return max(0, min(8, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
+_SERIAL_V3_YIELD_TLS = threading.local()
+_MISSING_ATTR = object()
+
+
+def _v3_adapter_is_stepwise(state: Any, adapter: Any) -> bool:
+    """True when ``adapter.pump_step()`` executes bounded stepwise work (not monolithic ``_run_generation``)."""
+    scheduler = getattr(adapter, "scheduler", None)
+    if scheduler is None:
+        return False
+    hooks = getattr(scheduler, "hooks", None)
+    if hooks is None:
+        return False
+    if not isinstance(hooks, _ServerV3SchedulerHooks):
+        return True
+    if getattr(hooks, "qwen4_coordinator", None) is not None:
+        return True
+    runtime = getattr(state, "runtime", None)
+    return callable(getattr(runtime, "v3_prefill_chunk", None)) and callable(
+        getattr(runtime, "v3_decode_microbatch", None)
+    )
+
+
+def _maybe_yield_serial_to_v3_step(
+    state: Any,
+    *,
+    live_decode_sink: Any = None,
+    route_tape_sink: Any = None,
+    max_steps: int | None = None,
+) -> int:
+    """Cooperatively advance pending V3 batch requests on the owner thread between serial rounds.
+
+    Eliminates both solo lock-in starvation (a late peer arriving after the initial
+    cohort window) and serial-lane starvation (vision / grammar / client_controls /
+    logprobs freezing active concurrent decoders for an entire 30s+ generation).
+    When no V3 work is queued, exits in one attribute check (~20 ns).
+    """
+    adapter = getattr(state, "v3_scheduler", None)
+    if adapter is None:
+        return 0
+    if getattr(_SERIAL_V3_YIELD_TLS, "in_yield", False) or int(
+        getattr(_SERIAL_V3_YIELD_TLS, "in_v3_hook", 0) or 0
+    ) > 0:
+        return 0
+    scheduler = getattr(adapter, "scheduler", None)
+    if scheduler is None:
+        return 0
+    has_pending = getattr(scheduler, "has_pending_work", None)
+    if not callable(has_pending):
+        return 0
+    # Fast path without acquiring scheduler lock when all queues are empty.
+    if (
+        hasattr(scheduler, "_waiting")
+        and hasattr(scheduler, "_active")
+        and hasattr(scheduler, "_prefix_waiting")
+        and hasattr(scheduler, "_postcommit")
+        and not scheduler._waiting
+        and not scheduler._active
+        and not scheduler._prefix_waiting
+        and not scheduler._postcommit
+    ):
+        return 0
+    if not has_pending():
+        return 0
+    budget = _serial_v3_yield_steps_per_round() if max_steps is None else max(0, int(max_steps))
+    if budget <= 0:
+        return 0
+    owner_sched = getattr(state, "model_scheduler", None)
+    is_owner = getattr(owner_sched, "is_owner_thread", None)
+    if callable(is_owner) and not is_owner():
+        return 0
+    if not _v3_adapter_is_stepwise(state, adapter):
+        return 0
+    pump_step = getattr(adapter, "pump_step", None)
+    if not callable(pump_step):
+        return 0
+
+    _model, _lm = _qwen4_model_and_lm_for_state(state)
+    _lm_inner = getattr(_lm, "model", None) if _lm is not None else None
+    saved_widened = (
+        getattr(_lm_inner, "_last_widened", _MISSING_ATTR)
+        if _lm_inner is not None
+        else _MISSING_ATTR
+    )
+    set_live_sink = None
+    set_tape_sink = None
+    if live_decode_sink is not None or route_tape_sink is not None:
+        try:
+            from mtplx.generation import set_live_decode_sink as _set_live
+            from mtplx.route_tape import set_route_tape_sink as _set_tape
+
+            set_live_sink = _set_live
+            set_tape_sink = _set_tape
+        except Exception:
+            set_live_sink = None
+            set_tape_sink = None
+
+    ran = 0
+    _SERIAL_V3_YIELD_TLS.in_yield = True
+    try:
+        if set_live_sink is not None:
+            set_live_sink(None)
+        if set_tape_sink is not None:
+            set_tape_sink(None)
+        for _ in range(budget):
+            if not has_pending():
+                break
+            # Run inside a fresh Context so every model/attention ContextVar
+            # belonging to the suspended serial turn stays completely isolated.
+            progressed = bool(contextvars.Context().run(pump_step))
+            if not progressed:
+                break
+            ran += 1
+        if ran > 0:
+            hooks = getattr(scheduler, "hooks", None)
+            gate = getattr(hooks, "qwen4_concurrency_gate", None)
+            if isinstance(gate, _Qwen4ConcurrencyGate):
+                gate.record_serial_yield(ran)
+    except Exception as exc:  # noqa: BLE001 - peer failure must never abort active serial turn
+        LOGGER.warning("Cooperative V3 yield step failed cleanly: %r", exc)
+    finally:
+        if _lm_inner is not None and saved_widened is not _MISSING_ATTR:
+            try:
+                _lm_inner._last_widened = saved_widened
+            except Exception:
+                pass
+        if set_live_sink is not None:
+            set_live_sink(live_decode_sink)
+        if set_tape_sink is not None:
+            set_tape_sink(route_tape_sink)
+        _SERIAL_V3_YIELD_TLS.in_yield = False
+    return ran
 
 
 def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
@@ -30759,6 +31609,21 @@ class _Qwen4ConcurrencyGate:
         self._cond = threading.Condition()
         self.waiting: int = 0
         self.active_v3: int = 0
+        self.active_solo: int = 0
+        self.serial_yield_steps: int = 0
+
+    def enter_solo(self) -> None:
+        with self._cond:
+            self.active_solo += 1
+            self._cond.notify_all()
+
+    def leave_solo(self) -> None:
+        with self._cond:
+            self.active_solo = max(0, self.active_solo - 1)
+
+    def record_serial_yield(self, steps: int = 1) -> None:
+        with self._cond:
+            self.serial_yield_steps += max(0, int(steps))
 
     def enter_if_concurrent(
         self,
@@ -30785,7 +31650,7 @@ class _Qwen4ConcurrencyGate:
         scheduler = getattr(adapter, "scheduler", None)
 
         def _has_peer() -> bool:
-            if self.waiting > 1 or self.active_v3 > 0:
+            if self.waiting > 1 or self.active_v3 > 0 or self.active_solo > 0:
                 return True
             if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 1:
                 return True
@@ -31306,9 +32171,11 @@ class _Qwen4BatchedExecutionDriver:
         self._active_mtp_cache: list[Any] | None = None
         self._cohort_epoch: int = 0
         self._hc_extended_widths: set[int] = set()
+        self._warmed_mtp_shapes: set[tuple[int, str, int]] = set()
         self.mtp_planner = MtpGroupPlanner()
         self.ar_batched_steps: int = 0
         self.mtp_batched_steps: int = 0
+        self.isolated_ar_slot_steps: int = 0
         self.session_bank_hits: int = 0
         self.session_bank_commits: int = 0
 
@@ -31823,6 +32690,14 @@ class _Qwen4BatchedExecutionDriver:
         )
 
         if self._active_cache is not None and self._active_slot_ids == req_ids:
+            if (
+                self._active_mtp_cache is None
+                and self._has_mtp()
+                and req_ids
+                and all(sid in self._slot_single_mtp_caches for sid in req_ids)
+            ):
+                mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
+                self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
             return
 
         if not self._active_slot_ids and req_ids:
@@ -31854,6 +32729,13 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_mtp_cache = drop_qwen4_batch_slots(
                         self._active_mtp_cache, keep
                     )
+                elif (
+                    self._has_mtp()
+                    and req_ids
+                    and all(sid in self._slot_single_mtp_caches for sid in req_ids)
+                ):
+                    mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
+                    self._active_mtp_cache = merge_qwen4_caches(mtp_caches)
                 self._active_slot_ids = req_ids
                 return
 
@@ -32053,10 +32935,15 @@ class _Qwen4BatchedExecutionDriver:
         if finished and logits_contig is not None:
             slot_state.extra["last_logits"] = logits_contig
 
+        is_unpublished_leader = (
+            bool(getattr(slot, "is_prefix_leader", False))
+            and not bool(getattr(slot, "prefix_published", False))
+            and stop_reason != StopReason.CANCELLED
+        )
         if (
-            commit_prompt_boundary
+            (commit_prompt_boundary or is_unpublished_leader)
             and bank is not None
-            and not finished
+            and (not finished or is_unpublished_leader)
             and slot_state.extra.get("commit_prompt_prefix", True)
         ):
             self._commit_slot_cache_to_bank(
@@ -32411,13 +33298,105 @@ class _Qwen4BatchedExecutionDriver:
                 tokens_consumed=len(chunk),
                 commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
             )
-        mx.eval(logits)
+        # C5: When a prefix leader reaches its shared prefix boundary mid-prompt,
+        # commit the shared prefix snapshot to SessionBank immediately so coalesced
+        # followers woken by V3ContinuousScheduler restore it on their first step.
+        shared_boundary = int(getattr(slot, "shared_prefix_tokens", 0) or 0)
+        if (
+            bool(getattr(slot, "is_prefix_leader", False))
+            and not bool(getattr(slot, "prefix_published", False))
+            and shared_boundary > 0
+            and end == shared_boundary
+            and not slot_state.extra.get("_leader_prefix_committed")
+            and slot_state.extra.get("session_bank") is not None
+            and slot_state.extra.get("commit_prompt_prefix", True)
+        ):
+            slot_state.extra["_leader_prefix_committed"] = True
+            leader_logits = mx.contiguous(logits[:, -1:, :])
+            leader_hidden = (
+                mx.contiguous(widened[:, -1:, :]) if widened is not None else None
+            )
+            extra_eval = [leader_logits]
+            if leader_hidden is not None:
+                extra_eval.append(leader_hidden)
+            self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
+            self._commit_slot_cache_to_bank(
+                bank=slot_state.extra.get("session_bank"),
+                identity=slot_state.extra.get("session_bank_identity") or {},
+                token_ids=slot.prompt_ids[:end],
+                cache=cache,
+                mtp_cache=mtp_cache,
+                logits=leader_logits,
+                hidden=leader_hidden,
+                position_base=self._slot_mtp_position_bases.get(sid),
+            )
+        else:
+            mx.eval(logits)
         return V3PrefillStepResult(
             tokens_consumed=len(chunk),
             done_prefill=False,
             first_token_emitted=False,
             finished=False,
         )
+
+    def _slot_has_aligned_mtp_locked(self, sid: int) -> bool:
+        if not self._has_mtp():
+            return False
+        if self._active_mtp_cache is not None and sid in self._active_slot_ids:
+            return True
+        slot_mtp = self._slot_single_mtp_caches.get(sid)
+        if slot_mtp is None:
+            return False
+        slot_cache = self._slot_single_caches.get(sid)
+        if slot_cache is None:
+            if self._active_cache is not None and sid in self._active_slot_ids:
+                # Active cache holds this slot; verify against stored MTP base/offset.
+                return self._cache_offset(slot_mtp) is not None
+            return False
+        return self._mtp_cache_aligned_with_trunk(
+            slot_cache,
+            slot_mtp,
+            position_base=self._slot_mtp_position_bases.get(sid),
+        )
+
+    def _slot_mtp_eligible_depth_locked(
+        self,
+        st: Any,
+        slot: Any,
+        *,
+        require_active_mtp: bool = False,
+        allow_final_token: bool = True,
+    ) -> int:
+        """Return max per-slot speculative depth ``0..3`` (``0`` if ineligible for batched MTP)."""
+        if not self._has_mtp():
+            return 0
+        sid = int(st.slot_id)
+        if require_active_mtp:
+            if self._active_mtp_cache is None:
+                return 0
+        elif not self._slot_has_aligned_mtp_locked(sid):
+            return 0
+        vw = int(getattr(slot, "verify_width", 1) or 1)
+        if vw < 2:
+            return 0
+        if not self._is_gpu_batched_sampleable(slot):
+            return 0
+        if st.extra.get("pending_widened") is None:
+            return 0
+        stop_ids = st.extra.get("stop_token_ids") or set()
+        if int(st.extra["pending_token"]) in stop_ids:
+            return 0
+        remaining = int(slot.max_tokens) - int(slot.tokens_generated)
+        if remaining < 1:
+            return 0
+        if remaining == 1:
+            # A slot on its final token whose prior pending_token was already emitted
+            # can safely ride a merged MTP step without demoting the entire cohort:
+            # _decode_batched_mtp verifies pos-0 exactly and clamps emitted to 1 token.
+            if allow_final_token and bool(st.extra.get("pending_token_emitted", True)):
+                return min(3, vw - 1)
+            return 0
+        return max(0, min(3, vw - 1, remaining - 1))
 
     def _max_eligible_mtp_depth(
         self,
@@ -32432,22 +33411,45 @@ class _Qwen4BatchedExecutionDriver:
         if B <= 0 or B > 16:
             return 0
         max_draft_k = 3
+        any_multi_remaining = False
         for st, slot in zip(slot_states, microbatch.slots):
-            vw = int(getattr(slot, "verify_width", 1) or 1)
-            if vw < 2:
-                return 0
-            if not self._is_gpu_batched_sampleable(slot):
-                return 0
-            if st.extra.get("pending_widened") is None:
-                return 0
-            stop_ids = st.extra.get("stop_token_ids") or set()
-            if int(st.extra["pending_token"]) in stop_ids:
+            slot_k = self._slot_mtp_eligible_depth_locked(
+                st, slot, require_active_mtp=True, allow_final_token=(B > 1)
+            )
+            if slot_k <= 0:
                 return 0
             remaining = int(slot.max_tokens) - int(slot.tokens_generated)
-            if remaining < 2:
-                return 0
-            max_draft_k = min(max_draft_k, vw - 1, remaining - 1)
+            if remaining >= 2:
+                any_multi_remaining = True
+                max_draft_k = min(max_draft_k, slot_k)
+            else:
+                # Final-token slot clamps only by its verify_width, not to 0.
+                max_draft_k = min(max_draft_k, slot_k)
+        if not any_multi_remaining:
+            return 0
         return max(0, max_draft_k)
+
+    def _choose_mtp_depth_locked(
+        self,
+        slot_states: tuple[Any, ...],
+        slots: Sequence[Any],
+        max_k: int,
+    ) -> int:
+        if max_k <= 0:
+            return 0
+        all_greedy = all(self._is_pure_greedy(slot) for slot in slots)
+        mode_key = "greedy" if all_greedy else "sampled"
+        batch_size = len(slot_states)
+        # On greedy B=2/4, skip forced cold-compile probes down to K=0/1/2 once
+        # K=max_k already exhibits strong acceptance (>= 45%).
+        skip_probe = 0.45 if (all_greedy and batch_size <= 4) else None
+        return self.mtp_planner.choose_depth(
+            batch_size=batch_size,
+            max_depth=max_k,
+            cohort_key=self._cohort_epoch,
+            mode_key=mode_key,
+            skip_lower_probe_accept=skip_probe,
+        )
 
     def _can_run_batched_mtp(
         self,
@@ -32457,12 +33459,156 @@ class _Qwen4BatchedExecutionDriver:
         """Select adaptive speculative draft depth ``K`` via ``MtpGroupPlanner``."""
 
         max_k = self._max_eligible_mtp_depth(slot_states, microbatch)
-        if max_k <= 0:
-            return 0
-        return self.mtp_planner.choose_depth(
-            batch_size=len(slot_states),
-            max_depth=max_k,
+        return self._choose_mtp_depth_locked(slot_states, microbatch.slots, max_k)
+
+    def _observe_mtp_planner_locked(
+        self,
+        depth: int,
+        *,
+        batch_size: int,
+        all_greedy: bool,
+        drafted: int,
+        accepted: int,
+        wall_ms: float,
+        min_decode_rounds: int,
+    ) -> bool:
+        from mtplx.batching.mtp_group_planner import cohort_size_bucket
+
+        mode_key = "greedy" if all_greedy else "sampled"
+        shape_key = (cohort_size_bucket(batch_size), mode_key, int(depth))
+        if shape_key not in self._warmed_mtp_shapes:
+            # Exclude the very first cold-compile execution of each (bucket, mode, K)
+            # shape so Metal/MLX compile jitter never locks a cohort onto K=0 AR.
+            self._warmed_mtp_shapes.add(shape_key)
+            eff_comp = 0
+        else:
+            eff_comp = int(min_decode_rounds)
+        return self.mtp_planner.observe(
+            depth,
+            batch_size=batch_size,
+            drafted=drafted,
+            accepted=accepted,
+            wall_ms=wall_ms,
+            completion_tokens=eff_comp,
             cohort_key=self._cohort_epoch,
+            mode_key=mode_key,
+        )
+
+    def _decode_single_ar_slot_locked(self, st: Any, slot: Any) -> Any:
+        """Decode one MTP-ineligible slot on its private cache without breaking the active MTP cohort."""
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.batching.v3_scheduler import V3DecodeStepResult
+        from mtplx.engine.contracts import StopReason
+        from mtplx.models.qwen4_exp import (
+            drop_qwen4_batch_slots,
+            extract_qwen4_slot_cache,
+        )
+
+        sid = int(st.slot_id)
+        single_cache = self._slot_single_caches.get(sid)
+        if single_cache is None and self._active_cache is not None and sid in self._active_slot_ids:
+            pos = self._active_slot_ids.index(sid)
+            single_cache = extract_qwen4_slot_cache(self._active_cache, pos)
+            self._slot_single_caches[sid] = single_cache
+            if self._active_mtp_cache is not None:
+                extracted_mtp = extract_qwen4_slot_cache(self._active_mtp_cache, pos)
+                self._tag_mtp_position_base(
+                    extracted_mtp, self._slot_mtp_position_bases.get(sid, 0)
+                )
+                self._slot_single_mtp_caches[sid] = extracted_mtp
+            keep_idx = [i for i, existing in enumerate(self._active_slot_ids) if existing != sid]
+            if keep_idx:
+                self._active_cache = drop_qwen4_batch_slots(self._active_cache, keep_idx)
+                if self._active_mtp_cache is not None:
+                    self._active_mtp_cache = drop_qwen4_batch_slots(
+                        self._active_mtp_cache, keep_idx
+                    )
+                self._active_slot_ids = tuple(self._active_slot_ids[i] for i in keep_idx)
+            else:
+                self._active_cache = None
+                self._active_mtp_cache = None
+                self._active_slot_ids = ()
+
+        prev_tok = int(st.extra["pending_token"])
+        stop_ids = st.extra.get("stop_token_ids") or set()
+        already_emitted = bool(st.extra.get("pending_token_emitted", True))
+        if not already_emitted:
+            if prev_tok in stop_ids:
+                return V3DecodeStepResult(
+                    slot_id=sid,
+                    generated_tokens=0,
+                    finished=True,
+                    stop_reason=StopReason.EOS,
+                    emitted_token_ids=(),
+                )
+            if int(slot.tokens_generated) + 1 >= int(slot.max_tokens):
+                return V3DecodeStepResult(
+                    slot_id=sid,
+                    generated_tokens=1,
+                    finished=True,
+                    stop_reason=StopReason.MAX_TOKENS,
+                    emitted_token_ids=(prev_tok,),
+                )
+        elif prev_tok in stop_ids:
+            return V3DecodeStepResult(
+                slot_id=sid,
+                generated_tokens=0,
+                finished=True,
+                stop_reason=StopReason.EOS,
+                emitted_token_ids=(),
+            )
+
+        x = mx.array([[prev_tok]], dtype=mx.int32)
+        prev_widened = st.extra.get("pending_widened")
+        with attention_phase("decode"):
+            logits = self.model(x, cache=single_cache)
+            widened = getattr(self.lm.model, "_last_widened", None)
+            slot_mtp = self._slot_single_mtp_caches.get(sid)
+            if slot_mtp is not None:
+                if self._has_mtp() and prev_widened is not None:
+                    tok_emb_1 = self.lm.model.embed_tokens(x)
+                    self.lm.mtp.fuse_and_run_history(prev_widened, tok_emb_1, slot_mtp)
+                else:
+                    self._slot_single_mtp_caches.pop(sid, None)
+        nxt = int(self._sample_from_row(logits[0, 0, :], slot, st))
+        committed = st.extra.get("committed_tokens")
+        if isinstance(committed, list):
+            committed.append(prev_tok)
+        if already_emitted:
+            if nxt in stop_ids:
+                done_now = True
+                stop_reason = StopReason.EOS
+                emitted: tuple[int, ...] = ()
+            elif int(slot.tokens_generated) + 1 >= int(slot.max_tokens):
+                done_now = True
+                stop_reason = StopReason.MAX_TOKENS
+                emitted = (nxt,)
+            else:
+                done_now = False
+                stop_reason = StopReason.NONE
+                emitted = (nxt,)
+        else:
+            done_now = False
+            stop_reason = StopReason.NONE
+            emitted = (prev_tok,)
+        if emitted:
+            counts = st.extra.get("token_counts")
+            if isinstance(counts, dict):
+                counts[emitted[0]] = counts.get(emitted[0], 0) + 1
+        st.extra["pending_token"] = nxt
+        st.extra["pending_token_emitted"] = True
+        if widened is not None:
+            st.extra["pending_widened"] = mx.contiguous(widened[:, -1:, :])
+        if done_now and st.extra.get("session_bank") is not None:
+            st.extra["last_logits"] = mx.contiguous(logits[:, -1:, :])
+        self.isolated_ar_slot_steps += 1
+        return V3DecodeStepResult(
+            slot_id=sid,
+            generated_tokens=len(emitted),
+            finished=done_now,
+            stop_reason=stop_reason,
+            emitted_token_ids=emitted,
         )
 
     def _decode_batched_mtp(
@@ -32673,14 +33819,14 @@ class _Qwen4BatchedExecutionDriver:
                 )
 
         wall_ms = (time.perf_counter() - step_started) * 1000.0
-        self.mtp_planner.observe(
+        self._observe_mtp_planner_locked(
             K,
             batch_size=B,
+            all_greedy=all_greedy,
             drafted=B * K,
             accepted=sum(eff_accepts),
             wall_ms=wall_ms,
-            completion_tokens=min_decode_rounds,
-            cohort_key=self._cohort_epoch,
+            min_decode_rounds=min_decode_rounds,
         )
         self.mtp_batched_steps += 1
         return results
@@ -32692,6 +33838,7 @@ class _Qwen4BatchedExecutionDriver:
         contexts: tuple[Any, ...],
     ) -> list[Any]:
         import mlx.core as mx
+        from types import SimpleNamespace as _SimpleNS
         from mtplx.attention_context import attention_phase
         from mtplx.batching.v3_scheduler import V3DecodeStepResult
         from mtplx.engine.contracts import StopReason
@@ -32699,17 +33846,70 @@ class _Qwen4BatchedExecutionDriver:
         del contexts
         req_ids = tuple(int(st.slot_id) for st in slot_states)
         with self._lock:
+            # Partition mixed cohorts BEFORE merging so 1 trunk-only / penalty / vw<2
+            # slot cannot drop an entire MTP-eligible majority cohort to S=1 AR.
+            if self._has_mtp() and len(slot_states) >= 2:
+                mtp_idx: list[int] = []
+                ar_idx: list[int] = []
+                for idx_s, (st_s, slot_s) in enumerate(zip(slot_states, microbatch.slots)):
+                    if (
+                        self._slot_mtp_eligible_depth_locked(
+                            st_s, slot_s, require_active_mtp=False, allow_final_token=True
+                        )
+                        > 0
+                    ):
+                        mtp_idx.append(idx_s)
+                    else:
+                        ar_idx.append(idx_s)
+                if (
+                    mtp_idx
+                    and ar_idx
+                    and len(mtp_idx) >= len(ar_idx)
+                    and any(
+                        int(microbatch.slots[i].max_tokens)
+                        - int(microbatch.slots[i].tokens_generated)
+                        >= 2
+                        for i in mtp_idx
+                    )
+                ):
+                    mtp_states = tuple(slot_states[i] for i in mtp_idx)
+                    mtp_slots = tuple(microbatch.slots[i] for i in mtp_idx)
+                    mtp_mb = _SimpleNS(slots=mtp_slots)
+                    ar_results_by_idx = {
+                        i: self._decode_single_ar_slot_locked(
+                            slot_states[i], microbatch.slots[i]
+                        )
+                        for i in ar_idx
+                    }
+                    self._sync_active_cohort(tuple(int(st.slot_id) for st in mtp_states))
+                    sub_max_k = self._max_eligible_mtp_depth(mtp_states, mtp_mb)
+                    sub_k = self._choose_mtp_depth_locked(mtp_states, mtp_slots, sub_max_k)
+                    if sub_k >= 1:
+                        mtp_results = self._decode_batched_mtp(mtp_states, mtp_mb, sub_k)
+                        merged: list[Any] = [None] * len(slot_states)
+                        for pos_m, orig_i in enumerate(mtp_idx):
+                            merged[orig_i] = mtp_results[pos_m]
+                        for orig_i, res_a in ar_results_by_idx.items():
+                            merged[orig_i] = res_a
+                        return merged
+                    # Planner selected K=0 AR for mtp_states: decode them in AR without
+                    # double-stepping the already-decoded ar_idx slots.
+                    ar_only_res = [
+                        self._decode_single_ar_slot_locked(slot_states[i], microbatch.slots[i])
+                        for i in mtp_idx
+                    ]
+                    merged_ar: list[Any] = [None] * len(slot_states)
+                    for pos_m, orig_i in enumerate(mtp_idx):
+                        merged_ar[orig_i] = ar_only_res[pos_m]
+                    for orig_i, res_a in ar_results_by_idx.items():
+                        merged_ar[orig_i] = res_a
+                    return merged_ar
+
             self._sync_active_cohort(req_ids)
 
             max_mtp_k = self._max_eligible_mtp_depth(slot_states, microbatch)
-            draft_k = (
-                self.mtp_planner.choose_depth(
-                    batch_size=len(slot_states),
-                    max_depth=max_mtp_k,
-                    cohort_key=self._cohort_epoch,
-                )
-                if max_mtp_k >= 1
-                else 0
+            draft_k = self._choose_mtp_depth_locked(
+                slot_states, microbatch.slots, max_mtp_k
             )
             if draft_k >= 1:
                 return self._decode_batched_mtp(slot_states, microbatch, draft_k)
@@ -32850,14 +34050,17 @@ class _Qwen4BatchedExecutionDriver:
 
             if max_mtp_k >= 1:
                 wall_ms = (time.perf_counter() - step_started) * 1000.0
-                self.mtp_planner.observe(
+                all_greedy_ar = all(
+                    self._is_pure_greedy(slot) for slot in microbatch.slots
+                )
+                self._observe_mtp_planner_locked(
                     0,
                     batch_size=B,
+                    all_greedy=all_greedy_ar,
                     drafted=0,
                     accepted=0,
                     wall_ms=wall_ms,
-                    completion_tokens=min_decode_rounds,
-                    cohort_key=self._cohort_epoch,
+                    min_decode_rounds=min_decode_rounds,
                 )
             self.ar_batched_steps += 1
             return results
@@ -33150,7 +34353,15 @@ class _ServerV3SchedulerHooks:
             return res
 
         gen_kwargs = dict(slot.metadata.get("generation_kwargs") or {})
-        generated = _run_generation(self.state, list(slot.prompt_ids), **gen_kwargs)
+        _SERIAL_V3_YIELD_TLS.in_v3_hook = (
+            int(getattr(_SERIAL_V3_YIELD_TLS, "in_v3_hook", 0) or 0) + 1
+        )
+        try:
+            generated = _run_generation(self.state, list(slot.prompt_ids), **gen_kwargs)
+        finally:
+            _SERIAL_V3_YIELD_TLS.in_v3_hook = max(
+                0, int(getattr(_SERIAL_V3_YIELD_TLS, "in_v3_hook", 1) or 1) - 1
+            )
         slot.metadata["generated"] = generated
         finish = str(generated.get("finish_reason") or "stop").strip().lower()
         stop_reason = StopReason.MAX_TOKENS if finish == "length" else StopReason.EOS
@@ -33398,7 +34609,10 @@ def _init_v3_scheduler_adapter(
                 or "native_v3"
             ),
             enable_cow_prefix=not _is_qwen4_driver,
-            enable_prefix_coalescing=not _is_qwen4_driver,
+            # C5: Prefix coalescing is safe on Qwen4 with enable_cow_prefix=False:
+            # the leader commits the shared prefix into SessionBank at boundary and
+            # followers wake with prompt_tokens_done=0 to clone real KV+GDN+MTP state.
+            enable_prefix_coalescing=True,
             **adapter_kwargs,
         )
     except Exception:
@@ -35521,40 +36735,29 @@ def _bank_history_policy(state: "ServerState") -> str:
     return bank_history_policy_family()
 
 
-def _policy_fingerprint(
+def _trunk_kv_policy_fingerprint(
     state: ServerState,
     *,
     thinking_enabled: bool,
     reasoning_effort: str | None = None,
-    generation_mode: str | None = None,
-    depth: int | None = None,
     tools_active: bool = False,
     tool_prompt_mode: str | None = None,
-    tool_choice: Any = None,
     no_tools_contract_active: bool = False,
-    read_only_force_answer_contract_active: bool = False,
-    pi_convergence_contract_active: bool = False,
-    post_tool_answer_contract_active: bool = False,
     simple_chat_contract_active: bool = False,
     opencode_prompt_contract_profile: str | None = None,
     cache_scope: str | None = None,
 ) -> str:
+    """Trunk-KV cache identity: ONLY fields that alter KV states for identical tokens.
+
+    Decode-only knobs (``generation_mode``, ``depth``, ``adaptive``, ``proposal_cache``,
+    ``online_hidden``) never alter trunk KV states and live in
+    :func:`_mtp_policy_fingerprint` instead so changing draft depth (e.g. 3 -> 2)
+    or adaptive policy still hits the cached trunk KV in RAM and SSD (C3).
+    """
     effective_tool_prompt_mode = _normalize_tool_prompt_mode(
         tool_prompt_mode,
         default=_tool_prompt_mode_from_args(state.args),
     )
-    effective_mode = _normalize_generation_mode(
-        generation_mode,
-        default=getattr(state.args, "generation_mode", "mtp"),
-    )
-    effective_depth = (
-        0
-        if effective_mode == "ar"
-        else int(depth if depth is not None else getattr(state.args, "depth", 3))
-    )
-    adaptive = _adaptive_config(state.args, max_depth=effective_depth)
-    proposal_cache = _proposal_cache_config(state.args)
-    online_hidden = _online_hidden_config(state.args)
     parts = [
         f"template={state.template_hash}",
         f"thinking={int(bool(thinking_enabled))}",
@@ -35565,15 +36768,8 @@ def _policy_fingerprint(
         # forced tool_choice, the post-tool answer contract, the read-only
         # force-answer contract, the Pi convergence contract -- is excluded
         # from the cache identity on purpose. Their bytes sit after the stable
-        # prefix the next turn resends (see _transient_trailing_user_sentinel_
-        # texts), so the KV of that prefix is identical with or without them;
-        # keying the bank on them made every transition round (Pi's
-        # convergence flip, a forced write, a force-answer turn) miss the whole
-        # session and re-prefill it cold, one harness at a time (agent-session
-        # gate, 2026-09-03: forced write round at 41k = 41 s + 44 s cold).
-        # A bank entry is exact for its token ids; the fingerprint only has to
-        # carry what changes the KV or the MTP history WITHOUT changing the
-        # tokens (model, draft head, depth policy, history policy).
+        # prefix the next turn resends, so the KV of that prefix is identical
+        # with or without them.
         "tool_contract="
         + _tool_prompt_policy_version_for_request(
             tools_active=tools_active,
@@ -35583,14 +36779,7 @@ def _policy_fingerprint(
         f"no_tools_contract={int(bool(no_tools_contract_active))}",
         f"simple_chat_contract={int(bool(simple_chat_contract_active))}",
         f"opencode_prompt_contract={opencode_prompt_contract_profile or 'none'}",
-        f"generation_mode={effective_mode}",
-        f"depth={effective_depth}",
         "hidden_variant=post_norm",
-        f"mtp_history_policy={_bank_history_policy(state)}",
-        f"draft_head={state.draft_head_identity}",
-        f"adaptive={json.dumps(adaptive, sort_keys=True, separators=(',', ':'))}",
-        f"proposal_cache={json.dumps(proposal_cache, sort_keys=True, separators=(',', ':'))}",
-        f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
     if _model_family_for_state(state) == "qwen4_exp":
@@ -35600,10 +36789,7 @@ def _policy_fingerprint(
         # prefixes. They must not seed the corrected sparse model path.
         parts.append(f"vision_attention=mrope_qsa_v1:{int(vision_qsa_enabled())}")
         # Entries stored before 2.12.3 may hold another conversation's pooled
-        # index keys: a restore from the SSD tier below an entry's end kept
-        # that entry's block count, and the next commit stored its blocks
-        # (#635). Such entries must not seed this build; the cold tier's LRU
-        # eviction reclaims them.
+        # index keys (#635). Such entries must not seed this build.
         parts.append("qsa_pooled_index=v2")
     mtp_batch_lane = getattr(state, "mtp_batch_lane", None)
     if mtp_batch_lane is not None:
@@ -35616,9 +36802,6 @@ def _policy_fingerprint(
                 f"{getattr(mtp_batch_lane, 'config_fingerprint', 'unknown')}",
             )
         )
-    # History kept at a lossy precision is another conversation state for the
-    # same tokens. A lossless server adds nothing here, so what it banked
-    # before the dial existed still restores.
     from mtplx.precision import Precision
 
     precision_identity = Precision.served(_effective_paged_kv_quantization()).identity
@@ -35652,19 +36835,99 @@ def _policy_fingerprint(
     return base_fingerprint
 
 
+def _mtp_policy_fingerprint(
+    state: ServerState,
+    *,
+    generation_mode: str | None = None,
+    depth: int | None = None,
+) -> str:
+    """MTP / decode-only fingerprint component kept strictly separate from trunk KV."""
+    effective_mode = _normalize_generation_mode(
+        generation_mode,
+        default=getattr(state.args, "generation_mode", "mtp"),
+    )
+    effective_depth = (
+        0
+        if effective_mode == "ar"
+        else int(depth if depth is not None else getattr(state.args, "depth", 3))
+    )
+    adaptive = _adaptive_config(state.args, max_depth=effective_depth)
+    proposal_cache = _proposal_cache_config(state.args)
+    online_hidden = _online_hidden_config(state.args)
+    return ";".join(
+        (
+            f"mtp_history_policy={_bank_history_policy(state)}",
+            f"draft_head={state.draft_head_identity}",
+            f"generation_mode={effective_mode}",
+            f"depth={effective_depth}",
+            f"adaptive={json.dumps(adaptive, sort_keys=True, separators=(',', ':'))}",
+            f"proposal_cache={json.dumps(proposal_cache, sort_keys=True, separators=(',', ':'))}",
+            f"online_hidden={json.dumps(online_hidden, sort_keys=True, separators=(',', ':'))}",
+        )
+    )
+
+
+def _policy_fingerprint(
+    state: ServerState,
+    *,
+    thinking_enabled: bool,
+    reasoning_effort: str | None = None,
+    generation_mode: str | None = None,
+    depth: int | None = None,
+    tools_active: bool = False,
+    tool_prompt_mode: str | None = None,
+    tool_choice: Any = None,
+    no_tools_contract_active: bool = False,
+    read_only_force_answer_contract_active: bool = False,
+    pi_convergence_contract_active: bool = False,
+    post_tool_answer_contract_active: bool = False,
+    simple_chat_contract_active: bool = False,
+    opencode_prompt_contract_profile: str | None = None,
+    cache_scope: str | None = None,
+) -> str:
+    """SessionBank policy fingerprint: trunk KV identity + runtime history/draft-head identity.
+
+    Decode-only per-request/tuning knobs (``generation_mode``, ``depth``,
+    ``adaptive``, ``proposal_cache``, ``online_hidden``) are excluded so depth
+    step-downs (e.g. 3 -> 2) and adaptive policy changes keep hitting cached KV (C3).
+    """
+    del (
+        generation_mode,
+        depth,
+        tool_choice,
+        read_only_force_answer_contract_active,
+        pi_convergence_contract_active,
+        post_tool_answer_contract_active,
+    )
+    trunk_fp = _trunk_kv_policy_fingerprint(
+        state,
+        thinking_enabled=thinking_enabled,
+        reasoning_effort=reasoning_effort,
+        tools_active=tools_active,
+        tool_prompt_mode=tool_prompt_mode,
+        no_tools_contract_active=no_tools_contract_active,
+        simple_chat_contract_active=simple_chat_contract_active,
+        opencode_prompt_contract_profile=opencode_prompt_contract_profile,
+        cache_scope=cache_scope,
+    )
+    runtime_history_parts = (
+        f"mtp_history_policy={_bank_history_policy(state)}",
+        f"draft_head={state.draft_head_identity}",
+    )
+    return ";".join((trunk_fp, *runtime_history_parts)) if trunk_fp else ";".join(runtime_history_parts)
+
+
 def _session_cache_scope_for_request(
     state: ServerState,
     *,
     headers: Mapping[str, str],
     metadata: Mapping[str, Any],
 ) -> str:
-    client_hint = str(_request_client_hint_from_request(headers, metadata) or "")
-    if "opencode" not in client_hint:
-        return "stable"
-    launch_id = str(getattr(state.args, "app_launch_id", "") or "").strip()
-    if not launch_id:
-        launch_id = f"pid:{os.getpid()}"
-    return f"opencode_process_cache:v1:{launch_id}"
+    # C4: Keep OpenCode on the stable cache scope so SSD cold-tier entries
+    # survive server restarts / app relaunches instead of busting per PID.
+    # Exactness is guaranteed by exact token verification + _policy_fingerprint.
+    del state, headers, metadata
+    return "stable"
 
 
 def _is_opencode_client(
@@ -37085,12 +38348,18 @@ def _generation_final_postcommit_compatibility(
         reason = "reasoning_history_scoping_mismatch"
     elif str(generated.get("finish_reason") or "") == "stop":
         reason = "stop_token_boundary_mismatch"
+    common_prefix_tokens = (
+        int(divergence)
+        if divergence is not None
+        else min(len(final_token_ids), len(history_ids))
+    )
     return {
         "safe": False,
         "mode": "unsafe",
         "reason": reason,
         "history_tokens": len(history_ids),
         "generation_boundary_tokens": len(final_token_ids),
+        "common_prefix_tokens": common_prefix_tokens,
         "divergence_token": divergence,
         "divergence_offset_in_turn": (
             divergence - len(prompt_ids) if divergence is not None else None
@@ -37218,18 +38487,23 @@ def _generation_final_bank_metadata(
 def _generation_final_prompt_boundary_available(
     state: ServerState,
     final_state: Any,
+    *,
+    allow_any_backend: bool = False,
 ) -> bool:
     backend_id = _bank_backend_id(state)
-    return bool(
-        backend_id == GEMMA4_BACKEND
-        and getattr(final_state, "prompt_boundary_cache", None) is not None
+    has_core = (
+        getattr(final_state, "prompt_boundary_cache", None) is not None
         and getattr(final_state, "prompt_boundary_logits", None) is not None
         and getattr(final_state, "prompt_boundary_hidden", None) is not None
-        and isinstance(
+    )
+    if not has_core:
+        return False
+    if backend_id == GEMMA4_BACKEND:
+        return isinstance(
             getattr(final_state, "prompt_boundary_extra_state", None),
             dict,
         )
-    )
+    return bool(allow_any_backend)
 
 
 def _generation_final_bank_commit_safe(state: ServerState, final_state: Any) -> bool:
@@ -37245,10 +38519,11 @@ def _generation_final_bank_values(
     *,
     prompt_ids: Sequence[int],
     final_token_ids: Sequence[int],
+    prefer_prompt_boundary: bool = False,
 ) -> dict[str, Any]:
     backend_id = _bank_backend_id(state)
     prompt_cache = getattr(final_state, "prompt_boundary_cache", None)
-    if backend_id == GEMMA4_BACKEND and prompt_cache is not None:
+    if (backend_id == GEMMA4_BACKEND or prefer_prompt_boundary) and prompt_cache is not None:
         return {
             "token_ids": [int(token) for token in prompt_ids],
             "cache": prompt_cache,
@@ -37506,6 +38781,110 @@ def _live_state_without_guess(
     }
 
 
+_PARTIAL_SNAPSHOT_MISMATCH_REASONS = frozenset(
+    {
+        "retokenized_history_mismatch",
+        "stop_token_boundary_mismatch",
+        "reasoning_history_stripping_mismatch",
+        "reasoning_history_scoping_mismatch",
+    }
+)
+
+
+def _partial_snapshot_on_history_mismatch(
+    state: ServerState,
+    compatibility: Mapping[str, Any],
+    *,
+    prompt_ids: Sequence[int],
+    generated: Mapping[str, Any],
+    prompt_vision_splice: Any,
+    thinking_enabled: bool,
+) -> dict[str, Any] | None:
+    """C6: Preserve a prompt-boundary or interior-GDN-boundary snapshot on mismatch.
+
+    When history retokenization diverges (e.g. a 1-token ``<tool_call>`` formatting
+    difference or stripped/scoped reasoning), avoid discarding the entire turn's
+    valid prefix checkpoints whenever we have an exact prompt-boundary cache or
+    interior recurrent checkpoints strictly before the divergence point.
+    """
+    reason = str(compatibility.get("reason") or "")
+    if reason not in _PARTIAL_SNAPSHOT_MISMATCH_REASONS:
+        return None
+    if prompt_vision_splice is _PROMPT_SPLICE_UNKNOWN:
+        return None
+    if _render_decides_next_prompt(compatibility, thinking_enabled=thinking_enabled):
+        return None
+    final_state = generated.get("_final_state")
+    if final_state is None:
+        return None
+    frontier = _session_frontier_ids(prompt_ids, prompt_vision_splice)
+    if frontier is None or len(frontier) != len(prompt_ids):
+        return None
+    raw_common = compatibility.get("common_prefix_tokens")
+    if isinstance(raw_common, int):
+        common_prefix = max(0, raw_common)
+    else:
+        div = compatibility.get("divergence_token")
+        if isinstance(div, int):
+            common_prefix = max(0, div)
+        else:
+            common_prefix = len(prompt_ids)
+    prediction = {
+        key: compatibility[key]
+        for key in (
+            "reason",
+            "history_tokens",
+            "generation_boundary_tokens",
+            "common_prefix_tokens",
+            "divergence_token",
+            "divergence_offset_in_turn",
+        )
+        if key in compatibility
+    }
+    if (
+        common_prefix >= len(prompt_ids)
+        and len(prompt_ids) > 0
+        and _generation_final_prompt_boundary_available(
+            state, final_state, allow_any_backend=True
+        )
+    ):
+        return {
+            "safe": True,
+            "mode": "generation_prompt_boundary",
+            "reason": "prompt_boundary_before_unsafe_history",
+            "token_ids": list(frontier),
+            "history_suffix_tokens": 0,
+            "preserved_prefix_tokens": len(frontier),
+            "use_prompt_boundary": True,
+            "prediction": prediction,
+        }
+    if not bool(getattr(final_state, "safe_to_commit", False)):
+        return None
+    records = list(getattr(final_state, "prompt_gdn_boundaries", None) or ())
+    valid_positions = [
+        int(rec[0]) for rec in records if rec and 0 < int(rec[0]) <= common_prefix
+    ]
+    if not valid_positions:
+        return None
+    generated_tokens = [int(token) for token in generated.get("tokens") or []]
+    written = [
+        int(token)
+        for token in getattr(final_state, "generated_token_ids", tuple(generated_tokens))
+    ]
+    if written != generated_tokens:
+        return None
+    return {
+        "safe": True,
+        "mode": "generation_partial_boundary",
+        "reason": "partial_boundary_retained_on_mismatch",
+        "token_ids": list(frontier) + written,
+        "history_suffix_tokens": 0,
+        "preserved_prefix_tokens": max(valid_positions),
+        "use_prompt_boundary": False,
+        "prediction": prediction,
+    }
+
+
 def _store_generation_final_history_snapshot(
     state: ServerState,
     *,
@@ -37573,6 +38952,15 @@ def _store_generation_final_history_snapshot(
             prompt_vision_splice=prompt_vision_splice,
             thinking_enabled=thinking_enabled,
         )
+        if kept is None:
+            kept = _partial_snapshot_on_history_mismatch(
+                state,
+                compatibility,
+                prompt_ids=prompt_ids,
+                generated=generated,
+                prompt_vision_splice=prompt_vision_splice,
+                thinking_enabled=thinking_enabled,
+            )
         if kept is not None:
             compatibility = kept
     if not bool(compatibility.get("safe")) and not prompt_boundary_safe:
@@ -37583,7 +38971,11 @@ def _store_generation_final_history_snapshot(
             "elapsed_s": time.perf_counter() - started,
             "timing": timing,
         }
-        for key in ("history_tokens", "generation_boundary_tokens"):
+        for key in (
+            "history_tokens",
+            "generation_boundary_tokens",
+            "common_prefix_tokens",
+        ):
             if key in compatibility:
                 outcome[key] = compatibility[key]
         # The refusal is the expensive outcome -- it routes the turn to the
@@ -37605,6 +38997,7 @@ def _store_generation_final_history_snapshot(
         # the first image pad and every checkpoint after it was dropped.
         prompt_ids=bank_token_ids[: len(prompt_ids)],
         final_token_ids=bank_token_ids,
+        prefer_prompt_boundary=bool(compatibility.get("use_prompt_boundary")),
     )
     token_ids = bank_values.pop("token_ids")
     lock_started = time.perf_counter()
@@ -37695,6 +39088,8 @@ def _store_generation_final_history_snapshot(
     }
     if "token_splice" in compatibility:
         outcome["token_splice"] = compatibility["token_splice"]
+    if "preserved_prefix_tokens" in compatibility:
+        outcome["preserved_prefix_tokens"] = int(compatibility["preserved_prefix_tokens"])
     if "prediction" in compatibility:
         # What the refused guess would have been: kept per turn so a client
         # whose next prompt really does differ shows up in the flight log.
@@ -38922,25 +40317,23 @@ def _ar_batch_mtp_fallback_reason(state: ServerState) -> str | None:
         if _scheduler_policy_label(config) == "open_code_fair"
         else "batch_size_gt_1"
     )
-    wait_s = max(0.0, float(config.to_dict()["batch_wait_ms"]) / 1000.0)
-    deadline = time.perf_counter() + wait_s
-    while True:
-        service = getattr(state, "ar_batch_service", None)
-        service_snapshot: dict[str, Any] = {}
-        if service is not None and hasattr(service, "snapshot"):
-            try:
-                service_snapshot = dict(service.snapshot())
-            except Exception:
-                service_snapshot = {}
-        if (
-            _dashboard_in_flight_count(state) > 1
-            or int(service_snapshot.get("pending") or 0) > 0
-            or int(service_snapshot.get("active") or 0) > 0
-        ):
-            return burst_reason
-        if time.perf_counter() >= deadline:
-            return None
-        time.sleep(0.001)
+    # Immediate concurrency check — never stall a solo request in a 50 ms
+    # sleep-polling loop (fixes the stale .other preset ar_batch penalty).
+    service = getattr(state, "ar_batch_service", None)
+    service_snapshot: dict[str, Any] = {}
+    if service is not None and hasattr(service, "snapshot"):
+        try:
+            service_snapshot = dict(service.snapshot())
+        except Exception:
+            service_snapshot = {}
+    if (
+        _dashboard_in_flight_count(state) > 1
+        or int(getattr(state, "_http_active_generation_requests", 0) or 0) > 1
+        or int(service_snapshot.get("pending") or 0) > 0
+        or int(service_snapshot.get("active") or 0) > 0
+    ):
+        return burst_reason
+    return None
 
 
 def _ar_batch_unavailable_reason(runtime: Any) -> str | None:
@@ -41799,11 +43192,18 @@ def _run_v3_scheduler_generation_dispatched(
                         if "error" in box:
                             raise box["error"]
                         progressed = bool(box.get("result", False))
-                        if not progressed and not fut.done():
-                            break
                 finally:
                     pump_lock.release()
-            slot = fut.result()
+                if not progressed and not fut.done():
+                    # F10: Never break into an uninterruptible fut.result() while
+                    # the inline scheduler may receive work or the caller cancels.
+                    try:
+                        slot = fut.result(timeout=0.01)
+                        break
+                    except TimeoutError:
+                        continue
+            else:
+                slot = fut.result()
     except _StreamCancelled:
         _release_cancelled_v3_slot()
         raise
@@ -42310,6 +43710,17 @@ def _run_generation_dispatched(
             hyper_ticket, run, generation_mode=effective_mode
         )
     scheduler = getattr(state, "model_scheduler", None)
+    _v3_adapter_for_solo = getattr(state, "v3_scheduler", None)
+    _solo_gate = getattr(
+        getattr(getattr(_v3_adapter_for_solo, "scheduler", None), "hooks", None),
+        "qwen4_concurrency_gate",
+        None,
+    )
+    _entered_solo_gate = isinstance(_solo_gate, _Qwen4ConcurrencyGate) and not bool(
+        request_observability_for_lane.get("warmup")
+    )
+    if _entered_solo_gate:
+        _solo_gate.enter_solo()
     try:
         if (
             scheduler is not None
@@ -42324,6 +43735,8 @@ def _run_generation_dispatched(
             priority=int(request_observability_for_lane.get("request_priority", 0) or 0),
         ).result()
     finally:
+        if _entered_solo_gate:
+            _solo_gate.leave_solo()
         # Settles hyper tickets whose work item never started (cancelled
         # futures / submit failures); a no-op for started tickets and for
         # every non-hyper mode.
@@ -42719,6 +44132,8 @@ def _run_generation_steps(
         if _receipt:
             ttft_clock.detail("scheduler", _json_safe(_receipt))
 
+    _active_yield_sinks: dict[str, Any] = {"live": None, "tape": None}
+
     def record_tokens(new_tokens: list[int]) -> None:
         now = time.perf_counter()
         if ttft_clock is not None and not token_times:
@@ -42726,6 +44141,12 @@ def _run_generation_steps(
         token_times.extend([now for _token in new_tokens])
         if token_callback is not None:
             token_callback(new_tokens)
+        if not stream_mode:
+            _maybe_yield_serial_to_v3_step(
+                state,
+                live_decode_sink=_active_yield_sinks["live"],
+                route_tape_sink=_active_yield_sinks["tape"],
+            )
 
     blank_retry_budget = max(0, int(state.args.blank_retry_attempts))
     response_is_streaming = (
@@ -42991,6 +44412,12 @@ def _run_generation_steps(
                 prefill_system_guard.note_prefill_progress(payload)
                 if _outer_prefill_callback is not None:
                     _outer_prefill_callback(payload)
+                if not stream_mode:
+                    _maybe_yield_serial_to_v3_step(
+                        state,
+                        live_decode_sink=_active_yield_sinks["live"],
+                        route_tape_sink=_active_yield_sinks["tape"],
+                    )
             # Install the per-request live decode sink (flight recorder) so
             # _DecodeTrace publishes by-depth acceptance at 1 Hz mid-request.
             # Owner-thread module slot; cleared in the lock-release finally.
@@ -43021,6 +44448,8 @@ def _run_generation_steps(
                 _flight(state).emit_route(rec)
 
             set_route_tape_sink(_emit_route_tape)
+            _active_yield_sinks["live"] = _live_decode_sink
+            _active_yield_sinks["tape"] = _emit_route_tape
             if ttft_clock is not None:
                 ttft_clock.mark("admission")
             from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
@@ -45941,9 +47370,50 @@ def _reasoning_completion_repair_prompt_ids(
     tokenizer: Any,
     prompt_ids: list[int],
     generated_tokens: list[int],
+    *,
+    backend_family: str | None = None,
+    is_inkling: bool | None = None,
+    tools_active: bool = False,
 ) -> list[int]:
     stop_token_ids = _default_stop_tokens(tokenizer)
     generated_without_stop = _strip_terminal_stop(generated_tokens, stop_token_ids)
+    inkling = (
+        bool(is_inkling)
+        if is_inkling is not None
+        else str(backend_family or "").strip().lower()
+        in {"inkling2", "inkling2_loop", "inkling"}
+    )
+    if inkling:
+        # Inkling closes a thinking segment with <|end_message|> and opens the
+        # next assistant segment with <|message_model|> (plus <|content_text|>
+        # when no tools are declared; with tools declared, let the model choose
+        # <|content_text|> or a tool-call channel). Never inject Qwen </think>.
+        end_msg_ids = _encode_rendered_chat_text(tokenizer, "<|end_message|>")
+        msg_model_ids = _encode_rendered_chat_text(tokenizer, "<|message_model|>")
+        content_text_ids = _encode_rendered_chat_text(tokenizer, "<|content_text|>")
+        tail = [int(t) for t in generated_without_stop]
+        ended_with_model = (
+            bool(msg_model_ids)
+            and len(tail) >= len(msg_model_ids)
+            and tail[-len(msg_model_ids) :] == msg_model_ids
+        )
+        ended_with_end_msg = (
+            bool(end_msg_ids)
+            and len(tail) >= len(end_msg_ids)
+            and tail[-len(end_msg_ids) :] == end_msg_ids
+        )
+        suffix_ids: list[int] = []
+        if not ended_with_model:
+            if not ended_with_end_msg:
+                suffix_ids.extend(end_msg_ids)
+            suffix_ids.extend(msg_model_ids)
+        if not tools_active:
+            suffix_ids.extend(content_text_ids)
+        return [
+            *[int(token) for token in prompt_ids],
+            *tail,
+            *suffix_ids,
+        ]
     generated_text = tokenizer.decode(generated_without_stop)
     repair_suffix = "\n\n"
     if THINK_CLOSE not in generated_text:
@@ -51920,12 +53390,21 @@ def create_app(state: ServerState) -> FastAPI:
                 if banked_tokens
                 else None
             )
+            if kept is None and banked_tokens:
+                kept = _partial_snapshot_on_history_mismatch(
+                    state,
+                    compatibility,
+                    prompt_ids=prompt_ids,
+                    generated=generated,
+                    prompt_vision_splice=vision_splice,
+                    thinking_enabled=thinking_enabled,
+                )
             if kept is not None and banked_tokens == len(kept["token_ids"]):
                 # The generation already banked the state that wrote this
                 # answer under what it wrote (and the session committed it):
                 # a background re-read of the guessed history would be a
                 # second pass the next request then waits for and cancels.
-                generated["stats"]["session_postcommit_snapshot"] = {
+                snap_rec: dict[str, Any] = {
                     "stored": True,
                     "mode": kept["mode"],
                     "reason": kept["reason"],
@@ -51934,6 +53413,11 @@ def create_app(state: ServerState) -> FastAPI:
                     "history_suffix_tokens": 0,
                     "prediction": kept["prediction"],
                 }
+                if "preserved_prefix_tokens" in kept:
+                    snap_rec["preserved_prefix_tokens"] = int(
+                        kept["preserved_prefix_tokens"]
+                    )
+                generated["stats"]["session_postcommit_snapshot"] = snap_rec
                 return
             skipped = _skipped_idle_postcommit_snapshot(
                 state=state,
@@ -52179,8 +53663,8 @@ def create_app(state: ServerState) -> FastAPI:
                 yield mark_sse_sent(f"data: {json.dumps(first)}\n\n")
 
                 stream_loop = asyncio.get_running_loop()
-                queue = _LoopFedStreamQueue(stream_loop)
                 cancel_event = _AttributedCancelEvent()
+                queue = _LoopFedStreamQueue(stream_loop, cancel_event=cancel_event)
                 # Register this request in the dashboard's in-flight registry
                 # so external cancel (`POST /v1/mtplx/cancel/{id}`) can flip
                 # the same per-request cancel_event the worker already checks.
@@ -52720,10 +54204,20 @@ def create_app(state: ServerState) -> FastAPI:
                     attempt_prompt_ids = (
                         generated.get(_ATTEMPT_PROMPT_IDS_KEY)
                     ) or prompt_ids
+                    _repair_backend_id = getattr(
+                        getattr(state, "runtime", None), "backend_id", None
+                    )
+                    _repair_is_inkling = (
+                        _repair_backend_id == "inkling2_loop"
+                        or _reasoning_parser_for_state(state) in {"inkling2", "inkling"}
+                    )
                     repair_prompt_ids = _reasoning_completion_repair_prompt_ids(
                         state.runtime.tokenizer,
                         attempt_prompt_ids,
                         [int(token) for token in generated.get("tokens") or []],
+                        backend_family=_repair_backend_id,
+                        is_inkling=_repair_is_inkling,
+                        tools_active=bool(tools_active),
                     )
                     retry_observability = dict(request_observability)
                     retry_observability.update(
@@ -55428,6 +56922,7 @@ def create_app(state: ServerState) -> FastAPI:
                     _cancel_stream_generation(
                         cancel_event, generation_future, origin="stream_teardown"
                     )
+                    queue.close()
                     if (
                         stream_cancelled_by_client
                         and session is not None
@@ -56369,8 +57864,10 @@ def create_app(state: ServerState) -> FastAPI:
             # first and then re-chunked the final text, which kept clients
             # staring at a silent stream for the whole generation.
             async def event_stream():
-                queue = _LoopFedStreamQueue(asyncio.get_running_loop())
                 cancel_event = _AttributedCancelEvent()
+                queue = _LoopFedStreamQueue(
+                    asyncio.get_running_loop(), cancel_event=cancel_event
+                )
                 register_completions_flight(cancel_event, stream=True)
                 decoder = _IncrementalTokenDecoder(state.runtime.tokenizer)
                 stop_monitor = _StopSequenceStreamMonitor(stop_sequences)
@@ -56742,6 +58239,7 @@ def create_app(state: ServerState) -> FastAPI:
                     _cancel_stream_generation(
                         cancel_event, generation_future, origin="stream_teardown"
                     )
+                    queue.close()
                     if stream_error_item is not None and generated is None:
                         if not stream_error_metric_recorded:
                             _record_stream_error_metric(
@@ -57884,6 +59382,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Pass --s-mode for S-Mode Standard (smode_std) or --s-mode=extreme "
             "for S-Mode Extreme (smode_extreme). Immutable for the server lifetime; "
             "changing mode requires restarting the server."
+        ),
+    )
+    parser.add_argument(
+        "--speculation",
+        choices=["auto", "mtp", "block-drafter", "off"],
+        default="auto",
+        help=(
+            "Speculative drafting lane: auto (native MTP on default lossless; "
+            "block-drafter only under --s-mode), mtp, block-drafter, or off."
+        ),
+    )
+    parser.add_argument(
+        "--attention-quant",
+        choices=["auto", "exact", "hc-q8", "hc-q4"],
+        default="auto",
+        help=(
+            "Hyper-connection attention verification precision: auto (exact on "
+            "default lossless), exact, hc-q8, or hc-q4."
+        ),
+    )
+    parser.add_argument(
+        "--ngram-table",
+        choices=["auto", "gpu", "ssd"],
+        default="auto",
+        help=(
+            "N-gram embedding table placement for supported Qwen4 packs: "
+            "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), gpu, or ssd."
         ),
     )
     parser.add_argument(

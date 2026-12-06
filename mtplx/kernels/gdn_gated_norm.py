@@ -123,9 +123,7 @@ def _f32_bits(value: float) -> int:
 
 
 @lru_cache(maxsize=2)
-def sigmoid_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
-    """``sigmoid(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
-
+def _sigmoid_table_for(dtype: mx.Dtype) -> mx.array:
     if dtype not in _GATE_DTYPES:
         raise ValueError(f"sigmoid_table supports bf16 and fp16, got {dtype}")
     bits = mx.arange(65536, dtype=mx.uint32).astype(mx.uint16)
@@ -134,10 +132,20 @@ def sigmoid_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
     return table
 
 
-@lru_cache(maxsize=2)
-def silu_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
-    """``silu(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
+def sigmoid_table(dtype: mx.Dtype | None = None) -> mx.array:
+    """``sigmoid(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
+    from mtplx.kernels import gdn_conv_norm
 
+    resolved = gdn_conv_norm.default_gdn_probe_dtype() if dtype is None else dtype
+    return _sigmoid_table_for(resolved)
+
+
+sigmoid_table.cache_clear = _sigmoid_table_for.cache_clear  # type: ignore[attr-defined]
+sigmoid_table.cache_info = _sigmoid_table_for.cache_info  # type: ignore[attr-defined]
+
+
+@lru_cache(maxsize=2)
+def _silu_table_for(dtype: mx.Dtype) -> mx.array:
     if dtype not in _GATE_DTYPES:
         raise ValueError(f"silu_table supports bf16 and fp16, got {dtype}")
     import mlx.nn as nn
@@ -146,6 +154,18 @@ def silu_table(dtype: mx.Dtype = mx.bfloat16) -> mx.array:
     table = nn.silu(bits.view(dtype).astype(mx.float32))
     mx.eval(table)
     return table
+
+
+def silu_table(dtype: mx.Dtype | None = None) -> mx.array:
+    """``silu(float32(b))`` for every 16-bit bit pattern ``b`` (bf16 or fp16), by the installed MLX."""
+    from mtplx.kernels import gdn_conv_norm
+
+    resolved = gdn_conv_norm.default_gdn_probe_dtype() if dtype is None else dtype
+    return _silu_table_for(resolved)
+
+
+silu_table.cache_clear = _silu_table_for.cache_clear  # type: ignore[attr-defined]
+silu_table.cache_info = _silu_table_for.cache_info  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=4)

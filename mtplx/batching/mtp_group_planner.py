@@ -156,28 +156,43 @@ class MtpGroupPlanner:
         self.explore_weight = max(0.0, float(explore_weight))
         self._lock = threading.RLock()
         self._pooled: dict[int, dict[int, DepthStats]] = {}
-        self._cohorts: OrderedDict[tuple[int, Any], dict[int, DepthStats]] = OrderedDict()
+        self._pooled_by_mode: dict[tuple[int, str], dict[int, DepthStats]] = {}
+        self._cohorts: OrderedDict[tuple[int, str | None, Any], dict[int, DepthStats]] = OrderedDict()
         self.priced_observations: int = 0
         self.excluded_first_ticks: int = 0
 
-    def _pooled_bucket_locked(self, bucket: int) -> dict[int, DepthStats]:
-        table = self._pooled.get(bucket)
+    def _pooled_bucket_locked(
+        self, bucket: int, mode_key: str | None = None
+    ) -> dict[int, DepthStats]:
+        if mode_key is None:
+            table = self._pooled.get(bucket)
+            if table is None:
+                table = {k: DepthStats() for k in SUPPORTED_DEPTHS}
+                self._pooled[bucket] = table
+            return table
+        mkey = (bucket, str(mode_key))
+        table = self._pooled_by_mode.get(mkey)
         if table is None:
             table = {k: DepthStats() for k in SUPPORTED_DEPTHS}
-            self._pooled[bucket] = table
+            self._pooled_by_mode[mkey] = table
         return table
 
     def _cohort_table_locked(
-        self, bucket: int, cohort_key: Any | None
+        self,
+        bucket: int,
+        cohort_key: Any | None,
+        *,
+        mode_key: str | None = None,
     ) -> dict[int, DepthStats]:
         if cohort_key is None:
-            return self._pooled_bucket_locked(bucket)
-        key = (bucket, cohort_key)
+            return self._pooled_bucket_locked(bucket, mode_key=mode_key)
+        norm_mode = None if mode_key is None else str(mode_key)
+        key = (bucket, norm_mode, cohort_key)
         table = self._cohorts.get(key)
         if table is not None:
             self._cohorts.move_to_end(key)
             return table
-        pooled = self._pooled_bucket_locked(bucket)
+        pooled = self._pooled_bucket_locked(bucket, mode_key=norm_mode)
         table = {
             k: pooled[k].scaled_to(self.prior_trials) for k in SUPPORTED_DEPTHS
         }
@@ -192,17 +207,31 @@ class MtpGroupPlanner:
         max_depth: int = 3,
         *,
         cohort_key: Any | None = None,
+        mode_key: str | None = None,
+        min_depth: int = 0,
+        skip_lower_probe_accept: float | None = None,
     ) -> int:
-        """Select the highest-expected-tok/s depth ``K in 0..min(3, max_depth)``."""
+        """Select the highest-expected-tok/s depth ``K in floor..min(3, max_depth)``."""
 
         cap = min(max(0, int(max_depth)), SUPPORTED_DEPTHS[-1])
         if cap <= 0:
             return 0
+        floor = min(max(0, int(min_depth)), cap)
         bucket = cohort_size_bucket(batch_size)
-        candidates = tuple(range(0, cap + 1))
+        candidates = tuple(range(floor, cap + 1))
 
         with self._lock:
-            table = self._cohort_table_locked(bucket, cohort_key)
+            table = self._cohort_table_locked(bucket, cohort_key, mode_key=mode_key)
+            # When requested (e.g. greedy B=2/4), skip cold-compile probes down to
+            # K=0 AR / shallow depths once K=cap already demonstrates strong acceptance.
+            if (
+                skip_lower_probe_accept is not None
+                and table[cap].trials >= 1.0
+                and table[cap].acceptance_rate >= float(skip_lower_probe_accept)
+            ):
+                tried = tuple(k for k in candidates if table[k].trials >= 1.0)
+                if tried:
+                    candidates = tried
             # Probe untried depths highest-first (K = cap, ..., 1, 0) so cold
             # cohorts immediately realize speculative speedup while gathering
             # clean per-depth wall-time measurements.
@@ -242,6 +271,7 @@ class MtpGroupPlanner:
         wall_ms: float,
         completion_tokens: int | Sequence[int],
         cohort_key: Any | None = None,
+        mode_key: str | None = None,
     ) -> bool:
         """Record one decode tick's observed ``(drafted, accepted, wall_ms)``.
 
@@ -269,9 +299,10 @@ class MtpGroupPlanner:
         # Per-slot tokens decided by this step: 1 target/bonus token + accepted drafts / B.
         slot_emitted = 1.0 + (accepted_f / float(b))
         bucket = cohort_size_bucket(b)
+        norm_mode = None if mode_key is None else str(mode_key)
 
         with self._lock:
-            pooled = self._pooled_bucket_locked(bucket)
+            pooled = self._pooled_bucket_locked(bucket, mode_key=norm_mode)
             pooled[k].add(
                 drafted=drafted_f,
                 accepted=accepted_f,
@@ -280,7 +311,9 @@ class MtpGroupPlanner:
                 max_trials=self.max_pooled_trials,
             )
             if cohort_key is not None:
-                cohort_table = self._cohort_table_locked(bucket, cohort_key)
+                cohort_table = self._cohort_table_locked(
+                    bucket, cohort_key, mode_key=norm_mode
+                )
                 cohort_table[k].add(
                     drafted=drafted_f,
                     accepted=accepted_f,
@@ -292,22 +325,24 @@ class MtpGroupPlanner:
 
     def release_cohort(self, cohort_key: Any) -> None:
         with self._lock:
-            dead = [key for key in self._cohorts if key[1] == cohort_key]
+            dead = [key for key in self._cohorts if key[2] == cohort_key]
             for key in dead:
                 self._cohorts.pop(key, None)
 
-    def pooled_stats(self, batch_size: int) -> dict[int, dict[str, float]]:
-        bucket = cohort_size_bucket(batch_size)
-        with self._lock:
-            table = self._pooled_bucket_locked(bucket)
-            return {k: table[k].to_dict() for k in SUPPORTED_DEPTHS}
-
-    def cohort_stats(
-        self, batch_size: int, cohort_key: Any
+    def pooled_stats(
+        self, batch_size: int, *, mode_key: str | None = None
     ) -> dict[int, dict[str, float]]:
         bucket = cohort_size_bucket(batch_size)
         with self._lock:
-            table = self._cohort_table_locked(bucket, cohort_key)
+            table = self._pooled_bucket_locked(bucket, mode_key=mode_key)
+            return {k: table[k].to_dict() for k in SUPPORTED_DEPTHS}
+
+    def cohort_stats(
+        self, batch_size: int, cohort_key: Any, *, mode_key: str | None = None
+    ) -> dict[int, dict[str, float]]:
+        bucket = cohort_size_bucket(batch_size)
+        with self._lock:
+            table = self._cohort_table_locked(bucket, cohort_key, mode_key=mode_key)
             return {k: table[k].to_dict() for k in SUPPORTED_DEPTHS}
 
     def stats(self) -> dict[str, Any]:

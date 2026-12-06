@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +60,24 @@ class EncodedPayload:
 
 
 @dataclass(frozen=True)
+class StagedPayload:
+    """Immutable CPU-staged snapshot tree ready for background block-slicing.
+
+    Contains ZERO MLX array references: every tensor was evaluated and copied
+    into an independent Python ``bytes`` buffer on the owner thread in bounded
+    units, so the background writer thread can slice axis-2 blocks, hash,
+    optionally compress, and write to disk without ever touching MLX or
+    aliasing live GPU buffers.
+    """
+
+    tree: dict[str, Any]
+    buffers: list[bytes | None]
+    nbytes: int
+    block_size: int
+    has_recurrent: bool
+
+
+@dataclass(frozen=True)
 class DecodedPayload:
     cache_snapshot: CacheSnapshot
     logits: Any
@@ -73,6 +92,9 @@ class DecodedPayload:
     # these are strictly the lengths represented by the decoded snapshots.
     cache_snapshot_prefix_len: int | None = None
     mtp_history_snapshot_prefix_len: int | None = None
+    pinned_boundary_positions: tuple[int, ...] = ()
+    pinned_preamble: bool = False
+    boundary_aux_state: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 class ColdEncodeInterrupted(RuntimeError):
@@ -332,9 +354,18 @@ class TreeCodec:
         rows = max(1, self.unit_bytes // row_bytes)
         out = bytearray()
         for start in range(0, shape[axis], rows):
+            end = min(shape[axis], start + rows)
             slices = [slice(None)] * len(shape)
-            slices[axis] = slice(start, min(shape[axis], start + rows))
-            out += self._materialize("tensor_slice", value[tuple(slices)])
+            slices[axis] = slice(start, end)
+            sub = value[tuple(slices)]
+            sub_len = end - start
+            if sub_len == 1 and row_bytes > self.unit_bytes and any(
+                dim > 1 for dim in shape[axis + 1 :]
+            ):
+                sub_shape = [*shape[:axis], 1, *shape[axis + 1 :]]
+                out += self._tensor_bytes(sub, sub_shape)
+            else:
+                out += self._materialize("tensor_slice", sub)
         return bytes(out)
 
     def _encode_tensor_blocks(
@@ -436,6 +467,51 @@ def decode_tree(spec: Any, read_tensor: Callable[[str], bytes]) -> Any:
     raise ValueError(f"unsupported SessionBank payload spec kind: {kind!r}")
 
 
+class _StagingTreeCodec(TreeCodec):
+    """Owner-thread staging codec: copies MLX leaves to flat CPU ``bytes``
+    without building per-block MLX slice graphs.
+
+    Block-slicing along axis 2 runs later on the background writer thread via
+    :func:`encode_staged_payload`, producing byte-identical specs and blobs.
+    """
+
+    def __init__(
+        self,
+        *,
+        block_size: int = 256,
+        should_abort: Callable[[], bool] | None = None,
+        unit_bytes: int | None = None,
+        on_unit: Callable[[str, float, int], None] | None = None,
+    ) -> None:
+        super().__init__(
+            block_size=block_size,
+            should_abort=should_abort,
+            unit_bytes=unit_bytes,
+            on_unit=on_unit,
+            reuse=None,
+        )
+        self.buffers: list[bytes | None] = []
+        self.total_nbytes = 0
+
+    def _encode_tensor(self, value: Any) -> dict[str, Any]:
+        self._check_abort()
+        dtype = _dtype_name(value.dtype)
+        shape = [int(dim) for dim in value.shape]
+        itemsize = int(value.dtype.size)
+        raw = self._tensor_bytes(value, shape)
+        buf_idx = len(self.buffers)
+        self.buffers.append(raw)
+        self.total_nbytes += len(raw)
+        return {
+            "kind": "staged_tensor",
+            "buf_idx": buf_idx,
+            "dtype": dtype,
+            "shape": shape,
+            "itemsize": itemsize,
+            "nbytes": len(raw),
+        }
+
+
 def build_payload_spec(
     codec: TreeCodec,
     *,
@@ -445,11 +521,14 @@ def build_payload_spec(
     mtp_history_snapshot: CacheSnapshot | None,
     gdn_boundaries: tuple | list | None = None,
     has_recurrent: bool | None = None,
+    pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    pinned_preamble: bool = False,
+    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The payload spec structure, shared by the staged and streaming
     encoders (cold_tier.put_entry vs cold_tier.spill_entry) so the two can
     never drift into incompatible on-disk formats."""
-    return {
+    spec: dict[str, Any] = {
         "cache_snapshot": {
             "states": codec.encode(cache_snapshot.states),
             "meta_states": codec.encode(cache_snapshot.meta_states),
@@ -483,6 +562,240 @@ def build_payload_spec(
             else bool(gdn_boundaries)
         ),
     }
+    if pinned_boundary_positions:
+        spec["pinned_boundary_positions"] = sorted(
+            {int(pos) for pos in pinned_boundary_positions if int(pos) > 0}
+        )
+    if pinned_preamble:
+        spec["pinned_preamble"] = True
+    if boundary_aux_state:
+        encoded_aux: dict[str, Any] = {}
+        for pos in sorted(int(k) for k in boundary_aux_state):
+            aux_val = boundary_aux_state.get(pos)
+            if aux_val:
+                encoded_aux[str(pos)] = codec.encode(aux_val)
+        if encoded_aux:
+            spec["boundary_aux_state"] = encoded_aux
+    return spec
+
+
+def stage_payload(
+    *,
+    cache_snapshot: CacheSnapshot,
+    logits: Any,
+    hidden: Any | None,
+    mtp_history_snapshot: CacheSnapshot | None,
+    gdn_boundaries: tuple | list | None = None,
+    has_recurrent: bool | None = None,
+    block_size: int = 256,
+    should_abort: Callable[[], bool] | None = None,
+    unit_bytes: int | None = None,
+    on_unit: Callable[[str, float, int], None] | None = None,
+    pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    pinned_preamble: bool = False,
+    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
+) -> StagedPayload:
+    """Copy a snapshot's MLX tensors into immutable CPU bytes on the owner thread.
+
+    No MLX arrays remain in the returned :class:`StagedPayload`, making it safe
+    to hand across threads to the cold-tier background worker for block-slicing,
+    optional compression, hashing, and disk I/O.
+    """
+    codec = _StagingTreeCodec(
+        block_size=block_size,
+        should_abort=should_abort,
+        unit_bytes=unit_bytes,
+        on_unit=on_unit,
+    )
+    tree = build_payload_spec(
+        codec,
+        cache_snapshot=cache_snapshot,
+        logits=logits,
+        hidden=hidden,
+        mtp_history_snapshot=mtp_history_snapshot,
+        gdn_boundaries=gdn_boundaries,
+        has_recurrent=has_recurrent,
+        pinned_boundary_positions=pinned_boundary_positions,
+        pinned_preamble=pinned_preamble,
+        boundary_aux_state=boundary_aux_state,
+    )
+    return StagedPayload(
+        tree=tree,
+        buffers=codec.buffers,
+        nbytes=int(codec.total_nbytes),
+        block_size=codec.block_size,
+        has_recurrent=bool(tree["has_recurrent"]),
+    )
+
+
+def encode_staged_payload(
+    staged: StagedPayload,
+    *,
+    on_yield: Callable[[], None] | None = None,
+    should_abort: Callable[[], bool] | None = None,
+    consume: bool = False,
+) -> EncodedPayload:
+    """Convert a pure-CPU :class:`StagedPayload` into an :class:`EncodedPayload`.
+
+    100% MLX-free so it is safe to run on a background worker thread. Produces
+    tensor names, payload specs, and axis-2 block bytes byte-for-byte identical
+    to :func:`encode_payload`. Calls ``on_yield`` (e.g. foreground pause) and
+    checks ``should_abort`` between every tensor and every block slice.
+    When ``consume=True``, each staged raw buffer is cleared once sliced so
+    peak RAM does not double for large blocked KV snapshots.
+    """
+    block_size = max(1, int(staged.block_size))
+    buffers = staged.buffers
+    tensors: dict[str, bytes] = {}
+    next_id = 0
+
+    def _yield_and_check() -> None:
+        if on_yield is not None:
+            on_yield()
+        if should_abort is not None and should_abort():
+            raise ColdEncodeInterrupted()
+
+    def _slice_staged_tensor(node: dict[str, Any]) -> dict[str, Any]:
+        nonlocal next_id
+        _yield_and_check()
+        buf_idx = int(node["buf_idx"])
+        raw = buffers[buf_idx]
+        if raw is None:
+            raise ValueError(f"staged tensor buffer {buf_idx} was already consumed")
+        dtype = str(node["dtype"])
+        shape = [int(dim) for dim in node["shape"]]
+        itemsize = int(node["itemsize"])
+        if len(shape) >= 3 and shape[2] >= block_size * 2:
+            axis = 2
+            seq_len = shape[axis]
+            outer = int(math.prod(shape[:axis]))
+            inner = int(itemsize * math.prod(shape[axis + 1 :]))
+            view_3d = (
+                np.frombuffer(raw, dtype=np.uint8).reshape(outer, seq_len, inner)
+                if outer > 1 and inner > 0
+                else None
+            )
+            blocks: list[dict[str, Any]] = []
+            total = 0
+            try:
+                for start in range(0, seq_len, block_size):
+                    if start > 0:
+                        _yield_and_check()
+                    end = min(seq_len, start + block_size)
+                    chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
+                    if outer == 0 or inner == 0:
+                        chunk_raw = b""
+                    elif outer == 1:
+                        chunk_raw = raw[start * inner : end * inner]
+                    else:
+                        assert view_3d is not None
+                        chunk_raw = view_3d[:, start:end, :].tobytes()
+                    name = f"tensor_{next_id:08d}"
+                    next_id += 1
+                    tensors[name] = chunk_raw
+                    chunk_len = len(chunk_raw)
+                    total += chunk_len
+                    blocks.append(
+                        {
+                            "name": name,
+                            "start": int(start),
+                            "end": int(end),
+                            "shape": chunk_shape,
+                            "nbytes": chunk_len,
+                        }
+                    )
+            finally:
+                view_3d = None
+                if consume:
+                    buffers[buf_idx] = None
+            return {
+                "kind": "tensor_blocks",
+                "dtype": dtype,
+                "shape": shape,
+                "axis": axis,
+                "block_size": block_size,
+                "blocks": blocks,
+                "nbytes": total,
+            }
+        name = f"tensor_{next_id:08d}"
+        next_id += 1
+        tensors[name] = raw
+        if consume:
+            buffers[buf_idx] = None
+        return {
+            "kind": "tensor",
+            "name": name,
+            "dtype": dtype,
+            "shape": shape,
+            "nbytes": len(raw),
+        }
+
+    def _walk_node(node: Any) -> Any:
+        if not isinstance(node, dict):
+            return node
+        kind = node.get("kind")
+        if kind == "staged_tensor":
+            return _slice_staged_tensor(node)
+        if kind in {"tuple", "list"}:
+            return {
+                "kind": kind,
+                "items": [_walk_node(item) for item in node.get("items", ())],
+            }
+        if kind == "dict":
+            return {
+                "kind": "dict",
+                "items": [
+                    [_walk_node(k), _walk_node(v)]
+                    for k, v in node.get("items", ())
+                ],
+            }
+        return dict(node)
+
+    tree = staged.tree
+    cache_node = tree["cache_snapshot"]
+    spec: dict[str, Any] = {
+        "cache_snapshot": {
+            "states": _walk_node(cache_node["states"]),
+            "meta_states": _walk_node(cache_node["meta_states"]),
+        },
+        "logits": _walk_node(tree["logits"]),
+        "hidden": _walk_node(tree["hidden"]),
+        "mtp_history_snapshot": (
+            None
+            if tree.get("mtp_history_snapshot") is None
+            else {
+                "states": _walk_node(tree["mtp_history_snapshot"]["states"]),
+                "meta_states": _walk_node(tree["mtp_history_snapshot"]["meta_states"]),
+            }
+        ),
+        "gdn_boundaries": [
+            {
+                "tokens": int(rec["tokens"]),
+                "states": _walk_node(rec["states"]),
+                "meta_states": _walk_node(rec["meta_states"]),
+                "hidden_last": _walk_node(rec["hidden_last"]),
+            }
+            for rec in (tree.get("gdn_boundaries") or ())
+        ],
+        "has_recurrent": bool(tree.get("has_recurrent", False)),
+    }
+    if "pinned_boundary_positions" in tree:
+        spec["pinned_boundary_positions"] = [
+            int(pos) for pos in tree["pinned_boundary_positions"]
+        ]
+    if tree.get("pinned_preamble"):
+        spec["pinned_preamble"] = True
+    raw_aux = tree.get("boundary_aux_state")
+    if isinstance(raw_aux, dict) and raw_aux:
+        spec["boundary_aux_state"] = {
+            str(pos_key): _walk_node(raw_aux[pos_key])
+            for pos_key in sorted(raw_aux, key=lambda k: int(k))
+        }
+    return EncodedPayload(
+        spec=spec,
+        tensors=tensors,
+        nbytes=sum(len(raw) for raw in tensors.values()),
+    )
 
 
 def encode_payload(
@@ -498,6 +811,9 @@ def encode_payload(
     unit_bytes: int | None = None,
     on_unit: Callable[[str, float, int], None] | None = None,
     reuse: dict[tuple, dict[str, Any]] | None = None,
+    pinned_boundary_positions: tuple[int, ...] | list[int] | set[int] | None = None,
+    pinned_preamble: bool = False,
+    boundary_aux_state: dict[int, dict[str, Any]] | None = None,
 ) -> EncodedPayload:
     codec = TreeCodec(
         block_size=block_size,
@@ -514,6 +830,9 @@ def encode_payload(
         mtp_history_snapshot=mtp_history_snapshot,
         gdn_boundaries=gdn_boundaries,
         has_recurrent=has_recurrent,
+        pinned_boundary_positions=pinned_boundary_positions,
+        pinned_preamble=pinned_preamble,
+        boundary_aux_state=boundary_aux_state,
     )
     return EncodedPayload(
         spec=spec,
@@ -523,6 +842,29 @@ def encode_payload(
         reused_nbytes=sum(int(blob["nbytes"]) for blob in codec.reused.values()),
         fingerprints=dict(codec.fingerprints),
     )
+
+
+def _decode_boundary_aux_map(
+    spec: dict[str, Any],
+    read_tensor: Callable[[str], bytes],
+    *,
+    only_positions: set[int] | None = None,
+) -> dict[int, dict[str, Any]]:
+    raw_aux = spec.get("boundary_aux_state")
+    if not isinstance(raw_aux, dict) or not raw_aux:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for raw_pos, aux_spec in raw_aux.items():
+        try:
+            pos = int(raw_pos)
+        except (TypeError, ValueError):
+            continue
+        if only_positions is not None and pos not in only_positions:
+            continue
+        val = decode_tree(aux_spec, read_tensor)
+        if isinstance(val, dict) and val:
+            out[pos] = {int(k): v for k, v in val.items()}
+    return out
 
 
 def decode_payload(
@@ -548,6 +890,10 @@ def decode_payload(
         if include_gdn_boundaries
         else ()
     )
+    pinned_positions = tuple(
+        sorted({int(p) for p in (spec.get("pinned_boundary_positions") or ()) if int(p) > 0})
+    )
+    boundary_aux_state = _decode_boundary_aux_map(spec, read_tensor)
     decoded = DecodedPayload(
         cache_snapshot=cache_snapshot,
         logits=decode_tree(spec["logits"], read_tensor),
@@ -555,6 +901,9 @@ def decode_payload(
         mtp_history_snapshot=mtp_history_snapshot,
         gdn_boundaries=gdn_boundaries,
         has_recurrent=bool(spec.get("has_recurrent", False)),
+        pinned_boundary_positions=pinned_positions,
+        pinned_preamble=bool(spec.get("pinned_preamble", False)),
+        boundary_aux_state=boundary_aux_state,
     )
     _eval_decoded_arrays(decoded)
     return decoded
@@ -645,6 +994,12 @@ def decode_payload_prefix(
                 ),
             ),
         )
+    keep_aux_positions: set[int] = {int(cache_prefix_len)}
+    if selected_boundary is not None:
+        keep_aux_positions.add(int(selected_boundary["tokens"]))
+    pinned_positions = tuple(
+        sorted({int(p) for p in (spec.get("pinned_boundary_positions") or ()) if int(p) > 0})
+    )
     decoded = DecodedPayload(
         cache_snapshot=cache_snapshot,
         # These are small final-token tensors and remain useful to callers
@@ -657,6 +1012,11 @@ def decode_payload_prefix(
         has_recurrent=bool(spec.get("has_recurrent", False)),
         cache_snapshot_prefix_len=cache_prefix_len,
         mtp_history_snapshot_prefix_len=mtp_prefix_len,
+        pinned_boundary_positions=pinned_positions,
+        pinned_preamble=bool(spec.get("pinned_preamble", False)),
+        boundary_aux_state=_decode_boundary_aux_map(
+            spec, read_tensor, only_positions=keep_aux_positions
+        ),
     )
     _eval_decoded_arrays(decoded)
     return decoded
@@ -692,6 +1052,7 @@ def _eval_decoded_arrays(decoded: DecodedPayload) -> None:
         decoded.hidden,
         decoded.mtp_history_snapshot,
         decoded.gdn_boundaries,
+        decoded.boundary_aux_state,
     ):
         _collect_arrays(part, arrays)
     if arrays:

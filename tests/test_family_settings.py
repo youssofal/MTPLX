@@ -232,7 +232,9 @@ def test_server_stamp_omits_tensor_unit_knobs_without_tensor_units(monkeypatch, 
     assert not (nax_only_keys & set(stamp))
     assert not (nax_only_keys & set(openai._server_runtime_env_overrides(args, None)))
     # Portable V3 lossless fast lanes stay ON across all Apple Silicon tiers.
-    assert stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    # HC-Q8 is opt-in (--attention-quant hc-q8 / MTPLX_ATTENTION_QUANT=hc-q8),
+    # never stamped on default lossless mode.
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp
     assert stamp["MTPLX_QWEN4_QPRODUCT"] == "1"
     assert stamp["MTPLX_ROW_STABLE_QPRODUCT"] == "1"
     assert stamp["MTPLX_FRSPEC_PACK_BITS"] == "4"
@@ -261,14 +263,26 @@ def test_server_stamps_the_prefill_width_on_a_tensor_unit_mac(monkeypatch, tmp_p
     assert stamp["MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT"] == "4096"
     assert stamp["MTPLX_HC_PREFILL_NAX"] == "1"
     assert stamp["MTPLX_QSA_NAX_HALF2"] == "1"
-    assert stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp
     assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in stamp
-    # S-Mode switches Q8 HC -> Q4 HC (g=32 standard, g=64 extreme).
+    # Explicit --attention-quant hc-q8 opts into Q8 HC verify cleanly.
+    monkeypatch.setenv("MTPLX_ATTENTION_QUANT", "hc-q8")
+    args_q8 = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
+    args_q8.attention_quant = "hc-q8"
+    assert openai._served_family_env_stamp(args_q8)["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    monkeypatch.delenv("MTPLX_ATTENTION_QUANT", raising=False)
+    assert (
+        fs.fast_lane_env_stamp("qwen4_exp", capabilities=(fs.TENSOR_UNIT_GPU,), attention_quant="hc-q8")[
+            "MTPLX_QWEN4_HC_VERIFY_Q8"
+        ]
+        == "1"
+    )
+    # S-Mode switches non-qwen4_moe Qwen4 trunks to Q4 HC (g=64 per e4c05f6a2).
     args_std = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
     args_std.s_mode = "standard"
     stamp_std = openai._served_family_env_stamp(args_std)
     assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
-    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "32"
+    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
     assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_std
     args_ext = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
     args_ext.s_mode = "extreme"

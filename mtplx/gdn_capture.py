@@ -2062,6 +2062,23 @@ def _linear_gated_delta_final(
     )
 
 
+def _safe_gdn_tgy(dv: int, default_tgy: int) -> int:
+    """Clamp GDN conv-capture threadgroup.y to <= 16 (512 threads) on M1/M2 / fallback."""
+    from .kernels.hc_prefill import device_threadgroup_cap
+
+    max_tgy = 32 if device_threadgroup_cap() >= 1024 else 16
+    capped_default = min(int(default_tgy), max_tgy)
+    try:
+        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", str(capped_default)))
+    except ValueError:
+        tgy = capped_default
+    if tgy in {4, 8, 16, 32} and tgy > max_tgy:
+        tgy = max_tgy
+    if tgy not in {4, 8, 16, 32} or dv % tgy != 0:
+        tgy = 8 if dv % 8 == 0 else 4
+    return tgy
+
+
 def _linear_gated_delta_from_conv_capture(
     conv_out: mx.array,
     g: mx.array,
@@ -2080,12 +2097,7 @@ def _linear_gated_delta_from_conv_capture(
     Hv = int(gdn.num_v_heads)
     if Dk % 32 != 0:
         return None
-    try:
-        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", "32"))
-    except ValueError:
-        tgy = 32
-    if tgy not in {4, 8, 16, 32} or Dv % tgy != 0:
-        tgy = 8 if Dv % 8 == 0 else 4
+    tgy = _safe_gdn_tgy(Dv, 32)
     input_type = conv_out.dtype
     state_type = state.dtype
     return _linear_gated_delta_from_conv_kernel(
@@ -2131,13 +2143,7 @@ def _linear_gated_delta_from_conv_stream_capture(
     Hv = int(gdn.num_v_heads)
     if Dk % 32 != 0:
         return None
-    default_tgy = "8" if capture_start else "32"
-    try:
-        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", default_tgy))
-    except ValueError:
-        tgy = 32
-    if tgy not in {4, 8, 16, 32} or Dv % tgy != 0:
-        tgy = 8 if Dv % 8 == 0 else 4
+    tgy = _safe_gdn_tgy(Dv, 8 if capture_start else 32)
     input_type = conv_out.dtype
     state_type = state.dtype
     return _linear_gated_delta_from_conv_stream_kernel(
@@ -2205,12 +2211,7 @@ def _linear_gated_delta_from_conv_tape_capture(
     Hv = int(gdn.num_v_heads)
     if Dk % 32 != 0:
         return None
-    try:
-        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", "8"))
-    except ValueError:
-        tgy = 8
-    if tgy not in {4, 8, 16, 32} or Dv % tgy != 0:
-        tgy = 8 if Dv % 8 == 0 else 4
+    tgy = _safe_gdn_tgy(Dv, 8)
     input_type = conv_out.dtype
     state_type = state.dtype
     return _linear_gated_delta_from_conv_tape_kernel(
@@ -2256,12 +2257,7 @@ def _linear_gated_delta_from_conv_tape_replay(
     Hv = _gdn_meta_int(gdn_meta, "num_v_heads")
     if Dk % 32 != 0:
         return None
-    try:
-        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", "8"))
-    except ValueError:
-        tgy = 8
-    if tgy not in {4, 8, 16, 32} or Dv % tgy != 0:
-        tgy = 8 if Dv % 8 == 0 else 4
+    tgy = _safe_gdn_tgy(Dv, 8)
     input_type = conv_out.dtype
     state_type = state.dtype
     kernel = _linear_gated_delta_from_conv_tape_replay_kernel
@@ -2313,12 +2309,7 @@ def _linear_gated_delta_from_conv_inline_g_capture(
     Hv = int(gdn.num_v_heads)
     if Dk % 32 != 0:
         return None
-    try:
-        tgy = int(os.environ.get("MTPLX_LINEAR_GDN_FROM_CONV_TGY", "32"))
-    except ValueError:
-        tgy = 32
-    if tgy not in {4, 8, 16, 32} or Dv % tgy != 0:
-        tgy = 8 if Dv % 8 == 0 else 4
+    tgy = _safe_gdn_tgy(Dv, 32)
     input_type = conv_out.dtype
     state_type = state.dtype
     return _linear_gated_delta_from_conv_inline_g_kernel(

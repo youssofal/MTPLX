@@ -406,9 +406,31 @@ def _up_lanes_per_col_q4(lowrank: int, group_size: int) -> int:
     return lpg
 
 
+_FALSY_ENV = frozenset({"0", "false", "no", "off", "disabled"})
+SMODE_ENV = "MTPLX_SMODE_HC_VERIFY_Q4"
+
+
 def hc_verify_q4_enabled() -> bool:
     """Return True only when ``MTPLX_QWEN4_HC_VERIFY_Q4=1`` is explicitly set."""
     return env_bool(ENV, default=False)
+
+
+def hc_verify_q4_explicitly_disabled() -> bool:
+    """Return True when operator explicitly disabled Q4 HC verify via env."""
+    for name in (ENV, SMODE_ENV):
+        raw = (os.environ.get(name) or "").strip().lower()
+        if raw in _FALSY_ENV:
+            return True
+    return False
+
+
+def hc_verify_q4_smode_enabled() -> bool:
+    """Default-ON opt-in S-Mode switch covering all Qwen4 trunks (35B & Flash-Next).
+
+    NEVER called on default lossless; honors explicit ``MTPLX_QWEN4_HC_VERIFY_Q4=0``
+    or ``MTPLX_SMODE_HC_VERIFY_Q4=0`` for A/B ablation.
+    """
+    return not hc_verify_q4_explicitly_disabled()
 
 
 def hc_verify_q4_group_size(default: int = DEFAULT_GROUP_SIZE) -> int:
@@ -1027,6 +1049,7 @@ __all__ = [
     "GROUP_SIZE_ENV",
     "MAX_ROWS",
     "MIN_ROWS",
+    "SMODE_ENV",
     "SUPPORTED_DTYPES",
     "SUPPORTED_GROUP_SIZES",
     "SUPPORTED_HC",
@@ -1034,7 +1057,9 @@ __all__ = [
     "collect_q4_verify_packs",
     "hc_final_mix_q4",
     "hc_verify_q4_enabled",
+    "hc_verify_q4_explicitly_disabled",
     "hc_verify_q4_group_size",
+    "hc_verify_q4_smode_enabled",
     "hc_verify_q4_supported",
     "hc_verify_read_q4",
     "prepare_q4_verify_pack",

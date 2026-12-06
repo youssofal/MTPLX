@@ -82,6 +82,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 
 _HIDDEN = 3072
 _HEAD_DIM = 128
@@ -247,14 +249,18 @@ def is_qkvg_fused_eligible(
 
 
 @lru_cache(maxsize=None)
-def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
+def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int, norm_threads: int = _NORM_THREADS):
     spec = QKVGSpec(n_heads=n_heads, bits=bits, rows_per_thread=rows_per_thread)
+    norm_simds = int(norm_threads) // _SIMD_SIZE
+    rows_per_tile = norm_simds * spec.rows_per_thread
     header = f"""
         using namespace metal;
         constant constexpr uint HIDDEN = {spec.hidden_size};
         constant constexpr uint N_READS = {_N_READS};
         constant constexpr uint SIMD_SIZE = {_SIMD_SIZE};
-        constant constexpr uint NORM_SIMDS = {_NORM_SIMDS};
+        constant constexpr uint NORM_SIMDS = {norm_simds};
+        constant constexpr uint VIRT_SIMDS = {_NORM_SIMDS};
+        constant constexpr uint NORM_PASSES = (VIRT_SIMDS + NORM_SIMDS - 1u) / NORM_SIMDS;
         constant constexpr uint BITS = {spec.bits};
         constant constexpr uint GROUP_SIZE = {spec.group_size};
         constant constexpr uint N_GROUPS = {spec.n_groups};
@@ -266,7 +272,7 @@ def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
         constant constexpr uint GATE_ROWS = {spec.gate_rows};
         constant constexpr uint TOTAL_ROWS = {spec.total_rows};
         constant constexpr uint ROWS_PER_THREAD = {spec.rows_per_thread};
-        constant constexpr uint ROWS_PER_TILE = {spec.rows_per_tile};
+        constant constexpr uint ROWS_PER_TILE = {rows_per_tile};
     """
 
     # normalized_row stages the RMSNorm output in threadgroup memory so every
@@ -274,7 +280,6 @@ def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
     # recomputes the (cheap) norm; there is no cross-threadgroup dependency.
     source = """
         uint tile = threadgroup_position_in_grid.x;
-        uint lid = thread_position_in_threadgroup.x;
         uint simd_lane = thread_index_in_simdgroup;
         uint simd_group = simdgroup_index_in_threadgroup;
 
@@ -282,23 +287,28 @@ def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
         threadgroup float local_inv_mean[1];
         threadgroup T normalized_row[HIDDEN];
 
-        // --- input RMSNorm (single-pass, N_READS == 4, 24 simdgroups) ---
-        uint norm_base = lid * N_READS;
-        T raw[N_READS];
-        float acc = 0.0f;
-        for (uint i = 0; i < N_READS; ++i) {
-            T v = residual[norm_base + i];
-            raw[i] = v;
-            float fv = float(v);
-            acc += fv * fv;
-        }
-        acc = simd_sum(acc);
+        // --- input RMSNorm (virtual 24 simdgroups x N_READS == 4; class-A exact at 16 or 24 simdgroups) ---
+        T raw[NORM_PASSES][N_READS];
         if (simd_group == 0) {
             local_sums[simd_lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_lane == 0) {
-            local_sums[simd_group] = acc;
+        for (uint p = 0; p < NORM_PASSES; ++p) {
+            uint v_sg = simd_group + p * NORM_SIMDS;
+            if (v_sg < VIRT_SIMDS) {
+                uint norm_base = (v_sg * SIMD_SIZE + simd_lane) * N_READS;
+                float acc = 0.0f;
+                for (uint i = 0; i < N_READS; ++i) {
+                    T v = residual[norm_base + i];
+                    raw[p][i] = v;
+                    float fv = float(v);
+                    acc += fv * fv;
+                }
+                acc = simd_sum(acc);
+                if (simd_lane == 0) {
+                    local_sums[v_sg] = acc;
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_group == 0) {
@@ -310,10 +320,16 @@ def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float inv = local_inv_mean[0];
-        for (uint i = 0; i < N_READS; ++i) {
-            normalized_row[norm_base + i] =
-                norm_weight[norm_base + i] *
-                static_cast<T>(float(raw[i]) * inv);
+        for (uint p = 0; p < NORM_PASSES; ++p) {
+            uint v_sg = simd_group + p * NORM_SIMDS;
+            if (v_sg < VIRT_SIMDS) {
+                uint norm_base = (v_sg * SIMD_SIZE + simd_lane) * N_READS;
+                for (uint i = 0; i < N_READS; ++i) {
+                    normalized_row[norm_base + i] =
+                        norm_weight[norm_base + i] *
+                        static_cast<T>(float(raw[p][i]) * inv);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -377,8 +393,9 @@ def _qkvg_kernel(n_heads: int, bits: int, rows_per_thread: int):
             }
         }
     """
+    suffix = "" if int(norm_threads) == _NORM_THREADS else f"_tg{int(norm_threads)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_laguna_qkvg_fused_h{n_heads}_b{bits}_r{rows_per_thread}",
+        name=f"mtplx_laguna_qkvg_fused_h{n_heads}_b{bits}_r{rows_per_thread}{suffix}",
         input_names=[
             "residual",
             "norm_weight",
@@ -506,8 +523,11 @@ def fused_input_norm_qkvg(
             spec,
         )
     else:
-        kernel = _qkvg_kernel(spec.n_heads, spec.bits, spec.rows_per_thread)
-        tiles = (spec.total_rows + spec.rows_per_tile - 1) // spec.rows_per_tile
+        norm_threads = _NORM_THREADS if device_threadgroup_cap() >= _NORM_THREADS else 512
+        norm_simds = norm_threads // _SIMD_SIZE
+        rows_per_tile = norm_simds * spec.rows_per_thread
+        kernel = _qkvg_kernel(spec.n_heads, spec.bits, spec.rows_per_thread, norm_threads=norm_threads)
+        tiles = (spec.total_rows + rows_per_tile - 1) // rows_per_tile
         residual = hidden.reshape(1, spec.hidden_size)
         queries, keys, values, gate_logits = kernel(
             inputs=[
@@ -528,8 +548,8 @@ def fused_input_norm_qkvg(
                 float(eps),
             ],
             template=[("T", hidden.dtype)],
-            grid=(_NORM_THREADS * tiles, 1, 1),
-            threadgroup=(_NORM_THREADS, 1, 1),
+            grid=(norm_threads * tiles, 1, 1),
+            threadgroup=(norm_threads, 1, 1),
             output_shapes=[
                 (1, spec.query_rows),
                 (1, spec.kv_rows),

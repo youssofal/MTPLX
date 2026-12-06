@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import inspect
 import json
+import logging
 import math
 import os
 import sys
@@ -2708,14 +2709,24 @@ def _auto_prefill_available_headroom_bytes(effective_ram_bytes: int) -> int:
 def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
     """RAM-aware default prefill chunk width when ``MTPLX_PREFILL_CHUNK_SIZE`` is unset.
 
-    48 GiB+ Macs with comfortable headroom (>= 12 GiB above active allocations and estimated KV)
-    and no tight ``--memory-budget`` use 4,096 rows to halve MoE weight passes on long prompts;
+    48 GiB+ Macs with comfortable proportional headroom above active allocations
+    and estimated KV (capped at 12 GiB, strict 4 GiB OOM floor) and no tight
+    ``--memory-budget`` use 4,096 rows to halve MoE weight passes on long prompts;
     <= 36 GiB Macs strictly keep 2,048 rows to protect KV headroom and avoid swap.
     """
     effective_ram = _effective_prefill_ram_bytes()
     if effective_ram is None or effective_ram < _WIDE_AUTO_PREFILL_MIN_RAM_BYTES:
         return _DEFAULT_PREFILL_CHUNK_ROWS
-    headroom = _auto_prefill_available_headroom_bytes(effective_ram)
+    from .kernels.ple_gpu_resident import wide_auto_prefill_min_headroom_bytes
+    from .memory_plan import usable_engine_bytes
+
+    usable = min(int(usable_engine_bytes(effective_ram)), int(effective_ram))
+    try:
+        active = int(mx.get_active_memory())
+    except Exception:
+        active = 0
+    headroom = max(0, usable - active)
+    min_headroom = int(wide_auto_prefill_min_headroom_bytes(usable, active))
     ctx = context_tokens
     if ctx is None:
         ctx = current_prefill_context_tokens(0)
@@ -2726,7 +2737,7 @@ def _auto_default_prefill_chunk_size(context_tokens: int | None = None) -> int:
             or 40960
         )
         headroom -= int(ctx) * int(kv_per_tok)
-    if headroom < _WIDE_AUTO_PREFILL_MIN_HEADROOM_BYTES:
+    if headroom < min_headroom:
         return _DEFAULT_PREFILL_CHUNK_ROWS
     return _WIDE_AUTO_PREFILL_CHUNK_ROWS
 
@@ -6241,9 +6252,19 @@ class GenerationStats:
     compute_mode: str = field(default="lossless", kw_only=True)
     total_rounds: int = field(default=0, kw_only=True)
     native_rounds: int = field(default=0, kw_only=True)
-    native_round_pct: float = field(default=0.0, kw_only=True)
+    native_round_pct: float | None = field(default=None, kw_only=True)
+    prefill_native_steps: int = field(default=0, kw_only=True)
+    prefill_total_steps: int = field(default=0, kw_only=True)
+    prefill_native_pct: float | None = field(default=None, kw_only=True)
+    draft_native_rounds: int = field(default=0, kw_only=True)
+    draft_total_rounds: int = field(default=0, kw_only=True)
+    draft_native_pct: float | None = field(default=None, kw_only=True)
+    verify_native_rounds: int = field(default=0, kw_only=True)
+    verify_total_rounds: int = field(default=0, kw_only=True)
+    verify_native_pct: float | None = field(default=None, kw_only=True)
     top_decline_reason: str | None = field(default=None, kw_only=True)
     round_decline_counters: dict[str, int] = field(default_factory=dict, kw_only=True)
+    decline_counters: dict[str, int] = field(default_factory=dict, kw_only=True)
     v3_lookup_chain: dict[str, object] = field(default_factory=dict, kw_only=True)
     v3_coarse_to_fine: dict[str, object] = field(default_factory=dict, kw_only=True)
     v3_moe_panel: dict[str, object] = field(default_factory=dict, kw_only=True)
@@ -11233,6 +11254,162 @@ def _greedy_draft_token_and_top2(logits: mx.array) -> tuple[int, float, float]:
     return token, float(top2[-1]), float(top2[-2])
 
 
+def _chain_draft_metrics_from_support(
+    cand_vals_row: np.ndarray,
+    cand_probs_row: np.ndarray,
+) -> dict[str, float]:
+    """Compute ``top2_margin`` and ``top1_prob_topk`` from host-resident top-K readback.
+
+    Zero extra GPU launches or readbacks: ``cand_vals_row`` and
+    ``cand_probs_row`` are already on host for the float64 acceptance check.
+    Handles both descending-sorted and unsorted top-K arrays.
+    """
+
+    vals = np.asarray(cand_vals_row, dtype=np.float64).reshape(-1)
+    probs = np.asarray(cand_probs_row, dtype=np.float64).reshape(-1)
+    if vals.size == 0:
+        return {"top2_margin": 0.0, "top1_prob_topk": 1.0}
+    if vals.size == 1:
+        top1_p = (
+            float(probs[0])
+            if probs.size > 0 and math.isfinite(float(probs[0]))
+            else 1.0
+        )
+        return {"top2_margin": 0.0, "top1_prob_topk": max(0.0, min(1.0, top1_p))}
+    order = np.argsort(vals)[::-1]
+    top1_v = float(vals[order[0]])
+    top2_v = float(vals[order[1]])
+    margin = (
+        top1_v - top2_v
+        if (math.isfinite(top1_v) and math.isfinite(top2_v))
+        else 0.0
+    )
+    if probs.size == vals.size:
+        p_sum = float(np.sum(probs))
+        raw_p = float(probs[order[0]])
+        top1_p = (
+            raw_p / p_sum
+            if (math.isfinite(p_sum) and p_sum > 0.0 and math.isfinite(raw_p))
+            else 1.0
+        )
+    else:
+        shifted = vals[order] - top1_v
+        exp_v = np.exp(shifted)
+        top1_p = float(exp_v[0] / float(np.sum(exp_v)))
+    return {
+        "top2_margin": float(margin),
+        "top1_prob_topk": max(0.0, min(1.0, float(top1_p))),
+    }
+
+
+def _compute_stage_native_pcts(
+    *,
+    prefill_native_steps: int,
+    prefill_total_steps: int,
+    draft_native_rounds: int,
+    draft_total_rounds: int,
+    verify_native_rounds: int,
+    verify_total_rounds: int,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Return ``(prefill_pct, draft_pct, verify_pct, native_round_pct)``.
+
+    Returns ``None`` whenever a denominator is ``0`` (never fabricates
+    ``100.0``). ``native_round_pct`` equals ``min(draft_pct, verify_pct)`` when
+    both stages ran, ``verify_pct`` for pure AR / non-speculative runs, and
+    ``None`` when no rounds ran.
+    """
+
+    pf_tot = int(prefill_total_steps)
+    dr_tot = int(draft_total_rounds)
+    vf_tot = int(verify_total_rounds)
+    pf_pct = (
+        round(100.0 * int(prefill_native_steps) / pf_tot, 2)
+        if pf_tot > 0
+        else None
+    )
+    dr_pct = (
+        round(100.0 * int(draft_native_rounds) / dr_tot, 2)
+        if dr_tot > 0
+        else None
+    )
+    vf_pct = (
+        round(100.0 * int(verify_native_rounds) / vf_tot, 2)
+        if vf_tot > 0
+        else None
+    )
+    if dr_pct is not None and vf_pct is not None:
+        overall = min(dr_pct, vf_pct)
+    elif vf_pct is not None:
+        overall = vf_pct
+    else:
+        overall = None
+    return pf_pct, dr_pct, vf_pct, overall
+
+
+_FALLBACK_LOGGER = logging.getLogger(__name__)
+_SPECULATION_MODES = frozenset({"auto", "mtp", "block-drafter", "off"})
+
+
+def _resolve_speculation_mode(
+    rt: Any,
+    speculation_mode: str | None = None,
+) -> str:
+    """Resolve effective speculation mode: ``auto | mtp | block-drafter | off``.
+
+    Precedence: explicit request argument -> ``rt.speculation_mode`` ->
+    ``MTPLX_SPECULATION_MODE`` env var -> ``"auto"``.
+    """
+
+    raw = speculation_mode
+    if raw is None:
+        raw = getattr(rt, "speculation_mode", None)
+    if raw is None:
+        raw = os.environ.get("MTPLX_SPECULATION_MODE")
+    if raw is None:
+        return "auto"
+    norm = str(raw).strip().lower().replace("_", "-")
+    if not norm or norm == "auto":
+        return "auto"
+    if norm == "mtp":
+        return "mtp"
+    if norm in {"block-drafter", "block"}:
+        return "block-drafter"
+    if norm in {"off", "none", "0", "false"}:
+        return "off"
+    raise ValueError(
+        f"speculation_mode must be one of {sorted(_SPECULATION_MODES)}, got {raw!r}"
+    )
+
+
+def _emit_request_fallback_warning(
+    decline_counters: Mapping[str, int],
+    *,
+    draft_native_pct: float | None,
+    verify_native_pct: float | None,
+    native_round_pct: float | None,
+    lane: str,
+) -> None:
+    """Emit at most ONE loud WARNING line per request when fallbacks occurred."""
+
+    nonzero = {
+        str(k): int(v) for k, v in decline_counters.items() if int(v) > 0
+    }
+    if not nonzero:
+        return
+    ordered = ", ".join(
+        f"{k}={v}" for k, v in sorted(nonzero.items(), key=lambda item: (-item[1], item[0]))
+    )
+    _FALLBACK_LOGGER.warning(
+        "[mtplx] fallback/decline detected on %s "
+        "(draft_native_pct=%s, verify_native_pct=%s, native_round_pct=%s): %s",
+        lane,
+        "n/a" if draft_native_pct is None else f"{draft_native_pct:.2f}%",
+        "n/a" if verify_native_pct is None else f"{verify_native_pct:.2f}%",
+        "n/a" if native_round_pct is None else f"{native_round_pct:.2f}%",
+        ordered,
+    )
+
+
 def _confidence_metrics_from_top_values(
     top_values: mx.array | np.ndarray,
 ) -> dict[str, float]:
@@ -12550,9 +12727,207 @@ def _rollback_mtp_cache(mtp_cache, offset: int) -> None:
             cache.trim(trim)
 
 
-def _add_timing(event: dict, key: str, elapsed_s: float) -> None:
+def _add_timing(event: dict | None, key: str, elapsed_s: float) -> None:
+    if event is None:
+        return
     timings = event.setdefault("timing_s", {})
     timings[key] = timings.get(key, 0.0) + elapsed_s
+
+
+def _round_event_dicts_enabled(
+    *,
+    record_events: bool,
+    trace_enabled: bool,
+    route_tape_enabled: bool,
+) -> bool:
+    """True only when per-round diagnostic event dicts are actually consumed."""
+    return bool(record_events or trace_enabled or route_tape_enabled)
+
+
+def _init_round_event(
+    *,
+    event_dicts_enabled: bool,
+    step: int,
+    primary: int,
+    primary_already_emitted: bool,
+    planned_depth: int,
+    requested_speculative_depth: int,
+    mtp_history_policy: str,
+    verify_strategy: str,
+    verify_core_backend: str,
+    draft_core: str,
+) -> dict[str, Any]:
+    """Build per-round event dict (minimal 1-key stub when tracing/events are off)."""
+    if not event_dicts_enabled:
+        return {"drafts": []}
+    return {
+        "step": step,
+        "primary": primary,
+        "primary_already_emitted": primary_already_emitted,
+        "depth": planned_depth,
+        "requested_depth": requested_speculative_depth,
+        "drafts": [],
+        "accepted_depths": 0,
+        "rejected_at_depth": None,
+        "gated_stop_depth": None,
+        "mtp_history_policy": mtp_history_policy,
+        "verify_strategy": verify_strategy,
+        "verify_core": verify_core_backend.replace("_", "-"),
+        "draft_core": draft_core,
+    }
+
+
+class _BatchedUniformStream:
+    """Contiguous FP64 uniform pre-draw stream preserving exact Generator order.
+
+    Draws ``block_size`` float64 samples per NumPy call instead of calling
+    ``rng.random()`` inside every speculative decode round (default 1024 =
+    256 depth-3 rounds per refill). ``sync()`` rewinds ``rng.bit_generator``
+    to the exact unbatched cursor so any caller touching raw ``rng`` directly
+    observes the bit-identical RNG state.
+    """
+
+    __slots__ = (
+        "_rng",
+        "_block_size",
+        "_can_advance",
+        "_base_state",
+        "_buf",
+        "_pos",
+        "_gen",
+    )
+
+    def __init__(self, rng: np.random.Generator, *, block_size: int = 1024) -> None:
+        self._rng = rng
+        self._block_size = max(1, int(block_size))
+        bg = getattr(rng, "bit_generator", None)
+        self._can_advance = bool(
+            bg is not None and callable(getattr(bg, "advance", None))
+        )
+        self._base_state: Any = None
+        self._buf: list[float] = []
+        self._pos = 0
+        self._gen = 0
+
+    def _refill(self, min_count: int = 1) -> None:
+        count = max(self._block_size, int(min_count))
+        self._base_state = self._rng.bit_generator.state
+        self._buf = self._rng.random(count).tolist()
+        self._pos = 0
+        self._gen += 1
+
+    def draw(self) -> float:
+        if not self._can_advance:
+            return float(self._rng.random())
+        if self._pos >= len(self._buf):
+            self._refill(1)
+        val = self._buf[self._pos]
+        self._pos += 1
+        return val
+
+    def draw_many(self, count: int) -> list[float]:
+        n = int(count)
+        if n <= 0:
+            return []
+        if not self._can_advance:
+            return [float(self._rng.random()) for _ in range(n)]
+        rem = len(self._buf) - self._pos
+        if n <= rem:
+            start = self._pos
+            self._pos = start + n
+            return self._buf[start : start + n]
+        out = self._buf[self._pos :] if rem > 0 else []
+        need = n - len(out)
+        self._refill(need)
+        out.extend(self._buf[:need])
+        self._pos = need
+        return out
+
+    def checkpoint(self) -> tuple[int, int, Any]:
+        if not self._can_advance:
+            bg = getattr(self._rng, "bit_generator", None)
+            return (-1, 0, bg.state if bg is not None else None)
+        if not self._buf:
+            return (self._gen, 0, self._rng.bit_generator.state)
+        return (self._gen, self._pos, self._base_state)
+
+    def restore(self, token: tuple[int, int, Any]) -> None:
+        gen, pos, base_state = token
+        if gen < 0:
+            if base_state is not None:
+                self._rng.bit_generator.state = base_state
+            return
+        if gen == self._gen and self._buf:
+            self._pos = pos
+            return
+        if base_state is not None:
+            self._rng.bit_generator.state = base_state
+            if pos > 0:
+                self._rng.bit_generator.advance(pos)
+        self._buf = []
+        self._pos = 0
+        self._base_state = None
+        self._gen += 1
+
+    def sync(self) -> None:
+        """Align underlying ``rng`` exactly to the last consumed uniform."""
+        if not self._can_advance or not self._buf:
+            return
+        if self._pos < len(self._buf) and self._base_state is not None:
+            self._rng.bit_generator.state = self._base_state
+            if self._pos > 0:
+                self._rng.bit_generator.advance(self._pos)
+        self._buf = []
+        self._pos = 0
+        self._base_state = None
+        self._gen += 1
+
+    def sample_distribution(self, probs: Any) -> int:
+        """Sample 1 token using the buffered FP64 stream (exact Generator.choice parity)."""
+        if not self._can_advance:
+            return sample_from_distribution(probs, self._rng)
+        if isinstance(probs, SparseDistribution):
+            token_ids = probs.token_ids
+            weights = np.asarray(probs.probs, dtype=np.float64)
+            u = self.draw()
+            if token_ids.shape[0] == 1:
+                return int(token_ids[0])
+            cdf = np.add.accumulate(weights)
+            cdf /= cdf[-1]
+            idx = int(cdf.searchsorted(u, side="right"))
+            if idx >= token_ids.shape[0]:
+                idx = int(token_ids.shape[0]) - 1
+            return int(token_ids[idx])
+        weights = np.asarray(probs, dtype=np.float64)
+        weights = weights / weights.sum()
+        u = self.draw()
+        if weights.shape[0] == 1:
+            return 0
+        cdf = np.add.accumulate(weights)
+        cdf /= cdf[-1]
+        idx = int(cdf.searchsorted(u, side="right"))
+        if idx >= weights.shape[0]:
+            idx = int(weights.shape[0]) - 1
+        return idx
+
+    def sample_batch_row(self, batch: Any, row: int) -> int:
+        """Exact equivalent of ``batch.sample(row, rng)`` from the buffered stream."""
+        if not self._can_advance:
+            return int(batch.sample(row, self._rng))
+        row_idx = int(row)
+        row_probs = batch.probs[row_idx]
+        keep = row_probs > 0
+        token_ids = batch.token_ids[row_idx, keep]
+        weights = row_probs[keep]
+        u = self.draw()
+        if token_ids.shape[0] == 1:
+            return int(token_ids[0])
+        cdf = np.add.accumulate(weights)
+        cdf /= cdf[-1]
+        idx = int(cdf.searchsorted(u, side="right"))
+        if idx >= token_ids.shape[0]:
+            idx = int(token_ids.shape[0]) - 1
+        return int(token_ids[idx])
 
 
 def _reject_repair_breakdown(
@@ -13026,6 +13401,197 @@ def _put_block_draft_ring_cache(rt: Any, key: tuple[int, int], ring: Any) -> Non
         store.popitem(last=False)
 
 
+def _restore_block_draft_near_prefix(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    bank_key_ids: list[int],
+    *,
+    session_bank: Any,
+    session_id: str | None,
+    base_hidden_variant: str | None,
+    template_hash: str | None,
+    policies_to_try: Sequence[str],
+    draft_head_identity: str | None,
+    policy_fingerprint: str | None,
+    min_restore_tokens: int,
+    vision_splice: Any | None,
+    inside_image: Callable[[Sequence[int], int], bool] | None,
+    cache_factory: Callable[[], Any] | None,
+    abort_check: Callable[[], bool] | None = None,
+) -> tuple[Any, int, str, bool, float] | None:
+    """Restore a strictly longer near-prefix / GDN-boundary trunk cache for block drafting.
+
+    Leaves the divergent suffix ``prompt_ids[restore_point:]`` unprefilled so
+    ``generate_block_draft`` prefills only that suffix while capturing exact
+    context-ring taps for the block drafter. Mirrors the candidate selection,
+    ``image_safe_restore_len`` guard, and ``recurrent_boundary_at_or_below``
+    checks from :func:`_restore_near_prefix_prompt_state`.
+    """
+
+    if not _near_prefix_restore_enabled() or len(prompt_ids) < 2:
+        return None
+    candidates_fn = getattr(session_bank, "near_prefix_candidates", None)
+    if not callable(candidates_fn):
+        return None
+    image_keyed = vision_splice is not None
+    if image_keyed:
+        from .vision.splice import image_safe_restore_len
+        if len(bank_key_ids) != len(prompt_ids):
+            return None
+    else:
+        image_safe_restore_len = None  # type: ignore[assignment]
+
+    max_gap = max(0, _env_int("MTPLX_SESSION_NEAR_PREFIX_MAX_TOKEN_GAP", 8))
+    min_match = max(1, _env_int("MTPLX_SESSION_NEAR_PREFIX_MIN_MATCH_TOKENS", 64))
+    if _opencode_compact_tool_history_policy(policy_fingerprint):
+        allow_block_prefix = True
+    elif _boundary_true_restore_enabled():
+        allow_block_prefix = block_prefix_restore_enabled()
+    else:
+        allow_block_prefix = False
+    block_size = max(1, _env_int("MTPLX_SESSION_PREFIX_BLOCK_SIZE", 256))
+    block_min_match = max(
+        block_size,
+        _env_int("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", 512),
+    )
+    prefix_restore_fn = getattr(session_bank, "restore_entry_prefix_cache", None)
+    supports_served = callable(prefix_restore_fn) and _accepts_served_out(prefix_restore_fn)
+    supports_session = callable(prefix_restore_fn) and _accepts_keyword(prefix_restore_fn, "session_id")
+    cand_kwargs: dict[str, Any] = {}
+    if getattr(session_bank, "SUPPORTS_NEAR_PREFIX_MIN_RESTORE", False):
+        cand_kwargs["min_restore_tokens"] = int(min_restore_tokens)
+    match_tuple = as_token_tuple(bank_key_ids)
+    floor = int(min_restore_tokens)
+    started = time.perf_counter()
+
+    for pol in policies_to_try:
+        try:
+            pending = list(
+                candidates_fn(
+                    match_tuple,
+                    max_token_gap=max_gap,
+                    min_matched_tokens=min_match,
+                    **cand_kwargs,
+                    block_size=block_size,
+                    block_min_matched_tokens=block_min_match,
+                    allow_block_prefix=allow_block_prefix,
+                    model_path=str(getattr(rt, "model_path", "")),
+                    mtp_enabled=bool(getattr(rt, "mtp_enabled", True)),
+                    hidden_variant=base_hidden_variant,
+                    template_hash=template_hash,
+                    mtp_history_policy=pol,
+                    draft_head_identity=draft_head_identity,
+                    policy_fingerprint=policy_fingerprint,
+                )
+            )
+        except Exception:
+            continue
+        while pending:
+            entry, matched = pending.pop(0)
+            if abort_check is not None and abort_check():
+                return None
+            matched = int(matched)
+            if image_keyed and image_safe_restore_len is not None:
+                matched = int(
+                    image_safe_restore_len(
+                        bank_key_ids,
+                        matched,
+                        reforwards_last_token=not bool(getattr(entry, "has_recurrent", False)),
+                    )
+                )
+            entry_len = int(getattr(entry, "prefix_len", 0) or 0)
+            if matched <= floor or matched < 2 or matched >= entry_len or matched >= len(prompt_ids):
+                continue
+            if not _entry_matches_restore_lookup(
+                entry,
+                rt,
+                hidden_variant=base_hidden_variant,
+                template_hash=template_hash,
+                mtp_history_policy=pol,
+                draft_head_identity=draft_head_identity,
+                policy_fingerprint=policy_fingerprint,
+            ):
+                continue
+            if getattr(entry, "has_recurrent", False):
+                probe = getattr(entry, "recurrent_boundary_at_or_below", None)
+                achievable = 0
+                if callable(probe):
+                    boundary_probe = probe(matched)
+                    if boundary_probe is not None:
+                        achievable = int(boundary_probe[0])
+                if achievable <= floor:
+                    continue
+            prefix_restore = None
+            if callable(prefix_restore_fn):
+                restore_modes = (
+                    ["reference"]
+                    if getattr(entry, "live_ref_only", False)
+                    else ["reference", "clone"]
+                    if getattr(entry, "cache_ref", None) is not None
+                    else ["clone"]
+                )
+                for rmode in restore_modes:
+                    rkwargs: dict[str, Any] = {}
+                    if supports_served:
+                        rkwargs["served_out"] = {}
+                    if supports_session:
+                        rkwargs["session_id"] = session_id
+                    try:
+                        prefix_restore = prefix_restore_fn(
+                            rt,
+                            entry,
+                            matched,
+                            mode=rmode,
+                            cache_factory=cache_factory,
+                            **rkwargs,
+                        )
+                    except Exception:
+                        prefix_restore = None
+                    if prefix_restore is not None:
+                        break
+            else:
+                try:
+                    cand_cache = cache_factory() if cache_factory is not None else rt.make_cache()
+                    restore_cache(
+                        cand_cache,
+                        entry.cache_snapshot,
+                        restore_meta_state=cache_factory is None,
+                    )
+                    if _trim_cache_to_offset(cand_cache, matched - 1):
+                        prefix_restore = (cand_cache, None, "clone", matched - 1)
+                except Exception:
+                    prefix_restore = None
+            if prefix_restore is None:
+                continue
+            if len(prefix_restore) >= 4:
+                near_cache = prefix_restore[0]
+                storage_mode = str(prefix_restore[2] or "clone")
+                restore_point = int(prefix_restore[3])
+            else:
+                near_cache = prefix_restore[0]
+                storage_mode = str(prefix_restore[2] or "clone")
+                restore_point = matched
+            if near_cache is None or not (floor < restore_point < len(prompt_ids)):
+                continue
+            if image_keyed and inside_image is not None and inside_image(bank_key_ids, restore_point):
+                continue
+            entry_source = str(getattr(entry, "cache_source", "ram") or "ram")
+            is_ssd = bool(getattr(entry, "ssd_cache_hit", False)) or "ssd" in entry_source or "ssd" in storage_mode
+            source_label = (
+                f"ssd_near_prefix_{storage_mode}"
+                if is_ssd and "ssd" not in storage_mode
+                else f"near_prefix_{storage_mode}"
+            )
+            return (
+                near_cache,
+                restore_point,
+                source_label,
+                is_ssd,
+                time.perf_counter() - started,
+            )
+    return None
+
+
 @_with_prefill_context_tokens
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
@@ -13059,8 +13625,18 @@ def _maybe_generate_block_draft(
     commit_prompt_state_to_bank: bool = False,
     store_prefix_snapshot: bool | None = None,
     abort_check: Callable[[], bool] | None = None,
+    speculation_mode: str | None = None,
 ) -> GenerationOutput | None:
-    """Dispatch to the clean-room block drafter serving lane when configured."""
+    """Dispatch to the clean-room block drafter serving lane when opted in."""
+
+    # Law 2 / INTERFACE.md: block drafter runs ONLY under --s-mode or explicit
+    # --speculation block-drafter (never silently hijacks default lossless!).
+    resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
+    smode_active = smode_session is not None
+    if resolved_spec in ("off", "mtp"):
+        return None
+    if resolved_spec == "auto" and not smode_active:
+        return None
 
     # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
     # or safety-guarded decode loops (repetition_stop, loop_guard, thinking_guard).
@@ -13192,6 +13768,50 @@ def _maybe_generate_block_draft(
                     ssd_cache_hit = True
                     ssd_cached_tokens = cand_len
                     ssd_restore_s = cache_restore_time_s
+        # C1 fix: when exact strict-prefix restore misses or finds only a short
+        # prefix (e.g. compaction, mid-transcript edits, or stripped thinking
+        # blocks), also probe near-prefix / GDN-boundary snapshots so S-Mode
+        # block drafting preserves high prefix-cache hit rates.
+        if restored_length < len(prompt_ids):
+            near_hit = _restore_block_draft_near_prefix(
+                rt,
+                prompt_ids,
+                bank_key_ids,
+                session_bank=session_bank,
+                session_id=session_id,
+                base_hidden_variant=base_hidden_variant,
+                template_hash=session_template_hash,
+                policies_to_try=policies_to_try,
+                draft_head_identity=session_draft_head_identity,
+                policy_fingerprint=session_policy_fingerprint,
+                min_restore_tokens=restored_length,
+                vision_splice=vision_splice,
+                inside_image=inside_image,
+                cache_factory=restore_cache_factory,
+                abort_check=abort_check,
+            )
+            if near_hit is not None:
+                near_cache, near_len, near_source, near_is_ssd, near_s = near_hit
+                cache_restore_time_s += near_s
+                restored_cache = near_cache
+                restored_length = near_len
+                restored_logits = None
+                ring_store = _get_block_draft_ring_cache(rt)
+                near_ring_key = (near_len, hash(tuple(bank_key_ids[:near_len])))
+                restored_ring = (
+                    ring_store.get(near_ring_key) if ring_store is not None else None
+                )
+                if restored_ring is not None and ring_store is not None:
+                    ring_store.move_to_end(near_ring_key)
+                cache_source = near_source
+                if near_is_ssd:
+                    ssd_cache_hit = True
+                    ssd_cached_tokens = near_len
+                    ssd_restore_s = near_s
+                else:
+                    ssd_cache_hit = False
+                    ssd_cached_tokens = 0
+                    ssd_restore_s = 0.0
 
     prompt_gdn_boundaries: list[Any] = []
     # Resolve prompt-storage eligibility ONCE (honoring both per-request
@@ -13354,6 +13974,38 @@ def _maybe_generate_block_draft(
     total_s = max(float(bd.total_s), 1e-9)
     decode_tok_s = float(bd.generated_tokens) / decode_s if bd.generated_tokens > 0 else 0.0
     e2e_tok_s = float(bd.generated_tokens) / total_s if bd.generated_tokens > 0 else 0.0
+    _bd_draft_native = int(bd.native_propose_rounds)
+    _bd_draft_total = (
+        int(bd.native_propose_rounds)
+        + int(bd.compiled_propose_rounds)
+        + int(bd.eager_propose_rounds)
+    )
+    _bd_verify_native = int(bd.native_verify_rounds)
+    _bd_verify_total = (
+        int(bd.native_verify_rounds)
+        + int(bd.compiled_verify_rounds)
+        + int(bd.eager_verify_rounds)
+    )
+    _bd_pf_pct, _bd_dr_pct, _bd_vf_pct, _bd_overall_pct = _compute_stage_native_pcts(
+        prefill_native_steps=0,
+        prefill_total_steps=0,
+        draft_native_rounds=_bd_draft_native,
+        draft_total_rounds=_bd_draft_total,
+        verify_native_rounds=_bd_verify_native,
+        verify_total_rounds=_bd_verify_total,
+    )
+    _bd_declines: dict[str, int] = {}
+    if int(bd.eager_propose_rounds) > 0:
+        _bd_declines["block_draft_propose_eager"] = int(bd.eager_propose_rounds)
+    if int(bd.eager_verify_rounds) > 0:
+        _bd_declines["block_draft_verify_eager"] = int(bd.eager_verify_rounds)
+    _emit_request_fallback_warning(
+        _bd_declines,
+        draft_native_pct=_bd_dr_pct,
+        verify_native_pct=_bd_vf_pct,
+        native_round_pct=_bd_overall_pct,
+        lane="block_draft",
+    )
     stats = GenerationStats(
         mode=mode,
         generated_tokens=int(bd.generated_tokens),
@@ -13378,6 +14030,25 @@ def _maybe_generate_block_draft(
         draft_time_s=float(bd.propose_s),
         verify_time_s=float(bd.verify_s),
         commit_time_s=float(bd.commit_s),
+        total_rounds=int(_bd_verify_total),
+        native_rounds=int(min(_bd_draft_native, _bd_verify_native))
+        if _bd_draft_total > 0 and _bd_verify_total > 0
+        else int(_bd_verify_native),
+        native_round_pct=_bd_overall_pct,
+        prefill_native_steps=0,
+        prefill_total_steps=0,
+        prefill_native_pct=_bd_pf_pct,
+        draft_native_rounds=_bd_draft_native,
+        draft_total_rounds=_bd_draft_total,
+        draft_native_pct=_bd_dr_pct,
+        verify_native_rounds=_bd_verify_native,
+        verify_total_rounds=_bd_verify_total,
+        verify_native_pct=_bd_vf_pct,
+        decline_counters=dict(_bd_declines),
+        round_decline_counters=dict(_bd_declines),
+        top_decline_reason=(
+            max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
+        ),
         compiled_verify_admission={
             "block_drafter": {
                 "active": True,
@@ -13406,6 +14077,20 @@ def _maybe_generate_block_draft(
             }
         },
         v3_smode=dict(bd.smode_receipt) if bd.smode_receipt else _lossless_smode_receipt(),
+        v3_runtime_receipt={
+            "compute_mode": str(bd.exactness_class),
+            "prefill_native_steps": 0,
+            "prefill_total_steps": 0,
+            "prefill_native_pct": _bd_pf_pct,
+            "draft_native_rounds": _bd_draft_native,
+            "draft_total_rounds": _bd_draft_total,
+            "draft_native_pct": _bd_dr_pct,
+            "verify_native_rounds": _bd_verify_native,
+            "verify_total_rounds": _bd_verify_total,
+            "verify_native_pct": _bd_vf_pct,
+            "native_round_pct": _bd_overall_pct,
+            "decline_counters": dict(_bd_declines),
+        },
     )
     if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
         try:
@@ -13455,10 +14140,12 @@ def generate_ar(
     commit_prompt_state_to_bank: bool = False,
     vision_splice: Any | None = None,
     compute_mode: Any = None,
+    speculation_mode: str | None = None,
 ) -> GenerationOutput:
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
     _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
+    _resolved_speculation_mode = _resolve_speculation_mode(rt, speculation_mode)
     reject_non_k1_a3b_whole_moe_request(rt, entrypoint="generate_ar")
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         if constraint is not None:
@@ -13531,6 +14218,7 @@ def generate_ar(
         commit_prompt_state_to_bank=commit_prompt_state_to_bank,
         store_prefix_snapshot=store_prefix_snapshot,
         abort_check=abort_check,
+        speculation_mode=_resolved_speculation_mode,
     )
     if _block_draft_ar_out is not None:
         return _block_draft_ar_out
@@ -14094,8 +14782,34 @@ def generate_ar(
         ),
         v3_runtime_receipt={
             "compute_mode": _compute_mode_label(_resolved_compute_mode),
+            "prefill_native_steps": 0,
+            "prefill_total_steps": int(
+                len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
+            ),
+            "prefill_native_pct": (
+                0.0
+                if len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()) > 0
+                else None
+            ),
+            "draft_native_rounds": 0,
+            "draft_total_rounds": 0,
+            "draft_native_pct": None,
+            "verify_native_rounds": 0,
+            "verify_total_rounds": 0,
+            "verify_native_pct": None,
+            "native_round_pct": None,
+            "decline_counters": {},
             "v3_dense_wiring": _v3_dense_wiring_receipt,
         },
+        prefill_native_steps=0,
+        prefill_total_steps=int(
+            len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
+        ),
+        prefill_native_pct=(
+            0.0
+            if len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()) > 0
+            else None
+        ),
         events=events,
     )
     _attach_runtime_diagnostics(
@@ -14902,6 +15616,7 @@ def generate_mtpk(
     first_token_logprobs_top_k: int | None = None,
     store_prefix_snapshot: bool | None = None,
     compute_mode: Any = None,
+    speculation_mode: str | None = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
 
@@ -14918,6 +15633,38 @@ def generate_mtpk(
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
     _resolved_compute_mode = _resolve_v3_compute_mode(rt, compute_mode)
+    _resolved_speculation_mode = _resolve_speculation_mode(rt, speculation_mode)
+    if _resolved_speculation_mode == "off":
+        return generate_ar(
+            rt,
+            prompt_ids,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            seed=seed,
+            stop_token_ids=stop_token_ids,
+            token_callback=token_callback,
+            trace_label=trace_label,
+            trace_metadata=trace_metadata,
+            prefill_callback=prefill_callback,
+            repetition_stop=repetition_stop,
+            loop_guard=loop_guard,
+            thinking_guard=thinking_guard,
+            constraint=constraint,
+            session_bank=session_bank,
+            session_id=session_id,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            capture_final_state=capture_final_state,
+            abort_check=abort_check,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            store_prefix_snapshot=store_prefix_snapshot,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+            vision_splice=vision_splice,
+            compute_mode=compute_mode,
+            speculation_mode="off",
+        )
     if getattr(rt, "backend_id", None) == "gemma4_assistant":
         def _dispatch_gemma4_assistant(*args: Any, vision_splice: Any | None = None, **kwargs: Any) -> GenerationOutput:
             from .backends.gemma4_assistant import generate_gemma4_assistant
@@ -15017,6 +15764,7 @@ def generate_mtpk(
         commit_prompt_state_to_bank=commit_prompt_state_to_bank,
         store_prefix_snapshot=store_prefix_snapshot,
         abort_check=abort_check,
+        speculation_mode=_resolved_speculation_mode,
     )
     if _block_draft_mtp_out is not None:
         return _block_draft_mtp_out
@@ -15278,6 +16026,7 @@ def generate_mtpk(
     )
 
     rng = np.random.default_rng(seed)
+    _uniform_stream = _BatchedUniformStream(rng, block_size=1024)
 
     def _default_cycle_draft_reader(
         draft_logits: mx.array,
@@ -17347,7 +18096,7 @@ def generate_mtpk(
         # incompatible with the one-sync chain; an explicitly set threshold
         # must win over the default lane (dead-switch scar, #314).
         and _draft_conf_width_threshold is None
-        and (adaptive_policy is None or not getattr(adaptive_policy, "wants_draft_metrics", True))
+        and (adaptive_policy is None or not getattr(adaptive_policy, "wants_draft_metrics", False))
         and adaptive_width_policy is None
         and mtp_corrector is None
         and mtp_topk_reranker is None
@@ -17490,6 +18239,10 @@ def generate_mtpk(
     _qwen4_draft_prog_cache: dict[tuple[int, int], Any] = {}
     _qwen4_round_prog_enabled = _qwen4_round_program.enabled()
     _qwen4_round_prog_cache: dict[tuple[Any, ...], Any] = {}
+    if qwen4_fixed_m4_compiled_verify or _qwen4_draft_prog_enabled or _qwen4_round_prog_enabled:
+        from .engine import sites_qwen4 as _sites_qwen4
+
+        _sites_qwen4.ensure_spin_lead()
     _qwen4_round_before = _qwen4_round_program.report()
     _qwen4_round_site_base = (
         _qwen4_round_program.round_site(rt).snapshot()
@@ -17507,6 +18260,14 @@ def generate_mtpk(
     )
     _pending_mtp_advance: _qwen4_mtp_advance.PendingMtpAdvance | None = None
     _round_reads_before = _round_reads_totals()
+    _policy_metrics_from_chain = (
+        isinstance(adaptive_policy, ExpectedValueDepthPolicy)
+        and sampler.temperature > 0
+        and draft_sampler.temperature > 0
+    )
+    _request_decline_counters: Counter[str] = Counter()
+    _draft_native_rounds = 0
+    _draft_total_rounds = 0
     if _qwen4_sampled_chain.is_enabled(
         default=bool(
             getattr(rt, "sampled_draft_chain_default", False)
@@ -17530,11 +18291,12 @@ def generate_mtpk(
                     "draft_confidence",
                     _draft_conf_needed or _draft_conf_width_threshold is not None,
                 ),
-                ("policy_metrics", bool(wants_policy_metrics)),
+                ("policy_metrics", bool(wants_policy_metrics) and not _policy_metrics_from_chain),
                 (
                     "adaptive_policy",
                     adaptive_policy is not None
-                    and bool(getattr(adaptive_policy, "wants_draft_metrics", True)),
+                    and bool(getattr(adaptive_policy, "wants_draft_metrics", False))
+                    and not _policy_metrics_from_chain,
                 ),
                 ("adaptive_width_policy", adaptive_width_policy is not None),
                 ("adaptive_dtemp", _dtemp_controller is not None),
@@ -17652,14 +18414,17 @@ def generate_mtpk(
             ("greedy", sampler.temperature <= 0 or draft_sampler.temperature <= 0),
             ("draft_core", draft_core != "stock"),
             ("target_prefix", a3b_target_prefix_route is not None or target_prefix_verify),
-            # An image request is served when the dense position route took
-            # it (its draft rotates at the history offset plus the request's
-            # delta, an input of the program); any other image request keeps
-            # the eager step.
+            # An image request is served when either the dense position route OR
+            # Qwen4 fixed-M4 M-RoPE delta took it (post-prefill decode positions
+            # are strictly linear pos + rope_delta). Never stamp
+            # image_request_not_dense on an admitted Qwen4/Flash-Next image turn.
             (
                 "image_request_not_dense",
                 vision_splice is not None
-                and not (_dense_mrope_request is not None and _dense_admitted),
+                and not (
+                    (_dense_mrope_request is not None and _dense_admitted)
+                    or qwen4_fixed_m4_compiled_verify
+                ),
             ),
             ("draft_margin_threshold", draft_margin_threshold is not None),
             ("draft_confidence", _draft_conf_needed or _draft_conf_width_threshold is not None),
@@ -17971,6 +18736,22 @@ def generate_mtpk(
     )
     _lc_max_draft_env = _env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN", 0)
     _lc_skip_verify_snapshot = _skip_verify_snapshot()
+    _event_dicts_enabled = _round_event_dicts_enabled(
+        record_events=record_events,
+        trace_enabled=bool(trace.enabled),
+        route_tape_enabled=bool(route_tape.enabled),
+    )
+    _need_draft_events = bool(
+        _event_dicts_enabled
+        or _policy_metrics_from_chain
+        or _forkev is not None
+        or _dtemp_controller is not None
+        or online_correction_cache
+        or (
+            adaptive_policy is not None
+            and hasattr(adaptive_policy, "should_continue_after_draft")
+        )
+    )
     _omit_bonus_enabled = _omit_speculative_bonus_enabled()
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
@@ -18115,6 +18896,7 @@ def generate_mtpk(
                     # target distribution; the verify window below masks each of
                     # its rows the same way (mask_window_logits).
                     primary_row = constraint.mask_logits_row(primary_row)
+                _uniform_stream.sync()
                 primary, _ = _sample_from_logits(
                     primary_row,
                     sampler,
@@ -18160,62 +18942,60 @@ def generate_mtpk(
                 else late_depth_before
             )
         planned_depth = max(1, min(int(planned_depth), int(speculative_depth)))
-        event = {
-            "step": step,
-            "primary": primary,
-            "primary_already_emitted": primary_already_emitted,
-            "depth": planned_depth,
-            "requested_depth": requested_speculative_depth,
-            "drafts": [],
-            "accepted_depths": 0,
-            "rejected_at_depth": None,
-            "gated_stop_depth": None,
-            "mtp_history_policy": mtp_history_policy,
-            "verify_strategy": verify_strategy,
-            "verify_core": verify_core_backend.replace("_", "-"),
-            "draft_core": draft_core,
-        }
-        if late_depth_switch_after > 0:
-            event["late_depth_switch"] = {
-                "after_tokens": int(late_depth_switch_after),
-                "before": int(late_depth_before),
-                "after": int(late_depth_after),
-            }
-        if long_context_depth_policy.get("active"):
-            event["long_context_mtp_depth_policy"] = long_context_depth_policy
-        if mtp_position_mode not in {"", "0", "off", "false", "default", "cache"}:
-            event["mtp_position"] = {
-                "mode": mtp_position_mode,
-                "cap": int(mtp_position_cap),
-                "period": int(mtp_position_period),
-                "base": int(mtp_position_base),
-                "history_offset": _mtp_cache_offset(mtp_history_cache),
-            }
-        if online_hidden_enabled:
-            event["online_hidden_corrector"] = {
-                "alpha": float(online_hidden_corrector_alpha),
-                "decay": float(online_hidden_corrector_decay),
-                "warmup": int(online_hidden_corrector_warmup),
-                "max_feed_depth": int(online_hidden_max_feed_depth),
-                "key": online_hidden_corrector_key,
-            }
         correction_cache_enabled = online_correction_cache or prompt_correction_cache
-        if correction_cache_enabled:
-            event["online_correction_cache"] = {
-                "enabled": bool(online_correction_cache),
-                "prompt_enabled": bool(prompt_correction_cache),
-                "min_depth": int(online_correction_cache_min_depth),
-                "prompt_min_depth": int(prompt_correction_cache_min_depth),
-                "key_policy": online_correction_cache_key,
-            }
-        if adapter_ensemble_q:
-            event["adapter_ensemble_q"] = {
-                "enabled": True,
-                "epsilon": float(adapter_ensemble_epsilon),
-                "min_depth": int(adapter_ensemble_min_depth),
-            }
-        if mtp_topk_reranker is not None:
-            event["mtp_topk_reranker"] = mtp_topk_reranker.to_dict()
+        event = _init_round_event(
+            event_dicts_enabled=_event_dicts_enabled,
+            step=step,
+            primary=primary,
+            primary_already_emitted=primary_already_emitted,
+            planned_depth=planned_depth,
+            requested_speculative_depth=requested_speculative_depth,
+            mtp_history_policy=mtp_history_policy,
+            verify_strategy=verify_strategy,
+            verify_core_backend=verify_core_backend,
+            draft_core=draft_core,
+        )
+        if _event_dicts_enabled:
+            if late_depth_switch_after > 0:
+                event["late_depth_switch"] = {
+                    "after_tokens": int(late_depth_switch_after),
+                    "before": int(late_depth_before),
+                    "after": int(late_depth_after),
+                }
+            if long_context_depth_policy.get("active"):
+                event["long_context_mtp_depth_policy"] = long_context_depth_policy
+            if mtp_position_mode not in {"", "0", "off", "false", "default", "cache"}:
+                event["mtp_position"] = {
+                    "mode": mtp_position_mode,
+                    "cap": int(mtp_position_cap),
+                    "period": int(mtp_position_period),
+                    "base": int(mtp_position_base),
+                    "history_offset": _mtp_cache_offset(mtp_history_cache),
+                }
+            if online_hidden_enabled:
+                event["online_hidden_corrector"] = {
+                    "alpha": float(online_hidden_corrector_alpha),
+                    "decay": float(online_hidden_corrector_decay),
+                    "warmup": int(online_hidden_corrector_warmup),
+                    "max_feed_depth": int(online_hidden_max_feed_depth),
+                    "key": online_hidden_corrector_key,
+                }
+            if correction_cache_enabled:
+                event["online_correction_cache"] = {
+                    "enabled": bool(online_correction_cache),
+                    "prompt_enabled": bool(prompt_correction_cache),
+                    "min_depth": int(online_correction_cache_min_depth),
+                    "prompt_min_depth": int(prompt_correction_cache_min_depth),
+                    "key_policy": online_correction_cache_key,
+                }
+            if adapter_ensemble_q:
+                event["adapter_ensemble_q"] = {
+                    "enabled": True,
+                    "epsilon": float(adapter_ensemble_epsilon),
+                    "min_depth": int(adapter_ensemble_min_depth),
+                }
+            if mtp_topk_reranker is not None:
+                event["mtp_topk_reranker"] = mtp_topk_reranker.to_dict()
         step += 1
         if len(tokens) >= max_tokens or _is_stop(primary, stop_token_ids):
             if stop_origin is None and _is_stop(primary, stop_token_ids):
@@ -18574,6 +19354,7 @@ def generate_mtpk(
                     # renormalized). Identical probability-ratio contract to
                     # the MTP verify path: the emitted stream follows the
                     # target sampling distribution exactly at any temperature.
+                    _uniform_stream.sync()
                     _cc_nacc, _cc_correction = _point_mass_block_accept(
                         _cc_accept[0], _cc_block, sampler, rng
                     )
@@ -18923,6 +19704,7 @@ def generate_mtpk(
                         else:
                             break
                 else:
+                    _uniform_stream.sync()
                     _cb_nacc, _cb_correction = _point_mass_block_accept(
                         _cb_accept[0], _cb_block, sampler, rng
                     )
@@ -19146,6 +19928,7 @@ def generate_mtpk(
                             period=mtp_position_period,
                             base=mtp_position_base,
                         )
+                        _uniform_stream.sync()
                         _rl_lc = _round_lane.round(
                             cache,
                             mtp_cache,
@@ -19391,6 +20174,7 @@ def generate_mtpk(
                         top_p=float(sampler.top_p),
                         top_k=int(sampler.top_k),
                     )
+                    _uniform_stream.sync()
                     _lc_rng_seed = int(rng.integers(0, 2**31 - 1)) if sampler.temperature > 0 else int(seed)
                     _lc_base_off = len(prompt_ids) + len(tokens) - 1
                     _lc_slot_in = _V3RoundSlotInput(
@@ -19623,6 +20407,7 @@ def generate_mtpk(
                 )
                 else int(cycle_depth)
             )
+            _uniform_stream.sync()
             _rl = _round_lane.round(
                 cache,
                 mtp_cache,
@@ -19654,6 +20439,14 @@ def generate_mtpk(
                     proposal_source="lookup_copy" if _rl.get("lookup_copy") else "mtp",
                     rope_delta_active=_rl.get("rope_delta") is not None,
                 )
+                if not _rl.get("lookup_copy"):
+                    _draft_total_rounds += 1
+                    if bool(_rl["native"]):
+                        _draft_native_rounds += 1
+                    else:
+                        _request_decline_counters[
+                            f"round_program:{_rl.get('mlx_reason') or 'non_native'}"
+                        ] += 1
                 for _rl_index, _rl_token in enumerate(_rl_drafts):
                     drafted += 1
                     drafted_by_depth[_rl_index] += 1
@@ -19922,6 +20715,7 @@ def generate_mtpk(
                         )
                     if not core_current:
                         compile_started = time.perf_counter()
+                        _uniform_stream.sync()
                         with _unwrap_c2f_full_head_scope(rt):
                             device_core = _make_device_draft_core(
                                 rt,
@@ -19947,6 +20741,7 @@ def generate_mtpk(
                             ),
                         }
                     started = time.perf_counter()
+                    _uniform_stream.sync()
                     core_tokens, core_qs = _run_device_draft_core(
                         device_core,
                         draft_hidden,
@@ -20019,6 +20814,11 @@ def generate_mtpk(
             and _sampled_chain_gate is None
             and sampler.temperature > 0
             and draft_sampler.temperature > 0
+            and not (
+                _policy_metrics_from_chain
+                and adaptive_policy is not None
+                and int(adaptive_policy.base_depth) < int(cycle_depth)
+            )
         )
         _q4r_is_greedy = (
             not _q4r_is_sampled
@@ -20080,9 +20880,9 @@ def generate_mtpk(
                         else snapshot_untrimmable_cache(cache)
                     )
                     _q4r_snap_dt = time.perf_counter() - _q4r_snap_t0
-                _q4r_rng_state = rng.bit_generator.state if _q4r_is_sampled else None
+                _q4r_rng_ckpt = _uniform_stream.checkpoint() if _q4r_is_sampled else None
                 _q4r_uniforms = (
-                    [float(rng.random()) for _ in range(cycle_depth)]
+                    _uniform_stream.draw_many(cycle_depth)
                     if _q4r_is_sampled
                     else None
                 )
@@ -20119,8 +20919,8 @@ def generate_mtpk(
                 )
                 _q4r_dt = time.perf_counter() - _q4r_t0
                 if _q4r_res is None:
-                    if _q4r_rng_state is not None:
-                        rng.bit_generator.state = _q4r_rng_state
+                    if _q4r_rng_ckpt is not None:
+                        _uniform_stream.restore(_q4r_rng_ckpt)
                 else:
                     _pending_mtp_advance = None
                     if mtp_cache is mtp_history_cache:
@@ -20148,20 +20948,26 @@ def generate_mtpk(
                         )
                         drafted += 1
                         drafted_by_depth[_q4r_i] += 1
-                        _q4r_ev = {
-                            "depth": _q4r_i + 1,
-                            "token": int(_q4r_tok),
-                            "timing_s": {"draft": 0.0},
-                            "mtp_corrector": None,
-                            "draft_core": _q4r_label,
-                        }
-                        if _q4r_offsets[_q4r_i] is not None:
-                            _q4r_ev["position_offset"] = int(_q4r_offsets[_q4r_i])
-                        event["drafts"].append(_q4r_ev)
+                        if _need_draft_events:
+                            _q4r_ev = {
+                                "depth": _q4r_i + 1,
+                                "token": int(_q4r_tok),
+                                "timing_s": {"draft": 0.0},
+                                "mtp_corrector": None,
+                                "draft_core": _q4r_label,
+                            }
+                            if _q4r_offsets[_q4r_i] is not None:
+                                _q4r_ev["position_offset"] = int(_q4r_offsets[_q4r_i])
+                            event["drafts"].append(_q4r_ev)
                         draft_hidden = _q4r_hid
                         next_token = int(_q4r_tok)
                         _q4r_source = int(_q4r_tok)
                     if _q4r_res.verified:
+                        _draft_total_rounds += 1
+                        if _q4r_res.native_used:
+                            _draft_native_rounds += 1
+                        else:
+                            _request_decline_counters["qwen4_round_non_native"] += 1
                         _qwen4_round_verified = True
                         _qwen4_round_pre_verify = _q4r_snap
                         _qwen4_round_snap_elapsed = _q4r_snap_dt
@@ -20239,6 +21045,8 @@ def generate_mtpk(
                             from .kernels import launch_cuts
                             launch_cuts.engaged("sampled_draft_chain", _q4r_next_d)
                         _sampled_chain_rounds += 1
+                        _draft_total_rounds += 1
+                        _request_decline_counters["qwen4_round_cut_serial_tail"] += 1
                         _greedy_chain_used = True
         # Sampled on-device draft chain (MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN): the
         # device predicts each depth's host draw so the next depth chains
@@ -20281,7 +21089,7 @@ def generate_mtpk(
                 if _sc_pipeline and qwen4_fixed_m4_compiled_verify
                 else None
             )
-            _sc_uniforms = [float(rng.random()) for _ in range(cycle_depth)]
+            _sc_uniforms = _uniform_stream.draw_many(cycle_depth)
             _sc_tok = mx.array([[int(next_token)]])
             _sc_hidden = draft_hidden
             _sc_supports: list[tuple[mx.array, mx.array, mx.array]] = []
@@ -20308,18 +21116,25 @@ def generate_mtpk(
             _sc_cut = False
             _sc_depth = 0
             _sc_used_native_prog = False
+            _sc_native_all = False
+            _dp_stopped_by_policy = False
             if (
                 _qwen4_draft_prog_enabled
                 and _sc_issue_to == cycle_depth
                 and _draft_shortlist_state is None
                 and not _vocab_guard_applied_full
             ):
-                _dp_key = (int(cycle_depth), id(_sc_plan))
+                _dp_stage1_depth = (
+                    min(int(cycle_depth), max(1, int(adaptive_policy.base_depth)))
+                    if (_policy_metrics_from_chain and adaptive_policy is not None)
+                    else int(cycle_depth)
+                )
+                _dp_key = (_dp_stage1_depth, id(_sc_plan))
                 _dp_prog = _qwen4_draft_prog_cache.get(_dp_key)
                 if _dp_prog is None and _dp_key not in _qwen4_draft_prog_cache:
                     _dp_prog = _qwen4_draft_program.for_request(
                         rt,
-                        depth=int(cycle_depth),
+                        depth=_dp_stage1_depth,
                         draft_sampler=draft_sampler,
                         chain_plan=_sc_plan,
                     )
@@ -20327,7 +21142,7 @@ def generate_mtpk(
                 if _dp_prog is not None:
                     _dp_offsets = [
                         mtp_position_offset_for_cache(mtp_cache, j)
-                        for j in range(cycle_depth)
+                        for j in range(_dp_stage1_depth)
                     ]
                     if _sc_prefetch is not None:
                         _sc_prefetch(
@@ -20351,7 +21166,7 @@ def generate_mtpk(
                         _sc_hidden,
                         int(next_token),
                         mtp_cache,
-                        uniforms=_sc_uniforms,
+                        uniforms=_sc_uniforms[:_dp_stage1_depth],
                         committed=len(tokens),
                         rope_delta=fixed_m4_rope_delta,
                         advance_hidden=_adv_hid,
@@ -20363,11 +21178,13 @@ def generate_mtpk(
                         if mtp_cache is mtp_history_cache:
                             mtp_history_live_appended += _dp_res.advanced_rows
                         _sc_used_native_prog = True
+                        _sc_native_all = bool(_dp_res.native_used)
                         _dp_label = (
                             "qwen4-draft-native"
                             if _dp_res.native_used
                             else "qwen4-draft-compiled"
                         )
+                        _dp_raw = _dp_res.raw_support
                         for _dp_i, (_dp_tok, _dp_dist, _dp_hid) in enumerate(
                             zip(_dp_res.tokens, _dp_res.distributions, _dp_res.hiddens)
                         ):
@@ -20386,30 +21203,145 @@ def generate_mtpk(
                             )
                             drafted += 1
                             drafted_by_depth[_dp_i] += 1
-                            _dp_ev = {
-                                "depth": _dp_i + 1,
-                                "token": int(_dp_tok),
-                                "timing_s": {"draft": 0.0},
-                                "mtp_corrector": None,
-                                "draft_core": _dp_label,
-                            }
-                            if _dp_offsets[_dp_i] is not None:
-                                _dp_ev["position_offset"] = int(_dp_offsets[_dp_i])
-                            event["drafts"].append(_dp_ev)
+                            if _need_draft_events:
+                                _dp_ev: dict[str, Any] = {
+                                    "depth": _dp_i + 1,
+                                    "token": int(_dp_tok),
+                                    "timing_s": {"draft": 0.0},
+                                    "mtp_corrector": None,
+                                    "draft_core": _dp_label,
+                                }
+                                if _dp_offsets[_dp_i] is not None:
+                                    _dp_ev["position_offset"] = int(_dp_offsets[_dp_i])
+                                if _policy_metrics_from_chain and adaptive_policy is not None:
+                                    if _dp_raw is not None:
+                                        _dp_ev.update(
+                                            _chain_draft_metrics_from_support(
+                                                _dp_raw[1][_dp_i], _dp_raw[2][_dp_i]
+                                            )
+                                        )
+                                    _dp_pdec = adaptive_policy.should_continue_after_draft(
+                                        drafted_depth=_dp_i + 1,
+                                        max_depth=cycle_depth,
+                                        draft_metrics=_dp_ev,
+                                    )
+                                    _dp_ev["policy_continue"] = _dp_pdec
+                                    if not bool(_dp_pdec.get("continue", True)):
+                                        _dp_stopped_by_policy = True
+                                        event["gated_stop_depth"] = _dp_i + 1
+                                        event["policy_stop"] = _dp_pdec
+                                        cycle_depth = _dp_i + 1
+                                        _sc_issue_to = _dp_i + 1
+                                event["drafts"].append(_dp_ev)
                             draft_hidden = _dp_hid
                             next_token = int(_dp_tok)
                             _sc_source = int(_dp_tok)
                             _sc_window.append(int(_dp_tok))
                             _sampled_chain_next_depth = _dp_i + 1
+                            if _dp_stopped_by_policy:
+                                break
+                        _sc_hidden = draft_hidden
+                        if _dp_res.cut_at is not None and not _dp_stopped_by_policy:
+                            _sc_cut = True
+                        # Two-stage native extension when explicit expected_value
+                        # has base_depth < cycle_depth and elects to continue.
+                        while (
+                            _policy_metrics_from_chain
+                            and adaptive_policy is not None
+                            and not _sc_cut
+                            and not _dp_stopped_by_policy
+                            and _sampled_chain_next_depth < cycle_depth
+                        ):
+                            _dp_ext_key = (1, id(_sc_plan))
+                            _dp_ext_prog = _qwen4_draft_prog_cache.get(_dp_ext_key)
+                            if _dp_ext_prog is None and _dp_ext_key not in _qwen4_draft_prog_cache:
+                                _dp_ext_prog = _qwen4_draft_program.for_request(
+                                    rt,
+                                    depth=1,
+                                    draft_sampler=draft_sampler,
+                                    chain_plan=_sc_plan,
+                                )
+                                _qwen4_draft_prog_cache[_dp_ext_key] = _dp_ext_prog
+                            if _dp_ext_prog is None:
+                                _sc_native_all = False
+                                break
+                            _dp_ext_d = _sampled_chain_next_depth
+                            _dp_ext_off = mtp_position_offset_for_cache(mtp_cache, 0)
+                            _dp_ext_res = _dp_ext_prog.run_chain(
+                                _sc_hidden,
+                                int(next_token),
+                                mtp_cache,
+                                uniforms=[_sc_uniforms[_dp_ext_d]],
+                                committed=len(tokens),
+                                rope_delta=fixed_m4_rope_delta,
+                            )
+                            if _dp_ext_res is None:
+                                _sc_native_all = False
+                                break
+                            _sc_native_all = _sc_native_all and bool(_dp_ext_res.native_used)
+                            _dp_ext_label = (
+                                "qwen4-draft-native"
+                                if _dp_ext_res.native_used
+                                else "qwen4-draft-compiled"
+                            )
+                            _dp_ext_tok = int(_dp_ext_res.tokens[0])
+                            _dp_ext_dist = _dp_ext_res.distributions[0]
+                            _dp_ext_hid = _dp_ext_res.hiddens[0]
+                            draft_tokens.append(_dp_ext_tok)
+                            draft_probs.append(_dp_ext_dist)
+                            draft_hidden_for_update.append(_dp_ext_hid)
+                            draft_hidden_update_keys.append(
+                                (_dp_ext_d + 1, _sc_source)
+                                if online_hidden_corrector_key == "token"
+                                else _dp_ext_d + 1
+                            )
+                            drafted += 1
+                            drafted_by_depth[_dp_ext_d] += 1
+                            _dp_ext_ev: dict[str, Any] = {
+                                "depth": _dp_ext_d + 1,
+                                "token": _dp_ext_tok,
+                                "timing_s": {"draft": 0.0},
+                                "mtp_corrector": None,
+                                "draft_core": _dp_ext_label,
+                            }
+                            if _dp_ext_off is not None:
+                                _dp_ext_ev["position_offset"] = int(_dp_ext_off)
+                            if _dp_ext_res.raw_support is not None:
+                                _dp_ext_ev.update(
+                                    _chain_draft_metrics_from_support(
+                                        _dp_ext_res.raw_support[1][0],
+                                        _dp_ext_res.raw_support[2][0],
+                                    )
+                                )
+                            _dp_ext_pdec = adaptive_policy.should_continue_after_draft(
+                                drafted_depth=_dp_ext_d + 1,
+                                max_depth=cycle_depth,
+                                draft_metrics=_dp_ext_ev,
+                            )
+                            _dp_ext_ev["policy_continue"] = _dp_ext_pdec
+                            event["drafts"].append(_dp_ext_ev)
+                            draft_hidden = _dp_ext_hid
+                            _sc_hidden = draft_hidden
+                            next_token = _dp_ext_tok
+                            _sc_source = _dp_ext_tok
+                            _sc_window.append(_dp_ext_tok)
+                            _sampled_chain_next_depth = _dp_ext_d + 1
+                            if not bool(_dp_ext_pdec.get("continue", True)):
+                                _dp_stopped_by_policy = True
+                                event["gated_stop_depth"] = _sampled_chain_next_depth
+                                event["policy_stop"] = _dp_ext_pdec
+                                cycle_depth = _sampled_chain_next_depth
+                                _sc_issue_to = _sampled_chain_next_depth
+                                break
+                            if _dp_ext_res.cut_at is not None:
+                                _sc_cut = True
+                                break
                         if _sc_prefetch is not None:
                             _sc_prefetch(
                                 _sc_window,
                                 completion_tokens=tokens,
                                 committed_count=len(tokens) - 1,
                             )
-                        _sc_hidden = draft_hidden
-                        if _dp_res.cut_at is not None:
-                            _sc_cut = True
             if not _sc_used_native_prog and _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
                 draft_time += flush_pending_mtp_advance(mtp_cache)
             if (
@@ -20495,11 +21427,13 @@ def generate_mtpk(
                     # Wait for this depth only; later depths keep running.
                     _eval(*_sc_supports[_sc_depth], _sc_predicted[_sc_depth])
                 _sc_local, _sc_vals, _sc_probs = _sc_supports[_sc_depth]
+                _sc_vals_np = np.asarray(_sc_vals)
+                _sc_probs_np = np.asarray(_sc_probs)
                 _sc_q = _qwen4_sampled_chain.host_distribution(
                     _sc_plan,
                     np.asarray(_sc_local),
-                    np.asarray(_sc_vals),
-                    np.asarray(_sc_probs),
+                    _sc_vals_np,
+                    _sc_probs_np,
                 )
                 if _sc_q is None:
                     # No finite positive mass: the same hard failure the
@@ -20538,6 +21472,23 @@ def generate_mtpk(
                     _sc_event["position_offset"] = int(_sc_offsets[_sc_depth])
                 if _sampled_chain_gate is not None:
                     _sc_event["top_probability"] = _sc_top
+                _sc_policy_stop = False
+                if _policy_metrics_from_chain and adaptive_policy is not None:
+                    _sc_event.update(
+                        _chain_draft_metrics_from_support(_sc_vals_np, _sc_probs_np)
+                    )
+                    _sc_pdec = adaptive_policy.should_continue_after_draft(
+                        drafted_depth=_sc_depth + 1,
+                        max_depth=cycle_depth,
+                        draft_metrics=_sc_event,
+                    )
+                    _sc_event["policy_continue"] = _sc_pdec
+                    if not bool(_sc_pdec.get("continue", True)):
+                        _sc_policy_stop = True
+                        event["gated_stop_depth"] = _sc_depth + 1
+                        event["policy_stop"] = _sc_pdec
+                        cycle_depth = _sc_depth + 1
+                        _sc_issue_to = _sc_depth + 1
                 event["drafts"].append(_sc_event)
                 draft_hidden = _sc_hiddens[_sc_depth]
                 next_token = _sc_host_token
@@ -20550,6 +21501,12 @@ def generate_mtpk(
                         completion_tokens=tokens,
                         committed_count=len(tokens) - 1,
                     )
+                if _sc_policy_stop:
+                    if _sc_depth + 1 < _sc_issued:
+                        _rollback_mtp_cache(
+                            mtp_cache, _sc_cache_offsets[_sc_depth + 1]
+                        )
+                    break
                 if _sc_host_token != int(_sc_predicted[_sc_depth].item()):
                     # Every later forward consumed the device's token, not
                     # this one: drop their MTP-cache rows and finish serially.
@@ -20621,9 +21578,31 @@ def generate_mtpk(
                     }
                     if _sc_offset is not None:
                         _sc_event["position_offset"] = int(_sc_offset)
+                    _sc_tail_stop = False
+                    if _policy_metrics_from_chain and adaptive_policy is not None:
+                        _sc_tail_row = (
+                            _sc_logits[:, -1, :][0]
+                            if _sc_logits.ndim == 3
+                            else _sc_logits.reshape(-1)
+                        )
+                        _sc_event.update(_draft_confidence_metrics(_sc_tail_row))
+                        _sc_tpdec = adaptive_policy.should_continue_after_draft(
+                            drafted_depth=_sc_depth + 1,
+                            max_depth=cycle_depth,
+                            draft_metrics=_sc_event,
+                        )
+                        _sc_event["policy_continue"] = _sc_tpdec
+                        if not bool(_sc_tpdec.get("continue", True)):
+                            _sc_tail_stop = True
+                            event["gated_stop_depth"] = _sc_depth + 1
+                            event["policy_stop"] = _sc_tpdec
+                            cycle_depth = _sc_depth + 1
+                            _sc_issue_to = _sc_depth + 1
                     event["drafts"].append(_sc_event)
                     next_token = _sc_host_token
                     _sampled_chain_next_depth = _sc_depth + 1
+                    if _sc_tail_stop:
+                        break
             _sc_elapsed = time.perf_counter() - _sc_started
             draft_time += _sc_elapsed
             if event["drafts"]:
@@ -20641,6 +21620,20 @@ def generate_mtpk(
                 event["gated_stop_depth"] = _sc_issue_to
                 cycle_depth = _sc_issue_to
             _greedy_chain_used = _sampled_chain_next_depth >= cycle_depth
+            if _greedy_chain_used:
+                _draft_total_rounds += 1
+                if _sc_used_native_prog and _sc_native_all and not _sc_cut:
+                    _draft_native_rounds += 1
+                elif _sc_used_native_prog and _sc_cut:
+                    _request_decline_counters["qwen4_draft_cut_serial_tail"] += 1
+                elif _sc_used_native_prog:
+                    _request_decline_counters["qwen4_draft_non_native"] += 1
+                elif _vocab_guard_applied_full:
+                    _request_decline_counters["vocab_guard_full"] += 1
+                elif _draft_shortlist_state is not None:
+                    _request_decline_counters["draft_shortlist_fallback"] += 1
+                else:
+                    _request_decline_counters["sampled_chain_eager"] += 1
         if (
             _greedy_chain_eligible
             and not _greedy_chain_used
@@ -20717,24 +21710,30 @@ def generate_mtpk(
                             )
                             drafted += 1
                             drafted_by_depth[_dp_gi] += 1
-                            _dp_gev = {
-                                "depth": _dp_gi + 1,
-                                "token": int(_dp_gtok),
-                                "timing_s": {
-                                    "draft": _chain_elapsed
-                                    if _dp_gi == len(_dp_gres.tokens) - 1
-                                    else 0.0
-                                },
-                                "mtp_corrector": None,
-                                "draft_core": _dp_glabel,
-                            }
-                            if _dp_goffsets[_dp_gi] is not None:
-                                _dp_gev["position_offset"] = int(_dp_goffsets[_dp_gi])
-                            event["drafts"].append(_dp_gev)
+                            if _need_draft_events:
+                                _dp_gev = {
+                                    "depth": _dp_gi + 1,
+                                    "token": int(_dp_gtok),
+                                    "timing_s": {
+                                        "draft": _chain_elapsed
+                                        if _dp_gi == len(_dp_gres.tokens) - 1
+                                        else 0.0
+                                    },
+                                    "mtp_corrector": None,
+                                    "draft_core": _dp_glabel,
+                                }
+                                if _dp_goffsets[_dp_gi] is not None:
+                                    _dp_gev["position_offset"] = int(_dp_goffsets[_dp_gi])
+                                event["drafts"].append(_dp_gev)
                             _dp_gsource = int(_dp_gtok)
                         draft_hidden = _dp_gres.hiddens[-1]
                         next_token = int(_dp_gres.tokens[-1])
                         _greedy_chain_used = True
+                        _draft_total_rounds += 1
+                        if _dp_gres.native_used:
+                            _draft_native_rounds += 1
+                        else:
+                            _request_decline_counters["qwen4_draft_non_native"] += 1
         if (
             _greedy_chain_eligible
             and not _greedy_chain_used
@@ -20857,6 +21856,10 @@ def generate_mtpk(
             draft_hidden = _chain_hidden
             next_token = _chain_tokens[-1]
             _greedy_chain_used = True
+            _draft_total_rounds += 1
+            _request_decline_counters[
+                "vocab_guard_full" if _vocab_guard_applied_full else "greedy_chain_eager"
+            ] += 1
         if (
             not used_device_core
             and not _greedy_chain_used
@@ -20865,9 +21868,32 @@ def generate_mtpk(
             and mtp_cache is mtp_history_cache
         ):
             draft_time += flush_pending_mtp_advance(mtp_cache)
-        for depth_index in range(
+        _serial_draft_start = (
+            0 if (used_device_core or _greedy_chain_used) else _sampled_chain_next_depth
+        )
+        _serial_draft_end = (
             0 if (used_device_core or _greedy_chain_used) else cycle_depth
-        ):
+        )
+        _serial_draft_steps = 0
+        _serial_draft_native_steps = 0
+        _serial_dp_site = (
+            _draft_program.draft_site(rt)
+            if (
+                _serial_draft_end > _serial_draft_start
+                and draft_program is not None
+                and _draft_program.native_enabled()
+            )
+            else None
+        )
+        _serial_dp_native_before = (
+            int(_serial_dp_site.counters.get("native", 0))
+            if _serial_dp_site is not None
+            else 0
+        )
+        if _serial_draft_start < _serial_draft_end:
+            _uniform_stream.sync()
+        for depth_index in range(_serial_draft_start, _serial_draft_end):
+            _serial_draft_steps += 1
             source_token = int(next_token)
             step_mtp_cache = (
                 mtp_cache if mtp_cache_policy == "persistent" else rt.make_mtp_cache()
@@ -20928,7 +21954,11 @@ def generate_mtpk(
                         step_mtp_cache,
                         depth=cache_depth,
                         committed=len(tokens),
-                        rope_delta=_dense_draft_rope_delta(_dense_mrope_request),
+                        rope_delta=(
+                            _dense_draft_rope_delta(_dense_mrope_request)
+                            if _dense_mrope_request is not None
+                            else fixed_m4_rope_delta
+                        ),
                     )
                     if draft_program is not None
                     and step_mtp_cache is mtp_cache
@@ -21287,12 +22317,38 @@ def generate_mtpk(
                     event["policy_stop"] = policy_continue
                     break
 
-        record_adaptive_width_event(
-            event,
-            cycle_depth=cycle_depth,
-            decision_margins=adaptive_width_decision_margins,
-            selected_draft_depth=len(draft_tokens),
-        )
+        if _serial_draft_steps > 0:
+            _draft_total_rounds += 1
+            if _serial_dp_site is not None:
+                _serial_draft_native_steps = max(
+                    0,
+                    int(_serial_dp_site.counters.get("native", 0))
+                    - _serial_dp_native_before,
+                )
+            if (
+                _serial_draft_start == 0
+                and _serial_draft_native_steps >= _serial_draft_steps
+            ):
+                _draft_native_rounds += 1
+            else:
+                if _steer_active:
+                    _serial_reason = "steer_active"
+                elif _sampled_chain_status.startswith("declined:"):
+                    _serial_reason = f"draft_eager:{_sampled_chain_status[9:]}"
+                else:
+                    _serial_reason = "draft_eager"
+                _request_decline_counters[_serial_reason] += 1
+        elif used_device_core and cycle_depth > 0:
+            _draft_total_rounds += 1
+            _request_decline_counters["draft_device_core"] += 1
+
+        if _event_dicts_enabled:
+            record_adaptive_width_event(
+                event,
+                cycle_depth=cycle_depth,
+                decision_margins=adaptive_width_decision_margins,
+                selected_draft_depth=len(draft_tokens),
+            )
 
         before_verify = None
         if a3b_target_prefix_route is None:
@@ -21377,25 +22433,26 @@ def generate_mtpk(
             )
             verified_token_count = len(verify_input)
             verify_input_array = None if _qwen4_round_verified else mx.array([verify_input])
-        event["verify_width"] = int(verified_token_count)
         if lazy_bonus_verify:
             lazy_bonus_verify_calls += 1
-        event["lazy_bonus_verify"] = {
-            "enabled": bool(lazy_bonus_verify),
-            "requested": bool(lazy_bonus_verify_requested),
-            "disabled_by": "lazy_target_distributions"
-            if lazy_bonus_verify_requested
-            and lazy_target_distributions
-            and not target_prefix_verify
-            else None,
-            "min_depth": int(lazy_bonus_verify_min_depth),
-            "verify_input_tokens": int(verified_token_count),
-            "draft_tokens": int(len(draft_tokens)),
-        }
-        event["speculative_bonus"] = {
-            "omitted": bool(omit_speculative_bonus),
-            "distribution_row_needed": bool(bonus_distribution_row_needed),
-        }
+        if _event_dicts_enabled:
+            event["verify_width"] = int(verified_token_count)
+            event["lazy_bonus_verify"] = {
+                "enabled": bool(lazy_bonus_verify),
+                "requested": bool(lazy_bonus_verify_requested),
+                "disabled_by": "lazy_target_distributions"
+                if lazy_bonus_verify_requested
+                and lazy_target_distributions
+                and not target_prefix_verify
+                else None,
+                "min_depth": int(lazy_bonus_verify_min_depth),
+                "verify_input_tokens": int(verified_token_count),
+                "draft_tokens": int(len(draft_tokens)),
+            }
+            event["speculative_bonus"] = {
+                "omitted": bool(omit_speculative_bonus),
+                "distribution_row_needed": bool(bonus_distribution_row_needed),
+            }
         if qsa_mtp_precompute_active:
             started_indexer_stage = time.perf_counter()
             target_indexer_plans = precompute_and_stage_qsa_replay_caches(
@@ -21663,6 +22720,7 @@ def generate_mtpk(
             # take their key from the request's seeded generator, as the
             # other lanes' host draws do: the seed then fixes the answer in
             # any process (MLX seeds its own generator from the clock).
+            _uniform_stream.sync()
             sampled_target_ids = sample_token_ids_from_mlx_logits(
                 target_distribution_logits,
                 sampler,
@@ -21753,15 +22811,25 @@ def generate_mtpk(
             }
             verify_target_distribution_time += elapsed_target_distribution_eval
             target_distribution_precomputed = True
-            event["defer_verify_hidden_eval"] = {
-                "mode": "target_distribution_first",
-                "verify_hidden_mode": verify_hidden_mode,
-                "batch_target_arrays": bool(batch_target_arrays),
-                "batch_target_distributions": bool(
-                    _batch_target_distributions_enabled()
-                ),
-                "rows": int(target_distribution_rows),
-                "time_s": float(elapsed_target_distribution_eval),
+            if _event_dicts_enabled:
+                event["defer_verify_hidden_eval"] = {
+                    "mode": "target_distribution_first",
+                    "verify_hidden_mode": verify_hidden_mode,
+                    "batch_target_arrays": bool(batch_target_arrays),
+                    "batch_target_distributions": bool(
+                        _batch_target_distributions_enabled()
+                    ),
+                    "rows": int(target_distribution_rows),
+                    "time_s": float(elapsed_target_distribution_eval),
+                }
+        elif _qwen4_round_verified and accept_logits is verify_logits:
+            # Fused qwen4.round already completed & materialized verify_logits
+            # and verify_hidden in its single CB (skip redundant mx.eval).
+            _owner_progress_tick()
+            verify_eval_timings = {
+                "verify_logits_eval_time_s": 0.0,
+                "verify_hidden_eval_time_s": 0.0,
+                "verify_joint_eval_time_s": 0.0,
             }
         elif captures is not None:
             verify_eval_timings = _eval_verify_outputs(
@@ -21783,26 +22851,27 @@ def generate_mtpk(
         verify_joint_eval_time += float(verify_eval_timings["verify_joint_eval_time_s"])
         verify_eval_unattributed_time += elapsed_verify_eval_unattributed
         verify_eval_time += elapsed_verify_eval
-        _add_timing(event, "verify_eval", elapsed_verify_eval)
-        _add_timing(
-            event,
-            "verify_eval_logits",
-            float(verify_eval_timings["verify_logits_eval_time_s"]),
-        )
-        _add_timing(
-            event,
-            "verify_eval_hidden",
-            float(verify_eval_timings["verify_hidden_eval_time_s"]),
-        )
-        _add_timing(
-            event,
-            "verify_eval_joint",
-            float(verify_eval_timings["verify_joint_eval_time_s"]),
-        )
-        _add_timing(
-            event, "verify_target_distribution", elapsed_target_distribution_eval
-        )
-        _add_timing(event, "verify_eval_unattributed", elapsed_verify_eval_unattributed)
+        if _event_dicts_enabled:
+            _add_timing(event, "verify_eval", elapsed_verify_eval)
+            _add_timing(
+                event,
+                "verify_eval_logits",
+                float(verify_eval_timings["verify_logits_eval_time_s"]),
+            )
+            _add_timing(
+                event,
+                "verify_eval_hidden",
+                float(verify_eval_timings["verify_hidden_eval_time_s"]),
+            )
+            _add_timing(
+                event,
+                "verify_eval_joint",
+                float(verify_eval_timings["verify_joint_eval_time_s"]),
+            )
+            _add_timing(
+                event, "verify_target_distribution", elapsed_target_distribution_eval
+            )
+            _add_timing(event, "verify_eval_unattributed", elapsed_verify_eval_unattributed)
         elapsed_verify = elapsed_verify_forward + elapsed_verify_eval
         verify_time += elapsed_verify
         target_time += elapsed_verify
@@ -21826,7 +22895,7 @@ def generate_mtpk(
                 + _tree_nbytes(captures)
             )
             trace_accounting_time_s += time.perf_counter() - trace_accounting_started
-        if graphbank is not None:
+        if _event_dicts_enabled and graphbank is not None:
             event["graphbank"] = graphbank.to_dict()
 
         accepted_count = 0
@@ -21860,14 +22929,15 @@ def generate_mtpk(
             if target_distribution_batch is not None or target_distributions is not None:
                 target_distribution_materialized_rows += int(target_distribution_rows)
                 target_distribution_materialized_windows += 1
-                event["target_distribution_materialized"] = {
-                    "mode": "accept_path",
-                    "rows": int(target_distribution_rows),
-                    "batch_target_arrays": bool(batch_target_arrays),
-                    "batch_target_distributions": bool(
-                        _batch_target_distributions_enabled()
-                    ),
-                }
+                if _event_dicts_enabled:
+                    event["target_distribution_materialized"] = {
+                        "mode": "accept_path",
+                        "rows": int(target_distribution_rows),
+                        "batch_target_arrays": bool(batch_target_arrays),
+                        "batch_target_distributions": bool(
+                            _batch_target_distributions_enabled()
+                        ),
+                    }
         lazy_target_distribution_rows = 0
         lazy_target_distribution_time = 0.0
         lazy_target_distribution_window_counted = False
@@ -22130,7 +23200,7 @@ def generate_mtpk(
                     # a_d = w_d / w_{d-1}, precomputed from the same rows.
                     # Reduces to min(1, p/q) whenever the ladder is still at 1.
                     accept_prob = _bv.accept_probability[depth_index]
-                accepted_now = float(rng.random()) <= accept_prob
+                accepted_now = _uniform_stream.draw() <= accept_prob
                 target_p_for_cache = (
                     target_distribution_batch.to_distribution(depth_index)
                     if online_correction_cache
@@ -22142,18 +23212,17 @@ def generate_mtpk(
                 elif _bv is not None:
                     # The block law's SCALED residual (c_{d-1}*p - q)+, one
                     # rng.choice exactly as the shipped residual takes.
-                    correction = sample_from_distribution(
-                        _bv.scaled_residual(depth_index), rng
+                    correction = _uniform_stream.sample_distribution(
+                        _bv.scaled_residual(depth_index)
                     )
                 else:
-                    correction = sample_from_distribution(
+                    correction = _uniform_stream.sample_distribution(
                         residual_distribution(
                             target_p_for_cache
                             if target_p_for_cache is not None
                             else target_distribution_batch.to_distribution(depth_index),
                             draft_q,
-                        ),
-                        rng,
+                        )
                     )
             else:
                 target_p = (
@@ -22197,17 +23266,17 @@ def generate_mtpk(
                     # materialised, so it is None on the lazy path that just
                     # built `target_p` here.
                     accept_prob = _bv.accept_probability[depth_index]
-                accepted_now = float(rng.random()) <= accept_prob
+                accepted_now = _uniform_stream.draw() <= accept_prob
                 target_p_for_cache = target_p
                 if accepted_now:
                     correction = draft_token
                 elif _bv is not None:
-                    correction = sample_from_distribution(
-                        _bv.scaled_residual(depth_index), rng
+                    correction = _uniform_stream.sample_distribution(
+                        _bv.scaled_residual(depth_index)
                     )
                 else:
-                    correction = sample_from_distribution(
-                        residual_distribution(target_p, draft_q), rng
+                    correction = _uniform_stream.sample_distribution(
+                        residual_distribution(target_p, draft_q)
                     )
                 if not accepted_now and _env_truthy("MTPLX_DELTA_TELEMETRY"):
                     # Tree Stage-0 pricing (2026-08-25): would a sibling branch
@@ -22244,11 +23313,13 @@ def generate_mtpk(
                 # position from the constrained distribution.
                 accepted_now = False
                 accept_prob = 0.0
-                event["drafts"][depth_index]["constraint_clamped"] = True
+                if _need_draft_events and depth_index < len(event["drafts"]):
+                    event["drafts"][depth_index]["constraint_clamped"] = True
 
-            event["drafts"][depth_index]["accepted"] = accepted_now
-            event["drafts"][depth_index]["accept_probability"] = float(accept_prob)
-            event["drafts"][depth_index]["correction"] = int(correction)
+            if _need_draft_events and depth_index < len(event["drafts"]):
+                event["drafts"][depth_index]["accepted"] = accepted_now
+                event["drafts"][depth_index]["accept_probability"] = float(accept_prob)
+                event["drafts"][depth_index]["correction"] = int(correction)
             # Under MTPLX_QWEN4_BLOCK_VERIFY this sum (and the per-draft
             # `accept_probability` above) carries a_d = w_d / w_{d-1}, the
             # CONDITIONAL probability that depth's coin accepts given the
@@ -22663,7 +23734,9 @@ def generate_mtpk(
                 ):
                     bonus = int(target_prefix_tokens[len(draft_tokens)])
                 elif target_distribution_batch is not None and not lazy_bonus_verify:
-                    bonus = target_distribution_batch.sample(len(draft_tokens), rng)
+                    bonus = _uniform_stream.sample_batch_row(
+                        target_distribution_batch, len(draft_tokens)
+                    )
                 elif (
                     target_distributions is not None
                     and not lazy_bonus_verify
@@ -22671,9 +23744,8 @@ def generate_mtpk(
                     and not _steer_active
                     and len(target_distributions) > len(draft_tokens)
                 ):
-                    bonus = sample_from_distribution(
-                        target_distributions[len(draft_tokens)],
-                        rng,
+                    bonus = _uniform_stream.sample_distribution(
+                        target_distributions[len(draft_tokens)]
                     )
                 else:
                     started_bonus_distribution = time.perf_counter()
@@ -22688,6 +23760,7 @@ def generate_mtpk(
                         )
                     # all-accept bonus: tokens already includes the committed block,
                     # so Counter(tokens) is the correct prefix for this next token.
+                    _uniform_stream.sync()
                     bonus, _ = _sample_from_logits(
                         bonus_row,
                         sampler,
@@ -23244,14 +24317,15 @@ def generate_mtpk(
         else:
             _pending_greedy_primary = None
         maybe_eval_state_roots(event, cache_committed_token_count)
-        event["commit_route"] = (
-            "capture_commit"
-            if committed_from_capture
-            else "trim_commit"
-            if committed_from_trim
-            else "rollback_reforward"
-        )
-        emit_round(event)
+        if _event_dicts_enabled:
+            event["commit_route"] = (
+                "capture_commit"
+                if committed_from_capture
+                else "trim_commit"
+                if committed_from_trim
+                else "rollback_reforward"
+            )
+            emit_round(event)
 
         if any(_is_stop(token, stop_token_ids) for token in committed):
             stop_origin = _stop_origin_for_committed(
@@ -23637,9 +24711,68 @@ def generate_mtpk(
         else _lossless_smode_receipt()
     )
     _v3_cov_dict = _round_coverage.to_dict()
+    _merged_declines: dict[str, int] = {
+        str(k): int(v)
+        for k, v in _round_coverage.decline_counters.items()
+        if int(v) > 0
+    }
+    for _dk, _dv in _request_decline_counters.items():
+        if int(_dv) > 0:
+            _merged_declines[str(_dk)] = _merged_declines.get(str(_dk), 0) + int(_dv)
+    if isinstance(compiled_verify_report, dict):
+        _cw_eager = (
+            (compiled_verify_report.get("fixed_m4_copy_windows") or {}).get("eager")
+            or {}
+        )
+        for _ck, _cv in _cw_eager.items():
+            if int(_cv) > 0:
+                _ckey = str(_ck)
+                _merged_declines[_ckey] = _merged_declines.get(_ckey, 0) + int(_cv)
+    _pf_rows = (getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ()
+    _prefill_total_steps = int(len(_pf_rows))
+    _prefill_native_steps = 0
+    _verify_native_rounds = int(_round_coverage.native_rounds)
+    _verify_total_rounds = int(_round_coverage.total_rounds)
+    (
+        _prefill_native_pct,
+        _draft_native_pct,
+        _verify_native_pct,
+        _overall_native_round_pct,
+    ) = _compute_stage_native_pcts(
+        prefill_native_steps=_prefill_native_steps,
+        prefill_total_steps=_prefill_total_steps,
+        draft_native_rounds=_draft_native_rounds,
+        draft_total_rounds=_draft_total_rounds,
+        verify_native_rounds=_verify_native_rounds,
+        verify_total_rounds=_verify_total_rounds,
+    )
+    _top_decline_reason = (
+        max(_merged_declines, key=lambda k: _merged_declines[k])
+        if _merged_declines
+        else _round_coverage.top_decline_reason
+    )
+    _emit_request_fallback_warning(
+        _merged_declines,
+        draft_native_pct=_draft_native_pct,
+        verify_native_pct=_verify_native_pct,
+        native_round_pct=_overall_native_round_pct,
+        lane="mtpk",
+    )
     _v3_runtime_receipt: dict[str, object] = {
         "compute_mode": _compute_mode_label(_resolved_compute_mode),
         **_v3_cov_dict,
+        "prefill_native_steps": _prefill_native_steps,
+        "prefill_total_steps": _prefill_total_steps,
+        "prefill_native_pct": _prefill_native_pct,
+        "draft_native_rounds": int(_draft_native_rounds),
+        "draft_total_rounds": int(_draft_total_rounds),
+        "draft_native_pct": _draft_native_pct,
+        "verify_native_rounds": _verify_native_rounds,
+        "verify_total_rounds": _verify_total_rounds,
+        "verify_native_pct": _verify_native_pct,
+        "native_round_pct": _overall_native_round_pct,
+        "decline_counters": dict(_merged_declines),
+        "top_decline_reason": _top_decline_reason,
         "v3_coordinator_available": bool(_v3_coordinator.available),
         "v3_dense_wiring": _v3_dense_wiring_receipt,
         "v3_grammar_routes": dict(_v3_grammar_route_counts),
@@ -23946,9 +25079,19 @@ def generate_mtpk(
         compute_mode=_compute_mode_label(_resolved_compute_mode),
         total_rounds=int(_round_coverage.total_rounds),
         native_rounds=int(_round_coverage.native_rounds),
-        native_round_pct=round(float(_round_coverage.native_round_pct), 2),
-        top_decline_reason=_round_coverage.top_decline_reason,
+        native_round_pct=_overall_native_round_pct,
+        prefill_native_steps=_prefill_native_steps,
+        prefill_total_steps=_prefill_total_steps,
+        prefill_native_pct=_prefill_native_pct,
+        draft_native_rounds=int(_draft_native_rounds),
+        draft_total_rounds=int(_draft_total_rounds),
+        draft_native_pct=_draft_native_pct,
+        verify_native_rounds=_verify_native_rounds,
+        verify_total_rounds=_verify_total_rounds,
+        verify_native_pct=_verify_native_pct,
+        top_decline_reason=_top_decline_reason,
         round_decline_counters=dict(_round_coverage.decline_counters),
+        decline_counters=dict(_merged_declines),
         v3_lookup_chain=_v3_lookup_receipt,
         v3_coarse_to_fine=_v3_c2f_receipt,
         v3_moe_panel=_v3_moe_receipt,
@@ -23968,291 +25111,3 @@ def generate_mtpk(
         first_token_logprobs=first_logprobs,
     )
 
-
-def generate_mtpa(
-    rt: MTPLXRuntime,
-    prompt_ids: list[int],
-    *,
-    max_tokens: int,
-    sampler: SamplerConfig,
-    max_depth: int,
-    seed: int = 0,
-    stop_token_ids: set[int] | None = None,
-    mtp_hidden_variant: str = "post_norm",
-    mtp_cache_policy: str = "persistent",
-    draft_sampler: SamplerConfig | None = None,
-    min_depth: int = 1,
-    start_depth: int = 1,
-    increase_after: int = 4,
-    decrease_after: int = 1,
-) -> GenerationOutput:
-    """Generate with a simple adaptive native-MTP depth policy."""
-    if not rt.mtp_enabled:
-        raise RuntimeError("generate_mtpa requires an MTP-enabled runtime")
-    if max_depth < 1:
-        raise ValueError("max_depth must be >= 1")
-    if mtp_cache_policy not in {"persistent", "fresh"}:
-        raise ValueError("mtp_cache_policy must be 'persistent' or 'fresh'")
-
-    counter_start = _runtime_counter_snapshot(rt)
-    rng = np.random.default_rng(seed)
-    draft_sampler = _effective_draft_sampler(sampler, draft_sampler)
-    policy = AdaptiveDepthPolicy(
-        max_depth=max_depth,
-        min_depth=min_depth,
-        start_depth=start_depth,
-        increase_after=increase_after,
-        decrease_after=decrease_after,
-    )
-    stop_token_ids = (
-        _default_stop_tokens(rt.tokenizer) if stop_token_ids is None else stop_token_ids
-    )
-    started_all = time.perf_counter()
-    cache, logits, hidden, target_time = _prefill(rt, prompt_ids, return_hidden=True)
-    prompt_eval_time = target_time
-    tokens: list[int] = []
-    events: list[dict] = []
-    accepted = rejected = drafted = 0
-    accepted_by_depth = [0 for _ in range(max_depth)]
-    drafted_by_depth = [0 for _ in range(max_depth)]
-    accept_probability_sum_by_depth = [0.0 for _ in range(max_depth)]
-    draft_time = verify_time = 0.0
-    snapshot_time = accept_time = rollback_time = repair_time = 0.0
-
-    step = 0
-    while len(tokens) < max_tokens:
-        primary, _ = _sample_from_logits(logits[0], sampler, rng)
-        planned_depth = policy.current_depth
-        event = {
-            "step": step,
-            "primary": primary,
-            "depth": planned_depth,
-            "max_depth": max_depth,
-            "drafts": [],
-            "accepted_depths": 0,
-            "rejected_at_depth": None,
-        }
-        step += 1
-        tokens.append(primary)
-        if len(tokens) >= max_tokens or _is_stop(primary, stop_token_ids):
-            events.append(event)
-            break
-
-        cycle_depth = min(planned_depth, max_tokens - len(tokens))
-        draft_tokens: list[int] = []
-        draft_probs: list[np.ndarray | SparseDistribution | None] = []
-        mtp_cache = rt.make_mtp_cache() if mtp_cache_policy == "persistent" else None
-        draft_hidden = hidden
-        next_token = primary
-
-        for depth_index in range(cycle_depth):
-            step_mtp_cache = (
-                mtp_cache if mtp_cache_policy == "persistent" else rt.make_mtp_cache()
-            )
-            started = time.perf_counter()
-            draft_logits, draft_hidden_next = rt.draft_mtp(
-                draft_hidden,
-                mx.array([[next_token]]),
-                mtp_cache=step_mtp_cache,
-                return_hidden=True,
-                mtp_hidden_variant=mtp_hidden_variant,
-            )
-            draft_token, draft_q = _sample_draft_from_logits(
-                draft_logits[:, -1, :][0],
-                draft_sampler,
-                rng,
-                need_distribution=sampler.temperature > 0,
-            )
-            elapsed_draft = time.perf_counter() - started
-            draft_time += elapsed_draft
-            draft_tokens.append(draft_token)
-            draft_probs.append(draft_q)
-            draft_hidden = draft_hidden_next[:, -1:, :]
-            next_token = draft_token
-            drafted += 1
-            drafted_by_depth[depth_index] += 1
-            event["drafts"].append(
-                {
-                    "depth": depth_index + 1,
-                    "token": draft_token,
-                    "timing_s": {"draft": elapsed_draft},
-                }
-            )
-
-        started = time.perf_counter()
-        before_verify = snapshot_untrimmable_cache(cache)
-        elapsed_snapshot = time.perf_counter() - started
-        snapshot_time += elapsed_snapshot
-        _add_timing(event, "snapshot", elapsed_snapshot)
-        verify_input = [primary] + draft_tokens
-        started = time.perf_counter()
-        with (
-            attention_phase("decode_verify"),
-            row_stable_verify(sampler.temperature <= 0),
-        ):
-            verify_logits, verify_hidden = rt.forward_ar(
-                mx.array([verify_input]),
-                cache=cache,
-                return_hidden=True,
-            )
-        _eval(verify_logits, verify_hidden)
-        elapsed_verify = time.perf_counter() - started
-        verify_time += elapsed_verify
-        target_time += elapsed_verify
-
-        accepted_count = 0
-        rejection_correction: int | None = None
-        started_accept = time.perf_counter()
-        for depth_index, draft_token in enumerate(draft_tokens):
-            target_logits_for_draft = verify_logits[:, depth_index, :]
-            if sampler.temperature <= 0:
-                target_token = int(
-                    mx.argmax(target_logits_for_draft[0], axis=-1).item()
-                )
-                accepted_now = draft_token == target_token
-                accept_prob = 1.0 if accepted_now else 0.0
-                correction = target_token
-            else:
-                target_p = _distribution_from_mlx_logits(
-                    target_logits_for_draft[0], sampler
-                )
-                draft_q = draft_probs[depth_index]
-                if draft_q is None:
-                    raise RuntimeError("non-greedy MTP requires draft distributions")
-                accept_prob = compute_acceptance_probability(
-                    target_p, draft_q, draft_token
-                )
-                accepted_now = float(rng.random()) <= accept_prob
-                correction = (
-                    draft_token
-                    if accepted_now
-                    else sample_from_distribution(
-                        residual_distribution(target_p, draft_q), rng
-                    )
-                )
-
-            event["drafts"][depth_index]["accepted"] = accepted_now
-            event["drafts"][depth_index]["accept_probability"] = float(accept_prob)
-            event["drafts"][depth_index]["correction"] = int(correction)
-            accept_probability_sum_by_depth[depth_index] += float(accept_prob)
-
-            if accepted_now:
-                accepted += 1
-                accepted_count += 1
-                accepted_by_depth[depth_index] += 1
-                if _is_stop(draft_token, stop_token_ids):
-                    break
-                continue
-
-            rejected += 1
-            event["rejected_at_depth"] = depth_index + 1
-            if sampler.temperature > 0:
-                rejection_correction = int(correction)
-            break
-        elapsed_accept = time.perf_counter() - started_accept
-        accept_time += elapsed_accept
-        _add_timing(event, "accept", elapsed_accept)
-
-        event["accepted_depths"] = accepted_count
-        event["policy"] = policy.observe(
-            attempted_depth=cycle_depth,
-            accepted_depths=accepted_count,
-        )
-
-        if accepted_count == len(draft_tokens):
-            tokens.extend(draft_tokens)
-            logits = verify_logits[:, len(draft_tokens), :]
-            hidden = verify_hidden[:, -1:, :]
-            events.append(event)
-            if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
-                tokens = _truncate_after_first_stop(tokens, stop_token_ids)
-                break
-            continue
-
-        committed = [primary] + draft_tokens[:accepted_count]
-        if rejection_correction is not None:
-            committed.append(rejection_correction)
-        tokens.extend(committed[1:])
-
-        started_rollback = time.perf_counter()
-        rollback_after_verify(cache, before_verify, verified_tokens=len(verify_input))
-        elapsed_rollback = time.perf_counter() - started_rollback
-        rollback_time += elapsed_rollback
-        _add_timing(event, "rollback", elapsed_rollback)
-        started = time.perf_counter()
-        with (
-            attention_phase("decode_verify"),
-            row_stable_verify(sampler.temperature <= 0),
-        ):
-            repair_logits, repair_hidden = rt.forward_ar(
-                mx.array([committed]),
-                cache=cache,
-                return_hidden=True,
-            )
-        _eval(repair_logits, repair_hidden)
-        elapsed_repair = time.perf_counter() - started
-        target_time += elapsed_repair
-        repair_time += elapsed_repair
-        _add_timing(event, "repair_forward", elapsed_repair)
-        logits = repair_logits[:, -1, :]
-        hidden = repair_hidden[:, -1:, :]
-        events.append(event)
-
-        if any(_is_stop(token, stop_token_ids) for token in committed):
-            stop_index = next(
-                i for i, token in enumerate(tokens) if _is_stop(token, stop_token_ids)
-            )
-            tokens = tokens[: stop_index + 1]
-            break
-
-    elapsed = time.perf_counter() - started_all
-    stats = GenerationStats(
-        mode="mtpa",
-        generated_tokens=len(tokens),
-        elapsed_s=elapsed,
-        **_generation_rate_fields(
-            generated_tokens=len(tokens),
-            elapsed_s=elapsed,
-            prompt_eval_time_s=prompt_eval_time,
-        ),
-        accepted_drafts=accepted,
-        rejected_drafts=rejected,
-        drafted_tokens=drafted,
-        verify_time_s=verify_time,
-        draft_time_s=draft_time,
-        target_forward_time_s=target_time,
-        prompt_eval_time_s=prompt_eval_time,
-        prompt_tps=(
-            len(prompt_ids) / prompt_eval_time if prompt_eval_time > 0 else 0.0
-        ),
-        prompt_target_prefill_time_s=prompt_eval_time,
-        prompt_target_prefill_tok_s=(
-            len(prompt_ids) / prompt_eval_time if prompt_eval_time > 0 else 0.0
-        ),
-        snapshot_time_s=snapshot_time,
-        accept_time_s=accept_time,
-        rollback_time_s=rollback_time,
-        repair_time_s=repair_time,
-        peak_memory_bytes=mx.get_peak_memory(),
-        speculative_depth=max_depth,
-        accepted_by_depth=accepted_by_depth,
-        drafted_by_depth=drafted_by_depth,
-        accept_probability_sum_by_depth=accept_probability_sum_by_depth,
-        mean_accept_probability_by_depth=_mean_accept_probability_by_depth(
-            accept_probability_sum_by_depth,
-            drafted_by_depth,
-        ),
-        events=events,
-    )
-    _attach_runtime_diagnostics(stats, rt, counter_start)
-    finish_reason = _finish_reason_from_tokens(
-        tokens,
-        stop_token_ids=stop_token_ids,
-        max_tokens=max_tokens,
-    )
-    return GenerationOutput(
-        tokens=tokens,
-        text=_decode(rt.tokenizer, _strip_terminal_stop(tokens, stop_token_ids)),
-        stats=stats,
-        finish_reason=finish_reason,
-    )

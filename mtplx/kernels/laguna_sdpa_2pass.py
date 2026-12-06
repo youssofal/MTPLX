@@ -75,6 +75,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 
 _HEAD_DIM = 128
 
@@ -116,7 +118,7 @@ def is_two_pass_eligible(
 
 
 @lru_cache(maxsize=None)
-def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
+def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int, bn: int = 32):
     header = f"""
         using namespace metal;
         constant constexpr int D = {d};
@@ -124,7 +126,7 @@ def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
         constant constexpr int GQA = {gqa};
         constant constexpr int HQ = {hq};
         constant constexpr int HK = {hk};
-        constant constexpr int BN = 32;
+        constant constexpr int BN = {int(bn)};
         constant constexpr int BD = 32;
         constant constexpr int QK_PER_THREAD = D / BD;
         constant constexpr int V_PER_THREAD = D / BD;
@@ -213,7 +215,7 @@ def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
             vptr += inner_stride;
         }
 
-        // Combine the 32 simdgroup partials per head; store UN-normalized (m,l,acc).
+        // Combine the BN simdgroup partials per head; store UN-normalized (m,l,acc).
         for (int g = 0; g < GROUP; ++g) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd_lid == 0) {
@@ -221,10 +223,10 @@ def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
                 sum_exp_scores[simd_gid] = sums[g];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            U m = max_scores[simd_lid];
+            U m = (simd_lid < uint(BN)) ? max_scores[simd_lid] : Limits<U>::finite_min;
             U gmax = simd_max(m);
-            U factor = fast::exp(m - gmax);
-            U gsum = simd_sum(sum_exp_scores[simd_lid] * factor);
+            U factor = (simd_lid < uint(BN)) ? fast::exp(m - gmax) : U(0);
+            U gsum = simd_sum((simd_lid < uint(BN)) ? (sum_exp_scores[simd_lid] * factor) : U(0));
 
             uint qh = q_head_base + uint(g);
             size_t ml_idx = (size_t)(b * uint(HQ) + qh) * (size_t)S + (size_t)s;
@@ -235,11 +237,14 @@ def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
             size_t out_base =
                 ((size_t)(b * uint(HQ) + qh) * (size_t)S + (size_t)s) * (size_t)D;
             for (int i = 0; i < V_PER_THREAD; ++i) {
-                outputs[simd_lid * BD + simd_gid] = o[g][i];
+                outputs[simd_lid * uint(BN) + simd_gid] = o[g][i];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                U red = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
-                if (simd_lid == 0) {
-                    partial_out[out_base + (size_t)(simd_gid * V_PER_THREAD + i)] = red;
+                for (uint d_sg = simd_gid; d_sg < uint(BD); d_sg += uint(BN)) {
+                    U val = (simd_lid < uint(BN)) ? (outputs[d_sg * uint(BN) + simd_lid] * factor) : U(0);
+                    U red = simd_sum(val);
+                    if (simd_lid == 0) {
+                        partial_out[out_base + (size_t)(d_sg * uint(V_PER_THREAD) + uint(i))] = red;
+                    }
                 }
                 if (i + 1 < V_PER_THREAD) {
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -247,8 +252,9 @@ def _pass1_kernel(d: int, group: int, gqa: int, hq: int, hk: int):
             }
         }
     """
+    suffix = "" if int(bn) == 32 else f"_bn{int(bn)}"
     return mx.fast.metal_kernel(
-        name=f"mtplx_2pass_p1_gqa{gqa}_group{group}_d{d}_hq{hq}",
+        name=f"mtplx_2pass_p1_gqa{gqa}_group{group}_d{d}_hq{hq}{suffix}",
         input_names=["queries", "keys", "values", "scale", "N", "S"],
         output_names=["partial_out", "partial_m", "partial_l"],
         header=header,
@@ -333,12 +339,13 @@ def two_pass_gqa_sdpa_decode(
 
     groups_per_batch = hq // group
 
-    k1 = _pass1_kernel(d, group, gqa, hq, hk)
+    tg = 1024 if device_threadgroup_cap() >= 1024 else 512
+    k1 = _pass1_kernel(d, group, gqa, hq, hk, bn=tg // 32)
     partial_out, partial_m, partial_l = k1(
         inputs=[queries, keys, values, float(scale), int(n), int(s)],
         template=[("T", queries.dtype)],
-        grid=(b * groups_per_batch * s * 1024, 1, 1),
-        threadgroup=(1024, 1, 1),
+        grid=(b * groups_per_batch * s * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(b, hq, s, d), (b, hq, s), (b, hq, s)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )

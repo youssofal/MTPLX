@@ -16,6 +16,7 @@ from mtplx.float32_operand import float32_operand
 from . import launch_cuts, qsa_draft_rows, v3_gqa_paged_attend
 from .expert_block import products
 from .first_use import gpu_minima
+from .hc_prefill import M1_MAX_THREADS, device_threadgroup_cap
 
 CUT = "dense_causal_attention"
 V3_PAGED_CUT = v3_gqa_paged_attend.CUT
@@ -91,8 +92,13 @@ def mark_causal(mask, offset, rows):
         _current.set((scope[0], mask, offset + rows))
 
 
+def _max_first_pass_simds() -> int:
+    """Max simdgroups (ratio * rows) in the 2-pass score launch (704 threads on M1/M2, 1024 on M3+)."""
+    return 32 if device_threadgroup_cap() >= 1024 else (M1_MAX_THREADS // 32)
+
+
 @lru_cache(maxsize=None)
-def _kernels(blocks, dim):
+def _kernels(blocks, dim, reduce_tg=1024):
     first, second = qsa_draft_rows.vector_passes()
     header = qsa_draft_rows._header(blocks, first + "\n" + second, causal=True)
     source = f"""
@@ -106,13 +112,80 @@ def _kernels(blocks, dim):
         name=f"mtplx_dense_causal_score_b{blocks}_d{dim}", input_names=["q", "keys", "values", "end", "scale"],
         output_names=["partials", "sums", "maxs"], header=header, source=source, ensure_row_contiguous=False,
     )
-    second = mx.fast.metal_kernel(
-        name=f"mtplx_dense_causal_reduce_b{blocks}_d{dim}", input_names=["partials", "sums", "maxs"],
-        output_names=["out"], header=header, source=f"""
+    if int(reduce_tg) == 1024:
+        second_name = f"mtplx_dense_causal_reduce_b{blocks}_d{dim}"
+        second_source = f"""
             threadgroup float scratch[1024];
             mtplx_sdpa_vector_2pass_2<T, {dim}>(partials, sums, maxs, out, blocks, threadgroup_position_in_grid,
                 threadgroups_per_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, scratch);
-        """,
+        """
+    else:
+        # Virtual-32-simdgroup reduction on 16 physical simdgroups (512 threads):
+        # preserves the exact per-block FP32 accumulation and simd_sum order of BN=32 (class A).
+        second_name = f"mtplx_dense_causal_reduce_b{blocks}_d{dim}_tg512"
+        second_source = f"""
+            constexpr int D = {dim};
+            constexpr int BN_VIRT = 32;
+            constexpr int BN_PHYS = 16;
+            constexpr int BD = 32;
+            constexpr int elem_per_thread = D / BD;
+            threadgroup float outputs[BN_VIRT * BD];
+            const int head_idx = threadgroup_position_in_grid.x;
+            const int q_seq_idx = threadgroup_position_in_grid.y;
+            const size_t q_offset = (size_t)head_idx * (size_t)threadgroups_per_grid.y + (size_t)q_seq_idx;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const device float* s_base = sums + q_offset * (size_t)blocks;
+            const device float* m_base = maxs + q_offset * (size_t)blocks;
+            const size_t p_head_base = q_offset * (size_t)blocks * (size_t)D;
+            const size_t o_head_base = q_offset * (size_t)D;
+            float max_score = Limits<float>::finite_min;
+            for (int b = 0; b < blocks / BN_VIRT; ++b) {{
+                max_score = metal::max(max_score, m_base[simd_lid + BN_VIRT * b]);
+            }}
+            max_score = simd_max(max_score);
+            float sum_exp_score = 0.0f;
+            for (int b = 0; b < blocks / BN_VIRT; ++b) {{
+                float factor = fast::exp(m_base[simd_lid + BN_VIRT * b] - max_score);
+                sum_exp_score += factor * s_base[simd_lid + BN_VIRT * b];
+            }}
+            sum_exp_score = simd_sum(sum_exp_score);
+            thread float o[2][elem_per_thread];
+            for (int p = 0; p < 2; ++p) {{
+                for (int i = 0; i < elem_per_thread; ++i) o[p][i] = 0.0f;
+                const int v_sg = int(simd_gid) + p * BN_PHYS;
+                size_t p_idx = p_head_base + (size_t)v_sg * (size_t)D + (size_t)simd_lid * elem_per_thread;
+                for (int b = 0; b < blocks / BN_VIRT; ++b) {{
+                    float factor = fast::exp(m_base[v_sg + BN_VIRT * b] - max_score);
+                    for (int i = 0; i < elem_per_thread; ++i) {{
+                        o[p][i] += factor * static_cast<float>(partials[p_idx + i]);
+                    }}
+                    p_idx += (size_t)BN_VIRT * (size_t)D;
+                }}
+            }}
+            for (int i = 0; i < elem_per_thread; ++i) {{
+                outputs[simd_lid * BD + simd_gid] = o[0][i];
+                outputs[simd_lid * BD + simd_gid + BN_PHYS] = o[1][i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int p = 0; p < 2; ++p) {{
+                    const int v_sg = int(simd_gid) + p * BN_PHYS;
+                    float red = simd_sum(outputs[v_sg * BD + simd_lid]);
+                    o[p][i] = sum_exp_score == 0.0f ? red : (red / sum_exp_score);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            if (simd_lid == 0) {{
+                for (int p = 0; p < 2; ++p) {{
+                    const int v_sg = int(simd_gid) + p * BN_PHYS;
+                    for (int i = 0; i < elem_per_thread; ++i) {{
+                        out[o_head_base + (size_t)v_sg * elem_per_thread + i] = static_cast<T>(o[p][i]);
+                    }}
+                }}
+            }}
+        """
+    second = mx.fast.metal_kernel(
+        name=second_name, input_names=["partials", "sums", "maxs"],
+        output_names=["out"], header=header, source=second_source,
     )
     return first, second
 
@@ -121,14 +194,29 @@ def _attention(q, keys, values, end, scale, blocks):
     _, heads, rows, dim = q.shape
     kv_heads = keys.shape[1]
     ratio = heads // kv_heads
+    max_simds = _max_first_pass_simds()
+    if ratio * rows > max_simds:
+        if ratio > max_simds:
+            raise ValueError(
+                f"dense_causal_attention GQA ratio {ratio} exceeds {max_simds * 32}-thread device limit"
+            )
+        chunk = max_simds // ratio
+        outs = []
+        for r0 in range(0, rows, chunk):
+            r1 = min(rows, r0 + chunk)
+            delta = rows - r1
+            end_chunk = end if delta == 0 else (end - delta)
+            outs.append(_attention(q[:, :, r0:r1, :], keys, values, end_chunk, scale, blocks))
+        return mx.concatenate(outs, axis=2)
+    reduce_tg = 1024 if device_threadgroup_cap() >= 1024 else 512
     partials = heads * rows * blocks
-    first, second = _kernels(blocks, dim)
+    first, second = _kernels(blocks, dim, reduce_tg)
     parts = first(
         inputs=[mx.contiguous(q), keys, values, end.reshape(1), float32_operand(scale)],
         grid=(32 * kv_heads, ratio, rows * blocks), threadgroup=(32, ratio, rows), template=[("T", q.dtype)],
         output_shapes=[(partials * dim,), (partials,), (partials,)], output_dtypes=[q.dtype, mx.float32, mx.float32],
     )
-    return second(inputs=parts, grid=(1024 * heads, rows, 1), threadgroup=(1024, 1, 1),
+    return second(inputs=parts, grid=(reduce_tg * heads, rows, 1), threadgroup=(reduce_tg, 1, 1),
                   template=[("T", q.dtype)], output_shapes=[q.shape], output_dtypes=[q.dtype])[0]
 
 
@@ -164,7 +252,8 @@ def read(q, keys, values, scale, mask):
     heads, kv_heads, dim, rows, blocks, dtype = plan
     if (q.shape != (1, heads, rows, dim) or keys.shape != values.shape
             or keys.shape[1] != kv_heads or keys.shape[-1] != dim or str(q.dtype) != dtype
-            or keys.dtype != q.dtype or values.dtype != q.dtype or mask.shape[-1] > keys.shape[2]):
+            or keys.dtype != q.dtype or values.dtype != q.dtype or mask.shape[-1] > keys.shape[2]
+            or (heads // kv_heads) * rows > _max_first_pass_simds()):
         launch_cuts.declined(CUT, "layer differs from the proved causal attention shape")
         return None
     launch_cuts.engaged(CUT)
@@ -467,7 +556,7 @@ def prepare(bank, entries, rows):
     if not launch_cuts.serves(CUT):
         return None
     ratio = heads // kv_heads
-    if not heads or heads % kv_heads or ratio * rows > 32 or dim % 32:
+    if not heads or heads % kv_heads or ratio * rows > _max_first_pass_simds() or dim % 32:
         launch_cuts.declined(CUT, f"unproved geometry at {heads}/{kv_heads} heads, {rows} rows, {dim} coordinates")
         return None
     blocks = qsa_draft_rows.blocks_for(bound, ratio * rows)

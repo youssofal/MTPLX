@@ -3,7 +3,8 @@
 A backend is listed when its product path installs an engine site: Inkling 2
 Mini (``inkling2_loop``), whose decode step (verify panels, the pending anchor
 and one-row decode) is a replay site (``mtplx/models/inkling/fast/engine_site.py``),
-Flash-Next (``qwen4_exp``), whose compiled verify step is a replay site
+Flash-Next (``qwen4_exp``), Qwen 4 MoE (``qwen4_moe``), and Qwen 4 Dense
+(``qwen4``), whose compiled verify steps are replay sites
 (``mtplx/graphbank.py``, ``mtplx/engine/sites_qwen4.py``), and the Qwen 3.6
 35B-A3B, whose default lane verifies on the generic compiled bank with its
 replay site (``mtplx/engine/sites_qwen35.py``). Dense Qwen 3.5 trunks use the
@@ -24,6 +25,8 @@ from . import runtime as _runtime
 SERVED_BACKENDS: dict[str, str] = {
     "inkling2_loop": "Inkling 2 Mini",
     "qwen4_exp": "Qwen 3.8 Flash-Next",
+    "qwen4_moe": "Qwen 4 MoE",
+    "qwen4": "Qwen 4 Dense",
     # sites_qwen35.MODEL_TYPE (not imported here: this module loads no MLX).
     "qwen3_5_moe": "Qwen 3.6 35B-A3B",
     "qwen3_5": "Dense Qwen hybrid",

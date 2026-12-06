@@ -40,6 +40,7 @@ from __future__ import annotations
 import math
 import os
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Sequence
@@ -885,22 +886,7 @@ def _resize_axis(arr: mx.array, target: int, axis: int) -> mx.array:
     return mx.contiguous(mx.concatenate([arr, zeros], axis=axis))
 
 
-def _choose_capacity(
-    needed: int,
-    current_cap: int,
-    *,
-    ratio: int,
-    kv_step: int,
-    history_step: int,
-) -> int:
-    quantum = math.lcm(max(1, int(ratio)), max(1, int(kv_step)))
-    if current_cap >= needed and current_cap % ratio == 0 and current_cap >= ratio:
-        return current_cap
-    if current_cap == 0:
-        return ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
-    grow = min(max(quantum, current_cap), max(quantum, int(history_step)))
-    grow = ((grow + quantum - 1) // quantum) * quantum
-    return ((max(1, int(needed)) + grow - 1) // grow) * grow
+from .qwen4_mtp_advance import _choose_capacity, _lru_cache_put
 
 
 def _prepare_qsa_layer_buffers(
@@ -1108,15 +1094,15 @@ class Qwen4DraftProgram:
                 self._verify_plan = None
 
         shared_steps = getattr(rt, "_mtplx_qwen4_draft_compiled_steps", None)
-        if shared_steps is None:
-            shared_steps = {}
+        if not isinstance(shared_steps, OrderedDict):
+            shared_steps = OrderedDict(shared_steps or ())
             object.__setattr__(rt, "_mtplx_qwen4_draft_compiled_steps", shared_steps)
         shared_adv = getattr(rt, "_mtplx_qwen4_draft_compiled_adv", None)
-        if shared_adv is None:
-            shared_adv = {}
+        if not isinstance(shared_adv, OrderedDict):
+            shared_adv = OrderedDict(shared_adv or ())
             object.__setattr__(rt, "_mtplx_qwen4_draft_compiled_adv", shared_adv)
-        self._compiled = shared_steps
-        self._compiled_adv = shared_adv
+        self._compiled: OrderedDict[Any, Any] = shared_steps
+        self._compiled_adv: OrderedDict[Any, Any] = shared_adv
         self._broken = ""
         if not self._ineligible_reason:
             if native_enabled():
@@ -1257,6 +1243,7 @@ class Qwen4DraftProgram:
         )
         fn = self._compiled.get(key)
         if fn is not None:
+            self._compiled.move_to_end(key)
             return fn
 
         from .models.qwen4_exp import _qsa_stock_rows_gather_kv
@@ -1358,7 +1345,7 @@ class Qwen4DraftProgram:
                 )
 
         compiled = mx.compile(_step_body)
-        self._compiled[key] = compiled
+        _lru_cache_put(self._compiled, key, compiled)
         return compiled
 
     def _get_compiled_advance(
@@ -1388,18 +1375,20 @@ class Qwen4DraftProgram:
             qsa_fused,
         )
         fn = self._compiled_adv.get(key)
-        if fn is None:
-            fn = build_compiled_advance_fn(
-                self._text,
-                self._mtp,
-                self._layers,
-                caps=caps,
-                ratios=ratios,
-                kv_steps=kv_steps,
-                budgets=budgets,
-                has_rope_delta=has_rope_delta,
-            )
-            self._compiled_adv[key] = fn
+        if fn is not None:
+            self._compiled_adv.move_to_end(key)
+            return fn
+        fn = build_compiled_advance_fn(
+            self._text,
+            self._mtp,
+            self._layers,
+            caps=caps,
+            ratios=ratios,
+            kv_steps=kv_steps,
+            budgets=budgets,
+            has_rope_delta=has_rope_delta,
+        )
+        _lru_cache_put(self._compiled_adv, key, fn)
         return fn
 
     @staticmethod

@@ -313,8 +313,8 @@ def test_threadgroup_ceiling_is_asserted_at_compile_time():
         encoding="utf-8"
     )
     cpp = (EXT_DIR / "qwen4_qsa_sparse_gqa.cpp").read_text(encoding="utf-8")
-    assert "static_assert(WM * 32 <= 896" in header
-    assert "static_assert(wm * 32 <= 896" in cpp
+    assert "static_assert(WM * 32 <= 704" in header
+    assert "static_assert(wm * 32 <= 704" in cpp
     assert "constexpr int wm = 2;" in cpp
     # WM must not become a Python tuning knob: it is part of the compiled
     # kernel name and its MMA layout.

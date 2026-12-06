@@ -94,14 +94,19 @@ uint32_t recommended_tgs_for_cores(uint32_t cores, const std::string& device_nam
 mtplx::v3_abi::ChipTier classify_chip_tier(
     const std::string& gpu_arch,
     const std::string& device_name,
-    bool supports_metal4) {
-  if (supports_metal4 || gpu_arch.find("g17") != std::string::npos ||
+    bool has_apple10_or_newer,
+    bool has_apple9) {
+  // NEVER gate kM5Nax on MTLGPUFamilyMetal4 (5002): macOS 26/27 exposes
+  // Metal 4 across M1-M6, including non-BF16 M1/M2 and non-NAX M3/M4 GPUs.
+  if (has_apple10_or_newer ||
+      gpu_arch.find("g17") != std::string::npos ||
       gpu_arch.find("g18") != std::string::npos ||
       device_name.find("M5") != std::string::npos ||
       device_name.find("M6") != std::string::npos) {
     return mtplx::v3_abi::ChipTier::kM5Nax;
   }
-  if (gpu_arch.find("g15") != std::string::npos ||
+  if (has_apple9 ||
+      gpu_arch.find("g15") != std::string::npos ||
       gpu_arch.find("g16") != std::string::npos ||
       device_name.find("M3") != std::string::npos ||
       device_name.find("M4") != std::string::npos) {
@@ -113,7 +118,7 @@ mtplx::v3_abi::ChipTier classify_chip_tier(
       device_name.find("M2") != std::string::npos) {
     return mtplx::v3_abi::ChipTier::kM1M2;
   }
-  return mtplx::v3_abi::ChipTier::kM3M4;
+  return mtplx::v3_abi::ChipTier::kM1M2;
 }
 
 std::string read_file_text(const std::string& path, std::string* error) {
@@ -327,12 +332,10 @@ void V3MetalRegistry::detect_capabilities() {
 
   bool has_m4 = false;
   if (@available(macOS 26.0, *)) {
-#if defined(MTLGPUFamilyMetal4) || (defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0)
     // MTLGPUFamilyMetal4 == 5002 on macOS 26/27 SDK.
+    // Exposed on M1-M6, so use ONLY for languageVersion selection on kM5Nax,
+    // NEVER to infer BF16 or NAX support.
     has_m4 = [device_ supportsFamily:(MTLGPUFamily)5002];
-#else
-    has_m4 = [device_ supportsFamily:(MTLGPUFamily)5002];
-#endif
   }
   if (!has_m4 && (caps_.gpu_arch.find("g17") != std::string::npos ||
                   caps_.gpu_arch.find("g18") != std::string::npos)) {
@@ -340,8 +343,16 @@ void V3MetalRegistry::detect_capabilities() {
       has_m4 = true;
     }
   }
+  const bool has_apple9 = [device_ supportsFamily:MTLGPUFamilyApple9];
+  // MTLGPUFamilyApple10 == 1010 (M5), MTLGPUFamilyApple11 == 1011 (M6).
+  // Raw casts keep builds portable across macOS 14-27 SDKs.
+  const bool has_apple10 = [device_ supportsFamily:(MTLGPUFamily)1010];
+  const bool has_apple11 = [device_ supportsFamily:(MTLGPUFamily)1011];
+  const bool has_apple10_or_newer = has_apple10 || has_apple11;
+
   caps_.supports_metal4 = has_m4;
-  caps_.supports_bfloat = [device_ supportsFamily:MTLGPUFamilyApple9] || has_m4;
+  // Native BF16 is strictly gated on MTLGPUFamilyApple9 (M3+).
+  caps_.supports_bfloat = has_apple9;
 
   uint32_t cores = query_gpu_core_count_iokit();
   if (cores == 0) {
@@ -352,8 +363,12 @@ void V3MetalRegistry::detect_capabilities() {
 
   if (force_chip_tier_ != mtplx::v3_abi::ChipTier::kUnknown) {
     caps_.chip_tier = force_chip_tier_;
+    if (force_chip_tier_ == mtplx::v3_abi::ChipTier::kM1M2) {
+      caps_.supports_bfloat = false;
+    }
   } else {
-    caps_.chip_tier = classify_chip_tier(caps_.gpu_arch, caps_.device_name, caps_.supports_metal4);
+    caps_.chip_tier = classify_chip_tier(
+        caps_.gpu_arch, caps_.device_name, has_apple10_or_newer, has_apple9);
   }
 }
 

@@ -24,6 +24,9 @@ plane (tests/test_qsa_dense_band_sdpa.py).
 
 from __future__ import annotations
 
+import os
+from typing import Optional
+
 import mlx.core as mx
 
 #: The fallback's masked value per 16-bit dtype: ``finfo(bfloat16).min`` and
@@ -31,6 +34,86 @@ import mlx.core as mx
 _MASKED = -3.3895313892515355e38
 _MASKED_F16 = -65504.0
 _SUPPORTED_DTYPES = (mx.bfloat16, mx.float16)
+
+#: Small-q_len verify SDPA ``q_len * gqa`` head-chunk thresholds.
+#: - ``BASE`` (32): conservative floor for M1/M2 (``Apple7``/``Apple8``,
+#:   <= 704-thread ceiling & smaller register file), CPU tests, and long
+#:   un-indexed dense contexts (> ``WIDE_KV_MAX_LEN``) where a full
+#:   ``[n_q_heads, q_len, T]`` score plane could exceed the Metal memory limit.
+#: - ``M3_M6`` (128): eliminates Flash-Next ``GQA=12`` multi-chunk triple tax at
+#:   ``M=4`` (48 <= 128, -36 launches/rd) and ``M=9`` (108 <= 128, -84/rd) and
+#:   cuts ``M=13`` (12 -> 4 chunks) and ``q_len=25/32`` (24 -> 6 chunks).
+#: - ``SHORT_KV`` (384): for bounded dense banks (``kv_len <= 4096``, where even
+#:   ``[24, 32, 4096]`` bf16 is <= 6 MiB), keeps ``q_len <= 32`` at ``GQA=12`` in
+#:   a single dispatch (-276 launches vs 24 chunks).
+VECTOR_SDPA_QLEN_HEADS_LIMIT_BASE = 32
+VECTOR_SDPA_QLEN_HEADS_LIMIT_M3_M6 = 128
+VECTOR_SDPA_QLEN_HEADS_LIMIT_SHORT_KV = 384
+VECTOR_SDPA_MAX_QLEN = 32
+VECTOR_SDPA_SHORT_KV_MAX_LEN = 4096
+VECTOR_SDPA_WIDE_KV_MAX_LEN = 8192
+VECTOR_SDPA_LIMIT_ENV = "MTPLX_QWEN4_VERIFY_SDPA_QLEN_HEADS_LIMIT"
+
+
+def _detect_sdpa_chip_tier() -> Optional[str]:
+    """Return ``'M1_M2'``, ``'M3_M4'``, ``'M5_NAX'``, or None (CPU / unknown)."""
+    if (os.environ.get("MTPLX_FORCE_GPU_FAMILY_FALLBACK") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return "M1_M2"
+    if not mx.metal.is_available():
+        return None
+    try:
+        if mx.default_device() != mx.gpu:
+            return None
+        info = mx.device_info()
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    from mtplx.backends.fences import classify_apple_chip_tier
+
+    spec = classify_apple_chip_tier(
+        gpu_arch=info.get("architecture"),
+        device_name=info.get("device_name"),
+    )
+    return spec.chip_tier if spec is not None else None
+
+
+def vector_sdpa_qlen_heads_limit(
+    *,
+    kv_len: Optional[int] = None,
+    chip_tier: Optional[str] = None,
+    env_override: Optional[str] = None,
+) -> int:
+    """Resolve the effective ``q_len * gqa`` head-chunk limit for verify SDPA.
+
+    Preserves the conservative 32 bound on M1/M2 (<= 704-thread ceiling), CPU,
+    and very long dense KV contexts (``kv_len > 8192``) to prevent OOM score
+    planes, while raising the limit cleanly on M3-M6 GPUs for bounded dense
+    verify and short-prompt banks (zero numerical loss, Class A exact).
+    """
+    raw = os.environ.get(VECTOR_SDPA_LIMIT_ENV) if env_override is None else env_override
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+            if parsed > 0:
+                return max(VECTOR_SDPA_QLEN_HEADS_LIMIT_BASE, parsed)
+        except ValueError:
+            pass
+    tier = _detect_sdpa_chip_tier() if chip_tier is None else str(chip_tier)
+    if tier not in ("M3_M4", "M5_NAX"):
+        return VECTOR_SDPA_QLEN_HEADS_LIMIT_BASE
+    if kv_len is not None:
+        kv = int(kv_len)
+        if kv > VECTOR_SDPA_WIDE_KV_MAX_LEN:
+            return VECTOR_SDPA_QLEN_HEADS_LIMIT_BASE
+        if kv <= VECTOR_SDPA_SHORT_KV_MAX_LEN:
+            return VECTOR_SDPA_QLEN_HEADS_LIMIT_SHORT_KV
+    return VECTOR_SDPA_QLEN_HEADS_LIMIT_M3_M6
 
 
 def dense_band_eligible(q: mx.array, k: mx.array, mask) -> bool:

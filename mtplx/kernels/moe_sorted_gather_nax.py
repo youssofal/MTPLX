@@ -92,7 +92,14 @@ import mlx.core as mx
 
 from mtplx import nax_detect
 
-__all__ = ["applies", "available", "gather_rows_qmm", "min_rows", "stats"]
+__all__ = [
+    "applies",
+    "available",
+    "gather_rows_qmm",
+    "gather_rows_qmm_a8",
+    "min_rows",
+    "stats",
+]
 
 BM = 64
 BN = 64
@@ -608,9 +615,13 @@ def _launch(
     wt_f32 = bool(weighted and row_weights.dtype == mx.float32)
     rw_buf = row_weights if weighted else scales
     tile_start, row_start = _schedule(rhs_indices, experts)
+    from mtplx.kernels.prefill_moe_tiles import one_expert_view_if_aliased
+
+    w_bind, _keep_w = one_expert_view_if_aliased(w)
+    wu_bind, _keep_wu = (w_bind, _keep_w) if wu is w else one_expert_view_if_aliased(wu)
     (y,) = _kernel()(
         inputs=[
-            tokens.reshape(-1, k), w, scales, biases, wu, su, bu,
+            tokens.reshape(-1, k), w_bind, scales, biases, wu_bind, su, bu,
             tile_start, row_start, row_map, rw_buf,
         ],
         template=[
@@ -804,6 +815,47 @@ def gather_rows_qmm(
     if checked is not None:
         return checked
     return _launch(tokens, row_map, w, scales, biases, rhs_indices, **kw)
+
+
+def gather_rows_qmm_a8(
+    tokens: mx.array,
+    row_map: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    rhs_indices: mx.array,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str = "affine",
+    up: tuple[mx.array, mx.array, mx.array] | None = None,
+    min_rows_override: int | None = None,
+) -> mx.array | None:
+    """Opt-in S-Mode M5 NAX Q4/Q6/Q8 INT8-activation Gate+Up+SwiGLU gather.
+
+    Delegates cleanly to :func:`mtplx.kernels.prefill_moe_tiles.gate_up_a8`
+    (BM=32, BN=64, BK=64, per-group symmetric INT8 activations quantized once
+    per unique token row, XOR ``0x80`` + ``128 * row_sum`` for Q8, direct
+    unsigned for Q6, ``-8`` + ``8 * row_sum`` for Q4). Returns ``None`` unless
+    S-Mode A8 prefill is active and eligible.
+    """
+    from mtplx.kernels import prefill_moe_tiles
+
+    if not prefill_moe_tiles.smode_moe_a8_enabled():
+        return None
+    return prefill_moe_tiles.gate_up_a8(
+        tokens,
+        row_map,
+        w,
+        scales,
+        biases,
+        rhs_indices,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        up=up,
+        min_rows_override=min_rows_override,
+    )
 
 
 def available() -> bool:

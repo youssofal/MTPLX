@@ -129,7 +129,7 @@ PUBLIC_COMMAND_GROUPS = (
             (
                 "start",
                 "Interactive setup -> chat (model · mode · web/CLI/Pi/OpenCode/Hermes"
-                + v3_text("/Claude Code/Codex")
+                + v3_text("/Claude Code/Codex/DeepSeek Harness")
                 + "/Dashboard)",
             ),
             ("serve", "Start the local server with an explicit model and mode"),
@@ -167,7 +167,7 @@ PUBLIC_COMMAND_GROUPS = (
             (
                 "connect",
                 v3_text(
-                    "Copy settings for Open WebUI, Claude Code, Codex, or OpenCode",
+                    "Copy settings for Open WebUI, Claude Code, Codex, DeepSeek Harness, or OpenCode",
                     "Copy settings for Open WebUI, Claude Code, or OpenCode",
                 ),
             ),
@@ -399,8 +399,11 @@ Useful controls:
   --no-mtp                  Use target-only AR generation; MTP can be turned back on
   --ssd-session-cache MODE  SessionBank SSD cache: on (default), write-only, or off
   --paged-kv-quant MODE     Paged KV cache quantization: off (default), q8, or q4
-  --overdrive MODE          [Experimental] GPU clock & thermal governor: off (default),
-                            balanced, or max
+  --speculation MODE        Speculative decoding: auto (default), mtp, block-drafter, or off
+  --attention-quant MODE    Attention verify quant: auto (default), exact, hc-q8, or hc-q4
+  --ngram-table MODE        N-gram table residency: auto (default), gpu (RAM), or ssd
+  --overdrive MODE          Thermal governor: off (default), balanced, or max
+                            (orthogonal to --s-mode)
   --reasoning-effort LEVEL  Reasoning effort level (auto, xhigh, high, medium, low)
   --ngram-prewarm BUDGET    Pre-read streamed n-gram table (auto, all, off, or GiB)
   --prompt TEXT             (cli) Ask once and exit instead of opening chat
@@ -873,8 +876,51 @@ def _add_overdrive_arg(parser: argparse._ActionsContainer) -> None:
         choices=OVERDRIVE_MODE_CHOICES,
         default=None,
         help=(
-            "[Experimental] GPU clock & thermal governor mode: off (default), "
-            "balanced, or max. Omit to use settings.json (defaults to off)."
+            "Thermal governor mode: off (default), balanced, or max "
+            "(orthogonal to --s-mode). Omit to use settings.json (defaults to off)."
+        ),
+    )
+
+
+def _add_v3_runtime_knob_args(target: argparse._ActionsContainer) -> None:
+    """Register V3 runtime control flags identically across ``serve`` and ``start``."""
+    from .profiles import (
+        ATTENTION_QUANT_CHOICES,
+        NGRAM_TABLE_CHOICES,
+        SPECULATION_MODE_CHOICES,
+    )
+
+    target.add_argument(
+        "--speculation",
+        dest="speculation",
+        choices=SPECULATION_MODE_CHOICES,
+        default="auto",
+        help=(
+            "Speculative decoding mode: auto (default: native MTP on lossless; "
+            "block-drafter only with --s-mode), mtp, block-drafter, or off "
+            "(maps to MTPLX_SPECULATION_MODE)."
+        ),
+    )
+    target.add_argument(
+        "--attention-quant",
+        dest="attention_quant",
+        choices=ATTENTION_QUANT_CHOICES,
+        default="auto",
+        help=(
+            "Attention verify quantization: auto (default: exact on lossless), "
+            "exact, hc-q8, or hc-q4 (hc-q8/hc-q4 are non-lossless; "
+            "maps to MTPLX_ATTENTION_QUANT)."
+        ),
+    )
+    target.add_argument(
+        "--ngram-table",
+        dest="ngram_table",
+        choices=NGRAM_TABLE_CHOICES,
+        default="auto",
+        help=(
+            "N-gram embedding table placement: auto (default: GPU RAM on high-RAM Macs, "
+            "SSD streaming on tighter Macs), gpu, or ssd "
+            "(maps to MTPLX_PLE_GPU=auto|1|0)."
         ),
     )
 
@@ -1499,6 +1545,9 @@ def _build_cli_runtime_receipt_fields(
     model: str = "",
     paged_kv_quantization: str = "off",
     precision: str = "quality",
+    speculation: str = "auto",
+    attention_quant: str = "auto",
+    ngram_table: str = "auto",
 ) -> dict[str, Any]:
     import hashlib
 
@@ -1507,12 +1556,30 @@ def _build_cli_runtime_receipt_fields(
         BANK_SCHEMA_VERSION,
         NATIVE_API_VERSION,
         ChipTier,
+        ComputeMode,
         EnergySource,
         RuntimeReceipt,
+        default_smode_runtime,
         parse_compute_mode,
+    )
+    from .profiles import (
+        normalize_attention_quant,
+        normalize_ngram_table_mode,
+        normalize_speculation_mode,
     )
 
     mode = parse_compute_mode(compute_mode)
+    spec_norm = normalize_speculation_mode(speculation)
+    attn_norm = normalize_attention_quant(attention_quant)
+    ngram_norm = normalize_ngram_table_mode(ngram_table)
+    kv_norm = str(paged_kv_quantization or "off")
+    smode_rt = default_smode_runtime(
+        mode,
+        speculation_active=("mtp" if spec_norm == "auto" and mode == ComputeMode.LOSSLESS else spec_norm),
+        attention_quant_active=("exact" if attn_norm == "auto" and mode == ComputeMode.LOSSLESS else attn_norm),
+        kv_quant_active=kv_norm,
+        ngram_table_active=ngram_norm,
+    )
     try:
         from .server.openai import (
             _compute_server_profile_digest,
@@ -1566,6 +1633,7 @@ def _build_cli_runtime_receipt_fields(
         )
         receipt_dict = receipt.to_dict()
         native_fields = _native_engine_status_fields()
+    receipt_dict["smode_runtime"] = smode_rt
     native_active = bool(native_fields.get("native_engine_active"))
     return {
         "compute_mode": receipt_dict["compute_mode"],
@@ -1576,6 +1644,7 @@ def _build_cli_runtime_receipt_fields(
             native_fields.get("native_engine_version") if native_active else None
         ),
         "native_round_pct": receipt_dict["native_round_pct"],
+        "smode_runtime": smode_rt,
         "top_decline_reason": receipt_dict["top_decline_reason"],
         "pipelines_created_while_serving": receipt_dict["pipelines_created_while_serving"],
         "energy_source": receipt_dict["energy_source"],
@@ -1591,8 +1660,16 @@ def _enrich_dry_run_payload_with_receipt(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     from .engine.contracts import ComputeMode, parse_compute_mode
+    from .profiles import (
+        normalize_attention_quant,
+        normalize_ngram_table_mode,
+        normalize_speculation_mode,
+    )
 
     mode = parse_compute_mode(compute_mode)
+    spec_mode = normalize_speculation_mode(getattr(args, "speculation", "auto"))
+    attn_mode = normalize_attention_quant(getattr(args, "attention_quant", "auto"))
+    ngram_mode = normalize_ngram_table_mode(getattr(args, "ngram_table", "auto"))
     s_mode_flags = _cli_s_mode_argv_tokens(mode)
     if s_mode_flags:
         argv = payload.get("argv")
@@ -1613,6 +1690,25 @@ def _enrich_dry_run_payload_with_receipt(
                 cmd_str = nested.get("server_command")
                 if isinstance(cmd_str, str) and "--s-mode" not in cmd_str:
                     nested["server_command"] = f"{cmd_str} {' '.join(s_mode_flags)}"
+    knob_flags: list[tuple[str, str]] = []
+    if spec_mode != "auto":
+        knob_flags.append(("--speculation", spec_mode))
+    if attn_mode != "auto":
+        knob_flags.append(("--attention-quant", attn_mode))
+    if ngram_mode != "auto":
+        knob_flags.append(("--ngram-table", ngram_mode))
+    if knob_flags:
+        for nested_key in ("openwebui", "opencode", "pi", "hermes", "agent_client"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict) and isinstance(nested.get("server_command"), str):
+                cmd_str = nested["server_command"]
+                for flag_name, flag_val in knob_flags:
+                    if flag_name not in cmd_str:
+                        cmd_str = f"{cmd_str} {flag_name} {shlex.quote(flag_val)}"
+                nested["server_command"] = cmd_str
+    payload.setdefault("speculation", spec_mode)
+    payload.setdefault("attention_quant", attn_mode)
+    payload.setdefault("ngram_table", ngram_mode)
     receipt_fields = _build_cli_runtime_receipt_fields(
         compute_mode=mode,
         model=str(payload.get("model") or getattr(args, "model", "") or ""),
@@ -1620,6 +1716,9 @@ def _enrich_dry_run_payload_with_receipt(
             getattr(args, "paged_kv_quantization", "off") or "off"
         ),
         precision=str(getattr(args, "precision", None) or "quality"),
+        speculation=spec_mode,
+        attention_quant=attn_mode,
+        ngram_table=ngram_mode,
     )
     payload.update(receipt_fields)
     if bool(getattr(args, "compare_s_mode", False)):
@@ -1656,8 +1755,10 @@ def _invoke_with_compute_mode_env(
     import io
 
     from .engine.contracts import ComputeMode
+    from .profiles import NON_LOSSLESS_ATTENTION_QUANT_MODES, normalize_attention_quant
 
     mode = _resolve_cli_compute_mode(args)
+    attn_mode = normalize_attention_quant(getattr(args, "attention_quant", "auto"))
     prior_env = os.environ.get("MTPLX_COMPUTE_MODE")
     os.environ["MTPLX_COMPUTE_MODE"] = mode.wire_name
     try:
@@ -1665,11 +1766,21 @@ def _invoke_with_compute_mode_env(
             bool(getattr(args, "dry_run", False)) and bool(getattr(args, "json", False))
         ):
             print(
-                f"[mtplx] WARNING: S-Mode active ({mode.wire_name}) — opt-in lossy compute mode "
+                f"[mtplx] WARNING: S-Mode active ({mode.wire_name}) - opt-in approximate compute mode "
                 "(immutable for this load; omit --s-mode for lossless).",
                 file=sys.stderr,
                 flush=True,
             )
+        if attn_mode in NON_LOSSLESS_ATTENTION_QUANT_MODES and not getattr(
+            args, "_attention_quant_warned", False
+        ):
+            print(
+                f"[mtplx] WARNING: --attention-quant {attn_mode} is non-lossless "
+                "(opt-in quantized verify attention; use 'exact' or 'auto' for lossless default).",
+                file=sys.stderr,
+                flush=True,
+            )
+            setattr(args, "_attention_quant_warned", True)
         if (
             enrich_dry_run_json
             and bool(getattr(args, "dry_run", False))
@@ -1844,9 +1955,11 @@ def cmd_inspect_model_public(args: argparse.Namespace) -> int:
     r = receipt_fields["runtime_receipt"]
     print(f"compute_mode: {r['compute_mode']}")
     print(f"profile_digest: {r['profile_digest']}")
+    round_pct = r.get("native_round_pct")
+    round_pct_text = f"{float(round_pct):.1f}%" if round_pct is not None else "n/a"
     print(
         f"native_engine_active: {str(bool(r['engine_active'])).lower()} "
-        f"(v{r['engine_version']}, round_pct={r['native_round_pct']:.1f}%)"
+        f"(v{r['engine_version']}, round_pct={round_pct_text})"
     )
     if r.get("top_decline_reason"):
         print(f"top_decline_reason: {r['top_decline_reason']}")
@@ -3427,7 +3540,9 @@ def build_parser() -> argparse.ArgumentParser:
         advanced_help="Enable 1 Hz background fan telemetry polling for the dashboard.",
     )
     start_server_group.add_argument(
-        "--json", action="store_true", help="Emit JSON for --dry-run."
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON for --dry-run and terminal errors (progress goes to stderr).",
     )
     start_server_group.add_argument(
         "--dry-run",
@@ -3456,6 +3571,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ngram_prewarm_args(start_memory_group, advanced=True)
     _add_ssd_session_cache_args(start_memory_group, advanced=True)
     _add_paged_kv_quant_args(start_memory_group, concise=True)
+    _add_v3_runtime_knob_args(start_memory_group)
     _add_compute_mode_args(start_memory_group, advanced=False, include_compare=True)
 
     start_sampling_group = start_flow_p.add_argument_group("Sampling & Reasoning")
@@ -3933,6 +4049,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_batching_args(quickstart_server_p)
     _add_ssd_session_cache_args(quickstart_server_p)
     _add_paged_kv_quant_args(quickstart_server_p)
+    _add_v3_runtime_knob_args(quickstart_server_p)
     _add_compute_mode_args(quickstart_server_p, advanced=False, include_compare=True)
     _add_adaptive_args(quickstart_server_p)
     quickstart_server_p.add_argument(
@@ -4150,9 +4267,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     models_p.add_argument(
+        "--install-drafter",
+        metavar="REPO_OR_DIR",
+        default=None,
+        help=(
+            "Download only the optional faster S-Mode drafter into an installed "
+            "model directory (delta download; never re-downloads trunk weights)."
+        ),
+    )
+    models_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --install-drafter: preview the delta install plan without downloading",
+    )
+    models_p.add_argument(
         "--progress-json",
         action="store_true",
-        help="With --update: emit pull-style JSON progress events (one per line)",
+        help="With --update or --install-drafter: emit pull-style JSON progress events (one per line)",
     )
     models_p.add_argument(
         "--installed-path",
@@ -4643,6 +4774,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Always exit 0 after printing the compatibility verdict.",
     )
     inspect_public_p.set_defaults(strict_exit_code=True)
+    inspect_public_p.add_argument(
+        "--unsafe-force-unverified",
+        action="store_true",
+        default=False,
+        help="Override fail-closed exit code for vision-family packs missing required vision tensors.",
+    )
     inspect_public_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
@@ -5385,6 +5522,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ngram_prewarm_args(serve_memory_group, advanced=True)
     _add_ssd_session_cache_args(serve_memory_group, advanced=True)
     _add_paged_kv_quant_args(serve_memory_group, concise=True)
+    _add_v3_runtime_knob_args(serve_memory_group)
     _add_compute_mode_args(serve_memory_group, advanced=False, include_compare=True)
 
     serve_sampling_group = serve_p.add_argument_group("Sampling & Reasoning")

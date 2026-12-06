@@ -111,18 +111,41 @@ M4 Mac, see ``_DEFAULT_ON``; ``0`` turns a lever off, ``1`` turns it on):
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
+from contextvars import ContextVar
 from functools import lru_cache
-from typing import NamedTuple
+from typing import Any, Iterator, NamedTuple
 
 import mlx.core as mx
+import numpy as np
 
 from mtplx import nax_detect
 
 __all__ = [
-    "down", "down_enabled", "gate_up", "gate_up_enabled", "min_rows", "plan", "stats",
-    "switch_down", "switch_gate_up",
+    "ENV_ONE_EXPERT_VIEW",
+    "ENV_SMODE_MOE_A8",
+    "ENV_SMODE_MOE_A8_MIN_ROWS",
+    "down",
+    "down_enabled",
+    "gate_up",
+    "gate_up_a8",
+    "gate_up_a8_applies",
+    "gate_up_enabled",
+    "min_rows",
+    "moe_a8_min_rows",
+    "moe_a8_reference_np",
+    "one_expert_view_enabled",
+    "one_expert_view_if_aliased",
+    "plan",
+    "quantize_tokens_a8",
+    "smode_moe_a8_enabled",
+    "smode_moe_a8_prefill_active",
+    "smode_moe_a8_prefill_scope",
+    "stats",
+    "switch_down",
+    "switch_gate_up",
 ]
 
 ENV_DOWN = "MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES"
@@ -131,6 +154,25 @@ ENV_PLAN = "MTPLX_QWEN4_PREFILL_MOE_TILE_PLAN"
 #: A diagnostic of its own (mtplx.kernels.prefill_moe_route_stats), read here
 #: because this is the one place the model hands over the sorted routing.
 ENV_ROUTE_STATS = "MTPLX_QWEN4_PREFILL_MOE_ROUTE_STATS"
+#: Opt-in S-Mode dynamic per-group INT8 activation MoE Gate+Up prefill (Q4/Q6/Q8).
+ENV_SMODE_MOE_A8 = "MTPLX_SMODE_MOE_A8_PREFILL"
+ENV_SMODE_MOE_A8_MIN_ROWS = "MTPLX_SMODE_MOE_A8_MIN_ROWS"
+#: Optional one-expert ``w[:1]`` view binding to avoid MLX's 50 MB CB split cap.
+ENV_ONE_EXPERT_VIEW = "MTPLX_MOE_ONE_EXPERT_VIEW_BIND"
+_ONE_EXPERT_VIEW_MIN_BYTES = 50 * 1024 * 1024
+_A8_BITS = (4, 6, 8)
+_A8_GROUPS = (32, 64, 128)
+_A8_BM = 32
+_A8_BN = 64
+_A8_BK = 64
+_A8_THREADS = 128  # 4 simdgroups <= 704 M1 ceiling
+_A8_DEFAULT_MIN_ROWS = 1024
+_FALSY = frozenset({"0", "false", "no", "off", "disabled"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_SMODE_MOE_A8_ACTIVE: ContextVar[bool] = ContextVar(
+    "mtplx_smode_moe_a8_prefill_active", default=False
+)
+_ALIAS_VERIFIED_IDS: dict[int, tuple[tuple[int, ...], str, bool]] = {}
 
 BN = 64
 BK = 64
@@ -140,6 +182,8 @@ _DTYPES = (mx.bfloat16, mx.float16)
 _STATS: dict[str, int] = {
     "down_calls": 0,
     "gate_up_calls": 0,
+    "gate_up_a8_calls": 0,
+    "one_expert_views_bound": 0,
     "fallbacks": 0,
     "checks": 0,
     "check_failures": 0,
@@ -940,9 +984,11 @@ def _launch(x, row_map, w, scales, biases, idx, *, group_size, bits, paired, til
     else:
         grid = (cols * threads, tiles, 1)
     mapped = row_map is not None
+    w_bind, _keep_w = one_expert_view_if_aliased(w)
+    wu_bind, _keep_wu = (w_bind, _keep_w) if wu is w else one_expert_view_if_aliased(wu)
     (y,) = _kernel()(
         inputs=[
-            x.reshape(-1, k), w, scales, biases, wu, su, bu, tile_start, row_start,
+            x.reshape(-1, k), w_bind, scales, biases, wu_bind, su, bu, tile_start, row_start,
             row_map if mapped else _no_map(),
         ],
         template=[
@@ -1137,12 +1183,799 @@ def switch_gate_up(module, tokens, row_map, idx):
         from mtplx.kernels import prefill_moe_route_stats
 
         prefill_moe_route_stats.note(idx, int(module.gu_weight.shape[0]), int(tokens.shape[0]))
-    if not gate_up_enabled() or not _prefill_forward():
+    if not _prefill_forward():
+        return None
+    if smode_moe_a8_enabled():
+        a8_out = gate_up_a8(
+            tokens,
+            row_map,
+            module.gu_weight,
+            module.gu_scales,
+            module.gu_biases,
+            idx,
+            group_size=module.group_size,
+            bits=module.bits,
+            mode=module.mode,
+        )
+        if a8_out is not None:
+            return a8_out
+    if not gate_up_enabled():
         return None
     return gate_up(
         tokens, row_map, module.gu_weight, module.gu_scales, module.gu_biases, idx,
         group_size=module.group_size, bits=module.bits, mode=module.mode,
     )
+
+
+# ---------------------------------------------------------------------------
+# Safe One-Expert View Binding (MLX 50 MB CB Split Cap)
+# ---------------------------------------------------------------------------
+
+
+def _metal_validation_active() -> bool:
+    for var in ("MTL_SHADER_VALIDATION", "METAL_DEVICE_WRAPPER_TYPE", "MTL_DEBUG_LAYER"):
+        raw = (os.environ.get(var) or "").strip().lower()
+        if raw and raw not in _FALSY:
+            return True
+    return False
+
+
+def one_expert_view_enabled(*, default: bool = False) -> bool:
+    """True when ``w[:1]`` zero-copy view binding is allowed for >50 MB weight banks."""
+    if _metal_validation_active():
+        return False
+    raw = (os.environ.get(ENV_ONE_EXPERT_VIEW) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in _FALSY
+
+
+def one_expert_view_if_aliased(
+    arr: mx.array,
+    *,
+    force: bool = False,
+    min_bytes: int = _ONE_EXPERT_VIEW_MIN_BYTES,
+) -> tuple[mx.array, mx.array]:
+    """Return ``(view, owner)`` using ``arr[:1]`` when offset-0 aliasing is verified.
+
+    Binding a full multi-expert weight bank (e.g. 256 experts = ~450 MB) to a
+    custom ``mx.fast.metal_kernel`` charges the entire bank against MLX's ~50 MB
+    per-command-buffer byte threshold, splitting command buffers prematurely.
+    When Metal shader validation is off and ``arr[:1]`` shares the exact same
+    backing buffer address at offset 0, passing ``arr[:1]`` keeps the owner
+    strongly referenced while reporting only ``1/E`` bytes to MLX's CB heuristic.
+
+    Always returns ``(arr, arr)`` when disabled, under Metal validation, below
+    ``min_bytes``, or if offset-0 pointer equality cannot be verified.
+    """
+    if not (force and not _metal_validation_active()) and not one_expert_view_enabled():
+        return arr, arr
+    if not isinstance(arr, mx.array) or arr.ndim < 2 or int(arr.shape[0]) <= 1:
+        return arr, arr
+    if int(arr.nbytes) < int(min_bytes):
+        return arr, arr
+    key = id(arr)
+    sig = (tuple(int(d) for d in arr.shape), str(arr.dtype))
+    cached = _ALIAS_VERIFIED_IDS.get(key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        if cached[2]:
+            _STATS["one_expert_views_bound"] += 1
+            return arr[:1], arr
+        return arr, arr
+    try:
+        view = arr[:1]
+        ptr_full = int(np.asarray(arr).__array_interface__["data"][0])
+        ptr_view = int(np.asarray(view).__array_interface__["data"][0])
+        aliased = ptr_full != 0 and ptr_full == ptr_view
+    except Exception:
+        aliased = False
+    if len(_ALIAS_VERIFIED_IDS) > 4096:
+        _ALIAS_VERIFIED_IDS.clear()
+    _ALIAS_VERIFIED_IDS[key] = (sig[0], sig[1], aliased)
+    if aliased:
+        _STATS["one_expert_views_bound"] += 1
+        return arr[:1], arr
+    return arr, arr
+
+
+# ---------------------------------------------------------------------------
+# Clean-Room Opt-In S-Mode Q4/Q6/Q8 MoE A8 Gate+Up Prefill (M5+ NAX ONLY)
+# ---------------------------------------------------------------------------
+
+
+def smode_moe_a8_prefill_active() -> bool:
+    """True strictly inside an opt-in S-Mode prefill scope."""
+    return bool(_SMODE_MOE_A8_ACTIVE.get())
+
+
+@contextlib.contextmanager
+def smode_moe_a8_prefill_scope(active: bool = True) -> Iterator[None]:
+    """Activate S-Mode Q4/Q6/Q8 MoE A8 Gate+Up prefill strictly for this block."""
+    token = _SMODE_MOE_A8_ACTIVE.set(bool(active))
+    try:
+        yield
+    finally:
+        _SMODE_MOE_A8_ACTIVE.reset(token)
+
+
+def smode_moe_a8_enabled() -> bool:
+    """True ONLY in opt-in S-Mode (or explicit ``MTPLX_SMODE_MOE_A8_PREFILL=1``).
+
+    ALWAYS False in default lossless mode with unset env.
+    """
+    raw = (os.environ.get(ENV_SMODE_MOE_A8) or "").strip().lower()
+    if raw in _FALSY:
+        return False
+    if raw in _TRUTHY:
+        return True
+    return smode_moe_a8_prefill_active()
+
+
+def moe_a8_min_rows() -> int:
+    """Minimum routed rows for S-Mode Q4/Q6/Q8 MoE A8 prefill (default 1024)."""
+    raw = (os.environ.get(ENV_SMODE_MOE_A8_MIN_ROWS) or "").strip()
+    if raw:
+        try:
+            return max(64, int(raw))
+        except ValueError:
+            pass
+    return _A8_DEFAULT_MIN_ROWS
+
+
+@lru_cache(maxsize=16)
+def _quantize_tokens_a8_kernel(dtype: mx.Dtype, gs: int):
+    elems = gs // 32
+    dt_tag = "bf16" if dtype == mx.bfloat16 else "fp16"
+    src = f"""
+  const uint32_t g = threadgroup_position_in_grid.x;
+  const uint32_t row = threadgroup_position_in_grid.y;
+  const uint32_t lane = thread_index_in_simdgroup;
+  const uint32_t ng = uint32_t(K) / {gs}u;
+  if (row >= uint32_t(M) || g >= ng) return;
+
+  const uint64_t base = uint64_t(row) * uint64_t(K) + uint64_t(g) * {gs}u + uint64_t(lane) * {elems}u;
+  float vals[{elems}];
+  float lmax = 0.0f;
+  bool lnan = false;
+  #pragma unroll
+  for (uint32_t e = 0u; e < {elems}u; ++e) {{
+    const float v = float(x[base + e]);
+    vals[e] = v;
+    if (isnan(v)) {{
+      lnan = true;
+    }} else {{
+      lmax = max(lmax, fabs(v));
+    }}
+  }}
+  const float gmax = simd_max(lmax);
+  const bool any_nan = simd_any(lnan);
+  const float sc = any_nan ? NAN : ((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
+  const float inv = (any_nan || gmax <= 0.0f) ? 0.0f : (127.0f / gmax);
+
+  int32_t lsum = 0;
+  #pragma unroll
+  for (uint32_t e = 0u; e < {elems}u; ++e) {{
+    int8_t q = int8_t(0);
+    if (!any_nan && inv > 0.0f) {{
+      q = int8_t(clamp(rint(vals[e] * inv), -127.0f, 127.0f));
+    }}
+    qa[base + e] = q;
+    lsum += int32_t(q);
+  }}
+  const int32_t rsum = simd_sum(lsum);
+  if (lane == 0u) {{
+    const uint64_t soff = uint64_t(row) * uint64_t(ng) + uint64_t(g);
+    sa[soff] = sc;
+    ra[soff] = rsum;
+  }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"mtplx_moe_prefill_quant_a8_{dt_tag}_g{gs}",
+        input_names=["x"],
+        output_names=["qa", "sa", "ra"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def quantize_tokens_a8(
+    tokens: mx.array, *, group_size: int
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Quantize unique token rows ``[n_tokens, K]`` once to per-group symmetric INT8.
+
+    Returns ``(qa [n_tokens, K] int8, sa [n_tokens, K//gs] float32,
+    ra [n_tokens, K//gs] int32)`` avoiding top-k activation replication.
+    """
+    gs = int(group_size)
+    if gs not in _A8_GROUPS:
+        raise ValueError(f"unsupported group_size={gs}; expected one of {_A8_GROUPS}")
+    k = int(tokens.shape[-1])
+    x2 = tokens.reshape(-1, k)
+    n_tokens = int(x2.shape[0])
+    ng = k // gs
+    kern = _quantize_tokens_a8_kernel(x2.dtype, gs)
+    qa, sa, ra = kern(
+        inputs=[x2],
+        template=[("M", n_tokens), ("K", k)],
+        grid=(ng * 32, n_tokens, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(n_tokens, k), (n_tokens, ng), (n_tokens, ng)],
+        output_dtypes=[mx.int8, mx.float32, mx.int32],
+    )
+    return qa, sa, ra
+
+
+@lru_cache(maxsize=32)
+def _moe_a8_gate_up_kernel(dtype: mx.Dtype, bits: int, gs: int):
+    """Clean-room BM=32, BN=64, BK=64 M5 NAX INT8 MoE Gate+Up+SwiGLU kernel.
+
+    Supports affine ``bits in (4, 6, 8)`` and ``group_size in (32, 64, 128)``:
+    - ``bits == 4``: unsigned nibbles ``[0..15]`` recentered by ``-8``,
+      compensated by exact ``+8 * ra`` in ``int32``.
+    - ``bits == 6``: unsigned 6-bit codes ``[0..63]`` fit directly in signed
+      ``int8`` (``z_w = 0``), unpacked LSB-first in native checkpoint K order.
+    - ``bits == 8``: unsigned bytes ``[0..255]`` mapped to signed ``int8``
+      ``[-128..127]`` via ``XOR 0x80``, compensated by exact ``+128 * ra`` in
+      ``int32``.
+
+    Pairs 16 gate + 16 up rows per column simdgroup (32 output columns/TG),
+    computing SwiGLU directly in FP32 accumulators with zero TG handoff.
+    Uses 128 threads/TG (4 simdgroups, well below Apple7's 704-thread ceiling)
+    and is gated strictly behind ``nax_detect.nax_available()``.
+    """
+    from mtplx.kernels.v3_affine_panel import _v3_preamble
+
+    is_bf16 = dtype == mx.bfloat16
+    out_t = "bfloat" if is_bf16 else "half"
+    zw = 8 if bits == 4 else (0 if bits == 6 else 128)
+
+    if bits == 4:
+        row_bytes_expr = "size_t(KD) / 2u"
+        w_unpack = """
+      const device uint4* wp = reinterpret_cast<const device uint4*>(w_row_ptr + (k0 >> 1u) + half_r * 16u);
+      const uint4 p = wp[0];
+      const uint32_t ws[4] = {p.x, p.y, p.z, p.w};
+      #pragma unroll
+      for (uint32_t wi = 0u; wi < 4u; ++wi) {
+        const uint32_t word = ws[wi];
+        wdst[wi * 8u + 0u] = int8_t(int32_t((word >> 0u) & 0xFu) - 8);
+        wdst[wi * 8u + 1u] = int8_t(int32_t((word >> 4u) & 0xFu) - 8);
+        wdst[wi * 8u + 2u] = int8_t(int32_t((word >> 8u) & 0xFu) - 8);
+        wdst[wi * 8u + 3u] = int8_t(int32_t((word >> 12u) & 0xFu) - 8);
+        wdst[wi * 8u + 4u] = int8_t(int32_t((word >> 16u) & 0xFu) - 8);
+        wdst[wi * 8u + 5u] = int8_t(int32_t((word >> 20u) & 0xFu) - 8);
+        wdst[wi * 8u + 6u] = int8_t(int32_t((word >> 24u) & 0xFu) - 8);
+        wdst[wi * 8u + 7u] = int8_t(int32_t((word >> 28u) & 0xFu) - 8);
+      }"""
+    elif bits == 6:
+        row_bytes_expr = "(size_t(KD) * 3u) / 4u"
+        # 32 6-bit codes = 24 consecutive bytes (8 triples of 3 bytes -> 4 codes each).
+        w_unpack = """
+      const device uint8_t* src = w_row_ptr + ((k0 * 3u) >> 2u) + half_r * 24u;
+      #pragma unroll
+      for (uint32_t ti = 0u; ti < 8u; ++ti) {
+        const uint8_t b0 = src[ti * 3u + 0u];
+        const uint8_t b1 = src[ti * 3u + 1u];
+        const uint8_t b2 = src[ti * 3u + 2u];
+        wdst[ti * 4u + 0u] = int8_t(b0 & 0x3Fu);
+        wdst[ti * 4u + 1u] = int8_t(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u));
+        wdst[ti * 4u + 2u] = int8_t(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u));
+        wdst[ti * 4u + 3u] = int8_t((b2 >> 2u) & 0x3Fu);
+      }"""
+    else:
+        row_bytes_expr = "size_t(KD)"
+        # Exact unsigned [0..255] -> signed [-128..127] via XOR 0x80;
+        # compensated in exact int32 by +128 * ra[m, g].
+        w_unpack = """
+      const device uint4* wp = reinterpret_cast<const device uint4*>(w_row_ptr + k0 + half_r * 32u);
+      threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(wdst);
+      wd4[0] = wp[0] ^ uint4(0x80808080u);
+      wd4[1] = wp[1] ^ uint4(0x80808080u);"""
+
+    def _accum_body(g_expr: str) -> str:
+        udot_g = "ct_g[i]" if zw == 0 else f"(ct_g[i] + {zw} * rav)"
+        udot_u = "ct_u[i]" if zw == 0 else f"(ct_u[i] + {zw} * rav)"
+        return f"""
+      const uint32_t g = {g_expr};
+      if (lid < 32u) {{
+        if (lid < uint32_t(tile_rows)) {{
+          const uint64_t aoff = uint64_t(tg.tok_ids[lid]) * uint64_t(NG) + uint64_t(g);
+          tg.sa[lid] = sa[aoff];
+          tg.ra[lid] = ra[aoff];
+        }} else {{
+          tg.sa[lid] = 0.0f;
+          tg.ra[lid] = 0;
+        }}
+      }}
+      if (lid < 64u) {{
+        const uint32_t cg_r = lid >> 5u;
+        const uint32_t is_up = (lid >> 4u) & 1u;
+        const uint32_t c_loc = lid & 15u;
+        const size_t col = size_t(ct) * 32u + size_t(cg_r * 16u + c_loc);
+        if (is_up != 0u) {{
+          const size_t wr = size_t(expert) * size_t(UD) + size_t(UOFF) + col;
+          const size_t off = wr * size_t(NG) + size_t(g);
+          tg.sw[lid] = float(scales_u[off]);
+          tg.bw[lid] = float(biases_u[off]);
+        }} else {{
+          const size_t wr = size_t(expert) * size_t(ND) + col;
+          const size_t off = wr * size_t(NG) + size_t(g);
+          tg.sw[lid] = float(scales[off]);
+          tg.bw[lid] = float(biases[off]);
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+        if (ct_g.is_valid_element(i)) {{
+          const auto coord = ct_g.get_multidimensional_index(i);
+          const uint32_t ln = uint32_t(coord[0]);
+          const uint32_t lm = rg * 16u + uint32_t(coord[1]);
+          const float sav = tg.sa[lm];
+          const int32_t rav = tg.ra[lm];
+          const uint32_t gi = cg * 32u + ln;
+          const uint32_t ui = cg * 32u + 16u + ln;
+          if (isnan(sav)) {{
+            acc_g[i] = sav;
+            acc_u[i] = sav;
+          }} else {{
+            const int32_t ug = {udot_g};
+            const int32_t uu = {udot_u};
+            acc_g[i] = fma(sav, fma(tg.sw[gi], float(ug), tg.bw[gi] * float(rav)), acc_g[i]);
+            acc_u[i] = fma(sav, fma(tg.sw[ui], float(uu), tg.bw[ui] * float(rav)), acc_u[i]);
+          }}
+        }}
+      }}"""
+
+    if gs == 32:
+        k_body = f"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+    }}
+    mm.run(sA_lo, sBg_lo, ct_g);
+    mm.run(sA_lo, sBu_lo, ct_u);
+    {{ {_accum_body("k0 / 32u")} }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+    }}
+    mm.run(sA_hi, sBg_hi, ct_g);
+    mm.run(sA_hi, sBu_hi, ct_u);
+    {{ {_accum_body("(k0 + 32u) / 32u")} }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+    elif gs == 64:
+        k_body = f"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+      if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+    }}
+    mm.run(sA_lo, sBg_lo, ct_g);
+    mm.run(sA_lo, sBu_lo, ct_u);
+    mm.run(sA_hi, sBg_hi, ct_g);
+    mm.run(sA_hi, sBu_hi, ct_u);
+    {{ {_accum_body("k0 / 64u")} }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+    else:
+        k_body = f"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((k0 & 64u) == 0u) {{
+      #pragma unroll
+      for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+        if (ct_g.is_valid_element(i)) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+      }}
+    }}
+    mm.run(sA_lo, sBg_lo, ct_g);
+    mm.run(sA_lo, sBu_lo, ct_u);
+    mm.run(sA_hi, sBg_hi, ct_g);
+    mm.run(sA_hi, sBu_hi, ct_u);
+    if ((k0 & 64u) == 64u) {{
+      {_accum_body("k0 / 128u")}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);"""
+
+    src = f"""
+  constexpr uint32_t BM = 32u;
+  constexpr uint32_t NG = uint32_t(KD) / {gs}u;
+  constexpr size_t ROW_BYTES = {row_bytes_expr};
+
+  const int ct = int(threadgroup_position_in_grid.x);
+  const int tile = int(threadgroup_position_in_grid.y);
+  if (tile >= int(tile_start[ED])) return;
+
+  int lo = 0;
+  int hi = ED - 1;
+  while (lo < hi) {{
+    const int mid = (lo + hi + 1) >> 1;
+    if (int(tile_start[mid]) <= tile) {{
+      lo = mid;
+    }} else {{
+      hi = mid - 1;
+    }}
+  }}
+  const int expert = lo;
+  const int row0 = int(row_start[expert]) + (tile - int(tile_start[expert])) * int(BM);
+  const int tile_rows = min(int(BM), int(row_start[expert + 1]) - row0);
+  if (tile_rows <= 0) return;
+
+  const uint32_t sg = simdgroup_index_in_threadgroup;
+  const uint32_t lane = thread_index_in_simdgroup;
+  const uint32_t lid = sg * 32u + lane;
+  const uint32_t rg = sg >> 1u;
+  const uint32_t cg = sg & 1u;
+
+  struct TgMem {{
+    int8_t a[32 * 64];
+    int8_t w[64 * 64];
+    float sw[64];
+    float bw[64];
+    float sa[32];
+    int32_t ra[32];
+    uint32_t tok_ids[32];
+  }};
+  threadgroup TgMem tg;
+
+  if (lid < 32u) {{
+    tg.tok_ids[lid] = (int(lid) < tile_rows) ? row_map[row0 + int(lid)] : 0u;
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 16, 32, false, true, false,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroup> mm;
+
+  auto tA = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
+      &tg.a[rg * 16u * 64u], extents<int, 64, 16>());
+  auto tBg = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
+      &tg.w[cg * 32u * 64u], extents<int, 64, 16>());
+  auto tBu = tensor<threadgroup int8_t, extents<int, 64, 16>, tensor_inline>(
+      &tg.w[(cg * 32u + 16u) * 64u], extents<int, 64, 16>());
+  auto sA_lo = tA.slice<32, 16>(0, 0);
+  auto sA_hi = tA.slice<32, 16>(32, 0);
+  auto sBg_lo = tBg.slice<32, 16>(0, 0);
+  auto sBg_hi = tBg.slice<32, 16>(32, 0);
+  auto sBu_lo = tBu.slice<32, 16>(0, 0);
+  auto sBu_hi = tBu.slice<32, 16>(32, 0);
+  auto ct_g = mm.get_destination_cooperative_tensor<decltype(sA_lo), decltype(sBg_lo), int32_t>();
+  auto ct_u = mm.get_destination_cooperative_tensor<decltype(sA_lo), decltype(sBu_lo), int32_t>();
+
+  float acc_g[16];
+  float acc_u[16];
+  #pragma unroll
+  for (uint16_t i = 0u; i < 16u; ++i) {{
+    acc_g[i] = 0.0f;
+    acc_u[i] = 0.0f;
+  }}
+
+  const uint32_t w_r = lid >> 1u;     // 0..63
+  const uint32_t half_r = lid & 1u;   // 0..1 (32 values each)
+  const uint32_t w_cg = w_r >> 5u;
+  const uint32_t w_is_up = (w_r >> 4u) & 1u;
+  const uint32_t w_cloc = w_r & 15u;
+  const size_t w_col = size_t(ct) * 32u + size_t(w_cg * 16u + w_cloc);
+  const device uint8_t* w_row_ptr = (w_is_up != 0u)
+      ? (reinterpret_cast<const device uint8_t*>(wu)
+         + (size_t(expert) * size_t(UD) + size_t(UOFF) + w_col) * ROW_BYTES)
+      : (reinterpret_cast<const device uint8_t*>(w)
+         + (size_t(expert) * size_t(ND) + w_col) * ROW_BYTES);
+  threadgroup int8_t* wdst = &tg.w[w_r * 64u + half_r * 32u];
+
+  const uint32_t a_r = lid >> 2u;     // 0..31
+  const uint32_t a_c = (lid & 3u) * 16u;
+  const bool a_live = int(a_r) < tile_rows;
+  const device int8_t* a_row_ptr = qa + uint64_t(tg.tok_ids[a_r]) * uint64_t(KD) + uint64_t(a_c);
+  threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg.a[a_r * 64u + a_c]);
+
+  for (uint32_t k0 = 0u; k0 < uint32_t(KD); k0 += 64u) {{
+    *a_dst = a_live
+        ? *reinterpret_cast<const device uint4*>(a_row_ptr + k0)
+        : uint4(0u);
+    {{
+      {w_unpack}
+    }}
+    {k_body}
+  }}
+
+  const int sg_rows = clamp(tile_rows - int(rg * 16u), 0, 16);
+  if (sg_rows > 0) {{
+    device {out_t}* out_base = y
+        + size_t(row0 + int(rg * 16u)) * size_t(OUTC)
+        + size_t(ct) * 32u + size_t(cg * 16u);
+    #pragma unroll
+    for (uint16_t i = 0u; i < ct_g.get_capacity(); ++i) {{
+      if (ct_g.is_valid_element(i)) {{
+        const auto coord = ct_g.get_multidimensional_index(i);
+        const int lc = int(coord[0]);
+        const int lr = int(coord[1]);
+        if (lr < sg_rows) {{
+          const float gv = acc_g[i];
+          const float uv = acc_u[i];
+          const float act = gv / (1.0f + metal::exp(-gv));
+          out_base[size_t(lr) * size_t(OUTC) + size_t(lc)] = {out_t}(act * uv);
+        }}
+      }}
+    }}
+  }}
+"""
+    dt_tag = "bf16" if is_bf16 else "fp16"
+    return mx.fast.metal_kernel(
+        name=f"mtplx_prefill_moe_a8_gu_{dt_tag}_b{bits}_g{gs}",
+        input_names=[
+            "qa", "sa", "ra",
+            "w", "scales", "biases",
+            "wu", "scales_u", "biases_u",
+            "tile_start", "row_start", "row_map",
+        ],
+        output_names=["y"],
+        header=_v3_preamble(use_mpp=True, dtype=dtype),
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def gate_up_a8_applies(
+    tokens: Any,
+    row_map: Any,
+    w: Any,
+    scales: Any,
+    biases: Any,
+    idx: Any,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str = "affine",
+    up: tuple[Any, Any, Any] | None = None,
+    min_rows_override: int | None = None,
+) -> bool:
+    """Metadata-only check for S-Mode Q4/Q6/Q8 MoE A8 Gate+Up prefill."""
+    if not nax_detect.nax_available():
+        return False
+    if not mx.metal.is_available():
+        return False
+    try:
+        if mx.default_device() != mx.gpu:
+            return False
+    except Exception:
+        return False
+    b = int(bits)
+    gs = int(group_size)
+    if str(mode or "affine").lower() != "affine" or b not in _A8_BITS or gs not in _A8_GROUPS:
+        return False
+    if tokens.dtype not in _DTYPES or tokens.ndim != 3 or int(tokens.shape[1]) != 1:
+        return False
+    if biases is None or scales.dtype != tokens.dtype or biases.dtype != tokens.dtype:
+        return False
+    if idx is None or idx.ndim != 1 or idx.dtype != mx.uint32:
+        return False
+    if row_map is None or row_map.ndim != 1 or row_map.dtype != mx.uint32:
+        return False
+    rows = int(idx.shape[0])
+    floor = moe_a8_min_rows() if min_rows_override is None else int(min_rows_override)
+    if rows < floor or int(row_map.shape[0]) != rows:
+        return False
+    if w.ndim != 3 or w.dtype != mx.uint32:
+        return False
+    n = int(w.shape[1])
+    k_bits = int(w.shape[2]) * 32
+    if k_bits % b != 0:
+        return False
+    k = k_bits // b
+    k_align = max(_A8_BK, gs)
+    if k < k_align or (k % k_align) != 0 or int(tokens.shape[-1]) != k:
+        return False
+    if up is None:
+        if n % _A8_BN != 0:
+            return False
+    else:
+        wu, su, bu = up
+        if n % (_A8_BN // 2) != 0:
+            return False
+        if tuple(int(d) for d in wu.shape) != tuple(int(d) for d in w.shape) or wu.dtype != w.dtype:
+            return False
+        if tuple(int(d) for d in su.shape) != tuple(int(d) for d in scales.shape) or su.dtype != scales.dtype:
+            return False
+        if bu is None or tuple(int(d) for d in bu.shape) != tuple(int(d) for d in biases.shape) or bu.dtype != biases.dtype:
+            return False
+    return True
+
+
+def gate_up_a8(
+    tokens: mx.array,
+    row_map: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    idx: mx.array,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str = "affine",
+    up: tuple[mx.array, mx.array, mx.array] | None = None,
+    min_rows_override: int | None = None,
+) -> mx.array | None:
+    """Execute S-Mode Q4/Q6/Q8 MoE A8 Gate+Up+SwiGLU prefill, or ``None`` if ineligible."""
+    if not gate_up_a8_applies(
+        tokens,
+        row_map,
+        w,
+        scales,
+        biases,
+        idx,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        up=up,
+        min_rows_override=min_rows_override,
+    ):
+        return None
+    assert biases is not None
+    b = int(bits)
+    gs = int(group_size)
+    rows = int(idx.shape[0])
+    experts = int(w.shape[0])
+    n = int(w.shape[1])
+    k = (int(w.shape[2]) * 32) // b
+    if up is None:
+        wu, su, bu, up_rows, up_offset, out_cols = w, scales, biases, n, n // 2, n // 2
+    else:
+        wu, su, bu = up
+        up_rows, up_offset, out_cols = int(wu.shape[1]), 0, n
+    qa, sa, ra = quantize_tokens_a8(tokens, group_size=gs)
+    tile_start, row_start = _schedule(idx, experts, _A8_BM)
+    tiles = (rows + _A8_BM - 1) // _A8_BM + experts
+    cols = out_cols // (_A8_BN // 2)
+    # Default-ON one-expert view binding inside S-Mode A8 prefill (when validation off)
+    # avoids MLX splitting command buffers at the 50 MB buffer-accountant cap.
+    use_view = one_expert_view_enabled(default=True)
+    w_bind, _keep_w = one_expert_view_if_aliased(w, force=use_view)
+    wu_bind, _keep_wu = (
+        (w_bind, _keep_w)
+        if wu is w
+        else one_expert_view_if_aliased(wu, force=use_view)
+    )
+    kern = _moe_a8_gate_up_kernel(tokens.dtype, b, gs)
+    (y,) = kern(
+        inputs=[qa, sa, ra, w_bind, scales, biases, wu_bind, su, bu, tile_start, row_start, row_map],
+        template=[
+            ("KD", k),
+            ("ND", n),
+            ("UD", up_rows),
+            ("UOFF", up_offset),
+            ("OUTC", out_cols),
+            ("ED", experts),
+        ],
+        grid=(cols * _A8_THREADS, tiles, 1),
+        threadgroup=(_A8_THREADS, 1, 1),
+        output_shapes=[(rows, out_cols)],
+        output_dtypes=[tokens.dtype],
+    )
+    _STATS["gate_up_a8_calls"] += 1
+    return y.reshape(rows, 1, out_cols)
+
+
+def _unpack_affine_u32_np(w_u32: np.ndarray, *, bits: int, k: int) -> np.ndarray:
+    """Unpack LSB-first MLX affine ``uint32`` codes (4, 6, or 8 bits) to unsigned ``int32``."""
+    raw_bytes = np.ascontiguousarray(w_u32, dtype=np.uint32).view(np.uint8)
+    lead = w_u32.shape[:-1]
+    flat = raw_bytes.reshape(-1, raw_bytes.shape[-1])
+    if bits == 4:
+        lo = (flat & 0x0F).astype(np.int32)
+        hi = ((flat >> 4) & 0x0F).astype(np.int32)
+        out = np.empty((flat.shape[0], k), dtype=np.int32)
+        out[:, 0::2] = lo
+        out[:, 1::2] = hi
+        return out.reshape(*lead, k)
+    if bits == 6:
+        triples = flat.reshape(flat.shape[0], k // 4, 3).astype(np.int32)
+        b0, b1, b2 = triples[..., 0], triples[..., 1], triples[..., 2]
+        out = np.empty((flat.shape[0], k // 4, 4), dtype=np.int32)
+        out[..., 0] = b0 & 0x3F
+        out[..., 1] = ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)
+        out[..., 2] = ((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4)
+        out[..., 3] = (b2 >> 2) & 0x3F
+        return out.reshape(*lead, k)
+    if bits == 8:
+        return flat.astype(np.int32).reshape(*lead, k)
+    raise ValueError(f"unsupported bits={bits}")
+
+
+def moe_a8_reference_np(
+    tokens_f32: np.ndarray,
+    row_map: np.ndarray,
+    w_u32: np.ndarray,
+    scales_f32: np.ndarray,
+    biases_f32: np.ndarray,
+    idx: np.ndarray,
+    *,
+    group_size: int,
+    bits: int,
+    up: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Pure-CPU NumPy oracle matching ``_moe_a8_gate_up_kernel`` integer arithmetic.
+
+    Verifies Q4 (``-8`` + ``8*ra``), Q6 (direct unsigned ``[0..63]``), and Q8
+    (``XOR 0x80`` + ``128*ra``) recentering identities plus FP32 SwiGLU.
+    """
+    b = int(bits)
+    gs = int(group_size)
+    x2 = np.asarray(tokens_f32, dtype=np.float32)
+    if x2.ndim == 3:
+        x2 = x2[:, 0, :]
+    n_tok, k = x2.shape
+    ng = k // gs
+    xg = x2.reshape(n_tok, ng, gs)
+    has_nan = np.isnan(xg).any(axis=-1)
+    safe = np.where(np.isnan(xg), 0.0, np.abs(xg))
+    gmax = safe.max(axis=-1)
+    sa = np.where(has_nan, np.nan, np.where(gmax > 0.0, gmax / 127.0, 0.0)).astype(np.float32)
+    inv = np.where(has_nan | (gmax <= 0.0), 0.0, 127.0 / np.where(gmax > 0.0, gmax, 1.0))
+    qa = np.where(
+        has_nan[..., None],
+        0,
+        np.clip(np.rint(xg * inv[..., None]), -127.0, 127.0),
+    ).astype(np.int8)
+    ra = qa.astype(np.int32).sum(axis=-1)  # [n_tok, ng]
+
+    wu_all = _unpack_affine_u32_np(w_u32, bits=b, k=k)
+    if up is None:
+        half_n = wu_all.shape[1] // 2
+        wg_u, wu_u = wu_all[:, :half_n, :], wu_all[:, half_n:, :]
+        sg, su = scales_f32[:, :half_n, :], scales_f32[:, half_n:, :]
+        bg, bu = biases_f32[:, :half_n, :], biases_f32[:, half_n:, :]
+    else:
+        wg_u = wu_all
+        wu_u = _unpack_affine_u32_np(up[0], bits=b, k=k)
+        sg, bg = scales_f32, biases_f32
+        su, bu = up[1], up[2]
+
+    def _to_signed(u: np.ndarray) -> tuple[np.ndarray, int]:
+        if b == 4:
+            return (u - 8).astype(np.int8), 8
+        if b == 6:
+            return u.astype(np.int8), 0
+        # Exact XOR 0x80 bijective map [0..255] -> [-128..127].
+        return (u.astype(np.uint8) ^ np.uint8(0x80)).view(np.int8), 128
+
+    wg_s, zw = _to_signed(wg_u)
+    wu_s, _ = _to_signed(wu_u)
+
+    rows = int(idx.shape[0])
+    out_c = wg_s.shape[1]
+    out = np.zeros((rows, out_c), dtype=np.float32)
+    for r in range(rows):
+        t = int(row_map[r])
+        e = int(idx[r])
+        acc_g = np.zeros((out_c,), dtype=np.float32)
+        acc_u = np.zeros((out_c,), dtype=np.float32)
+        for g in range(ng):
+            sav = float(sa[t, g])
+            if np.isnan(sav):
+                acc_g[:] = np.nan
+                acc_u[:] = np.nan
+                continue
+            rav = int(ra[t, g])
+            q_vec = qa[t, g].astype(np.int32)
+            dg = wg_s[e, :, g * gs : (g + 1) * gs].astype(np.int32) @ q_vec + zw * rav
+            du = wu_s[e, :, g * gs : (g + 1) * gs].astype(np.int32) @ q_vec + zw * rav
+            acc_g += sav * (sg[e, :, g] * dg.astype(np.float32) + bg[e, :, g] * float(rav))
+            acc_u += sav * (su[e, :, g] * du.astype(np.float32) + bu[e, :, g] * float(rav))
+        neg = acc_g < 0.0
+        pos_g = np.where(neg, 0.0, acc_g)
+        neg_g = np.where(neg, acc_g, 0.0)
+        exp_neg = np.exp(neg_g)
+        silu_g = np.where(
+            neg,
+            neg_g * (exp_neg / (1.0 + exp_neg)),
+            pos_g / (1.0 + np.exp(-pos_g)),
+        )
+        silu_g = np.where(np.isnan(acc_g), np.nan, silu_g)
+        out[r] = silu_g * acc_u
+    return out.reshape(rows, 1, out_c)
 
 
 def switch_down(down_proj, h, idx):

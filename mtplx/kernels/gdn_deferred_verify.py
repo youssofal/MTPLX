@@ -190,11 +190,15 @@ def empty_capture(
     hv: int,
     hk: int,
     hd: int = _HD,
-    dtype: mx.Dtype = mx.bfloat16,
+    dtype: Optional[mx.Dtype] = None,
     batched: bool = True,
 ) -> DeferredGDNCapture:
     """Zero-initialized static-shape capture for the first round (when ``prev_keep == 0``)."""
 
+    if dtype is None:
+        from mtplx.kernels import gdn_conv_norm
+
+        dtype = gdn_conv_norm.default_gdn_probe_dtype()
     prev_max_i = int(prev_max)
     if prev_max_i < 0 or prev_max_i > MAX_PREV:
         raise ValueError(f"prev_max must be in 0..{MAX_PREV}, got {prev_max_i}")
@@ -215,11 +219,15 @@ def empty_packed_capture(
     hv: int,
     hk: int,
     hd: int = _HD,
-    dtype: mx.Dtype = mx.bfloat16,
+    dtype: Optional[mx.Dtype] = None,
     batched: bool = True,
 ) -> DeferredGDNPackedCapture:
     """Zero-initialized static-shape packed capture ``(proj, k, v)`` for ``prev_keep == 0``."""
 
+    if dtype is None:
+        from mtplx.kernels import gdn_conv_norm
+
+        dtype = gdn_conv_norm.default_gdn_probe_dtype()
     prev_max_i = int(prev_max)
     if prev_max_i < 0 or prev_max_i > MAX_PREV:
         raise ValueError(f"prev_max must be in 0..{MAX_PREV}, got {prev_max_i}")
@@ -375,12 +383,16 @@ def gate_tables(
 
 
 def warm_tables(
-    dtypes: tuple[mx.Dtype, ...] = _SUPPORTED_DTYPES,
+    dtypes: Optional[tuple[mx.Dtype, ...]] = None,
     contexts: tuple[str, ...] = CONTEXTS,
     gate_types: tuple[str, ...] = SUPPORTED_GATE_TYPES,
 ) -> None:
     """Build and cache lookup tables outside any ``mx.compile`` trace."""
 
+    if dtypes is None:
+        from mtplx.kernels import gdn_conv_norm
+
+        dtypes = gdn_conv_norm.gdn_probe_dtypes()
     for dtype in dtypes:
         _rows.beta_table(dtype)
         for context in contexts:
@@ -486,7 +498,7 @@ _SEPARATE_PROJ_PREAMBLE = r"""
 _SOURCE = r"""
     constexpr int NSG = THREADS / 32;
     constexpr int PBUF = PREV_MAX > 0 ? PREV_MAX : 1;
-    constexpr float INV_SCALE = 0.08838834764831845f;   // 128^-0.5
+    const float inv_scale = metal::precise::rsqrt(float(HD));
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid / 32u;
@@ -563,8 +575,12 @@ _SOURCE = r"""
         for (int s = 0; s < S; ++s) {
             const T cur_val = CUR_QKV_AT(s, g);
             const float x3 = (float)cur_val;
-            const float acc = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-            const float sv = acc / (1.0f + metal::exp(-acc));
+            float acc = 0.0f;
+            acc = metal::fma(w0, x0, acc);
+            acc = metal::fma(w1, x1, acc);
+            acc = metal::fma(w2, x2, acc);
+            acc = metal::fma(w3, x3, acc);
+            const float sv = metal::precise::divide(acc, 1.0f + metal::precise::exp(-acc));
             if (i >= 2u * (uint)HD) {
                 const T v_val = (T)sv;
                 vn[s * HD + (int)(i - 2u * (uint)HD)] = v_val;
@@ -637,12 +653,14 @@ _SOURCE = r"""
     if (tid < 2u * (uint)HD) {
         const uint h0 = (sg / 4u) * 4u;
         for (int s = 0; s < S; ++s) {
-            const float ssum = part[s * 8 + (int)h0] + part[s * 8 + (int)h0 + 1]
-                             + part[s * 8 + (int)h0 + 2] + part[s * 8 + (int)h0 + 3];
-            const float inv = metal::rsqrt(ssum + 1e-6f);
+            float ssum = 0.0f;
+            for (uint hsg = 0u; hsg < 4u; ++hsg) {
+                ssum = metal::fma(1.0f, part[s * 8 + (int)(h0 + hsg)], ssum);
+            }
+            const float inv = metal::precise::rsqrt(ssum + 1e-6f);
             const float normed = own[s] * inv;
             if (tid < (uint)HD) {
-                const T value = (T)(normed * INV_SCALE);
+                const T value = (T)(normed * inv_scale);
                 qn[s * HD + (int)tid] = value;
             } else {
                 const T value = (T)normed;
@@ -947,11 +965,8 @@ def _kernel(
     )
 
 
-@lru_cache(maxsize=1)
-def serving_threads() -> int:
-    """The first layout of ``THREAD_LAYOUTS`` this GPU dispatches (0 when none does)."""
-
-    dtype = mx.bfloat16
+@lru_cache(maxsize=4)
+def _serving_threads_for(dtype: mx.Dtype) -> int:
     hv, hk, hd = 32, 16, _HD
     _hv, _hk, _hd, _qk, v_dim, c = _dims(hv, hk, hd)
     cap = empty_packed_capture(4, hv=hv, hk=hk, hd=hd, dtype=dtype, batched=True)
@@ -977,6 +992,17 @@ def serving_threads() -> int:
         except Exception:  # noqa: BLE001 - try the next narrower threadgroup layout
             continue
     return 0
+
+
+def serving_threads(dtype: Optional[mx.Dtype] = None) -> int:
+    """The first layout of ``THREAD_LAYOUTS`` this GPU dispatches (0 when none does)."""
+    from mtplx.kernels import gdn_conv_norm
+
+    return _serving_threads_for(gdn_conv_norm.default_gdn_probe_dtype(dtype))
+
+
+serving_threads.cache_clear = _serving_threads_for.cache_clear  # type: ignore[attr-defined]
+serving_threads.cache_info = _serving_threads_for.cache_info  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -1245,7 +1271,7 @@ def deferred_gdn_verify_step(
     pk_arr = _normalize_prev_keep(prev_keep)
     tables = gate_tables(dtype, context, output_gate_type)
     if threads is None:
-        threads = serving_threads()
+        threads = serving_threads(dtype)
     if not threads:
         raise RuntimeError("this GPU dispatches none of the deferred GDN kernel threadgroup layouts")
 
@@ -1636,7 +1662,7 @@ def stock_deferred_reference(
     )
 
 
-def _probe() -> Optional[str]:
+def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
     """None when the deferred kernel equals stock replay + rows bit-for-bit on this GPU."""
 
     from mtplx.kernels import gdn_conv_norm
@@ -1645,15 +1671,16 @@ def _probe() -> Optional[str]:
     _ops, why = _rows._library_ops()
     if why is not None:
         return why
-    if not gdn_conv_norm.device_supports_gdn_conv_norm_rows():
+    dtypes = gdn_conv_norm.gdn_probe_dtypes(dtype)
+    if not gdn_conv_norm.device_supports_gdn_conv_norm_rows(dtypes[0]):
         return "the rows kernel this cut folds is off on this GPU"
-    warm_tables()
-    if not serving_threads():
+    warm_tables(dtypes=dtypes)
+    if not serving_threads(dtypes[0]):
         return "this GPU dispatches none of the deferred GDN kernel threadgroup layouts"
 
     for hv, hk, hd in _PROBE_GEOMETRIES:
         _hv, _hk, _hd, _qk, v_dim, c = _dims(hv, hk, hd)
-        for dtype in _SUPPORTED_DTYPES:
+        for dtype in dtypes:
             for gate_type, norm_cls in (("sigmoid", SigmoidRMSNormGated), ("silu", SiLURMSNormGated)):
                 norm = norm_cls(hd)
                 norm.weight = (1.0 + 0.2 * mx.random.normal((hd,), key=mx.random.key(19))).astype(dtype)

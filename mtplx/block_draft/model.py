@@ -432,8 +432,18 @@ class BlockDrafter(nn.Module):
         stash = None
         anchor_id = block[0, 0]
         for index, layer in enumerate(self.layers):
-            mask = self._mask(index, ring, position)
-            out = layer(x, residual, (ring.keys[index], ring.values[index]), position, mask)
+            rk = ring.keys[index]
+            rv = ring.values[index]
+            layer_win = spec.layers[index].window
+            ctx_skip = 0
+            if layer_win is not None and rk is not None:
+                ctx_len = ring.end - ring.start
+                ctx_skip = min(ctx_len, max(0, position - (layer_win - 1) - ring.start))
+                if ctx_skip > 0:
+                    rk = rk[:, :, ctx_skip:, :]
+                    rv = rv[:, :, ctx_skip:, :]
+            mask = self._mask(index, ring, position, ctx_skip=ctx_skip)
+            out = layer(x, residual, (rk, rv), position, mask)
             next_norm = self.layers[index + 1].input_layernorm if index + 1 < len(self.layers) else self.norm
             if spec.head is ProposalHead.CODE_BRIDGE:
                 x, residual, stash = self.bridge(out, index, anchor_id, next_norm)
@@ -465,8 +475,10 @@ class BlockDrafter(nn.Module):
             vocab_size=spec.vocab_size,
         )
 
-    def _mask(self, index: int, ring: ContextRing, position: int) -> mx.array:
-        """Which keys each block row sees: ``[rows, context + rows]`` booleans."""
+    def _mask(
+        self, index: int, ring: ContextRing, position: int, *, ctx_skip: int = 0
+    ) -> mx.array:
+        """Which keys each block row sees: ``[rows, context - ctx_skip + rows]`` booleans."""
 
         attention = self.spec.layers[index]
         rows = self.spec.block_size
@@ -476,11 +488,12 @@ class BlockDrafter(nn.Module):
             if attention.causal
             else mx.ones((rows, rows), dtype=mx.bool_)
         )
-        ctx_len = ring.end - ring.start
+        eff_start = ring.start + max(0, int(ctx_skip))
+        ctx_len = ring.end - eff_start
         if ctx_len <= 0 or ring.keys[index] is None:
             return sees_block
         row_pos = mx.arange(position, position + rows)[:, None]
-        context_pos = mx.arange(ring.start, ring.end)[None, :]
+        context_pos = mx.arange(eff_start, ring.end)[None, :]
         sees_context = mx.ones((rows, ctx_len), dtype=mx.bool_)
         if attention.window is not None:
             sees_context = (row_pos - context_pos) < attention.window

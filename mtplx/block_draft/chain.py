@@ -139,6 +139,222 @@ def accept_chain(
     return ChainOutcome(len(tokens), sample_from_distribution(p_rows[-1], rng), accept)
 
 
+def batched_target_distributions(
+    logits: mx.array,
+    sampler: Sampler,
+) -> tuple[mx.array, mx.array]:
+    """Compute filtered sparse target distributions ``(p_ids, p_probs)`` in one batched graph.
+
+    Applies temperature scaling, full-vocabulary ``logsumexp``, top-k truncation,
+    nucleus ``top_p`` masking, and row renormalization across all verify rows
+    without any host synchronization or per-row Python loop.
+    """
+    rows, vocab = int(logits.shape[0]), int(logits.shape[-1])
+    if sampler.greedy:
+        best = mx.argmax(logits.reshape(rows, vocab), axis=-1).astype(mx.int32)[:, None]
+        ones = mx.ones((rows, 1), dtype=mx.float32)
+        return best, ones
+    if sampler.top_k <= 0:
+        raise ValueError("batched_target_distributions requires sampler.top_k > 0")
+    scaled = logits.reshape(rows, vocab).astype(mx.float32) / float(sampler.temperature)
+    log_total = mx.logsumexp(scaled, axis=-1, keepdims=True)
+    width = min(int(sampler.top_k), vocab)
+    ids = mx.argpartition(-scaled, kth=width - 1, axis=-1)[:, :width]
+    vals = mx.take_along_axis(scaled, ids, axis=-1)
+    order = mx.argsort(-vals, axis=-1)
+    sorted_ids = mx.take_along_axis(ids, order, axis=-1).astype(mx.int32)
+    sorted_vals = mx.take_along_axis(vals, order, axis=-1)
+    raw_probs = mx.exp(sorted_vals - log_total)
+    return _filter_and_renorm_top_p(sorted_ids, raw_probs, top_p=float(sampler.top_p))
+
+
+def _filter_and_renorm_top_p(
+    sorted_ids: mx.array,
+    raw_probs: mx.array,
+    *,
+    top_p: float,
+) -> tuple[mx.array, mx.array]:
+    probs_f32 = raw_probs.astype(mx.float32)
+    if 0.0 < top_p < 1.0:
+        before = mx.cumsum(probs_f32, axis=-1) - probs_f32
+        keep = before < mx.array(float(top_p), dtype=mx.float32)
+        # Always retain rank-0 token even if floating rounding pushes before >= top_p.
+        first_col = mx.arange(int(probs_f32.shape[-1]), dtype=mx.int32)[None, :] == 0
+        masked = mx.where(mx.logical_or(keep, first_col), probs_f32, mx.array(0.0, dtype=mx.float32))
+    else:
+        masked = probs_f32
+    totals = mx.sum(masked, axis=-1, keepdims=True)
+    normed = mx.where(totals > 0.0, masked / mx.maximum(totals, mx.array(1e-30, dtype=mx.float32)), masked)
+    return sorted_ids.astype(mx.int32), normed.astype(mx.float32)
+
+
+def batched_stochastic_accept(
+    draft_ids: mx.array,
+    q_ids: mx.array,
+    q_probs: mx.array,
+    p_ids: mx.array,
+    p_probs: mx.array,
+    u_accept: mx.array,
+    u_sample: mx.array,
+    *,
+    use_metal: bool | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Batched GPU/CPU Class-B exact speculative rejection sampling.
+
+    Eliminates per-position host synchronizations and Python dict allocations.
+    Uses the single-launch 32-thread Metal kernel ``batched_sparse_accept`` on
+    Metal GPU for ``W_Q, W_P <= 128``, and a pure-MLX vectorized graph on CPU
+    or wider supports.
+
+    Returns lazy ``(decision [2] int32 = (accepted, next_token), accept_probs [D] float32)``.
+    """
+    drafts = int(draft_ids.shape[0])
+    if drafts == 0:
+        p0 = p_probs.reshape(1, -1)[0].astype(mx.float32)
+        id0 = p_ids.reshape(1, -1)[0].astype(mx.int32)
+        tok = _mlx_sample_row(id0, p0, u_sample.reshape(-1)[0].astype(mx.float32))
+        return mx.stack([mx.array(0, dtype=mx.int32), tok], axis=0), mx.zeros((0,), dtype=mx.float32)
+
+    w_q = int(q_ids.shape[1])
+    w_p = int(p_ids.shape[1])
+    want_metal = (
+        (mx.metal.is_available() and mx.default_device() == mx.gpu)
+        if use_metal is None
+        else bool(use_metal)
+    )
+    if want_metal and w_q <= 128 and w_p <= 128:
+        from .kernels import batched_sparse_accept
+
+        return batched_sparse_accept(
+            draft_ids, q_ids, q_probs, p_ids, p_probs, u_accept, u_sample
+        )
+
+    d_ids = draft_ids.reshape(drafts).astype(mx.int32)
+    qi = q_ids.reshape(drafts, w_q).astype(mx.int32)
+    qp = q_probs.reshape(drafts, w_q).astype(mx.float32)
+    pi = p_ids.reshape(drafts + 1, w_p).astype(mx.int32)
+    pp = p_probs.reshape(drafts + 1, w_p).astype(mx.float32)
+    ua = u_accept.reshape(drafts).astype(mx.float32)
+    us = u_sample.reshape(-1)[0].astype(mx.float32)
+
+    p_tok = mx.sum(mx.where(pi[:drafts] == d_ids[:, None], pp[:drafts], 0.0), axis=-1)
+    q_tok = mx.sum(mx.where(qi == d_ids[:, None], qp, 0.0), axis=-1)
+    ratio = mx.minimum(
+        mx.array(1.0, dtype=mx.float32),
+        p_tok / mx.maximum(q_tok, mx.array(1e-30, dtype=mx.float32)),
+    )
+    alpha = mx.where(
+        q_tok > 0.0,
+        ratio,
+        mx.where(p_tok > 0.0, mx.array(1.0, dtype=mx.float32), mx.array(0.0, dtype=mx.float32)),
+    )
+    rejected = ua >= alpha
+    positions = mx.arange(drafts, dtype=mx.int32)
+    accepted = mx.min(mx.where(rejected, positions, mx.array(drafts, dtype=mx.int32)))
+
+    # Select row `min(accepted, drafts - 1)` for residual, or `drafts` for bonus.
+    rej_row = mx.minimum(accepted, mx.array(drafts - 1, dtype=mx.int32))
+    p_id_r = pi[rej_row]  # [W_P]
+    p_pr_r = pp[rej_row]  # [W_P]
+    q_id_r = qi[rej_row]  # [W_Q]
+    q_pr_r = qp[rej_row]  # [W_Q]
+    q_at_p = mx.sum(
+        mx.where(p_id_r[:, None] == q_id_r[None, :], q_pr_r[None, :], 0.0),
+        axis=-1,
+    )
+    res = mx.maximum(p_pr_r - q_at_p, mx.array(0.0, dtype=mx.float32))
+    res_sum = mx.sum(res)
+    res_norm = mx.where(
+        res_sum > 0.0,
+        res / mx.maximum(res_sum, mx.array(1e-30, dtype=mx.float32)),
+        p_pr_r,
+    )
+    is_bonus = accepted == drafts
+    draw_ids = mx.where(is_bonus, pi[drafts], p_id_r)
+    draw_probs = mx.where(is_bonus, pp[drafts], res_norm)
+    next_tok = _mlx_sample_row(draw_ids, draw_probs, us)
+    decision = mx.stack([accepted.astype(mx.int32), next_tok.astype(mx.int32)], axis=0)
+    return decision, alpha.astype(mx.float32)
+
+
+def _mlx_sample_row(ids: mx.array, probs: mx.array, u: mx.array) -> mx.array:
+    width = int(probs.shape[0])
+    total = mx.sum(probs)
+    normed = mx.where(total > 0.0, probs / mx.maximum(total, mx.array(1e-30, dtype=mx.float32)), probs)
+    cdf = mx.cumsum(normed, axis=0)
+    nz = normed > 0.0
+    hits = mx.logical_and(nz, cdf > u)
+    idx_arr = mx.arange(width, dtype=mx.int32)
+    first_hit = mx.min(mx.where(hits, idx_arr, mx.array(width, dtype=mx.int32)))
+    last_nz = mx.max(mx.where(nz, idx_arr, mx.array(0, dtype=mx.int32)))
+    pick = mx.where(first_hit < width, first_hit, last_nz)
+    return ids[pick].astype(mx.int32)
+
+
+def batched_stochastic_accept_from_step_read(
+    draft_ids: mx.array,
+    q_ids: mx.array,
+    q_probs: mx.array,
+    read_out: tuple[mx.array, ...],
+    read_plan: tuple[int, float, bool],
+    sampler: Sampler,
+    u_accept: mx.array,
+    u_sample: mx.array,
+    *,
+    vocab_size: int,
+    use_metal: bool | None = None,
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """Run batched GPU stochastic accept directly on ``step_read`` output arrays.
+
+    Returns lazy ``(decision [2] int32, accept_probs [D] float32, valid scalar bool)``,
+    or ``None`` if ``read_out`` does not match ``read_plan``. Caller evaluates
+    ``(decision, valid)`` in a single tiny host sync; if ``valid`` is False
+    (non-finite logits or cutoff tie), caller falls back to full-vocab ``target_rows``.
+    """
+    k, _temperature, top_p_active = read_plan
+    expected_len = 4 if top_p_active else 3
+    if len(read_out) != expected_len:
+        return None
+    drafts = int(draft_ids.shape[0])
+    top_idx = read_out[0]
+    top_vals = read_out[1]
+    reach = read_out[-1]
+    if int(top_idx.shape[0]) < drafts + 1:
+        return None
+    top_idx_s = top_idx[: drafts + 1]
+    top_vals_s = top_vals[: drafts + 1].astype(mx.float32)
+    reach_s = reach[: drafts + 1]
+    tie_bound = min(max(4 * int(k), int(k)), int(vocab_size))
+
+    finite_ok = mx.all(mx.isfinite(top_vals_s))
+    if top_p_active:
+        raw_probs = read_out[2][: drafts + 1].astype(mx.float32)
+        finite_ok = mx.logical_and(finite_ok, mx.all(mx.isfinite(raw_probs)))
+    else:
+        max_v = mx.max(top_vals_s, axis=-1, keepdims=True)
+        ex = mx.exp(top_vals_s - max_v)
+        raw_probs = ex / mx.maximum(mx.sum(ex, axis=-1, keepdims=True), mx.array(1e-30, dtype=mx.float32))
+    tie_ok = mx.all(reach_s < tie_bound)
+    valid = mx.logical_and(finite_ok, tie_ok)
+
+    p_ids, p_probs = _filter_and_renorm_top_p(
+        top_idx_s,
+        raw_probs,
+        top_p=float(sampler.top_p) if top_p_active else 1.0,
+    )
+    decision, accept_probs = batched_stochastic_accept(
+        draft_ids,
+        q_ids,
+        q_probs,
+        p_ids,
+        p_probs,
+        u_accept,
+        u_sample,
+        use_metal=use_metal,
+    )
+    return decision, accept_probs, valid
+
+
 def _sample_index_from_probs(probs: np.ndarray, u: float) -> int:
     cdf = np.cumsum(probs, dtype=np.float64)
     hits = np.flatnonzero((probs > 0.0) & (cdf > u))

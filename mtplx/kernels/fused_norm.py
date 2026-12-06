@@ -34,6 +34,8 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from .hc_prefill import device_threadgroup_cap
+
 
 def is_fused_add_rmsnorm_eligible(
     x: mx.array,
@@ -222,7 +224,7 @@ def _exact_fit_threads(axis: int) -> int | None:
     if axis <= 0 or axis % (32 * 4) != 0:
         return None
     threads = axis // 4
-    return threads if threads <= 1024 else None
+    return threads if threads <= device_threadgroup_cap() else None
 
 
 def fused_add_rmsnorm(
@@ -268,7 +270,9 @@ def fused_add_rmsnorm(
         )
         return h.reshape(*leading, axis), normed.reshape(*leading, axis)
 
-    threads = 1024 if threadgroup_size is None else int(threadgroup_size)
+    tg_cap = device_threadgroup_cap()
+    default_threads = 1024 if tg_cap >= 1024 else 512
+    threads = default_threads if threadgroup_size is None else min(int(threadgroup_size), tg_cap)
     kernel = _add_rmsnorm_kernel(x.dtype)
     h, normed = kernel(
         inputs=[x2, residual2, weight, float(eps), axis],

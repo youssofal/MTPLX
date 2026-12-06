@@ -77,6 +77,11 @@ id<MTLComputePipelineState> create_unhooked_pipeline(
     id<MTLFunction> fn,
     NSError* __autoreleasing* error);
 
+// Runtime-gated macOS 27 MTLComputePipelineDescriptor.optimizeForPersistentKernel
+// capability hook (no deployment-target bump above macOS 14.0).
+bool supports_persistent_kernel_optimization();
+bool set_optimize_for_persistent_kernel(MTLComputePipelineDescriptor* descriptor, bool enabled);
+
 // Never null.  A pipeline created before the hooks comes back with
 // reflected == false (macOS 26 can still describe some of them).
 KernelInfo* kernel_for_pipeline(void* pso);

@@ -719,13 +719,14 @@ def test_v3_scheduler_m5_max_4096_prefill_chunk_keeps_smaller_tiers_safe() -> No
 
 
 def test_a3b_whole_moe_bf16_stage1_finalizers_guard_simd_values_war_hazards() -> None:
-    """target_m2_stage1_finalizer & target_m3_stage1_finalizer guard all 3 simd_values[0] WAR races."""
+    """target_m2_stage1_finalizer & target_m3_stage1_finalizer eliminate simd_values[0] WAR races via register simd_max/simd_sum."""
     sources = a3b_kernels.all_whole_moe_sources()
     for key in ("target_m2_stage1_finalizer", "target_m3_stage1_finalizer"):
         src = sources[key]
-        assert "float row_max_val = simd_values[0];" in src
-        assert src.count("threadgroup_barrier(mem_flags::mem_threadgroup)") == 10, (
-            f"{key} expected 10 barriers (7 original + 3 WAR guards), got "
+        assert "simd_values[0] =" not in src
+        assert "float row_max_val = simd_max(maximum_candidate);" in src
+        assert src.count("threadgroup_barrier(mem_flags::mem_threadgroup)") == 6, (
+            f"{key} expected 6 barriers after register simd_max/simd_sum broadcast, got "
             f"{src.count('threadgroup_barrier(mem_flags::mem_threadgroup)')}"
         )
 
@@ -1009,6 +1010,7 @@ def test_block_draft_prompt_snapshot_and_ring_clone_respect_storage_eligibility(
         commit_prompt_state_to_bank=True,
         capture_final_state=False,
         store_prefix_snapshot=store_prefix_snapshot,
+        speculation_mode="block-drafter",
     )
     assert out is not None
     assert len(put_calls) == (1 if expect_put else 0)

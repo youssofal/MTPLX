@@ -36,6 +36,7 @@ from typing import Any, Callable
 
 import mlx.core as mx
 
+from .moe_persistent_m27 import agx3_or_newer, stream_load_metal_header, stream_weight_hint_enabled
 from .qwen4_stream_dtype import kernel_suffix, specialize
 
 
@@ -52,15 +53,24 @@ GROUP_SIZES = (32, 64)
 _KERNELS: dict[tuple[str, Any], Any] = {}
 
 
+def _stream_name_suffix(use_hint: bool) -> str:
+    default_hint = agx3_or_newer()
+    if use_hint == default_hint:
+        return ""
+    return "_stream" if use_hint else "_nostream"
+
+
 def _kernel(name: str, dtype, **spec):
-    key = (name, dtype)
+    use_hint = stream_weight_hint_enabled() if "header" in spec else None
+    key = (name, dtype) if use_hint is None else (name, dtype, use_hint)
     kernel = _KERNELS.get(key)
     if kernel is None:
         if "header" in spec:
             spec["header"] = specialize(spec["header"], dtype)
         spec["source"] = specialize(spec["source"], dtype)
+        st_tag = "" if use_hint is None else _stream_name_suffix(use_hint)
         kernel = mx.fast.metal_kernel(
-            name=name + kernel_suffix(dtype), ensure_row_contiguous=True, **spec
+            name=name + st_tag + kernel_suffix(dtype), ensure_row_contiguous=True, **spec
         )
         _KERNELS[key] = kernel
     return kernel
@@ -123,7 +133,11 @@ _HEADER = f"""
         float bias,
         float sum) {{
         float accum = 0.0f;
-        const device ushort* ws = (const device ushort*)w;
+        const uint w1 = mtplx_stream_load((const device uint*)w);
+        const ushort ws[2] = {{
+            ushort(w1 & 0xffffu),
+            ushort(w1 >> 16),
+        }};
         for (int i = 0; i < VALUES_PER_THREAD / 4; ++i) {{
             accum +=
                 (x_thread[4 * i] * (ws[i] & 0x000f) +
@@ -141,14 +155,18 @@ _HEADER = f"""
         float bias,
         float sum,
         int count) {{
+        if (count >= 8) {{
+            return qdot_q4(w, x_thread, scale, bias, sum);
+        }}
         float accum = 0.0f;
         const device ushort* ws = (const device ushort*)w;
         for (int i = 0; i < count / 4; ++i) {{
+            const ushort wi = mtplx_stream_load(ws + i);
             accum +=
-                (x_thread[4 * i] * (ws[i] & 0x000f) +
-                 x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
-                 x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
-                 x_thread[4 * i + 3] * (ws[i] & 0xf000));
+                (x_thread[4 * i] * (wi & 0x000f) +
+                 x_thread[4 * i + 1] * (wi & 0x00f0) +
+                 x_thread[4 * i + 2] * (wi & 0x0f00) +
+                 x_thread[4 * i + 3] * (wi & 0xf000));
         }}
         return scale * accum + sum * bias;
     }}
@@ -527,14 +545,20 @@ _PARALLEL_SHARED_SOURCE = """
 _GROUP_LINE = "    constant constexpr uint GROUP_SIZE = 32;\n"
 
 
-def header(group_size: int = 32) -> str:
-    """The kernels' header at the routed packs' group size (32 is the shipped text)."""
+def header(group_size: int = 32, *, stream_hint: bool | None = None) -> str:
+    """The kernels' header at the routed packs' group size with optional AGX3 load hint."""
 
     if int(group_size) not in GROUP_SIZES:
         raise ValueError(f"routed down kernel: group size {group_size} is not one of {GROUP_SIZES}")
     if _HEADER.count(_GROUP_LINE) != 1:
         raise RuntimeError("routed down kernel: the header's group-size line changed")
-    return _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+    use_hint = stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
+    out = _HEADER.replace(_GROUP_LINE, f"    constant constexpr uint GROUP_SIZE = {int(group_size)};\n")
+    return out.replace(
+        "    using namespace metal;\n",
+        "    using namespace metal;\n" + stream_load_metal_header(use_hint),
+        1,
+    )
 
 
 def kernel_name(base: str, group_size: int = 32) -> str:
@@ -583,8 +607,9 @@ def _header_for(
     k: int = K,
     hidden: int = HIDDEN,
     group_size: int = 32,
+    stream_hint: bool | None = None,
 ) -> str:
-    base = header(group_size)
+    base = header(group_size, stream_hint=stream_hint)
     if (rows, top_k, k, hidden) == (ROWS, TOP_K, K, HIDDEN):
         return base
     slot_order = (
@@ -663,11 +688,12 @@ def parallel_source(
     top_k: int = TOP_K,
     k: int = K,
     hidden: int = HIDDEN,
+    stream_hint: bool | None = None,
 ) -> str:
     """The one-dispatch routed reduction plus shared-branch addition tail."""
 
     return _header_for(
-        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size
+        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size, stream_hint=stream_hint
     ) + _specialize_parallel_body(_PARALLEL_SHARED_SOURCE, top_k=top_k)
 
 
@@ -679,11 +705,12 @@ def parallel_residual_source(
     k: int = K,
     hidden: int = HIDDEN,
     hc_count: int = 4,
+    stream_hint: bool | None = None,
 ) -> str:
     """The one-dispatch routed reduction plus residual tail."""
 
     return _header_for(
-        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size
+        rows=rows, top_k=top_k, k=k, hidden=hidden, group_size=group_size, stream_hint=stream_hint
     ) + _specialize_parallel_body(
         _PARALLEL_RESIDUAL_SOURCE, top_k=top_k, hc_count=hc_count
     )
@@ -788,9 +815,6 @@ def bind(
     is_default = (rows_i, topk_i, k_i, hidden_i) == (ROWS, TOP_K, K, HIDDEN)
     tag = "" if is_default else f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}"
     kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_shared_tail", group_size_i) + tag
-    hdr = _header_for(
-        rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i, group_size=group_size_i
-    )
     src = _specialize_parallel_body(_PARALLEL_SHARED_SOURCE, top_k=topk_i)
 
     def routed_down_reduce(
@@ -804,6 +828,14 @@ def bind(
         shared_factor,
     ):
         dtype = routed_h.dtype
+        live_hdr = _header_for(
+            rows=rows_i,
+            top_k=topk_i,
+            k=k_i,
+            hidden=hidden_i,
+            group_size=group_size_i,
+            stream_hint=stream_weight_hint_enabled(),
+        )
         kernel = _kernel(
             kname,
             dtype,
@@ -818,7 +850,7 @@ def bind(
                 "shared_factor",
             ],
             output_names=["output"],
-            header=hdr,
+            header=live_hdr,
             source=src,
         )
         (output,) = kernel(
@@ -951,9 +983,6 @@ def bind_residual_tail(
     is_default = (rows_i, topk_i, k_i, hidden_i, hc_i) == (ROWS, TOP_K, K, HIDDEN, 4)
     tag = "" if is_default else f"_r{rows_i}_k{topk_i}_d{k_i}_h{hidden_i}_hc{hc_i}"
     kname = kernel_name("mtplx_qwen4_m4_routed_down_parallel_residual_tail", group_size_i) + tag
-    hdr = _header_for(
-        rows=rows_i, top_k=topk_i, k=k_i, hidden=hidden_i, group_size=group_size_i
-    )
     src = _specialize_parallel_body(
         _PARALLEL_RESIDUAL_SOURCE, top_k=topk_i, hc_count=hc_i
     )
@@ -971,6 +1000,14 @@ def bind_residual_tail(
         inject,
     ):
         dtype = hyper.dtype
+        live_hdr = _header_for(
+            rows=rows_i,
+            top_k=topk_i,
+            k=k_i,
+            hidden=hidden_i,
+            group_size=group_size_i,
+            stream_hint=stream_weight_hint_enabled(),
+        )
         kernel = _kernel(
             kname,
             dtype,
@@ -987,7 +1024,7 @@ def bind_residual_tail(
                 "inject",
             ],
             output_names=["output"],
-            header=hdr,
+            header=live_hdr,
             source=src,
         )
         (output,) = kernel(

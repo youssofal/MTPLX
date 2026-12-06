@@ -781,6 +781,12 @@ def fast_lane_policy(family: str | None) -> dict[str, Any] | None:
     return dict(policy) if policy is not None else None
 
 
+def _normalize_attention_quant(value: str | None) -> str:
+    raw = value if value is not None else os.environ.get("MTPLX_ATTENTION_QUANT", "")
+    norm = str(raw or "").strip().lower().replace("_", "-")
+    return norm or "auto"
+
+
 def fast_lane_env_stamp(
     family: str | None,
     *,
@@ -788,17 +794,17 @@ def fast_lane_env_stamp(
     enable_coalesced_moe: bool = True,
     cap_copy_window: bool = True,
     enable_compiled_copy_windows: bool = True,
+    attention_quant: str | None = None,
 ) -> dict[str, str]:
     """Full V3 lossless fast-lane env stamp for Qwen4 / Flash-Next families.
 
-    Extends :func:`family_env_stamp` with every proven lossless (Class A/B/C)
+    Extends :func:`family_env_stamp` with every proven lossless (Class A/B)
     V3 fast lane across ``qwen4_exp`` (Flash-Next), ``qwen4_moe``
     (Qwen4-35B-A3B), and ``qwen4``:
     - ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK=4096`` and ``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=4096``
       plus ``MTPLX_HC_PREFILL_NAX=1`` and ``MTPLX_QSA_NAX_HALF2=1`` on tensor-unit GPUs;
     - ``MTPLX_CONTEXT_COPY_K=12`` so copy verify windows ``M = 1 + k`` stay in
-      ``{9, 13} <= 15`` (inside ``hc_verify_read_q8``, ``moe_grouped_verify``,
-      and ``v3_gqa_paged_attend``);
+      ``{9, 13} <= 15`` (inside ``moe_grouped_verify`` and ``v3_gqa_paged_attend``);
     - ``MTPLX_QWEN4_MOE_COALESCED=1`` (``moe_grouped_verify`` on MoE trunks);
     - ``MTPLX_FIXED_M4_COPY_WINDOWS=1`` (compiled copy windows on the fixed-M4 bank);
     - ``MTPLX_QWEN4_QPRODUCT=1`` and ``MTPLX_ROW_STABLE_QPRODUCT=1`` (Class-A
@@ -807,17 +813,19 @@ def fast_lane_env_stamp(
       ``MTPLX_QWEN4_MTP_ADVANCE=1``,
       ``MTPLX_METAL_TOPK_SAMPLER=1``, ``MTPLX_PLE_GPU=auto``,
       ``MTPLX_PLE_FAST_DECODE=1``, ``MTPLX_QSA_DENSE_VERIFY_FUSED=1``,
-      ``MTPLX_QWEN4_HC_VERIFY_Q8=1``
-      (2-launch Q8 HC verify: Class-C lossless, ``mean_kl=0.0488`` vs BF16),
       and ``MTPLX_FRSPEC_PACK_BITS=4`` (Class-B lossless 4-bit compact draft head).
       Note: ``MTPLX_QWEN4_ROUND_PROGRAM`` stays opt-in (``0`` by default) because
       interleaved M5 Max serve measurements show steady-state parity with 2-CB
       (10.97 ms/round, 185.6 vs 185.7 tok/s) while 4x ``adv_rows`` program keys
       add ~430 ms recording/sealing cost per capacity bucket on 256-token prompts.
 
-    Opt-in / S-Mode lanes (``MTPLX_QWEN4_HC_VERIFY_Q4``, ``MTPLX_ADAPTIVE_EV_DEPTH``,
-    ``MTPLX_NATIVE_ENGINE_ENCODE_EARLY``, ``MTPLX_COMPUTE_MODE``) are NEVER stamped
-    by default. Operator exports always win over any stamped key.
+    Opt-in / S-Mode lanes (``MTPLX_QWEN4_HC_VERIFY_Q8``, opt-in via
+    ``--attention-quant hc-q8`` / ``MTPLX_ATTENTION_QUANT=hc-q8`` pending
+    measured decode-path KL delta <= 0.002 nats Class C,
+    ``MTPLX_QWEN4_HC_VERIFY_Q4``, ``MTPLX_ADAPTIVE_EV_DEPTH``,
+    ``MTPLX_NATIVE_ENGINE_ENCODE_EARLY``, ``MTPLX_COMPUTE_MODE``) are NEVER
+    stamped on default lossless ``auto``/``exact`` mode. Operator exports
+    always win over any stamped key.
     """
 
     stamp = family_env_stamp(family, capabilities=capabilities)
@@ -842,7 +850,6 @@ def fast_lane_env_stamp(
             "MTPLX_QWEN4_DRAFT_PROGRAM": "1",
             "MTPLX_QWEN4_ROUND_PROGRAM": "0",
             "MTPLX_QWEN4_MTP_ADVANCE": "1",
-            "MTPLX_QWEN4_HC_VERIFY_Q8": "1",
             "MTPLX_METAL_TOPK_SAMPLER": "1",
             "MTPLX_PLE_GPU": "auto",
             "MTPLX_PLE_FAST_DECODE": "1",
@@ -851,6 +858,8 @@ def fast_lane_env_stamp(
             "MTPLX_FRSPEC_PACK_BITS": "4",
         }
     )
+    if _normalize_attention_quant(attention_quant) == "hc-q8":
+        stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] = "1"
     if TENSOR_UNIT_GPU in have:
         stamp["MTPLX_HC_PREFILL_NAX"] = "1"
         stamp["MTPLX_QSA_NAX_HALF2"] = "1"
@@ -1019,3 +1028,211 @@ def smode_tiered_rot_kv_eligible(
             return False
 
     return True
+
+
+# ---------------------------------------------------------------------------
+# S-Mode Unified Env Stamp & Ablation Switches (strictly opt-in; NEVER lossless)
+# ---------------------------------------------------------------------------
+
+ENV_SMODE_DENSE_W4A8: str = "MTPLX_SMODE_DENSE_W4A8"
+ENV_SMODE_MOE_A8_PREFILL: str = "MTPLX_SMODE_MOE_A8_PREFILL"
+ENV_SMODE_QSA_ROT8: str = "MTPLX_SMODE_QSA_ROT8"
+ENV_SMODE_KV_QUANT: str = "MTPLX_SMODE_KV_QUANT"
+ENV_SMODE_HC_VERIFY_Q4: str = "MTPLX_SMODE_HC_VERIFY_Q4"
+
+_SMODE_FALSY = frozenset({"0", "false", "no", "off", "disabled", "none"})
+_SMODE_LOSSLESS_MODES = frozenset({"", "lossless", "none", "0", "off", "false"})
+_QWEN4_FAMILIES = frozenset({"qwen4", "qwen4_moe", "qwen4_exp"})
+_MOE_A8_FAMILIES = frozenset({"qwen4_moe", "qwen4_exp", "qwen3_5_moe"})
+_ROT8_KV_VALUES = frozenset({"q8", "rot8", "rot-int8", "rot_int8", "int8"})
+
+
+def _normalize_compute_mode(compute_mode: Any | None) -> str:
+    raw = getattr(compute_mode, "compute_mode", compute_mode)
+    wire = getattr(raw, "wire_name", raw)
+    return str(wire or "").strip().lower().replace("-", "_")
+
+
+def _is_smode(compute_mode: Any | None) -> bool:
+    return _normalize_compute_mode(compute_mode) not in _SMODE_LOSSLESS_MODES
+
+
+def _env_explicit_off(source: Mapping[str, str], *names: str) -> bool:
+    for name in names:
+        raw = str(source.get(name) or "").strip().lower()
+        if raw in _SMODE_FALSY:
+            return True
+    return False
+
+
+def smode_hc_verify_q4_enabled(
+    family: str | None,
+    *,
+    compute_mode: Any | None = "smode_std",
+    attention_quant: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when 4-bit g64 HC verify should ship ON inside opt-in S-Mode.
+
+    Covers ALL Qwen4 families including ``qwen4_moe`` (Qwen4-35B-A3B, BF16 +
+    FP16) and ``qwen4_exp`` (Flash-Next, BF16 + FP16) inside ``smode_std`` and
+    ``smode_extreme``. NEVER enables in default lossless mode.
+    """
+    if not _is_smode(compute_mode):
+        return False
+    if str(family or "") not in _QWEN4_FAMILIES:
+        return False
+    source = os.environ if env is None else env
+    attn_q = _normalize_attention_quant(
+        attention_quant if attention_quant is not None else source.get("MTPLX_ATTENTION_QUANT")
+    )
+    if attn_q in {"exact", "hc-q8"}:
+        return False
+    return not _env_explicit_off(source, "MTPLX_QWEN4_HC_VERIFY_Q4", ENV_SMODE_HC_VERIFY_Q4)
+
+
+def smode_dense_w4a8_enabled(
+    *,
+    compute_mode: Any | None = "smode_std",
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when dense W4A8 prefill is un-fenced on M5 NAX strictly inside S-Mode.
+
+    Default ON in S-Mode (``MTPLX_SMODE_DENSE_W4A8=0`` disables for KL/speed
+    ablation); ALWAYS False in default lossless mode.
+    """
+    if not _is_smode(compute_mode):
+        return False
+    source = os.environ if env is None else env
+    return not _env_explicit_off(source, ENV_SMODE_DENSE_W4A8, "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX")
+
+
+def smode_env_stamp(
+    family: str | None,
+    *,
+    compute_mode: Any | None = "smode_std",
+    capabilities: Iterable[str] = (),
+    attention_quant: str | None = None,
+    kv_quant: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Opt-in S-Mode env overrides layered atop :func:`fast_lane_env_stamp`.
+
+    Returns ``{}`` for lossless mode so default lossless stays 100% Class A/B
+    untouched. Every individual lever honors explicit operator ``=0``/value
+    overrides in ``env`` (default ``os.environ``) for clean A/B ablation.
+    """
+    if not _is_smode(compute_mode):
+        return {}
+    source = os.environ if env is None else env
+    have = frozenset(str(item) for item in capabilities)
+    fam = str(family or "")
+    stamp: dict[str, str] = {}
+
+    if smode_hc_verify_q4_enabled(
+        fam,
+        compute_mode=compute_mode,
+        attention_quant=attention_quant,
+        env=source,
+    ):
+        stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
+        if not str(source.get("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE") or "").strip():
+            stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
+
+    if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, ENV_SMODE_QSA_ROT8):
+        stamp[ENV_SMODE_QSA_ROT8] = "1"
+
+    if TENSOR_UNIT_GPU in have:
+        if not str(source.get("MTPLX_NAX_VERIFY_MIN_ROWS") or "").strip():
+            stamp["MTPLX_NAX_VERIFY_MIN_ROWS"] = "2"
+        if not str(source.get("MTPLX_NAX_VERIFY_MAX_ROWS") or "").strip():
+            stamp["MTPLX_NAX_VERIFY_MAX_ROWS"] = "16"
+        if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source):
+            stamp[ENV_SMODE_DENSE_W4A8] = "1"
+            stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
+        if fam in _MOE_A8_FAMILIES and not _env_explicit_off(source, ENV_SMODE_MOE_A8_PREFILL):
+            stamp[ENV_SMODE_MOE_A8_PREFILL] = "1"
+
+    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"):
+        stamp["MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"] = "1"
+    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"):
+        stamp["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] = "1"
+    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
+        stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
+
+    raw_kv = (
+        kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
+    )
+    if str(raw_kv or "").strip().lower() in _ROT8_KV_VALUES:
+        stamp[ENV_SMODE_KV_QUANT] = "q8"
+
+    return stamp
+
+
+def smode_long_context_rot8_kv_config(
+    *,
+    prompt_len: int,
+    max_tokens: int = 0,
+    kv_quant: str | None = None,
+    compute_mode: Any | None = "smode_std",
+    profile: Any | None = None,
+    tail_tokens: int = 128,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve rotated INT8 KV cache configuration for long-context S-Mode.
+
+    Explicit ``kv_quant='q8'`` (or ``MTPLX_SMODE_KV_QUANT=q8``) enables the
+    rotated INT8 KV hook strictly inside S-Mode; otherwise defers to
+    :func:`smode_tiered_rot_kv_eligible`.
+    """
+    source = os.environ if env is None else env
+    if not _is_smode(compute_mode):
+        return {
+            "enabled": False,
+            "mode": "dense",
+            "bits": 16,
+            "group_size": 0,
+            "tail_tokens": 0,
+            "reason": "lossless_mode",
+        }
+    raw_kv = str(
+        kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
+    ).strip().lower()
+    explicit_q8 = raw_kv in _ROT8_KV_VALUES
+    explicit_off = raw_kv in _SMODE_FALSY - {""}
+    if explicit_off:
+        return {
+            "enabled": False,
+            "mode": "dense",
+            "bits": 16,
+            "group_size": 0,
+            "tail_tokens": 0,
+            "reason": "explicit_off",
+        }
+    eligible = explicit_q8 or smode_tiered_rot_kv_eligible(
+        prompt_len=prompt_len,
+        max_tokens=max_tokens,
+        profile=profile,
+        compute_mode=compute_mode,
+        env=source,
+    )
+    if not eligible:
+        return {
+            "enabled": False,
+            "mode": "dense",
+            "bits": 16,
+            "group_size": 0,
+            "tail_tokens": 0,
+            "reason": "below_long_context_threshold",
+        }
+    raw_tail = str(source.get("MTPLX_SMODE_KV_TAIL_TOKENS") or "").strip()
+    eff_tail = max(0, int(raw_tail)) if raw_tail.isdigit() else max(0, int(tail_tokens))
+    return {
+        "enabled": True,
+        "mode": "rot_int8",
+        "bits": 8,
+        "group_size": 32,
+        "tail_tokens": eff_tail,
+        "explicit_kv_quant": explicit_q8,
+        "reason": "explicit_q8" if explicit_q8 else "tiered_rot_kv_eligible",
+    }

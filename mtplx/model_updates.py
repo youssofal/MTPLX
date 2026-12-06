@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,15 +33,20 @@ from typing import Any, Iterable
 from mtplx.hf_loader import (
     RepoFile,
     _query_repo_snapshot,
+    _read_json_dict,
     _safe_destination_for_repo_file,
     cached_model_is_complete,
     cached_model_path,
-    model_library_roots,
+    inspect_required_pack_files,
     model_cache_dir,
+    model_library_roots,
     pull_model,
+    pull_optional_component,
     read_source_marker,
     repo_id_from_model_ref,
+    resolve_model_path,
     safe_model_name,
+    scrub_transfer_marker_for_restored,
 )
 from mtplx.version import __version__ as ENGINE_VERSION
 
@@ -58,8 +64,325 @@ STALE_SUFFIX = ".stale"
 
 STATE_CURRENT = "current"
 STATE_UPDATE_AVAILABLE = "update-available"
+STATE_REPAIR_NEEDED = "repair-needed"
 STATE_ENGINE_UPDATE_REQUIRED = "engine-update-required"
 STATE_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class OptionalDrafterSpec:
+    family: str
+    kind: str  # "dflash2" | "block_drafter"
+    repo_id: str | None
+    target_subdir: str  # "drafter" | "block_drafter"
+    approx_bytes: int | None = None
+    revision: str | None = None
+
+
+_OPTIONAL_DRAFTER_REGISTRY: dict[str, OptionalDrafterSpec] = {
+    "inkling2_loop": OptionalDrafterSpec(
+        family="inkling2_loop",
+        kind="dflash2",
+        repo_id="incoai/Inkling-2-Mini-DFlash2",
+        target_subdir="drafter",
+        approx_bytes=989_975_616,
+    ),
+    "qwen4_moe": OptionalDrafterSpec(
+        family="qwen4_moe",
+        kind="block_drafter",
+        repo_id=None,
+        target_subdir="block_drafter",
+        approx_bytes=None,
+    ),
+}
+
+
+def _detect_optional_drafter_family(
+    pack_dir: Path,
+    *,
+    repo_id: str | None = None,
+    model_type: str | None = None,
+) -> str | None:
+    def _normalize(value: Any) -> str:
+        return str(value or "").strip().lower().replace("-", "_")
+
+    candidates: list[str] = []
+    if model_type:
+        candidates.append(_normalize(model_type))
+    config = _read_json_dict(pack_dir / "config.json") if pack_dir.is_dir() else None
+    if isinstance(config, dict):
+        candidates.append(_normalize(config.get("model_type")))
+        text_cfg = config.get("text_config")
+        if isinstance(text_cfg, dict):
+            candidates.append(_normalize(text_cfg.get("model_type")))
+    runtime = _read_json_dict(pack_dir / "mtplx_runtime.json") if pack_dir.is_dir() else None
+    if isinstance(runtime, dict):
+        candidates.append(_normalize(runtime.get("arch_id")))
+        candidates.append(_normalize(runtime.get("backend_id")))
+        candidates.append(_normalize(runtime.get("model_type")))
+    for cand in candidates:
+        if cand in {"inkling2_loop", "inkling2"}:
+            return "inkling2_loop"
+        if cand in {"qwen4_moe", "qwen4_35b_a3b"}:
+            return "qwen4_moe"
+    if repo_id:
+        lower = repo_id.lower()
+        if "inkling-2-mini" in lower or "inkling2" in lower:
+            return "inkling2_loop"
+        if "qwen4-35b-a3b" in lower:
+            return "qwen4_moe"
+    return None
+
+
+def _dir_has_nonzero_safetensors(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    index_path = directory / "model.safetensors.index.json"
+    if index_path.is_file():
+        data = _read_json_dict(index_path)
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shards = {
+            name for name in weight_map.values() if isinstance(name, str) and name.strip()
+        }
+        if not shards:
+            return False
+        for name in shards:
+            shard = directory / name
+            try:
+                if not (shard.is_file() and shard.stat().st_size > 0):
+                    return False
+            except OSError:
+                return False
+        return True
+    try:
+        for candidate in directory.glob("*.safetensors"):
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def optional_drafter_status(
+    pack_dir: str | Path,
+    *,
+    repo_id: str | None = None,
+    model_type: str | None = None,
+    manifest_entry: dict[str, Any] | None = None,
+    check_hf_cache: bool = True,
+) -> dict[str, Any] | None:
+    """Return optional S-Mode drafter status for families that support one."""
+
+    root = Path(pack_dir)
+    family = _detect_optional_drafter_family(
+        root, repo_id=repo_id, model_type=model_type
+    )
+    base_spec = _OPTIONAL_DRAFTER_REGISTRY.get(family or "")
+
+    override: dict[str, Any] = {}
+    for source in (
+        _read_json_dict(root / "config.json") if root.is_dir() else None,
+        _read_json_dict(root / "mtplx_runtime.json") if root.is_dir() else None,
+        manifest_entry if isinstance(manifest_entry, dict) else None,
+    ):
+        raw = source.get("optional_drafter") if isinstance(source, dict) else None
+        if isinstance(raw, dict):
+            override.update({k: v for k, v in raw.items() if v is not None})
+
+    if base_spec is None and not override:
+        return None
+
+    kind = str(override.get("kind") or (base_spec.kind if base_spec else "block_drafter"))
+    drafter_repo = override.get("repo_id")
+    if not isinstance(drafter_repo, str) or not drafter_repo.strip():
+        drafter_repo = base_spec.repo_id if base_spec else None
+    else:
+        drafter_repo = drafter_repo.strip()
+    target_subdir = str(
+        override.get("target_subdir")
+        or (base_spec.target_subdir if base_spec else ("drafter" if kind == "dflash2" else "block_drafter"))
+    ).strip().strip("/")
+    raw_bytes = override.get("approx_bytes")
+    approx_bytes = (
+        int(raw_bytes)
+        if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) and raw_bytes > 0
+        else (base_spec.approx_bytes if base_spec else None)
+    )
+    revision = override.get("revision")
+    revision = revision.strip() if isinstance(revision, str) and revision.strip() else (
+        base_spec.revision if base_spec else None
+    )
+
+    subdir_path = root / target_subdir
+    has_config = (subdir_path / "config.json").is_file()
+    has_weights = _dir_has_nonzero_safetensors(subdir_path)
+    config_only = bool(has_config and not has_weights)
+    in_dir_installed = bool(has_config and has_weights)
+    hf_cache_path: Path | None = None
+    if not in_dir_installed and check_hf_cache and kind == "dflash2" and drafter_repo:
+        try:
+            from mtplx.models.inkling.dflash2.config import (
+                dflash2_dir_has_weights,
+                resolve_hf_cache_snapshot,
+            )
+
+            snap = resolve_hf_cache_snapshot(repo_id=drafter_repo)
+            if snap is not None and dflash2_dir_has_weights(snap):
+                hf_cache_path = snap
+        except Exception:
+            hf_cache_path = None
+
+    installed = bool(in_dir_installed or hf_cache_path is not None)
+    location = (
+        "pack_subdir"
+        if in_dir_installed
+        else ("hf_cache" if hf_cache_path is not None else None)
+    )
+    target_label = repo_id if (repo_id and "/" in repo_id) else str(root)
+    quoted_target = shlex.quote(target_label)
+    payload: dict[str, Any] = {
+        "available": bool(drafter_repo),
+        "installed": installed,
+        "kind": kind,
+        "repo_id": drafter_repo,
+        "target_subdir": target_subdir,
+        "approx_bytes": approx_bytes,
+        "install_command": f"mtplx models --install-drafter {quoted_target}",
+        "target_path": str(subdir_path),
+        "config_only": config_only,
+        "location": location,
+    }
+    if revision:
+        payload["revision"] = revision
+    if hf_cache_path is not None:
+        payload["cached_path"] = str(hf_cache_path)
+    return payload
+
+
+def _resolve_drafter_target_pack(
+    target_ref: str,
+    *,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+) -> tuple[Path, str | None]:
+    raw = str(target_ref or "").strip()
+    if not raw:
+        raise ValueError("--install-drafter requires a cached repo id or local model directory")
+    local = Path(raw).expanduser()
+    if local.exists():
+        if local.is_symlink():
+            raise ValueError(f"refusing to install drafter through top-level symlink: {local}")
+        if not local.is_dir():
+            raise ValueError(f"model target is not a directory: {local}")
+        return local.resolve(), _cached_pack_repo_id(local)
+    resolved = resolve_model_path(raw, cache_dir=cache_dir, search_dirs=search_dirs)
+    if resolved.is_symlink():
+        raise ValueError(f"refusing to install drafter through top-level symlink: {resolved}")
+    repo_id = repo_id_from_model_ref(raw) or _cached_pack_repo_id(resolved)
+    return resolved, repo_id
+
+
+def install_optional_drafter(
+    target_ref: str,
+    *,
+    cache_dir: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+    manifest: dict[str, Any] | None | str = "auto",
+    revision: str | None = None,
+    dry_run: bool = False,
+    progress_callback: Any = None,
+    progress_interval_s: float = 0.4,
+    download_backend: str = "python",
+    cancel_event: Any = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """Download ONLY the optional S-Mode drafter into ``<model_dir>/<subdir>``.
+
+    Never re-downloads or alters the enclosing trunk weights.
+    """
+
+    pack_dir, repo_id = _resolve_drafter_target_pack(
+        target_ref, cache_dir=cache_dir, search_dirs=search_dirs
+    )
+    if manifest == "auto":
+        manifest = fetch_models_manifest() if not dry_run else None
+    entry = (
+        _manifest_entry(manifest if isinstance(manifest, dict) else None, repo_id)
+        if repo_id
+        else None
+    )
+    status = optional_drafter_status(
+        pack_dir, repo_id=repo_id, manifest_entry=entry, check_hf_cache=True
+    )
+    if status is None:
+        raise RuntimeError(
+            f"No optional drafter is registered for model at {pack_dir}"
+            + (f" ({repo_id})" if repo_id else "")
+            + "."
+        )
+    drafter_repo = status.get("repo_id")
+    if not drafter_repo:
+        raise RuntimeError(
+            f"No published optional {status['kind']} repository is registered yet for "
+            f"{repo_id or pack_dir}."
+        )
+    target_subdir = str(status["target_subdir"])
+    dest = _safe_destination_for_repo_file(
+        pack_dir, RepoFile(path=target_subdir, size_bytes=None)
+    )
+    effective_revision = revision or status.get("revision")
+    already_in_subdir = bool(status.get("location") == "pack_subdir")
+
+    if dry_run:
+        return {
+            "action": "install_drafter",
+            "dry_run": True,
+            "model_ref": target_ref,
+            "model_repo_id": repo_id,
+            "model_path": str(pack_dir),
+            "kind": status["kind"],
+            "drafter_repo_id": drafter_repo,
+            "revision": effective_revision,
+            "target_subdir": target_subdir,
+            "destination": str(dest),
+            "approx_bytes": status.get("approx_bytes"),
+            "already_installed": already_in_subdir,
+            "config_only": bool(status.get("config_only")),
+            "trunk_redownload": False,
+        }
+
+    pull_result = pull_optional_component(
+        drafter_repo,
+        destination=dest,
+        revision=effective_revision,
+        progress_callback=progress_callback,
+        progress_interval_s=progress_interval_s,
+        download_backend=download_backend,
+        cancel_event=cancel_event,
+        sleep_fn=sleep_fn,
+    )
+    return {
+        "action": "install_drafter",
+        "dry_run": False,
+        "model_ref": target_ref,
+        "model_repo_id": repo_id,
+        "model_path": str(pack_dir),
+        "kind": status["kind"],
+        "drafter_repo_id": pull_result["repo_id"],
+        "revision": effective_revision,
+        "resolved_sha": pull_result.get("resolved_sha"),
+        "target_subdir": target_subdir,
+        "destination": pull_result["path"],
+        "size_bytes": pull_result.get("size_bytes"),
+        "delta_bytes": pull_result.get("delta_bytes"),
+        "resumed_existing": bool(pull_result.get("resumed_existing")),
+        "trunk_redownload": False,
+        "optional_drafter": optional_drafter_status(
+            pack_dir, repo_id=repo_id, manifest_entry=entry, check_hf_cache=True
+        ),
+    }
 
 
 def models_manifest_url() -> str:
@@ -122,6 +445,9 @@ class ModelUpdateStatus:
     root: str | None = None
     root_index: int = 0
     is_primary: bool = True
+    missing_files: tuple[str, ...] = ()
+    wrong_size_files: tuple[str, ...] = ()
+    optional_drafter: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +461,9 @@ class ModelUpdateStatus:
             "min_engine_version": self.min_engine_version,
             "update_bytes": self.update_bytes,
             "changed_files": list(self.changed_files),
+            "missing_files": list(self.missing_files),
+            "wrong_size_files": list(self.wrong_size_files),
+            "optional_drafter": self.optional_drafter,
             "root": self.root or str(Path(self.path).parent),
             "root_index": self.root_index,
             "is_primary": self.is_primary,
@@ -307,6 +636,8 @@ def check_model_updates(
 
             update_bytes: int | None = None
             changed: tuple[str, ...] = ()
+            missing_files: tuple[str, ...] = ()
+            wrong_size_files: tuple[str, ...] = ()
             if entry and not engine_satisfies(min_engine):
                 state = STATE_ENGINE_UPDATE_REQUIRED
             elif remote_sha and local_sha:
@@ -321,6 +652,31 @@ def check_model_updates(
                             repo_id, revision=remote_sha
                         )
                     update_bytes, changed = _diff_against_remote(marker, remote_files)
+                else:
+                    # Fast-stat every required component (index shards, MTP
+                    # sidecar, out-of-index n-gram sidecars, marker files)
+                    # before reporting a same-revision install as current.
+                    req = inspect_required_pack_files(
+                        child, marker=marker, remote_files=remote_files
+                    )
+                    if not req["ok"]:
+                        if (
+                            req["repair_bytes"] is None
+                            and use_hub_fallback
+                            and remote_files is None
+                        ):
+                            _, remote_files = _query_repo_snapshot(
+                                repo_id, revision=remote_sha
+                            )
+                            if remote_files:
+                                req = inspect_required_pack_files(
+                                    child, marker=marker, remote_files=remote_files
+                                )
+                        state = STATE_REPAIR_NEEDED
+                        changed = req["repair_files"]
+                        update_bytes = req["repair_bytes"]
+                        missing_files = req["missing_files"]
+                        wrong_size_files = req["wrong_size_files"]
             elif remote_sha and marker is None:
                 # Pre-2.9 cache: a size diff can prove staleness. Equal sizes
                 # still prove nothing and remain unknown.
@@ -329,12 +685,24 @@ def check_model_updates(
                 update_bytes, changed = _diff_against_local_dir(child, remote_files)
                 state = STATE_UPDATE_AVAILABLE if changed else STATE_UNKNOWN
             else:
-                # No remote revision or no local provenance: unknown is the
-                # only honest answer, never a false current result.
-                state = STATE_UNKNOWN
+                # No remote revision or no local provenance: still surface a
+                # missing/wrong-size required component as repair-needed rather
+                # than hiding a broken folder behind unknown.
+                req = inspect_required_pack_files(child, marker=marker)
+                if not req["ok"]:
+                    state = STATE_REPAIR_NEEDED
+                    changed = req["repair_files"]
+                    update_bytes = req["repair_bytes"]
+                    missing_files = req["missing_files"]
+                    wrong_size_files = req["wrong_size_files"]
+                else:
+                    state = STATE_UNKNOWN
 
             if state == STATE_CURRENT and not include_current:
                 continue
+            drafter_info = optional_drafter_status(
+                child, repo_id=repo_id, manifest_entry=entry
+            )
             rows.append(
                 ModelUpdateStatus(
                     repo_id=repo_id,
@@ -350,6 +718,9 @@ def check_model_updates(
                     root=str(root),
                     root_index=root_index,
                     is_primary=root_index == 0,
+                    missing_files=missing_files,
+                    wrong_size_files=wrong_size_files,
+                    optional_drafter=drafter_info,
                 )
             )
     return rows
@@ -468,13 +839,14 @@ def update_cached_model(
             destination=destination if destination.exists() else None,
         )
     except BaseException:
-        # Ctrl-C, a dropped connection, a full disk: put the files back so
-        # the installed pack is exactly what it was before the update.
-        _restore_stale_copies(staged)
+        # Ctrl-C, a dropped connection, a full disk: put the files back and
+        # scrub any replacement identity in .mtplx-transfer.json so a later
+        # pull never trusts replacement provenance over restored old bytes.
+        _restore_stale_copies(staged, destination=destination)
         raise
     if staged:
         if not cached_model_is_complete(destination):
-            _restore_stale_copies(staged)
+            _restore_stale_copies(staged, destination=destination)
             raise RuntimeError(
                 f"{repo_id}: the update did not produce a complete model; "
                 "the previously installed files were restored"
@@ -484,20 +856,34 @@ def update_cached_model(
     return result
 
 
-def _restore_stale_copies(staged: list[tuple[Path, Path]]) -> None:
+def _restore_stale_copies(
+    staged: list[tuple[Path, Path]],
+    *,
+    destination: Path | None = None,
+) -> None:
+    restored_rels: list[str] = []
     for original, aside in staged:
         if aside.exists():
             os.replace(aside, original)
+            if destination is not None:
+                try:
+                    restored_rels.append(original.relative_to(destination).as_posix())
+                except ValueError:
+                    restored_rels.append(original.name)
+    if destination is not None and restored_rels:
+        scrub_transfer_marker_for_restored(destination, restored_rels)
 
 
 def _recover_stale_copies(destination: Path) -> None:
     """Undo the staging of an update that was killed before it could roll back.
 
     A ``<name>.stale`` whose original is missing is that original (the kill
-    landed before the pull refetched it): rename it back. One whose original
-    is present again is superseded: remove it.
+    landed before the pull refetched it): rename it back and scrub any stale
+    transfer marker entry claiming replacement identity over it. One whose
+    original is present again is superseded: remove it.
     """
 
+    restored_rels: list[str] = []
     for aside in destination.rglob(f"*{STALE_SUFFIX}"):
         if not aside.is_file():
             continue
@@ -506,3 +892,9 @@ def _recover_stale_copies(destination: Path) -> None:
             aside.unlink()
         else:
             os.replace(aside, original)
+            try:
+                restored_rels.append(original.relative_to(destination).as_posix())
+            except ValueError:
+                restored_rels.append(original.name)
+    if restored_rels:
+        scrub_transfer_marker_for_restored(destination, restored_rels)

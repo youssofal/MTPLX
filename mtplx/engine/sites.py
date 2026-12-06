@@ -17,11 +17,13 @@ the process; a request reports its own share through a counter snapshot.
 from __future__ import annotations
 
 import weakref
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 from . import buffer_limits as _buffer_limits
 from . import runtime as _runtime
-from .site import ReplaySite, quiet_start, replay_allowed
+from .contracts import compute_native_round_pct, compute_stage_native_pct
+from .coverage import SERVED_BACKENDS
+from .site import MONOTONIC_COUNTER_KEYS, ReplaySite, quiet_start, replay_allowed
 from .switches import set_now
 
 #: Every site of the process, for /health.
@@ -191,17 +193,107 @@ def commit_recurrent(
     return [(flat[2 * index], flat[2 * index + 1]) for index in range(len(items))]
 
 
+def monotonic_totals(sites_iter: Iterable[ReplaySite] | None = None) -> dict[str, int]:
+    """Sum lifetime monotonic site counters across active replay sites."""
+    totals = {key: 0 for key in MONOTONIC_COUNTER_KEYS}
+    for site in list(SITES if sites_iter is None else sites_iter):
+        counts = site.monotonic_counters()
+        for key in MONOTONIC_COUNTER_KEYS:
+            totals[key] += int(counts.get(key, 0))
+    return totals
+
+
+def _classify_site_stage(site_name: str) -> str | None:
+    lowered = str(site_name or "").strip().lower()
+    if "prefill" in lowered:
+        return "prefill"
+    if "draft" in lowered:
+        return "draft"
+    if any(token in lowered for token in ("verify", "round", "decode", "step")):
+        return "verify"
+    return None
+
+
+def aggregate_stage_counts(
+    site_reports: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate honest per-stage native/total counters and decline reasons across sites."""
+    reports = (
+        {site.name: site.report() for site in list(SITES)}
+        if site_reports is None
+        else site_reports
+    )
+    prefill_native = prefill_total = 0
+    draft_native = draft_total = 0
+    verify_native = verify_total = 0
+    declines: dict[str, int] = {}
+    totals = {key: 0 for key in MONOTONIC_COUNTER_KEYS}
+
+    for name, rep in reports.items():
+        if not isinstance(rep, Mapping):
+            continue
+        calls = max(0, int(rep.get("calls") or 0))
+        native = max(0, int(rep.get("native") or 0))
+        stage = _classify_site_stage(name)
+        if stage == "prefill":
+            prefill_native += native
+            prefill_total += calls
+        elif stage == "draft":
+            draft_native += native
+            draft_total += calls
+        elif stage == "verify":
+            verify_native += native
+            verify_total += calls
+        raw_fb = rep.get("fallback")
+        if isinstance(raw_fb, Mapping):
+            for reason, count in raw_fb.items():
+                inc = max(0, int(count or 0))
+                if inc > 0:
+                    key = str(reason)
+                    declines[key] = declines.get(key, 0) + inc
+        for key in MONOTONIC_COUNTER_KEYS:
+            totals[key] += max(0, int(rep.get(key) or 0))
+
+    prefill_pct = compute_stage_native_pct(prefill_native, prefill_total)
+    draft_pct = compute_stage_native_pct(draft_native, draft_total)
+    verify_pct = compute_stage_native_pct(verify_native, verify_total)
+    round_pct = compute_native_round_pct(
+        draft_native_rounds=draft_native,
+        draft_total_rounds=draft_total,
+        verify_native_rounds=verify_native,
+        verify_total_rounds=verify_total,
+    )
+    return {
+        "prefill_native_steps": prefill_native,
+        "prefill_total_steps": prefill_total,
+        "prefill_native_pct": round(prefill_pct, 4) if prefill_pct is not None else None,
+        "draft_native_rounds": draft_native,
+        "draft_total_rounds": draft_total,
+        "draft_native_pct": round(draft_pct, 4) if draft_pct is not None else None,
+        "verify_native_rounds": verify_native,
+        "verify_total_rounds": verify_total,
+        "verify_native_pct": round(verify_pct, 4) if verify_pct is not None else None,
+        "native_round_pct": round(round_pct, 4) if round_pct is not None else None,
+        "decline_counters": dict(sorted(declines.items())),
+        "monotonic_counters": totals,
+    }
+
+
 def process_report() -> dict[str, Any]:
     """The engine's state and every site's totals, for /health."""
 
+    site_reports = {site.name: site.report() for site in list(SITES)}
+    stage_summary = aggregate_stage_counts(site_reports)
     report: dict[str, Any] = {
         "mode": _runtime.mode(),
         "replay": replay_allowed(),
         # Nothing has to be set for the engine to serve; whatever is set
         # (a rollback, a diagnostic, an unmeasured lever) is said here.
         "switches_set": set_now(),
-        "sites": {site.name: site.report() for site in list(SITES)},
+        "sites": site_reports,
         "buffer_rule": _buffer_limits.report(),
+        "served_backends": [],
+        **stage_summary,
     }
     if _runtime.mode() == "0":
         # Off never loads the compiled module.
@@ -222,6 +314,7 @@ def process_report() -> dict[str, Any]:
         report["api"] = _runtime.module_api()
         is_shadow = _runtime.mode() == "shadow"
         report["active"] = not is_shadow
+        report["served_backends"] = list(SERVED_BACKENDS) if not is_shadow else []
         report["reason"] = "shadow mode compares, never serves" if is_shadow else None
         dump = _runtime.dump_dir()
         if dump is not None:
@@ -238,9 +331,11 @@ def process_report() -> dict[str, Any]:
 
 __all__ = [
     "SITES",
+    "aggregate_stage_counts",
     "commit_recurrent",
     "model_arrays",
     "module_weights",
+    "monotonic_totals",
     "named_model_arrays",
     "persistent_operands",
     "process_report",

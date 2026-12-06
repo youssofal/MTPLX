@@ -43,6 +43,7 @@ from __future__ import annotations
 import math
 import os
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Sequence
@@ -377,6 +378,54 @@ def _resize_axis(arr: mx.array, target: int, axis: int) -> mx.array:
     return mx.contiguous(mx.concatenate([arr, zeros], axis=axis))
 
 
+_DEFAULT_COMPILED_CACHE_LIMIT = 96
+_COARSE_CAPACITY_BUCKETS: tuple[int, ...] = (1024, 2048, 4096, 8192, 16384)
+
+
+def _compiled_cache_limit() -> int:
+    raw = os.environ.get("MTPLX_NATIVE_ENGINE_PROGRAMS", "").strip()
+    try:
+        val = int(raw) if raw else _DEFAULT_COMPILED_CACHE_LIMIT
+    except ValueError:
+        val = _DEFAULT_COMPILED_CACHE_LIMIT
+    return max(16, val)
+
+
+def _lru_cache_put(store: OrderedDict[Any, Any], key: Any, value: Any, *, max_entries: int | None = None) -> None:
+    limit = _compiled_cache_limit() if max_entries is None else max(1, int(max_entries))
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > limit:
+        store.popitem(last=False)
+
+
+def _align_up(value: int, quantum: int) -> int:
+    return ((max(1, int(value)) + quantum - 1) // quantum) * quantum
+
+
+def _bucket_for_needed(need: int, *, quantum: int, history_step: int) -> int:
+    """Map ``need`` onto coarse power-of-2 / verify-aligned capacity buckets."""
+
+    h_step = _align_up(max(quantum, int(history_step) if int(history_step) > 0 else HISTORY_STEP), quantum)
+    # Honor small custom history_step values (e.g. unit tests passing tiny steps).
+    if h_step < 1024:
+        return _align_up(need, h_step)
+    for edge in _COARSE_CAPACITY_BUCKETS:
+        if edge > 4 * h_step:
+            break
+        aligned = _align_up(edge, quantum)
+        if need <= aligned:
+            return aligned
+    long_step = _align_up(max(h_step, 8192), quantum)
+    return _align_up(need, long_step)
+
+
+def _is_coarse_bucket(cap: int, *, quantum: int, history_step: int) -> bool:
+    if cap <= 0 or cap % quantum != 0:
+        return False
+    return _bucket_for_needed(cap, quantum=quantum, history_step=history_step) == cap
+
+
 def _choose_capacity(
     needed: int,
     current_cap: int,
@@ -385,14 +434,20 @@ def _choose_capacity(
     kv_step: int,
     history_step: int,
 ) -> int:
+    """Choose a coarse, monotonically bucketed QSA buffer capacity.
+
+    Avoids accepting arbitrary modulo-4 / modulo-256 capacities verbatim, which
+    previously exploded ``ReplaySite`` geometry keys past the 96-program LRU
+    cap (174 built / 80 evicted). Buffers already sitting on a valid coarse
+    bucket >= ``needed`` are kept in place with zero reallocation.
+    """
+
     quantum = math.lcm(max(1, int(ratio)), max(1, int(kv_step)))
-    if current_cap >= needed and current_cap % ratio == 0 and current_cap >= ratio:
-        return current_cap
-    if current_cap == 0:
-        return ((max(1, int(needed)) + quantum - 1) // quantum) * quantum
-    grow = min(max(quantum, current_cap), max(quantum, int(history_step)))
-    grow = ((grow + quantum - 1) // quantum) * quantum
-    return ((max(1, int(needed)) + grow - 1) // grow) * grow
+    need = max(1, int(needed))
+    cur = int(current_cap)
+    if cur >= need and _is_coarse_bucket(cur, quantum=quantum, history_step=history_step):
+        return cur
+    return _bucket_for_needed(need, quantum=quantum, history_step=history_step)
 
 
 def prepare_qsa_layer_buffers(
@@ -1071,7 +1126,7 @@ class Qwen4MtpAdvanceProgram:
     def __init__(self, rt: Any) -> None:
         self.rt = rt
         self._text, self._mtp, self._layers, self._ineligible_reason = validate_mtp_layers(rt)
-        self._compiled: dict[tuple[Any, ...], Callable[..., tuple[mx.array, ...]]] = {}
+        self._compiled: OrderedDict[tuple[Any, ...], Callable[..., tuple[mx.array, ...]]] = OrderedDict()
         self._broken: str = ""
         if not self._ineligible_reason:
             if native_enabled():
@@ -1104,18 +1159,20 @@ class Qwen4MtpAdvanceProgram:
             qsa_fused,
         )
         fn = self._compiled.get(key)
-        if fn is None:
-            fn = build_compiled_advance_fn(
-                self._text,
-                self._mtp,
-                self._layers,
-                caps=caps,
-                ratios=ratios,
-                kv_steps=kv_steps,
-                budgets=budgets,
-                has_rope_delta=has_rope_delta,
-            )
-            self._compiled[key] = fn
+        if fn is not None:
+            self._compiled.move_to_end(key)
+            return fn
+        fn = build_compiled_advance_fn(
+            self._text,
+            self._mtp,
+            self._layers,
+            caps=caps,
+            ratios=ratios,
+            kv_steps=kv_steps,
+            budgets=budgets,
+            has_rope_delta=has_rope_delta,
+        )
+        _lru_cache_put(self._compiled, key, fn)
         return fn
 
     def advance(

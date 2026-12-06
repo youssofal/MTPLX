@@ -24,6 +24,11 @@ from .ir import ArrayIR, BufferIR, ProgramIR, StepIR  # noqa: F401  (re-exported
 SWITCH_ENV = "MTPLX_NATIVE_ENGINE"
 DUMP_ENV = "MTPLX_NATIVE_ENGINE_DUMP"
 MODULE_ENV = "MTPLX_NATIVE_ENGINE_MODULE"  # developer override: path to a built module
+SPIN_LEAD_ENV = "MTPLX_SPIN_LEAD_US"
+LEGACY_SPIN_LEAD_ENV = "MTPLX_NATIVE_ENGINE_SPIN_US"
+DEFAULT_QWEN4_SPIN_LEAD_US = 150
+# Safe upper cap (matches native Engine::kMaxSpinLeadUs) so idle CPU/power is never wasted.
+MAX_SPIN_LEAD_US = 2_000
 # Test aid, off unless set: the module's start check reports a failure, as a broken build's
 # would, so a release gate can drive the fallback on an installed wheel without touching it.
 TEST_FAIL_START_ENV = "MTPLX_NATIVE_ENGINE_TEST_FAIL_START"
@@ -114,6 +119,50 @@ def enabled() -> bool:
 def dump_dir() -> Path | None:
     raw = os.environ.get(DUMP_ENV, "").strip()
     return Path(raw).expanduser() if raw else None
+
+
+def resolve_spin_lead_us(*, default: int = 0) -> int:
+    """Resolve spin-lead wait (microseconds) with safe [0, MAX_SPIN_LEAD_US] clamp.
+
+    Reads ``MTPLX_SPIN_LEAD_US`` first, falling back to ``MTPLX_NATIVE_ENGINE_SPIN_US``,
+    then ``default``. Explicit ``0`` disables spin-lead waiting.
+    """
+
+    fallback = max(0, min(MAX_SPIN_LEAD_US, int(default)))
+    raw = os.environ.get(SPIN_LEAD_ENV, "").strip()
+    if not raw:
+        raw = os.environ.get(LEGACY_SPIN_LEAD_ENV, "").strip()
+    if not raw:
+        return fallback
+    try:
+        return max(0, min(MAX_SPIN_LEAD_US, int(raw)))
+    except ValueError:
+        return fallback
+
+
+def spin_lead_explicit() -> bool:
+    """True when the caller explicitly configured a spin-lead env var."""
+
+    return bool(
+        os.environ.get(SPIN_LEAD_ENV, "").strip()
+        or os.environ.get(LEGACY_SPIN_LEAD_ENV, "").strip()
+    )
+
+
+def fast_step_enabled() -> bool:
+    """True when single-crossing C++ ``step_round`` + bounded spin-lead is enabled.
+
+    ON by default; ``MTPLX_NATIVE_ENGINE_FAST_STEP=0`` rolls back to the standard
+    two-call ``submit``/``collect`` replay path.
+    """
+
+    return os.environ.get("MTPLX_NATIVE_ENGINE_FAST_STEP", "1").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "no",
+        "",
+    )
 
 
 # ------------------------------------------------------ loading the module
@@ -523,11 +572,12 @@ class Engine:
         # The wait for a replay: 0 sleeps until Metal's completion handler
         # wakes this thread; N microseconds makes it watch for the handler
         # from N microseconds before the replay is due (see set_spin_lead_us
-        # in the module).  Off until the lead has a row for it.
-        try:
-            self.spin_us = max(0, int(os.environ.get("MTPLX_NATIVE_ENGINE_SPIN_US", "0") or 0))
-        except ValueError:
-            self.spin_us = 0
+        # in the module). Bare Engine() defaults to 0; family replay sites
+        # (Inkling, Qwen4 / Flash-Next) opt into low-jitter spin-lead via
+        # set_spin_lead_us() unless MTPLX_SPIN_LEAD_US / MTPLX_NATIVE_ENGINE_SPIN_US
+        # was explicitly set to 0.
+        self._spin_explicit = spin_lead_explicit()
+        self.spin_us = resolve_spin_lead_us(default=0)
         if self.spin_us and hasattr(self._native, "set_spin_lead_us"):
             self._native.set_spin_lead_us(self.spin_us)
         # Test aid, off unless set: "N" makes the Nth replay of the process
@@ -775,6 +825,63 @@ class Engine:
             return None, decline
         self._maybe_lose(program)
         return outputs, ""
+
+    def step_round(
+        self,
+        program: Program,
+        inputs: list,
+        *,
+        packet_output: int = -1,
+        rows: int = 1,
+        commit_output: int = -1,
+        extra_refs: int = 1,
+    ) -> tuple[list | None, str, Any, Any]:
+        """Single-crossing C++ replay via ``Engine.step_round``.
+
+        Returns ``(outputs, "", packet, commit)`` on success or
+        ``(None, reason, None, None)`` on benign decline. Raises ``ReplayLost``
+        if a committed replay failed.
+        """
+
+        dispatch, barriers = self._form(program)
+        reason, outputs, pkt_tuple, commit_tuple = self._native.step_round(
+            program.native,
+            inputs,
+            int(packet_output),
+            int(rows),
+            int(commit_output),
+            self._program_split(program),
+            int(extra_refs),
+            dispatch,
+            barriers,
+            self.min_run,
+            bool(self.encode_early),
+        )
+        if reason:
+            decline, lost = _failure(reason, program)
+            if lost is not None:
+                raise lost
+            return None, decline, None, None
+        self._maybe_lose(program)
+        return outputs, "", pkt_tuple, commit_tuple
+
+    def set_spin_lead_us(self, us: int) -> int:
+        """Configure bounded spin-lead wait (microseconds) before replay completion."""
+
+        clamped = max(0, min(MAX_SPIN_LEAD_US, int(us)))
+        setter = getattr(self._native, "set_spin_lead_us", None)
+        if setter is not None:
+            setter(clamped)
+        self.spin_us = clamped
+        return clamped
+
+    def spin_lead_us(self) -> int:
+        """Current spin-lead wait (microseconds)."""
+
+        getter = getattr(self._native, "spin_lead_us", None)
+        if getter is not None:
+            return int(getter())
+        return int(self.spin_us)
 
     def _form(self, program: Program) -> tuple[int, int]:
         """The dispatch and barrier codes a replay of ``program`` runs with."""

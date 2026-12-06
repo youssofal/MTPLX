@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import chain
 from pathlib import Path
+import shlex
+import sys
 
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
@@ -194,6 +196,185 @@ def engine_pool_price(measured, widest, *, widest_recorded=False):
     return measured * max(int(widest), engine_site.MAX_WARM_WIDTH) // engine_site.MAX_WARM_WIDTH
 
 
+def _inkling_drafter_install_command(path: Path) -> str:
+    target = str(path)
+    try:
+        from mtplx.hf_loader import read_source_marker
+
+        marker = read_source_marker(path)
+        repo_id = (marker or {}).get("repo_id")
+        if isinstance(repo_id, str) and "/" in repo_id:
+            target = repo_id.strip()
+    except Exception:
+        pass
+    return f"mtplx models --install-drafter {shlex.quote(target)}"
+
+
+def _maybe_attach_inkling_dflash2(
+    path: Path,
+    text_config: dict,
+    *,
+    target_unembed,
+    compute_mode: str | None = None,
+    speculation_mode: str | None = None,
+    nax: bool = False,
+    allow_hf_cache: bool = True,
+    cache_roots=None,
+    attach_fn=None,
+) -> tuple[object | None, dict]:
+    """Gate optional Inkling DFlash2 discovery on resolved mode and weight integrity.
+
+    Default lossless launches stay on bundled DSpark without importing, allocating,
+    or warming DFlash2. When explicitly requested (S-Mode, ``--speculation
+    block-drafter``, or ``MTPLX_INKLING_DFLASH2=1``), verifies a non-zero
+    ``.safetensors`` weight shard exists before constructing ``DFlash2Drafter``;
+    any missing/config-only/invalid directory logs a loud structured warning with
+    the exact delta install command and falls back cleanly to bundled DSpark.
+    """
+    from .dflash2.config import (
+        dflash2_dir_has_weights,
+        dflash2_load_requested,
+        resolve_dflash2_dir,
+    )
+
+    requested, trigger = dflash2_load_requested(
+        compute_mode=compute_mode,
+        speculation_mode=speculation_mode,
+    )
+    if not requested:
+        return None, {
+            "enabled": False,
+            "requested": False,
+            "selected_drafter": "dspark",
+            "reason": trigger,
+            "install_command": None,
+        }
+
+    install_cmd = _inkling_drafter_install_command(path)
+    try:
+        sidecar_dir = resolve_dflash2_dir(path, allow_hf_cache=False)
+        from_hf_cache = False
+        if sidecar_dir is None and allow_hf_cache:
+            sidecar_dir = resolve_dflash2_dir(
+                None,
+                allow_hf_cache=True,
+                cache_roots=cache_roots,
+            )
+            from_hf_cache = sidecar_dir is not None
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        warning = (
+            f"[mtplx] WARNING: inkling: optional DFlash2 drafter requested ({trigger}) "
+            f"but sidecar path is invalid ({exc}); falling back to bundled DSpark. "
+            f"Install with: {install_cmd}"
+        )
+        print(warning, file=sys.stderr, flush=True)
+        return None, {
+            "enabled": False,
+            "requested": True,
+            "selected_drafter": "dspark",
+            "reason": "drafter_invalid_path",
+            "trigger": trigger,
+            "detail": str(exc),
+            "install_command": install_cmd,
+        }
+
+    if sidecar_dir is None:
+        warning = (
+            f"[mtplx] WARNING: inkling: optional DFlash2 drafter requested ({trigger}) "
+            f"but not installed for {path}; falling back to bundled DSpark. "
+            f"Install with: {install_cmd}"
+        )
+        print(warning, file=sys.stderr, flush=True)
+        return None, {
+            "enabled": False,
+            "requested": True,
+            "selected_drafter": "dspark",
+            "reason": "drafter_not_found",
+            "trigger": trigger,
+            "install_command": install_cmd,
+        }
+
+    if not dflash2_dir_has_weights(sidecar_dir):
+        warning = (
+            f"[mtplx] WARNING: inkling: DFlash2 directory {sidecar_dir} is missing "
+            f".safetensors weight files (config-only/incomplete); falling back to "
+            f"bundled DSpark. Install with: {install_cmd}"
+        )
+        print(warning, file=sys.stderr, flush=True)
+        return None, {
+            "enabled": False,
+            "requested": True,
+            "selected_drafter": "dspark",
+            "reason": "drafter_missing_weights",
+            "trigger": trigger,
+            "source_dir": str(sidecar_dir),
+            "from_hf_cache": from_hf_cache,
+            "install_command": install_cmd,
+        }
+
+    try:
+        if attach_fn is not None:
+            bridge = attach_fn(
+                text_config,
+                path,
+                explicit_path=sidecar_dir,
+                allow_hf_cache=False,
+                target_unembed=target_unembed,
+                nax=nax,
+            )
+        else:
+            from .dflash2 import DFlash2Bridge
+
+            bridge = DFlash2Bridge.attach_from_dir(
+                text_config,
+                path,
+                explicit_path=sidecar_dir,
+                allow_hf_cache=False,
+                target_unembed=target_unembed,
+                nax=nax,
+            )
+    except (FileNotFoundError, ValueError, KeyError, OSError, RuntimeError) as exc:
+        warning = (
+            f"[mtplx] WARNING: inkling: failed to load optional DFlash2 drafter from "
+            f"{sidecar_dir} ({type(exc).__name__}: {exc}); falling back to bundled DSpark. "
+            f"Install/repair with: {install_cmd}"
+        )
+        print(warning, file=sys.stderr, flush=True)
+        return None, {
+            "enabled": False,
+            "requested": True,
+            "selected_drafter": "dspark",
+            "reason": "drafter_load_failed",
+            "trigger": trigger,
+            "source_dir": str(sidecar_dir),
+            "from_hf_cache": from_hf_cache,
+            "detail": f"{type(exc).__name__}: {exc}",
+            "install_command": install_cmd,
+        }
+
+    if bridge is None:
+        return None, {
+            "enabled": False,
+            "requested": True,
+            "selected_drafter": "dspark",
+            "reason": "drafter_not_attached",
+            "trigger": trigger,
+            "source_dir": str(sidecar_dir),
+            "from_hf_cache": from_hf_cache,
+            "install_command": install_cmd,
+        }
+
+    return bridge, {
+        "enabled": True,
+        "requested": True,
+        "selected_drafter": "dflash2",
+        "reason": trigger,
+        "source_dir": str(sidecar_dir),
+        "from_hf_cache": from_hf_cache,
+        "install_command": None,
+    }
+
+
 class InklingRuntime(MTPLXRuntime):
     backend_id = "inkling2_loop"
     #: The one-copy conversation store banks this runtime's prompts and answers as leases on the
@@ -201,7 +382,15 @@ class InklingRuntime(MTPLXRuntime):
     one_copy_store = True
     session_restore_uses_bank_boundary = True
 
-    def __init__(self, path: Path, *, mtp: bool, contract=None):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        mtp: bool,
+        contract=None,
+        compute_mode: str | None = None,
+        speculation_mode: str | None = None,
+    ):
         model, vision, config = load_target(path)
         prompt_flash.set_model_dtype(model.embed_tokens.weight.dtype)   # the type the width rule's proof checks
         # M1 to M4: the plain form's first-use proofs, here before ready; the width rule only reads their verdicts.
@@ -218,24 +407,42 @@ class InklingRuntime(MTPLXRuntime):
         self.dflash2 = None
         self.dflash2_bytes = 0
         self.dflash2_verifier = None
+        self.dflash2_status: dict = {
+            "enabled": False,
+            "requested": False,
+            "selected_drafter": "dspark" if mtp else "none",
+            "reason": "mtp_disabled" if not mtp else "lossless_default",
+            "install_command": None,
+        }
         if mtp:
-            from .dflash2 import DFlash2Bridge, FastTreeVerifier, dflash2_mode
+            from .dflash2.config import dflash2_load_requested
 
-            mode = dflash2_mode()
-            if mode != "off":
+            want_dflash2, _trigger = dflash2_load_requested(
+                compute_mode=compute_mode,
+                speculation_mode=speculation_mode,
+            )
+            nax = False
+            if want_dflash2:
                 from mtplx.nax_detect import nax_available
 
-                nax = bool(mx.default_device() == mx.gpu and mx.metal.is_available() and nax_available())
-                self.dflash2 = DFlash2Bridge.attach_from_dir(
-                    config["text_config"],
-                    path,
-                    allow_hf_cache=True,
-                    target_unembed=model.unembed,
-                    nax=nax,
+                nax = bool(
+                    mx.default_device() == mx.gpu
+                    and mx.metal.is_available()
+                    and nax_available()
                 )
-                if self.dflash2 is not None:
-                    self.dflash2_bytes = int(self.dflash2.drafter.nbytes)
-                    self.dflash2_verifier = FastTreeVerifier(self)
+            self.dflash2, self.dflash2_status = _maybe_attach_inkling_dflash2(
+                path,
+                config["text_config"],
+                target_unembed=model.unembed,
+                compute_mode=compute_mode,
+                speculation_mode=speculation_mode,
+                nax=nax,
+            )
+            if self.dflash2 is not None:
+                from .dflash2 import FastTreeVerifier
+
+                self.dflash2_bytes = int(self.dflash2.drafter.nbytes)
+                self.dflash2_verifier = FastTreeVerifier(self)
         self.trunk_entries = len(model.visit_order) * 2
         self.target_footprint = cache_footprint(config["text_config"])
         self.draft_footprint = (

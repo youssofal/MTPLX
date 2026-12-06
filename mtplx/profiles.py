@@ -93,8 +93,73 @@ PROFILE_ENV_USER_OVERRIDE_KEYS = frozenset(
         "MTPLX_DROP_EVENTS",
         "MTPLX_SKIP_VERIFY_SNAPSHOT",
         "MTPLX_FAMILY_CAPTURE_COMMIT",
+        "MTPLX_SPECULATION_MODE",
+        "MTPLX_ATTENTION_QUANT",
+        "MTPLX_PLE_GPU",
     }
 )
+
+SPECULATION_MODE_CHOICES: tuple[str, ...] = ("auto", "mtp", "block-drafter", "off")
+ATTENTION_QUANT_CHOICES: tuple[str, ...] = ("auto", "exact", "hc-q8", "hc-q4")
+NON_LOSSLESS_ATTENTION_QUANT_MODES: frozenset[str] = frozenset({"hc-q8", "hc-q4"})
+NGRAM_TABLE_CHOICES: tuple[str, ...] = ("auto", "gpu", "ssd")
+NGRAM_TABLE_TO_PLE_GPU: dict[str, str] = {
+    "auto": "auto",
+    "gpu": "1",
+    "ssd": "0",
+}
+
+
+def normalize_speculation_mode(raw: str | None) -> str:
+    """Normalize ``--speculation`` / ``MTPLX_SPECULATION_MODE``."""
+    val = str("auto" if raw is None else raw).strip().lower().replace("_", "-")
+    if not val:
+        return "auto"
+    if val not in SPECULATION_MODE_CHOICES:
+        choices = ", ".join(SPECULATION_MODE_CHOICES)
+        raise ValueError(f"invalid speculation mode {raw!r}; expected one of: {choices}")
+    return val
+
+
+def normalize_attention_quant(raw: str | None) -> str:
+    """Normalize ``--attention-quant`` / ``MTPLX_ATTENTION_QUANT``."""
+    val = str("auto" if raw is None else raw).strip().lower().replace("_", "-")
+    if not val:
+        return "auto"
+    if val not in ATTENTION_QUANT_CHOICES:
+        choices = ", ".join(ATTENTION_QUANT_CHOICES)
+        raise ValueError(f"invalid attention quant mode {raw!r}; expected one of: {choices}")
+    return val
+
+
+def normalize_ngram_table_mode(raw: str | None) -> str:
+    """Normalize ``--ngram-table`` (``auto``, ``gpu``, or ``ssd``)."""
+    val = str("auto" if raw is None else raw).strip().lower().replace("_", "-")
+    if not val:
+        return "auto"
+    if val not in NGRAM_TABLE_CHOICES:
+        choices = ", ".join(NGRAM_TABLE_CHOICES)
+        raise ValueError(f"invalid ngram-table mode {raw!r}; expected one of: {choices}")
+    return val
+
+
+def ngram_table_to_ple_gpu_env(mode: str | None) -> str:
+    """Map ``--ngram-table`` (``auto`` | ``gpu`` | ``ssd``) to ``MTPLX_PLE_GPU`` (``auto`` | ``1`` | ``0``)."""
+    return NGRAM_TABLE_TO_PLE_GPU[normalize_ngram_table_mode(mode)]
+
+
+def runtime_knob_env(
+    *,
+    speculation: str | None = "auto",
+    attention_quant: str | None = "auto",
+    ngram_table: str | None = "auto",
+) -> dict[str, str]:
+    """Return canonical env mapping for the three V3 runtime control flags."""
+    return {
+        "MTPLX_SPECULATION_MODE": normalize_speculation_mode(speculation),
+        "MTPLX_ATTENTION_QUANT": normalize_attention_quant(attention_quant),
+        "MTPLX_PLE_GPU": ngram_table_to_ple_gpu_env(ngram_table),
+    }
 
 # Operator envs that beat a profile value at apply time (F23c, 2026-08-16).
 # Rebuilt in place by every apply_profile_env() call, so the list always
@@ -524,6 +589,8 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_BLOCK_DRAFTER_NATIVE",
         "MTPLX_BLOCK_DRAFTER_VERIFY_NATIVE",
         "MTPLX_PLE_GPU",
+        "MTPLX_SPECULATION_MODE",
+        "MTPLX_ATTENTION_QUANT",
         "MTPLX_PLE_FAST_DECODE",
         "MTPLX_QSA_DENSE_VERIFY_FUSED",
         "MTPLX_FUSED_QSA_QKV",

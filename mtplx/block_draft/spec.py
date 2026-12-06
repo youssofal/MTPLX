@@ -106,6 +106,16 @@ class BlockDrafterSpec:
         return None if any(w is None for w in windows) else max(windows)
 
     @property
+    def all_sliding(self) -> bool:
+        """True when every drafter layer is bounded by a sliding context window."""
+        return bool(self.layers) and all(layer.window is not None for layer in self.layers)
+
+    @property
+    def all_causal(self) -> bool:
+        """True when every drafter layer attends causally inside the draft block."""
+        return bool(self.layers) and all(layer.causal for layer in self.layers)
+
+    @property
     def drafts_per_block(self) -> int:
         return self.block_size - 1
 
@@ -316,9 +326,15 @@ def _code_bridge_fields(raw: dict[str, Any], draft: dict[str, Any], bridge: dict
 
 
 def _layer_attention(raw: dict[str, Any], num_layers: int) -> tuple[LayerAttention, ...]:
-    kinds = list(raw.get("layer_types") or ["full_attention"] * num_layers)
-    _require(len(kinds) == num_layers, "layer_types does not match the layer count")
     window = raw.get("sliding_window") if raw.get("use_sliding_window", True) else None
+    raw_kinds = raw.get("layer_types")
+    if raw_kinds:
+        kinds = list(raw_kinds)
+    elif raw.get("use_sliding_window") is True and window is not None and int(window) > 0:
+        kinds = ["sliding_attention"] * num_layers
+    else:
+        kinds = ["full_attention"] * num_layers
+    _require(len(kinds) == num_layers, "layer_types does not match the layer count")
     declared = raw.get("is_causal")
     layers = []
     for kind in kinds:

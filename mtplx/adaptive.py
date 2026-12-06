@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -17,6 +17,7 @@ class AdaptiveDepthPolicy:
     start_depth: int = 1
     increase_after: int = 4
     decrease_after: int = 1
+    wants_draft_metrics: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         if self.max_depth < 1:

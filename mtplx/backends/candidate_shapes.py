@@ -270,6 +270,53 @@ _TINY_DENSE = {"intermediate_size": 128}
 
 # Release sizes of the dense candidates: the Qwen 3.8 27B's width, depth and
 # heads, with the MLP narrowed by what four hyper-connection streams add.
+DENSE_4B_SHAPE: tuple[int, int] = (2560, 9_216)
+DENSE_9B_SHAPE: tuple[int, int] = (4096, 12_288)
+DENSE_27B_SHAPE: tuple[int, int] = (5120, 17_408)
+DENSE_VERIFY_SHAPES: tuple[tuple[int, int], ...] = (
+    DENSE_4B_SHAPE,
+    DENSE_9B_SHAPE,
+    DENSE_27B_SHAPE,
+)
+
+#: Verified hybrid-attention & recurrent geometry specs per dense verify shape
+#: ``(hidden_size, intermediate_size)`` (``qwen3_5`` / ``qwen3_8`` dense line).
+DENSE_VERIFY_GEOMETRIES: Mapping[tuple[int, int], Mapping[str, Any]] = {
+    DENSE_4B_SHAPE: {
+        "layers": 32,
+        "heads": 16,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "key_heads": 16,
+        "value_heads": 32,
+        "key_dim": 128,
+        "value_dim": 128,
+        "conv_kernel": 4,
+    },
+    DENSE_9B_SHAPE: {
+        "layers": 32,
+        "heads": 16,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "key_heads": 16,
+        "value_heads": 32,
+        "key_dim": 128,
+        "value_dim": 128,
+        "conv_kernel": 4,
+    },
+    DENSE_27B_SHAPE: {
+        "layers": 64,
+        "heads": 24,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "key_heads": 16,
+        "value_heads": 48,
+        "key_dim": 128,
+        "value_dim": 128,
+        "conv_kernel": 4,
+    },
+}
+
 _DENSE_27B = {
     "hidden_size": 5120,
     "num_hidden_layers": 64,
@@ -453,6 +500,11 @@ def _size_differences(ours: Any, theirs: Any, prefix: str = "") -> tuple[str, ..
 
 __all__ = [
     "BY_NAME",
+    "DENSE_4B_SHAPE",
+    "DENSE_9B_SHAPE",
+    "DENSE_27B_SHAPE",
+    "DENSE_VERIFY_GEOMETRIES",
+    "DENSE_VERIFY_SHAPES",
     "DENSE_NGRAM",
     "DENSE_NO_NGRAM",
     "DENSE_ORDINARY_ATTENTION",

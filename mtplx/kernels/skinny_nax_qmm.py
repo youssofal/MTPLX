@@ -44,15 +44,19 @@ from mtplx.kernels import library_headers
 __all__ = [
     "BN",
     "ENV",
+    "ENV_MIN_ROWS",
     "MAX_ROWS",
     "MIN_ROWS",
+    "MIN_ROWS_SMODE",
     "SUPPORTED_BITS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_GROUPS",
     "applies",
     "available",
     "enabled",
+    "narrow_tile_preferred",
     "render_offline_metal_source",
+    "resolved_min_rows",
     "select_tile_k",
     "select_tile_m",
     "skinny_nax_qmm",
@@ -60,7 +64,9 @@ __all__ = [
 ]
 
 ENV = "MTPLX_SKINNY_NAX_QMM"
+ENV_MIN_ROWS = "MTPLX_SKINNY_NAX_QMM_MIN_ROWS"
 MIN_ROWS = 9
+MIN_ROWS_SMODE = 2
 MAX_ROWS = 48
 BN = 64
 SUPPORTED_BITS = (4, 6, 8)
@@ -262,8 +268,43 @@ def enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def resolved_min_rows(*, smode: bool | None = None) -> int:
+    """Effective minimum row count (``9`` lossless default; ``2`` inside S-Mode).
+
+    Explicit ``MTPLX_SKINNY_NAX_QMM_MIN_ROWS`` always wins (clamped to
+    ``[2, MAX_ROWS]``) for clean A/B sweeps. Default lossless keeps ``9`` so
+    ``M <= 8`` retains exact stock QMV behavior unless S-Mode verify is active.
+    """
+    raw = (os.environ.get(ENV_MIN_ROWS) or "").strip()
+    if raw:
+        try:
+            return max(MIN_ROWS_SMODE, min(MAX_ROWS, int(raw)))
+        except ValueError:
+            pass
+    if smode is None:
+        try:
+            from mtplx.kernels.nax_verify_qmm import smode_nax_verify_active
+
+            smode = smode_nax_verify_active()
+        except Exception:
+            smode = False
+    return MIN_ROWS_SMODE if smode else MIN_ROWS
+
+
+def narrow_tile_preferred(rows: int) -> bool:
+    """True when ``2 <= rows <= 8`` on a GPU supporting half-height 8x16x16 NAX tiles."""
+    if not (MIN_ROWS_SMODE <= int(rows) <= 8):
+        return False
+    try:
+        from mtplx.kernels.nax_verify_qmm import nax_narrow_tile_available
+
+        return nax_narrow_tile_available()
+    except Exception:
+        return False
+
+
 def select_tile_m(rows: int) -> int:
-    """Tight NAX row tile for ``rows`` in ``9..48`` (16, 32, or 48)."""
+    """Tight NAX row tile for ``rows`` in ``2..48`` (16, 32, or 48)."""
     if rows <= 16:
         return 16
     if rows <= 32:
@@ -343,6 +384,7 @@ def applies(
     bits: int,
     group_size: int,
     mode: str = "affine",
+    min_rows: int | None = None,
 ) -> bool:
     """Metadata-only eligibility check (zero evals, zero host syncs)."""
     if mode != "affine":
@@ -370,7 +412,8 @@ def applies(
     rows = 1
     for dim in x.shape[:-1]:
         rows *= int(dim)
-    if not (MIN_ROWS <= rows <= MAX_ROWS):
+    eff_min = resolved_min_rows() if min_rows is None else max(1, int(min_rows))
+    if not (eff_min <= rows <= MAX_ROWS):
         return False
     n = int(codes.shape[0])
     gs = int(group_size)
@@ -418,8 +461,14 @@ def skinny_nax_qmm(
     bits: int,
     group_size: int,
     mode: str = "affine",
+    min_rows: int | None = None,
 ) -> mx.array | None:
-    """Compute ``x @ dequantize(codes, scales, biases).T`` for ``M in 9..48``.
+    """Compute ``x @ dequantize(codes, scales, biases).T`` for ``M`` in ``[min_rows, 48]``.
+
+    Default ``min_rows`` is ``9`` in lossless mode and ``2`` inside S-Mode
+    verify (or when overridden via ``MTPLX_SKINNY_NAX_QMM_MIN_ROWS``). Unaligned
+    ``M`` (including odd ``M = 3, 5, 7``) routes through ``load_safe`` /
+    ``store_safe`` with zero out-of-bounds memory accesses.
 
     Returns the projected array of shape ``(*x.shape[:-1], N)`` in ``x.dtype``,
     or ``None`` when the caller should fall back to ``mx.quantized_matmul``.
@@ -427,7 +476,14 @@ def skinny_nax_qmm(
     global _BROKEN_REASON
 
     if not applies(
-        x, codes, scales, biases, bits=bits, group_size=group_size, mode=mode
+        x,
+        codes,
+        scales,
+        biases,
+        bits=bits,
+        group_size=group_size,
+        mode=mode,
+        min_rows=min_rows,
     ):
         _bump("fallbacks")
         return None

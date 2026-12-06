@@ -117,19 +117,34 @@ def _stock_gate(output: mx.array, gate: mx.array) -> mx.array:
         return attention_gate(output, gate)
 
 
-@lru_cache(maxsize=4)
-def gate_table(dtype) -> mx.array:
-    """The verify lowering's ``sigmoid(gate)`` at every 16-bit input.
-
-    Made by the lowering itself: ``attention_gate(1, gate)`` is the sigmoid
-    rounded to the element type times one.
-    """
-
+@lru_cache(maxsize=8)
+def _gate_table_for(dtype, device_key: str, row_stable: bool) -> mx.array:
     values = mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), dtype)
     ones = mx.ones((1 << 16,), dtype=dtype)
     table = mx.compile(_stock_gate)(ones, values)
     mx.eval(table)
     return table
+
+
+def gate_table(dtype) -> mx.array:
+    """The verify lowering's ``sigmoid(gate)`` at every 16-bit input.
+
+    Made by the lowering itself: ``attention_gate(1, gate)`` is the sigmoid
+    rounded to the element type times one. Keyed by default device and
+    ``row_stable_verify_required()`` so a table built under a CPU fixture or
+    alternate lowering mode never leaks into a later GPU forward.
+    """
+    from mtplx.attention_context import row_stable_verify_required
+
+    return _gate_table_for(
+        dtype,
+        str(mx.default_device()),
+        bool(row_stable_verify_required()),
+    )
+
+
+gate_table.cache_clear = _gate_table_for.cache_clear  # type: ignore[attr-defined]
+gate_table.cache_info = _gate_table_for.cache_info  # type: ignore[attr-defined]
 
 
 def gated_output(chunks: Sequence[mx.array], gate: mx.array, table: Optional[mx.array] = None) -> mx.array:
@@ -271,16 +286,24 @@ launch_cuts.register(
 ROW_CUT = "qsa_epilogue_row"
 
 
-@lru_cache(maxsize=4)
-def plain_table(dtype) -> mx.array:
-    """The standalone sigmoid at every 16-bit input: ``attention_gate``'s
-    lowering outside a verify forward, evaluated eagerly.  Made outside any
-    trace (the probe makes it where the model is installed)."""
-
+@lru_cache(maxsize=8)
+def _plain_table_for(dtype, device_key: str) -> mx.array:
     values = mx.view(mx.arange(1 << 16, dtype=mx.uint32).astype(mx.uint16), dtype)
     table = mx.sigmoid(values)
     mx.eval(table)
     return table
+
+
+def plain_table(dtype) -> mx.array:
+    """The standalone sigmoid at every 16-bit input: ``attention_gate``'s
+    lowering outside a verify forward, evaluated eagerly. Keyed by default
+    device so a CPU fixture never leaks into a later GPU forward."""
+
+    return _plain_table_for(dtype, str(mx.default_device()))
+
+
+plain_table.cache_clear = _plain_table_for.cache_clear  # type: ignore[attr-defined]
+plain_table.cache_info = _plain_table_for.cache_info  # type: ignore[attr-defined]
 
 
 def stock_chain_plain(chunks: Sequence[mx.array], gate: mx.array) -> mx.array:
@@ -305,7 +328,6 @@ def serves_row(chunks: Sequence[mx.array], gate: mx.array) -> Optional[str]:
     return why
 
 
-@lru_cache(maxsize=64)
 def _row_probe() -> Optional[str]:
     """The plain table at every input, then the kernel against the eager chain at one row."""
 

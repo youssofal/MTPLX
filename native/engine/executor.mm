@@ -6,14 +6,17 @@
 #import <objc/runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <ctime>
 #include <atomic>
 #include <dlfcn.h>
+#include <limits>
 #include <pthread.h>
 #include <map>
 #include <thread>
+#include <type_traits>
 
 // An encoder that ignores every call.  Encoding into it runs the engine's own
 // loop and nothing else, which is how that loop's cost and its allocations are
@@ -200,6 +203,28 @@ bool dtype_from_name(const std::string& name, mx::Dtype* out) {
   return false;
 }
 
+bool supports_persistent_kernel_optimization() {
+  static const bool supported = []() {
+    const SEL sel = @selector(setOptimizeForPersistentKernel:);
+    return [MTLComputePipelineDescriptor instancesRespondToSelector:sel] == YES;
+  }();
+  return supported;
+}
+
+bool set_optimize_for_persistent_kernel(MTLComputePipelineDescriptor* descriptor, bool enabled) {
+  if (descriptor == nil || !supports_persistent_kernel_optimization()) {
+    return false;
+  }
+  static const SEL sel = @selector(setOptimizeForPersistentKernel:);
+  if (![descriptor respondsToSelector:sel]) {
+    return false;
+  }
+  // Dispatch via objc_msgSend so builds targeting macOS 14.0 emit zero
+  // unguarded-availability warnings against newer SDK headers.
+  reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(descriptor, sel, enabled ? YES : NO);
+  return true;
+}
+
 // ------------------------------------------------------------------ Program
 
 Program::~Program() {
@@ -210,9 +235,132 @@ Program::~Program() {
   }
 }
 
+// -------------------------------------------------------- OutputBufferPool
+
+// 2-slot double-buffered output pool keyed by exact Metal buffer byte length.
+// Buffers are returned only inside the mx::array Data deleter, so an allocation
+// is NEVER reused while any Python/MLX array, view, snapshot, or in-flight GPU
+// completion handler still references it.
+struct Engine::OutputBufferPool {
+  static constexpr size_t kSlotsPerSize = 2;
+  static constexpr uint64_t kMaxSlotBytes = 32ull << 20;    // 32 MiB per buffer
+  static constexpr uint64_t kMaxTotalBytes = 128ull << 20;  // 128 MiB total cap
+
+  struct Bucket {
+    std::array<mx::allocator::Buffer, kSlotsPerSize> slots = {
+        mx::allocator::Buffer{nullptr},
+        mx::allocator::Buffer{nullptr},
+    };
+    uint8_t count = 0;
+  };
+
+  std::mutex mutex;
+  bool accepting = true;
+  std::atomic<uint64_t> total_bytes{0};
+  std::unordered_map<uint64_t, Bucket> buckets;
+
+  mx::allocator::Buffer acquire(
+      uint64_t requested_bytes,
+      uint64_t cached_alloc_bytes,
+      uint64_t* actual_bytes_out,
+      bool* poolable_out) {
+    if (cached_alloc_bytes >= requested_bytes && cached_alloc_bytes > 0 &&
+        cached_alloc_bytes <= kMaxSlotBytes) {
+      std::lock_guard lock(mutex);
+      auto it = buckets.find(cached_alloc_bytes);
+      if (it != buckets.end() && it->second.count > 0) {
+        Bucket& bucket = it->second;
+        mx::allocator::Buffer reused = bucket.slots[--bucket.count];
+        bucket.slots[bucket.count] = mx::allocator::Buffer{nullptr};
+        total_bytes.fetch_sub(cached_alloc_bytes, std::memory_order_relaxed);
+        *actual_bytes_out = cached_alloc_bytes;
+        *poolable_out = true;
+        return reused;
+      }
+    }
+    mx::allocator::Buffer made = mx::allocator::malloc(requested_bytes);
+    if (made.ptr() == nullptr) {
+      *actual_bytes_out = 0;
+      *poolable_out = false;
+      return made;
+    }
+    const uint64_t actual = (uint64_t)metal_buffer(made).length;
+    *actual_bytes_out = actual;
+    *poolable_out = (requested_bytes > 0 && actual > 0 && actual <= kMaxSlotBytes);
+    return made;
+  }
+
+  void recycle(mx::allocator::Buffer buf) noexcept {
+    if (buf.ptr() == nullptr) {
+      return;
+    }
+    const uint64_t len = (uint64_t)metal_buffer(buf).length;
+    bool kept = false;
+    if (len > 0 && len <= kMaxSlotBytes) {
+      std::lock_guard lock(mutex);
+      const uint64_t cur = total_bytes.load(std::memory_order_relaxed);
+      if (accepting && cur <= kMaxTotalBytes && kMaxTotalBytes - cur >= len) {
+        try {
+          Bucket& bucket = buckets[len];
+          if (bucket.count < kSlotsPerSize) {
+            bucket.slots[bucket.count++] = buf;
+            total_bytes.store(cur + len, std::memory_order_relaxed);
+            kept = true;
+          }
+        } catch (...) {
+          kept = false;
+        }
+      }
+    }
+    if (!kept) {
+      mx::allocator::free(buf);
+    }
+  }
+
+  uint64_t drain(bool stop_accepting) {
+    std::vector<mx::allocator::Buffer> to_free;
+    uint64_t freed_bytes = 0;
+    {
+      std::lock_guard lock(mutex);
+      if (stop_accepting) {
+        accepting = false;
+      }
+      freed_bytes = total_bytes.exchange(0, std::memory_order_relaxed);
+      for (auto& [len, bucket] : buckets) {
+        (void)len;
+        for (uint8_t i = 0; i < bucket.count; ++i) {
+          if (bucket.slots[i].ptr() != nullptr) {
+            to_free.push_back(bucket.slots[i]);
+            bucket.slots[i] = mx::allocator::Buffer{nullptr};
+          }
+        }
+        bucket.count = 0;
+      }
+      buckets.clear();
+    }
+    for (auto& buf : to_free) {
+      mx::allocator::free(buf);
+    }
+    return freed_bytes;
+  }
+
+  struct Deleter {
+    std::shared_ptr<OutputBufferPool> pool;
+    void operator()(mx::allocator::Buffer buf) const noexcept {
+      if (pool) {
+        pool->recycle(buf);
+      } else if (buf.ptr() != nullptr) {
+        mx::allocator::free(buf);
+      }
+    }
+  };
+  static_assert(sizeof(Deleter) <= 3 * sizeof(void*));
+  static_assert(std::is_nothrow_move_constructible_v<Deleter>);
+};
+
 // ------------------------------------------------------------------- Engine
 
-Engine::Engine() = default;
+Engine::Engine() : output_pool_(std::make_shared<OutputBufferPool>()) {}
 
 Engine::~Engine() {
   // Wait for any active replay before freeing shared temporaries or
@@ -230,6 +378,9 @@ Engine::~Engine() {
       }
     }
     pool_.clear();
+    if (output_pool_) {
+      output_pool_->drain(/*stop_accepting=*/true);
+    }
     pins_.clear();
     pin_keys_.clear();
     pin_global_.clear();
@@ -435,22 +586,34 @@ bool Engine::reserve_temp(size_t index, uint64_t bytes) {
   return true;
 }
 
+uint64_t Engine::pool_bytes() const {
+  const uint64_t temp = pool_bytes_.load(std::memory_order_relaxed);
+  const uint64_t out =
+      output_pool_ ? output_pool_->total_bytes.load(std::memory_order_relaxed) : 0;
+  return temp + out;
+}
+
 uint64_t Engine::release_idle_temporaries() {
   std::lock_guard lock(mutex_);
   // Even a completed submission owns its buffers until it is collected.
-  if (flight_.active || stuck_ || pool_.empty()) {
+  if (flight_.active || stuck_) {
     return 0;
   }
-  const uint64_t bytes = pool_bytes();
-  ++pool_generation_;
-  for (auto& slot : pool_) {
-    if (slot.buffer.ptr() != nullptr) {
-      mx::allocator::free(slot.buffer);
+  uint64_t bytes = 0;
+  if (!pool_.empty()) {
+    bytes += pool_bytes_.exchange(0, std::memory_order_relaxed);
+    ++pool_generation_;
+    for (auto& slot : pool_) {
+      if (slot.buffer.ptr() != nullptr) {
+        mx::allocator::free(slot.buffer);
+      }
     }
+    pool_.clear();
+    pool_slots_.store(0, std::memory_order_relaxed);
   }
-  pool_.clear();
-  pool_bytes_.store(0, std::memory_order_relaxed);
-  pool_slots_.store(0, std::memory_order_relaxed);
+  if (output_pool_) {
+    bytes += output_pool_->drain(/*stop_accepting=*/false);
+  }
   return bytes;
 }
 
@@ -627,6 +790,7 @@ std::shared_ptr<Program> Engine::seal(ProgramSpec&& spec, std::string* error) {
     }
     program->fresh_bytes.push_back(bytes);
   }
+  program->fresh_alloc_bytes.assign(program->output_buffers.size(), 0);
 
   // Flatten the steps.
   // Equal inline bytes are stored once and share an id.
@@ -1431,7 +1595,18 @@ std::string Engine::bind_run(
     }
     for (size_t k = 0; k < program.output_buffers.size(); ++k) {
       const int b = program.output_buffers[k];
-      mx::allocator::Buffer made = mx::allocator::malloc(program.fresh_bytes[k]);
+      uint64_t actual_bytes = 0;
+      bool poolable = false;
+      mx::allocator::Buffer made = output_pool_
+          ? output_pool_->acquire(
+                program.fresh_bytes[k], program.fresh_alloc_bytes[k], &actual_bytes, &poolable)
+          : mx::allocator::malloc(program.fresh_bytes[k]);
+      if (made.ptr() == nullptr) {
+        return "failed:prepare: allocation_failed";
+      }
+      if (output_pool_) {
+        program.fresh_alloc_bytes[k] = poolable ? actual_bytes : 0;
+      }
       fresh_.push_back(made);
       program.table[(size_t)b] = metal_buffer(made);
     }
@@ -1487,8 +1662,8 @@ void Engine::commit_run(
   flight->done = dispatch_semaphore_create(0);
   flight->handled = std::make_shared<std::atomic<uint64_t>>(0);
   flight->retention = std::make_shared<FlightRetention>();
-  flight->retention->table_snapshot = program.table;
-  flight->retention->delta_snapshot = program.delta;
+  // Defer table/delta snapshots to abandon() so normal hot replays avoid two
+  // per-round std::vector heap allocations and frees.
   dispatch_semaphore_t done = flight->done;
   std::shared_ptr<std::atomic<uint64_t>> handled = flight->handled;
   std::shared_ptr<FlightRetention> retention = flight->retention;
@@ -1596,13 +1771,26 @@ std::string Engine::build_outputs(Program& program, std::vector<mx::array>* outp
         out.set_data(mx::allocator::malloc(0));
       } else if (first_on_scratch_[(size_t)spec.buffer] < 0) {
         const int which = fresh_of_scratch_[(size_t)spec.buffer];
-        out.set_data(
-            fresh_[(size_t)which],
-            spec.data_size,
-            spec.strides,
-            unpack_flags(spec.flags),
-            spec.offset,
-            mx::allocator::free);
+        const bool pooled =
+            output_pool_ && (size_t)which < program.fresh_alloc_bytes.size() &&
+            program.fresh_alloc_bytes[(size_t)which] > 0;
+        if (pooled) {
+          out.set_data(
+              fresh_[(size_t)which],
+              spec.data_size,
+              spec.strides,
+              unpack_flags(spec.flags),
+              spec.offset,
+              OutputBufferPool::Deleter{output_pool_});
+        } else {
+          out.set_data(
+              fresh_[(size_t)which],
+              spec.data_size,
+              spec.strides,
+              unpack_flags(spec.flags),
+              spec.offset,
+              mx::allocator::free);
+        }
         fresh_[(size_t)which] = mx::allocator::Buffer{nullptr};
         first_on_scratch_[(size_t)spec.buffer] = (int)j;
       } else {
@@ -1939,9 +2127,16 @@ std::string Engine::collect(std::vector<mx::array>* outputs, uint64_t timeout_ns
 
 bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeout_ns) {
   const uint64_t entered = now_ns();
-  if (spin_lead_ns_ > 0 && program.wait_ema_ns > spin_lead_ns_ && flight.handled) {
-    // Sleep until shortly before the replay is due...
-    const uint64_t due = flight.committed_at + program.wait_ema_ns;
+  const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+  const uint64_t deadline =
+      timeout_ns > max_u64 - entered ? max_u64 : entered + timeout_ns;
+  if (spin_lead_ns_ > 0 && timeout_ns > 0 && program.wait_ema_ns > spin_lead_ns_ && flight.handled) {
+    // Sleep until shortly before the replay is due. Anchor on first_committed_at
+    // when available so split command-buffer runs (where wait_ema_ns counts from
+    // first_committed_at) do not oversleep past completion.
+    const uint64_t origin =
+        flight.first_committed_at != 0 ? flight.first_committed_at : flight.committed_at;
+    const uint64_t due = origin + program.wait_ema_ns;
     if (due > entered + spin_lead_ns_) {
       const uint64_t nap = std::min(timeout_ns, due - spin_lead_ns_ - entered);
       if (dispatch_semaphore_wait(
@@ -1950,14 +2145,22 @@ bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeou
       }
     }
     // ...then watch for the completion handler's mark without sleeping, for a
-    // bounded time: a sleeping thread is woken some tens of microseconds
-    // after the handler has run, a watching one sees it at once.
-    const uint64_t give_up = std::max(now_ns(), due) + spin_lead_ns_;
+    // bounded time clamped to the caller's deadline: a sleeping thread is woken
+    // tens to hundreds of microseconds after the handler runs; a watching one
+    // sees it immediately.
+    const uint64_t woke = now_ns();
+    const uint64_t target = std::max(woke, due);
+    const uint64_t raw_give_up =
+        spin_lead_ns_ > max_u64 - target ? max_u64 : target + spin_lead_ns_;
+    const uint64_t give_up = std::min(deadline, raw_give_up);
     while (now_ns() < give_up) {
       if (flight.handled->load(std::memory_order_acquire) != 0) {
-        // The handler signals right after its mark; the signal is taken so
+        // The handler signals right after its mark; consume the signal so
         // the semaphore stays balanced.
         while (dispatch_semaphore_wait(flight.done, DISPATCH_TIME_NOW) != 0) {
+#if defined(__arm64__) || defined(__aarch64__)
+          __asm__ volatile("yield");
+#endif
         }
         return true;
       }
@@ -2041,6 +2244,8 @@ void Engine::abandon(
     std::lock_guard rlock(keep->mutex);
     if (!keep->released) {
       keep->program = prog_ref;
+      keep->table_snapshot = program.table;
+      keep->delta_snapshot = program.delta;
       for (const auto& array : held_) {
         keep->held_inputs.push_back(array);
       }

@@ -1036,6 +1036,17 @@ def _check_packs(
     return None
 
 
+_PROBED_DEFAULT_DTYPES: set[Any] = set()
+
+
+def _default_probe_dtype() -> Any:
+    """Prefer float16 on M1/M2 (non-native BF16 / fallback), bfloat16 on M3+."""
+
+    from mtplx.kernels.hc_prefill import device_threadgroup_cap
+
+    return mx.float16 if device_threadgroup_cap() < 1024 else mx.bfloat16
+
+
 def _probe() -> Optional[str]:
     """The table at every input, then both kernels on random packs at the real shapes.
 
@@ -1057,7 +1068,11 @@ def _probe() -> Optional[str]:
             mx.eval(ok)
             if not bool(ok.item()):
                 return f"the activation no longer matches its table ({dtype}, {'compiled' if compiled else 'eager'})"
-    return _random_pack_cases(_packing.OPTIMIZED_SPEED)
+    default_dtype = _default_probe_dtype()
+    why = _random_pack_cases(_packing.OPTIMIZED_SPEED, dtype=default_dtype)
+    if why is None:
+        _PROBED_DEFAULT_DTYPES.add(default_dtype)
+    return why
 
 
 def _random_pack_cases(
@@ -1221,7 +1236,7 @@ def install(layers, *, routed_glu, vec_lanes: Optional[int]) -> dict[str, Any]:
         why = _contract(block)
         packing = None
         geom = None
-        stream_dtype = mx.bfloat16
+        stream_dtype = _default_probe_dtype()
         if why is None:
             try:
                 packing = _packing.of_block(block)
@@ -1232,7 +1247,7 @@ def install(layers, *, routed_glu, vec_lanes: Optional[int]) -> dict[str, Any]:
         if why is None and (
             packing != _packing.OPTIMIZED_SPEED
             or geom != DEFAULT_GEOMETRY
-            or stream_dtype != mx.bfloat16
+            or stream_dtype not in _PROBED_DEFAULT_DTYPES
         ):
             why = _probe_packing(packing, geom, stream_dtype)
         if why is None:

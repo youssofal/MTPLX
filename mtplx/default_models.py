@@ -1037,16 +1037,36 @@ def select_default_model(
             or memory_gib >= OPTIMIZED_SPEED_V2_MEMORY_FLOOR_GIB
         )
     )
-    large_pack = None
-    if variant == "speed" and not legacy_speed_override and memory_gib is not None:
-        candidate = recommended_models(memory_gib=memory_gib, chip_tier=MODERN_TIER)[0]
-        explicit_speed = str(os.environ.get(QWEN38_OPTIMIZED_SPEED_MODEL_ENV) or "").strip()
-        if candidate.id == "flash-next-optimized-speed" and (not explicit_speed or _env_ref_disabled(explicit_speed)):
-            large_pack = candidate
-    if large_pack is not None:
-        model = catalog_model_ref(large_pack)
-        hf_model = large_pack.hf_model_id
-        precision = large_pack.detail
+    recommended_pack: CatalogModel | None = None
+    if not legacy_speed_override and memory_gib is not None and small_pack is None:
+        if variant == "speed":
+            eligible = recommended_models(memory_gib=memory_gib, chip_tier=MODERN_TIER)
+            candidate = eligible[0] if eligible else None
+            explicit_speed = str(
+                os.environ.get(QWEN38_OPTIMIZED_SPEED_MODEL_ENV) or ""
+            ).strip()
+            if (
+                candidate is not None
+                and candidate.id != "qwen38-27b-optimized-speed"
+                and (not explicit_speed or _env_ref_disabled(explicit_speed))
+            ):
+                recommended_pack = candidate
+        elif variant == "fp16":
+            eligible_fp16 = recommended_models(
+                memory_gib=memory_gib, chip_tier=LEGACY_TIER
+            )
+            candidate_fp16 = eligible_fp16[0] if eligible_fp16 else None
+            if (
+                candidate_fp16 is not None
+                and candidate_fp16.id != "qwen38-27b-optimized-speed-fp16"
+            ):
+                recommended_pack = candidate_fp16
+    if recommended_pack is not None:
+        model = catalog_model_ref(recommended_pack)
+        hf_model = recommended_pack.hf_model_id
+        precision = recommended_pack.detail
+        if model != hf_model:
+            reason = f"{reason}; installed locally"
     elif small_pack is not None:
         model = catalog_model_ref(small_pack)
         hf_model = small_pack.hf_model_id

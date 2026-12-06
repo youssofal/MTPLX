@@ -36,11 +36,30 @@ class Qwen3NextMTPBackend(MTPBackend):
     def recommended_profile(self) -> str:
         return DEFAULT_PROFILE_NAME
 
-    def health(self) -> dict[str, Any]:
+    def recommended_draft_env(self) -> dict[str, str]:
+        """Native replay env enabling ``qwen35.draft`` on Qwen 3.5 / 3.6 MoE trunks."""
+        return {
+            "MTPLX_DRAFT_PROGRAM": "1",
+            "MTPLX_DRAFT_PROGRAM_NATIVE": "1",
+        }
+
+    def health(self, runtime: Any | None = None) -> dict[str, Any]:
+        from mtplx.engine import sites_qwen35
+
         profile = get_profile("performance-cold")
+        draft_env = self.recommended_draft_env()
+        draft_eligible = sites_qwen35.serves_draft(runtime) if runtime is not None else None
         return {
             "arch_id": self.arch_id,
             "runtime_path": "mtplx.runtime + mtplx.generation",
+            "native_sites": {
+                "verify": sites_qwen35.VERIFY,
+                "draft": sites_qwen35.DRAFT,
+                "dense_verify": sites_qwen35.DENSE_VERIFY,
+                "dense_shapes": [list(shape) for shape in sites_qwen35.dense_verify_shapes()],
+                "draft_eligible": draft_eligible,
+                "draft_recommended_env": draft_env,
+            },
             "performance_cold_requirements": {
                 "env": profile.env_dict(),
                 "draft_lm_head": (

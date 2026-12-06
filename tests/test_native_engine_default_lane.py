@@ -97,8 +97,9 @@ def test_the_server_stamps_no_engine_switch_for_a_flash_next_pack(stage3, unset,
     # The lane the engine's site lives in is on for both default packs ...
     assert overrides["MTPLX_QWEN4_FIXED_M4_VERIFY"] == "1"
     assert overrides["MTPLX_COMPILED_VERIFY"] == "1"
-    # ... and nothing the server stamps touches the engine.
-    assert set(overrides) & switches.NAMES == set()
+    # ... and nothing the server stamps touches engine rollback switches other than
+    # the intentional compiled copy-window fast lane stamped by family_settings.
+    assert set(overrides) & switches.NAMES <= {"MTPLX_FIXED_M4_COPY_WINDOWS"}
 
 
 def test_with_nothing_set_the_proven_set_is_what_runs(unset):

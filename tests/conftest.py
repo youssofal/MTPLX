@@ -32,6 +32,8 @@ def pytest_configure(config):
     # Before the native module loads: a host read that fails inside a trace
     # then raises instead of corrupting CPython (only the suite sets this).
     os.environ.setdefault("MTPLX_MLX_BUFFER_GUARD", "1")
+    # Unit tests must never alter live host fan hardware (Law 5).
+    os.environ.setdefault("MTPLX_THERMALFORGE_FORBID_LIVE", "1")
     _drop_operator_switches()
     _load_test_engine()
 
@@ -83,6 +85,8 @@ _SUITE_VARIABLES = frozenset(
         # The suite's own C boundary on MLX's buffer slot (set below; see
         # native/bindings/module.mm): failing tracer reads raise in Python.
         "MTPLX_MLX_BUFFER_GUARD",
+        # Prevents any test from invoking live thermalforge hardware commands.
+        "MTPLX_THERMALFORGE_FORBID_LIVE",
         "MTPLX_TEST_BASELINE",
         "MTPLX_TEST_TOKENIZER_DIR",
         # These select the executable under test and the directory that owns

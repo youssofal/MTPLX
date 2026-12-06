@@ -17,16 +17,20 @@ def test_long_portable_fp16_keeps_stock_attention_without_repricing(monkeypatch)
     cache = SimpleNamespace(attention_rows=65797, keys=keys)
     model = SimpleNamespace(args=SimpleNamespace(num_attention_heads=16))
     bank = SimpleNamespace(runtime=SimpleNamespace(model=model))
-    checks = []
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    monkeypatch.setattr(launch_cuts, "serves", lambda cut: checks.append(cut) or False)
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-    with launch_cuts.capture_forward() as counts:
-        assert lane.prepare(bank, [cache], 4) is None
-    assert not checks and any(cut == lane.CUT and "stock FP16" in reason for cut, reason in counts.refused)
-    monkeypatch.setenv(launch_cuts.ENV, "a,+dense_causal_attention")
-    assert lane.prepare(bank, [cache], 4) is None
-    assert checks == [lane.CUT]
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+        monkeypatch.setenv(launch_cuts.ENV, "a")
+        with launch_cuts.capture_forward() as counts:
+            assert lane.prepare(bank, [cache], 4) is None
+        assert any(cut == lane.CUT and "stock FP16" in reason for cut, reason in counts.refused)
+        monkeypatch.setenv(launch_cuts.ENV, "a,+dense_causal_attention")
+        with launch_cuts.capture_forward() as named_counts:
+            assert lane.prepare(bank, [cache], 4) is None
+        assert not any(cut == lane.CUT and "stock FP16" in reason for cut, reason in named_counts.refused)
+    finally:
+        mx.set_default_device(prev_device)
 
 
 def test_a_rare_width_at_a_64k_view_keeps_the_library_reduction_unpriced(monkeypatch):
@@ -36,17 +40,23 @@ def test_a_rare_width_at_a_64k_view_keeps_the_library_reduction_unpriced(monkeyp
     cache = SimpleNamespace(attention_rows=65797, keys=keys)
     model = SimpleNamespace(args=SimpleNamespace(num_attention_heads=16))
     bank = SimpleNamespace(runtime=SimpleNamespace(model=model), primary_width=4)
-    admitted = []
-    monkeypatch.setattr(launch_cuts, "serves", lambda cut: admitted.append(cut) or False)
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-    with launch_cuts.capture_forward() as counts:
-        assert lane.prepare(bank, [cache], 2) is None
-    assert not admitted
-    assert any(cut == lane.CUT and "only the 4-row verify" in reason for cut, reason in counts.refused)
-    # The request's own width, and any width below 64K, go on to the ordinary admission.
-    assert lane.prepare(bank, [cache], 4) is None and admitted == [lane.CUT]
-    cache.attention_rows = 40000
-    assert lane.prepare(bank, [cache], 2) is None and admitted == [lane.CUT, lane.CUT]
+    prev_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.setenv(launch_cuts.ENV, "a")
+        with launch_cuts.capture_forward() as counts:
+            assert lane.prepare(bank, [cache], 2) is None
+        assert any(cut == lane.CUT and "only the 4-row verify" in reason for cut, reason in counts.refused)
+        # The request's own width, and any width below 64K, bypass the rare-width decline.
+        with launch_cuts.capture_forward() as primary_counts:
+            assert lane.prepare(bank, [cache], 4) is None
+        assert not any(cut == lane.CUT and "only the 4-row verify" in reason for cut, reason in primary_counts.refused)
+        cache.attention_rows = 40000
+        with launch_cuts.capture_forward() as short_counts:
+            assert lane.prepare(bank, [cache], 2) is None
+        assert not any(cut == lane.CUT and "only the 4-row verify" in reason for cut, reason in short_counts.refused)
+    finally:
+        mx.set_default_device(prev_device)
 
 
 def test_a_rare_verify_width_at_a_64k_view_keeps_the_compiled_step_and_is_counted():

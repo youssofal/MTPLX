@@ -145,8 +145,8 @@ public:
     constexpr int wm = 2;
     constexpr int hpad = 16;
     // Mirrors the in-kernel assert: the launch below is (32, wm, 1) threads.
-    static_assert(wm * 32 <= 896,
-                  "Threadgroup exceeds the M2/M3 896-thread ceiling.");
+    static_assert(wm * 32 <= 704,
+                  "Threadgroup exceeds the M1 (Apple7) 704-thread ceiling.");
 
     out.set_data(allocator::malloc(out.nbytes()));
     Qwen4QSASparseGQAParams params{

@@ -211,6 +211,31 @@ LONG_WIDTH = "long_width"  # a rare verify width at a 64K view, kept on MLX by i
 # MLX serves: it is one round a request, counted under this reason.
 STRIDED_INPUTS = "strided_inputs"
 
+#: Monotonic lifetime site counters kept outside the bounded
+#: ``deque(maxlen=_TIMING_SAMPLES)`` latency ring (INTERFACE.md §2).
+MONOTONIC_COUNTER_KEYS: tuple[str, ...] = (
+    "native_calls",
+    "compiled_calls",
+    "eager_calls",
+    "resting_calls",
+    "rerecord_count",
+    "programs_built",
+    "programs_evicted",
+)
+
+_COMPILED_FALLBACK_REASONS = frozenset(
+    {
+        WARMING,
+        KEY_NEW,
+        RECORDING,
+        VERIFYING,
+        RECORD_ONLY,
+        SHADOW,
+        REQUEST_START,
+        MIXED,
+    }
+)
+
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _TRUTHY
@@ -937,6 +962,11 @@ class ReplaySite:
             "calls": 0,
             "keys_created": 0,
             "native": 0,
+            "native_calls": 0,
+            "compiled_calls": 0,
+            "eager_calls": 0,
+            "resting_calls": 0,
+            "rerecord_count": 0,
             "fallback": {},
             "abandoned": {},
             "programs_built": 0,
@@ -1045,6 +1075,25 @@ class ReplaySite:
     def _count(self, reason: str) -> None:
         fallback = self.counters["fallback"]
         fallback[reason] = fallback.get(reason, 0) + 1
+        if reason == RESTING:
+            self.counters["resting_calls"] += 1
+        elif reason in _COMPILED_FALLBACK_REASONS:
+            self.counters["compiled_calls"] += 1
+        else:
+            self.counters["eager_calls"] += 1
+
+    def monotonic_counters(self) -> dict[str, int]:
+        """Lifetime monotonic site counters independent of the bounded timing ring."""
+        c = self.counters
+        return {
+            "native_calls": max(int(c["native_calls"]), int(c["native"])),
+            "compiled_calls": int(c["compiled_calls"]),
+            "eager_calls": int(c["eager_calls"]),
+            "resting_calls": int(c["resting_calls"]),
+            "rerecord_count": int(c["rerecord_count"]),
+            "programs_built": int(c["programs_built"]),
+            "programs_evicted": int(c["programs_evicted"]),
+        }
 
     def _say(self, topic: str, line: str, limit: int = 3) -> None:
         seen = self._logged.get(topic, 0)
@@ -1088,6 +1137,11 @@ class ReplaySite:
             "available": None if off else (self._engine is not None or _runtime.available()),
             "calls": calls,
             "native": native,
+            "native_calls": max(delta("native_calls"), native),
+            "compiled_calls": delta("compiled_calls"),
+            "eager_calls": delta("eager_calls"),
+            "resting_calls": delta("resting_calls"),
+            "rerecord_count": delta("rerecord_count"),
             "native_share": round(native / calls, 4) if calls else None,
             "fallback": delta("fallback"),
             "programs_built": delta("programs_built"),
@@ -2061,6 +2115,7 @@ class ReplaySite:
         ticket.outputs = list(outputs)
         counters = self.counters
         counters["native"] += 1
+        counters["native_calls"] += 1
         entry.native_runs += 1
         dispatched = counters["cut_dispatches"]
         for cut, count in entry.cut_dispatches.items():
@@ -2412,10 +2467,12 @@ class ReplaySite:
                 self._seal(engine, ticket._key, entry)
             elif verdict == "shorter":
                 self.counters["programs_rerecorded"] += 1
+                self.counters["rerecord_count"] += 1
                 if self._hold_recording(entry, ir) and self._steady_elsewhere(entry, ir):
                     self._seal(engine, ticket._key, entry)
             elif verdict == "shorter_settled":
                 self.counters["programs_rerecorded"] += 1
+                self.counters["rerecord_count"] += 1
                 if self._hold_recording(entry, ir):
                     self._seal(engine, ticket._key, entry)
             return
@@ -2655,6 +2712,8 @@ class ReplaySite:
             key, entry = next(iter(self._entries.items()))
             if entry.state == "live":
                 self.counters["programs_live"] -= 1
+            if entry.program is not None:
+                self.counters["programs_evicted"] += 1
             entry.program = None
             entry.ir = None
             entry.state = "evicted"

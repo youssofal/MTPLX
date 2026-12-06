@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+import atexit
 import hashlib
 from collections import Counter, OrderedDict, deque
 import json
@@ -14,6 +15,8 @@ import sqlite3
 import tempfile
 import threading
 import time
+import weakref
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -26,14 +29,17 @@ from mtplx.token_prefix import common_prefix_len
 from .blob_io import StagingBuffer, read_into_many, write_file
 from .codec import (
     ColdEncodeInterrupted,
+    StagedPayload,
     TreeCodec,
     build_payload_spec,
     decode_gdn_boundaries,
     decode_payload,
     decode_payload_prefix,
     encode_payload,
+    encode_staged_payload,
     payload_supports_prefix_decode,
     snapshot_supports_prefix_decode,
+    stage_payload,
 )
 from .disk_budget import DISK_FLOOR_BYTES, DISK_FULL, DiskBudget, disk_budget
 from .reconcile import (
@@ -194,16 +200,93 @@ class ServerIdentity:
         )
 
 
-def _deferred_encode_enabled() -> bool:
-    """RETIRED (#169, 2026-07-17) — writer-side encode is gone; always False.
+_DECODE_ONLY_FP_KEYS = frozenset(
+    {
+        "depth",
+        "adaptive",
+        "proposal_cache",
+        "online_hidden",
+        "generation_mode",
+    }
+)
+_MTP_STATE_FP_KEYS = frozenset(
+    {
+        "draft_head",
+        "mtp_history_policy",
+    }
+)
+_V3_HEADER_FP_KEYS = frozenset({"bsv", "epd", "kv_layout", "compute_mode"})
 
-    The kvcache-v2 writer-thread encode block-sliced tensors at write time
-    (TreeCodec builds lazy slice arrays and mx.eval()s them), which crashed
-    on restore-derived arrays ("There is no Stream(gpu, 1) in current
-    thread") and could serialize donation-mutated KV pages from the writer
-    backlog. put_entry now always encodes at enqueue on the owner thread.
-    MTPLX_SSD_DEFERRED_ENCODE is parsed nowhere and ignored."""
+
+def _strip_fp_keys(fingerprint: str | None, drop_keys: frozenset[str]) -> str | None:
+    if fingerprint is None:
+        return None
+    raw = str(fingerprint)
+    if "=" not in raw:
+        return raw
+    kept: list[str] = []
+    for segment in raw.split(";"):
+        if not segment:
+            continue
+        key, sep, _value = segment.partition("=")
+        if sep and key.strip() in drop_keys:
+            continue
+        kept.append(segment)
+    return ";".join(kept)
+
+
+def _derive_trunk_fp(fingerprint: str | None) -> str | None:
+    return _strip_fp_keys(
+        fingerprint, _DECODE_ONLY_FP_KEYS | _MTP_STATE_FP_KEYS | _V3_HEADER_FP_KEYS
+    )
+
+
+def _decode_invariant_fp(fingerprint: str | None) -> str | None:
+    return _strip_fp_keys(fingerprint, _DECODE_ONLY_FP_KEYS)
+
+
+def _has_decode_only_fp_keys(fingerprint: str | None) -> bool:
+    if not fingerprint or "=" not in fingerprint:
+        return False
+    for segment in str(fingerprint).split(";"):
+        key, sep, _value = segment.partition("=")
+        if sep and key.strip() in _DECODE_ONLY_FP_KEYS:
+            return True
     return False
+
+
+def _deferred_encode_enabled() -> bool:
+    """Safe async CPU-staged background serialization (default ON).
+
+    Unlike the retired #169 path (which passed live MLX arrays to the writer
+    thread and crashed on restore streams / aliased donated KV buffers), the
+    owner thread evaluates and copies finalized row-major CPU ``bytes`` into
+    an immutable :class:`StagedPayload` containing zero MLX references. The
+    single bounded background writer thread then performs pure-CPU axis-2
+    block slicing, optional compression, SHA-256 hashing, and disk writes,
+    yielding between units whenever foreground work arrives.
+
+    Set ``MTPLX_SSD_DEFERRED_ENCODE=0`` to force synchronous owner-thread
+    block slicing. Legacy live-array ``DeferredPayload`` items remain
+    permanently rejected (``skipped_deferred_retired``).
+    """
+    raw = os.environ.get("MTPLX_SSD_DEFERRED_ENCODE")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _blob_compression_mode(value: str | None = None) -> str:
+    raw = (
+        str(value).strip().lower()
+        if value is not None
+        else str(os.environ.get("MTPLX_SSD_BLOB_COMPRESSION", "none")).strip().lower()
+    )
+    if raw in {"", "none", "off", "0", "false"}:
+        return "none"
+    if raw == "zlib":
+        return "zlib"
+    raise ValueError(f"unsupported SSD blob compression mode: {raw!r} (expected 'none' or 'zlib')")
 
 
 @dataclass(frozen=True)
@@ -225,9 +308,10 @@ class PendingWrite:
     payload_spec: dict[str, Any] | None
     tensors: dict[str, bytes]
     deferred: DeferredPayload | None = None
+    staged: StagedPayload | None = None
     created_at_s: float = field(default_factory=time.time)
     # Estimated bytes this write pins in memory until the writer drains it
-    # (deferred payloads hold live KV arrays; encoded ones hold the buffers).
+    # (staged payloads hold immutable CPU bytes; encoded ones hold block buffers).
     pinned_nbytes: int = 0
     # Incremental encode (MTPLX_SSD_INCREMENTAL_ENCODE): names referenced to
     # blobs the store already holds ({"sha256", "nbytes"}, no bytes here),
@@ -261,6 +345,9 @@ class ColdRestoreRecord:
     # lookup's token-exact point replaced its block edge (see
     # lookup_prefix_boundary); None otherwise.
     prefix_restore_tokens: int | None = None
+    pinned_boundary_positions: tuple[int, ...] = ()
+    pinned_preamble: bool = False
+    boundary_aux_state: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -494,6 +581,7 @@ class SessionBankColdTier:
     # spill_entry takes give_up_at_s: the memory guard writes an entry out
     # before it lets it go, as foreground work with a deadline.
     SUPPORTS_SPILL_DEADLINE = True
+    SUPPORTS_TRUNK_FINGERPRINT = True
 
     def __init__(
         self,
@@ -506,8 +594,10 @@ class SessionBankColdTier:
         block_size: int = DEFAULT_BLOCK_SIZE,
         reconcile_listener: Callable[[dict[str, Any]], None] | None = None,
         server_identity: Callable[[], ServerIdentity | None] | None = None,
+        blob_compression: str | None = None,
     ) -> None:
         self.base_dir = Path(base_dir).expanduser()
+        self._blob_compression = _blob_compression_mode(blob_compression)
         # Returns what this server can restore (ServerIdentity), read live so
         # a released or reloaded runtime is seen; None (standalone tools,
         # tests, a runtime not loaded) classifies nothing as foreign and
@@ -705,6 +795,13 @@ class SessionBankColdTier:
             "incremental_reused_blobs": 0,
             "incremental_reused_bytes": 0,
             "incremental_missing_blobs": 0,
+            "deferred_encode": _deferred_encode_enabled(),
+            "blob_compression": self._blob_compression,
+            "writes_staged_async": 0,
+            "staged_encodes_completed": 0,
+            "staged_encodes_aborted": 0,
+            "compressed_blobs_written": 0,
+            "compression_bytes_saved": 0,
         }
         self._ensure_store()
         self._writer = threading.Thread(
@@ -713,6 +810,18 @@ class SessionBankColdTier:
             daemon=True,
         )
         self._writer.start()
+        self_ref = weakref.ref(self)
+
+        def _close_at_exit(ref: "weakref.ref[SessionBankColdTier]" = self_ref) -> None:
+            inst = ref()
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+
+        self._atexit_hook: Callable[[], None] | None = _close_at_exit
+        atexit.register(_close_at_exit)
         # #493: reconcile the store against its manifest once at open, in the
         # background. The walk yields to foreground traffic, takes the store
         # lock only per directory batch, and never blocks the boot or the
@@ -756,51 +865,73 @@ class SessionBankColdTier:
         every legacy caller's contract: the interrupt is swallowed and the
         write is simply skipped for this attempt.
         """
-        if self.mode == "off":
+        if self.mode == "off" or self._stop.is_set():
             return False
         token_ids = tuple(int(token) for token in getattr(entry, "token_ids"))
         if len(token_ids) < self.min_prefix_tokens:
             self._inc("skipped_too_short")
             return False
-        estimated_nbytes = int(getattr(entry, "nbytes", 0) or 0)
+        estimated_nbytes = max(0, int(getattr(entry, "nbytes", 0) or 0))
         if not self._admit_write(estimated_nbytes):
             return False
         boundaries = tuple(
             (int(r[0]), r[1], r[2] if len(r) > 2 else None)
             for r in (getattr(entry, "gdn_boundaries", None) or [])
         )
-        # Encode ALWAYS happens here, on the enqueueing (owner) thread, never
-        # on the writer thread (#169, 2026-07-17). The retired writer-side
-        # "deferred encode" (kvcache-v2) block-sliced tensors at write time:
-        # TreeCodec._encode_tensor_blocks builds new lazy slice arrays and
-        # mx.eval()s them, which (a) crashed the process on restore-derived
-        # arrays whose graphs referenced the restore stream ("There is no
-        # Stream(gpu, 1) in current thread"), and (b) held live KV references
-        # for seconds in the writer backlog, so under buffer donation the
-        # eventual serialization could capture mutated pages — silently
-        # corrupt persisted sessions that degrade on every restore. Bytes are
-        # captured at snapshot time; the writer thread is pure file IO.
+        pinned_positions = getattr(entry, "pinned_boundary_positions", None)
+        pinned_preamble = bool(getattr(entry, "pinned_preamble", False))
+        boundary_aux_state = getattr(entry, "boundary_aux_state", None)
+        # Safe two-stage serialization: live MLX arrays NEVER cross onto the
+        # background writer thread (#169). When async staging is enabled
+        # (default, unless incremental GPU block-fingerprinting is opted in),
+        # the owner thread only evaluates and copies finalized row-major CPU
+        # bytes into an immutable StagedPayload (bounded <= 32 MiB units,
+        # never aliasing mutable GPU buffers), deferring axis-2 block slicing,
+        # optional compression, SHA-256 hashing, and disk I/O to the single
+        # bounded writer thread with per-unit foreground pausing.
         should_abort = self.encode_should_abort()
+        use_async_stage = _deferred_encode_enabled() and not self._incremental_encode
         memo_key: str | None = None
         reuse: dict[tuple, dict[str, Any]] | None = None
-        if self._incremental_encode:
+        if not use_async_stage and self._incremental_encode:
             session_id = getattr(entry, "session_id", None)
             memo_key = str(session_id) if session_id else None
             # An empty memo still fingerprints, so the next turn can reuse.
             reuse = dict(self._block_memo(memo_key))
+        staged_payload: StagedPayload | None = None
+        encoded: Any = None
         try:
-            encoded = encode_payload(
-                cache_snapshot=getattr(entry, "cache_snapshot"),
-                logits=getattr(entry, "logits"),
-                hidden=getattr(entry, "hidden"),
-                mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
-                gdn_boundaries=boundaries,
-                has_recurrent=bool(getattr(entry, "has_recurrent", False)),
-                block_size=self.block_size,
-                should_abort=should_abort,
-                on_unit=self._observe_encode_unit,
-                reuse=reuse,
-            )
+            if use_async_stage:
+                staged_payload = stage_payload(
+                    cache_snapshot=getattr(entry, "cache_snapshot"),
+                    logits=getattr(entry, "logits"),
+                    hidden=getattr(entry, "hidden"),
+                    mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
+                    gdn_boundaries=boundaries,
+                    has_recurrent=bool(getattr(entry, "has_recurrent", False)),
+                    block_size=self.block_size,
+                    should_abort=should_abort,
+                    on_unit=self._observe_encode_unit,
+                    pinned_boundary_positions=pinned_positions,
+                    pinned_preamble=pinned_preamble,
+                    boundary_aux_state=boundary_aux_state,
+                )
+            else:
+                encoded = encode_payload(
+                    cache_snapshot=getattr(entry, "cache_snapshot"),
+                    logits=getattr(entry, "logits"),
+                    hidden=getattr(entry, "hidden"),
+                    mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
+                    gdn_boundaries=boundaries,
+                    has_recurrent=bool(getattr(entry, "has_recurrent", False)),
+                    block_size=self.block_size,
+                    should_abort=should_abort,
+                    on_unit=self._observe_encode_unit,
+                    reuse=reuse,
+                    pinned_boundary_positions=pinned_positions,
+                    pinned_preamble=pinned_preamble,
+                    boundary_aux_state=boundary_aux_state,
+                )
         except ColdEncodeInterrupted:
             self._release_pending(estimated_nbytes)
             self._inc("encode_yields_foreground")
@@ -828,12 +959,23 @@ class SessionBankColdTier:
                 _mx.synchronize()
             except Exception:
                 pass
+        if staged_payload is not None:
+            actual_bytes = int(staged_payload.nbytes)
+            payload_nbytes = actual_bytes
+        else:
+            actual_bytes = int(encoded.nbytes)
+            payload_nbytes = actual_bytes + int(encoded.reused_nbytes)
+        extra_bytes = max(0, actual_bytes - estimated_nbytes)
+        if extra_bytes > 0:
+            with self._stats_lock:
+                self._pending_bytes += extra_bytes
+        pinned_nbytes = estimated_nbytes + extra_bytes
         metadata = self._metadata_for_entry(
             entry,
             capabilities=capabilities or (),
-            payload_nbytes=encoded.nbytes + encoded.reused_nbytes,
+            payload_nbytes=payload_nbytes,
         )
-        if encoded.reused:
+        if encoded is not None and encoded.reused:
             self._inc("incremental_encodes")
             self._inc("incremental_reused_blobs", len(encoded.reused))
             self._inc("incremental_reused_bytes", encoded.reused_nbytes)
@@ -841,13 +983,17 @@ class SessionBankColdTier:
             entry_id=str(metadata["entry_id"]),
             token_ids=token_ids,
             metadata=metadata,
-            payload_spec=encoded.spec,
-            tensors=encoded.tensors,
-            pinned_nbytes=max(estimated_nbytes, int(encoded.nbytes)),
-            reused_blobs=encoded.reused,
-            fingerprints=encoded.fingerprints,
+            payload_spec=None if staged_payload is not None else encoded.spec,
+            tensors={} if staged_payload is not None else encoded.tensors,
+            staged=staged_payload,
+            pinned_nbytes=pinned_nbytes,
+            reused_blobs={} if staged_payload is not None else encoded.reused,
+            fingerprints={} if staged_payload is not None else encoded.fingerprints,
             memo_key=memo_key,
         )
+        if self._stop.is_set():
+            self._release_pending(pinned_nbytes)
+            return False
         try:
             self._queue.put_nowait(pending)
         except queue.Full:
@@ -859,7 +1005,12 @@ class SessionBankColdTier:
                 metadata["token_hash"],
             )
             return False
+        if self._stop.is_set():
+            self.cancel_pending()
+            return False
         self._inc("writes_enqueued")
+        if staged_payload is not None:
+            self._inc("writes_staged_async")
         return True
 
     @property
@@ -1166,6 +1317,9 @@ class SessionBankColdTier:
                 mtp_history_snapshot=getattr(entry, "mtp_history_snapshot", None),
                 gdn_boundaries=boundaries,
                 has_recurrent=bool(getattr(entry, "has_recurrent", False)),
+                pinned_boundary_positions=getattr(entry, "pinned_boundary_positions", None),
+                pinned_preamble=bool(getattr(entry, "pinned_preamble", False)),
+                boundary_aux_state=getattr(entry, "boundary_aux_state", None),
             )
         except ColdEncodeInterrupted:
             self._inc("encode_yields_foreground")
@@ -1250,6 +1404,7 @@ class SessionBankColdTier:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
     ) -> ColdRestoreRecord | None:
         if self.mode == "off":
             self._set_last_miss("ssd_cache_off")
@@ -1273,6 +1428,7 @@ class SessionBankColdTier:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
             )
             for row in rows:
                 record = self._restore_row(row, tokens, started_s=started)
@@ -1298,6 +1454,7 @@ class SessionBankColdTier:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
     ) -> int:
         """Length of the longest stored entry that is a whole prefix of
         ``token_ids``, read from the manifest alone (no tensor is read).
@@ -1325,6 +1482,7 @@ class SessionBankColdTier:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
             )
             for row in rows:
                 if int(row["format_version"]) != COLD_TIER_FORMAT_VERSION:
@@ -1486,6 +1644,7 @@ class SessionBankColdTier:
         mtp_history_policy: str | None = None,
         draft_head_identity: str | None = None,
         policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
         max_token_gap: int = 8,
         min_matched_tokens: int = 64,
         block_size: int = DEFAULT_BLOCK_SIZE,
@@ -1542,6 +1701,7 @@ class SessionBankColdTier:
                 mtp_history_policy=mtp_history_policy,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                trunk_fingerprint=trunk_fingerprint,
                 min_prefix_len=floor,
             )
 
@@ -1689,6 +1849,7 @@ class SessionBankColdTier:
                     mtp_history_policy=mtp_history_policy,
                     draft_head_identity=draft_head_identity,
                     policy_fingerprint=policy_fingerprint,
+                    trunk_fingerprint=trunk_fingerprint,
                     max_prefix_len=floor - 1,
                 ):
                     if rank_row(row) is not None:
@@ -2055,7 +2216,9 @@ class SessionBankColdTier:
             except queue.Empty:
                 break
             if pending is None:
-                # Preserve shutdown sentinels for the writer thread.
+                # Preserve shutdown sentinels for a live writer thread without
+                # leaking unfinished_tasks (+1 on re-put without task_done).
+                self._queue.task_done()
                 try:
                     self._queue.put_nowait(None)
                 except queue.Full:
@@ -2095,13 +2258,37 @@ class SessionBankColdTier:
             "active_dir": str(self.base_dir),
         }
 
-    def close(self) -> None:
+    def close(self, *, flush: bool = False, timeout_s: float = 5.0) -> None:
+        hook = getattr(self, "_atexit_hook", None)
+        if hook is not None:
+            self._atexit_hook = None
+            try:
+                atexit.unregister(hook)
+            except Exception:
+                pass
+        if flush and not self._stop.is_set():
+            self.flush(timeout_s=timeout_s)
         self._stop.set()
+        self.cancel_pending()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
-        self._writer.join(timeout=5.0)
+        if threading.current_thread() is not self._writer:
+            self._writer.join(timeout=max(0.1, float(timeout_s)))
+        if not self._writer.is_alive():
+            # Drain any leftover items including unconsumed None sentinels so
+            # unfinished_tasks reaches 0 and any concurrent flush() unblocks.
+            while True:
+                try:
+                    leftover = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if leftover is not None:
+                    self._release_pending(leftover.pinned_nbytes)
+                self._queue.task_done()
+        else:
+            self.cancel_pending()
 
     @staticmethod
     def _entry_identity(entry: Any) -> dict[str, Any]:
@@ -2175,6 +2362,10 @@ class SessionBankColdTier:
             "mtp_history_policy": identity["mtp_history_policy"],
             "draft_head_identity": identity["draft_head_identity"],
             "policy_fingerprint": identity["policy_fingerprint"],
+            "trunk_fingerprint": (
+                getattr(entry, "trunk_fingerprint", None)
+                or _derive_trunk_fp(identity["policy_fingerprint"])
+            ),
             "session_id": identity["session_id"],
             "snapshot_epoch": int(getattr(entry, "snapshot_epoch", 0) or 0),
             "mtp_snapshot_epoch": (
@@ -2227,8 +2418,9 @@ class SessionBankColdTier:
                 expired_busy = True
                 break
             paused = True
-            time.sleep(0.05)
-            waited += 0.05
+            t0 = time.monotonic()
+            self._stop.wait(0.05)
+            waited += time.monotonic() - t0
         if expired_busy:
             with self._stats_lock:
                 self._stats["writer_pause_expired_busy"] = (
@@ -2344,33 +2536,28 @@ class SessionBankColdTier:
 
     def _write_pending(self, pending: PendingWrite) -> bool:
         if pending.deferred is not None:
-            # Retired path (#169, 2026-07-17): writer-side encode ran MLX
-            # slice/eval graph work on the writer thread (crash on
-            # restore-stream arrays, donation-corruption window). put_entry
-            # now always encodes at enqueue; a deferred payload reaching the
-            # writer is a programming error, never silently encoded here.
+            # Retired path (#169, 2026-07-17): live MLX arrays must NEVER
+            # cross onto the writer thread (crash on restore-stream arrays,
+            # donation-corruption window). Async serialization uses immutable
+            # pure-CPU StagedPayload bytes (pending.staged) instead.
             self._inc("skipped_deferred_retired")
             logger.error(
-                "SessionBank SSD writer received a deferred payload "
-                "entry_id=%s; writer-side encode is retired (#169), skipping",
+                "SessionBank SSD writer received a legacy deferred MLX payload "
+                "entry_id=%s; live-array writer encode is retired (#169), skipping",
                 pending.entry_id,
             )
+            return False
+        if self._stop.is_set():
             return False
         # Phase 0 (no lock): make sure one reconciliation snapshot exists so
         # the admission gate below can price orphan bytes without walking the
         # store itself. Cold start only: a bank that already has a snapshot
         # pays nothing here. The walk yields to foreground traffic.
         self._ensure_disk_usage_snapshot()
-        # Phase 0 (no lock): pause-aware digest planning. This is where the
-        # real per-entry cost lives once blob dedupe kicks in — hashing a
-        # ~2.5 GB payload is ~0.8 s of CPU/memory traffic even when every
-        # blob already exists on disk and nothing gets written. Running it
-        # under _base_lock blocked concurrent foreground SSD lookups for the
-        # whole hash (measured 0.66-0.87 s unattributed prompt-state wall,
-        # gate254-y1/y3/y4 — unchanged by write-side pauses because the
-        # writes were all dedupe-skipped), and the per-blob GIL churn
-        # degraded the live SSE decode stream ~30%. Per-blob pause checks
-        # bound the collision to one blob's hash.
+        # Phase 0 (no lock): pause-aware block slicing (for CPU-staged writes),
+        # optional compression, and digest planning. Running these off-lock
+        # avoids blocking foreground SSD lookups, and per-unit foreground pause
+        # checks keep unified-memory bandwidth free for active decode.
         entry_hash_prefix = pending.entry_id[:2]
         final_dir = self.base_dir / "entries" / entry_hash_prefix / pending.entry_id
         entry_dir_rel = f"entries/{entry_hash_prefix}/{pending.entry_id}"
@@ -2381,9 +2568,30 @@ class SessionBankColdTier:
                     self._touch_entry(pending.entry_id)
                     return True
                 self._archive_orphan_entry_dir(final_dir, pending.entry_id)
-        tensor_blobs, missing_blob_bytes = self._plan_tensor_blobs(
-            pending.tensors, pause_for_foreground=True
+        if pending.staged is not None:
+            try:
+                encoded = encode_staged_payload(
+                    pending.staged,
+                    on_yield=self._pause_for_foreground,
+                    should_abort=self._stop.is_set,
+                    consume=True,
+                )
+            except ColdEncodeInterrupted:
+                self._inc("staged_encodes_aborted")
+                return False
+            payload_spec = encoded.spec
+            raw_tensors = encoded.tensors
+            del encoded
+        else:
+            payload_spec = pending.payload_spec
+            raw_tensors = pending.tensors
+        if self._stop.is_set():
+            return False
+        tensor_blobs, missing_blob_bytes, disk_tensors = self._plan_tensor_blobs_with_encoding(
+            raw_tensors, pause_for_foreground=True
         )
+        if self._stop.is_set():
+            return False
         # Incremental encode: referenced blobs carry their digest already.
         # They are claimed with the rest below and must exist on disk then.
         tensor_blobs.update(
@@ -2392,10 +2600,11 @@ class SessionBankColdTier:
         payload = {
             "format_version": COLD_TIER_FORMAT_VERSION,
             "metadata": pending.metadata,
-            "payload_spec": pending.payload_spec,
-            "tensor_names": sorted(set(pending.tensors) | set(pending.reused_blobs)),
+            "payload_spec": payload_spec,
+            "tensor_names": sorted(set(raw_tensors) | set(pending.reused_blobs)),
             "tensor_blobs": tensor_blobs,
         }
+        del raw_tensors
         payload_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         pending_bytes = int(missing_blob_bytes + len(payload_text.encode("utf-8")))
         digests = {str(blob["sha256"]) for blob in tensor_blobs.values()}
@@ -2428,7 +2637,10 @@ class SessionBankColdTier:
                 pending_bytes=pending_bytes,
                 final_dir=final_dir,
                 entry_hash_prefix=entry_hash_prefix,
+                tensors=disk_tensors,
             )
+            if wrote and pending.staged is not None:
+                self._inc("staged_encodes_completed")
             if wrote and pending.fingerprints:
                 self._store_block_memo(pending, tensor_blobs)
             return wrote
@@ -2444,10 +2656,12 @@ class SessionBankColdTier:
         pending_bytes: int,
         final_dir: Path,
         entry_hash_prefix: str,
+        tensors: dict[str, bytes] | None = None,
     ) -> bool:
         logical_bytes = sum(int(item["nbytes"]) for item in tensor_blobs.values())
         entry_nbytes = max(int(pending.metadata.get("nbytes") or 0), int(logical_bytes))
         prefix_len = int(pending.metadata["prefix_len"])
+        write_tensors = pending.tensors if tensors is None else tensors
         # Phase 1 (under lock): admission and reservation — no bulk IO, no
         # hashing, and nothing evicted. pending_bytes is exact here: the
         # blobs this payload does not share with the store (the entry it
@@ -2467,7 +2681,7 @@ class SessionBankColdTier:
             # bounds the bandwidth-contention window to one blob write
             # (gate254-c4s: an entry-granular pause left the 2.5 GB write
             # straddling the arrival).
-            for name, raw in pending.tensors.items():
+            for name, raw in write_tensors.items():
                 self._pause_for_foreground()
                 if self._stop.is_set():
                     return False
@@ -2479,6 +2693,11 @@ class SessionBankColdTier:
                     return False
                 if not wrote:
                     self._inc("deduped_blob_hits")
+                elif blob.get("encoding") == "zlib":
+                    self._inc("compressed_blobs_written")
+                    saved = max(0, int(blob["nbytes"]) - len(raw))
+                    if saved:
+                        self._inc("compression_bytes_saved", saved)
             metadata = dict(pending.metadata)
             metadata["logical_nbytes"] = int(logical_bytes)
             metadata["physical_nbytes"] = int(pending_bytes)
@@ -2541,6 +2760,47 @@ class SessionBankColdTier:
             while len(self._block_memos) > self._block_memos_max:
                 self._block_memos.popitem(last=False)
 
+    def _plan_tensor_blobs_with_encoding(
+        self,
+        tensors: dict[str, bytes],
+        *,
+        pause_for_foreground: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], int, dict[str, bytes]]:
+        if self._blob_compression == "none":
+            blobs, missing_bytes = self._plan_tensor_blobs(
+                tensors, pause_for_foreground=pause_for_foreground
+            )
+            return blobs, missing_bytes, tensors
+        blobs = {}
+        missing_bytes = 0
+        planned_missing: set[str] = set()
+        disk_tensors: dict[str, bytes] = {}
+        for name, raw in tensors.items():
+            if pause_for_foreground:
+                self._pause_for_foreground()
+            if self._stop.is_set():
+                break
+            disk_raw = raw
+            encoding: str | None = None
+            if self._blob_compression == "zlib" and len(raw) >= 64:
+                compressed = zlib.compress(raw, level=1)
+                if len(compressed) < len(raw):
+                    disk_raw = compressed
+                    encoding = "zlib"
+            digest = hashlib.sha256(disk_raw).hexdigest()
+            entry_meta: dict[str, Any] = {"sha256": digest, "nbytes": len(raw)}
+            if encoding is not None:
+                entry_meta["encoding"] = encoding
+                entry_meta["stored_nbytes"] = len(disk_raw)
+            blobs[name] = entry_meta
+            disk_tensors[name] = disk_raw
+            if digest in planned_missing:
+                continue
+            if not self._blob_path(digest).exists():
+                planned_missing.add(digest)
+                missing_bytes += len(disk_raw)
+        return blobs, missing_bytes, disk_tensors
+
     def _plan_tensor_blobs(
         self,
         tensors: dict[str, bytes],
@@ -2553,6 +2813,8 @@ class SessionBankColdTier:
         for name, raw in tensors.items():
             if pause_for_foreground:
                 self._pause_for_foreground()
+            if self._stop.is_set():
+                break
             digest = hashlib.sha256(raw).hexdigest()
             blobs[name] = {"sha256": digest, "nbytes": len(raw)}
             if digest in planned_missing:
@@ -3591,12 +3853,21 @@ class SessionBankColdTier:
                 return self._blob_path(str(blob["sha256"]))
             return entry_dir / "tensors" / f"{name}.bin"
 
+        has_compressed = any(
+            isinstance(blob, dict) and blob.get("encoding") == "zlib"
+            for blob in tensor_blobs.values()
+        )
+
         def read_tensor(name: str) -> bytes:
             self._beat_owner()
             path = tensor_path(name)
             if not path.exists():
                 raise FileNotFoundError(str(path))
-            return path.read_bytes()
+            raw = path.read_bytes()
+            blob = tensor_blobs.get(name)
+            if isinstance(blob, dict) and blob.get("encoding") == "zlib":
+                return zlib.decompress(raw)
+            return raw
 
         def read_into(items: Any) -> None:
             # One tensor's blobs per call: the owner thread waits on the read
@@ -3608,11 +3879,12 @@ class SessionBankColdTier:
                 waiting=self._beat_owner,
             )
 
-        # The codec reads through these when present: a tensor's blobs land
-        # in one buffer from parallel reads instead of one read_bytes each.
-        read_tensor.read_into = read_into  # type: ignore[attr-defined]
         staging = StagingBuffer()
-        read_tensor.allocate = staging.allocate  # type: ignore[attr-defined]
+        if not has_compressed:
+            # The codec reads through these when present: a tensor's blobs land
+            # in one buffer from parallel reads instead of one read_bytes each.
+            read_tensor.read_into = read_into  # type: ignore[attr-defined]
+            read_tensor.allocate = staging.allocate  # type: ignore[attr-defined]
         try:
             return self._decode_restore_row(
                 metadata,
@@ -3812,7 +4084,75 @@ class SessionBankColdTier:
                 decoded.mtp_history_snapshot_prefix_len
             ),
             prefix_restore_tokens=exact_point_taken,
+            pinned_boundary_positions=tuple(
+                getattr(decoded, "pinned_boundary_positions", ()) or ()
+            ),
+            pinned_preamble=bool(getattr(decoded, "pinned_preamble", False)),
+            boundary_aux_state=dict(
+                getattr(decoded, "boundary_aux_state", None) or {}
+            ),
         )
+
+    @staticmethod
+    def _filter_rows_by_identity(
+        rows: list[sqlite3.Row],
+        *,
+        mtp_history_policy: str | None,
+        draft_head_identity: str | None,
+        policy_fingerprint: str | None,
+        trunk_fingerprint: str | None,
+    ) -> list[sqlite3.Row]:
+        if trunk_fingerprint is not None:
+            matched: list[sqlite3.Row] = []
+            for row in rows:
+                row_trunk = (
+                    row["trunk_fingerprint"]
+                    if "trunk_fingerprint" in row.keys() and row["trunk_fingerprint"] is not None
+                    else _derive_trunk_fp(row["policy_fingerprint"])
+                )
+                if row_trunk == trunk_fingerprint:
+                    matched.append(row)
+            if len(matched) > 1:
+                # Preserve longest prefix first; prefer exact MTP/policy matches on ties.
+                matched.sort(
+                    key=lambda r: (
+                        int(r["prefix_len"]),
+                        policy_fingerprint is not None and r["policy_fingerprint"] == policy_fingerprint,
+                        draft_head_identity is None or r["draft_head_identity"] == draft_head_identity,
+                        mtp_history_policy is None or _policy_compatible(r["mtp_history_policy"], mtp_history_policy),
+                        float(r["last_access_s"]),
+                    ),
+                    reverse=True,
+                )
+            return matched
+        target_decode_inv = (
+            _decode_invariant_fp(policy_fingerprint)
+            if _has_decode_only_fp_keys(policy_fingerprint)
+            else None
+        )
+        compatible: list[sqlite3.Row] = []
+        for row in rows:
+            if target_decode_inv is not None:
+                if (
+                    row["policy_fingerprint"] != policy_fingerprint
+                    and _decode_invariant_fp(row["policy_fingerprint"]) != target_decode_inv
+                ):
+                    continue
+            if mtp_history_policy is not None and not _policy_compatible(
+                row["mtp_history_policy"], mtp_history_policy
+            ):
+                continue
+            compatible.append(row)
+        if target_decode_inv is not None and len(compatible) > 1:
+            compatible.sort(
+                key=lambda r: (
+                    int(r["prefix_len"]),
+                    r["policy_fingerprint"] == policy_fingerprint,
+                    float(r["last_access_s"]),
+                ),
+                reverse=True,
+            )
+        return compatible
 
     def _candidate_rows(
         self,
@@ -3825,6 +4165,7 @@ class SessionBankColdTier:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        trunk_fingerprint: str | None = None,
     ) -> list[sqlite3.Row]:
         query = [
             "SELECT * FROM entries WHERE model_path = ?",
@@ -3838,22 +4179,25 @@ class SessionBankColdTier:
         if template_hash is not None:
             query.append("AND template_hash = ?")
             params.append(str(template_hash))
-        if draft_head_identity is not None:
-            query.append("AND draft_head_identity = ?")
-            params.append(str(draft_head_identity))
-        if policy_fingerprint is not None:
-            query.append("AND policy_fingerprint = ?")
-            params.append(str(policy_fingerprint))
+        if trunk_fingerprint is None:
+            if draft_head_identity is not None:
+                query.append("AND draft_head_identity = ?")
+                params.append(str(draft_head_identity))
+            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
+                policy_fingerprint
+            ):
+                query.append("AND policy_fingerprint = ?")
+                params.append(str(policy_fingerprint))
         query.append("ORDER BY prefix_len DESC, last_access_s DESC")
         with self._connect() as conn:
             rows = list(conn.execute(" ".join(query), params).fetchall())
-        if mtp_history_policy is None:
-            return rows
-        compatible: list[sqlite3.Row] = []
-        for row in rows:
-            if _policy_compatible(row["mtp_history_policy"], mtp_history_policy):
-                compatible.append(row)
-        return compatible
+        return self._filter_rows_by_identity(
+            rows,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+        )
 
     def _row_token_ids(self, row: sqlite3.Row) -> array | tuple[int, ...]:
         """Token ids of a manifest row, parsed once per (entry_id, token_hash).
@@ -3896,6 +4240,7 @@ class SessionBankColdTier:
         mtp_history_policy: str | None,
         draft_head_identity: str | None,
         policy_fingerprint: str | None,
+        trunk_fingerprint: str | None = None,
         min_prefix_len: int = 0,
         max_prefix_len: int | None = None,
     ) -> list[sqlite3.Row]:
@@ -3916,22 +4261,25 @@ class SessionBankColdTier:
         if template_hash is not None:
             query.append("AND template_hash = ?")
             params.append(str(template_hash))
-        if draft_head_identity is not None:
-            query.append("AND draft_head_identity = ?")
-            params.append(str(draft_head_identity))
-        if policy_fingerprint is not None:
-            query.append("AND policy_fingerprint = ?")
-            params.append(str(policy_fingerprint))
+        if trunk_fingerprint is None:
+            if draft_head_identity is not None:
+                query.append("AND draft_head_identity = ?")
+                params.append(str(draft_head_identity))
+            if policy_fingerprint is not None and not _has_decode_only_fp_keys(
+                policy_fingerprint
+            ):
+                query.append("AND policy_fingerprint = ?")
+                params.append(str(policy_fingerprint))
         query.append("ORDER BY prefix_len DESC, last_access_s DESC")
         with self._connect() as conn:
             rows = list(conn.execute(" ".join(query), params).fetchall())
-        if mtp_history_policy is None:
-            return rows
-        compatible: list[sqlite3.Row] = []
-        for row in rows:
-            if _policy_compatible(row["mtp_history_policy"], mtp_history_policy):
-                compatible.append(row)
-        return compatible
+        return self._filter_rows_by_identity(
+            rows,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+            trunk_fingerprint=trunk_fingerprint,
+        )
 
     def _ensure_store(self) -> None:
         self._archive_legacy_store_if_needed()
@@ -3976,6 +4324,7 @@ class SessionBankColdTier:
                 "ON entries(model_path, mtp_enabled, prefix_len DESC, last_access_s DESC)"
             )
             self._ensure_column(conn, "entries", "session_id", "TEXT")
+            self._ensure_column(conn, "entries", "trunk_fingerprint", "TEXT")
             self._ensure_column(conn, "entries", "logical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "physical_nbytes", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "entries", "deduped_nbytes", "INTEGER NOT NULL DEFAULT 0")
@@ -4269,11 +4618,12 @@ class SessionBankColdTier:
                     entry_id, token_hash, prefix_len, token_ids_json,
                     model_path, mtp_enabled, hidden_variant, template_hash,
                     mtp_history_policy, draft_head_identity, policy_fingerprint,
+                    trunk_fingerprint,
                     session_id, snapshot_epoch, mtp_snapshot_epoch, capabilities_json,
                     block_size, block_hashes_json, entry_dir, nbytes,
                     logical_nbytes, physical_nbytes, deduped_nbytes,
                     created_at_s, last_access_s, hits, format_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     metadata["entry_id"],
@@ -4287,6 +4637,7 @@ class SessionBankColdTier:
                     metadata.get("mtp_history_policy"),
                     metadata.get("draft_head_identity"),
                     metadata.get("policy_fingerprint"),
+                    metadata.get("trunk_fingerprint"),
                     metadata.get("session_id"),
                     int(metadata["snapshot_epoch"]),
                     metadata.get("mtp_snapshot_epoch"),

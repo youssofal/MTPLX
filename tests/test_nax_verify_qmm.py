@@ -35,15 +35,19 @@ def test_smode_nax_verify_scope_isolation() -> None:
 
 def test_nax_q4_supported_bounds() -> None:
     w, s, b = mx.quantize(mx.zeros((2048, 2048), dtype=mx.bfloat16), group_size=64, bits=4)
-    x8 = mx.zeros((8, 2048), dtype=mx.bfloat16)
+    x1 = mx.zeros((1, 2048), dtype=mx.bfloat16)
+    x2 = mx.zeros((2, 2048), dtype=mx.bfloat16)
     x4 = mx.zeros((4, 2048), dtype=mx.bfloat16)
+    x8 = mx.zeros((8, 2048), dtype=mx.bfloat16)
+    x16 = mx.zeros((16, 2048), dtype=mx.bfloat16)
     # Default min_n=8192 declines N=2048 so narrow shapes route to faster 4-bit qmv_wide.
     assert nax_q4_supported(x8, w, s, b, group_size=64, bits=4) is False
-    # M=4 is below MIN_NAX_ROWS=5 even when N is wide.
+    # M=1 is below MIN_NAX_ROWS=2 even when N is wide; M=2..16 are supported on NAX GPUs.
     w_wide, s_wide, b_wide = mx.quantize(mx.zeros((8192, 2048), dtype=mx.bfloat16), group_size=64, bits=4)
-    assert nax_q4_supported(x4, w_wide, s_wide, b_wide, group_size=64, bits=4) is False
+    assert nax_q4_supported(x1, w_wide, s_wide, b_wide, group_size=64, bits=4) is False
     if nax_verify_enabled():
-        assert nax_q4_supported(x8, w_wide, s_wide, b_wide, group_size=64, bits=4) is True
+        for x_ok in (x2, x4, x8, x16):
+            assert nax_q4_supported(x_ok, w_wide, s_wide, b_wide, group_size=64, bits=4) is True
 
 
 @pytest.mark.skipif(not nax_verify_enabled(), reason="Apple M5+ NAX GPU required")

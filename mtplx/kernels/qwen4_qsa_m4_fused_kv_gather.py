@@ -101,7 +101,7 @@ def _source(capacity: int, h_kv: int, rows: int, selected: int, head_dim: int) -
             size_t dimension = output % VECTORS_PER_HEAD;
             size_t selected_offset = (output / VECTORS_PER_HEAD) % (ROWS * SELECTED);
             size_t head = output / (VECTORS_PER_HEAD * ROWS * SELECTED);
-            size_t token = size_t(uint(token_idx[selected_offset]));
+            size_t token = size_t(ulong(token_idx[selected_offset]));
             size_t input = (head * CAPACITY + token) * VECTORS_PER_HEAD + dimension;
             selected_keys4[output] = keys4[input];
             selected_values4[output] = values4[input];

@@ -79,6 +79,8 @@ import mlx.nn as nn
 
 from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
+from mtplx.kernels import moe_persistent_m27 as _m27
+from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 from mtplx.kernels.qwen4_stream_dtype import (
     SUPPORTED_STREAM_DTYPES as SUPPORTED_DTYPES,
     check_stream_dtype,
@@ -1156,7 +1158,13 @@ def _q4_fast_single_row_helpers(prefix: str = "") -> str:
         float bi,
         float sum
     ) {{
-        const device ushort* ws = (const device ushort*)w;
+        const uint2 w2 = mtplx_stream_load((const device uint2*)w);
+        const ushort ws[4] = {{
+            ushort(w2.x & 0xffffu),
+            ushort(w2.x >> 16),
+            ushort(w2.y & 0xffffu),
+            ushort(w2.y >> 16),
+        }};
         float acc = 0.0f;
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i) {{
@@ -2799,8 +2807,7 @@ def _shared_glu_tg_snippet(
     return snippet, si // 8
 
 
-@lru_cache(maxsize=64)
-def _grouped_routed_glu_kernel(
+def _grouped_routed_glu_sources(
     rows: int,
     hidden: int,
     inter: int,
@@ -2811,13 +2818,25 @@ def _grouped_routed_glu_kernel(
     shared_inter: int,
     shared_bits: int,
     shared_group: int,
-    dtype: Any,
-):
-    """Coalesced routed gate/up + SwiGLU, optionally with appended shared expert TGs on a 2D grid."""
+    *,
+    single_pass_gu: bool = False,
+    stream_hint: bool = False,
+) -> tuple[str, str, int, int, bool]:
+    """Generate ``(header, source, col_tiles, shared_y, fast)`` for grouped routed GLU.
+
+    When ``single_pass_gu=True`` (default ON for non-NAX M1-M4 Macs, toggleable
+    via ``MTPLX_MOE_SINGLE_PASS_GU=0|1``), each of the 4 simdgroups (128 threads/TG,
+    well below M1's 704-thread ceiling) evaluates 2 paired ``(gate, up)`` outputs
+    ``(gate0, gate1, up0, up1)`` via ``r_qdot_quad`` -- computing row activation
+    pre-scaling ``(xv, xsum)`` **once** across both ``gate_proj`` and ``up_proj``
+    and executing SwiGLU inline with zero ``up_tg`` staging and zero routed loop
+    ``threadgroup_barrier``s (Class-A bit-exact).
+    """
 
     m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
     b, gs = int(bits), int(group_size)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    sp = bool(single_pass_gu) and (ni % 8 == 0)
     chunk = min(m, _CHUNK)
     up_tg_rows = 4 if (has_shared and m >= 2) else chunk
     fast = routed_uses_fast(h, 2 * ni, b)
@@ -2828,13 +2847,14 @@ def _grouped_routed_glu_kernel(
     bpt = vpt * b // 8
     scale_div = gs // vpt
     wtype = "uint2" if fast else "uint"
-    col_tiles = ni // 4
+    col_tiles = (ni // 8) if sp else (ni // 4)
     pairs = m * tk
 
     header = f"""
     #include <metal_simdgroup>
     #include <metal_stdlib>
     using namespace metal;
+    {_m27.stream_load_metal_header(stream_hint)}
     constant constexpr uint HIDDEN = {h}u;
     constant constexpr uint INTER = {ni}u;
     constant constexpr uint FUSED_OUT = {2 * ni}u;
@@ -2859,6 +2879,155 @@ def _grouped_routed_glu_kernel(
         f"const device bfloat* x{c} = value + (size_t)(p{c} / TOP_K) * HIDDEN + lane * VPT;"
         for c in range(chunk)
     )
+
+    shared_branch = ""
+    shared_y = 0
+    sh_pass = min(m, 8) if (has_shared and m >= 2) else 2
+    up_tg_cols = max(2, sh_pass)
+    if has_shared:
+        s_code, shared_tgs = _shared_glu_tg_snippet(
+            m, h, si, sb, sg, f"(group_idx - {pairs}u) * {col_tiles}u + col_tile",
+            pass_rows=sh_pass,
+        )
+        shared_y = (shared_tgs + col_tiles - 1) // col_tiles
+        shared_branch = f"""
+    if (group_idx >= {pairs}u) {{
+        {s_code}
+    }}"""
+
+    if sp:
+        acc_decls = "\n        ".join(
+            f"float g{c}a = 0.0f, g{c}b = 0.0f, u{c}a = 0.0f, u{c}b = 0.0f;"
+            for c in range(chunk)
+        )
+        qdot_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad(x{c} + k, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
+            for c in range(chunk)
+        )
+        qdot_safe_calls = "\n            ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}r_qdot_quad_safe(x{c} + k, remaining, wg0, sg0, bg0, g{c}a, wg1, sg1, bg1, g{c}b, wu0, su0, bu0, u{c}a, wu1, su1, bu1, u{c}b);"
+            for c in range(chunk)
+        )
+        glu_writes = "\n        ".join(
+            f"{'' if c == 0 else f'if (cnt > {c}u) '}WRITE_SP_GLU2(p{c}, g{c}a, g{c}b, u{c}a, u{c}b);"
+            for c in range(chunk)
+        )
+        if fast:
+            k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            const float sg0 = float(*gs_p), bg0 = float(*gb_p);
+            const float sg1 = float(gs_p[GPROW]), bg1 = float(gb_p[GPROW]);
+            const float su0 = float(*us_p), bu0 = float(*ub_p);
+            const float su1 = float(us_p[GPROW]), bu1 = float(ub_p[GPROW]);
+            {qdot_calls}
+            gw_p += BLK * {b}u / 8u;
+            uw_p += BLK * {b}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            gb_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+            ub_p += BLK / GROUP_SIZE;
+        }}"""
+        else:
+            k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            const float sg0 = float(*gs_p), bg0 = float(*gb_p);
+            const float sg1 = float(gs_p[GPROW]), bg1 = float(gb_p[GPROW]);
+            const float su0 = float(*us_p), bu0 = float(*ub_p);
+            const float su1 = float(us_p[GPROW]), bu1 = float(ub_p[GPROW]);
+            {qdot_calls}
+            gw_p += BLK * {b}u / 8u;
+            uw_p += BLK * {b}u / 8u;
+            gs_p += BLK / GROUP_SIZE;
+            gb_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE;
+            ub_p += BLK / GROUP_SIZE;
+        }}
+        const int remaining = clamp(int(HIDDEN) - k - int(lane * VPT), 0, int(VPT));
+        if (remaining > 0) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            const float sg0 = float(*gs_p), bg0 = float(*gb_p);
+            const float sg1 = float(gs_p[GPROW]), bg1 = float(gb_p[GPROW]);
+            const float su0 = float(*us_p), bu0 = float(*ub_p);
+            const float su1 = float(us_p[GPROW]), bu1 = float(ub_p[GPROW]);
+            {qdot_safe_calls}
+        }}"""
+        shared_preamble = (
+            f"""const bool is_up = sg_full >= 2u;
+    const uint sg = sg_full & 1u;
+    threadgroup bfloat up_tg[2][{up_tg_rows}][{up_tg_cols}];
+    {shared_branch}"""
+            if has_shared
+            else ""
+        )
+        source = f"""
+    const uint col_tile = threadgroup_position_in_grid.x;
+    const uint group_idx = threadgroup_position_in_grid.y;
+    const uint sg_full = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    {shared_preamble}
+
+    if (group_idx >= num_unique[0]) return;
+    const uint start = pair_offsets[group_idx];
+    const uint end = pair_offsets[group_idx + 1u];
+    if (start >= end) return;
+
+    // Single-pass gate+up: each simdgroup owns 2 (gate, up) pairs sharing (xv, xsum),
+    // zero up_tg staging, zero threadgroup_barrier inside the routed loop.
+    const uint col0 = col_tile * 8u + sg_full * 2u;
+    const uint expert = unique_experts[group_idx];
+
+    const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
+    const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
+    const device uchar* gw_row0 = (const device uchar*)weights + exp_w + (size_t)col0 * WBYTES + lane * BPT;
+    const device uchar* uw_row0 = (const device uchar*)weights + exp_w + (size_t)(INTER + col0) * WBYTES + lane * BPT;
+    const device bfloat* gs_row0 = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+    const device bfloat* gb_row0 = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+    const device bfloat* us_row0 = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+    const device bfloat* ub_row0 = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+
+    for (uint base = start; base < end; base += {chunk}u) {{
+        const uint cnt = min({chunk}u, end - base);
+        (void)cnt;
+        {p_loads}
+        {x_ptrs}
+
+        const device uchar* gw_p = gw_row0;
+        const device uchar* uw_p = uw_row0;
+        const device bfloat* gs_p = gs_row0;
+        const device bfloat* gb_p = gb_row0;
+        const device bfloat* us_p = us_row0;
+        const device bfloat* ub_p = ub_row0;
+
+        {acc_decls}
+        {k_loop}
+
+        #define WRITE_SP_GLU2(pvar, ga_v, gb_v, ua_v, ub_v) {{ \\
+            const float ga = simd_sum(ga_v), gb = simd_sum(gb_v); \\
+            const float ua = simd_sum(ua_v), ub = simd_sum(ub_v); \\
+            if (lane == 0u) {{ \\
+                const size_t dst = (size_t)(pvar) * INTER + col0; \\
+                routed_h[dst]      = bfloat(float(silu_table[as_type<ushort>(bfloat(ga))]) * float(bfloat(ua))); \\
+                routed_h[dst + 1u] = bfloat(float(silu_table[as_type<ushort>(bfloat(gb))]) * float(bfloat(ub))); \\
+            }} \\
+        }}
+        {glu_writes}
+        #undef WRITE_SP_GLU2
+    }}
+    """
+        return header, source, col_tiles, shared_y, fast
+
     acc_decls = "\n        ".join(
         f"float r{c}a = 0.0f, r{c}b = 0.0f;" for c in range(chunk)
     )
@@ -2882,8 +3051,8 @@ def _grouped_routed_glu_kernel(
     if fast:
         k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             {qdot_calls}
@@ -2895,8 +3064,8 @@ def _grouped_routed_glu_kernel(
         k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             {qdot_calls}
@@ -2906,27 +3075,12 @@ def _grouped_routed_glu_kernel(
         }}
         const int remaining = clamp(int(HIDDEN) - k - int(lane * VPT), 0, int(VPT));
         if (remaining > 0) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             {qdot_safe_calls}
         }}"""
-
-    shared_branch = ""
-    shared_y = 0
-    sh_pass = min(m, 8) if (has_shared and m >= 2) else 2
-    up_tg_cols = max(2, sh_pass)
-    if has_shared:
-        s_code, shared_tgs = _shared_glu_tg_snippet(
-            m, h, si, sb, sg, f"(group_idx - {pairs}u) * {col_tiles}u + col_tile",
-            pass_rows=sh_pass,
-        )
-        shared_y = (shared_tgs + col_tiles - 1) // col_tiles
-        shared_branch = f"""
-    if (group_idx >= {pairs}u) {{
-        {s_code}
-    }}"""
 
     source = f"""
     const uint col_tile = threadgroup_position_in_grid.x;
@@ -2955,6 +3109,7 @@ def _grouped_routed_glu_kernel(
 
     for (uint base = start; base < end; base += {chunk}u) {{
         const uint cnt = min({chunk}u, end - base);
+        (void)cnt;
         {p_loads}
         {x_ptrs}
 
@@ -2987,6 +3142,105 @@ def _grouped_routed_glu_kernel(
         }}
     }}
     """
+    return header, source, col_tiles, shared_y, fast
+
+
+def grouped_routed_glu_standalone_metal(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    bits: int,
+    group_size: int,
+    *,
+    has_shared: bool = False,
+    shared_inter: int = 512,
+    shared_bits: int = 8,
+    shared_group: int = 64,
+    single_pass_gu: bool = True,
+    stream_hint: bool = True,
+    dtype: Any = mx.bfloat16,
+) -> str:
+    """Emit a standalone compilable ``.metal`` unit for offline compiler verification."""
+
+    dtype = check_stream_dtype(dtype, "moe_grouped_verify")
+    hdr, body, _, _, _ = _grouped_routed_glu_sources(
+        rows, hidden, inter, top_k, bits, group_size,
+        has_shared, shared_inter, shared_bits, shared_group,
+        single_pass_gu=single_pass_gu, stream_hint=stream_hint,
+    )
+    params = [
+        "    const device bfloat* value [[buffer(0)]]",
+        "    const device uint* weights [[buffer(1)]]",
+        "    const device bfloat* scales [[buffer(2)]]",
+        "    const device bfloat* biases [[buffer(3)]]",
+        "    const device uint* unique_experts [[buffer(4)]]",
+        "    const device uint* pair_offsets [[buffer(5)]]",
+        "    const device uint* pair_indices [[buffer(6)]]",
+        "    const device uint* num_unique [[buffer(7)]]",
+        "    const device bfloat* silu_table [[buffer(8)]]",
+    ]
+    slot = 9
+    if has_shared:
+        params.extend(
+            [
+                f"    const device uint* shared_gu_w [[buffer({slot})]]",
+                f"    const device bfloat* shared_gu_s [[buffer({slot + 1})]]",
+                f"    const device bfloat* shared_gu_b [[buffer({slot + 2})]]",
+            ]
+        )
+        slot += 3
+    params.append(f"    device bfloat* routed_h [[buffer({slot})]]")
+    slot += 1
+    if has_shared:
+        params.append(f"    device bfloat* shared_h [[buffer({slot})]]")
+    params.extend(
+        [
+            "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+            "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+            "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+        ]
+    )
+    full = (
+        f"{hdr}\n"
+        "[[kernel, max_total_threads_per_threadgroup(128)]]\n"
+        "void mtplx_moe_grouped_glu_check(\n"
+        + ",\n".join(params)
+        + "\n) {\n"
+        + body
+        + "\n}\n"
+    )
+    return specialize(full, dtype)
+
+
+@lru_cache(maxsize=128)
+def _grouped_routed_glu_kernel(
+    rows: int,
+    hidden: int,
+    inter: int,
+    top_k: int,
+    bits: int,
+    group_size: int,
+    has_shared: bool,
+    shared_inter: int,
+    shared_bits: int,
+    shared_group: int,
+    dtype: Any,
+    single_pass_gu: bool = False,
+    stream_hint: bool = False,
+):
+    """Coalesced routed gate/up + SwiGLU, optionally with appended shared expert TGs on a 2D grid."""
+
+    m, h, ni, tk = int(rows), int(hidden), int(inter), int(top_k)
+    b, gs = int(bits), int(group_size)
+    si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    sp = bool(single_pass_gu) and (ni % 8 == 0)
+    sh = bool(stream_hint)
+    pairs = m * tk
+    header, source, col_tiles, shared_y, fast = _grouped_routed_glu_sources(
+        m, h, ni, tk, b, gs, has_shared, si, sb, sg,
+        single_pass_gu=sp, stream_hint=sh,
+    )
     tag = "fast" if fast else "plain"
     input_names = [
         "value", "weights", "scales", "biases",
@@ -2999,8 +3253,10 @@ def _grouped_routed_glu_kernel(
         input_names.extend(["shared_gu_w", "shared_gu_s", "shared_gu_b"])
         output_names.append("shared_h")
         sh_tag = f"_sh_si{si}_sb{sb}g{sg}"
+    sp_tag = "_sp" if sp else ""
+    st_tag = "_st" if sh else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{sh_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
         header=specialize(header, dtype),
@@ -3022,6 +3278,8 @@ def grouped_routed_glu(
     group_size: int = 32,
     silu_tbl: Optional[mx.array] = None,
     use_one_expert_view: bool = True,
+    single_pass_gu: Optional[bool] = None,
+    stream_hint: Optional[bool] = None,
 ) -> mx.array:
     """Coalesced paired routed gate/up + exact SwiGLU, returning ``[M, K, I]``."""
 
@@ -3032,8 +3290,11 @@ def grouped_routed_glu(
     dtype = value.dtype
     tbl = silu_table(dtype, compiled=True) if silu_tbl is None else silu_tbl
     w_in, s_in, b_in = _maybe_view1(weights, scales, biases, use_one_expert_view=use_one_expert_view)
+    use_sp = _m27.single_pass_gu_enabled() if single_pass_gu is None else bool(single_pass_gu)
+    use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     kernel, grid = _grouped_routed_glu_kernel(
-        rows, hidden, inter, tk, int(bits), int(group_size), False, 0, 8, 64, dtype
+        rows, hidden, inter, tk, int(bits), int(group_size), False, 0, 8, 64, dtype,
+        use_sp, use_st,
     )
     (routed_h,) = kernel(
         inputs=[
@@ -3062,6 +3323,8 @@ def grouped_routed_glu_shared(
     shared_group: int = 64,
     silu_tbl: Optional[mx.array] = None,
     use_one_expert_view: bool = True,
+    single_pass_gu: Optional[bool] = None,
+    stream_hint: Optional[bool] = None,
 ) -> tuple[mx.array, Optional[mx.array]]:
     """Coalesced routed gate/up + SwiGLU with appended shared-expert TGs in 1 launch."""
 
@@ -3073,12 +3336,16 @@ def grouped_routed_glu_shared(
     dtype = value.dtype
     tbl = silu_table(dtype, compiled=True) if silu_tbl is None else silu_tbl
     w_in, s_in, b_in = _maybe_view1(w, s, b, use_one_expert_view=use_one_expert_view)
+    use_sp = _m27.single_pass_gu_enabled() if single_pass_gu is None else bool(single_pass_gu)
+    use_st = _m27.stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
 
     if shared_gu is None:
         rh = grouped_routed_glu(
             value, w_in, s_in, b_in, groups,
             top_k=tk, bits=routed_bits, group_size=routed_group, silu_tbl=tbl,
             use_one_expert_view=False,
+            single_pass_gu=use_sp,
+            stream_hint=use_st,
         )
         return rh, None
 
@@ -3086,6 +3353,7 @@ def grouped_routed_glu_shared(
     kernel, grid = _grouped_routed_glu_kernel(
         rows, hidden, inter, tk, int(routed_bits), int(routed_group),
         True, si, int(shared_bits), int(shared_group), dtype,
+        use_sp, use_st,
     )
     routed_h, shared_h = kernel(
         inputs=[
@@ -3106,7 +3374,7 @@ def grouped_routed_glu_shared(
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=128)
 def _folded_route_glu_shared_kernel(
     rows: int,
     hidden: int,
@@ -3121,23 +3389,28 @@ def _folded_route_glu_shared_kernel(
     shared_bits: int,
     shared_group: int,
     dtype: Any,
+    single_pass_gu: bool = False,
+    stream_hint: bool = False,
 ):
     """Single launch for narrow widths ``M <= 3``: per-row inline ``softmax + top-k``
     (zero CSR overhead) + split routed GLU + appended lightweight shared GLU.
 
-    Each routed TG computes only its own row's exact softmax + top-K and loops
-    over ``K // splits`` expert slots with just 2 float accumulators (``ra, rb``),
-    eliminating the separate ``route_tail_grouped`` launch completely (3 launches
-    total per MoE layer).
+    When ``single_pass_gu=True`` (default ON on non-NAX M1-M4 Macs), each of
+    the 4 simdgroups evaluates 2 paired ``(gate, up)`` outputs via ``r_qdot_quad``
+    -- sharing ``(xv, xsum)`` once across ``gate_proj`` and ``up_proj``, halving
+    redundant inline softmax+top-K TGs (``ni // 8`` vs ``ni // 4``), and removing
+    all per-slot ``threadgroup_barrier``s (100% Class-A bit-exact).
     """
 
     m, h, ni, e, tk = int(rows), int(hidden), int(inter), int(num_experts), int(top_k)
     rb, rg = int(routed_bits), int(routed_group)
     si, sb, sg = int(shared_inter), int(shared_bits), int(shared_group)
+    sp = bool(single_pass_gu) and (ni % 8 == 0)
+    sh = bool(stream_hint)
     assert can_fold_route(m, e)
     splits = 2 if (tk >= 4 and tk % 2 == 0) else 1
     slots_per_tg = tk // splits
-    col_tiles = ni // 4
+    col_tiles = (ni // 8) if sp else (ni // 4)
     routed_y = m * splits
     row_threads = e // 4
     row_warps = row_threads // 32
@@ -3154,6 +3427,7 @@ def _folded_route_glu_shared_kernel(
 
     header = f"""
     {_ROUTE_TAIL_HEADER}
+    {_m27.stream_load_metal_header(sh)}
     constant constexpr uint ROWS = {m}u;
     constant constexpr uint EXPERTS = {e}u;
     constant constexpr uint ROW_WARPS = {row_warps}u;
@@ -3210,22 +3484,81 @@ def _folded_route_glu_shared_kernel(
         else ""
     )
 
-    if fast:
-        k_loop = f"""
+    if sp:
+        if fast:
+            sp_k_loop = f"""
         for (uint k = 0u; k < HIDDEN; k += BLK) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            r_qdot_quad(x_p + k, wg0, float(*gs_p), float(*gb_p), ga, wg1, float(gs_p[GPROW]), float(gb_p[GPROW]), gb, wu0, float(*us_p), float(*ub_p), ua, wu1, float(us_p[GPROW]), float(ub_p[GPROW]), ub);
+            gw_p += BLK * {rb}u / 8u; uw_p += BLK * {rb}u / 8u;
+            gs_p += BLK / GROUP_SIZE; gb_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE; ub_p += BLK / GROUP_SIZE;
+        }}"""
+        else:
+            sp_k_loop = f"""
+        int k = 0;
+        for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            r_qdot_quad(x_p + k, wg0, float(*gs_p), float(*gb_p), ga, wg1, float(gs_p[GPROW]), float(gb_p[GPROW]), gb, wu0, float(*us_p), float(*ub_p), ua, wu1, float(us_p[GPROW]), float(ub_p[GPROW]), ub);
+            gw_p += BLK * {rb}u / 8u; uw_p += BLK * {rb}u / 8u;
+            gs_p += BLK / GROUP_SIZE; gb_p += BLK / GROUP_SIZE;
+            us_p += BLK / GROUP_SIZE; ub_p += BLK / GROUP_SIZE;
+        }}
+        const int remaining = clamp(int(HIDDEN) - k - int(lane * VPT), 0, int(VPT));
+        if (remaining > 0) {{
+            const {wtype} wg0 = mtplx_stream_load((const device {wtype}*)gw_p);
+            const {wtype} wg1 = mtplx_stream_load((const device {wtype}*)(gw_p + WBYTES));
+            const {wtype} wu0 = mtplx_stream_load((const device {wtype}*)uw_p);
+            const {wtype} wu1 = mtplx_stream_load((const device {wtype}*)(uw_p + WBYTES));
+            r_qdot_quad_safe(x_p + k, remaining, wg0, float(*gs_p), float(*gb_p), ga, wg1, float(gs_p[GPROW]), float(gb_p[GPROW]), gb, wu0, float(*us_p), float(*ub_p), ua, wu1, float(us_p[GPROW]), float(ub_p[GPROW]), ub);
+        }}"""
+        routed_slot_loop = f"""
+    const uint col0 = col_tile * 8u + sg_full * 2u;
+    const device bfloat* x_p = value + (size_t)row * HIDDEN + lane * VPT;
+    const uint slot_begin = split * SLOTS_PER_TG;
+    for (uint s = 0u; s < SLOTS_PER_TG; ++s) {{
+        const uint slot = slot_begin + s;
+        const uint expert = winners[slot];
+        const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
+        const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
+        const device uchar* gw_p = (const device uchar*)weights + exp_w + (size_t)col0 * WBYTES + lane * BPT;
+        const device uchar* uw_p = (const device uchar*)weights + exp_w + (size_t)(INTER + col0) * WBYTES + lane * BPT;
+        const device bfloat* gs_p = scales + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+        const device bfloat* gb_p = biases + exp_m + (size_t)col0 * GPROW + lane / {scale_div}u;
+        const device bfloat* us_p = scales + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+        const device bfloat* ub_p = biases + exp_m + (size_t)(INTER + col0) * GPROW + lane / {scale_div}u;
+        float ga = 0.0f, gb = 0.0f, ua = 0.0f, ub = 0.0f;
+        {sp_k_loop}
+        ga = simd_sum(ga); gb = simd_sum(gb); ua = simd_sum(ua); ub = simd_sum(ub);
+        if (lane == 0u) {{
+            const size_t dst = (size_t)(row * TOP_K + slot) * INTER + col0;
+            routed_h[dst]      = bfloat(float(silu_table[as_type<ushort>(bfloat(ga))]) * float(bfloat(ua)));
+            routed_h[dst + 1u] = bfloat(float(silu_table[as_type<ushort>(bfloat(gb))]) * float(bfloat(ub)));
+        }}
+    }}"""
+    else:
+        if fast:
+            k_loop = f"""
+        for (uint k = 0u; k < HIDDEN; k += BLK) {{
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             r_qdot_pair(x_p + k, wa, float(*s_p), float(*b_p), ra, wb, float(s_p[GPROW]), float(b_p[GPROW]), rb);
             w_p += BLK * {rb}u / 8u;
             s_p += BLK / GROUP_SIZE;
             b_p += BLK / GROUP_SIZE;
         }}"""
-    else:
-        k_loop = f"""
+        else:
+            k_loop = f"""
         int k = 0;
         for (; k < int(HIDDEN) - int(BLK); k += int(BLK)) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             r_qdot_pair(x_p + k, wa, float(*s_p), float(*b_p), ra, wb, float(s_p[GPROW]), float(b_p[GPROW]), rb);
             w_p += BLK * {rb}u / 8u;
             s_p += BLK / GROUP_SIZE;
@@ -3233,10 +3566,41 @@ def _folded_route_glu_shared_kernel(
         }}
         const int remaining = clamp(int(HIDDEN) - k - int(lane * VPT), 0, int(VPT));
         if (remaining > 0) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
             r_qdot_pair_safe(x_p + k, remaining, wa, float(*s_p), float(*b_p), ra, wb, float(s_p[GPROW]), float(b_p[GPROW]), rb);
         }}"""
+        routed_slot_loop = f"""
+    const uint col0 = col_tile * 4u + sg * 2u;
+    const uint row_off = (is_up ? INTER : 0u) + col0;
+    const device bfloat* x_p = value + (size_t)row * HIDDEN + lane * VPT;
+
+    const uint slot_begin = split * SLOTS_PER_TG;
+    for (uint s = 0u; s < SLOTS_PER_TG; ++s) {{
+        const uint slot = slot_begin + s;
+        const uint expert = winners[slot];
+        const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
+        const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
+        const device uchar* w_p = (const device uchar*)weights + exp_w + (size_t)row_off * WBYTES + lane * BPT;
+        const device bfloat* s_p = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+        const device bfloat* b_p = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
+        float ra = 0.0f, rb = 0.0f;
+        {k_loop}
+        if (is_up) {{
+            float ua = simd_sum(ra), ub = simd_sum(rb);
+            if (lane == 0u) {{ up_tg[sg][0][0] = bfloat(ua); up_tg[sg][0][1] = bfloat(ub); }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!is_up) {{
+            float ga = simd_sum(ra), gb = simd_sum(rb);
+            if (lane == 0u) {{
+                const size_t dst = (size_t)(row * TOP_K + slot) * INTER + col0;
+                routed_h[dst]      = bfloat(float(silu_table[as_type<ushort>(bfloat(ga))]) * float(up_tg[sg][0][0]));
+                routed_h[dst + 1u] = bfloat(float(silu_table[as_type<ushort>(bfloat(gb))]) * float(up_tg[sg][0][1]));
+            }}
+        }}
+        if (s + 1u < SLOTS_PER_TG) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}"""
 
     source = f"""
     const uint col_tile = threadgroup_position_in_grid.x;
@@ -3342,36 +3706,7 @@ def _folded_route_glu_shared_kernel(
         {shared_factor_write}
     }}
 
-    const uint col0 = col_tile * 4u + sg * 2u;
-    const uint row_off = (is_up ? INTER : 0u) + col0;
-    const device bfloat* x_p = value + (size_t)row * HIDDEN + lane * VPT;
-
-    const uint slot_begin = split * SLOTS_PER_TG;
-    for (uint s = 0u; s < SLOTS_PER_TG; ++s) {{
-        const uint slot = slot_begin + s;
-        const uint expert = winners[slot];
-        const size_t exp_w = (size_t)expert * FUSED_OUT * WBYTES;
-        const size_t exp_m = (size_t)expert * FUSED_OUT * GPROW;
-        const device uchar* w_p = (const device uchar*)weights + exp_w + (size_t)row_off * WBYTES + lane * BPT;
-        const device bfloat* s_p = scales + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
-        const device bfloat* b_p = biases + exp_m + (size_t)row_off * GPROW + lane / {scale_div}u;
-        float ra = 0.0f, rb = 0.0f;
-        {k_loop}
-        if (is_up) {{
-            float ua = simd_sum(ra), ub = simd_sum(rb);
-            if (lane == 0u) {{ up_tg[sg][0][0] = bfloat(ua); up_tg[sg][0][1] = bfloat(ub); }}
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!is_up) {{
-            float ga = simd_sum(ra), gb = simd_sum(rb);
-            if (lane == 0u) {{
-                const size_t dst = (size_t)(row * TOP_K + slot) * INTER + col0;
-                routed_h[dst]      = bfloat(float(silu_table[as_type<ushort>(bfloat(ga))]) * float(up_tg[sg][0][0]));
-                routed_h[dst + 1u] = bfloat(float(silu_table[as_type<ushort>(bfloat(gb))]) * float(up_tg[sg][0][1]));
-            }}
-        }}
-        if (s + 1u < SLOTS_PER_TG) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }}
+    {routed_slot_loop}
     """
     input_names = ["value", "logits", "weights", "scales", "biases", "silu_table"]
     output_names = ["routed_h", "expert_ids", "route_scores"]
@@ -3380,8 +3715,10 @@ def _folded_route_glu_shared_kernel(
         output_names.extend(["shared_h", "shared_factor"])
     tag = "fast" if fast else "plain"
     sh_tag = f"_sh_si{si}_sb{sb}g{sg}" if has_shared else "_nosh"
+    sp_tag = "_sp" if sp else ""
+    st_tag = "_st" if sh else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_folded_rglu_{tag}_m{m}_h{h}_i{ni}_e{e}_k{tk}_n{int(norm_topk)}_b{rb}g{rg}{sh_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_folded_rglu_{tag}_m{m}_h{h}_i{ni}_e{e}_k{tk}_n{int(norm_topk)}_b{rb}g{rg}{sh_tag}{sp_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=output_names,
         header=specialize(header, dtype),
@@ -3425,6 +3762,8 @@ def folded_route_glu_shared(
         int(routed_bits), int(routed_group),
         has_shared, si, int(shared_bits), int(shared_group),
         dtype,
+        _m27.single_pass_gu_enabled(),
+        _m27.stream_weight_hint_enabled(),
     )
     inputs: list[mx.array] = [value, logits, w_in, s_in, b_in, silu_tbl]
     out_shapes: list[tuple[int, ...]] = [(rows, tk, inter), (rows, tk), (rows, tk)]
@@ -3468,6 +3807,7 @@ def _fused_routed_down_shared_kernel(
     has_residual: bool,
     use_gate_table: bool,
     dtype: Any,
+    stream_hint: bool = False,
 ):
     """Single-launch fused routed down + parallel shared down SG + exact combine + residual.
 
@@ -3501,6 +3841,7 @@ def _fused_routed_down_shared_kernel(
     #include <metal_simdgroup>
     #include <metal_stdlib>
     using namespace metal;
+    {_m27.stream_load_metal_header(bool(stream_hint))}
     constant constexpr uint ROWS = {m}u;
     constant constexpr uint HIDDEN = {h}u;
     constant constexpr uint INTER = {ni}u;
@@ -3546,10 +3887,10 @@ def _fused_routed_down_shared_kernel(
         routed_body = f"""
             float ra = 0.0f, rb = 0.0f, rc = 0.0f, rd = 0.0f;
             for (uint k = 0u; k < INTER; k += BLK) {{
-                const {wtype} wa = *(const device {wtype}*)w_p;
-                const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-                const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-                const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+                const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+                const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+                const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+                const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
                 const float sca = float(*s_p), bia = float(*b_p);
                 const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
                 const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3569,10 +3910,10 @@ def _fused_routed_down_shared_kernel(
             float ra = 0.0f, rb = 0.0f, rc = 0.0f, rd = 0.0f;
             int k = 0;
             for (; k < int(INTER) - int(BLK); k += int(BLK)) {{
-                const {wtype} wa = *(const device {wtype}*)w_p;
-                const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-                const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-                const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+                const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+                const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+                const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+                const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
                 const float sca = float(*s_p), bia = float(*b_p);
                 const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
                 const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3584,10 +3925,10 @@ def _fused_routed_down_shared_kernel(
             }}
             const int remaining = clamp(int(INTER) - k - int(lane * VPT), 0, int(VPT));
             if (remaining > 0) {{
-                const {wtype} wa = *(const device {wtype}*)w_p;
-                const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-                const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-                const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+                const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+                const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+                const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+                const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
                 const float sca = float(*s_p), bia = float(*b_p);
                 const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
                 const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3765,8 +4106,9 @@ def _fused_routed_down_shared_kernel(
     tag = f"res{hc}" if has_residual else "blk"
     sh_tag = f"_si{si}_sb{sb}g{sg}{'_gt' if use_gate_table else ''}" if has_shared else "_nosh"
     m_tag = "m1" if m == 1 else "mw"
+    st_tag = "_st" if bool(stream_hint) else ""
     kernel = mx.fast.metal_kernel(
-        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{sh_tag}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_fused_down_{tag}_{m_tag}_h{h}_i{ni}_k{tk}_b{rb}g{rg}{sh_tag}{st_tag}" + kernel_suffix(dtype),
         input_names=input_names,
         output_names=["output"],
         header=specialize(header, dtype),
@@ -3812,6 +4154,7 @@ def fused_routed_down_shared(
         int(routed_bits), int(routed_group),
         has_shared, shared_inter, int(shared_bits), int(shared_group),
         hc_count, has_residual, use_gate_table, dtype,
+        _m27.stream_weight_hint_enabled(),
     )
     inputs: list[mx.array] = [routed_h, w_in, s_in, b_in, expert_ids, route_scores]
     if has_shared:
@@ -3846,6 +4189,7 @@ def _grouped_routed_down_kernel(
     bits: int,
     group_size: int,
     dtype: Any,
+    stream_hint: bool = False,
 ):
     """2 SGs (64 threads, 8 outputs/TG, 4 outputs/SG) coalesced routed down."""
 
@@ -3864,6 +4208,7 @@ def _grouped_routed_down_kernel(
     #include <metal_simdgroup>
     #include <metal_stdlib>
     using namespace metal;
+    {_m27.stream_load_metal_header(bool(stream_hint))}
     constant constexpr uint HIDDEN = {h}u;
     constant constexpr uint INTER = {ni}u;
     constant constexpr uint GROUP_SIZE = {gs}u;
@@ -3878,10 +4223,10 @@ def _grouped_routed_down_kernel(
     if fast:
         k_loop = f"""
         for (uint k = 0u; k < INTER; k += BLK) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-            const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-            const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+            const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3900,10 +4245,10 @@ def _grouped_routed_down_kernel(
         k_loop = f"""
         int k = 0;
         for (; k < int(INTER) - int(BLK); k += int(BLK)) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-            const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-            const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+            const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3920,10 +4265,10 @@ def _grouped_routed_down_kernel(
         }}
         const int remaining = clamp(int(INTER) - k - int(lane * VPT), 0, int(VPT));
         if (remaining > 0) {{
-            const {wtype} wa = *(const device {wtype}*)w_p;
-            const {wtype} wb = *(const device {wtype}*)(w_p + WBYTES);
-            const {wtype} wc = *(const device {wtype}*)(w_p + 2u * WBYTES);
-            const {wtype} wd = *(const device {wtype}*)(w_p + 3u * WBYTES);
+            const {wtype} wa = mtplx_stream_load((const device {wtype}*)w_p);
+            const {wtype} wb = mtplx_stream_load((const device {wtype}*)(w_p + WBYTES));
+            const {wtype} wc = mtplx_stream_load((const device {wtype}*)(w_p + 2u * WBYTES));
+            const {wtype} wd = mtplx_stream_load((const device {wtype}*)(w_p + 3u * WBYTES));
             const float sca = float(*s_p), bia = float(*b_p);
             const float scb = float(s_p[GPROW]), bib = float(b_p[GPROW]);
             const float scc = float(s_p[2u * GPROW]), bic = float(b_p[2u * GPROW]);
@@ -3992,8 +4337,9 @@ def _grouped_routed_down_kernel(
     }}
     """
     tag = "fast" if fast else "plain"
+    st_tag = "_st" if bool(stream_hint) else ""
     return mx.fast.metal_kernel(
-        name=f"mtplx_moe_grouped_down_{tag}_h{h}_i{ni}_b{b}_g{gs}" + kernel_suffix(dtype),
+        name=f"mtplx_moe_grouped_down_{tag}_h{h}_i{ni}_b{b}_g{gs}{st_tag}" + kernel_suffix(dtype),
         input_names=[
             "routed_h", "weights", "scales", "biases",
             "unique_experts", "pair_offsets", "pair_indices", "num_unique",
@@ -4023,7 +4369,9 @@ def grouped_routed_down(
     pairs = rows * top_k
     dtype = routed_h.dtype
     w_in, s_in, b_in = _maybe_view1(weights, scales, biases, use_one_expert_view=use_one_expert_view)
-    kernel = _grouped_routed_down_kernel(hidden, inter, int(bits), int(group_size), dtype)
+    kernel = _grouped_routed_down_kernel(
+        hidden, inter, int(bits), int(group_size), dtype, _m27.stream_weight_hint_enabled()
+    )
     (down_buf,) = kernel(
         inputs=[
             routed_h, w_in, s_in, b_in,
@@ -4432,6 +4780,61 @@ def forward(
         sdown_pack = None
 
     has_residual = hyper is not None and inject is not None
+    # Optional runtime-gated macOS 27 single-dispatch persistent MoE fast path.
+    # Strictly OFF by default (MTPLX_MOE_PERSISTENT_M27=0) and falls back cleanly
+    # to the split pipeline below on macOS 14-26 and M1/M2 GPUs.
+    if (
+        down_mode == "auto"
+        and not has_unfused_shared
+        and _m27.persistent_moe_available(
+            geom.hidden,
+            geom.inter,
+            geom.num_experts,
+            geom.top_k,
+            rows=rows,
+            routed_bits=packing.routed_bits,
+            routed_group=packing.routed_group,
+            shared_bits=packing.shared_bits,
+            shared_group=packing.shared_group,
+            shared_inter=geom.shared_inter,
+            router_bits=packing.router_bits,
+            router_group=packing.router_group,
+            shared_gate_bits=packing.eff_shared_gate_bits,
+            shared_gate_group=packing.eff_shared_gate_group,
+            has_shared=has_shared,
+            hc_count=geom.hc_count,
+            dtype=dtype,
+        )
+    ):
+        out = _m27.forward_tensors(
+            flat_x,
+            router_pack,
+            rgu_pack,
+            rdown_pack,
+            silu_tbl,
+            num_experts=geom.num_experts,
+            top_k=geom.top_k,
+            inter=geom.inter,
+            norm_topk=geom.norm_topk_prob,
+            routed_bits=packing.routed_bits,
+            routed_group=packing.routed_group,
+            router_bits=packing.router_bits,
+            router_group=packing.router_group,
+            sgate_pack=sgate_pack if has_shared else None,
+            sgu_pack=sgu_pack if has_shared else None,
+            sdn_pack=sdown_pack if has_shared else None,
+            gate_tbl=gate_tbl if has_shared else None,
+            shared_inter=geom.shared_inter if has_shared else 0,
+            shared_bits=packing.shared_bits,
+            shared_group=packing.shared_group,
+            shared_gate_bits=packing.eff_shared_gate_bits,
+            shared_gate_group=packing.eff_shared_gate_group,
+            hyper=hyper if has_residual else None,
+            inject=inject if has_residual else None,
+        )
+        launch_cuts.engaged(CUT)
+        return out if has_residual else out.reshape(*x.shape)
+
     # When falling back to a separate stock shared expert, fuse residual after adding shared_y.
     fuse_res_in_down = has_residual and not has_unfused_shared
     chosen = getattr(block, _DOWN_MODE_ATTR, None) if down_mode == "auto" else None
@@ -4529,12 +4932,12 @@ def forward(
 
     if has_unfused_shared:
         shared_y = _stock_shared_fallback(block, x, context)
-        block_out = out.reshape(*x.shape) + shared_y
         if has_residual:
-            from mtplx.models.qwen4_exp import _hyper_residual_write
-
             launch_cuts.engaged(CUT)
-            return _hyper_residual_write(hyper, block_out, inject)
+            return _stage3_k.bind_add_residual(
+                rows=rows, hidden=geom.hidden, hc_count=geom.hc_count
+            )(out, shared_y, hyper, inject)
+        block_out = out.reshape(*x.shape) + shared_y
         launch_cuts.engaged(CUT)
         return block_out
 

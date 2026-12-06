@@ -2454,8 +2454,8 @@ def test_online_hidden_config_and_policy_fingerprint_track_proposal_policy():
         "tool_digest:v4"
     ) in fingerprint
     assert "tool_contract=none" in fingerprint
-    assert 'online_hidden={"alpha":0.25' in fingerprint
-    assert '"key":"token"' in fingerprint
+    # C3: decode-only tuning knobs must NOT bust the trunk KV fingerprint.
+    assert "online_hidden=" not in fingerprint
 
 
 def test_adaptive_ev_config_tracks_warmup_and_exploration_in_fingerprint():
@@ -2480,8 +2480,9 @@ def test_adaptive_ev_config_tracks_warmup_and_exploration_in_fingerprint():
 
     assert config["warmup_full_depth_cycles"] == 7
     assert config["exploration_interval"] == 19
-    assert '"warmup_full_depth_cycles":7' in fingerprint
-    assert '"exploration_interval":19' in fingerprint
+    # C3: adaptive EV tuning knobs are decode-only and must not bust trunk KV cache.
+    assert "warmup_full_depth_cycles" not in fingerprint
+    assert "exploration_interval" not in fingerprint
 
 
 def test_adaptive_ev_config_clamps_base_depth_to_request_depth():
@@ -2598,10 +2599,10 @@ def test_opencode_session_cache_scope_is_launch_bound():
     )
 
     assert stable_scope == "stable"
-    assert opencode_scope == "opencode_process_cache:v1:launch-a"
-    assert stable != scoped
+    assert opencode_scope == "stable"
+    assert stable == scoped
     assert "cache_scope=" not in stable
-    assert "cache_scope=opencode_process_cache:v1:launch-a" in scoped
+    assert "cache_scope=" not in scoped
 
 
 def test_opencode_tool_history_forces_clone_restore_without_default_bypass(monkeypatch):

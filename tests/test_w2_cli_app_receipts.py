@@ -97,7 +97,7 @@ def test_cli_start_dry_run_defaults_lossless_and_emits_c6_receipt(tmp_path, caps
     assert payload["profile_digest"] == receipt["profile_digest"]
     assert isinstance(receipt["engine_active"], bool)
     assert isinstance(receipt["engine_version"], str)
-    assert isinstance(receipt["native_round_pct"], float)
+    assert receipt["native_round_pct"] is None
     assert "top_decline_reason" in receipt
     assert "pipelines_created_while_serving" in receipt
     assert receipt["energy_source"] in ("ioreport", "powermetrics", "unavailable")

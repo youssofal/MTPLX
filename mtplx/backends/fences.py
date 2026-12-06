@@ -21,6 +21,7 @@ where the fences stand.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any, Callable, Mapping
 
 from . import signature
@@ -331,7 +332,7 @@ DRAFT_VOCABULARY = Fence(
 DENSE_4B_SHAPE = (2560, 9216)
 DENSE_9B_SHAPE = (4096, 12288)
 DENSE_27B_SHAPE = (5120, 17408)
-DENSE_VERIFY_SHAPES = (DENSE_4B_SHAPE, DENSE_9B_SHAPE)
+DENSE_VERIFY_SHAPES = (DENSE_4B_SHAPE, DENSE_9B_SHAPE, DENSE_27B_SHAPE)
 
 #: Strict Law 2 cell-fence bounds for pure-Metal ``v3_dense_mlp`` multi-row GEMV:
 #: measured on M5 Max across 4B/9B/27B (Q4/g32, Q4/g64, Q8/g64) — wins 1.1x-2.3x
@@ -352,16 +353,175 @@ V3_SUPPORTED_FAMILIES: tuple[str, ...] = (
     "inkling2_loop",
 )
 
+#: Raw Metal GPU family enum values (``MTLDevice.h``).
+#: ``MTLGPUFamilyMetal4`` (5002) is intentionally excluded from tier gating
+#: because macOS 26/27 exposes it across M1-M6 regardless of BF16 or NAX support.
+MTL_GPU_FAMILY_APPLE7 = 1007
+MTL_GPU_FAMILY_APPLE8 = 1008
+MTL_GPU_FAMILY_APPLE9 = 1009
+MTL_GPU_FAMILY_APPLE10 = 1010
+MTL_GPU_FAMILY_APPLE11 = 1011
+MTL_GPU_FAMILY_METAL4 = 5002
+
+
+@dataclass(frozen=True)
+class AppleChipSpec:
+    """Hardware-capability classification for an Apple Silicon Mac generation."""
+
+    generation: str
+    apple_family: str
+    apple_family_id: int
+    gpu_arch_prefix: str
+    chip_tier: str  # "M1_M2" | "M3_M4" | "M5_NAX"
+    supports_bfloat: bool
+    is_nax: bool
+
+
+APPLE_GENERATION_SPECS: Mapping[str, AppleChipSpec] = {
+    "m1": AppleChipSpec("m1", "Apple7", MTL_GPU_FAMILY_APPLE7, "g13", "M1_M2", False, False),
+    "m2": AppleChipSpec("m2", "Apple8", MTL_GPU_FAMILY_APPLE8, "g14", "M1_M2", False, False),
+    "m3": AppleChipSpec("m3", "Apple9", MTL_GPU_FAMILY_APPLE9, "g15", "M3_M4", True, False),
+    "m4": AppleChipSpec("m4", "Apple9", MTL_GPU_FAMILY_APPLE9, "g16", "M3_M4", True, False),
+    "m5": AppleChipSpec("m5", "Apple10", MTL_GPU_FAMILY_APPLE10, "g17", "M5_NAX", True, True),
+    "m6": AppleChipSpec("m6", "Apple11", MTL_GPU_FAMILY_APPLE11, "g18", "M5_NAX", True, True),
+}
+
+APPLE_GPU_FAMILY_SPECS: Mapping[int, AppleChipSpec] = {
+    MTL_GPU_FAMILY_APPLE7: APPLE_GENERATION_SPECS["m1"],
+    MTL_GPU_FAMILY_APPLE8: APPLE_GENERATION_SPECS["m2"],
+    MTL_GPU_FAMILY_APPLE9: APPLE_GENERATION_SPECS["m3"],
+    MTL_GPU_FAMILY_APPLE10: APPLE_GENERATION_SPECS["m5"],
+    MTL_GPU_FAMILY_APPLE11: APPLE_GENERATION_SPECS["m6"],
+}
+
+_ARCH_GEN_RE = re.compile(r"g(\d{2})", re.IGNORECASE)
+_DEVICE_M_RE = re.compile(r"\bm([1-9]\d*)\b", re.IGNORECASE)
+_FAMILY_NAME_RE = re.compile(r"apple\s*(\d+)", re.IGNORECASE)
+
+
+def classify_apple_chip_tier(
+    *,
+    gpu_family: int | str | None = None,
+    gpu_arch: str | None = None,
+    device_name: str | None = None,
+    generation: str | None = None,
+    supports_metal4: bool = False,
+) -> AppleChipSpec | None:
+    """Classify M1-M6 (``Apple7``..``Apple11``) into ``M1_M2``, ``M3_M4``, or ``M5_NAX``.
+
+    Mirrors ``native/engine/v3_metal_registry.mm``: ``supports_metal4`` (raw
+    ``MTLGPUFamilyMetal4 == 5002``) is explicitly ignored for BF16 and NAX
+    gating because macOS 26/27 reports Metal 4 on M1-M6 alike.
+    """
+    del supports_metal4  # Never infer BF16 or NAX from MTLGPUFamilyMetal4 (5002).
+
+    if generation is not None:
+        gen_key = str(generation).strip().lower()
+        if gen_key in APPLE_GENERATION_SPECS:
+            return APPLE_GENERATION_SPECS[gen_key]
+
+    if gpu_arch:
+        m = _ARCH_GEN_RE.search(str(gpu_arch))
+        if m:
+            arch_num = int(m.group(1))
+            by_arch = {
+                13: "m1",
+                14: "m2",
+                15: "m3",
+                16: "m4",
+                17: "m5",
+                18: "m6",
+            }
+            if arch_num in by_arch:
+                return APPLE_GENERATION_SPECS[by_arch[arch_num]]
+            if arch_num > 18:
+                return AppleChipSpec(
+                    f"m{arch_num - 12}",
+                    f"Apple{arch_num - 7}",
+                    1000 + (arch_num - 7),
+                    f"g{arch_num}",
+                    "M5_NAX",
+                    True,
+                    True,
+                )
+
+    if device_name:
+        m = _DEVICE_M_RE.search(str(device_name))
+        if m:
+            gen_num = int(m.group(1))
+            gen_key = f"m{gen_num}"
+            if gen_key in APPLE_GENERATION_SPECS:
+                return APPLE_GENERATION_SPECS[gen_key]
+            if gen_num > 6:
+                return AppleChipSpec(
+                    gen_key,
+                    f"Apple{gen_num + 5}",
+                    1000 + gen_num + 5,
+                    f"g{gen_num + 12}",
+                    "M5_NAX",
+                    True,
+                    True,
+                )
+
+    if gpu_family is not None:
+        fam_id: int | None = None
+        if isinstance(gpu_family, int) and not isinstance(gpu_family, bool):
+            fam_id = int(gpu_family)
+        else:
+            raw = str(gpu_family).strip()
+            if raw.isdigit():
+                fam_id = int(raw)
+            else:
+                fm = _FAMILY_NAME_RE.search(raw)
+                if fm:
+                    fam_id = 1000 + int(fm.group(1))
+        if fam_id == MTL_GPU_FAMILY_METAL4:
+            return None
+        if fam_id in APPLE_GPU_FAMILY_SPECS:
+            return APPLE_GPU_FAMILY_SPECS[fam_id]
+        if fam_id is not None and fam_id > MTL_GPU_FAMILY_APPLE11 and fam_id < 2000:
+            apple_num = fam_id - 1000
+            return AppleChipSpec(
+                f"m{apple_num - 5}",
+                f"Apple{apple_num}",
+                fam_id,
+                f"g{apple_num + 7}",
+                "M5_NAX",
+                True,
+                True,
+            )
+
+    return None
+
 
 def _dense_verify_limits(geometry: Geometry) -> str:
-    if (geometry.width, geometry.mlp_width) not in DENSE_VERIFY_SHAPES:
+    from .candidate_shapes import DENSE_VERIFY_GEOMETRIES
+
+    shape = (geometry.width, geometry.mlp_width)
+    if shape not in DENSE_VERIFY_SHAPES:
         return f"unproved dense MLP {geometry.width}x{geometry.mlp_width}"
-    if (geometry.layers != 32 or geometry.heads != 16 or geometry.kv_heads != 4
-            or geometry.head_dim != 256 or geometry.attention_layers != tuple(range(3, geometry.layers, 4))
-            or geometry.streams != 1 or geometry.experts is not None):
+    expected = DENSE_VERIFY_GEOMETRIES.get(shape)
+    if expected is None:
+        return f"unproved dense MLP {geometry.width}x{geometry.mlp_width}"
+    if (
+        geometry.layers != int(expected["layers"])
+        or geometry.heads != int(expected["heads"])
+        or geometry.kv_heads != int(expected["kv_heads"])
+        or geometry.head_dim != int(expected["head_dim"])
+        or geometry.attention_layers != tuple(range(3, geometry.layers, 4))
+        or geometry.streams != 1
+        or geometry.experts is not None
+    ):
         return "unproved hybrid attention geometry"
     r = geometry.recurrent
-    if (r.key_heads, r.value_heads, r.key_dim, r.value_dim, r.conv_kernel) != (16, 32, 128, 128, 4):
+    expected_rec = (
+        int(expected["key_heads"]),
+        int(expected["value_heads"]),
+        int(expected["key_dim"]),
+        int(expected["value_dim"]),
+        int(expected["conv_kernel"]),
+    )
+    if (r.key_heads, r.value_heads, r.key_dim, r.value_dim, r.conv_kernel) != expected_rec:
         return "unproved recurrent geometry"
     return ""
 
@@ -1058,6 +1218,9 @@ def v3_plan(
 
 
 __all__ = [
+    "APPLE_GENERATION_SPECS",
+    "APPLE_GPU_FAMILY_SPECS",
+    "AppleChipSpec",
     "BF16_KERNELS",
     "DENSE_27B_SHAPE",
     "DENSE_4B_SHAPE",
@@ -1076,6 +1239,12 @@ __all__ = [
     "MOE_GROUPED_VERIFY",
     "MOE_GROUPED_VERIFY_MAX_ROWS",
     "MOE_GROUPED_VERIFY_MIN_ROWS",
+    "MTL_GPU_FAMILY_APPLE10",
+    "MTL_GPU_FAMILY_APPLE11",
+    "MTL_GPU_FAMILY_APPLE7",
+    "MTL_GPU_FAMILY_APPLE8",
+    "MTL_GPU_FAMILY_APPLE9",
+    "MTL_GPU_FAMILY_METAL4",
     "RECOMMENDED_FAST_COPY_BLOCK_K",
     "RECURRENT_KERNELS",
     "RECURRENT_OUTPUT_KERNEL",
@@ -1090,6 +1259,7 @@ __all__ = [
     "V3_DENSE_MLP_MIN_ROWS",
     "V3_SUPPORTED_FAMILIES",
     "Verdict",
+    "classify_apple_chip_tier",
     "count_decline",
     "declines",
     "fast_copy_window_max_block_k",

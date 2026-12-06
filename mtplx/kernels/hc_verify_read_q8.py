@@ -98,34 +98,9 @@ _FUSED_L1_SOURCE = r"""
     const int h = (int)sg;
 
 #if HC_PENDING
-    // Clean hoisted residual write: first min(ROWS, N_TGS) threadgroups write
-    // the exact two-step 16-bit `written[m, h, d] = x + (block_out * inject)`
-    // before the GEMV accumulators go live (zero branch/register impact on the
-    // hot GEMV loop across all remaining threadgroups).
-    for (int m_wr = tg; m_wr < ROWS; m_wr += N_TGS) {
-        const T jt = inject_in[(size_t)m_wr * HC + h];
-        const size_t x_base = (size_t)m_wr * K + (size_t)h * D;
-        const size_t b_base = (size_t)m_wr * D;
-        for (uint e = lane * 8u; e < (uint)D; e += 256u) {
-            const uint4 xu = *reinterpret_cast<const device uint4*>(x + x_base + e);
-            const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
-            vec<T, 4> v0 = as_type<vec<T, 4>>(xu.xy);
-            vec<T, 4> v1 = as_type<vec<T, 4>>(xu.zw);
-            const vec<T, 4> b0 = as_type<vec<T, 4>>(bu.xy);
-            const vec<T, 4> b1 = as_type<vec<T, 4>>(bu.zw);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const T p0 = b0[i] * jt;
-                v0[i] = v0[i] + p0;
-                const T p1 = b1[i] * jt;
-                v1[i] = v1[i] + p1;
-            }
-            uint4 outu;
-            outu.xy = as_type<uint2>(v0);
-            outu.zw = as_type<uint2>(v1);
-            *reinterpret_cast<device uint4*>(written + x_base + e) = outu;
-        }
-    }
+    // Pending stream write is deferred to the bottom of the kernel (after all
+    // device reads of `x` and `block_out` complete) so memory-aliasing checks
+    // never stall the hot GEMV loads behind unprovably-disjoint stores.
 #endif
 
     const uint q = lane & 3u;
@@ -143,8 +118,30 @@ _FUSED_L1_SOURCE = r"""
         }
     }
 
+    // Prefetch first group's quantized weights/scales/biases into registers
+    // before entering the row loop to hide DRAM load latency.
+    uint4 wq_cur[NR];
+    float ws_cur[NR];
+    float wb_cur[NR];
+    if (g_in_sg < NG_STREAM) {
+        const int g0_idx = g_stream_base + g_in_sg;
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row < N_TOTAL) {
+                const device uint32_t* wq_row = w1_q + (size_t)row * (K / 4);
+                wq_cur[r] = *reinterpret_cast<const device uint4*>(wq_row + g0_idx * 16 + q * 4);
+                ws_cur[r] = float(w1_s[(size_t)row * NG + g0_idx]);
+                wb_cur[r] = float(w1_b[(size_t)row * NG + g0_idx]);
+            } else {
+                wq_cur[r] = uint4(0u);
+                ws_cur[r] = 0.0f;
+                wb_cur[r] = 0.0f;
+            }
+        }
+    }
+
     for (int gs = g_in_sg; gs < NG_STREAM; gs += 8) {
-        const int g = g_stream_base + gs;
         const int d_off = gs * 64 + (int)q * 16;
         const int k_off = h * D + d_off;
 
@@ -153,16 +150,22 @@ _FUSED_L1_SOURCE = r"""
         float wb[NR];
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            const int row = row0 + r;
-            if (row < N_TOTAL) {
-                const device uint32_t* wq_row = w1_q + (size_t)row * (K / 4);
-                wq[r] = *reinterpret_cast<const device uint4*>(wq_row + g * 16 + q * 4);
-                ws[r] = float(w1_s[(size_t)row * NG + g]);
-                wb[r] = float(w1_b[(size_t)row * NG + g]);
-            } else {
-                wq[r] = uint4(0u);
-                ws[r] = 0.0f;
-                wb[r] = 0.0f;
+            wq[r] = wq_cur[r];
+            ws[r] = ws_cur[r];
+            wb[r] = wb_cur[r];
+        }
+        const int gs_next = gs + 8;
+        if (gs_next < NG_STREAM) {
+            const int g_next = g_stream_base + gs_next;
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int row = row0 + r;
+                if (row < N_TOTAL) {
+                    const device uint32_t* wq_row = w1_q + (size_t)row * (K / 4);
+                    wq_cur[r] = *reinterpret_cast<const device uint4*>(wq_row + g_next * 16 + q * 4);
+                    ws_cur[r] = float(w1_s[(size_t)row * NG + g_next]);
+                    wb_cur[r] = float(w1_b[(size_t)row * NG + g_next]);
+                }
             }
         }
 
@@ -273,6 +276,36 @@ _FUSED_L1_SOURCE = r"""
             }
         }
     }
+
+#if HC_PENDING
+    // Deferred exact two-step 16-bit residual write:
+    //   written[m, h, d] = T(x[m, h, d] + T(block_out[m, d] * inject_in[m, h]))
+    // Placed after the GEMV loop so device stores never stall hot GEMV reads.
+    for (int m_wr = tg; m_wr < ROWS; m_wr += N_TGS) {
+        const T jt = inject_in[(size_t)m_wr * HC + h];
+        const size_t x_base = (size_t)m_wr * K + (size_t)h * D;
+        const size_t b_base = (size_t)m_wr * D;
+        for (uint e = lane * 8u; e < (uint)D; e += 256u) {
+            const uint4 xu = *reinterpret_cast<const device uint4*>(x + x_base + e);
+            const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
+            vec<T, 4> v0 = as_type<vec<T, 4>>(xu.xy);
+            vec<T, 4> v1 = as_type<vec<T, 4>>(xu.zw);
+            const vec<T, 4> b0 = as_type<vec<T, 4>>(bu.xy);
+            const vec<T, 4> b1 = as_type<vec<T, 4>>(bu.zw);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const T p0 = b0[i] * jt;
+                v0[i] = v0[i] + p0;
+                const T p1 = b1[i] * jt;
+                v1[i] = v1[i] + p1;
+            }
+            uint4 outu;
+            outu.xy = as_type<uint2>(v0);
+            outu.zw = as_type<uint2>(v1);
+            *reinterpret_cast<device uint4*>(written + x_base + e) = outu;
+        }
+    }
+#endif
 """
 
 # ---------------------------------------------------------------------------
@@ -940,60 +973,214 @@ def _up_kernel(hc: int, hidden: int, lowrank: int, rows: int):
     )
 
 
-def prepare_q8_verify_pack(module: Any) -> tuple:
-    """Quantize a ``GatedResidual`` module's read weights into an 8-bit affine pack.
+def is_prequantized_q8_g64_linear(mod: Any) -> bool:
+    """Return True when ``mod`` is an affine 8-bit group-64 bias-free QuantizedLinear."""
+    if mod is None:
+        return False
+    scales = getattr(mod, "scales", None)
+    biases = getattr(mod, "biases", None)
+    weight = getattr(mod, "weight", None)
+    if scales is None or biases is None or weight is None:
+        return False
+    if getattr(mod, "bias", None) is not None:
+        return False
+    if int(getattr(mod, "bits", -1)) != BITS or int(getattr(mod, "group_size", -1)) != GROUP_SIZE:
+        return False
+    if str(getattr(mod, "mode", "affine")) != "affine":
+        return False
+    if weight.dtype != mx.uint32:
+        return False
+    if scales.dtype not in SUPPORTED_DTYPES or biases.dtype != scales.dtype:
+        return False
+    return weight.ndim == 2 and scales.ndim == 2 and biases.ndim == 2
 
-    Returns ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)`` packed with
-    ``group_size=64, bits=8``. When ``module`` has ``block_inject_weight``,
-    ``w1 = concat([down, inject], axis=0)`` matches :func:`prepare_v3_pack`
-    in :mod:`mtplx.kernels.hyper_connection_v3` so one pack can serve both
-    single-row and multi-row paths. For final mixers (``use_combine=False``),
-    ``w1 = down``. Original BF16/FP16 module weights remain untouched.
+
+def is_prequantized_q8_g64_module(module: Any) -> bool:
+    """Return True when a ``GatedResidual`` module carries pre-quantized 8b/g64 mixers.
+
+    Accepts modules where ``input_mix_weight_down`` and ``input_mix_weight_up``
+    are affine ``bits=8, group_size=64`` ``QuantizedLinear`` layers sharing the
+    same BF16/FP16 scale dtype, and optional ``block_inject_weight`` is either
+    an affine ``8b/g64`` ``QuantizedLinear`` or an unquantized bias-free linear
+    of that same dtype.
+    """
+    down_mod = getattr(module, "input_mix_weight_down", None)
+    up_mod = getattr(module, "input_mix_weight_up", None)
+    if not (is_prequantized_q8_g64_linear(down_mod) and is_prequantized_q8_g64_linear(up_mod)):
+        return False
+    dtype = down_mod.scales.dtype
+    if up_mod.scales.dtype != dtype:
+        return False
+    try:
+        has_inject = "block_inject_weight" in module
+    except TypeError:
+        has_inject = getattr(module, "block_inject_weight", None) is not None
+    if has_inject:
+        inject_mod = getattr(module, "block_inject_weight", None)
+        if inject_mod is None or getattr(inject_mod, "bias", None) is not None:
+            return False
+        if hasattr(inject_mod, "scales") and getattr(inject_mod, "scales", None) is not None:
+            if not is_prequantized_q8_g64_linear(inject_mod) or inject_mod.scales.dtype != dtype:
+                return False
+        else:
+            w = getattr(inject_mod, "weight", None)
+            if w is None or w.dtype != dtype or w.ndim != 2:
+                return False
+    return True
+
+
+def _extract_q8_g64_triplet(
+    mod: Any,
+    expected_rows: int,
+    expected_cols: int,
+    dtype: mx.Dtype,
+    label: str,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Return ``(q, scales, biases)`` for either a pre-quantized 8b/g64 or BF16/FP16 linear."""
+    if hasattr(mod, "scales") and getattr(mod, "scales", None) is not None:
+        if not is_prequantized_q8_g64_linear(mod):
+            raise ValueError(
+                f"prepare_q8_verify_pack only accepts affine 8-bit group_size=64 quantized "
+                f"{label} weights (got bits={getattr(mod, 'bits', None)}, "
+                f"group_size={getattr(mod, 'group_size', None)}, "
+                f"mode={getattr(mod, 'mode', None)!r})"
+            )
+        w_q, w_s, w_b = mod.weight, mod.scales, mod.biases
+        exp_q = (expected_rows, expected_cols // 4)
+        exp_g = (expected_rows, expected_cols // GROUP_SIZE)
+        if tuple(int(s) for s in w_q.shape) != exp_q or w_q.dtype != mx.uint32:
+            raise ValueError(
+                f"{label} quantized weight mismatch: expected {exp_q} uint32, "
+                f"got {tuple(w_q.shape)} {w_q.dtype}"
+            )
+        if (
+            tuple(int(s) for s in w_s.shape) != exp_g
+            or tuple(int(s) for s in w_b.shape) != exp_g
+            or w_s.dtype != dtype
+            or w_b.dtype != dtype
+        ):
+            raise ValueError(
+                f"{label} scale/bias mismatch: expected {exp_g} {dtype}, "
+                f"got {tuple(w_s.shape)} {w_s.dtype} / {tuple(w_b.shape)} {w_b.dtype}"
+            )
+        return w_q, w_s, w_b
+
+    if getattr(mod, "bias", None) is not None:
+        raise ValueError(f"prepare_q8_verify_pack does not support biased {label} linear")
+    w = mod.weight
+    if tuple(int(s) for s in w.shape) != (expected_rows, expected_cols) or w.dtype != dtype:
+        raise ValueError(
+            f"{label} weight mismatch: expected ({expected_rows}, {expected_cols}) {dtype}, "
+            f"got {tuple(w.shape)} {w.dtype}"
+        )
+    return mx.quantize(w, group_size=GROUP_SIZE, bits=BITS)
+
+
+def prepare_q8_verify_pack(module: Any, *, check_device: bool = True) -> tuple:
+    """Pack a ``GatedResidual`` module's read weights into an 8-bit affine pack.
+
+    Supports both:
+    - **Unquantized BF16/FP16** ``GatedResidual`` layers (quantizes once with
+      ``group_size=64, bits=8`` while leaving the original module weights
+      untouched for prefill).
+    - **Pre-quantized affine 8b/g64** ``nn.QuantizedLinear`` layers (passes
+      ``(weight, scales, biases)`` straight into the fused 2-launch verify pack
+      with zero re-quantization error, exact Class A for pre-quantized packs;
+      if ``block_inject_weight`` is unquantized BF16/FP16, quantizes only those
+      ``hc`` rows).
+
+    Returns ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)``.
     """
     down_mod = getattr(module, "input_mix_weight_down", None)
     up_mod = getattr(module, "input_mix_weight_up", None)
     if down_mod is None or up_mod is None:
         raise ValueError("module must expose input_mix_weight_down and input_mix_weight_up")
-    if hasattr(down_mod, "scales") or hasattr(up_mod, "scales"):
-        raise ValueError("prepare_q8_verify_pack expects unquantized BF16/FP16 mixer weights")
 
-    down = down_mod.weight  # [R, HC*D]
-    up = up_mod.weight  # [HC*D, R]
     hc = int(module.hc_count)
     hidden = int(module.hidden_size)
-    lowrank = int(down.shape[0])
-    dtype = down.dtype
+    lowrank = int(down_mod.weight.shape[0])
+    down_is_q = hasattr(down_mod, "scales") and getattr(down_mod, "scales", None) is not None
+    up_is_q = hasattr(up_mod, "scales") and getattr(up_mod, "scales", None) is not None
+    if down_is_q and not is_prequantized_q8_g64_linear(down_mod):
+        raise ValueError(
+            f"prepare_q8_verify_pack expects unquantized BF16/FP16 or affine 8b/g64 mixer weights "
+            f"(down bits={getattr(down_mod, 'bits', None)}, group_size={getattr(down_mod, 'group_size', None)})"
+        )
+    if up_is_q and not is_prequantized_q8_g64_linear(up_mod):
+        raise ValueError(
+            f"prepare_q8_verify_pack expects unquantized BF16/FP16 or affine 8b/g64 mixer weights "
+            f"(up bits={getattr(up_mod, 'bits', None)}, group_size={getattr(up_mod, 'group_size', None)})"
+        )
+    dtype = down_mod.scales.dtype if down_is_q else down_mod.weight.dtype
 
-    if not hc_verify_q8_supported(hc, hidden, lowrank, MIN_ROWS, dtype):
+    if check_device:
+        supported = hc_verify_q8_supported(hc, hidden, lowrank, MIN_ROWS, dtype)
+    else:
+        supported = (
+            hc in SUPPORTED_HC
+            and hidden > 0
+            and (hidden % GROUP_SIZE) == 0
+            and lowrank > 0
+            and (lowrank % GROUP_SIZE) == 0
+            and dtype in SUPPORTED_DTYPES
+        )
+    if not supported:
         raise ValueError(
             f"hc_verify_read_q8 pack unsupported for hc={hc}, hidden={hidden}, "
             f"lowrank={lowrank}, dtype={dtype}"
         )
+
     hcd = hc * hidden
-    if tuple(int(s) for s in down.shape) != (lowrank, hcd):
-        raise ValueError(f"down weight shape mismatch: expected ({lowrank}, {hcd}), got {tuple(down.shape)}")
-    if tuple(int(s) for s in up.shape) != (hcd, lowrank) or up.dtype != dtype:
-        raise ValueError(
-            f"up weight mismatch: expected ({hcd}, {lowrank}) {dtype}, got {tuple(up.shape)} {up.dtype}"
-        )
+    try:
+        has_inject = "block_inject_weight" in module
+    except TypeError:
+        has_inject = getattr(module, "block_inject_weight", None) is not None
+    inject_mod = getattr(module, "block_inject_weight", None) if has_inject else None
+    inj_is_q = (
+        inject_mod is not None
+        and hasattr(inject_mod, "scales")
+        and getattr(inject_mod, "scales", None) is not None
+    )
 
-    has_inject = "block_inject_weight" in module
-    if has_inject:
-        inject_mod = module.block_inject_weight
-        if hasattr(inject_mod, "scales"):
-            raise ValueError("prepare_q8_verify_pack expects unquantized block_inject_weight")
-        inject = inject_mod.weight  # [HC, HC*D]
-        if tuple(int(s) for s in inject.shape) != (hc, hcd) or inject.dtype != dtype:
+    if not down_is_q and not up_is_q and not inj_is_q:
+        # Pure unquantized BF16/FP16 path (preserves original single concat+quantize).
+        down = down_mod.weight
+        up = up_mod.weight
+        if tuple(int(s) for s in down.shape) != (lowrank, hcd):
             raise ValueError(
-                f"inject weight mismatch: expected ({hc}, {hcd}) {dtype}, "
-                f"got {tuple(inject.shape)} {inject.dtype}"
+                f"down weight shape mismatch: expected ({lowrank}, {hcd}), got {tuple(down.shape)}"
             )
-        w1 = mx.concatenate([down, inject], axis=0)  # [R + HC, HC*D]
+        if tuple(int(s) for s in up.shape) != (hcd, lowrank) or up.dtype != dtype:
+            raise ValueError(
+                f"up weight mismatch: expected ({hcd}, {lowrank}) {dtype}, got {tuple(up.shape)} {up.dtype}"
+            )
+        if has_inject:
+            assert inject_mod is not None
+            inject = inject_mod.weight
+            if tuple(int(s) for s in inject.shape) != (hc, hcd) or inject.dtype != dtype:
+                raise ValueError(
+                    f"inject weight mismatch: expected ({hc}, {hcd}) {dtype}, "
+                    f"got {tuple(inject.shape)} {inject.dtype}"
+                )
+            w1 = mx.concatenate([down, inject], axis=0)
+        else:
+            w1 = down
+        w1_q, w1_s, w1_b = mx.quantize(w1, group_size=GROUP_SIZE, bits=BITS)
+        w2_q, w2_s, w2_b = mx.quantize(up, group_size=GROUP_SIZE, bits=BITS)
     else:
-        w1 = down  # [R, HC*D]
+        # Direct pre-quantized affine 8b/g64 path (zero re-quantization for
+        # pre-quantized layers; zero-copy reuse of up weights and mixer down).
+        dq, ds, db = _extract_q8_g64_triplet(down_mod, lowrank, hcd, dtype, "down")
+        w2_q, w2_s, w2_b = _extract_q8_g64_triplet(up_mod, hcd, lowrank, dtype, "up")
+        if has_inject:
+            assert inject_mod is not None
+            iq, is_, ib = _extract_q8_g64_triplet(inject_mod, hc, hcd, dtype, "inject")
+            w1_q = mx.concatenate([dq, iq], axis=0)
+            w1_s = mx.concatenate([ds, is_], axis=0)
+            w1_b = mx.concatenate([db, ib], axis=0)
+        else:
+            w1_q, w1_s, w1_b = dq, ds, db
 
-    w1_q, w1_s, w1_b = mx.quantize(w1, group_size=GROUP_SIZE, bits=BITS)
-    w2_q, w2_s, w2_b = mx.quantize(up, group_size=GROUP_SIZE, bits=BITS)
     pack = tuple(mx.contiguous(t) for t in (w1_q, w1_s, w1_b, w2_q, w2_s, w2_b))
     mx.eval(*pack)
     return pack
@@ -1381,5 +1568,7 @@ __all__ = [
     "hc_verify_q8_2launch_enabled",
     "hc_verify_q8_supported",
     "hc_verify_read_q8",
+    "is_prequantized_q8_g64_linear",
+    "is_prequantized_q8_g64_module",
     "prepare_q8_verify_pack",
 ]

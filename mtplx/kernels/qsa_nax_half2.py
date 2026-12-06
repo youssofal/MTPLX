@@ -228,6 +228,16 @@ struct QSAH2Wide8 {{
 }};
 
 template <typename E>
+inline bool qsa_h2_is_16b_aligned(const device E* p) {{
+    return (reinterpret_cast<size_t>(p) & 15u) == 0u;
+}}
+
+template <typename E>
+inline bool qsa_h2_is_16b_aligned(const constant E* p) {{
+    return (reinterpret_cast<size_t>(p) & 15u) == 0u;
+}}
+
+template <typename E>
 inline vec<E, 4> qsa_h2_load4(const device E* p) {{
     return *reinterpret_cast<const device vec<E, 4>*>(p);
 }}
@@ -237,10 +247,39 @@ inline vec<E, 4> qsa_h2_load4(const constant E* p) {{
     return *reinterpret_cast<const constant vec<E, 4>*>(p);
 }}
 
+template <typename E>
+inline QSAH2Wide8<E> qsa_h2_load16b(const device E* p) {{
+    const uint4 raw = *reinterpret_cast<const device uint4*>(p);
+    QSAH2Wide8<E> out;
+    const vec<E, 4> lo = as_type<vec<E, 4>>(raw.xy);
+    const vec<E, 4> hi = as_type<vec<E, 4>>(raw.zw);
+    QSA_H2_UNROLL for (short i = 0; i < 4; ++i) {{
+        out.e[i] = lo[i];
+        out.e[4 + i] = hi[i];
+    }}
+    return out;
+}}
+
+template <typename E>
+inline QSAH2Wide8<E> qsa_h2_load16b(const constant E* p) {{
+    const uint4 raw = *reinterpret_cast<const constant uint4*>(p);
+    QSAH2Wide8<E> out;
+    const vec<E, 4> lo = as_type<vec<E, 4>>(raw.xy);
+    const vec<E, 4> hi = as_type<vec<E, 4>>(raw.zw);
+    QSA_H2_UNROLL for (short i = 0; i < 4; ++i) {{
+        out.e[i] = lo[i];
+        out.e[4 + i] = hi[i];
+    }}
+    return out;
+}}
+
 template <typename E, typename Ptr>
 inline QSAH2Wide8<E> qsa_h2_load8(Ptr base, uint at, uint stride, bool unit_aligned) {{
-    QSAH2Wide8<E> out;
     if (unit_aligned) {{
+        if (qsa_h2_is_16b_aligned<E>(base + at)) {{
+            return qsa_h2_load16b<E>(base + at);
+        }}
+        QSAH2Wide8<E> out;
         const vec<E, 4> lo = qsa_h2_load4<E>(base + at);
         const vec<E, 4> hi = qsa_h2_load4<E>(base + at + 4u);
         QSA_H2_UNROLL for (short i = 0; i < 4; ++i) {{
@@ -249,11 +288,28 @@ inline QSAH2Wide8<E> qsa_h2_load8(Ptr base, uint at, uint stride, bool unit_alig
         }}
         return out;
     }}
+    QSAH2Wide8<E> out;
     QSA_H2_UNROLL for (short i = 0; i < 8; ++i) {{
         out.e[i] = base[at + uint(i) * stride];
     }}
     return out;
 }}
+
+#if QSA_H2_PAIR
+inline uint qsa_h2_lower_bound_bid(const threadgroup uint* arr, uint len, uint target_bid) {{
+    uint lo = 0u;
+    uint hi = len;
+    while (lo < hi) {{
+        const uint mid = (lo + hi) >> 1;
+        if ((arr[mid] & 0x00ffffffu) < target_bid) {{
+            lo = mid + 1u;
+        }} else {{
+            hi = mid;
+        }}
+    }}
+    return lo;
+}}
+#endif
 
 #if QSA_H2_PAIR
 #define QSA_H2_PAIR_ADVANCE(BASE, REM, CID, CURB, OK_BASE, ID_BASE, COMP)         \\
@@ -575,28 +631,195 @@ _NAX_HALF2_SOURCE = r"""
     const size_t id_k_stride = size_t(idx_buf_strides[2]);
     const size_t ok_k_stride = size_t(idx_valid_strides[2]);
 
+    const int local_blk = int(lane) / BLOCK_TOKENS;
+    const int within = int(lane) - local_blk * BLOCK_TOKENS;
+
+    // Parallel 64-thread ascending union merge in TG memory for BLOCK_TOKENS==4,
+    // k_len<=512, and 2 simdgroups: packs each union entry into one uint32
+    //   block_idx (24b) | vis_row0 (3b << 24) | vis_row1 (3b << 27)
+    // so the inner attention loop reads O(1) metadata with zero serial ballots.
+    const bool use_tg_union = (BLOCK_TOKENS == 4) && (NUM_SGS == 2)
+        && (k_len <= 512) && (cap <= (1 << 24) * 4);
+    threadgroup uint tg_a[514];
+    threadgroup uint tg_b[514];
+    threadgroup uint tg_uni[1026];
+    threadgroup ushort tg_dpre[514];
+    threadgroup uint tg_sg_tot[2];
+    threadgroup uint tg_len_a;
+    threadgroup uint tg_len_b;
+    threadgroup uint tg_len_u;
+
+    int union_step = 0;
+    int union_steps = 0;
     int base0 = 0;
     uint rem0 = 0u;
     int cid0 = 0x7fffffff;
     int b0 = 0x7fffffff;
-    QSA_H2_PAIR_ADVANCE(base0, rem0, cid0, b0, ok_row0_base, id_row0_base, complete_blocks0)
-
     int base1 = has_r1 ? 0 : k_len;
     uint rem1 = 0u;
     int cid1 = 0x7fffffff;
     int b1 = 0x7fffffff;
-    if (has_r1) {
-        QSA_H2_PAIR_ADVANCE(base1, rem1, cid1, b1, ok_row1_base, id_row1_base, complete_blocks1)
+    bool pair_done = false;
+
+    if (use_tg_union) {
+        const uint tid64 = thread_at;
+        const uint sg_id = tid64 >> 5;
+        const uint run_k = uint((k_len + 63) / 64);
+        const uint ks0 = tid64 * run_k;
+        const uint ks1 = metal::min(uint(k_len), ks0 + run_k);
+
+        // Compact valid ascending complete blocks of row 0 into tg_a.
+        uint a_vals[9];
+        uint a_cnt = 0u;
+        for (uint s = ks0; s < ks1; ++s) {
+            if (bool(idx_valid[ok_row0_base + size_t(s) * ok_k_stride])) {
+                const int v = int(idx_buf[id_row0_base + size_t(s) * id_k_stride]);
+                if (v >= 0 && v < complete_blocks0 && v * 4 < cap) {
+                    const uint vis0 = uint(metal::min(4, cap - v * 4));
+                    a_vals[a_cnt++] = uint(v) | (vis0 << 24u);
+                }
+            }
+        }
+        const uint a_ex = simd_prefix_exclusive_sum(a_cnt);
+        const uint a_ss = simd_sum(a_cnt);
+        if (lane == 0u) tg_sg_tot[sg_id] = a_ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint a_off = a_ex + ((sg_id == 1u) ? tg_sg_tot[0] : 0u);
+        for (uint i = 0u; i < a_cnt; ++i) {
+            tg_a[a_off + i] = a_vals[i];
+        }
+        if (tid64 == 0u) {
+            uint la = tg_sg_tot[0] + tg_sg_tot[1];
+            if (tail_count0 > 0 && tail_start0 >= 0 && tail_start0 < cap) {
+                const uint tv0 = uint(metal::min(tail_count0, cap - tail_start0));
+                if (tv0 > 0u) {
+                    tg_a[la++] = uint(complete_blocks0) | (tv0 << 24u);
+                }
+            }
+            tg_len_a = la;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Compact valid ascending complete blocks of row 1 into tg_b.
+        uint b_vals[9];
+        uint b_cnt = 0u;
+        if (has_r1) {
+            for (uint s = ks0; s < ks1; ++s) {
+                if (bool(idx_valid[ok_row1_base + size_t(s) * ok_k_stride])) {
+                    const int v = int(idx_buf[id_row1_base + size_t(s) * id_k_stride]);
+                    if (v >= 0 && v < complete_blocks1 && v * 4 < cap) {
+                        const uint vis1 = uint(metal::min(4, cap - v * 4));
+                        b_vals[b_cnt++] = uint(v) | (vis1 << 27u);
+                    }
+                }
+            }
+        }
+        const uint b_ex = simd_prefix_exclusive_sum(b_cnt);
+        const uint b_ss = simd_sum(b_cnt);
+        if (lane == 0u) tg_sg_tot[sg_id] = b_ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint b_off = b_ex + ((sg_id == 1u) ? tg_sg_tot[0] : 0u);
+        for (uint i = 0u; i < b_cnt; ++i) {
+            tg_b[b_off + i] = b_vals[i];
+        }
+        if (tid64 == 0u) {
+            uint lb = tg_sg_tot[0] + tg_sg_tot[1];
+            if (has_r1 && tail_count1 > 0 && tail_start1 >= 0 && tail_start1 < cap) {
+                const uint tv1 = uint(metal::min(tail_count1, cap - tail_start1));
+                if (tv1 > 0u) {
+                    tg_b[lb++] = uint(complete_blocks1) | (tv1 << 27u);
+                }
+            }
+            tg_len_b = lb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel binary-search ascending union merge into tg_uni[0..U-1].
+        const uint LA = tg_len_a;
+        const uint LB = tg_len_b;
+        const uint run_b = (LB + 63u) / 64u;
+        const uint jb0 = tid64 * run_b;
+        const uint jb1 = metal::min(LB, jb0 + run_b);
+        ushort saved_loA[9];
+        uint dup_mask = 0u;
+        uint local_dups = 0u;
+        for (uint j = jb0; j < jb1; ++j) {
+            const uint bj = tg_b[j];
+            const uint bid_b = bj & 0x00ffffffu;
+            const uint lo = qsa_h2_lower_bound_bid(tg_a, LA, bid_b);
+            saved_loA[j - jb0] = ushort(lo);
+            if (lo < LA && (tg_a[lo] & 0x00ffffffu) == bid_b) {
+                dup_mask |= (1u << (j - jb0));
+                local_dups += 1u;
+            }
+        }
+        const uint d_ex = simd_prefix_exclusive_sum(local_dups);
+        const uint d_ss = simd_sum(local_dups);
+        if (lane == 0u) tg_sg_tot[sg_id] = d_ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint d_base = d_ex + ((sg_id == 1u) ? tg_sg_tot[0] : 0u);
+        const uint total_dups = tg_sg_tot[0] + tg_sg_tot[1];
+        uint d_run = 0u;
+        for (uint j = jb0; j < jb1; ++j) {
+            const uint off_j = j - jb0;
+            tg_dpre[j] = ushort(d_base + d_run);
+            if (((dup_mask >> off_j) & 1u) != 0u) {
+                // Disjoint write after all binary-search reads of tg_a finish.
+                tg_a[saved_loA[off_j]] |= (tg_b[j] & (7u << 27u));
+                d_run += 1u;
+            }
+        }
+        if (tid64 == 0u) {
+            tg_dpre[LB] = ushort(total_dups);
+            tg_len_u = LA + LB - total_dups;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid64; i < LA; i += 64u) {
+            const uint ai = tg_a[i];
+            const uint loB = qsa_h2_lower_bound_bid(tg_b, LB, ai & 0x00ffffffu);
+            const uint dst = i + loB - uint(tg_dpre[loB]);
+            tg_uni[dst] = ai;
+        }
+        for (uint j = jb0; j < jb1; ++j) {
+            if (((dup_mask >> (j - jb0)) & 1u) == 0u) {
+                const uint dst = j - uint(tg_dpre[j]) + uint(saved_loA[j - jb0]);
+                tg_uni[dst] = tg_b[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        union_steps = int((tg_len_u + 7u) / 8u);
+        pair_done = (union_steps == 0);
+    } else {
+        QSA_H2_PAIR_ADVANCE(base0, rem0, cid0, b0, ok_row0_base, id_row0_base, complete_blocks0)
+        if (has_r1) {
+            QSA_H2_PAIR_ADVANCE(base1, rem1, cid1, b1, ok_row1_base, id_row1_base, complete_blocks1)
+        }
     }
 
-    const int local_blk = int(lane) / BLOCK_TOKENS;
-    const int within = int(lane) - local_blk * BLOCK_TOKENS;
-    bool pair_done = false;
     while (!pair_done) {
         bool slot_ok0 = false;
         bool slot_ok1 = false;
         int slot_tok = 0;
-        if (b0 != 0x7fffffff || b1 != 0x7fffffff) {
+        if (use_tg_union) {
+            const uint u_idx = uint(union_step * 8 + local_blk);
+            if (u_idx < tg_len_u) {
+                const uint entry = tg_uni[u_idx];
+                const int bid = int(entry & 0x00ffffffu);
+                const int v0 = int((entry >> 24u) & 7u);
+                const int v1 = int((entry >> 27u) & 7u);
+                const int t = bid * 4 + within;
+                if (t < cap) {
+                    slot_ok0 = (within < v0);
+                    slot_ok1 = (within < v1);
+                    slot_tok = t;
+                }
+            }
+            union_step += 1;
+            if (union_step >= union_steps) {
+                pair_done = true;
+            }
+        } else if (b0 != 0x7fffffff || b1 != 0x7fffffff) {
             for (int s = 0; s < TILE_BLOCKS; ++s) {
                 if (b0 == 0x7fffffff && b1 == 0x7fffffff) {
                     break;
@@ -1654,6 +1877,23 @@ def qsa_nax_half2_tokens(
         raise ValueError("token_idx and token_ok shapes must match")
 
     if qsa_nax_half2_supported(queries, keys, values, compress_ratio=1, check_device=True):
+        if n_splits is None:
+            from mtplx.kernels import qsa_nax_split_verify
+
+            if qsa_nax_split_verify.serves_tokens(
+                queries, keys, values, idx_3d, ok_3d, check_device=True
+            ):
+                _bump("nax_token_calls")
+                _bump("splitk_calls")
+                return qsa_nax_split_verify.qsa_nax_split_verify_tokens(
+                    queries,
+                    keys,
+                    values,
+                    idx_3d,
+                    ok_3d,
+                    scale=scale,
+                    output_dtype=out_dtype,
+                )
         _bump("nax_token_calls")
         return _dispatch_nax_half2(
             queries,

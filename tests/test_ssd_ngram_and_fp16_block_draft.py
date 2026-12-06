@@ -801,7 +801,7 @@ def test_attention_epilogue_takes_parts_allows_bf16_and_fp16(
     """QSA attention epilogue admits both bfloat16 and float16 in decode_verify."""
     from mtplx.kernels import launch_cuts, qsa_epilogue
 
-    monkeypatch.setattr(launch_cuts, "serves", lambda cut: cut == qsa_epilogue.CUT)
+    monkeypatch.setenv(launch_cuts.ENV, qsa_epilogue.CUT)
     gate_heads = mx.zeros((1, 4, 4, 16), dtype=dtype)
     with attention_phase("decode_verify"):
         assert qwen4_exp._attention_epilogue_takes_parts(gate_heads) is True
@@ -1126,6 +1126,7 @@ def test_maybe_generate_block_draft_bailouts_lru_restore_mode_and_prompt_bank(
         prefill_callback=None,
         vision_splice=None,
         smode_session=None,
+        speculation_mode="block-drafter",
         constraint=None,
         first_token_logprobs_top_k=None,
     )
@@ -1209,6 +1210,7 @@ def test_maybe_generate_block_draft_bailouts_lru_restore_mode_and_prompt_bank(
         prefill_callback=None,
         vision_splice=None,
         smode_session=None,
+        speculation_mode="block-drafter",
         constraint=None,
         first_token_logprobs_top_k=None,
         session_bank=_FakeSessionBank(),
@@ -1824,7 +1826,7 @@ def test_smode_q4_pack_estimator_includes_lm_head_and_hc_and_refuses_zero_headro
     expected_lm = (int(lm_w.nbytes) * 9) // 16
     assert serve_loop._estimate_smode_q4_pack_bytes(model_lm_only) == expected_lm
 
-    # 2. HC mixers at hidden_size=2048 without MTPLX_QWEN4_HC_VERIFY_Q4 -> 0 HC bytes.
+    # 2. HC mixers at hidden_size=2048 default ON in S-Mode (opt-out with MTPLX_QWEN4_HC_VERIFY_Q4=0).
     hc_2048_attn = _make_hc(hidden=2048, lowrank=32, with_inject=True)
     hc_2048_mlp = _make_hc(hidden=2048, lowrank=32, with_inject=True)
     hc_2048_mix = _make_hc(hidden=2048, lowrank=32, with_inject=False)
@@ -1836,10 +1838,6 @@ def test_smode_q4_pack_estimator_includes_lm_head_and_hc_and_refuses_zero_headro
         ),
         lm_head=None,
     )
-    assert serve_loop._estimate_smode_q4_pack_bytes(model_hc_2048) == 0
-
-    # Enabling MTPLX_QWEN4_HC_VERIFY_Q4=1 includes all HC mixers at hidden_size=2048.
-    monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_Q4", "1")
     hc_2048_16b = (
         int(hc_2048_attn.input_mix_weight_down.weight.nbytes)
         + int(hc_2048_attn.input_mix_weight_up.weight.nbytes)
@@ -1850,6 +1848,14 @@ def test_smode_q4_pack_estimator_includes_lm_head_and_hc_and_refuses_zero_headro
         + int(hc_2048_mix.input_mix_weight_down.weight.nbytes)
         + int(hc_2048_mix.input_mix_weight_up.weight.nbytes)
     )
+    assert serve_loop._estimate_smode_q4_pack_bytes(model_hc_2048) == (hc_2048_16b * 9) // 32
+
+    # Explicit opt-out MTPLX_QWEN4_HC_VERIFY_Q4=0 excludes HC mixers at hidden_size=2048.
+    monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_Q4", "0")
+    assert serve_loop._estimate_smode_q4_pack_bytes(model_hc_2048) == 0
+
+    # Enabling MTPLX_QWEN4_HC_VERIFY_Q4=1 includes all HC mixers at hidden_size=2048.
+    monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_Q4", "1")
     assert serve_loop._estimate_smode_q4_pack_bytes(model_hc_2048) == (hc_2048_16b * 9) // 32
 
     # 3. Wide trunk hidden_size=2560 (> 2048) includes HC mixers automatically even with env off.

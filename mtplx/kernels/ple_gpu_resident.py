@@ -24,11 +24,14 @@ Benefits over SSD-streamed memmap gathers:
 
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+import threading
+from typing import Any, Callable, Optional, Sequence, Union
 
 import mlx.core as mx
 import numpy as np
@@ -45,17 +48,35 @@ __all__ = [
     "DEFAULT_GPU_PLE_HEADROOM_MIN_BYTES",
     "GPUPLEAdmission",
     "GpuResidentPLETable",
+    "OverlappedPLEStageHandle",
     "PLE_GPU_ENV",
+    "PLE_LAYER0_OVERLAP_ENV",
+    "PLE_REMAINDER_FIRST_ENV",
+    "WIDE_AUTO_PREFILL_HEADROOM_FRACTION",
+    "WIDE_AUTO_PREFILL_HEADROOM_MAX_BYTES",
+    "WIDE_AUTO_PREFILL_HEADROOM_MIN_BYTES",
     "default_gpu_ple_headroom_bytes",
     "estimate_sidecar_table_bytes",
     "gpu_ple_admission_decision",
     "gpu_ple_hash_gather_dequant",
+    "join_overlapped_ple_stage",
     "parse_ple_gpu_mode",
+    "ple_layer0_overlap_enabled",
+    "ple_remainder_first_enabled",
     "recommended_working_set_bytes",
+    "remainder_first_prefill_spans",
     "should_use_gpu_ple",
+    "start_overlapped_ple_stage",
+    "wide_auto_prefill_min_headroom_bytes",
 ]
 
 PLE_GPU_ENV = "MTPLX_PLE_GPU"
+PLE_LAYER0_OVERLAP_ENV = "MTPLX_QWEN4_PLE_LAYER0_OVERLAP"
+PLE_REMAINDER_FIRST_ENV = "MTPLX_QWEN4_PLE_REMAINDER_FIRST"
+
+WIDE_AUTO_PREFILL_HEADROOM_MIN_BYTES = 4 * GIB
+WIDE_AUTO_PREFILL_HEADROOM_MAX_BYTES = 12 * GIB
+WIDE_AUTO_PREFILL_HEADROOM_FRACTION = 0.35
 
 DEFAULT_GPU_PLE_HEADROOM_MIN_BYTES = 8 * GIB
 DEFAULT_GPU_PLE_HEADROOM_MAX_BYTES = 16 * GIB
@@ -94,9 +115,10 @@ def recommended_working_set_bytes(total_ram_bytes: int) -> int:
     so small Macs always preserve their OS headroom floor:
     - 16 GiB  ->  12 GiB
     - 32 GiB  ->  24 GiB
+    - 36 GiB  ->  27 GiB (auto SSD n-gram streaming for Qwen4-35B-A3B)
     - 48 GiB  ->  36 GiB
-    - 64 GiB  ->  48 GiB
-    - 96 GiB  ->  72 GiB
+    - 64 GiB  ->  48 GiB (auto GPU-pinned n-gram for Qwen4-35B-A3B Bare/Speed)
+    - 96 GiB  ->  72 GiB (auto GPU-pinned n-gram for all Qwen4-35B-A3B tiers)
     - 128 GiB ->  96 GiB
     - 192 GiB -> 144 GiB
     - 256 GiB -> 192 GiB
@@ -287,6 +309,7 @@ def gpu_ple_admission_decision(
         if total_ram_bytes is not None
         else int(detect_total_ram_bytes() or 0)
     )
+    eff_ram = ram
     eff_ws = (
         max(0, int(working_set_bytes))
         if working_set_bytes is not None
@@ -295,11 +318,14 @@ def gpu_ple_admission_decision(
     if working_set_bytes is None:
         env_limit = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
         if env_limit is not None:
+            if eff_ws <= 0 or env_limit < eff_ws:
+                inferred_ram = int(round(float(env_limit) / 0.75))
+                eff_ram = min(ram, inferred_ram) if ram > 0 else inferred_ram
             eff_ws = min(eff_ws, env_limit) if eff_ws > 0 else env_limit
     eff_headroom = (
         max(0, int(headroom_bytes))
         if headroom_bytes is not None
-        else default_gpu_ple_headroom_bytes(ram)
+        else default_gpu_ple_headroom_bytes(eff_ram)
     )
     eff_max_buf = (
         int(max_buffer_length)
@@ -341,7 +367,7 @@ def gpu_ple_admission_decision(
     if mode == "on":
         return _make(True, "forced_on")
 
-    if ram <= 0 or eff_ws <= 0:
+    if eff_ws <= 0:
         return _make(False, "ram_unknown")
     if w_bytes < 0:
         return _make(False, "invalid_weights_bytes")
@@ -1350,3 +1376,230 @@ class GpuResidentPLETable:
             "source_path": self.source_path,
             "pinned_arrays": len(self.pin_arrays()),
         }
+
+
+# ---------------------------------------------------------------------------
+# Proportional wide-prefill headroom floor & SSD PLE overlap helpers
+# ---------------------------------------------------------------------------
+
+
+def wide_auto_prefill_min_headroom_bytes(
+    usable_bytes: int,
+    weights_bytes: int,
+    *,
+    min_floor_bytes: int = WIDE_AUTO_PREFILL_HEADROOM_MIN_BYTES,
+    max_cap_bytes: int = WIDE_AUTO_PREFILL_HEADROOM_MAX_BYTES,
+    fraction: float = WIDE_AUTO_PREFILL_HEADROOM_FRACTION,
+) -> int:
+    """Honest proportional headroom gate for auto 4,096-row wide prefill chunks.
+
+    A flat 12 GiB gate starves large packs whose resident trunk already sits
+    close to the Metal envelope (e.g. a 77.33 GiB trunk under a 90 GiB cap has
+    only 12.67 GiB of total play, so any KV > 0.67 GiB silently demotes 4096 ->
+    2048 chunks). Scaling to ``min(12 GiB, max(4 GiB, (usable - weights) * 0.35))``
+    keeps a strict 4 GiB safety floor against OOM while preserving wide chunks
+    where ample KV headroom exists.
+    """
+    play = max(0, int(usable_bytes) - max(0, int(weights_bytes)))
+    scaled = int(play * float(fraction))
+    floor_b = max(0, int(min_floor_bytes))
+    cap_b = max(floor_b, int(max_cap_bytes))
+    return min(cap_b, max(floor_b, scaled))
+
+
+def ple_layer0_overlap_enabled(raw: Optional[str] = None) -> bool:
+    """Return True unless ``MTPLX_QWEN4_PLE_LAYER0_OVERLAP`` disables Layer-0 overlap."""
+    val = os.environ.get(PLE_LAYER0_OVERLAP_ENV, "1") if raw is None else raw
+    return str(val).strip().lower() not in _FALSE_VALUES
+
+
+def ple_remainder_first_enabled(raw: Optional[str] = None) -> bool:
+    """Return True unless ``MTPLX_QWEN4_PLE_REMAINDER_FIRST`` disables remainder-first chunk 0."""
+    val = os.environ.get(PLE_REMAINDER_FIRST_ENV, "1") if raw is None else raw
+    return str(val).strip().lower() not in _FALSE_VALUES
+
+
+def remainder_first_prefill_spans(
+    total_tokens: int,
+    chunk_size: int,
+    *,
+    start_offset: int = 0,
+) -> list[tuple[int, int]]:
+    """Partition ``[start_offset, total_tokens)`` with any remainder chunk FIRST.
+
+    For example, ``total_tokens=5000, chunk_size=2048`` yields
+    ``[(0, 904), (904, 2952), (2952, 5000)]`` (exact left-to-right causal
+    order, Class A bit-identical token coverage). Launching the smaller
+    remainder chunk first requires fewer initial random SSD PLE seeks and lets
+    chunk 1's full-width async PLE ``pread`` overlap with chunk 0's GPU compute.
+    Exact multiples and single-chunk prompts are unchanged.
+    """
+    start = max(0, int(start_offset))
+    total = max(start, int(total_tokens))
+    width = int(chunk_size)
+    if width <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    remaining = total - start
+    if remaining <= 0:
+        return []
+    if remaining <= width:
+        return [(start, total)]
+    rem = remaining % width
+    spans: list[tuple[int, int]] = []
+    pos = start
+    if rem > 0:
+        spans.append((pos, pos + rem))
+        pos += rem
+    while pos < total:
+        nxt = min(total, pos + width)
+        spans.append((pos, nxt))
+        pos = nxt
+    return spans
+
+
+_PLE_OVERLAP_LOCK = threading.Lock()
+_PLE_OVERLAP_POOL: Optional[ThreadPoolExecutor] = None
+
+
+def _ple_overlap_executor() -> ThreadPoolExecutor:
+    global _PLE_OVERLAP_POOL
+    pool = _PLE_OVERLAP_POOL
+    if pool is not None:
+        return pool
+    with _PLE_OVERLAP_LOCK:
+        if _PLE_OVERLAP_POOL is None:
+            _PLE_OVERLAP_POOL = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="mtplx-ple-l0",
+            )
+            atexit.register(_shutdown_ple_overlap_executor)
+        return _PLE_OVERLAP_POOL
+
+
+def _shutdown_ple_overlap_executor() -> None:
+    global _PLE_OVERLAP_POOL
+    with _PLE_OVERLAP_LOCK:
+        pool = _PLE_OVERLAP_POOL
+        _PLE_OVERLAP_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+@dataclass
+class OverlappedPLEStageHandle:
+    """In-flight CPU/SSD PLE row prefetch launched before Layer 0 executes."""
+
+    ple_idx: int
+    state_idx: int
+    batch_size: int
+    seq_len: int
+    ids_np: np.ndarray
+    prev_np: np.ndarray
+    future: Optional[Future]
+    started_s: float
+    _result: Optional[tuple[np.ndarray, np.ndarray, Optional[dict[str, np.ndarray]]]] = None
+    _done: bool = False
+
+    def cancel(self) -> None:
+        fut = self.future
+        if fut is not None and not self._done:
+            fut.cancel()
+            self._done = True
+
+
+def _overlap_worker(
+    rows_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
+    sidecar: Any,
+    map_names: tuple[str, ...],
+    ids_np: np.ndarray,
+    prev_np: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, Optional[dict[str, np.ndarray]]]:
+    """Pure-NumPy + GIL-releasing SSD read helper (never touches MLX or hot LRU)."""
+    rows, new_hist = rows_fn(ids_np, prev_np)
+    flat = np.ascontiguousarray(rows.reshape(-1), dtype=np.int64)
+    prepared_mats: Optional[dict[str, np.ndarray]] = None
+    prepare_fn = getattr(sidecar, "prepare_rows_np", None)
+    if callable(prepare_fn) and flat.size > 0:
+        hot_cap = int(getattr(sidecar, "_hot_cap_rows", 0) or 0)
+        hot_max = int(getattr(sidecar, "_HOT_PATH_MAX_ROWS", 0) or 0)
+        if not hot_cap or flat.size > hot_max:
+            out = prepare_fn(flat, map_names)
+            if out is not None:
+                _unique, prepared_mats = out
+            return rows, new_hist, prepared_mats
+    # Decode/verify small window: issue deduplicated non-blocking kernel
+    # madvise(WILLNEED) without touching the owner-thread hot LRU dict.
+    advise_fn = getattr(sidecar, "_advise_rows", None)
+    if callable(advise_fn) and flat.size > 0:
+        unique_rows = np.unique(flat).tolist()
+        if unique_rows:
+            advise_fn(unique_rows)
+    return rows, new_hist, prepared_mats
+
+
+def start_overlapped_ple_stage(
+    ple_embedding: Any,
+    ids_np: np.ndarray,
+    prev_np: np.ndarray,
+    *,
+    ple_idx: int,
+    state_idx: int,
+    started_s: float,
+    executor: Optional[ThreadPoolExecutor] = None,
+) -> Optional[OverlappedPLEStageHandle]:
+    """Begin async CPU hashing & SSD row read for Layer ``ple_idx`` behind Layer 0.
+
+    Returns ``None`` when the embedding is GPU-resident or has no SSD sidecar.
+    Pre-warms NumPy hash constants on the caller thread so the worker never
+    touches MLX arrays or owner-thread caches.
+    """
+    if getattr(ple_embedding, "_gpu_ple_table", None) is not None:
+        return None
+    table = getattr(ple_embedding, "ngram_embedding", None)
+    sidecar = getattr(table, "_sidecar", None) if table is not None else None
+    if sidecar is None:
+        return None
+    # Materialize NumPy hash constants on the main thread before dispatch.
+    consts_fn = getattr(ple_embedding, "_np_consts", None)
+    if callable(consts_fn):
+        consts_fn()
+    names_fn = getattr(ple_embedding, "_sidecar_map_names", None)
+    map_names = (
+        tuple(names_fn(sidecar))
+        if callable(names_fn)
+        else (("weight",) if int(getattr(sidecar, "bits", 0) or 0) == 0 else ("weight", "scales", "biases"))
+    )
+    pool = _ple_overlap_executor() if executor is None else executor
+    batch_size, seq_len = int(ids_np.shape[0]), int(ids_np.shape[1])
+    fut = pool.submit(
+        _overlap_worker,
+        ple_embedding._rows_np,
+        sidecar,
+        map_names,
+        ids_np,
+        prev_np,
+    )
+    return OverlappedPLEStageHandle(
+        ple_idx=int(ple_idx),
+        state_idx=int(state_idx),
+        batch_size=batch_size,
+        seq_len=seq_len,
+        ids_np=ids_np,
+        prev_np=prev_np,
+        future=fut,
+        started_s=float(started_s),
+    )
+
+
+def join_overlapped_ple_stage(
+    handle: OverlappedPLEStageHandle,
+) -> tuple[np.ndarray, np.ndarray, Optional[dict[str, np.ndarray]]]:
+    """Wait on ``handle`` right before Layer ``ple_idx`` executes (zero polling)."""
+    if handle._done and handle._result is not None:
+        return handle._result
+    if handle.future is None:
+        raise RuntimeError("OverlappedPLEStageHandle has no active future")
+    result = handle.future.result()
+    handle._result = result
+    handle._done = True
+    return result

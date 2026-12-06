@@ -828,16 +828,22 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     runtime._mtplx_hc_verify_read = hc_verify_read.install(inner, rows=(4,))
 
-    # Optional 8-bit packed multi-row HC verify read (Class C, cuts 81x HC
-    # verify DRAM traffic in half while keeping BF16 weights untouched for
-    # prefill). Pre-packs every eligible GatedResidual once at load time so
-    # compiled and native replay graphs take static evaluated weight buffers.
-    # Optional 4-bit packed multi-row HC verify read (opt-in via
-    # MTPLX_QWEN4_HC_VERIFY_Q4=1; cuts 81x HC verify DRAM traffic 4x vs BF16,
-    # 2x vs Q8, while keeping BF16 weights untouched for prefill).
+    # Optional 4-bit / 8-bit packed multi-row HC verify read.
+    # - Q4 (opt-in S-Mode via MTPLX_QWEN4_HC_VERIFY_Q4=1): cuts HC verify DRAM
+    #   traffic 4x vs BF16, 2x vs Q8, keeping original module weights untouched.
+    #   Pre-quantized checkpoint HC weights (e.g. affine 8b/g64) are temporarily
+    #   dequantized only while building the Q4 pack so no dense copies persist.
+    # - Q8 (MTPLX_QWEN4_HC_VERIFY_Q8=1 for dense BF16/FP16 HC weights, AND
+    #   auto-installed unconditionally for checkpoint-native affine 8b/g64 HC
+    #   modules because reusing their exact (weight, scales, biases) is Class A
+    #   lossless with zero re-quantization).
     from mtplx.runtime_options import env_bool as _hc_q8_env_bool
 
-    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False):
+    hc_modules = _iter_hc_modules(layers, inner)
+    q4_enabled = _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False)
+    q8_env_enabled = _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False)
+
+    if q4_enabled:
         from mtplx.kernels.hc_verify_read_q4 import (
             hc_verify_q4_group_size,
             hc_verify_q4_supported,
@@ -846,80 +852,148 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
         q4_gs = hc_verify_q4_group_size()
         q4_packed = 0
+        q4_from_prequant = 0
+        q4_declined: dict[str, int] = {}
         q4_eval_arrays = []
-        hc_modules = []
-        for layer in layers:
-            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
-                mod = getattr(layer, attr, None)
-                if mod is not None:
-                    hc_modules.append(mod)
-        final_mixer = getattr(inner, "hyper_connection_mixer", None)
-        if final_mixer is not None:
-            hc_modules.append(final_mixer)
         for mod in hc_modules:
             down = getattr(mod, "input_mix_weight_down", None)
-            if down is None or hasattr(down, "scales"):
+            if down is None:
+                continue
+            is_quant = getattr(down, "scales", None) is not None
+            dtype = _linear_stream_dtype(down)
+            if dtype is None:
                 continue
             lowrank = int(down.weight.shape[0])
             if not hc_verify_q4_supported(
-                int(mod.hc_count), int(mod.hidden_size), lowrank, 4, down.weight.dtype, group_size=q4_gs
+                int(mod.hc_count), int(mod.hidden_size), lowrank, 4, dtype, group_size=q4_gs
             ):
                 continue
-            pack = prepare_q4_verify_pack(mod, group_size=q4_gs)
+            target = mod
+            if is_quant:
+                target = _dequantized_hc_proxy(mod)
+                if target is None:
+                    q4_declined["unsupported_prequant"] = q4_declined.get("unsupported_prequant", 0) + 1
+                    continue
+            try:
+                pack = prepare_q4_verify_pack(target, group_size=q4_gs)
+            except (ValueError, RuntimeError) as exc:
+                key = f"{type(exc).__name__}: {exc}"
+                q4_declined[key] = q4_declined.get(key, 0) + 1
+                continue
+            finally:
+                target = None
             mod._q4_verify_pack = pack
             mod._q4_verify_group_size = q4_gs
             q4_eval_arrays.extend(pack)
             q4_packed += 1
+            if is_quant:
+                q4_from_prequant += 1
         if q4_eval_arrays:
             mx.eval(*q4_eval_arrays)
-        runtime._mtplx_hc_verify_read_q4 = {"installed": q4_packed > 0, "modules": q4_packed, "group_size": q4_gs}
+        runtime._mtplx_hc_verify_read_q4 = {
+            "installed": q4_packed > 0,
+            "modules": q4_packed,
+            "prequantized_modules": q4_from_prequant,
+            "group_size": q4_gs,
+            "declined": q4_declined,
+        }
+        if q4_declined:
+            print(
+                f"[mtplx] WARNING: hyper-connection verify read Q4 declined modules: {q4_declined}",
+                flush=True,
+            )
         if q4_packed > 0:
+            origin = (
+                f" ({q4_from_prequant} repacked from checkpoint-native quantized HC)"
+                if q4_from_prequant
+                else ""
+            )
             print(
-                f"[mtplx] hyper-connection verify read Q4 (g={q4_gs}) enabled on {q4_packed} module(s) "
-                "(MTPLX_QWEN4_HC_VERIFY_Q4=1)",
+                f"[mtplx] hyper-connection verify read Q4 (g={q4_gs}) enabled on {q4_packed} module(s)"
+                f"{origin} (MTPLX_QWEN4_HC_VERIFY_Q4=1)",
                 flush=True,
             )
 
-    if _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q8", default=False) and not _hc_q8_env_bool("MTPLX_QWEN4_HC_VERIFY_Q4", default=False):
-        from mtplx.kernels.hc_verify_read_q8 import (
-            hc_verify_q8_supported,
-            prepare_q8_verify_pack,
+    if not q4_enabled:
+        has_any_quant_hc = any(
+            getattr(getattr(mod, "input_mix_weight_down", None), "scales", None) is not None
+            for mod in hc_modules
         )
+        if q8_env_enabled or has_any_quant_hc:
+            from mtplx.kernels import hc_verify_read_q8 as _hc_q8_mod
 
-        q8_packed = 0
-        q8_eval_arrays = []
-        hc_modules = []
-        for layer in layers:
-            for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
-                mod = getattr(layer, attr, None)
-                if mod is not None:
-                    hc_modules.append(mod)
-        final_mixer = getattr(inner, "hyper_connection_mixer", None)
-        if final_mixer is not None:
-            hc_modules.append(final_mixer)
-        for mod in hc_modules:
-            down = getattr(mod, "input_mix_weight_down", None)
-            if down is None or hasattr(down, "scales"):
-                continue
-            lowrank = int(down.weight.shape[0])
-            if not hc_verify_q8_supported(
-                int(mod.hc_count), int(mod.hidden_size), lowrank, 4, down.weight.dtype
-            ):
-                continue
-            existing = getattr(mod, "_v3_pack", None)
-            pack = existing if existing is not None else prepare_q8_verify_pack(mod)
-            mod._q8_verify_pack = pack
-            q8_eval_arrays.extend(pack)
-            q8_packed += 1
-        if q8_eval_arrays:
-            mx.eval(*q8_eval_arrays)
-        runtime._mtplx_hc_verify_read_q8 = {"installed": q8_packed > 0, "modules": q8_packed}
-        if q8_packed > 0:
-            print(
-                f"[mtplx] hyper-connection verify read Q8 enabled on {q8_packed} module(s) "
-                "(MTPLX_QWEN4_HC_VERIFY_Q8=1)",
-                flush=True,
-            )
+            hc_verify_q8_supported = _hc_q8_mod.hc_verify_q8_supported
+            prepare_q8_verify_pack = _hc_q8_mod.prepare_q8_verify_pack
+            q8_packed = 0
+            q8_prequant_packed = 0
+            q8_declined: dict[str, int] = {}
+            q8_eval_arrays = []
+            for mod in hc_modules:
+                down = getattr(mod, "input_mix_weight_down", None)
+                if down is None:
+                    continue
+                is_quant = getattr(down, "scales", None) is not None
+                if is_quant:
+                    if not _is_prequantized_hc_q8_g64(mod, _hc_q8_mod):
+                        q8_declined["unsupported_prequant"] = (
+                            q8_declined.get("unsupported_prequant", 0) + 1
+                        )
+                        continue
+                    dtype = down.scales.dtype
+                else:
+                    if not q8_env_enabled:
+                        continue
+                    dtype = down.weight.dtype
+                lowrank = int(down.weight.shape[0])
+                if not hc_verify_q8_supported(
+                    int(mod.hc_count), int(mod.hidden_size), lowrank, 4, dtype
+                ):
+                    if is_quant:
+                        q8_declined["geometry_or_dtype_unsupported"] = (
+                            q8_declined.get("geometry_or_dtype_unsupported", 0) + 1
+                        )
+                    continue
+                try:
+                    if is_quant:
+                        pack = prepare_q8_verify_pack(mod)
+                    else:
+                        existing = getattr(mod, "_v3_pack", None)
+                        pack = existing if existing is not None else prepare_q8_verify_pack(mod)
+                except (ValueError, RuntimeError) as exc:
+                    key = f"{type(exc).__name__}: {exc}"
+                    q8_declined[key] = q8_declined.get(key, 0) + 1
+                    continue
+                mod._q8_verify_pack = pack
+                mod._q8_verify_prequantized = bool(is_quant)
+                q8_eval_arrays.extend(pack)
+                q8_packed += 1
+                if is_quant:
+                    q8_prequant_packed += 1
+            if q8_eval_arrays:
+                mx.eval(*q8_eval_arrays)
+            runtime._mtplx_hc_verify_read_q8 = {
+                "installed": q8_packed > 0,
+                "modules": q8_packed,
+                "prequantized_modules": q8_prequant_packed,
+                "declined": q8_declined,
+            }
+            if q8_declined:
+                print(
+                    f"[mtplx] WARNING: hyper-connection verify read Q8 declined modules: {q8_declined}",
+                    flush=True,
+                )
+            if q8_packed > 0:
+                if q8_prequant_packed == q8_packed:
+                    reason = "auto: checkpoint-native 8b/g64"
+                elif q8_prequant_packed > 0:
+                    reason = f"{q8_prequant_packed} checkpoint-native 8b/g64 + MTPLX_QWEN4_HC_VERIFY_Q8=1"
+                else:
+                    reason = "MTPLX_QWEN4_HC_VERIFY_Q8=1"
+                print(
+                    f"[mtplx] hyper-connection verify read Q8 enabled on {q8_packed} module(s) "
+                    f"({reason})",
+                    flush=True,
+                )
 
     # The fixed bank's QSA selection around the score GEMM and argpartition:
     # two kernels proved against the compiled stock selector the same way.
@@ -1004,10 +1078,14 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     # Launch cuts (mtplx/kernels/launch_cuts.py): each requested cut proves
     # itself bit for bit against the path it replaces here, so no trace runs a
-    # probe and the first round finds its kernels built.
-    from mtplx.kernels import launch_cuts
+    # probe and the first round finds its kernels built. Scope probes to this
+    # pack's stream dtype so FP16 siblings never compile/probe bfloat16 kernels
+    # (issue #720, M1/M2 Apple7-8 safety).
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
 
-    runtime._mtplx_launch_cuts = launch_cuts.prove_all()
+    stream_dtype = infer_model_stream_dtype(inner)
+    with gdn_conv_norm.probe_dtype_scope(stream_dtype):
+        runtime._mtplx_launch_cuts = launch_cuts.prove_all()
 
     # Launch cut hc_mixer_row: the trunk's mixer and the draft head's at one
     # row, each bound only after its own weights give the stock chain's bits.
@@ -1023,18 +1101,266 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # give the six-launch chain's bits through the one launch.
     from mtplx.kernels import gdn_rows_fused
 
-    runtime._mtplx_gdn_rows = gdn_rows_fused.install(inner)
+    with gdn_conv_norm.probe_dtype_scope(stream_dtype):
+        runtime._mtplx_gdn_rows = gdn_rows_fused.install(inner)
 
     # Launch cut gdn_commit: the same layers' commit after a round that keeps
     # some rows, bound per layer on its own gate parameters.
     from mtplx.kernels import gdn_commit
 
-    runtime._mtplx_gdn_commit = gdn_commit.install(inner)
+    with gdn_conv_norm.probe_dtype_scope(stream_dtype):
+        runtime._mtplx_gdn_commit = gdn_commit.install(inner)
 
     return {"installed": True, "linear_layers": len(linear), "rows": 4}
 
 
+def _iter_hc_modules(layers: Any, inner: Any) -> list[Any]:
+    hc_modules: list[Any] = []
+    for layer in layers:
+        for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+            mod = getattr(layer, attr, None)
+            if mod is not None:
+                hc_modules.append(mod)
+    final_mixer = getattr(inner, "hyper_connection_mixer", None)
+    if final_mixer is not None:
+        hc_modules.append(final_mixer)
+    return hc_modules
+
+
+def _linear_stream_dtype(mod: Any) -> mx.Dtype | None:
+    """Return a linear or QuantizedLinear module's floating stream dtype."""
+    if mod is None:
+        return None
+    scales = getattr(mod, "scales", None)
+    if scales is not None:
+        dt = getattr(scales, "dtype", None)
+        return dt if dt is not None and dt in (mx.bfloat16, mx.float16) else None
+    weight = getattr(mod, "weight", None)
+    if weight is not None:
+        dt = getattr(weight, "dtype", None)
+        return dt if dt is not None and dt in (mx.bfloat16, mx.float16) else None
+    return None
+
+
+def _is_prequantized_q8_g64_linear_fallback(mod: Any) -> bool:
+    if mod is None:
+        return False
+    scales = getattr(mod, "scales", None)
+    biases = getattr(mod, "biases", None)
+    weight = getattr(mod, "weight", None)
+    if scales is None or biases is None or weight is None:
+        return False
+    if getattr(mod, "bias", None) is not None:
+        return False
+    if int(getattr(mod, "bits", -1)) != 8 or int(getattr(mod, "group_size", -1)) != 64:
+        return False
+    if str(getattr(mod, "mode", "affine")) != "affine":
+        return False
+    if weight.dtype != mx.uint32:
+        return False
+    if scales.dtype not in (mx.bfloat16, mx.float16) or biases.dtype != scales.dtype:
+        return False
+    return weight.ndim == 2 and scales.ndim == 2 and biases.ndim == 2
+
+
+def _is_prequantized_hc_q8_g64(mod: Any, q8_mod: Any) -> bool:
+    """Defensively check whether ``mod`` carries checkpoint-native affine 8b/g64 HC weights."""
+    checker = getattr(q8_mod, "is_prequantized_q8_g64_module", None)
+    if callable(checker):
+        return bool(checker(mod))
+    down = getattr(mod, "input_mix_weight_down", None)
+    up = getattr(mod, "input_mix_weight_up", None)
+    if not (
+        _is_prequantized_q8_g64_linear_fallback(down)
+        and _is_prequantized_q8_g64_linear_fallback(up)
+    ):
+        return False
+    dtype = down.scales.dtype
+    if up.scales.dtype != dtype:
+        return False
+    try:
+        has_inject = "block_inject_weight" in mod
+    except TypeError:
+        has_inject = getattr(mod, "block_inject_weight", None) is not None
+    if has_inject:
+        inj = getattr(mod, "block_inject_weight", None)
+        if inj is None or getattr(inj, "bias", None) is not None:
+            return False
+        if getattr(inj, "scales", None) is not None:
+            if not _is_prequantized_q8_g64_linear_fallback(inj) or inj.scales.dtype != dtype:
+                return False
+        else:
+            w = getattr(inj, "weight", None)
+            if w is None or w.dtype != dtype or w.ndim != 2:
+                return False
+    return True
+
+
+class _DenseLinearProxy:
+    __slots__ = ("weight", "bias")
+
+    def __init__(self, weight: mx.array):
+        self.weight = weight
+        self.bias = None
+
+
+class _DequantizedHCProxy:
+    """Ephemeral dense view used only during load-time Q4 packing of quantized HC layers."""
+
+    __slots__ = (
+        "hc_count",
+        "hidden_size",
+        "input_mix_weight_down",
+        "input_mix_weight_up",
+        "block_inject_weight",
+        "_has_inject",
+    )
+
+    def __init__(
+        self,
+        *,
+        hc_count: int,
+        hidden_size: int,
+        down: _DenseLinearProxy,
+        up: _DenseLinearProxy,
+        inject: _DenseLinearProxy | None,
+    ):
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.input_mix_weight_down = down
+        self.input_mix_weight_up = up
+        self.block_inject_weight = inject
+        self._has_inject = inject is not None
+
+    def __contains__(self, key: object) -> bool:
+        return key == "block_inject_weight" and self._has_inject
+
+
+def _dequantize_linear_for_pack(mod: Any) -> _DenseLinearProxy | None:
+    if mod is None or getattr(mod, "bias", None) is not None:
+        return None
+    scales = getattr(mod, "scales", None)
+    if scales is None:
+        w = getattr(mod, "weight", None)
+        if w is None or w.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        return _DenseLinearProxy(w)
+    biases = getattr(mod, "biases", None)
+    weight = getattr(mod, "weight", None)
+    mode = str(getattr(mod, "mode", "affine"))
+    bits = int(getattr(mod, "bits", 0) or 0)
+    gs = int(getattr(mod, "group_size", 0) or 0)
+    if weight is None or bits not in (2, 4, 6, 8) or gs <= 0 or mode != "affine":
+        return None
+    if scales.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    deq = mx.dequantize(weight, scales, biases, group_size=gs, bits=bits, mode=mode)
+    if deq.dtype != scales.dtype:
+        deq = deq.astype(scales.dtype)
+    return _DenseLinearProxy(deq)
+
+
+def _dequantized_hc_proxy(mod: Any) -> _DequantizedHCProxy | None:
+    down = _dequantize_linear_for_pack(getattr(mod, "input_mix_weight_down", None))
+    up = _dequantize_linear_for_pack(getattr(mod, "input_mix_weight_up", None))
+    if down is None or up is None or down.weight.dtype != up.weight.dtype:
+        return None
+    try:
+        has_inject = "block_inject_weight" in mod
+    except TypeError:
+        has_inject = getattr(mod, "block_inject_weight", None) is not None
+    inject = None
+    if has_inject:
+        inject = _dequantize_linear_for_pack(getattr(mod, "block_inject_weight", None))
+        if inject is None or inject.weight.dtype != down.weight.dtype:
+            return None
+    return _DequantizedHCProxy(
+        hc_count=int(mod.hc_count),
+        hidden_size=int(mod.hidden_size),
+        down=down,
+        up=up,
+        inject=inject,
+    )
+
+
+def infer_model_stream_dtype(inner: Any) -> mx.Dtype | None:
+    """Infer the loaded trunk's floating stream dtype (``bfloat16`` or ``float16``).
+
+    Inspects both quantized (``.scales.dtype``) and dense (``.weight.dtype``)
+    parameters so FP16 siblings (including dense routers and pre-quantized HC
+    layers) never fall back to ``mx.bfloat16`` during load-time probing.
+    """
+    layers = getattr(inner, "layers", None) or ()
+    for layer in layers:
+        lin = getattr(layer, "linear_attn", None)
+        if lin is not None:
+            conv = getattr(lin, "conv1d", None)
+            dt = _linear_stream_dtype(conv)
+            if dt is not None:
+                return dt
+        for attr in ("attn_hyper_connection", "mlp_hyper_connection"):
+            hc = getattr(layer, attr, None)
+            if hc is not None:
+                dt = _linear_stream_dtype(getattr(hc, "input_mix_weight_down", None))
+                if dt is not None:
+                    return dt
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None:
+            dt = _linear_stream_dtype(getattr(mlp, "gate", None))
+            if dt is not None:
+                return dt
+    dt = _linear_stream_dtype(getattr(inner, "embed_tokens", None))
+    if dt is not None:
+        return dt
+    mixer = getattr(inner, "hyper_connection_mixer", None)
+    if mixer is not None:
+        return _linear_stream_dtype(getattr(mixer, "input_mix_weight_down", None))
+    return None
+
+
+def fixed_m4_native_windows(
+    state_plan: Any,
+    width: int,
+    *,
+    rope_arg_count: int = 0,
+    deferred_gdn: bool = False,
+    first_output: int | None = None,
+    qsa_kind: str = "qsa",
+) -> list[tuple[int, ...]]:
+    """In-place ``ReplaySite`` write windows for ``qwen4.verify`` QSA banks.
+
+    When ``first_output`` (``2 + capture_leaf_count``) is supplied, appends the
+    5th ``state_output`` element so ``ReplaySite._in_place_plan`` detects MLX
+    allocator cross-bank buffer relocations (``ir.output_alias[state_output] !=
+    bank``) instead of checking a relocated bank in place and permanently
+    refusing the program with ``wrote_outside_window`` (e.g. ``input 11: chunks
+    [15] outside rows [0, 16]`` at ``cap=1020``).
+    """
+    windows: list[tuple[int, ...]] = []
+    first_state = 2 + int(rope_arg_count) + (1 if deferred_gdn else 0)
+    base = first_state
+    w = int(width)
+    for kind, _entry, n_leaves in state_plan:
+        if kind == qsa_kind and int(n_leaves) == 5:
+            offset = base + 2
+            specs = (
+                (base, 2, offset, w),      # keys [1, heads, capacity, dim]
+                (base + 1, 2, offset, w),  # values
+                (base + 3, 1, offset, w),  # raw index keys [1, capacity, dim]
+            )
+            if first_output is None:
+                windows.extend(specs)
+            else:
+                out_base = int(first_output)
+                for bank, axis, off_idx, rows in specs:
+                    windows.append((bank, axis, off_idx, rows, out_base + (bank - first_state)))
+        base += int(n_leaves)
+    return windows
+
+
 __all__ = [
+    "fixed_m4_native_windows",
+    "infer_model_stream_dtype",
     "is_qwen4_fixed_verify_config",
     "install_qwen4_fixed_verify_route",
     "qwen4_fixed_verify_enabled",
