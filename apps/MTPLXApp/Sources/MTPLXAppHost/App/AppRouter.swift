@@ -155,13 +155,31 @@ final class AppRouter: ObservableObject {
     /// router so the button (in the chrome strip) and the overlay (in
     /// ContentView's root ZStack) can share state without inserting the
     /// overlay into the toolbar's layout flow.
-    @Published var launchPickerPresented: Bool = false
+    @Published var launchPickerPresented: Bool = false {
+        didSet {
+            guard launchPickerPresented else { return }
+            if inferenceParamsPresented { inferenceParamsPresented = false }
+            if modelPickerPresented { modelPickerPresented = false }
+        }
+    }
     /// Whether the Inference-Params overlay is showing (the slider/
     /// toggle popover attached to the top-strip slider-3 button).
-    @Published var inferenceParamsPresented: Bool = false
+    @Published var inferenceParamsPresented: Bool = false {
+        didSet {
+            guard inferenceParamsPresented else { return }
+            if launchPickerPresented { launchPickerPresented = false }
+            if modelPickerPresented { modelPickerPresented = false }
+        }
+    }
     /// Whether the model picker attached to the top-left model label is
     /// showing.
-    @Published var modelPickerPresented: Bool = false
+    @Published var modelPickerPresented: Bool = false {
+        didSet {
+            guard modelPickerPresented else { return }
+            if launchPickerPresented { launchPickerPresented = false }
+            if inferenceParamsPresented { inferenceParamsPresented = false }
+        }
+    }
     /// Whether the AIME 2026 benchmark overlay is showing. Lives on the
     /// router so the launcher row (in `LaunchOverlay.handlePick`) can
     /// flip it on, the overlay's close button (and ESC) can flip it off,

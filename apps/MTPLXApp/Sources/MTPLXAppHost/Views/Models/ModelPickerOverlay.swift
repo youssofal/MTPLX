@@ -237,20 +237,21 @@ struct ModelPickerOverlay: View, Equatable {
                 let sections = ModelPickerSection.sections(rows)
                 // One family needs no heading.
                 let showsHeaders = sections.count > 1
+                let flatItems = ModelPickerListItem.flatten(sections, includeHeaders: showsHeaders)
                 ScrollView(.vertical, showsIndicators: rows.count > 4) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(sections) { section in
-                            if showsHeaders {
+                        ForEach(flatItems) { item in
+                            switch item {
+                            case .header(let group):
                                 ModelFamilyHeader(
-                                    title: section.group.title,
-                                    visible: rowsVisibleCount > section.firstIndex,
+                                    title: group.title,
+                                    visible: true,
                                     motionEnabled: motionEnabled
                                 )
                                 .frame(width: popoverWidth, alignment: .leading)
-                            }
-                            ForEach(section.entries) { entry in
-                                modelRow(entry.row, visible: rowsVisibleCount > entry.index)
-                                if entry.index != section.lastIndex {
+                            case .row(let entry, let showDivider):
+                                modelRow(entry.row, visible: true)
+                                if showDivider {
                                     sectionDivider(precedesRow: entry.index + 2)
                                 }
                             }
@@ -263,7 +264,6 @@ struct ModelPickerOverlay: View, Equatable {
                     headers: showsHeaders ? sections.count : 0,
                     drafterLines: rows.filter { drafterState(for: $0) != nil }.count
                 ))
-                .transition(.opacity)
                 if !layout.hidden.isEmpty {
                     // The list's footer: a slim band between two hairlines.
                     sectionDivider(precedesRow: rows.count + 1)
@@ -1584,6 +1584,40 @@ struct ModelPickerSection: Identifiable, Equatable {
             }
             return ModelPickerSection(group: section.group, entries: entries)
         }
+    }
+}
+
+/// Flat single-pass list items for `ScrollView > VStack > ForEach`, avoiding
+/// nested `ForEach` sibling tuples that can leave rows blank inside AppKit's
+/// scroll clip view on macOS 27.
+private enum ModelPickerListItem: Identifiable {
+    case header(ModelPickerFamilyGroup)
+    case row(ModelPickerSection.Entry, showDivider: Bool)
+
+    var id: String {
+        switch self {
+        case .header(let group):
+            return "header.\(group.rawValue)"
+        case .row(let entry, _):
+            return "row.\(entry.id)"
+        }
+    }
+
+    static func flatten(
+        _ sections: [ModelPickerSection],
+        includeHeaders: Bool
+    ) -> [ModelPickerListItem] {
+        var items: [ModelPickerListItem] = []
+        items.reserveCapacity(sections.reduce(0) { $0 + $1.entries.count + (includeHeaders ? 1 : 0) })
+        for section in sections {
+            if includeHeaders {
+                items.append(.header(section.group))
+            }
+            for entry in section.entries {
+                items.append(.row(entry, showDivider: entry.index != section.lastIndex))
+            }
+        }
+        return items
     }
 }
 
