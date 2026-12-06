@@ -26,7 +26,7 @@ DUMP_ENV = "MTPLX_NATIVE_ENGINE_DUMP"
 MODULE_ENV = "MTPLX_NATIVE_ENGINE_MODULE"  # developer override: path to a built module
 SPIN_LEAD_ENV = "MTPLX_SPIN_LEAD_US"
 LEGACY_SPIN_LEAD_ENV = "MTPLX_NATIVE_ENGINE_SPIN_US"
-DEFAULT_QWEN4_SPIN_LEAD_US = 150
+DEFAULT_QWEN4_SPIN_LEAD_US = 500
 # Safe upper cap (matches native Engine::kMaxSpinLeadUs) so idle CPU/power is never wasted.
 MAX_SPIN_LEAD_US = 2_000
 # Test aid, off unless set: the module's start check reports a failure, as a broken build's

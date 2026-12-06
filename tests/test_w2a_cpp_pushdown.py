@@ -234,7 +234,7 @@ def test_sites_qwen4_verify_site_and_commit_site_settle_copies_true(monkeypatch)
 def test_spin_lead_env_precedence_cap_and_ensure(monkeypatch):
     monkeypatch.delenv("MTPLX_SPIN_LEAD_US", raising=False)
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE_SPIN_US", raising=False)
-    assert sites_qwen4.default_spin_lead_us() == engine_runtime.DEFAULT_QWEN4_SPIN_LEAD_US == 150
+    assert sites_qwen4.default_spin_lead_us() == engine_runtime.DEFAULT_QWEN4_SPIN_LEAD_US == 500
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_SPIN_US", "220")
     assert sites_qwen4.default_spin_lead_us() == 220
@@ -265,9 +265,9 @@ def test_spin_lead_env_precedence_cap_and_ensure(monkeypatch):
     monkeypatch.delenv("MTPLX_SPIN_LEAD_US", raising=False)
     monkeypatch.delenv("MTPLX_NATIVE_ENGINE_SPIN_US", raising=False)
     eng = _StubEngine()
-    assert sites_qwen4.ensure_spin_lead(eng) == 150
-    assert sites_qwen4.ensure_spin_lead(eng) == 150
-    assert eng.calls == [150]
+    assert sites_qwen4.ensure_spin_lead(eng) == 500
+    assert sites_qwen4.ensure_spin_lead(eng) == 500
+    assert eng.calls == [500]
 
     # Explicit 0 -> stays disabled.
     monkeypatch.setenv("MTPLX_SPIN_LEAD_US", "0")
@@ -350,7 +350,7 @@ def test_qwen4_round_try_fast_step_uses_single_crossing_and_updates_counters(mon
         site, geom, inputs, extra_refs=1, should_stop=None, started=0.0
     )
     assert out == ["out0", "out1"]
-    assert eng.spin_us == 150
+    assert eng.spin_us == 500
     assert len(step_calls) == 1
     assert step_calls[0]["packet_output"] == -1
     assert step_calls[0]["commit_output"] == -1

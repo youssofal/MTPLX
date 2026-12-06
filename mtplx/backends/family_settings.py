@@ -1147,23 +1147,51 @@ def smode_env_stamp(
             stamp["MTPLX_NAX_VERIFY_MIN_ROWS"] = "2"
         if not str(source.get("MTPLX_NAX_VERIFY_MAX_ROWS") or "").strip():
             stamp["MTPLX_NAX_VERIFY_MAX_ROWS"] = "16"
+        if not _env_explicit_off(source, "MTPLX_NAX_VERIFY_INT8"):
+            stamp["MTPLX_NAX_VERIFY_INT8"] = "1"
+        if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_NAX_SPLIT_VERIFY"):
+            stamp["MTPLX_QSA_NAX_SPLIT_VERIFY"] = "1"
         if smode_dense_w4a8_enabled(compute_mode=compute_mode, env=source):
             stamp[ENV_SMODE_DENSE_W4A8] = "1"
             stamp["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] = "1"
-        if fam in _MOE_A8_FAMILIES and not _env_explicit_off(source, ENV_SMODE_MOE_A8_PREFILL):
+            if not str(source.get("MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN") or "").strip():
+                stamp["MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN"] = "2048"
+        # MoE A8 prefill regressed cold 11.4K prefill by -24.6% on both Qwen4-35B-A3B
+        # and Flash-Next in Stage 3A; keep opt-in via explicit MTPLX_SMODE_MOE_A8_PREFILL=1.
+        if (
+            fam in _MOE_A8_FAMILIES
+            and str(source.get(ENV_SMODE_MOE_A8_PREFILL) or "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        ):
             stamp[ENV_SMODE_MOE_A8_PREFILL] = "1"
 
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"):
         stamp["MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"] = "1"
-    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"):
+    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"):
+        stamp["MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"] = "1"
+    if str(source.get("MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
         stamp["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] = "1"
+    else:
+        # Skipping prefill capture starved the block-drafter context ring (-17.8% decode at 11.4K).
+        stamp["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] = "0"
     if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
         stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
+    if fam == "qwen4_moe" and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip():
+        # Stage 3A Wave D/E: M=4 hits the fused 4-row verify lane (14.9 ms/rd vs 18.5 ms/rd at M=5).
+        stamp["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] = "4"
 
     raw_kv = (
         kv_quant if kv_quant is not None else source.get(ENV_SMODE_KV_QUANT, "")
     )
-    if str(raw_kv or "").strip().lower() in _ROT8_KV_VALUES:
+    kv_norm = str(raw_kv or "").strip().lower()
+    if kv_norm in _ROT8_KV_VALUES or (
+        fam in _QWEN4_FAMILIES and kv_norm == "" and not _env_explicit_off(source, ENV_SMODE_KV_QUANT)
+    ):
         stamp[ENV_SMODE_KV_QUANT] = "q8"
 
     return stamp

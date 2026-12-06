@@ -202,16 +202,15 @@ def stream_weight_hint_enabled() -> bool:
 def single_pass_gu_enabled() -> bool:
     """Return whether single-pass ``gate+up`` sharing ``(xv, xsum)`` is enabled.
 
-    - ``MTPLX_MOE_SINGLE_PASS_GU=0|1`` overrides explicitly (for Stage 3A/4 A/B).
-    - Unset defaults to ``True`` on non-NAX Macs (M1-M4, and under
-      ``MTPLX_FORCE_GPU_FAMILY_FALLBACK=1`` rehearsal) and ``False`` on NAX
-      until live Stage 3A confirms net speedup on M5+.
+    - ``MTPLX_MOE_SINGLE_PASS_GU=0|1`` overrides explicitly for A/B ablation.
+    - Unset defaults to ``True`` on all Apple Silicon Macs (M1-M5+): verified
+      bit-exact (``max_abs=0``) and faster with lower ``J/tok`` in live Stage 3A.
     """
 
     raw = os.environ.get(SINGLE_PASS_GU_ENV)
     if raw is not None and raw.strip() != "":
         return env_bool(SINGLE_PASS_GU_ENV, default=False)
-    return not nax_detect.nax_available()
+    return True
 
 
 def stream_load_metal_header(enabled: bool | None = None) -> str:
