@@ -1389,6 +1389,11 @@ def load(
                     f"down_mode={down_mode}",
                     flush=True,
                 )
+            _s3_rep = getattr(runtime, "qwen4_m4_stage3_report", None)
+            if not (isinstance(_s3_rep, dict) and (_s3_rep.get("moe_draft_row") or {}).get("bound")):
+                from .qwen4_m4_stage3 import install_draft_row_layer
+
+                runtime.qwen4_draft_row_report = install_draft_row_layer(text_m)
         from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
