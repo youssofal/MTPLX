@@ -1109,7 +1109,8 @@ class GpuResidentPLETable:
         # Materialize every buffer up front so ReplaySite can pin stable Metal
         # pointers on the very first recording without triggering deferred loads.
         if eval_now:
-            mx.eval(*self.pin_arrays())
+            for _arr in self.pin_arrays():
+                mx.eval(_arr)
 
         self.table_bytes = int(self.weight.nbytes) + (
             int(self.scales.nbytes) + int(self.biases.nbytes)

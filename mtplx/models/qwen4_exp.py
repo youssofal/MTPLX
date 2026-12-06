@@ -2728,6 +2728,8 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         from mtplx.kernels import v3_affine_panel as _v3_ap
 
         for proj in (gate_p, up_p, down_p):
+            if hasattr(proj, "hadamard_in_signs"):
+                return None
             if getattr(proj, "mode", "affine") != "affine":
                 return None
             if (
@@ -3292,6 +3294,7 @@ def _linear(module, x):
             if (
                 hasattr(module, "weight")
                 and hasattr(module, "scales")
+                and not hasattr(module, "hadamard_in_signs")
                 and "bias" not in module
                 and int(getattr(module, "bits", 0) or 0) == 4
                 and nax_q4_supported(
@@ -13747,6 +13750,15 @@ class Model(nn.Module):
             text_config["hadamard"] = args.hadamard
         self.language_model = TextModel(TextArgs.from_dict(text_config))
 
+    def load_weights(self, file_or_weights, strict: bool = True):
+        had_cfg = getattr(self.args, "hadamard", None) or getattr(self.language_model.args, "hadamard", None)
+        if isinstance(had_cfg, dict) and had_cfg.get("enabled") and had_cfg.get("modules"):
+            from mtplx.quant_hadamard import has_active_hadamard_modules, install_hadamard_wrappers
+
+            if has_active_hadamard_modules(had_cfg):
+                install_hadamard_wrappers(self, had_cfg, strict=strict)
+        return super().load_weights(file_or_weights, strict=strict)
+
     def __call__(
         self,
         inputs,
@@ -14255,9 +14267,16 @@ class Model(nn.Module):
         for dest, parts in stacked.items():
             out[dest] = mx.stack([parts[i] for i in range(len(parts))])
 
-        out = _fuse_gate_up_sanitize(self, out)
-        out = _fuse_gdn_in_proj_sanitize(self, out)
-        out = _fuse_qsa_qkv_sanitize(self, out)
+        had_cfg = getattr(self.args, "hadamard", None) or getattr(self.language_model.args, "hadamard", None)
+        skip_hadamard_fuse = False
+        if isinstance(had_cfg, dict) and had_cfg.get("enabled") and had_cfg.get("modules"):
+            from mtplx.quant_hadamard import has_active_hadamard_modules
+
+            skip_hadamard_fuse = has_active_hadamard_modules(had_cfg)
+        if not skip_hadamard_fuse:
+            out = _fuse_gate_up_sanitize(self, out)
+            out = _fuse_gdn_in_proj_sanitize(self, out)
+            out = _fuse_qsa_qkv_sanitize(self, out)
 
         # The 51B table never loads as a parameter; sidecar rows are gathered
         # lazily. Materialized shard concat is only accepted for tiny test

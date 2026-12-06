@@ -961,3 +961,768 @@ def test_e2e_serve_loop_width_quant_h32_and_tree_lookup_telemetry(tmp_path, monk
     assert res_tree_s.tree_active is True
     assert res_tree_s.extra["tree_rounds"] == res_tree_s.rounds
     assert all(0 <= t < VOCAB for t in res_tree_s.tokens)
+
+
+# ---------------------------------------------------------------------------
+# 4. Round-latency optimizations: fused sampled accept, unpadded taps, NAX Q4,
+#    and native SSD PLE gather
+# ---------------------------------------------------------------------------
+
+
+class _TinyPureMlxWidenedModel:
+    """Minimal pure-MLX widened target stub safe inside ``mx.compile``."""
+
+    def __init__(self, hidden_size: int = 128, vocab_size: int = 64, seed: int = 1201) -> None:
+        mx.random.seed(seed)
+        self.args = SimpleNamespace(
+            hidden_size=hidden_size,
+            vocab_size=vocab_size,
+            hc_count=4,
+            tie_word_embeddings=False,
+        )
+        embed_mod = nn.Embedding(vocab_size, hidden_size)
+        embed_mod.weight = (mx.random.normal((vocab_size, hidden_size)) * 0.15).astype(mx.bfloat16)
+        lm_mod = nn.Linear(hidden_size, vocab_size, bias=False)
+        lm_mod.weight = (mx.random.normal((vocab_size, hidden_size)) * 0.2).astype(mx.bfloat16)
+        mx.eval(embed_mod.parameters(), lm_mod.parameters())
+        self.model = SimpleNamespace(
+            embed_tokens=embed_mod,
+            layers=[SimpleNamespace(is_linear=False), SimpleNamespace(is_linear=False)],
+            norm=SimpleNamespace(weight=mx.ones((hidden_size,), dtype=mx.bfloat16)),
+            commit_verified_window=lambda *_args, **_kwargs: True,
+        )
+        self.lm_head = lm_mod
+
+    def make_cache(self):
+        return []
+
+    def __call__(self, input_ids, *, cache=None, taps=None, emit_logits=True, logits_keep=None):
+        h = self.model.embed_tokens(input_ids)
+        if taps is not None:
+            for k in list(taps):
+                if isinstance(k, int):
+                    taps[k] = h
+        if not emit_logits:
+            return None
+        logits = self.lm_head(h).astype(mx.float32)
+        if logits_keep is not None and int(logits_keep) < int(logits.shape[1]):
+            logits = logits[:, -int(logits_keep) :, :]
+        return logits
+
+
+def _make_compiled_stub_adapter(block_size: int = 8, vocab_size: int = 64):
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+
+    model = _TinyPureMlxWidenedModel(hidden_size=128, vocab_size=vocab_size)
+    rt = SimpleNamespace(model=model, tokenizer=None)
+    adapter = BlockDraftTargetAdapter(
+        rt,
+        tap_layers=(0, 1),
+        block_size=block_size,
+        compiled_verify=True,
+        native_verify=False,
+    )
+    adapter.cache = []
+    adapter._state_plan = []
+    adapter._shadow = []
+    adapter._deferred_gdn_specs = []
+    adapter._deferred_ple_specs = []
+    adapter._deferred_keep_arrays = {
+        i: mx.array([i], dtype=mx.int32) for i in range(block_size + 1)
+    }
+    mx.eval(*adapter._deferred_keep_arrays.values())
+    adapter._can_compile_verify = True
+    return rt, adapter
+
+
+def test_fused_sampled_accept_matches_unfused_and_fallback(monkeypatch) -> None:
+    """Fused compiled batched stochastic accept matches standalone bit-for-bit and
+    preserves clean fallback when ``ok_arr`` is False or ``read_out`` is empty."""
+
+    from mtplx.block_draft import serve_loop as bd_serve
+    from mtplx.block_draft.chain import batched_stochastic_accept_from_step_read
+    from mtplx.fast_sampling import GREEDY_STEP_READ_PLAN
+    from mtplx.sampling import SparseDistribution
+
+    assert bd_serve._FUSED_SAMPLED_ACCEPT_ENV == "MTPLX_BLOCK_DRAFT_FUSED_SAMPLED_ACCEPT"
+    assert bd_serve._TAP_UNPAD_ENV == "MTPLX_BLOCK_DRAFT_TAP_UNPAD"
+    assert bd_serve._MAX_ROUND_PROGRAMS == 16
+
+    vocab = 64
+    width = 4
+    drafts = width - 1
+    k_top = 6
+    rng = np.random.default_rng(20261206)
+
+    # 1) Pure compiled graph parity vs standalone batched_stochastic_accept_from_step_read
+    #    for both top_p_active=True (4-tuple read_out) and top_p_active=False (3-tuple).
+    for plan, sampler in (
+        ((k_top, 1.0, True), Sampler(temperature=1.0, top_p=0.95, top_k=k_top)),
+        ((k_top, 0.8, False), Sampler(temperature=0.8, top_p=1.0, top_k=k_top)),
+    ):
+
+        def _compiled_step(d_ids, qi, qp, u_a, u_s, *r_out):
+            res = batched_stochastic_accept_from_step_read(
+                d_ids, qi, qp, r_out, plan, sampler, u_a, u_s, vocab_size=vocab
+            )
+            assert res is not None
+            dec, _alpha, ok = res
+            return dec, ok
+
+        compiled_accept = mx.compile(_compiled_step)
+        for _ in range(10):
+            top_idx_np = np.stack(
+                [rng.choice(vocab, size=k_top, replace=False) for _ in range(width)],
+                axis=0,
+            ).astype(np.int32)
+            raw_logits = rng.standard_normal((width, k_top)).astype(np.float32)
+            order = np.argsort(-raw_logits, axis=-1)
+            top_idx_np = np.take_along_axis(top_idx_np, order, axis=-1)
+            top_vals_np = np.take_along_axis(raw_logits, order, axis=-1)
+            shifted = top_vals_np - np.max(top_vals_np, axis=-1, keepdims=True)
+            probs_np = np.exp(shifted)
+            probs_np = (probs_np / np.sum(probs_np, axis=-1, keepdims=True)).astype(np.float32)
+            q_ids_np = np.stack(
+                [rng.choice(vocab, size=k_top, replace=False) for _ in range(drafts)],
+                axis=0,
+            ).astype(np.int32)
+            q_raw = rng.random((drafts, k_top)).astype(np.float32) + 0.05
+            q_probs_np = (q_raw / np.sum(q_raw, axis=-1, keepdims=True)).astype(np.float32)
+            draft_ids_np = np.array(
+                [q_ids_np[r, int(rng.integers(0, k_top))] for r in range(drafts)],
+                dtype=np.int32,
+            )
+            u_acc = mx.array(rng.random(drafts).astype(np.float32), dtype=mx.float32)
+            u_smp = mx.array(rng.random(1).astype(np.float32), dtype=mx.float32)
+            reach = mx.zeros((width,), dtype=mx.int32)
+            if plan[2]:
+                r_out = (
+                    mx.array(top_idx_np),
+                    mx.array(top_vals_np),
+                    mx.array(probs_np),
+                    reach,
+                )
+            else:
+                r_out = (mx.array(top_idx_np), mx.array(top_vals_np), reach)
+            d_mx = mx.array(draft_ids_np)
+            qi_mx = mx.array(q_ids_np)
+            qp_mx = mx.array(q_probs_np)
+
+            dec_f, ok_f = compiled_accept(d_mx, qi_mx, qp_mx, u_acc, u_smp, *r_out)
+            ref = batched_stochastic_accept_from_step_read(
+                d_mx, qi_mx, qp_mx, r_out, plan, sampler, u_acc, u_smp, vocab_size=vocab
+            )
+            assert ref is not None
+            dec_r, _alpha_r, ok_r = ref
+            mx.eval(dec_f, ok_f, dec_r, ok_r)
+            assert bool(ok_f.item()) is True
+            assert bool(ok_r.item()) is True
+            assert mx.array_equal(dec_f, dec_r)
+
+    # 2) Adapter compiled verify & fallback on cutoff tie (ok_arr=False) and empty read_out.
+    _rt, adapter = _make_compiled_stub_adapter(block_size=8, vocab_size=vocab)
+    orig_step_read = bd_serve.step_read
+    sr_cfg = {"reach": 0, "empty": False, "nan": False}
+
+    def _synthetic_step_read(logits_arr: mx.array, plan: tuple[int, float, bool]):
+        if plan == GREEDY_STEP_READ_PLAN:
+            return orig_step_read(logits_arr, plan)
+        if sr_cfg["empty"]:
+            return ()
+        k_s, temp_s, top_p_act = plan
+        rows2d = logits_arr.reshape(-1, int(logits_arr.shape[-1])).astype(mx.float32) / float(temp_s)
+        order = mx.argsort(-rows2d, axis=-1)[:, : int(k_s)].astype(mx.int32)
+        vals = mx.take_along_axis(rows2d, order, axis=-1)
+        if sr_cfg["nan"]:
+            vals = vals + mx.array(float("nan"), dtype=mx.float32)
+        probs = mx.exp(vals - mx.logsumexp(rows2d, axis=-1, keepdims=True))
+        reach = mx.full((int(rows2d.shape[0]),), int(sr_cfg["reach"]), dtype=mx.int32)
+        return (order, vals, probs, reach) if top_p_act else (order, vals, reach)
+
+    monkeypatch.setattr(bd_serve, "step_read", _synthetic_step_read)
+    monkeypatch.setattr(
+        adapter,
+        "_resolve_read_plan",
+        lambda s: (
+            GREEDY_STEP_READ_PLAN
+            if s.greedy
+            else (int(s.top_k), float(s.temperature), 0.0 < float(s.top_p) < 1.0)
+        ),
+    )
+
+    sampler_s = Sampler(temperature=1.0, top_p=0.95, top_k=k_top)
+    read_plan_s = (k_top, 1.0, True)
+    block = [3, 7, 11, 15]
+    q_ids_np = np.tile(np.arange(k_top, dtype=np.int32)[None, :], (drafts, 1))
+    q_ids_np[:, 0] = np.array(block[1:], dtype=np.int32)
+    q_probs_np = np.full((drafts, k_top), 1.0 / k_top, dtype=np.float32)
+    q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
+    q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
+    u_acc_mx = mx.array(np.array([0.15, 0.55, 0.85], dtype=np.float32), dtype=mx.float32)
+    u_smp_mx = mx.array(np.array([0.42], dtype=np.float32), dtype=mx.float32)
+
+    step_ok = adapter.verify(
+        block,
+        sampler=sampler_s,
+        committed_tokens=1,
+        q_ids=q_ids_mx,
+        q_probs=q_probs_mx,
+        u_accept=u_acc_mx,
+        u_sample=u_smp_mx,
+        accept_vocab_size=vocab,
+    )
+    assert step_ok.fused_accept_decision is not None
+    assert step_ok.fused_accept_ok is not None
+    assert bool(step_ok.fused_accept_ok.item()) is True
+    ref_v = batched_stochastic_accept_from_step_read(
+        mx.array(block[1:], dtype=mx.int32),
+        q_ids_mx,
+        q_probs_mx,
+        step_ok.read_out,
+        read_plan_s,
+        sampler_s,
+        u_acc_mx,
+        u_smp_mx,
+        vocab_size=vocab,
+    )
+    assert ref_v is not None
+    mx.eval(ref_v[0], ref_v[2])
+    assert mx.array_equal(step_ok.fused_accept_decision, ref_v[0])
+
+    # Tie fallback: reach == tie_bound (4 * k_top = 24) sets ok=False without dropping data.
+    adapter._compiled_programs.clear()
+    sr_cfg["reach"] = 4 * k_top
+    step_tie = adapter.verify(
+        block,
+        sampler=sampler_s,
+        committed_tokens=2,
+        q_ids=q_ids_mx,
+        q_probs=q_probs_mx,
+        u_accept=u_acc_mx,
+        u_sample=u_smp_mx,
+        accept_vocab_size=vocab,
+    )
+    assert step_tie.fused_accept_decision is not None
+    assert step_tie.fused_accept_ok is not None
+    assert bool(step_tie.fused_accept_ok.item()) is False
+    q_rows = [
+        SparseDistribution(q_ids_np[r].astype(np.int64), q_probs_np[r].astype(np.float64), vocab)
+        for r in range(drafts)
+    ]
+    fb_outcome = bd_serve._accept_verify_step(block[1:], q_rows, step_tie, sampler_s, rng)
+    assert 0 <= fb_outcome.accepted <= drafts
+    assert 0 <= fb_outcome.next_token < vocab
+
+    # Non-finite read_out also forces ok=False cleanly.
+    adapter._compiled_programs.clear()
+    sr_cfg["reach"] = 0
+    sr_cfg["nan"] = True
+    step_nan = adapter.verify(
+        block,
+        sampler=sampler_s,
+        committed_tokens=3,
+        q_ids=q_ids_mx,
+        q_probs=q_probs_mx,
+        u_accept=u_acc_mx,
+        u_sample=u_smp_mx,
+        accept_vocab_size=vocab,
+    )
+    assert step_nan.fused_accept_ok is not None
+    assert bool(step_nan.fused_accept_ok.item()) is False
+
+    # Empty read_out disables fused accept cleanly (None fields).
+    adapter._compiled_programs.clear()
+    sr_cfg["nan"] = False
+    sr_cfg["empty"] = True
+    step_empty = adapter.verify(
+        block,
+        sampler=sampler_s,
+        committed_tokens=4,
+        q_ids=q_ids_mx,
+        q_probs=q_probs_mx,
+        u_accept=u_acc_mx,
+        u_sample=u_smp_mx,
+        accept_vocab_size=vocab,
+    )
+    assert step_empty.fused_accept_decision is None
+    assert step_empty.fused_accept_ok is None
+
+    # 3) On Metal GPU, also verify adapter.fused_round_sampled single-CB fused accept end-to-end.
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        sr_cfg["empty"] = False
+        sr_cfg["reach"] = 0
+        adapter._round_programs.clear()
+        drafter = _make_drafter(
+            "pairwise",
+            seed=91,
+            hidden_size=128,
+            intermediate_size=256,
+            block_size=8,
+            vocab_size=vocab,
+            window=32,
+        )
+        t_head = _SyntheticTargetHead(width=128, vocab_size=vocab, dtype=mx.bfloat16)
+        dr_rt = FastBlockDrafterRuntime(drafter, t_head, native_enabled=False, compiled_enabled=True)
+        ring = dr_rt.new_ring(headroom=8)
+        prompt_taps = (mx.random.normal((4, 256)) * 0.2).astype(mx.bfloat16)
+        dr_rt.observe(ring, prompt_taps, position=0, sync=True)
+        prev_taps = mx.zeros((1, width, 256), dtype=ring.dtype)
+        uniforms = mx.array(np.array([0.2, 0.5, 0.8], dtype=np.float32), dtype=mx.float32)
+        s_params = mx.array(np.array([1.0, 0.95, 0.0], dtype=np.float32), dtype=mx.float32)
+        mx.eval(prev_taps, uniforms, s_params)
+
+        monkeypatch.delenv(bd_serve._TAP_UNPAD_ENV, raising=False)
+        b_ids, c_ids, q_p, _logits, r_out, new_taps, _route, f_acc = adapter.fused_round_sampled(
+            drafter_rt=dr_rt,
+            ring=ring,
+            prev_taps_3d=prev_taps,
+            prev_pos=4,
+            anchor=3,
+            pos=4,
+            candidates=k_top,
+            uniforms=uniforms,
+            sampler_params=s_params,
+            read_plan=read_plan_s,
+            committed_tokens=1,
+            verify_width=width,
+            propose_width=width,
+            u_accept=u_acc_mx,
+            u_sample=u_smp_mx,
+            accept_sampler=sampler_s,
+            vocab_size=vocab,
+        )
+        assert tuple(new_taps.shape) == (1, width, 256)
+        assert f_acc is not None
+        dec_arr, ok_arr = f_acc
+        assert bool(ok_arr.item()) is True
+        ref_fr = batched_stochastic_accept_from_step_read(
+            b_ids[0, 1:width],
+            c_ids,
+            q_p,
+            r_out,
+            read_plan_s,
+            sampler_s,
+            u_acc_mx,
+            u_smp_mx,
+            vocab_size=vocab,
+        )
+        assert ref_fr is not None
+        mx.eval(ref_fr[0])
+        assert mx.array_equal(dec_arr, ref_fr[0])
+
+        # Cutoff tie returns ok_arr=False while preserving cand_ids/q_probs/read_out.
+        adapter._round_programs.clear()
+        sr_cfg["reach"] = 4 * k_top
+        ring2 = dr_rt.new_ring(headroom=8)
+        dr_rt.observe(ring2, prompt_taps, position=0, sync=True)
+        _, c_ids2, q_p2, logits2, r_out2, _, _, f_acc2 = adapter.fused_round_sampled(
+            drafter_rt=dr_rt,
+            ring=ring2,
+            prev_taps_3d=prev_taps,
+            prev_pos=4,
+            anchor=3,
+            pos=4,
+            candidates=k_top,
+            uniforms=uniforms,
+            sampler_params=s_params,
+            read_plan=read_plan_s,
+            committed_tokens=1,
+            verify_width=width,
+            propose_width=width,
+            u_accept=u_acc_mx,
+            u_sample=u_smp_mx,
+            accept_sampler=sampler_s,
+            vocab_size=vocab,
+        )
+        assert f_acc2 is not None and bool(f_acc2[1].item()) is False
+        assert tuple(c_ids2.shape) == tuple(c_ids.shape) and c_ids2.shape[0] == drafts and c_ids2.shape[1] >= k_top
+        assert tuple(q_p2.shape) == tuple(q_p.shape) and q_p2.shape[0] == drafts and q_p2.shape[1] >= k_top
+        assert tuple(logits2.shape) == (1, width, vocab)
+        assert len(r_out2) == 4
+
+        # Unfused invocation (u_accept=None) returns fused_accept=None.
+        sr_cfg["reach"] = 0
+        _, _, _, _, _, _, _, f_acc_none = adapter.fused_round_sampled(
+            drafter_rt=dr_rt,
+            ring=ring2,
+            prev_taps_3d=prev_taps,
+            prev_pos=4,
+            anchor=3,
+            pos=4,
+            candidates=k_top,
+            uniforms=uniforms,
+            sampler_params=s_params,
+            read_plan=read_plan_s,
+            committed_tokens=1,
+            verify_width=width,
+            propose_width=width,
+        )
+        assert f_acc_none is None
+
+    # 4) Site key isolation across accept_spec, observe_rows, and tap_pad_max.
+    drafter_k = _make_drafter("pairwise", seed=92, hidden_size=128, intermediate_size=256, block_size=8, vocab_size=vocab)
+    dr_k = FastBlockDrafterRuntime(
+        drafter_k,
+        _SyntheticTargetHead(width=128, vocab_size=vocab, dtype=mx.bfloat16),
+        native_enabled=False,
+        compiled_enabled=True,
+    )
+    ring_k = dr_k.new_ring(headroom=8)
+    fam_a, kin_a, _ = adapter._fused_round_site_keys(
+        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
+        read_plan=read_plan_s, observe_rows=4, tap_pad_max=4, accept_spec=(0.95, vocab),
+    )
+    fam_b, kin_b, _ = adapter._fused_round_site_keys(
+        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
+        read_plan=read_plan_s, observe_rows=4, tap_pad_max=4, accept_spec=(0.80, vocab),
+    )
+    fam_c, kin_c, _ = adapter._fused_round_site_keys(
+        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
+        read_plan=read_plan_s, observe_rows=8, tap_pad_max=4, accept_spec=(0.95, vocab),
+    )
+    _, kin_d, _ = adapter._fused_round_site_keys(
+        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
+        read_plan=read_plan_s, observe_rows=4, tap_pad_max=8, accept_spec=(0.95, vocab),
+    )
+    assert fam_a != fam_b
+    assert fam_a == fam_c
+    assert len({kin_a, kin_b, kin_c, kin_d}) == 4
+
+
+def test_unpadded_observe_rows_matches_padded_ring_kv_and_transitions(monkeypatch) -> None:
+    """Unpadded ``observe_rows == verify_width`` writes exact same ring KV entries at
+    ``[prev_pos : prev_pos + verify_width)`` (including circular wrap-around) without
+    padding to ``block_size``, and transitions cleanly across dynamic widths."""
+
+    from mtplx.block_draft import serve_loop as bd_serve
+
+    block_size = 8
+    verify_width = 4
+    window = 32
+    ring_cap = window + block_size  # 40
+    drafter = _make_drafter(
+        "pairwise",
+        seed=105,
+        hidden_size=128,
+        intermediate_size=256,
+        head_dim=32,
+        num_kv_heads=2,
+        block_size=block_size,
+        window=window,
+        causal=True,
+        dtype=mx.bfloat16,
+    )
+    t_head = _SyntheticTargetHead(width=128, vocab_size=VOCAB, dtype=mx.bfloat16)
+    dr_rt = FastBlockDrafterRuntime(drafter, t_head, native_enabled=False, compiled_enabled=True)
+
+    # Validation bounds on observe_rows.
+    for bad_rows in (0, block_size + 1):
+        with pytest.raises(ValueError, match="observe_rows"):
+            dr_rt.build_fused_observe_propose_greedy_callable(
+                ring_cap=ring_cap, width=8, ring_dtype=mx.bfloat16, observe_rows=bad_rows
+            )
+        with pytest.raises(ValueError, match="observe_rows"):
+            dr_rt.build_fused_observe_propose_sampled_callable(
+                ring_cap=ring_cap, width=8, ring_dtype=mx.bfloat16, observe_rows=bad_rows
+            )
+
+    fn_unpad = mx.compile(
+        dr_rt.build_fused_observe_propose_greedy_callable(
+            ring_cap=ring_cap,
+            width=8,
+            ring_dtype=mx.bfloat16,
+            propose_block_size=verify_width,
+            observe_rows=verify_width,
+        )
+    )
+    fn_pad = mx.compile(
+        dr_rt.build_fused_observe_propose_greedy_callable(
+            ring_cap=ring_cap,
+            width=8,
+            ring_dtype=mx.bfloat16,
+            propose_block_size=verify_width,
+            observe_rows=block_size,
+        )
+    )
+
+    mx.random.seed(106)
+    taps_w4 = (mx.random.normal((1, verify_width, 256)) * 0.2).astype(mx.bfloat16)
+    junk_tail = (mx.random.normal((1, block_size - verify_width, 256)) * 3.0).astype(mx.bfloat16)
+    taps_padded = mx.concatenate([taps_w4, junk_tail], axis=1)
+    mx.eval(taps_w4, taps_padded)
+
+    # Test both interior position (prev_pos=6) and circular wrap-around (prev_pos=38 -> slots 38,39,0,1).
+    for prev_pos, ring_start, keep in ((6, 0, 3), (38, 10, 3)):
+        ring_end = prev_pos + keep
+        init_taps = (mx.random.normal((prev_pos, 256)) * 0.15).astype(mx.bfloat16)
+        ring_u = dr_rt.new_ring(headroom=block_size)
+        dr_rt.observe(ring_u, init_taps, position=0, sync=True)
+        ring_p = ring_u.clone()
+        ring_ref = ring_u.clone()
+        dr_rt.observe(ring_ref, taps_w4[0], position=prev_pos, sync=True)
+
+        flat_u = [arr for pair in zip(ring_u.keys, ring_u.values) for arr in pair]
+        flat_p = [arr for pair in zip(ring_p.keys, ring_p.values) for arr in pair]
+        prev_kv_snap = [mx.array(a) for a in flat_u]
+        mx.eval(*prev_kv_snap)
+
+        args_common = (
+            mx.array([prev_pos], dtype=mx.int32),
+            mx.array([[5]], dtype=mx.int32),
+            mx.array([ring_end], dtype=mx.int32),
+            mx.array([ring_start], dtype=mx.int32),
+            mx.array([ring_end], dtype=mx.int32),
+        )
+        out_u = fn_unpad(taps_w4, *args_common, *flat_u)
+        out_p = fn_pad(taps_padded, *args_common, *flat_p)
+        mx.eval(*out_u, *out_p)
+
+        written_slots = [(prev_pos + r) % ring_cap for r in range(verify_width)]
+        untouched_slots = [p % ring_cap for p in range(ring_start, prev_pos)]
+        assert set(written_slots).isdisjoint(set(untouched_slots))
+
+        for layer_i in range(drafter.spec.num_layers):
+            ku, vu = out_u[1 + 2 * layer_i], out_u[2 + 2 * layer_i]
+            kp, vp = out_p[1 + 2 * layer_i], out_p[2 + 2 * layer_i]
+            k_ref, v_ref = ring_ref.keys[layer_i], ring_ref.values[layer_i]
+            k_before, v_before = prev_kv_snap[2 * layer_i], prev_kv_snap[2 * layer_i + 1]
+            # Exact bit-identity vs observe(taps_w4) on every written slot.
+            w_idx = mx.array(written_slots, dtype=mx.int32)
+            assert mx.array_equal(mx.take(ku, w_idx, axis=2), mx.take(k_ref, w_idx, axis=2))
+            assert mx.array_equal(mx.take(vu, w_idx, axis=2), mx.take(v_ref, w_idx, axis=2))
+            # Matches padded block_size=8 observe on [prev_pos : prev_pos + 4) (trailing junk ignored).
+            np.testing.assert_allclose(
+                np.asarray(mx.take(ku, w_idx, axis=2).astype(mx.float32)),
+                np.asarray(mx.take(kp, w_idx, axis=2).astype(mx.float32)),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+            np.testing.assert_allclose(
+                np.asarray(mx.take(vu, w_idx, axis=2).astype(mx.float32)),
+                np.asarray(mx.take(vp, w_idx, axis=2).astype(mx.float32)),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+            # Valid committed prefix [ring_start, prev_pos) is completely untouched.
+            u_idx = mx.array(untouched_slots, dtype=mx.int32)
+            assert mx.array_equal(mx.take(ku, u_idx, axis=2), mx.take(k_before, u_idx, axis=2))
+            assert mx.array_equal(mx.take(vu, u_idx, axis=2), mx.take(v_before, u_idx, axis=2))
+
+    # Dynamic width transitions in adapter.fused_round_greedy (4 -> 6 -> 4) and rollback toggle.
+    _rt, adapter = _make_compiled_stub_adapter(block_size=block_size, vocab_size=VOCAB)
+    ring_g = dr_rt.new_ring(headroom=block_size)
+    dr_rt.observe(ring_g, (mx.random.normal((4, 256)) * 0.15).astype(mx.bfloat16), position=0, sync=True)
+    monkeypatch.delenv(bd_serve._TAP_UNPAD_ENV, raising=False)
+    t_prev = mx.zeros((1, 4, 256), dtype=ring_g.dtype)
+    mx.eval(t_prev)
+    _, _, _, t_after_4, _ = adapter.fused_round_greedy(
+        drafter_rt=dr_rt, ring=ring_g, prev_taps_3d=t_prev, prev_pos=4,
+        anchor=2, pos=4, candidates=8, committed_tokens=1, verify_width=4,
+    )
+    assert tuple(t_after_4.shape) == (1, 4, 256)
+    ring_g.end = 6
+    _, _, _, t_after_6, _ = adapter.fused_round_greedy(
+        drafter_rt=dr_rt, ring=ring_g, prev_taps_3d=t_after_4, prev_pos=4,
+        anchor=3, pos=6, candidates=8, committed_tokens=3, verify_width=6,
+    )
+    assert tuple(t_after_6.shape) == (1, 6, 256)
+    ring_g.end = 8
+    _, _, _, t_back_4, _ = adapter.fused_round_greedy(
+        drafter_rt=dr_rt, ring=ring_g, prev_taps_3d=t_after_6, prev_pos=6,
+        anchor=4, pos=8, candidates=8, committed_tokens=5, verify_width=4,
+    )
+    assert tuple(t_back_4.shape) == (1, 4, 256)
+
+    # Rollback toggle MTPLX_BLOCK_DRAFT_TAP_UNPAD=0 restores block_size padding.
+    monkeypatch.setenv(bd_serve._TAP_UNPAD_ENV, "0")
+    ring_g.end = 10
+    _, _, _, t_padded_out, _ = adapter.fused_round_greedy(
+        drafter_rt=dr_rt, ring=ring_g, prev_taps_3d=t_back_4, prev_pos=8,
+        anchor=5, pos=10, candidates=8, committed_tokens=7, verify_width=4,
+    )
+    assert tuple(t_padded_out.shape) == (1, block_size, 256)
+
+    with pytest.raises(ValueError, match="out of range"):
+        adapter.fused_round_greedy(
+            drafter_rt=dr_rt,
+            ring=ring_g,
+            prev_taps_3d=mx.zeros((1, block_size + 1, 256), dtype=ring_g.dtype),
+            prev_pos=10,
+            anchor=5,
+            pos=10,
+            candidates=8,
+            committed_tokens=7,
+            verify_width=4,
+        )
+
+
+def test_quantized_linear_call_routing(monkeypatch) -> None:
+    """``_quantized_linear_call`` leaves ``Had32QuantizedLinear``, biased layers, and
+    ``bits in (2, 3, 8)`` untouched while routing eligible 4-bit layers via ``nax_q4_matmul``."""
+
+    from mtplx.block_draft.runtime import _quantized_linear_call
+    from mtplx.kernels import nax_verify_qmm as nvq
+
+    mx.random.seed(303)
+    lin = nn.Linear(128, 64, bias=False)
+    lin.weight = (mx.random.normal((64, 128)) * 0.1).astype(mx.bfloat16)
+    lin_bias = nn.Linear(128, 64, bias=True)
+    lin_bias.weight = lin.weight
+    lin_bias.bias = (mx.random.normal((64,)) * 0.05).astype(mx.bfloat16)
+    x = (mx.random.normal((1, 4, 128)) * 0.25).astype(mx.bfloat16)
+    mx.eval(lin.weight, lin_bias.weight, lin_bias.bias, x)
+
+    calls = {"supported": 0, "matmul": 0, "allow": True}
+    sentinel = mx.full((1, 4, 64), 7.5, dtype=mx.bfloat16)
+    mx.eval(sentinel)
+
+    def _spy_supported(x_in, w, s, b, *, group_size=64, bits=4, mode="affine", **_kw):
+        calls["supported"] += 1
+        assert tuple(x_in.shape) == (1, 4, 128)
+        assert bits == 4 and group_size == 64 and mode == "affine"
+        assert b is not None
+        return bool(calls["allow"])
+
+    def _spy_matmul(x_in, w, s, b, *, group_size=64):
+        calls["matmul"] += 1
+        assert group_size == 64
+        return sentinel
+
+    monkeypatch.setattr(nvq, "nax_q4_supported", _spy_supported)
+    monkeypatch.setattr(nvq, "nax_q4_matmul", _spy_matmul)
+
+    # 1) Had32QuantizedLinear (4-bit) must bypass NAX and call mod(x) directly.
+    h32_q4 = Had32QuantizedLinear.from_linear(lin, group_size=64, bits=4, mode="affine")
+    y_h32 = _quantized_linear_call(h32_q4, x)
+    y_h32_ref = h32_q4(x)
+    mx.eval(y_h32, y_h32_ref)
+    assert calls["supported"] == 0 and calls["matmul"] == 0
+    assert mx.array_equal(y_h32, y_h32_ref)
+
+    # 2) Non-4-bit QuantizedLinear (bits in (2, 3, 8)) must never touch nax_q4_*.
+    for bits in (2, 3, 8):
+        q_mod = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=bits, mode="affine")
+        y_q = _quantized_linear_call(q_mod, x)
+        y_q_ref = mx.quantized_matmul(
+            x, q_mod.weight, q_mod.scales, q_mod.biases,
+            transpose=True, group_size=64, bits=bits, mode="affine",
+        )
+        mx.eval(y_q, y_q_ref)
+        assert calls["supported"] == 0 and calls["matmul"] == 0
+        assert mx.array_equal(y_q, y_q_ref)
+
+    # 3) Biased 4-bit QuantizedLinear must call mod(x) directly.
+    q4_bias = nn.QuantizedLinear.from_linear(lin_bias, group_size=64, bits=4, mode="affine")
+    y_b = _quantized_linear_call(q4_bias, x)
+    y_b_ref = q4_bias(x)
+    mx.eval(y_b, y_b_ref)
+    assert calls["supported"] == 0 and calls["matmul"] == 0
+    assert mx.array_equal(y_b, y_b_ref)
+
+    # 4) Bias-free 4-bit QuantizedLinear routes to nax_q4_matmul when supported=True.
+    q4_mod = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4, mode="affine")
+    calls["allow"] = True
+    y_nax = _quantized_linear_call(q4_mod, x)
+    mx.eval(y_nax)
+    assert calls["supported"] == 1 and calls["matmul"] == 1
+    assert mx.array_equal(y_nax, sentinel)
+
+    # 5) Bias-free 4-bit QuantizedLinear falls back to mx.quantized_matmul when supported=False.
+    calls["allow"] = False
+    y_fb = _quantized_linear_call(q4_mod, x)
+    y_fb_ref = mx.quantized_matmul(
+        x, q4_mod.weight, q4_mod.scales, q4_mod.biases,
+        transpose=True, group_size=64, bits=4, mode="affine",
+    )
+    mx.eval(y_fb, y_fb_ref)
+    assert calls["supported"] == 2 and calls["matmul"] == 1
+    assert mx.array_equal(y_fb, y_fb_ref)
+
+
+def test_prepare_qwen4_ple_aux_routes_zero_copy_native_ssd_gather() -> None:
+    """``_prepare_qwen4_ple_aux_for_layer`` uses ``PleSsdTable.gather_dequant_mlx_sync``
+    when no hot cache is active, and honors the hot-cache fallback when enabled."""
+
+    from mtplx.block_draft.serve_loop import _prepare_qwen4_ple_aux_for_layer
+
+    mx.random.seed(404)
+    raw = (mx.random.normal((64, 32)) * 0.25).astype(mx.bfloat16)
+    w_q, s_q, b_q = mx.quantize(raw, group_size=32, bits=4, mode="affine")
+    deq_table = mx.dequantize(w_q, s_q, b_q, group_size=32, bits=4, mode="affine").astype(mx.bfloat16)
+    mx.eval(w_q, s_q, b_q, deq_table)
+    w_np = np.asarray(w_q, dtype=np.uint32)
+    s_np = np.asarray(s_q.view(mx.uint16), dtype=np.uint16)
+    b_np = np.asarray(b_q.view(mx.uint16), dtype=np.uint16)
+
+    counters = {"native": 0, "rows_matrices": 0}
+
+    class _FakeNativeSsd:
+        closed = False
+
+        def gather_dequant_mlx_sync(self, flat_c: np.ndarray, dt_str: str) -> mx.array:
+            counters["native"] += 1
+            assert dt_str == "bfloat16"
+            assert flat_c.dtype == np.int64 and flat_c.flags.c_contiguous
+            out = deq_table[mx.array(flat_c, dtype=mx.int32)]
+            mx.eval(out)
+            return out
+
+    class _FakeSidecar:
+        bits = 4
+        group_size = 32
+        dtype_tag = "BF16"
+        _use_segmented_gather = False
+        _maps = {"scales": (None, "BF16")}
+        _flat_hot = None
+        _hot_cap_rows = 0
+        _native_ssd = _FakeNativeSsd()
+        native_gathers = 0
+
+        def _rows_matrices(self, flat_ids, names):
+            counters["rows_matrices"] += 1
+            return {
+                "weight": w_np[flat_ids],
+                "scales": s_np[flat_ids],
+                "biases": b_np[flat_ids],
+            }
+
+    sidecar = _FakeSidecar()
+    mult = np.array([1000003, 2000003, 3000017], dtype=np.int64)
+    sizes = np.array([16, 16, 16, 16], dtype=np.int64)
+    offs = np.array([0, 16, 32, 48], dtype=np.int64)
+    ple_emb = SimpleNamespace(
+        ngram_embedding=SimpleNamespace(_sidecar=sidecar),
+        context_len=2,
+        eos_id=0,
+        ngram_size=3,
+        heads_per_ngram=2,
+        _np_consts=lambda: (mult, sizes, offs),
+    )
+    ple = SimpleNamespace(
+        ple_embedding=ple_emb,
+        NGRAM_IDX=3,
+        norm_key=SimpleNamespace(weight=mx.ones((32,), dtype=mx.bfloat16)),
+    )
+    text_model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(ple=ple)]))
+    prev_np = np.array([[1, 2]], dtype=np.int64)
+    block = [3, 4, 5, 6]
+
+    emb_native = _prepare_qwen4_ple_aux_for_layer(
+        text_model, 0, block, [None],
+        host_prev_np=prev_np, block_tokens=block, out_dtype=mx.bfloat16,
+    )
+    assert counters == {"native": 1, "rows_matrices": 0}
+    assert sidecar.native_gathers == 1
+    assert tuple(emb_native.shape) == (1, 4, 128)
+    assert emb_native.dtype == mx.bfloat16
+
+    # With hot cache active, falls back to _rows_matrices + CPU dequant with bit-exact parity.
+    sidecar._hot_cap_rows = 64
+    emb_fb = _prepare_qwen4_ple_aux_for_layer(
+        text_model, 0, block, [None],
+        host_prev_np=prev_np, block_tokens=block, out_dtype=mx.bfloat16,
+    )
+    assert counters == {"native": 1, "rows_matrices": 1}
+    assert tuple(emb_fb.shape) == (1, 4, 128)
+    assert emb_fb.dtype == mx.bfloat16
+    assert mx.array_equal(emb_native, emb_fb)

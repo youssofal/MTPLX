@@ -8,8 +8,11 @@ import struct
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
+from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU, SwitchLinear
 
 from mtplx.commands.forge_split_h32 import (
     EXPECTED_VISION_TENSORS,
@@ -32,6 +35,9 @@ from mtplx.kernels.split_lm_head import (
     validate_permutation,
 )
 from mtplx.quant_hadamard import (
+    HADAMARD_SIGNS_SUFFIX,
+    HadamardRotatedQuantizedLinear,
+    HadamardRotatedSwitchQuantizedLinear,
     M1_THREADGROUP_LIMIT,
     affine_wls_quantize,
     fwht_block,
@@ -39,6 +45,9 @@ from mtplx.quant_hadamard import (
     fwht_threadgroup_size,
     hadamard_dequantize_affine,
     hadamard_quantize_affine,
+    has_active_hadamard_modules,
+    install_hadamard_wrappers,
+    load_hadamard_pack_compat,
     make_incoherence_signs,
     rotate_diagonal_imatrix,
 )
@@ -704,3 +713,574 @@ def test_plan_v5_dry_run_law1_fail_closed(tmp_path: Path) -> None:
     assert plan["vision_source_check"]["count"] == 333
     assert plan["bytes"]["trunk_bytes"] > 0
     assert plan["rotated_module_count"] == 6  # embed, lm_head, in_proj_qkv, gate, up, down
+
+
+# ---------------------------------------------------------------------------
+# Runtime Hadamard wrapper & checkpoint installer tests
+# ---------------------------------------------------------------------------
+
+
+def _cosine_np(a: np.ndarray, b: np.ndarray) -> float:
+    af = a.astype(np.float64).ravel()
+    bf = b.astype(np.float64).ravel()
+    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    return float(np.dot(af, bf) / denom) if denom > 0.0 else 1.0
+
+
+def test_hadamard_rotated_quantized_linear_outlier_accuracy() -> None:
+    rng = np.random.default_rng(20261206)
+    base = rng.normal(0.0, 0.025, size=(128, 256)).astype(np.float32)
+    # One bipolar outlier column per 32-element Hadamard block (two per g=64 group).
+    hot_cols = np.arange(0, 256, 32)
+    base[:, hot_cols] += rng.choice([-1.0, 1.0], size=(128, hot_cols.size)).astype(np.float32) * 4.0
+
+    w_bf16 = mx.array(base, dtype=mx.bfloat16)
+    x_bf16 = mx.array(rng.normal(0.0, 0.3, size=(2, 6, 256)).astype(np.float32), dtype=mx.bfloat16)
+    w_ref_np = np.asarray(w_bf16.astype(mx.float32), dtype=np.float32)
+    x_ref_np = np.asarray(x_bf16.astype(mx.float32), dtype=np.float32)
+    y_ref_np = x_ref_np @ w_ref_np.T
+
+    # Unrotated 4-bit g=64 affine baseline.
+    lin_naive = nn.Linear(256, 128, bias=False)
+    lin_naive.weight = w_bf16
+    q_naive = lin_naive.to_quantized(group_size=64, bits=4, mode="affine")
+    y_naive = q_naive(x_bf16)
+
+    # H32-rotated 4-bit g=64 + ALS/WLS wrapped in HadamardRotatedQuantizedLinear.
+    res = hadamard_quantize_affine(
+        w_bf16,
+        bits=4,
+        group_size=64,
+        block_size=32,
+        seed="runtime-linear-outlier",
+        als_iters=3,
+        scale_dtype=mx.bfloat16,
+        sign_mode="sandwich",
+    )
+    q_rot = nn.Linear(256, 128, bias=False).to_quantized(group_size=64, bits=4, mode="affine")
+    q_rot.weight, q_rot.scales, q_rot.biases = res.weight, res.scales, res.biases
+    wrapped = HadamardRotatedQuantizedLinear(
+        q_rot,
+        block_size=32,
+        signs=res.signs,
+        sign_mode="sandwich",
+        use_metal=True,
+    )
+    assert not isinstance(wrapped, nn.QuantizedLinear)
+    assert not hasattr(wrapped, "to_quantized")
+    assert wrapped.input_dims == 256
+    assert wrapped.output_dims == 128
+    assert wrapped.group_size == 64
+    assert wrapped.bits == 4
+    assert wrapped.mode == "affine"
+    assert wrapped.block_size == 32
+    assert wrapped.sign_mode == "sandwich"
+    assert tuple(wrapped.hadamard_in_signs.shape) == (256,)
+
+    y_h32 = wrapped(x_bf16)
+    mx.eval(y_naive, y_h32)
+    assert y_h32.shape == (2, 6, 128)
+    assert y_h32.dtype == mx.bfloat16
+
+    y_naive_np = np.asarray(y_naive.astype(mx.float32), dtype=np.float32)
+    y_h32_np = np.asarray(y_h32.astype(mx.float32), dtype=np.float32)
+    naive_mse = float(np.mean((y_naive_np - y_ref_np) ** 2))
+    h32_mse = float(np.mean((y_h32_np - y_ref_np) ** 2))
+    cos = _cosine_np(y_h32_np, y_ref_np)
+
+    assert cos > 0.999, f"Expected H32 linear dot cos > 0.999, got {cos:.6f}"
+    assert h32_mse < naive_mse / 4.0, (
+        f"Expected H32 linear MSE > 4x lower than unrotated 4-bit: {h32_mse:.6f} vs {naive_mse:.6f}"
+    )
+
+
+@pytest.mark.parametrize("sign_mode", ["sandwich", "pre", "post"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_hadamard_rotated_quantized_linear_exact_sign_modes(
+    sign_mode: str,
+    with_bias: bool,
+) -> None:
+    rng = np.random.default_rng(310 + len(sign_mode) + int(with_bias))
+    w = mx.array((rng.standard_normal((64, 128)) * 0.05).astype(np.float32), dtype=mx.float32)
+    x = mx.array((rng.standard_normal((2, 3, 128)) * 0.4).astype(np.float32), dtype=mx.float32)
+    res = hadamard_quantize_affine(
+        w,
+        bits=4,
+        group_size=64,
+        block_size=32,
+        seed=f"lin:{sign_mode}",
+        als_iters=2,
+        scale_dtype=mx.float32,
+        sign_mode=sign_mode,
+    )
+    q_lin = nn.Linear(128, 64, bias=with_bias).to_quantized(group_size=64, bits=4, mode="affine")
+    q_lin.weight, q_lin.scales, q_lin.biases = res.weight, res.scales, res.biases
+    bias_np = np.zeros((64,), dtype=np.float32)
+    if with_bias:
+        bias_np = (rng.standard_normal((64,)) * 0.1).astype(np.float32)
+        q_lin.bias = mx.array(bias_np, dtype=mx.float32)
+
+    wrapped = HadamardRotatedQuantizedLinear(
+        q_lin,
+        block_size=32,
+        signs=res.signs,
+        sign_mode=sign_mode,
+        use_metal=True,
+    )
+    got = wrapped(x)
+    x_rot = fwht_block(x, 32, res.signs, sign_mode=sign_mode, use_metal=True)
+    ref_manual = q_lin(x_rot)
+    w_unrot = hadamard_dequantize_affine(
+        res.weight,
+        res.scales,
+        res.biases,
+        res.signs,
+        bits=4,
+        group_size=64,
+        block_size=32,
+        sign_mode=sign_mode,
+        dtype=mx.float32,
+    )
+    mx.eval(got, ref_manual, w_unrot)
+
+    assert bool(mx.array_equal(got, ref_manual))
+    dot_ref = np.asarray(x, dtype=np.float32) @ np.asarray(w_unrot, dtype=np.float32).T + bias_np
+    np.testing.assert_allclose(np.asarray(got, dtype=np.float32), dot_ref, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("sign_mode", ["sandwich", "pre", "post"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_hadamard_rotated_switch_quantized_linear_all_sign_modes(
+    sign_mode: str,
+    with_bias: bool,
+) -> None:
+    rng = np.random.default_rng(910 + len(sign_mode) + int(with_bias))
+    num_experts, out_dims, in_dims = 4, 64, 128
+    w = mx.array(
+        (rng.standard_normal((num_experts, out_dims, in_dims)) * 0.05).astype(np.float32),
+        dtype=mx.float32,
+    )
+    res = hadamard_quantize_affine(
+        w,
+        bits=4,
+        group_size=64,
+        block_size=32,
+        seed=f"switch:{sign_mode}",
+        als_iters=2,
+        scale_dtype=mx.float32,
+        sign_mode=sign_mode,
+    )
+    q_sw = SwitchLinear(
+        input_dims=in_dims,
+        output_dims=out_dims,
+        num_experts=num_experts,
+        bias=with_bias,
+    ).to_quantized(group_size=64, bits=4, mode="affine")
+    q_sw.weight, q_sw.scales, q_sw.biases = res.weight, res.scales, res.biases
+    bias_np = np.zeros((num_experts, out_dims), dtype=np.float32)
+    if with_bias:
+        bias_np = (rng.standard_normal((num_experts, out_dims)) * 0.1).astype(np.float32)
+        q_sw.bias = mx.array(bias_np, dtype=mx.float32)
+
+    wrapped = HadamardRotatedSwitchQuantizedLinear(
+        q_sw,
+        block_size=32,
+        signs=res.signs,
+        sign_mode=sign_mode,
+        use_metal=True,
+    )
+    assert not isinstance(wrapped, QuantizedSwitchLinear)
+    assert not hasattr(wrapped, "to_quantized")
+    assert wrapped.input_dims == in_dims
+    assert wrapped.output_dims == out_dims
+    assert wrapped.num_experts == num_experts
+    assert wrapped.bits == 4
+    assert wrapped.group_size == 64
+    assert wrapped.mode == "affine"
+    assert wrapped.block_size == 32
+    assert wrapped.sign_mode == sign_mode
+
+    w_unrot = hadamard_dequantize_affine(
+        res.weight,
+        res.scales,
+        res.biases,
+        res.signs,
+        bits=4,
+        group_size=64,
+        block_size=32,
+        sign_mode=sign_mode,
+        dtype=mx.float32,
+    )
+    mx.eval(w_unrot)
+    w_unrot_np = np.asarray(w_unrot, dtype=np.float32)
+
+    # 1. Unsorted 5D SwitchGLU decode/verify input shape.
+    x_unsorted_np = (rng.standard_normal((2, 3, 1, 1, in_dims)) * 0.4).astype(np.float32)
+    idx_unsorted_np = rng.integers(0, num_experts, size=(2, 3, 2), dtype=np.uint32)
+    x_unsorted = mx.array(x_unsorted_np, dtype=mx.float32)
+    idx_unsorted = mx.array(idx_unsorted_np, dtype=mx.uint32)
+
+    got_u = wrapped(x_unsorted, idx_unsorted, sorted_indices=False)
+    ref_u_manual = q_sw(
+        fwht_block(x_unsorted, 32, res.signs, sign_mode=sign_mode, use_metal=True),
+        idx_unsorted,
+        sorted_indices=False,
+    )
+    mx.eval(got_u, ref_u_manual)
+    assert bool(mx.array_equal(got_u, ref_u_manual))
+
+    ref_u_np = np.empty((2, 3, 2, 1, out_dims), dtype=np.float32)
+    for b in range(2):
+        for s in range(3):
+            for k in range(2):
+                e = int(idx_unsorted_np[b, s, k])
+                ref_u_np[b, s, k, 0, :] = x_unsorted_np[b, s, 0, 0, :] @ w_unrot_np[e].T + bias_np[e]
+    np.testing.assert_allclose(np.asarray(got_u, dtype=np.float32), ref_u_np, atol=1e-4, rtol=1e-4)
+
+    # 2. Sorted 3D SwitchGLU prefill input shape (sorted_indices=True).
+    x_sorted_np = (rng.standard_normal((72, 1, in_dims)) * 0.4).astype(np.float32)
+    idx_sorted_np = np.sort(rng.integers(0, num_experts, size=(72,), dtype=np.uint32))
+    x_sorted = mx.array(x_sorted_np, dtype=mx.float32)
+    idx_sorted = mx.array(idx_sorted_np, dtype=mx.uint32)
+
+    got_s = wrapped(x_sorted, idx_sorted, sorted_indices=True)
+    ref_s_manual = q_sw(
+        fwht_block(x_sorted, 32, res.signs, sign_mode=sign_mode, use_metal=True),
+        idx_sorted,
+        sorted_indices=True,
+    )
+    mx.eval(got_s, ref_s_manual)
+    assert bool(mx.array_equal(got_s, ref_s_manual))
+
+    ref_s_np = np.empty((72, 1, out_dims), dtype=np.float32)
+    for r in range(72):
+        e = int(idx_sorted_np[r])
+        ref_s_np[r, 0, :] = x_sorted_np[r, 0, :] @ w_unrot_np[e].T + bias_np[e]
+    # mx.array_equal(got_s, ref_s_manual) above proves 0-ULP parity with QuantizedSwitchLinear;
+    # sorted gather_qmm on Apple Silicon accumulates within ~8e-4 of NumPy float32 matmul.
+    np.testing.assert_allclose(np.asarray(got_s, dtype=np.float32), ref_s_np, atol=1.5e-3, rtol=1.5e-3)
+
+
+def test_hadamard_switch_glu_end_to_end_unsorted_and_sorted_bf16() -> None:
+    rng = np.random.default_rng(4242)
+    glu = SwitchGLU(input_dims=128, hidden_dims=64, num_experts=4, bias=False)
+    nn.quantize(glu, group_size=64, bits=4, mode="affine")
+
+    unrot: dict[str, np.ndarray] = {}
+    for name, shape in (
+        ("gate_proj", (4, 64, 128)),
+        ("up_proj", (4, 64, 128)),
+        ("down_proj", (4, 128, 64)),
+    ):
+        w = mx.array((rng.standard_normal(shape) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+        res = hadamard_quantize_affine(
+            w,
+            bits=4,
+            group_size=64,
+            block_size=32,
+            seed=f"glu:{name}",
+            als_iters=2,
+            scale_dtype=mx.bfloat16,
+            sign_mode="sandwich",
+        )
+        proj = getattr(glu, name)
+        proj.weight, proj.scales, proj.biases = res.weight, res.scales, res.biases
+        setattr(
+            glu,
+            name,
+            HadamardRotatedSwitchQuantizedLinear(
+                proj, block_size=32, signs=res.signs, sign_mode="sandwich"
+            ),
+        )
+        w_u = hadamard_dequantize_affine(
+            res.weight,
+            res.scales,
+            res.biases,
+            res.signs,
+            bits=4,
+            group_size=64,
+            block_size=32,
+            sign_mode="sandwich",
+            dtype=mx.float32,
+        )
+        mx.eval(w_u)
+        unrot[name] = np.asarray(w_u, dtype=np.float32)
+
+    for bsz, seq in ((1, 4), (2, 20)):  # indices.size = 8 (unsorted) and 80 (sorted)
+        x_mx = mx.array((rng.standard_normal((bsz, seq, 128)) * 0.4).astype(np.float32), dtype=mx.bfloat16)
+        idx_np = rng.integers(0, 4, size=(bsz, seq, 2), dtype=np.uint32)
+        y_mx = glu(x_mx, mx.array(idx_np, dtype=mx.uint32))
+        mx.eval(y_mx)
+        assert y_mx.shape == (bsz, seq, 2, 128)
+        assert y_mx.dtype == mx.bfloat16
+
+        x_f = np.asarray(x_mx.astype(mx.float32), dtype=np.float32)
+        ref = np.empty((bsz, seq, 2, 128), dtype=np.float32)
+        for b in range(bsz):
+            for s in range(seq):
+                for k in range(2):
+                    e = int(idx_np[b, s, k])
+                    g = x_f[b, s] @ unrot["gate_proj"][e].T
+                    u = x_f[b, s] @ unrot["up_proj"][e].T
+                    h = (g / (1.0 + np.exp(-g))) * u
+                    ref[b, s, k] = h @ unrot["down_proj"][e].T
+        cos = _cosine_np(np.asarray(y_mx.astype(mx.float32), dtype=np.float32), ref)
+        assert cos > 0.999, f"SwitchGLU rotated parity failed for ({bsz}, {seq}): cos={cos:.6f}"
+
+
+def test_install_hadamard_wrappers_schema_prefix_and_strict_load() -> None:
+    vocab_spec = SplitPrecisionVocabSpec(
+        vocab_size=128,
+        hidden_size=128,
+        hot_count=16,
+        hot_bits=8,
+        cold_bits=4,
+        hot_group_size=64,
+        cold_group_size=64,
+        hot_block_size=128,
+        cold_block_size=32,
+        scale_dtype="bfloat16",
+        signs_dtype="int8",
+        seed=4042,
+    )
+
+    class _LinearAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_proj_qkv = nn.Linear(128, 128, bias=False)
+            self.in_proj_a = nn.Linear(128, 32, bias=False)
+
+    class _SharedExpert(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_proj = nn.Linear(128, 64, bias=False)
+
+    class _MoeBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shared_expert = _SharedExpert()
+            self.switch_mlp = SwitchGLU(input_dims=128, hidden_dims=64, num_experts=4, bias=False)
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear_attn = _LinearAttn()
+            self.mlp = _MoeBlock()
+
+    class _InnerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = SplitPrecisionEmbedding(vocab_spec)
+            self.layers = [_Layer()]
+
+    class _TextModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _InnerModel()
+            self.lm_head = SplitPrecisionLMHead(vocab_spec)
+
+    class _HouseModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = _TextModel()
+
+    # Exact forge_split_h32.py quantization + hadamard emission layout.
+    rng = np.random.default_rng(7070)
+    src = _HouseModel()
+    per_module_bits = {
+        "language_model.model.layers.0.linear_attn.in_proj_qkv": 8,
+        "language_model.model.layers.0.mlp.shared_expert.gate_proj": 4,
+        "language_model.model.layers.0.mlp.switch_mlp.gate_proj": 4,
+        "language_model.model.layers.0.mlp.switch_mlp.up_proj": 4,
+        "language_model.model.layers.0.mlp.switch_mlp.down_proj": 4,
+    }
+    extra_signs: dict[str, mx.array] = {}
+    hadamard_modules: dict[str, dict[str, object]] = {
+        "language_model.model.embed_tokens": {"axis": "in", "block_size": 32},
+        "language_model.lm_head": {"axis": "in", "block_size": 32},
+    }
+    for path, bits in per_module_bits.items():
+        parts = path.split(".")
+        parent: object = src
+        for seg in parts[:-1]:
+            parent = parent[int(seg)] if seg.isdigit() else getattr(parent, seg)  # type: ignore[index]
+        leaf = parts[-1]
+        orig = getattr(parent, leaf)
+        w = mx.array((rng.standard_normal(orig.weight.shape) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+        mode = "pre" if path.endswith("shared_expert.gate_proj") else "sandwich"
+        res = hadamard_quantize_affine(
+            w,
+            bits=bits,
+            group_size=64,
+            block_size=32,
+            seed=f"4042:{path}",
+            als_iters=1,
+            scale_dtype=mx.bfloat16,
+            sign_mode=mode,
+            signs_dtype=mx.int8,
+            compute_stats=False,
+        )
+        q_mod = orig.to_quantized(group_size=64, bits=bits, mode="affine")
+        q_mod.weight, q_mod.scales, q_mod.biases = res.weight, res.scales, res.biases
+        setattr(parent, leaf, q_mod)
+        extra_signs[f"{path}.{HADAMARD_SIGNS_SUFFIX}"] = res.signs
+        entry: dict[str, object] = {"axis": "in", "block_size": 32}
+        if mode != "sandwich":
+            entry["sign_mode"] = mode
+        hadamard_modules[path] = entry
+
+    saved_weights: dict[str, mx.array] = dict(tree_flatten(src.parameters()))
+    saved_weights.update(extra_signs)
+    mx.eval(list(saved_weights.values()))
+
+    # Exact config.json["hadamard"] schema from forge_split_h32.py.
+    hadamard_cfg = {
+        "enabled": True,
+        "version": 1,
+        "sign_mode": "sandwich",
+        "signs_dtype": "int8",
+        "signs_suffix": "hadamard_in_signs",
+        "dense_block_size": 32,
+        "expert_block_size": 32,
+        "vocab_hot_block_size": 128,
+        "vocab_cold_block_size": 32,
+        "seed": 4042,
+        "runtime_compat": False,
+        "modules": hadamard_modules,
+    }
+    full_config = {
+        "model_type": "qwen4_moe",
+        "quantization": {
+            "group_size": 64,
+            "bits": 4,
+            "mode": "affine",
+            "language_model.model.layers.0.linear_attn.in_proj_qkv": {"group_size": 64, "bits": 8},
+        },
+        "hadamard": hadamard_cfg,
+    }
+
+    assert has_active_hadamard_modules(full_config) is True
+    assert has_active_hadamard_modules(None) is False
+    assert has_active_hadamard_modules({"hadamard": {"enabled": False, "modules": hadamard_modules}}) is False
+    assert has_active_hadamard_modules({"hadamard": {"enabled": True, "modules": {}}}) is False
+
+    def _quantize_for_weights(m: nn.Module, w_map: dict[str, mx.array]) -> None:
+        def _pred(p: str, mod: nn.Module) -> bool | dict[str, int]:
+            if not hasattr(mod, "to_quantized"):
+                return False
+            if f"{p}.scales" not in w_map:
+                return False
+            if p.endswith("in_proj_qkv"):
+                return {"group_size": 64, "bits": 8}
+            return True
+
+        nn.quantize(m, group_size=64, bits=4, mode="affine", class_predicate=_pred)
+
+    # 1. Full Model (with language_model. prefix): exact key match + load_weights(strict=True).
+    dst = _HouseModel()
+    _quantize_for_weights(dst, saved_weights)
+    summary = install_hadamard_wrappers(dst, hadamard_cfg, strict=True)
+    assert summary == {"installed": 5, "linear": 2, "switch": 3, "skipped_split_vocab": 2}
+
+    dst_keys = set(tree_flatten(dst.parameters(), destination={}).keys())
+    src_keys = set(saved_weights.keys())
+    assert dst_keys - src_keys == set(), f"Missing weights: {sorted(dst_keys - src_keys)}"
+    assert src_keys - dst_keys == set(), f"Extra weights: {sorted(src_keys - dst_keys)}"
+    for path in per_module_bits:
+        for suffix in ("weight", "scales", "biases", "hadamard_in_signs"):
+            assert f"{path}.{suffix}" in dst_keys
+        assert f"{path}.inner.weight" not in dst_keys
+
+    dst.load_weights(list(saved_weights.items()), strict=True)
+    layer0 = dst.language_model.model.layers[0]
+    assert isinstance(layer0.linear_attn.in_proj_qkv, HadamardRotatedQuantizedLinear)
+    assert isinstance(layer0.linear_attn.in_proj_a, nn.Linear)
+    assert isinstance(layer0.mlp.shared_expert.gate_proj, HadamardRotatedQuantizedLinear)
+    assert layer0.mlp.shared_expert.gate_proj.sign_mode == "pre"
+    assert isinstance(layer0.mlp.switch_mlp.gate_proj, HadamardRotatedSwitchQuantizedLinear)
+    assert isinstance(dst.language_model.model.embed_tokens, SplitPrecisionEmbedding)
+    assert isinstance(dst.language_model.lm_head, SplitPrecisionLMHead)
+
+    qkv_key = "language_model.model.layers.0.linear_attn.in_proj_qkv.hadamard_in_signs"
+    assert bool(mx.array_equal(layer0.linear_attn.in_proj_qkv.hadamard_in_signs, saved_weights[qkv_key]))
+
+    # Forward matches manually rotated source quantized projection bit-exactly.
+    x = mx.array((rng.standard_normal((2, 128)) * 0.3).astype(np.float32), dtype=mx.bfloat16)
+    src_qkv = src.language_model.model.layers[0].linear_attn.in_proj_qkv
+    y_got = layer0.linear_attn.in_proj_qkv(x)
+    y_ref = src_qkv(fwht_block(x, 32, saved_weights[qkv_key], sign_mode="sandwich"))
+    mx.eval(y_got, y_ref)
+    assert bool(mx.array_equal(y_got, y_ref))
+
+    # Idempotent re-install with matching config; fail closed on conflicting block_size.
+    assert install_hadamard_wrappers(dst, hadamard_cfg, strict=True) == {
+        "installed": 0,
+        "linear": 0,
+        "switch": 0,
+        "skipped_split_vocab": 2,
+    }
+    bad_block_cfg = {
+        **hadamard_cfg,
+        "modules": {"language_model.model.layers.0.linear_attn.in_proj_qkv": {"axis": "in", "block_size": 64}},
+    }
+    with pytest.raises(ValueError, match="already wrapped"):
+        install_hadamard_wrappers(dst, bad_block_cfg, strict=True)
+
+    # 2. Bare TextModel (strips language_model. prefix) via load_hadamard_pack_compat.
+    stripped_weights = {
+        k[len("language_model.") :]: v for k, v in saved_weights.items()
+    }
+    dst_text = _HouseModel().language_model
+    _quantize_for_weights(dst_text, stripped_weights)
+    sum_text = load_hadamard_pack_compat(dst_text, stripped_weights, full_config, strict=True)
+    assert sum_text == {"installed": 5, "linear": 2, "switch": 3, "skipped_split_vocab": 2}
+
+    # 3. Unprefixed metadata on full Model (adds language_model. prefix).
+    unprefixed_cfg = {
+        **hadamard_cfg,
+        "modules": {k[len("language_model.") :]: v for k, v in hadamard_modules.items()},
+    }
+    dst_house2 = _HouseModel()
+    _quantize_for_weights(dst_house2, saved_weights)
+    sum_h2 = load_hadamard_pack_compat(dst_house2, saved_weights, unprefixed_cfg, strict=True)
+    assert sum_h2 == {"installed": 5, "linear": 2, "switch": 3, "skipped_split_vocab": 2}
+
+    # 4. Preserves pre-attached hadamard_in_signs tensor when signs=None.
+    q_pre = nn.Linear(128, 64, bias=False).to_quantized(group_size=64, bits=4, mode="affine")
+    custom_signs = make_incoherence_signs(128, seed="pre-attached", dtype=mx.int8)
+    q_pre.hadamard_in_signs = custom_signs
+    wrapped_pre = HadamardRotatedQuantizedLinear(q_pre, block_size=32)
+    assert bool(mx.array_equal(wrapped_pre.hadamard_in_signs, custom_signs))
+
+    # 5. Disabled / empty no-ops and fail-closed guards.
+    fresh = _HouseModel()
+    assert install_hadamard_wrappers(fresh, None) == {
+        "installed": 0, "linear": 0, "switch": 0, "skipped_split_vocab": 0,
+    }
+    assert install_hadamard_wrappers(fresh, {**hadamard_cfg, "enabled": False}) == {
+        "installed": 0, "linear": 0, "switch": 0, "skipped_split_vocab": 0,
+    }
+    # Unquantized nn.Linear fails closed under strict=True, skipped under strict=False.
+    with pytest.raises(TypeError, match="unsupported type"):
+        install_hadamard_wrappers(fresh, hadamard_cfg, strict=True)
+    assert install_hadamard_wrappers(fresh, hadamard_cfg, strict=False) == {
+        "installed": 0, "linear": 0, "switch": 0, "skipped_split_vocab": 2,
+    }
+    with pytest.raises(KeyError, match="not found"):
+        install_hadamard_wrappers(
+            fresh,
+            {"enabled": True, "modules": {"language_model.model.layers.99.nope": {"axis": "in", "block_size": 32}}},
+            strict=True,
+        )
+    assert install_hadamard_wrappers(
+        fresh,
+        {"enabled": True, "modules": {"language_model.model.layers.99.nope": {"axis": "in", "block_size": 32}}},
+        strict=False,
+    ) == {"installed": 0, "linear": 0, "switch": 0, "skipped_split_vocab": 0}
+    with pytest.raises(ValueError, match="axis"):
+        install_hadamard_wrappers(
+            dst,
+            {"enabled": True, "modules": {"language_model.model.layers.0.linear_attn.in_proj_qkv": {"axis": "out", "block_size": 32}}},
+        )
+    with pytest.raises(ValueError, match="signs_suffix"):
+        install_hadamard_wrappers(dst, {**hadamard_cfg, "signs_suffix": "wrong_suffix"})

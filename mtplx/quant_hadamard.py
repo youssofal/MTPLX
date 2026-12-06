@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from mtplx.kernels.hc_prefill import device_threadgroup_cap
@@ -29,8 +31,22 @@ SUPPORTED_BLOCK_SIZES: tuple[int, ...] = (32, 64, 128)
 SUPPORTED_SIGN_MODES: tuple[str, ...] = ("sandwich", "pre", "post")
 SUPPORTED_QUANT_BITS: tuple[int, ...] = (2, 3, 4, 5, 6, 8)
 DEFAULT_SHRINKS: tuple[float, ...] = (1.0, 0.94, 0.88, 0.82, 0.76, 0.70, 0.64)
+HADAMARD_SIGNS_SUFFIX = "hadamard_in_signs"
 M1_THREADGROUP_LIMIT = 704
 _MAX_FWHT_THREADGROUP = 256
+
+_SIGNS_DTYPE_MAP: dict[str, mx.Dtype] = {
+    "int8": mx.int8,
+    "i8": mx.int8,
+    "bfloat16": mx.bfloat16,
+    "bf16": mx.bfloat16,
+    "float16": mx.float16,
+    "fp16": mx.float16,
+    "f16": mx.float16,
+    "float32": mx.float32,
+    "fp32": mx.float32,
+    "f32": mx.float32,
+}
 
 
 class HadamardQuantResult(tuple):
@@ -754,9 +770,654 @@ def hadamard_quantize_affine(
     )
 
 
+# ---------------------------------------------------------------------------
+# Runtime wrappers & checkpoint installer for Forge v5 Hadamard-rotated packs
+# ---------------------------------------------------------------------------
+
+
+def _resolve_signs_dtype(dtype: str | mx.Dtype) -> mx.Dtype:
+    if isinstance(dtype, mx.Dtype):
+        if dtype not in (mx.int8, mx.bfloat16, mx.float16, mx.float32):
+            raise ValueError(f"Unsupported signs_dtype={dtype!r}")
+        return dtype
+    key = str(dtype).strip().lower()
+    if key not in _SIGNS_DTYPE_MAP:
+        raise ValueError(f"Unsupported signs_dtype={dtype!r}")
+    return _SIGNS_DTYPE_MAP[key]
+
+
+def _resolve_quantized_in_dims(
+    weight: mx.array,
+    scales: mx.array,
+    *,
+    bits: int,
+    group_size: int,
+    expected_ndim: int,
+    cls_name: str,
+) -> int:
+    if weight.ndim != expected_ndim or scales.ndim != expected_ndim:
+        raise ValueError(
+            f"{cls_name} requires {expected_ndim}D weight/scales, "
+            f"got weight={tuple(weight.shape)} scales={tuple(scales.shape)}"
+        )
+    if weight.shape[:-1] != scales.shape[:-1]:
+        raise ValueError(
+            f"{cls_name} leading shape mismatch: "
+            f"weight={tuple(weight.shape)} vs scales={tuple(scales.shape)}"
+        )
+    if bits not in SUPPORTED_QUANT_BITS:
+        raise ValueError(
+            f"{cls_name} unsupported bits={bits!r}; expected one of {SUPPORTED_QUANT_BITS}"
+        )
+    if group_size <= 0:
+        raise ValueError(f"{cls_name} group_size must be positive, got {group_size!r}")
+    in_dims = int(scales.shape[-1]) * int(group_size)
+    if int(weight.shape[-1]) * 32 != in_dims * int(bits):
+        raise ValueError(
+            f"{cls_name} packed weight width {weight.shape[-1]} inconsistent with "
+            f"in_dims={in_dims} (scales={tuple(scales.shape)}, group_size={group_size}, bits={bits})"
+        )
+    return in_dims
+
+
+def _resolve_or_alloc_signs(
+    module: Any,
+    in_dims: int,
+    block_size: int,
+    signs: mx.array | None,
+    signs_dtype: str | mx.Dtype,
+) -> mx.array:
+    if in_dims % block_size != 0:
+        raise ValueError(
+            f"Input dim {in_dims} is not divisible by Hadamard block_size={block_size}"
+        )
+    resolved = signs
+    if resolved is None:
+        existing = (
+            module.get(HADAMARD_SIGNS_SUFFIX)
+            if isinstance(module, Mapping)
+            else getattr(module, HADAMARD_SIGNS_SUFFIX, None)
+        )
+        if isinstance(existing, mx.array):
+            resolved = existing
+    if resolved is None:
+        return mx.ones((in_dims,), dtype=_resolve_signs_dtype(signs_dtype))
+    if not isinstance(resolved, mx.array):
+        raise TypeError(
+            f"Expected mx.array for {HADAMARD_SIGNS_SUFFIX}, got {type(resolved).__name__}"
+        )
+    if resolved.ndim != 1 or int(resolved.shape[0]) != in_dims:
+        raise ValueError(
+            f"Expected {HADAMARD_SIGNS_SUFFIX} shape ({in_dims},), got {tuple(resolved.shape)}"
+        )
+    return resolved
+
+
+def _init_rotated_quantized_attrs(
+    dst: nn.Module,
+    module: nn.Module,
+    *,
+    expected_ndim: int,
+    block_size: int,
+    signs: mx.array | None,
+    sign_mode: str,
+    signs_dtype: str | mx.Dtype,
+    use_metal: bool,
+) -> None:
+    cls_name = type(dst).__name__
+    weight = module.get("weight") if isinstance(module, Mapping) else getattr(module, "weight", None)
+    scales = module.get("scales") if isinstance(module, Mapping) else getattr(module, "scales", None)
+    if not isinstance(weight, mx.array) or not isinstance(scales, mx.array):
+        raise TypeError(
+            f"{cls_name} requires a quantized module with mx.array weight and scales, "
+            f"got {type(module).__name__}"
+        )
+    if not hasattr(module, "group_size") or not hasattr(module, "bits"):
+        raise TypeError(
+            f"{cls_name} requires group_size and bits attributes on {type(module).__name__}"
+        )
+    group_size = int(module.group_size)
+    bits = int(module.bits)
+    mode = str(getattr(module, "mode", "affine"))
+    in_dims = _resolve_quantized_in_dims(
+        weight,
+        scales,
+        bits=bits,
+        group_size=group_size,
+        expected_ndim=expected_ndim,
+        cls_name=cls_name,
+    )
+    biases = module.get("biases") if isinstance(module, Mapping) else getattr(module, "biases", None)
+    if mode == "affine" and not isinstance(biases, mx.array):
+        raise ValueError(f"{cls_name} with mode='affine' requires an mx.array biases tensor")
+    if biases is not None:
+        if not isinstance(biases, mx.array):
+            raise TypeError(f"{cls_name} expected mx.array biases, got {type(biases).__name__}")
+        if biases.shape != scales.shape:
+            raise ValueError(
+                f"{cls_name} biases shape {tuple(biases.shape)} != scales shape {tuple(scales.shape)}"
+            )
+    b_size = _validate_block_size(block_size)
+    s_mode = _validate_sign_mode(sign_mode)
+    in_signs = _resolve_or_alloc_signs(module, in_dims, b_size, signs, signs_dtype)
+
+    dst.weight = weight
+    dst.scales = scales
+    dst.biases = biases
+    bias = module.get("bias") if isinstance(module, Mapping) else getattr(module, "bias", None)
+    if bias is not None:
+        if not isinstance(bias, mx.array):
+            raise TypeError(f"{cls_name} expected mx.array bias, got {type(bias).__name__}")
+        if tuple(bias.shape) != tuple(weight.shape[:-1]):
+            raise ValueError(
+                f"{cls_name} bias shape {tuple(bias.shape)} != expected {tuple(weight.shape[:-1])}"
+            )
+        dst.bias = bias
+    dst.hadamard_in_signs = in_signs
+    dst.group_size = group_size
+    dst.bits = bits
+    dst.mode = mode
+    dst.block_size = b_size
+    dst.sign_mode = s_mode
+    dst.use_metal = bool(use_metal)
+    dst.freeze()
+
+
+class HadamardRotatedQuantizedLinear(nn.Module):
+    """Input-rotated quantized linear layer matching ``forge_split_h32`` packs.
+
+    Stores ``weight``, ``scales``, ``biases``, optional ``bias``, and
+    ``hadamard_in_signs`` directly as top-level parameters so checkpoint keys
+    (``<path>.{weight,scales,biases,hadamard_in_signs}``) load with
+    ``strict=True`` and zero renaming.
+
+    Intentionally does NOT subclass ``nn.QuantizedLinear`` and omits
+    ``to_quantized`` so ``nn.quantize`` passes and ``isinstance(...,
+    nn.QuantizedLinear)`` unrotated fast paths (such as prefill DQ-GEMM and
+    ``DenseMLP`` verify GEMV) cannot silently bypass input rotation.
+
+    Mathematical note: for every supported ``sign_mode`` (``"sandwich"``,
+    ``"pre"``, ``"post"``), the operator ``Q`` applied by ``fwht_block`` is
+    orthogonal (``Q^T Q = I``). Rotating ``x`` with the SAME ``sign_mode`` used
+    by ``hadamard_quantize_affine`` preserves inner products:
+    ``<Q x, Q w> = x^T Q^T Q w = <x, w>``.
+
+    Caller note for ``qwen4_exp._linear``: the opt-in S-Mode 4-bit NAX verify
+    branch duck-types ``hasattr(module, "weight")`` without checking
+    ``isinstance(module, nn.QuantizedLinear)``; guard it with
+    ``not hasattr(module, "hadamard_in_signs")`` when serving rotated packs.
+    """
+
+    def __init__(
+        self,
+        module: nn.Module,
+        block_size: int = 32,
+        signs: mx.array | None = None,
+        *,
+        sign_mode: str = "sandwich",
+        signs_dtype: str | mx.Dtype = mx.int8,
+        use_metal: bool = True,
+    ) -> None:
+        super().__init__()
+        _init_rotated_quantized_attrs(
+            self,
+            module,
+            expected_ndim=2,
+            block_size=block_size,
+            signs=signs,
+            sign_mode=sign_mode,
+            signs_dtype=signs_dtype,
+            use_metal=use_metal,
+        )
+
+    @property
+    def input_dims(self) -> int:
+        return int(self["scales"].shape[1]) * self.group_size
+
+    @property
+    def output_dims(self) -> int:
+        return int(self["weight"].shape[0])
+
+    def __call__(self, x: mx.array) -> mx.array:
+        x_rot = fwht_block(
+            x,
+            self.block_size,
+            self["hadamard_in_signs"],
+            sign_mode=self.sign_mode,
+            use_metal=self.use_metal,
+        )
+        out = mx.quantized_matmul(
+            x_rot,
+            self["weight"],
+            scales=self["scales"],
+            biases=self.get("biases"),
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        if "bias" in self:
+            out = out + self["bias"]
+        return out
+
+    def _extra_repr(self) -> str:
+        return (
+            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
+            f"bias={'bias' in self}, group_size={self.group_size}, "
+            f"bits={self.bits}, mode={self.mode}, "
+            f"block_size={self.block_size}, sign_mode={self.sign_mode}"
+        )
+
+
+class HadamardRotatedSwitchQuantizedLinear(nn.Module):
+    """Input-rotated quantized MoE switch linear matching ``QuantizedSwitchLinear``.
+
+    Matches ``mlx_lm.models.switch_layers.QuantizedSwitchLinear.__call__``
+    (``(x, indices, sorted_indices=False)``), applying ``fwht_block`` along
+    axis ``-1`` of ``x`` before ``mx.gather_qmm`` (and optional expert bias).
+    Stores ``weight`` (``[E, out, in_packed]``), ``scales``, ``biases``,
+    optional ``bias`` (``[E, out]``), and ``hadamard_in_signs`` (``[in]``)
+    directly as top-level parameters so ``load_weights(..., strict=True)``
+    matches ``forge_split_h32`` safetensors keys with zero renaming and no
+    stale inner-module buffer retention.
+
+    Intentionally does NOT subclass ``QuantizedSwitchLinear`` and omits
+    ``to_quantized``.
+
+    IMPORTANT integration warning for ``mtplx/models/qwen4_exp.py``:
+    When ``has_active_hadamard_modules(config)`` is ``True``, callers MUST
+    disable unrotated fused shortcuts that read ``.weight/.scales/.biases``
+    directly and bypass ``switch_mlp.__call__``:
+    1. ``SparseMoeBlock._v3_affine_panel_projections`` (DEFAULT ON via
+       ``MTPLX_V3_MOE_PANEL=1``) duck-types ``switch_mlp.{gate,up,down_proj}``
+       attributes without checking ``isinstance`` or ``hadamard_in_signs``.
+       Guard it on ``not hasattr(proj, "hadamard_in_signs")`` (or set
+       ``MTPLX_V3_MOE_PANEL=0``).
+    2. Sanitize-time row concatenation (``_fuse_gate_up_sanitize``,
+       ``_fuse_gdn_in_proj_sanitize``, ``_fuse_qsa_qkv_sanitize``) merges
+       projections that carry distinct per-module ``hadamard_in_signs`` seeds
+       and drops per-projection keys. Skip them when ``hadamard.modules`` is
+       non-empty (which also disables ``_FusedGateUpSwitchGLU``-gated
+       ``moe_glu_decode``, ``moe_glu_verify``, and prefill combine shortcuts).
+    3. Stage-3/grouped MoE patches (``_mtplx_moe_grouped_verify``,
+       ``moe_rows``, ``moe_shared``, ``expert_block``) read ``down_proj``
+       weights directly; skip installing them on rotated MoE blocks.
+    """
+
+    def __init__(
+        self,
+        module: nn.Module,
+        block_size: int = 32,
+        signs: mx.array | None = None,
+        *,
+        sign_mode: str = "sandwich",
+        signs_dtype: str | mx.Dtype = mx.int8,
+        use_metal: bool = True,
+    ) -> None:
+        super().__init__()
+        _init_rotated_quantized_attrs(
+            self,
+            module,
+            expected_ndim=3,
+            block_size=block_size,
+            signs=signs,
+            sign_mode=sign_mode,
+            signs_dtype=signs_dtype,
+            use_metal=use_metal,
+        )
+
+    @property
+    def input_dims(self) -> int:
+        return int(self["scales"].shape[2]) * self.group_size
+
+    @property
+    def output_dims(self) -> int:
+        return int(self["weight"].shape[1])
+
+    @property
+    def num_experts(self) -> int:
+        return int(self["weight"].shape[0])
+
+    def __call__(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        sorted_indices: bool = False,
+    ) -> mx.array:
+        x_rot = fwht_block(
+            x,
+            self.block_size,
+            self["hadamard_in_signs"],
+            sign_mode=self.sign_mode,
+            use_metal=self.use_metal,
+        )
+        out = mx.gather_qmm(
+            x_rot,
+            self["weight"],
+            self["scales"],
+            self.get("biases"),
+            rhs_indices=indices,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+            sorted_indices=sorted_indices,
+        )
+        if "bias" in self:
+            out = out + mx.expand_dims(self["bias"][indices], -2)
+        return out
+
+    def _extra_repr(self) -> str:
+        return (
+            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
+            f"num_experts={self.num_experts}, bias={'bias' in self}, "
+            f"group_size={self.group_size}, bits={self.bits}, mode={self.mode}, "
+            f"block_size={self.block_size}, sign_mode={self.sign_mode}"
+        )
+
+
+def _is_split_vocab_module(module: Any) -> bool:
+    if type(module).__name__ in ("SplitPrecisionEmbedding", "SplitPrecisionLMHead"):
+        return True
+    try:
+        from mtplx.kernels.split_lm_head import (
+            SplitPrecisionEmbedding,
+            SplitPrecisionLMHead,
+        )
+    except Exception:
+        return False
+    return isinstance(module, (SplitPrecisionEmbedding, SplitPrecisionLMHead))
+
+
+def _is_quantized_switch_linear(module: Any) -> bool:
+    try:
+        from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+    except Exception:
+        QuantizedSwitchLinear = None  # type: ignore[assignment]
+    if QuantizedSwitchLinear is not None and isinstance(module, QuantizedSwitchLinear):
+        return True
+    if isinstance(module, nn.Module) and not isinstance(
+        module,
+        (
+            nn.QuantizedLinear,
+            HadamardRotatedQuantizedLinear,
+            HadamardRotatedSwitchQuantizedLinear,
+        ),
+    ):
+        w = module.get("weight")
+        s = module.get("scales")
+        if (
+            isinstance(w, mx.array)
+            and isinstance(s, mx.array)
+            and w.ndim == 3
+            and s.ndim == 3
+            and hasattr(module, "group_size")
+            and hasattr(module, "bits")
+        ):
+            return True
+    return False
+
+
+def _lookup_module_slot(root: Any, dotted_path: str) -> tuple[Any, str | int, Any] | None:
+    if not dotted_path:
+        return None
+    parts = dotted_path.split(".")
+    parent: Any = root
+    for seg in parts[:-1]:
+        if seg.isdigit():
+            idx = int(seg)
+            if isinstance(parent, (list, tuple)) and 0 <= idx < len(parent):
+                parent = parent[idx]
+            elif isinstance(parent, Mapping) and seg in parent:
+                parent = parent[seg]
+            else:
+                return None
+        elif isinstance(parent, Mapping) and seg in parent:
+            parent = parent[seg]
+        elif hasattr(parent, seg):
+            parent = getattr(parent, seg)
+        else:
+            return None
+    leaf = parts[-1]
+    if leaf.isdigit():
+        idx = int(leaf)
+        if isinstance(parent, list) and 0 <= idx < len(parent):
+            return parent, idx, parent[idx]
+        if isinstance(parent, Mapping) and leaf in parent:
+            return parent, leaf, parent[leaf]
+        return None
+    if isinstance(parent, Mapping) and leaf in parent:
+        return parent, leaf, parent[leaf]
+    if hasattr(parent, leaf):
+        return parent, leaf, getattr(parent, leaf)
+    return None
+
+
+def _resolve_module_slot(root: nn.Module, raw_path: str) -> tuple[Any, str | int, Any] | None:
+    slot = _lookup_module_slot(root, raw_path)
+    if slot is not None:
+        return slot
+    prefix = "language_model."
+    if raw_path.startswith(prefix):
+        return _lookup_module_slot(root, raw_path[len(prefix) :])
+    if hasattr(root, "language_model"):
+        return _lookup_module_slot(root, f"{prefix}{raw_path}")
+    return None
+
+
+def _set_module_slot(parent: Any, leaf_key: str | int, value: nn.Module) -> None:
+    if isinstance(leaf_key, int):
+        parent[leaf_key] = value
+    elif isinstance(parent, nn.Module):
+        setattr(parent, leaf_key, value)
+    elif isinstance(parent, dict):
+        parent[leaf_key] = value
+    else:
+        setattr(parent, leaf_key, value)
+
+
+def _extract_hadamard_cfg(config: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    if not isinstance(config, Mapping):
+        return None
+    top = config.get("hadamard")
+    if isinstance(top, Mapping):
+        return top
+    text_cfg = config.get("text_config")
+    if isinstance(text_cfg, Mapping) and isinstance(text_cfg.get("hadamard"), Mapping):
+        return text_cfg["hadamard"]
+    if "modules" in config and "model_type" not in config:
+        return config
+    return None
+
+
+def has_active_hadamard_modules(config: Mapping[str, Any] | None) -> bool:
+    """Return ``True`` when ``config`` enables at least one rotated module.
+
+    Accepts either a full ``config.json`` mapping (checking top-level
+    ``hadamard`` and ``text_config.hadamard``) or a bare ``hadamard`` sub-dict.
+    Returns ``False`` when absent, disabled, or when only ``split_vocab`` tables
+    are rotated (empty ``modules``), giving zero overhead on unrotated packs.
+    """
+    hadamard_cfg = _extract_hadamard_cfg(config)
+    if not hadamard_cfg or hadamard_cfg.get("enabled") is False:
+        return False
+    modules_cfg = hadamard_cfg.get("modules")
+    if not isinstance(modules_cfg, Mapping) or not modules_cfg:
+        return False
+    return any(
+        isinstance(entry, Mapping) and int(entry.get("block_size", 0) or 0) > 0
+        for entry in modules_cfg.values()
+    )
+
+
+def install_hadamard_wrappers(
+    model: nn.Module,
+    hadamard_cfg: Mapping[str, Any] | None,
+    *,
+    strict: bool = True,
+    use_metal: bool = True,
+) -> dict[str, int]:
+    """Wrap rotated quantized linear and switch-linear modules in place.
+
+    Expects ``model`` to already be quantized (e.g. via ``nn.quantize``).
+    Consumes the exact ``config.json["hadamard"]`` schema emitted by
+    ``mtplx.commands.forge_split_h32``:
+
+    - ``enabled`` (bool; ``False`` is a no-op)
+    - ``sign_mode`` (default ``"sandwich"``; overridable per module)
+    - ``signs_dtype`` (default ``"int8"``; overridable per module)
+    - ``signs_suffix`` (must be ``"hadamard_in_signs"``)
+    - ``modules`` (``{dotted_path: {"axis": "in", "block_size": 32, ...}}``)
+
+    Handles optional ``language_model.`` prefixes in either direction so both
+    ``Model`` and bare ``TextModel`` instances resolve cleanly. Skips
+    ``SplitPrecisionEmbedding`` and ``SplitPrecisionLMHead`` (which already own
+    their ``hot_signs`` / ``cold_signs``). Idempotent if re-called with the
+    same ``(block_size, sign_mode)``; raises ``ValueError`` on mismatch.
+
+    Returns ``{"installed": n, "linear": n_lin, "switch": n_sw,
+    "skipped_split_vocab": n_sv}``.
+    """
+    counts = {"installed": 0, "linear": 0, "switch": 0, "skipped_split_vocab": 0}
+    if not hadamard_cfg:
+        return counts
+    if not isinstance(hadamard_cfg, Mapping):
+        raise TypeError(
+            f"Expected hadamard_cfg mapping or None, got {type(hadamard_cfg).__name__}"
+        )
+    if hadamard_cfg.get("enabled") is False:
+        return counts
+    modules_cfg = hadamard_cfg.get("modules")
+    if not modules_cfg:
+        return counts
+    if not isinstance(modules_cfg, Mapping):
+        raise TypeError(
+            f"Expected hadamard_cfg['modules'] mapping, got {type(modules_cfg).__name__}"
+        )
+
+    signs_suffix = str(hadamard_cfg.get("signs_suffix", HADAMARD_SIGNS_SUFFIX))
+    if signs_suffix != HADAMARD_SIGNS_SUFFIX:
+        raise ValueError(
+            f"Unsupported hadamard signs_suffix={signs_suffix!r}; "
+            f"expected {HADAMARD_SIGNS_SUFFIX!r}"
+        )
+    default_sign_mode = _validate_sign_mode(str(hadamard_cfg.get("sign_mode", "sandwich")))
+    default_signs_dtype = _resolve_signs_dtype(hadamard_cfg.get("signs_dtype", "int8"))
+
+    for raw_path, entry in modules_cfg.items():
+        if not isinstance(entry, Mapping):
+            raise TypeError(
+                f"Expected mapping for hadamard module {raw_path!r}, got {type(entry).__name__}"
+            )
+        slot = _resolve_module_slot(model, str(raw_path))
+        if slot is None:
+            if strict:
+                raise KeyError(f"Hadamard rotated module {raw_path!r} not found in model")
+            continue
+        parent, leaf_key, target = slot
+        if _is_split_vocab_module(target):
+            counts["skipped_split_vocab"] += 1
+            continue
+
+        axis = str(entry.get("axis", "in"))
+        if axis != "in":
+            raise ValueError(
+                f"Unsupported Hadamard rotation axis={axis!r} for {raw_path!r}; "
+                "only 'in' is supported"
+            )
+        raw_block = entry.get("block_size")
+        if raw_block is None:
+            raise ValueError(f"Missing block_size in hadamard metadata for {raw_path!r}")
+        block_size = int(raw_block)
+        if block_size == 0:
+            continue
+        block_size = _validate_block_size(block_size)
+        mod_sign_mode = _validate_sign_mode(str(entry.get("sign_mode", default_sign_mode)))
+        mod_signs_dtype = _resolve_signs_dtype(entry.get("signs_dtype", default_signs_dtype))
+
+        if isinstance(
+            target,
+            (HadamardRotatedQuantizedLinear, HadamardRotatedSwitchQuantizedLinear),
+        ):
+            if target.block_size != block_size or target.sign_mode != mod_sign_mode:
+                raise ValueError(
+                    f"Hadamard module {raw_path!r} already wrapped with "
+                    f"block_size={target.block_size}, sign_mode={target.sign_mode!r}; "
+                    f"got block_size={block_size}, sign_mode={mod_sign_mode!r}"
+                )
+            continue
+
+        if isinstance(target, nn.QuantizedLinear):
+            wrapper: nn.Module = HadamardRotatedQuantizedLinear(
+                target,
+                block_size=block_size,
+                sign_mode=mod_sign_mode,
+                signs_dtype=mod_signs_dtype,
+                use_metal=use_metal,
+            )
+            _set_module_slot(parent, leaf_key, wrapper)
+            counts["linear"] += 1
+            counts["installed"] += 1
+        elif _is_quantized_switch_linear(target):
+            wrapper = HadamardRotatedSwitchQuantizedLinear(
+                target,
+                block_size=block_size,
+                sign_mode=mod_sign_mode,
+                signs_dtype=mod_signs_dtype,
+                use_metal=use_metal,
+            )
+            _set_module_slot(parent, leaf_key, wrapper)
+            counts["switch"] += 1
+            counts["installed"] += 1
+        elif strict:
+            raise TypeError(
+                f"Hadamard module {raw_path!r} has unsupported type {type(target).__name__}; "
+                "quantize the model before install_hadamard_wrappers() and disable "
+                "sanitize-time unrotated projection fusion"
+            )
+
+    return counts
+
+
+def load_hadamard_pack_compat(
+    model: nn.Module,
+    weights: Mapping[str, mx.array] | Sequence[tuple[str, mx.array]],
+    config: Mapping[str, Any] | None,
+    *,
+    strict: bool = True,
+    use_metal: bool = True,
+) -> dict[str, int]:
+    """Install Hadamard wrappers (when declared in ``config``) and load weights.
+
+    Helper for eval harnesses and model loaders that already ran ``nn.quantize``
+    on ``model``. Zero overhead on unrotated packs (returns all-zero counts and
+    calls ``model.load_weights(..., strict=strict)`` directly).
+
+    Minimal ``Model.load_weights`` wiring (works with stock ``mlx_lm.load_model``)::
+
+        def load_weights(self, file_or_weights, strict: bool = True):
+            if has_active_hadamard_modules(self.args.hadamard):
+                install_hadamard_wrappers(self, self.args.hadamard, strict=strict)
+            return super().load_weights(file_or_weights, strict=strict)
+    """
+    hadamard_cfg = _extract_hadamard_cfg(config)
+    summary = install_hadamard_wrappers(
+        model,
+        hadamard_cfg,
+        strict=strict,
+        use_metal=use_metal,
+    )
+    items = list(weights.items()) if isinstance(weights, Mapping) else list(weights)
+    model.load_weights(items, strict=strict)
+    return summary
+
+
 __all__ = [
     "DEFAULT_SHRINKS",
+    "HADAMARD_SIGNS_SUFFIX",
     "HadamardQuantResult",
+    "HadamardRotatedQuantizedLinear",
+    "HadamardRotatedSwitchQuantizedLinear",
     "M1_THREADGROUP_LIMIT",
     "SUPPORTED_BLOCK_SIZES",
     "SUPPORTED_QUANT_BITS",
@@ -767,7 +1428,10 @@ __all__ = [
     "fwht_threadgroup_size",
     "hadamard_dequantize_affine",
     "hadamard_quantize_affine",
+    "has_active_hadamard_modules",
+    "install_hadamard_wrappers",
     "inverse_sign_mode",
+    "load_hadamard_pack_compat",
     "make_incoherence_signs",
     "pack_affine_codes",
     "rotate_diagonal_imatrix",

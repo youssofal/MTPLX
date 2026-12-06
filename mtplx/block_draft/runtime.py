@@ -135,6 +135,47 @@ def _fuse_linear_projections(mods: Sequence[Any]) -> Any | None:
     return None
 
 
+def _quantized_linear_call(mod: Any, x: mx.array) -> mx.array:
+    """Call bias-free ``nn.QuantizedLinear``, routing 4-bit layers to ``nax_q4_matmul``.
+
+    Leaves ``Had32QuantizedLinear`` (not an ``nn.QuantizedLinear`` subclass),
+    biased layers, and ``bits in (2, 3, 8)`` untouched on their original paths.
+    Safe inside ``mx.compile`` for 2D ``[M, K]`` and 3D ``[1, R, K]`` inputs.
+    """
+
+    if isinstance(mod, nn.QuantizedLinear) and "bias" not in mod:
+        bits = int(getattr(mod, "bits", 4) or 4)
+        gs = int(getattr(mod, "group_size", 64) or 64)
+        mode = str(getattr(mod, "mode", "affine") or "affine")
+        biases = getattr(mod, "biases", None)
+        if bits == 4 and biases is not None:
+            from ..kernels.nax_verify_qmm import nax_q4_matmul, nax_q4_supported
+
+            if nax_q4_supported(
+                x,
+                mod.weight,
+                mod.scales,
+                biases,
+                group_size=gs,
+                bits=4,
+                mode=mode,
+            ):
+                return nax_q4_matmul(
+                    x, mod.weight, mod.scales, biases, group_size=gs
+                )
+        return mx.quantized_matmul(
+            x,
+            mod.weight,
+            mod.scales,
+            biases,
+            transpose=True,
+            group_size=gs,
+            bits=bits,
+            mode=mode,
+        )
+    return mod(x)
+
+
 class StaticContextRing:
     """Fixed-capacity circular ring buffer for one conversation's drafter context.
 
@@ -556,20 +597,7 @@ class FastBlockDrafterRuntime:
         def observe_step(taps_3d: mx.array, pos_arr: mx.array, *flat_kv: mx.array):
             if ring_dtype in (mx.bfloat16, mx.float16) and taps_3d.dtype != ring_dtype:
                 taps_3d = taps_3d.astype(ring_dtype)
-            fc_mod = drafter.fc
-            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
-                fc_out = mx.quantized_matmul(
-                    taps_3d,
-                    fc_mod.weight,
-                    fc_mod.scales,
-                    getattr(fc_mod, "biases", None),
-                    transpose=True,
-                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
-                    bits=int(getattr(fc_mod, "bits", 4) or 4),
-                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
-                )
-            else:
-                fc_out = fc_mod(taps_3d)
+            fc_out = _quantized_linear_call(drafter.fc, taps_3d)
             context = drafter.hidden_norm(fc_out)
             slots_4d = mx.remainder(pos_arr + row_offsets, cap_arr).reshape(1, 1, int(rows), 1)
             updated: list[mx.array] = []
@@ -577,19 +605,7 @@ class FastBlockDrafterRuntime:
                 kv_mod = fused_kv[idx] if use_fused_kv else None
                 if kv_mod is not None:
                     attn = drafter.layers[idx].self_attn
-                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
-                        kv_out = mx.quantized_matmul(
-                            context,
-                            kv_mod.weight,
-                            kv_mod.scales,
-                            getattr(kv_mod, "biases", None),
-                            transpose=True,
-                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
-                            bits=int(getattr(kv_mod, "bits", 4) or 4),
-                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
-                        )
-                    else:
-                        kv_out = kv_mod(context)
+                    kv_out = _quantized_linear_call(kv_mod, context)
                     k_new, v_new = kv_split_norm_rope(
                         kv_out,
                         attn.k_norm.weight,
@@ -833,39 +849,6 @@ class FastBlockDrafterRuntime:
         fused_qkv = tuple(self._fused_qkv)
         fused_gu = tuple(self._fused_gu)
 
-        def _call_draft_proj(mod: Any, x_in: mx.array) -> mx.array:
-            if isinstance(mod, nn.QuantizedLinear) and "bias" not in mod:
-                bits = int(getattr(mod, "bits", 0) or 0)
-                gs = int(getattr(mod, "group_size", 64) or 64)
-                mode = str(getattr(mod, "mode", "affine") or "affine")
-                biases = getattr(mod, "biases", None)
-                if bits == 4:
-                    from ..kernels.nax_verify_qmm import nax_q4_matmul, nax_q4_supported
-
-                    if nax_q4_supported(
-                        x_in,
-                        mod.weight,
-                        mod.scales,
-                        biases,
-                        group_size=gs,
-                        bits=4,
-                        mode=mode,
-                    ):
-                        return nax_q4_matmul(
-                            x_in, mod.weight, mod.scales, biases, group_size=gs
-                        )
-                return mx.quantized_matmul(
-                    x_in,
-                    mod.weight,
-                    mod.scales,
-                    biases,
-                    transpose=True,
-                    group_size=gs,
-                    bits=bits,
-                    mode=mode,
-                )
-            return mod(x_in)
-
         def _run_layer_fast(
             index: int,
             layer: Any,
@@ -896,13 +879,13 @@ class FastBlockDrafterRuntime:
 
             qkv_mod = fused_qkv[index]
             if qkv_mod is not None:
-                qkv = _call_draft_proj(qkv_mod, attn_in)
+                qkv = _quantized_linear_call(qkv_mod, attn_in)
             else:
                 qkv = mx.concatenate(
                     [
-                        _call_draft_proj(attn.q_proj, attn_in),
-                        _call_draft_proj(attn.k_proj, attn_in),
-                        _call_draft_proj(attn.v_proj, attn_in),
+                        _quantized_linear_call(attn.q_proj, attn_in),
+                        _quantized_linear_call(attn.k_proj, attn_in),
+                        _quantized_linear_call(attn.v_proj, attn_in),
                     ],
                     axis=-1,
                 )
@@ -929,7 +912,7 @@ class FastBlockDrafterRuntime:
                 window=layer_spec.window,
                 causal=bool(layer_spec.causal),
             )
-            attn_out = _call_draft_proj(attn.o_proj, attn_ctx)
+            attn_out = _quantized_linear_call(attn.o_proj, attn_ctx)
             if attn_conv is not None:
                 assert a_kerns is not None
                 h_mid = gated_conv_causal(
@@ -962,9 +945,9 @@ class FastBlockDrafterRuntime:
 
             gu_mod = fused_gu[index]
             if gu_mod is not None:
-                gu = _call_draft_proj(gu_mod, mlp_in)
+                gu = _quantized_linear_call(gu_mod, mlp_in)
                 gate, up = mx.split(gu, 2, axis=-1)
-                mlp_out = _call_draft_proj(layer.mlp.down_proj, nn.silu(gate) * up)
+                mlp_out = _quantized_linear_call(layer.mlp.down_proj, nn.silu(gate) * up)
             else:
                 mlp_out = layer.mlp(mlp_in)
 
@@ -1067,7 +1050,7 @@ class FastBlockDrafterRuntime:
             if compact_head is not None and compact_ids is not None:
                 c_dt = TargetHead._head_stream_dtype(compact_head, rows.dtype)
                 rows_for_compact = rows if rows.dtype == c_dt else rows.astype(c_dt)
-                logits = _call_draft_proj(compact_head, rows_for_compact)
+                logits = _quantized_linear_call(compact_head, rows_for_compact)
                 if int(logits.shape[-1]) != int(compact_ids.shape[0]):
                     raise ValueError(
                         f"compact_head output width {int(logits.shape[-1])} does not match "
@@ -1114,28 +1097,32 @@ class FastBlockDrafterRuntime:
         width: int,
         ring_dtype: mx.Dtype,
         propose_block_size: int | None = None,
+        observe_rows: int | None = None,
     ):
-        """Pure-MLX fused ``observe(block_size rows) + propose + greedy chain walk``.
+        """Pure-MLX fused ``observe(observe_rows) + propose + greedy chain walk``.
 
         Designed to be composed with target verify inside one single-CB
         ``ReplaySite("block_draft.round")`` program. Requires
-        ``ring_cap >= window + block_size`` so writing all ``block_size`` rows
-        at ``prev_pos .. prev_pos + block_size - 1`` never collides with the
-        valid committed range ``[ring_start, ring_end)``.
+        ``ring_cap >= window + observe_rows`` (with ``1 <= observe_rows <= block_size``)
+        so writing ``observe_rows`` rows at ``prev_pos .. prev_pos + observe_rows - 1``
+        never collides with the valid committed range ``[ring_start, ring_end)``.
         """
 
         spec = self.spec
         drafter = self.drafter
         n_layers = int(spec.num_layers)
         block_size = int(spec.block_size)
+        n_obs = block_size if observe_rows is None else int(observe_rows)
+        if n_obs < 1 or n_obs > block_size:
+            raise ValueError(f"observe_rows={n_obs} out of range [1, {block_size}]")
         p_block_size = (
             block_size if propose_block_size is None else int(propose_block_size)
         )
         drafts_per_block = p_block_size - 1
 
         row_offsets = self._get_or_pin(
-            ("arange_i32", block_size),
-            lambda bs=block_size: mx.arange(bs, dtype=mx.int32),
+            ("arange_i32", n_obs),
+            lambda r=n_obs: mx.arange(r, dtype=mx.int32),
         )
         cap_arr = self._get_or_pin(
             ("scalar_i32", int(ring_cap)),
@@ -1171,42 +1158,17 @@ class FastBlockDrafterRuntime:
         ) -> tuple[mx.array, ...]:
             if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
                 prev_taps_3d = prev_taps_3d.astype(ring_dtype)
-            fc_mod = drafter.fc
-            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
-                fc_out = mx.quantized_matmul(
-                    prev_taps_3d,
-                    fc_mod.weight,
-                    fc_mod.scales,
-                    getattr(fc_mod, "biases", None),
-                    transpose=True,
-                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
-                    bits=int(getattr(fc_mod, "bits", 4) or 4),
-                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
-                )
-            else:
-                fc_out = fc_mod(prev_taps_3d)
+            fc_out = _quantized_linear_call(drafter.fc, prev_taps_3d)
             context = drafter.hidden_norm(fc_out)
             slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
-                1, 1, block_size, 1
+                1, 1, n_obs, 1
             )
             updated_kv: list[mx.array] = []
             for idx in range(n_layers):
                 kv_mod = fused_kv[idx] if use_fused_kv else None
                 if kv_mod is not None:
                     attn = drafter.layers[idx].self_attn
-                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
-                        kv_out = mx.quantized_matmul(
-                            context,
-                            kv_mod.weight,
-                            kv_mod.scales,
-                            getattr(kv_mod, "biases", None),
-                            transpose=True,
-                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
-                            bits=int(getattr(kv_mod, "bits", 4) or 4),
-                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
-                        )
-                    else:
-                        kv_out = kv_mod(context)
+                    kv_out = _quantized_linear_call(kv_mod, context)
                     k_new, v_new = kv_split_norm_rope(
                         kv_out,
                         attn.k_norm.weight,
@@ -1264,8 +1226,9 @@ class FastBlockDrafterRuntime:
         width: int,
         ring_dtype: mx.Dtype,
         propose_block_size: int | None = None,
+        observe_rows: int | None = None,
     ):
-        """Pure-MLX fused ``observe(block_size rows) + propose + sampled chain walk``.
+        """Pure-MLX fused ``observe(observe_rows) + propose + sampled chain walk``.
 
         Returns ``(block_ids [1, p_block_size] int32, candidate_ids [D, W] int32,
         q_probs [D, W] float32, *updated_kv)`` for composition with target verify
@@ -1277,13 +1240,16 @@ class FastBlockDrafterRuntime:
         drafter = self.drafter
         n_layers = int(spec.num_layers)
         block_size = int(spec.block_size)
+        n_obs = block_size if observe_rows is None else int(observe_rows)
+        if n_obs < 1 or n_obs > block_size:
+            raise ValueError(f"observe_rows={n_obs} out of range [1, {block_size}]")
         p_block_size = (
             block_size if propose_block_size is None else int(propose_block_size)
         )
 
         row_offsets = self._get_or_pin(
-            ("arange_i32", block_size),
-            lambda bs=block_size: mx.arange(bs, dtype=mx.int32),
+            ("arange_i32", n_obs),
+            lambda r=n_obs: mx.arange(r, dtype=mx.int32),
         )
         cap_arr = self._get_or_pin(
             ("scalar_i32", int(ring_cap)),
@@ -1313,42 +1279,17 @@ class FastBlockDrafterRuntime:
         ) -> tuple[mx.array, ...]:
             if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
                 prev_taps_3d = prev_taps_3d.astype(ring_dtype)
-            fc_mod = drafter.fc
-            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
-                fc_out = mx.quantized_matmul(
-                    prev_taps_3d,
-                    fc_mod.weight,
-                    fc_mod.scales,
-                    getattr(fc_mod, "biases", None),
-                    transpose=True,
-                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
-                    bits=int(getattr(fc_mod, "bits", 4) or 4),
-                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
-                )
-            else:
-                fc_out = fc_mod(prev_taps_3d)
+            fc_out = _quantized_linear_call(drafter.fc, prev_taps_3d)
             context = drafter.hidden_norm(fc_out)
             slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
-                1, 1, block_size, 1
+                1, 1, n_obs, 1
             )
             updated_kv: list[mx.array] = []
             for idx in range(n_layers):
                 kv_mod = fused_kv[idx] if use_fused_kv else None
                 if kv_mod is not None:
                     attn = drafter.layers[idx].self_attn
-                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
-                        kv_out = mx.quantized_matmul(
-                            context,
-                            kv_mod.weight,
-                            kv_mod.scales,
-                            getattr(kv_mod, "biases", None),
-                            transpose=True,
-                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
-                            bits=int(getattr(kv_mod, "bits", 4) or 4),
-                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
-                        )
-                    else:
-                        kv_out = kv_mod(context)
+                    kv_out = _quantized_linear_call(kv_mod, context)
                     k_new, v_new = kv_split_norm_rope(
                         kv_out,
                         attn.k_norm.weight,
@@ -1438,20 +1379,7 @@ class FastBlockDrafterRuntime:
             prev_taps_3d = prev_taps[None] if prev_taps.ndim == 2 else prev_taps
             if ring_dtype in (mx.bfloat16, mx.float16) and prev_taps_3d.dtype != ring_dtype:
                 prev_taps_3d = prev_taps_3d.astype(ring_dtype)
-            fc_mod = drafter.fc
-            if isinstance(fc_mod, nn.QuantizedLinear) and "bias" not in fc_mod:
-                fc_out = mx.quantized_matmul(
-                    prev_taps_3d,
-                    fc_mod.weight,
-                    fc_mod.scales,
-                    getattr(fc_mod, "biases", None),
-                    transpose=True,
-                    group_size=int(getattr(fc_mod, "group_size", 64) or 64),
-                    bits=int(getattr(fc_mod, "bits", 4) or 4),
-                    mode=str(getattr(fc_mod, "mode", "affine") or "affine"),
-                )
-            else:
-                fc_out = fc_mod(prev_taps_3d)
+            fc_out = _quantized_linear_call(drafter.fc, prev_taps_3d)
             context = drafter.hidden_norm(fc_out)
             slots_4d = mx.remainder(prev_pos_arr + row_offsets, cap_arr).reshape(
                 1, 1, n_obs, 1
@@ -1461,19 +1389,7 @@ class FastBlockDrafterRuntime:
                 kv_mod = fused_kv[idx] if use_fused_kv else None
                 if kv_mod is not None:
                     attn = drafter.layers[idx].self_attn
-                    if isinstance(kv_mod, nn.QuantizedLinear) and "bias" not in kv_mod:
-                        kv_out = mx.quantized_matmul(
-                            context,
-                            kv_mod.weight,
-                            kv_mod.scales,
-                            getattr(kv_mod, "biases", None),
-                            transpose=True,
-                            group_size=int(getattr(kv_mod, "group_size", 64) or 64),
-                            bits=int(getattr(kv_mod, "bits", 4) or 4),
-                            mode=str(getattr(kv_mod, "mode", "affine") or "affine"),
-                        )
-                    else:
-                        kv_out = kv_mod(context)
+                    kv_out = _quantized_linear_call(kv_mod, context)
                     k_new, v_new = kv_split_norm_rope(
                         kv_out,
                         attn.k_norm.weight,

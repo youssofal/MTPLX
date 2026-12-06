@@ -211,13 +211,19 @@ def test_single_file_sidecar_skips_segmented_gather_uses_flat_hot_cache_and_veri
     mx.eval(cold)
     assert np.array_equal(np.asarray(cold.astype(mx.float32)), ref_np)
     assert sidecar.hot_misses == 4 and sidecar.hot_hits == 0
-    assert len(warm_calls) == 1  # misses went through QD16 pread pool
+    if sidecar._native_ssd is not None:
+        assert sidecar.native_gathers == 1  # misses went through native C++ PleSsdTable
+    else:
+        assert len(warm_calls) == 1  # misses went through QD16 pread pool
 
     warm = table(mx.array(ids))
     mx.eval(warm)
     assert np.array_equal(np.asarray(warm.astype(mx.float32)), ref_np)
     assert sidecar.hot_hits == 4 and sidecar.hot_misses == 4
-    assert len(warm_calls) == 1  # zero pread on hot-cache hits
+    if sidecar._native_ssd is not None:
+        assert sidecar.native_gathers == 1  # zero native gather on hot-cache hits
+    else:
+        assert len(warm_calls) == 1  # zero pread on hot-cache hits
 
     # Verify PLEFileRevision integrity check still detects an external file mutation.
     time.sleep(0.02)
