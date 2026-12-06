@@ -52,6 +52,7 @@ from .checkpoint_anchors import (
     AnchorPlan,
     CheckpointSink,
     checkpoint_coverage,
+    configure_system_markers,
     configure_turn_markers,
     default_tail_backoff,
     retain_checkpoints,
@@ -8689,6 +8690,7 @@ def _chatml_system_markers(rt: Any) -> tuple[int, tuple[int, ...]] | None:
             and tokenizer.convert_ids_to_tokens(start) == "<|im_start|>"
         ):
             markers = (int(start), system)
+            configure_system_markers(markers)
     except (AttributeError, TypeError, KeyError, ValueError):
         markers = None
     try:
@@ -8712,7 +8714,7 @@ def _system_prompt_end(rt: Any, prompt_ids: Sequence[int]) -> int | None:
         int(token) for token in prompt_ids[1 : 1 + len(system)]
     ) != system:
         return None
-    return system_segment_end(prompt_ids)
+    return system_segment_end(prompt_ids, system_role=system)
 
 
 def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
@@ -14019,6 +14021,44 @@ def _maybe_generate_block_draft(
     want_prompt_prefill_hook = bool(
         has_unrestored_prompt and (want_prompt_storage or capture_final_state)
     )
+    _bd_system_end = (
+        _system_prompt_end(rt, prompt_ids)
+        if want_prompt_prefill_hook and vision_splice is None
+        else None
+    )
+    _bd_boundary_edges: tuple[int, ...] = ()
+    if (
+        want_prompt_prefill_hook
+        and vision_splice is None
+        and _gdn_boundary_capture_enabled()
+        and len(prompt_ids) - restored_length > 1
+    ):
+        prompt_gdn_boundaries = _checkpoint_sink(
+            [],
+            session_bank=session_bank,
+            prompt_len=len(prompt_ids),
+            system_end=_bd_system_end,
+            turn_start=_user_turn_start(rt, prompt_ids),
+            cuts_forwards=True,
+        )
+        _bd_rem = len(prompt_ids) - restored_length
+        _bd_mandatory = (
+            (int(_bd_system_end - restored_length),)
+            if _bd_system_end is not None and restored_length < int(_bd_system_end) < len(prompt_ids)
+            else ()
+        )
+        _, _bd_rel_edges = _prefill_boundary_plan(
+            _bd_rem,
+            capture_boundaries=True,
+            inforward=True,
+            tail_interval=_gdn_boundary_tail_interval(),
+            mandatory_edges=_bd_mandatory,
+        )
+        _bd_boundary_edges = tuple(
+            int(restored_length + e)
+            for e in _bd_rel_edges
+            if 0 < int(e) < _bd_rem
+        )
 
     prompt_snapshot_stored = False
 
@@ -14075,6 +14115,10 @@ def _maybe_generate_block_draft(
     want_final_state = bool(
         capture_final_state and session_bank is not None and bank_key_ids is not None
     )
+    _bd_boundary_kwargs: dict[str, Any] = {}
+    if _bd_boundary_edges and _accepts_keyword(generate_block_draft, "gdn_boundary_sink"):
+        _bd_boundary_kwargs["gdn_boundary_sink"] = prompt_gdn_boundaries
+        _bd_boundary_kwargs["gdn_boundary_edges"] = _bd_boundary_edges
     bd = generate_block_draft(
         rt,
         prompt_ids,
@@ -14095,6 +14139,7 @@ def _maybe_generate_block_draft(
         final_state_out=final_state_sink if want_final_state else None,
         on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
         on_prompt_ring_ready=_on_prompt_ring_ready if want_prompt_storage else None,
+        **_bd_boundary_kwargs,
     )
 
     final_state: GenerationFinalState | None = None

@@ -98,6 +98,22 @@ def test_the_system_segment_ends_where_the_first_turn_ends(monkeypatch):
 def test_only_a_chatml_system_turn_records_one():
     rt = SimpleNamespace(tokenizer=_ChatMLTokenizer())
     assert generation._system_prompt_end(rt, _prompt(1)) == EDGE
+
+
+def test_consecutive_qwen4_system_turns_collapse_to_preamble_end(monkeypatch):
+    monkeypatch.delenv("MTPLX_SYSTEM_PROMPT_CHECKPOINT", raising=False)
+    rt = SimpleNamespace(tokenizer=_ChatMLTokenizer())
+    effort_and_tools = [IM_START, SYSTEM] + [20] * 298  # 300 tok (< 2048 min alone)
+    client_system = [IM_START, SYSTEM] + [30] * 3149    # 3151 tok -> combined 3451
+    user_turn = [IM_START, USER] + [40] * 80 + [IM_START, 8]
+    prompt = effort_and_tools + client_system + user_turn
+    assert generation._system_prompt_end(rt, prompt) == len(effort_and_tools) + len(client_system)
+    # Without a tokenizer once registered (session_bank path), matches identical preamble end.
+    assert system_segment_end(prompt) == len(effort_and_tools) + len(client_system)
+    # Two consecutive user turns must NOT collapse into a system preamble.
+    user_only = [IM_START, USER] + [40] * 300 + [IM_START, USER] + [41] * 2500 + [IM_START, 8]
+    assert generation._system_prompt_end(rt, user_only) is None
+    assert system_segment_end(user_only) is None
     # A first turn that is a user message: no checkpoint for it.
     user_first = [IM_START, USER] + _prompt(1)[2:]
     assert generation._system_prompt_end(rt, user_first) is None

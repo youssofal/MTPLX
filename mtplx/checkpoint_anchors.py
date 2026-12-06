@@ -105,20 +105,36 @@ def system_prompt_checkpoint_enabled() -> bool:
     return raw not in {"0", "false", "off", "no"}
 
 
-def system_segment_end(tokens: Sequence[int]) -> int | None:
-    """Where a chat prompt's first turn ends, in tokens: the next occurrence
-    of the token the prompt opens with (ChatML's ``<|im_start|>``), when that
-    turn is at least ``SYSTEM_SEGMENT_MIN_TOKENS`` long.
+#: ``(<|im_start|> id, ids of "system")`` of the served model's chat template,
+#: registered once by the runtime that owns the tokenizer so consecutive
+#: leading system turns (e.g. Qwen 4's effort/tools header followed by the
+#: caller's system/developer prompt) collapse into one preamble anchor.
+_SYSTEM_MARKERS: tuple[int, tuple[int, ...]] | None = None
 
-    For an agent client the first turn is its system prompt and tools, which
-    every new session of the client in the same project, a subagent and a
-    compacted conversation send again token for token before a different
-    first message (the founder's bank, 12 Nov: a Pi pair and an OpenCode pair
-    matched exactly to this point plus the next turn's 3-token header; a Pi
-    pair from two project folders differed 373 tokens before it, at a path).
-    Prefill records a checkpoint here for such prompts and every retention
-    keeps it. It is read from the tokens alone, so the session bank needs no
-    tokenizer; a template that opens with a BOS token has none.
+
+def configure_system_markers(
+    markers: tuple[int, tuple[int, ...]] | None,
+) -> None:
+    global _SYSTEM_MARKERS
+    _SYSTEM_MARKERS = markers
+
+
+def system_segment_end(
+    tokens: Sequence[int],
+    *,
+    system_role: Sequence[int] | None = None,
+) -> int | None:
+    """Where a chat prompt's leading system preamble ends, in tokens: the next
+    occurrence of the token the prompt opens with (ChatML's ``<|im_start|>``)
+    that is NOT another consecutive system turn, when the combined preamble is
+    at least ``SYSTEM_SEGMENT_MIN_TOKENS`` long.
+
+    For an agent client the leading system block(s) hold its reasoning/tools
+    header and system prompt (one turn on Qwen 3.5/3.6; two consecutive
+    ``<|im_start|>system`` turns on Qwen 4), which every new session, subagent,
+    and compacted conversation sends again token for token before a different
+    first user message. Prefill records a checkpoint here for such prompts and
+    every retention keeps it; a template that opens with a BOS token has none.
     ``MTPLX_SYSTEM_PROMPT_CHECKPOINT=0`` turns the checkpoint off.
     """
 
@@ -126,12 +142,30 @@ def system_segment_end(tokens: Sequence[int]) -> int | None:
         return None
     if not hasattr(tokens, "index"):
         tokens = tuple(tokens)
+    start_tok = tokens[0]
     try:
-        # A C-level scan that stops at the segment's end, a few thousand
-        # tokens in for an agent prompt.
-        end = int(tokens.index(tokens[0], 1))
+        # A C-level scan that stops at the first turn's end, a few hundred to a
+        # few thousand tokens in for an agent prompt.
+        end = int(tokens.index(start_tok, 1))
     except ValueError:
         return None
+    role: tuple[int, ...] | None = None
+    if system_role:
+        role = tuple(int(t) for t in system_role)
+    elif _SYSTEM_MARKERS is not None and int(start_tok) == int(_SYSTEM_MARKERS[0]):
+        role = _SYSTEM_MARKERS[1]
+    if role:
+        rlen = len(role)
+        n = len(tokens)
+        if 1 + rlen <= n and tuple(int(t) for t in tokens[1 : 1 + rlen]) == role:
+            while (
+                end + 1 + rlen <= n
+                and tuple(int(t) for t in tokens[end + 1 : end + 1 + rlen]) == role
+            ):
+                try:
+                    end = int(tokens.index(start_tok, end + 1))
+                except ValueError:
+                    return None
     return end if end >= SYSTEM_SEGMENT_MIN_TOKENS else None
 
 

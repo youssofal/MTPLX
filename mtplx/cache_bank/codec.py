@@ -1052,7 +1052,7 @@ def _eval_decoded_arrays(decoded: DecodedPayload) -> None:
         decoded.hidden,
         decoded.mtp_history_snapshot,
         decoded.gdn_boundaries,
-        decoded.boundary_aux_state,
+        getattr(decoded, "boundary_aux_state", None),
     ):
         _collect_arrays(part, arrays)
     if arrays:

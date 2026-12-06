@@ -473,6 +473,8 @@ HOMES = (
     "mtplx.kernels.verify_head",
     "mtplx.kernels.history_rows",
     "mtplx.kernels.token_embedding",
+    "mtplx.kernels.gdn_deferred_verify",
+    "mtplx.kernels.moe_grouped_verify",
 )
 
 

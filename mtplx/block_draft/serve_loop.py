@@ -2123,6 +2123,8 @@ class BlockDraftTargetAdapter:
         restored_logits: mx.array | None = None,
         abort_check: Callable[[], bool] | None = None,
         on_prompt_prefilled: Callable[[list[Any], mx.array], None] | None = None,
+        gdn_boundary_sink: list[Any] | None = None,
+        gdn_boundary_edges: tuple[int, ...] = (),
     ) -> tuple[mx.array, mx.array]:
         """Prefill ``prompt_ids`` capturing ``tail`` tap rows and promoting verify caches.
 
@@ -2216,6 +2218,21 @@ class BlockDraftTargetAdapter:
                     smode_rot8_ctx,
                     _smode_scope(self.smode_session, "prefill_w4a8_scope"),
                 ):
+                    _gen_mod = None
+                    _inforward_hooks = None
+                    if gdn_boundary_sink is not None and self.vision_splice is None:
+                        try:
+                            from .. import generation as _gen_mod
+
+                            if _gen_mod._cache_has_recurrent_entries(self.cache):
+                                _inforward_hooks = _gen_mod._resolve_inforward_boundary_hooks(
+                                    self.rt, vision_splice=self.vision_splice
+                                )
+                            else:
+                                _gen_mod = None
+                        except Exception:
+                            _gen_mod = None
+                            _inforward_hooks = None
                     want_reduced_flag = self.tap_capture_mode == "next_attn_hc"
                     for chunk_idx, (start, end) in enumerate(spans, start=1):
                         if abort_check is not None and abort_check():
@@ -2240,14 +2257,30 @@ class BlockDraftTargetAdapter:
                             if capture_this_chunk
                             else None
                         )
-                        chunk_logits = _forward_prefill_chunk(
-                            self.text_model,
-                            chunk_ids,
-                            self.cache,
-                            input_embeddings=input_embeddings,
-                            emit_logits=last,
-                            logits_keep=1,
-                            taps=taps,
+                        _capture_rows = (
+                            tuple(int(e - start) for e in gdn_boundary_edges if start < int(e) < end)
+                            if _inforward_hooks is not None and gdn_boundary_edges
+                            else ()
+                        )
+                        _cap_ctx = (
+                            _inforward_hooks[0](_capture_rows)
+                            if _inforward_hooks is not None and _capture_rows
+                            else contextlib.nullcontext()
+                        )
+                        with _cap_ctx:
+                            chunk_logits = _forward_prefill_chunk(
+                                self.text_model,
+                                chunk_ids,
+                                self.cache,
+                                input_embeddings=input_embeddings,
+                                emit_logits=last,
+                                logits_keep=1,
+                                taps=taps,
+                            )
+                        _captured = (
+                            _inforward_hooks[1](self.cache)
+                            if _inforward_hooks is not None and _capture_rows
+                            else {}
                         )
                         if last:
                             logits = chunk_logits
@@ -2267,7 +2300,30 @@ class BlockDraftTargetAdapter:
                         cache_states = [
                             entry.state for entry in self.cache if hasattr(entry, "state")
                         ]
-                        mx.eval(cache_states, fresh, logits if last else [])
+                        _cap_leaves: list[Any] = []
+                        if _captured:
+                            for _st_list in _captured.values():
+                                for _st in _st_list:
+                                    if _st is not None:
+                                        _cap_leaves.extend(
+                                            _a for _a in _st if _a is not None
+                                        )
+                        mx.eval(cache_states, fresh, _cap_leaves, logits if last else [])
+                        if _gen_mod is not None and gdn_boundary_sink is not None:
+                            if _capture_rows:
+                                _gen_mod._bank_inforward_boundaries(
+                                    self.rt,
+                                    gdn_boundary_sink,
+                                    self.cache,
+                                    _captured,
+                                    _capture_rows,
+                                    span_start=start,
+                                    position_base=0,
+                                    hidden_chunk=None,
+                                )
+                            if not last:
+                                _gen_mod._capture_gdn_boundary(gdn_boundary_sink, end, self.cache)
+                        del _captured, _cap_leaves
                         self.prefill_chunks_total += 1
                         if not last:
                             self.prefill_chunks_logits_dropped += 1
@@ -5120,6 +5176,8 @@ def generate_block_draft(
     final_state_out: dict[str, Any] | None = None,
     on_prompt_prefilled: Callable[[list[Any], mx.array], None] | None = None,
     on_prompt_ring_ready: Callable[[Any], None] | None = None,
+    gdn_boundary_sink: list[Any] | None = None,
+    gdn_boundary_edges: tuple[int, ...] = (),
 ) -> BlockDraftGenerationResult:
     """Generate tokens using a compiled/native block drafter serving lane."""
 
@@ -5215,6 +5273,8 @@ def generate_block_draft(
             restored_logits=restored_logits,
             abort_check=abort_check,
             on_prompt_prefilled=on_prompt_prefilled,
+            gdn_boundary_sink=gdn_boundary_sink,
+            gdn_boundary_edges=gdn_boundary_edges,
         )
     except _BlockDraftAborted:
         total_s = time.perf_counter() - started_all

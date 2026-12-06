@@ -212,6 +212,13 @@ def _load() -> None:
             _REASON = f"mlx_import_failed: {exc!r}"
             return
         tried: list[str] = []
+        existing = sys.modules.get("mtplx._engine")
+        if existing is not None and not os.environ.get(MODULE_ENV, "").strip():
+            api = getattr(existing, "NATIVE_API", None)
+            if api == NATIVE_API and not _check_module(existing):
+                _NATIVE = existing
+                _REASON = ""
+                return
         for path in _candidate_paths():
             if not path.is_file():
                 continue

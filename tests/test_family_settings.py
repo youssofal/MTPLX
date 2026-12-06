@@ -277,19 +277,27 @@ def test_server_stamps_the_prefill_width_on_a_tensor_unit_mac(monkeypatch, tmp_p
         ]
         == "1"
     )
-    # S-Mode switches non-qwen4_moe Qwen4 trunks to Q4 HC (g=64 per e4c05f6a2).
+    # S-Mode defaults to HC_VERIFY_Q8 + Q4_VERIFY_PACKS=0 (4.1x/5.6x lower decode KL
+    # than Q4); explicit --attention-quant hc-q4 opts back into Q4 HC (g=64).
     args_std = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
     args_std.s_mode = "standard"
     stamp_std = openai._served_family_env_stamp(args_std)
-    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
-    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
-    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_std
+    assert stamp_std["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert stamp_std["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "0"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in stamp_std
+    args_q4 = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
+    args_q4.s_mode = "standard"
+    args_q4.attention_quant = "hc-q4"
+    stamp_q4 = openai._served_family_env_stamp(args_q4)
+    assert stamp_q4["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
+    assert stamp_q4["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_q4
     args_ext = _serve_args(tmp_path, FLASH_NEXT_CONFIG)
     args_ext.s_mode = "extreme"
     stamp_ext = openai._served_family_env_stamp(args_ext)
-    assert stamp_ext["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
-    assert stamp_ext["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
-    assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in stamp_ext
+    assert stamp_ext["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+    assert stamp_ext["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "0"
+    assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in stamp_ext
     # The dense 27B on the same Mac gets nothing.
     dense = tmp_path / "dense"
     dense.mkdir()

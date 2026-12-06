@@ -1320,6 +1320,7 @@ def test_warm_restored_suffix_prefill_is_chunked_and_typed_for_abort(monkeypatch
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         assert hidden_states.shape[1] == len(token_ids)
@@ -1492,6 +1493,7 @@ def test_restore_prefers_larger_near_gap_over_shorter_exact_prefix(monkeypatch):
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         assert hidden_states.shape[1] == len(token_ids)
@@ -1610,6 +1612,7 @@ def test_opencode_compact_restore_prefers_block_prefix_over_short_exact(monkeypa
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         assert hidden_states.shape[1] == len(token_ids)
@@ -1722,6 +1725,7 @@ def _install_history_stub(monkeypatch):
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         assert hidden_states.shape[1] == len(token_ids)
@@ -1894,6 +1898,7 @@ def test_ssd_near_prefix_restore_time_is_cache_time_not_decode_time(monkeypatch)
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         assert hidden_states.shape[1] == len(token_ids)
@@ -2058,6 +2063,7 @@ def test_last_window_mtp_history_skips_discarded_chunk_hidden(monkeypatch):
         position_offset=None,
         force_eval=False,
         input_embeddings=None,
+        rows_target=None,
     ):
         assert phase == "prefill"
         appended.append((list(token_ids), position_offset))

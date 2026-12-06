@@ -14346,8 +14346,8 @@ def _ordered_stop_generation(monkeypatch, request):
         return item[1]["tokens"] if isinstance(item[1], dict) else item[1]
 
     class OrderedStopQueue(openai._LoopFedStreamQueue):
-        def __init__(self, loop):
-            super().__init__(loop)
+        def __init__(self, loop, *args, **kwargs):
+            super().__init__(loop, *args, **kwargs)
             self.stop_callback_returned = asyncio.Event()
             queues.append(self)
 

@@ -263,19 +263,21 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert fs.smode_hc_verify_q4_enabled(fam, compute_mode="lossless") is False
         assert fs.smode_dense_w4a8_enabled(compute_mode="lossless") is False
 
-    # S-Mode Standard enables HC_VERIFY_Q4 (g=64) on qwen4_moe (35B) AND qwen4_exp (Flash-Next)!
+    # S-Mode Standard defaults to HC_VERIFY_Q8 + Q4_VERIFY_PACKS=0 (preserving calibrated
+    # 8-bit lm_head/attn/shared weights; 4.1x-5.6x lower decode KL than Q4).
     for fam in ("qwen4_moe", "qwen4_exp"):
         st = fs.smode_env_stamp(
             fam, compute_mode="smode_std", capabilities=(fs.TENSOR_UNIT_GPU,), env={}
         )
-        assert st["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
-        assert st["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
+        assert st["MTPLX_QWEN4_HC_VERIFY_Q8"] == "1"
+        assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in st
+        assert st["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "0"
         assert st["MTPLX_SMODE_DENSE_W4A8"] == "1"
         assert st["MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX"] == "1"
         assert st["MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN"] == "2048"
         assert "MTPLX_SMODE_MOE_A8_PREFILL" not in st
         assert st["MTPLX_SMODE_QSA_ROT8"] == "1"
-        assert st["MTPLX_NAX_VERIFY_INT8"] == "1"
+        assert "MTPLX_NAX_VERIFY_INT8" not in st
         assert st["MTPLX_QSA_NAX_SPLIT_VERIFY"] == "1"
         assert st["MTPLX_NAX_VERIFY_MIN_ROWS"] == "2"
         assert st["MTPLX_NAX_VERIFY_MAX_ROWS"] == "16"
@@ -284,9 +286,20 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert st["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] == "0"
         assert st["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] == "1"
         assert st["MTPLX_SMODE_KV_QUANT"] == "q8"
-        assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in st
         if fam == "qwen4_moe":
             assert st["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4"
+        st_q4 = fs.smode_env_stamp(
+            fam,
+            compute_mode="smode_std",
+            capabilities=(fs.TENSOR_UNIT_GPU,),
+            attention_quant="hc-q4",
+            env={"MTPLX_SMODE_Q4_VERIFY_PACKS": "1", "MTPLX_NAX_VERIFY_INT8": "1"},
+        )
+        assert st_q4["MTPLX_QWEN4_HC_VERIFY_Q4"] == "1"
+        assert st_q4["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] == "64"
+        assert st_q4["MTPLX_SMODE_Q4_VERIFY_PACKS"] == "1"
+        assert st_q4["MTPLX_NAX_VERIFY_INT8"] == "1"
+        assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in st_q4
 
     # Every individual lever disables cleanly for Stage 3A ablation.
     off_env = {

@@ -1088,7 +1088,15 @@ def smode_hc_verify_q4_enabled(
     )
     if attn_q in {"exact", "hc-q8"}:
         return False
-    return not _env_explicit_off(source, "MTPLX_QWEN4_HC_VERIFY_Q4", ENV_SMODE_HC_VERIFY_Q4)
+    if attn_q == "hc-q4":
+        return not _env_explicit_off(source, "MTPLX_QWEN4_HC_VERIFY_Q4", ENV_SMODE_HC_VERIFY_Q4)
+    # Forced-draft decode KLD ablation (rust_systems 2K f32 pos, 50,625 verify reads):
+    # HC_Q4 added 0.0956 nats KL vs exact (87.65% top-1), 4.1x worse than HC_Q8 (0.0233 nats,
+    # 93.95% top-1). Keep HC_Q4 strictly opt-in via --attention-quant hc-q4 or explicit =1.
+    for key in ("MTPLX_QWEN4_HC_VERIFY_Q4", ENV_SMODE_HC_VERIFY_Q4):
+        if str(source.get(key) or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def smode_dense_w4a8_enabled(
@@ -1129,6 +1137,9 @@ def smode_env_stamp(
     fam = str(family or "")
     stamp: dict[str, str] = {}
 
+    attn_q = _normalize_attention_quant(
+        attention_quant if attention_quant is not None else source.get("MTPLX_ATTENTION_QUANT")
+    )
     if smode_hc_verify_q4_enabled(
         fam,
         compute_mode=compute_mode,
@@ -1138,6 +1149,27 @@ def smode_env_stamp(
         stamp["MTPLX_QWEN4_HC_VERIFY_Q4"] = "1"
         if not str(source.get("MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE") or "").strip():
             stamp["MTPLX_QWEN4_HC_VERIFY_Q4_GROUP_SIZE"] = "64"
+    elif (
+        fam in _QWEN4_FAMILIES
+        and attn_q != "exact"
+        and not _env_explicit_off(source, "MTPLX_QWEN4_HC_VERIFY_Q8")
+    ):
+        # Default S-Mode HC verify to Q8 (0.0233 nats vs 0.0956 for Q4; also unlocks
+        # +27.4% decode on 8-bit GatedResidual packs with dense block_inject_weight).
+        stamp["MTPLX_QWEN4_HC_VERIFY_Q8"] = "1"
+
+    # Re-quantizing 8-bit lm_head/out_proj/o_proj/qkv_fused/shared_expert to flat 4-bit g64
+    # doubled S-Mode decode KL (0.0647 -> 0.1325 nats on 12K pos; 0.1351 vs exact on 2K pos).
+    # Keep opt-in via explicit MTPLX_SMODE_Q4_VERIFY_PACKS=1 so S-Mode preserves pack quality.
+    if str(source.get("MTPLX_SMODE_Q4_VERIFY_PACKS") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        stamp["MTPLX_SMODE_Q4_VERIFY_PACKS"] = "1"
+    else:
+        stamp["MTPLX_SMODE_Q4_VERIFY_PACKS"] = "0"
 
     if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, ENV_SMODE_QSA_ROT8):
         stamp[ENV_SMODE_QSA_ROT8] = "1"
@@ -1147,7 +1179,13 @@ def smode_env_stamp(
             stamp["MTPLX_NAX_VERIFY_MIN_ROWS"] = "2"
         if not str(source.get("MTPLX_NAX_VERIFY_MAX_ROWS") or "").strip():
             stamp["MTPLX_NAX_VERIFY_MAX_ROWS"] = "16"
-        if not _env_explicit_off(source, "MTPLX_NAX_VERIFY_INT8"):
+        # Stage 3A Wave D/E: NAX_VERIFY_INT8 added +0.24..0.61 ms/rd on M=4/M=8; keep opt-in.
+        if str(source.get("MTPLX_NAX_VERIFY_INT8") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             stamp["MTPLX_NAX_VERIFY_INT8"] = "1"
         if fam in _QWEN4_FAMILIES and not _env_explicit_off(source, "MTPLX_QSA_NAX_SPLIT_VERIFY"):
             stamp["MTPLX_QSA_NAX_SPLIT_VERIFY"] = "1"
