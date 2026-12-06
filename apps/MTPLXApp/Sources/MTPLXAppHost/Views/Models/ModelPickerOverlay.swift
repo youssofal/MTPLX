@@ -1444,21 +1444,36 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     let familyGroup: ModelPickerFamilyGroup
 
     init(option: MTPLXModelOption, currentModel: String, customModels: [MTPLXModelOption]) {
+        let trimmedCurrent = currentModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentIsLocalPath =
+            trimmedCurrent.hasPrefix("/")
+            || trimmedCurrent.hasPrefix("~")
+            || trimmedCurrent.hasPrefix("file://")
         let installedLocalPath = option.installedLocalPath
-        let selected = Self.matches(
+        let rawSelected = Self.matches(
             option: option,
             model: currentModel,
             resolvedReference: installedLocalPath ?? option.hfModelID
         )
+        let effectiveInstalledPath: String?
+        if rawSelected, currentIsLocalPath, let local = installedLocalPath {
+            let currentCanonical = ModelLibrary.canonicalURL(for: trimmedCurrent).path
+            let optionCanonical = ModelLibrary.canonicalURL(for: local).path
+            effectiveInstalledPath =
+                currentCanonical == optionCanonical ? local : currentCanonical
+        } else {
+            effectiveInstalledPath = installedLocalPath
+        }
+        let selected = rawSelected
         let isOfficial = MTPLXModelOption.officialCatalog.contains { $0.id == option.id }
         let isPersistedCustom = !isOfficial && customModels.contains { $0.id == option.id }
 
         self.option = option
         self.id = option.id
         self.displayName = option.displayName
-        self.isInstalled = installedLocalPath != nil
-        self.installedPath = installedLocalPath
-        self.resolvedReference = installedLocalPath ?? option.hfModelID
+        self.isInstalled = effectiveInstalledPath != nil
+        self.installedPath = effectiveInstalledPath
+        self.resolvedReference = effectiveInstalledPath ?? option.hfModelID
         self.selected = selected
         self.canRemoveFromPicker = isPersistedCustom && installedLocalPath == nil && !selected
         self.familyGroup = ModelPickerFamilyGroup.group(

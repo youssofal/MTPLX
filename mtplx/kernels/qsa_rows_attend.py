@@ -61,13 +61,25 @@ from mtplx.kernels import launch_cuts
 
 _LOG = logging.getLogger(__name__)
 _NAX_SPLIT_PROVED: bool = False
+_NAX_SPLIT_PROVED_DTYPES: set[Any] = set()
 _DECLINE_COUNTERS: dict[str, int] = {}
 
 
-def nax_split_proved() -> bool:
-    """True when split-K NAX verify passed exact Class A bit-equality on this GPU."""
+def nax_split_proved(dtype: Any = None) -> bool:
+    """True when split-K NAX verify passed exact Class A bit-equality on this GPU.
 
-    return bool(_NAX_SPLIT_PROVED)
+    When ``dtype`` is supplied (e.g. ``mx.bfloat16`` or ``mx.float16``), requires
+    an explicit proof verdict for that exact dtype so FP16 never inherits BF16's
+    rounding verdict.
+    """
+
+    if dtype is None:
+        return bool(_NAX_SPLIT_PROVED)
+    if dtype == mx.bfloat16:
+        if not _NAX_SPLIT_PROVED:
+            return False
+        return (not _NAX_SPLIT_PROVED_DTYPES) or (mx.bfloat16 in _NAX_SPLIT_PROVED_DTYPES)
+    return dtype in _NAX_SPLIT_PROVED_DTYPES
 
 
 def decline_counters() -> dict[str, int]:
@@ -577,7 +589,7 @@ def attention(
     from mtplx.kernels import qsa_nax_split_verify
 
     want_split = (use_nax_split is True) or (
-        use_nax_split is None and qsa_nax_split_verify.proof_admitted()
+        use_nax_split is None and qsa_nax_split_verify.proof_admitted(q.dtype)
     )
     if want_split:
         if qsa_nax_split_verify.serves_tokens(
@@ -808,14 +820,16 @@ def _check_bf16_dot_rounding(*, use_nax_split: Optional[bool] = None) -> Optiona
 def _run_probe_cases(
     cases: tuple[dict[str, Any], ...],
     *,
+    dtype: Any = mx.bfloat16,
     use_nax_split: Optional[bool] = None,
 ) -> Optional[str]:
-    why = _check_bf16_dot_rounding(use_nax_split=use_nax_split)
-    if why is not None:
-        return why
+    if dtype == mx.bfloat16:
+        why = _check_bf16_dot_rounding(use_nax_split=use_nax_split)
+        if why is not None:
+            return why
     for case in cases:
         for compiled in (True, False):
-            why = check(compiled=compiled, use_nax_split=use_nax_split, **case)
+            why = check(compiled=compiled, dtype=dtype, use_nax_split=use_nax_split, **case)
             if why is not None:
                 return why
     return None
@@ -824,6 +838,7 @@ def _run_probe_cases(
 def _probe() -> Optional[str]:
     global _NAX_SPLIT_PROVED
     _NAX_SPLIT_PROVED = False
+    _NAX_SPLIT_PROVED_DTYPES.clear()
     source, reason = _library_templates()
     if source is None:
         return reason
@@ -838,24 +853,32 @@ def _probe() -> Optional[str]:
     from mtplx.kernels import qsa_nax_split_verify
 
     if qsa_nax_split_verify.available():
-        try:
-            split_why = _run_probe_cases(cases, use_nax_split=True)
-        except Exception as exc:
-            _NAX_SPLIT_PROVED = False
-            split_why = f"{type(exc).__name__}: {exc}"
-        if split_why is None:
-            _NAX_SPLIT_PROVED = True
+        proved_dtypes: set[Any] = set()
+        for probe_dtype in (mx.bfloat16, mx.float16):
+            try:
+                split_why = _run_probe_cases(cases, dtype=probe_dtype, use_nax_split=True)
+            except Exception as exc:
+                split_why = f"{type(exc).__name__}: {exc}"
+            if split_why is None:
+                proved_dtypes.add(probe_dtype)
+            else:
+                key = (
+                    "nax_split_not_bit_exact"
+                    if probe_dtype == mx.bfloat16
+                    else "nax_split_not_bit_exact_fp16"
+                )
+                _DECLINE_COUNTERS[key] = _DECLINE_COUNTERS.get(key, 0) + 1
+                _LOG.warning(
+                    "[mtplx] qsa_rows_attend declined split-K NAX verify for Class A %s (%s); "
+                    "keeping exact 4-launch stock-rounding path",
+                    probe_dtype,
+                    split_why,
+                )
+        _NAX_SPLIT_PROVED_DTYPES.update(proved_dtypes)
+        _NAX_SPLIT_PROVED = mx.bfloat16 in proved_dtypes
+        if _NAX_SPLIT_PROVED:
             return None
-        _NAX_SPLIT_PROVED = False
-        _DECLINE_COUNTERS["nax_split_not_bit_exact"] = (
-            _DECLINE_COUNTERS.get("nax_split_not_bit_exact", 0) + 1
-        )
-        _LOG.warning(
-            "[mtplx] qsa_rows_attend declined split-K NAX verify for Class A (%s); "
-            "keeping exact 4-launch stock-rounding path",
-            split_why,
-        )
-    return _run_probe_cases(cases, use_nax_split=False)
+    return _run_probe_cases(cases, dtype=mx.bfloat16, use_nax_split=False)
 
 
 launch_cuts.register(

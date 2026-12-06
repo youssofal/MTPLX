@@ -5536,7 +5536,9 @@ class ServerState:
             compute_mode=self.compute_mode,
             paged_kv_quantization=_effective_paged_kv_quantization(),
             precision=str(getattr(args, "precision", None) or "quality"),
-            attention_quant=_effective_attention_quant(args, runtime=self.runtime),
+            attention_quant=_effective_attention_quant(
+                args, runtime=self.runtime, include_group_size=True
+            ),
         )
         _set_active_process_compute_profile(
             self.compute_mode, self.execution_profile_digest
@@ -21635,8 +21637,11 @@ def _metrics_envelope(
     prompt_eval_time_s = float(stats.get("prompt_eval_time_s") or 0.0)
     ttft_s = max(0.0, token_times[0] - request_started_s) if token_times else None
     cached_tokens = int(stats.get("cached_tokens") or 0)
-    new_prefill_tokens = int(
-        stats.get("new_prefill_tokens") or (prompt_tokens - cached_tokens)
+    raw_new_prefill = stats.get("new_prefill_tokens")
+    new_prefill_tokens = (
+        int(raw_new_prefill)
+        if raw_new_prefill is not None
+        else (prompt_tokens - cached_tokens)
     )
     prefill_tok_s = (
         max(0, new_prefill_tokens) / prompt_eval_time_s
@@ -30427,6 +30432,7 @@ def _effective_attention_quant(
     args: Any | None = None,
     *,
     runtime: Any | None = None,
+    include_group_size: bool = False,
 ) -> str:
     """Resolve effective runtime attention verification precision (exact, hc-q8, or hc-q4).
 
@@ -30441,6 +30447,10 @@ def _effective_attention_quant(
         else None
     )
     if isinstance(q4_info, Mapping) and q4_info.get("installed") is True:
+        if include_group_size:
+            gs = q4_info.get("group_size")
+            if isinstance(gs, int) and gs > 0:
+                return f"hc-q4-g{gs}"
         return "hc-q4"
     q8_info = (
         getattr(runtime, "_mtplx_hc_verify_read_q8", None)
@@ -30454,6 +30464,14 @@ def _effective_attention_quant(
             return "hc-q8"
     q4_declined = isinstance(q4_info, Mapping) and q4_info.get("installed") is False
     q8_declined = isinstance(q8_info, Mapping) and q8_info.get("installed") is False
+    fixed_verify_off = _env_flag_explicit_off("MTPLX_QWEN4_FIXED_VERIFY")
+    verifier_initialized = runtime is not None and (
+        getattr(runtime, "_mtplx_hc_verify_read", None) is not None
+        or isinstance(q4_info, Mapping)
+        or isinstance(q8_info, Mapping)
+    )
+    if fixed_verify_off or verifier_initialized:
+        return "exact"
     if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4") and not q4_declined:
         return "hc-q4"
     if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8") and not q8_declined:
@@ -30486,12 +30504,17 @@ def _compute_server_profile_digest(
     from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
-    resolved_attn = _normalize_attention_quant_identity(attention_quant)
+    raw_attn = str(attention_quant).strip().lower().replace("_", "-") if attention_quant is not None else ""
+    if raw_attn.startswith("hc-q4-g") and raw_attn[len("hc-q4-g"):].isdigit():
+        resolved_attn: str | None = raw_attn
+    else:
+        resolved_attn = _normalize_attention_quant_identity(attention_quant)
     if resolved_attn is None:
-        resolved_attn = _effective_attention_quant(None)
+        resolved_attn = _effective_attention_quant(None, include_group_size=True)
     payload = {
         "abi_version": ABI_VERSION,
         "attention_quant": resolved_attn,
+        "attention_quant_schema": "v2",
         "bank_schema_version": BANK_SCHEMA_VERSION,
         "backend_id": str(backend_id or ""),
         "compute_mode": mode.wire_name,
@@ -30946,13 +30969,14 @@ def _extract_request_speculation_override(
             executed = "mtp" if mtp_enabled else "off"
         elif stats.get("block_draft_used") is True:
             executed = "block-drafter"
-    if decline_reason is None and executed is not None and executed != configured:
+    if decline_reason is None:
         decl_map = stats.get("decline_counters")
         if isinstance(decl_map, Mapping):
             for k, v in decl_map.items():
                 if int(v or 0) > 0 and "block_draft" in str(k).lower():
-                    decline_reason = str(k)
-                    break
+                    if executed != configured or "bypass" in str(k).lower():
+                        decline_reason = str(k)
+                        break
     return executed, decline_reason
 
 
@@ -31059,9 +31083,28 @@ def _build_smode_runtime_payload(
         last_metrics = getattr(state, "last_metrics", None)
         if isinstance(last_metrics, (list, tuple)) and last_metrics:
             last_inkling_mode = _inkling_speculation_mode_from_stats(last_metrics[-1])
+    bd_cache = (
+        getattr(runtime, "_mtplx_block_drafter_cache", None)
+        if runtime is not None
+        else None
+    )
+    bd_cache_loaded = isinstance(bd_cache, Mapping) and any(
+        v is not None for v in bd_cache.values()
+    )
+    dflash2_runtime_active = (
+        runtime is not None
+        and getattr(runtime, "dflash2", None) is not None
+        and not dflash2_declined_load
+        and dflash2_selected != "mtp"
+        and not (
+            isinstance(dflash2_status, Mapping)
+            and dflash2_status.get("enabled") is False
+        )
+    )
     bd_loaded = bool(
         (runtime is not None and getattr(runtime, "block_drafter", None) is not None)
-        or (runtime is not None and getattr(runtime, "dflash2", None) is not None)
+        or bd_cache_loaded
+        or dflash2_runtime_active
         or dflash2_selected == "block-drafter"
         or last_inkling_mode == "block-drafter"
         or (state is not None and getattr(state, "block_drafter_active", False))
@@ -31074,7 +31117,9 @@ def _build_smode_runtime_payload(
         spec_flag == "auto"
         and (bd_loaded or (mode_wire != "lossless" and bd_env_on))
     ):
-        if dflash2_declined_load:
+        if dflash2_declined_load or (
+            stats is None and spec_flag == "auto" and last_inkling_mode == "mtp"
+        ):
             speculation_active = "mtp" if mtp_enabled else "off"
         else:
             speculation_active = "block-drafter"
@@ -31411,6 +31456,7 @@ def build_runtime_receipt(
             attention_quant=_effective_attention_quant(
                 getattr(state, "args", None) if state is not None else None,
                 runtime=getattr(state, "runtime", None) if state is not None else None,
+                include_group_size=True,
             ),
         )
 
@@ -34883,6 +34929,7 @@ def _init_v3_scheduler_adapter(
                 attention_quant=_effective_attention_quant(
                     getattr(state, "args", None),
                     runtime=getattr(state, "runtime", None),
+                    include_group_size=True,
                 ),
             )
 
@@ -37123,7 +37170,8 @@ def _trunk_kv_policy_fingerprint(
         f"simple_chat_contract={int(bool(simple_chat_contract_active))}",
         f"opencode_prompt_contract={opencode_prompt_contract_profile or 'none'}",
         "hidden_variant=post_norm",
-        f"attention_quant={_effective_attention_quant(getattr(state, 'args', None), runtime=getattr(state, 'runtime', None))}",
+        f"attention_quant={_effective_attention_quant(getattr(state, 'args', None), runtime=getattr(state, 'runtime', None), include_group_size=True)}",
+        "attention_quant_schema=v2",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
     if _model_family_for_state(state) == "qwen4_exp":
@@ -44981,6 +45029,16 @@ def _run_generation_steps(
                         # streams' rounds between its chunks), then one yield a round.
                         out = yield from _inkling_stream_steps(
                             state, prompt_ids, mtpk_kwargs, seed_explicit=seed_is_explicit
+                        )
+                        from mtplx.generation import _stamp_inkling_speculation_output
+
+                        out = _stamp_inkling_speculation_output(
+                            state.runtime,
+                            out,
+                            sampler=mtpk_kwargs.get("sampler"),
+                            constraint=mtpk_kwargs.get("constraint"),
+                            compute_mode=mtpk_kwargs.get("compute_mode"),
+                            speculation_mode=mtpk_kwargs.get("speculation_mode"),
                         )
                     else:
                         out = generate_mtpk(state.runtime, prompt_ids, **mtpk_kwargs)
@@ -53867,6 +53925,9 @@ def create_app(state: ServerState) -> FastAPI:
                             if k.startswith("reasoning_completion_repair_")
                         }
                     )
+                    generated["completion_tokens"] = total_completion_tokens
+                    if "completion_tokens" in generated.get("stats", {}):
+                        generated["stats"]["completion_tokens"] = total_completion_tokens
                     return generated
                 retry_answer_body = (
                     retry_text

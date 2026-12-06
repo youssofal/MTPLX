@@ -28,7 +28,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mtplx.vision import resolve_vision_prefix, vision_spec_for_model_dir
+def _resolve_vision_prefix(weight_map: dict[str, Any]) -> str | None:
+    from mtplx.vision import resolve_vision_prefix
+
+    return resolve_vision_prefix(weight_map)
+
+
+def _vision_spec_for_model_dir(model_dir: Path) -> Any:
+    from mtplx.vision import vision_spec_for_model_dir
+
+    return vision_spec_for_model_dir(model_dir)
+
+
+resolve_vision_prefix = _resolve_vision_prefix
+vision_spec_for_model_dir = _vision_spec_for_model_dir
 
 VISION_FILE = "model-vision.safetensors"
 

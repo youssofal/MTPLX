@@ -150,7 +150,11 @@ private final class SettingsBackendProjection: ObservableObject {
     }
 
     private static func resolvedFolder(_ model: String) -> String? {
-        model.hasPrefix("/") ? ModelLibrary.canonicalURL(for: model).path : nil
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://") else {
+            return nil
+        }
+        return ModelLibrary.canonicalURL(for: trimmed).path
     }
 
     private func scheduleRefresh() {

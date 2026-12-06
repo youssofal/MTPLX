@@ -1547,11 +1547,17 @@ def test_rrev4_12_mtp_attention_window_fixed_and_compiled_caches(
             ct_lo_p = _make_fixed(10, poison_old_end=3)
             ot_lo = attn(x1, ct_lo)
             ot_lo_p = attn(x1, ct_lo_p)
-            # Exact boundary (T=16 == min_context=16): NOT windowed yet!
+            # Exact boundary (T=16 == min_context=16): NOT windowed yet (matches unwindowed trunk)!
             ct_eq = _make_fixed(15)
             ct_eq_p = _make_fixed(15, poison_old_end=5)
             ot_eq = attn(x1, ct_eq)
             ot_eq_p = attn(x1, ct_eq_p)
+            c_eq_ref = _make_fixed(15)
+            c_eq_ref_p = _make_fixed(15, poison_old_end=5)
+    o_eq_ref = attn(x1, c_eq_ref)
+    o_eq_ref_p = attn(x1, c_eq_ref_p)
+    with patch.object(q4, "in_compiled_step_body", return_value=True):
+        with q4.mtp_attention_window_scope(min_context=16, window_tokens=8):
             # Above threshold (S=1: T=25 > 16, window [17:25]; S=4: T=28 > 16, window [20:28]).
             ct1 = _make_fixed(24)
             ct1_p = _make_fixed(24, poison_old_end=17, poison_future_start=25)
@@ -1566,11 +1572,12 @@ def test_rrev4_12_mtp_attention_window_fixed_and_compiled_caches(
             cte_p = _make_fixed(2, poison_future_start=3)
             ote = attn(x1, cte)
             ote_p = attn(x1, cte_p)
-    mx.eval(ot_lo, ot_lo_p, ot_eq, ot_eq_p, ot1, ot1_p, ot4, ot4_p, ote, ote_p)
+    mx.eval(ot_lo, ot_lo_p, ot_eq, ot_eq_p, o_eq_ref, o_eq_ref_p, ot1, ot1_p, ot4, ot4_p, ote, ote_p)
     assert not bool(mx.array_equal(ot_lo, ot_lo_p).item())
     assert bool(mx.array_equal(ot_lo, o_lo_c).item())
     assert bool(mx.array_equal(ot_lo_p, o_lo_p).item())
-    assert not bool(mx.array_equal(ot_eq, ot_eq_p).item())
+    assert bool(mx.array_equal(ot_eq, o_eq_ref).item())
+    assert bool(mx.array_equal(ot_eq_p, o_eq_ref_p).item())
     assert bool(mx.array_equal(ot1, ot1_p).item())
     assert bool(mx.array_equal(ot4, ot4_p).item())
     assert bool(mx.array_equal(ote, ote_p).item())

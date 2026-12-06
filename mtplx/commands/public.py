@@ -3371,13 +3371,16 @@ def _probe_local_gemma4_target_vision(target_dir: Path) -> dict[str, Any] | None
         return None
     cfg_path = target_dir / "config.json"
     declared = False
+    cfg_obj: dict[str, Any] | None = None
     if cfg_path.is_file():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            vcfg = cfg.get("vision_config") if isinstance(cfg, dict) else None
+            cfg_obj = cfg if isinstance(cfg, dict) else None
+            vcfg = cfg_obj.get("vision_config") if cfg_obj is not None else None
             declared = isinstance(vcfg, dict) and bool(vcfg)
         except (OSError, json.JSONDecodeError):
             declared = False
+            cfg_obj = None
     seen_keys: set[str] = set()
     dtypes: set[str] = set()
     header_error: str | None = None
@@ -3413,8 +3416,31 @@ def _probe_local_gemma4_target_vision(target_dir: Path) -> dict[str, Any] | None
                 if isinstance(dt, str) and dt.strip():
                     dtypes.add(dt.strip().upper())
     missing_expected_keys: list[str] = []
-    if (declared or seen_keys) and not (seen_keys & _GEMMA4_EMBED_PROJECTION_KEYS):
-        missing_expected_keys.append("embed_vision.embedding_projection.weight")
+    if declared or seen_keys:
+        vcfg_obj = cfg_obj.get("vision_config") if isinstance(cfg_obj, dict) else None
+        raw_layers = (
+            vcfg_obj.get("num_hidden_layers") if isinstance(vcfg_obj, dict) else None
+        )
+        if isinstance(cfg_obj, dict) and isinstance(raw_layers, int) and raw_layers > 0:
+            from mtplx.vision_graft import expected_gemma4_vision_keys
+
+            v_pref = (
+                "model.vision_tower."
+                if any(k.startswith("model.vision_tower.") for k in seen_keys)
+                else "vision_tower."
+            )
+            e_pref = (
+                "model.embed_vision."
+                if any(k.startswith("model.embed_vision.") for k in seen_keys)
+                or v_pref == "model.vision_tower."
+                else "embed_vision."
+            )
+            expected_keys = expected_gemma4_vision_keys(
+                cfg_obj, vision_prefix=v_pref, embed_prefix=e_pref
+            )
+            missing_expected_keys = sorted(expected_keys - seen_keys)
+        elif not (seen_keys & _GEMMA4_EMBED_PROJECTION_KEYS):
+            missing_expected_keys.append("embed_vision.embedding_projection.weight")
     return {
         "declared": declared,
         "tower_tensors": len(seen_keys),
@@ -11948,6 +11974,9 @@ def _check_running_server_compatibility(
             )
 
     raw_attn = str(getattr(args, "attention_quant", "auto") or "auto").strip()
+    env_attn = str(os.environ.get("MTPLX_ATTENTION_QUANT") or "").strip()
+    if "attention-quant" not in cli_flags and raw_attn.lower() in {"", "auto"} and env_attn:
+        raw_attn = env_attn
     attn_explicit = "attention-quant" in cli_flags or raw_attn.lower() not in {"", "auto"}
     requested_attn: str | None = None
     actual_attn = _health_attention_quant_mode(health)

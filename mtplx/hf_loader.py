@@ -4107,7 +4107,8 @@ def pull_optional_component(
                 )
             if dl_total:
                 total_bytes = dl_total
-            with _directory_update_lock(swap_lock):
+            trunk_lock = dest.parent.parent / f".{dest.parent.name}.update.lock"
+            with _directory_update_lock(trunk_lock), _directory_update_lock(swap_lock):
                 _recover_interrupted_directory_swap(dest, backup_dir)
                 if manifest:
                     _verify_staged_manifest_files(resolved_stage, manifest)

@@ -1266,10 +1266,20 @@ def test_r3_p1_score_table_abi_aggregate_product_wall_and_dual_baselines(
     assert "missing_prior_v3_baseline" in c_one["void_reasons"]
     assert "missing_prior_v3_baseline" in c_one["warnings"]
 
-    # Standalone candidate without any baseline rows stays green.
+    # Standalone MTPLX candidate missing both baselines fails --strict (R3-C) and warns without --strict.
     p_solo = tmp_path / "solo.json"
+    j_solo = tmp_path / "solo.json.out"
     p_solo.write_text(json.dumps([_base_receipt(run_id="solo-cand")]), encoding="utf-8")
-    assert st.main(["--raw-dir", str(p_solo), "--out", str(tmp_path / "solo.md"), "--strict"]) == 0
+    assert st.main(["--raw-dir", str(p_solo), "--out", str(tmp_path / "solo.md")]) == 0
+    assert (
+        st.main(
+            ["--raw-dir", str(p_solo), "--out", str(tmp_path / "solo_strict.md"), "--json-out", str(j_solo), "--strict"]
+        )
+        == 1
+    )
+    c_solo = next(r for r in json.loads(j_solo.read_text(encoding="utf-8"))["rows"] if r["run_id"] == "solo-cand")
+    assert "missing_prior_main_baseline" in c_solo["void_reasons"]
+    assert "missing_prior_v3_baseline" in c_solo["void_reasons"]
 
 
 def test_r3_p1_lint_hf_pack_rejects_overlapping_data_offsets(tmp_path: pathlib.Path) -> None:

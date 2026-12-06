@@ -192,7 +192,8 @@ def compute_stage_native_pct(
     valid_abi_aggregate = (
         claimed_round is not None
         and 0.0 <= claimed_round <= 100.0
-        and ((total_rounds is not None and total_rounds > 0) or has_abi_marker)
+        and has_abi_marker
+        and (total_rounds is None or total_rounds > 0)
     )
 
     if dft_den is not None and ver_den is not None:
@@ -471,13 +472,21 @@ def parse_receipt(
     group_key = str(raw.get("group") or raw.get("task") or f"{model}|{mode}|{tier}").strip()
 
     if tier == "product":
-        # Never substitute decode_elapsed_s for full task wall time on PRODUCT rows.
+        # Never substitute single-request elapsed or decode_elapsed_s for full task wall time on PRODUCT rows.
         wall_s = _to_float(
-            _nested_get(raw, ("wall_s",), ("pi_wall_s",), ("request_elapsed_s",))
+            _nested_get(raw, ("task_wall_s",), ("pi_wall_s",), ("wall_clock_s",), ("wall_s",))
         )
     else:
         wall_s = _to_float(
-            _nested_get(raw, ("wall_s",), ("pi_wall_s",), ("request_elapsed_s",), ("decode_elapsed_s",))
+            _nested_get(
+                raw,
+                ("task_wall_s",),
+                ("pi_wall_s",),
+                ("wall_clock_s",),
+                ("wall_s",),
+                ("request_elapsed_s",),
+                ("decode_elapsed_s",),
+            )
         )
     out_tok = _to_int(
         _nested_get(raw, ("output_tokens",), ("completion_tokens",), ("tokens_out",))
@@ -508,6 +517,17 @@ def parse_receipt(
             void_reasons.append(
                 f"silent_fallback_native_round_pct_{native_round:.2f}_below_{native_floor_pct:.1f}"
             )
+        else:
+            raw_total_rounds = _to_int(
+                _nested_get(raw, ("total_rounds",), ("verify_calls",), ("runtime_receipt", "total_rounds"))
+            )
+            if (
+                native_round is None
+                and _is_speculative_receipt(raw)
+                and raw_total_rounds is not None
+                and raw_total_rounds > 0
+            ):
+                void_reasons.append("missing_draft_native_coverage_in_speculative_mode")
         if unexpected_declines:
             keys = ",".join(f"{k}={v}" for k, v in unexpected_declines.items())
             void_reasons.append(f"unexpected_decline_counters:{keys}")
@@ -661,7 +681,7 @@ def attach_comparisons(
         for row in group_rows:
             if row.role != "candidate":
                 continue
-            if has_any_prior:
+            if has_any_prior or require_dual_baselines:
                 if not prior_mains:
                     _append_unique(row.warnings, "missing_prior_main_baseline")
                     if require_dual_baselines:

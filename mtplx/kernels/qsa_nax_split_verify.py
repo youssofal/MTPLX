@@ -142,12 +142,13 @@ def smode_active() -> bool:
     return False
 
 
-def proof_admitted() -> bool:
+def proof_admitted(dtype: Any = None) -> bool:
     """Return True when split-K verify is authorized for serving dispatch.
 
-    Default lossless execution strictly requires ``qsa_rows_attend.nax_split_proved()``.
-    Opt-in S-Mode scopes or an explicit ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` allow
-    benchmarking while ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` always disables dispatch.
+    Default lossless execution strictly requires ``qsa_rows_attend.nax_split_proved(dtype)``
+    so FP16 never inherits BF16's rounding verdict. Opt-in S-Mode scopes or an
+    explicit ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` allow benchmarking while
+    ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` always disables dispatch.
     """
     if not enabled():
         return False
@@ -155,7 +156,7 @@ def proof_admitted() -> bool:
         return True
     from mtplx.kernels.qsa_rows_attend import nax_split_proved
 
-    return nax_split_proved()
+    return nax_split_proved(dtype)
 
 
 def available() -> bool:
@@ -240,14 +241,14 @@ def _check_base_qkv(
 ) -> bool:
     if check_device and not available():
         return False
-    need_proof = check_device if require_proof is None else bool(require_proof)
-    if need_proof and not proof_admitted():
-        return False
     if not (isinstance(q, mx.array) and isinstance(k, mx.array) and isinstance(v, mx.array)):
         return False
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         return False
     if q.dtype not in _SUPPORTED_DTYPES or k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    need_proof = check_device if require_proof is None else bool(require_proof)
+    if need_proof and not proof_admitted(q.dtype):
         return False
     b, hq, rows, hd = (int(x) for x in q.shape)
     kb, hkv, cap, kd = (int(x) for x in k.shape)

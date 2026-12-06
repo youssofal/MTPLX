@@ -946,6 +946,28 @@ def update_cached_model(
             )
             with _directory_update_lock(swap_lock):
                 _recover_interrupted_directory_swap(destination, backup_dir)
+                # Refresh any local-only optional drafter subdirs (e.g. installed concurrently
+                # while this trunk update was downloading) so the trunk swap never clobbers them.
+                for sidecar_name in ("drafter", "block_drafter"):
+                    live_sidecar = destination / sidecar_name
+                    if not live_sidecar.is_dir() or live_sidecar.is_symlink():
+                        continue
+                    prefix = f"{sidecar_name}/"
+                    if any(r.startswith(prefix) for r in remote_names):
+                        continue
+                    staged_sidecar = staging_dir / sidecar_name
+                    if staged_sidecar.exists():
+                        shutil.rmtree(staged_sidecar, ignore_errors=True)
+                    for sc_entry in sorted(live_sidecar.rglob("*")):
+                        if sc_entry.is_dir() or sc_entry.is_symlink():
+                            continue
+                        if sc_entry.name.startswith(".") and sc_entry.name.endswith(".lock"):
+                            continue
+                        rel_sc = sc_entry.relative_to(destination).as_posix()
+                        dst_sc = _safe_destination_for_repo_file(
+                            staging_dir, RepoFile(path=rel_sc, size_bytes=None)
+                        )
+                        _hardlink_or_copy_file(sc_entry, dst_sc)
                 if remote_files:
                     _verify_staged_manifest_files(
                         staging_dir, _repo_files_from_snapshot(remote_files)

@@ -15096,6 +15096,78 @@ def generate_ar(
     )
 
 
+def _stamp_inkling_speculation_output(
+    rt: Any,
+    out: Any,
+    *,
+    sampler: Any,
+    constraint: Any = None,
+    compute_mode: Any = None,
+    speculation_mode: Any = None,
+) -> Any:
+    """Attach honest executed speculation mode and bypass counters to an Inkling output.
+
+    Shared between blocking ``generate_mtpk`` and ``MTPLX_INKLING_STREAMS=1`` so
+    penalized/constrained requests always report identical ``mtp`` + decline receipts.
+    """
+    from mtplx.engine.contracts import ComputeMode as _V3ComputeMode
+    from mtplx.sampling import client_controls
+
+    resolved_compute = (
+        compute_mode
+        if isinstance(compute_mode, _V3ComputeMode)
+        else _resolve_v3_compute_mode(rt, compute_mode)
+    )
+    resolved_spec = _resolve_speculation_mode(rt, speculation_mode)
+    ink_stats = getattr(out, "stats", None)
+    ink_draft_sampling = getattr(ink_stats, "inkling_draft_sampling", None)
+    ink_used_block = (
+        getattr(ink_stats, "inkling_target_draw", None) == "dflash2_tree_verify"
+        or (
+            isinstance(ink_draft_sampling, Mapping)
+            and ink_draft_sampling.get("drafter") == "dflash2"
+        )
+    )
+    ink_executed = (
+        "block-drafter"
+        if ink_used_block
+        else ("ar" if getattr(ink_stats, "mode", None) == "ar" else "mtp")
+    )
+    ink_bypass: str | None = None
+    dflash2_status = getattr(rt, "dflash2_status", None)
+    ink_expect_block = resolved_spec == "block-drafter" or (
+        resolved_spec == "auto"
+        and getattr(rt, "dflash2", None) is not None
+        and (
+            resolved_compute != _V3ComputeMode.LOSSLESS
+            or (
+                isinstance(dflash2_status, Mapping)
+                and dflash2_status.get("enabled") is True
+            )
+        )
+    )
+    if ink_expect_block and not ink_used_block:
+        ink_controls = client_controls(sampler)
+        if getattr(rt, "dflash2", None) is None:
+            ink_bypass = "block_draft_bypass_no_drafter"
+        elif constraint is not None:
+            ink_bypass = "block_draft_bypass_structured_output"
+        elif _has_sampler_penalties(sampler):
+            ink_bypass = "block_draft_bypass_penalties"
+        elif ink_controls and ink_controls != ("min_p",):
+            ink_bypass = "block_draft_bypass_client_controls"
+        else:
+            ink_bypass = "block_draft_bypass_backend"
+    return _stamp_early_backend_speculation_route(
+        out,
+        compute_mode=resolved_compute,
+        requested_speculation_mode=resolved_spec,
+        executed_speculation_mode=ink_executed,
+        bypass_reason=ink_bypass,
+        lane="inkling2_loop",
+    )
+
+
 def generate_mtp1(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -16012,45 +16084,13 @@ def generate_mtpk(
         if bool((trace_metadata or {}).get("warmup")):
             _inkling_kwargs["warmup"] = True
         _ink_out = generate(rt, prompt_ids, **_inkling_kwargs)
-        _ink_stats = getattr(_ink_out, "stats", None)
-        _ink_draft_sampling = getattr(_ink_stats, "inkling_draft_sampling", None)
-        _ink_used_block = (
-            getattr(_ink_stats, "inkling_target_draw", None) == "dflash2_tree_verify"
-            or (
-                isinstance(_ink_draft_sampling, Mapping)
-                and _ink_draft_sampling.get("drafter") == "dflash2"
-            )
-        )
-        _ink_executed = (
-            "block-drafter"
-            if _ink_used_block
-            else ("ar" if getattr(_ink_stats, "mode", None) == "ar" else "mtp")
-        )
-        _ink_bypass: str | None = None
-        _ink_expect_block = _resolved_speculation_mode == "block-drafter" or (
-            _resolved_speculation_mode == "auto"
-            and _resolved_compute_mode != _V3ComputeMode.LOSSLESS
-            and getattr(rt, "dflash2", None) is not None
-        )
-        if _ink_expect_block and not _ink_used_block:
-            _ink_controls = client_controls(sampler)
-            if getattr(rt, "dflash2", None) is None:
-                _ink_bypass = "block_draft_bypass_no_drafter"
-            elif constraint is not None:
-                _ink_bypass = "block_draft_bypass_structured_output"
-            elif _has_sampler_penalties(sampler):
-                _ink_bypass = "block_draft_bypass_penalties"
-            elif _ink_controls and _ink_controls != ("min_p",):
-                _ink_bypass = "block_draft_bypass_client_controls"
-            else:
-                _ink_bypass = "block_draft_bypass_backend"
-        return _stamp_early_backend_speculation_route(
+        return _stamp_inkling_speculation_output(
+            rt,
             _ink_out,
+            sampler=sampler,
+            constraint=constraint,
             compute_mode=_resolved_compute_mode,
-            requested_speculation_mode=_resolved_speculation_mode,
-            executed_speculation_mode=_ink_executed,
-            bypass_reason=_ink_bypass,
-            lane="inkling2_loop",
+            speculation_mode=_resolved_speculation_mode,
         )
     _v3_moe_stats, _v3_moe_base = _ensure_v3_moe_panel_fence(rt)
     _v3_dense_wiring_receipt = _ensure_v3_dense_wiring(rt, _resolved_compute_mode)

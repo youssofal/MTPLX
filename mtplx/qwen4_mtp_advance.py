@@ -974,9 +974,13 @@ def rewind_qsa_mtp_cache(
             and getattr(entry, "position_ids", None) is None
         ):
             ratio = max(1, int(entry.ratio))
+            prev_pooled = int(entry.pooled_len)
+            new_pooled = min(prev_pooled, target // ratio)
             entry.kv.offset = target
-            entry.pooled_len = min(int(entry.pooled_len), target // ratio)
+            entry.pooled_len = new_pooled
             entry.pooled_f32_t = None
+            if new_pooled < prev_pooled and hasattr(entry, "_invalidate_rot8_adapters"):
+                entry._invalidate_rot8_adapters(from_block=new_pooled)
             _REPORT["fast_rewinds"] += 1
         elif hasattr(entry, "trim"):
             entry.trim(current - target)
