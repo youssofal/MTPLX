@@ -43,6 +43,8 @@ constexpr NSInteger kForwardProgressUsageSIMDGroupParallel = 2;
 constexpr NSInteger kGPUFamilyApple9 = 1009;
 constexpr NSInteger kGPUFamilyApple11 = 1011;
 constexpr const char* kPersistentMoeKernelPrefix = "mtplx_moe_persistent_m27_";
+constexpr const char* kMlxCustomPersistentMoeKernelPrefix =
+    "custom_kernel_mtplx_moe_persistent_m27_";
 
 bool env_flag_truthy(const char* name) {
   const char* raw = std::getenv(name);
@@ -63,7 +65,9 @@ bool is_persistent_moe_function_name(NSString* name) {
     return false;
   }
   return std::strncmp(utf8, kPersistentMoeKernelPrefix,
-                      std::strlen(kPersistentMoeKernelPrefix)) == 0;
+                      std::strlen(kPersistentMoeKernelPrefix)) == 0 ||
+         std::strncmp(utf8, kMlxCustomPersistentMoeKernelPrefix,
+                      std::strlen(kMlxCustomPersistentMoeKernelPrefix)) == 0;
 }
 
 bool probe_descriptor_persistent_selectors() {
@@ -281,7 +285,10 @@ __attribute__((ns_returns_retained)) id hook_with_function(
           &reflection,
           &desc_err);
       if (pso == nil) {
-        reflection = nil;
+        if (error != nullptr) {
+          *error = desc_err;
+        }
+        return nil;
       }
     }
   }
@@ -327,7 +334,13 @@ __attribute__((ns_returns_retained)) id hook_with_function_options(
           &reflection,
           &desc_err);
       if (pso == nil) {
-        reflection = nil;
+        if (error != nullptr) {
+          *error = desc_err;
+        }
+        if (reflection_out != nullptr) {
+          *reflection_out = nil;
+        }
+        return nil;
       }
     }
   }

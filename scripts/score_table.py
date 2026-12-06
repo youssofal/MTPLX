@@ -9,7 +9,8 @@ Rules enforced:
   at 0 rounds (never ``100.0``).
 - Auto-voids rows with unexpected silent fallbacks (``native_round_pct < 95%``
   or unexpected non-zero ``decline_counters``), missing ``thermal_pressure``
-  start->end, or ``max_tokens <= 512`` on headline / uncapped checks.
+  start->end, ``max_tokens <= 512`` on headline rows, or any finite
+  ``max_tokens`` cap on ``PRODUCT`` rows when ``--require-uncapped`` is set.
 - Flags non-interleaved comparisons with ``|delta T_die| > 10 C`` or
   ``|delta ts| > 15 min``.
 - Computes length-normalized wall time whenever output token counts differ from
@@ -93,13 +94,42 @@ def _nested_get(obj: dict[str, Any], *paths: tuple[str, ...]) -> Any:
     return None
 
 
+_NON_SPEC_MODES = frozenset({"off", "none", "ar", "false", "0"})
+_SPEC_MODE_TOKENS = ("mtp", "dflash", "block-draft", "block_draft", "spec")
+
+
+def _is_speculative_receipt(raw: dict[str, Any]) -> bool:
+    """True when the receipt declares an MTP or speculative decode lane."""
+    if raw.get("ar_only") is True:
+        return False
+    spec_val = _nested_get(
+        raw,
+        ("speculation_active",),
+        ("smode_runtime", "speculation_active"),
+        ("runtime_receipt", "smode_runtime", "speculation_active"),
+        ("speculation",),
+        ("decode_mode",),
+    )
+    if isinstance(spec_val, str) and spec_val.strip():
+        return spec_val.strip().lower() not in _NON_SPEC_MODES
+    if raw.get("mtp_enabled") is True or raw.get("speculative") is True:
+        return True
+    if raw.get("mtp_enabled") is False or raw.get("speculative") is False:
+        return False
+    depth = _to_int(_nested_get(raw, ("speculative_depth",), ("draft_depth",)))
+    if depth is not None:
+        return depth > 0
+    mode_str = str(raw.get("mode") or _nested_get(raw, ("smode_runtime", "mode")) or "").lower()
+    return any(tok in mode_str for tok in _SPEC_MODE_TOKENS)
+
+
 def compute_stage_native_pct(
     raw: dict[str, Any],
 ) -> tuple[float | None, float | None, float | None, float | None, list[str]]:
     """Return ``(prefill_pct, draft_pct, verify_pct, native_round_pct, errors)``."""
     errors: list[str] = []
 
-    def _ratio(num_key: str, den_key: str, pct_key: str) -> tuple[float | None, int | None]:
+    def _ratio(num_key: str, den_key: str, pct_key: str) -> tuple[float | None, int | None, float | None]:
         num = _to_int(_nested_get(raw, (num_key,), ("runtime_receipt", num_key), ("native", num_key)))
         den = _to_int(_nested_get(raw, (den_key,), ("runtime_receipt", den_key), ("native", den_key)))
         claimed = _to_float(
@@ -109,15 +139,19 @@ def compute_stage_native_pct(
             if den <= 0:
                 if claimed is not None and claimed >= 99.9:
                     errors.append(f"invalid_{pct_key}_100_at_zero_rounds")
-                return None, 0
+                return None, 0, claimed
             if num is not None:
                 pct = max(0.0, min(100.0, (num / den) * 100.0))
-                return pct, den
-        return claimed, den
+                return pct, den, claimed
+        return claimed, den, claimed
 
-    pre_pct, _ = _ratio("prefill_native_steps", "prefill_total_steps", "prefill_native_pct")
-    dft_pct, dft_den = _ratio("draft_native_rounds", "draft_total_rounds", "draft_native_pct")
-    ver_pct, ver_den = _ratio("verify_native_rounds", "verify_total_rounds", "verify_native_pct")
+    pre_pct, _, _ = _ratio("prefill_native_steps", "prefill_total_steps", "prefill_native_pct")
+    dft_pct, dft_den, dft_claimed = _ratio(
+        "draft_native_rounds", "draft_total_rounds", "draft_native_pct"
+    )
+    ver_pct, ver_den, ver_claimed = _ratio(
+        "verify_native_rounds", "verify_total_rounds", "verify_native_pct"
+    )
 
     claimed_round = _to_float(
         _nested_get(
@@ -131,11 +165,27 @@ def compute_stage_native_pct(
         _nested_get(raw, ("total_rounds",), ("verify_calls",), ("runtime_receipt", "total_rounds"))
     )
 
+    # Resolve total_rounds == 0 BEFORE consulting any claimed stage/round pct.
+    if total_rounds is not None and total_rounds <= 0:
+        if dft_den is None and dft_claimed is not None and dft_claimed >= 99.9:
+            errors.append("invalid_draft_native_pct_100_at_zero_rounds")
+        if ver_den is None and ver_claimed is not None and ver_claimed >= 99.9:
+            errors.append("invalid_verify_native_pct_100_at_zero_rounds")
+        if claimed_round is not None and claimed_round >= 99.9:
+            errors.append("invalid_native_round_pct_100_at_zero_rounds")
+        return pre_pct, None, None, None, errors
+
+    require_draft = _is_speculative_receipt(raw)
+
     if dft_den is not None and ver_den is not None:
         if dft_den > 0 and ver_den > 0 and dft_pct is not None and ver_pct is not None:
             native_round = min(dft_pct, ver_pct)
-        elif ver_den > 0 and ver_pct is not None:
+        elif ver_den > 0 and ver_pct is not None and not require_draft:
             native_round = ver_pct
+        elif ver_den > 0 and dft_den == 0 and require_draft:
+            native_round = None
+            if claimed_round is not None and claimed_round >= 99.9:
+                errors.append("invalid_verify_only_native_round_pct_in_speculative_mode")
         else:
             native_round = None
             if claimed_round is not None and claimed_round >= 99.9:
@@ -143,13 +193,14 @@ def compute_stage_native_pct(
     elif dft_pct is not None and ver_pct is not None:
         native_round = min(dft_pct, ver_pct)
     elif ver_pct is not None and (dft_den is None or dft_den == 0):
-        native_round = ver_pct
-    elif total_rounds == 0:
-        native_round = None
-        if claimed_round is not None and claimed_round >= 99.9:
-            errors.append("invalid_native_round_pct_100_at_zero_rounds")
+        if require_draft:
+            native_round = None
+            if claimed_round is not None and claimed_round >= 99.9:
+                errors.append("invalid_verify_only_native_round_pct_in_speculative_mode")
+        else:
+            native_round = ver_pct
     else:
-        native_round = claimed_round
+        native_round = None if require_draft else claimed_round
 
     return pre_pct, dft_pct, ver_pct, native_round, errors
 
@@ -307,7 +358,11 @@ class ScoredRow:
     unexpected_declines: dict[str, int] = field(default_factory=dict)
 
     # Derived comparisons & gating
+    prior_main_delta_pct: float | None = None
+    prior_v3_delta_pct: float | None = None
+    prior_wall_delta_pct: float | None = None
     prior_delta_pct: float | None = None
+    external_wall_delta_pct: float | None = None
     external_delta_pct: float | None = None
     void_reasons: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -412,7 +467,9 @@ def parse_receipt(
         void_reasons.append(str(raw.get("void_reason") or "marked_void_in_receipt"))
     if not thermal_valid:
         void_reasons.append("missing_or_invalid_thermal_pressure_start_end")
-    if (headline or require_uncapped) and max_tokens is not None and max_tokens <= 512:
+    if require_uncapped and tier == "product" and max_tokens is not None:
+        void_reasons.append(f"capped_max_tokens_{max_tokens}_banned_for_uncapped_product")
+    elif (headline or require_uncapped) and max_tokens is not None and max_tokens <= 512:
         void_reasons.append(f"short_cap_max_tokens_{max_tokens}_banned_for_headline")
     if role != "external":
         if native_round is not None and native_round < native_floor_pct:
@@ -526,45 +583,86 @@ def parse_receipt(
     return row
 
 
+def _min_opt(*values: float | None) -> float | None:
+    present = [v for v in values if v is not None and math.isfinite(v)]
+    return min(present) if present else None
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    if value not in items:
+        items.append(value)
+
+
 def attach_comparisons(
     rows: list[ScoredRow],
     *,
     max_temp_delta_c: float,
     max_time_delta_min: float,
 ) -> None:
-    """Attach prior-baseline and external-engine deltas + length-normalized wall."""
+    """Attach prior-baseline (both main and v3) and external-engine deltas + norm wall."""
     by_group: dict[str, list[ScoredRow]] = {}
     for row in rows:
         by_group.setdefault(row.group_key, []).append(row)
 
     for group_rows in by_group.values():
-        priors = [r for r in group_rows if r.role in ("prior_v3", "prior_main") and not r.is_void()]
+        prior_mains = [r for r in group_rows if r.role == "prior_main" and not r.is_void()]
+        prior_v3s = [r for r in group_rows if r.role == "prior_v3" and not r.is_void()]
         externals = [r for r in group_rows if r.role == "external" and not r.is_void()]
-        prior_ref = priors[0] if priors else None
-        # Best-vs-best against external engines (highest decode tok/s, or lowest wall_s).
-        ext_ref = None
+        # Best-vs-best against external engines (highest decode tok/s and lowest wall_s).
+        ext_decode_ref = None
+        ext_wall_ref = None
         if externals:
-            ext_ref = max(
+            ext_decode_ref = max(
                 externals,
                 key=lambda r: (
                     r.decode_tok_s if r.decode_tok_s is not None else -1.0,
                     -(r.wall_s if r.wall_s is not None else 1e18),
                 ),
             )
+            wall_exts = [r for r in externals if r.wall_s is not None]
+            if wall_exts:
+                ext_wall_ref = min(wall_exts, key=lambda r: float(r.wall_s))
+        prior_norm_ref = prior_v3s[0] if prior_v3s else (prior_mains[0] if prior_mains else None)
 
         for row in group_rows:
             if row.role != "candidate":
                 continue
-            if prior_ref is not None and row.prior_delta_pct is None:
-                row.prior_delta_pct = _compare_pair(
-                    row, prior_ref, "prior", max_temp_delta_c, max_time_delta_min
+            # Compare against BOTH prior_main and prior_v3 independently so one
+            # baseline never shadows a regression against the other.
+            for ref in prior_mains:
+                comb, w_delta = _compare_pair_metrics(
+                    row, ref, "prior_main", max_temp_delta_c, max_time_delta_min
                 )
-            if ext_ref is not None and row.external_delta_pct is None:
-                row.external_delta_pct = _compare_pair(
-                    row, ext_ref, "external", max_temp_delta_c, max_time_delta_min
+                row.prior_main_delta_pct = _min_opt(row.prior_main_delta_pct, comb)
+                row.prior_wall_delta_pct = _min_opt(row.prior_wall_delta_pct, w_delta)
+            for ref in prior_v3s:
+                comb, w_delta = _compare_pair_metrics(
+                    row, ref, "prior_v3", max_temp_delta_c, max_time_delta_min
                 )
+                row.prior_v3_delta_pct = _min_opt(row.prior_v3_delta_pct, comb)
+                row.prior_wall_delta_pct = _min_opt(row.prior_wall_delta_pct, w_delta)
+            computed_prior = _min_opt(row.prior_main_delta_pct, row.prior_v3_delta_pct)
+            if row.tier == "product":
+                computed_prior = _min_opt(computed_prior, row.prior_wall_delta_pct)
+            row.prior_delta_pct = _min_opt(row.prior_delta_pct, computed_prior)
 
-            norm_ref = ext_ref or prior_ref
+            ext_refs: list[ScoredRow] = []
+            if ext_decode_ref is not None:
+                ext_refs.append(ext_decode_ref)
+            if ext_wall_ref is not None and ext_wall_ref is not ext_decode_ref:
+                ext_refs.append(ext_wall_ref)
+            ext_comb: float | None = None
+            for ref in ext_refs:
+                comb, w_delta = _compare_pair_metrics(
+                    row, ref, "external", max_temp_delta_c, max_time_delta_min
+                )
+                ext_comb = _min_opt(ext_comb, comb)
+                row.external_wall_delta_pct = _min_opt(row.external_wall_delta_pct, w_delta)
+            if row.tier == "product":
+                ext_comb = _min_opt(ext_comb, row.external_wall_delta_pct)
+            row.external_delta_pct = _min_opt(row.external_delta_pct, ext_comb)
+
+            norm_ref = ext_decode_ref or prior_norm_ref
             if (
                 norm_ref is not None
                 and row.wall_s is not None
@@ -581,6 +679,46 @@ def attach_comparisons(
                     row.norm_wall_ref_tokens = norm_ref.output_tokens
 
 
+def _compare_pair_metrics(
+    cand: ScoredRow,
+    ref: ScoredRow,
+    label: str,
+    max_temp_delta_c: float,
+    max_time_delta_min: float,
+) -> tuple[float | None, float | None]:
+    """Return ``(gated_delta_pct, wall_delta_pct)``; gates PRODUCT wall_s independently."""
+    if cand.die_temp_c is not None and ref.die_temp_c is not None:
+        dt_c = abs(cand.die_temp_c - ref.die_temp_c)
+        if dt_c > max_temp_delta_c:
+            _append_unique(
+                cand.void_reasons,
+                f"{label}_temp_gap_{dt_c:.1f}C_gt_{max_temp_delta_c:.1f}C",
+            )
+    if not (cand.interleaved and ref.interleaved):
+        if cand.timestamp_s is not None and ref.timestamp_s is not None:
+            dt_min = abs(cand.timestamp_s - ref.timestamp_s) / 60.0
+            if dt_min > max_time_delta_min:
+                _append_unique(
+                    cand.void_reasons,
+                    f"{label}_non_interleaved_time_gap_{dt_min:.1f}m_gt_{max_time_delta_min:.1f}m",
+                )
+    decode_delta = _pct_change_higher_better(cand.decode_tok_s, ref.decode_tok_s)
+    wall_delta = _pct_change_lower_better(cand.wall_s, ref.wall_s)
+    rate_delta = _pct_change_lower_better(cand.s_per_1k_tok, ref.s_per_1k_tok)
+
+    if cand.tier == "product":
+        # Gate PRODUCT Pi wall-clock time independently from decode tok/s.
+        gated = _min_opt(decode_delta, wall_delta)
+        if gated is None:
+            gated = rate_delta
+        return gated, wall_delta
+    if decode_delta is not None:
+        return decode_delta, wall_delta
+    if rate_delta is not None:
+        return rate_delta, wall_delta
+    return wall_delta, wall_delta
+
+
 def _compare_pair(
     cand: ScoredRow,
     ref: ScoredRow,
@@ -588,24 +726,8 @@ def _compare_pair(
     max_temp_delta_c: float,
     max_time_delta_min: float,
 ) -> float | None:
-    if cand.die_temp_c is not None and ref.die_temp_c is not None:
-        dt_c = abs(cand.die_temp_c - ref.die_temp_c)
-        if dt_c > max_temp_delta_c:
-            cand.void_reasons.append(f"{label}_temp_gap_{dt_c:.1f}C_gt_{max_temp_delta_c:.1f}C")
-    if not (cand.interleaved and ref.interleaved):
-        if cand.timestamp_s is not None and ref.timestamp_s is not None:
-            dt_min = abs(cand.timestamp_s - ref.timestamp_s) / 60.0
-            if dt_min > max_time_delta_min:
-                cand.void_reasons.append(
-                    f"{label}_non_interleaved_time_gap_{dt_min:.1f}m_gt_{max_time_delta_min:.1f}m"
-                )
-    if cand.decode_tok_s is not None and ref.decode_tok_s is not None:
-        return _pct_change_higher_better(cand.decode_tok_s, ref.decode_tok_s)
-    if cand.s_per_1k_tok is not None and ref.s_per_1k_tok is not None:
-        return _pct_change_lower_better(cand.s_per_1k_tok, ref.s_per_1k_tok)
-    if cand.wall_s is not None and ref.wall_s is not None:
-        return _pct_change_lower_better(cand.wall_s, ref.wall_s)
-    return None
+    gated, _ = _compare_pair_metrics(cand, ref, label, max_temp_delta_c, max_time_delta_min)
+    return gated
 
 
 def _render_cells(row: ScoredRow) -> list[str]:
@@ -714,11 +836,32 @@ def _render_cells(row: ScoredRow) -> list[str]:
     if row.role != "external" and row.native_round_pct is None:
         row.blank_count += 1
 
+    if row.prior_main_delta_pct is not None and row.prior_v3_delta_pct is not None:
+        prior_str = (
+            f"main:{_fmt_delta(row.prior_main_delta_pct)} "
+            f"v3:{_fmt_delta(row.prior_v3_delta_pct)}"
+        )
+    else:
+        prior_str = _fmt_delta(row.prior_delta_pct)
+    if (
+        row.tier == "product"
+        and row.prior_wall_delta_pct is not None
+        and row.prior_wall_delta_pct < REGRESSION_WARN_PCT
+    ):
+        prior_str += f" (wall:{_fmt_delta(row.prior_wall_delta_pct)})"
+    ext_str = _fmt_delta(row.external_delta_pct)
+    if (
+        row.tier == "product"
+        and row.external_wall_delta_pct is not None
+        and row.external_wall_delta_pct < 0.0
+    ):
+        ext_str += f" (wall:{_fmt_delta(row.external_wall_delta_pct)})"
+
     return [
         row.status_badge(),
         f"`{row.run_id}` ({row.engine}/{row.role}, {row.mode}, {row.tier})",
         *metric_cells,
-        f"{_fmt_delta(row.prior_delta_pct)} / {_fmt_delta(row.external_delta_pct)}",
+        f"{prior_str} / {ext_str}",
     ]
 
 
@@ -795,9 +938,19 @@ def render_markdown(rows: list[ScoredRow], *, title: str) -> str:
             if r.void_reasons:
                 detail_parts.append("void=" + "; ".join(r.void_reasons))
             if r.prior_delta_pct is not None and r.prior_delta_pct < REGRESSION_WARN_PCT:
-                detail_parts.append(f"prior={_fmt_delta(r.prior_delta_pct)}")
+                parts_p = [f"prior={_fmt_delta(r.prior_delta_pct)}"]
+                if r.prior_main_delta_pct is not None:
+                    parts_p.append(f"main={_fmt_delta(r.prior_main_delta_pct)}")
+                if r.prior_v3_delta_pct is not None:
+                    parts_p.append(f"v3={_fmt_delta(r.prior_v3_delta_pct)}")
+                if r.tier == "product" and r.prior_wall_delta_pct is not None:
+                    parts_p.append(f"wall={_fmt_delta(r.prior_wall_delta_pct)}")
+                detail_parts.append(" ".join(parts_p))
             if r.external_delta_pct is not None and r.external_delta_pct < 0.0:
-                detail_parts.append(f"external={_fmt_delta(r.external_delta_pct)}")
+                ext_detail = f"external={_fmt_delta(r.external_delta_pct)}"
+                if r.tier == "product" and r.external_wall_delta_pct is not None:
+                    ext_detail += f" wall={_fmt_delta(r.external_wall_delta_pct)}"
+                detail_parts.append(ext_detail)
             if r.blank_count > 0:
                 detail_parts.append(f"blanks={r.blank_count}")
             if r.warnings:
@@ -867,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-uncapped",
         action="store_true",
-        help="Auto-void any row with max_tokens <= 512.",
+        help="Auto-void any finite max_tokens cap on PRODUCT rows (and max_tokens <= 512 on other tiers).",
     )
     parser.add_argument(
         "--native-floor-pct",
@@ -944,7 +1097,11 @@ def main(argv: list[str] | None = None) -> int:
                     "draft_native_pct": r.draft_native_pct,
                     "verify_native_pct": r.verify_native_pct,
                     "prior_delta_pct": r.prior_delta_pct,
+                    "prior_main_delta_pct": r.prior_main_delta_pct,
+                    "prior_v3_delta_pct": r.prior_v3_delta_pct,
+                    "prior_wall_delta_pct": r.prior_wall_delta_pct,
                     "external_delta_pct": r.external_delta_pct,
+                    "external_wall_delta_pct": r.external_wall_delta_pct,
                     "norm_wall_s": r.norm_wall_s,
                     "s_per_1k_tok": r.s_per_1k_tok,
                     "void_reasons": r.void_reasons,

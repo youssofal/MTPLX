@@ -2700,6 +2700,14 @@ class FixedM4CapacityPlan:
     # (_fixed_m4_dense_bucket); it goes with ``bucket``: an admission that
     # removes the bucket gets the exact bank on both lanes.
     dense_bucket: int = 0
+    # Requested coarse bucket saved when short-prompt early-gather sizing
+    # (offset < indexer_budget) temporarily suppresses active bucketing.
+    _early_gather_bucket: int = field(default=0, init=False, repr=False, compare=False)
+
+    @property
+    def requested_bucket(self) -> int:
+        """Requested coarse bucket, preserved across early-gather suppression."""
+        return int(self.bucket or self._early_gather_bucket or 0)
 
     @classmethod
     def for_request(cls, max_tokens: int | None, *, width: int = 4, runtime: Any = None):
@@ -2720,11 +2728,15 @@ class FixedM4CapacityPlan:
         from .models.qwen4_exp import _qsa_gather_enabled, _qsa_gather_min_context
 
         rows_gather = _qsa_gather_enabled() and offset >= _qsa_gather_min_context()
+        effective_bucket = int(self.bucket or 0)
         if rows_gather and offset < self.indexer_budget:
+            if effective_bucket > 0 and self._early_gather_bucket == 0:
+                self._early_gather_bucket = effective_bucket
             self.bucket = 0
+            effective_bucket = 0
         return TensorOffsetQSACache._bank_capacity(
             offset + self.reserve_tokens, ratio, kv_step,
-            rows_gather=rows_gather, bucket=self.bucket, dense_bucket=self.dense_bucket,
+            rows_gather=rows_gather, bucket=effective_bucket, dense_bucket=self.dense_bucket,
         )
 
 
@@ -3571,7 +3583,11 @@ class CompiledVerifyBank:
             raise RuntimeError("qwen4 fixed-M4 installation found no QSA state")
         from .models.qwen4_exp import _qsa_score_tile_rows
 
-        _plan_bucket = int(getattr(self.capacity_plan, "bucket", 0) or 0)
+        _plan_bucket = int(
+            getattr(self.capacity_plan, "bucket", 0)
+            or getattr(self.capacity_plan, "requested_bucket", 0)
+            or 0
+        )
         self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
         _planned_capacity_bucket = (
             max(self.fixed_m4_capacity_bucket, _plan_bucket)
@@ -3583,6 +3599,10 @@ class CompiledVerifyBank:
         )
         if self.capacity_plan is not None:
             self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
+            if hasattr(self.capacity_plan, "_early_gather_bucket"):
+                self.capacity_plan._early_gather_bucket = (
+                    _planned_capacity_bucket if self.fixed_m4_capacity_bucket == 0 else 0
+                )
         route_key = int(all(entry.fixed_rows_gather for entry in qsa_entries))
         # parity2 compares the step's leaves one for one with the eager
         # verifier's: it keeps the step it always had.
@@ -4026,6 +4046,32 @@ class CompiledVerifyBank:
             return
 
         qsa_entries = dispatch["qsa_entries"]
+
+        def _restore_planned_bucket() -> None:
+            pb = int(dispatch.get("planned_capacity_bucket", 0) or 0)
+            if (
+                pb > 0
+                and all(
+                    entry.fixed_rows_gather
+                    and logical_start >= int(getattr(entry, "indexer_budget", 0) or 0)
+                    for entry in qsa_entries
+                )
+                and any(int(entry.capacity_bucket) == 0 for entry in qsa_entries)
+            ):
+                for entry in qsa_entries:
+                    if int(entry.capacity_bucket) == 0:
+                        entry.capacity_bucket = pb
+                self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
+                dispatch["capacity_bucket"] = self.fixed_m4_capacity_bucket
+                if self.capacity_plan is not None:
+                    self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
+                    if hasattr(self.capacity_plan, "_early_gather_bucket"):
+                        self.capacity_plan._early_gather_bucket = 0
+
+        # Restore planned bucket before growth admission so a growth crossing
+        # indexer_budget prices and rounds to the coarse bucket (or clears it
+        # cleanly if memory admission refuses the bucketed bill).
+        _restore_planned_bucket()
         capacity_changed = False
         next_growth_tokens = int(dispatch["growth_tokens"])
         if capacity_needed:
@@ -4064,6 +4110,8 @@ class CompiledVerifyBank:
                         for entry in qsa_entries:
                             entry.capacity_bucket = 0
                         self.fixed_m4_capacity_bucket = self.capacity_plan.bucket = 0
+                        if hasattr(self.capacity_plan, "_early_gather_bucket"):
+                            self.capacity_plan._early_gather_bucket = 0
                         dispatch["capacity_bucket"] = 0
                         dispatch["planned_capacity_bucket"] = 0
                     # Nothing compiled may still hold an old leaf: a shadow twin or
@@ -4160,26 +4208,16 @@ class CompiledVerifyBank:
             dispatch["capacity_bucket"] = self.fixed_m4_capacity_bucket
             if self.capacity_plan is not None:
                 self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
+                if hasattr(self.capacity_plan, "_early_gather_bucket"):
+                    self.capacity_plan._early_gather_bucket = (
+                        int(dispatch.get("planned_capacity_bucket", 0) or 0)
+                        if self.fixed_m4_capacity_bucket == 0
+                        else 0
+                    )
         # Once past indexer_budget on rows-gather, restore the planned coarse
         # bucket if an earlier early-gather transition zeroed it (never override
         # a memory-admission refusal, which clears planned_capacity_bucket to 0).
-        planned_bucket = int(dispatch.get("planned_capacity_bucket", 0) or 0)
-        if (
-            planned_bucket > 0
-            and all(
-                entry.fixed_rows_gather
-                and logical_start >= int(getattr(entry, "indexer_budget", 0) or 0)
-                for entry in qsa_entries
-            )
-            and any(int(entry.capacity_bucket) == 0 for entry in qsa_entries)
-        ):
-            for entry in qsa_entries:
-                if int(entry.capacity_bucket) == 0:
-                    entry.capacity_bucket = planned_bucket
-            self.fixed_m4_capacity_bucket = min(entry.capacity_bucket for entry in qsa_entries)
-            dispatch["capacity_bucket"] = self.fixed_m4_capacity_bucket
-            if self.capacity_plan is not None:
-                self.capacity_plan.bucket = self.fixed_m4_capacity_bucket
+        _restore_planned_bucket()
         if not capacity_changed and not route_changed:
             return
 

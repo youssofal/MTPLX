@@ -184,7 +184,7 @@ class _FakeHCModule:
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("q_inject", [True, False])
-def test_prequantized_q8_g64_pack_zero_requantization_cpu(dtype: mx.Dtype, q_inject: bool) -> None:
+def test_prequantized_q8_g64_pack_zero_requantization_cpu(dtype: mx.Dtype, q_inject: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     from mtplx.kernels.hc_verify_read_q8 import (
         is_prequantized_q8_g64_module,
         prepare_q8_verify_pack,
@@ -195,7 +195,13 @@ def test_prequantized_q8_g64_pack_zero_requantization_cpu(dtype: mx.Dtype, q_inj
         hc=hc, hidden=hidden, lowrank=lowrank, dtype=dtype,
         q_down=True, q_up=True, has_inject=True, q_inject=q_inject,
     )
-    assert is_prequantized_q8_g64_module(mod)
+    if not q_inject:
+        # Lossless checkpoint-native route refuses dense block_inject_weight without explicit opt-in.
+        monkeypatch.delenv("MTPLX_QWEN4_HC_VERIFY_Q8", raising=False)
+        assert is_prequantized_q8_g64_module(mod) is False
+        monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_Q8", "1")
+    else:
+        assert is_prequantized_q8_g64_module(mod)
     with mx.stream(mx.cpu):
         w1_q, w1_s, w1_b, w2_q, w2_s, w2_b = prepare_q8_verify_pack(mod, check_device=False)
         mx.eval(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)

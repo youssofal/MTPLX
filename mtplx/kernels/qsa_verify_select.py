@@ -412,10 +412,14 @@ _SINGLE_PASS_SELECT_SOURCE = r"""
     const uint row = threadgroup_position_in_grid.y;
 
     const uint nb = meta[0];
+    const uint logical_kv_len = meta[1];
     const uint cap = pooled_shape[1];
     const int qpos = pos[0] + int(row);
     const int vis_i = (qpos >= 0) ? ((qpos + 1) / RATIO) : 0;
-    const uint valid_count = metal::min(nb, metal::min(cap, uint(vis_i)));
+    const uint kv_blocks = logical_kv_len / uint(RATIO);
+    const uint valid_count = metal::min(metal::min(nb, cap), metal::min(uint(vis_i), kv_blocks));
+    const int tail_blk = metal::min(vis_i, int(kv_blocks));
+    const int64_t tail_end = metal::min(int64_t(qpos) + 1, int64_t(logical_kv_len));
     const uint k_eff = metal::min(uint(TOPK), valid_count);
     const float div_val = divisor[0];
 
@@ -664,8 +668,8 @@ _SINGLE_PASS_SELECT_SOURCE = r"""
             }
         } else {
             const uint wi = c - BLK_SLOTS;
-            tok = vis_i * RATIO + int(wi);
-            ok = (tok >= 0) && (tok <= qpos) && (tok < int(nb) * RATIO);
+            tok = tail_blk * RATIO + int(wi);
+            ok = (tok >= 0) && (int64_t(tok) < tail_end);
         }
         token_idx[base + size_t(c)] = ok ? tok : 0;
         token_ok[base + size_t(c)] = ok;
@@ -673,11 +677,11 @@ _SINGLE_PASS_SELECT_SOURCE = r"""
 #else
     // "dense_mask": [1, 1, M, nb * RATIO] bool (written directly in 1 launch!)
     const size_t width = size_t(nb) * size_t(RATIO);
-    const int tail_start = vis_i * RATIO;
+    const int tail_start = tail_blk * RATIO;
     device bool* row_mask = dense_mask + size_t(row) * width;
     for (size_t t = tid; t < width; t += TG_SIZE) {
         const bool tail = (int64_t(t) >= int64_t(tail_start));
-        const bool causal = (int64_t(t) <= int64_t(qpos));
+        const bool causal = (int64_t(t) < tail_end);
         row_mask[t] = tail && causal;
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -685,7 +689,7 @@ _SINGLE_PASS_SELECT_SOURCE = r"""
         const size_t t0 = size_t(out_ids[c]) * size_t(RATIO);
         for (uint wi = 0u; wi < uint(RATIO); ++wi) {
             const size_t t = t0 + size_t(wi);
-            if (t < width && int64_t(t) <= int64_t(qpos)) {
+            if (t < width && int64_t(t) < tail_end) {
                 row_mask[t] = true;
             }
         }
@@ -1009,6 +1013,7 @@ def single_pass_select_rows(
     ratio: int,
     topk: int,
     nb: Optional[int] = None,
+    logical_kv_len: Optional[int | mx.array] = None,
     mode: str = "blocks",
     apply_tie: bool = True,
     prefer_lower_tie: bool = False,
@@ -1043,7 +1048,17 @@ def single_pass_select_rows(
     kernel = _single_pass_select_kernel(
         heads, dim, ratio_i, topk_i, tg, per, out_mode, div_mode, use_fma, bool(apply_tie), bool(prefer_lower_tie)
     )
-    meta = mx.array([active_nb], dtype=mx.uint32)
+    if logical_kv_len is None:
+        meta = mx.array([active_nb, 0xFFFFFFFF], dtype=mx.uint32)
+    elif isinstance(logical_kv_len, mx.array):
+        kv_i64 = logical_kv_len.reshape((1,)).astype(mx.int64)
+        kv_u32 = mx.clip(kv_i64, 0, 0xFFFFFFFF).astype(mx.uint32)
+        meta = mx.concatenate([mx.array([active_nb], dtype=mx.uint32), kv_u32], axis=0)
+    else:
+        meta = mx.array(
+            [active_nb, max(0, min(0xFFFFFFFF, int(logical_kv_len)))],
+            dtype=mx.uint32,
+        )
     div_f32 = divisor if divisor.dtype == mx.float32 else divisor.astype(mx.float32)
     if out_mode == 0:
         out_shapes = [(rows, topk_i), (rows, topk_i)]

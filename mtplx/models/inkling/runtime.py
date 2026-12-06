@@ -252,15 +252,34 @@ def _maybe_attach_inkling_dflash2(
 
     install_cmd = _inkling_drafter_install_command(path)
     try:
-        sidecar_dir = resolve_dflash2_dir(path, allow_hf_cache=False)
+        sidecar_dir = resolve_dflash2_dir(
+            path, allow_hf_cache=False, require_weights=True
+        )
         from_hf_cache = False
         if sidecar_dir is None and allow_hf_cache:
             sidecar_dir = resolve_dflash2_dir(
                 None,
                 allow_hf_cache=True,
                 cache_roots=cache_roots,
+                require_weights=True,
             )
             from_hf_cache = sidecar_dir is not None
+        if sidecar_dir is None:
+            # No complete directory exists; probe without require_weights solely
+            # so a config-only sidecar emits the specific drafter_missing_weights
+            # diagnostic without ever shadowing a complete HF cache snapshot.
+            incomplete_dir = resolve_dflash2_dir(
+                path, allow_hf_cache=False, require_weights=False
+            )
+            if incomplete_dir is None and allow_hf_cache:
+                incomplete_dir = resolve_dflash2_dir(
+                    None,
+                    allow_hf_cache=True,
+                    cache_roots=cache_roots,
+                    require_weights=False,
+                )
+                from_hf_cache = incomplete_dir is not None
+            sidecar_dir = incomplete_dir
     except (FileNotFoundError, ValueError, OSError) as exc:
         warning = (
             f"[mtplx] WARNING: inkling: optional DFlash2 drafter requested ({trigger}) "

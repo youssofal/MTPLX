@@ -1232,7 +1232,14 @@ def _prequant_q8_dtypes_match(module: Any, dtype) -> bool:
         has_inject = getattr(module, "block_inject_weight", None) is not None
     if has_inject:
         inj = module.block_inject_weight
-        inj_dt = inj.scales.dtype if getattr(inj, "scales", None) is not None else inj.weight.dtype
+        if getattr(inj, "scales", None) is not None:
+            inj_dt = inj.scales.dtype
+        else:
+            from mtplx.kernels.hc_verify_read_q8 import hc_verify_q8_requant_enabled
+
+            if not hc_verify_q8_requant_enabled():
+                return False
+            inj_dt = inj.weight.dtype
         if inj_dt != dtype:
             return False
     return True
@@ -1255,6 +1262,12 @@ def context_rows(context: Optional[str]) -> tuple[int, ...]:
     if context == COMPILED:
         return tuple(_STATE["rows"])
     return tuple(_STATE["eager_rows"].get(context, ()))
+
+
+def is_probing() -> bool:
+    """Return True while ``_stock_read`` is capturing the unpatched reference output."""
+
+    return bool(_PROBING[0])
 
 
 def serves(module: Any, dtype, rows: int, context: str = COMPILED) -> bool:
@@ -1602,6 +1615,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
     q8_geometry = _prequant_q8_geometry(reader)
     if q8_geometry is not None and _prequant_q8_geometry(mixer) == q8_geometry:
         from mtplx.kernels.hc_verify_read_q8 import (
+            hc_verify_q8_requant_enabled,
             hc_verify_q8_supported,
             prepare_q8_verify_pack,
         )
@@ -1613,9 +1627,14 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
             return _off("mixed-dtype pre-quantized 8b/g64 hyper-connection weights")
         if not hc_verify_q8_supported(*q8_geometry, widths[0], dtype):
             return _off(f"pre-quantized 8b/g64 geometry {q8_geometry} unsupported")
+        allow_rq = hc_verify_q8_requant_enabled()
         try:
-            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(reader)
-            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(mixer)
+            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                reader, allow_requant=allow_rq
+            )
+            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                mixer, allow_requant=allow_rq
+            )
         except Exception as exc:
             return _off(f"{type(exc).__name__}: {exc}", failure=True)
         cases = 0
@@ -1644,7 +1663,7 @@ def install(model: Any, *, rows: Iterable[int] = (4,), architecture: Optional[st
                     elif mod is mixer:
                         mod._q8_verify_pack = mixer_pack
                     else:
-                        mod._q8_verify_pack = prepare_q8_verify_pack(mod)
+                        mod._q8_verify_pack = prepare_q8_verify_pack(mod, allow_requant=allow_rq)
                 packed_count += 1
         _STATE.update(
             installed=True,
@@ -1766,10 +1785,18 @@ def extend(model: Any, rows: Iterable[int], context: str = COMPILED) -> dict:
             continue
         reason = None
         if _STATE["prequant_q8"]:
-            from mtplx.kernels.hc_verify_read_q8 import prepare_q8_verify_pack
+            from mtplx.kernels.hc_verify_read_q8 import (
+                hc_verify_q8_requant_enabled,
+                prepare_q8_verify_pack,
+            )
 
-            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(reader)
-            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(mixer)
+            allow_rq = hc_verify_q8_requant_enabled()
+            reader_pack = getattr(reader, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                reader, allow_requant=allow_rq
+            )
+            mixer_pack = getattr(mixer, "_q8_verify_pack", None) or prepare_q8_verify_pack(
+                mixer, allow_requant=allow_rq
+            )
             for module, pack, pending in (
                 (reader, reader_pack, False),
                 (reader, reader_pack, True),

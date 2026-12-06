@@ -25,16 +25,26 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from mtplx.hf_loader import (
+    SOURCE_MARKER_FILE,
+    TRANSFER_MARKER_FILE,
     RepoFile,
+    _atomic_swap_directory,
+    _directory_has_resumable_partials,
+    _hardlink_or_copy_file,
     _query_repo_snapshot,
     _read_json_dict,
+    _recover_interrupted_directory_swap,
+    _repo_files_from_snapshot,
     _safe_destination_for_repo_file,
+    _verify_staged_manifest_files,
+    _write_source_marker,
     cached_model_is_complete,
     cached_model_path,
     inspect_required_pack_files,
@@ -795,64 +805,136 @@ def update_cached_model(
             raise ValueError(
                 f"refusing to update through top-level symlink: {destination}"
             )
-    if destination.exists():
-        _recover_stale_copies(destination)
-    marker = read_source_marker(destination) if destination.exists() else None
-    staged: list[tuple[Path, Path]] = []
-    if destination.exists() and isinstance((marker or {}).get("files"), dict):
-        remote_sha, remote_files = _query_repo_snapshot(repo_id, revision=target_revision)
-        if remote_files:
-            for name in remote_files:
-                _safe_destination_for_repo_file(
-                    destination, RepoFile(path=name, size_bytes=None)
-                )
-            _, changed = _diff_against_remote(marker, remote_files)
-            for name in changed:
-                stale = _safe_destination_for_repo_file(
-                    destination, RepoFile(path=name, size_bytes=None)
-                )
-                local_entry = (marker or {}).get("files", {}).get(name)
-                remote_entry = remote_files.get(name) or {}
-                # The pull path already re-fetches size-mismatched files;
-                # only a size-identical content change needs the nudge.
-                if (
-                    stale.is_file()
-                    and isinstance(local_entry, dict)
-                    and local_entry.get("size") == remote_entry.get("size")
-                ):
-                    aside = stale.with_name(stale.name + STALE_SUFFIX)
-                    os.replace(stale, aside)
-                    staged.append((stale, aside))
-
-    try:
-        result = pull_model(
+    staging_dir = cache_root / f".{destination.name}.update-staging"
+    backup_dir = cache_root / f".{destination.name}.update-backup"
+    if staging_dir.is_symlink() or backup_dir.is_symlink():
+        raise ValueError(
+            f"refusing to stage model update through symlink: {staging_dir}"
+        )
+    _recover_interrupted_directory_swap(destination, backup_dir)
+    if not destination.exists():
+        return pull_model(
             repo_id,
             cache_dir=cache_dir,
             revision=target_revision,
             progress_callback=progress_callback,
             progress_interval_s=progress_interval_s,
             force_sync=True,
-            # The resolved dir (bare legacy layouts included) — otherwise
-            # pull_model recomputes the canonical owner--name path and a
-            # bare-layout pack gets a full re-download into a duplicate dir
-            # instead of a delta into the pack it was asked to update.
-            destination=destination if destination.exists() else None,
+            destination=None,
         )
-    except BaseException:
-        # Ctrl-C, a dropped connection, a full disk: put the files back and
-        # scrub any replacement identity in .mtplx-transfer.json so a later
-        # pull never trusts replacement provenance over restored old bytes.
-        _restore_stale_copies(staged, destination=destination)
-        raise
-    if staged:
-        if not cached_model_is_complete(destination):
-            _restore_stale_copies(staged, destination=destination)
+
+    _recover_stale_copies(destination)
+    marker = read_source_marker(destination)
+    marker_files = (
+        marker.get("files")
+        if isinstance(marker, dict) and isinstance(marker.get("files"), dict)
+        else {}
+    )
+    remote_sha, remote_files = _query_repo_snapshot(repo_id, revision=target_revision)
+    changed_set: set[str] = set()
+    if remote_files:
+        for name in remote_files:
+            _safe_destination_for_repo_file(
+                destination, RepoFile(path=name, size_bytes=None)
+            )
+        if marker_files:
+            _, changed = _diff_against_remote(marker, remote_files)
+            changed_set = set(changed)
+
+    expected_stage_rev = target_revision or remote_sha
+    if staging_dir.exists():
+        stage_transfer = _read_json_dict(staging_dir / TRANSFER_MARKER_FILE)
+        stage_rev = (
+            stage_transfer.get("revision") if isinstance(stage_transfer, dict) else None
+        )
+        stage_repo = (
+            stage_transfer.get("repo_id") if isinstance(stage_transfer, dict) else None
+        )
+        same_stage = (
+            isinstance(stage_repo, str)
+            and stage_repo.casefold() == repo_id.casefold()
+            and (expected_stage_rev is None or stage_rev == expected_stage_rev)
+        )
+        if not same_stage or not _directory_has_resumable_partials(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed unchanged files and local-only sidecars (e.g. optional drafter/)
+    # via hardlinks so unchanged shards are neither re-downloaded nor copied,
+    # while ALL changed files (same-size, resized, and new) download strictly
+    # into staging_dir without ever mutating the live installed pack.
+    old_manifest_names = set(marker_files)
+    remote_names = set(remote_files) if remote_files else set()
+    seeded_marker_files: dict[str, Any] = {}
+    for entry_path in sorted(destination.rglob("*")):
+        if entry_path.is_dir() or entry_path.is_symlink():
+            continue
+        rel = entry_path.relative_to(destination).as_posix()
+        if (
+            rel in {SOURCE_MARKER_FILE, TRANSFER_MARKER_FILE}
+            or rel.endswith(".incomplete")
+            or rel.endswith(STALE_SUFFIX)
+            or rel.endswith(".aria2")
+        ):
+            continue
+        if rel in changed_set:
+            continue
+        if remote_files and rel in old_manifest_names and rel not in remote_names:
+            continue
+        dst_path = _safe_destination_for_repo_file(
+            staging_dir, RepoFile(path=rel, size_bytes=None)
+        )
+        if not dst_path.exists():
+            _hardlink_or_copy_file(entry_path, dst_path)
+        if isinstance(marker_files.get(rel), dict):
+            seeded_marker_files[rel] = dict(marker_files[rel])
+    if seeded_marker_files and isinstance(marker, dict):
+        _write_source_marker(
+            staging_dir,
+            repo_id=repo_id,
+            revision=marker.get("revision"),
+            resolved_sha=marker.get("resolved_sha"),
+            files=seeded_marker_files,
+        )
+
+    def _rewritten_progress(event: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        if event.get("path") == str(staging_dir):
+            event = {**event, "path": str(destination)}
+        progress_callback(event)
+
+    try:
+        result = pull_model(
+            repo_id,
+            cache_dir=cache_dir,
+            revision=target_revision,
+            progress_callback=_rewritten_progress if progress_callback is not None else None,
+            progress_interval_s=progress_interval_s,
+            force_sync=True,
+            destination=staging_dir,
+        )
+        if remote_files:
+            _verify_staged_manifest_files(
+                staging_dir, _repo_files_from_snapshot(remote_files)
+            )
+        req_check = inspect_required_pack_files(
+            staging_dir,
+            marker=read_source_marker(staging_dir),
+            remote_files=remote_files,
+        )
+        if not cached_model_is_complete(staging_dir) or not req_check["ok"]:
             raise RuntimeError(
                 f"{repo_id}: the update did not produce a complete model; "
-                "the previously installed files were restored"
+                "the previously installed files were preserved"
             )
-        for _original, aside in staged:
-            aside.unlink(missing_ok=True)
+        _atomic_swap_directory(staging_dir, destination, backup_dir)
+    except BaseException:
+        if staging_dir.exists() and not _directory_has_resumable_partials(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    if isinstance(result, dict):
+        result = {**result, "path": str(destination)}
     return result
 
 

@@ -92,7 +92,7 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
 
     monkeypatch.setenv(m27.PERSISTENT_ENV, "1")
     assert m27.persistent_moe_enabled() is True
-    # macOS 27 + Apple11 (M6) hardware forward progress -> available.
+    # macOS 27 + Apple11 (M6) hardware forward progress + verified pipeline residency -> available.
     assert (
         m27.persistent_moe_available(
             2048,
@@ -103,6 +103,8 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
             macos_version="27.0.1",
             architecture="applegpu_g18s",
             has_descriptor_selectors=True,
+            pipeline_forward_progress=True,
+            recommended_tgs=64,
         )
         is True
     )
@@ -121,6 +123,8 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
             macos_version="27.0.1",
             architecture="applegpu_g18s",
             has_descriptor_selectors=True,
+            pipeline_forward_progress=True,
+            recommended_tgs=64,
         )
         is True
     )
@@ -135,6 +139,8 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
             macos_version="27.0.1",
             architecture="applegpu_g17s",
             has_descriptor_selectors=True,
+            pipeline_forward_progress=True,
+            recommended_tgs=64,
         )
         is False
     )
@@ -149,10 +155,13 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
             architecture="applegpu_g17s",
             has_descriptor_selectors=True,
             device_supports_flag=True,
+            pipeline_forward_progress=True,
+            recommended_tgs=64,
         )
         is True
     )
     monkeypatch.setenv(m27.PERSISTENT_EMULATED_ENV, "1")
+    # Default serving refuses emulated mode without manual_spike=True (R-REV-4 deadlock guard).
     assert (
         m27.persistent_moe_available(
             2048,
@@ -163,6 +172,22 @@ def test_persistent_moe_defaults_off_and_respects_toggles(monkeypatch: pytest.Mo
             macos_version="27.0.1",
             architecture="applegpu_g17s",
             has_descriptor_selectors=True,
+            recommended_tgs=64,
+        )
+        is False
+    )
+    assert (
+        m27.persistent_moe_available(
+            2048,
+            512,
+            256,
+            8,
+            rows=4,
+            macos_version="27.0.1",
+            architecture="applegpu_g17s",
+            has_descriptor_selectors=True,
+            recommended_tgs=64,
+            manual_spike=True,
         )
         is True
     )

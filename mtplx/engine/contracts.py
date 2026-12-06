@@ -1452,24 +1452,41 @@ def compute_stage_native_pct(native: int, total: int) -> float | None:
     return (100.0 * float(numer)) / float(denom)
 
 
+_NON_SPECULATIVE_MODES = frozenset({"", "off", "none", "ar", "false", "0"})
+
+
+def _is_speculative_runtime(smode_runtime: Mapping[str, Any] | None) -> bool:
+    """True when ``smode_runtime`` explicitly declares an active speculative mode."""
+    if not isinstance(smode_runtime, Mapping) or "speculation_active" not in smode_runtime:
+        return False
+    raw = smode_runtime.get("speculation_active")
+    if raw is None or raw is False:
+        return False
+    return str(raw).strip().lower() not in _NON_SPECULATIVE_MODES
+
+
 def compute_native_round_pct(
     *,
     draft_native_rounds: int = 0,
     draft_total_rounds: int = 0,
     verify_native_rounds: int = 0,
     verify_total_rounds: int = 0,
+    require_draft: bool = False,
 ) -> float | None:
-    """Honest overall native round percentage (matches INTERFACE.md §2).
+    """Honest overall native round percentage (matches INTERFACE.md section 2).
 
     - When both draft and verify ran: ``min(draft_native_pct, verify_native_pct)``.
-    - When only verify ran (pure AR / non-speculative): ``verify_native_pct``.
+    - When ``require_draft=True`` (MTP / speculative mode) and draft has zero
+      observations: ``None`` (never verify-only ``100.0``).
+    - When ``require_draft=False`` and only verify ran (pure AR / non-speculative):
+      ``verify_native_pct``.
     - Otherwise (zero verify denominator): ``None`` (JSON ``null``, never ``100.0``).
     """
     draft_pct = compute_stage_native_pct(draft_native_rounds, draft_total_rounds)
     verify_pct = compute_stage_native_pct(verify_native_rounds, verify_total_rounds)
     if draft_pct is not None and verify_pct is not None:
         return min(draft_pct, verify_pct)
-    if verify_pct is not None:
+    if verify_pct is not None and not require_draft:
         return verify_pct
     return None
 
@@ -1533,6 +1550,10 @@ class RuntimeReceipt:
     python_crossings: int = 0
     energy_source: EnergySource = EnergySource.UNAVAILABLE
     energy_joules: float | None = None
+    # Serialized aggregate percentage recovered from 192B RuntimeReceiptABI
+    # (which omits per-stage draft/verify counters). Ignored whenever stage
+    # counters are populated.
+    abi_native_round_pct: float | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -1551,12 +1572,24 @@ class RuntimeReceipt:
 
     @property
     def native_round_pct(self) -> float | None:
-        return compute_native_round_pct(
+        computed = compute_native_round_pct(
             draft_native_rounds=self.draft_native_rounds,
             draft_total_rounds=self.draft_total_rounds,
             verify_native_rounds=self.verify_native_rounds,
             verify_total_rounds=self.verify_total_rounds,
+            require_draft=_is_speculative_runtime(self.smode_runtime),
         )
+        if computed is not None:
+            return computed
+        if (
+            self.draft_total_rounds == 0
+            and self.verify_total_rounds == 0
+            and self.abi_native_round_pct is not None
+        ):
+            val = float(self.abi_native_round_pct)
+            if math.isfinite(val) and 0.0 <= val <= 100.0:
+                return val
+        return None
 
     @property
     def decline_count(self) -> int:
@@ -1623,6 +1656,8 @@ class RuntimeReceipt:
         declines = {reason_str: int(raw.top_decline_reason_count)} if reason_str and raw.top_decline_reason_count > 0 else {}
         src = EnergySource(int(raw.energy_source))
         joules = None if (src == EnergySource.UNAVAILABLE or not math.isfinite(float(raw.energy_joules))) else float(raw.energy_joules)
+        raw_pct = float(raw.native_round_pct)
+        abi_pct = raw_pct if (math.isfinite(raw_pct) and 0.0 <= raw_pct <= 100.0) else None
         return cls(
             engine_active=bool(raw.engine_active),
             engine_version=f"{int(raw.engine_version_major)}.{int(raw.engine_version_minor)}.{int(raw.engine_version_patch)}",
@@ -1646,6 +1681,7 @@ class RuntimeReceipt:
             python_crossings=int(raw.python_crossings),
             energy_source=src,
             energy_joules=joules,
+            abi_native_round_pct=abi_pct,
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -50,6 +50,7 @@ these kernels call, or whose GPU picks other kernels for the stock products
 
 from __future__ import annotations
 
+import logging
 import re
 from functools import lru_cache
 from typing import Any, Optional
@@ -57,6 +58,28 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from mtplx.kernels import launch_cuts
+
+_LOG = logging.getLogger(__name__)
+_NAX_SPLIT_PROVED: bool = False
+_DECLINE_COUNTERS: dict[str, int] = {}
+
+
+def nax_split_proved() -> bool:
+    """True when split-K NAX verify passed exact Class A bit-equality on this GPU."""
+
+    return bool(_NAX_SPLIT_PROVED)
+
+
+def decline_counters() -> dict[str, int]:
+    """Return explicit decline counters for Class A split-K proof checks."""
+
+    return dict(_DECLINE_COUNTERS)
+
+
+def reset_decline_counters() -> None:
+    """Clear recorded split-K decline counters."""
+
+    _DECLINE_COUNTERS.clear()
 
 CUT = "qsa_rows_attend"
 RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
@@ -544,14 +567,15 @@ def attention(
 ) -> mx.array:
     """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies.
 
-    On Apple M5+ (``nax_available()``), routes ``2 <= S <= 15, D = 256``
-    single-sequence verify calls through :mod:`mtplx.kernels.qsa_nax_split_verify`
-    (``NSPLIT = 32`` for ``S <= 4``, ``16`` for ``S >= 5``; 2 launches instead of
-    4) unless opted out via ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` or
-    ``use_nax_split=False``.
+    Default Class A serving routes ``2 <= S <= 15, D = 256`` through
+    :mod:`mtplx.kernels.qsa_nax_split_verify` ONLY after ``_probe()`` proves
+    exact bit-equality against stock attention on this GPU (including BF16 dot
+    rounding). Pass ``use_nax_split=True`` to opt in explicitly or
+    ``use_nax_split=False`` to force the 4-launch ``GEMVKernel``/``GEMVTKernel`` path.
     """
 
-    if use_nax_split is not False:
+    want_split = (use_nax_split is True) or (use_nax_split is None and _NAX_SPLIT_PROVED)
+    if want_split:
         from mtplx.kernels import qsa_nax_split_verify
 
         if qsa_nax_split_verify.serves_tokens(
@@ -710,8 +734,9 @@ def check(
     dtype=mx.bfloat16,
     compiled: bool = False,
     spread: float = 1.0,
+    use_nax_split: Optional[bool] = None,
 ) -> Optional[str]:
-    """One comparison against the stock function; None when the bits are equal."""
+    """One comparison against the stock function through the active serving dispatch."""
 
     keys_ = mx.random.split(mx.random.key(9100 + seed), 4)
     q = (mx.random.normal((1, heads, rows, dim), key=keys_[0]) * spread).astype(dtype)
@@ -726,7 +751,7 @@ def check(
         return stock_attention(q, k, v, idx, ok, scale)
 
     def mine(q, k, v, idx, ok):
-        return attention(q, k, v, idx, ok, scale, use_nax_split=False)
+        return attention(q, k, v, idx, ok, scale, use_nax_split=use_nax_split)
 
     want = (mx.compile(stock) if compiled else stock)(q, bank_k, bank_v, token_idx, token_ok)
     got = (mx.compile(mine) if compiled else mine)(q, bank_k, bank_v, token_idx, token_ok)
@@ -741,7 +766,52 @@ def check(
     return None
 
 
+def _check_bf16_dot_rounding(*, use_nax_split: Optional[bool] = None) -> Optional[str]:
+    """Verify BF16 dot-product rounding (256 vs 257 with scale 1/16, values 0 and 1 -> 0.5)."""
+
+    import numpy as np
+
+    heads, kv_heads, rows, dim, cap = 8, 2, 2, 256, 8
+    q = mx.ones((1, heads, rows, dim), dtype=mx.bfloat16)
+    k_np = np.zeros((1, kv_heads, cap, dim), dtype=np.float32)
+    k_np[:, :, 0, :] = 1.0  # exact dot = 256
+    k_np[:, :, 1, :] = 1.0
+    k_np[:, :, 1, 0] = 2.0  # exact dot = 257 (rounds to 256 in BF16)
+    v_np = np.zeros((1, kv_heads, cap, dim), dtype=np.float32)
+    v_np[:, :, 1, :] = 1.0
+    bank_k = mx.array(k_np).astype(mx.bfloat16)
+    bank_v = mx.array(v_np).astype(mx.bfloat16)
+    idx_np = np.zeros((rows, 2 * RATIO), dtype=np.int32)
+    idx_np[:, 1] = 1
+    ok_np = np.zeros((rows, 2 * RATIO), dtype=bool)
+    ok_np[:, 0] = True
+    ok_np[:, 1] = True
+    token_idx = mx.array(idx_np)
+    token_ok = mx.array(ok_np)
+    scale = 1.0 / 16.0
+    want = stock_attention(q, bank_k, bank_v, token_idx, token_ok, scale)
+    got = attention(q, bank_k, bank_v, token_idx, token_ok, scale, use_nax_split=use_nax_split)
+    mx.eval(want, got)
+    if not launch_cuts.bits_equal(want, got):
+        return "BF16 dot-rounding canary (256 vs 257, scale=1/16) differs from stock attention"
+    return None
+
+
+def _run_probe_cases(cases: tuple[dict[str, Any], ...]) -> Optional[str]:
+    why = _check_bf16_dot_rounding()
+    if why is not None:
+        return why
+    for case in cases:
+        for compiled in (True, False):
+            why = check(compiled=compiled, **case)
+            if why is not None:
+                return why
+    return None
+
+
 def _probe() -> Optional[str]:
+    global _NAX_SPLIT_PROVED
+    _NAX_SPLIT_PROVED = False
     source, reason = _library_templates()
     if source is None:
         return reason
@@ -753,12 +823,23 @@ def _probe() -> Optional[str]:
         dict(rows=2, position=2500, seed=3),
         dict(rows=7, position=3000, seed=4, spread=0.25),
     )
-    for case in cases:
-        for compiled in (True, False):
-            why = check(compiled=compiled, **case)
-            if why is not None:
-                return why
-    return None
+    from mtplx.kernels import qsa_nax_split_verify
+
+    if qsa_nax_split_verify.available():
+        _NAX_SPLIT_PROVED = True
+        split_why = _run_probe_cases(cases)
+        if split_why is None:
+            return None
+        _NAX_SPLIT_PROVED = False
+        _DECLINE_COUNTERS["nax_split_not_bit_exact"] = (
+            _DECLINE_COUNTERS.get("nax_split_not_bit_exact", 0) + 1
+        )
+        _LOG.warning(
+            "[mtplx] qsa_rows_attend declined split-K NAX verify for Class A (%s); "
+            "keeping exact 4-launch stock-rounding path",
+            split_why,
+        )
+    return _run_probe_cases(cases)
 
 
 launch_cuts.register(

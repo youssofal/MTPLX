@@ -318,29 +318,35 @@ class ConditionedAcceptanceRates:
     ) -> None:
         self._window = max(16, int(window))
         self._prior_weight = max(1e-3, float(prior_weight))
-        self._hist: dict[tuple[bool, int], deque[int]] = {}
-        self._sums: dict[tuple[bool, int], int] = {}
+        self._hist: dict[tuple[bool, int], deque[float]] = {}
+        self._sums: dict[tuple[bool, int], float] = {}
 
-    def record(self, after_full: bool, pos: int, accepted_bit: int) -> None:
+    def record(self, after_full: bool, pos: int, accepted_bit: int | float) -> None:
         key = (bool(after_full), int(pos))
-        bit = 1 if accepted_bit else 0
+        if isinstance(accepted_bit, bool):
+            val = 1.0 if accepted_bit else 0.0
+        else:
+            raw = float(accepted_bit)
+            if not math.isfinite(raw):
+                return
+            val = min(1.0, max(0.0, raw))
         q = self._hist.get(key)
         if q is None:
             q = deque()
             self._hist[key] = q
-            self._sums[key] = 0
+            self._sums[key] = 0.0
         if len(q) >= self._window:
-            self._sums[key] -= q.popleft()
-        q.append(bit)
-        self._sums[key] += bit
+            self._sums[key] = max(0.0, self._sums[key] - q.popleft())
+        q.append(val)
+        self._sums[key] += val
 
     def prob(self, after_full: bool, pos: int) -> float:
         key = (bool(after_full), int(pos))
         q = self._hist.get(key)
         n = len(q) if q is not None else 0
-        s = self._sums.get(key, 0)
+        s = max(0.0, min(float(n), float(self._sums.get(key, 0.0))))
         prior = _prior_accept(bool(after_full), int(pos))
-        p = (float(s) + self._prior_weight * prior) / (float(n) + self._prior_weight)
+        p = (s + self._prior_weight * prior) / (float(n) + self._prior_weight)
         return min(0.995, max(0.01, p))
 
     def count(self, after_full: bool, pos: int) -> int:
@@ -356,8 +362,10 @@ class SharedDepthStats:
         *,
         base_m4_ms: float = 10.5,
         per_row_ms: float = 1.35,
+        greedy: bool = False,
     ) -> None:
         self.lock = threading.Lock()
+        self.greedy: bool = bool(greedy)
         self.costs = ContextCostTable(base_m4_ms=base_m4_ms, per_row_ms=per_row_ms)
         self.accept = ConditionedAcceptanceRates()
         self.total_observations: int = 0
@@ -384,7 +392,11 @@ def get_shared_depth_stats(
     key = (str(mode_tag), int(block_size), bool(greedy))
     stats = store.get(key)
     if not isinstance(stats, SharedDepthStats):
-        stats = SharedDepthStats(base_m4_ms=base_m4_ms, per_row_ms=per_row_ms)
+        stats = SharedDepthStats(
+            base_m4_ms=base_m4_ms,
+            per_row_ms=per_row_ms,
+            greedy=bool(greedy),
+        )
         store[key] = stats
     return stats
 
@@ -400,6 +412,8 @@ class CausalDepthController:
         candidates: Sequence[int] | None = None,
         fused_round: bool = False,
         allow_extra_probe_row: bool | None = None,
+        greedy: bool | None = None,
+        temperature: float | None = None,
         own_decay: float = OWN_DECAY,
         prior_weight: float = PRIOR_WEIGHT,
         settle_cycles: int = SETTLE_CYCLES,
@@ -408,6 +422,13 @@ class CausalDepthController:
     ) -> None:
         self.shared = shared
         self.block_size = max(2, int(block_size))
+        if greedy is not None:
+            self.greedy: bool = bool(greedy)
+        elif temperature is not None:
+            t_val = float(temperature)
+            self.greedy = math.isfinite(t_val) and t_val <= 0.0
+        else:
+            self.greedy = bool(getattr(shared, "greedy", False))
         if candidates is None:
             cands = default_depth_candidates(self.block_size, fused_round=fused_round)
         else:
@@ -439,9 +460,15 @@ class CausalDepthController:
         self.transition_cycles_skipped: int = 0
 
     def propose_width_for(self, verify_width: int) -> int:
-        """Draft ``verify_width + 1`` rows when causal & under ``block_size`` for free +1 label."""
+        """Draft ``verify_width + 1`` rows only when greedy & causal under ``block_size``.
+
+        In sampled decoding (``temperature > 0``), comparing an extra proposal
+        against an independently sampled bonus token measures collision rate
+        (e.g. 5% on identical uniform-20 distributions) instead of speculative
+        acceptance (100%), so the unverified ``+1`` probe row stays off.
+        """
         vw = int(verify_width)
-        if self.allow_extra_probe_row and vw < self.block_size:
+        if self.allow_extra_probe_row and self.greedy and vw < self.block_size:
             return vw + 1
         return vw
 
@@ -559,24 +586,50 @@ class CausalDepthController:
         context_tokens: int,
         extra_draft_token: int | None = None,
         emitted_token: int | None = None,
+        extra_accept_prob: float | None = None,
+        temperature: float | None = None,
+        greedy: bool | None = None,
         record_cost: bool = True,
         is_probe: bool = False,
         now_ms: float | None = None,
     ) -> bool | None:
-        """Record acceptance labels (plus optional free +1 unverified label) and EMA cost."""
+        """Record verified acceptance labels (plus greedy-only or ratio +1 label) and EMA cost.
+
+        For greedy decoding (``temperature == 0.0``), ``extra_draft_token == emitted_token``
+        is an exact ``+1`` acceptance label on full-accept rounds. For sampled decoding
+        (``temperature > 0``), token equality against an independently sampled target token
+        is biased (e.g. ``1/K`` collision probability on identical uniform-``K`` distributions
+        instead of ``1.0`` speculative acceptance); sampled rounds therefore learn strictly
+        from verified speculative acceptance unless an explicit importance ratio
+        ``extra_accept_prob = min(1, p(x) / q(x))`` is supplied.
+        """
         vw = int(verify_width)
         drafts = max(1, vw - 1)
         acc = max(0, min(int(accepted), drafts))
         prev_full = self._after_full
         full_accept = acc >= drafts
+        if greedy is not None:
+            is_greedy = bool(greedy)
+        elif temperature is not None:
+            t_val = float(temperature)
+            is_greedy = math.isfinite(t_val) and t_val <= 0.0
+        else:
+            is_greedy = self.greedy
+
         extra_match: bool | None = None
-        if (
-            full_accept
-            and extra_draft_token is not None
-            and emitted_token is not None
-            and drafts < (self.block_size - 1)
-        ):
-            extra_match = int(extra_draft_token) == int(emitted_token)
+        extra_label: float | None = None
+        if full_accept and drafts < (self.block_size - 1):
+            if extra_accept_prob is not None:
+                prob_raw = float(extra_accept_prob)
+                if math.isfinite(prob_raw):
+                    extra_label = min(1.0, max(0.0, prob_raw))
+            elif (
+                is_greedy
+                and extra_draft_token is not None
+                and emitted_token is not None
+            ):
+                extra_match = int(extra_draft_token) == int(emitted_token)
+                extra_label = 1.0 if extra_match else 0.0
 
         t_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
         bucket = context_bucket(context_tokens)
@@ -584,13 +637,13 @@ class CausalDepthController:
         with self.shared.lock:
             # 1. Update shared and decayed request-local conditioned rates.
             for pos in range(acc):
-                self._record_label_locked(prev_full, pos, 1)
+                self._record_label_locked(prev_full, pos, 1.0)
             if not full_accept:
-                self._record_label_locked(prev_full, acc, 0)
-            elif extra_match is not None:
-                self._record_label_locked(prev_full, drafts, 1 if extra_match else 0)
+                self._record_label_locked(prev_full, acc, 0.0)
+            elif extra_label is not None:
+                self._record_label_locked(prev_full, drafts, extra_label)
                 self.extra_row_labels += 1
-                self.extra_row_hits += int(extra_match)
+                self.extra_row_hits += int(extra_match) if extra_match is not None else int(extra_label >= 0.5)
                 self.shared.extra_row_labels += 1
 
             # 2. Update steady-state cost EMA only when width == last_width
@@ -615,10 +668,11 @@ class CausalDepthController:
         self._cycles += 1
         return extra_match
 
-    def _record_label_locked(self, after_full: bool, pos: int, bit: int) -> None:
+    def _record_label_locked(self, after_full: bool, pos: int, bit: int | float) -> None:
         key = (bool(after_full), int(pos))
-        self.shared.accept.record(key[0], key[1], bit)
-        self._own_acc[key] = self._own_decay * self._own_acc.get(key, 0.0) + float(bit)
+        val = 1.0 if (bit is True) else (0.0 if (bit is False) else min(1.0, max(0.0, float(bit))))
+        self.shared.accept.record(key[0], key[1], val)
+        self._own_acc[key] = self._own_decay * self._own_acc.get(key, 0.0) + val
         self._own_seen[key] = self._own_decay * self._own_seen.get(key, 0.0) + 1.0
 
     def summary(self, *, context_tokens: int) -> dict[str, Any]:
@@ -632,6 +686,7 @@ class CausalDepthController:
             }
         return {
             "enabled": True,
+            "greedy": self.greedy,
             "candidates": list(self.candidates),
             "context_bucket": bucket,
             "cycles": self._cycles,

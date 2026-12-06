@@ -2113,6 +2113,8 @@ class GatedResidual(nn.Module):
         return context if self._verify_rows_read_applies(hyper_input, pending, context, rows) else None
 
     def _verify_rows_read_applies(self, hyper_input: mx.array, pending, context: str, rows: int) -> bool:
+        if hc_verify_read.is_probing():
+            return False
         if pending is not None:
             # The kernels write the stream in its own dtype. A block output
             # or inject of another dtype promotes the stock write (a float32
@@ -2146,19 +2148,6 @@ class GatedResidual(nn.Module):
                         group_size=q4_gs,
                     ):
                         return True
-        q8_pack = getattr(self, "_q8_verify_pack", None)
-        if q8_pack is not None:
-            from mtplx.kernels.hc_verify_read_q8 import hc_verify_q8_supported
-
-            down = getattr(self, "input_mix_weight_down", None)
-            if down is not None and hc_verify_q8_supported(
-                self.hc_count,
-                self.hidden_size,
-                int(down.weight.shape[0]),
-                rows,
-                hyper_input.dtype,
-            ):
-                return True
         return hc_verify_read.serves(self, hyper_input.dtype, rows, context)
 
     def _verify_rows_read(self, hyper_input: mx.array, pending, context: str = hc_verify_read.COMPILED):
@@ -4782,6 +4771,56 @@ def _active_mtp_attention_window(total_tokens: int, query_rows: int = 1) -> Opti
     return eff_win if eff_win < t_len else None
 
 
+def _resolve_mtp_attention_window_fixed(
+    pos_start: Any,
+    query_rows: int,
+    capacity: int,
+) -> Optional[tuple[str, int, int]]:
+    """Resolve the MTP trailing draft window on a fixed-capacity cache bank.
+
+    Returns:
+      - ``None`` outside ``mtp_attention_window_scope()`` (trunk unaffected) or
+        when the threshold ``kv_len > min_context`` does not apply.
+      - ``("eager", start, end)`` when ``pos_start`` is a concrete integer or
+        eager scalar array with ``t_live = pos_start + query_rows > min_context``.
+      - ``("traced", eff_win, cap)`` when ``pos_start`` is a traced graph tensor
+        inside ``mx.compile`` on a bank whose static capacity exceeds ``min_context``.
+    """
+    cfg = _MTP_ATTN_WINDOW.get()
+    if cfg is None:
+        return None
+    min_ctx, win = cfg
+    q_len = max(1, int(query_rows))
+    cap_i = int(capacity)
+    if win <= 0 or cap_i <= min_ctx:
+        return None
+    eff_win = max(q_len, int(win))
+    if eff_win >= cap_i:
+        return None
+
+    pos_int: Optional[int] = None
+    if isinstance(pos_start, mx.array):
+        if int(pos_start.size) == 1 and not in_compiled_step_body():
+            try:
+                pos_int = int(pos_start.reshape(()).item())
+            except (ValueError, RuntimeError):
+                pos_int = None
+    else:
+        pos_int = int(pos_start)
+
+    if pos_int is not None:
+        t_live = pos_int + q_len
+        if t_live <= min_ctx or eff_win >= t_live:
+            return None
+        end_i = min(t_live, cap_i)
+        start_i = max(0, end_i - eff_win)
+        if start_i <= 0 and end_i >= cap_i:
+            return None
+        return ("eager", start_i, end_i)
+
+    return ("traced", eff_win, cap_i)
+
+
 @contextlib.contextmanager
 def mtp_attention_window_scope(
     *,
@@ -7383,6 +7422,10 @@ class QSAIndexer(nn.Module):
     ) -> str:
         """Choose one fixed-shape graph/output contract on the host."""
 
+        if _active_mtp_attention_window(int(total), int(rows)) is not None:
+            # Ultra-long (> 128K) MTP draft window: maintain raw/pooled cache
+            # state inside the compiled graph and skip O(T) block scoring.
+            return "update_only"
         if last_nb <= self.block_topk:
             # Cache maintenance still belongs to the captured indexer even
             # while sparse selection is mathematically the dense causal mask.
@@ -7774,6 +7817,7 @@ class QSAIndexer(nn.Module):
             # keys, left the count past them; this forward writes those rows
             # again and pools their blocks again, on every route.
             cache.pooled_len = min(cache.pooled_len, cache.kv.offset // self.ratio)
+            mtp_win_compiled = _active_mtp_attention_window(int(T), int(S))
             compiled_mode = self._compiled_mode(
                 decode=decode,
                 rows=S,
@@ -7789,13 +7833,16 @@ class QSAIndexer(nn.Module):
                 decode=decode,
                 mode=compiled_mode,
             ):
-                return self._call_rows_compiled(
+                compiled_sel = self._call_rows_compiled(
                     hidden,
                     pos_start,
                     cache,
                     qk_rows,
                     mode=compiled_mode,
                 )
+                if mtp_win_compiled is not None and not _QSA_HISTORY_ONLY.get():
+                    return ("mtp_window", max(0, int(T) - int(mtp_win_compiled)))
+                return compiled_sel
 
         # qk_rows: the layer's fused shared-input GEMV already produced this
         # projection (MTPLX_FUSED_QSA_QKV) — same rows bit-exactly. Keeping
@@ -7806,6 +7853,29 @@ class QSAIndexer(nn.Module):
         q = q.reshape(B, S, self.n_heads, self.head_dim)
         k = k.reshape(B, S, self.head_dim)
         if fixed_capacity:
+            # Ultra-long (> 128K) lossless MTP draft window on fixed-capacity
+            # banks: check BEFORE dense_causal_fused and _select_eager early
+            # returns while keeping raw_keys and pooled blocks fully updated.
+            attn_cap_fn = getattr(cache, "attention_capacity", None)
+            if callable(attn_cap_fn):
+                fixed_cap = int(attn_cap_fn(S))
+            elif cache.raw_keys is not None:
+                fixed_cap = int(cache.raw_keys.shape[1])
+            elif cache.pooled is not None:
+                fixed_cap = int(cache.pooled.shape[1]) * self.ratio
+            else:
+                fixed_cap = 0
+            fixed_mtp_win = _resolve_mtp_attention_window_fixed(pos_start, int(S), fixed_cap)
+            if _QSA_HISTORY_ONLY.get() or fixed_mtp_win is not None:
+                cache.write_raw(k)
+                cache._last_write_rows = int(S)
+                self._extend_pooled(cache, T)
+                if _QSA_HISTORY_ONLY.get():
+                    return None
+                assert fixed_mtp_win is not None
+                if fixed_mtp_win[0] == "eager":
+                    return ("mtp_window", fixed_mtp_win[1], fixed_mtp_win[2])
+                return ("mtp_window_fixed", fixed_mtp_win[1], fixed_mtp_win[2])
             # Dense QSA shortcut (MTPLX_QSA_DENSE_VERIFY_FUSED=1): when the
             # fixed bank's total pooled capacity fits inside block_topk (e.g.
             # <= 2048 tokens for block_topk=512, ratio=4), every complete block
@@ -8843,21 +8913,65 @@ class Attention(nn.Module):
             return None
         T = k.shape[2]
 
-        if not fixed:
-            mtp_win_start: Optional[int] = None
-            if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window":
-                mtp_win_start = int(sel_mask[1])
-                sel_mask = None
-            elif self.indexer is None:
+        mtp_win_start: Optional[int] = None
+        mtp_win_end: Optional[int] = None
+        mtp_win_traced: Optional[int] = None
+        if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window":
+            mtp_win_start = int(sel_mask[1])
+            mtp_win_end = int(sel_mask[2]) if len(sel_mask) >= 3 else int(T)
+            sel_mask = None
+        elif isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "mtp_window_fixed":
+            mtp_win_traced = int(sel_mask[1])
+            sel_mask = None
+        elif self.indexer is None:
+            if fixed:
+                fixed_win = _resolve_mtp_attention_window_fixed(pos_start, int(S), int(T))
+                if fixed_win is not None:
+                    if fixed_win[0] == "eager":
+                        mtp_win_start = fixed_win[1]
+                        mtp_win_end = fixed_win[2]
+                    else:
+                        mtp_win_traced = fixed_win[1]
+            else:
                 mtp_win = _active_mtp_attention_window(int(T), int(S))
                 if mtp_win is not None:
                     mtp_win_start = max(0, int(T) - int(mtp_win))
-            if mtp_win_start is not None and 0 < mtp_win_start < int(T):
+                    mtp_win_end = int(T)
+
+        if mtp_win_traced is not None and 0 < mtp_win_traced < int(T):
+            # Static-shape trailing window for compiled fixed-capacity MTP banks:
+            # RoPE already used absolute pos_start above; gather only the trailing
+            # ``eff_win`` rows with an explicit causal mask over global positions.
+            cap_i = int(T)
+            eff_win = int(mtp_win_traced)
+            pos_s = (
+                pos_start.reshape(()).astype(mx.int32)
+                if isinstance(pos_start, mx.array)
+                else mx.array(int(pos_start), dtype=mx.int32)
+            )
+            t_live_arr = pos_s + mx.array(int(S), dtype=mx.int32)
+            start_arr = mx.minimum(
+                mx.maximum(
+                    t_live_arr - mx.array(eff_win, dtype=mx.int32),
+                    mx.array(0, dtype=mx.int32),
+                ),
+                mx.array(cap_i - eff_win, dtype=mx.int32),
+            )
+            win_idx = start_arr + mx.arange(eff_win, dtype=mx.int32)
+            k = mx.take(k, win_idx, axis=2)
+            v = mx.take(v, win_idx, axis=2)
+            qpos = pos_s + mx.arange(int(S), dtype=mx.int32)
+            sel_mask = (win_idx[None, :] <= qpos[:, None])[None, None]
+            T = eff_win
+        elif mtp_win_start is not None and mtp_win_end is not None:
+            end_i = min(int(mtp_win_end), int(T))
+            start_i = max(0, int(mtp_win_start))
+            if start_i < end_i and (start_i > 0 or end_i < int(T)):
                 # RoPE already used the exact absolute pos_start above; shift
                 # only the causal mask origin into the trailing window slice.
-                k = k[:, :, mtp_win_start:, :]
-                v = v[:, :, mtp_win_start:, :]
-                pos_start = int(pos_start) - mtp_win_start
+                k = k[:, :, start_i:end_i, :]
+                v = v[:, :, start_i:end_i, :]
+                pos_start = (end_i - int(S)) - start_i
                 T = k.shape[2]
 
         if vrope is not None and not vision_qsa_enabled():

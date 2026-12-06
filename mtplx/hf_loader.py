@@ -59,6 +59,7 @@ _BEARER_TOKEN_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+|\*)/(\d+|\*)$", re.IGNORECASE)
 _SHARD_PAIR_RE = re.compile(r"^(\d+)-of-(\d+)$")
+_NGRAM_LAYER_SHARD_RE = re.compile(r"^(\d+)-shard-(.+)$")
 _SIGNED_QUERY_MARKERS = (
     "x-amz-",
     "signature=",
@@ -1244,13 +1245,11 @@ def missing_ngram_sidecar_files(path: Path) -> list[str]:
             shared_shards.append(stem[len("ngram-table-shard-") :])
             continue
         rest = stem[len("ngram-table-layer-") :]
-        digits = "".join(ch for ch in rest if ch.isdigit())
-        if not digits or not rest.startswith(digits):
+        layer_match = _NGRAM_LAYER_SHARD_RE.fullmatch(rest)
+        if not layer_match:
             continue
-        layer = int(digits)
-        tail = rest[len(digits) :]
-        if tail.startswith("-shard-"):
-            layer_shards.setdefault(layer, []).append(tail[len("-shard-") :])
+        layer = int(layer_match.group(1))
+        layer_shards.setdefault(layer, []).append(layer_match.group(2))
     if not _is_complete_shard_set(shared_shards):
         totals = {
             int(m.group(2))
@@ -1409,7 +1408,11 @@ def inspect_required_pack_files(
     def _check_file(rel: str, *, require_nonzero: bool = True) -> None:
         expected = _expected_size(rel)
         try:
-            target = _safe_destination_for_repo_file(path, RepoFile(path=rel, size_bytes=expected))
+            target = _safe_destination_for_repo_file(
+                path,
+                RepoFile(path=rel, size_bytes=expected),
+                allow_hf_cache_symlinks=True,
+            )
         except RuntimeError:
             _record_issue(rel, "missing", expected, None)
             return
@@ -2065,7 +2068,9 @@ def manifest_bytes_on_disk(destination: Path, repo_files: Iterable[RepoFile]) ->
     total = 0
     for repo_file in repo_files:
         try:
-            target = _safe_destination_for_repo_file(destination, repo_file)
+            target = _safe_destination_for_repo_file(
+                destination, repo_file, allow_hf_cache_symlinks=True
+            )
         except RuntimeError:
             continue
         expected = (
@@ -2415,10 +2420,11 @@ def _verify_candidate_against_source_manifest(
                     path=rel_path,
                     size_bytes=size if isinstance(size, int) else None,
                 ),
+                allow_hf_cache_symlinks=True,
             )
         except RuntimeError:
             return False
-        if not target.is_file() or target.is_symlink():
+        if not target.is_file():
             return False
         try:
             actual_size = target.stat().st_size
@@ -2450,6 +2456,7 @@ def _verify_candidate_against_source_manifest(
                 extra_target = _safe_destination_for_repo_file(
                     candidate,
                     RepoFile(path=extra_rel, size_bytes=None),
+                    allow_hf_cache_symlinks=True,
                 )
             except RuntimeError:
                 return False
@@ -2632,7 +2639,9 @@ def stale_transient_bytes(destination: Path, repo_files: Iterable[RepoFile]) -> 
     manifest: set[Path] = set()
     for repo_file in repo_files:
         try:
-            target = _safe_destination_for_repo_file(destination, repo_file)
+            target = _safe_destination_for_repo_file(
+                destination, repo_file, allow_hf_cache_symlinks=True
+            )
         except RuntimeError:
             continue
         manifest.add(target)
@@ -2821,7 +2830,41 @@ def use_system_trust_store() -> dict[str, Any]:
     return dict(state)
 
 
-def _safe_destination_for_repo_file(destination: Path, repo_file: RepoFile) -> Path:
+def _hf_cache_blobs_root(canonical_destination: Path) -> Path | None:
+    """Return ``<repo_cache>/blobs`` if ``canonical_destination`` is an HF cache snapshot."""
+    snapshots_dir = canonical_destination.parent
+    if snapshots_dir.name != "snapshots":
+        return None
+    repo_cache_root = snapshots_dir.parent
+    if not repo_cache_root.name.startswith("models--"):
+        return None
+    blobs_dir = (repo_cache_root / "blobs").resolve(strict=False)
+    if not blobs_dir.is_dir():
+        return None
+    return blobs_dir
+
+
+def _is_valid_hf_cache_blob_symlink(link_path: Path, canonical_destination: Path) -> bool:
+    """Return True iff ``link_path`` is a leaf symlink resolving inside this HF repo's ``blobs/``."""
+    blobs_root = _hf_cache_blobs_root(canonical_destination)
+    if blobs_root is None:
+        return False
+    try:
+        resolved = link_path.resolve(strict=False)
+        if resolved == blobs_root:
+            return False
+        resolved.relative_to(blobs_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_destination_for_repo_file(
+    destination: Path,
+    repo_file: RepoFile,
+    *,
+    allow_hf_cache_symlinks: bool = False,
+) -> Path:
     raw = str(repo_file.path)
     posix = PurePosixPath(raw)
     windows = PureWindowsPath(raw)
@@ -2838,9 +2881,16 @@ def _safe_destination_for_repo_file(destination: Path, repo_file: RepoFile) -> P
         raise RuntimeError(f"unsafe model destination symlink: {destination}")
     canonical_destination = destination.resolve(strict=False)
     cursor = destination
-    for part in posix.parts:
+    last_idx = len(posix.parts) - 1
+    for idx, part in enumerate(posix.parts):
         cursor = cursor / part
         if cursor.is_symlink():
+            if (
+                allow_hf_cache_symlinks
+                and idx == last_idx
+                and _is_valid_hf_cache_blob_symlink(cursor, canonical_destination)
+            ):
+                continue
             raise RuntimeError(
                 f"unsafe symlink component in Hugging Face repo path: {repo_file.path}"
             )
@@ -2994,6 +3044,19 @@ def _download_repo_file(
                 elapsed_since_last_bytes_s=max(0.0, time.monotonic() - last_bytes_at),
                 attempts=attempts,
             )
+        if digest is None and repo_file.blob_id and _is_commit_sha(repo_file.blob_id):
+            actual_git_sha = _file_git_blob_sha1(landed)
+            if actual_git_sha is None or actual_git_sha != repo_file.blob_id.strip().lower():
+                landed.unlink(missing_ok=True)
+                raise PullTransferError(
+                    f"corrupt download for {repo_file.path}: the bytes on disk do not "
+                    "match the Git blob digest on Hugging Face. The partial was discarded; "
+                    "run the pull again.",
+                    phase="verify",
+                    file=repo_file.path,
+                    elapsed_since_last_bytes_s=max(0.0, time.monotonic() - last_bytes_at),
+                    attempts=attempts,
+                )
         landed.replace(target)
         _mark_transfer_file_landed(destination, repo_file.path)
 
@@ -3027,39 +3090,77 @@ def _download_repo_file(
         attempt_status: int | None = None
         retry_after_s: float | None = None
         signed_redirect_403 = False
+        response_expected_size: int | None = expected_size
+        range_end_inclusive: int | None = None
+        has_verifiable_digest = bool(
+            repo_file.sha256 or (repo_file.blob_id and _is_commit_sha(repo_file.blob_id))
+        )
         try:
             response_stream = _open_hub_stream(session, canonical_url, headers)
             with response_stream as response:
                 status_code = int(getattr(response, "status_code", 200))
                 attempt_status = status_code
                 retry_after_s = _parse_retry_after_seconds(response)
+                resp_headers = getattr(response, "headers", None)
                 if status_code == 403 and _is_signed_redirect_403(response, canonical_url):
                     signed_redirect_403 = True
                     hf_raise_for_status(response)
                     raise RuntimeError("HTTP 403 from redirected signed URL")
-                if existing > 0 and status_code == 200:
-                    partial.unlink(missing_ok=True)
-                    existing = 0
-                    if repo_file.sha256:
-                        digest = hashlib.sha256()
-                    hashed_bytes = 0
-                elif existing > 0 and status_code == 206:
-                    resp_headers = getattr(response, "headers", None)
-                    if resp_headers is not None:
-                        raw_range = _header_value_ci(resp_headers, "Content-Range")
-                        parsed_range = _parse_content_range(raw_range) if raw_range else None
-                        if parsed_range is None or parsed_range[0] != existing or (
+                if status_code == 200:
+                    if existing > 0:
+                        partial.unlink(missing_ok=True)
+                        existing = 0
+                        if repo_file.sha256:
+                            digest = hashlib.sha256()
+                        hashed_bytes = 0
+                    if response_expected_size is None and resp_headers is not None:
+                        content_encoding = (_header_value_ci(resp_headers, "Content-Encoding") or "").strip().lower()
+                        if not content_encoding or content_encoding == "identity":
+                            raw_length = _header_value_ci(resp_headers, "Content-Length")
+                            if raw_length is not None and raw_length.strip().isdigit():
+                                response_expected_size = int(raw_length.strip())
+                elif status_code == 206:
+                    raw_range = (
+                        _header_value_ci(resp_headers, "Content-Range")
+                        if resp_headers is not None
+                        else None
+                    )
+                    parsed_range = _parse_content_range(raw_range) if raw_range else None
+                    invalid_range = (
+                        parsed_range is None
+                        or parsed_range[0] != existing
+                        or (
                             expected_size is not None
                             and parsed_range[2] is not None
                             and parsed_range[2] != expected_size
-                        ):
+                        )
+                    )
+                    if resp_headers is None and expected_size is not None:
+                        invalid_range = False
+                    if invalid_range:
+                        partial.unlink(missing_ok=True)
+                        existing = 0
+                        digest = hashlib.sha256() if repo_file.sha256 else None
+                        hashed_bytes = 0
+                        raise _RangeMismatchError(
+                            f"invalid 206 Content-Range for {repo_file.path}: "
+                            f"expected start {headers.get('Range') or f'bytes={existing}-'}, got {raw_range!r}"
+                        )
+                    if parsed_range is not None:
+                        if parsed_range[1] is not None:
+                            range_end_inclusive = parsed_range[1]
+                        if parsed_range[2] is not None:
+                            if expected_size is None:
+                                expected_size = parsed_range[2]
+                            response_expected_size = expected_size
+                        elif expected_size is None and not has_verifiable_digest:
                             partial.unlink(missing_ok=True)
                             existing = 0
-                            digest = hashlib.sha256() if repo_file.sha256 else None
+                            digest = None
                             hashed_bytes = 0
                             raise _RangeMismatchError(
-                                f"invalid 206 Content-Range for {repo_file.path}: "
-                                f"expected start {headers.get('Range')}, got {raw_range!r}"
+                                f"indeterminate 206 Content-Range total for {repo_file.path}: "
+                                f"{raw_range!r} without manifest size or digest"
                             )
                 elif existing > 0 and status_code == 416:
                     if expected_size is not None and existing == expected_size:
@@ -3120,18 +3221,26 @@ def _download_repo_file(
                                 measure=measure,
                             )
             actual_size = partial.stat().st_size if partial.exists() else 0
-            if expected_size is not None and actual_size != expected_size:
-                if actual_size < expected_size:
+            effective_expected = (
+                expected_size if expected_size is not None else response_expected_size
+            )
+            if range_end_inclusive is not None and actual_size < range_end_inclusive + 1:
+                raise _ShortDownloadBodyError(
+                    f"incomplete 206 range for {repo_file.path}: "
+                    f"expected at least {range_end_inclusive + 1} bytes, got {actual_size}"
+                )
+            if effective_expected is not None and actual_size != effective_expected:
+                if actual_size < effective_expected:
                     raise _ShortDownloadBodyError(
                         f"incomplete download for {repo_file.path}: "
-                        f"expected {expected_size} bytes, got {actual_size}"
+                        f"expected {effective_expected} bytes, got {actual_size}"
                     )
                 partial.unlink(missing_ok=True)
                 digest = hashlib.sha256() if repo_file.sha256 else None
                 hashed_bytes = 0
                 raise _ShortDownloadBodyError(
                     f"oversized download for {repo_file.path}: "
-                    f"expected {expected_size} bytes, got {actual_size}"
+                    f"expected {effective_expected} bytes, got {actual_size}"
                 )
             _land(partial, last_bytes_at=last_bytes_at, attempts=retries_used + 1)
             return _emit_current_download_size(
@@ -3617,6 +3726,96 @@ def _download_snapshot_with_structured_progress(
     return destination, total_bytes
 
 
+def _hardlink_or_copy_file(src: Path, dst: Path) -> None:
+    """Link ``src`` to ``dst`` without extra disk bytes when possible, else copy."""
+    if src.is_symlink() or dst.is_symlink():
+        raise RuntimeError(f"refusing to stage through symlink: {src} -> {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _recover_interrupted_directory_swap(destination: Path, backup: Path) -> None:
+    """Restore ``backup`` -> ``destination`` if a crash interrupted an atomic swap."""
+    if not destination.exists() and backup.is_dir() and not backup.is_symlink():
+        os.replace(backup, destination)
+
+
+def _atomic_swap_directory(staging: Path, destination: Path, backup: Path) -> None:
+    """Atomically swap verified ``staging`` dir into ``destination`` with rollback."""
+    if destination.is_symlink() or staging.is_symlink() or backup.is_symlink():
+        raise RuntimeError(f"refusing atomic directory swap involving symlink: {destination}")
+    moved_old = False
+    if destination.exists():
+        if backup.exists():
+            shutil.rmtree(backup)
+        os.replace(destination, backup)
+        moved_old = True
+    try:
+        os.replace(staging, destination)
+    except BaseException:
+        if moved_old and not destination.exists() and backup.exists():
+            os.replace(backup, destination)
+        raise
+    if moved_old and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _directory_has_resumable_partials(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        for candidate in directory.rglob("*.incomplete"):
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _verify_staged_manifest_files(
+    staging: Path,
+    repo_files: Iterable[RepoFile],
+) -> None:
+    """Verify every manifest entry landed inside ``staging`` with size & digest."""
+    for repo_file in repo_files:
+        target = _safe_destination_for_repo_file(staging, repo_file)
+        if not target.is_file():
+            raise PullTransferError(
+                f"staged download is incomplete: missing {repo_file.path}",
+                phase="verify",
+                file=repo_file.path,
+            )
+        actual_size = target.stat().st_size
+        if repo_file.size_bytes is not None and actual_size != repo_file.size_bytes:
+            raise PullTransferError(
+                f"staged download size mismatch for {repo_file.path}: "
+                f"expected {repo_file.size_bytes}, got {actual_size}",
+                phase="verify",
+                file=repo_file.path,
+            )
+        if repo_file.sha256:
+            actual_sha = _file_sha256(target)
+            if actual_sha is None or actual_sha != repo_file.sha256.strip().lower():
+                raise PullTransferError(
+                    f"staged download digest mismatch for {repo_file.path}",
+                    phase="verify",
+                    file=repo_file.path,
+                )
+        elif repo_file.blob_id and _is_commit_sha(repo_file.blob_id):
+            actual_git_sha = _file_git_blob_sha1(target)
+            if actual_git_sha is None or actual_git_sha != repo_file.blob_id.strip().lower():
+                raise PullTransferError(
+                    f"staged download Git blob digest mismatch for {repo_file.path}",
+                    phase="verify",
+                    file=repo_file.path,
+                )
+
+
 def pull_optional_component(
     repo_id: str,
     *,
@@ -3632,9 +3831,10 @@ def pull_optional_component(
 ) -> dict[str, Any]:
     """Download/sync an optional sidecar component (e.g. DFlash2) into ``destination``.
 
-    Uses the same resilient per-shard retry, resume, digest verification, and
-    atomic ``os.replace()`` publication as ``pull_model``, without touching or
-    re-downloading the enclosing trunk model directory.
+    Stages every changed file inside a sibling hidden staging directory, verifies
+    the complete revision, and only then atomically swaps the directory into
+    ``destination`` so an interrupted update never mixes new config beside old
+    weights or publishes a config-only drafter directory.
     """
 
     canonical_repo = repo_id_from_model_ref(repo_id) or repo_id
@@ -3642,6 +3842,13 @@ def pull_optional_component(
     dest = Path(destination).expanduser().absolute()
     if dest.is_symlink():
         raise RuntimeError(f"refusing to write optional drafter through symlink: {dest}")
+    staging_dir = dest.parent / f".{dest.name}.staging"
+    backup_dir = dest.parent / f".{dest.name}.backup"
+    if staging_dir.is_symlink() or backup_dir.is_symlink():
+        raise RuntimeError(
+            f"refusing to stage optional drafter through symlink: {staging_dir}"
+        )
+    _recover_interrupted_directory_swap(dest, backup_dir)
     selected_backend, aria2c_path = _resolve_download_backend(download_backend)
     remote_sha, remote_files = _query_repo_snapshot(canonical_repo, revision=revision)
     manifest = _repo_files_from_snapshot(remote_files)
@@ -3656,7 +3863,7 @@ def pull_optional_component(
         )
         or None
     )
-    started_size = (
+    existing_dest_kept = (
         _predict_kept_manifest_bytes(
             dest,
             repo_id=canonical_repo,
@@ -3666,6 +3873,17 @@ def pull_optional_component(
         if manifest and dest.is_dir()
         else 0
     )
+    existing_stage_kept = (
+        _predict_kept_manifest_bytes(
+            staging_dir,
+            repo_id=canonical_repo,
+            repo_files=manifest,
+            discard_unvouched=True,
+        )
+        if manifest and staging_dir.is_dir()
+        else 0
+    )
+    started_size = max(existing_dest_kept, existing_stage_kept)
     disk_root = dest.parent if dest.parent.exists() else dest
     _require_download_disk_headroom(
         disk_root,
@@ -3673,8 +3891,58 @@ def pull_optional_component(
         started_size_bytes=started_size,
         headroom_bytes=headroom_bytes,
     )
-    resumed_existing = dest.is_dir() and started_size > 0
-    dest.mkdir(parents=True, exist_ok=True)
+    resumed_existing = (dest.is_dir() or staging_dir.is_dir()) and started_size > 0
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if staging_dir.exists():
+        stage_transfer = _read_json_dict(staging_dir / TRANSFER_MARKER_FILE)
+        stage_rev = stage_transfer.get("revision") if isinstance(stage_transfer, dict) else None
+        stage_repo = stage_transfer.get("repo_id") if isinstance(stage_transfer, dict) else None
+        same_stage = (
+            isinstance(stage_repo, str)
+            and stage_repo.casefold() == canonical_repo.casefold()
+            and (download_revision is None or stage_rev == download_revision)
+        )
+        if not same_stage or not _directory_has_resumable_partials(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    if dest.is_dir() and manifest:
+        # Hardlink unchanged matching files from live dest so unchanged shards
+        # are neither re-downloaded nor modified in place.
+        dest_identities = _recorded_file_identities(dest, canonical_repo, for_partial=False)
+        dest_marker = read_source_marker(dest) or {}
+        dest_marker_files = (
+            dest_marker.get("files") if isinstance(dest_marker.get("files"), dict) else {}
+        )
+        seeded_marker_files: dict[str, Any] = {}
+        for repo_file in manifest:
+            src_file = _safe_destination_for_repo_file(dest, repo_file)
+            dst_file = _safe_destination_for_repo_file(staging_dir, repo_file)
+            if not dst_file.exists() and src_file.is_file() and _landed_file_matches_repo_file(
+                src_file,
+                repo_file,
+                recorded=dest_identities.get(repo_file.path),
+                allow_unvouched_without_digest=False,
+            ):
+                _hardlink_or_copy_file(src_file, dst_file)
+                if isinstance(dest_marker_files.get(repo_file.path), dict):
+                    seeded_marker_files[repo_file.path] = dict(dest_marker_files[repo_file.path])
+        if seeded_marker_files:
+            _write_source_marker(
+                staging_dir,
+                repo_id=canonical_repo,
+                revision=dest_marker.get("revision"),
+                resolved_sha=dest_marker.get("resolved_sha"),
+                files=seeded_marker_files,
+            )
+
+    def _rewritten_progress(event: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        if event.get("path") == str(staging_dir):
+            event = {**event, "path": str(dest)}
+        progress_callback(event)
+
+    cb_for_stage = _rewritten_progress if progress_callback is not None else None
     _emit_download_progress(
         progress_callback,
         {
@@ -3690,37 +3958,52 @@ def pull_optional_component(
         if progress_callback is not None
         else contextlib.nullcontext()
     )
-    with progress_suppression:
-        resolved, dl_total = _download_snapshot_with_structured_progress(
+    try:
+        with progress_suppression:
+            resolved_stage, dl_total = _download_snapshot_with_structured_progress(
+                repo_id=canonical_repo,
+                revision=download_revision,
+                destination=staging_dir,
+                progress_callback=cb_for_stage,
+                progress_interval_s=progress_interval_s,
+                download_backend=selected_backend,
+                aria2c_path=aria2c_path,
+                headroom_bytes=headroom_bytes,
+                max_retries=max_retries,
+                cancel_event=cancel_event,
+                sleep_fn=sleep_fn,
+            )
+        if dl_total:
+            total_bytes = dl_total
+        if manifest:
+            _verify_staged_manifest_files(resolved_stage, manifest)
+        indexed = _indexed_weight_files(resolved_stage)
+        if indexed is not None:
+            has_weights = bool(indexed) and all(
+                _is_nonzero_file(resolved_stage / rel) for rel in indexed
+            )
+        else:
+            has_weights = any(_is_nonzero_file(p) for p in resolved_stage.glob("*.safetensors"))
+        if not _is_nonzero_file(resolved_stage / "config.json") or not has_weights:
+            raise PullTransferError(
+                f"downloaded optional drafter {canonical_repo} is incomplete: "
+                "missing config.json or .safetensors weight file",
+                phase="verify",
+            )
+        _write_source_marker(
+            resolved_stage,
             repo_id=canonical_repo,
-            revision=download_revision,
-            destination=dest,
-            progress_callback=progress_callback,
-            progress_interval_s=progress_interval_s,
-            download_backend=selected_backend,
-            aria2c_path=aria2c_path,
-            headroom_bytes=headroom_bytes,
-            max_retries=max_retries,
-            cancel_event=cancel_event,
-            sleep_fn=sleep_fn,
+            revision=revision,
+            resolved_sha=remote_sha,
+            files=remote_files,
         )
-    if dl_total:
-        total_bytes = dl_total
-    has_weights = any(_is_nonzero_file(p) for p in resolved.glob("*.safetensors"))
-    if not _is_nonzero_file(resolved / "config.json") or not has_weights:
-        raise PullTransferError(
-            f"downloaded optional drafter {canonical_repo} is incomplete: "
-            "missing config.json or .safetensors weight file",
-            phase="verify",
-        )
-    _write_source_marker(
-        resolved,
-        repo_id=canonical_repo,
-        revision=revision,
-        resolved_sha=remote_sha,
-        files=remote_files,
-    )
-    (resolved / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
+        (resolved_stage / TRANSFER_MARKER_FILE).unlink(missing_ok=True)
+        _atomic_swap_directory(resolved_stage, dest, backup_dir)
+    except BaseException:
+        if staging_dir.exists() and not _directory_has_resumable_partials(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    resolved = dest
     final_size = (
         manifest_bytes_on_disk(resolved, manifest)
         if manifest

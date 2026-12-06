@@ -24,5 +24,9 @@ def test_a_lossless_server_keeps_the_identity_it_had_before_the_dial(monkeypatch
 def test_eight_bit_history_is_another_conversation_state(monkeypatch):
     lossless = _fingerprint(monkeypatch, "off")
     balanced = _fingerprint(monkeypatch, "q8")
-    assert balanced == lossless + ";precision=h8o16"
-    assert _fingerprint(monkeypatch, "q4") == lossless + ";precision=h4o16"
+    assert balanced != lossless
+    assert ";precision=h8o16" in balanced
+    assert balanced.replace(";precision=h8o16", "") == lossless
+    q4 = _fingerprint(monkeypatch, "q4")
+    assert ";precision=h4o16" in q4
+    assert q4.replace(";precision=h4o16", "") == lossless

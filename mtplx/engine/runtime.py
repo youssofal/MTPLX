@@ -826,6 +826,43 @@ class Engine:
         self._maybe_lose(program)
         return outputs, ""
 
+    @staticmethod
+    def _decode_step_packet(outputs: list, packet_output: int, rows: int) -> Any:
+        if packet_output < 0 or packet_output >= len(outputs) or rows < 1:
+            return None
+        import numpy as np
+
+        pkt = outputs[packet_output]
+        arr = np.asarray(pkt)
+        need = 2 + rows + (rows - 1)
+        if arr.dtype != np.int32 or arr.size < need:
+            return None
+        vals = np.ascontiguousarray(arr).reshape(-1)
+        accepted = int(vals[0])
+        status = int(vals[1])
+        tok_count = min(max(accepted + 1, 0), rows)
+        tokens = [int(v) for v in vals[2 : 2 + tok_count]]
+        k = rows - 1
+        probs = (
+            [float(v) for v in vals[2 + rows : 2 + rows + k].view(np.float32)]
+            if k > 0
+            else []
+        )
+        return (accepted, status, tokens, probs)
+
+    @staticmethod
+    def _decode_step_commit(outputs: list, commit_output: int) -> Any:
+        if commit_output < 0 or commit_output >= len(outputs):
+            return None
+        import numpy as np
+
+        com = outputs[commit_output]
+        arr = np.asarray(com)
+        if arr.dtype not in (np.uint32, np.int32) or arr.size < 2:
+            return None
+        pair = np.ascontiguousarray(arr).reshape(-1)[:2].view(np.uint32)
+        return (int(pair[0]), int(pair[1]))
+
     def step_round(
         self,
         program: Program,
@@ -835,13 +872,37 @@ class Engine:
         rows: int = 1,
         commit_output: int = -1,
         extra_refs: int = 1,
+        slice_ms: int = 250,
+        limit_ms: int | None = 30_000,
+        should_stop: Any = None,
     ) -> tuple[list | None, str, Any, Any]:
         """Single-crossing C++ replay via ``Engine.step_round``.
+
+        Preserves the 30s patient deadline (``kPatientStepWaitFloorNs`` in C++)
+        and routes through ``run_patient`` when a mid-flight ``should_stop``
+        callback or custom ``limit_ms`` is requested.
 
         Returns ``(outputs, "", packet, commit)`` on success or
         ``(None, reason, None, None)`` on benign decline. Raises ``ReplayLost``
         if a committed replay failed.
         """
+
+        if should_stop is not None and should_stop():
+            return None, "stopped", None, None
+        if should_stop is not None or limit_ms != 30_000:
+            outputs, reason = self.run_patient(
+                program,
+                inputs,
+                extra_refs=extra_refs,
+                slice_ms=slice_ms,
+                limit_ms=limit_ms,
+                should_stop=should_stop,
+            )
+            if reason or outputs is None:
+                return None, reason, None, None
+            pkt_tuple = self._decode_step_packet(outputs, int(packet_output), int(rows))
+            commit_tuple = self._decode_step_commit(outputs, int(commit_output))
+            return outputs, "", pkt_tuple, commit_tuple
 
         dispatch, barriers = self._form(program)
         reason, outputs, pkt_tuple, commit_tuple = self._native.step_round(

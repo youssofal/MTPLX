@@ -52,7 +52,14 @@ import numpy as np
 
 from mtplx.runtime_options import env_bool
 
+ENV_OPT_IN = "MTPLX_QWEN4_HC_VERIFY_Q8"
 ENV_2LAUNCH = "MTPLX_QWEN4_HC_VERIFY_Q8_2LAUNCH"
+
+
+def hc_verify_q8_requant_enabled() -> bool:
+    """Return True only when explicit opt-in ``MTPLX_QWEN4_HC_VERIFY_Q8=1`` is set."""
+
+    return env_bool(ENV_OPT_IN, default=False)
 
 MIN_ROWS = 1
 MAX_ROWS = 15
@@ -67,6 +74,18 @@ _DOWN_SG_PER_TG = 4  # 128 threads/TG (<= 256 for G14/M1-M5 compatibility)
 _HEADER = """
 #include <metal_stdlib>
 using namespace metal;
+
+template <typename T>
+inline vec<T, 4> hc_pending_add4(vec<T, 4> xv, vec<T, 4> bv, T inj) {
+    #pragma clang fp contract(off)
+    vec<T, 4> out;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const T prod = static_cast<T>(bv[i] * inj);
+        out[i] = static_cast<T>(xv[i] + prod);
+    }
+    return out;
+}
 """
 
 # ---------------------------------------------------------------------------
@@ -184,14 +203,16 @@ _FUSED_L1_SOURCE = r"""
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 const uint4 r0 = reinterpret_cast<const device uint4*>(x + (size_t)m * K + k_off)[0];
-                float4 f0 = float4(as_type<vec<T, 4>>(r0.xy));
-                float4 f1 = float4(as_type<vec<T, 4>>(r0.zw));
+                vec<T, 4> x0 = as_type<vec<T, 4>>(r0.xy);
+                vec<T, 4> x1 = as_type<vec<T, 4>>(r0.zw);
 #if HC_PENDING
                 const uint4 b0 = reinterpret_cast<const device uint4*>(block_out + (size_t)m * D + d_off)[0];
-                const float inj = float(inject_in[(size_t)m * HC + h]);
-                f0 = fma(float4(as_type<vec<T, 4>>(b0.xy)), inj, f0);
-                f1 = fma(float4(as_type<vec<T, 4>>(b0.zw)), inj, f1);
+                const T jt = inject_in[(size_t)m * HC + h];
+                x0 = hc_pending_add4(x0, as_type<vec<T, 4>>(b0.xy), jt);
+                x1 = hc_pending_add4(x1, as_type<vec<T, 4>>(b0.zw), jt);
 #endif
+                const float4 f0 = float4(x0);
+                const float4 f1 = float4(x1);
                 ssq[m] += dot(f0, f0) + dot(f1, f1);
                 #pragma unroll
                 for (int r = 0; r < NR; ++r) {
@@ -215,14 +236,16 @@ _FUSED_L1_SOURCE = r"""
             #pragma unroll
             for (int m = 0; m < ROWS; ++m) {
                 const uint4 r1 = reinterpret_cast<const device uint4*>(x + (size_t)m * K + k_off)[1];
-                float4 f2 = float4(as_type<vec<T, 4>>(r1.xy));
-                float4 f3 = float4(as_type<vec<T, 4>>(r1.zw));
+                vec<T, 4> x2 = as_type<vec<T, 4>>(r1.xy);
+                vec<T, 4> x3 = as_type<vec<T, 4>>(r1.zw);
 #if HC_PENDING
                 const uint4 b1 = reinterpret_cast<const device uint4*>(block_out + (size_t)m * D + d_off)[1];
-                const float inj = float(inject_in[(size_t)m * HC + h]);
-                f2 = fma(float4(as_type<vec<T, 4>>(b1.xy)), inj, f2);
-                f3 = fma(float4(as_type<vec<T, 4>>(b1.zw)), inj, f3);
+                const T jt = inject_in[(size_t)m * HC + h];
+                x2 = hc_pending_add4(x2, as_type<vec<T, 4>>(b1.xy), jt);
+                x3 = hc_pending_add4(x3, as_type<vec<T, 4>>(b1.zw), jt);
 #endif
+                const float4 f2 = float4(x2);
+                const float4 f3 = float4(x3);
                 ssq[m] += dot(f2, f2) + dot(f3, f3);
                 #pragma unroll
                 for (int r = 0; r < NR; ++r) {
@@ -288,17 +311,10 @@ _FUSED_L1_SOURCE = r"""
         for (uint e = lane * 8u; e < (uint)D; e += 256u) {
             const uint4 xu = *reinterpret_cast<const device uint4*>(x + x_base + e);
             const uint4 bu = *reinterpret_cast<const device uint4*>(block_out + b_base + e);
-            vec<T, 4> v0 = as_type<vec<T, 4>>(xu.xy);
-            vec<T, 4> v1 = as_type<vec<T, 4>>(xu.zw);
-            const vec<T, 4> b0 = as_type<vec<T, 4>>(bu.xy);
-            const vec<T, 4> b1 = as_type<vec<T, 4>>(bu.zw);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const T p0 = b0[i] * jt;
-                v0[i] = v0[i] + p0;
-                const T p1 = b1[i] * jt;
-                v1[i] = v1[i] + p1;
-            }
+            const vec<T, 4> v0 = hc_pending_add4(
+                as_type<vec<T, 4>>(xu.xy), as_type<vec<T, 4>>(bu.xy), jt);
+            const vec<T, 4> v1 = hc_pending_add4(
+                as_type<vec<T, 4>>(xu.zw), as_type<vec<T, 4>>(bu.zw), jt);
             uint4 outu;
             outu.xy = as_type<uint2>(v0);
             outu.zw = as_type<uint2>(v1);
@@ -995,14 +1011,20 @@ def is_prequantized_q8_g64_linear(mod: Any) -> bool:
     return weight.ndim == 2 and scales.ndim == 2 and biases.ndim == 2
 
 
-def is_prequantized_q8_g64_module(module: Any) -> bool:
+def is_prequantized_q8_g64_module(
+    module: Any,
+    *,
+    allow_requant_inject: Optional[bool] = None,
+) -> bool:
     """Return True when a ``GatedResidual`` module carries pre-quantized 8b/g64 mixers.
 
-    Accepts modules where ``input_mix_weight_down`` and ``input_mix_weight_up``
-    are affine ``bits=8, group_size=64`` ``QuantizedLinear`` layers sharing the
-    same BF16/FP16 scale dtype, and optional ``block_inject_weight`` is either
-    an affine ``8b/g64`` ``QuantizedLinear`` or an unquantized bias-free linear
-    of that same dtype.
+    On the default lossless checkpoint-native route (``MTPLX_QWEN4_HC_VERIFY_Q8``
+    unset/0), ``input_mix_weight_down``, ``input_mix_weight_up``, AND optional
+    ``block_inject_weight`` must ALL already be affine ``8b/g64``
+    ``QuantizedLinear`` layers sharing the same BF16/FP16 scale dtype (zero
+    silent re-quantization of dense injection weights). A dense BF16/FP16
+    ``block_inject_weight`` is admitted only when explicit opt-in
+    ``MTPLX_QWEN4_HC_VERIFY_Q8=1`` (or ``allow_requant_inject=True``) is set.
     """
     down_mod = getattr(module, "input_mix_weight_down", None)
     up_mod = getattr(module, "input_mix_weight_up", None)
@@ -1023,6 +1045,13 @@ def is_prequantized_q8_g64_module(module: Any) -> bool:
             if not is_prequantized_q8_g64_linear(inject_mod) or inject_mod.scales.dtype != dtype:
                 return False
         else:
+            allow = (
+                hc_verify_q8_requant_enabled()
+                if allow_requant_inject is None
+                else bool(allow_requant_inject)
+            )
+            if not allow:
+                return False
             w = getattr(inject_mod, "weight", None)
             if w is None or w.dtype != dtype or w.ndim != 2:
                 return False
@@ -1035,8 +1064,10 @@ def _extract_q8_g64_triplet(
     expected_cols: int,
     dtype: mx.Dtype,
     label: str,
+    *,
+    allow_requant: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Return ``(q, scales, biases)`` for either a pre-quantized 8b/g64 or BF16/FP16 linear."""
+    """Return ``(q, scales, biases)`` for a pre-quantized 8b/g64 linear (or dense if opted in)."""
     if hasattr(mod, "scales") and getattr(mod, "scales", None) is not None:
         if not is_prequantized_q8_g64_linear(mod):
             raise ValueError(
@@ -1065,6 +1096,11 @@ def _extract_q8_g64_triplet(
             )
         return w_q, w_s, w_b
 
+    if not allow_requant:
+        raise ValueError(
+            f"prepare_q8_verify_pack refuses to silently re-quantize dense {label} weights "
+            f"on the lossless pre-quantized Q8 route; set {ENV_OPT_IN}=1 to opt in"
+        )
     if getattr(mod, "bias", None) is not None:
         raise ValueError(f"prepare_q8_verify_pack does not support biased {label} linear")
     w = mod.weight
@@ -1076,18 +1112,24 @@ def _extract_q8_g64_triplet(
     return mx.quantize(w, group_size=GROUP_SIZE, bits=BITS)
 
 
-def prepare_q8_verify_pack(module: Any, *, check_device: bool = True) -> tuple:
+def prepare_q8_verify_pack(
+    module: Any,
+    *,
+    check_device: bool = True,
+    allow_requant: Optional[bool] = None,
+) -> tuple:
     """Pack a ``GatedResidual`` module's read weights into an 8-bit affine pack.
 
     Supports both:
     - **Unquantized BF16/FP16** ``GatedResidual`` layers (quantizes once with
-      ``group_size=64, bits=8`` while leaving the original module weights
+      ``group_size=64, bits=8`` when allowed, leaving original module weights
       untouched for prefill).
     - **Pre-quantized affine 8b/g64** ``nn.QuantizedLinear`` layers (passes
       ``(weight, scales, biases)`` straight into the fused 2-launch verify pack
-      with zero re-quantization error, exact Class A for pre-quantized packs;
-      if ``block_inject_weight`` is unquantized BF16/FP16, quantizes only those
-      ``hc`` rows).
+      with zero re-quantization error). When any sub-linear (such as
+      ``block_inject_weight``) is still dense BF16/FP16, re-quantizing it is
+      refused unless ``MTPLX_QWEN4_HC_VERIFY_Q8=1`` (or ``allow_requant=True``)
+      is set.
 
     Returns ``(w1_q, w1_s, w1_b, w2_q, w2_s, w2_b)``.
     """
@@ -1143,6 +1185,11 @@ def prepare_q8_verify_pack(module: Any, *, check_device: bool = True) -> tuple:
     )
 
     if not down_is_q and not up_is_q and not inj_is_q:
+        if allow_requant is False:
+            raise ValueError(
+                f"prepare_q8_verify_pack refuses to re-quantize dense weights when "
+                f"allow_requant=False; set {ENV_OPT_IN}=1 to opt in"
+            )
         # Pure unquantized BF16/FP16 path (preserves original single concat+quantize).
         down = down_mod.weight
         up = up_mod.weight
@@ -1168,13 +1215,22 @@ def prepare_q8_verify_pack(module: Any, *, check_device: bool = True) -> tuple:
         w1_q, w1_s, w1_b = mx.quantize(w1, group_size=GROUP_SIZE, bits=BITS)
         w2_q, w2_s, w2_b = mx.quantize(up, group_size=GROUP_SIZE, bits=BITS)
     else:
-        # Direct pre-quantized affine 8b/g64 path (zero re-quantization for
-        # pre-quantized layers; zero-copy reuse of up weights and mixer down).
-        dq, ds, db = _extract_q8_g64_triplet(down_mod, lowrank, hcd, dtype, "down")
-        w2_q, w2_s, w2_b = _extract_q8_g64_triplet(up_mod, hcd, lowrank, dtype, "up")
+        # Direct pre-quantized affine 8b/g64 path: zero re-quantization unless
+        # explicit opt-in MTPLX_QWEN4_HC_VERIFY_Q8=1 (or allow_requant=True).
+        allow_mixed_requant = (
+            hc_verify_q8_requant_enabled() if allow_requant is None else bool(allow_requant)
+        )
+        dq, ds, db = _extract_q8_g64_triplet(
+            down_mod, lowrank, hcd, dtype, "down", allow_requant=allow_mixed_requant
+        )
+        w2_q, w2_s, w2_b = _extract_q8_g64_triplet(
+            up_mod, hcd, lowrank, dtype, "up", allow_requant=allow_mixed_requant
+        )
         if has_inject:
             assert inject_mod is not None
-            iq, is_, ib = _extract_q8_g64_triplet(inject_mod, hc, hcd, dtype, "inject")
+            iq, is_, ib = _extract_q8_g64_triplet(
+                inject_mod, hc, hcd, dtype, "inject", allow_requant=allow_mixed_requant
+            )
             w1_q = mx.concatenate([dq, iq], axis=0)
             w1_s = mx.concatenate([ds, is_], axis=0)
             w1_b = mx.concatenate([db, ib], axis=0)
@@ -1559,6 +1615,7 @@ def hc_final_mix_q8(
 __all__ = [
     "BITS",
     "ENV_2LAUNCH",
+    "ENV_OPT_IN",
     "GROUP_SIZE",
     "MAX_ROWS",
     "MIN_ROWS",
@@ -1566,6 +1623,7 @@ __all__ = [
     "SUPPORTED_HC",
     "hc_final_mix_q8",
     "hc_verify_q8_2launch_enabled",
+    "hc_verify_q8_requant_enabled",
     "hc_verify_q8_supported",
     "hc_verify_read_q8",
     "is_prequantized_q8_g64_linear",

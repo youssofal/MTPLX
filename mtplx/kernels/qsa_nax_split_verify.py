@@ -744,7 +744,16 @@ _PASS1_SOURCE = r"""
                     const short at = nh * 8 + rp * 4 + c;
                     const uint bit = uint(nh) * 16u + uint(sc.x) + uint(c);
                     const bool ok = live_row && (((tile_mask >> bit) & 1u) != 0u);
-                    const float sc_val = ok ? (scores[at] * scale_log2) : -INFINITY;
+                    float sc_val = -INFINITY;
+                    if (ok) {
+                        float raw_score = scores[at];
+                        if constexpr (MODE == 1) {
+                            // Match stock _qsa_rows_gather_attention: matmul(q, k^T) rounds raw dots
+                            // to T (e.g. BF16 256 and 257 both round to 256) before FP32 scaling.
+                            raw_score = float(static_cast<T>(raw_score));
+                        }
+                        sc_val = raw_score * scale_log2;
+                    }
                     probs[at] = sc_val;
                     tile_max = metal::max(tile_max, sc_val);
                 }

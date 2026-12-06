@@ -179,7 +179,11 @@ from .sampling import (
     residual_distribution,
     sample_from_distribution,
 )
-from .session_bank import _boundary_true_restore_enabled
+from .session_bank import (
+    SessionBank as _SessionBankClass,
+    _boundary_true_restore_enabled,
+    _concrete_cache_entry_offset,
+)
 from .token_ids import as_token_tuple
 from .runtime_options import (
     block_prefix_restore_enabled,
@@ -6250,6 +6254,8 @@ class GenerationStats:
     inkling_fast: dict | None = field(default=None, kw_only=True)
     # MTPLX v3 per-session coverage, fast-win & opt-in S-Mode receipt fields (Wave 3A-1).
     compute_mode: str = field(default="lossless", kw_only=True)
+    requested_speculation_mode: str | None = field(default=None, kw_only=True)
+    executed_speculation_mode: str | None = field(default=None, kw_only=True)
     total_rounds: int = field(default=0, kw_only=True)
     native_rounds: int = field(default=0, kw_only=True)
     native_round_pct: float | None = field(default=None, kw_only=True)
@@ -7840,6 +7846,28 @@ def _trim_cache_to_offset(cache: Any, offset: int) -> bool:
     return True
 
 
+def _physical_trimmable_cache_offset(cache: Any) -> tuple[bool, int | None]:
+    """Return ``(consistent, offset)`` across offset-bearing trimmable layers."""
+    if not isinstance(cache, (list, tuple)):
+        return True, None
+    offsets: list[int] = []
+    for layer in cache:
+        if not hasattr(layer, "offset"):
+            continue
+        is_trim = getattr(layer, "is_trimmable", None)
+        if callable(is_trim) and not is_trim():
+            continue
+        off = _concrete_cache_entry_offset(layer)
+        if off is not None:
+            offsets.append(int(off))
+    if not offsets:
+        return True, None
+    lo = min(offsets)
+    if lo != max(offsets):
+        return False, None
+    return True, lo
+
+
 def _entry_matches_restore_lookup(
     entry: Any,
     rt: MTPLXRuntime,
@@ -7849,35 +7877,49 @@ def _entry_matches_restore_lookup(
     mtp_history_policy: str | None,
     draft_head_identity: str | None,
     policy_fingerprint: str | None,
+    session_bank: Any | None = None,
 ) -> bool:
-    if getattr(entry, "model_path", None) != str(rt.model_path):
-        return False
-    if (
-        hidden_variant is not None
-        and getattr(entry, "hidden_variant", None) != hidden_variant
-    ):
-        return False
-    if (
-        template_hash is not None
-        and getattr(entry, "template_hash", None) != template_hash
-    ):
-        return False
-    entry_policy = getattr(entry, "mtp_history_policy", None)
-    if mtp_history_policy is not None:
-        if entry_policy != mtp_history_policy:
-            committed = {"committed", "last_window"}
-            if entry_policy not in committed or mtp_history_policy not in committed:
-                return False
-    if (
-        draft_head_identity is not None
-        and getattr(entry, "draft_head_identity", None) != draft_head_identity
-    ):
-        return False
-    if (
-        policy_fingerprint is not None
-        and getattr(entry, "policy_fingerprint", None) != policy_fingerprint
-    ):
-        return False
+    matcher = getattr(session_bank, "matches_restore_identity", None)
+    if callable(matcher):
+        if not matcher(
+            entry,
+            model_path=str(rt.model_path),
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=policy_fingerprint,
+        ):
+            return False
+    else:
+        if getattr(entry, "model_path", None) != str(rt.model_path):
+            return False
+        if (
+            hidden_variant is not None
+            and getattr(entry, "hidden_variant", None) != hidden_variant
+        ):
+            return False
+        if (
+            template_hash is not None
+            and getattr(entry, "template_hash", None) != template_hash
+        ):
+            return False
+        entry_policy = getattr(entry, "mtp_history_policy", None)
+        if mtp_history_policy is not None:
+            if entry_policy != mtp_history_policy:
+                committed = {"committed", "last_window"}
+                if entry_policy not in committed or mtp_history_policy not in committed:
+                    return False
+        if (
+            draft_head_identity is not None
+            and getattr(entry, "draft_head_identity", None) != draft_head_identity
+        ):
+            return False
+        if (
+            policy_fingerprint is not None
+            and getattr(entry, "policy_fingerprint", None) != policy_fingerprint
+        ):
+            return False
     if getattr(entry, "mtp_snapshot_epoch", None) is not None and int(
         getattr(entry, "mtp_snapshot_epoch")
     ) != int(getattr(entry, "snapshot_epoch", 0)):
@@ -8082,6 +8124,7 @@ def _restore_near_prefix_prompt_state(
             mtp_history_policy=mtp_history_policy,
             draft_head_identity=draft_head_identity,
             policy_fingerprint=policy_fingerprint,
+            session_bank=session_bank,
         ):
             _near_reject("identity_mismatch")
             continue
@@ -12851,6 +12894,15 @@ class _BatchedUniformStream:
             return (self._gen, 0, self._rng.bit_generator.state)
         return (self._gen, self._pos, self._base_state)
 
+    def _rewind_rng(self, base_state: Any, consumed: int) -> None:
+        self._rng.bit_generator.state = base_state
+        n = int(consumed)
+        if n > 0:
+            # Replay consumed FP64 draws instead of bit_generator.advance(n):
+            # PCG64.advance() clears the cached 32-bit half-word
+            # (has_uint32 / uinteger), shifting subsequent rng.integers() draws.
+            self._rng.random(n)
+
     def restore(self, token: tuple[int, int, Any]) -> None:
         gen, pos, base_state = token
         if gen < 0:
@@ -12861,9 +12913,7 @@ class _BatchedUniformStream:
             self._pos = pos
             return
         if base_state is not None:
-            self._rng.bit_generator.state = base_state
-            if pos > 0:
-                self._rng.bit_generator.advance(pos)
+            self._rewind_rng(base_state, pos)
         self._buf = []
         self._pos = 0
         self._base_state = None
@@ -12874,9 +12924,7 @@ class _BatchedUniformStream:
         if not self._can_advance or not self._buf:
             return
         if self._pos < len(self._buf) and self._base_state is not None:
-            self._rng.bit_generator.state = self._base_state
-            if self._pos > 0:
-                self._rng.bit_generator.advance(self._pos)
+            self._rewind_rng(self._base_state, self._pos)
         self._buf = []
         self._pos = 0
         self._base_state = None
@@ -13510,9 +13558,11 @@ def _restore_block_draft_near_prefix(
                 mtp_history_policy=pol,
                 draft_head_identity=draft_head_identity,
                 policy_fingerprint=policy_fingerprint,
+                session_bank=session_bank,
             ):
                 continue
-            if getattr(entry, "has_recurrent", False):
+            has_recurrent = bool(getattr(entry, "has_recurrent", False))
+            if has_recurrent:
                 probe = getattr(entry, "recurrent_boundary_at_or_below", None)
                 achievable = 0
                 if callable(probe):
@@ -13521,8 +13571,17 @@ def _restore_block_draft_near_prefix(
                         achievable = int(boundary_probe[0])
                 if achievable <= floor:
                     continue
+            elif (
+                isinstance(session_bank, _SessionBankClass)
+                or not callable(prefix_restore_fn)
+            ) and (matched - 1) <= floor:
+                # Non-recurrent restores leave 1 slot trimmed for seed re-forward;
+                # skip before consuming a reference lease when it cannot beat floor.
+                continue
             prefix_restore = None
-            if callable(prefix_restore_fn):
+            bank_served: dict[str, Any] = {}
+            used_prefix_restore_fn = callable(prefix_restore_fn)
+            if used_prefix_restore_fn:
                 restore_modes = (
                     ["reference"]
                     if getattr(entry, "live_ref_only", False)
@@ -13531,9 +13590,10 @@ def _restore_block_draft_near_prefix(
                     else ["clone"]
                 )
                 for rmode in restore_modes:
+                    attempt_served: dict[str, Any] = {}
                     rkwargs: dict[str, Any] = {}
                     if supports_served:
-                        rkwargs["served_out"] = {}
+                        rkwargs["served_out"] = attempt_served
                     if supports_session:
                         rkwargs["session_id"] = session_id
                     try:
@@ -13548,6 +13608,7 @@ def _restore_block_draft_near_prefix(
                     except Exception:
                         prefix_restore = None
                     if prefix_restore is not None:
+                        bank_served = attempt_served
                         break
             else:
                 try:
@@ -13571,6 +13632,29 @@ def _restore_block_draft_near_prefix(
                 near_cache = prefix_restore[0]
                 storage_mode = str(prefix_restore[2] or "clone")
                 restore_point = matched
+            if used_prefix_restore_fn:
+                if "boundary_used" in bank_served:
+                    boundary_used = bool(bank_served["boundary_used"])
+                else:
+                    boundary_hidden = (
+                        prefix_restore[4] if len(prefix_restore) >= 5 else None
+                    )
+                    boundary_used = (
+                        boundary_hidden is not None
+                        or restore_point < matched
+                        or has_recurrent
+                    )
+                if "cache_offset" in bank_served:
+                    restore_point = int(bank_served["cache_offset"])
+                elif not boundary_used:
+                    restore_point = max(0, restore_point - 1)
+                offsets_ok, phys_offset = _physical_trimmable_cache_offset(near_cache)
+                if not offsets_ok:
+                    continue
+                if phys_offset is not None:
+                    if boundary_used and phys_offset != restore_point:
+                        continue
+                    restore_point = phys_offset
             if near_cache is None or not (floor < restore_point < len(prompt_ids)):
                 continue
             if image_keyed and inside_image is not None and inside_image(bank_key_ids, restore_point):
@@ -13626,6 +13710,7 @@ def _maybe_generate_block_draft(
     store_prefix_snapshot: bool | None = None,
     abort_check: Callable[[], bool] | None = None,
     speculation_mode: str | None = None,
+    bypass_out: dict[str, str] | None = None,
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
@@ -13638,19 +13723,60 @@ def _maybe_generate_block_draft(
     if resolved_spec == "auto" and not smode_active:
         return None
 
+    explicit_bd = resolved_spec == "block-drafter"
+    auto_bd_loaded = (
+        resolved_spec == "auto"
+        and smode_active
+        and getattr(rt, "block_drafter", None) is not None
+    )
+    fallback_mode = (
+        "ar" if (mode == "ar" or not getattr(rt, "mtp_enabled", True)) else "mtp"
+    )
+
+    def _note_bypass(reason: str, *, include_auto_loaded: bool = True) -> None:
+        if not (explicit_bd or (include_auto_loaded and auto_bd_loaded)):
+            return
+        key = f"block_draft_bypass_{reason}"
+        if bypass_out is not None:
+            bypass_out["reason"] = key
+            bypass_out["requested_speculation_mode"] = resolved_spec
+            bypass_out["executed_speculation_mode"] = fallback_mode
+        else:
+            _emit_request_fallback_warning(
+                {key: 1},
+                draft_native_pct=None,
+                verify_native_pct=None,
+                native_round_pct=None,
+                lane="block_draft",
+            )
+
     # Never hijack explicit AR / --no-mtp, constrained/logprob/penalty requests,
     # or safety-guarded decode loops (repetition_stop, loop_guard, thinking_guard).
-    if mode == "ar" or not getattr(rt, "mtp_enabled", True):
+    if mode == "ar":
+        _note_bypass("ar_mode", include_auto_loaded=False)
         return None
-    if constraint is not None or first_token_logprobs_top_k is not None or client_controls(sampler):
+    if not getattr(rt, "mtp_enabled", True):
+        _note_bypass("mtp_disabled", include_auto_loaded=False)
+        return None
+    if constraint is not None:
+        _note_bypass("structured_output")
+        return None
+    if first_token_logprobs_top_k is not None:
+        _note_bypass("logprobs")
+        return None
+    if client_controls(sampler):
+        _note_bypass("client_controls")
         return None
     if bool(repetition_stop):
+        _note_bypass("repetition_stop")
         return None
     if thinking_guard is not None and bool(getattr(thinking_guard, "enabled", False)):
+        _note_bypass("thinking_guard")
         return None
     if loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
     ).enabled:
+        _note_bypass("loop_guard")
         return None
     from .block_draft import (
         generate_block_draft,
@@ -13660,6 +13786,7 @@ def _maybe_generate_block_draft(
 
     drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
     if drafter_path is None:
+        _note_bypass("no_drafter", include_auto_loaded=False)
         return None
 
     drafter_rt = load_or_cached_block_drafter(rt, drafter_path)
@@ -13974,31 +14101,53 @@ def _maybe_generate_block_draft(
     total_s = max(float(bd.total_s), 1e-9)
     decode_tok_s = float(bd.generated_tokens) / decode_s if bd.generated_tokens > 0 else 0.0
     e2e_tok_s = float(bd.generated_tokens) / total_s if bd.generated_tokens > 0 else 0.0
+    _bd_extra = bd.extra if isinstance(getattr(bd, "extra", None), Mapping) else {}
+    _bd_pf_skip = _bd_extra.get("prefill_capture_skip")
+    _bd_pf_chunks = (
+        int(_bd_pf_skip.get("chunks_total") or 0)
+        if isinstance(_bd_pf_skip, Mapping)
+        else 0
+    )
+    _bd_pf_total = max(
+        0,
+        int(
+            _bd_extra.get("prefill_total_steps")
+            if _bd_extra.get("prefill_total_steps") is not None
+            else _bd_pf_chunks
+        ),
+    )
+    _bd_pf_native = max(
+        0,
+        min(_bd_pf_total, int(_bd_extra.get("prefill_native_steps") or 0)),
+    )
     _bd_draft_native = int(bd.native_propose_rounds)
-    _bd_draft_total = (
-        int(bd.native_propose_rounds)
-        + int(bd.compiled_propose_rounds)
-        + int(bd.eager_propose_rounds)
-    )
+    _bd_draft_compiled = int(bd.compiled_propose_rounds)
+    _bd_draft_eager = int(bd.eager_propose_rounds)
+    _bd_draft_total = _bd_draft_native + _bd_draft_compiled + _bd_draft_eager
     _bd_verify_native = int(bd.native_verify_rounds)
-    _bd_verify_total = (
-        int(bd.native_verify_rounds)
-        + int(bd.compiled_verify_rounds)
-        + int(bd.eager_verify_rounds)
-    )
+    _bd_verify_compiled = int(bd.compiled_verify_rounds)
+    _bd_verify_eager = int(bd.eager_verify_rounds)
+    _bd_verify_total = _bd_verify_native + _bd_verify_compiled + _bd_verify_eager
     _bd_pf_pct, _bd_dr_pct, _bd_vf_pct, _bd_overall_pct = _compute_stage_native_pcts(
-        prefill_native_steps=0,
-        prefill_total_steps=0,
+        prefill_native_steps=_bd_pf_native,
+        prefill_total_steps=_bd_pf_total,
         draft_native_rounds=_bd_draft_native,
         draft_total_rounds=_bd_draft_total,
         verify_native_rounds=_bd_verify_native,
         verify_total_rounds=_bd_verify_total,
     )
     _bd_declines: dict[str, int] = {}
-    if int(bd.eager_propose_rounds) > 0:
-        _bd_declines["block_draft_propose_eager"] = int(bd.eager_propose_rounds)
-    if int(bd.eager_verify_rounds) > 0:
-        _bd_declines["block_draft_verify_eager"] = int(bd.eager_verify_rounds)
+    if _bd_draft_compiled > 0:
+        _bd_declines["block_draft_propose_compiled"] = _bd_draft_compiled
+    if _bd_draft_eager > 0:
+        _bd_declines["block_draft_propose_eager"] = _bd_draft_eager
+    if _bd_verify_compiled > 0:
+        _bd_declines["block_draft_verify_compiled"] = _bd_verify_compiled
+    if _bd_verify_eager > 0:
+        _bd_declines["block_draft_verify_eager"] = _bd_verify_eager
+    _bd_top_decline = (
+        max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
+    )
     _emit_request_fallback_warning(
         _bd_declines,
         draft_native_pct=_bd_dr_pct,
@@ -14014,6 +14163,7 @@ def _maybe_generate_block_draft(
         decode_elapsed_s=float(bd.decode_s),
         decode_tok_s=decode_tok_s,
         end_to_end_tok_s=e2e_tok_s,
+        prefill_chunks=_bd_pf_total,
         prompt_target_prefill_time_s=float(bd.prefill_s),
         prompt_eval_time_s=float(bd.prefill_s),
         cache_restore_time_s=float(cache_restore_time_s),
@@ -14030,13 +14180,15 @@ def _maybe_generate_block_draft(
         draft_time_s=float(bd.propose_s),
         verify_time_s=float(bd.verify_s),
         commit_time_s=float(bd.commit_s),
+        requested_speculation_mode=resolved_spec,
+        executed_speculation_mode="block-drafter",
         total_rounds=int(_bd_verify_total),
         native_rounds=int(min(_bd_draft_native, _bd_verify_native))
         if _bd_draft_total > 0 and _bd_verify_total > 0
         else int(_bd_verify_native),
         native_round_pct=_bd_overall_pct,
-        prefill_native_steps=0,
-        prefill_total_steps=0,
+        prefill_native_steps=_bd_pf_native,
+        prefill_total_steps=_bd_pf_total,
         prefill_native_pct=_bd_pf_pct,
         draft_native_rounds=_bd_draft_native,
         draft_total_rounds=_bd_draft_total,
@@ -14046,9 +14198,7 @@ def _maybe_generate_block_draft(
         verify_native_pct=_bd_vf_pct,
         decline_counters=dict(_bd_declines),
         round_decline_counters=dict(_bd_declines),
-        top_decline_reason=(
-            max(_bd_declines, key=lambda k: _bd_declines[k]) if _bd_declines else None
-        ),
+        top_decline_reason=_bd_top_decline,
         compiled_verify_admission={
             "block_drafter": {
                 "active": True,
@@ -14061,14 +14211,14 @@ def _maybe_generate_block_draft(
                 "propose_ms_per_round": float(bd.propose_ms_per_round),
                 "verify_ms_per_round": float(bd.verify_ms_per_round),
                 "commit_ms_per_round": float(bd.commit_ms_per_round),
-                "native_propose_rounds": int(bd.native_propose_rounds),
-                "compiled_propose_rounds": int(bd.compiled_propose_rounds),
-                "eager_propose_rounds": int(bd.eager_propose_rounds),
-                "native_verify_rounds": int(bd.native_verify_rounds),
-                "compiled_verify_rounds": int(bd.compiled_verify_rounds),
-                "eager_verify_rounds": int(bd.eager_verify_rounds),
-                "fused_round_native_rounds": int(bd.extra.get("fused_round_native_rounds", 0)),
-                "verify_width_counts": dict(bd.extra.get("verify_width_counts") or {}),
+                "native_propose_rounds": _bd_draft_native,
+                "compiled_propose_rounds": _bd_draft_compiled,
+                "eager_propose_rounds": _bd_draft_eager,
+                "native_verify_rounds": _bd_verify_native,
+                "compiled_verify_rounds": _bd_verify_compiled,
+                "eager_verify_rounds": _bd_verify_eager,
+                "fused_round_native_rounds": int(_bd_extra.get("fused_round_native_rounds", 0)),
+                "verify_width_counts": dict(_bd_extra.get("verify_width_counts") or {}),
                 "cached_tokens": int(restored_length),
                 "exactness_class": str(bd.exactness_class),
                 "vision_active": bool(bd.vision_active),
@@ -14079,8 +14229,10 @@ def _maybe_generate_block_draft(
         v3_smode=dict(bd.smode_receipt) if bd.smode_receipt else _lossless_smode_receipt(),
         v3_runtime_receipt={
             "compute_mode": str(bd.exactness_class),
-            "prefill_native_steps": 0,
-            "prefill_total_steps": 0,
+            "requested_speculation_mode": resolved_spec,
+            "executed_speculation_mode": "block-drafter",
+            "prefill_native_steps": _bd_pf_native,
+            "prefill_total_steps": _bd_pf_total,
             "prefill_native_pct": _bd_pf_pct,
             "draft_native_rounds": _bd_draft_native,
             "draft_total_rounds": _bd_draft_total,
@@ -14090,6 +14242,7 @@ def _maybe_generate_block_draft(
             "verify_native_pct": _bd_vf_pct,
             "native_round_pct": _bd_overall_pct,
             "decline_counters": dict(_bd_declines),
+            "top_decline_reason": _bd_top_decline,
         },
     )
     if _env_truthy("MTPLX_COMPILED_VERIFY_STATS"):
@@ -14190,6 +14343,7 @@ def generate_ar(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _ar_block_draft_bypass: dict[str, str] = {}
     _block_draft_ar_out = _maybe_generate_block_draft(
         rt,
         prompt_ids,
@@ -14219,6 +14373,7 @@ def generate_ar(
         store_prefix_snapshot=store_prefix_snapshot,
         abort_check=abort_check,
         speculation_mode=_resolved_speculation_mode,
+        bypass_out=_ar_block_draft_bypass,
     )
     if _block_draft_ar_out is not None:
         return _block_draft_ar_out
@@ -14774,6 +14929,18 @@ def generate_ar(
             constraint.mask_time_s if constraint is not None else 0.0
         ),
         compute_mode=_compute_mode_label(_resolved_compute_mode),
+        requested_speculation_mode=_resolved_speculation_mode,
+        executed_speculation_mode="ar",
+        decline_counters=(
+            {str(_ar_block_draft_bypass["reason"]): 1}
+            if _ar_block_draft_bypass.get("reason")
+            else {}
+        ),
+        top_decline_reason=(
+            str(_ar_block_draft_bypass["reason"])
+            if _ar_block_draft_bypass.get("reason")
+            else None
+        ),
         v3_moe_panel=_v3_moe_panel_receipt(_v3_moe_stats, _v3_moe_base),
         v3_smode=(
             _smode_session.receipt()
@@ -14782,6 +14949,8 @@ def generate_ar(
         ),
         v3_runtime_receipt={
             "compute_mode": _compute_mode_label(_resolved_compute_mode),
+            "requested_speculation_mode": _resolved_speculation_mode,
+            "executed_speculation_mode": "ar",
             "prefill_native_steps": 0,
             "prefill_total_steps": int(
                 len((getattr(prompt_state, "prefill_forwards", None) or {}).get("rows") or ())
@@ -14798,7 +14967,16 @@ def generate_ar(
             "verify_total_rounds": 0,
             "verify_native_pct": None,
             "native_round_pct": None,
-            "decline_counters": {},
+            "decline_counters": (
+                {str(_ar_block_draft_bypass["reason"]): 1}
+                if _ar_block_draft_bypass.get("reason")
+                else {}
+            ),
+            "top_decline_reason": (
+                str(_ar_block_draft_bypass["reason"])
+                if _ar_block_draft_bypass.get("reason")
+                else None
+            ),
             "v3_dense_wiring": _v3_dense_wiring_receipt,
         },
         prefill_native_steps=0,
@@ -14812,6 +14990,14 @@ def generate_ar(
         ),
         events=events,
     )
+    if stats.decline_counters:
+        _emit_request_fallback_warning(
+            stats.decline_counters,
+            draft_native_pct=None,
+            verify_native_pct=None,
+            native_round_pct=None,
+            lane="ar",
+        )
     _attach_runtime_diagnostics(
         stats,
         rt,
@@ -15736,6 +15922,7 @@ def generate_mtpk(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    _mtp_block_draft_bypass: dict[str, str] = {}
     _block_draft_mtp_out = _maybe_generate_block_draft(
         rt,
         prompt_ids,
@@ -15765,6 +15952,7 @@ def generate_mtpk(
         store_prefix_snapshot=store_prefix_snapshot,
         abort_check=abort_check,
         speculation_mode=_resolved_speculation_mode,
+        bypass_out=_mtp_block_draft_bypass,
     )
     if _block_draft_mtp_out is not None:
         return _block_draft_mtp_out
@@ -18266,6 +18454,8 @@ def generate_mtpk(
         and draft_sampler.temperature > 0
     )
     _request_decline_counters: Counter[str] = Counter()
+    if _mtp_block_draft_bypass.get("reason"):
+        _request_decline_counters[str(_mtp_block_draft_bypass["reason"])] += 1
     _draft_native_rounds = 0
     _draft_total_rounds = 0
     if _qwen4_sampled_chain.is_enabled(
@@ -24758,8 +24948,11 @@ def generate_mtpk(
         native_round_pct=_overall_native_round_pct,
         lane="mtpk",
     )
+    _executed_spec_mode = "mtp" if getattr(rt, "mtp_enabled", True) else "ar"
     _v3_runtime_receipt: dict[str, object] = {
         "compute_mode": _compute_mode_label(_resolved_compute_mode),
+        "requested_speculation_mode": _resolved_speculation_mode,
+        "executed_speculation_mode": _executed_spec_mode,
         **_v3_cov_dict,
         "prefill_native_steps": _prefill_native_steps,
         "prefill_total_steps": _prefill_total_steps,
@@ -25077,6 +25270,8 @@ def generate_mtpk(
             _thinking_guard.summary() if _thinking_guard is not None else {}
         ),
         compute_mode=_compute_mode_label(_resolved_compute_mode),
+        requested_speculation_mode=_resolved_speculation_mode,
+        executed_speculation_mode=_executed_spec_mode,
         total_rounds=int(_round_coverage.total_rounds),
         native_rounds=int(_round_coverage.native_rounds),
         native_round_pct=_overall_native_round_pct,

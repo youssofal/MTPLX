@@ -114,6 +114,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import weakref
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Iterator, NamedTuple
@@ -172,7 +173,7 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _SMODE_MOE_A8_ACTIVE: ContextVar[bool] = ContextVar(
     "mtplx_smode_moe_a8_prefill_active", default=False
 )
-_ALIAS_VERIFIED_IDS: dict[int, tuple[tuple[int, ...], str, bool]] = {}
+_ALIAS_VERIFIED_IDS: dict[int, tuple[Any, tuple[int, ...], str, bool]] = {}
 
 BN = 64
 BK = 64
@@ -1230,23 +1231,82 @@ def one_expert_view_enabled(*, default: bool = False) -> bool:
     return raw not in _FALSY
 
 
+def _expected_c_strides(shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]:
+    strides = [0] * len(shape)
+    running = int(itemsize)
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = running
+        running *= max(1, int(shape[i]))
+    return tuple(strides)
+
+
+def _buffer_data_ptr(arr: mx.array) -> int:
+    raw = np.asarray(arr.view(mx.uint16)) if arr.dtype == mx.bfloat16 else np.asarray(arr)
+    return int(raw.__array_interface__["data"][0])
+
+
+def _verify_contiguous_expert_alias(arr: mx.array) -> bool:
+    """Return True iff ``arr`` has strictly C-contiguous packed experts and ``arr[:1]`` aliases it."""
+    shape = tuple(int(d) for d in arr.shape)
+    experts = shape[0]
+    if experts <= 1:
+        return False
+    total_bytes = int(arr.nbytes)
+    if total_bytes <= 0 or (total_bytes % experts) != 0:
+        return False
+    expert_bytes = total_bytes // experts
+
+    mv_full = memoryview(arr)
+    if not mv_full.c_contiguous or int(mv_full.nbytes) != total_bytes:
+        return False
+    if len(mv_full.strides) != len(shape):
+        return False
+    # Explicitly verify axis-0 expert stride even when inner dims equal 1
+    # (e.g. a fused gate/up slice of shape (E, 1, K) has stride[0] = 2 * K * itemsize).
+    if int(mv_full.strides[0]) != expert_bytes:
+        return False
+    exp_strides = _expected_c_strides(shape, int(mv_full.itemsize))
+    for dim, got_st, want_st in zip(shape, mv_full.strides, exp_strides):
+        if dim > 1 and int(got_st) != want_st:
+            return False
+
+    view0 = arr[:1]
+    view1 = arr[1:2]
+    mv_v0 = memoryview(view0)
+    mv_v1 = memoryview(view1)
+    if not mv_v0.c_contiguous or not mv_v1.c_contiguous:
+        return False
+
+    ptr_full = _buffer_data_ptr(arr)
+    ptr_v0 = _buffer_data_ptr(view0)
+    ptr_v1 = _buffer_data_ptr(view1)
+    return (
+        ptr_full != 0
+        and ptr_v0 == ptr_full
+        and ptr_v1 == ptr_full + expert_bytes
+    )
+
+
 def one_expert_view_if_aliased(
     arr: mx.array,
     *,
     force: bool = False,
     min_bytes: int = _ONE_EXPERT_VIEW_MIN_BYTES,
 ) -> tuple[mx.array, mx.array]:
-    """Return ``(view, owner)`` using ``arr[:1]`` when offset-0 aliasing is verified.
+    """Return ``(view, owner)`` using ``arr[:1]`` when contiguous aliasing is verified.
 
     Binding a full multi-expert weight bank (e.g. 256 experts = ~450 MB) to a
     custom ``mx.fast.metal_kernel`` charges the entire bank against MLX's ~50 MB
     per-command-buffer byte threshold, splitting command buffers prematurely.
-    When Metal shader validation is off and ``arr[:1]`` shares the exact same
-    backing buffer address at offset 0, passing ``arr[:1]`` keeps the owner
-    strongly referenced while reporting only ``1/E`` bytes to MLX's CB heuristic.
+    When Metal shader validation is off, ``arr`` is strictly C-contiguous across
+    every expert (never a strided gate/up or column slice), ``arr[:1]`` shares
+    offset 0, and ``arr[1:2]`` sits exactly ``expert_bytes`` after offset 0,
+    passing ``arr[:1]`` keeps the owner strongly referenced while reporting only
+    ``1/E`` bytes to MLX's CB heuristic.
 
     Always returns ``(arr, arr)`` when disabled, under Metal validation, below
-    ``min_bytes``, or if offset-0 pointer equality cannot be verified.
+    ``min_bytes``, on any strided/broadcast/sliced view, or if contiguous
+    aliasing cannot be verified.
     """
     if not (force and not _metal_validation_active()) and not one_expert_view_enabled():
         return arr, arr
@@ -1257,21 +1317,28 @@ def one_expert_view_if_aliased(
     key = id(arr)
     sig = (tuple(int(d) for d in arr.shape), str(arr.dtype))
     cached = _ALIAS_VERIFIED_IDS.get(key)
-    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
-        if cached[2]:
+    if (
+        cached is not None
+        and cached[0]() is arr
+        and cached[1] == sig[0]
+        and cached[2] == sig[1]
+    ):
+        if cached[3]:
             _STATS["one_expert_views_bound"] += 1
             return arr[:1], arr
         return arr, arr
     try:
-        view = arr[:1]
-        ptr_full = int(np.asarray(arr).__array_interface__["data"][0])
-        ptr_view = int(np.asarray(view).__array_interface__["data"][0])
-        aliased = ptr_full != 0 and ptr_full == ptr_view
+        aliased = _verify_contiguous_expert_alias(arr)
     except Exception:
         aliased = False
     if len(_ALIAS_VERIFIED_IDS) > 4096:
         _ALIAS_VERIFIED_IDS.clear()
-    _ALIAS_VERIFIED_IDS[key] = (sig[0], sig[1], aliased)
+    try:
+        ref: Any = weakref.ref(arr)
+    except TypeError:
+        ref = None
+    if ref is not None:
+        _ALIAS_VERIFIED_IDS[key] = (ref, sig[0], sig[1], aliased)
     if aliased:
         _STATS["one_expert_views_bound"] += 1
         return arr[:1], arr

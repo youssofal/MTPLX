@@ -314,7 +314,7 @@ class PendingWrite:
     # (staged payloads hold immutable CPU bytes; encoded ones hold block buffers).
     pinned_nbytes: int = 0
     # Incremental encode (MTPLX_SSD_INCREMENTAL_ENCODE): names referenced to
-    # blobs the store already holds ({"sha256", "nbytes"}, no bytes here),
+    # blobs the store already holds ({"sha256", "nbytes", ...}, no bytes here),
     # the content key of every fingerprinted name, and the memo to update.
     reused_blobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     fingerprints: dict[str, tuple] = field(default_factory=dict)
@@ -689,7 +689,7 @@ class SessionBankColdTier:
         self._incremental_encode = _env_flag(
             "MTPLX_SSD_INCREMENTAL_ENCODE", default=False
         )
-        # session_id -> {content key: {"sha256", "nbytes"}} of the newest
+        # session_id -> {content key: full blob descriptor} of the newest
         # completed write; written by the writer thread, read at encode.
         self._block_memos: OrderedDict[str, dict[tuple, dict[str, Any]]] = OrderedDict()
         self._block_memos_lock = threading.Lock()
@@ -2746,14 +2746,17 @@ class SessionBankColdTier:
         content keys map to the digests the manifest row now references."""
         if pending.memo_key is None:
             return
-        memo = {
-            key: {
-                "sha256": str(tensor_blobs[name]["sha256"]),
-                "nbytes": int(tensor_blobs[name]["nbytes"]),
-            }
-            for name, key in pending.fingerprints.items()
-            if name in tensor_blobs
-        }
+        memo: dict[tuple, dict[str, Any]] = {}
+        for name, key in pending.fingerprints.items():
+            blob = tensor_blobs.get(name)
+            if blob is None:
+                continue
+            descriptor = dict(blob)
+            descriptor["sha256"] = str(descriptor["sha256"])
+            descriptor["nbytes"] = int(descriptor["nbytes"])
+            if "stored_nbytes" in descriptor and descriptor["stored_nbytes"] is not None:
+                descriptor["stored_nbytes"] = int(descriptor["stored_nbytes"])
+            memo[key] = descriptor
         with self._block_memos_lock:
             self._block_memos[pending.memo_key] = memo
             self._block_memos.move_to_end(pending.memo_key)

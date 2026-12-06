@@ -263,6 +263,9 @@ struct RunOptions {
   // commit after: the encoding then runs under whatever MLX still has on the
   // GPU instead of after it.  The legality check is the same, in two halves.
   bool encode_early = false;
+  // Use the patient 30s default wait floor when the engine's wait_floor_ns_
+  // has not been explicitly lowered/customized away from kDefaultWaitFloorNs.
+  bool patient_default_floor = false;
   int split = 0;  // commit every N launches (0: one command buffer)
   // Diagnosis.  fill (0..255): working memory and fresh outputs start as this
   // byte, so bytes the program never writes are the same in two runs (or
@@ -423,6 +426,8 @@ class Engine {
   // fails with "failed:timeout", and the engine refuses every run
   // ("engine_stuck") until that command buffer has left the GPU, because its
   // buffers are still being written.
+  static constexpr uint64_t kDefaultWaitFloorNs = 2'000'000'000ull;
+  static constexpr uint64_t kPatientStepWaitFloorNs = 30'000'000'000ull;
   void set_wait_floor_ms(uint64_t ms) {
     wait_floor_ns_ = ms * 1'000'000ull;
   }
@@ -436,10 +441,10 @@ class Engine {
   // to about 2 N microseconds of one core per replay.
   void set_spin_lead_us(uint64_t us) {
     const uint64_t clamped = us > kMaxSpinLeadUs ? kMaxSpinLeadUs : us;
-    spin_lead_ns_ = clamped * 1'000ull;
+    spin_lead_ns_.store(clamped * 1'000ull, std::memory_order_relaxed);
   }
   uint64_t spin_lead_us() const {
-    return spin_lead_ns_ / 1'000ull;
+    return spin_lead_ns_.load(std::memory_order_relaxed) / 1'000ull;
   }
   // True while the GPU still holds an abandoned replay (asks the command
   // buffer each time, so it turns false by itself).
@@ -601,8 +606,8 @@ class Engine {
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  uint64_t wait_floor_ns_ = 2'000'000'000ull;
-  uint64_t spin_lead_ns_ = 0;
+  uint64_t wait_floor_ns_ = kDefaultWaitFloorNs;
+  std::atomic<uint64_t> spin_lead_ns_{0};
   Flight flight_;
   bool stuck_ = false;
   id<MTLCommandBuffer> stuck_buffer_ = nil;

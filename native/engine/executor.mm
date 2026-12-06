@@ -205,8 +205,16 @@ bool dtype_from_name(const std::string& name, mx::Dtype* out) {
 
 bool supports_persistent_kernel_optimization() {
   static const bool supported = []() {
-    const SEL sel = @selector(setOptimizeForPersistentKernel:);
-    return [MTLComputePipelineDescriptor instancesRespondToSelector:sel] == YES;
+    @autoreleasepool {
+      // MTLComputePipelineDescriptor is a class cluster; probe a concrete
+      // instance rather than instancesRespondToSelector: on the abstract base class.
+      MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+      if (desc == nil) {
+        return false;
+      }
+      const SEL sel = @selector(setOptimizeForPersistentKernel:);
+      return [(id)desc respondsToSelector:sel] == YES;
+    }
   }();
   return supported;
 }
@@ -259,26 +267,66 @@ struct Engine::OutputBufferPool {
   std::atomic<uint64_t> total_bytes{0};
   std::unordered_map<uint64_t, Bucket> buckets;
 
+  mx::allocator::Buffer pop_bucket_locked(
+      uint64_t key, uint64_t* actual_bytes_out, bool* poolable_out) {
+    if (key == 0 || key > kMaxSlotBytes) {
+      return mx::allocator::Buffer{nullptr};
+    }
+    auto it = buckets.find(key);
+    if (it == buckets.end() || it->second.count == 0) {
+      return mx::allocator::Buffer{nullptr};
+    }
+    Bucket& bucket = it->second;
+    mx::allocator::Buffer reused = bucket.slots[--bucket.count];
+    bucket.slots[bucket.count] = mx::allocator::Buffer{nullptr};
+    total_bytes.fetch_sub(key, std::memory_order_relaxed);
+    *actual_bytes_out = key;
+    *poolable_out = true;
+    return reused;
+  }
+
   mx::allocator::Buffer acquire(
       uint64_t requested_bytes,
       uint64_t cached_alloc_bytes,
       uint64_t* actual_bytes_out,
       bool* poolable_out) {
-    if (cached_alloc_bytes >= requested_bytes && cached_alloc_bytes > 0 &&
-        cached_alloc_bytes <= kMaxSlotBytes) {
+    const bool check_cached =
+        cached_alloc_bytes >= requested_bytes && cached_alloc_bytes > 0 &&
+        cached_alloc_bytes <= kMaxSlotBytes;
+    const bool check_requested =
+        requested_bytes > 0 && requested_bytes <= kMaxSlotBytes &&
+        (!check_cached || requested_bytes != cached_alloc_bytes);
+    if (check_cached || check_requested) {
       std::lock_guard lock(mutex);
-      auto it = buckets.find(cached_alloc_bytes);
-      if (it != buckets.end() && it->second.count > 0) {
-        Bucket& bucket = it->second;
-        mx::allocator::Buffer reused = bucket.slots[--bucket.count];
-        bucket.slots[bucket.count] = mx::allocator::Buffer{nullptr};
-        total_bytes.fetch_sub(cached_alloc_bytes, std::memory_order_relaxed);
-        *actual_bytes_out = cached_alloc_bytes;
-        *poolable_out = true;
-        return reused;
+      if (check_cached) {
+        mx::allocator::Buffer reused =
+            pop_bucket_locked(cached_alloc_bytes, actual_bytes_out, poolable_out);
+        if (reused.ptr() != nullptr) {
+          return reused;
+        }
+      }
+      if (check_requested) {
+        mx::allocator::Buffer reused =
+            pop_bucket_locked(requested_bytes, actual_bytes_out, poolable_out);
+        if (reused.ptr() != nullptr) {
+          return reused;
+        }
       }
     }
-    mx::allocator::Buffer made = mx::allocator::malloc(requested_bytes);
+    mx::allocator::Buffer made{nullptr};
+    try {
+      made = mx::allocator::malloc(requested_bytes);
+    } catch (...) {
+      if (total_bytes.load(std::memory_order_relaxed) == 0 ||
+          drain(/*stop_accepting=*/false) == 0) {
+        throw;
+      }
+      made = mx::allocator::malloc(requested_bytes);
+    }
+    if (made.ptr() == nullptr && total_bytes.load(std::memory_order_relaxed) > 0 &&
+        drain(/*stop_accepting=*/false) > 0) {
+      made = mx::allocator::malloc(requested_bytes);
+    }
     if (made.ptr() == nullptr) {
       *actual_bytes_out = 0;
       *poolable_out = false;
@@ -578,6 +626,11 @@ bool Engine::reserve_temp(size_t index, uint64_t bytes) {
     slot.length = 0;
   }
   slot.buffer = mx::allocator::malloc(bytes);
+  if (slot.buffer.ptr() == nullptr && output_pool_ &&
+      output_pool_->total_bytes.load(std::memory_order_relaxed) > 0 &&
+      output_pool_->drain(/*stop_accepting=*/false) > 0) {
+    slot.buffer = mx::allocator::malloc(bytes);
+  }
   if (slot.buffer.ptr() == nullptr) {
     return false;
   }
@@ -1881,7 +1934,11 @@ std::string Engine::run(
   if (!failure.empty() && failure.rfind("failed:", 0) != 0) {
     return failure;  // nothing was touched
   }
-  const uint64_t bound = wait_bound(program);
+  const uint64_t base_bound = wait_bound(program);
+  const uint64_t bound =
+      (options.patient_default_floor && wait_floor_ns_ == kDefaultWaitFloorNs)
+          ? std::max(base_bound, kPatientStepWaitFloorNs)
+          : base_bound;
   id<MTLCommandBuffer> timed_out = nil;
   std::shared_ptr<FlightRetention> timed_out_retention;
   stats.prepare_ns = now_ns() - wall_start;
@@ -1998,7 +2055,9 @@ RoundStepResult Engine::step_round(
     int commit_output) {
   RoundStepResult res;
   res.outputs.reserve(program.outputs.size());
-  res.reason = run(program, inputs, &res.outputs, options);
+  RunOptions step_options = options;
+  step_options.patient_default_floor = true;
+  res.reason = run(program, inputs, &res.outputs, step_options);
   if (!res.reason.empty()) {
     return res;
   }
@@ -2130,15 +2189,16 @@ bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeou
   const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
   const uint64_t deadline =
       timeout_ns > max_u64 - entered ? max_u64 : entered + timeout_ns;
-  if (spin_lead_ns_ > 0 && timeout_ns > 0 && program.wait_ema_ns > spin_lead_ns_ && flight.handled) {
+  const uint64_t spin_lead_ns = spin_lead_ns_.load(std::memory_order_relaxed);
+  if (spin_lead_ns > 0 && timeout_ns > 0 && program.wait_ema_ns > spin_lead_ns && flight.handled) {
     // Sleep until shortly before the replay is due. Anchor on first_committed_at
     // when available so split command-buffer runs (where wait_ema_ns counts from
     // first_committed_at) do not oversleep past completion.
     const uint64_t origin =
         flight.first_committed_at != 0 ? flight.first_committed_at : flight.committed_at;
     const uint64_t due = origin + program.wait_ema_ns;
-    if (due > entered + spin_lead_ns_) {
-      const uint64_t nap = std::min(timeout_ns, due - spin_lead_ns_ - entered);
+    if (due > entered + spin_lead_ns) {
+      const uint64_t nap = std::min(timeout_ns, due - spin_lead_ns - entered);
       if (dispatch_semaphore_wait(
               flight.done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)nap)) == 0) {
         return true;
@@ -2151,7 +2211,7 @@ bool Engine::wait_flight(Flight& flight, const Program& program, uint64_t timeou
     const uint64_t woke = now_ns();
     const uint64_t target = std::max(woke, due);
     const uint64_t raw_give_up =
-        spin_lead_ns_ > max_u64 - target ? max_u64 : target + spin_lead_ns_;
+        spin_lead_ns > max_u64 - target ? max_u64 : target + spin_lead_ns;
     const uint64_t give_up = std::min(deadline, raw_give_up);
     while (now_ns() < give_up) {
       if (flight.handled->load(std::memory_order_acquire) != 0) {

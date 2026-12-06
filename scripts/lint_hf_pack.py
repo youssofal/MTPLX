@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -52,6 +53,43 @@ EXPECTED_VISION_TENSORS_INKLING_2_MINI = 422  # Inkling-2-Mini (model.visual.*)
 MEASURED_PLACEHOLDER_RE = re.compile(r"\{MEASURED_[A-Z0-9_]*\}")
 GENERIC_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]*[a-z0-9]|[a-z0-9]")
 EM_DASH = "\u2014"
+
+SAFETENSORS_DTYPE_NBYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "F8_E8M0": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+    "C64": 8,
+}
+
+# Model types with live vision-tower serving wired in mtplx/vision/.
+SERVED_VISION_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_vl",
+    "qwen3_8",
+    "qwen4",
+    "prism_hadamard_qwen35",
+    "gemma4",
+    "inkling2_loop",
+)
+NON_VISION_MODEL_TYPES: frozenset[str] = frozenset({"inkling_2_mini"})
+_INKLING_VISION_REQUIRED_KEYS: tuple[str, ...] = (
+    "adapter_merge_size",
+    "native_patch_size",
+    "temporal_patch_size",
+)
 
 
 def read_safetensors_header(path: pathlib.Path) -> tuple[int, int, dict[str, Any]]:
@@ -100,6 +138,9 @@ def infer_expected_vision_count(
     )
     text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     name_lower = pack_name.lower()
+
+    if model_type in NON_VISION_MODEL_TYPES:
+        return None, f"{model_type} (non-vision model_type)"
 
     if "inkling" in model_type or "inkling" in v_type or "inkling" in name_lower:
         return (
@@ -160,19 +201,44 @@ def scan_pack_vision_tensors(
                 errors.append(f"{shard.name}: malformed entry for {key}")
                 continue
             offsets = info.get("data_offsets")
-            if (
-                not isinstance(offsets, list)
-                or len(offsets) != 2
-                or not all(isinstance(v, int) for v in offsets)
-                or offsets[0] < 0
-                or offsets[1] < offsets[0]
-                or offsets[1] > payload_bytes
-            ):
+            raw_dtype = info.get("dtype")
+            dtype = str(raw_dtype or "").upper()
+            shape = info.get("shape")
+            offsets_ok = (
+                isinstance(offsets, list)
+                and len(offsets) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in offsets)
+                and offsets[0] >= 0
+                and offsets[1] >= offsets[0]
+                and offsets[1] <= payload_bytes
+            )
+            if not offsets_ok:
                 errors.append(
                     f"{shard.name}: out-of-bounds data_offsets {offsets!r} for {key} (payload={payload_bytes})"
                 )
+            dtype_nbytes = SAFETENSORS_DTYPE_NBYTES.get(dtype)
+            if dtype_nbytes is None:
+                errors.append(f"{shard.name}: unknown dtype {raw_dtype!r} for {key}")
+            shape_ok = (
+                isinstance(shape, list)
+                and all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape)
+            )
+            if not shape_ok:
+                errors.append(f"{shard.name}: malformed shape {shape!r} for {key}")
+            if offsets_ok and dtype_nbytes is not None and shape_ok:
+                span = offsets[1] - offsets[0]
+                expected_nbytes = math.prod(shape) * dtype_nbytes
+                if span == 0:
+                    errors.append(
+                        f"{shard.name}: empty 0-byte payload tensor for {key} "
+                        f"(shape={shape}, dtype={dtype})"
+                    )
+                elif span != expected_nbytes:
+                    errors.append(
+                        f"{shard.name}: data_offsets span {span} != expected {expected_nbytes} "
+                        f"(shape={shape}, dtype={dtype}) for {key}"
+                    )
             if is_vision_key(key):
-                dtype = str(info.get("dtype") or "").upper()
                 if key in vision_map:
                     errors.append(f"duplicate_vision_tensor:{key}")
                 vision_map[key] = (dtype, shard.name)
@@ -199,6 +265,72 @@ def scan_pack_vision_tensors(
                         errors.append(f"vision_tensor_missing_from_index:{key} ({shard_name})")
 
     return vision_map, errors
+
+
+def resolve_serving_vision_capability(
+    pack_dir: pathlib.Path,
+    config: dict[str, Any],
+    *,
+    has_vision_cfg: bool,
+    vision_map: dict[str, tuple[str, str]],
+) -> tuple[bool, str]:
+    """Return ``(capable, reason)`` matching MTPLX's real vision serving capability."""
+    model_type = str(config.get("model_type") or "").strip().lower()
+    vision_cfg = config.get("vision_config") if isinstance(config.get("vision_config"), dict) else {}
+    v_type = str(vision_cfg.get("model_type") or "").strip().lower()
+
+    if model_type in NON_VISION_MODEL_TYPES:
+        return False, f"non_vision_model_type:{model_type}"
+    if not has_vision_cfg:
+        return False, "missing_vision_config"
+    if not vision_map:
+        return False, "no_vision_tensors"
+
+    is_gemma4 = model_type == "gemma4" or v_type == "gemma4_vision"
+    family_served = is_gemma4 or any(
+        model_type.startswith(prefix) for prefix in SERVED_VISION_MODEL_TYPE_PREFIXES
+    )
+    if not family_served:
+        return False, f"unsupported_vision_model_type:{model_type or 'unknown'}"
+
+    if model_type == "inkling2_loop":
+        text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+        missing_keys = [k for k in _INKLING_VISION_REQUIRED_KEYS if k not in vision_cfg]
+        if "hidden_size" not in text_cfg:
+            missing_keys.append("text_config.hidden_size")
+        if missing_keys:
+            return False, f"incomplete_inkling_vision_config:{','.join(missing_keys)}"
+
+    if is_gemma4:
+        has_tower = any(
+            k.startswith(("vision_tower.", "model.vision_tower.")) for k in vision_map
+        )
+        has_embed = any(
+            k.startswith(("embed_vision.", "model.embed_vision.")) for k in vision_map
+        )
+        if not (has_tower and has_embed):
+            return False, "incomplete_gemma4_vision_prefixes"
+
+    try:
+        from mtplx.model_catalog import catalog_model_matching
+
+        cat = catalog_model_matching(pack_dir.name)
+        if cat is not None and not cat.vision_required and not is_gemma4:
+            return False, f"catalog_non_vision:{cat.id}"
+    except Exception:
+        pass
+
+    try:
+        from mtplx.vision import vision_spec_for_model_dir
+
+        if vision_spec_for_model_dir(pack_dir) is None:
+            return False, "vision_spec_unavailable"
+    except ImportError:
+        pass
+    except Exception as exc:
+        return False, f"vision_spec_error:{type(exc).__name__}"
+
+    return True, "served"
 
 
 def _extract_frontmatter(readme_text: str) -> str | None:
@@ -352,6 +484,12 @@ def lint_pack(
             if extra:
                 notes.append(f"extra_vision_keys_vs_upstream: {len(extra)}")
 
+    serving_capable, serving_reason = resolve_serving_vision_capability(
+        pack_dir, config, has_vision_cfg=has_vision_cfg, vision_map=vision_map
+    )
+    details["serving_vision_capable"] = serving_capable
+    details["serving_vision_reason"] = serving_reason
+
     runtime_meta_path = pack_dir / "mtplx_runtime.json"
     if runtime_meta_path.is_file():
         try:
@@ -360,10 +498,17 @@ def lint_pack(
             errors.append(f"invalid_mtplx_runtime_json:{exc}")
         else:
             if isinstance(rt_meta, dict) and "supports_vision" in rt_meta:
-                sv = bool(rt_meta["supports_vision"])
-                if sv and len(vision_map) == 0:
-                    errors.append("supports_vision_true_without_vision_tensors")
-                if not sv and has_vision_cfg and len(vision_map) > 0:
+                raw_sv = rt_meta["supports_vision"]
+                if not isinstance(raw_sv, bool):
+                    errors.append(f"invalid_supports_vision_type:{type(raw_sv).__name__}")
+                elif raw_sv and not serving_capable:
+                    if len(vision_map) == 0:
+                        errors.append("supports_vision_true_without_vision_tensors")
+                    else:
+                        errors.append(
+                            f"supports_vision_true_for_non_vision_serving_model:{serving_reason}"
+                        )
+                elif not raw_sv and serving_capable:
                     errors.append("supports_vision_false_despite_vision_tower")
 
     if not skip_readme:

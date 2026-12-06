@@ -741,7 +741,7 @@ class _StopSequenceStreamMonitor:
 
 
 DEFAULT_SSE_QUEUE_MAXSIZE: int = 1024
-DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S: float = 5.0
+DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S: float = 0.0
 
 
 def _default_sse_queue_maxsize() -> int:
@@ -760,7 +760,7 @@ def _default_sse_backpressure_timeout_s() -> float:
         return DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
     try:
         val = float(raw)
-        return max(0.01, val) if math.isfinite(val) else DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
+        return max(0.0, val) if math.isfinite(val) else DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
     except (TypeError, ValueError):
         return DEFAULT_SSE_BACKPRESSURE_TIMEOUT_S
 
@@ -802,9 +802,15 @@ class _LoopFedStreamQueue:
         self._cond = threading.Condition()
         self._pending_data = 0
         self._closed = False
+        self._overflowed = False
         self.backpressure_waits = 0
         self.dropped_on_close = 0
         self.overflow_disconnects = 0
+
+    @property
+    def overflowed(self) -> bool:
+        with self._cond:
+            return self._overflowed
 
     @property
     def maxsize(self) -> int:
@@ -881,16 +887,17 @@ class _LoopFedStreamQueue:
             except RuntimeError:
                 on_event_loop = False
             with self._cond:
-                if self._closed or self._is_cancelled():
+                if self._closed or self._overflowed or self._is_cancelled():
                     self.dropped_on_close += 1
                     return
                 if self._pending_data >= self._maxsize:
-                    self.backpressure_waits += 1
                     if not on_event_loop and self._backpressure_timeout_s > 0.0:
+                        self.backpressure_waits += 1
                         deadline = time.monotonic() + self._backpressure_timeout_s
                         while (
                             self._pending_data >= self._maxsize
                             and not self._closed
+                            and not self._overflowed
                             and not self._is_cancelled()
                         ):
                             rem = deadline - time.monotonic()
@@ -898,10 +905,11 @@ class _LoopFedStreamQueue:
                                 break
                             # Wake promptly if cancel_event flips while blocked.
                             self._cond.wait(timeout=min(rem, 0.05))
-                    if self._closed or self._is_cancelled():
+                    if self._closed or self._overflowed or self._is_cancelled():
                         self.dropped_on_close += 1
                         return
                     if self._pending_data >= self._maxsize:
+                        self._overflowed = True
                         self.overflow_disconnects += 1
                         ev = self._cancel_event
                         if ev is not None:
@@ -1544,15 +1552,30 @@ def _server_runtime_env_overrides(
     if spec_mode == "off":
         overrides["MTPLX_SPECULATION_MODE"] = "off"
         overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+        overrides.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     elif spec_mode == "mtp":
         overrides["MTPLX_SPECULATION_MODE"] = "mtp"
         overrides["MTPLX_BLOCK_DRAFTER"] = "0"
+        overrides.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
     elif spec_mode == "block-drafter":
         overrides["MTPLX_SPECULATION_MODE"] = "block-drafter"
+        overrides["MTPLX_SPECULATION_MODE_EXPLICIT"] = "1"
     else:
         # auto: never allow a pack/contract override to hijack lossless with block-drafter.
+        overrides.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
         if resolved_mode == ComputeMode.LOSSLESS:
             overrides.pop("MTPLX_BLOCK_DRAFTER", None)
+            pack_spec = (
+                str(overrides.get("MTPLX_SPECULATION_MODE") or "")
+                .strip()
+                .lower()
+                .replace("_", "-")
+            )
+            if pack_spec in {"block-drafter", "block", "dflash2"}:
+                overrides.pop("MTPLX_SPECULATION_MODE", None)
+            pack_dflash2 = str(overrides.get("MTPLX_INKLING_DFLASH2") or "").strip().lower()
+            if pack_dflash2 in {"1", "on", "true", "yes"}:
+                overrides.pop("MTPLX_INKLING_DFLASH2", None)
 
     attn_quant = (
         str(getattr(args, "attention_quant", "auto") or "auto")
@@ -5278,6 +5301,22 @@ class ServerState:
             fan_boost_active=bool(getattr(args, "max", False)),
         )
         _startup_line(f"[4/6] Preparing {runtime_label} runtime")
+        _init_spec = (
+            str(getattr(args, "speculation", "auto") or "auto")
+            .strip()
+            .lower()
+            .replace("_", "-")
+        )
+        _env_spec = (
+            str(os.environ.get("MTPLX_SPECULATION_MODE") or "")
+            .strip()
+            .lower()
+            .replace("_", "-")
+        )
+        if _init_spec == "off" or (
+            _init_spec == "auto" and _env_spec in {"off", "none", "0", "false"}
+        ):
+            args.generation_mode = "ar"
         if args.generation_mode == "mtp" and not args.load_mtp:
             raise ValueError("--generation-mode mtp requires --load-mtp")
         if args.diagnostic_env_ablation:
@@ -5478,6 +5517,7 @@ class ServerState:
             compute_mode=self.compute_mode,
             paged_kv_quantization=_effective_paged_kv_quantization(),
             precision=str(getattr(args, "precision", None) or "quality"),
+            attention_quant=_effective_attention_quant(args),
         )
         _set_active_process_compute_profile(
             self.compute_mode, self.execution_profile_digest
@@ -6326,6 +6366,7 @@ _SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
     "template",
     "openai_bridge",
     "hidden_variant",
+    "attention_quant",
     "mtp_history_policy",
     "draft_head",
     "vision_attention",
@@ -30342,6 +30383,36 @@ def _resolve_server_compute_mode(args: Any) -> Any:
     return ComputeMode.LOSSLESS
 
 
+def _normalize_attention_quant_identity(raw: Any | None) -> str | None:
+    """Normalize explicit attention_quant spellings into exact, hc-q8, or hc-q4."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower().replace("_", "-")
+    if norm in {"exact", "off", "none", "bf16", "fp16"}:
+        return "exact"
+    if norm in {"hc-q8", "q8", "int8"}:
+        return "hc-q8"
+    if norm in {"hc-q4", "q4", "int4"}:
+        return "hc-q4"
+    return None
+
+
+def _effective_attention_quant(args: Any | None = None) -> str:
+    """Resolve effective attention verification precision (exact, hc-q8, or hc-q4)."""
+    if args is not None:
+        flag_val = _normalize_attention_quant_identity(getattr(args, "attention_quant", None))
+        if flag_val is not None:
+            return flag_val
+    env_val = _normalize_attention_quant_identity(os.environ.get("MTPLX_ATTENTION_QUANT"))
+    if env_val is not None:
+        return env_val
+    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4"):
+        return "hc-q4"
+    if _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8"):
+        return "hc-q8"
+    return "exact"
+
+
 def _compute_server_profile_digest(
     *,
     model_path: str,
@@ -30349,13 +30420,18 @@ def _compute_server_profile_digest(
     compute_mode: Any,
     paged_kv_quantization: str = "off",
     precision: str = "quality",
+    attention_quant: str | None = None,
 ) -> str:
     """Deterministic SHA-256 profile digest binding model + immutable compute mode."""
     from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, parse_compute_mode
 
     mode = parse_compute_mode(compute_mode)
+    resolved_attn = _normalize_attention_quant_identity(attention_quant)
+    if resolved_attn is None:
+        resolved_attn = _effective_attention_quant(None)
     payload = {
         "abi_version": ABI_VERSION,
+        "attention_quant": resolved_attn,
         "bank_schema_version": BANK_SCHEMA_VERSION,
         "backend_id": str(backend_id or ""),
         "compute_mode": mode.wire_name,
@@ -30713,14 +30789,25 @@ def _honest_native_round_pct(
     draft_total_rounds: int,
     verify_native_rounds: int,
     verify_total_rounds: int,
+    require_draft: bool = True,
 ) -> float | None:
-    """Exact INTERFACE.md §2 native_round_pct formula (None at 0 rounds, min(draft, verify))."""
+    """Honest native_round_pct formula (None at 0 rounds, min(draft, verify)).
+
+    When ``require_draft`` is True (speculative/MTP lanes), verify-only counts
+    cannot claim a positive percentage without draft observations: returns
+    ``0.0`` when ``verify_native_pct == 0.0`` (upper-bounded at 0), otherwise
+    ``None`` until both draft and verify have observations. Pure AR lanes pass
+    ``require_draft=False`` and report ``verify_native_pct``.
+    """
     draft_pct = _stage_native_pct(draft_native_rounds, draft_total_rounds)
     verify_pct = _stage_native_pct(verify_native_rounds, verify_total_rounds)
     if draft_pct is not None and verify_pct is not None:
         return min(draft_pct, verify_pct)
     if verify_pct is not None:
-        return verify_pct
+        if not require_draft:
+            return verify_pct
+        if verify_pct == 0.0:
+            return 0.0
     return None
 
 
@@ -30729,10 +30816,129 @@ def _env_flag_truthy(name: str) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _normalize_executed_speculation_mode(raw: Any) -> str | None:
+    """Normalize a per-request executed drafter route to off, mtp, or block-drafter."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower().replace("_", "-")
+    if not norm:
+        return None
+    if norm in {"off", "ar", "none", "0", "false"}:
+        return "off"
+    if norm in {"mtp", "dspark", "native-mtp"}:
+        return "mtp"
+    if norm in {"block-drafter", "block", "block-draft", "dflash2"}:
+        return "block-drafter"
+    return None
+
+
+def _extract_request_speculation_override(
+    stats: Mapping[str, Any] | None,
+    *,
+    configured: str,
+    mtp_enabled: bool,
+) -> tuple[str | None, str | None]:
+    """Extract ``(executed_speculation_mode, decline_reason)`` from request stats."""
+    if not isinstance(stats, Mapping):
+        return None, None
+    executed: str | None = None
+    for key in (
+        "executed_speculation_mode",
+        "speculation_executed",
+        "drafter_executed",
+        "executed_drafter",
+    ):
+        executed = _normalize_executed_speculation_mode(stats.get(key))
+        if executed is not None:
+            break
+    decline_reason: str | None = None
+    for key in (
+        "speculation_decline_reason",
+        "block_drafter_decline_reason",
+        "block_drafter_declined_reason",
+        "drafter_decline_reason",
+        "block_draft_decline_reason",
+    ):
+        raw_reason = stats.get(key)
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            decline_reason = raw_reason.strip()
+            break
+    req_gen_mode = str(stats.get("generation_mode") or "").strip().lower()
+    if executed is None:
+        if req_gen_mode == "ar":
+            executed = "off"
+        elif configured == "block-drafter" and (
+            decline_reason is not None
+            or stats.get("block_draft_used") is False
+            or stats.get("block_drafter_bypassed") is True
+        ):
+            executed = "mtp" if mtp_enabled else "off"
+        elif stats.get("block_draft_used") is True:
+            executed = "block-drafter"
+    if decline_reason is None and executed is not None and executed != configured:
+        decl_map = stats.get("decline_counters")
+        if isinstance(decl_map, Mapping):
+            for k, v in decl_map.items():
+                if int(v or 0) > 0 and "block_draft" in str(k).lower():
+                    decline_reason = str(k)
+                    break
+    return executed, decline_reason
+
+
+def _receipt_requires_draft_stage(
+    state: Any | None,
+    stats: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when a receipt represents a speculative (MTP/block-drafter) lane."""
+    if isinstance(stats, Mapping):
+        for key in (
+            "executed_speculation_mode",
+            "speculation_executed",
+            "drafter_executed",
+            "executed_drafter",
+        ):
+            exec_spec = _normalize_executed_speculation_mode(stats.get(key))
+            if exec_spec == "off":
+                return False
+            if exec_spec in {"mtp", "block-drafter"}:
+                return True
+        req_mode = str(stats.get("generation_mode") or "").strip().lower()
+        if req_mode == "ar":
+            return False
+        if req_mode == "mtp":
+            return True
+        for counter_key in ("mtp_depth", "draft_calls", "proposed_tokens", "accepted_tokens"):
+            try:
+                if int(stats.get(counter_key) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    if state is not None:
+        args = getattr(state, "args", None)
+        runtime = getattr(state, "runtime", None)
+        spec_flag = (
+            str(getattr(args, "speculation", "auto") or "auto")
+            .strip()
+            .lower()
+            .replace("_", "-")
+        )
+        gen_mode = str(getattr(args, "generation_mode", "mtp") or "mtp").strip().lower()
+        mtp_enabled = bool(
+            getattr(runtime, "mtp_enabled", False)
+            if runtime is not None and hasattr(runtime, "mtp_enabled")
+            else getattr(args, "load_mtp", True)
+        )
+        if spec_flag == "off" or gen_mode == "ar" or not mtp_enabled:
+            return False
+        return True
+    return True
+
+
 def _build_smode_runtime_payload(
     state: Any | None,
     *,
     resolved_mode: Any,
+    stats: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build honest, non-empty ``smode_runtime`` payload for /health & receipts.
 
@@ -30760,12 +30966,23 @@ def _build_smode_runtime_payload(
         (runtime is not None and getattr(runtime, "block_drafter", None) is not None)
         or (state is not None and getattr(state, "block_drafter_active", False))
     )
+    dflash2_status = (
+        getattr(runtime, "dflash2_status", None) if runtime is not None else None
+    )
+    dflash2_declined_load = (
+        isinstance(dflash2_status, Mapping)
+        and dflash2_status.get("requested") is True
+        and dflash2_status.get("enabled") is False
+    )
     if spec_flag == "off" or gen_mode == "ar":
         speculation_active = "off"
     elif spec_flag == "block-drafter" or (
         spec_flag == "auto" and mode_wire != "lossless" and (bd_loaded or bd_env_on)
     ):
-        speculation_active = "block-drafter"
+        if dflash2_declined_load:
+            speculation_active = "mtp" if mtp_enabled else "off"
+        else:
+            speculation_active = "block-drafter"
     elif spec_flag == "mtp":
         speculation_active = "mtp" if mtp_enabled else "off"
     elif mtp_enabled:
@@ -30773,22 +30990,16 @@ def _build_smode_runtime_payload(
     else:
         speculation_active = "off"
 
-    attn_flag = (
-        str(getattr(args, "attention_quant", "auto") or "auto")
-        .strip()
-        .lower()
-        .replace("_", "-")
+    configured_spec = speculation_active
+    executed_spec, decline_reason = _extract_request_speculation_override(
+        stats,
+        configured=configured_spec,
+        mtp_enabled=mtp_enabled,
     )
-    q4_on = _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q4")
-    q8_on = _env_flag_truthy("MTPLX_QWEN4_HC_VERIFY_Q8")
-    if attn_flag == "exact":
-        attention_quant_active = "exact"
-    elif attn_flag == "hc-q4" or q4_on:
-        attention_quant_active = "hc-q4"
-    elif attn_flag == "hc-q8" or q8_on:
-        attention_quant_active = "hc-q8"
-    else:
-        attention_quant_active = "exact"
+    if executed_spec is not None:
+        speculation_active = executed_spec
+
+    attention_quant_active = _effective_attention_quant(args)
 
     kv_quant_active = str(
         getattr(args, "paged_kv_quantization", None)
@@ -30856,6 +31067,11 @@ def _build_smode_runtime_payload(
         "kv_quant_active": kv_quant_active,
         "ngram_table_active": ngram_table_active,
     }
+    if (executed_spec is not None and executed_spec != configured_spec) or decline_reason:
+        payload["speculation_configured"] = configured_spec
+        payload["speculation_executed"] = speculation_active
+        if decline_reason:
+            payload["speculation_decline_reason"] = str(decline_reason)
     ctx = getattr(state, "smode_runtime_context", None) if state is not None else None
     if mode_wire != "lossless" and ctx is not None:
         recipe_id = (
@@ -30890,6 +31106,7 @@ def _compute_stage_native_metrics(
     *,
     stats: dict[str, Any] | None = None,
     v3_decode_rounds: int = 0,
+    require_draft: bool = True,
 ) -> dict[str, Any]:
     """Compute honest split prefill/draft/verify native metrics & decline_counters."""
     prefill_native = 0
@@ -31004,6 +31221,7 @@ def _compute_stage_native_metrics(
         draft_total_rounds=draft_total,
         verify_native_rounds=verify_native,
         verify_total_rounds=verify_total,
+        require_draft=require_draft,
     )
     return {
         "prefill_native_steps": prefill_native,
@@ -31097,6 +31315,9 @@ def build_runtime_receipt(
             ),
             backend_id=str(getattr(getattr(state, "runtime", None), "backend_id", "") or ""),
             compute_mode=resolved_mode,
+            attention_quant=_effective_attention_quant(
+                getattr(state, "args", None) if state is not None else None
+            ),
         )
 
     native_health = _native_engine_health(state, status=status) if stats is None else None
@@ -31120,6 +31341,7 @@ def build_runtime_receipt(
         native_health,
         stats=stats,
         v3_decode_rounds=v3_decode_rounds if stats is None else 0,
+        require_draft=_receipt_requires_draft_stage(state, stats),
     )
     total_rounds = int(stage_metrics["total_rounds"])
     native_rounds = int(stage_metrics["native_rounds"])
@@ -31182,7 +31404,7 @@ def build_runtime_receipt(
             receipt_kwargs[stage_key] = int(stage_metrics[stage_key])
     if "smode_runtime" in known_fields:
         receipt_kwargs["smode_runtime"] = _build_smode_runtime_payload(
-            state, resolved_mode=resolved_mode
+            state, resolved_mode=resolved_mode, stats=stats
         )
     if "served_backends" in known_fields:
         receipt_kwargs["served_backends"] = tuple(_served_backends_list())
@@ -31195,11 +31417,14 @@ def _overlay_honest_receipt_payload(
     state: Any | None,
     stage_metrics: Mapping[str, Any],
     resolved_mode: Any,
+    stats: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Ensure ``RuntimeReceipt`` dict carries all exact INTERFACE.md §2 keys (null at 0)."""
     out = dict(payload)
     declines = dict(out.get("decline_counters") or stage_metrics["decline_counters"])
-    smode_rt = _build_smode_runtime_payload(state, resolved_mode=resolved_mode)
+    smode_rt = _build_smode_runtime_payload(
+        state, resolved_mode=resolved_mode, stats=stats
+    )
     served = _served_backends_list()
     out.update(
         {
@@ -31218,6 +31443,10 @@ def _overlay_honest_receipt_payload(
             "served_backends": served,
         }
     )
+    if "speculation_executed" in smode_rt:
+        out["executed_speculation_mode"] = smode_rt["speculation_executed"]
+    if "speculation_decline_reason" in smode_rt:
+        out["speculation_decline_reason"] = smode_rt["speculation_decline_reason"]
     return out
 
 
@@ -31231,7 +31460,10 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         if v3_stats is not None:
             v3_decode_rounds = max(0, int(v3_stats.decode_rounds))
     stage_metrics = _compute_stage_native_metrics(
-        native_health, stats=None, v3_decode_rounds=v3_decode_rounds
+        native_health,
+        stats=None,
+        v3_decode_rounds=v3_decode_rounds,
+        require_draft=_receipt_requires_draft_stage(state, None),
     )
     receipt = build_runtime_receipt(state)
     payload = _overlay_honest_receipt_payload(
@@ -31239,6 +31471,7 @@ def _runtime_receipt_health_fields(state: Any) -> dict[str, Any]:
         state=state,
         stage_metrics=stage_metrics,
         resolved_mode=receipt.compute_mode,
+        stats=None,
     )
     active_routes = list(native_health.get("serves") or [])
     return {
@@ -31278,7 +31511,11 @@ def _request_runtime_receipt_fields(
     new_prefill_tokens: int,
     state: Any | None = None,
 ) -> dict[str, Any]:
-    stage_metrics = _compute_stage_native_metrics(None, stats=stats)
+    stage_metrics = _compute_stage_native_metrics(
+        None,
+        stats=stats,
+        require_draft=_receipt_requires_draft_stage(state, stats),
+    )
     receipt = build_runtime_receipt(
         state,
         stats=stats,
@@ -31291,7 +31528,14 @@ def _request_runtime_receipt_fields(
         state=state,
         stage_metrics=stage_metrics,
         resolved_mode=receipt.compute_mode,
+        stats=stats,
     )
+    smode_rt = payload["smode_runtime"]
+    extra_spec_fields: dict[str, Any] = {}
+    if "speculation_executed" in smode_rt:
+        extra_spec_fields["executed_speculation_mode"] = smode_rt["speculation_executed"]
+    if "speculation_decline_reason" in smode_rt:
+        extra_spec_fields["speculation_decline_reason"] = smode_rt["speculation_decline_reason"]
     return {
         "runtime_receipt": payload,
         "native_engine_active": bool(payload["engine_active"]),
@@ -31310,7 +31554,8 @@ def _request_runtime_receipt_fields(
         "verify_native_pct": payload["verify_native_pct"],
         "native_round_pct": payload["native_round_pct"],
         "decline_counters": payload["decline_counters"],
-        "smode_runtime": payload["smode_runtime"],
+        "smode_runtime": smode_rt,
+        **extra_spec_fields,
         "top_decline_reason": payload["top_decline_reason"],
         "pipelines_created_while_serving": payload["pipelines_created_while_serving"],
         "smode_pipelines_built": _smode_pipelines_built_count(payload["compute_mode"]),
@@ -34541,6 +34786,7 @@ def _init_v3_scheduler_adapter(
                     getattr(getattr(state, "runtime", None), "backend_id", "") or ""
                 ),
                 compute_mode=compute_mode,
+                attention_quant=_effective_attention_quant(getattr(state, "args", None)),
             )
 
         weights = int(model_weights_bytes or 0)
@@ -36780,6 +37026,7 @@ def _trunk_kv_policy_fingerprint(
         f"simple_chat_contract={int(bool(simple_chat_contract_active))}",
         f"opencode_prompt_contract={opencode_prompt_contract_profile or 'none'}",
         "hidden_variant=post_norm",
+        f"attention_quant={_effective_attention_quant(getattr(state, 'args', None))}",
     ]
     normalized_cache_scope = str(cache_scope or "").strip()
     if _model_family_for_state(state) == "qwen4_exp":
@@ -43174,6 +43421,7 @@ def _run_v3_scheduler_generation_dispatched(
             if pump_lock is None:
                 pump_lock = threading.Lock()
                 setattr(adapter, "_inline_pump_lock", pump_lock)
+            slot = None
             while not fut.done():
                 if cancel_event is not None and cancel_event.is_set():
                     adapter.cancel_request(req_id)
@@ -43183,18 +43431,22 @@ def _run_v3_scheduler_generation_dispatched(
                     )
                 if not pump_lock.acquire(timeout=0.02):
                     continue
+                progressed = False
                 try:
-                    if not fut.done():
-                        done_ev = threading.Event()
-                        box: dict[str, Any] = {}
-                        q_work.put((adapter.pump_step, done_ev, box))
-                        done_ev.wait()
-                        if "error" in box:
-                            raise box["error"]
-                        progressed = bool(box.get("result", False))
+                    if fut.done():
+                        break
+                    done_ev = threading.Event()
+                    box: dict[str, Any] = {}
+                    q_work.put((adapter.pump_step, done_ev, box))
+                    done_ev.wait()
+                    if "error" in box:
+                        raise box["error"]
+                    progressed = bool(box.get("result", False))
                 finally:
                     pump_lock.release()
-                if not progressed and not fut.done():
+                if fut.done():
+                    break
+                if not progressed:
                     # F10: Never break into an uninterruptible fut.result() while
                     # the inline scheduler may receive work or the caller cancels.
                     try:
@@ -43202,7 +43454,7 @@ def _run_v3_scheduler_generation_dispatched(
                         break
                     except TimeoutError:
                         continue
-            else:
+            if slot is None:
                 slot = fut.result()
     except _StreamCancelled:
         _release_cancelled_v3_slot()
@@ -44680,6 +44932,25 @@ def _run_generation_steps(
             completion_tokens=completion_tokens,
             elapsed_s=elapsed_s,
         )
+        stats.setdefault("generation_mode", str(effective_mode))
+        for _spec_attr in (
+            "executed_speculation_mode",
+            "speculation_executed",
+            "drafter_executed",
+            "speculation_decline_reason",
+            "block_drafter_decline_reason",
+            "block_drafter_declined_reason",
+            "drafter_decline_reason",
+            "block_draft_decline_reason",
+            "block_draft_used",
+            "block_drafter_bypassed",
+        ):
+            if _spec_attr not in stats:
+                _spec_val = getattr(out, _spec_attr, None)
+                if _spec_val is None:
+                    _spec_val = getattr(out.stats, _spec_attr, None)
+                if _spec_val is not None:
+                    stats[_spec_attr] = _spec_val
         _energy_end_source, _energy_end_j = detect_energy_telemetry()
         if (
             _energy_start_j is not None
@@ -47342,6 +47613,79 @@ def _finish_stream_splitter(
     return splitter.finish(
         recover_unclosed_reasoning_as_content=recover_unclosed_reasoning
     )
+
+
+def _is_inkling_repair_state(state: ServerState) -> bool:
+    backend_id = getattr(getattr(state, "runtime", None), "backend_id", None)
+    if backend_id == "inkling2_loop":
+        return True
+    return _reasoning_parser_for_state(state) in {"inkling2", "inkling"}
+
+
+def _prompt_opens_inkling_thinking(tokenizer: Any, prompt_ids: Any) -> bool:
+    if tokenizer is None or not prompt_ids:
+        return False
+    think_ids = _encode_rendered_chat_text(tokenizer, "<|content_thinking|>")
+    end_ids = _encode_rendered_chat_text(tokenizer, "<|end_message|>")
+    text_ids = _encode_rendered_chat_text(tokenizer, "<|content_text|>")
+    if len(think_ids) != 1:
+        return False
+    think_id = int(think_ids[0])
+    close_ids = {
+        int(seq[0]) for seq in (end_ids, text_ids) if len(seq) == 1
+    }
+    for tok in reversed(list(prompt_ids)[-16:]):
+        tid = int(tok)
+        if tid == think_id:
+            return True
+        if tid in close_ids:
+            return False
+    return False
+
+
+def _strip_inkling_channel_markers(text: str) -> str:
+    cleaned = str(text or "")
+    for marker in (
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|end_of_turn|>",
+    ):
+        cleaned = cleaned.replace(marker, "")
+    return cleaned.strip()
+
+
+def _split_reasoning_for_completion_repair(
+    state: ServerState,
+    first_text: str,
+    *,
+    prompt_ids: Any,
+    thinking_enabled: bool,
+    is_inkling: bool,
+) -> tuple[str, str]:
+    """Split ``first_text`` into ``(reasoning, answer)`` with zero false positives on Inkling."""
+    if not is_inkling:
+        return _split_backend_reasoning_for_state(
+            state, first_text, thinking_enabled=thinking_enabled
+        )
+    if "<|content_text|>" in first_text:
+        head, tail = first_text.split("<|content_text|>", 1)
+        return _strip_inkling_channel_markers(head), _strip_inkling_channel_markers(tail)
+    if "<|content_thinking|>" in first_text:
+        _, tail = first_text.split("<|content_thinking|>", 1)
+        return _strip_inkling_channel_markers(tail), ""
+    if QWEN_STYLE_REASONING_CONTROL_RE.search(first_text):
+        return _split_backend_reasoning_for_state(
+            state, first_text, thinking_enabled=thinking_enabled
+        )
+    tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
+    opened_in_prompt = _prompt_opens_thinking(state, prompt_ids) or _prompt_opens_inkling_thinking(
+        tokenizer, prompt_ids
+    )
+    if opened_in_prompt:
+        return _strip_inkling_channel_markers(first_text), ""
+    return "", _strip_inkling_channel_markers(first_text)
 
 
 def _reasoning_completion_repair_needed(
@@ -53204,47 +53548,307 @@ def create_app(state: ServerState) -> FastAPI:
                 "forked_busy_session"
             )
 
+        def _repair_reasoning_only_completion_shared(
+            generated: dict[str, Any],
+            *,
+            batch_key: str,
+            token_callback: Any,
+            prefill_callback: Any,
+            cancel_event: Any,
+            stream_queue: Any | None = None,
+        ) -> dict[str, Any]:
+            # Tools-declared turns are excluded from F3 reasoning-as-content
+            # recovery (planning prose is not an answer). Inkling additionally
+            # uses typed <|content_thinking|> / <|content_text|> channels and
+            # can stop mid-thinking on ordinary no-tools chat turns, so Inkling
+            # shares this continuation repair across both streaming and
+            # non-streaming turns (zero false positives on completed answers).
+            parser_name = _reasoning_parser_for_state(state)
+            is_inkling = _is_inkling_repair_state(state)
+            supported_parser = is_inkling or parser_name in {
+                "qwen3",
+                "qwen4",
+                "step3p5",
+                "poolside_v1",
+            }
+            if (
+                (not tools_active and not is_inkling)
+                or not thinking_enabled
+                or request.seed is not None
+                or not supported_parser
+                or read_only_force_answer_contract_active
+            ):
+                return generated
+            if not tools_active and str(generated.get("finish_reason") or "") == "length":
+                return generated
+            first_text = _strip_mtplx_internal_continuation_markers(
+                _strip_generated_chat_template_sentinels(
+                    str(generated.get("text") or "")
+                )
+            )
+            if not first_text.strip():
+                return generated
+            if tools_active:
+                # An attempted tool call, even an unclosed one, belongs to the
+                # established tool-parse fallback machinery, not this repair.
+                if _generated_text_attempts_tool_call(
+                    first_text,
+                    thinking_enabled=thinking_enabled,
+                    start_inside_thinking=not aime_visible_working,
+                    tool_names=_tool_names(tool_specs),
+                    allow_midline_tool_call_exit=bool(
+                        parser_name == "qwen4" or _is_qwen4_state(state)
+                    ),
+                ):
+                    return generated
+                raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
+                    state,
+                    first_text,
+                    thinking_enabled=thinking_enabled,
+                )
+                extraction = omlx_extract_tool_calls_with_thinking(
+                    raw_reasoning_text,
+                    raw_content_text,
+                    state.runtime.tokenizer,
+                    tool_specs,
+                )
+                if extraction.tool_calls:
+                    return generated
+            attempt_prompt_ids = (
+                generated.get(_ATTEMPT_PROMPT_IDS_KEY)
+            ) or prompt_ids
+            reasoning_text, answer_text = _split_reasoning_for_completion_repair(
+                state,
+                first_text,
+                prompt_ids=attempt_prompt_ids,
+                thinking_enabled=thinking_enabled,
+                is_inkling=is_inkling,
+            )
+            if not _reasoning_completion_repair_needed(
+                thinking_enabled=thinking_enabled,
+                reasoning_text=reasoning_text,
+                answer_text=answer_text,
+                assistant_tool_calls=None,
+            ):
+                return generated
+            first_stats = dict(generated.get("stats") or {})
+            first_tokens = [int(token) for token in generated.get("tokens") or []]
+            repair_backend_id = getattr(
+                getattr(state, "runtime", None), "backend_id", None
+            )
+            repair_prompt_ids = _reasoning_completion_repair_prompt_ids(
+                state.runtime.tokenizer,
+                attempt_prompt_ids,
+                first_tokens,
+                backend_family=repair_backend_id,
+                is_inkling=is_inkling,
+                tools_active=bool(tools_active),
+            )
+            repair_reason = (
+                "tool_fed_reasoning_only_completion"
+                if tool_result_history_present
+                else (
+                    "tools_declared_reasoning_only_completion"
+                    if tools_active
+                    else "inkling_reasoning_only_completion"
+                )
+            )
+            retry_observability = dict(request_observability)
+            retry_observability.update(
+                {
+                    "reasoning_completion_repair_attempted": True,
+                    "reasoning_completion_repair_reason": repair_reason,
+                    "reasoning_completion_repair_first_completion_tokens": int(
+                        generated.get("completion_tokens") or 0
+                    ),
+                    "reasoning_completion_repair_first_decode_tok_s": first_stats.get(
+                        "decode_tok_s"
+                    ),
+                    "reasoning_completion_repair_prompt_tokens": len(
+                        repair_prompt_ids
+                    ),
+                }
+            )
+            if stream_queue is not None:
+                stream_queue.put(("reset_orphan_stream_guards", None))
+                stream_queue.put(("close_unclosed_reasoning_for_repair", None))
+            retry_generated = _run_generation_dispatched(
+                state,
+                repair_prompt_ids,
+                batch_key=batch_key,
+                response_id=response_id,
+                max_tokens=request_max_tokens,
+                temperature=sampler_temperature,
+                top_p=sampler_top_p,
+                top_k=sampler_top_k,
+                presence_penalty=sampler_presence_penalty,
+                frequency_penalty=sampler_frequency_penalty,
+                client_controls=sampler_client_controls,
+                seed=None,
+                draft_sampler=request_draft_sampler,
+                generation_mode=request_generation_mode,
+                constraint_spec=constraint_spec,
+                depth=request_depth,
+                resolved_mtp_depth=effective_request_depth,
+                token_callback=token_callback,
+                session_id=session_id,
+                cache_miss_reason=cache_miss_reason,
+                session_restore_mode=session_restore_mode,
+                session_bank=session_bank_for_generation,
+                session_template_hash=state.template_hash,
+                session_draft_head_identity=state.draft_head_identity,
+                session_policy_fingerprint=session_restore_policy_fingerprint,
+                background_request=background,
+                commit_final_state_to_bank=False,
+                commit_prompt_prefix_to_bank=False,
+                session_keep_live_ref=session_keep_live_ref,
+                vision_splice=vision_splice,
+                request_observability=retry_observability,
+                prefill_callback=prefill_callback,
+                cancel_event=cancel_event,
+                streaming_response=stream_queue is not None,
+            )
+            retry_text = _strip_mtplx_internal_continuation_markers(
+                _strip_generated_chat_template_sentinels(
+                    str(retry_generated.get("text") or "")
+                )
+            )
+            retry_has_tools = False
+            if tools_active:
+                retry_reasoning, retry_content = _tool_extraction_text_parts(
+                    state,
+                    retry_text,
+                    thinking_enabled=thinking_enabled,
+                )
+                retry_extraction = omlx_extract_tool_calls_with_thinking(
+                    retry_reasoning,
+                    retry_content,
+                    state.runtime.tokenizer,
+                    tool_specs,
+                )
+                retry_has_tools = bool(retry_extraction.tool_calls)
+                retry_visible_text = _clean_generated_assistant_text(
+                    retry_content or retry_text
+                ).strip()
+            else:
+                retry_visible_text = _clean_generated_assistant_text(
+                    _strip_inkling_channel_markers(retry_text) if is_inkling else retry_text
+                ).strip()
+            retry_stats = retry_generated.setdefault("stats", {})
+            retry_stats.update(retry_observability)
+            retry_succeeded = retry_has_tools or bool(retry_visible_text)
+            retry_stats["reasoning_completion_repair_succeeded"] = retry_succeeded
+            retry_stats["reasoning_completion_repair_completion_tokens"] = int(
+                retry_generated.get("completion_tokens") or 0
+            )
+            retry_stats["reasoning_completion_repair_finish_reason"] = str(
+                retry_generated.get("finish_reason") or "stop"
+            )
+            retry_stats["reasoning_completion_repair_decode_tok_s"] = retry_stats.get(
+                "decode_tok_s"
+            )
+            _update_recovery_metrics(state, retry_stats)
+            if stream_queue is None:
+                if not retry_succeeded:
+                    generated.setdefault("stats", {}).update(
+                        {
+                            k: retry_stats[k]
+                            for k in retry_stats
+                            if k.startswith("reasoning_completion_repair_")
+                        }
+                    )
+                    return generated
+                retry_answer_body = (
+                    retry_text
+                    if retry_has_tools
+                    else (_strip_inkling_channel_markers(retry_text) if is_inkling else retry_text).strip()
+                )
+                retry_generated["text"] = f"<think>\n{reasoning_text}\n</think>\n\n{retry_answer_body}"
+                retry_tokens = [int(t) for t in retry_generated.get("tokens") or []]
+                prefix_len = len(attempt_prompt_ids)
+                stitched_prefix = [int(t) for t in repair_prompt_ids[prefix_len:]]
+                retry_generated["tokens"] = [*stitched_prefix, *retry_tokens]
+                retry_generated["completion_tokens"] = int(
+                    generated.get("completion_tokens") or 0
+                ) + int(retry_generated.get("completion_tokens") or 0)
+            return retry_generated
+
+        def maybe_repair_reasoning_only_completion(
+            generated: dict[str, Any],
+            *,
+            batch_key: str,
+            token_callback: Any,
+            prefill_callback: Any,
+            cancel_event: Any,
+            stream_queue: Any | None = None,
+        ) -> dict[str, Any]:
+            # The repair is a second-chance enhancement: its own failure must
+            # never take down a request that already has a servable first pass.
+            try:
+                return _repair_reasoning_only_completion_shared(
+                    generated,
+                    batch_key=batch_key,
+                    token_callback=token_callback,
+                    prefill_callback=prefill_callback,
+                    cancel_event=cancel_event,
+                    stream_queue=stream_queue,
+                )
+            except _StreamCancelled:
+                raise
+            except Exception as exc:
+                generated.setdefault("stats", {})[
+                    "reasoning_completion_repair_error"
+                ] = f"{type(exc).__name__}: {exc}"[:200]
+                return generated
+
         def run_generation_for_response() -> dict[str, Any]:
             if session is None:
-                return attach_response_observability(
-                    _run_generation_dispatched(
-                        state,
-                        prompt_ids,
-                        batch_key="chat.nonstream",
-                        response_id=response_id,
-                        max_tokens=request_max_tokens,
-                        temperature=sampler_temperature,
-                        top_p=sampler_top_p,
-                        top_k=sampler_top_k,
-                        presence_penalty=sampler_presence_penalty,
-                        frequency_penalty=sampler_frequency_penalty,
-                        client_controls=sampler_client_controls,
-                        seed=request.seed,
-                        draft_sampler=request_draft_sampler,
-                        generation_mode=request_generation_mode,
-                        constraint_spec=constraint_spec,
-                        depth=request_depth,
-                        resolved_mtp_depth=effective_request_depth,
-                        session_id=session_id,
-                        cache_miss_reason=cache_miss_reason,
-                        session_restore_mode=session_restore_mode,
-                        session_bank=session_bank_for_generation,
-                        session_template_hash=state.template_hash,
-                        session_draft_head_identity=state.draft_head_identity,
-                        session_policy_fingerprint=session_restore_policy_fingerprint,
-                        background_request=background,
-                        commit_prompt_prefix_to_bank=commit_prompt_prefix,
-                        session_keep_live_ref=session_keep_live_ref,
-                        vision_splice=vision_splice,
-                        request_observability=request_observability,
-                        token_callback=_nonstream_on_tokens,
-                        prefill_callback=_nonstream_on_prefill,
-                        cancel_event=nonstream_cancel_event,
-                        mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
-                        streaming_response=False,
-                        first_token_logprobs_top_k=first_token_logprobs_top_k,
-                    )
+                generated_result = _run_generation_dispatched(
+                    state,
+                    prompt_ids,
+                    batch_key="chat.nonstream",
+                    response_id=response_id,
+                    max_tokens=request_max_tokens,
+                    temperature=sampler_temperature,
+                    top_p=sampler_top_p,
+                    top_k=sampler_top_k,
+                    presence_penalty=sampler_presence_penalty,
+                    frequency_penalty=sampler_frequency_penalty,
+                    client_controls=sampler_client_controls,
+                    seed=request.seed,
+                    draft_sampler=request_draft_sampler,
+                    generation_mode=request_generation_mode,
+                    constraint_spec=constraint_spec,
+                    depth=request_depth,
+                    resolved_mtp_depth=effective_request_depth,
+                    session_id=session_id,
+                    cache_miss_reason=cache_miss_reason,
+                    session_restore_mode=session_restore_mode,
+                    session_bank=session_bank_for_generation,
+                    session_template_hash=state.template_hash,
+                    session_draft_head_identity=state.draft_head_identity,
+                    session_policy_fingerprint=session_restore_policy_fingerprint,
+                    background_request=background,
+                    commit_prompt_prefix_to_bank=commit_prompt_prefix,
+                    session_keep_live_ref=session_keep_live_ref,
+                    vision_splice=vision_splice,
+                    request_observability=request_observability,
+                    token_callback=_nonstream_on_tokens,
+                    prefill_callback=_nonstream_on_prefill,
+                    cancel_event=nonstream_cancel_event,
+                    mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
+                    streaming_response=False,
+                    first_token_logprobs_top_k=first_token_logprobs_top_k,
                 )
+                generated_result = maybe_repair_reasoning_only_completion(
+                    generated_result,
+                    batch_key="chat.nonstream.reasoning_completion_repair",
+                    token_callback=_nonstream_on_tokens,
+                    prefill_callback=_nonstream_on_prefill,
+                    cancel_event=nonstream_cancel_event,
+                    stream_queue=None,
+                )
+                return attach_response_observability(generated_result)
             with state.sessions.generation_slot(
                 session,
                 source=session_source,
@@ -53287,6 +53891,14 @@ def create_app(state: ServerState) -> FastAPI:
                     mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
                     streaming_response=False,
                     first_token_logprobs_top_k=first_token_logprobs_top_k,
+                )
+                generated_result = maybe_repair_reasoning_only_completion(
+                    generated_result,
+                    batch_key="chat.nonstream.reasoning_completion_repair",
+                    token_callback=_nonstream_on_tokens,
+                    prefill_callback=_nonstream_on_prefill,
+                    cancel_event=nonstream_cancel_event,
+                    stream_queue=None,
                 )
                 generated_result = attach_response_observability(generated_result)
                 # An image turn commits the content-keyed view of its prompt
@@ -54106,217 +54718,14 @@ def create_app(state: ServerState) -> FastAPI:
                 def maybe_repair_tool_fed_reasoning_only_completion(
                     generated: dict[str, Any],
                 ) -> dict[str, Any]:
-                    # The repair is a second-chance enhancement: its own
-                    # failure must never take down a request that already has
-                    # a servable first pass. Cancellation still propagates.
-                    try:
-                        return _repair_reasoning_only_completion_unguarded(
-                            generated
-                        )
-                    except _StreamCancelled:
-                        raise
-                    except Exception as exc:
-                        generated.setdefault("stats", {})[
-                            "reasoning_completion_repair_error"
-                        ] = f"{type(exc).__name__}: {exc}"[:200]
-                        return generated
-
-                def _repair_reasoning_only_completion_unguarded(
-                    generated: dict[str, Any],
-                ) -> dict[str, Any]:
-                    # Tools-declared turns are excluded from the F3
-                    # reasoning-as-content recovery (planning prose is not an
-                    # answer), so a reasoning-only stop here would otherwise
-                    # return an EMPTY assistant message. That includes the
-                    # FIRST turn of a tools-declared conversation (app chat
-                    # with web search on, agent clients' opening message) —
-                    # not just tool-fed turns — so the continuation repair
-                    # covers both (user reports: "model responds but produces
-                    # no answer", 27B + Flash-Next, chat and API).
-                    if (
-                        not tools_active
-                        or not thinking_enabled
-                        or request.seed is not None
-                        or _reasoning_parser_for_state(state)
-                        not in {"qwen3", "qwen4", "step3p5", "poolside_v1"}
-                        # Forced final-answer turns intentionally rehearse
-                        # before the visible marker; the buffered marker
-                        # stream owns visibility, so a reasoning-shaped first
-                        # pass is expected and must not trigger a raw retry.
-                        or read_only_force_answer_contract_active
-                    ):
-                        return generated
-                    first_text = _strip_mtplx_internal_continuation_markers(
-                        _strip_generated_chat_template_sentinels(
-                            str(generated.get("text") or "")
-                        )
-                    )
-                    if not first_text.strip():
-                        return generated
-                    # An attempted tool call, even an unclosed one, belongs
-                    # to the established tool-parse fallback machinery
-                    # (orphan/unclosed_tool_call), not this repair. Markup
-                    # the model only QUOTES in its thinking is not an
-                    # attempt: before 2.12.0 any tool tag in the raw text
-                    # stood this repair down, so a turn that quoted
-                    # "</parameter>" from a pasted traceback and then hit
-                    # end-of-turn inside thinking reached the client empty.
-                    if _generated_text_attempts_tool_call(
-                        first_text,
-                        thinking_enabled=thinking_enabled,
-                        start_inside_thinking=not aime_visible_working,
-                        tool_names=_tool_names(tool_specs) if tools_active else None,
-                        allow_midline_tool_call_exit=bool(
-                            _reasoning_parser_for_state(state) == "qwen4"
-                            or _is_qwen4_state(state)
-                        ),
-                    ):
-                        return generated
-                    raw_reasoning_text, raw_content_text = _tool_extraction_text_parts(
-                        state,
-                        first_text,
-                        thinking_enabled=thinking_enabled,
-                    )
-                    extraction = omlx_extract_tool_calls_with_thinking(
-                        raw_reasoning_text,
-                        raw_content_text,
-                        state.runtime.tokenizer,
-                        tool_specs,
-                    )
-                    if extraction.tool_calls:
-                        return generated
-                    reasoning_text, answer_text = _split_backend_reasoning_for_state(
-                        state,
-                        first_text,
-                        thinking_enabled=thinking_enabled,
-                    )
-                    if not _reasoning_completion_repair_needed(
-                        thinking_enabled=thinking_enabled,
-                        reasoning_text=reasoning_text,
-                        answer_text=answer_text,
-                        assistant_tool_calls=None,
-                    ):
-                        return generated
-                    first_stats = dict(generated.get("stats") or {})
-                    # Continue the pass from the prompt that generated its
-                    # tokens: after a tool-fed retry that is the retry prompt,
-                    # not the request's own.
-                    attempt_prompt_ids = (
-                        generated.get(_ATTEMPT_PROMPT_IDS_KEY)
-                    ) or prompt_ids
-                    _repair_backend_id = getattr(
-                        getattr(state, "runtime", None), "backend_id", None
-                    )
-                    _repair_is_inkling = (
-                        _repair_backend_id == "inkling2_loop"
-                        or _reasoning_parser_for_state(state) in {"inkling2", "inkling"}
-                    )
-                    repair_prompt_ids = _reasoning_completion_repair_prompt_ids(
-                        state.runtime.tokenizer,
-                        attempt_prompt_ids,
-                        [int(token) for token in generated.get("tokens") or []],
-                        backend_family=_repair_backend_id,
-                        is_inkling=_repair_is_inkling,
-                        tools_active=bool(tools_active),
-                    )
-                    retry_observability = dict(request_observability)
-                    retry_observability.update(
-                        {
-                            "reasoning_completion_repair_attempted": True,
-                            "reasoning_completion_repair_reason": (
-                                "tool_fed_reasoning_only_completion"
-                                if tool_result_history_present
-                                else "tools_declared_reasoning_only_completion"
-                            ),
-                            "reasoning_completion_repair_first_completion_tokens": int(
-                                generated.get("completion_tokens") or 0
-                            ),
-                            "reasoning_completion_repair_first_decode_tok_s": first_stats.get(
-                                "decode_tok_s"
-                            ),
-                            "reasoning_completion_repair_prompt_tokens": len(
-                                repair_prompt_ids
-                            ),
-                        }
-                    )
-                    # The repair re-streams through the same guard objects; an
-                    # orphan-mode guard still holding the first pass would
-                    # accumulate both passes and emit the remainder twice.
-                    queue.put(("reset_orphan_stream_guards", None))
-                    queue.put(("close_unclosed_reasoning_for_repair", None))
-                    retry_generated = _run_generation_dispatched(
-                        state,
-                        repair_prompt_ids,
+                    return maybe_repair_reasoning_only_completion(
+                        generated,
                         batch_key="chat.stream.reasoning_completion_repair",
-                        response_id=response_id,
-                        max_tokens=request_max_tokens,
-                        temperature=sampler_temperature,
-                        top_p=sampler_top_p,
-                        top_k=sampler_top_k,
-                        presence_penalty=sampler_presence_penalty,
-                        frequency_penalty=sampler_frequency_penalty,
-                        client_controls=sampler_client_controls,
-                        seed=None,
-                        draft_sampler=request_draft_sampler,
-                        generation_mode=request_generation_mode,
-                        constraint_spec=constraint_spec,
-                        depth=request_depth,
-                        resolved_mtp_depth=effective_request_depth,
                         token_callback=on_tokens,
-                        session_id=session_id,
-                        cache_miss_reason=cache_miss_reason,
-                        session_restore_mode=session_restore_mode,
-                        session_bank=session_bank_for_generation,
-                        session_template_hash=state.template_hash,
-                        session_draft_head_identity=state.draft_head_identity,
-                        session_policy_fingerprint=session_restore_policy_fingerprint,
-                        background_request=background,
-                        commit_final_state_to_bank=False,
-                        commit_prompt_prefix_to_bank=False,
-                        session_keep_live_ref=session_keep_live_ref,
-                        vision_splice=vision_splice,
-                        request_observability=retry_observability,
                         prefill_callback=on_prefill,
                         cancel_event=cancel_event,
+                        stream_queue=queue,
                     )
-                    retry_text = _strip_mtplx_internal_continuation_markers(
-                        _strip_generated_chat_template_sentinels(
-                            str(retry_generated.get("text") or "")
-                        )
-                    )
-                    retry_reasoning, retry_content = _tool_extraction_text_parts(
-                        state,
-                        retry_text,
-                        thinking_enabled=thinking_enabled,
-                    )
-                    retry_extraction = omlx_extract_tool_calls_with_thinking(
-                        retry_reasoning,
-                        retry_content,
-                        state.runtime.tokenizer,
-                        tool_specs,
-                    )
-                    retry_visible_text = _clean_generated_assistant_text(
-                        retry_content or retry_text
-                    ).strip()
-                    retry_stats = retry_generated.setdefault("stats", {})
-                    retry_stats.update(retry_observability)
-                    retry_succeeded = bool(retry_extraction.tool_calls) or bool(
-                        retry_visible_text
-                    )
-                    retry_stats["reasoning_completion_repair_succeeded"] = (
-                        retry_succeeded
-                    )
-                    retry_stats["reasoning_completion_repair_completion_tokens"] = int(
-                        retry_generated.get("completion_tokens") or 0
-                    )
-                    retry_stats["reasoning_completion_repair_finish_reason"] = str(
-                        retry_generated.get("finish_reason") or "stop"
-                    )
-                    retry_stats["reasoning_completion_repair_decode_tok_s"] = (
-                        retry_stats.get("decode_tok_s")
-                    )
-                    _update_recovery_metrics(state, retry_stats)
-                    return retry_generated
 
                 def maybe_retry_read_only_force_answer(
                     generated: dict[str, Any],
@@ -56729,7 +57138,9 @@ def create_app(state: ServerState) -> FastAPI:
                             reset_orphan_stream_guards()
                             continue
                         elif kind == "close_unclosed_reasoning_for_repair":
-                            if _reasoning_parser_for_state(state) not in {
+                            if not _is_inkling_repair_state(state) and _reasoning_parser_for_state(
+                                state
+                            ) not in {
                                 "qwen3",
                                 "qwen4",
                                 "step3p5",
@@ -60052,6 +60463,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.stock_ar:
         args.generation_mode = "ar"
         args.load_mtp = False
+    spec_norm = (
+        str(getattr(args, "speculation", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace("_", "-")
+    )
+    if spec_norm == "off":
+        args.generation_mode = "ar"
     if getattr(args, "reasoning", None) is None:
         args.reasoning = args.reasoning_mode
     args.reasoning = _normalize_reasoning_mode(args.reasoning)

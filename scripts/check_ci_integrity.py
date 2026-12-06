@@ -25,6 +25,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import pathlib
 import re
@@ -132,6 +133,248 @@ def check_em_dashes(root: pathlib.Path, *, user_facing_only: bool = False) -> di
     }
 
 
+_SUBPROCESS_FUNCS = frozenset({"run", "Popen", "check_call", "check_output", "call"})
+_ASYNCIO_SUBPROCESS_FUNCS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
+_PATCH_TARGET_PREFIXES = (
+    "subprocess.",
+    "os.system",
+    "asyncio.create_subprocess_exec",
+    "asyncio.create_subprocess_shell",
+)
+
+
+def _node_mentions_token(node: ast.AST, token_lower: str) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            if token_lower in sub.value.lower():
+                return True
+    return False
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted_name(node.value)
+        return f"{parent}.{node.attr}" if parent else None
+    return None
+
+
+def _collect_subprocess_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str], set[str]]:
+    sp_mods = {"subprocess"}
+    os_mods = {"os"}
+    aio_mods = {"asyncio"}
+    direct_fns: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "subprocess":
+                    sp_mods.add(bound)
+                elif alias.name == "os":
+                    os_mods.add(bound)
+                elif alias.name == "asyncio":
+                    aio_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if mod == "subprocess" and alias.name in _SUBPROCESS_FUNCS:
+                    direct_fns.add(bound)
+                elif mod == "os" and alias.name == "system":
+                    direct_fns.add(bound)
+                elif mod == "asyncio" and alias.name in _ASYNCIO_SUBPROCESS_FUNCS:
+                    direct_fns.add(bound)
+    return sp_mods, os_mods, aio_mods, direct_fns
+
+
+def _is_subprocess_call(
+    call: ast.Call,
+    sp_mods: set[str],
+    os_mods: set[str],
+    aio_mods: set[str],
+    direct_fns: set[str],
+) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id in direct_fns:
+        return True
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        mod, attr = func.value.id, func.attr
+        if mod in sp_mods and attr in _SUBPROCESS_FUNCS:
+            return True
+        if mod in os_mods and attr == "system":
+            return True
+        if mod in aio_mods and attr in _ASYNCIO_SUBPROCESS_FUNCS:
+            return True
+    return False
+
+
+def _call_mocks_subprocess(
+    call: ast.Call, sp_mods: set[str], os_mods: set[str], aio_mods: set[str]
+) -> bool:
+    callee = _dotted_name(call.func) or ""
+    args = call.args
+    if callee.endswith(".setattr") and len(args) >= 2:
+        first = args[0]
+        if isinstance(first, ast.Name):
+            if first.id in sp_mods:
+                return True
+            if first.id in os_mods and isinstance(args[1], ast.Constant) and args[1].value == "system":
+                return True
+            if first.id in aio_mods and isinstance(args[1], ast.Constant) and args[1].value in _ASYNCIO_SUBPROCESS_FUNCS:
+                return True
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            target = first.value.strip()
+            if any(target.startswith(pfx) for pfx in _PATCH_TARGET_PREFIXES):
+                return True
+    if callee in ("patch", "mock.patch", "unittest.mock.patch") and args:
+        if isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+            target = args[0].value.strip()
+            if any(target.startswith(pfx) for pfx in _PATCH_TARGET_PREFIXES):
+                return True
+    if callee in ("patch.object", "mock.patch.object", "unittest.mock.patch.object") and len(args) >= 2:
+        first = args[0]
+        if isinstance(first, ast.Name) and (
+            first.id in sp_mods
+            or (first.id in os_mods and isinstance(args[1], ast.Constant) and args[1].value == "system")
+            or (first.id in aio_mods and isinstance(args[1], ast.Constant) and args[1].value in _ASYNCIO_SUBPROCESS_FUNCS)
+        ):
+            return True
+    return False
+
+
+def _find_unguarded_python_thermalforge_calls(text: str, rel: pathlib.Path) -> list[str]:
+    hits: list[str] = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        for i, line in enumerate(text.splitlines(), 1):
+            if LIVE_TF_CALL_RE.search(line):
+                hits.append(f"{rel}:{i}: unguarded thermalforge subprocess call")
+        return hits
+
+    sp_mods, os_mods, aio_mods, direct_fns = _collect_subprocess_aliases(tree)
+
+    def _scan_expr(expr: ast.AST | None, guarded: bool) -> None:
+        if expr is None:
+            return
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Call) and _is_subprocess_call(
+                node, sp_mods, os_mods, aio_mods, direct_fns
+            ):
+                if not guarded and any(
+                    _node_mentions_token(arg, "thermalforge")
+                    for arg in (*node.args, *(kw.value for kw in node.keywords))
+                ):
+                    hits.append(
+                        f"{rel}:{node.lineno}: unguarded thermalforge subprocess call"
+                    )
+
+    def _scan_block(stmts: list[ast.stmt], guarded: bool, *, in_function: bool) -> None:
+        cur_guarded = guarded
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Sibling module/class functions start unguarded; nested helpers inside
+                # an already-patched test function inherit that test's active patch state.
+                fn_guarded = cur_guarded if in_function else False
+                for dec in stmt.decorator_list:
+                    _scan_expr(dec, cur_guarded)
+                    if isinstance(dec, ast.Call) and _call_mocks_subprocess(
+                        dec, sp_mods, os_mods, aio_mods
+                    ):
+                        fn_guarded = True
+                _scan_block(stmt.body, fn_guarded, in_function=True)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _scan_expr(dec, cur_guarded)
+                _scan_block(stmt.body, False, in_function=False)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                with_guarded = cur_guarded
+                for item in stmt.items:
+                    _scan_expr(item.context_expr, with_guarded)
+                    if isinstance(item.context_expr, ast.Call) and _call_mocks_subprocess(
+                        item.context_expr, sp_mods, os_mods, aio_mods
+                    ):
+                        with_guarded = True
+                _scan_block(stmt.body, with_guarded, in_function=in_function)
+            elif isinstance(stmt, ast.If):
+                _scan_expr(stmt.test, cur_guarded)
+                branch_guarded = cur_guarded or _node_mentions_token(
+                    stmt.test, "mtplx_thermalforge_forbid_live"
+                )
+                _scan_block(stmt.body, branch_guarded, in_function=in_function)
+                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _scan_expr(stmt.iter, cur_guarded)
+                _scan_block(stmt.body, cur_guarded, in_function=in_function)
+                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+            elif isinstance(stmt, ast.While):
+                _scan_expr(stmt.test, cur_guarded)
+                _scan_block(stmt.body, cur_guarded, in_function=in_function)
+                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+            elif isinstance(stmt, ast.Try):
+                _scan_block(stmt.body, cur_guarded, in_function=in_function)
+                for handler in stmt.handlers:
+                    _scan_block(handler.body, cur_guarded, in_function=in_function)
+                _scan_block(stmt.orelse, cur_guarded, in_function=in_function)
+                _scan_block(stmt.finalbody, cur_guarded, in_function=in_function)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                _scan_expr(stmt.value, cur_guarded)
+                if in_function and _call_mocks_subprocess(
+                    stmt.value, sp_mods, os_mods, aio_mods
+                ):
+                    cur_guarded = True
+            else:
+                _scan_expr(stmt, cur_guarded)
+
+    _scan_block(tree.body, False, in_function=False)
+    return hits
+
+
+_SWIFT_FUNC_DECL_RE = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:private\s+|fileprivate\s+|internal\s+|public\s+|open\s+|override\s+|static\s+|class\s+|final\s+)*func\s+")
+
+
+def _find_unguarded_swift_thermalforge_calls(text: str, rel: pathlib.Path) -> list[str]:
+    hits: list[str] = []
+    lines = text.splitlines()
+    func_ranges: list[tuple[int, int]] = []
+    idx = 0
+    while idx < len(lines):
+        if _SWIFT_FUNC_DECL_RE.search(lines[idx]):
+            start = idx
+            depth = 0
+            seen_open = False
+            end = idx
+            for j in range(idx, len(lines)):
+                depth += lines[j].count("{") - lines[j].count("}")
+                if "{" in lines[j]:
+                    seen_open = True
+                if seen_open and depth <= 0:
+                    end = j
+                    break
+            else:
+                end = len(lines) - 1
+            func_ranges.append((start, end))
+            idx = end + 1
+            continue
+        idx += 1
+
+    for i, line in enumerate(lines):
+        if not SWIFT_LIVE_TF_RE.search(line):
+            continue
+        scope_text = line
+        for start, end in func_ranges:
+            if start <= i <= end:
+                scope_text = "\n".join(lines[start : end + 1])
+                break
+        if (
+            "MTPLX_THERMALFORGE_FORBID_LIVE" not in scope_text
+            and "XCTestConfigurationFilePath" not in scope_text
+        ):
+            hits.append(f"{rel}:{i + 1}: unguarded Swift thermalforge Process call")
+    return hits
+
+
 def check_live_thermalforge_in_tests(root: pathlib.Path) -> dict[str, Any]:
     hits: list[str] = []
     conftest = root / "tests" / "conftest.py"
@@ -148,10 +391,7 @@ def check_live_thermalforge_in_tests(root: pathlib.Path) -> dict[str, Any]:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "thermalforge" not in text.lower():
                 continue
-            has_guard = "MTPLX_THERMALFORGE_FORBID_LIVE" in text or "monkeypatch" in text
-            for i, line in enumerate(text.splitlines(), 1):
-                if LIVE_TF_CALL_RE.search(line) and not has_guard:
-                    hits.append(f"{path.relative_to(root)}:{i}: unguarded thermalforge subprocess call")
+            hits.extend(_find_unguarded_python_thermalforge_calls(text, path.relative_to(root)))
 
     swift_tests = root / "apps" / "MTPLXApp" / "Tests"
     if swift_tests.is_dir():
@@ -161,10 +401,7 @@ def check_live_thermalforge_in_tests(root: pathlib.Path) -> dict[str, Any]:
             text = path.read_text(encoding="utf-8", errors="replace")
             if "thermalforge" not in text.lower():
                 continue
-            has_guard = "MTPLX_THERMALFORGE_FORBID_LIVE" in text or "XCTestConfigurationFilePath" in text
-            for i, line in enumerate(text.splitlines(), 1):
-                if SWIFT_LIVE_TF_RE.search(line) and not has_guard:
-                    hits.append(f"{path.relative_to(root)}:{i}: unguarded Swift thermalforge Process call")
+            hits.extend(_find_unguarded_swift_thermalforge_calls(text, path.relative_to(root)))
 
     return {"passed": not hits, "count": len(hits), "hits": hits[:50]}
 

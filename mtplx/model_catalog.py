@@ -57,6 +57,7 @@ _MODERN_GENERATIONS = frozenset({"m3", "m4", "m5", "m6"})
 
 _QWEN35_4B_VISION_TENSORS = 297
 _QWEN3_VL_VISION_TENSORS = 333
+_GEMMA4_VISION_TENSORS = 356
 _INKLING2_VISION_TENSORS = 422
 _VISION_BF16 = frozenset({"BF16"})
 _VISION_F16 = frozenset({"F16"})
@@ -747,16 +748,11 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
             "mtplx-gemma4-optimized-speed",
             "mtplx-gemma4-31b-assistant-mtp",
         ),
-        # Law 1 flip condition: clean-room Gemma 4 vision serving is wired in
-        # mtplx/vision/gemma4_vision_tower.py + mtplx/backends/gemma4_assistant.py.
-        # Keep vision_required=False until BOTH live HF Gemma 4 assistant-pair
-        # repos (Youssofal/Gemma4-MTPLX-Optimized-Speed and
-        # Youssofal/Gemma4-MTPLX-Optimized-Quality) have their target/ dirs
-        # grafted with the 356 BF16 vision tensors, vision_config, and
-        # processor_config.json and pass golden image + cached multi-turn
-        # parity; then flip vision_required=True with expected_vision_tensors=356
-        # and expected_vision_dtypes=_VISION_BF16 (and sync MTPLXModelOption.swift).
-        vision_required=False,
+        # Law 1: Gemma 4 is a vision model; require target vision_config and
+        # verified BF16 vision tower tensors before passing mtplx inspect.
+        vision_required=True,
+        expected_vision_tensors=_GEMMA4_VISION_TENSORS,
+        expected_vision_dtypes=_VISION_BF16,
     ),
     CatalogModel(
         id="optimized-quality",

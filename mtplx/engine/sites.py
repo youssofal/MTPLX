@@ -214,18 +214,159 @@ def _classify_site_stage(site_name: str) -> str | None:
     return None
 
 
+_SUM_INT_KEYS = (
+    "calls",
+    "native",
+    "native_calls",
+    "compiled_calls",
+    "eager_calls",
+    "resting_calls",
+    "rerecord_count",
+    "programs_built",
+    "programs_live",
+    "programs_refused",
+    "programs_evicted",
+    "programs_held",
+    "keys",
+    "keys_created",
+    "keys_last_minute",
+)
+_OPTIONAL_SUM_INT_KEYS = (
+    "shadow_checks",
+    "shadow_mismatches",
+    "inputs_grown",
+    "inputs_grown_bytes",
+    "inputs_relaxed",
+    "checks_in_place",
+    "relocated_bank_checks",
+    "stability_checked",
+    "stability_not_comparable",
+    "steady_by_kin",
+    "programs_rerecorded",
+    "rechecks",
+    "rests",
+    "copies_settled",
+    "copies_settled_rechecked",
+    "abandoned",
+)
+_WEIGHTED_PER_RUN_KEYS = (
+    ("launches_per_run", 2),
+    ("command_buffers_per_run", 2),
+    ("encode_ms_per_run", 4),
+    ("gpu_ms_per_run", 4),
+    ("cpu_ms_per_run", 4),
+    ("native_wall_ms_per_run", 4),
+)
+
+
+def _merge_site_reports(name: str, group: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge multiple live site reports sharing ``name`` without dropping counts."""
+    if len(group) == 1:
+        return group[0]
+    first = group[0]
+    merged: dict[str, Any] = {
+        "site": name,
+        "owners": len(group),
+        "mode": first.get("mode"),
+        "replay": any(bool(rep.get("replay")) for rep in group),
+    }
+    avails = [rep.get("available") for rep in group if "available" in rep]
+    if any(v is True for v in avails):
+        merged["available"] = True
+    elif any(v is False for v in avails):
+        merged["available"] = False
+    else:
+        merged["available"] = None
+
+    for key in _SUM_INT_KEYS:
+        merged[key] = sum(max(0, int(rep.get(key) or 0)) for rep in group)
+    merged["native_calls"] = max(merged["native_calls"], merged["native"])
+    calls = merged["calls"]
+    native = merged["native"]
+    merged["native_share"] = round(native / calls, 4) if calls else None
+
+    fallback: dict[str, int] = {}
+    cut_dispatches: dict[str, int] = {}
+    for rep in group:
+        raw_fb = rep.get("fallback")
+        if isinstance(raw_fb, Mapping):
+            for reason, count in raw_fb.items():
+                inc = max(0, int(count or 0))
+                if inc > 0:
+                    fallback[str(reason)] = fallback.get(str(reason), 0) + inc
+        raw_cut = rep.get("cut_dispatches")
+        if isinstance(raw_cut, Mapping):
+            for cut, count in raw_cut.items():
+                inc = max(0, int(count or 0))
+                if inc > 0:
+                    cut_dispatches[str(cut)] = cut_dispatches.get(str(cut), 0) + inc
+    merged["fallback"] = dict(sorted(fallback.items()))
+    if cut_dispatches:
+        merged["cut_dispatches"] = dict(sorted(cut_dispatches.items()))
+
+    if any("programs_mb" in rep for rep in group):
+        merged["programs_mb"] = round(
+            sum(float(rep.get("programs_mb") or 0.0) for rep in group), 1
+        )
+    if any("programs_budget_mb" in rep for rep in group):
+        merged["programs_budget_mb"] = max(
+            int(rep.get("programs_budget_mb") or 0) for rep in group
+        )
+    for key in _OPTIONAL_SUM_INT_KEYS:
+        total = sum(max(0, int(rep.get(key) or 0)) for rep in group)
+        if total:
+            merged[key] = total
+    for key in ("record_s", "seal_s", "verify_s"):
+        total_s = sum(float(rep.get(key) or 0.0) for rep in group)
+        if total_s:
+            merged[key] = round(total_s, 6)
+    if native > 0:
+        for key, digits in _WEIGHTED_PER_RUN_KEYS:
+            w_num = 0.0
+            w_den = 0
+            for rep in group:
+                rn = max(0, int(rep.get("native") or 0))
+                val = rep.get(key)
+                if rn > 0 and val is not None:
+                    w_num += float(val) * rn
+                    w_den += rn
+            if w_den > 0:
+                merged[key] = round(w_num / w_den, digits)
+    unavail = next((rep.get("unavailable") for rep in group if rep.get("unavailable")), None)
+    if unavail:
+        merged["unavailable"] = unavail
+    last_refusal = None
+    refusals: list[Any] = []
+    for rep in group:
+        if rep.get("last_refusal") is not None:
+            last_refusal = rep["last_refusal"]
+        if isinstance(rep.get("refusals"), list):
+            refusals.extend(rep["refusals"])
+    if last_refusal is not None:
+        merged["last_refusal"] = last_refusal
+    if refusals:
+        merged["refusals"] = refusals[-8:]
+    return merged
+
+
+def _collect_site_reports(
+    sites_iter: Iterable[ReplaySite] | None = None,
+) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for site in list(SITES if sites_iter is None else sites_iter):
+        grouped.setdefault(site.name, []).append(site.report())
+    return {name: _merge_site_reports(name, reps) for name, reps in grouped.items()}
+
+
 def aggregate_stage_counts(
     site_reports: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate honest per-stage native/total counters and decline reasons across sites."""
-    reports = (
-        {site.name: site.report() for site in list(SITES)}
-        if site_reports is None
-        else site_reports
-    )
+    reports = _collect_site_reports() if site_reports is None else site_reports
     prefill_native = prefill_total = 0
     draft_native = draft_total = 0
     verify_native = verify_total = 0
+    has_draft_site = False
     declines: dict[str, int] = {}
     totals = {key: 0 for key in MONOTONIC_COUNTER_KEYS}
 
@@ -239,6 +380,7 @@ def aggregate_stage_counts(
             prefill_native += native
             prefill_total += calls
         elif stage == "draft":
+            has_draft_site = True
             draft_native += native
             draft_total += calls
         elif stage == "verify":
@@ -262,6 +404,7 @@ def aggregate_stage_counts(
         draft_total_rounds=draft_total,
         verify_native_rounds=verify_native,
         verify_total_rounds=verify_total,
+        require_draft=has_draft_site,
     )
     return {
         "prefill_native_steps": prefill_native,
@@ -282,7 +425,8 @@ def aggregate_stage_counts(
 def process_report() -> dict[str, Any]:
     """The engine's state and every site's totals, for /health."""
 
-    site_reports = {site.name: site.report() for site in list(SITES)}
+    live_sites = list(SITES)
+    site_reports = _collect_site_reports(live_sites)
     stage_summary = aggregate_stage_counts(site_reports)
     report: dict[str, Any] = {
         "mode": _runtime.mode(),
@@ -319,7 +463,7 @@ def process_report() -> dict[str, Any]:
         dump = _runtime.dump_dir()
         if dump is not None:
             report["dump_dir"] = str(dump)
-        if any(site._engine is not None for site in list(SITES)):
+        if any(site._engine is not None for site in live_sites):
             # The executor's own totals (replays, refusals by reason, waits
             # for an input MLX had not let go of, working memory).
             try:

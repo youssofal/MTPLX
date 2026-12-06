@@ -863,9 +863,9 @@ def test_causal_depth_controller_buckets_free_label_and_probing(monkeypatch) -> 
     # Unvisited bucket 2 seeds from bucket 0 automatically.
     assert abs(costs.estimate_clean_ms(2, 4) - costs.estimate_clean_ms(0, 4)) < 1e-6
 
-    # Conditioned acceptance + free +1 unverified-row labeling across requests.
+    # Conditioned acceptance + free +1 unverified-row labeling across requests (greedy only; R-REV-4).
     rt = SimpleNamespace()
-    shared = get_shared_depth_stats(rt, mode_tag="smode", block_size=16, greedy=False)
+    shared = get_shared_depth_stats(rt, mode_tag="smode", block_size=16, greedy=True)
     ctrl = CausalDepthController(shared, block_size=16, candidates=(4, 6, 8, 12))
     assert ctrl.propose_width_for(4) == 5
     assert ctrl.propose_width_for(12) == 13

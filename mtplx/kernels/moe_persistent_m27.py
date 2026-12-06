@@ -44,6 +44,7 @@ Clean-room architecture providing two shared capabilities:
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import platform
 import re
@@ -51,6 +52,7 @@ from functools import lru_cache
 from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
+import numpy as np
 
 from mtplx import nax_detect
 from mtplx.kernels.qwen4_stream_dtype import (
@@ -103,9 +105,35 @@ BATCH_SYNC_COUNTERS: tuple[str, ...] = (
     "output_done",
 )
 
-_SYNC_BUFFERS: dict[int, mx.array] = {}
+_LOG = logging.getLogger(__name__)
+_DECLINE_COUNTERS: dict[str, int] = {}
+_WARNED_DECLINES: set[str] = set()
 _ARCH_RE = re.compile(r"(\d{2})([pgsd])$")
 _VER_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.\d+)?(?:\D.*)?$")
+
+
+def decline_counters() -> dict[str, int]:
+    """Return explicit persistent MoE gate decline counters."""
+
+    return dict(_DECLINE_COUNTERS)
+
+
+def reset_decline_counters() -> None:
+    """Reset persistent MoE gate decline counters and warning dedup set."""
+
+    _DECLINE_COUNTERS.clear()
+    _WARNED_DECLINES.clear()
+
+
+def _record_decline(reason: str, detail: str) -> None:
+    _DECLINE_COUNTERS[reason] = _DECLINE_COUNTERS.get(reason, 0) + 1
+    if reason not in _WARNED_DECLINES:
+        _WARNED_DECLINES.add(reason)
+        _LOG.warning(
+            "[mtplx] moe_persistent_m27 declined (%s): %s; falling back to split moe_grouped_verify",
+            reason,
+            detail,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -441,17 +469,87 @@ def gpu_core_count() -> int:
     return 10
 
 
+class _MTLSize(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_size_t),
+        ("height", ctypes.c_size_t),
+        ("depth", ctypes.c_size_t),
+    ]
+
+
+def query_recommended_persistent_threadgroups(
+    pso: Any,
+    threads_per_threadgroup: int = PERSISTENT_THREADS,
+) -> Optional[int]:
+    """Query ``recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:`` on a PSO.
+
+    Returns a positive ``int`` when the concrete ``MTLComputePipelineState``
+    exposes the selector and returns a non-zero resident budget, else ``None``.
+    Never creates an ``MTLDevice`` or allocates GPU memory.
+    """
+
+    if platform.system() != "Darwin" or pso is None:
+        return None
+    tpg = int(threads_per_threadgroup)
+    if tpg <= 0:
+        return None
+    ptr = pso.value if isinstance(pso, ctypes.c_void_p) else (int(pso) if isinstance(pso, int) else None)
+    if not ptr:
+        return None
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        msg_bool_sel = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        sel_rec = objc.sel_registerName(
+            b"recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:"
+        )
+        sel_resp = objc.sel_registerName(b"respondsToSelector:")
+        if not bool(msg_bool_sel(ptr, sel_resp, sel_rec)):
+            return None
+        msg_rec = ctypes.CFUNCTYPE(
+            ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, _MTLSize
+        )(("objc_msgSend", objc))
+        rec = int(msg_rec(ptr, sel_rec, _MTLSize(tpg, 1, 1)))
+        return rec if rec > 0 else None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def pipeline_forward_progress_verified() -> bool:
+    """Return True only when MLX's pipeline is proven to accept forward-progress flags.
+
+    Descriptor selector discovery alone does not guarantee that the active
+    ``MTLComputePipelineState`` retained ``setForwardProgressUsage:`` (a failed
+    descriptor creation falls back to an unflagged pipeline). Default fail-closed.
+    """
+
+    return False
+
+
 def persistent_worker_count(
     cores: int | None = None,
     *,
     recommended_tgs: int | None = None,
+    emulated: bool = False,
 ) -> int:
-    """Return persistent threadgroup count ``4 * gpu_core_count`` (clamped to resident cap)."""
+    """Return persistent threadgroup count clamped to resident pipeline budget.
 
-    c = gpu_core_count() if cores is None else int(cores)
-    workers = max(4, 4 * max(1, c))
-    if recommended_tgs is not None and int(recommended_tgs) > 0:
-        workers = min(workers, int(recommended_tgs))
+    Hardware forward-progress mode targets ``4 * gpu_core_count`` clamped to
+    ``recommended_tgs`` when supplied. Emulated micro-spike mode applies a
+    conservative ``workers <= gpu_core_count`` cap (also clamped to
+    ``recommended_tgs`` when supplied).
+    """
+
+    c = max(1, gpu_core_count() if cores is None else int(cores))
+    workers = c if emulated else max(4, 4 * c)
+    if recommended_tgs is not None:
+        rec = int(recommended_tgs)
+        if rec <= 0:
+            raise ValueError(f"recommended_tgs must be positive, got {rec}")
+        workers = min(workers, rec)
     return max(1, workers)
 
 
@@ -552,8 +650,23 @@ def persistent_moe_available(
     architecture: str | None = None,
     has_descriptor_selectors: bool | None = None,
     device_supports_flag: bool | None = None,
+    recommended_tgs: int | None = None,
+    pipeline_forward_progress: bool | None = None,
+    workers: int | None = None,
+    cores: int | None = None,
+    manual_spike: bool = False,
 ) -> bool:
-    """Full runtime gate: toggle + macOS 27 forward-progress capability + geometry."""
+    """Full runtime gate: toggle + verified pipeline forward progress + residency + geometry.
+
+    Refuses to serve unless either:
+    1. Hardware SIMD-group forward progress is available, the concrete Metal
+       pipeline actually accepted forward progress (``pipeline_forward_progress=True``),
+       a positive ``recommended_tgs`` residency limit was queried, and any
+       explicit ``workers`` satisfies ``1 <= workers <= recommended_tgs``; or
+    2. Explicit ``MTPLX_MOE_PERSISTENT_M27_EMULATED=1`` is set together with
+       ``manual_spike=True`` for bounded manual micro-spikes, with any explicit
+       ``workers`` strictly capped to ``min(gpu_cores, recommended_tgs)``.
+    """
 
     if not persistent_moe_enabled():
         return False
@@ -563,15 +676,65 @@ def persistent_moe_available(
         has_descriptor_selectors=has_descriptor_selectors,
         device_supports_flag=device_supports_flag,
     )
-    if not hw_fp:
-        if not persistent_moe_emulated_enabled():
+    fp_verified = (
+        pipeline_forward_progress_verified()
+        if pipeline_forward_progress is None
+        else bool(pipeline_forward_progress)
+    )
+    rec = None if recommended_tgs is None else int(recommended_tgs)
+    rec_ok = rec is not None and rec > 0
+
+    if hw_fp and fp_verified and rec_ok:
+        assert rec is not None
+        if workers is not None and not (1 <= int(workers) <= rec):
+            _record_decline(
+                "workers_exceed_residency",
+                f"requested workers={int(workers)} exceeds recommended_tgs={rec}",
+            )
             return False
-        if not occupancy_persistent_available(
-            macos_version=macos_version,
-            architecture=architecture,
-            has_descriptor_selectors=has_descriptor_selectors,
-        ):
+    elif persistent_moe_emulated_enabled() and occupancy_persistent_available(
+        macos_version=macos_version,
+        architecture=architecture,
+        has_descriptor_selectors=has_descriptor_selectors,
+    ):
+        if not manual_spike:
+            _record_decline(
+                "emulated_requires_manual_spike",
+                "MTPLX_MOE_PERSISTENT_M27_EMULATED=1 is restricted to bounded manual micro-spikes",
+            )
             return False
+        if rec is not None and rec <= 0:
+            _record_decline(
+                "recommended_residency_invalid",
+                f"recommended_tgs must be positive, got {rec}",
+            )
+            return False
+        core_cap = max(1, gpu_core_count() if cores is None else int(cores))
+        cap_limit = min(core_cap, rec) if rec is not None else core_cap
+        if workers is not None and not (1 <= int(workers) <= cap_limit):
+            _record_decline(
+                "emulated_workers_exceed_cap",
+                f"requested workers={int(workers)} exceeds conservative cap={cap_limit}",
+            )
+            return False
+    else:
+        if hw_fp and not fp_verified:
+            _record_decline(
+                "pipeline_forward_progress_unverified",
+                "concrete Metal pipeline forward-progress acceptance is not verified",
+            )
+        elif hw_fp and not rec_ok:
+            _record_decline(
+                "recommended_residency_missing",
+                "positive pipeline recommendedPersistentThreadgroupsPerGrid limit is required",
+            )
+        else:
+            _record_decline(
+                "platform_unsupported",
+                "SIMD-group parallel forward progress is unavailable on this OS/GPU",
+            )
+        return False
+
     return persistent_moe_supported(
         hidden,
         intermediate,
@@ -697,13 +860,19 @@ def persistent_sync_layout(
     )
 
 
+def _alloc_sync_buffer(sync_u32: int) -> mx.array:
+    """Allocate a fresh zeroed sync buffer per dispatch (zero cross-dispatch races)."""
+
+    n = int(sync_u32)
+    if n <= 0:
+        raise ValueError(f"sync_u32 must be positive, got {n}")
+    return mx.array(np.zeros((n,), dtype=np.uint32))
+
+
 def _get_sync_buffer(sync_u32: int) -> mx.array:
-    buf = _SYNC_BUFFERS.get(sync_u32)
-    if buf is None:
-        buf = mx.zeros((sync_u32,), dtype=mx.uint32)
-        mx.eval(buf)
-        _SYNC_BUFFERS[sync_u32] = buf
-    return buf
+    """Return a fresh zeroed sync buffer (never shared across concurrent dispatches)."""
+
+    return _alloc_sync_buffer(sync_u32)
 
 
 # ---------------------------------------------------------------------------
@@ -2393,9 +2562,18 @@ def forward_tensors(
     inject: Optional[mx.array] = None,
     workers: Optional[int] = None,
     recommended_tgs: Optional[int] = None,
+    pipeline_forward_progress: bool = False,
+    manual_spike: bool = False,
     stream_hint: Optional[bool] = None,
 ) -> mx.array:
-    """Execute the single-dispatch persistent MoE kernel on unpacked tensor tuples."""
+    """Execute the single-dispatch persistent MoE kernel on unpacked tensor tuples.
+
+    Refuses to launch unless either:
+    - ``pipeline_forward_progress=True`` with a positive queried ``recommended_tgs``
+      and ``1 <= workers <= recommended_tgs``; or
+    - ``MTPLX_MOE_PERSISTENT_M27_EMULATED=1`` and ``manual_spike=True`` with
+      ``1 <= workers <= min(gpu_core_count(), recommended_tgs)``.
+    """
 
     rows, hidden = int(flat_x.shape[0]), int(flat_x.shape[1])
     dtype = check_stream_dtype(flat_x.dtype, "moe_persistent_m27")
@@ -2408,14 +2586,44 @@ def forward_tensors(
     si = int(shared_inter) if has_shared else 0
     has_residual = hyper is not None and inject is not None
     hc = int(inject.shape[-1]) if has_residual else 1
-    w_cnt = (
-        persistent_worker_count(recommended_tgs=recommended_tgs)
-        if workers is None
-        else max(1, int(workers))
-    )
+
+    rec = None if recommended_tgs is None else int(recommended_tgs)
+    if rec is not None and rec <= 0:
+        raise RuntimeError(f"recommended_tgs must be positive, got {rec}")
+    if pipeline_forward_progress and rec is not None:
+        w_cnt = (
+            persistent_worker_count(recommended_tgs=rec)
+            if workers is None
+            else int(workers)
+        )
+        if not (1 <= w_cnt <= rec):
+            raise RuntimeError(
+                f"persistent MoE workers={w_cnt} exceeds pipeline residency limit "
+                f"recommended_tgs={rec}; refusing launch to avoid GPU deadlock"
+            )
+    elif persistent_moe_emulated_enabled() and manual_spike:
+        core_cap = max(1, gpu_core_count())
+        cap_limit = min(core_cap, rec) if rec is not None else core_cap
+        w_cnt = (
+            persistent_worker_count(cores=core_cap, recommended_tgs=rec, emulated=True)
+            if workers is None
+            else int(workers)
+        )
+        if not (1 <= w_cnt <= cap_limit):
+            raise RuntimeError(
+                f"emulated persistent MoE workers={w_cnt} exceeds conservative cap={cap_limit} "
+                f"(gpu_cores={core_cap}, recommended_tgs={rec}); refusing launch to avoid GPU deadlock"
+            )
+    else:
+        raise RuntimeError(
+            "refusing to launch persistent MoE kernel without verified pipeline forward progress "
+            "and positive recommended_tgs (or MTPLX_MOE_PERSISTENT_M27_EMULATED=1 with "
+            "manual_spike=True); fall back to split moe_grouped_verify"
+        )
+
     use_stream = stream_weight_hint_enabled() if stream_hint is None else bool(stream_hint)
     layout = persistent_sync_layout(rows, top_k, num_experts, inter, si, has_shared=has_shared)
-    sync_buf = _get_sync_buffer(layout.sync_total_u32)
+    sync_buf = _alloc_sync_buffer(layout.sync_total_u32)
 
     kernel = _persistent_moe_kernel(
         rows,
@@ -2485,6 +2693,7 @@ __all__ = [
     "apple11_or_newer_for_architecture",
     "build_persistent_moe_header",
     "build_persistent_moe_source",
+    "decline_counters",
     "forward_progress_simdgroup_parallel_available",
     "forward_tensors",
     "gpu_core_count",
@@ -2497,6 +2706,9 @@ __all__ = [
     "persistent_moe_supported",
     "persistent_sync_layout",
     "persistent_worker_count",
+    "pipeline_forward_progress_verified",
+    "query_recommended_persistent_threadgroups",
+    "reset_decline_counters",
     "single_pass_gu_enabled",
     "stream_load_metal_header",
     "stream_weight_hint_enabled",

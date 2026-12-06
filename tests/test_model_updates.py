@@ -409,27 +409,31 @@ def test_update_cached_model_pins_manifest_revision_and_sets_same_size_aside(
     def fake_pull(repo_id, **kwargs):
         captured["repo_id"] = repo_id
         captured.update(kwargs)
-        # During the pull the size-identical file is out of the way (so the
-        # delta refetches it) but still on disk under its .stale name.
-        assert not (pack / "same-size.json").exists()
-        assert (pack / "same-size.json.stale").read_text(encoding="utf-8") == "old!"
-        (pack / "same-size.json").write_text("new!", encoding="utf-8")
-        return {"repo_id": repo_id, "path": str(pack)}
+        stage = Path(kwargs["destination"])
+        # Live pack stays complete and untouched while staging downloads changed files.
+        assert stage != pack and stage.parent == pack.parent
+        assert (pack / "same-size.json").read_text(encoding="utf-8") == "old!"
+        assert not (stage / "same-size.json").exists()
+        assert not (stage / "tokenizer.json").exists()
+        assert (stage / "model.safetensors").exists()
+        (stage / "same-size.json").write_text("new!", encoding="utf-8")
+        (stage / "tokenizer.json").write_text("123456789", encoding="utf-8")
+        return {"repo_id": repo_id, "path": str(stage)}
 
     monkeypatch.setattr(model_updates, "pull_model", fake_pull)
 
     result = update_cached_model("owner/pack", cache_dir=tmp_path, manifest=_MANIFEST)
 
     assert result["repo_id"] == "owner/pack"
+    assert result["path"] == str(pack)
     assert captured["revision"] == "sha-new"
     assert captured["force_sync"] is True
-    # the canonical dir it resolved must be the one pull_model targets
-    assert captured["destination"] == pack
-    # the refetched file is in place and the set-aside copy is gone
+    # Staging runs in a hidden sibling beside the resolved canonical dir and swaps atomically.
+    assert Path(captured["destination"]).parent == pack.parent
+    assert not Path(captured["destination"]).exists()
+    # The refetched files landed atomically in place and no .stale remnants exist.
     assert (pack / "same-size.json").read_text(encoding="utf-8") == "new!"
-    assert not (pack / "same-size.json.stale").exists()
-    # size-changing files ride the ordinary pull delta untouched
-    assert (pack / "tokenizer.json").exists()
+    assert (pack / "tokenizer.json").read_text(encoding="utf-8") == "123456789"
     assert not list(pack.glob("*.stale"))
 
 
@@ -445,7 +449,10 @@ def test_update_cached_model_interrupted_pull_leaves_the_pack_complete(
     _same_size_remote(monkeypatch)
 
     def interrupted_pull(repo_id, **kwargs):
-        assert not (pack / "same-size.json").exists()
+        stage = Path(kwargs["destination"])
+        assert stage != pack
+        assert (pack / "same-size.json").read_text(encoding="utf-8") == "old!"
+        assert not (stage / "same-size.json").exists()
         raise KeyboardInterrupt
 
     monkeypatch.setattr(model_updates, "pull_model", interrupted_pull)
@@ -474,17 +481,18 @@ def test_update_cached_model_restores_files_when_pull_returns_an_incomplete_pack
     _same_size_remote(monkeypatch)
 
     def broken_pull(repo_id, **kwargs):
-        # Returns as if successful but the weights are gone and the
-        # size-identical file never landed.
-        (pack / "model.safetensors").unlink()
-        return {"repo_id": repo_id, "path": str(pack)}
+        # Returns as if successful but drops weights from staging and never lands same-size.json.
+        stage = Path(kwargs["destination"])
+        (stage / "model.safetensors").unlink()
+        return {"repo_id": repo_id, "path": str(stage)}
 
     monkeypatch.setattr(model_updates, "pull_model", broken_pull)
 
-    with pytest.raises(RuntimeError, match="did not produce a complete model"):
+    with pytest.raises(RuntimeError, match="did not produce a complete model|missing|size"):
         update_cached_model("owner/pack", cache_dir=tmp_path, manifest=_MANIFEST)
 
     assert (pack / "same-size.json").read_text(encoding="utf-8") == "old!"
+    assert (pack / "model.safetensors").exists()
     assert not (pack / "same-size.json.stale").exists()
 
 
@@ -493,6 +501,8 @@ def test_update_cached_model_recovers_copies_left_by_a_killed_update(tmp_path, m
     next update puts a copy back when its original is missing and drops it
     when the original landed."""
     pack = _write_pack(tmp_path, "owner--pack", None)
+    (pack / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (pack / "model.safetensors").write_bytes(b"weights!")
     (pack / "mtp.safetensors.stale").write_bytes(b"head")  # original missing
     (pack / "config.json.stale").write_text("stale", encoding="utf-8")  # original present
     seen: dict = {}
@@ -500,7 +510,7 @@ def test_update_cached_model_recovers_copies_left_by_a_killed_update(tmp_path, m
     def fake_pull(repo_id, **kwargs):
         seen["mtp"] = (pack / "mtp.safetensors").read_bytes()
         seen["stale_left"] = sorted(p.name for p in pack.glob("*.stale"))
-        return {"repo_id": repo_id, "path": str(pack)}
+        return {"repo_id": repo_id, "path": str(kwargs["destination"])}
 
     monkeypatch.setattr(model_updates, "pull_model", fake_pull)
 
@@ -543,6 +553,8 @@ def test_update_cached_model_targets_bare_layout_dir(tmp_path, monkeypatch):
     # recomputes the canonical path and does a full re-download into a
     # duplicate dir instead of a delta into the pack it was asked to update.
     bare = _write_pack(tmp_path, "pack", None)
+    (bare / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (bare / "model.safetensors").write_bytes(b"weights!")
     (bare / "mtp.safetensors").write_bytes(b"x" * 100)
 
     manifest = {"schema": 1, "models": {"owner/pack": {"revision": "sha-new"}}}
@@ -550,13 +562,17 @@ def test_update_cached_model_targets_bare_layout_dir(tmp_path, monkeypatch):
 
     def fake_pull(repo_id, **kwargs):
         captured.update(kwargs)
-        return {"repo_id": repo_id, "path": str(bare)}
+        stage = Path(kwargs["destination"])
+        captured["seeded_mtp"] = (stage / "mtp.safetensors").read_bytes()
+        return {"repo_id": repo_id, "path": str(stage)}
 
     monkeypatch.setattr(model_updates, "pull_model", fake_pull)
 
-    update_cached_model("owner/pack", cache_dir=tmp_path, manifest=manifest)
+    result = update_cached_model("owner/pack", cache_dir=tmp_path, manifest=manifest)
 
-    assert captured["destination"] == bare
+    assert result["path"] == str(bare)
+    assert captured["seeded_mtp"] == b"x" * 100
+    assert Path(captured["destination"]).parent == bare.parent
     assert captured["force_sync"] is True
 
 
@@ -568,6 +584,8 @@ def test_update_cached_model_prefers_populated_bare_over_empty_canonical(
     # update was aimed at, or the delta becomes a full re-download.
     (tmp_path / "owner--pack").mkdir()
     bare = _write_pack(tmp_path, "pack", None)
+    (bare / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (bare / "model.safetensors").write_bytes(b"weights!")
     (bare / "mtp.safetensors").write_bytes(b"x" * 100)
 
     manifest = {"schema": 1, "models": {"owner/pack": {"revision": "sha-new"}}}
@@ -575,13 +593,16 @@ def test_update_cached_model_prefers_populated_bare_over_empty_canonical(
 
     def fake_pull(repo_id, **kwargs):
         captured.update(kwargs)
-        return {"repo_id": repo_id, "path": str(bare)}
+        stage = Path(kwargs["destination"])
+        captured["seeded_mtp"] = (stage / "mtp.safetensors").read_bytes()
+        return {"repo_id": repo_id, "path": str(stage)}
 
     monkeypatch.setattr(model_updates, "pull_model", fake_pull)
 
-    update_cached_model("owner/pack", cache_dir=tmp_path, manifest=manifest)
+    result = update_cached_model("owner/pack", cache_dir=tmp_path, manifest=manifest)
 
-    assert captured["destination"] == bare
+    assert result["path"] == str(bare)
+    assert captured["seeded_mtp"] == b"x" * 100
 
 
 def test_update_cached_model_targets_exact_stale_path_when_duplicate_is_current(
@@ -590,6 +611,8 @@ def test_update_cached_model_targets_exact_stale_path_when_duplicate_is_current(
     canonical = _write_pack(tmp_path, "owner--pack", {"repo_id": "owner/pack"})
     (canonical / "mtp.safetensors").write_bytes(b"current")
     bare = _write_pack(tmp_path, "pack", None)
+    (bare / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (bare / "model.safetensors").write_bytes(b"weights!")
     (bare / "mtp.safetensors").write_bytes(b"stale")
 
     manifest = {"schema": 1, "models": {"owner/pack": {"revision": "sha-new"}}}
@@ -597,7 +620,9 @@ def test_update_cached_model_targets_exact_stale_path_when_duplicate_is_current(
 
     def fake_pull(repo_id, **kwargs):
         captured.update(kwargs)
-        return {"repo_id": repo_id, "path": str(bare)}
+        stage = Path(kwargs["destination"])
+        captured["seeded_mtp"] = (stage / "mtp.safetensors").read_bytes()
+        return {"repo_id": repo_id, "path": str(stage)}
 
     monkeypatch.setattr(model_updates, "pull_model", fake_pull)
     monkeypatch.setattr(
@@ -606,14 +631,16 @@ def test_update_cached_model_targets_exact_stale_path_when_duplicate_is_current(
         lambda path: "owner/pack" if path == bare else None,
     )
 
-    update_cached_model(
+    result = update_cached_model(
         "owner/pack",
         cache_dir=tmp_path,
         destination_path=bare,
         manifest=manifest,
     )
 
-    assert captured["destination"] == bare
+    assert result["path"] == str(bare)
+    assert captured["seeded_mtp"] == b"stale"
+    assert (canonical / "mtp.safetensors").read_bytes() == b"current"
 
 
 def test_update_cached_model_rejects_top_level_symlink(tmp_path, monkeypatch):

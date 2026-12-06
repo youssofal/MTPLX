@@ -112,10 +112,10 @@ class _FakeHCModule:
 def test_prequant_q8_g64_hc_detection_and_fallback(dtype, quant_inject):
     mod = _FakeHCModule(dtype=dtype, quant_inject=quant_inject)
     assert qfv._linear_stream_dtype(mod.input_mix_weight_down) == dtype
-    # With live hc_verify_read_q8 module helper
-    assert qfv._is_prequantized_hc_q8_g64(mod, hc_verify_read_q8) is True
+    # Lossless checkpoint-native route requires block_inject_weight to also be 8b/g64 (R-REV-4).
+    assert qfv._is_prequantized_hc_q8_g64(mod, hc_verify_read_q8) is bool(quant_inject)
     # Defensive fallback when helper attribute is absent (zero race)
-    assert qfv._is_prequantized_hc_q8_g64(mod, SimpleNamespace()) is True
+    assert qfv._is_prequantized_hc_q8_g64(mod, SimpleNamespace()) is bool(quant_inject)
 
     # Reject non-8b/g64 configurations
     bad_bits = _FakeHCModule(dtype=dtype, bits=4, group_size=64)
@@ -164,14 +164,20 @@ def test_verify_rows_read_applies_admits_q8_and_active_q4_without_dense_serves(m
     )
     hyper = mx.zeros((1, 4, 4 * 2560), dtype=mx.bfloat16)
 
-    # Stock dense hc_verify_read.serves returns False for pre-quantized modules.
+    # Unproved / uninstalled Q8 MUST decline when hc_verify_read.serves is False (R-REV-4).
     monkeypatch.setattr(hc_verify_read, "serves", lambda *a, **k: False)
     monkeypatch.setattr(hc_verify_read_q8, "hc_verify_q8_supported", lambda hc, d, r, m, dt: (hc, d, r, m, dt) == (4, 2560, 320, 4, mx.bfloat16))
+    assert q4.GatedResidual._verify_rows_read_applies(mod, hyper, None, hc_verify_read.COMPILED, 4) is False
+    # Once proved/registered (serves -> True), Q8 is admitted.
+    monkeypatch.setattr(hc_verify_read, "serves", lambda *a, **k: True)
     assert q4.GatedResidual._verify_rows_read_applies(mod, hyper, None, hc_verify_read.COMPILED, 4) is True
 
     # Mismatched pending dtype still cleanly declines.
     bad_pending = (mx.zeros((1, 4, 2560), dtype=mx.float32), mx.zeros((1, 4, 4), dtype=mx.bfloat16))
     assert q4.GatedResidual._verify_rows_read_applies(mod, hyper, bad_pending, hc_verify_read.COMPILED, 4) is False
+
+    # Restore serves -> False for the inactive Q4 check below.
+    monkeypatch.setattr(hc_verify_read, "serves", lambda *a, **k: False)
 
     # Active Q4 pack admitted; inactive Q4 without Q8 returns False.
     from mtplx.kernels import hc_verify_read_q4, nax_verify_qmm

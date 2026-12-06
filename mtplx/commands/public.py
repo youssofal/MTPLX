@@ -785,6 +785,9 @@ def _normalize_generation_mode(value: Any) -> str:
 def _generation_mode_from_args(args: Any) -> str:
     if bool(getattr(args, "stock_ar", False)):
         return GENERATION_MODE_AR
+    raw_spec = str(getattr(args, "speculation", "") or "").strip().lower().replace("_", "-")
+    if raw_spec in {"off", "none", "0", "false"}:
+        return GENERATION_MODE_AR
     explicit = getattr(args, "generation_mode", None)
     if explicit is not None:
         if str(explicit).strip().lower() == "auto" and (
@@ -3323,8 +3326,73 @@ _VISION_FAMILY_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
     "qwen3_5",
     "qwen3_vl",
     "qwen4",
+    "gemma4",
     "inkling2_loop",
 )
+
+_GEMMA4_VISION_KEY_PREFIXES: tuple[str, ...] = (
+    "vision_tower.",
+    "model.vision_tower.",
+    "embed_vision.",
+    "model.embed_vision.",
+)
+
+
+def _probe_local_gemma4_target_vision(target_dir: Path) -> dict[str, Any] | None:
+    """Inspect a local Gemma 4 pair target directory's vision_config and safetensors headers."""
+    import struct
+
+    if not target_dir.is_dir():
+        return None
+    cfg_path = target_dir / "config.json"
+    declared = False
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            vcfg = cfg.get("vision_config") if isinstance(cfg, dict) else None
+            declared = isinstance(vcfg, dict) and bool(vcfg)
+        except (OSError, json.JSONDecodeError):
+            declared = False
+    seen_keys: set[str] = set()
+    dtypes: set[str] = set()
+    header_error: str | None = None
+    for st_path in sorted(target_dir.glob("*.safetensors")):
+        if not st_path.is_file():
+            continue
+        try:
+            with st_path.open("rb") as handle:
+                raw_len = handle.read(8)
+                if len(raw_len) != 8:
+                    header_error = f"truncated safetensors header in {st_path.name}"
+                    continue
+                (hdr_len,) = struct.unpack("<Q", raw_len)
+                if hdr_len <= 0 or hdr_len > 128 * 1024 * 1024:
+                    header_error = f"invalid safetensors header length in {st_path.name}"
+                    continue
+                hdr_bytes = handle.read(hdr_len)
+                if len(hdr_bytes) != hdr_len:
+                    header_error = f"truncated safetensors header payload in {st_path.name}"
+                    continue
+                header = json.loads(hdr_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, struct.error) as exc:
+            header_error = f"unreadable safetensors header in {st_path.name}: {exc}"
+            continue
+        if not isinstance(header, dict):
+            continue
+        for key, meta in header.items():
+            if key == "__metadata__" or not isinstance(meta, dict):
+                continue
+            if any(key.startswith(prefix) for prefix in _GEMMA4_VISION_KEY_PREFIXES):
+                seen_keys.add(key)
+                dt = meta.get("dtype")
+                if isinstance(dt, str) and dt.strip():
+                    dtypes.add(dt.strip().upper())
+    return {
+        "declared": declared,
+        "tower_tensors": len(seen_keys),
+        "dtypes": sorted(dtypes),
+        "header_error": header_error,
+    }
 
 
 def _inspect_vision_gate(
@@ -3337,7 +3405,7 @@ def _inspect_vision_gate(
     from mtplx.model_catalog import catalog_model_matching
 
     vision = inspection.get("vision")
-    vision_dict = vision if isinstance(vision, dict) else {}
+    vision_dict = dict(vision) if isinstance(vision, dict) else {}
     declared = bool(vision_dict.get("declared"))
     catalog = catalog_model_matching(model_ref)
     if catalog is None and inspection.get("model_dir"):
@@ -3346,16 +3414,47 @@ def _inspect_vision_gate(
     model_type = str(inspection.get("model_type") or "").strip().lower()
     architecture = str(inspection.get("architecture") or "").strip().lower()
     family_sig = str(inspection.get("family_signature") or "").strip().lower()
+    gemma4_pair = inspection.get("gemma4_pair")
+    is_gemma4_pair = isinstance(gemma4_pair, dict) or model_type == "gemma4_pair"
+    if (
+        is_gemma4_pair
+        and not declared
+        and int(vision_dict.get("tower_tensors") or 0) <= 0
+    ):
+        target_raw = (
+            (gemma4_pair.get("target_model") if isinstance(gemma4_pair, dict) else None)
+            or inspection.get("runtime_model")
+        )
+        if isinstance(target_raw, str) and target_raw.strip():
+            probed = _probe_local_gemma4_target_vision(Path(target_raw).expanduser())
+            if probed is not None:
+                vision_dict.update(probed)
+                declared = bool(probed["declared"])
+
     is_vision_family = (
-        any(model_type.startswith(prefix) for prefix in _VISION_FAMILY_MODEL_TYPE_PREFIXES)
+        is_gemma4_pair
+        or any(model_type.startswith(prefix) for prefix in _VISION_FAMILY_MODEL_TYPE_PREFIXES)
         or any(family_sig.startswith(prefix) for prefix in _VISION_FAMILY_MODEL_TYPE_PREFIXES)
         or any(
             token in architecture
-            for token in ("qwen3_5", "qwen3vl", "qwen3_vl", "qwen4", "inkling2loop", "inkling2_loop")
+            for token in (
+                "qwen3_5",
+                "qwen3vl",
+                "qwen3_vl",
+                "qwen4",
+                "gemma4",
+                "inkling2loop",
+                "inkling2_loop",
+            )
         )
     )
 
-    if catalog is not None and not catalog.vision_required and not declared:
+    if (
+        catalog is not None
+        and not catalog.vision_required
+        and not declared
+        and not is_vision_family
+    ):
         return {"required": False, "ok": True, "forced": False, "reason": None}
 
     required = bool((catalog is not None and catalog.vision_required) or declared or is_vision_family)
@@ -3373,8 +3472,12 @@ def _inspect_vision_gate(
     dtypes = {str(d).upper() for d in (vision_dict.get("dtypes") or ()) if d}
 
     reason: str | None = None
-    if tower_tensors <= 0:
+    if not declared and tower_tensors <= 0:
+        reason = "vision_config_and_tensors_missing: vision-family pack is missing vision_config and has 0 vision tower tensors"
+    elif tower_tensors <= 0:
         reason = "vision_tensors_missing: vision-family pack has 0 vision tower tensors"
+    elif not declared:
+        reason = "vision_config_missing: vision-family pack is missing vision_config"
     elif header_error:
         reason = f"vision_header_error: {header_error}"
     elif missing_count > 0:
@@ -3394,14 +3497,13 @@ def _inspect_vision_gate(
             f"vision_dtype_mismatch: found {sorted(dtypes)}, "
             f"expected {sorted(catalog.expected_vision_dtypes)}"
         )
-    elif not declared:
-        reason = "vision_config_missing: vision-family pack is missing vision_config"
 
     return {
         "required": True,
         "ok": reason is None,
         "forced": bool(reason is not None and unsafe_force_unverified),
         "reason": reason,
+        "declared": declared,
         "tower_tensors": tower_tensors,
         "expected_tower_tensors": expected,
     }
@@ -3437,10 +3539,14 @@ def cmd_inspect_model_public(args: Any) -> int:
         else:
             inspection = inspect_model(model).to_dict()
     except Exception as exc:
+        from mtplx.hf_loader import sanitize_download_text
+
+        clean_model = sanitize_download_text(model)
+        clean_detail = sanitize_download_text(str(exc))
         if as_json:
-            _print({"error": "inspect failed", "model": model, "detail": str(exc)})
+            _print({"error": "inspect failed", "model": clean_model, "detail": clean_detail})
         else:
-            print(f"error: inspect failed for {model}: {exc}", file=sys.stderr)
+            print(f"error: inspect failed for {clean_model}: {clean_detail}", file=sys.stderr)
         return 1
     compatibility = inspection.get("compatibility")
     if not isinstance(compatibility, dict):
@@ -6926,14 +7032,17 @@ def cmd_pull_public(args: Any) -> int:
     def emit_progress_json(event: dict[str, Any]) -> None:
         print(json.dumps(event, sort_keys=True), flush=True)
 
+    from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
+
+    clean_model = sanitize_download_text(model)
     if progress_json:
-        repo_id = repo_id_from_model_ref(model) or model
+        repo_id = sanitize_download_text(repo_id_from_model_ref(model) or model)
         callback = emit_progress_json
         progress_interval_s = 0.4
         emit_progress_json({"event": "resolving", "repo_id": repo_id})
     elif not json_mode:
         callback, finalize = _rich_download_progress_callback(
-            repo_id=repo_id_from_model_ref(model) or model,
+            repo_id=sanitize_download_text(repo_id_from_model_ref(model) or model),
         )
         progress_interval_s = 0.4
     try:
@@ -6948,14 +7057,14 @@ def cmd_pull_public(args: Any) -> int:
         result = pull_model(model, **pull_kwargs)
     except KeyboardInterrupt as exc:
         finalize()
-        from mtplx.hf_loader import pull_error_metadata
-
         meta = pull_error_metadata(exc, default_phase="download")
+        clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+        meta = {**meta, "file": clean_file}
         if progress_json:
             emit_progress_json(
                 {
                     "event": "cancelled",
-                    "model": model,
+                    "model": clean_model,
                     "phase": meta["phase"],
                     "file": meta["file"],
                     "elapsed_since_last_bytes_s": meta["elapsed_since_last_bytes_s"],
@@ -6967,7 +7076,7 @@ def cmd_pull_public(args: Any) -> int:
             _print(
                 {
                     "error": "cancelled",
-                    "model": model,
+                    "model": clean_model,
                     "detail": "download cancelled",
                     **meta,
                 }
@@ -6977,17 +7086,18 @@ def cmd_pull_public(args: Any) -> int:
         return 130
     except Exception as exc:
         finalize()
-        from mtplx.hf_loader import pull_error_metadata, sanitize_download_text
-
         clean_detail = sanitize_download_text(str(exc))
         meta = pull_error_metadata(exc, default_phase="download")
-        hint = _pull_failure_hint(exc)
+        clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+        meta = {**meta, "file": clean_file}
+        raw_hint = _pull_failure_hint(exc)
+        hint = sanitize_download_text(raw_hint) if raw_hint else raw_hint
         if progress_json:
             emit_progress_json(
                 {
                     "event": "failed",
                     "error": "pull_failed",
-                    "model": model,
+                    "model": clean_model,
                     "message": clean_detail,
                     "detail": clean_detail,
                     "phase": meta["phase"],
@@ -7000,7 +7110,7 @@ def cmd_pull_public(args: Any) -> int:
         elif json_mode:
             payload = {
                 "error": "pull failed",
-                "model": model,
+                "model": clean_model,
                 "detail": clean_detail,
                 "phase": meta["phase"],
                 "file": meta["file"],
@@ -7013,7 +7123,7 @@ def cmd_pull_public(args: Any) -> int:
             _print(payload)
         else:
             print("error: pull failed")
-            print(f"model: {model}")
+            print(f"model: {clean_model}")
             print(f"detail: {clean_detail}")
             if hint:
                 print(f"hint: {hint}")
@@ -7139,14 +7249,15 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
     def emit_progress_json(event: dict[str, Any]) -> None:
         print(json.dumps(event, sort_keys=True), flush=True)
 
+    clean_target = sanitize_download_text(target)
     callback = None
     finalize: Callable[[], None] = lambda: None  # noqa: E731
     if not dry_run:
         if progress_json:
             callback = emit_progress_json
-            emit_progress_json({"event": "resolving", "target": target})
+            emit_progress_json({"event": "resolving", "target": clean_target})
         elif not json_mode:
-            callback, finalize = _rich_download_progress_callback(repo_id=target)
+            callback, finalize = _rich_download_progress_callback(repo_id=clean_target)
 
     try:
         result = install_optional_drafter(
@@ -7160,11 +7271,13 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
     except KeyboardInterrupt as exc:
         finalize()
         meta = pull_error_metadata(exc, default_phase="download")
+        clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+        meta = {**meta, "file": clean_file}
         if progress_json:
             emit_progress_json(
                 {
                     "event": "cancelled",
-                    "target": target,
+                    "target": clean_target,
                     **meta,
                     "cancel_origin": meta["cancel_origin"] or "signal_or_interrupt",
                 }
@@ -7173,7 +7286,7 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
             _print(
                 {
                     "error": "cancelled",
-                    "target": target,
+                    "target": clean_target,
                     "detail": "drafter download cancelled",
                     **meta,
                 }
@@ -7185,12 +7298,14 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
         finalize()
         clean_detail = sanitize_download_text(str(exc))
         meta = pull_error_metadata(exc, default_phase="download")
+        clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+        meta = {**meta, "file": clean_file}
         if progress_json:
             emit_progress_json(
                 {
                     "event": "failed",
                     "error": "install_drafter_failed",
-                    "target": target,
+                    "target": clean_target,
                     "message": clean_detail,
                     "detail": clean_detail,
                     **meta,
@@ -7200,13 +7315,13 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
             _print(
                 {
                     "error": "install_drafter_failed",
-                    "target": target,
+                    "target": clean_target,
                     "detail": clean_detail,
                     **meta,
                 }
             )
         else:
-            print(f"error: failed to install drafter for {target}: {clean_detail}", file=sys.stderr)
+            print(f"error: failed to install drafter for {clean_target}: {clean_detail}", file=sys.stderr)
         return 1
     finalize()
     if progress_json:
@@ -7298,6 +7413,7 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
     results: list[dict[str, Any]] = []
     failed = False
     for repo, destination_path in tasks:
+        clean_repo = sanitize_download_text(repo)
         callback = None
         finalize: Callable[[], None] = lambda: None  # noqa: E731
         if progress_json:
@@ -7305,10 +7421,10 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
             # `pull --progress-json`; update_cached_model forwards these
             # straight from pull_model, so the shapes match by construction.
             callback = emit_progress_json
-            emit_progress_json({"event": "resolving", "repo_id": repo})
+            emit_progress_json({"event": "resolving", "repo_id": clean_repo})
         elif not json_mode:
-            print(f"updating {repo}")
-            callback, finalize = _rich_download_progress_callback(repo_id=repo)
+            print(f"updating {clean_repo}")
+            callback, finalize = _rich_download_progress_callback(repo_id=clean_repo)
         try:
             result = update_cached_model(
                 repo,
@@ -7321,17 +7437,19 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
         except KeyboardInterrupt as exc:
             finalize()
             meta = pull_error_metadata(exc, default_phase="download")
+            clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+            meta = {**meta, "file": clean_file}
             if progress_json:
                 emit_progress_json(
                     {
                         "event": "cancelled",
-                        "model": repo,
+                        "model": clean_repo,
                         **meta,
                         "cancel_origin": meta["cancel_origin"] or "signal_or_interrupt",
                     }
                 )
             elif json_mode:
-                _print({"error": "cancelled", "model": repo, "updated": results, **meta})
+                _print({"error": "cancelled", "model": clean_repo, "updated": results, **meta})
             else:
                 print("update cancelled")
             return 130
@@ -7340,13 +7458,15 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
             failed = True
             clean_detail = sanitize_download_text(str(exc))
             meta = pull_error_metadata(exc, default_phase="download")
-            results.append({"repo_id": repo, "error": clean_detail, **meta})
+            clean_file = sanitize_download_text(meta["file"]) if meta.get("file") else meta.get("file")
+            meta = {**meta, "file": clean_file}
+            results.append({"repo_id": clean_repo, "error": clean_detail, **meta})
             if progress_json:
                 emit_progress_json(
                     {
                         "event": "failed",
                         "error": "update_failed",
-                        "model": repo,
+                        "model": clean_repo,
                         "message": clean_detail,
                         "detail": clean_detail,
                         "phase": meta["phase"],
@@ -7357,7 +7477,7 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
                     }
                 )
             elif not json_mode:
-                print(f"error: update failed for {repo}: {clean_detail}")
+                print(f"error: update failed for {clean_repo}: {clean_detail}")
             continue
         finalize()
         row = {
@@ -11563,7 +11683,15 @@ def _health_speculation_mode(health: Mapping[str, Any]) -> str | None:
     from mtplx.profiles import normalize_speculation_mode
 
     receipt = health.get("runtime_receipt")
+    smode_rt = health.get("smode_runtime")
+    receipt_smode_rt = (
+        receipt.get("smode_runtime") if isinstance(receipt, Mapping) else None
+    )
     for raw in (
+        smode_rt.get("speculation_active") if isinstance(smode_rt, Mapping) else None,
+        receipt_smode_rt.get("speculation_active")
+        if isinstance(receipt_smode_rt, Mapping)
+        else None,
         health.get("speculation"),
         health.get("speculation_mode"),
         receipt.get("speculation") if isinstance(receipt, Mapping) else None,
@@ -11575,6 +11703,25 @@ def _health_speculation_mode(health: Mapping[str, Any]) -> str | None:
                 return str(raw).strip().lower().replace("_", "-")
     if health.get("block_drafter_active") is True:
         return "block-drafter"
+    return None
+
+
+def _resolved_local_artifact_path(value: str | None) -> str | None:
+    """Return canonical realpath when ``value`` is a local filesystem path, else None."""
+    text = str(value or "").strip()
+    if not text or "://" in text:
+        return None
+    expanded = os.path.expanduser(text)
+    explicit_path = (
+        os.path.isabs(expanded)
+        or text.startswith(("./", "../", "~/"))
+        or text in {".", ".."}
+    )
+    try:
+        if explicit_path or os.path.exists(expanded):
+            return os.path.normcase(os.path.realpath(expanded))
+    except OSError:
+        return os.path.normcase(expanded) if explicit_path else None
     return None
 
 
@@ -11597,13 +11744,12 @@ def _model_identities_compatible(
     act_model = str(actual_model or "").strip()
     act_path = str(actual_model_path or "").strip()
 
-    if req_ref and act_path:
-        try:
-            if Path(req_ref).expanduser().resolve(strict=False) == Path(act_path).expanduser().resolve(strict=False):
-                return True
-        except OSError:
-            if req_ref == act_path:
-                return True
+    req_local = _resolved_local_artifact_path(req_ref)
+    act_local = _resolved_local_artifact_path(act_path)
+    if req_local is not None and act_local is not None:
+        # When both caller and running server resolve to concrete local paths,
+        # realpath equality is authoritative even if --model-id aliases match.
+        return req_local == act_local
 
     if not act_model:
         return True
@@ -11689,7 +11835,7 @@ def _check_running_server_compatibility(
     mismatches: list[str] = []
     detail_parts: list[str] = []
 
-    if model_explicit and actual_model:
+    if model_explicit and (actual_model or actual_model_path):
         if not _model_identities_compatible(
             requested_ref=requested_ref,
             requested_id=requested_id,
@@ -11697,9 +11843,16 @@ def _check_running_server_compatibility(
             actual_model_path=actual_model_path,
         ):
             mismatches.append("model")
-            detail_parts.append(
-                f"model mismatch (running {actual_model!r}, requested {requested_display!r})"
-            )
+            req_local = _resolved_local_artifact_path(requested_ref)
+            act_local = _resolved_local_artifact_path(actual_model_path)
+            if req_local is not None and act_local is not None and req_local != act_local:
+                detail_parts.append(
+                    f"model path mismatch (running {actual_model_path!r}, requested {requested_ref!r})"
+                )
+            else:
+                detail_parts.append(
+                    f"model mismatch (running {actual_model!r}, requested {requested_display!r})"
+                )
 
     actual_compute_mode = _health_compute_mode(health)
     requested_compute_mode = _effective_requested_compute_mode(args)
@@ -11720,7 +11873,7 @@ def _check_running_server_compatibility(
             requested_spec = normalize_speculation_mode(raw_spec)
         except Exception:
             requested_spec = raw_spec.lower().replace("_", "-")
-        if requested_spec != "auto" and actual_spec is not None and actual_spec != requested_spec:
+        if requested_spec != "auto" and actual_spec != requested_spec:
             mismatches.append("speculation")
             detail_parts.append(
                 f"speculation mismatch (running {actual_spec!r}, requested {requested_spec!r})"
@@ -12783,18 +12936,28 @@ def _cmd_serve_public_impl(args: Any) -> int:
             flush=True,
         )
         setattr(args, "_attention_quant_warned", True)
+    if "speculation" in serve_cli_flags or speculation_mode != "auto":
+        cmd.extend(["--speculation", speculation_mode])
     if (
         "speculation" in serve_cli_flags
         or speculation_mode != "auto"
         or "MTPLX_SPECULATION_MODE" not in child_env_base
     ):
         child_env_base["MTPLX_SPECULATION_MODE"] = speculation_mode
+    if speculation_mode == "block-drafter":
+        child_env_base["MTPLX_SPECULATION_MODE_EXPLICIT"] = "1"
+    else:
+        child_env_base.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
+    if "attention-quant" in serve_cli_flags or attention_quant_mode != "auto":
+        cmd.extend(["--attention-quant", attention_quant_mode])
     if (
         "attention-quant" in serve_cli_flags
         or attention_quant_mode != "auto"
         or "MTPLX_ATTENTION_QUANT" not in child_env_base
     ):
         child_env_base["MTPLX_ATTENTION_QUANT"] = attention_quant_mode
+    if "ngram-table" in serve_cli_flags or ngram_table_mode != "auto":
+        cmd.extend(["--ngram-table", ngram_table_mode])
     if (
         "ngram-table" in serve_cli_flags
         or ngram_table_mode != "auto"

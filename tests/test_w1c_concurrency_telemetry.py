@@ -905,6 +905,7 @@ def test_health_telemetry_schema_null_at_zero_and_min_draft_verify(
     # Pure AR (draft_total == 0, verify 9/10) -> native_round_pct == 90.0.
     req_ar = openai_mod._request_runtime_receipt_fields(
         stats={
+            "generation_mode": "ar",
             "verify_calls": 10,
             "graphbank": {
                 "compiled_verify": {

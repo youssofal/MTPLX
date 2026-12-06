@@ -32,6 +32,7 @@ Hardware scaling:
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import os
 from contextvars import ContextVar
@@ -42,6 +43,8 @@ import mlx.core as mx
 import numpy as np
 
 from mtplx.nax_detect import dual_die_gpu, nax_available
+
+_LOG = logging.getLogger(__name__)
 
 __all__ = [
     "ENV_SMODE_KV_QUANT",
@@ -1534,8 +1537,15 @@ def qsa_score_v3(
                     logical_blocks=logical_blocks,
                     rot8_mirror=rot8_mirror,
                 )
-            except Exception:
+            except Exception as exc:
                 _ROUTE_COUNTERS["score_rot8_fallback"] += 1
+                _ROUTE_COUNTERS["capability_declined"] += 1
+                _LOG.warning(
+                    "[mtplx] S-Mode QSA rotated INT8 scorer declined (%s: %s); "
+                    "falling back to exact pooled scorer",
+                    type(exc).__name__,
+                    exc,
+                )
 
     S, H, D = (int(d) for d in q.shape[1:])
     N = int(pooled.shape[1])
@@ -1996,12 +2006,41 @@ def smode_qsa_rot8_supported(
     if d_dim not in _ROT8_HEAD_DIMS or int(pooled.shape[2]) != d_dim:
         return False
     n_cap = int(pooled.shape[1])
-    if isinstance(logical_blocks, int):
-        n_eff = min(n_cap, logical_blocks)
-    else:
-        n_eff = n_cap
+    resolved = _resolve_logical_blocks_int(logical_blocks, n_cap)
+    if resolved is None:
+        return False
     floor = _rot8_min_blocks() if min_blocks is None else max(1, int(min_blocks))
-    return n_eff >= floor
+    return resolved >= floor
+
+
+def _resolve_logical_blocks_int(
+    logical_blocks: int | mx.array | None,
+    n_cap: int,
+) -> Optional[int]:
+    """Resolve committed block count in ``[0, n_cap]``, or ``None`` for traced tensors."""
+    cap = max(0, int(n_cap))
+    if logical_blocks is None:
+        return cap
+    if isinstance(logical_blocks, (bool, int, np.integer)):
+        return max(0, min(cap, int(logical_blocks)))
+    if isinstance(logical_blocks, mx.array):
+        if int(logical_blocks.size) != 1:
+            raise ValueError(
+                f"logical_blocks tensor must be scalar, got shape {tuple(logical_blocks.shape)}"
+            )
+        try:
+            from mtplx.compile_state import in_compiled_step_body
+
+            if in_compiled_step_body():
+                return None
+        except Exception:
+            pass
+        try:
+            val = int(logical_blocks.reshape(()).item())
+        except (ValueError, RuntimeError):
+            return None
+        return max(0, min(cap, val))
+    return max(0, min(cap, int(logical_blocks)))
 
 
 def qsa_rot8_causal_max_blocks(
@@ -2031,16 +2070,26 @@ def qsa_rot8_causal_max_blocks(
     return (valid_blocks - 1).astype(mx.int32)
 
 
-def _default_rot8_profile(profile: Any | None = None) -> Any:
+def _default_rot8_profile(
+    profile: Any | None = None,
+    *,
+    model_type: str = "qwen4_moe",
+    indexer_n_heads: int = 4,
+) -> Any:
     if profile is not None:
         return profile
     scoped = _SMODE_QSA_ROT8_PROFILE.get()
     if scoped is not None:
         return scoped
     from mtplx.engine.contracts import ComputeMode
-    from mtplx.smode.profile import resolve_smode_profile
+    from mtplx.smode.profile import build_smode_profile
 
-    return resolve_smode_profile(ComputeMode.SMODE_STANDARD, model_family="qwen4_moe")
+    return build_smode_profile(
+        ComputeMode.SMODE_STANDARD,
+        model_type=model_type,
+        has_qsa=True,
+        indexer_n_heads=max(1, int(indexer_n_heads)),
+    )
 
 
 class QsaRot8IndexAdapter:
@@ -2051,12 +2100,17 @@ class QsaRot8IndexAdapter:
         *,
         head_dim: int,
         profile: Any | None = None,
+        model_type: str = "qwen4_moe",
+        indexer_n_heads: int = 4,
     ) -> None:
         if int(head_dim) not in _ROT8_HEAD_DIMS:
             raise ValueError(f"QsaRot8IndexAdapter head_dim must be in {_ROT8_HEAD_DIMS}, got {head_dim}")
         self.head_dim = int(head_dim)
         self._profile = profile
+        self._model_type = str(model_type)
+        self._indexer_n_heads = max(1, int(indexer_n_heads))
         self._mirror: Any | None = None
+        self._committed_blocks: int = 0
         self.appends: int = 0
         self.resets: int = 0
 
@@ -2065,14 +2119,23 @@ class QsaRot8IndexAdapter:
             from mtplx.smode.qsa_index_rot8 import QsaRot8Mirror
 
             self._mirror = QsaRot8Mirror(
-                _default_rot8_profile(self._profile),
+                _default_rot8_profile(
+                    self._profile,
+                    model_type=self._model_type,
+                    indexer_n_heads=self._indexer_n_heads,
+                ),
                 head_dim=self.head_dim,
             )
+            self._committed_blocks = 0
         return self._mirror
 
     @property
     def num_blocks(self) -> int:
         return 0 if self._mirror is None else int(self._mirror.num_blocks)
+
+    @property
+    def committed_blocks(self) -> int:
+        return int(self._committed_blocks)
 
     @property
     def memory_bytes(self) -> int:
@@ -2082,26 +2145,33 @@ class QsaRot8IndexAdapter:
         if self._mirror is not None:
             self._mirror = None
             self.resets += 1
+        self._committed_blocks = 0
 
     def sync_from_pooled(
-        self, pooled: mx.array, *, logical_blocks: Optional[int] = None
+        self, pooled: mx.array, *, logical_blocks: int | mx.array | None = None
     ) -> int:
         """Incrementally quantize & append newly committed pooled blocks ``[1, N, D]``."""
         n_cap = int(pooled.shape[1])
-        target_n = n_cap if logical_blocks is None else max(0, min(n_cap, int(logical_blocks)))
+        target_n = _resolve_logical_blocks_int(logical_blocks, n_cap)
+        if target_n is None:
+            raise RuntimeError(
+                "cannot sync QsaRot8IndexAdapter from traced logical_blocks tensor"
+            )
         if target_n == 0:
             self.reset()
             return 0
         mirror = self._ensure_mirror()
-        cur = int(mirror.num_blocks)
-        if target_n < cur:
+        mirror_n = int(mirror.num_blocks)
+        cur = min(self._committed_blocks, mirror_n) if self._committed_blocks > 0 else mirror_n
+        if target_n < cur or mirror_n > cur:
             self.reset()
             mirror = self._ensure_mirror()
             cur = 0
         if target_n > cur:
             mirror.append(pooled[:, cur:target_n, :])
             self.appends += 1
-        return int(mirror.num_blocks)
+        self._committed_blocks = int(mirror.num_blocks)
+        return self._committed_blocks
 
     def score(
         self,
@@ -2115,9 +2185,12 @@ class QsaRot8IndexAdapter:
         use_int8_dot: Optional[bool] = None,
     ) -> mx.array:
         """Score ``q [1, S, H, D]`` against the rotated INT8 mirror -> ``[S, N]`` FP32."""
-        mirror = self._ensure_mirror()
         s_len = int(q.shape[1])
-        m_blocks = int(mirror.num_blocks)
+        m_blocks = self.num_blocks
+        out_n = m_blocks if output_blocks is None else int(output_blocks)
+        if m_blocks == 0:
+            return mx.full((s_len, out_n), -mx.inf, dtype=mx.float32)
+        mirror = self._ensure_mirror()
         eff_log = m_blocks if logical_blocks is None else logical_blocks
         cmb = qsa_rot8_causal_max_blocks(
             s_len,
@@ -2132,7 +2205,6 @@ class QsaRot8IndexAdapter:
             apply_tie_break=apply_tie_break,
             use_int8_dot=int8_dot,
         )
-        out_n = m_blocks if output_blocks is None else int(output_blocks)
         if out_n > m_blocks:
             pad = mx.full((s_len, out_n - m_blocks), -mx.inf, dtype=mx.float32)
             scores = mx.concatenate([scores, pad], axis=1)
@@ -2150,59 +2222,84 @@ def qsa_score_rot8(
     logical_blocks: int | mx.array | None = None,
     rot8_mirror: Any | None = None,
     profile: Any | None = None,
+    model_type: str = "qwen4_moe",
     apply_tie_break: bool = True,
     use_int8_dot: Optional[bool] = None,
 ) -> mx.array:
     """Compute S-Mode rotated INT8 QSA block scores ``[S, N]`` FP32 via ``QsaRot8Mirror``."""
     s_len = int(q.shape[1])
+    h_idx = int(q.shape[2])
     d_dim = int(q.shape[3])
     n_cap = int(pooled.shape[1])
-    int_logical = int(logical_blocks) if isinstance(logical_blocks, int) else None
+    target_n = _resolve_logical_blocks_int(logical_blocks, n_cap)
+    if target_n is None:
+        raise RuntimeError(
+            "qsa_score_rot8 requires a concrete (non-traced) logical_blocks length "
+            "to keep QsaRot8Mirror synchronized across cache growth"
+        )
 
     if isinstance(rot8_mirror, QsaRot8IndexAdapter):
-        if int_logical is not None or rot8_mirror.num_blocks == 0:
-            rot8_mirror.sync_from_pooled(pooled, logical_blocks=int_logical)
+        rot8_mirror.sync_from_pooled(pooled, logical_blocks=target_n)
         scores = rot8_mirror.score(
             q,
             pos_start=pos_start,
             compress_ratio=compress_ratio,
-            logical_blocks=n_cap if logical_blocks is None else logical_blocks,
+            logical_blocks=target_n,
             output_blocks=n_cap,
             apply_tie_break=apply_tie_break,
             use_int8_dot=use_int8_dot,
         )
     elif rot8_mirror is not None and callable(getattr(rot8_mirror, "score", None)):
         m_blocks = int(getattr(rot8_mirror, "num_blocks", 0) or 0)
-        if m_blocks == 0:
-            fill_n = n_cap if int_logical is None else max(0, min(n_cap, int_logical))
-            rot8_mirror.append(pooled[:, :fill_n, :])
+        if target_n < m_blocks:
+            reset_fn = getattr(rot8_mirror, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+            elif hasattr(rot8_mirror, "k_rot_i8") and hasattr(rot8_mirror, "k_scales_f16"):
+                rot8_mirror.k_rot_i8 = None
+                rot8_mirror.k_scales_f16 = None
+            else:
+                raise RuntimeError(
+                    f"rot8_mirror rewound from {m_blocks} to {target_n} blocks without reset()"
+                )
+            m_blocks = int(getattr(rot8_mirror, "num_blocks", 0) or 0)
+        if target_n > m_blocks:
+            rot8_mirror.append(pooled[:, m_blocks:target_n, :])
             m_blocks = int(rot8_mirror.num_blocks)
-        cmb = qsa_rot8_causal_max_blocks(
-            s_len,
-            pos_start=pos_start,
-            compress_ratio=compress_ratio,
-            logical_blocks=m_blocks if logical_blocks is None else logical_blocks,
-        )
-        int8_dot = _rot8_use_int8_dot() if use_int8_dot is None else bool(use_int8_dot)
-        scores = rot8_mirror.score(
-            q,
-            causal_max_block=cmb,
-            apply_tie_break=apply_tie_break,
-            use_int8_dot=int8_dot,
-        )
-        if n_cap > m_blocks:
-            pad = mx.full((s_len, n_cap - m_blocks), -mx.inf, dtype=mx.float32)
-            scores = mx.concatenate([scores, pad], axis=1)
-        elif n_cap < m_blocks:
-            scores = scores[:, :n_cap]
+        if m_blocks == 0:
+            scores = mx.full((s_len, n_cap), -mx.inf, dtype=mx.float32)
+        else:
+            cmb = qsa_rot8_causal_max_blocks(
+                s_len,
+                pos_start=pos_start,
+                compress_ratio=compress_ratio,
+                logical_blocks=target_n,
+            )
+            int8_dot = _rot8_use_int8_dot() if use_int8_dot is None else bool(use_int8_dot)
+            scores = rot8_mirror.score(
+                q,
+                causal_max_block=cmb,
+                apply_tie_break=apply_tie_break,
+                use_int8_dot=int8_dot,
+            )
+            if n_cap > m_blocks:
+                pad = mx.full((s_len, n_cap - m_blocks), -mx.inf, dtype=mx.float32)
+                scores = mx.concatenate([scores, pad], axis=1)
+            elif n_cap < m_blocks:
+                scores = scores[:, :n_cap]
     else:
-        adapter = QsaRot8IndexAdapter(head_dim=d_dim, profile=profile)
-        adapter.sync_from_pooled(pooled, logical_blocks=int_logical)
+        adapter = QsaRot8IndexAdapter(
+            head_dim=d_dim,
+            profile=profile,
+            model_type=model_type,
+            indexer_n_heads=h_idx,
+        )
+        adapter.sync_from_pooled(pooled, logical_blocks=target_n)
         scores = adapter.score(
             q,
             pos_start=pos_start,
             compress_ratio=compress_ratio,
-            logical_blocks=n_cap if logical_blocks is None else logical_blocks,
+            logical_blocks=target_n,
             output_blocks=n_cap,
             apply_tie_break=apply_tie_break,
             use_int8_dot=use_int8_dot,

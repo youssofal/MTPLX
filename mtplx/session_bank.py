@@ -2164,6 +2164,55 @@ class SessionBank:
             eff_fp = policy_fingerprint
         return eff_schema, eff_digest, eff_layout, eff_mode, eff_fp, explicit_v3
 
+    def matches_restore_identity(
+        self,
+        entry: SessionBankEntry,
+        *,
+        model_path: str | None = None,
+        mtp_enabled: bool | None = None,
+        hidden_variant: str | None = None,
+        template_hash: str | None = None,
+        mtp_history_policy: str | None = None,
+        draft_head_identity: str | None = None,
+        policy_fingerprint: str | None = None,
+        trunk_fingerprint: str | None = None,
+        bank_schema_version: int | None = None,
+        execution_profile_digest: str | None = None,
+        kv_layout: str | None = None,
+        compute_mode: str | None = None,
+    ) -> bool:
+        """Canonical restore identity predicate using the bank's V3 profile stamping."""
+        (
+            eff_schema_ver,
+            eff_profile_digest,
+            eff_kv_layout,
+            eff_compute_mode,
+            eff_policy_fp,
+            _strict_v3,
+        ) = self._resolve_v3_identity(
+            policy_fingerprint=policy_fingerprint,
+            bank_schema_version=bank_schema_version,
+            execution_profile_digest=execution_profile_digest,
+            kv_layout=kv_layout,
+            compute_mode=compute_mode,
+            for_write=False,
+        )
+        return _restore_identity_compatible(
+            entry,
+            model_path=model_path,
+            mtp_enabled=mtp_enabled,
+            hidden_variant=hidden_variant,
+            template_hash=template_hash,
+            mtp_history_policy=mtp_history_policy,
+            draft_head_identity=draft_head_identity,
+            policy_fingerprint=eff_policy_fp,
+            trunk_fingerprint=trunk_fingerprint,
+            bank_schema_version=eff_schema_ver,
+            execution_profile_digest=eff_profile_digest,
+            kv_layout=eff_kv_layout,
+            compute_mode=eff_compute_mode,
+        )
+
     def _check_entry_v3_header(
         self,
         entry: SessionBankEntry,
@@ -5249,6 +5298,7 @@ class SessionBank:
         if served_out is not None:
             served_out["restore_point"] = int(restore_point)
             served_out["boundary_used"] = boundary_snapshot is not None
+            served_out["cache_offset"] = int(required_cache_prefix_len)
             served_out["mode"] = actual_restore_mode
         return (
             cache,

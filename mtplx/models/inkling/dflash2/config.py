@@ -12,6 +12,7 @@ DFLASH2_MODE_ENV = "MTPLX_INKLING_DFLASH2"
 DFLASH2_PATH_ENV = "MTPLX_INKLING_DFLASH2_PATH"
 DFLASH2_QUANT_BITS_ENV = "MTPLX_INKLING_DFLASH2_BITS"
 DFLASH2_TREE_WIDTH_ENV = "MTPLX_INKLING_DFLASH2_TREE_WIDTH"
+SPECULATION_EXPLICIT_ENV = "MTPLX_SPECULATION_MODE_EXPLICIT"
 DEFAULT_HF_REPO_ID = "incoai/Inkling-2-Mini-DFlash2"
 
 _OFF_VALUES = ("", "0", "off", "false", "no", "none")
@@ -137,6 +138,10 @@ def dflash2_load_requested(
     Default lossless launches (``speculation=auto``, lossless compute mode,
     ``MTPLX_INKLING_DFLASH2`` unset or ``auto``) stay on bundled DSpark
     (``mtp.safetensors``) without importing, allocating, or warming DFlash2.
+    Ambient/pack-supplied ``MTPLX_SPECULATION_MODE=block-drafter`` is ignored
+    under lossless mode unless S-Mode is active or the operator explicitly
+    opted in (via ``speculation_mode="block-drafter"``, CLI ``--speculation
+    block-drafter``, or ``MTPLX_INKLING_DFLASH2=1``).
     """
     env_mode = dflash2_mode(default="auto")
     if env_mode == "off":
@@ -144,24 +149,35 @@ def dflash2_load_requested(
     if env_mode == "on":
         return True, "env_on"
 
-    raw_spec = (
-        speculation_mode
-        if speculation_mode is not None
-        else os.environ.get("MTPLX_SPECULATION_MODE")
-    )
-    if raw_spec is not None and str(raw_spec).strip():
-        norm_spec = str(raw_spec).strip().lower().replace("_", "-")
-        if norm_spec in {"block-drafter", "block", "dflash2"}:
-            return True, "speculation_block_drafter"
-        if norm_spec in {"off", "ar", "none", "mtp", "dspark"}:
-            return False, f"speculation_{norm_spec}"
-
     raw_compute = (
         compute_mode
         if compute_mode is not None
         else os.environ.get("MTPLX_COMPUTE_MODE")
     )
-    if _is_non_lossless_compute_mode(raw_compute):
+    smode_active = _is_non_lossless_compute_mode(raw_compute)
+
+    if speculation_mode is not None and str(speculation_mode).strip():
+        norm_spec = str(speculation_mode).strip().lower().replace("_", "-")
+        if norm_spec in {"off", "ar", "none", "mtp", "dspark"}:
+            return False, f"speculation_{norm_spec}"
+        if norm_spec in {"block-drafter", "block", "dflash2"}:
+            return True, "speculation_block_drafter"
+    else:
+        env_spec = os.environ.get("MTPLX_SPECULATION_MODE")
+        if env_spec is not None and str(env_spec).strip():
+            norm_spec = str(env_spec).strip().lower().replace("_", "-")
+            if norm_spec in {"off", "ar", "none", "mtp", "dspark"}:
+                return False, f"speculation_{norm_spec}"
+            if norm_spec in {"block-drafter", "block", "dflash2"}:
+                explicit_opt_in = (
+                    str(os.environ.get(SPECULATION_EXPLICIT_ENV) or "").strip().lower()
+                    in _ON_VALUES
+                )
+                if smode_active or explicit_opt_in:
+                    return True, "speculation_block_drafter"
+                return False, "lossless_requires_smode_or_explicit_opt_in"
+
+    if smode_active:
         return True, "s_mode"
 
     return False, "lossless_default"

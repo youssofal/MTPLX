@@ -220,10 +220,11 @@ def test_gemma4_pair_resolution_fail_closed_and_grafted_spec(tmp_path):
     assert proc_cfg["max_soft_tokens"] == 16
 
 
-def test_gemma4_catalog_keeps_vision_required_false_until_hf_graft():
+def test_gemma4_catalog_requires_vision_tower():
     entry = catalog_model_with_id("gemma4-optimized-speed")
     assert entry is not None
-    assert entry.vision_required is False
+    assert entry.vision_required is True
+    assert entry.expected_vision_tensors == 356
 
 
 # ---------------------------------------------------------------------------

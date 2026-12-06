@@ -1190,9 +1190,9 @@ def _is_prequantized_hc_q8_g64(mod: Any, q8_mod: Any) -> bool:
             if not _is_prequantized_q8_g64_linear_fallback(inj) or inj.scales.dtype != dtype:
                 return False
         else:
-            w = getattr(inj, "weight", None)
-            if w is None or w.dtype != dtype or w.ndim != 2:
-                return False
+            # Lossless checkpoint-native route requires already-quantized block_inject_weight
+            # so dense BF16/FP16 injection weights are never silently re-quantized (R-REV-4).
+            return False
     return True
 
 
