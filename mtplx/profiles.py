@@ -602,6 +602,32 @@ MODEL_RUNTIME_ENV_OVERRIDE_KEYS = frozenset(
         "MTPLX_FRSPEC_PACK_BITS",
         "MTPLX_HC_PREFILL_NAX",
         "MTPLX_QSA_NAX_HALF2",
+        "MTPLX_QSA_NAX_SPLIT_VERIFY",
+        "MTPLX_MOE_SINGLE_PASS_GU",
+        "MTPLX_SPIN_LEAD_US",
+        # Opt-in S-Mode family_settings.smode_env_stamp() and ablation switches
+        # (never applied in default lossless mode; stripped from untrusted pack contracts).
+        "MTPLX_SMODE_QSA_ROT8",
+        "MTPLX_SMODE_QSA_ROT8_INT8_DOT",
+        "MTPLX_SMODE_QSA_ROT8_MIN_BLOCKS",
+        "MTPLX_SMODE_DENSE_W4A8",
+        "MTPLX_SMODE_PREFILL_W4A8_FORCE_NAX",
+        "MTPLX_SMODE_PREFILL_W4A8_MIN_PROMPT_LEN",
+        "MTPLX_SMODE_MOE_A8_PREFILL",
+        "MTPLX_SMODE_MOE_A8_MIN_ROWS",
+        "MTPLX_SMODE_HC_VERIFY_Q4",
+        "MTPLX_SMODE_KV_QUANT",
+        "MTPLX_SMODE_KV_TAIL_TOKENS",
+        "MTPLX_SMODE_KV_CROSSOVER",
+        "MTPLX_SMODE_TIERED_KV_MIN_CONTEXT",
+        "MTPLX_NAX_VERIFY_INT8",
+        "MTPLX_NAX_VERIFY_QMM",
+        "MTPLX_NAX_VERIFY_MIN_ROWS",
+        "MTPLX_NAX_VERIFY_MAX_ROWS",
+        "MTPLX_NAX_VERIFY_MIN_N",
+        "MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH",
+        "MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP",
+        "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT",
     }
 )
 
@@ -635,8 +661,11 @@ def runtime_env_overrides_from_contract(contract: Mapping[str, Any] | None) -> d
     if not isinstance(contract, Mapping):
         return {}
     normalized = normalize_runtime_env_overrides(contract.get("runtime_env_overrides"))
-    # Pack contracts may never forge explicit CLI speculation opt-in.
+    # Pack contracts may never forge explicit CLI speculation opt-in or lossy S-Mode envs.
     normalized.pop("MTPLX_SPECULATION_MODE_EXPLICIT", None)
+    for _key in list(normalized):
+        if _key.startswith("MTPLX_SMODE_") or _key == "MTPLX_NAX_VERIFY_INT8":
+            normalized.pop(_key, None)
     return normalized
 
 

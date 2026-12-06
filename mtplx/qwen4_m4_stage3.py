@@ -1464,11 +1464,12 @@ def install_qwen4_m4_stage3(
     sample = mx.sin(mx.arange(4 * hidden, dtype=mx.float32) * 0.0009765625)
     sample = sample.reshape(1, 4, hidden).astype(stream_dtype)
     max_delta = 0.0
+    route_declined_reason: str | None = None
     for index, (layer, block, stage3, routed_down_reduce) in enumerate(plans):
         if route is not None:
             # The route head decides WHICH experts run. A near-tie that flips
             # is not a rounding-class difference, so this gate compares all
-            # three emitted tensors bit for bit, no tolerance, no fallback.
+            # three emitted tensors bit for bit, no tolerance.
             _route_kernel.check_input(sample.reshape(4, hidden), hidden=hidden)
             reference_route = _route_kernel.stock_route(block, sample)
             candidate_route = route(
@@ -1488,10 +1489,25 @@ def install_qwen4_m4_stage3(
             mx.eval(checks)
             for name, ok in zip(names, checks):
                 if not bool(ok.item()):
-                    raise ValueError(
+                    msg = (
                         f"{QWEN4_ROUTE_KERNEL_ENV} layer {index}: {name} is "
                         "not bit-exact with the stock routing scaffold"
                     )
+                    if os.environ.get("MTPLX_STRICT_CLAIMS", "").strip().lower() in {
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    }:
+                        raise ValueError(msg)
+                    print(
+                        f"[mtplx] WARNING: declined {msg}; keeping bit-exact stock routing",
+                        flush=True,
+                    )
+                    route_declined_reason = f"layer_{index}_{name}_not_bit_exact"
+                    route = None
+                    route_kernel_enabled = False
+                    break
         stock = None if routed_down_residual_tail_enabled else block(sample)
         reference = _m4_forward(block, sample, stage3)
         if routed_down_residual_tail_enabled:
@@ -1569,6 +1585,8 @@ def install_qwen4_m4_stage3(
         route_kernel_vec_lanes=route_kernel_vec_lanes,
         packing=packing,
     )
+    if route_declined_reason is not None:
+        report["route_declined_reason"] = route_declined_reason
     if routed_glu_enabled and routed_down_residual_tail_enabled:
         # Launch cut moe_shared: each layer's own packs are checked bit for
         # bit against the form just installed before that layer is bound.
