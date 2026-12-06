@@ -3,7 +3,10 @@ import XCTest
 @testable import MTPLXAppCore
 
 final class ComputeModeAndReceiptTests: XCTestCase {
-    func testComputeModeDefaultsToLosslessAndNormalizesAliases() {
+    func testComputeModeIsDefaultOrSModeAndNormalizesAliases() {
+        XCTAssertEqual(MTPLXComputeMode.allCases, [.lossless, .smodeStandard])
+        XCTAssertEqual(MTPLXComputeMode.defaultMode, .lossless)
+
         XCTAssertEqual(MTPLXComputeMode.normalized(nil), .lossless)
         XCTAssertEqual(MTPLXComputeMode.normalized(""), .lossless)
         XCTAssertEqual(MTPLXComputeMode.normalized("off"), .lossless)
@@ -11,72 +14,43 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(MTPLXComputeMode.normalized("unknown_junk"), .lossless)
         XCTAssertFalse(MTPLXComputeMode.lossless.isSMode)
         XCTAssertEqual(MTPLXComputeMode.lossless.cliArguments, [])
+        XCTAssertNil(MTPLXComputeMode.lossless.cliFlagDisplay)
 
         XCTAssertEqual(MTPLXComputeMode.normalized("s-mode"), .smodeStandard)
         XCTAssertEqual(MTPLXComputeMode.normalized("standard"), .smodeStandard)
         XCTAssertEqual(MTPLXComputeMode.normalized("smode_std"), .smodeStandard)
         XCTAssertTrue(MTPLXComputeMode.smodeStandard.isSMode)
         XCTAssertEqual(MTPLXComputeMode.smodeStandard.cliArguments, ["--s-mode"])
-
-        XCTAssertEqual(MTPLXComputeMode.normalized("extreme"), .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.normalized("smode_extreme"), .smodeExtreme)
-        XCTAssertTrue(MTPLXComputeMode.smodeExtreme.isSMode)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.cliArguments, ["--s-mode=extreme"])
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.cliFlagDisplay, "--s-mode")
     }
 
-    func testSModeRedDialDetentMappingDefaultOffAndFlagSerialization() {
-        // Law 2: strictly OFF (lossless) by default.
-        XCTAssertEqual(MTPLXComputeMode.defaultMode, .lossless)
-        XCTAssertFalse(MTPLXComputeMode.defaultMode.isSMode)
-        XCTAssertEqual(MTPLXComputeMode.defaultMode.detentIndex, 0)
-        XCTAssertEqual(MTPLXComputeMode.defaultMode.detentAngleDegrees, 0.0, accuracy: 1e-9)
-        XCTAssertNil(MTPLXComputeMode.defaultMode.cliFlagDisplay)
-        XCTAssertEqual(MTPLXComputeMode.defaultMode.cliArguments, [])
+    func testTheRetiredExtremeTierReadsAsSMode() {
+        for stored in ["smode_extreme", "extreme", " SMODE-EXTREME ", "Extreme"] {
+            XCTAssertEqual(MTPLXComputeMode.normalized(stored), .smodeStandard, stored)
+            XCTAssertTrue(MTPLXComputeMode.namesRetiredExtremeTier(stored), stored)
+        }
+        for stored in ["smode_std", "lossless", "", "s-mode"] {
+            XCTAssertFalse(MTPLXComputeMode.namesRetiredExtremeTier(stored), stored)
+        }
+        XCTAssertFalse(MTPLXComputeMode.namesRetiredExtremeTier(nil))
+        // No mode sends the flag the retired tier used.
+        for mode in MTPLXComputeMode.allCases {
+            XCTAssertFalse(mode.cliArguments.contains("--s-mode=extreme"))
+        }
+    }
 
-        // Exact 3 detents: Left (0°), Center (+45°), Right (+90°).
-        XCTAssertEqual(MTPLXComputeMode.allCases, [.lossless, .smodeStandard, .smodeExtreme])
-        XCTAssertEqual(MTPLXComputeMode.lossless.detentIndex, 0)
-        XCTAssertEqual(MTPLXComputeMode.smodeStandard.detentIndex, 1)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.detentIndex, 2)
-        XCTAssertEqual(MTPLXComputeMode.lossless.detentAngleDegrees, 0.0, accuracy: 1e-9)
-        XCTAssertEqual(MTPLXComputeMode.smodeStandard.detentAngleDegrees, 45.0, accuracy: 1e-9)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.detentAngleDegrees, 90.0, accuracy: 1e-9)
-
-        // Flag serialization strings.
-        XCTAssertNil(MTPLXComputeMode.lossless.cliFlagDisplay)
-        XCTAssertEqual(MTPLXComputeMode.smodeStandard.cliFlagDisplay, "--s-mode")
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.cliFlagDisplay, "--s-mode=extreme")
-
-        // Continuous angle snapping thresholds (22.5° and 67.5°).
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(-15.0), .lossless)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(0.0), .lossless)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(22.4), .lossless)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(22.5), .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(45.0), .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(67.4), .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(67.5), .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(90.0), .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentAngle(135.0), .smodeExtreme)
-
-        // Radial drag-point polar angle mapping around 12 o'clock top crown.
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: -10, deltaY: -10), 0.0, accuracy: 0.01)
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 0, deltaY: -10), 45.0, accuracy: 0.01)
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 10, deltaY: -10), 90.0, accuracy: 0.01)
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: -10, deltaY: 0), 0.0, accuracy: 0.01)
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 10, deltaY: 0), 90.0, accuracy: 0.01)
-        XCTAssertEqual(MTPLXComputeMode.detentAngle(forDragDeltaX: 0, deltaY: 0), 45.0, accuracy: 0.01)
-
-        // Clamped keyboard/VoiceOver stepping & direct-tap cycling.
-        XCTAssertEqual(MTPLXComputeMode.lossless.stepped(by: -1), .lossless)
-        XCTAssertEqual(MTPLXComputeMode.lossless.stepped(by: 1), .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.smodeStandard.stepped(by: 1), .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.stepped(by: 1), .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.stepped(by: -1), .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.lossless.nextCycled, .smodeStandard)
-        XCTAssertEqual(MTPLXComputeMode.smodeStandard.nextCycled, .smodeExtreme)
-        XCTAssertEqual(MTPLXComputeMode.smodeExtreme.nextCycled, .lossless)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentIndex(-4), .lossless)
-        XCTAssertEqual(MTPLXComputeMode.fromDetentIndex(99), .smodeExtreme)
+    func testTheControlIsNamedDefaultAndCarriesTheApprovedWording() {
+        L10n.activate(.english)
+        XCTAssertEqual(MTPLXComputeMode.lossless.title, "Default")
+        XCTAssertEqual(MTPLXComputeMode.smodeStandard.title, "S-Mode")
+        XCTAssertEqual(
+            MTPLXComputeMode.lossless.explanation,
+            "Bit-faithful, lossless verification matching the quantized model weights exactly."
+        )
+        XCTAssertEqual(
+            MTPLXComputeMode.smodeStandard.explanation,
+            "Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode."
+        )
     }
 
     func testConfigurationDefaultsToLosslessAndRoundTripsComputeMode() throws {
@@ -84,10 +58,10 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(defaults.computeMode, "lossless")
 
         var custom = defaults
-        custom.computeMode = MTPLXComputeMode.smodeExtreme.rawValue
+        custom.computeMode = MTPLXComputeMode.smodeStandard.rawValue
         let data = try JSONEncoder().encode(custom)
         let decoded = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: data)
-        XCTAssertEqual(decoded.computeMode, "smode_extreme")
+        XCTAssertEqual(decoded.computeMode, "smode_std")
 
         // Older config JSON without compute_mode fails closed to lossless.
         let legacyJSON = Data("{\"port\": 8000}".utf8)
@@ -95,7 +69,18 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(legacy.computeMode, "lossless")
     }
 
-    func testCommandBuilderPassesSModeFlagsOnlyWhenOptedIn() throws {
+    func testAStoredExtremeTierMigratesToSModeAndIsWrittenBackAsSMode() throws {
+        let stored = Data("{\"compute_mode\": \"smode_extreme\"}".utf8)
+        let decoded = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: stored)
+        XCTAssertEqual(decoded.computeMode, "smode_std")
+
+        let rewritten = try JSONEncoder().encode(decoded)
+        let text = try XCTUnwrap(String(data: rewritten, encoding: .utf8))
+        XCTAssertFalse(text.contains("smode_extreme"), "the retired tier must not be written again")
+        XCTAssertTrue(text.contains("smode_std"))
+    }
+
+    func testCommandBuilderPassesSModeFlagOnlyWhenOptedIn() throws {
         let builder = MTPLXCommandBuilder()
         let base = MTPLXAppConfiguration(
             executablePath: "/usr/bin/env",
@@ -105,19 +90,21 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         let losslessInvocation = try builder.buildServeCommand(configuration: base)
         XCTAssertFalse(
             losslessInvocation.arguments.contains(where: { $0.hasPrefix("--s-mode") }),
-            "Lossless default must never pass --s-mode"
+            "Default must never pass --s-mode"
         )
 
         var std = base
         std.computeMode = MTPLXComputeMode.smodeStandard.rawValue
         let stdInvocation = try builder.buildServeCommand(configuration: std)
-        XCTAssertTrue(stdInvocation.arguments.contains("--s-mode"))
-        XCTAssertFalse(stdInvocation.arguments.contains("--s-mode=extreme"))
+        XCTAssertEqual(stdInvocation.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
 
-        var extreme = base
-        extreme.computeMode = MTPLXComputeMode.smodeExtreme.rawValue
-        let extremeInvocation = try builder.buildServeCommand(configuration: extreme)
-        XCTAssertTrue(extremeInvocation.arguments.contains("--s-mode=extreme"))
+        // A settings file that still names the retired tier launches S-Mode.
+        let stored = Data(
+            "{\"compute_mode\": \"smode_extreme\", \"executable_path\": \"/usr/bin/env\"}".utf8
+        )
+        let migrated = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: stored)
+        let migratedInvocation = try builder.buildServeCommand(configuration: migrated)
+        XCTAssertEqual(migratedInvocation.arguments.filter { $0.hasPrefix("--s-mode") }, ["--s-mode"])
     }
 
     func testHealthPayloadDecodesC6RuntimeReceiptAndEnergyUnavailableFallback() throws {
@@ -207,12 +194,130 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         let fallback = try JSONDecoder().decode(HealthPayload.self, from: Data(fallbackJSON.utf8))
         XCTAssertFalse(fallback.effectiveNativeEngineActive)
         XCTAssertEqual(fallback.effectiveComputeMode, .lossless)
-        XCTAssertEqual(fallback.effectiveNativeRoundPct, 0.0)
+        // No round total behind the figure: nothing is claimed.
+        XCTAssertNil(fallback.effectiveNativeRoundPct)
         XCTAssertEqual(fallback.effectiveTopDeclineReason, "module_missing")
         XCTAssertNil(fallback.effectiveEnergyJoules)
         XCTAssertNil(fallback.effectiveEnergyJoulesPerToken(completionTokens: 100))
         XCTAssertEqual(fallback.formattedEnergyReadout, "Unavailable")
         XCTAssertEqual(fallback.formattedEnergyPerTokenReadout(completionTokens: 100), "Unavailable")
+    }
+
+    private func health(_ extra: String) throws -> HealthPayload {
+        let json = """
+        {
+          "ok": true, "model": "m", "model_path": "/m", "generation_mode": "mtp",
+          "load_mtp": true, "mtp_enabled": true, "depth": 3, "profile": {},
+          "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3"
+          \(extra.isEmpty ? "" : ", " + extra)
+        }
+        """
+        return try JSONDecoder().decode(HealthPayload.self, from: Data(json.utf8))
+    }
+
+    func testAStageThatHasRunNothingReadsAsTwoDashesNeverOneHundred() throws {
+        XCTAssertEqual(NativeStageCoverage.text(nil), "--")
+        XCTAssertEqual(NativeStageCoverage.text(.nan), "--")
+        XCTAssertEqual(NativeStageCoverage.text(98.44), "98.4%")
+
+        // The daemon's shape before the first request: zero totals, null shares.
+        let idle = try health("""
+          "prefill_native_steps": 0, "prefill_total_steps": 0, "prefill_native_pct": null,
+          "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": null,
+          "verify_native_rounds": 0, "verify_total_rounds": 0, "verify_native_pct": null,
+          "native_round_pct": null, "decline_counters": {}
+        """)
+        XCTAssertNil(idle.effectiveNativeRoundPct)
+        XCTAssertNil(idle.nativeStageCoverage.prefillNativePct)
+        XCTAssertNil(idle.nativeStageCoverage.draftNativePct)
+        XCTAssertNil(idle.nativeStageCoverage.verifyNativePct)
+        XCTAssertTrue(idle.effectiveDeclineCounters.isEmpty)
+
+        // A daemon that reports 100 with no rounds behind it proves nothing.
+        let fabricated = try health("""
+          "draft_total_rounds": 0, "draft_native_pct": 100.0,
+          "verify_total_rounds": 0, "verify_native_pct": 100.0,
+          "native_round_pct": 100.0
+        """)
+        XCTAssertNil(fabricated.effectiveNativeRoundPct)
+        XCTAssertEqual(NativeStageCoverage.text(fabricated.effectiveNativeRoundPct), "--")
+        XCTAssertNil(fabricated.nativeStageCoverage.draftNativePct)
+        XCTAssertNil(fabricated.nativeStageCoverage.verifyNativePct)
+
+        // The same from an older daemon: one figure, and no round total.
+        let legacyNoRounds = try health("\"native_round_pct\": 100.0")
+        XCTAssertNil(legacyNoRounds.effectiveNativeRoundPct)
+        let legacyZeroRounds = try health("""
+          "runtime_receipt": {"native_round_pct": 100.0, "total_rounds": 0}
+        """)
+        XCTAssertNil(legacyZeroRounds.effectiveNativeRoundPct)
+    }
+
+    func testNativeRoundShareIsTheSmallerOfDraftAndVerify() throws {
+        let both = try health("""
+          "prefill_native_steps": 40, "prefill_total_steps": 40, "prefill_native_pct": 100.0,
+          "draft_native_rounds": 90, "draft_total_rounds": 100, "draft_native_pct": 90.0,
+          "verify_native_rounds": 99, "verify_total_rounds": 100, "verify_native_pct": 99.0,
+          "native_round_pct": 99.0
+        """)
+        // Never verify alone while a draft stage ran: the weaker stage is the figure.
+        XCTAssertEqual(both.effectiveNativeRoundPct, 90.0)
+        XCTAssertEqual(both.nativeStageCoverage.prefillNativePct, 100.0)
+        XCTAssertEqual(both.nativeStageCoverage.draftNativePct, 90.0)
+        XCTAssertEqual(both.nativeStageCoverage.verifyNativePct, 99.0)
+
+        // A model that does not draft: verify alone.
+        let verifyOnly = try health("""
+          "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": null,
+          "verify_native_rounds": 197, "verify_total_rounds": 200, "verify_native_pct": 98.5
+        """)
+        XCTAssertEqual(verifyOnly.effectiveNativeRoundPct, 98.5)
+        XCTAssertNil(verifyOnly.nativeStageCoverage.draftNativePct)
+
+        // Draft ran, verify has not: no figure yet.
+        let draftOnly = try health("""
+          "draft_total_rounds": 12, "draft_native_pct": 100.0,
+          "verify_total_rounds": 0, "verify_native_pct": null
+        """)
+        XCTAssertNil(draftOnly.effectiveNativeRoundPct)
+
+        // The receipt wins over the top level when both are sent.
+        let receipt = try health("""
+          "draft_total_rounds": 10, "draft_native_pct": 50.0,
+          "verify_total_rounds": 10, "verify_native_pct": 50.0,
+          "runtime_receipt": {
+            "draft_total_rounds": 10, "draft_native_pct": 80.0,
+            "verify_total_rounds": 10, "verify_native_pct": 70.0
+          }
+        """)
+        XCTAssertEqual(receipt.effectiveNativeRoundPct, 70.0)
+    }
+
+    func testFallbackCountersAreRankedAndAWrongTypedEntryDropsOnlyItself() throws {
+        let payload = try health("""
+          "decline_counters": {
+            "image_request_not_dense": 2, "warmup": 7, "never_happened": 0,
+            "alpha_tie": 2, "bad_entry": "many"
+          },
+          "smode_runtime": {
+            "mode": "smode_std", "speculation_active": "mtp", "attention_quant_active": "hc-q8",
+            "kv_quant_active": "off", "ngram_table_active": "ssd"
+          }
+        """)
+        XCTAssertEqual(payload.effectiveDeclineCounters.map(\.reason), ["warmup", "alpha_tie", "image_request_not_dense"])
+        XCTAssertEqual(payload.effectiveDeclineCounters.map(\.count), [7, 2, 2])
+        XCTAssertEqual(payload.effectiveTopDeclineReason, "warmup")
+        let runtime = try XCTUnwrap(payload.effectiveSModeRuntime)
+        XCTAssertEqual(runtime.speculationActive, "mtp")
+        XCTAssertEqual(runtime.attentionQuantActive, "hc-q8")
+        XCTAssertEqual(runtime.ngramTablePlacement, .ssd)
+
+        // An `smode_runtime` or `decline_counters` of the wrong shape must not
+        // make /health undecodable: the liveness watchdog reads the same payload.
+        let malformed = try health("\"decline_counters\": 3, \"smode_runtime\": \"on\", \"draft_total_rounds\": \"x\"")
+        XCTAssertTrue(malformed.effectiveDeclineCounters.isEmpty)
+        XCTAssertNil(malformed.effectiveSModeRuntime?.ngramTablePlacement)
+        XCTAssertNil(malformed.effectiveNativeRoundPct)
     }
 
     func testRedV3BadgeStrictLiveGatingRequiresActiveApi2AndNonEmptyRoutes() throws {

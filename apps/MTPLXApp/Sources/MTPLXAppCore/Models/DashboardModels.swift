@@ -583,11 +583,11 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
 /// instead of relying on whether `latest.decode_tok_s` happens to be
 /// non-nil at any given instant:
 ///
-/// - `.absent` — no decode reading observed this daemon run (idle
+/// - `.absent` - no decode reading observed this daemon run (idle
 ///   between launch and the first request).
-/// - `.live(value)` — there is an in-flight request and decode tokens
+/// - `.live(value)` - there is an in-flight request and decode tokens
 ///   are actively streaming.
-/// - `.held(value, completedAt:)` — the most recent request has
+/// - `.held(value, completedAt:)` - the most recent request has
 ///   completed; the gauge holds at the request's final average until
 ///   another request starts or the daemon stops.
 public enum HeadlineDecodeReading: Equatable, Sendable {
@@ -1207,7 +1207,7 @@ public struct MemoryPlanStatus: Codable, Equatable, Sendable {
     public var usableBytes: Int?
     public var modelWeightsBytes: Int?
     /// Flash-Next n-gram table bytes when it streams from SSD (file-backed,
-    /// reclaimable — deliberately NOT in weights or Active). Nil/0 for
+    /// reclaimable - deliberately NOT in weights or Active). Nil/0 for
     /// every other model and when the table is RAM-resident.
     public var ngramTableStreamedBytes: Int?
     public var contextWindowFit: Int?
@@ -1471,6 +1471,22 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var energySource: String?
     public var energyJoules: Double?
     public var energyJoulesPerToken: Double?
+    /// Stage coverage (`/health` `prefill_native_pct`, `draft_native_pct`,
+    /// `verify_native_pct` and their counts), each read leniently. The same
+    /// keys inside `runtime_receipt` win when both are sent.
+    public var prefillNativeSteps: LenientHealthValue<Int>?
+    public var prefillTotalSteps: LenientHealthValue<Int>?
+    public var prefillNativePct: LenientHealthValue<Double>?
+    public var draftNativeRounds: LenientHealthValue<Int>?
+    public var draftTotalRounds: LenientHealthValue<Int>?
+    public var draftNativePct: LenientHealthValue<Double>?
+    public var verifyNativeRounds: LenientHealthValue<Int>?
+    public var verifyTotalRounds: LenientHealthValue<Int>?
+    public var verifyNativePct: LenientHealthValue<Double>?
+    /// How often each fallback was taken, by reason (`decline_counters`).
+    public var declineCounters: DeclineCounters?
+    /// What the daemon actually runs under the selected mode (`smode_runtime`).
+    public var smodeRuntime: SModeRuntimeHealth?
 
     /// Detailed `/health` `"native_engine"` report from `mtplx/engine/sites.py`.
     public struct NativeEngineHealthPayload: Codable, Equatable, Sendable {
@@ -1534,7 +1550,11 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         }
 
         public var abiVersion: Int?
-        public var engineActive: Bool
+        /// Nil when the daemon leaves it out. Optional so a receipt
+        /// without it cannot make `/health` undecodable: the liveness
+        /// watchdog reads the same payload and would count a live
+        /// daemon as gone.
+        public var engineActive: Bool?
         public var engineVersion: String?
         public var engineApiVersion: Int?
         public var computeMode: String?
@@ -1559,10 +1579,21 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         public var energySource: String?
         public var energyJoules: Double?
         public var energyJoulesPerToken: Double?
+        public var prefillNativeSteps: LenientHealthValue<Int>?
+        public var prefillTotalSteps: LenientHealthValue<Int>?
+        public var prefillNativePct: LenientHealthValue<Double>?
+        public var draftNativeRounds: LenientHealthValue<Int>?
+        public var draftTotalRounds: LenientHealthValue<Int>?
+        public var draftNativePct: LenientHealthValue<Double>?
+        public var verifyNativeRounds: LenientHealthValue<Int>?
+        public var verifyTotalRounds: LenientHealthValue<Int>?
+        public var verifyNativePct: LenientHealthValue<Double>?
+        public var declineCounters: DeclineCounters?
+        public var smodeRuntime: SModeRuntimeHealth?
 
         public init(
             abiVersion: Int? = 1,
-            engineActive: Bool,
+            engineActive: Bool? = nil,
             engineVersion: String? = nil,
             engineApiVersion: Int? = nil,
             computeMode: String? = nil,
@@ -1643,6 +1674,17 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             case energySource = "energy_source"
             case energyJoules = "energy_joules"
             case energyJoulesPerToken = "energy_joules_per_token"
+            case prefillNativeSteps = "prefill_native_steps"
+            case prefillTotalSteps = "prefill_total_steps"
+            case prefillNativePct = "prefill_native_pct"
+            case draftNativeRounds = "draft_native_rounds"
+            case draftTotalRounds = "draft_total_rounds"
+            case draftNativePct = "draft_native_pct"
+            case verifyNativeRounds = "verify_native_rounds"
+            case verifyTotalRounds = "verify_total_rounds"
+            case verifyNativePct = "verify_native_pct"
+            case declineCounters = "decline_counters"
+            case smodeRuntime = "smode_runtime"
         }
     }
 
@@ -1689,9 +1731,9 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         for route in nativeEngine?.activeRoutes ?? [] {
             appendRoute(route)
         }
-        for route in nativeEngine?.serves ?? [] {
-            appendRoute(route)
-        }
+        // `native_engine.serves` is what the engine could serve, not what
+        // it is serving: counting it lit the badge for a model that ran
+        // entirely on the fallback path.
         if let sites = nativeEngine?.sites {
             for name in sites.keys.sorted() {
                 appendRoute(name)
@@ -1715,16 +1757,53 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return !effectiveActiveV3Routes.isEmpty
     }
 
-    /// Percentage of rounds executed natively on the Metal engine.
+    /// Stage coverage as the daemon reports it, `runtime_receipt` first.
+    public var nativeStageCoverage: NativeStageCoverage {
+        let receipt = runtimeReceipt
+        return NativeStageCoverage(
+            prefillTotalSteps: receipt?.prefillTotalSteps?.value ?? prefillTotalSteps?.value,
+            prefillNativePct: receipt?.prefillNativePct?.value ?? prefillNativePct?.value,
+            draftTotalRounds: receipt?.draftTotalRounds?.value ?? draftTotalRounds?.value,
+            draftNativePct: receipt?.draftNativePct?.value ?? draftNativePct?.value,
+            verifyTotalRounds: receipt?.verifyTotalRounds?.value ?? verifyTotalRounds?.value,
+            verifyNativePct: receipt?.verifyNativePct?.value ?? verifyNativePct?.value
+        )
+    }
+
+    /// Share of rounds that ran on the Metal engine, or nil when no round
+    /// has run: a daemon that has served nothing has no percentage, and the
+    /// app shows "--" for it, never 100.
+    ///
+    /// From the stage counts where the daemon sends them (the smaller of
+    /// draft and verify, or verify alone for a model that does not draft).
+    /// A daemon from before the stage counts sends one figure, which is
+    /// kept only when it also reports at least one round.
     public var effectiveNativeRoundPct: Double? {
-        runtimeReceipt?.nativeRoundPct ?? nativeRoundPct
+        let stages = nativeStageCoverage
+        if stages.reportsRounds {
+            return stages.nativeRoundPct
+        }
+        guard let total = runtimeReceipt?.totalRounds, total > 0 else {
+            return nil
+        }
+        return runtimeReceipt?.nativeRoundPct ?? nativeRoundPct
+    }
+
+    /// Every fallback the daemon counted, most frequent first.
+    public var effectiveDeclineCounters: [(reason: String, count: Int)] {
+        (runtimeReceipt?.declineCounters ?? declineCounters)?.ranked ?? []
+    }
+
+    /// What the daemon runs under the selected mode, if it says.
+    public var effectiveSModeRuntime: SModeRuntimeHealth? {
+        runtimeReceipt?.smodeRuntime ?? smodeRuntime
     }
 
     /// Top decline reason reported by the native engine, if any.
     public var effectiveTopDeclineReason: String? {
         let raw = runtimeReceipt?.topDeclineReason ?? topDeclineReason
-        guard let raw, !raw.isEmpty else { return nil }
-        return raw
+        if let raw, !raw.isEmpty { return raw }
+        return effectiveDeclineCounters.first?.reason
     }
 
     /// Resolved energy telemetry source (`ioreport`, `powermetrics`, or `unavailable`).
@@ -1850,6 +1929,177 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case energySource = "energy_source"
         case energyJoules = "energy_joules"
         case energyJoulesPerToken = "energy_joules_per_token"
+        case prefillNativeSteps = "prefill_native_steps"
+        case prefillTotalSteps = "prefill_total_steps"
+        case prefillNativePct = "prefill_native_pct"
+        case draftNativeRounds = "draft_native_rounds"
+        case draftTotalRounds = "draft_total_rounds"
+        case draftNativePct = "draft_native_pct"
+        case verifyNativeRounds = "verify_native_rounds"
+        case verifyTotalRounds = "verify_total_rounds"
+        case verifyNativePct = "verify_native_pct"
+        case declineCounters = "decline_counters"
+        case smodeRuntime = "smode_runtime"
+    }
+}
+
+/// One `/health` number read on its own. A value of the wrong type reads
+/// as nil and never makes `/health` undecodable: the liveness watchdog
+/// would count a live daemon as gone.
+public struct LenientHealthValue<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    public var value: Value?
+
+    public init(_ value: Value? = nil) {
+        self.value = value
+    }
+
+    public init(from decoder: Decoder) {
+        value = try? decoder.singleValueContainer().decode(Value.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let value {
+            try container.encode(value)
+        } else {
+            try container.encodeNil()
+        }
+    }
+}
+
+/// `/health` `decline_counters`: how many times each fallback was taken,
+/// by reason. Read leniently; an entry that is not a count is skipped.
+public struct DeclineCounters: Codable, Equatable, Sendable {
+    public var counts: [String: Int]
+
+    public init(_ counts: [String: Int] = [:]) {
+        self.counts = counts
+    }
+
+    public init(from decoder: Decoder) {
+        let raw = (try? decoder.singleValueContainer().decode([String: JSONValue].self)) ?? [:]
+        counts = raw.compactMapValues { value in
+            guard let number = value.doubleValue, number.isFinite, number >= 0 else { return nil }
+            return Int(number)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(counts)
+    }
+
+    /// Fallbacks that happened at least once, most frequent first; ties in
+    /// name order so the list holds still between polls.
+    public var ranked: [(reason: String, count: Int)] {
+        counts
+            .filter { $0.value > 0 }
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .map { (reason: $0.key, count: $0.value) }
+    }
+
+    public var total: Int {
+        counts.values.reduce(0, +)
+    }
+}
+
+/// `/health` `smode_runtime`: what the daemon actually runs under the
+/// selected mode. Every field is optional and read on its own.
+public struct SModeRuntimeHealth: Codable, Equatable, Sendable {
+    public var mode: String?
+    public var speculationActive: String?
+    public var attentionQuantActive: String?
+    public var kvQuantActive: String?
+    public var ngramTableActive: String?
+
+    public init(
+        mode: String? = nil,
+        speculationActive: String? = nil,
+        attentionQuantActive: String? = nil,
+        kvQuantActive: String? = nil,
+        ngramTableActive: String? = nil
+    ) {
+        self.mode = mode
+        self.speculationActive = speculationActive
+        self.attentionQuantActive = attentionQuantActive
+        self.kvQuantActive = kvQuantActive
+        self.ngramTableActive = ngramTableActive
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case speculationActive = "speculation_active"
+        case attentionQuantActive = "attention_quant_active"
+        case kvQuantActive = "kv_quant_active"
+        case ngramTableActive = "ngram_table_active"
+    }
+
+    public init(from decoder: Decoder) {
+        self.init()
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        func text(_ key: CodingKeys) -> String? {
+            guard let raw = try? container.decodeIfPresent(String.self, forKey: key) else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        mode = text(.mode)
+        speculationActive = text(.speculationActive)
+        attentionQuantActive = text(.attentionQuantActive)
+        kvQuantActive = text(.kvQuantActive)
+        ngramTableActive = text(.ngramTableActive)
+    }
+
+    /// Where the n-gram table lives now, when the daemon names one of the
+    /// two places.
+    public var ngramTablePlacement: MTPLXNgramTableMode? {
+        guard let ngramTableActive else { return nil }
+        let placement = MTPLXNgramTableMode.normalized(ngramTableActive)
+        return placement == .auto ? nil : placement
+    }
+}
+
+/// Share of the work each stage ran on the Metal engine. A stage that has
+/// run nothing has no percentage (nil), which the app shows as "--".
+public struct NativeStageCoverage: Equatable, Sendable {
+    public let prefillNativePct: Double?
+    public let draftNativePct: Double?
+    public let verifyNativePct: Double?
+    /// True when the daemon sends the draft or verify round counts.
+    public let reportsRounds: Bool
+    /// The smaller of draft and verify; verify alone for a model that does
+    /// not draft; nil before the first round.
+    public let nativeRoundPct: Double?
+
+    public init(
+        prefillTotalSteps: Int?,
+        prefillNativePct: Double?,
+        draftTotalRounds: Int?,
+        draftNativePct: Double?,
+        verifyTotalRounds: Int?,
+        verifyNativePct: Double?
+    ) {
+        func measured(_ pct: Double?, total: Int?) -> Double? {
+            guard let pct, pct.isFinite, let total, total > 0 else { return nil }
+            return pct
+        }
+        let prefill = measured(prefillNativePct, total: prefillTotalSteps)
+        let draft = measured(draftNativePct, total: draftTotalRounds)
+        let verify = measured(verifyNativePct, total: verifyTotalRounds)
+        self.prefillNativePct = prefill
+        self.draftNativePct = draft
+        self.verifyNativePct = verify
+        reportsRounds = draftTotalRounds != nil || verifyTotalRounds != nil
+        if (draftTotalRounds ?? 0) > 0, (verifyTotalRounds ?? 0) > 0 {
+            nativeRoundPct = draft.flatMap { draft in verify.map { min(draft, $0) } }
+        } else {
+            nativeRoundPct = verify
+        }
+    }
+
+    /// "98.4%" for a measured stage, "--" for one that has run nothing.
+    public static func text(_ pct: Double?) -> String {
+        guard let pct, pct.isFinite else { return "--" }
+        return String(format: "%.1f%%", pct)
     }
 }
 
@@ -2090,7 +2340,7 @@ public struct DashboardSnapshot: Codable, Equatable, Sendable {
     public var memoryPlan: MemoryPlanStatus?
     /// The guard's action ring (pressure trims, ceiling evictions). The
     /// level alone says "the allocator ran close to its limit for a tick";
-    /// only these events say caches were actually shed — the banner must
+    /// only these events say caches were actually shed - the banner must
     /// not claim shedding without one (2026-08-28: warning-level ticks
     /// during multi-session prefill showed the shedding banner while the
     /// ring was empty).
@@ -2153,7 +2403,7 @@ public struct MemoryGuardEvent: Codable, Equatable, Sendable {
         case bankEntriesEvicted = "bank_entries_evicted"
     }
 
-    /// True when this event represents caches actually being given back —
+    /// True when this event represents caches actually being given back -
     /// entries evicted, or the allocation-failure shed (which always
     /// clears the allocator cache even at zero evictions).
     public var didShed: Bool {

@@ -6,14 +6,14 @@ import MTPLXAppCore
 //
 // MTPLX V1 dashboard surfaces. The bottom-bar order mirrors how a
 // customer thinks about the engine: what's happening NOW (Live), what
-// just happened across requests and cache (Activity — merged from the
+// just happened across requests and cache (Activity - merged from the
 // V0 Cache + Requests pair so the dashboard stops reading like a
 // debug console), what hardware/thermals look like (System), what to
-// BUILD (Forge — the MTP-model creation surface), and how to
+// BUILD (Forge - the MTP-model creation surface), and how to
 // configure everything (Settings).
 //
 // Tab dispatch lives in `DashboardSurface` (ContentView.swift). The
-// bottom bar and Cmd-1..N auto-derive from `AppTab.allCases` — adding
+// bottom bar and Cmd-1..N auto-derive from `AppTab.allCases` - adding
 // or removing a case Just Works for those two surfaces.
 //
 // Backward compatibility: the old `.cache` and `.requests` raw values
@@ -63,7 +63,7 @@ enum AppTab: String, Hashable, CaseIterable, Identifiable, Sendable {
 //
 // Two top-level surfaces the window can show: the live monitoring
 // dashboard (default, existing behaviour) and the in-app chat surface
-// (new). Surfaces are mutually exclusive at the root — the chrome
+// (new). Surfaces are mutually exclusive at the root - the chrome
 // toggle and the daemon-ready handoff for `.chat` flip this. The
 // existing `selection: AppTab` still controls which dashboard tab is
 // visible when `primaryMode == .dashboard`.
@@ -136,7 +136,7 @@ final class AppRouter: ObservableObject {
             UserDefaults.standard.set(settingsSection.rawValue, forKey: Self.settingsSectionKey)
         }
     }
-    /// Which top-level surface the window shows. Session-local — NOT
+    /// Which top-level surface the window shows. Session-local - NOT
     /// persisted to UserDefaults. Dashboard is always the home
     /// destination on launch; chat is something the user opens
     /// deliberately via the Play button or the Monitor/Chat toggle.
@@ -265,7 +265,7 @@ final class AppRouter: ObservableObject {
         benchmarkOverlayPresented = true
     }
 
-    /// Close the benchmark overlay. Does NOT cancel an active run —
+    /// Close the benchmark overlay. Does NOT cancel an active run -
     /// the orchestrator keeps streaming behind the dismissed overlay.
     func closeBenchmark() {
         expandableSurface = .benchmark

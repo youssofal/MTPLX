@@ -7,7 +7,7 @@ import MTPLXAppCore
 // overlay. Shares the `PremiumPuckStyle` chassis with `LaunchButton`
 // so the two right-side controls read as a matched pair of polished
 // pucks (dual-ring chrome, radial inner fill, hover halo, press
-// collapse). The puck is a ButtonStyle — press state rides on
+// collapse). The puck is a ButtonStyle - press state rides on
 // `ButtonStyle.Configuration.isPressed`, not a `simultaneousGesture`,
 // so the click is delivered to the Button reliably.
 

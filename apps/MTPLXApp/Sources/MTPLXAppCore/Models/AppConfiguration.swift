@@ -56,8 +56,19 @@ public final class SettingsDecodeIssues: @unchecked Sendable {
 
     private let lock = NSLock()
     private var issues: [SettingsDecodeIssue] = []
+    private var notes: [String] = []
 
     public init() {}
+
+    /// A value that was read fine but moved to its replacement (a retired
+    /// tier), for the log. Not a degraded field.
+    public func note(_ text: String) {
+        lock.withLock { notes.append(text) }
+    }
+
+    public var allNotes: [String] {
+        lock.withLock { notes }
+    }
 
     public func record(path: [any CodingKey], error: Error) {
         let issue = SettingsDecodeIssue(
@@ -215,31 +226,47 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// the daemon as `--stream-stall-deadline-s`, because a LaunchServices
     /// app never sees a shell `export`.
     public var streamStallDeadlineSeconds: Double
-    /// Settings › Draft depth › Adaptive depth. On (the default) lets the
-    /// engine stop a draft early when the next token is unlikely to be
-    /// accepted; off drafts to the slider's depth every cycle. Applied
-    /// live through `/v1/mtplx/settings` and passed at launch as an
-    /// explicit `--adaptive-policy none`, because the engine injects
-    /// `expected_value` for every family that supports the policy.
-    /// Adaptive depth switch. `nil` keeps the launch target's own preset
-    /// (Pi and Hermes name the expected-value policy, chat and the other
-    /// targets pass no policy); `true` names the policy at launch;
-    /// `false` passes an explicit `none`.
+    /// Adaptive depth, an Advanced Settings override. On lets the engine
+    /// stop a draft early when the next token is unlikely to be accepted;
+    /// off drafts to the full depth every cycle. Applied live through
+    /// `/v1/mtplx/settings`. `nil` keeps the launch target's own preset;
+    /// `true` names the expected-value policy at launch; `false` passes an
+    /// explicit `none`. Like every Advanced override it reaches the launch
+    /// only in Advanced mode (`effectiveAdaptiveDepth`).
     public var adaptiveDepth: Bool?
     public var ramSessionCachePolicy: String
     public var ramSessionBlockPrefixRestore: Bool
     public var ramSessionCacheMaxEntries: Int
     public var ramSessionCacheMaxSize: String
     public var ramSessionCachePerSessionMaxSize: String
+    /// KV cache width, an Advanced Settings override (`mtplx serve
+    /// --kv-quant`): "off" (the model's own width), "q8" or "q4".
     public var pagedKVQuantization: String
-    /// The speed and quality dial (`mtplx serve --precision`): "quality"
-    /// (the model's full output, the default), "balanced" or "speed". What
-    /// a position does depends on the model and the Mac (`mtplx precision`).
-    public var precision: String
-    /// Opt-in immutable compute mode (`mtplx serve --s-mode` / `--s-mode=extreme`):
-    /// "lossless" (default, OFF), "smode_std", or "smode_extreme". Changing it
-    /// always restarts the daemon.
+    /// `Default | S-Mode` (`mtplx serve --s-mode`): "lossless" (Default,
+    /// exact) or "smode_std". Changing it restarts the daemon.
     public var computeMode: String
+    /// Whether the Advanced Settings overrides apply: "simple" (the
+    /// engine's defaults) or "advanced". The overrides are `profile`,
+    /// `adaptiveDepth`, `pagedKVQuantization`, `speculationMode`,
+    /// `attentionQuant`, `ngramPrewarm` and `draftDepth`; each is kept
+    /// while the page is in Simple mode and sent only in Advanced mode.
+    public var modelControlsMode: String
+    /// Advanced override (`mtplx serve --speculation`): "auto", "mtp",
+    /// "block-drafter" or "off".
+    public var speculationMode: String
+    /// Advanced override (`mtplx serve --attention-quant`): "auto",
+    /// "exact", "hc-q8" or "hc-q4".
+    public var attentionQuant: String
+    /// Where the n-gram table lives (`mtplx serve --ngram-table`): "auto",
+    /// "gpu" (RAM) or "ssd" (Storage). Shown at the top of Settings > Model
+    /// for the models that have a table, and sent whenever it is not Auto.
+    public var ngramTableMode: String
+    /// Advanced override (`mtplx serve --ngram-prewarm`): "auto", "all"
+    /// or "off".
+    public var ngramPrewarm: String
+    /// Advanced override: a draft depth pinned for every launch target
+    /// (`mtplx serve --depth`). `nil` keeps the target's own depth.
+    public var draftDepth: Int?
     public var ssdSessionCache: String
     public var ssdSessionCacheDir: String?
     public var ssdSessionCacheMaxSize: String
@@ -323,7 +350,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// renamed outside MTPLXApp.
     public var lastHermesSessionTitle: String?
     /// Timestamp when the user finished the first-launch onboarding
-    /// flow. `nil` means onboarding has not yet been completed — the
+    /// flow. `nil` means onboarding has not yet been completed - the
     /// app gates the entire shell on this and renders the onboarding
     /// experience instead. Set once at the end of `FinishStep` and
     /// never cleared by the runtime.
@@ -332,7 +359,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// Language step stamps it for new installs; every install that
     /// finished onboarding before that step existed (pre-2.11) is asked
     /// once, on the first launch after the update, by the language
-    /// prompt sheet — and stamped no matter how the sheet was closed.
+    /// prompt sheet - and stamped no matter how the sheet was closed.
     /// `nil` means "never asked". Never cleared by the runtime.
     public var languagePromptCompletedAt: Date?
     /// Launches of the app's own server that reached a loaded, ready model
@@ -405,16 +432,17 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// in catalog order; entries that name no row right now (a model on a
     /// drive that is not connected) keep their place for when it returns.
     public var modelOrder: [String]
-    /// Experimental Overdrive: the GPU clock tier and thermal governor the
-    /// daemon runs with (`mtplx serve --overdrive balanced|max`). Off is the
-    /// shipped default and sends no flag (a 2.12.0 runtime has none); the
-    /// launch unsets MTPLX_OVERDRIVE_MODE instead, so an inherited tier never
+    /// Overdrive: early fans and High Power Mode on AC power while the
+    /// daemon runs (`mtplx serve --overdrive balanced|max`). It works the
+    /// same on Default and S-Mode and changes no output. Off is the shipped
+    /// default and sends no flag (a 2.12.0 runtime has none); the launch
+    /// unsets MTPLX_OVERDRIVE_MODE instead, so an inherited tier never
     /// outranks the switch.
     public var overdriveMode: MTPLXOverdriveMode
 
     public init(
         executablePath: String? = nil,
-        model: String = MTPLXAppConfiguration.defaultLocalModelPath(),
+        model: String = MTPLXAppConfiguration.launchDefaultModelPath,
         profile: String = "auto",
         host: String = "127.0.0.1",
         port: Int = 8000,
@@ -440,8 +468,13 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ramSessionCacheMaxSize: String = "auto",
         ramSessionCachePerSessionMaxSize: String = "auto",
         pagedKVQuantization: String = "off",
-        precision: String = MTPLXPrecision.quality.rawValue,
         computeMode: String = MTPLXComputeMode.lossless.rawValue,
+        modelControlsMode: String = MTPLXModelControlsMode.simple.rawValue,
+        speculationMode: String = MTPLXSpeculationMode.auto.rawValue,
+        attentionQuant: String = MTPLXAttentionQuant.auto.rawValue,
+        ngramTableMode: String = MTPLXNgramTableMode.auto.rawValue,
+        ngramPrewarm: String = MTPLXNgramPrewarm.auto.rawValue,
+        draftDepth: Int? = nil,
         ssdSessionCache: String = "target-default",
         ssdSessionCacheDir: String? = nil,
         ssdSessionCacheMaxSize: String = "auto",
@@ -523,9 +556,14 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.ramSessionCacheMaxEntries = ramSessionCacheMaxEntries
         self.ramSessionCacheMaxSize = ramSessionCacheMaxSize
         self.ramSessionCachePerSessionMaxSize = ramSessionCachePerSessionMaxSize
-        self.pagedKVQuantization = pagedKVQuantization
-        self.precision = MTPLXPrecision.normalized(precision).rawValue
+        self.pagedKVQuantization = MTPLXKVQuant.normalized(pagedKVQuantization)
         self.computeMode = MTPLXComputeMode.normalized(computeMode).rawValue
+        self.modelControlsMode = MTPLXModelControlsMode.normalized(modelControlsMode).rawValue
+        self.speculationMode = MTPLXSpeculationMode.normalized(speculationMode).rawValue
+        self.attentionQuant = MTPLXAttentionQuant.normalized(attentionQuant).rawValue
+        self.ngramTableMode = MTPLXNgramTableMode.normalized(ngramTableMode).rawValue
+        self.ngramPrewarm = MTPLXNgramPrewarm.normalized(ngramPrewarm).rawValue
+        self.draftDepth = draftDepth
         self.ssdSessionCache = ssdSessionCache
         self.ssdSessionCacheDir = ssdSessionCacheDir
         self.ssdSessionCacheMaxSize = ssdSessionCacheMaxSize
@@ -605,6 +643,12 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             && starPromptCompletedAt == nil
             && successfulModelLoads >= Self.starPromptLoadThreshold
     }
+
+    /// `defaultLocalModelPath()` for this Mac, worked out once. A default
+    /// configuration is built on every settings decode and by every store
+    /// that starts from defaults, several times before the first frame; the
+    /// Mac's chip and memory do not change while the app runs.
+    public static let launchDefaultModelPath: String = defaultLocalModelPath()
 
     /// Fresh installs must be portable. Installed local copies are discovered
     /// by the model catalog; the default configuration should never point at
@@ -717,8 +761,8 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
 
     /// Persist a model folder the user chose into the picker, so switching
     /// back to it later is a click instead of the path again. Dedup is by
-    /// path (an entry that already points at this folder — forged, Hugging
-    /// Face, or local — is already its row and stays) and by id (a newly
+    /// path (an entry that already points at this folder - forged, Hugging
+    /// Face, or local - is already its row and stays) and by id (a newly
     /// chosen folder wins over an older folder of the same name). A
     /// catalog model's own install directory is never recorded: the
     /// catalog row already launches it.
@@ -821,8 +865,13 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case ramSessionCacheMaxSize = "ram_session_cache_max_size"
         case ramSessionCachePerSessionMaxSize = "ram_session_cache_per_session_max_size"
         case pagedKVQuantization = "paged_kv_quantization"
-        case precision
         case computeMode = "compute_mode"
+        case modelControlsMode = "model_controls_mode"
+        case speculationMode = "speculation_mode"
+        case attentionQuant = "attention_quant"
+        case ngramTableMode = "ngram_table_mode"
+        case ngramPrewarm = "ngram_prewarm"
+        case draftDepth = "draft_depth"
         case ssdSessionCache = "ssd_session_cache"
         case ssdSessionCacheDir = "ssd_session_cache_dir"
         case ssdSessionCacheMaxSize = "ssd_session_cache_max_size"
@@ -875,6 +924,12 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case overdriveMode = "overdrive_mode"
     }
 
+    /// Keys older builds wrote that this build reads once and never writes.
+    private enum RetiredCodingKeys: String, CodingKey {
+        /// The Speed and quality dial ("quality", "balanced", "speed").
+        case precision
+    }
+
     /// Field-lenient decoder. A missing key falls back to the default, and
     /// so does a wrong-typed or malformed value: one bad field (a hand edit,
     /// a downgrade after a newer build changed a type, a future record
@@ -883,8 +938,8 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// then overwrite their custom models, API key, tuned records and
     /// mirror settings with defaults. Each degraded field is reported to the
     /// `SettingsDecodeIssues` collector when the decoder carries one. The
-    /// only failures that still throw are structural — the document is not
-    /// a JSON object at all — and the settings store treats those as an
+    /// only failures that still throw are structural - the document is not
+    /// a JSON object at all - and the settings store treats those as an
     /// unreadable file to be set aside, not decoded.
     public init(from decoder: Decoder) throws {
         let defaults = MTPLXAppConfiguration()
@@ -929,9 +984,27 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ramSessionCacheMaxEntries = field(Int.self, .ramSessionCacheMaxEntries) ?? defaults.ramSessionCacheMaxEntries
         ramSessionCacheMaxSize = field(String.self, .ramSessionCacheMaxSize) ?? defaults.ramSessionCacheMaxSize
         ramSessionCachePerSessionMaxSize = field(String.self, .ramSessionCachePerSessionMaxSize) ?? defaults.ramSessionCachePerSessionMaxSize
-        pagedKVQuantization = field(String.self, .pagedKVQuantization) ?? defaults.pagedKVQuantization
-        precision = MTPLXPrecision.normalized(field(String.self, .precision)).rawValue
-        computeMode = MTPLXComputeMode.normalized(field(String.self, .computeMode)).rawValue
+        var storedKVQuant = MTPLXKVQuant.normalized(field(String.self, .pagedKVQuantization))
+        // The retired Speed and quality dial. Away from Quality it ran the
+        // 8-bit KV cache and nothing else, so that is what it becomes.
+        let retiredPrecision = (try? decoder.container(keyedBy: RetiredCodingKeys.self))
+            .flatMap { try? $0.decodeIfPresent(String.self, forKey: .precision) }?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if storedKVQuant == "off", retiredPrecision == "balanced" || retiredPrecision == "speed" {
+            storedKVQuant = "q8"
+        }
+        pagedKVQuantization = storedKVQuant
+        let storedComputeMode = field(String.self, .computeMode)
+        computeMode = MTPLXComputeMode.normalized(storedComputeMode).rawValue
+        if MTPLXComputeMode.namesRetiredExtremeTier(storedComputeMode) {
+            issues?.note("compute_mode: S-Mode Extreme was retired; this setting now reads S-Mode (smode_std)")
+        }
+        speculationMode = MTPLXSpeculationMode.normalized(field(String.self, .speculationMode)).rawValue
+        attentionQuant = MTPLXAttentionQuant.normalized(field(String.self, .attentionQuant)).rawValue
+        ngramTableMode = MTPLXNgramTableMode.normalized(field(String.self, .ngramTableMode)).rawValue
+        ngramPrewarm = MTPLXNgramPrewarm.normalized(field(String.self, .ngramPrewarm)).rawValue
+        draftDepth = field(Int.self, .draftDepth)
         ssdSessionCache = field(String.self, .ssdSessionCache) ?? defaults.ssdSessionCache
         ssdSessionCacheDir = field(String.self, .ssdSessionCacheDir)
         ssdSessionCacheMaxSize = field(String.self, .ssdSessionCacheMaxSize) ?? defaults.ssdSessionCacheMaxSize
@@ -1012,7 +1085,153 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         // know (a tier from a newer build, a typo) fails closed to Off
         // instead of failing the field or the file.
         overdriveMode = MTPLXOverdriveMode.normalized(field(String.self, .overdriveMode))
-        sanitizeLaunchCriticalFields()
+        // A file from before Advanced Settings states no mode. Overrides it
+        // already carries (a picked profile, a KV width, an adaptive depth
+        // switch) were in force, so they stay in force: the file opens in
+        // Advanced mode. A file with none opens in Simple mode.
+        if let storedMode = field(String.self, .modelControlsMode) {
+            modelControlsMode = MTPLXModelControlsMode.normalized(storedMode).rawValue
+            sanitizeLaunchCriticalFields()
+        } else {
+            modelControlsMode = MTPLXModelControlsMode.simple.rawValue
+            sanitizeLaunchCriticalFields()
+            // "Load MTP head" off was the old page's way to say no drafting;
+            // Speculation Off is that choice now.
+            if !loadMTP {
+                selectSpeculation(.off)
+            }
+            if hasAdvancedOverrides {
+                modelControlsMode = MTPLXModelControlsMode.advanced.rawValue
+            }
+        }
+    }
+
+    // MARK: - Advanced Settings overrides
+
+    /// True in Advanced mode, where the overrides below reach the launch.
+    public var advancedControlsActive: Bool {
+        MTPLXModelControlsMode.normalized(modelControlsMode) == .advanced
+    }
+
+    /// True when any Advanced override is away from the engine's default.
+    public var hasAdvancedOverrides: Bool {
+        advancedOverrideCount > 0
+    }
+
+    /// How many Advanced overrides are away from the engine's default.
+    public var advancedOverrideCount: Int {
+        [
+            MTPLXSpeculationMode.normalized(speculationMode) != .auto,
+            draftDepth != nil,
+            adaptiveDepth != nil,
+            MTPLXAttentionQuant.normalized(attentionQuant) != .auto,
+            MTPLXKVQuant.normalized(pagedKVQuantization) != "off",
+            MTPLXNgramPrewarm.normalized(ngramPrewarm) != .auto,
+            profile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "auto",
+        ]
+        .filter { $0 }
+        .count
+    }
+
+    /// The Speculation choice the page shows. Off whenever the launch is
+    /// baseline (one token at a time, or no MTP head loaded), however it got
+    /// that way; otherwise the stored override.
+    public var speculationSelection: MTPLXSpeculationMode {
+        if generationMode == "ar" || !loadMTP { return .off }
+        let stored = MTPLXSpeculationMode.normalized(speculationMode)
+        return stored == .off ? .auto : stored
+    }
+
+    /// Picks a Speculation choice. Off is also the baseline generation mode
+    /// with no MTP head loaded, so the two older switches it replaces
+    /// (generation mode, load MTP head) always agree with it.
+    public mutating func selectSpeculation(_ mode: MTPLXSpeculationMode) {
+        speculationMode = mode.rawValue
+        generationMode = mode == .off ? "ar" : "mtp"
+        loadMTP = mode != .off
+    }
+
+    /// Switches between Simple and Advanced. The stored overrides are kept
+    /// either way. Speculation Off carries the baseline generation mode,
+    /// which is sent in both modes, so Simple hands drafting back to the
+    /// engine and Advanced restores the choice.
+    public mutating func setModelControlsMode(_ mode: MTPLXModelControlsMode) {
+        modelControlsMode = mode.rawValue
+        if MTPLXSpeculationMode.normalized(speculationMode) == .off {
+            generationMode = mode == .advanced ? "ar" : "mtp"
+            loadMTP = mode != .advanced
+        }
+    }
+
+    /// Puts every Advanced override back on the engine's default.
+    public mutating func resetAdvancedOverrides() {
+        selectSpeculation(.auto)
+        draftDepth = nil
+        adaptiveDepth = nil
+        attentionQuant = MTPLXAttentionQuant.auto.rawValue
+        pagedKVQuantization = "off"
+        ngramPrewarm = MTPLXNgramPrewarm.auto.rawValue
+        profile = "auto"
+    }
+
+    /// An Advanced override set from outside the Settings page (the Model
+    /// controls popover's adaptive depth switch) puts the page in Advanced
+    /// mode, so what was just picked is what the next launch runs.
+    public mutating func setAdaptiveDepthOverride(_ value: Bool?) {
+        adaptiveDepth = value
+        if value != nil {
+            setModelControlsMode(.advanced)
+        }
+    }
+
+    /// The adaptive depth switch as the launch reads it: the stored value
+    /// in Advanced mode, the target's own preset (nil) in Simple mode.
+    public var effectiveAdaptiveDepth: Bool? {
+        advancedControlsActive ? adaptiveDepth : nil
+    }
+
+    /// The speculation override as the launch reads it.
+    public var effectiveSpeculationMode: MTPLXSpeculationMode {
+        advancedControlsActive ? MTPLXSpeculationMode.normalized(speculationMode) : .auto
+    }
+
+    /// The attention width as the launch reads it. Only the Qwen 4
+    /// generation has the choice; on any other model it is the engine's own.
+    public func effectiveAttentionQuant(modelFamily family: String) -> MTPLXAttentionQuant {
+        guard advancedControlsActive, MTPLXAttentionQuant.isOffered(forFamily: family) else { return .auto }
+        return MTPLXAttentionQuant.normalized(attentionQuant)
+    }
+
+    /// The KV cache width as the launch reads it: "off" in Simple mode and
+    /// on a model without a quantized KV lane.
+    public func effectiveKVQuant(modelFamily family: String) -> String {
+        guard advancedControlsActive, MTPLXKVQuant.isOffered(forFamily: family) else { return "off" }
+        return MTPLXKVQuant.normalized(pagedKVQuantization)
+    }
+
+    /// The n-gram prewarm as the launch reads it, on the models that have
+    /// a table to read ahead.
+    public func effectiveNgramPrewarm(modelFamily family: String) -> MTPLXNgramPrewarm {
+        guard advancedControlsActive, MTPLXNgramPrewarm.isOffered(forFamily: family) else { return .auto }
+        return MTPLXNgramPrewarm.normalized(ngramPrewarm)
+    }
+
+    /// The n-gram table placement as the launch reads it. Not an Advanced
+    /// override: it applies in both modes, on the models that have a table.
+    public func effectiveNgramTableMode(modelFamily family: String) -> MTPLXNgramTableMode {
+        guard MTPLXNgramTableMode.isOffered(forFamily: family) else { return .auto }
+        return MTPLXNgramTableMode.normalized(ngramTableMode)
+    }
+
+    /// The pinned draft depth as the launch reads it.
+    public func effectiveDraftDepth(modelFamily family: String) -> Int? {
+        guard advancedControlsActive else { return nil }
+        return MTPLXDraftDepth.validated(draftDepth, family: family)
+    }
+
+    /// The engine profile as the launch reads it: "auto" in Simple mode.
+    public var effectiveProfile: String {
+        advancedControlsActive ? profile : "auto"
     }
 
     /// Model-menu id lists as they are stored: trimmed, no empty entries,
@@ -1034,7 +1253,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// PROFILE_CHOICES and mtplx GENERATION_MODES. A value outside these
     /// kills `mtplx serve` at argument parsing, which the user experiences
     /// as a daemon that is degraded on every start, so any persisted
-    /// config must decode back to something launchable — or to "auto",
+    /// config must decode back to something launchable - or to "auto",
     /// which launches with no --profile flag at all.
     static let engineProfiles: Set<String> = [
         "stable", "performance-cold", "sustained", "turbo", "exact",
@@ -1049,8 +1268,8 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
 
     /// The normalized value when it is engine-launchable, else nil.
     /// "auto", typos, and every other string return nil: the caller
-    /// omits `--profile` entirely and the engine — the single owner of
-    /// default-profile resolution — picks the per-artifact profile
+    /// omits `--profile` entirely and the engine - the single owner of
+    /// default-profile resolution - picks the per-artifact profile
     /// (turbo for the flagships) and reports it on /health. The old
     /// coercion to "sustained" here was the app-side half of the
     /// historic resolve-to-sustained bug class: it turned "no explicit
@@ -1158,14 +1377,14 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             pinFansAtMaxOnStart = true
         }
         // "auto" persists as-is (the launch omits --profile so the engine
-        // resolves per model); unknown strings normalize to "auto" too —
+        // resolves per model); unknown strings normalize to "auto" too -
         // never to a concrete profile the user did not pick.
         profile = Self.persistedProfiles.contains(profileValue)
             ? profileValue
             : "auto"
         generationMode = Self.launchableGenerationMode(generationMode)
         // One-shot migration (2026-07-03, turbo release): a persisted
-        // "sustained" predating the Auto option was never a choice — it
+        // "sustained" predating the Auto option was never a choice - it
         // was the field's default. Migrate it to "auto" once so the
         // recommended per-model profile (turbo for the 27Bs) applies;
         // any profile picked after this keeps winning forever.
@@ -1176,7 +1395,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             profileLegacyDefaultMigrated = true
         }
         // One-shot migration (2026-07-03): 250 ms stream snapshots alias
-        // against 8-bit verify steps (200-300 ms late in generation) —
+        // against 8-bit verify steps (200-300 ms late in generation) -
         // the founder's freeze-then-vomit stutter. 100 ms is the new
         // default; a cadence chosen after this migration sticks.
         if !streamCadenceMigrated {
@@ -1191,7 +1410,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         // to settings, which then overrode any later per-model preset.
         // The exact untouched triple is a fingerprint of "never chosen",
         // so it yields back to preset authority (Qwen3.6 thinking spec
-        // is 0.6/0.95/20 — founder-confirmed). Any other combination is
+        // is 0.6/0.95/20 - founder-confirmed). Any other combination is
         // treated as a deliberate user choice and preserved.
         if !samplerLegacyTripleMigrated {
             if temperature == 1.0, topP == 0.95, topK == 20 {
@@ -1307,7 +1526,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
             return record.controlValue
         }
         // A tuned record that belongs to a DIFFERENT model means the
-        // legacy lastTunedDepth is that model's residue too — a 35B
+        // legacy lastTunedDepth is that model's residue too - a 35B
         // onboarding tune must not leak into a 27B launch and pull the
         // release model off its contract depth (QA-107).
         if let record = tunedControlRecordForCurrentModel(),

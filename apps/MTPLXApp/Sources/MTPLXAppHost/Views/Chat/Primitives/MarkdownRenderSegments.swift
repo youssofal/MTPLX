@@ -15,7 +15,7 @@ import Foundation
 // the live tail repaints per token.
 //
 // `StreamingOpenCodeBlock` covers the special case where an unclosed
-// triple-backtick fence is in flight — render the prefix as markdown
+// triple-backtick fence is in flight - render the prefix as markdown
 // and the fence body as a live code block until the closing fence
 // arrives.
 

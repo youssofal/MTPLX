@@ -8,7 +8,7 @@ import Foundation
 //
 // The perf contract that makes coloring ≈free rides the streaming
 // architecture that already exists: lines freeze exactly once, so each
-// line is lexed exactly once, at the moment it stops changing — cost
+// line is lexed exactly once, at the moment it stops changing - cost
 // is O(new line) per flush (single-digit microseconds for a code
 // line), never O(document). Everything is cached by (language, entry
 // state, text), so re-evaluated SwiftUI bodies hit the cache and the
@@ -22,7 +22,7 @@ import Foundation
 // ruleset, and anything unhandled renders in the base color exactly as
 // before.
 //
-// Rendering colored text costs the same as plain text at draw time —
+// Rendering colored text costs the same as plain text at draw time -
 // glyph layout dominates; color runs are nearly free. The A/B gate
 // (ui_turn_render_summary flush-gap thirds + stall census) is the
 // enforcement that this stays true.
@@ -74,7 +74,7 @@ public enum MTPLXCodeHighlighter {
 
     // MARK: Cross-line lexer state
 
-    /// The only state that survives a line boundary. Tiny by design —
+    /// The only state that survives a line boundary. Tiny by design -
     /// it keys the per-line cache together with the text.
     public enum LexState: Hashable, Sendable {
         case none
@@ -181,7 +181,7 @@ public enum MTPLXCodeHighlighter {
     // MARK: Public API
 
     /// Highlight ONE line (no trailing newline). Returns the attributed
-    /// line and the lexer state at end-of-line. Cached — repeated calls
+    /// line and the lexer state at end-of-line. Cached - repeated calls
     /// with the same (language, state, text) are a dictionary hit.
     public static func highlightLine(
         _ text: String,

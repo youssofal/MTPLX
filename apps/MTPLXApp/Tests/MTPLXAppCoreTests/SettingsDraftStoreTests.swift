@@ -3,8 +3,8 @@ import XCTest
 @testable import MTPLXAppCore
 
 /// The Settings draft lives above the tab. These tests drive the store the
-/// way the tab does — `adoptIfUnedited` on every appearance and on every
-/// persisted-configuration change, `reset` after a save or a revert — with
+/// way the tab does - `adoptIfUnedited` on every appearance and on every
+/// persisted-configuration change, `reset` after a save or a revert - with
 /// the tab itself modelled as a throwaway object that is destroyed and
 /// recreated between appearances, exactly as the dashboard does.
 @MainActor
@@ -158,5 +158,74 @@ final class SettingsDraftStoreTests: XCTestCase {
         drafts.draft.model = "/models/custom-override"
         let mergedManualModel = drafts.mergedForSave(against: external)
         XCTAssertEqual(mergedManualModel.model, "/models/custom-override")
+    }
+
+    /// Adaptive depth is edited on the Settings page (Advanced Settings)
+    /// and from the Model controls popover. An edit made on the page must
+    /// reach Save; it was once overwritten with the saved value.
+    func testAnAdaptiveDepthEditOnTheSettingsPageSurvivesSyncAndSave() {
+        let drafts = SettingsDraftStore()
+        let initial = persisted()
+        TabScoped(drafts: drafts).appear(with: initial)
+        XCTAssertNil(drafts.draft.adaptiveDepth)
+
+        drafts.draft.setModelControlsMode(.advanced)
+        drafts.draft.adaptiveDepth = true
+        XCTAssertTrue(drafts.hasUnsavedChanges)
+
+        // The persisted configuration is re-read while the edit is pending.
+        drafts.syncNonDraftedFields(from: initial)
+        XCTAssertEqual(drafts.draft.adaptiveDepth, true, "the pending edit is kept")
+        XCTAssertEqual(drafts.draft.modelControlsMode, "advanced")
+        XCTAssertTrue(drafts.hasUnsavedChanges)
+
+        let merged = drafts.mergedForSave(against: initial)
+        XCTAssertEqual(merged.adaptiveDepth, true)
+        XCTAssertEqual(merged.modelControlsMode, "advanced")
+        XCTAssertEqual(merged.effectiveAdaptiveDepth, true)
+    }
+
+    /// The popover's switch saves at once. A later Save of an unrelated
+    /// pending edit must not put the switch back.
+    func testAnAdaptiveDepthChangeFromThePopoverIsNotRevertedByALaterSave() {
+        let drafts = SettingsDraftStore()
+        let initial = persisted()
+        TabScoped(drafts: drafts).appear(with: initial)
+        drafts.draft.port = 9002
+
+        var external = initial
+        external.setAdaptiveDepthOverride(false)
+        XCTAssertEqual(external.modelControlsMode, "advanced")
+
+        // Settings was not on screen, so nothing synced before Save.
+        let unsynced = drafts.mergedForSave(against: external)
+        XCTAssertEqual(unsynced.adaptiveDepth, false)
+        XCTAssertEqual(unsynced.modelControlsMode, "advanced")
+        XCTAssertEqual(unsynced.port, 9002)
+
+        // Settings on screen: the draft follows, and only the port stays pending.
+        drafts.syncNonDraftedFields(from: external)
+        XCTAssertEqual(drafts.draft.adaptiveDepth, false)
+        XCTAssertEqual(drafts.draft.modelControlsMode, "advanced")
+        XCTAssertEqual(drafts.lastSynced.adaptiveDepth, false)
+        XCTAssertEqual(drafts.draft.port, 9002)
+        var onlyPort = drafts.lastSynced
+        onlyPort.port = 9002
+        XCTAssertEqual(drafts.draft, onlyPort)
+    }
+
+    /// Both changed: the edit the user has pending on the page wins.
+    func testAPendingAdaptiveDepthEditWinsOverAChangeMadeElsewhere() {
+        let drafts = SettingsDraftStore()
+        let initial = persisted()
+        TabScoped(drafts: drafts).appear(with: initial)
+        drafts.draft.setModelControlsMode(.advanced)
+        drafts.draft.adaptiveDepth = true
+
+        var external = initial
+        external.setAdaptiveDepthOverride(false)
+        drafts.syncNonDraftedFields(from: external)
+        XCTAssertEqual(drafts.draft.adaptiveDepth, true)
+        XCTAssertEqual(drafts.mergedForSave(against: external).adaptiveDepth, true)
     }
 }

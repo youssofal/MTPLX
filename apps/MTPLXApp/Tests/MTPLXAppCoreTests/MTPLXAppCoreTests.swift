@@ -226,7 +226,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testDetectShellWinningCLIUsesLoginShellPathOrder() throws {
         // The app's own PATH is the wrong oracle for what a user's terminal
         // runs (Finder launches never see the shell rc's /opt/homebrew/bin
-        // ordering — 2026-08-28 false-green receipt). The probe must trust
+        // ordering - 2026-08-28 false-green receipt). The probe must trust
         // the login shell's answer and still refuse the app-owned runtime.
         let home = temporaryDirectory()
         let winner = try makeExecutable(
@@ -244,7 +244,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(detected?.path, winner.path)
 
         // A shell whose winner is the app-owned launcher is the healthy
-        // state — the probe reports no foreign CLI to grade.
+        // state - the probe reports no foreign CLI to grade.
         let appBin = URL(
             fileURLWithPath: MTPLXCommandBuilder.appRuntimeBinDirectory(
                 environment: ["HOME": home.path]
@@ -267,7 +267,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     }
 
     /// Manifest-live + a stale pip-like CLI on PATH must install the
-    /// bundled wheel instead of throwing "manual update required" —
+    /// bundled wheel instead of throwing "manual update required" -
     /// the pre-existing global CLI must never block the app.
     func testPrepareRuntimeForLaunchInstallsBundledWheelInsteadOfManualUpdate() async throws {
         let home = temporaryDirectory()
@@ -301,7 +301,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     /// The Mac Mini tune-failure shape: a stale user CLI on PATH that
     /// REPORTS a satisfying version (an old dev pip install claiming
     /// 1.0.0) must never become the engine while the bundle ships a
-    /// wheel — adopting it would skip creating the app venv entirely
+    /// wheel - adopting it would skip creating the app venv entirely
     /// and every model load would run in an environment the app never
     /// installed.
     func testPrepareRuntimeForLaunchIgnoresVersionSatisfyingPATHCLIWhenWheelBundled() async throws {
@@ -330,7 +330,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     }
 
     /// Transformers-style errors put the real explanation on the lines
-    /// below "ImportError:" — the tune failure card must carry those
+    /// below "ImportError:" - the tune failure card must carry those
     /// lines, not a bare exception name (what the Mac Mini showed).
     func testTuneDiagnosticCapturesMultilineExceptionMessage() throws {
         let log = temporaryDirectory().appendingPathComponent("candidate.log")
@@ -394,7 +394,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         try "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'mtplx 0.9.0 (0.9.0)'; exit 0; fi\nexit 1\n"
             .data(using: .utf8)!.write(to: staleVenvCLI)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staleVenvCLI.path)
-        // Manifest floor would accept 0.9.0 — the app-version floor must win.
+        // Manifest floor would accept 0.9.0 - the app-version floor must win.
         let manifestURL = try writeManifestFile(in: home, minimumCLI: "0.9.0", recommendedCLI: "0.9.0")
 
         let service = MTPLXRuntimeUpdateService(manifestURL: manifestURL, environment: environment)
@@ -654,7 +654,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     // symlink chain can dangle (it pointed into the replaced bundle),
     // and a plain `python -m venv` over the corpse exits 1 with
     // "[Errno 2] No such file or directory: …/bin/python3". The venv
-    // lives in Application Support, so DMG reinstalls never fix it —
+    // lives in Application Support, so DMG reinstalls never fix it -
     // the bootstrapper must rebuild with --clear itself.
     private func makeVenvFakePython(
         home: URL,
@@ -849,7 +849,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let auto = try decodeConfiguration(json: #"{"profile": "auto"}"#)
         XCTAssertEqual(auto.profile, "auto")
 
-        // Junk normalizes straight to auto — never to a concrete profile
+        // Junk normalizes straight to auto - never to a concrete profile
         // the user did not pick. The launch then omits --profile and the
         // engine resolves the per-model default.
         let unknown = try decodeConfiguration(
@@ -876,7 +876,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let config = try decodeConfiguration(json: #"{"profile": "sustained-max"}"#)
 
         // sustained-max meant "fastest + pinned fans"; the profile half
-        // now lands on auto (recommended per model — turbo for the
+        // now lands on auto (recommended per model - turbo for the
         // 27Bs), and the fan intent survives as before.
         XCTAssertEqual(config.profile, "auto")
         XCTAssertEqual(config.fanMode, MTPLXFanMode.max.rawValue)
@@ -902,8 +902,8 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         let arguments = command.arguments
         // "auto" (and anything not engine-launchable) emits NO --profile:
-        // the engine owns default-profile resolution. The old behavior —
-        // coercing to an explicit "--profile sustained" — blocked the
+        // the engine owns default-profile resolution. The old behavior -
+        // coercing to an explicit "--profile sustained" - blocked the
         // engine's per-artifact turbo promotion (F20).
         XCTAssertFalse(arguments.contains("--profile"), arguments.joined(separator: " "))
         XCTAssertFalse(arguments.contains("sustained"), arguments.joined(separator: " "))
@@ -1109,6 +1109,7 @@ final class MTPLXAppCoreTests: XCTestCase {
                 profile: "sustained",
                 host: "127.0.0.1",
                 port: 8123,
+                modelControlsMode: "advanced",
                 apiKey: "secret",
                 enableThermalPolling: true
             )
@@ -1203,7 +1204,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         // explicit user pick and block that promotion.
         XCTAssertFalse(command.arguments.contains("--profile"))
         // Qwen3.6 thinking-mode spec sampler (0.6/0.95/20), same as the
-        // 35B and Step presets — the 27B fell through to 1.0 until the
+        // 35B and Step presets - the 27B fell through to 1.0 until the
         // launch family existed (founder-confirmed 2026-07-02).
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--draft-temperature", "0.6"]))
@@ -1244,7 +1245,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // No --profile on auto: 8-bit Quality is in the engine's
         // turbo-default set (q8 verify_kernels ULP-exact, +22-40% on the
-        // chat lane, 2026-07-03) — the engine applies it without an
+        // chat lane, 2026-07-03) - the engine applies it without an
         // app-side pin.
         XCTAssertFalse(command.arguments.contains("--profile"))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
@@ -1274,7 +1275,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             // (all six artifacts, FP16 siblings included) sits in the
             // engine's turbo-default set, and the engine resolves it
             // per-artifact. The app still pins the model card's official
-            // thinking sampler — 1.0/0.95/20, NOT the 3.6-era 0.6 coding
+            // thinking sampler - 1.0/0.95/20, NOT the 3.6-era 0.6 coding
             // triple. The draft sampler is left to the artifact's
             // `recommended_draft_sampler` stamp (the CLI's zero-flag
             // path), so app and CLI serve the same draft sampler per artifact.
@@ -1370,7 +1371,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             // Flash-Next launches on the qwen4_exp family codec: qwen3
             // think tags with the xhigh family default, NOT the dense-27B
             // contract its "Qwen3.8-Flash-Next" name also matches. Profile
-            // and sampler stay unpinned — the engine's qwen4_exp contract
+            // and sampler stay unpinned - the engine's qwen4_exp contract
             // owns them, so app and CLI launch identically.
             XCTAssertTrue(command.arguments.containsInOrder(["--reasoning-parser", "qwen3"]), model)
             XCTAssertTrue(command.arguments.containsInOrder(["--reasoning-effort", "xhigh"]), model)
@@ -1379,7 +1380,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         }
 
         // The other collision direction: the dense 27B keeps its own
-        // contract — reasoning parser/effort stay server-owned (family
+        // contract - reasoning parser/effort stay server-owned (family
         // default medium), never the Flash-Next xhigh pin.
         let qwen38 = try builder.buildServeCommand(
             configuration: MTPLXAppConfiguration(
@@ -1395,7 +1396,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testCommandBuilderFlashNextClearsCodingTargetSamplerPins() throws {
         // The openCode/hermes target presets pre-fill the 3.6-era coding
         // sampler (0.6). Flash-Next must clear those slots so the daemon's
-        // zero-flag boot injects the pack stamp (1.0/0.95/20) — an inherited
+        // zero-flag boot injects the pack stamp (1.0/0.95/20) - an inherited
         // --temperature 0.6 is an explicit flag to `mtplx serve` and served
         // OpenCode Flash-Next at 0.6 against the family's 1.0 with the
         // draft at 1.0 (request-log receipt 2026-08-28).
@@ -1491,15 +1492,15 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testCommandBuilderAutoProfileEmitsNoFlagForUnrecognizedModelDirs() throws {
         // F20 regression: models the path-substring family table cannot
-        // classify — the legacy gdn8 hybrid and renamed/symlinked dirs of
-        // flagships — used to launch with an explicit "--profile
+        // classify - the legacy gdn8 hybrid and renamed/symlinked dirs of
+        // flagships - used to launch with an explicit "--profile
         // sustained", which the engine had to obey. With no flag the
         // engine resolves identity from the artifact (#268) and applies
         // its own per-model default.
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
         for model in [
-            // Legacy 27B Optimized (gdn8 hybrid) — no -Speed/-Quality
+            // Legacy 27B Optimized (gdn8 hybrid) - no -Speed/-Quality
             // suffix, so ModelLaunchFamily.detect has no case for it even
             // though the engine's turbo set carries it.
             "Youssofal/Qwen3.6-27B-MTPLX-Optimized",
@@ -1528,6 +1529,7 @@ final class MTPLXAppCoreTests: XCTestCase {
                 executablePath: fake.path,
                 model: "/Users/youssof/.mtplx/models/Youssofal--Qwen3.6-27B-MTPLX-Optimized-Speed",
                 profile: "sustained",
+                modelControlsMode: "advanced",
                 profileLegacyDefaultMigrated: true
             )
         )
@@ -1715,7 +1717,8 @@ final class MTPLXAppCoreTests: XCTestCase {
         ])
         var configuration = MTPLXAppConfiguration(
             executablePath: fake.path, model: "/models/qwen", profile: "sustained")
-        configuration.adaptiveDepth = false
+        // The switch is an Advanced override; setting it puts the page in Advanced mode.
+        configuration.setAdaptiveDepthOverride(false)
         let command = try builder.buildServeCommand(
             configuration: configuration, target: .hermes, launchID: "hermes-launch")
         // The daemon's default is no policy; off is still explicit so a
@@ -1733,7 +1736,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         ])
         var configuration = MTPLXAppConfiguration(
             executablePath: fake.path, model: "/models/qwen", profile: "sustained")
-        configuration.adaptiveDepth = true
+        configuration.setAdaptiveDepthOverride(true)
         let command = try builder.buildServeCommand(
             configuration: configuration, target: .hermes, launchID: "hermes-launch")
         // The daemon starts with no policy, so "on" has to name it at
@@ -1795,12 +1798,12 @@ final class MTPLXAppCoreTests: XCTestCase {
                 "\(target) passed a depth policy for Flash-Next with the switch unset")
         }
         // On: the switch names the policy on every target, this family included.
-        configuration.adaptiveDepth = true
+        configuration.setAdaptiveDepthOverride(true)
         let on = try builder.buildServeCommand(
             configuration: configuration, target: .hermes, launchID: "on-hermes")
         XCTAssertTrue(on.arguments.containsInOrder(["--adaptive-policy", "expected_value"]))
         // Off: still explicit, so a relaunch cannot inherit a policy.
-        configuration.adaptiveDepth = false
+        configuration.setAdaptiveDepthOverride(false)
         let off = try builder.buildServeCommand(
             configuration: configuration, target: .pi, launchID: "off-pi")
         XCTAssertTrue(off.arguments.containsInOrder(["--adaptive-policy", "none"]))
@@ -1888,39 +1891,50 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(longer.arguments.containsInOrder(["--stream-stall-deadline-s", "900"]))
     }
 
-    /// The speed and quality dial reaches the daemon as `--precision` only
-    /// away from Quality, the daemon's own default; a saved value the app
-    /// does not know reads as Quality.
-    func testCommandBuilderPassesPrecisionOnlyAwayFromQuality() throws {
+    /// The Speed and quality dial is retired. `--precision` is never sent,
+    /// and a settings file that still carries the dial away from Quality
+    /// becomes the one thing the dial did there: the 8-bit KV cache.
+    func testTheRetiredPrecisionDialIsNeverSentAndMigratesToTheKVCacheWidth() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
-        let quality = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(executablePath: fake.path, model: "/models/qwen"),
-            target: nil,
-            launchID: "precision-default"
-        )
-        XCTAssertFalse(quality.arguments.contains("--precision"))
-        let balanced = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(
-                executablePath: fake.path,
-                model: "/models/qwen",
-                precision: "balanced"
-            ),
-            target: nil,
-            launchID: "precision-balanced"
-        )
-        XCTAssertTrue(balanced.arguments.containsInOrder(["--precision", "balanced"]))
-
         let decoder = JSONDecoder()
+        let model = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+
         let missing = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"model":"/models/qwen"}"#.utf8))
-        XCTAssertEqual(missing.precision, "quality")
-        let unknown = try decoder.decode(MTPLXAppConfiguration.self, from: Data(#"{"precision":"fast"}"#.utf8))
-        XCTAssertEqual(unknown.precision, "quality")
-        let saved = try decoder.decode(
+        XCTAssertEqual(missing.pagedKVQuantization, "off")
+        XCTAssertEqual(missing.modelControlsMode, "simple")
+
+        for stored in ["balanced", "speed", " Speed "] {
+            var migrated = try decoder.decode(
+                MTPLXAppConfiguration.self,
+                from: Data(#"{"model":"\#(model)","precision":"\#(stored)"}"#.utf8)
+            )
+            XCTAssertEqual(migrated.pagedKVQuantization, "q8", stored)
+            // The choice was in force, so the file opens in Advanced mode and it stays in force.
+            XCTAssertEqual(migrated.modelControlsMode, "advanced", stored)
+            migrated.executablePath = fake.path
+            let command = try builder.buildServeCommand(configuration: migrated, target: nil, launchID: "precision")
+            XCTAssertFalse(command.arguments.contains("--precision"), stored)
+            XCTAssertTrue(command.arguments.containsInOrder(["--kv-quant", "q8"]), stored)
+            let rewritten = try XCTUnwrap(String(data: JSONEncoder().encode(migrated), encoding: .utf8))
+            XCTAssertFalse(rewritten.contains("\"precision\""), "the retired key is not written again")
+        }
+
+        for stored in ["quality", "fast", ""] {
+            let kept = try decoder.decode(
+                MTPLXAppConfiguration.self,
+                from: Data(#"{"model":"\#(model)","precision":"\#(stored)"}"#.utf8)
+            )
+            XCTAssertEqual(kept.pagedKVQuantization, "off", stored)
+            XCTAssertEqual(kept.modelControlsMode, "simple", stored)
+        }
+
+        // A width the user already picked is never overwritten by the dial.
+        let explicit = try decoder.decode(
             MTPLXAppConfiguration.self,
-            from: JSONEncoder().encode(MTPLXAppConfiguration(precision: "Speed"))
+            from: Data(#"{"model":"\#(model)","precision":"speed","paged_kv_quantization":"q4"}"#.utf8)
         )
-        XCTAssertEqual(saved.precision, "speed")
+        XCTAssertEqual(explicit.pagedKVQuantization, "q4")
     }
 
     func testStreamStallDeadlineDecodesWithDefaultAndClampsNegative() throws {
@@ -2080,7 +2094,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(LaunchTarget.hermes.title, "Hermes")
         XCTAssertEqual(
             LaunchTarget.hermes.tagline,
-            "Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools."
+            "Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools."
         )
         XCTAssertEqual(LaunchTarget.hermes.systemImage, "sparkles")
         XCTAssertTrue(LaunchTarget.hermes.spawnsDaemon)
@@ -2096,7 +2110,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testCommandBuilderHermesPresetUsesFastSingleAgentLane() throws {
         // Auto scheduling ("target-default") keeps Hermes on the measured
         // single-agent latency lane. An explicit Settings Performance mode
-        // now overrides it (#325) — that case is pinned separately below.
+        // now overrides it (#325) - that case is pinned separately below.
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: [
             "PATH": fake.deletingLastPathComponent().path,
@@ -2180,7 +2194,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     // Issue #325: Settings -> Performance mode "Handle multiple at once"
     // (scheduling_preset "throughput", max_active_requests 2 in
     // settings.json) was silently discarded by the native Chat launch
-    // target — /health reported serial/solo/1 while the same saved
+    // target - /health reported serial/solo/1 while the same saved
     // settings launched ar_batch/throughput/2 under the "Other" target.
     // An explicit Settings mode now wins on every serving target; the
     // chat preset only fills the Auto case.
@@ -2269,7 +2283,8 @@ final class MTPLXAppCoreTests: XCTestCase {
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
                 model: "/models/qwen",
-                profile: "sustained"
+                profile: "sustained",
+                modelControlsMode: "advanced"
             ),
             target: .benchmark,
             launchID: "benchmark-launch"
@@ -2353,7 +2368,8 @@ final class MTPLXAppCoreTests: XCTestCase {
             configuration: MTPLXAppConfiguration(
                 executablePath: fake.path,
                 model: "/models/Gemma4-MTPLX-Optimized-Speed",
-                profile: "sustained"
+                profile: "sustained",
+                modelControlsMode: "advanced"
             ),
             target: .benchmark,
             launchID: "benchmark-gemma-launch"
@@ -2433,7 +2449,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     // Issue #140: Settings "Persistent Cache (SSD) = Off" + Play ->
     // "Other, Custom client" launched the daemon with the SSD cache ON,
     // because the .other preset says "on" and, before the fix, an
-    // explicit user "off" was expressed by omitting the flag — which the
+    // explicit user "off" was expressed by omitting the flag - which the
     // 2.0.0 serve CLI (default "on") reads as on with default limits.
     func testCommandBuilderOtherTargetHonorsExplicitSSDOff() throws {
         let fake = try makeExecutable(named: "mtplx")
@@ -2527,7 +2543,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertNil(command.environment["MTPLX_LONG_CONTEXT_MTP_DEPTH"])
         XCTAssertNil(command.environment["MTPLX_LAZY_TARGET_DISTRIBUTIONS"])
         XCTAssertNil(command.environment["MTPLX_LAZY_BONUS_VERIFY"])
-        // #282 passthrough: the app must not export the compaction battery —
+        // #282 passthrough: the app must not export the compaction battery -
         // explicit envs re-arm those compactors past the engine default.
         XCTAssertNil(command.environment["MTPLX_TOOL_RESULT_COMPACT_THRESHOLD_CHARS"])
         XCTAssertNil(command.environment["MTPLX_ACTIVE_READ_INSPECTION_COMPACT_MAX_LINES"])
@@ -3046,7 +3062,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testCommandBuilderChatHonorsExplicitAgentSchedulingOverrides() throws {
         // Until #325 this pinned the opposite: chat silently discarded an
         // explicit Settings scheduling preset and its numeric overrides.
-        // The Settings picker must never lie — explicit wins; only the
+        // The Settings picker must never lie - explicit wins; only the
         // legacy scheduler_mode pair without a scheduling_preset key (see
         // testCommandBuilderChatPresetMigratesLegacyAgentPairToSolo)
         // still resolves to the Auto lane.
@@ -3076,7 +3092,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testCommandBuilderOpenWebUIUsesAppOwnedSamplerAndHonorsExplicitScheduling() throws {
         // Sampler and reasoning stay app-owned exactly as before; the
-        // scheduling half flipped with #325 — an explicit Settings
+        // scheduling half flipped with #325 - an explicit Settings
         // throughput preset (plus explicit numeric overrides) now reaches
         // the Web UI daemon instead of being silently reset to solo.
         let fake = try makeExecutable(named: "mtplx")
@@ -3408,7 +3424,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let first = try integration.sync(configuration: configuration)
         let configURL = URL(fileURLWithPath: first.configPath)
 
-        // The user adds non-template sections and a model override —
+        // The user adds non-template sections and a model override -
         // the issue #131 repro.
         var text = try String(contentsOf: configURL, encoding: .utf8)
         text = text.replacingOccurrences(
@@ -3699,39 +3715,59 @@ final class MTPLXAppCoreTests: XCTestCase {
         )
     }
 
-    func testCommandBuilderEmitsPagedKVQuantizationEnv() throws {
+    /// The KV cache width reaches the daemon as `--kv-quant`, the flag
+    /// `mtplx serve` documents, never as a private environment variable:
+    /// an app launch and a typed launch must read the same.
+    func testCommandBuilderSendsKVQuantAsAFlagNeverAsAnEnvironmentVariable() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
-        let command = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(
-                executablePath: fake.path,
-                model: "/models/qwen",
-                profile: "sustained",
-                pagedKVQuantization: "q8"
-            ),
-            target: .openCode
-        )
-
-        XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"], "q8")
-        XCTAssertEqual(command.environment["MTPLX_TOOL_PROMPT_MODE"], "hybrid")
+        for model in [
+            "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+            "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed",
+        ] {
+            for width in ["q8", "q4"] {
+                let command = try builder.buildServeCommand(
+                    configuration: MTPLXAppConfiguration(
+                        executablePath: fake.path,
+                        model: model,
+                        profile: "turbo",
+                        pagedKVQuantization: width,
+                        modelControlsMode: "advanced"
+                    ),
+                    target: .openCode
+                )
+                XCTAssertTrue(command.arguments.containsInOrder(["--kv-quant", width]), "\(model) \(width)")
+                XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"], "\(model) \(width)")
+            }
+        }
     }
 
-    func testCommandBuilderKeepsPagedKVQuantizationForQwen38() throws {
-        // 2.7.0 review: the KV-quant gate listed only qwen3_5/qwen3_6, so a
-        // Qwen 3.8 launch silently exported nothing while Settings showed q8.
+    /// Off is the engine's own default and sends nothing. In Simple mode a
+    /// stored width is kept in the file and not sent. A model without a
+    /// quantized KV lane never gets the flag.
+    func testCommandBuilderSendsNoKVQuantAtOffInSimpleModeOrOnAModelWithoutTheLane() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
-        let command = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(
+        let qwen38 = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+        let cases: [(String, MTPLXAppConfiguration)] = [
+            ("off in Advanced", MTPLXAppConfiguration(
+                executablePath: fake.path, model: qwen38, pagedKVQuantization: "off", modelControlsMode: "advanced"
+            )),
+            ("q8 stored, Simple mode", MTPLXAppConfiguration(
+                executablePath: fake.path, model: qwen38, pagedKVQuantization: "q8", modelControlsMode: "simple"
+            )),
+            ("q8 on Flash-Next", MTPLXAppConfiguration(
                 executablePath: fake.path,
-                model: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
-                profile: "turbo",
-                pagedKVQuantization: "q8"
-            ),
-            target: .openCode
-        )
-
-        XCTAssertEqual(command.environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"], "q8")
+                model: "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+                pagedKVQuantization: "q8",
+                modelControlsMode: "advanced"
+            )),
+        ]
+        for (name, configuration) in cases {
+            let command = try builder.buildServeCommand(configuration: configuration, target: .openCode)
+            XCTAssertFalse(command.arguments.contains("--kv-quant"), name)
+            XCTAssertNil(command.environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"], name)
+        }
     }
 
     func testOfficialModelCatalogIncludesOptimizedQuality() throws {
@@ -4048,7 +4084,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testFreshLegacyLargeMemoryCatalogRoutesQualityToFP16Sibling() throws {
         // The M1/M2 quality pick resolves the Quality-FP16 sibling
-        // (2.0.1, 2026-07-07) — same policy as the speed lane.
+        // (2.0.1, 2026-07-07) - same policy as the speed lane.
         let m2 = DetectedHardware(
             chipName: "Apple M2 Ultra",
             appleSiliconGeneration: "m2",
@@ -4275,7 +4311,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             "qwen38-27b-optimized-speed",
             "qwen38-27b-bare-speed",
             "qwen38-27b-optimized-quality",
-            // Flash-Next pair (2026-08-27): visible only on big Macs —
+            // Flash-Next pair (2026-08-27): visible only on big Macs -
             // the 78/87 GiB peaks pass the 128 GiB filter here.
             "flash-next-bare-speed",
             "flash-next-optimized-speed",
@@ -4372,7 +4408,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testModelInstallDetectionAcceptsThirdPartyRepoWithoutMTPLXBranding() throws {
         // Issue #359: mtplx_runtime.json and the MTP sidecar are MTPLX
-        // branding, not load requirements — a byte-complete third-party
+        // branding, not load requirements - a byte-complete third-party
         // repo (which never ships them) is a complete install and the
         // engine serves it (AR when no MTP head can attach).
         let root = temporaryDirectory()
@@ -4390,7 +4426,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testModelInstallDetectionStillRequiresMarkerListedFiles() throws {
         // True download completeness: a curated repo's source marker lists
-        // mtplx_runtime.json because the repo actually ships it — its
+        // mtplx_runtime.json because the repo actually ships it - its
         // absence is a genuinely incomplete download, not optional branding.
         let root = temporaryDirectory()
         let model = root.appendingPathComponent("Qwen3.8-27B-MTPLX-Optimized-Speed", isDirectory: true)
@@ -5824,7 +5860,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         var variants = try XCTUnwrap(model["variants"]?.objectValue)
         // Tiers outside the family dial are disabled; every family tier is
         // an explicit variant (Desktop 1.18.21 does not surface its built-in
-        // effort list for custom openai-compatible providers — xhigh was
+        // effort list for custom openai-compatible providers - xhigh was
         // missing from the live picker until declared explicitly).
         XCTAssertEqual(
             Set(variants.keys),
@@ -5937,7 +5973,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         var variants = try XCTUnwrap(model["variants"]?.objectValue)
         // Tiers outside the family dial are disabled; every family tier is
         // an explicit variant (Desktop 1.18.21 does not surface its built-in
-        // effort list for custom openai-compatible providers — xhigh was
+        // effort list for custom openai-compatible providers - xhigh was
         // missing from the live picker until declared explicitly).
         XCTAssertEqual(
             Set(variants.keys),
@@ -8258,7 +8294,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     // Issue #349: a "tool_calls" finish that arrives past the round budget
     // (here: the server ignores tool_choice "none" and emits another call)
-    // used to persist the calls with NO results — the replayed transcript
+    // used to persist the calls with NO results - the replayed transcript
     // then showed the model unanswered tool calls forever, which the model
     // reports as "I invoke the tool, but I do not receive any result or
     // output back". Every undispatched call must get a truthful, non-empty
@@ -8399,7 +8435,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(repaired.visibleContent.contains("tool_not_executed"))
 
         // And the NEXT request's payload replays that non-empty result for
-        // the call id — the exact surface the model reads.
+        // the call id - the exact surface the model reads.
         let payload = ChatViewModel.buildRequestMessages(
             from: viewModel.visibleMessages,
             overrideLastUserContent: nil
@@ -9466,7 +9502,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testCommandBuilderForeignModelTuneDoesNotLeakDepth() throws {
         // QA-107: a 35B onboarding tune (record + legacy lastTunedDepth)
-        // must not follow the user to a 27B launch — the legacy field
+        // must not follow the user to a 27B launch - the legacy field
         // has no model identity and is the foreign record's residue.
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
@@ -10656,7 +10692,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         // concrete engine profile for the same model.
         XCTAssertNil(
             argumentValue("--profile"),
-            "auto must not pin a profile — the engine owns the default"
+            "auto must not pin a profile: the engine owns the default"
         )
         XCTAssertNotNil(
             payload["profile"] as? String,
@@ -10782,7 +10818,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
     func testHealthWithinDeadlineTreatsWedgedServerAsMiss() async throws {
         // listen() with no accept(): connections complete the TCP
-        // handshake in the kernel backlog and then hang — the wedge
+        // handshake in the kernel backlog and then hang - the wedge
         // shape from QA-113 (alive process, LISTENing port, HTTP that
         // never answers and never refuses).
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
@@ -10931,7 +10967,7 @@ final class MTPLXAppCoreTests: XCTestCase {
             for: fixture.wheel,
             runtimeDir: fixture.runtimeDir
         )
-        // Same filename (same semantic version), new contents — the
+        // Same filename (same semantic version), new contents - the
         // auto-update shape the version floor cannot see.
         try Data("wheel-B".utf8).write(to: fixture.wheel)
         let bootstrapper = MTPLXRuntimeBootstrapper(environment: fixture.environment)
@@ -11128,7 +11164,7 @@ final class MTPLXAppCoreTests: XCTestCase {
     }
 
     func testHealthyImportMarkerSkipsProbeOnReuse() throws {
-        // Probe would FAIL if it ran — proving the marker fast path
+        // Probe would FAIL if it ran - proving the marker fast path
         // never spawns a process on a healthy steady-state launch.
         let fixture = try makeImportHealthFixture(probeExitCode: 1)
         let fingerprint = try MTPLXRuntimeBootstrapper.wheelFingerprint(of: fixture.wheel)
@@ -11204,7 +11240,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(calls.contains("-m venv --clear"), calls)
         XCTAssertTrue(calls.contains("mtplx-1.0.0-py3-none-any.whl[server]"), calls)
         // The rebuilt venv passed the post-install probe and is now
-        // vouched for — the next launch takes the marker fast path.
+        // vouched for - the next launch takes the marker fast path.
         XCTAssertEqual(
             MTPLXRuntimeBootstrapper.recordedImportHealth(runtimeDir: fixture.runtimeDir),
             try MTPLXRuntimeBootstrapper.wheelFingerprint(of: fixture.wheel)
@@ -12076,7 +12112,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         throw DaemonSupervisorError.healthTimeout
     }
 
-    /// HTTP listener that answers every request with HTML — a stand-in for
+    /// HTTP listener that answers every request with HTML - a stand-in for
     /// a foreign (non-MTPLX) app squatting on the daemon port.
     private func startGarbageHTTPServer(port: Int) throws -> Process {
         let script = try makeExecutable(
@@ -12446,7 +12482,7 @@ final class CompletionFingerprintTests: XCTestCase {
 
     func testMemoryGuardShedRecencyKeysOffActualEvictions() {
         // The banner's "shedding caches" claim requires a recent event that
-        // actually shed — a warning-level tick with an empty ring (or with
+        // actually shed - a warning-level tick with an empty ring (or with
         // zero-eviction ceiling checks) is "memory running high", not
         // shedding (2026-08-28: the shedding copy showed on every
         // prefill-boundary tick while the guard ring stayed empty).
@@ -12479,7 +12515,7 @@ final class CompletionFingerprintTests: XCTestCase {
         // 2.10 daemons stamp which signal produced the pressure level so the
         // banner can distinguish an external allocation storm ("macos") from
         // the engine's own footprint ("allocator"). Older daemons omit both
-        // (the properties are Optional), so only the wire names can drift —
+        // (the properties are Optional), so only the wire names can drift -
         // pin them.
         XCTAssertEqual(
             DashboardSnapshot.CodingKeys.memoryPressureSource.rawValue,

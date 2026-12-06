@@ -12,7 +12,7 @@ import XCTest
 /// SwiftUI binding, so the send guard reads an empty binding and swallows
 /// the submit. These tests pin the two-part fix: predictions are disabled
 /// on the composer, and Return syncs the authoritative view string into the
-/// binding before invoking onSubmit — a stale binding can never eat a send.
+/// binding before invoking onSubmit - a stale binding can never eat a send.
 final class ComposerReturnToSendTests: XCTestCase {
     @MainActor
     private final class Box {

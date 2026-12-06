@@ -229,7 +229,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     static func accessibilityLabel(for reading: MenuBarReadout.Reading, title: String) -> String {
-        tr("MTPLX — %@", title.isEmpty ? reading.state.label : title)
+        tr("MTPLX: %@", title.isEmpty ? reading.state.label : title)
     }
 
     // MARK: The panel

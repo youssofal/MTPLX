@@ -108,7 +108,7 @@ public struct MTPLXCommandBuilder: Sendable {
     /// model. Keeping onboarding tune on this resolver prevents its benchmark
     /// from selecting a depth under the legacy Burst lane and then launching
     /// the finished daemon under a different profile. Families without a
-    /// measured preset fall back to "sustained" — the same default the
+    /// measured preset fall back to "sustained" - the same default the
     /// engine resolves for non-flagship models when no --profile is given.
     public static func recommendedProfile(
         for model: String,
@@ -208,7 +208,7 @@ public struct MTPLXCommandBuilder: Sendable {
         ]
         // Only an engine-launchable profile is emitted. "auto" (and any
         // unknown string) emits NO --profile: the engine is the single
-        // owner of default-profile resolution — it resolves identity from
+        // owner of default-profile resolution - it resolves identity from
         // the artifact (#268), promotes the flagships to turbo itself,
         // and reports the resolved profile on /health. Writing
         // "--profile sustained" here read as an explicit user choice and
@@ -231,6 +231,11 @@ public struct MTPLXCommandBuilder: Sendable {
         // Resolved once in ResolvedDaemonArgs so every app launch path agrees.
         if resolved.arOnlyModel {
             arguments.append("--no-mtp")
+        }
+        // Advanced override. Auto sends nothing: the engine drafts with the
+        // model's own MTP head on Default, as `mtplx serve` does.
+        if !resolved.arOnlyModel {
+            arguments.append(contentsOf: resolved.speculationMode.cliArguments)
         }
         arguments.append(contentsOf: ["--scheduler-mode", resolved.schedulerMode])
         arguments.append(contentsOf: ["--batching-preset", resolved.batchingPreset])
@@ -291,7 +296,7 @@ public struct MTPLXCommandBuilder: Sendable {
         }
         // Always pass the resolved SSD mode, including "off". Omitting
         // the flag delegates the decision to the serve CLI default,
-        // which flipped from off to on in 2.0.0 (kvcache-v2) — turning
+        // which flipped from off to on in 2.0.0 (kvcache-v2) - turning
         // a user's explicit Settings "Off" into a silently-on cache
         // with default limits (issue #140). The app-daemon contract
         // must be explicit so it can never drift with CLI defaults.
@@ -314,18 +319,19 @@ public struct MTPLXCommandBuilder: Sendable {
         if let contextWindow = resolved.contextWindow, contextWindow > 0 {
             arguments.append(contentsOf: ["--context-window", String(contextWindow)])
         }
-        // The speed and quality dial. Quality (the model's full output) is
-        // the daemon's own default, so only another position rides on argv.
-        let precision = MTPLXPrecision.normalized(configuration.precision)
-        if precision != .quality {
-            arguments.append(contentsOf: ["--precision", precision.rawValue])
+        // Default sends nothing; S-Mode sends `--s-mode`.
+        arguments.append(
+            contentsOf: MTPLXComputeMode.normalized(configuration.computeMode).cliArguments
+        )
+        // The model controls, each as its own flag so the app's launch
+        // reads the way `mtplx serve` would be typed. Every one is absent
+        // at its default: a Simple launch adds no flag here.
+        arguments.append(contentsOf: resolved.attentionQuant.cliArguments)
+        if resolved.pagedKVQuantization != "off" {
+            arguments.append(contentsOf: ["--kv-quant", resolved.pagedKVQuantization])
         }
-        // Opt-in S-Mode compute mode. Strictly lossless by default; only
-        // opt-in lossy modes pass --s-mode or --s-mode=extreme at launch.
-        let computeMode = MTPLXComputeMode.normalized(configuration.computeMode)
-        if computeMode.isSMode {
-            arguments.append(contentsOf: computeMode.cliArguments)
-        }
+        arguments.append(contentsOf: resolved.ngramTableMode.cliArguments)
+        arguments.append(contentsOf: resolved.ngramPrewarm.cliArguments)
         // Issue #448: the stall watchdog deadline is a setting, not a shell
         // export the GUI-launched daemon can never see. Only a changed value
         // rides on argv so the daemon's own default stays authoritative.
@@ -356,19 +362,19 @@ public struct MTPLXCommandBuilder: Sendable {
         if fanMode == .max {
             arguments.append("--require-max-fans")
         }
-        // Experimental Overdrive (GPU clock tier + thermal governor). An
-        // enabled tier rides on argv. Off sends no flag, so a runtime that
-        // predates `--overdrive` (2.12.0) still starts ordinary Chat; Off is
-        // held instead by removing MTPLX_OVERDRIVE_MODE from the child's
-        // environment below, so an inherited `max` cannot raise the clock
-        // under a switch that reads Off.
+        // Overdrive (early fans, High Power Mode on AC power). An enabled
+        // tier rides on argv, on Default and S-Mode alike. Off sends no
+        // flag, so a runtime that predates `--overdrive` (2.12.0) still
+        // starts ordinary Chat; Off is held instead by removing
+        // MTPLX_OVERDRIVE_MODE from the child's environment below, so an
+        // inherited `max` cannot run under a switch that reads Off.
         arguments.append(contentsOf: configuration.overdriveMode.cliArguments)
         if let launchID, !launchID.isEmpty {
             arguments.append(contentsOf: ["--app-launch-id", launchID])
         }
-        // Official catalog packs — verified via catalog id, HF cache parent,
+        // Official catalog packs - verified via catalog id, HF cache parent,
         // exact catalog candidate path, owner-qualified pull folder, or on-disk
-        // metadata (never bare custom folder basename alone) — go through real
+        // metadata (never bare custom folder basename alone) - go through real
         // preflight verification on both App and CLI and never receive
         // `--unsafe-force-unverified`. Custom HF repos and unregistered local
         // folders that are architecture-compatible but not release-verified still
@@ -413,7 +419,7 @@ public struct MTPLXCommandBuilder: Sendable {
         if let reasoningEffort = resolved.reasoningEffort {
             arguments.append(contentsOf: ["--reasoning-effort", reasoningEffort])
         }
-        if configuration.adaptiveDepth == false && !resolved.arOnlyModel {
+        if resolved.adaptiveDepth == false && !resolved.arOnlyModel {
             // The daemon's own default is no policy. Off is still said
             // explicitly so a launch preset cannot re-enable it.
             arguments.append(contentsOf: ["--adaptive-policy", "none"])
@@ -449,7 +455,7 @@ public struct MTPLXCommandBuilder: Sendable {
         environment["MTPLX_APP_PRESET_FLAGS"] = nil
         if target != .benchmark && SchedulingOverridePreset(configuration.schedulingPreset) == .targetDefault {
             var flags = ["scheduler-mode", "batching-preset"]
-            if configuration.adaptiveDepth == nil { flags.append("adaptive-policy") }
+            if resolved.adaptiveDepth == nil { flags.append("adaptive-policy") }
             if configuration.batchWaitMs == nil { flags.append("batch-wait-ms") }
             environment["MTPLX_APP_PRESET_FLAGS"] = flags.joined(separator: ",")
         }
@@ -471,9 +477,6 @@ public struct MTPLXCommandBuilder: Sendable {
             arguments: self.arguments
         ) {
             environment["MTPLX_APP_SETTINGS_PATH"] = settingsURL.path
-        }
-        if resolved.pagedKVQuantization != "off" {
-            environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"] = resolved.pagedKVQuantization
         }
         if let launchID, !launchID.isEmpty {
             environment["MTPLX_APP_LAUNCH_ID"] = launchID
@@ -561,7 +564,7 @@ public struct MTPLXCommandBuilder: Sendable {
     /// Build the search path. When the app is launched from `dist/` via
     /// `open`, macOS hands us the launchd-derived PATH (`/usr/bin:/bin:
     /// /usr/sbin:/sbin`) which doesn't include `~/.local/bin`,
-    /// `/opt/homebrew/bin`, or `/usr/local/bin` — where `mtplx` actually
+    /// `/opt/homebrew/bin`, or `/usr/local/bin` - where `mtplx` actually
     /// lives. Augment the PATH with the well-known macOS bin
     /// directories before searching, so the daemon launches from a
     /// Homebrew install without the user having to set anything.
@@ -671,22 +674,10 @@ public struct MTPLXCommandBuilder: Sendable {
             return nil
         }
         let shell = (environment["SHELL"]?.isEmpty == false ? environment["SHELL"]! : "/bin/zsh")
-        let probe = Process()
-        probe.executableURL = URL(fileURLWithPath: shell)
-        // -l loads the user's login rc (where PATH order actually comes
-        // from); command -v prints one resolution per name.
-        probe.arguments = ["-l", "-c", "command -v mtplx; command -v MTPLX"]
-        let out = Pipe()
-        probe.standardOutput = out
-        probe.standardError = Pipe()
-        do {
-            try probe.run()
-        } catch {
-            return nil
-        }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        probe.waitUntilExit()
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let text = loginShellOutput(
+            shell: shell,
+            script: "command -v mtplx; command -v MTPLX"
+        ) else { return nil }
         let appRuntimeBin = appRuntimeBinDirectory(environment: environment)
         let appRuntimeBinResolved = URL(fileURLWithPath: appRuntimeBin)
             .resolvingSymlinksInPath()
@@ -709,6 +700,44 @@ public struct MTPLXCommandBuilder: Sendable {
             return URL(fileURLWithPath: path)
         }
         return nil
+    }
+
+    /// How long the login-shell probe may run. A login rc that waits (a
+    /// version manager fetching, a prompt framework, a rc that reads the
+    /// terminal) used to hold Runtime Setup forever; past this the probe is
+    /// ended and the caller scans PATH itself.
+    static let loginShellProbeTimeout: TimeInterval = 5
+
+    /// Standard output of `script` run in the user's login shell, or nil
+    /// when the shell cannot start or does not finish within `timeout`.
+    /// Standard input is /dev/null so a rc that prompts reads end-of-file
+    /// instead of waiting on a terminal that is not there.
+    static func loginShellOutput(
+        shell: String,
+        script: String,
+        timeout: TimeInterval = loginShellProbeTimeout
+    ) -> String? {
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: shell)
+        // -l loads the user's login rc (where PATH order actually comes
+        // from); command -v prints one resolution per name.
+        probe.arguments = ["-l", "-c", script]
+        probe.standardInput = FileHandle.nullDevice
+        let out = Pipe()
+        probe.standardOutput = out
+        probe.standardError = FileHandle.nullDevice
+        let watchdog = SubprocessWatchdog(probe)
+        do {
+            try probe.run()
+        } catch {
+            return nil
+        }
+        let drain = SubprocessPipeDrain(out)
+        guard watchdog.wait(for: probe, timeout: timeout, terminateGrace: 1, killGrace: 1) else {
+            return nil
+        }
+        drain.join(timeout: 1)
+        return drain.snapshot()
     }
 
     public static func isDevelopmentWrapperPath(_ candidatePath: String) -> Bool {
@@ -920,7 +949,14 @@ struct ResolvedDaemonArgs {
     let adaptiveEVBaseDepth: Int?
     let adaptiveEVWarmupFullDepthCycles: Int?
     let adaptiveEVExplorationInterval: Int?
+    /// The adaptive depth switch as this launch reads it (nil in Simple
+    /// mode: the target's own preset).
+    let adaptiveDepth: Bool?
     let pagedKVQuantization: String
+    let speculationMode: MTPLXSpeculationMode
+    let attentionQuant: MTPLXAttentionQuant
+    let ngramTableMode: MTPLXNgramTableMode
+    let ngramPrewarm: MTPLXNgramPrewarm
     let contextWindow: Int?
     /// App-native launch targets can carry durable Settings sampler choices.
     /// External coding-agent targets keep their measured sampler presets, but
@@ -940,6 +976,7 @@ struct ResolvedDaemonArgs {
         let launchFamily = ModelLaunchFamily.detect(configuration.model)
         let isAROnly = launchFamily == .laguna || MTPLXModelOption.isAROnlyReference(configuration.model)
         arOnlyModel = isAROnly
+        let modelFamily = MTPLXModelOption.modelFamily(for: configuration.model)
 
         var preset = TargetPreset.preset(
             for: target,
@@ -961,7 +998,7 @@ struct ResolvedDaemonArgs {
         // everywhere", so every serving target honors an EXPLICIT
         // scheduling choice (schedulingPreset != "target-default", or an
         // overridden numeric knob). The per-target preset only fills the
-        // Auto case — Auto launches are byte-identical to before.
+        // Auto case - Auto launches are byte-identical to before.
         // Benchmark is the one deliberate exception: the AIME overlay
         // spawns a measurement daemon whose serial single-stream lane
         // keeps scores comparable across users, and a leftover
@@ -985,13 +1022,14 @@ struct ResolvedDaemonArgs {
         // "auto" flows through unresolved: buildServeCommand emits no
         // --profile for it, handing default-profile resolution to the
         // engine (per-artifact; turbo for the flagships). The old
-        // app-side resolution — preset.profile with a "sustained"
-        // fallback — was the Swift twin of the engine's #268 path bug:
+        // app-side resolution - preset.profile with a "sustained"
+        // fallback - was the Swift twin of the engine's #268 path bug:
         // any model the path-substring table missed (legacy hybrids,
         // renamed dirs) launched with an explicit sustained pin. An
-        // explicit user pick still wins — the Settings picker must
-        // never lie (2026-07-03 turbo release).
-        profile = configuration.profile
+        // explicit user pick still wins - the Settings picker must
+        // never lie (2026-07-03 turbo release). The pick is an Advanced
+        // override, so a Simple launch is always "auto".
+        profile = configuration.effectiveProfile
 
         maxActiveRequests = targetOwnsScheduling
             ? preset.maxActiveRequests
@@ -1011,13 +1049,16 @@ struct ResolvedDaemonArgs {
         prefillChunkTokens = configuration.prefillChunkTokens
             ?? (scheduling == .targetDefault ? preset.prefillChunkTokens : schedulingDefaults.prefillChunkTokens)
 
+        // A depth pinned under Advanced Settings is the user's own launch
+        // choice and outranks the target's preset and the tuned record.
         depth = isAROnly
             ? nil
-            : Self.resolvedDraftControlValue(
-                configuration,
-                presetDepth: preset.depth,
-                target: target
-            )
+            : configuration.effectiveDraftDepth(modelFamily: modelFamily)
+                ?? Self.resolvedDraftControlValue(
+                    configuration,
+                    presetDepth: preset.depth,
+                    target: target
+                )
 
         verifyStrategy = preset.verifyStrategy
         verifyCore = preset.verifyCore
@@ -1068,19 +1109,17 @@ struct ResolvedDaemonArgs {
         // The daemon starts with no depth policy unless told otherwise, so
         // "on" has to name the policy at launch to survive a relaunch. Unset
         // keeps the target's preset: Pi and Hermes name expected_value, the
-        // other targets pass nothing. Flash-Next is the exception: measured
-        // 2026-09-06 on the shipped 2.11.2 lane, the expected-value policy
-        // decodes 7 to 8 percent slower than a fixed depth 3 at both 2k and
-        // 19k tokens of context (ABBA pairs, the stopped third draft buys
-        // nothing on that family), while the 27B pair is a tie. So an unset
-        // switch launches Flash-Next at the chosen depth for every target,
-        // and the switch still turns the policy on explicitly. The released
-        // Qwen 4 families (qwen4, qwen4_moe: Qwen4-35B-A3B) have no
-        // single-depth compiled lock (family_settings compiled_verify_depths
-        // is None for both), so they keep the target's preset policy like
-        // every other family: only Flash-Next gives it up.
-        let familyKeepsPresetPolicy =
-            MTPLXModelOption.modelFamily(for: configuration.model) != Qwen4Family.flashNext
+        // other targets pass nothing. The Qwen 4 generation (qwen4_exp,
+        // qwen4, qwen4_moe: Qwen4-35B-A3B) is the exception on every target:
+        // its default is no policy, the engine's own default for these
+        // families, so an untouched launch drafts on the native round lane
+        // and never on the policy's eager path. Flash-Next measured the
+        // policy 7 to 8 percent slower than a fixed depth 3 (2026-09-06,
+        // ABBA pairs at 2k and 19k tokens). The switch under Advanced
+        // Settings still names the policy explicitly.
+        let familyKeepsPresetPolicy = !Qwen4Family.isQwen4Generation(modelFamily)
+        let adaptiveDepthSwitch = configuration.effectiveAdaptiveDepth
+        adaptiveDepth = adaptiveDepthSwitch
         if isAROnly {
             adaptivePolicy = nil
             adaptiveMinDepth = nil
@@ -1088,7 +1127,7 @@ struct ResolvedDaemonArgs {
             adaptiveEVWarmupFullDepthCycles = nil
             adaptiveEVExplorationInterval = nil
         } else {
-            switch configuration.adaptiveDepth {
+            switch adaptiveDepthSwitch {
             case .some(false):
                 adaptivePolicy = "none"
             case .some(true):
@@ -1101,13 +1140,12 @@ struct ResolvedDaemonArgs {
             adaptiveEVWarmupFullDepthCycles = preset.adaptiveEVWarmupFullDepthCycles
             adaptiveEVExplorationInterval = preset.adaptiveEVExplorationInterval
         }
-        let requestedPagedKVQuantization = Self.normalizedPagedKVQuantization(
-            configuration.pagedKVQuantization
-        )
-        pagedKVQuantization = Self.modelAllowsPagedKVQuantization(configuration.model)
-            ? requestedPagedKVQuantization
-            : "off"
-        contextWindow = configuration.compatibleContextWindowOverride()
+        pagedKVQuantization = configuration.effectiveKVQuant(modelFamily: modelFamily)
+        speculationMode = isAROnly ? .auto : configuration.effectiveSpeculationMode
+        attentionQuant = configuration.effectiveAttentionQuant(modelFamily: modelFamily)
+        ngramTableMode = configuration.effectiveNgramTableMode(modelFamily: modelFamily)
+        ngramPrewarm = configuration.effectiveNgramPrewarm(modelFamily: modelFamily)
+        contextWindow = configuration.compatibleContextWindowOverride(modelFamily: modelFamily)
 
         let resolvedReasoning = carriesSettingsReasoning
             ? (Self.normalizedReasoning(configuration.reasoning) ?? preset.reasoning)
@@ -1158,13 +1196,6 @@ struct ResolvedDaemonArgs {
             return tuned
         }
         return presetDepth ?? tuned
-    }
-
-    private static func modelAllowsPagedKVQuantization(_ model: String) -> Bool {
-        // Same qwen3_next attention layout for 3.5 / 3.6 / 3.8; the server's
-        // kv_quant_policy declares q8/q4 supported for all three.
-        let family = MTPLXModelOption.modelFamily(for: model)
-        return family == "qwen3_5" || family == "qwen3_6" || family == "qwen3_8"
     }
 
     private static func normalizedReasoning(_ raw: String?) -> String? {
@@ -1222,17 +1253,6 @@ struct ResolvedDaemonArgs {
         return MTPLXModelOption.supportsTune(family: family)
     }
 
-    private static func normalizedPagedKVQuantization(_ raw: String) -> String {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "_") {
-        case "q8", "q8_0", "int8":
-            return "q8"
-        case "q4", "q4_0", "int4":
-            return "q4"
-        default:
-            return "off"
-        }
-    }
-
     private static func resolvedSSDSessionCache(_ raw: String, preset: String) -> String {
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch normalized {
@@ -1250,7 +1270,7 @@ struct ResolvedDaemonArgs {
     ) -> [String: String] {
         guard configuration.ramSessionCachePolicy != "target-default" else {
             // #229: "target-default" means "let the preset/engine decide the
-            // policy" — but a user-entered explicit size in Settings was
+            // policy" - but a user-entered explicit size in Settings was
             // silently dropped here, which reads as the setting working
             // while the bank runs at auto size. Pass explicit sizes through;
             // "auto"/empty still defer entirely.
@@ -1342,6 +1362,7 @@ private enum ModelLaunchFamily {
     case qwen36_27BOptimizedQuality
     case qwen35_9BOptimizedSpeed
     case qwen38_27B
+    case bonsai
     case flashNext
     case qwen4Released
     case qwen4MoEReleased
@@ -1413,7 +1434,7 @@ private enum ModelLaunchFamily {
         // the dense affine pack's hardcoded Turbo promotion. Like the CLI,
         // leave profile and sampler selection to the artifact/engine.
         if MTPLXModelOption.isBonsaiFamilyHint(normalized) {
-            return .qwenDefault
+            return .bonsai
         }
         // Qwen3.8 27B MTPLX family (Bare Speed / Optimized Speed /
         // Optimized Quality). Trunk geometry is identical to the Qwen3.6
@@ -1471,7 +1492,7 @@ private enum ModelLaunchFamily {
         return .qwenDefault
     }
 
-    /// A "-FP16" precision sibling of a base artifact — the variant the
+    /// A "-FP16" precision sibling of a base artifact - the variant the
     /// legacy (M1/M2) tier routes to. Same INT4 packs; BF16 floats
     /// downcast to FP16.
     static func isFP16PrecisionVariant(_ model: String) -> Bool {
@@ -1552,7 +1573,7 @@ private struct TargetPreset {
             processEnvironment: processEnvironment
         ) >= highMemoryThresholdBytes
         var environment = [
-            // Route only — the MIN_CONTEXT/MIN_Q/MAX_Q overrides (32768/3/5,
+            // Route only - the MIN_CONTEXT/MIN_Q/MAX_Q overrides (32768/3/5,
             // unmeasured 1.0.0 launch values) are gone so the engine defaults
             // (65536/4/5) govern. Issue #228: async_per_head below 64k
             // measured 4-7x SLOWER decode at 43k ctx; restoring the engine
@@ -1579,7 +1600,7 @@ private struct TargetPreset {
         ]
         // "auto": the engine budgets half of the RAM left after the model
         // weights (floor 1 GiB, cap 48 GiB). Replaces the flat 24G/8G tier
-        // that ignored the loaded model's size — safe on 32 GB Macs, roomy
+        // that ignored the loaded model's size - safe on 32 GB Macs, roomy
         // on 128 GB ones. Explicit user limits from Settings override this
         // after the base environment merge.
         environment["MTPLX_SESSION_BANK_MAX_BYTES"] = "auto"
@@ -1612,6 +1633,12 @@ private struct TargetPreset {
             return applyingQwen35_9BOptimizedSpeedDefaults()
         case .qwen38_27B:
             return applyingQwen38_27BDefaults()
+        case .bonsai:
+            // A qwen3_8 family pack: its sampler is the family's 1.0 / 0.95 /
+            // 20, resolved by the engine from the pack. The coding targets'
+            // 3.6-era sampler (0.6, and Hermes's top-p 1.0) must not ride
+            // along as explicit flags and replace it.
+            return applyingEngineOwnedSampler()
         case .flashNext:
             return applyingFlashNextDefaults()
         case .qwen4Released:
@@ -1756,11 +1783,11 @@ private struct TargetPreset {
         preset.topK = 20
         // The draft sampler is deliberately NOT pinned for this family. Each
         // 3.8 artifact stamps its measured `recommended_draft_sampler` in
-        // mtplx_runtime.json and the server resolves it from the stamp — the
+        // mtplx_runtime.json and the server resolves it from the stamp - the
         // same path `mtplx serve` takes with zero flags. (Which number is
         // right belongs to the artifact: the drop-day strict max-fan A/B
         // measured draft 1.0 over the earlier uncontrolled 0.6 for Bare
-        // Speed — the stamp is the restamp surface, never this file.) One
+        // Speed - the stamp is the restamp surface, never this file.) One
         // owner, so the app and the CLI serve the
         // same draft sampler for the same artifact (incl. the FP16 siblings)
         // and a stamp change never needs an app release. A user-set sampler
@@ -1785,11 +1812,11 @@ private struct TargetPreset {
         // 3.6-era coding sampler (openCode/hermes 0.6, pi's top-p/top-k):
         // an inherited value reaches `mtplx serve` as an explicit flag, which
         // suppresses the boot-time pack-stamp injection and served OpenCode
-        // Flash-Next at target 0.6 against the family's 1.0 — with the draft
+        // Flash-Next at target 0.6 against the family's 1.0 - with the draft
         // still at the stamp's 1.0, a mismatched verify pair (request-log
         // receipt 2026-08-28, port 8000). Clearing the slots restores the
         // zero-flag boot path on those targets (they never carry the
-        // Settings sampler — targetCarriesSettingsSampler); chat-lane
+        // Settings sampler - targetCarriesSettingsSampler); chat-lane
         // targets still carry a user-set Settings sampler unchanged.
         preset.temperature = nil
         preset.topP = nil
@@ -1817,6 +1844,14 @@ private struct TargetPreset {
     /// every family. A sampler the user set in Settings still rides on the
     /// chat-lane targets.
     private func applyingQwen4ReleasedDefaults() -> TargetPreset {
+        applyingEngineOwnedSampler()
+    }
+
+    /// Clears every sampler slot a target pre-filled, so the engine's own
+    /// family sampler and the pack's stamped draft sampler apply, as they
+    /// do for `mtplx serve` with no flags. Everything else the target set
+    /// (tool prompt mode, chat template, environment) stays.
+    private func applyingEngineOwnedSampler() -> TargetPreset {
         var preset = self
         preset.temperature = nil
         preset.topP = nil
@@ -1827,7 +1862,7 @@ private struct TargetPreset {
         return preset
     }
 
-    // Qwen3.6 thinking-mode recommended sampling (0.6/0.95/20) — the
+    // Qwen3.6 thinking-mode recommended sampling (0.6/0.95/20) - the
     // same triple the 35B and Step presets already pin. The 27B models
     // had no launch family until 2026-07-02 and silently fell through
     // to the CLI default of 1.0.
@@ -1858,7 +1893,7 @@ private struct TargetPreset {
     private func applyingHy3Defaults() -> TargetPreset {
         var preset = self
         // Tencent Hy3 official inference settings (generation_config.json):
-        // temperature 0.9, top_p 1.0, top_k off — NOT the Qwen 0.6/0.95/20
+        // temperature 0.9, top_p 1.0, top_k off - NOT the Qwen 0.6/0.95/20
         // coding triple. Depth 1: the model ships a single NextN head and
         // deeper reuse drafts carry ~20% positional acceptance (pure tax).
         // Profile stays nil so the runtime contract's recommended profile
@@ -2039,7 +2074,7 @@ private struct TargetPreset {
             // `mtplx start pi`, and use the same measured sampler as
             // OpenCode. Reasoning is app-owned; the
             // preset must not silently enable thinking behind the UI.
-            // Draft sampler stays model/stamp-owned — never target-pinned
+            // Draft sampler stays model/stamp-owned - never target-pinned
             // (see the openCode case).
             // Leave long-context depth policy to the sustained runtime profile.
             // The launch-readiness Pi runs showed D2 is the current failing lane
@@ -2128,7 +2163,7 @@ private struct TargetPreset {
             // Auto keeps it on the measured OpenCode latency lane so target
             // drift cannot silently slow the agent chat path; an explicit
             // Settings Performance mode overrides it like every serving
-            // target (#325). Draft sampler stays model/stamp-owned — never
+            // target (#325). Draft sampler stays model/stamp-owned - never
             // target-pinned (see the openCode case).
             var env = codingAgentRuntimeEnvironment(
                 processEnvironment: processEnvironment
@@ -2188,7 +2223,7 @@ private struct TargetPreset {
             // Qwen cold-burst profile here; the configured runtime profile
             // must remain the source of truth so Settings and first-run
             // defaults actually apply. Draft sampler stays model/stamp-owned
-            // — never target-pinned (see the openCode case).
+            // - never target-pinned (see the openCode case).
             return TargetPreset(
                 schedulerMode: "serial",
                 batchingPreset: "latency",

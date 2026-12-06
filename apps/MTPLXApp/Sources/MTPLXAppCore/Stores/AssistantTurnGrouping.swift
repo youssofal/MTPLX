@@ -10,7 +10,7 @@ import Foundation
 // turn back into: one combined reasoning stream, one set of tool
 // traces, one answer message, one deduped sources list.
 //
-// Grouping is presentation-only — persistence and the request wire
+// Grouping is presentation-only - persistence and the request wire
 // shape are untouched, so replays/retries see exactly what the model
 // actually emitted.
 
@@ -31,7 +31,7 @@ public struct AssistantTurnGroup: Identifiable, Equatable {
     public var finalMessage: ChatMessage { members[members.count - 1] }
 
     /// True when this group is a plain single-message turn (no tool
-    /// rounds) — the renderer can keep the exact legacy layout.
+    /// rounds) - the renderer can keep the exact legacy layout.
     public var isSingleton: Bool { members.count == 1 }
 
     /// All reasoning the model produced across the turn, in order.

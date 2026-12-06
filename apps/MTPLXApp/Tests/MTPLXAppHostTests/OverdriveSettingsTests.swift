@@ -39,7 +39,7 @@ final class OverdriveSettingsTests: XCTestCase {
         XCTAssertEqual(readout.rungs.map(\.rung), [.floor, .mid, .max], "lowest rung first")
         XCTAssertEqual(readout.rungs.map(\.label), ["Floor", "Mid", "Max"])
         XCTAssertEqual(readout.rungs.map(\.value), [Format.integer(880), Format.integer(1070), Format.integer(1610)])
-        XCTAssertEqual(readout.rungs.map(\.active), [false, true, false], "the rung in force is lit")
+        XCTAssertEqual(readout.rungs.map(\.active), [false, true, false], "the clock state the sample is in is lit")
 
         XCTAssertEqual(readout.dieTemperature, "86")
         XCTAssertEqual(readout.fanRPM, Format.integer(3200))
@@ -67,6 +67,7 @@ final class OverdriveSettingsTests: XCTestCase {
         studio.chassisClass = "desktop_studio_mini"
         studio.thermalGuardState = "normal"
         studio.activeTier = "max"
+        studio.gpuFreqMHz = 1608
         let readout = try XCTUnwrap(OverdriveReadout(studio))
         XCTAssertTrue(readout.showsDesktopNote)
         XCTAssertEqual(readout.guardLevel, .nominal)
@@ -89,7 +90,8 @@ final class OverdriveSettingsTests: XCTestCase {
     }
 
     /// With Overdrive off the daemon still reports: the card shows the
-    /// clock on Apple's own curve, no rung lit and the guard idle.
+    /// clock macOS is running and the state it is in, with the guard idle.
+    /// The lit state follows the sample, never the governor's step.
     func testWithOverdriveOffTheCardShowsTheClockAndAnIdleGuard() throws {
         let readout = try XCTUnwrap(OverdriveReadout(OverdriveHealth(
             mode: "off", activeTier: "stock", gpuFreqMHz: 1398, maxFreqMHz: 1610, midFreqMHz: 1256,
@@ -97,7 +99,7 @@ final class OverdriveSettingsTests: XCTestCase {
             controlMode: "thermal_headroom", chassisClass: "macbook_pro", supported: true
         )))
         XCTAssertEqual(readout.clock, Format.integer(1398))
-        XCTAssertEqual(readout.rungs.map(\.active), [false, false, false])
+        XCTAssertEqual(readout.rungs.map(\.active), [false, true, false])
         XCTAssertEqual(readout.guardState, "Inactive")
         XCTAssertEqual(readout.guardLevel, .inactive)
         XCTAssertFalse(readout.unsupported)

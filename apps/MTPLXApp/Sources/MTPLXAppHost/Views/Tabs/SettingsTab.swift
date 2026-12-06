@@ -26,11 +26,46 @@ private struct SettingsBackendSnapshot: Equatable {
     let memoryPlan: MemoryPlanStatus?
     let settings: MutableSettings?
     let startupModelControls: ModelControls?
+    /// Download size of the configured model's pack, 0 when it is not a
+    /// catalog pack. The n-gram table's memory line is worked out from it.
+    let configuredModelPackBytes: Int64
+    /// Where the running daemon keeps the n-gram table, when it says.
+    let ngramTableRunning: MTPLXNgramTableMode?
+    /// The engine's check row for the configured model, once a check has
+    /// run. Its optional faster drafter is offered beside the mode.
+    let configuredModelCheck: ModelUpdateInfo?
+    /// What the configured model's optional faster drafter asks of the
+    /// user, nil for the many models that have none.
+    let fasterDrafter: FasterDrafterState?
+    /// A pack transfer is running, so another cannot start.
+    let modelPackTransferBusy: Bool
 
     @MainActor
-    init(backend: MTPLXBackendStore, configuredModelFamily: String) {
+    init(
+        backend: MTPLXBackendStore,
+        configuredModelFamily: String,
+        configuredModelPackBytes: Int64,
+        configuredModelRepoID: String
+    ) {
         configuration = backend.configuration
         self.configuredModelFamily = configuredModelFamily
+        self.configuredModelPackBytes = configuredModelPackBytes
+        let model = backend.configuration.model
+        configuredModelCheck = backend.modelUpdates.checkRow(
+            installedPath: model.hasPrefix("/") ? model : nil,
+            repoID: configuredModelRepoID
+        )
+        fasterDrafter = configuredModelCheck.flatMap {
+            FasterDrafterState.resolve(
+                check: $0,
+                transfer: backend.modelPackTransfer,
+                status: backend.modelPackUpdateStatus
+            )
+        }
+        modelPackTransferBusy = backend.modelPackUpdatingRepoID != nil
+        ngramTableRunning = backend.daemonState.kind == .running
+            ? backend.health?.effectiveSModeRuntime?.ngramTablePlacement
+            : nil
         daemonRunning = backend.daemonState.kind == .running || backend.daemonState.kind == .warming
         effectiveFanMode = backend.effectiveFanMode
         lastLaunchScheduling = backend.lastLaunchScheduling
@@ -56,16 +91,27 @@ private final class SettingsBackendProjection: ObservableObject {
     private var refreshPending = false
     private var familyModel: String
     private var configuredModelFamily: String
+    private var configuredModelPackBytes: Int64
+    /// The configured model's Hugging Face repo, looked up once per model:
+    /// the name the engine's check rows are matched by.
+    private var configuredModelRepoID: String
 
     init(backend: MTPLXBackendStore) {
         let model = backend.configuration.model
         let family = MTPLXModelOption.modelFamily(for: model)
+        let option = MTPLXModelOption.option(matching: model)
+        let packBytes = option?.sizeBytes ?? 0
+        let repoID = option?.hfModelID ?? model
         self.backend = backend
         familyModel = model
         configuredModelFamily = family
+        configuredModelPackBytes = packBytes
+        configuredModelRepoID = repoID
         snapshot = SettingsBackendSnapshot(
             backend: backend,
-            configuredModelFamily: family
+            configuredModelFamily: family,
+            configuredModelPackBytes: packBytes,
+            configuredModelRepoID: repoID
         )
         backendCancellable = backend.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh()
@@ -79,10 +125,15 @@ private final class SettingsBackendProjection: ObservableObject {
         if model != familyModel {
             familyModel = model
             configuredModelFamily = MTPLXModelOption.modelFamily(for: model)
+            let option = MTPLXModelOption.option(matching: model)
+            configuredModelPackBytes = option?.sizeBytes ?? 0
+            configuredModelRepoID = option?.hfModelID ?? model
         }
         let next = SettingsBackendSnapshot(
             backend: backend,
-            configuredModelFamily: configuredModelFamily
+            configuredModelFamily: configuredModelFamily,
+            configuredModelPackBytes: configuredModelPackBytes,
+            configuredModelRepoID: configuredModelRepoID
         )
         if next != snapshot {
             snapshot = next
@@ -129,11 +180,11 @@ private struct SettingsTabContent: View {
 
     // Working copy of the persisted configuration. Saved on demand.
     // Live-mutable sampling/depth/reasoning knobs live in the
-    // chrome-strip Model controls popover — they aren't duplicated here.
+    // chrome-strip Model controls popover - they aren't duplicated here.
     // The draft is owned above this tab (`SettingsDraftStore`, injected
     // at the app root): the dashboard rebuilds the tab on every
-    // selection, so a draft kept in `@State` here died — with every
-    // pending edit — the moment the user looked at another tab.
+    // selection, so a draft kept in `@State` here died - with every
+    // pending edit - the moment the user looked at another tab.
     @EnvironmentObject private var drafts: SettingsDraftStore
     @State private var pendingClearAll = false
     @State private var clearingCache = false
@@ -145,6 +196,9 @@ private struct SettingsTabContent: View {
     /// in flight, preventing a single-frame bounce back to the previous segment.
     @State private var optimisticFanMode: MTPLXFanMode?
     @State private var fanModePending = false
+    /// Advanced Settings is closed until asked for. Opening it changes
+    /// nothing about what runs; the Simple | Advanced switch inside does.
+    @State private var advancedExpanded = false
 
     @EnvironmentObject private var router: AppRouter
 
@@ -388,8 +442,16 @@ private struct SettingsTabContent: View {
             || draft.generationMode != saved.generationMode
             || draft.loadMTP != saved.loadMTP
             || draft.contextWindow != saved.contextWindow
-            || MTPLXPrecision.normalized(draft.precision) != MTPLXPrecision.normalized(saved.precision)
             || MTPLXComputeMode.normalized(draft.computeMode) != MTPLXComputeMode.normalized(saved.computeMode)
+            || draft.overdriveMode != saved.overdriveMode
+            || draft.ngramTableMode != saved.ngramTableMode
+            || draft.modelControlsMode != saved.modelControlsMode
+            || draft.speculationMode != saved.speculationMode
+            || draft.draftDepth != saved.draftDepth
+            || draft.adaptiveDepth != saved.adaptiveDepth
+            || draft.attentionQuant != saved.attentionQuant
+            || draft.pagedKVQuantization != saved.pagedKVQuantization
+            || draft.ngramPrewarm != saved.ngramPrewarm
             || draft.primaryModelDirectory != saved.primaryModelDirectory
             || draft.additionalModelDirectories != saved.additionalModelDirectories
             || draft.hfEndpoint != saved.hfEndpoint {
@@ -402,8 +464,7 @@ private struct SettingsTabContent: View {
             sections.insert(.performance)
         }
         if draft.memoryLimitGB != saved.memoryLimitGB
-            || draft.allowSwap != saved.allowSwap
-            || draft.pagedKVQuantization != saved.pagedKVQuantization {
+            || draft.allowSwap != saved.allowSwap {
             sections.insert(.memory)
         }
         if draft.ramSessionCachePolicy != saved.ramSessionCachePolicy
@@ -423,8 +484,7 @@ private struct SettingsTabContent: View {
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
         }
-        if draft.enableThermalPolling != saved.enableThermalPolling
-            || draft.overdriveMode != saved.overdriveMode {
+        if draft.enableThermalPolling != saved.enableThermalPolling {
             sections.insert(.cooling)
         }
         if draft.executablePath != saved.executablePath
@@ -520,41 +580,77 @@ private struct SettingsTabContent: View {
     }
 
     // MARK: - Model
+    //
+    // Top of the page: the three choices everyone should see, each with a
+    // plain-English readout of what the selected one does. Then where the
+    // model comes from. Advanced Settings closes the page, shut until asked
+    // for, and its overrides ride a launch only in Advanced mode.
 
     @ViewBuilder
     private var modelSection: some View {
+        let computeMode = MTPLXComputeMode.normalized(draftConfig.computeMode)
+        let overdrive = draftConfig.overdriveMode
+        SettingsGroup(group: .modelMode) {
+            SettingsReadoutRow(item: .computeMode) {
+                ChromeSegmentedControl(
+                    segments: [
+                        .init(id: "default", value: MTPLXComputeMode.lossless, title: MTPLXComputeMode.lossless.title),
+                        .init(id: "s-mode", value: MTPLXComputeMode.smodeStandard, title: MTPLXComputeMode.smodeStandard.title),
+                    ],
+                    selection: Binding(
+                        get: { MTPLXComputeMode.normalized(draftConfig.computeMode) },
+                        set: { drafts.draft.computeMode = $0.rawValue }
+                    ),
+                    identifier: ModelControlIdentifier.computeMode,
+                    label: SettingsItem.computeMode.label
+                )
+            } readout: {
+                ModelControlReadout(
+                    tag: ModelControlWording.computeModeTag(computeMode),
+                    text: computeMode.explanation,
+                    flag: computeMode.cliFlagDisplay,
+                    identifier: ModelControlIdentifier.computeModeExplanation
+                )
+                .id(computeMode)
+                .transition(.opacity)
+            }
+            fasterDrafterRow
+            SettingsReadoutRow(item: .overdriveMode, badge: tr("Experimental")) {
+                ChromeSegmentedControl(
+                    segments: MTPLXOverdriveMode.allCases.map {
+                        .init(id: $0.rawValue, value: $0, title: $0.title)
+                    },
+                    selection: $drafts.draft.overdriveMode,
+                    identifier: ModelControlIdentifier.overdrive,
+                    label: SettingsItem.overdriveMode.label
+                )
+            } readout: {
+                ModelControlReadout(
+                    tag: overdrive.title,
+                    text: overdrive.help,
+                    flag: overdrive.isEnabled ? overdrive.cliArguments.joined(separator: " ") : nil,
+                    identifier: ModelControlIdentifier.overdriveExplanation
+                )
+                .id(overdrive)
+                .transition(.opacity)
+            }
+            SettingsOverdriveTelemetryRow(backend: backend)
+            if MTPLXNgramTableMode.isOffered(forFamily: settingsModelFamily) {
+                ngramTableRow
+            }
+        }
+        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: computeMode)
+        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: overdrive)
+        // Opening the Model page is the moment to learn what the configured
+        // pack offers or needs; the store keeps this to one check per 6 h.
+        .task { await backend.refreshModelUpdates() }
+
         SettingsGroup(group: .modelIdentity) {
             SettingsRow(item: .model, layout: .stacked) {
                 TextField("", text: $drafts.draft.model)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.callout, design: .monospaced))
             }
-            SettingsRow(item: .profile) {
-                // Only persistable profiles may appear here; a stray
-                // tag value persists into config and kills serve at
-                // argparse ("auto" is resolved to a concrete engine
-                // profile before launch). Max fans is the Fan mode
-                // row, not a profile.
-                Picker(tr("Profile"), selection: $drafts.draft.profile) {
-                    Text(tr("Auto (recommended)")).tag("auto")
-                    Text(tr("Turbo")).tag("turbo")
-                    Text(tr("Sustained")).tag("sustained")
-                    Text(tr("Performance Cold (Burst)")).tag("performance-cold")
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 220)
-            }
-            SettingsRow(item: .generationMode) {
-                Picker(tr("Mode"), selection: $drafts.draft.generationMode) {
-                    Text(tr("MTP")).tag("mtp")
-                    Text(tr("Baseline")).tag("ar")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            SettingsToggleRow(item: .loadMTP, isOn: $drafts.draft.loadMTP)
             SettingsRow(item: .contextWindow) {
                 HStack(spacing: 8) {
                     // Empty (nil) shows "Auto": the engine serves the
@@ -577,27 +673,6 @@ private struct SettingsTabContent: View {
                         .foregroundStyle(Brand.typeTertiary)
                 }
                 .fixedSize()
-            }
-        }
-
-        SettingsGroup(group: .speedQuality) {
-            PrecisionDialRows(model: draftConfig.model, selection: $drafts.draft.precision)
-            SettingsRow(item: .computeMode, layout: .stacked) {
-                VStack(alignment: .leading, spacing: 10) {
-                    SModeRedDialView(
-                        selection: Binding(
-                            get: { MTPLXComputeMode.normalized(draftConfig.computeMode) },
-                            set: { drafts.draft.computeMode = $0.rawValue }
-                        ),
-                        style: .settings,
-                        motionEnabled: !persistedConfiguration.performanceLock && !themeStore.reduceMotionPreference
-                    )
-                    if MTPLXComputeMode.normalized(draftConfig.computeMode).isSMode {
-                        SModeWarningBanner(
-                            mode: MTPLXComputeMode.normalized(draftConfig.computeMode)
-                        )
-                    }
-                }
             }
         }
 
@@ -624,6 +699,334 @@ private struct SettingsTabContent: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
             }
+        }
+
+        advancedModelGroup
+    }
+
+    private var settingsMotionEnabled: Bool {
+        !persistedConfiguration.performanceLock && !themeStore.reduceMotionPreference
+    }
+
+    /// The configured model's optional faster drafter, directly under the
+    /// mode it serves. Absent for a model that has none, and while the
+    /// model field holds a model that is not saved yet: the drafter belongs
+    /// to the pack on disk, not to a name being typed.
+    @ViewBuilder
+    private var fasterDrafterRow: some View {
+        if draftConfig.model == persistedConfiguration.model,
+           let state = projection.snapshot.fasterDrafter,
+           let check = projection.snapshot.configuredModelCheck {
+            SettingsRow(
+                item: .fasterDrafter,
+                caption: FasterDrafterSettingsWording.caption(state),
+                layout: Self.fasterDrafterLayout(state)
+            ) {
+                FasterDrafterSettingsControl(
+                    state: state,
+                    canStart: !projection.snapshot.modelPackTransferBusy,
+                    install: { backend.installFasterDrafter(for: check) },
+                    stop: { backend.cancelModelPackTransfer() }
+                )
+            }
+        }
+    }
+
+    /// The Terminal command is too long for the trailing edge.
+    private static func fasterDrafterLayout(_ state: FasterDrafterState) -> SettingsRowLayout {
+        if case .readOnly = state { return .stacked }
+        return .trailing
+    }
+
+    /// The pack's size, for the n-gram table's memory line. The projection
+    /// holds it for the saved model; a model typed into the field and not
+    /// yet saved is looked up here.
+    private var ngramTableHint: NgramTableMemoryHint? {
+        let packBytes = draftConfig.model == persistedConfiguration.model
+            ? projection.snapshot.configuredModelPackBytes
+            : (MTPLXModelOption.option(matching: draftConfig.model)?.sizeBytes ?? 0)
+        return NgramTableMemoryHint(
+            packBytes: packBytes,
+            macBytes: Int64(ProcessInfo.processInfo.physicalMemory)
+        )
+    }
+
+    @ViewBuilder
+    private var ngramTableRow: some View {
+        let mode = MTPLXNgramTableMode.normalized(draftConfig.ngramTableMode)
+        let detail = ModelControlWording.ngramTableDetail(
+            mode,
+            hint: ngramTableHint,
+            running: draftConfig.model == persistedConfiguration.model
+                ? projection.snapshot.ngramTableRunning
+                : nil
+        )
+        SettingsReadoutRow(item: .ngramTable) {
+            ChromeSegmentedControl(
+                segments: MTPLXNgramTableMode.allCases.map {
+                    .init(id: $0.rawValue, value: $0, title: $0.title)
+                },
+                selection: Binding(
+                    get: { MTPLXNgramTableMode.normalized(draftConfig.ngramTableMode) },
+                    set: { drafts.draft.ngramTableMode = $0.rawValue }
+                ),
+                identifier: ModelControlIdentifier.ngramTable,
+                label: SettingsItem.ngramTable.label
+            )
+        } readout: {
+            ModelControlReadout(
+                tag: mode.title,
+                text: ModelControlWording.ngramTableText(mode),
+                detail: detail?.text,
+                detailIsCaution: detail?.caution ?? false,
+                flag: mode.cliArguments.isEmpty ? nil : mode.cliArguments.joined(separator: " "),
+                identifier: ModelControlIdentifier.ngramTableExplanation
+            )
+            .id(mode)
+            .transition(.opacity)
+        }
+        .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: mode)
+    }
+
+    // MARK: - Model > Advanced Settings
+
+    @ViewBuilder
+    private var advancedModelGroup: some View {
+        if search.matches(SettingsGroupID.advancedModel) {
+            let mode = MTPLXModelControlsMode.normalized(draftConfig.modelControlsMode)
+            // A search that matches a row behind the header shows it.
+            let open = advancedExpanded || search.isActive
+            VStack(alignment: .leading, spacing: 8) {
+                AdvancedSettingsHeader(
+                    expanded: $advancedExpanded,
+                    mode: mode,
+                    overrideCount: draftConfig.advancedOverrideCount,
+                    motionEnabled: settingsMotionEnabled
+                )
+                if open {
+                    advancedModelRows(mode: mode)
+                        .transition(.opacity)
+                }
+            }
+            .onAppear {
+                // Overrides that are in force are never behind a closed header.
+                if mode == .advanced { advancedExpanded = true }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func advancedModelRows(mode: MTPLXModelControlsMode) -> some View {
+        let family = settingsModelFamily
+        let overrides = draftConfig.advancedOverrideCount
+        SettingsGroup(group: .advancedModel, showsHeader: false) {
+            SettingsRow(item: .advancedControls) {
+                HStack(spacing: 10) {
+                    if overrides > 0 {
+                        Button(tr("Reset")) {
+                            drafts.draft.resetAdvancedOverrides()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Brand.typeSecondary)
+                        .help(tr("Put every setting below back on the engine's choice."))
+                        .accessibilityIdentifier(ModelControlIdentifier.advancedReset)
+                    }
+                    ChromeSegmentedControl(
+                        segments: [
+                            .init(id: "simple", value: MTPLXModelControlsMode.simple, title: tr("Simple")),
+                            .init(id: "advanced", value: MTPLXModelControlsMode.advanced, title: tr("Advanced")),
+                        ],
+                        selection: Binding(
+                            get: { MTPLXModelControlsMode.normalized(draftConfig.modelControlsMode) },
+                            set: { drafts.draft.setModelControlsMode($0) }
+                        ),
+                        identifier: ModelControlIdentifier.advancedMode,
+                        label: SettingsItem.advancedControls.label,
+                        size: .compact
+                    )
+                }
+            }
+            Group {
+                advancedSpeculationRow(family: family)
+                advancedDraftDepthRow(family: family)
+                advancedAdaptiveDepthRow(family: family)
+                advancedAttentionQuantRow(family: family)
+                advancedKVQuantRow
+                advancedNgramPrewarmRow(family: family)
+                advancedProfileRow
+            }
+            // In Simple the stored choices stay visible but do not apply.
+            .disabled(mode == .simple)
+            .opacity(mode == .simple ? 0.5 : 1)
+        }
+    }
+
+    private static var notForThisModel: String { tr("Not available for this model.") }
+
+    @ViewBuilder
+    private func advancedSpeculationRow(family: String) -> some View {
+        let offered = MTPLXDraftDepth.range(forFamily: family) != nil
+        let selection = draftConfig.speculationSelection
+        SettingsRow(
+            item: .speculation,
+            caption: offered ? selection.help : Self.notForThisModel,
+            layout: .stacked
+        ) {
+            ChromeSegmentedControl(
+                segments: MTPLXSpeculationMode.allCases.map {
+                    .init(id: $0.rawValue, value: $0, title: $0.title)
+                },
+                selection: Binding(
+                    get: { draftConfig.speculationSelection },
+                    set: { drafts.draft.selectSpeculation($0) }
+                ),
+                identifier: ModelControlIdentifier.speculation,
+                label: SettingsItem.speculation.label,
+                size: .compact
+            )
+            .disabled(!offered)
+        }
+    }
+
+    @ViewBuilder
+    private func advancedDraftDepthRow(family: String) -> some View {
+        let range = MTPLXDraftDepth.range(forFamily: family)
+        let binding = Binding<Int?>(
+            get: { MTPLXDraftDepth.validated(draftConfig.draftDepth, family: family) },
+            set: { drafts.draft.draftDepth = $0 }
+        )
+        SettingsRow(item: .draftDepth, caption: range == nil ? Self.notForThisModel : nil) {
+            if let range, range.count <= 4 {
+                ChromeSegmentedControl(
+                    segments: [.init(id: "auto", value: Int?.none, title: tr("Auto"))]
+                        + range.map { .init(id: String($0), value: Int?.some($0), title: String($0)) },
+                    selection: binding,
+                    identifier: ModelControlIdentifier.draftDepth,
+                    label: SettingsItem.draftDepth.label,
+                    size: .compact
+                )
+            } else {
+                // Gemma's draft block runs 2 to 8: too many for keys.
+                Picker(SettingsItem.draftDepth.label, selection: binding) {
+                    Text(tr("Auto")).tag(Int?.none)
+                    ForEach(Array(range ?? 1...1), id: \.self) { value in
+                        Text(verbatim: String(value)).tag(Int?.some(value))
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 110)
+                .disabled(range == nil)
+                .accessibilityIdentifier(ModelControlIdentifier.draftDepth)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func advancedAdaptiveDepthRow(family: String) -> some View {
+        // A depth-style drafter (1 to 3) whose launch keeps a depth policy.
+        let offered = MTPLXDraftDepth.range(forFamily: family) == 1...3 && family != "step"
+        SettingsRow(item: .adaptiveDepth, caption: offered ? nil : Self.notForThisModel) {
+            ChromeSegmentedControl(
+                segments: [
+                    .init(id: "auto", value: Bool?.none, title: tr("Auto")),
+                    .init(id: "on", value: Bool?.some(true), title: tr("On")),
+                    .init(id: "off", value: Bool?.some(false), title: tr("Off")),
+                ],
+                selection: $drafts.draft.adaptiveDepth,
+                identifier: ModelControlIdentifier.adaptiveDepth,
+                label: SettingsItem.adaptiveDepth.label,
+                size: .compact
+            )
+            .disabled(!offered)
+        }
+    }
+
+    @ViewBuilder
+    private func advancedAttentionQuantRow(family: String) -> some View {
+        let offered = MTPLXAttentionQuant.isOffered(forFamily: family)
+        let selection = MTPLXAttentionQuant.normalized(draftConfig.attentionQuant)
+        SettingsRow(
+            item: .attentionQuant,
+            caption: offered ? selection.help : tr("Only Qwen 4 models have this choice."),
+            layout: .stacked
+        ) {
+            ChromeSegmentedControl(
+                segments: MTPLXAttentionQuant.allCases.map {
+                    .init(id: $0.rawValue, value: $0, title: $0.title)
+                },
+                selection: Binding(
+                    get: { MTPLXAttentionQuant.normalized(draftConfig.attentionQuant) },
+                    set: { drafts.draft.attentionQuant = $0.rawValue }
+                ),
+                identifier: ModelControlIdentifier.attentionQuant,
+                label: SettingsItem.attentionQuant.label,
+                size: .compact
+            )
+            .disabled(!offered)
+        }
+    }
+
+    @ViewBuilder
+    private var advancedKVQuantRow: some View {
+        let policy = settingsKVQuantPolicy
+        let supported = settingsKVQuantSupported(policy)
+        SettingsRow(item: .kvQuantization, caption: kvQuantCaption) {
+            ChromeSegmentedControl(
+                segments: settingsKVQuantModes(policy).map {
+                    .init(id: $0, value: $0, title: Self.kvQuantDisplayLabel($0))
+                },
+                selection: kvQuantSelectionBinding(policy),
+                identifier: ModelControlIdentifier.kvQuant,
+                label: SettingsItem.kvQuantization.label,
+                size: .compact
+            )
+            .disabled(!supported)
+        }
+    }
+
+    @ViewBuilder
+    private func advancedNgramPrewarmRow(family: String) -> some View {
+        let offered = MTPLXNgramPrewarm.isOffered(forFamily: family)
+        SettingsRow(
+            item: .ngramPrewarm,
+            caption: offered ? nil : tr("Only models with an n-gram table have this choice.")
+        ) {
+            ChromeSegmentedControl(
+                segments: MTPLXNgramPrewarm.allCases.map {
+                    .init(id: $0.rawValue, value: $0, title: $0.title)
+                },
+                selection: Binding(
+                    get: { MTPLXNgramPrewarm.normalized(draftConfig.ngramPrewarm) },
+                    set: { drafts.draft.ngramPrewarm = $0.rawValue }
+                ),
+                identifier: ModelControlIdentifier.ngramPrewarm,
+                label: SettingsItem.ngramPrewarm.label,
+                size: .compact
+            )
+            .disabled(!offered)
+        }
+    }
+
+    @ViewBuilder
+    private var advancedProfileRow: some View {
+        SettingsRow(item: .profile, layout: .stacked) {
+            // Only persistable profiles may appear here; a stray value
+            // persists into config and kills serve at argparse ("auto" is
+            // resolved to a concrete engine profile before launch).
+            ChromeSegmentedControl(
+                segments: [
+                    .init(id: "auto", value: "auto", title: tr("Auto")),
+                    .init(id: "turbo", value: "turbo", title: tr("Turbo")),
+                    .init(id: "sustained", value: "sustained", title: tr("Sustained")),
+                    .init(id: "performance-cold", value: "performance-cold", title: tr("Burst")),
+                ],
+                selection: $drafts.draft.profile,
+                identifier: ModelControlIdentifier.engineProfile,
+                label: SettingsItem.profile.label,
+                size: .compact
+            )
         }
     }
 
@@ -751,7 +1154,7 @@ private struct SettingsTabContent: View {
         }
     }
 
-    // MARK: - Memory (limit + swap, KV quantization)
+    // MARK: - Memory (limit + swap)
     //
     // Issue #431: a 128 GB Mac hit "reached memory limit" long before its
     // real ceiling, because the engine plans against 75% of RAM and the app
@@ -781,39 +1184,6 @@ private struct SettingsTabContent: View {
             SettingsInfoRow(item: .memoryLimit) {
                 Label(memoryPlanCaption, systemImage: "memorychip")
                     .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-
-        let policy = settingsKVQuantPolicy
-        let modes = settingsKVQuantModes(policy)
-        let supported = settingsKVQuantSupported(policy)
-        // Away from Quality the dial sets the attention-history width the
-        // server runs; this switch applies again at Quality.
-        let setByDial = MTPLXPrecision.normalized(draftConfig.precision) != .quality
-        SettingsGroup(group: .kvQuantization) {
-            SettingsRow(
-                item: .kvQuantization,
-                caption: !supported
-                    ? policy.disabledReason ?? tr("KV quantization is not supported for this model.")
-                    : setByDial
-                        ? tr("Set by Speed and quality (Model) while it is away from Quality.")
-                        : tr("Off is the speed path. q8 saves memory when the selected model supports it; q4 is experimental.")
-            ) {
-                Picker(tr("Quantization"), selection: kvQuantSelectionBinding(policy)) {
-                    ForEach(modes, id: \.self) { mode in
-                        Text(Self.kvQuantDisplayLabel(mode)).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(!supported || setByDial)
-                .fixedSize()
-            }
-            if supported, !setByDial {
-                SettingsInfoRow(item: .kvQuantization) {
-                    Label(kvQuantCaption, systemImage: "memorychip")
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
     }
@@ -1059,35 +1429,17 @@ private struct SettingsTabContent: View {
                     }
                 }
             }
-            // Experimental Overdrive, right under Fan Mode. A launch
-            // setting: it is saved with the page and applies when MTPLX
-            // restarts, like S-Mode.
-            SettingsRow(item: .overdriveMode, badge: tr("Experimental")) {
-                Picker(tr("Overdrive Mode"), selection: $drafts.draft.overdriveMode) {
-                    ForEach(MTPLXOverdriveMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            SettingsInfoRow(item: .overdriveMode) {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
-                    ForEach(MTPLXOverdriveMode.allCases, id: \.self) { mode in
-                        let selected = mode == draftConfig.overdriveMode
-                        GridRow {
-                            Text(mode.title)
-                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Brand.typeHi : Brand.typeTertiary)
-                            Text(mode.help)
-                                .foregroundStyle(selected ? Brand.typeBody : Brand.typeTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+            if draftConfig.overdriveMode.isEnabled {
+                // Overdrive lives with the other launch choices (Model). It
+                // owns the fans while it is on, so say so where Fan Mode is.
+                SettingsInfoRow(item: .fanMode) {
+                    Label(
+                        tr("Overdrive is on and manages the fans while MTPLX runs. Change it under Model."),
+                        systemImage: "fan"
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            SettingsOverdriveTelemetryRow(backend: backend)
             SettingsToggleRow(item: .thermalPolling, isOn: $drafts.draft.enableThermalPolling)
             SettingsCoolingFanStatusRow(
                 backend: backend,
@@ -1171,7 +1523,7 @@ private struct SettingsTabContent: View {
     // MARK: - Retrieval (embeddings + reranking)
     //
     // Maps to: embeddingModels, rerankerModels, retrievalMaxResident. Purely
-    // additive — with nothing configured the endpoints answer 404 and the chat
+    // additive - with nothing configured the endpoints answer 404 and the chat
     // runtime is untouched. Restart-required, because the served set is built
     // when the daemon starts.
 
@@ -1498,7 +1850,7 @@ private struct SettingsTabContent: View {
         case "q4":
             return tr("Packs KV into 4-bit nibbles with per-token scales; keep as an experiment until measured.")
         default:
-            return tr("Uses the model's native KV dtype.")
+            return tr("Off keeps the model's own KV width, the fastest path.")
         }
     }
 

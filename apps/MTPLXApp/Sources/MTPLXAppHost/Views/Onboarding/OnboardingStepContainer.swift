@@ -8,10 +8,10 @@ import MTPLXAppCore
 // capsule always reads at the same eye level.
 //
 // Layout, top to bottom:
-//   • Header — title + optional subtitle (auto-sizes vertically)
-//   • Content — fixed-height slot the step view fills
-//   • Footer — Back (left ghost) + primary CTA (right pill)
-//   • Progress capsule — "Step N of M" with a thin fill
+//   • Header - title + optional subtitle (auto-sizes vertically)
+//   • Content - fixed-height slot the step view fills
+//   • Footer - Back (left ghost) + primary CTA (right pill)
+//   • Progress capsule - "Step N of M" with a thin fill
 //
 // All tokens come from `Brand` so this matches the rest of the app.
 
@@ -75,7 +75,7 @@ struct OnboardingStepContainer<Content: View, Primary: View>: View {
                     .padding(.top, 24)
                     .padding(.horizontal, 32)
             } else {
-                // Header-less variant — Welcome. NO min-height. The
+                // Header-less variant - Welcome. NO min-height. The
                 // card sizes to the content's intrinsic height so the
                 // CTA in the footer sits tight underneath the hero,
                 // and the whole compact card is then vertically

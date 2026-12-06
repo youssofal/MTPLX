@@ -1,22 +1,26 @@
 import Foundation
 
-/// Experimental Overdrive: the GPU clock tier and thermal governor the
-/// daemon runs with (`mtplx serve --overdrive balanced|max`).
+/// Overdrive: the cooling and power the daemon runs with
+/// (`mtplx serve --overdrive balanced|max`).
+///
+/// It starts the fans early and, on Max, turns on macOS High Power Mode on
+/// AC power, so the Mac stays cooler and holds its speed longer. It changes
+/// no output and works the same on Default and S-Mode. It does not set the
+/// GPU's clock: macOS owns that.
 ///
 /// Strictly Off by default. Off sends no flag, so a runtime that predates
 /// `--overdrive` still starts. With the flag missing the daemon reads
 /// settings.json and then `MTPLX_OVERDRIVE_MODE`, so an Off launch removes
 /// that variable from the daemon's environment: an inherited `max` cannot run
 /// under a switch that reads Off.
-/// The daemon picks the clock tiers for the Mac it runs on, steps down as the
-/// Mac warms, and hands the clock back to Apple's defaults when temperatures
-/// rise or it stops.
+/// A thermal guard steps the daemon back as the Mac warms and returns the
+/// fans and power mode to Apple's defaults when it runs hot or stops.
 public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendable {
     case off
     case balanced
     case max
 
-    /// The shipped default (Off: Apple's own GPU clock).
+    /// The shipped default (Off: Apple's own cooling and power).
     public static let defaultMode: MTPLXOverdriveMode = .off
 
     /// True for an opt-in tier; false for Off.
@@ -33,11 +37,11 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
     public var help: String {
         switch self {
         case .off:
-            return tr("Apple's default GPU clock. Nothing is changed.")
+            return tr("Apple's own cooling and power. Nothing is changed.")
         case .balanced:
-            return tr("The middle clock tier for this Mac, stepping down as it warms.")
+            return tr("Starts the fans early, at about 80%, so speed holds steadier on long runs.")
         case .max:
-            return tr("The highest clock tier for this Mac, stepping down as it warms.")
+            return tr("Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.")
         }
     }
 
@@ -54,8 +58,8 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
     }
 
     /// Any stored or wire string as a mode. A missing, empty or unknown
-    /// value fails closed to Off: an experimental clock tier is never
-    /// switched on by a typo or by a tier name a newer build wrote.
+    /// value fails closed to Off: Overdrive is never switched on by a typo
+    /// or by a tier name a newer build wrote.
     public static func normalized(_ raw: String?) -> MTPLXOverdriveMode {
         let key = (raw ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -64,8 +68,8 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
     }
 }
 
-/// `/health` `overdrive`: what the daemon's GPU clock and thermal governor
-/// is doing right now. Older daemons send nothing, and every field is
+/// `/health` `overdrive`: what the daemon's thermal governor is doing right
+/// now, with the GPU clock it reads back from macOS. Older daemons send nothing, and every field is
 /// optional. Each field is read on its own, so a field of an unexpected type
 /// (or an `overdrive` value that is not an object at all) drops only itself
 /// and never makes `/health` undecodable: the liveness watchdog would count
@@ -73,12 +77,12 @@ public enum MTPLXOverdriveMode: String, CaseIterable, Codable, Equatable, Sendab
 public struct OverdriveHealth: Codable, Equatable, Sendable {
     /// The tier the daemon was started with ("off", "balanced", "max").
     public var mode: String?
-    /// The rung of the ladder in force now ("max", "mid", "floor"), or
-    /// "stock" while the clock is Apple's own.
+    /// The step the governor is on now ("max", "mid", "floor"), or "stock"
+    /// while cooling and power are Apple's own.
     public var activeTier: String?
     /// The GPU clock as last sampled.
     public var gpuFreqMHz: Double?
-    /// The clock ladder the daemon detected for this Mac.
+    /// The clock states macOS reports for this Mac's GPU.
     public var maxFreqMHz: Double?
     public var midFreqMHz: Double?
     public var floorFreqMHz: Double?
@@ -87,12 +91,13 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
     /// The thermal guard's own word for its state: "inactive", "normal",
     /// "step_down_mid", "step_down_floor" or "emergency_released".
     public var thermalGuardState: String?
-    /// "thermal_headroom" when the daemon drives the clock, "telemetry_only"
-    /// when it only reports.
+    /// "thermal_headroom" when the daemon manages fans and power,
+    /// "telemetry_only" when it only reports.
     public var controlMode: String?
     /// "macbook_pro", "macbook_air", "desktop_studio_mini" or "unknown".
     public var chassisClass: String?
-    /// False where the daemon cannot drive the clock on this Mac.
+    /// False where the daemon cannot manage cooling on this Mac (a fanless
+    /// MacBook Air).
     public var supported: Bool?
     /// The daemon's reason when Overdrive is unsupported or held back.
     public var reason: String?
@@ -187,14 +192,14 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         MTPLXOverdriveMode.normalized(mode)
     }
 
-    /// False only when the daemon says outright that it cannot drive the
-    /// clock on this Mac.
+    /// False only when the daemon says outright that it cannot manage
+    /// cooling on this Mac.
     public var isSupported: Bool {
         supported != false
     }
 
-    /// A Mac Studio, Mac mini, Mac Pro or iMac: a chassis with the cooling
-    /// to hold a clock tier, where the guard rarely has to step in.
+    /// A Mac Studio, Mac mini, Mac Pro or iMac: a chassis with cooling to
+    /// spare, where the guard rarely has to step in.
     public var isDesktopChassis: Bool {
         guard let chassisClass else { return false }
         let key = chassisClass
@@ -205,13 +210,13 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
             || ["mac_studio", "studio", "mac_mini", "mini", "mac_pro", "imac"].contains(key)
     }
 
-    /// One rung of the detected clock ladder.
+    /// One of the GPU clock states macOS reports.
     public enum Rung: String, CaseIterable, Sendable {
         case floor, mid, max
     }
 
-    /// The detected ladder, lowest rung first, leaving out rungs the daemon
-    /// did not report.
+    /// The reported clock states, lowest first, leaving out the ones the
+    /// daemon did not report.
     public var ladder: [(rung: Rung, mhz: Double)] {
         var rungs: [(rung: Rung, mhz: Double)] = []
         if let floorFreqMHz { rungs.append((rung: .floor, mhz: floorFreqMHz)) }
@@ -220,7 +225,8 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         return rungs
     }
 
-    /// The rung in force now, when the daemon names one of the three.
+    /// The step the governor is on now, when the daemon names one of the
+    /// three.
     public var activeRung: Rung? {
         guard let activeTier else { return nil }
         switch activeTier.lowercased() {
@@ -229,6 +235,14 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case "floor", "low", "min", "minimum": return .floor
         default: return nil
         }
+    }
+
+    /// The clock state the sampled clock is in: the reported state nearest
+    /// the sample. Nil without a sample or a state to compare it with.
+    /// This is a reading of what macOS is doing; Overdrive does not set it.
+    public var sampledRung: Rung? {
+        guard let gpuFreqMHz else { return nil }
+        return ladder.min { abs($0.mhz - gpuFreqMHz) < abs($1.mhz - gpuFreqMHz) }?.rung
     }
 
     /// Where the sampled clock sits between the floor and the top of the
@@ -249,9 +263,9 @@ public struct OverdriveHealth: Codable, Equatable, Sendable {
         case inactive
         /// Holding the tier; nothing to do.
         case nominal
-        /// Stepped the clock down to shed heat.
+        /// Stepped back to shed heat.
         case steppedDown
-        /// Handed the clock back to Apple's defaults.
+        /// Handed cooling and power back to Apple's defaults.
         case tripped
         /// A state this build has no reading for; shown as the daemon wrote it.
         case unknown

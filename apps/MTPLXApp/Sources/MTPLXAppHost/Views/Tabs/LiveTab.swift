@@ -6,16 +6,95 @@ import MTPLXAppCore
 // V1 main page. Single hero gauge (morphs TPS ↔ Prefill) + 5 tiles +
 // per-depth acceptance + 5-min decode chart. Replaces V0 OverviewTab
 // and absorbs the V0 SpeculativeTab's acceptance bars.
+//
+// The page is deliberately quiet: the gauge, the tiles and the two charts.
+// The runtime receipt lives on the System tab, and S-Mode shows here as one
+// slim line only while it is on.
+//
+// Nothing on this page observes the backend store as a whole. The engine's
+// stream writes the store many times a second, and a page that observed it
+// rebuilt everything on every write. Each part (this scaffold, the hero,
+// the tile row, the two charts, the waterfall) reads the store through a
+// `BackendProjection` of exactly the values it shows, so it is redrawn
+// when those change and at no other time.
 
 struct LiveTab: View {
     @EnvironmentObject private var backend: MTPLXBackendStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
-
-    @State private var optimisticComputeMode: MTPLXComputeMode?
-    @State private var computeModePending: Bool = false
 
     var body: some View {
+        LiveTabBridge(backend: backend).equatable()
+    }
+}
+
+/// Stops the store's writes at the door: the same store is the same page.
+private struct LiveTabBridge: View, Equatable {
+    let backend: MTPLXBackendStore
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.backend === rhs.backend
+    }
+
+    var body: some View {
+        LiveTabContent(backend: backend)
+    }
+}
+
+/// The notices above the gauge and the page's own frame: everything on the
+/// Live tab that is not a live number.
+private struct LiveTabScaffold: Equatable {
+    let clientHandoffNotice: ClientHandoffNotice?
+    let portFallbackNotice: String?
+    let outsideServerNotice: String?
+    let attachedToOutsideServer: Bool
+    let memoryPressureLevel: Int
+    let memoryGuardRecentShed: Bool
+    let memoryPressureSource: String?
+    let memoryPlan: MemoryPlanStatus?
+    let ssdLowDisk: SSDLowDiskNotice?
+    let thermalPressure: ThermalPressureNotice?
+    let daemonRunning: Bool
+    let daemonBusy: Bool
+    let computeMode: MTPLXComputeMode
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        let kind = backend.daemonState.kind
+        clientHandoffNotice = backend.clientHandoffNotice
+        portFallbackNotice = backend.portFallbackNotice
+        outsideServerNotice = backend.outsideServerNotice
+        attachedToOutsideServer = backend.attachedToOutsideServer
+        memoryPressureLevel = backend.memoryPressureLevel
+        memoryGuardRecentShed = backend.memoryGuardRecentShed
+        memoryPressureSource = backend.memoryPressureSource
+        memoryPlan = backend.memoryPlan
+        ssdLowDisk = SSDLowDiskNotice.from(backend.health?.ssdSessionCache)
+        daemonRunning = kind == .running
+        daemonBusy = kind == .running || kind == .warming
+        thermalPressure = kind == .running
+            ? ThermalPressureNotice.from(backend.health?.thermalPressure)
+            : nil
+        computeMode = backend.activeComputeMode
+    }
+}
+
+private struct LiveTabContent: View {
+    private let backend: MTPLXBackendStore
+    @StateObject private var scaffold: BackendProjection<LiveTabScaffold>
+    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
+
+    /// The way back to Default was pressed and the restart is under way.
+    @State private var switchingToDefault = false
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        self.backend = backend
+        _scaffold = StateObject(
+            wrappedValue: BackendProjection(backend: backend) { LiveTabScaffold(backend: $0) }
+        )
+    }
+
+    var body: some View {
+        let state = scaffold.value
         GeometryReader { geo in
             // Content width after the 20pt page padding. Handed to the
             // hero gauge and the tile row so they reflow (gauge shrinks,
@@ -23,17 +102,24 @@ struct LiveTab: View {
             let contentWidth = max(0, geo.size.width - 40)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let notice = backend.clientHandoffNotice, notice.isWarning {
+                    if state.computeMode.isSMode {
+                        ComputeModeStrip(
+                            pending: switchingToDefault,
+                            onSwitchToDefault: switchToDefault
+                        )
+                    }
+
+                    if let notice = state.clientHandoffNotice, notice.isWarning {
                         ClientHandoffWarningBanner(notice: notice)
                     }
 
-                    if let portNotice = backend.portFallbackNotice {
+                    if let portNotice = state.portFallbackNotice {
                         PortFallbackBanner(message: portNotice)
                     }
 
-                    if let outsideNotice = backend.outsideServerNotice {
+                    if let outsideNotice = state.outsideServerNotice {
                         PortFallbackBanner(
-                            title: backend.attachedToOutsideServer
+                            title: state.attachedToOutsideServer
                                 ? tr("Using the MTPLX server already running")
                                 : tr("MTPLX is still running"),
                             message: outsideNotice,
@@ -43,57 +129,110 @@ struct LiveTab: View {
                     }
 
                     MemoryGuardBanner(
-                        pressureLevel: backend.memoryPressureLevel,
-                        recentShed: backend.memoryGuardRecentShed,
-                        pressureSource: backend.memoryPressureSource,
-                        plan: backend.memoryPlan
+                        pressureLevel: state.memoryPressureLevel,
+                        recentShed: state.memoryGuardRecentShed,
+                        pressureSource: state.memoryPressureSource,
+                        plan: state.memoryPlan
                     )
 
-                    if let notice = SSDLowDiskNotice.from(backend.health?.ssdSessionCache) {
+                    if let notice = state.ssdLowDisk {
                         SSDLowDiskBanner(notice: notice)
                     }
 
-                    if backend.daemonState.kind == .running,
-                       let notice = ThermalPressureNotice.from(backend.health?.thermalPressure) {
+                    if let notice = state.thermalPressure {
                         ThermalPressureBanner(notice: notice)
                     }
 
-                    heroSection(availableWidth: contentWidth)
-                    TileRow(availableWidth: contentWidth)
-                    SModeRedDialView(
-                        selection: optimisticComputeMode ?? backend.activeComputeMode,
-                        style: .dashboard,
-                        availableWidth: contentWidth,
-                        pending: computeModePending,
-                        motionEnabled: motionEnabled,
-                        onSelect: applyComputeMode
-                    )
-                    if let health = backend.health {
-                        RuntimeReceiptHUD(
-                            health: health,
-                            activeComputeMode: backend.activeComputeMode,
-                            completionTokens: backend.latest?.completionTokens
-                                ?? backend.latest?.generatedTokens
-                                ?? backend.snapshot?.lifetime.completionTokensTotal
-                        )
-                    }
-                    AcceptanceSection()
-                    DecodeChart()
-                    VerifyWaterfallExpander()
+                    LiveHero(backend: backend, availableWidth: contentWidth)
+                    TileRow(backend: backend, availableWidth: contentWidth)
+                    AcceptanceSection(backend: backend)
+                    DecodeChart(backend: backend)
+                    VerifyWaterfallExpander(backend: backend)
                 }
                 .padding(.top, 20)
                 .padding(.horizontal, 20)
                 .padding(
                     .bottom,
-                    DashboardLayout.scrollBottomPadding(
-                        daemonRunning: backend.daemonState.kind == .running
-                    )
+                    DashboardLayout.scrollBottomPadding(daemonRunning: state.daemonRunning)
                 )
                 .frame(width: geo.size.width, alignment: .topLeading)
             }
             .scrollIndicators(.hidden)
             .background(Brand.bgOuter)
         }
+    }
+
+    /// Saves Default and restarts the engine if it is running. The strip
+    /// leaves on its own once the engine reports the exact lane.
+    private func switchToDefault() {
+        guard !switchingToDefault else { return }
+        switchingToDefault = scaffold.value.daemonBusy
+        Task { @MainActor in
+            defer { switchingToDefault = false }
+            try? await backend.setComputeMode(.lossless)
+            settingsDrafts.commitImmediateComputeMode(
+                MTPLXComputeMode.normalized(backend.configuration.computeMode)
+            )
+        }
+    }
+}
+
+// MARK: - LiveHero
+//
+// The gauge and its caption. It draws at the engine's own pace while a
+// request runs, which is its job; between requests its projection is equal
+// tick after tick and it is not redrawn at all.
+
+private struct LiveHeroInputs: Equatable {
+    let daemonState: DaemonState
+    let startupPhase: DaemonStartupPhase
+    let inFlight: [InFlightRequest]
+    let prefillStatus: DynamicObject?
+    let sessions: SessionsPayload?
+    let headlineDecode: HeadlineDecodeReading
+    let observedCompletionCount: Int
+    let rolling: RollingMetrics?
+    let fanBoostActive: Bool?
+    let currentFanMode: String?
+    let ssdSessionCache: SSDSessionCacheHealth?
+    let performanceLock: Bool
+    let lastLaunchTarget: String
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        daemonState = backend.daemonState
+        startupPhase = backend.startupPhase
+        inFlight = backend.inFlight
+        prefillStatus = backend.prefillStatus
+        sessions = backend.sessions
+        headlineDecode = backend.headlineDecode
+        observedCompletionCount = backend.observedCompletionCount
+        rolling = backend.rolling
+        fanBoostActive = backend.health?.fanBoostActive
+        currentFanMode = backend.currentFanMode
+        ssdSessionCache = backend.health?.ssdSessionCache
+        performanceLock = backend.configuration.performanceLock
+        lastLaunchTarget = backend.configuration.lastLaunchTarget
+    }
+}
+
+private struct LiveHero: View {
+    private let backend: MTPLXBackendStore
+    let availableWidth: CGFloat
+    @StateObject private var inputs: BackendProjection<LiveHeroInputs>
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    @MainActor
+    init(backend: MTPLXBackendStore, availableWidth: CGFloat) {
+        self.backend = backend
+        self.availableWidth = availableWidth
+        _inputs = StateObject(
+            wrappedValue: BackendProjection(backend: backend) { LiveHeroInputs(backend: $0) }
+        )
+    }
+
+    var body: some View {
+        heroSection(availableWidth: availableWidth)
     }
 
     // MARK: - Hero
@@ -130,7 +269,7 @@ struct LiveTab: View {
         .padding(.vertical, 8)
     }
 
-    /// Speedtest-style "GO" — quick-starts the daemon with the user's
+    /// Speedtest-style "GO" - quick-starts the daemon with the user's
     /// most-recent launch target (or `.chat` if none has been chosen
     /// yet). The top-strip Play button is still available for explicit
     /// target selection.
@@ -171,7 +310,7 @@ struct LiveTab: View {
                 }
             }
         } else if case .tps = mode {
-            // Same warm-up gate as `currentMode()` — don't show the
+            // Same warm-up gate as `currentMode()` - don't show the
             // ALL-TIME MAX badge until a real user request has landed,
             // or the first thing the user sees is a misleading "30.9 TPS
             // max" from the model's warm-up snapshot.
@@ -249,7 +388,7 @@ struct LiveTab: View {
         //
         // Warm-up gate: loading a model runs a warm-up decode whose
         // reading (~30 tok/s) lands in `headlineDecode` before the user
-        // has run anything — so a fresh chat used to spawn the dial at
+        // has run anything - so a fresh chat used to spawn the dial at
         // 30. Suppress the headline until a real user request is
         // actually decoding, or one has completed; then the dial starts
         // at 0 and rises with the first real response.
@@ -361,7 +500,7 @@ struct LiveTab: View {
 
     /// Map a raw prefill `DynamicObject` payload onto `PrefillState`
     /// using untyped accessors. Keeps us decoupled from the upstream
-    /// schema — fields we don't understand are simply ignored.
+    /// schema - fields we don't understand are simply ignored.
     private func prefillState(from values: [String: JSONValue]) -> PrefillState? {
         let phase = values["phase"]?.stringValue ?? "unknown"
         let tokensTotal = (values["tokens_total"]?.doubleValue).map(Int.init) ?? 0
@@ -403,25 +542,6 @@ struct LiveTab: View {
 
     private var motionEnabled: Bool {
         !backend.configuration.performanceLock && !themeStore.reduceMotionPreference
-    }
-
-    private func applyComputeMode(_ next: MTPLXComputeMode) {
-        guard !computeModePending else { return }
-        let current = optimisticComputeMode ?? backend.activeComputeMode
-        guard next != current else { return }
-        optimisticComputeMode = next
-        let willRestart = backend.daemonState.kind == .running || backend.daemonState.kind == .warming
-        computeModePending = willRestart
-        Task { @MainActor in
-            defer {
-                optimisticComputeMode = nil
-                computeModePending = false
-            }
-            try? await backend.setComputeMode(next)
-            settingsDrafts.commitImmediateComputeMode(
-                MTPLXComputeMode.normalized(backend.configuration.computeMode)
-            )
-        }
     }
 }
 

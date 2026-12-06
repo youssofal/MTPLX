@@ -41,7 +41,7 @@ struct WelcomeStep: View {
             },
             content: {
                 // Tight intrinsic-height stack. No outer Spacers, no
-                // min-height — the container sizes to this content and
+                // min-height - the container sizes to this content and
                 // the footer CTA sits directly below, with the whole
                 // compact card centered in the window.
                 VStack(spacing: 16) {

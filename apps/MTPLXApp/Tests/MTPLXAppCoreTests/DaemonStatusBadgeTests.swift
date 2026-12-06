@@ -74,7 +74,7 @@ final class DaemonStatusBadgeTests: XCTestCase {
         for connection in [MetricsConnectionState.open, .reconnecting(2), .failed(reason), .idle] {
             let degraded = badge(.degraded(reason), connection)
             XCTAssertEqual(degraded.tone, .failed)
-            XCTAssertTrue(degraded.label.hasPrefix("Degraded — "), degraded.label)
+            XCTAssertTrue(degraded.label.hasPrefix("Degraded: "), degraded.label)
             XCTAssertEqual(degraded.help, "Degraded: \(reason)")
         }
     }
@@ -85,12 +85,12 @@ final class DaemonStatusBadgeTests: XCTestCase {
         XCTAssertTrue(degraded.label.hasSuffix("…"), degraded.label)
         XCTAssertLessThanOrEqual(
             degraded.label.count,
-            "Degraded — ".count + DaemonStatusBadge.inlineReasonLimit + 1
+            "Degraded: ".count + DaemonStatusBadge.inlineReasonLimit + 1
         )
         XCTAssertEqual(degraded.help, "Degraded: \(long)")
 
         XCTAssertEqual(badge(.degraded("  "), .idle).label, "Degraded")
-        XCTAssertEqual(badge(.degraded("Port 8000 busy"), .idle).label, "Degraded — Port 8000 busy")
+        XCTAssertEqual(badge(.degraded("Port 8000 busy"), .idle).label, "Degraded: Port 8000 busy")
     }
 
     func testLifecycleStatesKeepTheirWords() {

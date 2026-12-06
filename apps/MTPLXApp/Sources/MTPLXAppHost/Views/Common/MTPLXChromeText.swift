@@ -5,7 +5,7 @@ import SwiftUI
 // Paints text (or any small graphic) with the polished-steel
 // `chromeAccent` 5-stop gradient plus a 1px-equivalent specular
 // highlight slice at the top of the glyphs and a soft ambient
-// halo. Reads as light catching curved metal — what the wordmark PNG
+// halo. Reads as light catching curved metal - what the wordmark PNG
 // shows but produced live for the < 14pt fallback, the gauge hero TPS
 // number, and the ALL-TIME MAX badge.
 //
@@ -32,7 +32,7 @@ struct MTPLXChromeText: ViewModifier {
 extension View {
     /// Apply the canonical Jet Chrome polished-steel text treatment.
     /// Use on the wordmark fallback, hero TPS digits, and ALL-TIME MAX
-    /// hero badge — the three documented chrome-text sites.
+    /// hero badge - the three documented chrome-text sites.
     func chromeText() -> some View {
         modifier(MTPLXChromeText())
     }

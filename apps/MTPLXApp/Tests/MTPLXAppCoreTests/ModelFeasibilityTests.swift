@@ -26,7 +26,7 @@ final class ModelFeasibilityTests: XCTestCase {
     }
 
     func testSpeedOnLegacy16GBIsInsufficient() {
-        // 16 GiB RAM is below the 17 GiB raw peak — insufficient.
+        // 16 GiB RAM is below the 17 GiB raw peak - insufficient.
         let v = evaluator.evaluate(model: speed, chipTier: .legacyApple, ramGiB: 16, diskFreeGiB: ampleDiskGiB)
         if case .insufficientMemory = v { return }
         XCTFail("Expected insufficientMemory, got \(v)")

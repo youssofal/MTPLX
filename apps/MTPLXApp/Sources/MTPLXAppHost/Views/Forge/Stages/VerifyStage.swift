@@ -17,7 +17,7 @@ import MTPLXAppCore
 //      Views/Common/AcceptanceReveal.swift.
 //
 // Cancel pill in the footer cancels the whole build, not just
-// verify — the artifact only becomes usable after verify, so abandoning
+// verify - the artifact only becomes usable after verify, so abandoning
 // here means abandoning the build.
 
 struct VerifyStage: View {

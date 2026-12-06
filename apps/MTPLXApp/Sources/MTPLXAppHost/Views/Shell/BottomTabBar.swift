@@ -10,7 +10,7 @@ import MTPLXAppCore
 // and while it shows no tab here is selected.
 //
 // Jet Chrome pass: the previous whole-button scaleEffect on hover
-// scaled icon, label, and underline as one block — "the fucking text
+// scaled icon, label, and underline as one block - "the fucking text
 // and the icon hover at the same time" feel. The treatment now is
 // decoupled: the icon brightens on hover (no scale), the label stays
 // completely still, and a thin chromeAccent rail cross-fades in
@@ -70,7 +70,7 @@ struct BottomTabBar: View {
         case .activity:
             // Activity owns the in-flight counter that used to live on
             // the old Requests tab. Cache pressure deliberately does
-            // NOT get a badge — too noisy; users open the tab to look
+            // NOT get a badge - too noisy; users open the tab to look
             // at cache state when they want it.
             let n = inFlightCount
             return n > 0 ? n : nil

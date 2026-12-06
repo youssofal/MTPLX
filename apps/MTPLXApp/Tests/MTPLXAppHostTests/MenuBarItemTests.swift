@@ -145,7 +145,7 @@ final class MenuBarItemTests: XCTestCase {
         }
         XCTAssertEqual(surface.lengths, [controller.wideLength])
         XCTAssertEqual(surface.titles, ["12%", "60%", tr("%@ tok/s", "74"), tr("%@ tok/s", "75")])
-        XCTAssertEqual(surface.labels[2], tr("MTPLX — %@", tr("%@ tok/s", "74")))
+        XCTAssertEqual(surface.labels[2], tr("MTPLX: %@", tr("%@ tok/s", "74")))
 
         controller.apply(idle)
         XCTAssertEqual(surface.titles.last, "", "blank at once, never a stale number")

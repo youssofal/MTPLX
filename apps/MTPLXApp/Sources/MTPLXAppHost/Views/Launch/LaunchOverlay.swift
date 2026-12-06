@@ -54,7 +54,7 @@ struct LaunchOverlay: View, Equatable {
     private let popoverWidth: CGFloat = 296
     private let cornerRadius: CGFloat = 12
     // Strip is 48pt tall; LaunchButton is a 32pt circle, 14pt from
-    // right edge — its centre lands at right-30. Notch sits 8pt from
+    // right edge - its centre lands at right-30. Notch sits 8pt from
     // the popover's right edge, so rightOffset = 30 - 8 = 22 lines
     // the notch directly under the button.
     private let topOffset: CGFloat = 50

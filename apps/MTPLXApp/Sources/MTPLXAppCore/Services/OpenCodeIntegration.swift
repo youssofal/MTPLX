@@ -769,7 +769,7 @@ public struct OpenCodeIntegration: Sendable {
         }
         if MTPLXModelOption.modelFamily(for: modelID) == "qwen3_8" {
             // QWEN3_8_REASONING_CODEC default: medium (strict max-fan A/B,
-            // 2026-08-14 — same correct uncapped result 51.52s vs 314.91s
+            // 2026-08-14 - same correct uncapped result 51.52s vs 314.91s
             // at xhigh).
             return "medium"
         }

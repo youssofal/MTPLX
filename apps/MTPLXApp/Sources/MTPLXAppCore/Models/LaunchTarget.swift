@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - LaunchTarget
 //
-// Mirrors `mtplx start <target>` — the user picks "where am I serving
+// Mirrors `mtplx start <target>` - the user picks "where am I serving
 // MTPLX to?" at the Play button. The picker drives a CommandBuilder
 // preset (scheduler/batching/SSD knobs tuned for the surface) so the
 // app's Play flow matches the CLI start flow.
@@ -81,7 +81,7 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
         case .hermes:
             return ClientOpenings.currentSurface(.hermes) == ClientOpenings.terminalChoice
                 ? tr("Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools.")
-                : tr("Use Hermes Desktop, powered by MTPLX — terminal, file, web, browser, and messaging tools.")
+                : tr("Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools.")
         case .claudeCode:
             // The terminal by default; MTPLX's own copy of the Claude app
             // when picked in Settings (ClientOpenings), experimental.
@@ -118,10 +118,10 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
     /// monochrome artwork, `ClientMark`). Picked so every
     /// glyph reads at the same visual weight as a single-stroke
     /// monochrome shape:
-    ///   - chat → single message bubble (`text.bubble`) — the dual
+    ///   - chat → single message bubble (`text.bubble`) - the dual
     ///     bubbles SF Symbol was visually heavier than its siblings.
     ///   - openCode → `square` is an outlined frame (the SF Symbol
-    ///     equivalent of a square donut — outer thick stroke, empty
+    ///     equivalent of a square donut - outer thick stroke, empty
     ///     centre), matching the OpenCode mark.
     ///   - pi → bare mathematical π.
     ///   - benchmark → `function` reads as "this surface measures

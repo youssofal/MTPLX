@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - MTPLXGhostButton
 //
 // Secondary outline pill. Hairline-stroked capsule with secondary text
-// — the "Close" / "Cancel" / "Skip" companion to MTPLXPillButton.
+// - the "Close" / "Cancel" / "Skip" companion to MTPLXPillButton.
 //
 // Hover bumps the stroke from `Brand.separator` to
 // `Brand.separatorStrong` and the foreground from `Brand.typeSecondary`

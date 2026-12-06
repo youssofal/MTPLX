@@ -11,7 +11,7 @@ import Security
 // via the CLI don't have to paste again.
 //
 // We deliberately do NOT integrate the official `huggingface_hub`
-// OAuth device flow — token-paste is the dominant pattern across
+// OAuth device flow - token-paste is the dominant pattern across
 // HF's own ecosystem (huggingface_hub.HfApi and the conversion tools
 // built on it) and OAuth would add an engineering bill for an
 // audience that's predominantly developer-tier.

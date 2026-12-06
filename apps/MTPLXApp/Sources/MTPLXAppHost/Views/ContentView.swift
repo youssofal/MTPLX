@@ -29,9 +29,9 @@ private struct ContentViewBackendSnapshot: Equatable {
     let modelPackUpdatingRepoID: String?
     let modelPackUpdateStatus: String?
     let modelPackUpdateNeedsRestart: ModelUpdateInfo?
+    let modelPackTransfer: ModelPackTransfer?
     let settingsRecoveryNotice: SettingsRecoveryNotice?
     let configurationChangeFailure: String?
-    let activeComputeMode: MTPLXComputeMode
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -54,9 +54,9 @@ private struct ContentViewBackendSnapshot: Equatable {
         modelPackUpdatingRepoID = backend.modelPackUpdatingRepoID
         modelPackUpdateStatus = backend.modelPackUpdateStatus
         modelPackUpdateNeedsRestart = backend.modelPackUpdateNeedsRestart
+        modelPackTransfer = backend.modelPackTransfer
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
-        activeComputeMode = backend.activeComputeMode
     }
 }
 
@@ -118,7 +118,6 @@ struct ContentView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var languageStore: LanguageStore
-    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     @MainActor
     init(backend: MTPLXBackendStore) {
@@ -204,7 +203,7 @@ struct ContentView: View {
         )
     }
 
-    /// The pre-existing app shell — extracted from `body` verbatim so
+    /// The pre-existing app shell - extracted from `body` verbatim so
     /// the onboarding branch can replace it cleanly without duplicating
     /// chrome / overlay setup.
     @ViewBuilder
@@ -241,20 +240,6 @@ struct ContentView: View {
                         .layoutPriority(2)
                     ConnectionIssueBanner(state: snapshot.connectionState)
                         .layoutPriority(2)
-                    if snapshot.activeComputeMode.isSMode {
-                        SModeWarningBanner(
-                            mode: snapshot.activeComputeMode,
-                            onSwitchToLossless: {
-                                Task {
-                                    try? await backend.setComputeMode(.lossless)
-                                    settingsDrafts.commitImmediateComputeMode(.lossless)
-                                }
-                            }
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .layoutPriority(2)
-                    }
                     if let notice = snapshot.settingsRecoveryNotice {
                         SettingsRecoveryBanner(notice: notice) {
                             backend.dismissSettingsRecoveryNotice()
@@ -305,7 +290,7 @@ struct ContentView: View {
                             .zIndex(1)
                         } else if snapshot.daemonState.kind == .running {
                             // Expand-chat tab only renders when the
-                            // daemon is running — chat needs a daemon
+                            // daemon is running - chat needs a daemon
                             // to talk to, so a "pull chat up" handle
                             // would be misleading when the model is
                             // stopped. The tab slides down out of view
@@ -343,7 +328,7 @@ struct ContentView: View {
 
                 // Floating layers above the dashboard. NewMaxToast is the
                 // pre-existing top-right toast; the two overlays are the
-                // Play-button picker and the inference-params dropdown —
+                // Play-button picker and the inference-params dropdown -
                 // all anchored to the window, not to any particular tab.
                 NewMaxToast()
                 LaunchOverlay(
@@ -360,7 +345,8 @@ struct ContentView: View {
                     modelUpdates: snapshot.modelUpdates,
                     modelPackUpdatingRepoID: snapshot.modelPackUpdatingRepoID,
                     modelPackUpdateStatus: snapshot.modelPackUpdateStatus,
-                    modelPackUpdateNeedsRestart: snapshot.modelPackUpdateNeedsRestart
+                    modelPackUpdateNeedsRestart: snapshot.modelPackUpdateNeedsRestart,
+                    modelPackTransfer: snapshot.modelPackTransfer
                 )
                     .equatable()
             }
@@ -441,7 +427,7 @@ struct DashboardSurface: View {
     /// The floating "Expand chat" handle hovers at the bottom-centre of
     /// this surface whenever it's visible (daemon running, dashboard
     /// mode). Reserve matching bottom clearance so a tab's bottom-most
-    /// control — e.g. the KV-Quant option at the end of Settings — scrolls
+    /// control - e.g. the KV-Quant option at the end of Settings - scrolls
     /// clear of it instead of sitting hidden under the pill.
     private var expandChatPillVisible: Bool {
         router.primaryMode == .dashboard && backend.daemonState.kind == .running
@@ -710,27 +696,33 @@ struct ModelDownloadSheet: View {
         let eta = progress?.etaSeconds
         let stalled = progress?.stalledSeconds ?? 0
         return HStack(spacing: 16) {
-            if let message = progress?.statusMessage, !message.isEmpty {
-                Text(message)
+            if let retry = progress?.retry, backend.isModelDownloading {
+                // The CLI is trying again on its own. The wait replaces the
+                // speed and the ETA; the download is still running.
+                DownloadRetryLine(retry: retry)
+            } else {
+                if let message = progress?.statusMessage, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(stalled >= 30 ? Brand.warning : Brand.typeSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Text(formatRate(rate))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(stalled >= 30 ? Brand.warning : Brand.typeSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Text(formatRate(rate))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
-                .monospacedDigit()
-            if stalled == 0, let eta, eta > 0 {
-                Text(tr("ETA %@", formatDuration(eta)))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Brand.typeTertiary)
+                    .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
                     .monospacedDigit()
-            }
-            if stalled >= 30 {
-                Label(tr("Stalled for %llds", stalled), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(Brand.warning)
+                if stalled == 0, let eta, eta > 0 {
+                    Text(tr("ETA %@", formatDuration(eta)))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Brand.typeTertiary)
+                        .monospacedDigit()
+                }
+                if stalled >= 30 {
+                    Label(tr("Stalled for %llds", stalled), systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Brand.warning)
+                }
             }
             Spacer()
         }
@@ -816,7 +808,7 @@ struct ModelDownloadSheet: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Brand.typeSecondary)
             } else {
-                Text(verbatim: "—")
+                Text(verbatim: "--")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Brand.typeTertiary)
             }
@@ -955,7 +947,7 @@ struct ModelDownloadSheet: View {
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(Brand.typeTertiary)
                 .frame(width: 92, alignment: .leading)
-            Text(value.isEmpty ? "—" : value)
+            Text(value.isEmpty ? "--" : value)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(Brand.typeSecondary)
                 .lineLimit(2)
@@ -1087,7 +1079,7 @@ struct ModelDownloadSheet: View {
     }
 
     private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "—" }
+        if bytesPerSecond < 1024 { return "--" }
         let mbps = bytesPerSecond / 1_048_576.0
         return tr("%.1f MB/s", mbps)
     }
@@ -1103,7 +1095,7 @@ struct ModelDownloadSheet: View {
     }
 
     private func formatTokS(_ value: Double) -> String {
-        guard value > 0 else { return "—" }
+        guard value > 0 else { return "--" }
         return tr("%.1f tps", value)
     }
 }

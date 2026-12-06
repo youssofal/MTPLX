@@ -5,12 +5,12 @@ import MTPLXAppCore
 //
 // The hero gauge is *one* surface that morphs between five states:
 //
-// - `.tps`       — decode rate, headline TPS on a 0-100 log arc.
-// - `.prefill`   — prefill rate, headline TPS on a 0-1500 log arc, with
+// - `.tps`       - decode rate, headline TPS on a 0-100 log arc.
+// - `.prefill`   - prefill rate, headline TPS on a 0-1500 log arc, with
 //                  token-progress + ETA shown in the caption.
-// - `.dim`       — daemon stopped or pre-warmup, dim arc, power glyph.
-// - `.loading`   — daemon mid-startup, spinning snake arc.
-// - `.degraded`  — daemon degraded, danger-red tint.
+// - `.dim`       - daemon stopped or pre-warmup, dim arc, power glyph.
+// - `.loading`   - daemon mid-startup, spinning snake arc.
+// - `.degraded`  - daemon degraded, danger-red tint.
 //
 // Modeled as a single enum so SwiftUI's `.animation(_, value: mode)` does
 // all the cross-fade interpolation for us.
@@ -123,7 +123,7 @@ enum GaugeMode: Equatable {
 
     // MARK: Labels
 
-    /// Big center number. Running modes never emit "—" — the gauge is
+    /// Big center number. Running modes never emit "--" - the gauge is
     /// a speedometer and should always read as a numeric value
     /// (mirrors the web dashboard which uses `Math.max(0, liveTokS ?? 0)`
     /// + `toFixed(1)`). Inactive modes (dim / loading / degraded) do not
@@ -139,12 +139,12 @@ enum GaugeMode: Equatable {
             }
             return "\(Int((progress * 100).rounded()))%"
         case .dim, .loading, .degraded:
-            return "—"
+            return "--"
         }
     }
 
     /// Subtitle text under the big number. Empty for `.dim` and
-    /// `.loading` — the visual (power glyph / spinning arc) is
+    /// `.loading` - the visual (power glyph / spinning arc) is
     /// self-explanatory and the text reads as clutter at hero scale.
     var subtitle: String {
         switch self {
@@ -157,7 +157,7 @@ enum GaugeMode: Equatable {
         }
     }
 
-    /// Caption — tiny line under the subtitle. Holds the prefill ETA
+    /// Caption - tiny line under the subtitle. Holds the prefill ETA
     /// when applicable. `.dim` deliberately has no caption (the power
     /// glyph is self-explanatory).
     var caption: String? {

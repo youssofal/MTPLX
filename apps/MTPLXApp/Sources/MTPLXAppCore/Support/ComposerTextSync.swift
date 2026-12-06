@@ -11,20 +11,20 @@ import Foundation
 ///   * `textDidChange` publishes the text view's string up into the binding.
 ///   * `updateNSView` writes the binding's value back down into the text view.
 ///
-/// While an IME composition is in flight — any input method that builds a
+/// While an IME composition is in flight - any input method that builds a
 /// character from intermediate keystrokes: CJK (pinyin, kana-kanji, hangul),
-/// dead-key accents (`´`+`e` → `é`), and more — the text view holds *marked
+/// dead-key accents (`´`+`e` → `é`), and more - the text view holds *marked
 /// text* (the uncommitted preedit, e.g. `にほんご` mid-conversion to `日本語`).
 /// Marked text mutates on every keystroke, but SwiftUI binding propagation lags
 /// by a render cycle. If `updateNSView` writes a stale binding value back into
 /// the text view while marked text is active, AppKit tears down the composition
-/// session and the in-progress characters vanish — which is why CJK and other
+/// session and the in-progress characters vanish - which is why CJK and other
 /// IME-composed input "disappears" in the composer.
 ///
 /// These helpers isolate the "should I touch the string?" decisions so they can
 /// be unit-tested without a live `NSTextView`, keeping the AppKit bridge a thin
 /// caller. The single rule both encode: never move provisional preedit across
-/// the bridge — defer until the composition commits.
+/// the bridge - defer until the composition commits.
 public enum ComposerTextSync {
     /// `updateNSView`: should the SwiftUI binding value be written back into the
     /// text view's `string`?

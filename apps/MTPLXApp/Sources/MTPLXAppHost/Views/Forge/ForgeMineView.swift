@@ -48,7 +48,7 @@ struct ForgeMineView: View {
                 pendingRemoveID = nil
             }
         } message: {
-            Text(tr("This unregisters the model from the picker only — the files on disk stay intact. Delete the folder from Finder if you want to free the space."))
+            Text(tr("This unregisters the model from the picker only. The files on disk stay intact. Delete the folder from Finder if you want to free the space."))
         }
     }
 

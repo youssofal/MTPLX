@@ -8,7 +8,7 @@ import MTPLXAppCore
 // slide-in / slide-out transition between steps so the flow feels
 // linear instead of a flicker-cut.
 //
-// Owns the `OnboardingOrchestrator` as `@StateObject` — it lives and
+// Owns the `OnboardingOrchestrator` as `@StateObject` - it lives and
 // dies with this view. `cancelAll()` on disappear tears down any
 // in-flight subprocess (download / tune) so the user can quit
 // onboarding mid-flow without leaving zombie processes.
@@ -24,6 +24,8 @@ struct OnboardingExperienceView: View {
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var themeStore: ThemeStore
     @StateObject private var orchestrator = OnboardingOrchestrator()
+    /// Why the finished setup could not be saved, while that is the case.
+    @State private var completionSaveFailure: String?
 
     var body: some View {
         ZStack {
@@ -49,7 +51,7 @@ struct OnboardingExperienceView: View {
                     DownloadStep(orchestrator: orchestrator)
                         .transition(stepTransition)
                 case .tune:
-                    TuneStep(orchestrator: orchestrator) {
+                    TuneStep(orchestrator: orchestrator, saveFailure: completionSaveFailure) {
                         Task { await completeOnboarding() }
                     }
                     .transition(stepTransition)
@@ -64,7 +66,7 @@ struct OnboardingExperienceView: View {
         // window the moment the view is clicked.
         .focusEffectDisabled()
         .onKeyPress(.escape) {
-            // Esc steps backwards through the flow — never closes the
+            // Esc steps backwards through the flow - never closes the
             // onboarding window since that would leave the app in an
             // unrecoverable "no model, no daemon" state.
             if orchestrator.state.step != OnboardingStep.allCases.first
@@ -102,13 +104,13 @@ struct OnboardingExperienceView: View {
 
     // MARK: - Completion handoff
 
-    /// "Open Dashboard" handler — persists the onboarding-completed
+    /// "Open Dashboard" handler - persists the onboarding-completed
     /// flag, the tuned depth, and the resolved model path, then drops
     /// the user onto the existing dashboard shell. We do NOT auto-
     /// start the daemon: the user clicks the Play button themselves
     /// (matches the rest of the app where the daemon launch is always
     /// an explicit action). `lastLaunchTarget = .chat` so when they
-    /// do click Play, Chat is pre-selected in the LaunchOverlay —
+    /// do click Play, Chat is pre-selected in the LaunchOverlay -
     /// they're one click from chatting if that's what they want.
     private func completeOnboarding() async {
         var config = backend.configuration
@@ -150,7 +152,7 @@ struct OnboardingExperienceView: View {
         if let model = orchestrator.state.resolvedModel {
             // Use the local path ONLY when the install completeness
             // check actually succeeds. `installedLocalPath` returns
-            // the first candidate dir that EXISTS — a metadata-only
+            // the first candidate dir that EXISTS - a metadata-only
             // hf-staging stub would otherwise win and feed the daemon
             // an unloadable path (saw this with the Quality stub:
             // `mtp.safetensors` missing, daemon went degraded). Fall
@@ -175,10 +177,20 @@ struct OnboardingExperienceView: View {
             config.model = repo
             config.rememberCustomModel(repoID: repo)
         }
-        try? backend.saveSettings(config)
-
-        router.onboardingPhase = .completed
-        router.primaryMode = .dashboard
+        // Leave the wizard only once the setup is on disk. A save that
+        // fails (a full disk, a settings folder that cannot be written)
+        // used to be swallowed here: the app opened as if set up, and the
+        // next launch ran the whole wizard again or came back on another
+        // model. The setup stays applied in memory, so the step's button
+        // saves again and nothing is downloaded or tuned twice.
+        switch backend.completeOnboarding(config) {
+        case .saved:
+            completionSaveFailure = nil
+            router.onboardingPhase = .completed
+            router.primaryMode = .dashboard
+        case .saveFailed(let reason):
+            completionSaveFailure = reason
+        }
     }
 
     private static func tuneControlField(for family: String) -> String {

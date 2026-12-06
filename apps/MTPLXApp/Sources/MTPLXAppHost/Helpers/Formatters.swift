@@ -7,7 +7,7 @@ enum Format {
     /// Decode/prefill TPS (tokens per second). Returns an em-dash for
     /// nil/non-finite values. Pair with the "TPS" unit suffix in UI.
     static func tps(_ value: Double?) -> String {
-        guard let value, value.isFinite else { return "—" }
+        guard let value, value.isFinite else { return "--" }
         if value >= 100 {
             // Prefill reads run into the thousands: group them like every
             // token count beside them ("1,560", not "1560").
@@ -19,12 +19,12 @@ enum Format {
     }
 
     static func integer(_ value: Int?) -> String {
-        guard let value else { return "—" }
+        guard let value else { return "--" }
         return value.formatted(.number.grouping(.automatic))
     }
 
     static func integer(_ value: Double?) -> String {
-        guard let value, value.isFinite else { return "—" }
+        guard let value, value.isFinite else { return "--" }
         return Int(value).formatted(.number.grouping(.automatic))
     }
 
@@ -34,7 +34,7 @@ enum Format {
     /// adds noise. Designed for the Context tile in the LiveTab where
     /// "12,345 / 262,144" overflows but "12.3K / 262K" fits cleanly.
     static func compactTokens(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "—" }
+        guard let value, value >= 0 else { return "--" }
         if value < 1_000 { return String(value) }
         let thousands = Double(value) / 1_000.0
         if value < 10_000 { return tr("%.1fK", thousands) }
@@ -46,20 +46,20 @@ enum Format {
         return tr("%.1fB", billions)
     }
 
-    /// Percentage from a 0…1 value. Returns "—" for nil.
+    /// Percentage from a 0…1 value. Returns "--" for nil.
     static func percent(_ value: Double?, fractionDigits: Int = 1) -> String {
-        guard let value, value.isFinite else { return "—" }
+        guard let value, value.isFinite else { return "--" }
         return String(format: "%.\(fractionDigits)f%%", locale: L10n.language.locale, value * 100)
     }
 
     static func ratio(_ value: Double?, fractionDigits: Int = 2) -> String {
-        guard let value, value.isFinite else { return "—" }
+        guard let value, value.isFinite else { return "--" }
         return String(format: "%.\(fractionDigits)f×", locale: L10n.language.locale, value)
     }
 
     /// Byte count with binary units. Mirrors macOS Finder style.
     static func bytes(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "—" }
+        guard let value, value >= 0 else { return "--" }
         let formatter = ByteCountFormatter()
         formatter.countStyle = .memory
         formatter.allowedUnits = [.useGB, .useMB, .useKB]
@@ -68,14 +68,14 @@ enum Format {
 
     /// Compact GB-only with one decimal: e.g. "27.5 GB".
     static func gigabytes(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "—" }
+        guard let value, value >= 0 else { return "--" }
         let gb = Double(value) / 1024.0 / 1024.0 / 1024.0
         return tr("%.1f GB", gb)
     }
 
     /// Duration in seconds, picks the most readable unit.
     static func duration(_ seconds: Double?) -> String {
-        guard let seconds, seconds.isFinite, seconds >= 0 else { return "—" }
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--" }
         if seconds < 1 {
             return tr("%.0f ms", seconds * 1000)
         }
@@ -93,13 +93,13 @@ enum Format {
     }
 
     static func milliseconds(_ seconds: Double?) -> String {
-        guard let seconds, seconds.isFinite, seconds >= 0 else { return "—" }
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--" }
         return tr("%.1f ms", seconds * 1000)
     }
 
     /// "12:34:56" / "1:23" elapsed clock.
     static func clock(_ seconds: Double?) -> String {
-        guard let seconds, seconds.isFinite, seconds >= 0 else { return "—" }
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--" }
         let total = Int(seconds)
         let h = total / 3600
         let m = (total % 3600) / 60
@@ -110,14 +110,14 @@ enum Format {
 
     /// Short request-id rendering: first six characters with leading "#".
     static func shortId(_ id: String?) -> String {
-        guard let id, !id.isEmpty else { return "—" }
+        guard let id, !id.isEmpty else { return "--" }
         let cleaned = id.hasPrefix("req_") ? String(id.dropFirst(4)) : id
         return "#" + cleaned.prefix(8)
     }
 
     /// "now", "3s ago", "12m ago". Used for last-access / age timestamps.
     static func relative(from age: Double?) -> String {
-        guard let age, age.isFinite, age >= 0 else { return "—" }
+        guard let age, age.isFinite, age >= 0 else { return "--" }
         if age < 2 { return "now" }
         if age < 60 { return tr("%llds ago", Int(age)) }
         if age < 3600 { return tr("%lldm ago", Int(age / 60)) }
@@ -126,7 +126,7 @@ enum Format {
 
     /// Multiplier strings like "2.54× vs AR" for headline copy.
     static func multiplier(_ value: Double?) -> String {
-        guard let value, value.isFinite else { return "—" }
+        guard let value, value.isFinite else { return "--" }
         return tr("%.2f×", value)
     }
 }

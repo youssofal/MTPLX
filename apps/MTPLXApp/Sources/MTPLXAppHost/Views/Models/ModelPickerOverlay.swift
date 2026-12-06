@@ -23,6 +23,9 @@ struct ModelPickerOverlay: View, Equatable {
     let modelPackUpdatingRepoID: String?
     let modelPackUpdateStatus: String?
     let modelPackUpdateNeedsRestart: ModelUpdateInfo?
+    /// The delta transfer last started into a pack (an update, a repair or
+    /// a drafter install): running, or stopped with the reason.
+    let modelPackTransfer: ModelPackTransfer?
 
     @EnvironmentObject private var themeStore: ThemeStore
 
@@ -37,7 +40,8 @@ struct ModelPickerOverlay: View, Equatable {
         modelUpdates: [ModelUpdateInfo] = [],
         modelPackUpdatingRepoID: String? = nil,
         modelPackUpdateStatus: String? = nil,
-        modelPackUpdateNeedsRestart: ModelUpdateInfo? = nil
+        modelPackUpdateNeedsRestart: ModelUpdateInfo? = nil,
+        modelPackTransfer: ModelPackTransfer? = nil
     ) {
         self.backend = backend
         self.configuration = configuration
@@ -46,6 +50,7 @@ struct ModelPickerOverlay: View, Equatable {
         self.modelPackUpdatingRepoID = modelPackUpdatingRepoID
         self.modelPackUpdateStatus = modelPackUpdateStatus
         self.modelPackUpdateNeedsRestart = modelPackUpdateNeedsRestart
+        self.modelPackTransfer = modelPackTransfer
         _presented = presented
         presentedValue = presented.wrappedValue
     }
@@ -58,6 +63,7 @@ struct ModelPickerOverlay: View, Equatable {
             && lhs.modelPackUpdatingRepoID == rhs.modelPackUpdatingRepoID
             && lhs.modelPackUpdateStatus == rhs.modelPackUpdateStatus
             && lhs.modelPackUpdateNeedsRestart == rhs.modelPackUpdateNeedsRestart
+            && lhs.modelPackTransfer == rhs.modelPackTransfer
     }
 
     @State private var borderProgress: CGFloat = 0
@@ -75,6 +81,9 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var verdictInput: String = ""
     @State private var customProbe: OtherModelProbe? = nil
     @State private var checkingCustomRepo: Bool = false
+    /// The Hugging Face check in flight. Editing the field or closing the
+    /// menu cancels it, so its answer cannot add a model nobody asked for.
+    @State private var customProbeTask: Task<Void, Never>?
     @State private var removalCandidate: ModelRemovalCandidate?
     @State private var removingModelID: String?
     /// Manage mode: the list reorders, hides and deletes instead of picking.
@@ -84,7 +93,12 @@ struct ModelPickerOverlay: View, Equatable {
     @State private var preparedRows: [ModelPickerPreparedOption] = []
     @State private var preparedRowsSignature: ModelPickerCatalogSignature?
     @State private var prepareRowsTask: Task<Void, Never>?
+    /// The catalog a scan is running for, so the same scan is not started
+    /// twice (opening the menu and the hardware settling land together).
+    @State private var preparingSignature: ModelPickerCatalogSignature?
     @State private var detectedHardware: DetectedHardware?
+    /// `mtplx hardware inspect` has answered for this app run.
+    @State private var engineHardwareResolved = false
     @State private var hardwareTask: Task<Void, Never>?
     @FocusState private var customRepoFocused: Bool
 
@@ -110,16 +124,17 @@ struct ModelPickerOverlay: View, Equatable {
                     .onReceive(volumes.publisher(for: NSWorkspace.didMountNotification)
                         .merge(with: volumes.publisher(for: NSWorkspace.didUnmountNotification))
                         .receive(on: RunLoop.main)) { _ in
-                        preparePickerRows()
+                        // A drive came or went: the same catalog, new folders.
+                        preparePickerRows(force: true)
                     }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(presented)
-        .onAppear {
-            preparePickerRows()
-            detectHardwareForCatalog()
-        }
+        // Nothing is scanned while the menu is closed. It is mounted with
+        // the window, so scanning here walked every model folder and
+        // started a Python subprocess at each launch, for a menu most
+        // launches never open. The first open does both, once.
         .onDisappear {
             prepareRowsTask?.cancel()
             prepareRowsTask = nil
@@ -127,13 +142,17 @@ struct ModelPickerOverlay: View, Equatable {
             hardwareTask = nil
         }
         .onChange(of: catalogSignature) { _, _ in
-            preparePickerRows()
-        }
-        .onChange(of: detectedHardware) { _, _ in
+            // A closed menu rescans when it next opens.
+            guard presented else { return }
             preparePickerRows()
         }
         .onChange(of: presented) { _, isOn in
-            if isOn { runEnterChoreography() } else { runExitChoreography() }
+            if isOn {
+                detectHardwareForCatalog()
+                runEnterChoreography()
+            } else {
+                runExitChoreography()
+            }
         }
         .task(id: presented) {
             // Opening the picker is the natural moment to look for pack
@@ -156,7 +175,7 @@ struct ModelPickerOverlay: View, Equatable {
                 pendingRemoveID = nil
             }
         } message: {
-            Text(tr("This unregisters the model from the picker only — the files on disk stay intact. Delete the folder from Finder if you want to free the space."))
+            Text(tr("This unregisters the model from the picker only. The files on disk stay intact. Delete the folder from Finder if you want to free the space."))
         }
         .alert(item: $removalCandidate) { candidate in
             Alert(
@@ -207,7 +226,7 @@ struct ModelPickerOverlay: View, Equatable {
         let rows = layout.listed
         VStack(alignment: .leading, spacing: 0) {
             header
-            if !managing, modelPackUpdateNeedsRestart != nil || !availablePackUpdates.isEmpty {
+            if !managing, modelPackUpdateNeedsRestart != nil || !actionablePackChecks.isEmpty {
                 modelUpdatesBanner
             }
             sectionDivider(precedesRow: 1)
@@ -215,18 +234,35 @@ struct ModelPickerOverlay: View, Equatable {
                 managerList(layout)
                     .transition(.opacity)
             } else {
+                let sections = ModelPickerSection.sections(rows)
+                // One family needs no heading.
+                let showsHeaders = sections.count > 1
                 ScrollView(.vertical, showsIndicators: rows.count > 4) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                            modelRow(row, visible: rowsVisibleCount > index)
-                            if index < rows.count - 1 {
-                                sectionDivider(precedesRow: index + 2)
+                        ForEach(sections) { section in
+                            if showsHeaders {
+                                ModelFamilyHeader(
+                                    title: section.group.title,
+                                    visible: rowsVisibleCount > section.firstIndex,
+                                    motionEnabled: motionEnabled
+                                )
+                                .frame(width: popoverWidth, alignment: .leading)
+                            }
+                            ForEach(section.entries) { entry in
+                                modelRow(entry.row, visible: rowsVisibleCount > entry.index)
+                                if entry.index != section.lastIndex {
+                                    sectionDivider(precedesRow: entry.index + 2)
+                                }
                             }
                         }
                     }
                     .frame(width: popoverWidth, alignment: .leading)
                 }
-                .frame(height: modelListHeight(for: rows.count))
+                .frame(height: modelListHeight(
+                    rows: rows.count,
+                    headers: showsHeaders ? sections.count : 0,
+                    drafterLines: rows.filter { drafterState(for: $0) != nil }.count
+                ))
                 .transition(.opacity)
                 if !layout.hidden.isEmpty {
                     // The list's footer: a slim band between two hairlines.
@@ -501,8 +537,11 @@ struct ModelPickerOverlay: View, Equatable {
         }
     }
 
-    private var availablePackUpdates: [ModelUpdateInfo] {
-        modelUpdates.filter { $0.isUpdateAvailable && $0.canUpdateInPlace }
+    /// Packs in the writable folder with something to fetch: a repair (a
+    /// required file is missing) ahead of an update (a newer revision).
+    private var actionablePackChecks: [ModelUpdateInfo] {
+        let actionable = modelUpdates.filter { ($0.isUpdateAvailable || $0.isRepairNeeded) && $0.canUpdateInPlace }
+        return actionable.filter(\.isRepairNeeded) + actionable.filter(\.isUpdateAvailable)
     }
 
     private func updateSizeText(_ update: ModelUpdateInfo) -> String? {
@@ -512,9 +551,30 @@ struct ModelPickerOverlay: View, Equatable {
         return formatter.string(fromByteCount: bytes)
     }
 
+    /// The banner row's headline: what the pack needs and how much it costs.
+    private func packCheckTitle(_ check: ModelUpdateInfo) -> String {
+        let size = updateSizeText(check)
+        if check.isRepairNeeded {
+            return size.map { tr("Files missing: %@ (%@)", check.shortName, $0) }
+                ?? tr("Files missing: %@", check.shortName)
+        }
+        return size.map { tr("Update available: %@ (%@)", check.shortName, $0) }
+            ?? tr("Update available: %@", check.shortName)
+    }
+
+    /// The line under the headline. A repair says what it fetches, so it is
+    /// never mistaken for downloading the model again.
+    private func packCheckDetail(_ check: ModelUpdateInfo) -> String? {
+        if check.isRepairNeeded {
+            return tr("Fetches only the missing files. The rest of the model stays as it is.")
+        }
+        guard let note = check.note, !note.isEmpty else { return nil }
+        return note
+    }
+
     /// Sparkle-for-models strip: one row per pack with a newer published
-    /// revision, plus the restart affordance once an update has landed for
-    /// the pack the running daemon serves.
+    /// revision or with files to repair, plus the restart affordance once
+    /// a transfer has landed for the pack the running daemon serves.
     @ViewBuilder
     private var modelUpdatesBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -539,47 +599,8 @@ struct ModelPickerOverlay: View, Equatable {
                     .controlSize(.small)
                 }
             }
-            ForEach(availablePackUpdates.prefix(3)) { update in
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Brand.typeBody)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(
-                            updateSizeText(update).map {
-                                tr("Update available: %@ (%@)", update.shortName, $0)
-                            } ?? tr("Update available: %@", update.shortName)
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Brand.typeBody)
-                        .lineLimit(1)
-                        if let note = update.note, !note.isEmpty {
-                            Text(note)
-                                .font(.caption2)
-                                .foregroundStyle(Brand.typeTertiary)
-                                .lineLimit(2)
-                        }
-                        if modelPackUpdatingRepoID == update.repoID,
-                           let status = modelPackUpdateStatus {
-                            Text(status)
-                                .font(.caption2)
-                                .foregroundStyle(Brand.typeTertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    if modelPackUpdatingRepoID == update.repoID {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Button(tr("Update")) {
-                            backend.updateModelPack(update)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(modelPackUpdatingRepoID != nil)
-                    }
-                }
+            ForEach(actionablePackChecks.prefix(3)) { check in
+                packCheckRow(check)
             }
         }
         .padding(.horizontal, 14)
@@ -589,16 +610,99 @@ struct ModelPickerOverlay: View, Equatable {
     }
 
     @ViewBuilder
+    private func packCheckRow(_ check: ModelUpdateInfo) -> some View {
+        // This pack's own transfer, when the last one started was for it.
+        let transfer = modelPackTransfer.flatMap { $0.packID == check.id && $0.kind != .drafter ? $0 : nil }
+        let running = transfer?.isRunning == true
+        HStack(spacing: 8) {
+            Image(systemName: check.isRepairNeeded ? "wrench.and.screwdriver" : "arrow.down.circle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Brand.typeBody)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(packCheckTitle(check))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Brand.typeBody)
+                    .lineLimit(1)
+                if let failure = transfer?.failure {
+                    // Shown only once the CLI has spent its own retries.
+                    Text(failure)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.warning)
+                        .lineLimit(2)
+                        .help(failure)
+                } else if running, let status = modelPackUpdateStatus {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.typeTertiary)
+                        .lineLimit(1)
+                } else if let detail = packCheckDetail(check) {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.typeTertiary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            if running {
+                ProgressView()
+                    .controlSize(.small)
+                // A repair or update can be tens of gigabytes: it can be
+                // stopped, and what it fetched is kept for the next try.
+                PackTransferStopButton(identifier: "model-picker.transfer.stop.\(check.shortName)") {
+                    backend.cancelModelPackTransfer()
+                }
+            } else {
+                Button(packCheckActionTitle(check, failed: transfer?.failure != nil)) {
+                    backend.updateModelPack(check)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(modelPackUpdatingRepoID != nil)
+                .accessibilityIdentifier(
+                    check.isRepairNeeded
+                        ? "model-picker.repair.\(check.shortName)"
+                        : "model-picker.update.\(check.shortName)"
+                )
+            }
+        }
+    }
+
+    private func packCheckActionTitle(_ check: ModelUpdateInfo, failed: Bool) -> String {
+        if failed { return tr("Try again") }
+        return check.isRepairNeeded ? tr("Repair files") : tr("Update")
+    }
+
+    // MARK: - Faster drafter
+
+    /// The engine's check row for a menu row, when the engine listed it.
+    private func checkRow(for row: ModelPickerPreparedOption) -> ModelUpdateInfo? {
+        modelUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
+    }
+
+    /// What the row's optional faster drafter asks of the user, nil for the
+    /// many packs that have none. Only an installed pack can take one.
+    private func drafterState(for row: ModelPickerPreparedOption) -> FasterDrafterState? {
+        guard row.isInstalled, let check = checkRow(for: row) else { return nil }
+        return FasterDrafterState.resolve(
+            check: check,
+            transfer: modelPackTransfer,
+            status: modelPackUpdateStatus
+        )
+    }
+
+    @ViewBuilder
     private func modelRow(_ row: ModelPickerPreparedOption, visible: Bool) -> some View {
         let removalReference = row.installedPath.flatMap {
             backend.cachedModelReference(forInstalledPath: $0)
         }
         let liveEngineActive = backend.daemonState != .running || (backend.health?.effectiveNativeEngineActive == true)
+        let check = checkRow(for: row)
         ModelRowView(
             displayName: row.displayName,
             detail: row.option.localizedDetail,
             isInstalled: row.isInstalled,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
+            needsRepair: check?.isRepairNeeded == true,
             servedByNativeEngine: liveEngineActive && (detectedHardware?.nativeEngineServes(row.option) ?? false),
             selected: row.selected,
             applying: applyingModelID == row.id,
@@ -624,7 +728,16 @@ struct ModelPickerOverlay: View, Equatable {
                     installedPath: installedPath,
                     approximateSizeBytes: row.option.sizeBytes
                 )
-            } : nil
+            } : nil,
+            drafter: drafterState(for: row).map { state in
+                ModelRowView.Drafter(
+                    state: state,
+                    rowID: row.id,
+                    canStart: modelPackUpdatingRepoID == nil,
+                    install: { if let check { backend.installFasterDrafter(for: check) } },
+                    stop: { backend.cancelModelPackTransfer() }
+                )
+            }
         )
     }
 
@@ -776,6 +889,8 @@ struct ModelPickerOverlay: View, Equatable {
                     )
                     .onChange(of: customRepoInput) { _, newValue in
                         guard newValue != verdictInput else { return }
+                        // The check in flight was for the text just edited away.
+                        cancelCustomProbe()
                         customProbe = nil
                         errorMessage = nil
                     }
@@ -842,7 +957,7 @@ struct ModelPickerOverlay: View, Equatable {
         }
         .padding(.horizontal, 14)
         // Generous top + bottom padding so the field's focus stroke
-        // has clear air above and below — was the source of the
+        // has clear air above and below - was the source of the
         // "overlap" complaint when the divider wasn't there to
         // visually separate the trigger row from the form.
         .padding(.top, 12)
@@ -946,23 +1061,41 @@ struct ModelPickerOverlay: View, Equatable {
         errorMessage = nil
         checkingCustomRepo = true
         let probe = HuggingFaceProbe(endpoint: backend.configuration.hfEndpoint)
-        Task {
+        customProbeTask?.cancel()
+        customProbeTask = Task { @MainActor in
             let result = await probe.probe(repo: option.hfModelID)
-            await MainActor.run {
-                checkingCustomRepo = false
-                customProbe = result
-                switch result.verdict {
-                case .ready, .missingSidecar, .noMTP:
-                    // MTP unavailable is informational, never a gate
-                    // (founder directive 2026-08-26): the engine serves
-                    // MTP-less checkpoints autoregressive, so the app adds
-                    // them exactly like the CLI runs them.
-                    addCustomModel(repoID: result.hfRepo)
-                case .probeFailed:
-                    break
-                }
+            // The check takes seconds. Its answer adds a model and can
+            // restart the server, so it counts only while the menu is open
+            // and the field still names the repo that was checked.
+            guard !Task.isCancelled,
+                  Self.acceptsProbeResult(result, input: customRepoInput, presented: presented)
+            else { return }
+            checkingCustomRepo = false
+            customProbe = result
+            switch result.verdict {
+            case .ready, .missingSidecar, .unverified, .noMTP:
+                // MTP unavailable is informational, never a gate
+                // (founder directive 2026-08-26): the engine serves
+                // MTP-less checkpoints autoregressive, so the app adds
+                // them exactly like the CLI runs them. A file list that
+                // did not load is no gate either.
+                addCustomModel(repoID: result.hfRepo)
+            case .probeFailed:
+                break
             }
         }
+    }
+
+    /// Whether a finished Hugging Face check may still act: the menu is
+    /// open and its field names the repo the check was run for.
+    static func acceptsProbeResult(_ result: OtherModelProbe, input: String, presented: Bool) -> Bool {
+        presented && result.answers(input)
+    }
+
+    private func cancelCustomProbe() {
+        customProbeTask?.cancel()
+        customProbeTask = nil
+        checkingCustomRepo = false
     }
 
     private func addCustomModel(repoID: String) {
@@ -1002,7 +1135,7 @@ struct ModelPickerOverlay: View, Equatable {
     /// Local half of the add form. The folder is checked on disk with the
     /// same completeness contract onboarding applies (never a network
     /// probe), then remembered as a picker row and selected exactly like
-    /// a Hugging Face repo — so the next switch back to it is a click.
+    /// a Hugging Face repo - so the next switch back to it is a click.
     private func addLocalFolderModel(input: String) {
         guard let option = MTPLXModelOption.localFolderModel(path: input) else { return }
         guard applyingModelID == nil, !checkingCustomRepo, !isTransitioning else { return }
@@ -1073,8 +1206,8 @@ struct ModelPickerOverlay: View, Equatable {
     /// Validates a user-selected local folder against MTPLX completeness rules.
     /// Official repo identity is inferred strictly from on-disk metadata
     /// (`.mtplx-source.json`, `mtplx-pack.json`, `mtplx_runtime.json`) or an
-    /// enclosing `models--<owner>--<repo>` HF cache layout — never from a bare
-    /// custom folder basename — so custom local folders sharing a catalog
+    /// enclosing `models--<owner>--<repo>` HF cache layout - never from a bare
+    /// custom folder basename - so custom local folders sharing a catalog
     /// basename are never falsely rejected while partial official packs are
     /// still caught.
     static func isValidLocalFolderInstall(at folder: String) -> Bool {
@@ -1151,14 +1284,19 @@ struct ModelPickerOverlay: View, Equatable {
         ModelPickerCatalogSignature(
             currentModel: configuration.model,
             customModels: configuration.customModels,
-            hardware: detectedHardware,
+            hardware: detectedHardware.map(ModelPickerCatalogSignature.catalogHardware),
             primaryModelDirectory: configuration.primaryModelDirectory,
             additionalModelDirectories: configuration.additionalModelDirectories
         )
     }
 
-    private func modelListHeight(for rowCount: Int) -> CGFloat {
-        min(modelListMaxHeight, CGFloat(max(rowCount, 1)) * modelRowEstimatedHeight)
+    private func modelListHeight(rows rowCount: Int, headers: Int, drafterLines: Int) -> CGFloat {
+        min(
+            modelListMaxHeight,
+            CGFloat(max(rowCount, 1)) * modelRowEstimatedHeight
+                + CGFloat(headers) * ModelFamilyHeader.height
+                + CGFloat(drafterLines) * ModelRowDrafterLine.height
+        )
     }
 
     private func runEnterChoreography() {
@@ -1183,11 +1321,16 @@ struct ModelPickerOverlay: View, Equatable {
         )
     }
 
-    private func preparePickerRows() {
+    private func preparePickerRows(force: Bool = false) {
         let signature = catalogSignature
+        if !force, preparingSignature == signature { return }
+        preparingSignature = signature
         let previous = prepareRowsTask
         previous?.cancel()
         prepareRowsTask = Task { @MainActor in
+            defer {
+                if preparingSignature == signature { preparingSignature = nil }
+            }
             // Scanning records the folder index. Finish the older scan before letting a newer one write it.
             await previous?.value
             guard !Task.isCancelled else { return }
@@ -1219,12 +1362,20 @@ struct ModelPickerOverlay: View, Equatable {
         }
     }
 
+    /// Once per app run, on the first open. The chip and memory come from
+    /// the system at once, so the list is right from its first frame; the
+    /// engine's own report (which packs it serves natively, for the V3
+    /// badge) follows from `mtplx hardware inspect` and changes no row.
     private func detectHardwareForCatalog() {
-        guard hardwareTask == nil, detectedHardware == nil else { return }
+        guard hardwareTask == nil, !engineHardwareResolved else { return }
+        if detectedHardware == nil {
+            detectedHardware = HardwareInspector.detectLocalHardware()
+        }
         hardwareTask = Task { @MainActor in
             let hardware = await HardwareInspector().detect()
             guard !Task.isCancelled else { return }
             detectedHardware = hardware
+            engineHardwareResolved = true
             hardwareTask = nil
         }
     }
@@ -1232,7 +1383,7 @@ struct ModelPickerOverlay: View, Equatable {
     private func runExitChoreography() {
         addRowExpanded = false
         customProbe = nil
-        checkingCustomRepo = false
+        cancelCustomProbe()
         customRepoFocused = false
         OverlayChoreography.runExit(
             motionEnabled: motionEnabled,
@@ -1249,6 +1400,18 @@ private struct ModelPickerCatalogSignature: Equatable, Sendable {
     let hardware: DetectedHardware?
     let primaryModelDirectory: String
     let additionalModelDirectories: [String]
+
+    /// The part of the hardware the catalog depends on: the chip and the
+    /// memory. What the Metal engine serves decides a badge, not a row, so
+    /// it is left out and its late arrival never rescans the folders.
+    static func catalogHardware(_ hardware: DetectedHardware) -> DetectedHardware {
+        DetectedHardware(
+            chipName: hardware.chipName,
+            appleSiliconGeneration: hardware.appleSiliconGeneration,
+            modelIdentifier: nil,
+            unifiedMemoryBytes: hardware.unifiedMemoryBytes
+        )
+    }
 
     var modelLibrary: ModelLibrary {
         ModelLibrary(
@@ -1267,6 +1430,8 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     let resolvedReference: String
     let canRemoveFromPicker: Bool
     let installedPath: String?
+    /// The section the row is listed under.
+    let familyGroup: ModelPickerFamilyGroup
 
     init(option: MTPLXModelOption, currentModel: String, customModels: [MTPLXModelOption]) {
         let installedLocalPath = option.installedLocalPath
@@ -1286,6 +1451,10 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         self.resolvedReference = installedLocalPath ?? option.hfModelID
         self.selected = selected
         self.canRemoveFromPicker = isPersistedCustom && installedLocalPath == nil && !selected
+        self.familyGroup = ModelPickerFamilyGroup.group(
+            displayName: option.displayName,
+            reference: option.hfModelID
+        )
     }
 
     func matches(_ model: String) -> Bool {
@@ -1363,6 +1532,67 @@ struct ModelPickerLayout: Equatable {
     }
 }
 
+/// The normal list as family sections. Each row keeps its place in the
+/// whole list (`index`), which the reveal stagger and the dividers count by.
+struct ModelPickerSection: Identifiable, Equatable {
+    struct Entry: Identifiable, Equatable {
+        let index: Int
+        let row: ModelPickerPreparedOption
+        var id: String { row.id }
+    }
+
+    let group: ModelPickerFamilyGroup
+    let entries: [Entry]
+
+    var id: String { group.rawValue }
+    var firstIndex: Int { entries.first?.index ?? 0 }
+    var lastIndex: Int { entries.last?.index ?? 0 }
+
+    /// Families in the order their first model is listed; the rows are
+    /// numbered in the order they are drawn.
+    static func sections(_ rows: [ModelPickerPreparedOption]) -> [ModelPickerSection] {
+        var next = 0
+        return ModelPickerFamilyGroup.sections(rows, group: \.familyGroup).map { section in
+            let entries = section.items.map { row -> Entry in
+                defer { next += 1 }
+                return Entry(index: next, row: row)
+            }
+            return ModelPickerSection(group: section.group, entries: entries)
+        }
+    }
+}
+
+/// A family's heading in the model menu: its name in the app's smallest
+/// capitals over a faint band, the same voice as the page's other section
+/// labels.
+private struct ModelFamilyHeader: View {
+    static let height: CGFloat = 26
+
+    let title: String
+    let visible: Bool
+    let motionEnabled: Bool
+
+    var body: some View {
+        Text(title.uppercased())
+            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+            .tracking(1.5)
+            .foregroundStyle(Brand.typeTertiary)
+            .lineLimit(1)
+            .padding(.horizontal, ModelRowView.horizontalInset)
+            .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .leading)
+            .background(Brand.wash.opacity(0.025))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Brand.separator)
+                    .frame(height: Brand.hairline)
+            }
+            .opacity(visible ? 1 : 0)
+            .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: visible)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityLabel(title)
+    }
+}
+
 private struct ModelRemovalCandidate: Identifiable {
     let modelID: String
     let repoID: String
@@ -1402,10 +1632,24 @@ struct ModelRowView: View {
     /// The row's horizontal inset. The accessory slot ends on it.
     static let horizontalInset: CGFloat = 14
 
+    /// The optional faster drafter of the row's pack: its state and the two
+    /// things the user can do about it.
+    struct Drafter {
+        let state: FasterDrafterState
+        let rowID: String
+        /// False while another pack transfer is running.
+        let canStart: Bool
+        let install: () -> Void
+        let stop: () -> Void
+    }
+
     let displayName: String
     let detail: String
     let isInstalled: Bool
     var isOnDisconnectedDrive = false
+    /// The engine found a required file missing or the wrong size. The
+    /// chip says so; the strip at the top of the menu repairs it.
+    var needsRepair = false
     /// The V3 badge: the Metal engine serves this model on this Mac.
     var servedByNativeEngine = false
     let selected: Bool
@@ -1419,10 +1663,62 @@ struct ModelRowView: View {
     let canRemoveFromPicker: Bool
     let removeAction: () -> Void
     let removalAction: (() -> Void)?
+    /// Nil for the many packs with no optional drafter: the row is then
+    /// exactly as tall as it always was.
+    var drafter: Drafter? = nil
 
     @State private var hovering = false
 
     var body: some View {
+        // The select button and, under it, the drafter line. The line is a
+        // sibling, never part of the button's label: a button drawn inside
+        // another button's label gets no clicks of its own.
+        VStack(alignment: .leading, spacing: 0) {
+            selectButton
+            if let drafter {
+                ModelRowDrafterLine(
+                    state: drafter.state,
+                    rowID: drafter.rowID,
+                    canStart: drafter.canStart,
+                    install: drafter.install,
+                    stop: drafter.stop
+                )
+                .padding(.horizontal, Self.horizontalInset)
+                .padding(.bottom, 10)
+            }
+        }
+        .contentShape(Rectangle())
+        // Two flat full-width fills stacked: hover sits on top of
+        // the selection tint so a hovered selected row reads as
+        // selected + lifted. No rounded inner card is introduced.
+        .background {
+            ZStack {
+                if selected {
+                    Brand.accentChrome.opacity(0.10)
+                }
+                if hovering {
+                    Brand.wash.opacity(0.05)
+                }
+            }
+        }
+        .disabled(disabled)
+        .opacity(visible ? 1 : 0)
+        .offset(y: visible ? 0 : 8)
+        .scaleEffect(hovering ? 1.015 : 1.0, anchor: .center)
+        .shadow(
+            color: Brand.shade.opacity(hovering ? 0.32 : 0),
+            radius: hovering ? 6 : 0,
+            x: 0,
+            y: hovering ? 3 : 0
+        )
+        .animation(motionEnabled ? .spring(response: 0.24, dampingFraction: 0.85) : nil, value: hovering)
+        .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: selected)
+        // No haptic on hover: sweeping the pointer down the list fired one
+        // per row, a buzz that carried no information.
+        .onHover { hovering = $0 }
+    }
+
+    private var selectButton: some View {
         Button(action: action) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1467,7 +1763,9 @@ struct ModelRowView: View {
             }
         }
         .padding(.horizontal, Self.horizontalInset)
-        .padding(.vertical, 11)
+        .padding(.top, 11)
+        // The drafter line sits close under the description it belongs to.
+        .padding(.bottom, drafter == nil ? 11 : 7)
         .overlay(alignment: .trailing) {
             if let removalAction {
                 ModelRowRemovalAccessory(
@@ -1477,36 +1775,6 @@ struct ModelRowView: View {
                     action: removalAction
                 )
             }
-        }
-        .contentShape(Rectangle())
-        // Two flat full-width fills stacked: hover sits on top of
-        // the selection tint so a hovered selected row reads as
-        // selected + lifted. No rounded inner card is introduced.
-        .background {
-            ZStack {
-                if selected {
-                    Brand.accentChrome.opacity(0.10)
-                }
-                if hovering {
-                    Brand.wash.opacity(0.05)
-                }
-            }
-        }
-        .disabled(disabled)
-        .opacity(visible ? 1 : 0)
-        .offset(y: visible ? 0 : 8)
-        .scaleEffect(hovering ? 1.015 : 1.0, anchor: .center)
-        .shadow(
-            color: Brand.shade.opacity(hovering ? 0.32 : 0),
-            radius: hovering ? 6 : 0,
-            x: 0,
-            y: hovering ? 3 : 0
-        )
-        .animation(motionEnabled ? .spring(response: 0.24, dampingFraction: 0.85) : nil, value: hovering)
-        .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: selected)
-        .onHover { isHovering in
-            if isHovering { Haptics.tick(.levelChange) }
-            hovering = isHovering
         }
     }
 
@@ -1533,7 +1801,7 @@ struct ModelRowView: View {
         }
     }
 
-    /// Status chip — hairline outline only, no fill. The previous
+    /// Status chip - hairline outline only, no fill. The previous
     /// filled treatment (tinted background + same-tint text) read as
     /// "kid's-sticker duotone" because two saturated layers of the
     /// same colour stacked with no neutral anchor. Outline-only lets
@@ -1543,8 +1811,12 @@ struct ModelRowView: View {
     /// vocabulary of the app-wide `PillBadge`.
     @ViewBuilder
     private var statusBadge: some View {
-        let tint = isInstalled ? Brand.accentChrome : Brand.warning
-        let label = isInstalled ? tr("Installed") : (isOnDisconnectedDrive ? tr("Not connected") : tr("HF"))
+        // A pack with files to repair is neither "Installed" nor a plain
+        // "HF" download: it is on disk and needs a few files back.
+        let tint = isInstalled && !needsRepair ? Brand.accentChrome : Brand.warning
+        let label = needsRepair
+            ? tr("Needs repair")
+            : (isInstalled ? tr("Installed") : (isOnDisconnectedDrive ? tr("Not connected") : tr("HF")))
         Text(label)
             .font(.caption2.weight(.medium))
             .foregroundStyle(tint.opacity(0.9))
@@ -2036,6 +2308,9 @@ private struct CustomModelProbeRow: View {
             return ("checkmark.circle.fill", Brand.success)
         case .missingSidecar:
             return ("exclamationmark.triangle.fill", Brand.warning)
+        // Nothing is wrong and nothing is known yet: a neutral question.
+        case .unverified:
+            return ("questionmark.circle.fill", Brand.typeSecondary)
         // MTP unavailable is informational (the model still runs, AR),
         // so it wears the warning treatment, never the blocked one.
         case .noMTP:

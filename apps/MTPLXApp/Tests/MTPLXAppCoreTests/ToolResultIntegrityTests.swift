@@ -6,7 +6,7 @@ import XCTest
 // Issue #349: "No response from any tools after install." A fresh-install
 // user asked the built-in chat about a project in ~/Dev; the model invoked
 // tools (`ls`, `find`, `search_files`, `read_file`, `echo`) and received
-// NOTHING back — no output, no error. These tests pin the app-side
+// NOTHING back - no output, no error. These tests pin the app-side
 // truthfulness invariants:
 //
 //   1. Any tool call the app cannot execute produces a NON-EMPTY,
@@ -15,7 +15,7 @@ import XCTest
 //   2. That result survives request-payload compaction and reaches the
 //      conversation payload for the next turn.
 //   3. The Settings "Agent workspace" folder actually reaches the hermes
-//      subprocess surfaces (launch environment + terminal.cwd config) —
+//      subprocess surfaces (launch environment + terminal.cwd config) -
 //      the working-folder plumbing the reporter assumed was broken.
 final class ToolResultIntegrityTests: XCTestCase {
 

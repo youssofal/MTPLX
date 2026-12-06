@@ -10,9 +10,32 @@ import MTPLXAppCore
 // state mutation.
 
 struct DecodeChart: View {
-    @EnvironmentObject private var backend: MTPLXBackendStore
+    /// Read when the chart draws, never observed (`changes` says when).
+    private let backend: MTPLXBackendStore
+    @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
     private static let maxRenderedPoints = 240
+
+    /// Everything the chart reads from the store.
+    private struct Shown: Equatable {
+        let performanceLock: Bool
+        let daemonState: DaemonState
+        let observedCompletionCount: Int
+        let rolling: RollingMetrics?
+    }
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        self.backend = backend
+        _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
+            Shown(
+                performanceLock: backend.configuration.performanceLock,
+                daemonState: backend.daemonState,
+                observedCompletionCount: backend.observedCompletionCount,
+                rolling: backend.rolling
+            )
+        })
+    }
 
     /// Continuation of the LiveTab lift stagger started by `TileRow`
     /// (indices 0…4) and `AcceptanceSection` (index 5). Decode picks
@@ -133,7 +156,7 @@ struct DecodeChart: View {
         }
     }
 
-    /// Top of the Y axis — headroom above the peak (and the average
+    /// Top of the Y axis - headroom above the peak (and the average
     /// rule) with a sane floor so a near-flat series still reads.
     private func yDomainTop(points: [Double], mean: Double?) -> Double {
         let top = max(points.max() ?? 0, mean ?? 0)

@@ -115,16 +115,16 @@ struct BenchQuestionTile: View {
         let base = tr("Q%lld · %@ #%lld", result.idx, result.problem.set, result.problem.index)
         switch result.status {
         case .pending:
-            return isRunning ? tr("%@ — solving…", base) : base
+            return isRunning ? tr("%@: solving…", base) : base
         case .correct:
-            return tr("%@ — correct (answer %lld)", base, result.problem.answer)
+            return tr("%@: correct (answer %lld)", base, result.problem.answer)
         case .wrong:
             if let extracted = result.extracted {
-                return tr("%@ — wrong: expected %lld, got %lld", base, result.problem.answer, extracted)
+                return tr("%@: wrong, expected %lld, got %lld", base, result.problem.answer, extracted)
             }
-            return tr("%@ — wrong: expected %lld", base, result.problem.answer)
+            return tr("%@: wrong, expected %lld", base, result.problem.answer)
         case .abstain:
-            return tr("%@ — no parseable answer (expected %lld)", base, result.problem.answer)
+            return tr("%@: no parseable answer (expected %lld)", base, result.problem.answer)
         }
     }
 

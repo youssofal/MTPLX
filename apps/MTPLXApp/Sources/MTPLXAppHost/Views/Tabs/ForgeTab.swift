@@ -3,7 +3,7 @@ import MTPLXAppCore
 
 // MARK: - ForgeTab
 //
-// Shell for the MTP Forge — the dashboard surface that turns MTPLX
+// Shell for the MTP Forge - the dashboard surface that turns MTPLX
 // from a runtime into the hub for MTP-on-MLX. Composes the segmented
 // header (Create / Discover / My Models) on top of whichever sub-mode
 // body is currently active. The wizard, the local browser, and the
@@ -186,7 +186,7 @@ private struct OrphanResumeBanner: View {
                 )
             }
             HStack(spacing: 8) {
-                Text(tr("Resume from a partial build isn't supported yet — Forge starts each build from scratch."))
+                Text(tr("Resume from a partial build isn't supported yet. Forge starts each build from scratch."))
                     .font(.system(size: 10.5))
                     .foregroundStyle(Brand.typeTertiary)
                 Spacer(minLength: 0)

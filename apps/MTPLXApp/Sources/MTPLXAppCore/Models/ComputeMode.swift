@@ -1,122 +1,76 @@
 import Foundation
 
-/// Immutable load-time compute mode (`mtplx serve --s-mode` / `--s-mode=extreme`).
+/// The compute mode a daemon is launched with (`mtplx serve --s-mode`).
 ///
-/// Strictly OFF (`.lossless`) by default. Toggling S-Mode always restarts the
-/// daemon because S-Mode changes KV layouts and quantized operators across
-/// shared model weights — never mutated per-request.
+/// `Default` is exact: verification matches the quantized model weights.
+/// `S-Mode` is the opt-in faster lane with small numerical differences.
+/// The mode is fixed for the life of a daemon, so changing it restarts
+/// the engine.
 public enum MTPLXComputeMode: String, CaseIterable, Codable, Sendable {
-    /// Default exact lossless inference.
+    /// The exact lane. Sends no flag.
     case lossless = "lossless"
-    /// Opt-in lossy S-Mode Standard (`--s-mode`).
+    /// The opt-in faster lane (`--s-mode`).
     case smodeStandard = "smode_std"
-    /// Opt-in lossy S-Mode Extreme (`--s-mode=extreme`).
-    case smodeExtreme = "smode_extreme"
 
-    /// Canonical default compute mode (strictly OFF / lossless).
     public static let defaultMode: MTPLXComputeMode = .lossless
 
-    /// True whenever an opt-in lossy S-Mode tier is active.
+    /// True while the opt-in faster lane is selected.
     public var isSMode: Bool {
-        self != .lossless
+        self == .smodeStandard
     }
 
-    /// Zero-based clockwise detent index on the 3-position S-Mode Red Dial
-    /// (`0` = Off / Lossless, `1` = S-Mode, `2` = S-Mode Extreme).
-    public var detentIndex: Int {
+    /// The name on the `Default | S-Mode` control.
+    public var title: String {
         switch self {
-        case .lossless:
-            return 0
-        case .smodeStandard:
-            return 1
-        case .smodeExtreme:
-            return 2
+        case .lossless: return tr("Default")
+        case .smodeStandard: return tr("S-Mode")
         }
     }
 
-    /// Relative clockwise detent angle in degrees across the 90° red dial sweep:
-    /// Left `0°` (`Off`), Center `+45°` (`S-Mode`), Right `+90°` (`S-Mode Extreme`).
-    public var detentAngleDegrees: Double {
-        Double(detentIndex) * 45.0
+    /// What the mode does, in plain words, shown under the control.
+    public var explanation: String {
+        switch self {
+        case .lossless:
+            return tr("Bit-faithful, lossless verification matching the quantized model weights exactly.")
+        case .smodeStandard:
+            return tr("Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode.")
+        }
     }
 
-    /// Displayable CLI flag string when opt-in S-Mode is active, or `nil` for default lossless.
+    /// The flag as it reads on a command line, or nil for Default.
     public var cliFlagDisplay: String? {
         cliArguments.first
     }
 
-    /// CLI arguments appended to `mtplx serve` for this compute mode.
+    /// Arguments appended to `mtplx serve` for this mode.
     public var cliArguments: [String] {
-        switch self {
-        case .lossless:
-            return []
-        case .smodeStandard:
-            return ["--s-mode"]
-        case .smodeExtreme:
-            return ["--s-mode=extreme"]
-        }
+        isSMode ? ["--s-mode"] : []
     }
 
-    /// Step clamped along the 3-detent dial (used by keyboard arrows and VoiceOver).
-    public func stepped(by delta: Int) -> MTPLXComputeMode {
-        Self.fromDetentIndex(detentIndex + delta)
-    }
-
-    /// Cycle clockwise through the 3 detents (`Off → S-Mode → Extreme → Off`).
-    public var nextCycled: MTPLXComputeMode {
-        Self.fromDetentIndex((detentIndex + 1) % Self.allCases.count)
-    }
-
-    /// Resolve a clamped 0...2 detent index to its compute mode.
-    public static func fromDetentIndex(_ index: Int) -> MTPLXComputeMode {
-        switch max(0, min(2, index)) {
-        case 0:
-            return .lossless
-        case 1:
+    /// Any stored or wire string as a mode. A missing or unknown value is
+    /// Default. The retired Extreme tier reads as S-Mode: a settings file
+    /// or a daemon that still names it lands on the tier that replaced it,
+    /// never on a flag the app no longer offers.
+    public static func normalized(_ value: String?) -> MTPLXComputeMode {
+        switch foldedKey(value) {
+        case "smode_std", "smode_standard", "standard", "std", "s_mode", "smode",
+             "smode_extreme", "extreme":
             return .smodeStandard
         default:
-            return .smodeExtreme
-        }
-    }
-
-    /// Snap a continuous dial sweep angle (`0°...90°`) to the nearest detent:
-    /// `< 22.5°` → `.lossless`, `22.5°..<67.5°` → `.smodeStandard`, `>= 67.5°` → `.smodeExtreme`.
-    public static func fromDetentAngle(_ degrees: Double) -> MTPLXComputeMode {
-        let clamped = max(0.0, min(90.0, degrees))
-        if clamped < 22.5 {
             return .lossless
         }
-        if clamped < 67.5 {
-            return .smodeStandard
-        }
-        return .smodeExtreme
     }
 
-    /// Map a pointer vector `(dx, dy)` relative to the circular dial center
-    /// (screen coordinates: `+x` right, `+y` down) onto the `0°...90°` top-crown sweep
-    /// centered around 12 o'clock (`-45°` = 10:30 Left → `0°`, `0°` = 12:00 Top → `45°`,
-    /// `+45°` = 1:30 Right → `90°`).
-    public static func detentAngle(forDragDeltaX dx: Double, deltaY dy: Double) -> Double {
-        guard dx != 0 || dy != 0 else { return 45.0 }
-        let angleFromNorth = atan2(dx, -dy) * 180.0 / .pi
-        return max(0.0, min(90.0, angleFromNorth + 45.0))
+    /// True when `value` names the retired Extreme tier, so a load can say
+    /// that it was moved to S-Mode.
+    public static func namesRetiredExtremeTier(_ value: String?) -> Bool {
+        ["smode_extreme", "extreme"].contains(foldedKey(value))
     }
 
-    /// Normalize any wire/legacy string; unknown or missing values fail closed to `.lossless`.
-    public static func normalized(_ value: String?) -> MTPLXComputeMode {
-        let key = (value ?? "")
+    private static func foldedKey(_ value: String?) -> String {
+        (value ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "-", with: "_")
-        switch key {
-        case "", "lossless", "off", "exact":
-            return .lossless
-        case "smode_std", "smode_standard", "standard", "std", "s_mode", "smode":
-            return .smodeStandard
-        case "smode_extreme", "extreme":
-            return .smodeExtreme
-        default:
-            return .lossless
-        }
     }
 }

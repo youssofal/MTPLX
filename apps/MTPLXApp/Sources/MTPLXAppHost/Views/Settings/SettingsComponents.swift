@@ -20,6 +20,9 @@ enum SettingsRowLayout {
 struct SettingsGroup<Content: View>: View {
     let group: SettingsGroupID
     var footer: String? = nil
+    /// False for a group that sits under a header of its own (Advanced
+    /// Settings, whose header is the button that opens it).
+    var showsHeader: Bool = true
     @ViewBuilder let content: Content
 
     @Environment(\.settingsSearch) private var search
@@ -27,8 +30,10 @@ struct SettingsGroup<Content: View>: View {
     var body: some View {
         if search.matches(group) {
             VStack(alignment: .leading, spacing: 8) {
-                MicroHeader(group.title)
-                    .padding(.leading, 2)
+                if showsHeader {
+                    MicroHeader(group.title)
+                        .padding(.leading, 2)
+                }
                 // The 0.5 pt spacing shows the hairline-colored backing
                 // between rows, so a divider sits only between rows that
                 // are actually shown.
@@ -177,6 +182,56 @@ struct SettingsRow<Control: View>: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+            }
+            .settingsRowSurface()
+            .id(item)
+        }
+    }
+}
+
+/// A setting whose choice needs saying: label and help beside the control,
+/// and under them, on the same row, a plate that states what the selected
+/// choice does. The control drops below the text when the window is too
+/// narrow to hold both side by side.
+struct SettingsReadoutRow<Control: View, Readout: View>: View {
+    let item: SettingsItem
+    /// A short tag beside the label (`SettingsRowBadge`).
+    var badge: String? = nil
+    @ViewBuilder let control: Control
+    @ViewBuilder let readout: Readout
+
+    @Environment(\.settingsSearch) private var search
+
+    var body: some View {
+        if search.matches(item) {
+            VStack(alignment: .leading, spacing: 12) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 16) {
+                        // The help text wraps beside the control. Its ideal
+                        // width is stated so a long caption does not, on
+                        // its own, push the control under the text: the
+                        // rows of one group keep their controls in a column.
+                        SettingsRowText(label: item.label, caption: item.caption, badge: badge)
+                            .frame(minWidth: 220, idealWidth: 280, maxWidth: .infinity, alignment: .leading)
+                        control
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        SettingsRowText(label: item.label, caption: item.caption, badge: badge)
+                        control
+                    }
+                }
+                readout
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                            .fill(Brand.wash.opacity(0.03))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                                    .strokeBorder(Brand.separator, lineWidth: Brand.hairline)
+                            }
+                    }
             }
             .settingsRowSurface()
             .id(item)

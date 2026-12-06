@@ -7,7 +7,7 @@ import SwiftUI
 // drawn each frame by `BenchConfettiView`'s Canvas with these values
 // interpolated against the timeline progress.
 //
-// Palette is Jet Chrome — success green, polished chromeAccent,
+// Palette is Jet Chrome - success green, polished chromeAccent,
 // warning amber, off-white type body. No cool-blue: the celebration
 // reads as "polished metal and success" instead of "AI app celebrating."
 

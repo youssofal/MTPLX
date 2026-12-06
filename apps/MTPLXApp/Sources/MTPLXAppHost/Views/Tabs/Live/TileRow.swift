@@ -6,13 +6,13 @@ import MTPLXAppCore
 // Small piano-on-piano tile used in `TileRow`. Same proportions for
 // every metric: a label cap, a big chrome number, an always-reserved
 // unit slot, and an always-reserved caption slot. Live metric updates
-// should be visually stable — no digit-roll animation, no width
+// should be visually stable - no digit-roll animation, no width
 // changes, no blur while decode is running.
 //
 // Jet Chrome pass: tile fills the height proposed by the parent
 // layout (so `EqualColumnsLayout`'s max-height propagation makes
 // every tile in the row exactly the same size, not just the same
-// width). The label / value / caption slots are always rendered —
+// width). The label / value / caption slots are always rendered -
 // when a tile has no unit or caption, the slot still occupies its
 // natural line height via a space placeholder so the value glyph
 // sits at the same vertical baseline across every tile in the row.
@@ -67,8 +67,8 @@ struct LiveTile: View {
                     .opacity(unit == nil ? 0 : 1)
             }
 
-            // Caption slot is always rendered — with a non-empty
-            // placeholder when there's no caption — so the value
+            // Caption slot is always rendered - with a non-empty
+            // placeholder when there's no caption - so the value
             // glyph sits at the same vertical baseline across every
             // tile in a TileRow. Without this, caption-less tiles
             // were 18pt shorter than tiles with captions and the row
@@ -108,13 +108,56 @@ struct LiveTile: View {
 // per-index `.transition` delay on first paint.
 
 struct TileRow: View {
-    @EnvironmentObject private var backend: MTPLXBackendStore
+    /// Read when the row draws, never observed: the row is redrawn when
+    /// `changes` says one of the values below is different.
+    private let backend: MTPLXBackendStore
+    @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
 
     /// Content width handed down from `LiveTab` so the row can choose a
     /// column count without its own `GeometryReader` (which collapses to
     /// zero height inside the scroll view's `VStack`).
     var availableWidth: CGFloat = 0
+
+    /// Everything the five tiles read from the store.
+    private struct Shown: Equatable {
+        let daemonState: DaemonState
+        let health: HealthPayload?
+        let inFlight: [InFlightRequest]
+        let latest: MetricsLatest?
+        let mem: MemSnapshot?
+        let memoryGuardRecentShed: Bool
+        let memoryPressureLevel: Int
+        let observedCompletionCount: Int
+        let rolling: RollingMetrics?
+        let sessionBank: SessionBank?
+        let sessions: SessionsPayload?
+        let smoothedMetrics: SmoothedMetrics
+        let snapshot: DashboardSnapshot?
+    }
+
+    @MainActor
+    init(backend: MTPLXBackendStore, availableWidth: CGFloat = 0) {
+        self.backend = backend
+        self.availableWidth = availableWidth
+        _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
+            Shown(
+                daemonState: backend.daemonState,
+                health: backend.health,
+                inFlight: backend.inFlight,
+                latest: backend.latest,
+                mem: backend.mem,
+                memoryGuardRecentShed: backend.memoryGuardRecentShed,
+                memoryPressureLevel: backend.memoryPressureLevel,
+                observedCompletionCount: backend.observedCompletionCount,
+                rolling: backend.rolling,
+                sessionBank: backend.sessionBank,
+                sessions: backend.sessions,
+                smoothedMetrics: backend.smoothedMetrics,
+                snapshot: backend.snapshot
+            )
+        })
+    }
 
     /// Uniform descriptor for each tile so the five metrics can be laid
     /// out by a single responsive grid (and wrap cleanly on narrow
@@ -141,7 +184,7 @@ struct TileRow: View {
         let sessionBank = backend.sessionBank
         let engineMemory = backend.engineMemoryReading
 
-        // Same warm-up gate as the gauge — until we've actually
+        // Same warm-up gate as the gauge - until we've actually
         // observed a `.completed` SSE event, treat lifetime / rolling
         // tiles as zero so the warm-up doesn't masquerade as
         // "22 tok · 1 req". Memory tile is fine because it's a true
@@ -162,7 +205,7 @@ struct TileRow: View {
         )
 
         // `lifted` is true only once the daemon has actually reached
-        // `.running` — `.starting` and `.warming` keep the row flat
+        // `.running` - `.starting` and `.warming` keep the row flat
         // so the chrome catch reads as a reward for a completed load,
         // not a teaser during it. The per-index stagger lights the
         // row up left-to-right as the model comes online.
@@ -263,7 +306,7 @@ struct TileRow: View {
     }
 
     private func minMaxValue(summary: DecodeChartSummary) -> String {
-        guard let min = summary.min, let max = summary.max else { return "—" }
+        guard let min = summary.min, let max = summary.max else { return "--" }
         return "\(Format.tps(min)) / \(Format.tps(max))"
     }
 
@@ -271,11 +314,11 @@ struct TileRow: View {
 
     /// Current context use vs the model's max window. The headline
     /// only reads "current / max" once the live runtime has actually
-    /// reported its own context window — the configured value isn't
+    /// reported its own context window - the configured value isn't
     /// the source of truth (the loaded model / harness is, and the
     /// configured value may be wider than what the model can really
     /// accept). When no model is loaded, or the daemon hasn't yet
-    /// published a health payload, we read "—" instead of inventing
+    /// published a health payload, we read "--" instead of inventing
     /// a misleading max.
     ///
     /// The "current" signal cascades through the freshest source:
@@ -287,7 +330,7 @@ struct TileRow: View {
     ///      yet, the headline reads `0 / max`.
     private func contextValue(machine: HealthPayload?) -> String {
         guard let maxTokens = machine?.contextWindow, maxTokens > 0 else {
-            return "—"
+            return "--"
         }
         let current = currentContextTokens()
         return "\(Format.compactTokens(current)) / \(Format.compactTokens(maxTokens))"
@@ -317,7 +360,7 @@ struct TileRow: View {
     private func prefillValue(speed: PrefillSpeedSummary?, latest: MetricsLatest?) -> String {
         if let speed { return Format.tps(speed.averageTokS) }
         if let cached = latest?.cachedTokens, cached > 0 { return tr("cached") }
-        return "—"
+        return "--"
     }
 
     private func prefillCaption(speed: PrefillSpeedSummary?, latest: MetricsLatest?) -> String? {
@@ -332,7 +375,7 @@ struct TileRow: View {
     private func memoryValue(engine: EngineMemoryReading?, mem: MemSnapshot?) -> String {
         if let engine { return Format.gigabytes(engine.usedBytes) }
         let used = (mem?.activeMemoryBytes ?? 0) + (mem?.cacheMemoryBytes ?? 0)
-        if used == 0 { return "—" }
+        if used == 0 { return "--" }
         return Format.gigabytes(used)
     }
 
@@ -360,8 +403,8 @@ struct TileRow: View {
             pct = Double(used) / Double(total)
             base = tr("%@ used", Format.percent(pct, fractionDigits: 0))
         }
-        // The raw (unclamped) percentage stays — 129% is a receipt, not a
-        // rendering bug — but past 100% or under pressure the caption says
+        // The raw (unclamped) percentage stays - 129% is a receipt, not a
+        // rendering bug - but past 100% or under pressure the caption says
         // what it means instead of leaving the user to guess (#305).
         if pressureLevel >= 4 { return base + tr(" · critical pressure") }
         // Same contract as the banner (605a1006): a shed claim requires an

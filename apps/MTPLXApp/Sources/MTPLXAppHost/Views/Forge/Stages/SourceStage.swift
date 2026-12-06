@@ -6,7 +6,7 @@ import MTPLXAppCore
 // First step of the Forge Create wizard. Mirrors the visual language
 // of ModelPickerOverlay.customModelForm (lines 236-319) and its
 // CustomModelProbeRow (lines 642-709) verbatim so the muscle memory
-// from the "Add Hugging Face model" flow transfers — same monospaced
+// from the "Add Hugging Face model" flow transfers - same monospaced
 // repo field, same soft focus stroke, same "Check" pill, same tinted
 // result tile per verdict.
 //
@@ -155,7 +155,7 @@ struct SourceStage: View {
 
     private func installAlreadyMTPLX(probe: ForgeSourceProbe) {
         // Already-MTPLX repos belong in the standard picker / install
-        // path — not the Forge build pipeline. Stash the repo on the
+        // path - not the Forge build pipeline. Stash the repo on the
         // user's custom-models list and bail back to the top of the
         // tab. The model picker overlay (chrome-strip button) will
         // surface it on its next render.

@@ -3,7 +3,7 @@ import MTPLXAppCore
 
 // MARK: - StreamingAssistantView
 //
-// The live surface for the in-flight assistant TURN — and, while the
+// The live surface for the in-flight assistant TURN - and, while the
 // turn streams, its ONLY representation in the transcript (the render
 // plan excludes the turn's already-persisted rounds, so nothing shows
 // twice). One stack, however many think/search rounds the tool loop
@@ -23,7 +23,7 @@ import MTPLXAppCore
 // well; the next think round swaps back; the first answer token closes
 // both. Chips stay mounted for the rest of the turn, so the settled
 // bubble that replaces this view at persist time has the exact same
-// shape — the handoff doesn't jump.
+// shape - the handoff doesn't jump.
 
 struct StreamingAssistantView: View {
     @ObservedObject var viewModel: ChatViewModel
@@ -69,7 +69,7 @@ struct StreamingAssistantView: View {
                 HStack(alignment: .top, spacing: 0) {
                     // Pending buffer, not `streamingContent`: the
                     // fallback only renders while the document is still
-                    // empty, and nothing has flushed at that point — so
+                    // empty, and nothing has flushed at that point - so
                     // the buffer IS the full text. The concatenating
                     // property cost O(answer) per body eval for a value
                     // read on one frame (2026-08-17 field regression).
@@ -128,7 +128,7 @@ struct StreamingAssistantView: View {
         )
     }
 
-    /// Search-well rows for the WHOLE turn — `pendingToolTraces`
+    /// Search-well rows for the WHOLE turn - `pendingToolTraces`
     /// accumulates across rounds, so earlier rounds' searches stay
     /// listed while the current one pulses.
     static func activityRows(

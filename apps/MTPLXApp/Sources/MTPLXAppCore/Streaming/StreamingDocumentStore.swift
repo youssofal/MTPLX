@@ -240,7 +240,7 @@ public final class StreamingDocumentStore: ObservableObject {
 
     /// Incremental merge-candidate accounting. Finalized line blocks
     /// are newline-free by construction, so candidacy is decided here
-    /// once per line — the coalescer used to re-derive it by scanning
+    /// once per line - the coalescer used to re-derive it by scanning
     /// every block's text on EVERY 16 ms flush, O(document) per flush
     /// (2026-08-17 field regression).
     private func noteFinalizedLineCandidate(_ text: String) {
@@ -252,11 +252,11 @@ public final class StreamingDocumentStore: ObservableObject {
     // MARK: - Line-segment coalescing (2026-07-31 streaming-jank fix)
     //
     // In line modes every finalized line is its own block, so a long
-    // code answer accumulates thousands of blocks — and thousands of
+    // code answer accumulates thousands of blocks - and thousands of
     // realized SwiftUI views. Layout cost per flush then grows with
     // answer length, which is exactly the founder-reported "starts
     // smooth, then freezes and vomits words" curve (receipts:
-    // outputs/app-frontend-hunt-20260731.md — UI flushes sank from
+    // outputs/app-frontend-hunt-20260731.md - UI flushes sank from
     // ~10.6/s to ~6/s with 250–800 ms stalls while the engine held a
     // flat 54 tok/s).
     //
@@ -268,7 +268,7 @@ public final class StreamingDocumentStore: ObservableObject {
     // count, and tail behavior are unchanged; `recentText` still walks
     // blocks in order. Fence-safety classification happens at the view
     // layer over block TEXTS, so a merged segment that opens a fence
-    // without closing it simply stays on the plain-text path — same
+    // without closing it simply stays on the plain-text path - same
     // rendering as unmerged, thirty-odd times fewer views.
     //
     // `MTPLX_STREAM_SEGMENT_LINES` tunes the segment size (default 32;
@@ -306,7 +306,7 @@ public final class StreamingDocumentStore: ObservableObject {
         // do. That distinction is the "already merged" marker, so no
         // block-struct change is needed. Fence lines (```lang / ```)
         // are excluded so a merged segment is always entirely inside or
-        // entirely outside a fence — the classifier's fence roles (and
+        // entirely outside a fence - the classifier's fence roles (and
         // therefore live-card grouping + syntax coloring) stay exact
         // for merged content.
         var lineIndexes: [Int] = []
@@ -477,7 +477,7 @@ public final class StreamingDocumentStore: ObservableObject {
             finalized: finalized
         )
 
-        // The tail is virtually always the LAST block — check it before
+        // The tail is virtually always the LAST block - check it before
         // the linear scan (which ran per flush, O(blocks)).
         if let last = blocks.indices.last, blocks[last].id == tailBlockID {
             blocks[last] = block
@@ -695,7 +695,7 @@ public final class StreamingDocumentStore: ObservableObject {
         if hasDigit && (trimmed.contains("(") || trimmed.contains(",") || trimmed.count <= 8) {
             return true
         }
-        // Single short identifiers ($x$, $xy$, $J$) — but not words.
+        // Single short identifiers ($x$, $xy$, $J$) - but not words.
         if !hasDigit, trimmed.count <= 2, !trimmed.contains(" ") {
             return true
         }
@@ -1091,7 +1091,7 @@ public struct StreamingDocumentBlock: Identifiable, Equatable, Sendable {
     public var finalized: Bool
     /// "```" occurrences in `text`, counted once at construction. The
     /// fence-safety classifier used to recount every block's characters
-    /// on every rendered frame — O(whole answer) per frame, the top
+    /// on every rendered frame - O(whole answer) per frame, the top
     /// cost of the 2026-08-17 streaming-freeze field regression. Blocks
     /// are value types that are rebuilt (never text-mutated) on change,
     /// so construction is the one place the count can go stale-proof.
@@ -1144,7 +1144,7 @@ public struct StreamingMathRun: Identifiable, Equatable, Sendable {
 
 /// Structured content for a DISPLAY math line, so matrices render as
 /// real stacked grids with tall delimiters and lone fractions render
-/// stacked — instead of the one-line "( a  b ; c  d )" flattening
+/// stacked - instead of the one-line "( a  b ; c  d )" flattening
 /// (2026-07-31 founder: "does this look like mathematical notation?").
 public enum MathDisplayContent: Equatable, Sendable {
     case plain(String)
@@ -1429,7 +1429,7 @@ public enum StreamingMathTextFormatter {
 
     private static func replacement(for command: String) -> String? {
         // Case-sensitive entries first: greek capitals are distinct
-        // commands (\Sigma ≠ \sigma — the lowercased switch below used
+        // commands (\Sigma ≠ \sigma - the lowercased switch below used
         // to fold them together), and the single-letter blackboard
         // shorthands (\C, \R …) that chat models emit for number sets.
         switch command {
@@ -1639,7 +1639,7 @@ public enum StreamingMathTextFormatter {
     /// the glyphs exist (x^2 → x², f_1 → f₁, ℂ^3 → ℂ³, x^{13} → x¹³),
     /// falling back to the caret/underscore form only for unmappable
     /// bodies. 2026-07-31 founder: "does this look like mathematical
-    /// notation?" — literal ^ and _ do not.
+    /// notation?" - literal ^ and _ do not.
     private static let superscriptMap: [Character: Character] = [
         "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
         "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",

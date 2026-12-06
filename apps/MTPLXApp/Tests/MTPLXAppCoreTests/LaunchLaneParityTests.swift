@@ -54,6 +54,8 @@ final class LaunchLaneParityTests: XCTestCase {
 
     private static let modelByFamily = [
         "qwen4_exp": "/models/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+        "qwen4_moe": "/models/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+        "qwen4": "/models/Qwen4-27B-MTPLX-Optimized-Speed",
         "qwen3_8": "/models/Qwen3.8-27B-MTPLX-Optimized-Speed",
         "inkling2": "/models/MTPLX-Inkling-2-Mini-Bare-Speed",
     ]
@@ -122,7 +124,10 @@ final class LaunchLaneParityTests: XCTestCase {
                     configuration: MTPLXAppConfiguration(
                         executablePath: fake.path,
                         model: model,
-                        adaptiveDepth: row.adaptiveDepthSwitch
+                        adaptiveDepth: row.adaptiveDepthSwitch,
+                        // The switch is an Advanced override: it reaches the
+                        // launch only while the page is in Advanced mode.
+                        modelControlsMode: row.adaptiveDepthSwitch == nil ? "simple" : "advanced"
                     ),
                     target: target,
                     launchID: "lane-parity"

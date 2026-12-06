@@ -4,7 +4,7 @@ import MTPLXAppCore
 
 // MARK: - InferenceParamsOverlay
 //
-// Sibling to `LaunchOverlay` — same one-step reveal (border, header and
+// Sibling to `LaunchOverlay` - same one-step reveal (border, header and
 // rows together, `Motion.overlayEnter`), same outside-tap dismiss. Lets
 // the user tune the inference knobs they care about most without leaving
 // the dashboard:
@@ -30,7 +30,7 @@ import MTPLXAppCore
 // both at once before paying the warm-up cost. Performance Mode toggles
 // immediately. There is no max-response-tokens control: every live
 // commit clears `max_response_tokens` so the daemon never truncates a
-// reply — generation only stops on EOS or when the context window is
+// reply - generation only stops on EOS or when the context window is
 // exhausted.
 //
 // Haptics: slider step crossings fire `NSHapticFeedbackManager` ticks.
@@ -39,9 +39,9 @@ import MTPLXAppCore
 // feel like firm detents rather than continuous tuning.
 //
 // Hover: nothing in the popover paints a background highlight on
-// hover. The only thing that animates is the *dial itself* — the
+// hover. The only thing that animates is the *dial itself* - the
 // `Slider` track + thumb, the segmented `Picker` pill, the `Toggle`
-// switch — which floats up ~1.5pt with a soft shadow underneath.
+// switch - which floats up ~1.5pt with a soft shadow underneath.
 // Label and value text never move. Adjacent dials lift independently
 // because each owns its own hover state. No card. No fill. No scale.
 
@@ -56,7 +56,6 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
     let dashboardContextWindow: Int?
     let currentFanMode: String?
     let fanModeApplyNotice: String?
-    let activeComputeMode: MTPLXComputeMode
 
     @MainActor
     init(backend: MTPLXBackendStore, configuredModelFamily: String) {
@@ -70,7 +69,6 @@ struct InferenceParamsSnapshot: Equatable, Sendable {
         dashboardContextWindow = backend.snapshot?.contextWindow
         currentFanMode = backend.currentFanMode
         fanModeApplyNotice = backend.fanModeApplyNotice
-        activeComputeMode = backend.activeComputeMode
     }
 }
 
@@ -97,7 +95,6 @@ struct InferenceParamsOverlay: View, Equatable {
     let backend: MTPLXBackendStore
     let snapshot: InferenceParamsSnapshot
     @EnvironmentObject private var themeStore: ThemeStore
-    @EnvironmentObject private var settingsDrafts: SettingsDraftStore
 
     @Binding var presented: Bool
     private let presentedValue: Bool
@@ -126,7 +123,7 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var headerVisible: Bool = false
     @State private var rowsVisibleCount: Int = 0
 
-    // Sampling drafts — live-mutable, applied immediately on slider
+    // Sampling drafts - live-mutable, applied immediately on slider
     // release.
     @State private var temperature: Double = 0.6
     @State private var topP: Double = 0.95
@@ -135,7 +132,7 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var depth: Int = 3
     @State private var adaptiveDepth: Bool = false
 
-    // Reasoning draft — live-mutable. "auto" lets the daemon decide per
+    // Reasoning draft - live-mutable. "auto" lets the daemon decide per
     // turn, "on" always reasons, "off" suppresses reasoning entirely.
     // Mirrors the wire field `MutableSettings.reasoning`.
     @State private var reasoningMode: String = "auto"
@@ -144,7 +141,7 @@ struct InferenceParamsOverlay: View, Equatable {
     @State private var clientControlError: String?
     @State private var fanMode: String = MTPLXFanMode.smart.rawValue
 
-    // Prefill draft — live-mutable per request. Commits on slider
+    // Prefill draft - live-mutable per request. Commits on slider
     // release (live settings + persisted config) like temperature, so
     // there is no apply-bar warning to make the user think prefill
     // requires a restart. It doesn't.
@@ -153,15 +150,11 @@ struct InferenceParamsOverlay: View, Equatable {
     // then shows the engine's default and no push carries a chunk.
     @State private var prefillChunkPinned: Bool = false
 
-    // Context window draft — restart required (daemon `--context-window`).
+    // Context window draft - restart required (daemon `--context-window`).
     // Slider runs 4 096 … model max, snaps to 1 024-token increments.
     @State private var contextWindow: Int = 16384
     @State private var contextWindowDirty: Bool = false
 
-    @State private var kvQuantization: String = "off"
-    @State private var kvDirty: Bool = false
-    @State private var sMode: MTPLXComputeMode = .lossless
-    @State private var sModeDirty: Bool = false
     @State private var applying: Bool = false
 
     private struct PopoverRenderKey: Equatable, Sendable {
@@ -184,10 +177,6 @@ struct InferenceParamsOverlay: View, Equatable {
         let prefillChunkPinned: Bool
         let contextWindow: Int
         let contextWindowDirty: Bool
-        let kvQuantization: String
-        let kvDirty: Bool
-        let sMode: MTPLXComputeMode
-        let sModeDirty: Bool
         let applying: Bool
         let reduceMotion: Bool
     }
@@ -234,10 +223,6 @@ struct InferenceParamsOverlay: View, Equatable {
             guard presented else { return }
             seedDraftsFromCurrentState()
         }
-        .onChange(of: snapshot.activeComputeMode) { _, mode in
-            guard presented, !sModeDirty else { return }
-            sMode = mode
-        }
     }
 
     private var popoverRenderKey: PopoverRenderKey {
@@ -261,10 +246,6 @@ struct InferenceParamsOverlay: View, Equatable {
             prefillChunkPinned: prefillChunkPinned,
             contextWindow: contextWindow,
             contextWindowDirty: contextWindowDirty,
-            kvQuantization: kvQuantization,
-            kvDirty: kvDirty,
-            sMode: sMode,
-            sModeDirty: sModeDirty,
             applying: applying,
             reduceMotion: themeStore.reduceMotionPreference
         )
@@ -330,21 +311,19 @@ struct InferenceParamsOverlay: View, Equatable {
                     prefillSection
                     sectionDivider(precedesRow: 7)
                     contextWindowSection
-                    sectionDivider(precedesRow: 8)
-                    kvQuantizationSection
-                    sectionDivider(precedesRow: 9)
-                    sModeSection
                 }
                 .padding(.bottom, 6)
             }
             .frame(maxHeight: scrollAreaMaxHeight)
             .scrollIndicators(.automatic)
-            // Apply bar pinned at the bottom for the restart-required
-            // settings (context window, KV quantization, S-Mode). Live-mutable
-            // sliders (temperature/topP/topK/depth/prefill) commit silently on
-            // release — surfacing a "click Apply" call-to-action for
-            // them would be a lie about what's actually pending.
-            if kvDirty || contextWindowDirty || sModeDirty {
+            // Apply bar pinned at the bottom for the one restart-required
+            // setting here, the context window. Live-mutable sliders
+            // (temperature/topP/topK/depth/prefill) commit silently on
+            // release - surfacing a "click Apply" call-to-action for
+            // them would be a lie about what's actually pending. The launch
+            // choices (Default | S-Mode, Overdrive, KV cache quant) live on
+            // the Settings page, one place each.
+            if contextWindowDirty {
                 applyBar
             }
             allSettingsFooter
@@ -362,7 +341,7 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     /// Cap on the inner scroll area so the whole popover stays bounded
-    /// — header + apply bar live outside it. Tuned to fit comfortably
+    /// - header + apply bar live outside it. Tuned to fit comfortably
     /// inside the default app window without ever clipping at the top
     /// or covering the bottom strip.
     private let scrollAreaMaxHeight: CGFloat = 440
@@ -594,8 +573,8 @@ struct InferenceParamsOverlay: View, Equatable {
 
     /// Per-model speculative-depth descriptor reported by the daemon
     /// (`draft_control` / `depth_max`). Lets the slider adapt to the
-    /// loaded model — Qwen/Step "MTP off + D1-D3", Gemma "Draft block"
-    /// 2-8 — instead of being hardcoded to Qwen's D1-D3.
+    /// loaded model - Qwen/Step "MTP off + D1-D3", Gemma "Draft block"
+    /// 2-8 - instead of being hardcoded to Qwen's D1-D3.
     private var configuredModelFamily: String {
         snapshot.configuredModelFamily
     }
@@ -624,9 +603,6 @@ struct InferenceParamsOverlay: View, Equatable {
     }
     private var reasoningPolicy: ReasoningPolicy? {
         modelControls?.reasoning ?? compatibleSettings?.reasoningPolicy ?? fallbackReasoningPolicy
-    }
-    private var kvQuantPolicy: KVQuantPolicy? {
-        modelControls?.kvQuant ?? compatibleSettings?.kvQuantPolicy ?? fallbackKVQuantPolicy
     }
     private var contextWindowPolicy: ContextWindowPolicy? {
         modelControls?.contextWindow
@@ -891,52 +867,6 @@ struct InferenceParamsOverlay: View, Equatable {
             )
         }
     }
-    private var fallbackKVQuantPolicy: KVQuantPolicy {
-        switch selectedModelFamily {
-        case "qwen3_5", "qwen3_6", "qwen3_8":
-            return KVQuantPolicy(
-                supported: true,
-                modes: ["off", "q8", "q4"],
-                restartRequired: true,
-                proofLevel: "qwen_only"
-            )
-        case "gemma4":
-            return KVQuantPolicy(
-                supported: false,
-                modes: ["off"],
-                restartRequired: true,
-                proofLevel: "not_validated",
-                disabledReason: tr("KV quantization is not supported for Gemma.")
-            )
-        case "step":
-            return KVQuantPolicy(
-                supported: false,
-                modes: ["off"],
-                restartRequired: true,
-                proofLevel: "not_validated",
-                disabledReason: tr("KV quantization is not supported for Step.")
-            )
-        case "qwen4_exp":
-            // Mirrors QWEN4_EXP_KV_QUANT_POLICY in backends/descriptors.py:
-            // the paged KV-quant lane never converts this family's QSA
-            // caches, and the hybrid design keeps KV small by construction.
-            return KVQuantPolicy(
-                supported: false,
-                modes: ["off"],
-                restartRequired: true,
-                proofLevel: "not_validated",
-                disabledReason: tr("Flash-Next keeps KV on 12 of 48 layers (~24 KB/token), and its QSA attention has no validated quantized-cache lane yet.")
-            )
-        default:
-            return KVQuantPolicy(
-                supported: false,
-                modes: ["off"],
-                restartRequired: true,
-                proofLevel: "not_validated",
-                disabledReason: tr("KV quantization is not supported for this model.")
-            )
-        }
-    }
     private var fallbackContextWindowPolicy: ContextWindowPolicy {
         ContextWindowPolicy(
             supported: true,
@@ -993,13 +923,6 @@ struct InferenceParamsOverlay: View, Equatable {
     private var draftControlSupported: Bool {
         draftControl?.supported ?? true
     }
-    private var kvQuantSupported: Bool {
-        kvQuantPolicy?.supported ?? true
-    }
-    private var kvQuantModes: [String] {
-        let modes = kvQuantPolicy?.modes.filter { ["off", "q8", "q4"].contains($0) }
-        return (modes?.isEmpty == false) ? modes! : ["off", "q8", "q4"]
-    }
     private var depthControlSupportsMtpOff: Bool {
         draftControlSupported
             && (draftControl?.unit ?? "depth") == "depth"
@@ -1014,7 +937,7 @@ struct InferenceParamsOverlay: View, Equatable {
     /// A slider needs at least two distinct values; SwiftUI's
     /// `Normalizing` traps on a zero-width interval. Unsupported models
     /// and descriptors whose minimum equals maximum must not construct
-    /// a `Slider` at all — `.disabled` is applied too late to help.
+    /// a `Slider` at all - `.disabled` is applied too late to help.
     private var depthSliderRange: ClosedRange<Int>? {
         guard draftControlSupported, depthMax > depthMin else { return nil }
         return depthMin...depthMax
@@ -1064,7 +987,7 @@ struct InferenceParamsOverlay: View, Equatable {
                     onCommit: { if draftControlSupported { commitLiveSettings() } }
                 )
             } else if draftControlSupported {
-                // Supported but only one valid value — show it, don't
+                // Supported but only one valid value - show it, don't
                 // build a degenerate slider.
                 HStack {
                     Text(draftControl?.displayLabel ?? tr("Depth"))
@@ -1208,8 +1131,8 @@ struct InferenceParamsOverlay: View, Equatable {
 
     @ViewBuilder
     private var contextPresetChips: some View {
-        // Three well-spaced presets cover the meaningful jumps —
-        // short chat, long doc, near-max — and `Max` adapts to whatever
+        // Three well-spaced presets cover the meaningful jumps -
+        // short chat, long doc, near-max - and `Max` adapts to whatever
         // the loaded model actually supports. The slider handles
         // everything in between, so we don't crowd the row with chips.
         let presets = Self.contextPresets.filter { $0 < modelMaxContext }
@@ -1312,65 +1235,6 @@ struct InferenceParamsOverlay: View, Equatable {
     }
 
     @ViewBuilder
-    private var kvQuantizationSection: some View {
-        InferenceSection(visible: rowsVisibleCount > 7) {
-            sectionHeader(tr("KV QUANTIZATION"), hint: "restart")
-            Picker(tr("KV quantization"), selection: Binding(
-                get: { kvQuantization },
-                set: { mode in
-                    guard kvQuantSupported, !kvSetByPrecisionDial else { return }
-                    if mode != kvQuantization {
-                        Haptics.tick(.levelChange)
-                    }
-                    kvQuantization = mode
-                    kvDirty = mode != currentKVQuantization
-                }
-            )) {
-                ForEach(kvQuantModes, id: \.self) { mode in
-                    Text(Self.kvQuantLabel(mode)).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlHoverLift(motionEnabled: motionEnabled)
-            .disabled(!kvQuantSupported || kvSetByPrecisionDial)
-            if kvQuantSupported, kvSetByPrecisionDial {
-                // As on the Settings page: away from Quality the speed and
-                // quality dial sets the attention history's width (the
-                // server lets it win over `--kv-quant`), so a width applied
-                // here would only restart the engine for nothing.
-                Text(tr("Set by Speed and quality (Model) while it is away from Quality."))
-                    .font(.caption2)
-                    .foregroundStyle(Brand.typeTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !kvQuantSupported {
-                Text(kvQuantPolicy?.disabledReason ?? tr("KV quantization is not supported for this model."))
-                    .font(.caption2)
-                    .foregroundStyle(Brand.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var sModeSection: some View {
-        InferenceSection(visible: rowsVisibleCount > 8) {
-            sectionHeader(tr("S-Mode").uppercased(), hint: "restart")
-            SModeRedDialView(
-                selection: sMode,
-                style: .compact,
-                motionEnabled: motionEnabled,
-                onSelect: { mode in
-                    sMode = mode
-                    sModeDirty = mode != currentComputeMode
-                }
-            )
-            .controlHoverLift(motionEnabled: motionEnabled)
-        }
-    }
-
-    @ViewBuilder
     private var applyBar: some View {
         Divider().overlay(Brand.separator)
         HStack(spacing: 8) {
@@ -1379,12 +1243,8 @@ struct InferenceParamsOverlay: View, Equatable {
                 .foregroundStyle(Brand.warning)
             Spacer()
             Button(tr("Revert")) {
-                kvQuantization = currentKVQuantization
-                kvDirty = false
                 contextWindow = currentContextWindow
                 contextWindowDirty = false
-                sMode = currentComputeMode
-                sModeDirty = false
             }
             .buttonStyle(.borderless)
             .disabled(applying)
@@ -1393,27 +1253,19 @@ struct InferenceParamsOverlay: View, Equatable {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .tint(sModeDirty && sMode.isSMode ? Brand.nativeEngineBadge : Brand.accentChrome)
+            .tint(Brand.accentChrome)
             .disabled(applying)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    /// Apply bar only ever surfaces restart-required settings (KV
-    /// quantization, context window, and S-Mode). Prefill is live-mutable and
-    /// commits silently on slider release, so we don't lie to the user
-    /// about it needing an Apply step.
+    /// The apply bar only ever surfaces the context window, which bakes
+    /// into the daemon's launch. Prefill is live-mutable and commits
+    /// silently on slider release, so we don't lie to the user about it
+    /// needing an Apply step.
     private var applyBarMessage: String {
-        let restartParts: [String] = [
-            kvDirty ? tr("KV quantization") : nil,
-            contextWindowDirty ? tr("context window") : nil,
-            sModeDirty ? tr("S-Mode") : nil,
-        ].compactMap { $0 }
-        let joined: String = restartParts.count <= 2
-            ? restartParts.joined(separator: " and ")
-            : restartParts.joined(separator: ", ")
-        return tr("Applying %@ restarts the engine.", joined)
+        tr("Applying %@ restarts the engine.", tr("context window"))
     }
 
     // MARK: - Helpers
@@ -1441,7 +1293,7 @@ struct InferenceParamsOverlay: View, Equatable {
     /// itself (`DraftSlider`): a step redraws the row, and the popover
     /// takes the value once, on release, then commits it. If
     /// `hapticPattern` is supplied, every step crossing fires that haptic
-    /// on the trackpad — `.alignment` for micro tuning (temperature, top
+    /// on the trackpad - `.alignment` for micro tuning (temperature, top
     /// K, prefill), `.levelChange` for big detents (depth).
     ///
     /// The caller supplies the value formatter as a `(Double) -> Text`
@@ -1507,7 +1359,9 @@ struct InferenceParamsOverlay: View, Equatable {
     /// request) and persisted, so the next launch passes the same policy.
     private func commitAdaptiveDepth() {
         var config = backend.configuration
-        config.adaptiveDepth = adaptiveDepth
+        // An Advanced override: it puts Settings > Model in Advanced mode,
+        // so the policy just picked is the one the next launch names.
+        config.setAdaptiveDepthOverride(adaptiveDepth)
         try? backend.saveSettings(config)
         let live = currentLiveSettingsDraft()
         Task {
@@ -1605,49 +1459,29 @@ struct InferenceParamsOverlay: View, Equatable {
         draft.prefillChunkTokens = prefillChunkPinned ? prefillChunk : nil
         // Force the response-length cap to null on every live commit so the
         // daemon never truncates a reply. Generation stops on EOS or when
-        // the context window is exhausted — nothing in between.
+        // the context window is exhausted - nothing in between.
         draft.maxResponseTokens = nil
         return draft
     }
 
     private func applyPendingChanges() {
+        guard contextWindowDirty else { return }
         applying = true
         var config = backend.configuration
-        if kvDirty {
-            guard kvQuantSupported else {
-                kvDirty = false
-                applying = false
-                return
-            }
-            config.pagedKVQuantization = kvQuantization
-        }
-        if contextWindowDirty {
-            config.contextWindow = contextWindow > 0 ? contextWindow : nil
-            config.contextWindowModelFamily = selectedModelFamily
-        }
-        if sModeDirty {
-            config.computeMode = sMode.rawValue
-        }
-        // Apply bar only fires for restart-required changes. KV
-        // quantization, context window, and S-Mode all bake into the daemon
-        // launch args, so we always restart when one of them is dirty.
-        let needsRestart = kvDirty || contextWindowDirty || sModeDirty
-        let committedSMode = sModeDirty ? sMode : nil
+        config.contextWindow = contextWindow > 0 ? contextWindow : nil
+        config.contextWindowModelFamily = selectedModelFamily
+        // The context window bakes into the daemon's launch arguments, so
+        // applying it restarts a running engine.
         Task {
             var success = false
             do {
-                try await backend.applyConfiguration(config, restartIfRunning: needsRestart)
+                try await backend.applyConfiguration(config, restartIfRunning: true)
                 success = true
             } catch {
                 // Keep the dirty state visible so the user can retry.
             }
             await MainActor.run {
-                if success, let committedSMode {
-                    settingsDrafts.commitImmediateComputeMode(committedSMode)
-                }
-                kvDirty = !success && kvDirty
-                contextWindowDirty = !success && contextWindowDirty
-                sModeDirty = !success && sModeDirty
+                contextWindowDirty = !success
                 applying = false
             }
         }
@@ -1662,12 +1496,12 @@ struct InferenceParamsOverlay: View, Equatable {
     private func runEnterChoreography() {
         seedDraftsFromCurrentState()
 
-        // Ten: the sections' nine reveal steps (0 to 8) plus the divider
-        // above S-Mode (`sectionDivider(precedesRow: 9)` shows only
-        // past nine).
+        // Eight: the sections' seven reveal steps (0 to 6) plus the divider
+        // above the context window (`sectionDivider(precedesRow: 7)` shows
+        // only past seven).
         OverlayChoreography.runEnter(
             motionEnabled: motionEnabled,
-            rowCount: 10,
+            rowCount: 8,
             borderProgress: $borderProgress,
             headerVisible: $headerVisible,
             rowsVisibleCount: $rowsVisibleCount
@@ -1720,10 +1554,6 @@ struct InferenceParamsOverlay: View, Equatable {
         prefillChunk = currentPrefillChunk
         contextWindow = currentContextWindow
         contextWindowDirty = false
-        kvQuantization = kvQuantSupported ? currentKVQuantization : "off"
-        kvDirty = false
-        sMode = currentComputeMode
-        sModeDirty = false
     }
 
     private func clampTopK(_ value: Int) -> Int {
@@ -1740,14 +1570,6 @@ struct InferenceParamsOverlay: View, Equatable {
 
     private func clampPresencePenalty(_ value: Double) -> Double {
         max(0, min(Self.presencePenaltyMax, value))
-    }
-
-    private static func kvQuantLabel(_ mode: String) -> String {
-        switch mode {
-        case "q8": return "q8"
-        case "q4": return "q4"
-        default: return tr("Off")
-        }
     }
 
     private func runExitChoreography() {
@@ -1782,26 +1604,6 @@ struct InferenceParamsOverlay: View, Equatable {
         live.prefillChunkTokens = 0
         Task {
             try? await backend.updateLiveSettings(live)
-        }
-    }
-
-    /// The saved dial position is away from Quality, so it sets the KV
-    /// width the server runs (Settings > Model > Speed and quality).
-    private var kvSetByPrecisionDial: Bool {
-        MTPLXPrecision.normalized(snapshot.configuration.precision) != .quality
-    }
-
-    private var currentComputeMode: MTPLXComputeMode {
-        snapshot.activeComputeMode
-    }
-
-    private var currentKVQuantization: String {
-        guard kvQuantSupported else { return "off" }
-        switch snapshot.configuration.pagedKVQuantization {
-        case "q8", "q4":
-            return snapshot.configuration.pagedKVQuantization
-        default:
-            return "off"
         }
     }
 
@@ -1896,7 +1698,7 @@ struct InferenceParamsOverlay: View, Equatable {
     static let contextWindowFallbackMax: Int = 262_144
     /// Three meaningful jumps. `Max` is rendered separately and always
     /// snaps to the loaded model's real ceiling, so we don't list
-    /// 256k explicitly here — it would just duplicate the Max chip.
+    /// 256k explicitly here - it would just duplicate the Max chip.
     static let contextPresets: [Int] = [8192, 32768, 131072]
 
     /// Top K slider upper bound. Chosen so the filled portion of the
@@ -1913,7 +1715,7 @@ struct InferenceParamsOverlay: View, Equatable {
     static let topPMax: Double = 1.0
 
     /// Temperature slider upper bound. Capped at 1.0 because nothing
-    /// above 1.0 produces useful text from this class of model — past
+    /// above 1.0 produces useful text from this class of model - past
     /// ~1.2 the distribution is essentially uniform and the output is
     /// noise. Historical settings above 1.0 are clamped on overlay
     /// open so the thumb never pins off-screen with a stale value
@@ -2048,7 +1850,7 @@ private struct DraftSlider: View {
 //
 // Pure layout container for a single section in the inference popover.
 // Holds the section header + the section's body. *Never* lifts and
-// *never* paints a background highlight on hover — the section is
+// *never* paints a background highlight on hover - the section is
 // structural, not interactive. Hover lift belongs to the widget the
 // cursor is over (see `controlHoverLift`). The entrance (opacity + 8pt
 // drop) rides at the section level; every section reveals in the same
@@ -2071,12 +1873,12 @@ private struct InferenceSection<Content: View>: View {
 
 // MARK: - controlHoverLift
 //
-// Modifier applied *directly to the dial itself* — the `Slider`, the
+// Modifier applied *directly to the dial itself* - the `Slider`, the
 // `Picker`, the `Toggle`. Pure translation + shadow, no background
 // fill, no scale, no card. The widget rises 1.5pt with a soft shadow
 // underneath so it reads as "this control floated off the surface".
 // Surrounding label text and value text aren't wrapped, so they don't
-// move when the cursor enters/exits — exactly the mental model the
+// move when the cursor enters/exits - exactly the mental model the
 // user asked for ("only the dials themselves").
 
 extension View {

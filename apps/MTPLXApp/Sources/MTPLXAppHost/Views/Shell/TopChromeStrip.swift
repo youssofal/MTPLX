@@ -36,7 +36,7 @@ struct TopChromeStrip: View {
             // middle-dot in tertiary tint with 10pt on each side.
             // Without that dot they appeared as one continuous
             // monospace phrase because both labels share the same
-            // size/weight/tracking — the eye had nothing to anchor
+            // size/weight/tracking - the eye had nothing to anchor
             // on between "Stopped" and the model id.
             HStack(alignment: .center, spacing: Brand.Spacing.s4) {
                 WordmarkView(height: 24)
@@ -108,7 +108,7 @@ struct TopChromeStrip: View {
         }
         // Top inset is intentionally larger than the bottom inset
         // because `windowStyle(.hiddenTitleBar)` doesn't reserve any
-        // room for the traffic lights — they overlay directly on top
+        // room for the traffic lights - they overlay directly on top
         // of the content. Without the extra top padding, the wordmark
         // sits at the same vertical line as the close/min/max dots and
         // its uppercase ascenders look clipped against the window edge.

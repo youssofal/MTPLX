@@ -7,7 +7,7 @@ import PDFKit
 //
 // Port of Aphanes V2's `DocumentTextExtractor`. The whole concern is
 // turning a user-attached file into plain text the model can consume
-// inside the next user message — server-side multimodal is out of
+// inside the next user message - server-side multimodal is out of
 // scope for v1.
 //
 // Per format:
@@ -251,7 +251,7 @@ public enum FileExtractor {
 
     /// Spawns `/usr/bin/unzip` to extract a `.docx` archive and parses
     /// `word/document.xml` with regex. Verbatim port of Aphanes V2's
-    /// implementation — not elegant, but ships without a third-party
+    /// implementation - not elegant, but ships without a third-party
     /// dependency and survives almost any well-formed docx.
     private static func extractDocxText(from data: Data) -> String? {
         let tempDir = FileManager.default.temporaryDirectory
@@ -271,7 +271,7 @@ public enum FileExtractor {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
             process.arguments = ["-o", "-q", zipURL.path, "-d", unzipDir.path]
             // Bounded wait (#158): a hostile or degenerate archive
-            // must not park the attachment flow forever — a timeout
+            // must not park the attachment flow forever - a timeout
             // reads as "not extractable", same as a malformed docx.
             let watchdog = SubprocessWatchdog(process)
             try process.run()

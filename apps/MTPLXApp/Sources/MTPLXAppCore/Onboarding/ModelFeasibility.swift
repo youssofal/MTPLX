@@ -10,7 +10,7 @@ import Foundation
 // We do this on the Swift side rather than trusting the daemon's
 // doctor command because doctor's RAM check is hardcoded to the
 // Speed model size (`mtplx/diagnostics.py:29`, `DEFAULT_SPEED_MODEL_SIZE_BYTES`)
-// and has no per-variant logic — so on a 24 GB M2 Air it would
+// and has no per-variant logic - so on a 24 GB M2 Air it would
 // happily let the user select Quality (~28 GiB peak) which would
 // OOM at first prompt.
 //
@@ -23,7 +23,7 @@ import Foundation
 //      The app downloads through `mtplx pull`, which writes each file as
 //      `.incomplete` beside its final name and renames it in place, so no
 //      second copy needs room. Below: insufficientDisk.
-//   3. Intel:   every model returns insufficientMemory regardless —
+//   3. Intel:   every model returns insufficientMemory regardless -
 //      MTPLX has no first-class Intel support. The user can still
 //      proceed via the Other path with a smaller model.
 //
@@ -63,6 +63,33 @@ public struct ModelFeasibility: Sendable {
     }
 
     public init() {}
+
+    /// The two memory figures a model card may quote: the least the model
+    /// loads in (below it the card is disabled), and what leaves room for
+    /// long conversations (below it the fit is tight). Two numbers, never
+    /// one called "at least": a card that asked for the comfortable figure
+    /// as a minimum contradicted the Mac next door that ran the same pack.
+    public static func memoryRequirementGiB(
+        for model: MTPLXModelOption
+    ) -> (minimum: Double, comfortable: Double) {
+        (model.peakMemoryGiB, model.peakMemoryGiB * memorySafetyFactor)
+    }
+
+    /// The line under a model card for `verdict`, nil when the model simply
+    /// fits.
+    public static func note(for verdict: ModelFeasibilityVerdict, model: MTPLXModelOption) -> String? {
+        let memory = memoryRequirementGiB(for: model)
+        switch verdict {
+        case .recommended:
+            return nil
+        case .tightFit:
+            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", memory.comfortable)
+        case .insufficientMemory:
+            return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, memory.comfortable)
+        case .insufficientDisk(let needs):
+            return tr("Needs at least %.0f GB of free disk space.", needs)
+        }
+    }
 
     public func evaluate(
         model: MTPLXModelOption,

@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - HoverElevate
 //
 // Consolidates the "control hover lift" pattern that the inference,
-// model, and launch overlays each rolled inline — an upward 1.5pt
+// model, and launch overlays each rolled inline - an upward 1.5pt
 // offset, a soft drop shadow under the control, and the
 // `Motion.controlHoverSpring` so multiple overlays float their
 // controls with identical timing.

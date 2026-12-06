@@ -139,7 +139,7 @@ struct BenchSummaryCard: View {
         case .done: return tr("RUN COMPLETE")
         case .cancelled: return tr("CANCELLED")
         case .error: return tr("ERRORED")
-        default: return "—"
+        default: return "--"
         }
     }
 
@@ -173,8 +173,8 @@ struct BenchSummaryCard: View {
             }
             return tr("%lld correct · %lld left", score, remaining)
         }
-        guard let accuracy else { return "—" }
-        return Self.percentFormatter.string(from: NSNumber(value: accuracy)) ?? "—"
+        guard let accuracy else { return "--" }
+        return Self.percentFormatter.string(from: NSNumber(value: accuracy)) ?? "--"
     }
 
     private static let percentFormatter: NumberFormatter = {

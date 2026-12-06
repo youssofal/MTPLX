@@ -5,7 +5,7 @@ import MTPLXAppCore
 //
 // Merged surface that replaces the V0 Cache + Requests pair. One
 // dashboard tab that answers "what is the engine doing right NOW and
-// what just happened?" — in-flight first because that's what the user
+// what just happened?" - in-flight first because that's what the user
 // usually came to see, then why the last turn was fast or slow (speed
 // and cache truth), then recent completions, then SessionBank state.
 //
@@ -13,7 +13,7 @@ import MTPLXAppCore
 // intact (no longer referenced by `AppTab` / `DashboardSurface` after
 // the V1 merge) so this file is a self-contained recomposition of
 // their body content. Helpers below are private duplicates of the
-// originals on purpose — keeping the old files unmutated makes the
+// originals on purpose - keeping the old files unmutated makes the
 // merge trivially revertible if we ever want to split them again.
 
 struct ActivityTab: View {
@@ -346,7 +346,7 @@ struct ActivityTab: View {
 
     private func recentFigures(_ metric: MetricsLatest) -> some View {
         HStack {
-            Text(metric.sessionId.map { String($0.prefix(12)) } ?? "—")
+            Text(metric.sessionId.map { String($0.prefix(12)) } ?? "--")
                 .font(.system(.caption, design: .monospaced))
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
@@ -392,7 +392,7 @@ struct ActivityTab: View {
     private func prefillCell(_ metric: MetricsLatest) -> String {
         if let rate = metric.readablePrefillTokS { return Format.tps(rate) }
         if let cached = metric.cachedTokens, cached > 0 { return tr("cached") }
-        return "—"
+        return "--"
     }
 
     @ViewBuilder
@@ -676,7 +676,7 @@ struct ActivityTab: View {
                 Divider().frame(height: 36)
                 StatTile(
                     label: tr("Last miss"),
-                    value: CacheExplanation.missReason(sessionBank?.lastMissReason) ?? "—",
+                    value: CacheExplanation.missReason(sessionBank?.lastMissReason) ?? "--",
                     systemImage: "questionmark.circle",
                     tint: (sessionBank?.lastMissReason).flatMap { $0.isEmpty ? nil : $0 } == nil
                         ? .secondary : .mtplxWarning,
@@ -756,7 +756,7 @@ struct ActivityTab: View {
     // MARK: - Retrieval
 
     /// Retrieval models load on first request, so a configured model that has
-    /// never been asked anything is a normal state — not an error, and not
+    /// never been asked anything is a normal state - not an error, and not
     /// "working" either. The card distinguishes the three cases explicitly
     /// instead of leaving the user to guess whether the setting took effect.
     private func retrievalCard(_ retrieval: RetrievalStatus) -> some View {
@@ -840,7 +840,7 @@ struct ActivityTab: View {
         guard model.hasBeenUsed else {
             return model.loaded
                 ? "loaded, no requests yet"
-                : tr("not loaded — loads on first request")
+                : tr("not loaded, loads on first request")
         }
         var parts: [String] = []
         if let rate = model.itemsPerSecond {
@@ -849,7 +849,7 @@ struct ActivityTab: View {
         if let latency = model.avgLatencyMs {
             parts.append(tr("%.0f ms avg", latency))
         }
-        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "--" : parts.joined(separator: " · ")
     }
 
     private func retrievalWorkText(_ model: RetrievalModelStatus) -> String {
@@ -922,7 +922,7 @@ struct ActivityTab: View {
         switch verdict {
         case .hit: return "hit"
         case .miss: return "miss"
-        case .unknown, nil: return "—"
+        case .unknown, nil: return "--"
         }
     }
 
@@ -1113,7 +1113,7 @@ struct ActivityTab: View {
         } else if let requested = latest.requestMaxTokens {
             parts.append(tr("request %@", Format.integer(requested)))
         } else {
-            parts.append(tr("request —"))
+            parts.append(tr("request --"))
         }
         if let effective = latest.effectiveMaxTokens {
             parts.append(tr("effective %@", Format.integer(effective)))

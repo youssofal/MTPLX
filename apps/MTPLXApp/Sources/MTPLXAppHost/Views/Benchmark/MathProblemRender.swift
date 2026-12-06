@@ -8,7 +8,7 @@ import MTPLXAppCore
 // as styled LaTeX text. Display math (`$$...$$`) is supported by the same
 // split and renders on its own row.
 //
-// Not a full LaTeX renderer — just enough to read AIME problems
+// Not a full LaTeX renderer - just enough to read AIME problems
 // without raw `$` and `\frac{}` smeared across the page.
 
 struct MathProblemRender: View, Equatable {

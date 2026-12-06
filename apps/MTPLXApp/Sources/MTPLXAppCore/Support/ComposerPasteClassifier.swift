@@ -7,8 +7,8 @@ import Foundation
 ///
 /// The AppKit bridge (`ComposerNSTextView.paste(_:)`) reads the general
 /// pasteboard into a `Contents` value and asks here what the paste means:
-/// attachments — files copied in Finder, an image copied from a screenshot,
-/// a browser or Preview — or "let NSTextView paste text as it always has".
+/// attachments - files copied in Finder, an image copied from a screenshot,
+/// a browser or Preview - or "let NSTextView paste text as it always has".
 /// Keeping the decision out of the text view makes the precedence testable
 /// without a live pasteboard, the same split `ComposerTextSync` uses for
 /// the IME gate.

@@ -69,7 +69,7 @@ struct ChatHeaderView: View {
             // `Timer.publish().autoconnect()` `let` because that
             // pattern silently drops the subscription on body
             // re-renders (SwiftUI tears down the publisher when the
-            // View value is replaced) — which is exactly what
+            // View value is replaced) - which is exactly what
             // produced "chip stuck on one value".
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -82,7 +82,7 @@ struct ChatHeaderView: View {
         }
         .onChange(of: lifecyclePhase(of: viewModel.chatDecodeReading)) { _, _ in
             // Lifecycle transitions (live -> held, held -> absent,
-            // absent -> live) are user-visible state changes — flip
+            // absent -> live) are user-visible state changes - flip
             // immediately so the chip never lies about whether the
             // daemon is generating right now.
             displayedReading = viewModel.chatDecodeReading
@@ -117,7 +117,7 @@ struct ChatHeaderView: View {
 
     /// Treat tiny value drift within the same phase as equivalent so
     /// the chip doesn't re-render every tick when the daemon reports
-    /// 50.1, 50.3, 50.0 — only when the rounded integer changes.
+    /// 50.1, 50.3, 50.0 - only when the rounded integer changes.
     private static func isEquivalent(
         _ lhs: HeadlineDecodeReading,
         _ rhs: HeadlineDecodeReading

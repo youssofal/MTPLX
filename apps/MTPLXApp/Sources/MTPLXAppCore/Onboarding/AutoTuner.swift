@@ -198,7 +198,7 @@ public enum TuneEvent: Sendable {
 // Shells `mtplx tune --model X --json --yes --output-dir TMP --run-id
 // UUID` and surfaces per-candidate progress by polling the run dir.
 // We don't trust the default `<cwd>/outputs/cli/tune/<run-id>/` path
-// — passing explicit `--output-dir` + `--run-id` makes the poll path
+// - passing explicit `--output-dir` + `--run-id` makes the poll path
 // deterministic regardless of the subprocess's cwd.
 
 public struct AutoTuner: Sendable {
@@ -458,12 +458,12 @@ public struct AutoTuner: Sendable {
     /// Last Python exception in the log, with its message. Libraries
     /// like transformers raise errors whose message starts with "\n",
     /// so the line that matches the `Type:` prefix can be empty after
-    /// the colon and the real explanation sits on the lines below —
+    /// the colon and the real explanation sits on the lines below -
     /// returning only the matched line rendered as a bare
     /// "ImportError:" on the Mac Mini and hid the actual cause.
     static func diagnosticLine(fromLogAt path: String) -> String? {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        // components (not split) so blank lines survive — a blank line
+        // components (not split) so blank lines survive - a blank line
         // is what ends a multiline exception message.
         let lines = text.components(separatedBy: .newlines)
         let prefixes = [
@@ -654,7 +654,7 @@ public struct AutoTuner: Sendable {
 
 // MARK: - Shared StderrTailBuffer
 //
-// Same shape as the one in `ModelDownloader.swift` — declared here so
+// Same shape as the one in `ModelDownloader.swift` - declared here so
 // the file is self-contained but kept fileprivate to avoid clashing
 // with the downloader's version.
 

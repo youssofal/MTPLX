@@ -8,7 +8,7 @@ import MTPLXAppCore
 // dashboard area on open and collapses DOWN on close (the
 // transition is wired by the call-site `.move(edge: .bottom)`
 // on the chat slot). Carries a `ChatCloseButton` pinned to the
-// top-left — the Mac convention for "close this surface"
+// top-left - the Mac convention for "close this surface"
 // (mirrors the red traffic-light position on a window). A
 // peer `ChatExpandTab` (in `ContentView`'s ZStack) renders at
 // the bottom-centre of the dashboard area when chat is closed
@@ -75,7 +75,7 @@ struct ChatOverlay: View, Equatable {
 // MARK: - ChatEscapeShortcut
 //
 // The chat surface's ONLY Esc binding. It carries no visible control:
-// Esc is a decision, not a button — while a reply streams it stops the
+// Esc is a decision, not a button - while a reply streams it stops the
 // generation (the user's usual reason for reaching for Esc mid-reply);
 // otherwise it closes the surface, as the close button does on click.
 // The decision itself is `ChatEscapePolicy`, shared with nothing else

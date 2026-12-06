@@ -17,7 +17,7 @@ import MTPLXAppCore
 //     changed tail block formats and mutates `NSTextStorage`.
 //   - Height stability: `invalidateIntrinsicContentSize()` fires ONLY when the
 //     laid-out wrapped height actually changes (line wrap or newline), never on
-//     mid-line character appends — zero SwiftUI transcript relayouts mid-line.
+//     mid-line character appends - zero SwiftUI transcript relayouts mid-line.
 //   - Bounded chunking (handled by `StreamingRichRenderModel`): each surface
 //     caps at ~64–100 logical lines so CALayer backing stores stay compact and
 //     TextKit layout/draw cost stays flat O(1) even on 5,000-line answers.
@@ -1153,7 +1153,7 @@ final class StreamingProseNSView: NSView {
             bandLayers.removeSubrange(neededCount..<bandLayers.count)
         }
 
-        // Update existing bands — untouched prefix bands keep their exact
+        // Update existing bands - untouched prefix bands keep their exact
         // frame and GPU backing texture without reallocation or redraw.
         let existingCount = bandLayers.count
         for index in 0..<existingCount {

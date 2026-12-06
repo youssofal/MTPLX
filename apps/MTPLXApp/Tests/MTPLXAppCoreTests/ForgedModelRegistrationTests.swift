@@ -30,7 +30,7 @@ final class ForgedModelRegistrationTests: XCTestCase {
 
     func testForgedModelHfModelIdIsBrandedNameNotPath() {
         // Confirms the chrome-strip picker shows the branded name in
-        // its label, not the absolute local path — `hfModelID` is
+        // its label, not the absolute local path - `hfModelID` is
         // what feeds the picker's display when no shortName helper
         // is overridden.
         let opt = MTPLXModelOption.forgedModel(
@@ -92,7 +92,7 @@ final class ForgedModelRegistrationTests: XCTestCase {
         XCTAssertTrue(config.customModels.isEmpty)
     }
 
-    // MARK: Picker round-trip — the whole point of this commit
+    // MARK: Picker round-trip - the whole point of this commit
 
     func testForgedModelShowsUpInPickerCatalog() {
         guard let opt = MTPLXModelOption.forgedModel(

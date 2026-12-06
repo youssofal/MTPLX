@@ -120,7 +120,7 @@ public final class ChatViewModel: ObservableObject {
     //
     // Every in-flight turn lives in its own `ChatTurnStream`, keyed by
     // conversation. The properties below MIRROR the turn of whichever
-    // conversation is currently visible — they are what the chat
+    // conversation is currently visible - they are what the chat
     // surface binds to, so selecting another conversation swaps the
     // mirror without touching the underlying streams. Mutations that
     // used to write `@Published` vars now write the stream and fire
@@ -149,7 +149,7 @@ public final class ChatViewModel: ObservableObject {
     public var streamingContent: String { currentTurnStream?.contentText ?? "" }
     /// The unflushed coalescing buffer alone (small, CoW-shared). Live
     /// views that only need "what hasn't reached the document yet" read
-    /// this — the full concatenating properties above cost O(answer)
+    /// this - the full concatenating properties above cost O(answer)
     /// per access and are for turn-boundary persistence only.
     public var streamingContentPending: String { currentTurnStream?.contentBuffer ?? "" }
     public var shouldRenderStreamingAssistant: Bool {
@@ -158,7 +158,7 @@ public final class ChatViewModel: ObservableObject {
         return !visibleMessages.contains { $0.id == handoffID }
     }
     /// Every tool trace of the visible conversation's in-flight turn,
-    /// oldest first — accumulates across tool rounds so the live
+    /// oldest first - accumulates across tool rounds so the live
     /// activity strip lists the whole turn's searches, not just the
     /// round in flight.
     public var pendingToolTraces: [PendingToolTrace] { currentTurnStream?.pendingToolTraces ?? [] }
@@ -225,7 +225,7 @@ public final class ChatViewModel: ObservableObject {
     /// observe. Never appended to.
     private let idleReasoningDocument = StreamingDocumentStore(mode: .plainLines)
     private let idleContentDocument = StreamingDocumentStore(mode: .plainLines)
-    /// Last completed turn's held decode summary per conversation —
+    /// Last completed turn's held decode summary per conversation -
     /// what the header chip shows after a turn finishes, surviving a
     /// switch away and back.
     private var heldDecodeReadings: [UUID: HeadlineDecodeReading] = [:]
@@ -353,7 +353,7 @@ public final class ChatViewModel: ObservableObject {
 
     public func delete(_ conversation: ChatConversation) async {
         // Stop the conversation's in-flight turn (visible or not)
-        // before the model row disappears; skip the partial persist —
+        // before the model row disappears; skip the partial persist -
         // it would write into the conversation being deleted.
         if let stream = turnStreams[conversation.id] {
             await cancelTurn(stream, persistPartial: false)
@@ -378,8 +378,8 @@ public final class ChatViewModel: ObservableObject {
     // Extraction (PDFKit page walk, a docx unzip that waits on a child
     // process, image decoding) runs OFF the main actor. `attach` is a
     // main-actor method, so it used to do that work inline and a large
-    // file froze the whole app — composer, transcript and any streaming
-    // reply — for seconds. Now every file gets its card at once, marked
+    // file froze the whole app - composer, transcript and any streaming
+    // reply - for seconds. Now every file gets its card at once, marked
     // extracting, the work runs detached one file at a time, and each
     // card settles to ready (with a truncation note when the caps cut
     // something) or to a visible failure. The card is the surface for
@@ -648,7 +648,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     /// User Stop for the VISIBLE conversation's turn (composer stop
-    /// button, Esc). Background conversations' turns keep running —
+    /// button, Esc). Background conversations' turns keep running -
     /// stopping generation you cannot see is never what Stop means.
     public func cancel() async {
         guard let current, let stream = turnStreams[current.id] else { return }
@@ -664,7 +664,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func cancelTurn(_ stream: ChatTurnStream, persistPartial: Bool = true) async {
-        // Already superseded/finished — its owner did the teardown.
+        // Already superseded/finished - its owner did the teardown.
         guard turnStreams[stream.conversationID] === stream else { return }
         flushStreamingBuffers(of: stream)
         // Detach BEFORE awaiting the task: late SSE events the draining
@@ -805,7 +805,7 @@ public final class ChatViewModel: ObservableObject {
             }
 
             // Superseded by a cancelTurn() (which detaches the stream and
-            // owns finalization) — don't fall through to persistence.
+            // owns finalization) - don't fall through to persistence.
             // Keyed on registry identity, not Task.isCancelled, because
             // the latter can read true transiently and would wrongly drop
             // a normal finish.
@@ -834,7 +834,7 @@ public final class ChatViewModel: ObservableObject {
             // died or the connection was cut mid-reply. URLSession ends
             // the byte stream normally in both cases (a clean close and
             // a chunked body cut before its last chunk alike), so the
-            // absence of the finish frame is the only evidence — and a
+            // absence of the finish frame is the only evidence - and a
             // half answer must never be filed as a finished one.
             guard let finishReason = stream.roundFinishReason else {
                 handleStreamLost(stream: stream)
@@ -855,7 +855,7 @@ public final class ChatViewModel: ObservableObject {
                 // only THIS round's reasoning (the live document now
                 // accumulates across rounds for the single-card UI);
                 // traces are persisted with real args/results in the
-                // dispatch loop below — passing pendingToolTraces here
+                // dispatch loop below - passing pendingToolTraces here
                 // re-persisted the PREVIOUS round's traces as arg-less
                 // duplicates on the next message (the query-less
                 // "Web Search" chips in pre-2026-07-02 transcripts).
@@ -876,7 +876,7 @@ public final class ChatViewModel: ObservableObject {
                     if Task.isCancelled { break }
                     // pendingToolTraces accumulates across rounds (the
                     // live strip shows the whole turn), so the UI trace
-                    // id is round-prefixed — engine call ids can repeat
+                    // id is round-prefixed - engine call ids can repeat
                     // between rounds and must not collide.
                     let traceId = "r\(round)-\(call.id)"
                     publishTurnState(stream)
@@ -948,7 +948,7 @@ public final class ChatViewModel: ObservableObject {
                 // Single-card continuity: the thinking document is NOT
                 // reset between rounds. Any visible narration the model
                 // emitted before calling tools ("Let me search for…")
-                // is process talk, not the answer — fold it into the
+                // is process talk, not the answer - fold it into the
                 // thinking stream so it never pops up as a stray
                 // half-answer bubble, then mark the round boundary.
                 publishTurnState(stream)
@@ -980,7 +980,7 @@ public final class ChatViewModel: ObservableObject {
             }
 
             // Plain finish (stop / length / unknown). Persist into the
-            // stream's OWN conversation and stop — whichever
+            // stream's OWN conversation and stop - whichever
             // conversation happens to be visible (issue #324).
             closeThinkingSpan(of: stream)
             let assistantMessage = persistAssistantTurn(
@@ -999,7 +999,7 @@ public final class ChatViewModel: ObservableObject {
             // dispatched (the round budget is spent, or a server ignored
             // tool_choice "none"). Persisting the calls with no results would
             // replay a transcript of unanswered tool calls into every later
-            // request — the model then truthfully reports "I invoke the tool,
+            // request -- the model then truthfully reports "I invoke the tool,
             // but I do not receive any result or output back". Every call
             // gets a non-empty, truthful error result instead of silence.
             if finishReason == "tool_calls", !accumulatedToolCalls.isEmpty {
@@ -1044,14 +1044,14 @@ public final class ChatViewModel: ObservableObject {
     }
 
     /// The stream still owns its conversation's live-turn slot. False
-    /// once cancelTurn() detached it or a newer turn replaced it — the
+    /// once cancelTurn() detached it or a newer turn replaced it - the
     /// per-turn equivalent of the old generation-token check.
     private func isRegistered(_ stream: ChatTurnStream) -> Bool {
         turnStreams[stream.conversationID] === stream
     }
 
     /// `objectWillChange` for mutations of a turn stream's
-    /// UI-mirrored state — but only when that stream belongs to the
+    /// UI-mirrored state - but only when that stream belongs to the
     /// visible conversation. Background turns accumulate silently.
     /// Call BEFORE the mutation (willSet semantics).
     private func publishTurnState(_ stream: ChatTurnStream) {
@@ -1107,7 +1107,7 @@ public final class ChatViewModel: ObservableObject {
         guard !fragment.isEmpty else { return }
         // NOT `reasoningText.isEmpty`: that computed property
         // concatenates the whole transcript per call, and this runs per
-        // delta — O(answer) per token (2026-08-17 field regression).
+        // delta - O(answer) per token (2026-08-17 field regression).
         // The has-flag mirrors emptiness exactly (set with first
         // append, cleared with every reset).
         let wasEmpty = !stream.hasReasoning
@@ -1184,7 +1184,7 @@ public final class ChatViewModel: ObservableObject {
         // answer bubble on every live tok/s tick. Live numeric ticks flow
         // through `liveDecode` and ChatHeaderView's own 0.5 s poll.
         if case .live = previous {
-            // Same lifecycle phase — keep ChatViewModel silent.
+            // Same lifecycle phase - keep ChatViewModel silent.
         } else {
             publishTurnState(stream)
         }
@@ -1218,7 +1218,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     // MARK: Live decode window (2026-07-31 founder: "it says 50 but it
-    // looks like 30 — are you sure it's not average?")
+    // looks like 30 - are you sure it's not average?")
     //
     // It was: the live chip showed tokens/decode-elapsed since turn
     // start, so once long-context decay sets in, the average reads high
@@ -1226,7 +1226,7 @@ public final class ChatViewModel: ObservableObject {
     // averages ~48). The chip now shows a sliding ~5 s window computed
     // from progress-frame token counts, so mid-generation it tracks
     // what the stream is doing NOW. The held reading after completion
-    // stays the full-turn cumulative — the honest summary number. The
+    // stays the full-turn cumulative - the honest summary number. The
     // 0.5 s display latch in ChatHeaderView still smooths the strobe.
     private static let decodeWindowSpanS = 5.0
 
@@ -1325,7 +1325,7 @@ public final class ChatViewModel: ObservableObject {
     /// The slice of the live reasoning document that belongs to the
     /// round currently streaming. Earlier rounds' reasoning stays in
     /// the document (one continuously-growing card) but is already
-    /// persisted on earlier messages. The slice is stored VERBATIM —
+    /// persisted on earlier messages. The slice is stored VERBATIM -
     /// trimming is only used to decide emptiness, so a single-round
     /// turn persists byte-for-byte what the model emitted.
     private func currentRoundReasoning(of stream: ChatTurnStream) -> String? {
@@ -1510,14 +1510,14 @@ public final class ChatViewModel: ObservableObject {
     // see every individual character typing")
     //
     // The display-cadenced flush loop used to drain the WHOLE arrival buffer each
-    // tick, so any main-thread hiccup turned into a multi-word paste —
+    // tick, so any main-thread hiccup turned into a multi-word paste -
     // the "vomits five words at a time" feel. Paced mode reveals a
     // bounded slice per tick instead: at steady state it reveals a few
     // characters every 32 ms, and after a stall the backlog drains
     // geometrically (quarter per tick) so catch-up looks like fast
     // typing, not a paste. Bounded latency: steady-state lag is ~70 ms,
     // and backlogs over 4 KB drain whole. Lifecycle flushes (finalize,
-    // cancel, error, tool-round handoff) always drain completely —
+    // cancel, error, tool-round handoff) always drain completely -
     // `drainCompletely` defaults to true so only the display-link tick and
     // the mid-event backstop opt into pacing. `MTPLX_STREAM_TYPEWRITER=0`
     // restores the old drain-everything behavior.
@@ -1549,7 +1549,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     // Internal (not private) so the regression test can pin the reveal
-    // ceiling — the unbounded whole-drain WAS the "vomit" paste.
+    // ceiling - the unbounded whole-drain WAS the "vomit" paste.
     static func pacedCut(
         _ buffer: String,
         budget: Int
@@ -1619,7 +1619,7 @@ public final class ChatViewModel: ObservableObject {
             extra += 1
         }
 
-        // Case 1: reveal ended right on '\n' — coalesce consecutive newlines
+        // Case 1: reveal ended right on '\n' - coalesce consecutive newlines
         // (`\n\n`) and include any already-buffered Markdown prefix + first
         // visible character so no dead tick or blank-line twitch occurs.
         if partialLine.isEmpty {
@@ -1645,7 +1645,7 @@ public final class ChatViewModel: ObservableObject {
         }
 
         // Case 2: reveal landed inside an incomplete Markdown line prefix right
-        // after '\n' (e.g. "\n#", "\n-", "\n1.", "\n``", "\n```sw") — advance
+        // after '\n' (e.g. "\n#", "\n-", "\n1.", "\n``", "\n```sw") - advance
         // past the already-buffered completion so the line lands styled at once.
         if let aligned = advancePastBufferedLinePrefix(
             in: buffer,
@@ -1699,7 +1699,7 @@ public final class ChatViewModel: ObservableObject {
             return nil
         }
 
-        // Code fence line: "```...(\n)" — include full fence line atomically.
+        // Code fence line: "```...(\n)" - include full fence line atomically.
         if first == "`" {
             var q = p
             var ticks = 0
@@ -1911,7 +1911,7 @@ public final class ChatViewModel: ObservableObject {
         // (single-card UI); each persisted message stores only its own
         // round's slice via `reasoningOverride` so replays and the
         // grouped transcript never double-count a round. Content is
-        // read from the STREAM being persisted — never the visible
+        // read from the STREAM being persisted - never the visible
         // conversation's mirror (issue #324).
         let reasoning = reasoningOverride
         let message = ChatMessage(
@@ -1972,7 +1972,7 @@ public final class ChatViewModel: ObservableObject {
     /// End-of-life for a turn stream: drain what's left into its
     /// documents, deregister it (its conversation's live surface goes
     /// idle), and stash the held decode summary. The stream object
-    /// itself — documents included — simply dies with its last
+    /// itself - documents included - simply dies with its last
     /// reference; nothing shared needs resetting anymore.
     private func finalizeTurnUI(of stream: ChatTurnStream) {
         publishTurnState(stream)
@@ -2005,7 +2005,7 @@ public final class ChatViewModel: ObservableObject {
         let content = stream.contentText
         let roundReasoning = currentRoundReasoning(of: stream)
         if !content.isEmpty || roundReasoning != nil {
-            // Store only the interrupted ROUND's reasoning — earlier
+            // Store only the interrupted ROUND's reasoning - earlier
             // rounds of this turn were already persisted on their own
             // messages, and the shared turnGroupID re-unites them in
             // the transcript.
@@ -2078,7 +2078,7 @@ public final class ChatViewModel: ObservableObject {
 
     /// The byte stream ended with no terminal chunk and no transport
     /// error. Keep the partial, persist it as incomplete, and offer
-    /// Retry — never file it as a completed answer.
+    /// Retry - never file it as a completed answer.
     private func handleStreamLost(stream: ChatTurnStream) {
         if stream.conversationID == current?.id {
             lastError = .streamLost
@@ -2087,8 +2087,8 @@ public final class ChatViewModel: ObservableObject {
     }
 
     /// The daemon's own failure frame (`finish_reason: "error"`). Same
-    /// surface rules as a transport error — banner only for the visible
-    /// conversation, partial persisted with finishReason "error" — plus
+    /// surface rules as a transport error - banner only for the visible
+    /// conversation, partial persisted with finishReason "error" - plus
     /// the server's message, persisted so the transcript can show it.
     private func handleServerFailure(_ message: String, stream: ChatTurnStream) {
         if stream.conversationID == current?.id {
@@ -2660,7 +2660,7 @@ public final class ChatViewModel: ObservableObject {
 
     /// Truthful tool-result payload for a call the app did NOT execute
     /// (#349). Internal (not private) so the regression test can pin that a
-    /// skipped call always produces a non-empty, explanatory result — an
+    /// skipped call always produces a non-empty, explanatory result - an
     /// empty string here is exactly the "tool calls going out into the void"
     /// bug.
     static func unexecutedToolResultJSON(toolName: String) -> String {
@@ -2709,7 +2709,7 @@ public final class ChatViewModel: ObservableObject {
                 let titles = results.prefix(3)
                     .compactMap { $0["title"] as? String }
                     .joined(separator: " · ")
-                return tr("Found %lld results — %@", results.count, titles)
+                return tr("Found %lld results: %@", results.count, titles)
             }
             return tr("Done")
         case "fetch_url":
@@ -2832,7 +2832,7 @@ struct ChatThinkingTagSplitter {
 /// CADisplayLink requires an NSObject target; ChatViewModel is a plain
 /// ObservableObject. The link retains this target, the closure holds the
 /// view model weakly, and stopStreamFlushLoop's invalidate() releases the
-/// link's retain — no cycles. The link is added to the main runloop, so
+/// link's retain - no cycles. The link is added to the main runloop, so
 /// the tick always runs on the MainActor.
 @MainActor
 private final class StreamFlushLinkTarget: NSObject {

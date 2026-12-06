@@ -90,7 +90,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// 5 GiB headroom `mtplx pull` keeps).
     /// Measured from real on-disk symlink-resolved sizes (Speed) or HF
     /// staging manifests (Quality); FP16 is the exact sum of the
-    /// published HF repo files (2026-07-03 audit — FP16 keeps INT4
+    /// published HF repo files (2026-07-03 audit - FP16 keeps INT4
     /// packs and only downcasts BF16 floats, so it tracks its sibling).
     public var sizeBytes: Int64
     /// Approximate runtime peak unified-memory cost in GiB at the
@@ -284,7 +284,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// First `localCandidates` entry that is a **completely
-    /// downloaded** MTPLX install on disk — has the metadata files,
+    /// downloaded** MTPLX install on disk - has the metadata files,
     /// the MTP sidecar, AND every weight shard referenced by the
     /// safetensors index. Runtime launchability belongs to the daemon:
     /// the app should attempt the selected complete model and surface
@@ -453,7 +453,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Lenient first-match for any local candidate directory that
-    /// merely exists — used when we need to *recognise* an existing
+    /// merely exists - used when we need to *recognise* an existing
     /// settings.json model path (which may be pointing at a partial
     /// install) without claiming it's loadable. Never use this as
     /// the source of truth for what to launch the daemon with.
@@ -1360,7 +1360,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         }
         // A shard-named weight file (`model-00001-of-00002.safetensors`, etc.)
         // implies an indexed multi-shard checkpoint whose index has not landed
-        // yet — never treat it as a complete unindexed checkpoint.
+        // yet - never treat it as a complete unindexed checkpoint.
         if Self.containsShardNamedWeightFile(at: url) {
             return false
         }
@@ -1628,7 +1628,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if aliases.contains(where: { Self.normalized($0) == normalized }) { return true }
 
         // Qualified remote `owner/repo` refs (and HF URLs) must match by full
-        // `owner/repo` — never by bare repo basename against `localCandidates`
+        // `owner/repo` - never by bare repo basename against `localCandidates`
         // (mirrors `mtplx/model_catalog.py:805`).
         guard !qualifiedRepo else { return false }
 
@@ -1824,7 +1824,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "qwen38-27b-optimized-quality",
             displayName: "Qwen 3.8 27B Optimized Quality",
             shortName: "Qwen 3.8 27B Optimized Quality",
-            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality.",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights.",
             hfModelID: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen3.8-27B-MTPLX-Optimized-Quality",
@@ -1895,7 +1895,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "qwen38-27b-optimized-quality-fp16",
             displayName: "Qwen 3.8 27B Optimized Quality FP16",
             shortName: "Qwen 3.8 27B Optimized Quality FP16",
-            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality. FP16 build for M1 and M2 Macs.",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights. FP16 build for M1 and M2 Macs.",
             hfModelID: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Quality-FP16",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen3.8-27B-MTPLX-Optimized-Quality-FP16",
@@ -1965,7 +1965,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "qwen4-35b-a3b-optimized-quality",
             displayName: "Qwen 4 35B-A3B Optimized Quality",
             shortName: "Qwen 4 35B-A3B Optimized Quality",
-            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality.",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights.",
             hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality",
@@ -2028,7 +2028,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "qwen4-35b-a3b-optimized-quality-fp16",
             displayName: "Qwen 4 35B-A3B Optimized Quality FP16",
             shortName: "Qwen 4 35B-A3B Optimized Quality FP16",
-            localizedDetailKey: "8-bit dynamic quant. Good coding speeds and perfect quality. FP16 build for M1 and M2 Macs.",
+            localizedDetailKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights. FP16 build for M1 and M2 Macs.",
             hfModelID: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen4-35B-A3B-MTPLX-Optimized-Quality-FP16",
@@ -2867,7 +2867,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Factory for a locally-forged model. Unlike `customHuggingFaceModel`,
-    /// the artifact lives only on disk — there's no HF repo behind it
+    /// the artifact lives only on disk - there's no HF repo behind it
     /// (yet; the Publish flow can flip that later). `hfModelID` carries
     /// the branded name as the well-known identifier so:
     ///   (a) `pickerCatalog(customModels:)` dedup via `matches(_:)`
@@ -2937,7 +2937,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Canonical absolute form of a user-supplied folder: a `file://` URL
     /// or `~` unwrapped, trailing slash dropped. Nil unless the input
-    /// names a filesystem location (`/…`, `~…`, `file://…`) — a Hugging
+    /// names a filesystem location (`/…`, `~…`, `file://…`) - a Hugging
     /// Face id is never a folder, so the two add-model parsers can never
     /// both accept one input.
     static func canonicalFolderPath(_ raw: String) -> String? {
@@ -2995,8 +2995,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Memoized: chrome-strip bodies call this on every 10 Hz metrics
     /// tick, and a miss used to walk the 23-entry catalog with 5+
-    /// string normalizations per entry PLUS `URL(fileURLWithPath:)` —
-    /// which syscalls `getcwd()` — inside a view body (2026-08-17 field
+    /// string normalizations per entry PLUS `URL(fileURLWithPath:)` -
+    /// which syscalls `getcwd()` - inside a view body (2026-08-17 field
     /// regression). The result is a pure function of the id.
     private static let displayNameCache = OSAllocatedUnfairLock<[String: String]>(
         initialState: [:]
@@ -3010,7 +3010,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if let option = option(matching: model) {
             resolved = option.displayName
         } else {
-            // Plain path-tail split — no URL(fileURLWithPath:), which
+            // Plain path-tail split - no URL(fileURLWithPath:), which
             // hits the filesystem to resolve the working directory.
             let tail = model.split(separator: "/").last.map(String.init) ?? model
             resolved = tail.isEmpty ? model : tail
@@ -3024,7 +3024,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     public static func displayName(for model: String, customModels: [MTPLXModelOption]) -> String {
         // A chosen folder has no name beyond its basename, which is what
-        // `displayName(for:)` derives anyway — and when the folder carries
+        // `displayName(for:)` derives anyway - and when the folder carries
         // a catalog model's name, that lookup answers with the catalog
         // name, matching the row the picker shows for it.
         if let custom = customModels.first(where: { $0.matches(model) }),
@@ -3039,8 +3039,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // PRECISE forge provenance (source repo, assistant-pair marker)
         // outranks any name marker: a renamed or symlinked dir keeps the
         // family its artifact declares (engine F22 twin). Architecture ids
-        // are NOT precise — every qwen3-next build of any version reports
-        // the same arch — so arch/model_type-derived family stays a
+        // are NOT precise - every qwen3-next build of any version reports
+        // the same arch - so arch/model_type-derived family stays a
         // fallback BELOW the name markers: a version token in the name
         // must beat the coarse arch mapping (the 3.5 9B pack is a
         // qwen3-next arch but a qwen3_5 family).
@@ -3055,7 +3055,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         // Flash-Next must resolve BEFORE the 3.8 version token: the pack
         // names carry "Qwen3.8-Flash-Next", which would otherwise be
         // swallowed into the dense-27B qwen3_8 contract (engine F21/#268
-        // twin — the families share a marketing version, not a behavior
+        // twin - the families share a marketing version, not a behavior
         // contract).
         if normalized.contains("flash-next") || normalized.contains("flashnext") {
             return "qwen4_exp"
@@ -3219,7 +3219,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         if normalized.contains("step") { return "step" }
         if normalized.contains("deepseek") { return "deepseek" }
         if normalized.contains("glm") { return "glm" }
-        if normalized.contains("qwen4") { return "qwen4_exp" }
+        // The qwen4-next id is shared by Flash-Next and the released Qwen 4
+        // packs. It reads as Flash-Next here, and the callers ask the
+        // checkpoint's model_type to tell qwen4 and qwen4_moe apart.
+        if normalized.contains("qwen4") { return Qwen4Family.flashNext }
         if normalized.contains("qwen3-next") || normalized.contains("qwen3_next") || normalized.contains("qwen3next")
             || normalized.contains("qwen3.6") || normalized.contains("qwen3_6")
             || normalized.contains("qwen3-6") || normalized.contains("qwen36")

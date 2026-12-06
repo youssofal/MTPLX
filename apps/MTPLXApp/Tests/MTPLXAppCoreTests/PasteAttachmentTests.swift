@@ -11,8 +11,8 @@ import XCTest
 //
 // ⌘V in the composer used to do nothing for a screenshot or a Finder
 // copy: NSTextView (plain text, no graphics) had no readable type and
-// swallowed the paste. Now the pasteboard is classified — files, then
-// an image, then plain text as before — and an image becomes a pending
+// swallowed the paste. Now the pasteboard is classified - files, then
+// an image, then plain text as before - and an image becomes a pending
 // card through the same cap, validity check and downscale a dropped
 // image file gets. A model that cannot see refuses the image on the
 // card instead of quietly dropping it. These pin the precedence, the

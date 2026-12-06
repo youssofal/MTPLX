@@ -92,12 +92,12 @@ public final class ChatMessage {
     /// tool loop (think → search → think → answer) so the transcript can
     /// render the whole turn as a single surface: one thinking card, one
     /// activity chip, one answer, one sources footer. Nil on messages
-    /// persisted before this field existed (and on user messages) — the
+    /// persisted before this field existed (and on user messages) - the
     /// renderer treats those as singleton groups, so old conversations
     /// keep their historical layout. Optional => SwiftData lightweight
     /// migration, no store version bump.
     public var turnGroupID: UUID?
-    /// JSON-encoded `[SourceRecord]` — the deduped web sources gathered
+    /// JSON-encoded `[SourceRecord]` - the deduped web sources gathered
     /// across ALL tool rounds of this turn. Persisted only on the FINAL
     /// assistant message of a group so completed turns re-render their
     /// sources footer without re-parsing tool-trace JSON.
@@ -164,7 +164,7 @@ public final class ChatAttachment {
     public var mimeType: String
     public var sizeBytes: Int
     /// Plain-text content extracted client-side by FileExtractor. Always
-    /// present (failed extractions are not persisted — the user gets a
+    /// present (failed extractions are not persisted - the user gets a
     /// red-dot composer chip and can send without the attachment).
     public var extractedText: String
     /// Raw encoded image bytes for vision attachments (PNG/JPEG/WebP,
@@ -385,7 +385,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, Identifiable {
     }
 
     /// Pull sources out of one completed tool call. Tolerant of missing
-    /// fields — tool result shapes drift and a sources footer that
+    /// fields - tool result shapes drift and a sources footer that
     /// silently shows fewer pills beats a decode crash.
     public static func extract(
         toolName: String,

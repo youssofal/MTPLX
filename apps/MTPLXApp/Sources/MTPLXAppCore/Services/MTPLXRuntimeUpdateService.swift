@@ -205,7 +205,7 @@ public struct MTPLXRuntimeUpdateService: Sendable {
     /// it (a fast no-op when they already match, a reinstall when the app
     /// moved ahead of the venv, and the version-floor check for a
     /// user-managed CLI when the bundle ships no wheel). The published
-    /// manifest is never consulted here — Play, Restart and first launch
+    /// manifest is never consulted here - Play, Restart and first launch
     /// must not wait on the network, and the runtime card refreshes from
     /// the manifest in the background instead. Blocking work (version
     /// probe, pip install) runs on the caller's non-main executor because
@@ -365,7 +365,7 @@ public struct MTPLXRuntimeUpdateService: Sendable {
         }
         // A version probe must never wedge its caller (#158): a hung
         // CLI (Gatekeeper stall, dead NFS home) reads as "version
-        // unknown", not an infinite wait — RuntimeSetupService calls
+        // unknown", not an infinite wait - RuntimeSetupService calls
         // this during onboarding. 30s covers a cold first exec of the
         // Python entry point.
         let stdoutDrain = SubprocessPipeDrain(stdout)
@@ -422,7 +422,7 @@ public struct MTPLXRuntimeUpdateService: Sendable {
     private static func manualUpdateCommand(for kind: MTPLXRuntimeInstallKind) -> String {
         switch kind {
         // MTPLX is distributed through the Homebrew tap and GitHub
-        // releases only — never suggest pip, even to users whose old
+        // releases only - never suggest pip, even to users whose old
         // CLI arrived through pip: the PyPI name is not where updates
         // ship, so that command would install a stale or wrong build.
         case .pipLike, .sourceCheckout, .custom:

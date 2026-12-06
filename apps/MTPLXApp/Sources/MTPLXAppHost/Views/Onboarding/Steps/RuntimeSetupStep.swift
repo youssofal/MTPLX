@@ -3,17 +3,17 @@ import MTPLXAppCore
 
 // MARK: - RuntimeSetupStep
 //
-// "Setting up MTPLX" — runs before download/tune so every later step
+// "Setting up MTPLX" - runs before download/tune so every later step
 // can shell the CLI unconditionally (previously the runtime install
 // hid inside the download/tune fallbacks and "Skip tune" could finish
 // onboarding with no runtime installed at all).
 //
 // Three checklist rows driven by `RuntimeSetupService` snapshots:
-//   • MTPLX engine — bundled-wheel install into the app-owned venv
+//   • MTPLX engine - bundled-wheel install into the app-owned venv
 //     (blocking; Retry on failure)
-//   • Fan control — ThermalForge via `mtplx max --install`
+//   • Fan control - ThermalForge via `mtplx max --install`
 //     (warning-only)
-//   • Terminal command line — detects a pre-existing global CLI and
+//   • Terminal command line - detects a pre-existing global CLI and
 //     upgrades Homebrew installs in place (best-effort, never blocks)
 //
 // Auto-starts on appear; re-runs are instant no-ops because every
@@ -26,7 +26,7 @@ struct RuntimeSetupStep: View {
     var body: some View {
         OnboardingStepContainer(
             title: tr("Setting up MTPLX"),
-            subtitle: tr("Engine, fan control, and your command line — a one-time setup."),
+            subtitle: tr("Engine, fan control, and your command line: a one-time setup."),
             stepIndex: OnboardingStep.runtimeSetup.index,
             stepCount: OnboardingStep.allCases.count,
             onBack: orchestrator.isRunningRuntimeSetup ? nil : { orchestrator.goBack() },

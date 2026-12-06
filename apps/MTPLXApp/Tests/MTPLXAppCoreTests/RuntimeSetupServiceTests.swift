@@ -5,7 +5,7 @@ import XCTest
 //
 // Exercises the onboarding "Setting up MTPLX" service with injected
 // engine/fan-control/brew closures and fake executables under an
-// isolated HOME — no real installs, no network, no real brew.
+// isolated HOME - no real installs, no network, no real brew.
 
 final class RuntimeSetupServiceTests: XCTestCase {
     private final class CallCounter: @unchecked Sendable {
@@ -359,7 +359,7 @@ final class RuntimeSetupServiceTests: XCTestCase {
         let result = await run(service)
 
         XCTAssertEqual(result.outcome?.engineReady, true, "CLI sync must never block setup")
-        // brew failing must not leave the user on a stale CLI — the
+        // brew failing must not leave the user on a stale CLI - the
         // shim shadows it so the terminal still serves the engine.
         XCTAssertEqual(result.row(.globalCLI)?.state, .done)
         XCTAssertNil(result.row(.globalCLI)?.command)
@@ -393,7 +393,7 @@ final class RuntimeSetupServiceTests: XCTestCase {
 
         XCTAssertEqual(upgrades.count(), 0, "pip installs never go through brew")
         XCTAssertEqual(result.row(.globalCLI)?.state, .done)
-        XCTAssertNil(result.row(.globalCLI)?.command, "no manual command — the app already fixed it")
+        XCTAssertNil(result.row(.globalCLI)?.command, "no manual command: the app already fixed it")
         XCTAssertEqual(result.outcome?.engineReady, true)
 
         try assertTerminalWrapper(home: home, engine: engine)
@@ -457,7 +457,7 @@ final class RuntimeSetupServiceTests: XCTestCase {
     }
 
     /// The founder's edge case: a CLI newer than the app is the user's
-    /// business — no shim, no downgrade, no nagging.
+    /// business - no shim, no downgrade, no nagging.
     func testNewerThanAppCLIIsLeftAlone() async throws {
         let home = temporaryDirectory()
         let engine = try makeFakeCLI(in: home.appendingPathComponent("engine"), version: "1.0.0")

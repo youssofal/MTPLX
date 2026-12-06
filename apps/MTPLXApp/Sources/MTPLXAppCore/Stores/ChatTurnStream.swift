@@ -11,13 +11,13 @@ import Foundation
 // partial answer, and (b) orphaned the still-running request: its
 // events kept folding into state that no longer belonged to any
 // conversation, a follow-up send elsewhere superseded the generation
-// token, and the finished turn was never persisted — the server did all
+// token, and the finished turn was never persisted - the server did all
 // the work and the transcript kept the user prompt with no reply.
 //
 // Keying this state by conversation makes switching a pure view change:
 // the stream keeps accumulating HERE regardless of what is visible, the
 // view model's published surface mirrors whichever conversation is
-// selected, and persistence reads this object — never the visible
+// selected, and persistence reads this object - never the visible
 // conversation's state. It also means a turn in conversation A and a
 // turn in conversation B can be in flight at the same time without
 // sharing a byte (each holds its own server session id via the
@@ -25,7 +25,7 @@ import Foundation
 //
 // @MainActor like the view model that owns it; SSE events reach it only
 // through `ChatViewModel.handleEvent`, which resolves the stream by
-// `(conversationID, turnID)` — Sendable identity that can cross the
+// `(conversationID, turnID)` - Sendable identity that can cross the
 // stream callback boundary, unlike this class.
 
 @MainActor
@@ -39,7 +39,7 @@ final class ChatTurnStream {
     /// Identity shared by every assistant/tool message this turn's tool
     /// loop persists, AND the token SSE events are routed by: a
     /// replaced or cancelled turn's late events resolve against the
-    /// registry with a stale `turnID` and are dropped — the per-turn
+    /// registry with a stale `turnID` and are dropped - the per-turn
     /// successor of the old view-model-wide `streamGeneration` counter.
     let turnID = UUID()
     let startedAt = Date()
@@ -110,10 +110,10 @@ final class ChatTurnStream {
     }
 
     /// Full accumulated reasoning (document + unflushed buffer).
-    /// O(reasoning) per access — turn-boundary use only.
+    /// O(reasoning) per access - turn-boundary use only.
     var reasoningText: String { reasoningDocument.rawText + reasoningBuffer }
     /// Full accumulated answer (document + unflushed buffer).
-    /// O(answer) per access — turn-boundary use only.
+    /// O(answer) per access - turn-boundary use only.
     var contentText: String { contentDocument.rawText + contentBuffer }
     /// System uptime when the oldest currently unrevealed character in
     /// `contentBuffer` arrived from the stream, or `nil` when empty.

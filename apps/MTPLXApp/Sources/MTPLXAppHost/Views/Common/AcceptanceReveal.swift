@@ -12,7 +12,7 @@ import MTPLXAppCore
 // Data input is the small `AcceptanceRevealData` value type below;
 // the two callsites construct it via per-source adapters (one from
 // `TuneResult`, one from `ForgeVerification`). The components
-// themselves are display-only — they don't reach back into any
+// themselves are display-only - they don't reach back into any
 // orchestrator or state machine.
 //
 // Onboarding's TuneStep currently keeps its existing inline copies
@@ -217,7 +217,7 @@ public struct AcceptanceRevealTPSPanel: View {
 // gets a subtle accent ring so the eye finds it without a label.
 //
 // The AR row is rendered specially: it has no real "acceptance" to
-// report (AR generates one token at a time — there are no MTP
+// report (AR generates one token at a time - there are no MTP
 // predictions to accept or reject), so we show its tok/s as a
 // monospace baseline value and skip the meaningless full-width bar
 // that earlier versions painted as 100% green. That bar was the
@@ -259,7 +259,7 @@ private struct ARBaselineRow: View {
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 .foregroundStyle(Brand.typeTertiary)
                 .frame(width: 24, alignment: .leading)
-            Text(tr("baseline — no MTP predictions"))
+            Text(tr("baseline (no MTP predictions)"))
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(Brand.typeTertiary)
             Spacer(minLength: 4)

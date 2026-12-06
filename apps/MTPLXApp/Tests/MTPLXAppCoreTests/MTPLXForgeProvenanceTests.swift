@@ -6,7 +6,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
 
     /// Verbatim copy of
     /// `/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-GDN8-Speed4-CyanKiwiMTP/mtplx_runtime.json`
-    /// — the production runtime metadata that ships with the
+    /// - the production runtime metadata that ships with the
     /// Optimized-Speed flagship. Lives here so the Codable extension
     /// can be verified against the actual on-disk schema without a
     /// resource-bundle indirection.
@@ -40,7 +40,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
 
     /// Verbatim copy of
     /// `/Users/youssof/Documents/MTPLX/models/Qwen3.6-27B-MTPLX-Flat4-CyanKiwiMTP/mtplx_runtime.json`
-    /// — the Flat4 variant the existing build_flat4_cyankiwi_mtp_requant.py
+    /// - the Flat4 variant the existing build_flat4_cyankiwi_mtp_requant.py
     /// script writes. Has the richer optional fields (artifact_role,
     /// base_trunk, mtp_sidecar, speed_evidence) the Forge will set.
     private static let flat4RuntimeJSON = """
@@ -76,7 +76,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
         XCTAssertEqual(meta.archId, "qwen3-next-mtp")
         XCTAssertEqual(meta.mtpDepthMax, 3)
         XCTAssertEqual(meta.recommendedProfile, "stable")
-        XCTAssertNil(meta.forgeProvenance, "Existing flagships have no forge_provenance — additive schema")
+        XCTAssertNil(meta.forgeProvenance, "Existing flagships have no forge_provenance: additive schema")
         XCTAssertNotNil(meta.rawJSON["exactness_baseline"], "Unmodelled fields preserved in rawJSON for the detail panel")
         XCTAssertNotNil(meta.rawJSON["verified_on"])
     }
@@ -171,7 +171,7 @@ final class MTPLXForgeProvenanceTests: XCTestCase {
         let data = try JSONEncoder().encode(provenance)
         let text = String(data: data, encoding: .utf8) ?? ""
 
-        // Spec from plan section 3.4 — these keys MUST appear verbatim
+        // Spec from plan section 3.4 - these keys MUST appear verbatim
         // so the Python agent's writer and the Swift reader stay in
         // sync without a separate schema doc.
         for key in [

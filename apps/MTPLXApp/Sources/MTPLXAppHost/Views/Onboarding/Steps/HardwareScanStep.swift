@@ -146,7 +146,7 @@ struct HardwareScanStep: View {
             }
             return
         }
-        // Inspector hasn't returned yet — poll every 80 ms. Bounded
+        // Inspector hasn't returned yet - poll every 80 ms. Bounded
         // by the inspector's own ~3 s timeout for the subprocess.
         try? await Task.sleep(for: .milliseconds(80))
         await waitForHardwareThenReveal()

@@ -15,12 +15,12 @@ Steps:
   4. Scale the squircle down and centre it on a 1024×1024 transparent
      canvas using Apple's standard macOS-icon template (≈824×824
      content area, ≈100px transparent padding on each side). This is
-     non-negotiable — without it the icon renders ~25% larger than
+     non-negotiable: without it the icon renders ~25% larger than
      every other Dock app and looks visually broken.
   5. Emit every macOS app-icon size into a `.iconset/` folder and run
      `iconutil` to produce `AppIcon.icns`.
 
-Run once whenever the source art changes. Idempotent — overwrites the
+Run once whenever the source art changes. Idempotent: overwrites the
 existing icon set + .icns each run.
 """
 
@@ -56,8 +56,8 @@ NEAR_BLACK_SUM = 18
 
 # Apple's macOS app-icon template (Big Sur onward). The squircle
 # content area is 824×824 inside a 1024×1024 canvas, leaving 100px of
-# transparent padding on each side. Every native macOS app icon —
-# Mail, Safari, Music, Finder, Photos — follows this. An icon that
+# transparent padding on each side. Every native macOS app icon -
+# Mail, Safari, Music, Finder, Photos - follows this. An icon that
 # fills the full 1024×1024 looks ~25% oversized next to them in the
 # Dock and Launchpad, which is the bug we hit on the first pass.
 ICON_CANVAS_SIZE = 1024
@@ -149,7 +149,7 @@ def punch_transparent_corners(img: Image.Image) -> Image.Image:
 def render_iconset(master: Image.Image, iconset_dir: Path) -> None:
     iconset_dir.mkdir(parents=True, exist_ok=True)
     # Master is already 1024×1024 (Apple template). For every smaller
-    # target, scale directly from the 1024 master in one Lanczos pass —
+    # target, scale directly from the 1024 master in one Lanczos pass -
     # cascading downscales blur fine detail at 16/32px sizes where the
     # chrome edges already barely have room to render.
     assert master.size == (ICON_CANVAS_SIZE, ICON_CANVAS_SIZE)

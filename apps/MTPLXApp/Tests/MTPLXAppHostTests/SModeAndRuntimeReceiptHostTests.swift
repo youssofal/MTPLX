@@ -5,6 +5,9 @@ import XCTest
 @testable import MTPLXAppCore
 @testable import MTPLXAppHost
 
+/// The model controls at the top of Settings > Model (`Default | S-Mode`,
+/// Overdrive, N-Gram Table), the one S-Mode line on the Live tab, and the
+/// runtime receipt on the System tab.
 final class SModeAndRuntimeReceiptHostTests: XCTestCase {
     override func setUp() {
         super.setUp()
@@ -16,17 +19,51 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         super.tearDown()
     }
 
-    func testComputeModeSettingIsDiscoverableBySearch() {
+    // MARK: Catalog
+
+    func testComputeModeLeadsTheModelPageAndIsFoundBySearch() {
         XCTAssertTrue(SettingsItem.computeMode.isOffered)
         XCTAssertEqual(SettingsItem.computeMode.section, .model)
-        XCTAssertEqual(SettingsItem.computeMode.group, .speedQuality)
-        XCTAssertTrue(SettingsSearch(query: "s-mode").matches(.computeMode))
-        XCTAssertTrue(SettingsSearch(query: "lossless").matches(.computeMode))
-        XCTAssertTrue(SettingsSearch(query: "extreme").matches(.computeMode))
-        XCTAssertTrue(SettingsSearch(query: "red dial").matches(.computeMode))
-        XCTAssertTrue(SettingsSearch(query: "turbo").matches(.computeMode))
-        XCTAssertTrue(SettingsSearch(query: "int8").matches(.computeMode))
+        XCTAssertEqual(SettingsItem.computeMode.group, .modelMode)
+        XCTAssertEqual(SettingsSection.model.groups.first, .modelMode)
+        XCTAssertEqual(SettingsGroupID.modelMode.items.first, .computeMode)
+        for query in ["s-mode", "default", "lossless", "exact", "faster"] {
+            XCTAssertTrue(SettingsSearch(query: query).matches(.computeMode), query)
+        }
+        // The retired tier and its dial are not words the page answers to.
+        for query in ["extreme", "red dial", "max danger"] {
+            XCTAssertFalse(SettingsSearch(query: query).matches(.computeMode), query)
+        }
     }
+
+    func testAdvancedSettingsIsTheLastGroupOnTheModelPage() {
+        XCTAssertEqual(SettingsSection.model.groups.last, .advancedModel)
+        XCTAssertEqual(SettingsGroupID.advancedModel.title, "Advanced Settings")
+        XCTAssertEqual(
+            SettingsGroupID.advancedModel.items,
+            [.advancedControls, .speculation, .draftDepth, .adaptiveDepth, .attentionQuant,
+             .kvQuantization, .ngramPrewarm, .profile]
+        )
+        // A search for a row behind the disclosure shows the switch that opens it.
+        XCTAssertTrue(SettingsSearch(query: "block drafter").matches(.speculation))
+        XCTAssertEqual(
+            SettingsItem.advancedControls.reveals,
+            [.speculation, .draftDepth, .adaptiveDepth, .attentionQuant, .kvQuantization, .ngramPrewarm, .profile]
+        )
+    }
+
+    func testAccessibilityIdentifiersArePinned() {
+        // UI automation addresses the controls by these names.
+        XCTAssertEqual(ModelControlIdentifier.computeMode, "settings.model.compute-mode")
+        XCTAssertEqual(ModelControlIdentifier.overdrive, "settings.model.overdrive")
+        XCTAssertEqual(ModelControlIdentifier.ngramTable, "settings.model.ngram-table")
+        XCTAssertEqual(ModelControlIdentifier.advancedDisclosure, "settings.model.advanced")
+        XCTAssertEqual(ModelControlIdentifier.advancedMode, "settings.model.advanced.mode")
+        XCTAssertEqual(ModelControlIdentifier.runtimeReceipt, "system.runtime-receipt")
+        XCTAssertEqual(ModelControlIdentifier.computeModeStrip, "live.compute-mode-strip")
+    }
+
+    // MARK: Rendering
 
     @MainActor
     private static func renderHostedView<V: View>(
@@ -51,118 +88,88 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         return rep
     }
 
-    func testSModeRedDialInstantiatesAcrossAllModesAndStyles() async throws {
-        try await MainActor.run {
-            let styles: [(SModeDialStyle, CGSize)] = [
-                (.dashboard, CGSize(width: 720, height: 120)),
-                (.dashboard, CGSize(width: 380, height: 170)),
-                (.settings, CGSize(width: 680, height: 150)),
-                (.compact, CGSize(width: 312, height: 110)),
-            ]
+    func testModelControlsRenderInBothAppearances() async {
+        await MainActor.run {
             for appearance in [NSAppearance.Name.darkAqua, NSAppearance.Name.aqua] {
-                for (style, size) in styles {
-                    for mode in MTPLXComputeMode.allCases {
-                        let idleRep = Self.renderHostedView(
-                            SModeRedDialView(
-                                selection: mode,
-                                style: style,
-                                availableWidth: size.width,
-                                pending: false,
-                                disabled: false,
-                                motionEnabled: false,
-                                onSelect: { _ in }
-                            ),
-                            size: size,
-                            appearanceName: appearance
-                        )
-                        XCTAssertNotNil(idleRep)
-
-                        let pendingRep = Self.renderHostedView(
-                            SModeRedDialView(
-                                selection: mode,
-                                style: style,
-                                availableWidth: size.width,
-                                pending: true,
-                                disabled: false,
-                                motionEnabled: false,
-                                onSelect: { _ in }
-                            ),
-                            size: size,
-                            appearanceName: appearance
-                        )
-                        XCTAssertNotNil(pendingRep)
-                    }
+                for mode in MTPLXComputeMode.allCases {
+                    var selection = mode
+                    let control = ChromeSegmentedControl(
+                        segments: [
+                            .init(id: "default", value: MTPLXComputeMode.lossless, title: MTPLXComputeMode.lossless.title),
+                            .init(id: "s-mode", value: MTPLXComputeMode.smodeStandard, title: MTPLXComputeMode.smodeStandard.title),
+                        ],
+                        selection: Binding(get: { selection }, set: { selection = $0 }),
+                        identifier: ModelControlIdentifier.computeMode,
+                        label: "Mode"
+                    )
+                    XCTAssertNotNil(Self.renderHostedView(control, size: CGSize(width: 320, height: 44), appearanceName: appearance))
+                    let readout = ModelControlReadout(
+                        tag: ModelControlWording.computeModeTag(mode),
+                        text: mode.explanation,
+                        flag: mode.cliFlagDisplay,
+                        identifier: ModelControlIdentifier.computeModeExplanation
+                    )
+                    XCTAssertNotNil(Self.renderHostedView(readout, size: CGSize(width: 640, height: 90), appearanceName: appearance))
+                }
+                for controls in MTPLXModelControlsMode.allCases {
+                    var expanded = controls == .advanced
+                    let header = AdvancedSettingsHeader(
+                        expanded: Binding(get: { expanded }, set: { expanded = $0 }),
+                        mode: controls,
+                        overrideCount: controls == .advanced ? 3 : 0,
+                        motionEnabled: false
+                    )
+                    XCTAssertNotNil(Self.renderHostedView(header, size: CGSize(width: 640, height: 64), appearanceName: appearance))
+                }
+                for pending in [false, true] {
+                    let strip = ComputeModeStrip(pending: pending) {}
+                    XCTAssertNotNil(Self.renderHostedView(strip, size: CGSize(width: 720, height: 44), appearanceName: appearance))
+                    XCTAssertNotNil(Self.renderHostedView(strip, size: CGSize(width: 360, height: 64), appearanceName: appearance))
                 }
             }
-
-            var boundMode: MTPLXComputeMode = .lossless
-            let boundRep = Self.renderHostedView(
-                SModeRedDialView(
-                    selection: Binding(get: { boundMode }, set: { boundMode = $0 }),
-                    style: .settings,
-                    motionEnabled: false
-                ),
-                size: CGSize(width: 680, height: 150),
-                appearanceName: .darkAqua
-            )
-            XCTAssertNotNil(boundRep)
-            XCTAssertEqual(boundMode, .lossless)
         }
     }
 
-    func testSModeDialPaletteMeetsWCAGAAContrastInDarkAndLightMode() {
-        let darkSurfaces: [BrandPalette.Tone] = [
-            BrandPalette.dark.cardSurface,
-            BrandPalette.dark.raisedSurface,
-            BrandPalette.dark.bgInner,
-        ]
-        for surface in darkSurfaces {
-            XCTAssertGreaterThanOrEqual(
-                BrandPaletteTests.contrastRatio(SModeDialPalette.dark.standardRed.hex, surface.hex),
-                4.5,
-                "dark standardRed must meet WCAG AA"
-            )
-            XCTAssertGreaterThanOrEqual(
-                BrandPaletteTests.contrastRatio(SModeDialPalette.dark.extremeRed.hex, surface.hex),
-                4.5,
-                "dark extremeRed must meet WCAG AA"
-            )
-        }
-
-        let lightSurfaces: [BrandPalette.Tone] = [
-            BrandPalette.light.cardSurface,
-            BrandPalette.light.raisedSurface,
-            BrandPalette.light.bgInner,
-        ]
-        for surface in lightSurfaces {
-            XCTAssertGreaterThanOrEqual(
-                BrandPaletteTests.contrastRatio(SModeDialPalette.light.standardRed.hex, surface.hex),
-                4.5,
-                "light standardRed must meet WCAG AA"
-            )
-            XCTAssertGreaterThanOrEqual(
-                BrandPaletteTests.contrastRatio(SModeDialPalette.light.extremeRed.hex, surface.hex),
-                4.5,
-                "light extremeRed must meet WCAG AA"
-            )
-        }
-
-        // Indicator needles on extreme red knobs must stay razor sharp in both appearances.
-        XCTAssertGreaterThanOrEqual(
-            BrandPaletteTests.contrastRatio(
-                SModeDialPalette.dark.extremeIndicator.hex,
-                SModeDialPalette.dark.extremeKnobTop.hex
-            ),
-            4.5
-        )
-        XCTAssertGreaterThanOrEqual(
-            BrandPaletteTests.contrastRatio(
-                SModeDialPalette.light.extremeIndicator.hex,
-                SModeDialPalette.light.extremeKnobTop.hex
-            ),
-            4.5
-        )
+    func testSModeIsNamedByWhatItGivesAndDefaultByWhatItIs() {
+        XCTAssertEqual(ModelControlWording.computeModeTag(.lossless), "Exact")
+        XCTAssertEqual(ModelControlWording.computeModeTag(.smodeStandard), "Faster")
     }
+
+    // MARK: N-Gram Table wording
+
+    func testNgramTableReadoutStatesTheMemoryCostOfEachChoiceOnA36GBMac() throws {
+        // Qwen4-35B-A3B Bare Speed: a 35.3 GB pack with an 11.9 GB table.
+        let hint = try XCTUnwrap(NgramTableMemoryHint(packBytes: 35_300_000_000, macBytes: 36 * 1_073_741_824))
+        XCTAssertEqual(hint.pinnedGigabytes, 36)
+        XCTAssertEqual(hint.streamedGigabytes, 24)
+        XCTAssertEqual(hint.macGigabytes, 36)
+        XCTAssertTrue(hint.pinnedIsTight)
+
+        let auto = try XCTUnwrap(ModelControlWording.ngramTableDetail(.auto, hint: hint, running: nil))
+        XCTAssertEqual(auto.text, "With this pack: about 24 GB in memory from Storage, about 36 GB from RAM.")
+        XCTAssertFalse(auto.caution)
+
+        let pinned = try XCTUnwrap(ModelControlWording.ngramTableDetail(.gpu, hint: hint, running: nil))
+        XCTAssertEqual(pinned.text, "RAM needs about 36 GB and this Mac has 36 GB. Storage is the safe choice here.")
+        XCTAssertTrue(pinned.caution)
+
+        let streamed = try XCTUnwrap(ModelControlWording.ngramTableDetail(.ssd, hint: hint, running: .ssd))
+        XCTAssertEqual(streamed.text, "About 24 GB in memory with this pack. Running now: Storage.")
+        XCTAssertFalse(streamed.caution)
+
+        // A roomy Mac pins without a caution.
+        let roomy = try XCTUnwrap(NgramTableMemoryHint(packBytes: 35_300_000_000, macBytes: 128 * 1_073_741_824))
+        XCTAssertFalse(roomy.pinnedIsTight)
+        let roomyPinned = try XCTUnwrap(ModelControlWording.ngramTableDetail(.gpu, hint: roomy, running: nil))
+        XCTAssertEqual(roomyPinned.text, "About 36 GB in memory with this pack.")
+        XCTAssertFalse(roomyPinned.caution)
+
+        // A pack of unknown size says nothing rather than guess.
+        XCTAssertNil(NgramTableMemoryHint(packBytes: 0, macBytes: 36 * 1_073_741_824))
+        XCTAssertNil(ModelControlWording.ngramTableDetail(.auto, hint: nil, running: nil))
+    }
+
+    // MARK: Draft store
 
     func testCommitImmediateComputeModeSyncsDraftWithoutDirtyingSettings() async {
         await MainActor.run {
@@ -176,12 +183,13 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
             XCTAssertEqual(drafts.lastSynced.computeMode, MTPLXComputeMode.smodeStandard.rawValue)
             XCTAssertFalse(drafts.hasUnsavedChanges)
 
-            // Unrelated pending edit stays intact when S-Mode updates immediately from the dial.
+            // An unrelated pending edit stays intact when the Live tab's
+            // "Switch to Default" applies at once.
             drafts.draft.port = 8123
             XCTAssertTrue(drafts.hasUnsavedChanges)
-            drafts.commitImmediateComputeMode(.smodeExtreme)
-            XCTAssertEqual(drafts.draft.computeMode, MTPLXComputeMode.smodeExtreme.rawValue)
-            XCTAssertEqual(drafts.lastSynced.computeMode, MTPLXComputeMode.smodeExtreme.rawValue)
+            drafts.commitImmediateComputeMode(.lossless)
+            XCTAssertEqual(drafts.draft.computeMode, MTPLXComputeMode.lossless.rawValue)
+            XCTAssertEqual(drafts.lastSynced.computeMode, MTPLXComputeMode.lossless.rawValue)
             XCTAssertEqual(drafts.draft.port, 8123)
             XCTAssertTrue(drafts.hasUnsavedChanges)
         }
@@ -189,9 +197,15 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
 
     func testActiveComputeModePersistsSModeAcrossRelaunchWhenStopped() async {
         await MainActor.run {
-            let store = MTPLXBackendStore(configuration: MTPLXAppConfiguration(computeMode: MTPLXComputeMode.smodeExtreme.rawValue))
-            XCTAssertEqual(store.activeComputeMode, .smodeExtreme)
+            let store = MTPLXBackendStore(
+                configuration: MTPLXAppConfiguration(computeMode: MTPLXComputeMode.smodeStandard.rawValue)
+            )
+            XCTAssertEqual(store.activeComputeMode, .smodeStandard)
             XCTAssertTrue(store.activeComputeMode.isSMode)
+
+            // A configuration that still names the retired tier is S-Mode.
+            let retired = MTPLXBackendStore(configuration: MTPLXAppConfiguration(computeMode: "smode_extreme"))
+            XCTAssertEqual(retired.activeComputeMode, .smodeStandard)
 
             let losslessStore = MTPLXBackendStore(configuration: MTPLXAppConfiguration())
             XCTAssertEqual(losslessStore.activeComputeMode, .lossless)
@@ -199,63 +213,110 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         }
     }
 
-    func testRuntimeReceiptViewsInstantiateCleanlyForBothEngineStates() async throws {
-        let activeJSON = """
+    // MARK: Runtime receipt
+
+    private func health(_ extra: String) throws -> HealthPayload {
+        let json = """
         {
           "ok": true, "model": "m", "model_path": "/m", "generation_mode": "mtp",
           "load_mtp": true, "mtp_enabled": true, "depth": 3, "profile": {},
           "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3",
-          "native_engine_active": true, "native_engine_version": "0.7.0",
-          "native_engine_api": 2,
-          "native_engine": {"active": true, "api": 2, "sites": {"qwen35_verify": {"native": 10}}},
-          "compute_mode": "smode_std", "native_round_pct": 99.1,
-          "energy_source": "ioreport", "energy_joules": 2.5
+          \(extra)
         }
         """
-        let fallbackJSON = """
-        {
-          "ok": true, "model": "m", "model_path": "/m", "generation_mode": "mtp",
-          "load_mtp": true, "mtp_enabled": true, "depth": 3, "profile": {},
-          "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3",
-          "native_engine_active": false,
-          "compute_mode": "lossless", "native_round_pct": 0.0,
+        return try JSONDecoder().decode(HealthPayload.self, from: Data(json.utf8))
+    }
+
+    func testReceiptShowsTwoDashesBeforeTheFirstRoundAndNeverOneHundred() throws {
+        let idle = try health("""
+          "native_engine_active": true, "native_engine_version": "3.0.0", "native_engine_api": 2,
+          "native_engine": {"active": true, "api": 2, "sites": {"qwen4_verify": {"native": 0}}},
+          "prefill_native_steps": 0, "prefill_total_steps": 0, "prefill_native_pct": null,
+          "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": 100.0,
+          "verify_native_rounds": 0, "verify_total_rounds": 0, "verify_native_pct": 100.0,
+          "native_round_pct": 100.0, "decline_counters": {},
           "energy_source": "unavailable", "energy_joules": null
-        }
-        """
-        let active = try JSONDecoder().decode(HealthPayload.self, from: Data(activeJSON.utf8))
-        let fallback = try JSONDecoder().decode(HealthPayload.self, from: Data(fallbackJSON.utf8))
+        """)
+        let readout = RuntimeReceiptReadout(health: idle, activeComputeMode: .lossless)
+        XCTAssertEqual(readout.stages.map(\.id), ["native-rounds", "prefill", "draft", "verify"])
+        XCTAssertEqual(readout.stages.map(\.value), ["--", "--", "--", "--"])
+        XCTAssertTrue(readout.stages.allSatisfy { $0.fraction == nil && !$0.isShort })
+        XCTAssertFalse(readout.stages.contains { $0.value.contains("100") })
+        XCTAssertTrue(readout.fallbacks.isEmpty)
+        XCTAssertEqual(readout.engineVersion, "3.0.0")
+        // Energy is shown only when it is measured.
+        XCTAssertNil(readout.energy)
+        XCTAssertNil(readout.energyPerToken)
+        XCTAssertEqual(readout.settings.map(\.label), ["Mode"])
+        XCTAssertEqual(readout.settings.first?.value, "Default")
+    }
+
+    func testReceiptListsEachStageTheFallbacksAndWhatTheDaemonRunsAs() throws {
+        let busy = try health("""
+          "native_engine_active": true, "native_engine_version": "3.0.0", "native_engine_api": 2,
+          "native_engine": {"active": true, "api": 2, "sites": {"qwen4_verify": {"native": 10}}},
+          "prefill_native_steps": 64, "prefill_total_steps": 64, "prefill_native_pct": 100.0,
+          "draft_native_rounds": 180, "draft_total_rounds": 200, "draft_native_pct": 90.0,
+          "verify_native_rounds": 199, "verify_total_rounds": 200, "verify_native_pct": 99.5,
+          "decline_counters": {"a": 9, "b": 7, "c": 5, "d": 3, "e": 2, "f": 1, "zero": 0},
+          "smode_runtime": {
+            "mode": "smode_std", "speculation_active": "mtp", "attention_quant_active": "hc-q8",
+            "kv_quant_active": "off", "ngram_table_active": "gpu"
+          },
+          "energy_source": "ioreport", "energy_joules": 12.4
+        """)
+        let readout = RuntimeReceiptReadout(health: busy, activeComputeMode: .smodeStandard, completionTokens: 400)
+        XCTAssertTrue(readout.nativeEngineActive)
+        XCTAssertEqual(readout.stages.map(\.value), ["90.0%", "100.0%", "90.0%", "99.5%"])
+        // Native rounds is the weaker of draft and verify, and it is drawn as short.
+        XCTAssertEqual(readout.stages.map(\.isShort), [true, false, true, false])
+        XCTAssertEqual(readout.stages[1].fraction, 1.0)
+
+        XCTAssertEqual(readout.fallbacks.map(\.reason), ["a", "b", "c", "d"])
+        XCTAssertEqual(readout.fallbacks.map(\.count), ["9", "7", "5", "3"])
+        XCTAssertEqual(readout.moreFallbacks, 2)
+
+        XCTAssertEqual(
+            readout.settings.map(\.label),
+            ["Mode", "Speculation", "Attention quant", "KV cache quant", "N-Gram Table"]
+        )
+        XCTAssertEqual(readout.settings.map(\.value), ["S-Mode", "mtp", "hc-q8", "off", "RAM"])
+        XCTAssertEqual(readout.energy, "12.40 J (IOREPORT)")
+        XCTAssertEqual(readout.energyPerToken, "0.031 J/tok")
+    }
+
+    func testRuntimeReceiptRendersForBothEngineStates() async throws {
+        let active = try health("""
+          "native_engine_active": true, "native_engine_version": "3.0.0", "native_engine_api": 2,
+          "native_engine": {"active": true, "api": 2, "sites": {"qwen4_verify": {"native": 10}}},
+          "draft_total_rounds": 50, "draft_native_pct": 100.0,
+          "verify_total_rounds": 50, "verify_native_pct": 98.0,
+          "decline_counters": {"warmup": 1},
+          "energy_source": "ioreport", "energy_joules": 2.5
+        """)
+        let fallback = try health("""
+          "native_engine_active": false, "compute_mode": "lossless",
+          "energy_source": "unavailable", "energy_joules": null
+        """)
         XCTAssertTrue(active.effectiveNativeEngineActive)
         XCTAssertFalse(fallback.effectiveNativeEngineActive)
+        XCTAssertFalse(RuntimeReceiptReadout(health: fallback, activeComputeMode: .lossless).nativeEngineActive)
 
         await MainActor.run {
-            let bannerRep = Self.renderHostedView(
-                SModeWarningBanner(mode: .smodeStandard, compact: false) {},
-                size: CGSize(width: 640, height: 72),
-                appearanceName: .darkAqua
-            )
-            XCTAssertNotNil(bannerRep)
-            let compactBannerRep = Self.renderHostedView(
-                SModeWarningBanner(mode: .smodeExtreme, compact: true) {},
-                size: CGSize(width: 300, height: 80),
-                appearanceName: .aqua
-            )
-            XCTAssertNotNil(compactBannerRep)
-            let activeHUDRep = Self.renderHostedView(
-                RuntimeReceiptHUD(
-                    health: active,
-                    activeComputeMode: .smodeStandard,
-                    completionTokens: 250
-                ),
-                size: CGSize(width: 720, height: 72),
-                appearanceName: .darkAqua
-            )
-            XCTAssertNotNil(activeHUDRep)
-            let fallbackHUDRep = Self.renderHostedView(
-                RuntimeReceiptHUD(health: fallback, activeComputeMode: .lossless),
-                size: CGSize(width: 720, height: 72),
-                appearanceName: .aqua
-            )
-            XCTAssertNotNil(fallbackHUDRep)
+            for appearance in [NSAppearance.Name.darkAqua, NSAppearance.Name.aqua] {
+                for width in [CGFloat(920), 420] {
+                    XCTAssertNotNil(Self.renderHostedView(
+                        RuntimeReceiptHUD(health: active, activeComputeMode: .smodeStandard, completionTokens: 250),
+                        size: CGSize(width: width, height: 260),
+                        appearanceName: appearance
+                    ))
+                    XCTAssertNotNil(Self.renderHostedView(
+                        RuntimeReceiptHUD(health: fallback, activeComputeMode: .lossless),
+                        size: CGSize(width: width, height: 200),
+                        appearanceName: appearance
+                    ))
+                }
+            }
         }
     }
 }

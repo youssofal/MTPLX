@@ -181,7 +181,7 @@ public final class BenchmarkOrchestrator: ObservableObject {
     /// Buffers that absorb reasoning_delta / answer_delta chunks; the
     /// flush task drains them to the `@Published` mirrors at ~6 Hz so
     /// SwiftUI never re-runs the live card body on every SSE byte. Both
-    /// the streamed reasoning AND the streamed answer are buffered — the
+    /// the streamed reasoning AND the streamed answer are buffered - the
     /// answer used to append straight to `@Published liveAnswer` on every
     /// token, which fired `objectWillChange` (and re-rendered the whole
     /// overlay) tens of times a second during the answer phase.
@@ -287,14 +287,14 @@ public final class BenchmarkOrchestrator: ObservableObject {
 
     /// Mid-decode abort. Persists partial results server-side and
     /// surfaces `run_cancelled` via SSE, but the UI cannot wait for
-    /// either — the user wants the run to *look* cancelled
+    /// either - the user wants the run to *look* cancelled
     /// immediately. We:
     ///   1. Flip local state to `.cancelled` and tear down the local
     ///      stream so the running tile drops out of the "solving"
     ///      pulse and the panel switches to the summary.
     ///   2. Send the API cancel best-effort so the daemon stops
     ///      decoding the current problem and saves partial results.
-    /// If there's no runID we still flip local state — the user sees
+    /// If there's no runID we still flip local state - the user sees
     /// "Cancelled" even if no backend record exists yet.
     public func cancel(reason: String = "unspecified") async {
         let activeRunID = runID
@@ -331,7 +331,7 @@ public final class BenchmarkOrchestrator: ObservableObject {
     }
 
     /// Clear local state to return to the empty hero. Does NOT abort
-    /// any backend run — call `cancel()` first if needed.
+    /// any backend run - call `cancel()` first if needed.
     public func reset() {
         AIMEDiagnostics.record("reset_invoked", fields: diagnosticFields())
         streamTask?.cancel()
@@ -678,7 +678,7 @@ public final class BenchmarkOrchestrator: ObservableObject {
                 }
             } catch BenchmarkStreamError.daemonUnreachable {
                 await MainActor.run {
-                    self?.lastError = tr("MTPLX is unreachable — is it running?")
+                    self?.lastError = tr("MTPLX is unreachable. Is it running?")
                     self?.state = .error
                     AIMEDiagnostics.record(
                         "stream_task_daemon_unreachable",

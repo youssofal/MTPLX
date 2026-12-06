@@ -109,10 +109,19 @@ struct MTPLXApp: App {
     private let memoryPressureMonitor = AppMemoryPressureMonitor()
 
     init() {
-        // Existing users skip onboarding, so migrate the legacy terminal
-        // symlink on every app launch before it can run the bundled Python
-        // without the signature-safe bytecode cache environment.
-        _ = try? RuntimeSetupService.migrateLegacyTerminalShimIfNeeded()
+        // Existing users skip onboarding, so the legacy terminal symlink is
+        // migrated on every app launch, before a terminal can run the
+        // bundled Python through it without the signature-safe bytecode
+        // cache environment. It reads and may rewrite files under ~/.mtplx,
+        // which nothing in the window waits for, so it runs off the main
+        // thread instead of ahead of the first frame.
+        Task.detached(priority: .utility) {
+            _ = try? RuntimeSetupService.migrateLegacyTerminalShimIfNeeded()
+            // The cream wordmark is re-toned from the shipped raster one
+            // pixel at a time, once. Doing it here keeps that pass off the
+            // first light-mode frame.
+            _ = wordmarkNSImage(for: .light)
+        }
         let languageStore = LanguageStore()
         // The one place the real app is assembled, so the one place a failed
         // start is written to the user's ~/.mtplx/logs (#504). Every other
@@ -211,7 +220,7 @@ struct MTPLXApp: App {
                 await benchmarkOrchestrator.cancel(reason: "app_stop_all:\(reason)")
             }
             // Every conversation's in-flight turn, not just the visible
-            // one — chat turns are per-conversation since issue #324.
+            // one - chat turns are per-conversation since issue #324.
             await viewModel.cancelAllTurns()
             await backend.stopDaemon()
             await hermesAgentStore.stop()
@@ -268,7 +277,7 @@ struct MTPLXApp: App {
                     // Onboarding gate: if the user has never finished
                     // the first-launch flow, the entire window takes
                     // over with `OnboardingExperienceView` and the
-                    // daemon stays stopped — there's nothing useful to
+                    // daemon stays stopped - there's nothing useful to
                     // do until they pick a model and download it. The
                     // decision reads the persisted settings alone, so a
                     // brand-new user never sees the dashboard shell
@@ -312,7 +321,7 @@ struct MTPLXApp: App {
                         benchmark: benchmarkOrchestrator,
                         forge: forgeOrchestrator
                     )
-                    // No auto-start during onboarding — the user hasn't
+                    // No auto-start during onboarding - the user hasn't
                     // even picked a model yet. After onboarding, the
                     // launch-on-open preference still applies for power
                     // users who set it true.
@@ -471,7 +480,7 @@ struct MTPLXApp: App {
                 .disabled(chatViewModel.current == nil)
                 Divider()
                 // Its own shortcut, not Esc: the chat surface owns Esc
-                // (stop while streaming, close when idle — see
+                // (stop while streaming, close when idle - see
                 // ChatEscapePolicy), and two Esc bindings left the
                 // outcome to responder order.
                 Button(tr("Stop Generating")) {

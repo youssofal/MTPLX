@@ -7,7 +7,7 @@ import os
 // GET with a real browser User-Agent, HTML-aware extraction of title +
 // readable text, and a 4000-character cap on the returned content so
 // fetched pages don't blow out the model's context window when injected
-// as tool results. No JS rendering, no headless browser — if a page is
+// as tool results. No JS rendering, no headless browser - if a page is
 // JS-only, we return whatever HTML the server initially shipped.
 
 public struct URLFetchRequest: Sendable, Hashable {

@@ -55,7 +55,7 @@ final class SubprocessInterruptBox: @unchecked Sendable {
         lock.unlock()
         guard let current, current.isRunning else { return }
         // Escalating cancel (#158 sweep): SIGINT first so the child
-        // can clean up, then terminate → SIGKILL if it ignores both —
+        // can clean up, then terminate → SIGKILL if it ignores both -
         // a cancelled tune or fan install must never linger as an
         // invisible worker.
         SubprocessWatchdog.escalateCancel(current)
@@ -458,7 +458,7 @@ struct FanControlInstaller: Sendable {
     }
 
     /// Check for a detected fan tool and install one when missing.
-    /// Never throws — callers decide whether a failure blocks (tune)
+    /// Never throws - callers decide whether a failure blocks (tune)
     /// or degrades to a warning (runtime setup).
     /// `status` receives localization keys; render only at the consuming view.
     func ensureReady(
@@ -674,5 +674,5 @@ struct FanControlInstaller: Sendable {
 
 // The private FanControlTailBuffer that lived here moved to the shared
 // SubprocessPipeDrain (SubprocessSupport.swift) when runCommand gained
-// its deadline watchdog — the parsed JSON payload needs the drain's
+// its deadline watchdog - the parsed JSON payload needs the drain's
 // lossless EOF join, not a racy readabilityHandler tail.

@@ -40,7 +40,7 @@ public enum StreamingMarkdownBlockSafety {
 
     /// Non-overlapping "```" occurrences. Byte scan: '`' is ASCII 0x60
     /// and UTF-8 continuation bytes are all >= 0x80, so scanning utf8
-    /// is exactly equivalent to the Character walk this replaces — and
+    /// is exactly equivalent to the Character walk this replaces - and
     /// 10-50x cheaper (the old Substring+hasPrefix-per-Character walk
     /// over the whole document per rendered frame was the top term of
     /// the 2026-08-17 streaming-freeze field regression).
@@ -69,7 +69,7 @@ public enum StreamingMarkdownBlockSafety {
     /// `interior` run, and the eventual `close` into one live code
     /// card. Line-segment coalescing never merges across a fence line
     /// (StreamingDocumentStore), so a block is either a fence LINE, a
-    /// pure interior run, or entirely outside — `mixed` only appears
+    /// pure interior run, or entirely outside - `mixed` only appears
     /// for legacy content and renders plain exactly as before.
     public enum FenceRole: Equatable, Sendable {
         case none
@@ -85,7 +85,7 @@ public enum StreamingMarkdownBlockSafety {
     }
 
     /// Block-based overload: consumes the fence counts stamped on the
-    /// blocks at construction instead of recounting text — O(blocks)
+    /// blocks at construction instead of recounting text - O(blocks)
     /// integer work per frame instead of O(document characters).
     public static func classifyRoles(
         _ blocks: [StreamingDocumentBlock]

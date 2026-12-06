@@ -8,7 +8,7 @@ import Foundation
 /// drive had hundreds of gigabytes free (#466). Measure the models
 /// directory's own volume instead: resolve symlinks and, while the directory
 /// does not exist yet (a first launch has no `~/.mtplx`), the nearest existing
-/// ancestor — which is the home volume exactly when nothing is redirected.
+/// ancestor - which is the home volume exactly when nothing is redirected.
 public enum ModelStoreVolume {
     /// The existing, symlink-resolved location whose volume is measured for
     /// `root`. Nothing is created on disk.

@@ -180,7 +180,7 @@ struct RequestsTab: View {
 
     private func recentRow(_ metric: MetricsLatest) -> some View {
         HStack {
-            Text(metric.sessionId.map { String($0.prefix(12)) } ?? "—")
+            Text(metric.sessionId.map { String($0.prefix(12)) } ?? "--")
                 .font(.system(.caption, design: .monospaced))
                 .frame(width: 120, alignment: .leading)
                 .lineLimit(1)

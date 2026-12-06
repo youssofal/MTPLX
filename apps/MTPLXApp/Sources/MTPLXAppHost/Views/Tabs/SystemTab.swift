@@ -4,7 +4,7 @@ import MTPLXAppCore
 // MARK: - SystemTab
 //
 // V1 consolidation of V0 MemoryTab + ThermalTab. Memory pressure on top,
-// thermal/fan rings below — both surfaces of the same "is this machine
+// thermal/fan rings below - both surfaces of the same "is this machine
 // happy?" question. Piano-black + chrome styling, FanRing redrawn with
 // Brand palette.
 
@@ -42,6 +42,15 @@ struct SystemTab: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         hardwareBanner
+                        if let health = backend.health {
+                            RuntimeReceiptHUD(
+                                health: health,
+                                activeComputeMode: backend.activeComputeMode,
+                                completionTokens: backend.latest?.completionTokens
+                                    ?? backend.latest?.generatedTokens
+                                    ?? backend.snapshot?.lifetime.completionTokensTotal
+                            )
+                        }
                         memoryStackedCard
                         memoryDetailsCard
                         ruleCard
@@ -59,7 +68,7 @@ struct SystemTab: View {
             }
         }
         // Refresh thermal status ONLY while SystemTab is visible and the daemon
-        // is running or warming — surfaces active fan mode and live RPMs
+        // is running or warming - surfaces active fan mode and live RPMs
         // without enabling background Thermal Polling behind the user's back.
         .task(id: shouldRefreshThermal) {
             guard shouldRefreshThermal else { return }
@@ -326,7 +335,7 @@ struct SystemTab: View {
                 }
                 // Flash-Next n-gram table in streamed mode: ~30 GB of the
                 // pack that reads from SSD as reclaimable file-backed pages
-                // — deliberately not wired, so it never appears in Active
+                // - deliberately not wired, so it never appears in Active
                 // and the pack's disk size would otherwise not add up.
                 if let table = backend.memoryPlan?.ngramTableStreamedBytes,
                    table > 0

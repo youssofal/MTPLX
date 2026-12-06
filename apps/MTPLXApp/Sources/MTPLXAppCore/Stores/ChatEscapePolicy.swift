@@ -3,8 +3,8 @@ import Foundation
 // MARK: - ChatEscapePolicy
 //
 // What Esc does on the chat surface, decided in one place. Esc used to
-// be bound twice — the close-chat button and the Stop Generating menu
-// item both claimed it, the menu item only while a reply streamed — so
+// be bound twice - the close-chat button and the Stop Generating menu
+// item both claimed it, the menu item only while a reply streamed - so
 // which one fired depended on responder order and the key could close
 // the surface when the user meant to stop a runaway generation, or the
 // reverse. Now a single binding asks this policy: a streaming reply is

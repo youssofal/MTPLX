@@ -340,11 +340,11 @@ final class Qwen4FamilyTests: XCTestCase {
         }
     }
 
-    /// Only Flash-Next gives up the target's depth policy (its verify is
-    /// compiled for depth 3 alone). The released Qwen 4 families have no such
-    /// lock (family_settings `compiled_verify_depths` is None), so Pi and
-    /// Hermes keep the expected-value policy their preset names.
-    func testQwen4KeepsTheTargetsDepthPolicyAndFlashNextDoesNot() throws {
+    /// The whole Qwen 4 generation launches at its fixed depth: no target
+    /// preset names an adaptive policy for it (3.0). Pi and Hermes keep
+    /// their expected-value policy on the Qwen 3.x models, and an explicit
+    /// choice under Advanced Settings still reaches a Qwen 4 launch.
+    func testNoTargetPresetNamesAnAdaptivePolicyForTheQwen4Generation() throws {
         let builder = MTPLXCommandBuilder(environment: [:])
         func policy(_ model: String, _ target: LaunchTarget) throws -> String? {
             let command = try builder.buildServeCommand(
@@ -355,22 +355,27 @@ final class Qwen4FamilyTests: XCTestCase {
             return value(after: "--adaptive-policy", in: command.arguments)
         }
         for target in [LaunchTarget.pi, .hermes] {
+            for model in [
+                "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+                "Youssofal/Qwen4-27B-MTPLX-Optimized-Speed",
+                "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
+            ] {
+                XCTAssertNil(try policy(model, target), "\(target.rawValue) / \(model)")
+            }
             XCTAssertEqual(
-                try policy("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", target),
-                "expected_value",
-                target.rawValue
-            )
-            XCTAssertEqual(
-                try policy("Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed", target),
                 try policy("Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed", target),
-                target.rawValue
-            )
-            XCTAssertNotEqual(
-                try policy("Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed", target),
                 "expected_value",
                 target.rawValue
             )
         }
+
+        var chosen = MTPLXAppConfiguration(
+            executablePath: "/usr/bin/env",
+            model: "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+        )
+        chosen.setAdaptiveDepthOverride(true)
+        let command = try builder.buildServeCommand(configuration: chosen, target: .pi, launchID: "t")
+        XCTAssertEqual(value(after: "--adaptive-policy", in: command.arguments), "expected_value")
     }
 
     /// A sampler the user set in Settings for this family still rides on the

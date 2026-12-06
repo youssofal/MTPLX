@@ -9,7 +9,7 @@ import MTPLXAppCore
 // full reasoning transcript captured live during the run.
 //
 // Jet Chrome: piano-black surfaces, off-white type, semantic status
-// accents (success / danger / warning) reserved for the verdict only —
+// accents (success / danger / warning) reserved for the verdict only -
 // no purple, no AI-slop gradient. The verdict hero springs in on appear
 // for a bit of dopamine without turning the panel into a toy.
 
@@ -107,7 +107,7 @@ struct BenchQuestionDetail: View {
                     .font(.system(size: 20, weight: .heavy, design: .rounded))
                     .foregroundStyle(accent)
                 HStack(alignment: .top, spacing: 10) {
-                    answerChip(label: tr("ANSWER"), value: result.extracted.map(String.init) ?? "—", tint: accent)
+                    answerChip(label: tr("ANSWER"), value: result.extracted.map(String.init) ?? "--", tint: accent)
                     answerChip(label: tr("EXPECTED"), value: String(result.problem.answer), tint: Brand.typeSecondary)
                     if let ms = result.durationMs {
                         answerChip(label: tr("TIME"), value: formattedDuration(ms), tint: Brand.typeSecondary)
@@ -170,7 +170,7 @@ struct BenchQuestionDetail: View {
         VStack(alignment: .leading, spacing: 8) {
             sectionLabel(tr("REASONING"))
             if result.reasoning.isEmpty {
-                Text(tr("The reasoning for this problem wasn't saved — reopen a problem you solved in this session to read its full working."))
+                Text(tr("The reasoning for this problem wasn't saved. Reopen a problem you solved in this session to read its full working."))
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(Brand.typeTertiary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -5,7 +5,7 @@ import MTPLXAppCore
 // MARK: - SourcesFooterView
 //
 // Where a searched turn's web sources live: ONE quiet capsule under
-// the answer — "12 sources" — that expands in place into the numbered
+// the answer - "12 sources" - that expands in place into the numbered
 // domain pills on click. Collapsed by default so a searched answer
 // ends in a single tidy line instead of a wall of websites
 // (2026-07-03 chat-UX redesign; the always-on pill wall was the

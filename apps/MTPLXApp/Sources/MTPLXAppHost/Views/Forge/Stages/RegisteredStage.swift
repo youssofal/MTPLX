@@ -46,7 +46,7 @@ struct RegisteredStage: View {
     //
     // On reach (not on Use-it-now), the forged model is persisted to
     // `AppConfiguration.customModels` so the chrome-strip model
-    // picker surfaces it for switching from anywhere in the app —
+    // picker surfaces it for switching from anywhere in the app -
     // not only from the Forge tab. Idempotent: `rememberForgedModel`
     // dedups by id + local path.
 
@@ -70,7 +70,7 @@ struct RegisteredStage: View {
 
     private var title: String {
         if let verification = orchestrator.state.verification, orchestrator.state.hasSpeedWinningVerification {
-            return tr("Forged — %.2f× faster than baseline", verification.multiplierVsAr)
+            return tr("Forged: %.2f× faster than baseline", verification.multiplierVsAr)
         }
         return tr("Forged")
     }

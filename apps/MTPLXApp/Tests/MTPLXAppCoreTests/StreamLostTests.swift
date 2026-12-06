@@ -5,8 +5,8 @@ import XCTest
 
 // MARK: - StreamLostTests
 //
-// A reply the daemon never finished — the process died or the
-// connection was cut mid-generation — ends the client's byte stream
+// A reply the daemon never finished - the process died or the
+// connection was cut mid-generation - ends the client's byte stream
 // with no terminal chunk. URLSession reports that as a normal end for
 // a clean close AND for an HTTP/1.1 chunked body cut before its
 // terminating chunk (both reproduced here against the scripted
@@ -93,7 +93,7 @@ final class StreamLostTests: XCTestCase {
 
         XCTAssertEqual(viewModel.lastError, .streamLost)
         XCTAssertTrue(viewModel.canRetryLastUserMessage)
-        // Nothing arrived, so there is nothing to file — same as a
+        // Nothing arrived, so there is nothing to file - same as a
         // transport error before the first token.
         XCTAssertTrue(try persistedAssistantMessages(in: container, conversationID: conversation.id).isEmpty)
         XCTAssertEqual(viewModel.visibleMessages.map(\.role), [.user])

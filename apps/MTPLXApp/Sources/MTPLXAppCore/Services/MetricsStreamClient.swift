@@ -29,7 +29,7 @@ public struct SSEMessage: Equatable, Sendable {
 }
 
 /// Incremental SSE framing: feed bytes, get complete messages. Two
-/// compares and an array append per byte — replaces the per-byte
+/// compares and an array append per byte - replaces the per-byte
 /// Data.append + delimiter rescan + whole-event Foundation re-split
 /// that burned ~15% of a core at the 10 Hz snapshot rate (2026-08-17
 /// field regression). NOT built on `AsyncLineSequence`: that SKIPS

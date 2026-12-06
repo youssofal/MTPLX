@@ -160,28 +160,34 @@ struct DownloadStep: View {
         let eta = progress?.etaSeconds
         let stalled = progress?.stalledSeconds ?? 0
         return HStack(spacing: 16) {
-            if let message = progress?.statusMessage, !message.isEmpty {
-                Text(message)
+            if let retry = progress?.retry, orchestrator.isDownloading {
+                // The CLI is trying again on its own. The wait replaces the
+                // speed and the ETA; the download is still running.
+                DownloadRetryLine(retry: retry)
+            } else {
+                if let message = progress?.statusMessage, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(stalled >= 30 ? Brand.warning : Brand.typeSecondary)
+                }
+                Text(formatRate(rate))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(stalled >= 30 ? Brand.warning : Brand.typeSecondary)
-            }
-            Text(formatRate(rate))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
-                .monospacedDigit()
-            if stalled == 0, let eta, eta > 0 {
-                Text(tr("ETA %@", formatDuration(eta)))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Brand.typeTertiary)
+                    .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
                     .monospacedDigit()
-            }
-            if stalled >= 30 {
-                Label(
-                    tr("Stalled for %llds, checking Hugging Face…", stalled),
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption2)
-                .foregroundStyle(Brand.warning)
+                if stalled == 0, let eta, eta > 0 {
+                    Text(tr("ETA %@", formatDuration(eta)))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Brand.typeTertiary)
+                        .monospacedDigit()
+                }
+                if stalled >= 30 {
+                    Label(
+                        tr("Stalled for %llds, checking Hugging Face…", stalled),
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(Brand.warning)
+                }
             }
             Spacer()
         }
@@ -262,7 +268,7 @@ struct DownloadStep: View {
     }
 
     private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "—" }
+        if bytesPerSecond < 1024 { return "--" }
         let mbps = bytesPerSecond / 1_048_576.0
         return tr("%.1f MB/s", mbps)
     }

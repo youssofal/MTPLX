@@ -5,10 +5,10 @@ import MTPLXAppCore
 //
 // HF upload flow. Three logical sections in one column:
 //
-//   1. Identity — token paste (or "use saved" pill) + handle field,
+//   1. Identity - token paste (or "use saved" pill) + handle field,
 //      both persisted in Keychain / AppConfiguration respectively
-//   2. Destination — repo name + visibility radio + license dropdown
-//   3. README preview — auto-generated from runtime metadata + a
+//   2. Destination - repo name + visibility radio + license dropdown
+//   3. README preview - auto-generated from runtime metadata + a
 //      collapsible "edit" mode for users who want to tweak
 //
 // Primary CTA flips between "Publish" / "Cancel upload" depending on
@@ -39,7 +39,7 @@ struct PublishStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Publish to Hugging Face"),
-            subtitle: tr("Share your build with the world. Your token stays in the macOS Keychain — never on disk."),
+            subtitle: tr("Share your build with the world. Your token stays in the macOS Keychain, never on disk."),
             step: .publishing,
             symbol: "arrow.up.right.circle.fill",
             symbolTint: Brand.accentChrome,

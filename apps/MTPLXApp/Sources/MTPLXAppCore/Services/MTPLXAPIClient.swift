@@ -33,17 +33,17 @@ public struct MTPLXAPIClient: Sendable {
     /// Liveness truth for the daemon watchdog.
     ///
     /// `healthy` carries the decoded payload. `aliveUndecodable` means the
-    /// daemon answered 2xx but the payload failed the app's Codable schema —
+    /// daemon answered 2xx but the payload failed the app's Codable schema -
     /// the process is provably alive, so the watchdog must NOT count it as
     /// a miss (2026-07-06 incident: an idle-postcommit grew `/health` by one
     /// bank entry, the decode threw, two `try?`-swallowed probes counted as
     /// misses, and the app reaped a daemon that was answering 200 in 14 ms).
-    /// `unreachable` is a transport failure, non-2xx, or deadline timeout —
+    /// `unreachable` is a transport failure, non-2xx, or deadline timeout -
     /// the only states that may count toward reaping.
     public enum LivenessProbeResult: Sendable {
         case healthy(HealthPayload)
         case aliveUndecodable(String)
-        /// The daemon answered 401/403 — provably alive, credentials wrong.
+        /// The daemon answered 401/403 - provably alive, credentials wrong.
         /// An API-key mismatch is an app configuration bug and never
         /// grounds to reap a serving process (liveness = transport truth).
         case aliveUnauthorized
@@ -54,7 +54,7 @@ public struct MTPLXAPIClient: Sendable {
     ///
     /// A wedged daemon can hold an accepted connection open without
     /// ever answering, which surfaces as a request that neither
-    /// completes nor fails — the watchdog would never count a miss
+    /// completes nor fails - the watchdog would never count a miss
     /// (QA-114's stale-green hole). Racing the probe against a hard
     /// deadline turns "no answer in time" into a definite miss; the
     /// losing side is cancelled.
@@ -98,7 +98,7 @@ public struct MTPLXAPIClient: Sendable {
     ///
     /// Probes must fail independently of everything else the app has
     /// in flight: the shared session's connection pool can be
-    /// saturated — or wedged — by streams and long requests, leaving a
+    /// saturated - or wedged - by streams and long requests, leaving a
     /// probe queued with no error and no timeout. A dedicated
     /// single-connection ephemeral session with tight timeouts keeps
     /// probe latency a readout of daemon health rather than of

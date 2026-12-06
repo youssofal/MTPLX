@@ -15,6 +15,9 @@ import MTPLXAppCore
 
 struct TuneStep: View {
     @ObservedObject var orchestrator: OnboardingOrchestrator
+    /// Set when the finished setup could not be written to disk. The step
+    /// stays open with the reason, and its button saves again.
+    var saveFailure: String? = nil
     let onFinish: () -> Void
     @State private var hasAutoStarted: Bool = false
 
@@ -26,7 +29,14 @@ struct TuneStep: View {
             stepCount: OnboardingStep.allCases.count,
             onBack: orchestrator.isTuning ? nil : { orchestrator.returnToModelPick() },
             primary: { primaryButton },
-            content: { content }
+            content: {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let saveFailure {
+                        saveFailureBanner(saveFailure)
+                    }
+                    content
+                }
+            }
         )
         .onAppear { onAppearStart() }
     }
@@ -57,7 +67,12 @@ struct TuneStep: View {
     @ViewBuilder
     private var primaryButton: some View {
         if !supportsTune || orchestrator.tuneResult != nil {
-            OnboardingPrimaryButton(tr("Open Dashboard")) { onFinish() }
+            // After a failed save the same button saves again: the setup
+            // is still in memory, so nothing is downloaded or tuned twice.
+            OnboardingPrimaryButton(saveFailure == nil ? tr("Open Dashboard") : tr("Save and open Dashboard")) {
+                onFinish()
+            }
+            .accessibilityIdentifier("onboarding.finish")
         } else if orchestrator.isTuning {
             OnboardingPrimaryButton(tr("Stop")) { orchestrator.cancelTune() }
         } else if orchestrator.tuneFailure != nil {
@@ -160,7 +175,7 @@ struct TuneStep: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Brand.typeSecondary)
             } else {
-                Text("—")
+                Text("--")
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Brand.typeTertiary)
             }
@@ -351,7 +366,7 @@ struct TuneStep: View {
     }
 
     /// Same hairline-outline chip vocabulary as `ModelPickStep.badge`
-    /// and `ModelPickerOverlay.statusBadge` — caption2 medium SF Pro,
+    /// and `ModelPickerOverlay.statusBadge` - caption2 medium SF Pro,
     /// 7/2 padding, separator stroke, no fill. Monospaced semibold
     /// at 10pt read as a stamp; SF Pro at caption2 reads as the
     /// macOS-native chrome label the result panel needs.
@@ -367,19 +382,35 @@ struct TuneStep: View {
             )
     }
 
+    /// The finished setup could not be written. Says so, says what is safe,
+    /// and leaves the button below to save again.
+    private func saveFailureBanner(_ reason: String) -> some View {
+        noticeBanner(
+            title: tr("Couldn't save your setup"),
+            // The system's reason first, then what is safe, on its own line.
+            message: reason + "\n"
+                + tr("Your model and tuning are kept, so nothing is downloaded again. Press the button below to save again.")
+        )
+        .accessibilityIdentifier("onboarding.save-failure")
+    }
+
     private func failureBanner(_ message: String) -> some View {
+        noticeBanner(title: tr("Tuning didn't finish"), message: message)
+    }
+
+    private func noticeBanner(title: String, message: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 14))
                 .foregroundStyle(Brand.warning)
             VStack(alignment: .leading, spacing: 4) {
-                Text(tr("Tuning didn't finish"))
+                Text(title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeHi)
                 Text(message)
                     .font(.system(size: 11))
                     .foregroundStyle(Brand.typeSecondary)
-                    .lineLimit(3)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -428,7 +459,7 @@ struct TuneStep: View {
     // MARK: - Formatting
 
     private func formatTokS(_ tokS: Double) -> String {
-        if tokS <= 0 { return "—" }
+        if tokS <= 0 { return "--" }
         return tr("%.1f tok/s", tokS)
     }
 }

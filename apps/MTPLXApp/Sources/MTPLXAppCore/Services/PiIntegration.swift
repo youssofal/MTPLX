@@ -401,7 +401,7 @@ public struct PiIntegration: Sendable {
     /// session's current entry, and strips exactly the output ceiling Pi
     /// generates for the configured model (the `maxTokens` MTPLX advertises
     /// for it) while leaving explicit user caps alone. Regenerated with the
-    /// current model id and window on every sync — a stale pin here silently
+    /// current model id and window on every sync - a stale pin here silently
     /// disarms both hooks.
     static func settingsExtensionSource() -> String {
         """
@@ -630,8 +630,8 @@ public struct PiIntegration: Sendable {
 
     /// User-preserving merge of the MTPLX provider block (#282 clobber fix,
     /// mirrors `mtplx.pi.merge_pi_provider_config`). MTPLX owns the
-    /// connection identity — baseUrl/api/apiKey/authHeader and the
-    /// x-mtplx-client header — because ports move between launches, and the
+    /// connection identity - baseUrl/api/apiKey/authHeader and the
+    /// x-mtplx-client header - because ports move between launches, and the
     /// `compat` keys it writes, its transport contract with Pi. Every
     /// other key the user edited wins; model entries merge by id, and
     /// user-added models or fields (vision input, custom thinkingLevelMap,
@@ -749,7 +749,7 @@ public struct PiIntegration: Sendable {
             : ["minimal": .null, "xhigh": .string("xhigh")]
         // Mirrors the CLI provider block (mtplx/pi.py build_pi_provider_config):
         // the Qwen thinking format makes Pi 0.84.x serialize exactly the
-        // request fields the MTPLX server accepts — top-level enable_thinking
+        // request fields the MTPLX server accepts - top-level enable_thinking
         // plus reasoning_effort mapped through thinkingLevelMap. The server
         // narrows effort to the loaded family's declared tiers; Pi's default
         // level is "medium", the Qwen 3.8 family coding default.

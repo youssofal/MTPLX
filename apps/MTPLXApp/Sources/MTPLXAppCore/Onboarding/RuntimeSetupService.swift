@@ -88,7 +88,7 @@ public struct RuntimeSetupRow: Equatable, Sendable, Identifiable {
 public struct RuntimeSetupOutcome: Equatable, Sendable {
     public var rows: [RuntimeSetupRow]
     /// True when the app-usable runtime is installed and satisfies
-    /// the version floor — the only hard requirement to continue.
+    /// the version floor - the only hard requirement to continue.
     public var engineReady: Bool
     public var executablePath: String?
 
@@ -112,7 +112,7 @@ public enum RuntimeSetupEvent: Equatable, Sendable {
 // Runs the onboarding "Setting up MTPLX" step: installs the
 // app-owned engine from the bundled wheel, makes fan control
 // available for honest tuning, and syncs a pre-existing global CLI.
-// Idempotent and fast when everything is already in place — the
+// Idempotent and fast when everything is already in place - the
 // engine check is one `mtplx --version`, fan control one
 // `mtplx max --status`.
 //
@@ -122,15 +122,15 @@ public enum RuntimeSetupEvent: Equatable, Sendable {
 // - Fan control failure degrades to a warning (tuning falls back to
 //   safe defaults; the tuner re-checks before measuring anyway).
 // - Terminal CLI: the user's terminal always ends up with a current
-//   `mtplx` — never a suggestion to fix it themselves. No CLI →
+//   `mtplx` - never a suggestion to fix it themselves. No CLI →
 //   install the shim (`~/.mtplx/bin/mtplx` wrapper around the app engine
 //   plus a PATH line in `~/.zshrc`, no sudo, user-local shim). Stale
 //   Homebrew → upgraded through brew; if brew fails, the shim
 //   shadows it. Stale anything else (pip, custom, unreadable) → the
 //   shim shadows it in place; their file is never touched. The one
-//   hands-off case is a CLI *newer* than the app — that's theirs.
+//   hands-off case is a CLI *newer* than the app - that's theirs.
 //   Source checkouts are dev setups and stay untouched. CLI problems
-//   never block — the app itself always resolves its own venv first.
+//   never block - the app itself always resolves its own venv first.
 
 public struct RuntimeSetupService: Sendable {
     /// Installer callbacks supply localization keys so stored snapshots follow language changes.
@@ -174,7 +174,7 @@ public struct RuntimeSetupService: Sendable {
             let worker = Task.detached(priority: .userInitiated) {
                 continuation.yield(.rows(rows.ordered()))
 
-                // Phase 1 — engine (blocking).
+                // Phase 1 - engine (blocking).
                 rows.updateLocalized(.engine, .running, "Checking MTPLX runtime")
                 continuation.yield(.rows(rows.ordered()))
                 let executable: URL
@@ -212,7 +212,7 @@ public struct RuntimeSetupService: Sendable {
                 }
                 continuation.yield(.rows(rows.ordered()))
 
-                // Phase 2 — fan control (warning-only).
+                // Phase 2 - fan control (warning-only).
                 if Task.isCancelled {
                     continuation.finish()
                     return
@@ -235,20 +235,20 @@ public struct RuntimeSetupService: Sendable {
                         rows.updateLocalized(
                             .fanControl,
                             .warning,
-                            "Fan control unavailable — tuning will use safe defaults."
+                            "Fan control unavailable. Tuning will use safe defaults."
                         )
                     } else {
                         rows.updateLocalized(
                             .fanControl,
                             .warning,
-                            "Fan control unavailable — tuning will use safe defaults. (%@)",
+                            "Fan control unavailable. Tuning will use safe defaults. (%@)",
                             arguments: [message]
                         )
                     }
                 }
                 continuation.yield(.rows(rows.ordered()))
 
-                // Phase 3 — terminal CLI install/sync (best-effort).
+                // Phase 3 - terminal CLI install/sync (best-effort).
                 if Task.isCancelled {
                     continuation.finish()
                     return
@@ -301,7 +301,7 @@ public struct RuntimeSetupService: Sendable {
         }
 
         // The user's login shell is the only honest oracle for which
-        // executable `mtplx` actually runs in their terminal — the app's
+        // executable `mtplx` actually runs in their terminal - the app's
         // Finder-launched PATH lacks the shell rc's /opt/homebrew/bin
         // ordering and certified a false green (2026-08-28 receipt: setup
         // said "Up to date (2.10.0)" while `command -v MTPLX` served the
@@ -312,7 +312,7 @@ public struct RuntimeSetupService: Sendable {
         ) ?? MTPLXCommandBuilder.detectGlobalCLIExecutable(
             environment: processEnvironment
         ) else {
-            // No user-managed CLI anywhere — install the terminal
+            // No user-managed CLI anywhere - install the terminal
             // command ourselves (symlink + PATH line, no sudo).
             do {
                 let installedNow = try installTerminalShim(engineExecutable: engineExecutable)
@@ -320,7 +320,7 @@ public struct RuntimeSetupService: Sendable {
                     .globalCLI,
                     .done,
                     installedNow
-                        ? "Installed the mtplx command — open a new terminal to use it."
+                        ? "Installed the mtplx command. Open a new terminal to use it."
                         : "mtplx command ready."
                 )
             } catch {
@@ -345,7 +345,7 @@ public struct RuntimeSetupService: Sendable {
             environment: processEnvironment
         )
         guard let version = rawVersion.flatMap(MTPLXSemanticVersion.init) else {
-            // A CLI we can't even version is broken for the user too —
+            // A CLI we can't even version is broken for the user too -
             // shadow it with the shim so their terminal serves the
             // current engine. Their file stays where it is.
             do {
@@ -353,7 +353,7 @@ public struct RuntimeSetupService: Sendable {
                 rows.updateLocalized(
                     .globalCLI,
                     .done,
-                    "Replaced an unreadable mtplx at %@ — open a new terminal to use the updated command.",
+                    "Replaced an unreadable mtplx at %@. Open a new terminal to use the updated command.",
                     arguments: [globalCLI.path]
                 )
             } catch {
@@ -373,7 +373,7 @@ public struct RuntimeSetupService: Sendable {
             rows.updateLocalized(
                 .globalCLI,
                 .done,
-                "Up to date (%@) — %@",
+                "Up to date (%@): %@",
                 arguments: [String(describing: version), kind.displayName]
             )
             publish()
@@ -441,7 +441,7 @@ public struct RuntimeSetupService: Sendable {
             )
             publish()
         case .pipLike, .appOwned, .custom, .missing:
-            // Don't tell the user their CLI is stale — make it current.
+            // Don't tell the user their CLI is stale - make it current.
             // The shim shadows the old install on PATH; their file is
             // never modified or removed.
             shimOverStaleCLI(
@@ -605,7 +605,7 @@ public struct RuntimeSetupService: Sendable {
         if !existing.contains(".mtplx/bin") {
             let block = """
 
-            # Added by MTPLX.app — terminal command
+            # Added by MTPLX.app (terminal command)
             export PATH="$HOME/.mtplx/bin:$PATH"
             """
             // Append through a file handle, never an atomic rewrite (#292):

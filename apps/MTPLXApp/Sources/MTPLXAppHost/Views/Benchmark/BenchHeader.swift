@@ -36,7 +36,7 @@ struct BenchHeader: View {
     let onResume: () -> Void
     let onCancel: () -> Void
 
-    /// Wordmark + hero chip only when there's comfortable room — they're
+    /// Wordmark + hero chip only when there's comfortable room - they're
     /// pure identity and the first thing to drop when space is tight.
     private var showsBranding: Bool { availableWidth >= 820 }
     /// The live stats cluster yields next, before the title is touched.
@@ -81,7 +81,7 @@ struct BenchHeader: View {
                 }
         }
         .buttonStyle(.plain)
-        .help(tr("Close (Esc). The run keeps going — press Cmd+B to bring it back."))
+        .help(tr("Close (Esc). The run keeps going. Press Cmd+B to bring it back."))
         .accessibilityLabel(tr("Close benchmark"))
         .accessibilityHint(tr("Hides this view. The run keeps going. Press Cmd+B to reopen."))
     }
@@ -140,7 +140,7 @@ struct BenchHeader: View {
             )
             BenchHeaderStat(
                 label: tr("RESOLVED"),
-                value: total > 0 ? "\(resolved) / \(total)" : "—"
+                value: total > 0 ? "\(resolved) / \(total)" : "--"
             )
             BenchHeaderStat(
                 label: trailingStatLabel,
@@ -239,8 +239,8 @@ struct BenchHeader: View {
         if state == .cancelled {
             return tr("%lld correct", score)
         }
-        guard let accuracy else { return "—" }
-        return percentFormatter.string(from: NSNumber(value: accuracy)) ?? "—"
+        guard let accuracy else { return "--" }
+        return percentFormatter.string(from: NSNumber(value: accuracy)) ?? "--"
     }
 
     private var trailingStatLabel: String {

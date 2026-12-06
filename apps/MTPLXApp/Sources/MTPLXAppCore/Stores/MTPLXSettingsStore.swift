@@ -28,15 +28,20 @@ public enum SettingsRecoveryNotice: Equatable, Sendable {
 public struct SettingsLoadResult: Sendable {
     public var configuration: MTPLXAppConfiguration
     public var degradedFields: [SettingsDecodeIssue]
+    /// Values the load moved to their replacement (a retired tier), one
+    /// log line each. The loader rewrites the file when there are any.
+    public var migrationNotes: [String]
     public var recovery: SettingsRecoveryNotice?
 
     public init(
         configuration: MTPLXAppConfiguration,
         degradedFields: [SettingsDecodeIssue] = [],
+        migrationNotes: [String] = [],
         recovery: SettingsRecoveryNotice? = nil
     ) {
         self.configuration = configuration
         self.degradedFields = degradedFields
+        self.migrationNotes = migrationNotes
         self.recovery = recovery
     }
 }
@@ -175,7 +180,11 @@ public struct MTPLXSettingsStore: Sendable {
         let issues = SettingsDecodeIssues()
         do {
             let configuration = try load(reporting: issues)
-            return SettingsLoadResult(configuration: configuration, degradedFields: issues.all)
+            return SettingsLoadResult(
+                configuration: configuration,
+                degradedFields: issues.all,
+                migrationNotes: issues.allNotes
+            )
         } catch {
             let reason = SettingsDecodeIssue.describe(error)
             let recovery: SettingsRecoveryNotice

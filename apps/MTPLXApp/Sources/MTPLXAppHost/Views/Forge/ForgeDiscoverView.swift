@@ -8,10 +8,10 @@ import MTPLXAppCore
 // `mtplx forge discover --json` via ForgeDiscoveryService.
 //
 // Three states the view rotates through:
-//   • loading        — initial fetch in flight (skeleton + spinner)
-//   • loaded(entries) — grid of DiscoveryCards (empty if HF returned
+//   • loading        - initial fetch in flight (skeleton + spinner)
+//   • loaded(entries) - grid of DiscoveryCards (empty if HF returned
 //                       zero matches)
-//   • error(.hfUnreachable / .backendNotAvailable / .other) —
+//   • error(.hfUnreachable / .backendNotAvailable / .other) -
 //                       explicit empty state with Retry button
 //
 // In-session in-memory cache: once the entries are fetched they stay
@@ -49,7 +49,7 @@ struct ForgeDiscoverView: View {
     @State private var filter: OwnershipFilter = .all
     @State private var searchText: String = ""
 
-    /// MTPLX's verified creator handle. This is the project author —
+    /// MTPLX's verified creator handle. This is the project author -
     /// every model under `huggingface.co/youssofal/...` is the
     /// canonical, MTPLX-team-published artifact, so every user of
     /// the app sees these cards with the verified-blue badge. NOT a
@@ -114,7 +114,7 @@ struct ForgeDiscoverView: View {
     }
 
 
-    /// Search field for the discover list — filters the loaded results
+    /// Search field for the discover list - filters the loaded results
     /// in-memory by model name, creator, or repo. Clears with the inline
     /// button. Jet Chrome: piano card surface, hairline border, no purple.
     private var searchField: some View {
@@ -152,7 +152,7 @@ struct ForgeDiscoverView: View {
 
     /// Two-segment pill (All / Mine) sitting next to Refresh. The
     /// Mine segment is disabled when the user hasn't published yet
-    /// (no `huggingFaceHandle` configured) — the tooltip explains
+    /// (no `huggingFaceHandle` configured) - the tooltip explains
     /// where to set it instead of silently doing nothing.
     private var ownershipFilterPill: some View {
         HStack(spacing: 2) {
@@ -233,7 +233,7 @@ struct ForgeDiscoverView: View {
             EmptyStateView(
                 symbol: "globe",
                 title: tr("No MTPLX models on Hugging Face yet"),
-                message: tr("Be the first — head to Create and build one.")
+                message: tr("Be the first. Head to Create and build one.")
             )
         }
     }
@@ -288,8 +288,8 @@ struct ForgeDiscoverView: View {
 
     /// `true` when an entry is published by MTPLX's verified creator
     /// (Youssofal). Drives the blue checkmark badge on the card AND
-    /// the "yours-first" pinning in the All listing. Hardcoded —
-    /// not a per-user setting — so every install of the app shows
+    /// the "yours-first" pinning in the All listing. Hardcoded -
+    /// not a per-user setting - so every install of the app shows
     /// the same set of verified models with the same badge.
     private func isVerifiedCreator(_ entry: DiscoveryEntry) -> Bool {
         entry.owner.lowercased() == Self.verifiedCreatorHandle
@@ -375,8 +375,8 @@ struct ForgeDiscoverView: View {
         NSWorkspace.shared.open(url)
     }
 
-    /// "Installed" means the weights are actually on disk — not merely
-    /// registered as a custom model — so the card badge is honest.
+    /// "Installed" means the weights are actually on disk - not merely
+    /// registered as a custom model - so the card badge is honest.
     private func isAlreadyInstalled(entry: DiscoveryEntry) -> Bool {
         if let opt = MTPLXModelOption.option(matching: entry.repo) {
             return opt.isInstalled(in: backend.configuration.modelLibrary)

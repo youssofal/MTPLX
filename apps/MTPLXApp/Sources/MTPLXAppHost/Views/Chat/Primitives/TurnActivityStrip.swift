@@ -16,7 +16,7 @@ import MTPLXAppCore
 //
 // Rules:
 //   - Chips sit BESIDE each other (never stacked) and hug their
-//     content — the classic chunky capsules (founder reverted the
+//     content - the classic chunky capsules (founder reverted the
 //     brief equal-width experiment on sight, 2026-07-03 ~02:50).
 //   - Exactly one well below the row. While streaming it auto-follows
 //     the active tool (thinking → thought lines, searching → query
@@ -68,7 +68,7 @@ struct TurnActivityStrip<ThoughtWell: View, SearchWell: View>: View {
         }
     }
 
-    /// A well only opens for a chip that exists — a stale `.search`
+    /// A well only opens for a chip that exists - a stale `.search`
     /// selection on a turn that never searched renders as closed.
     private var activeDetail: TurnActivityModel.Detail {
         switch expandedDetail {
@@ -191,7 +191,7 @@ struct SearchActivityWell: View {
 // MARK: - Thought wells
 //
 // The 72pt / 3-line fading tail viewport and its line shaping are the
-// Aphanes V2 port previously hosted in ThinkingCard — constants and
+// Aphanes V2 port previously hosted in ThinkingCard - constants and
 // ramp values carried over verbatim (they were hand-tuned there).
 
 enum ThoughtViewportMetrics {

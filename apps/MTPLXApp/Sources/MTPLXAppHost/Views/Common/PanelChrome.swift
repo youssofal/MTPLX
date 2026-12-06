@@ -5,7 +5,7 @@ import SwiftUI
 // Canonical Jet Chrome panel. The chrome panel gradient + 3-stop chrome
 // stroke + real elevation that was previously hand-rolled at four
 // different sites (BenchmarkOverlay panel chrome, BenchLiveCard chrome,
-// BenchSummaryCard chrome, ForgeCreateView stage shell) — pulled into a
+// BenchSummaryCard chrome, ForgeCreateView stage shell) - pulled into a
 // single primitive so every panel reads with the same surface tone,
 // the same hairline weight, and the same drop shadow.
 //

@@ -9,14 +9,14 @@ import MTPLXAppCore
 // Markdown renderer for assistant bubbles. Settled bubbles render fully;
 // the live streaming path promotes frozen fence-safe blocks to the same
 // settled pipeline (rendered once, cached by Equatable text) while the
-// growing tail stays plain text — markdown during streaming with no
+// growing tail stays plain text - markdown during streaming with no
 // per-token parsing cost.
 
 struct AssistantMarkdownView: View {
     let content: String
     let isStreaming: Bool
     /// Performance mode (founder contract 2026-07-31): when the
-    /// performance lock is on, markdown and syntax coloring are OFF —
+    /// performance lock is on, markdown and syntax coloring are OFF -
     /// everything renders as plain text.
     let plainTextOnly: Bool
 
@@ -213,7 +213,7 @@ private struct AssistantProseLine: Identifiable, Equatable {
         while cursor < rawLines.count {
             let trimmed = rawLines[cursor].trimmingCharacters(in: .whitespaces)
             // Pipe tables: a run of |-prefixed lines. ("markdown doesn't
-            // even work" — the settled flappy answer showed raw
+            // even work" - the settled flappy answer showed raw
             // | Feature | Details | pipes, 2026-07-31.)
             if trimmed.hasPrefix("|"), trimmed.hasSuffix("|"), trimmed.count > 2 {
                 var tableLines: [String] = []
@@ -468,7 +468,7 @@ private struct MathDisplayLineView: View {
 // MARK: - AssistantTableView
 
 /// Settled-transcript pipe table. Parsed once per prose block (cached
-/// with the block), laid out with Grid — no live-streaming cost, since
+/// with the block), laid out with Grid - no live-streaming cost, since
 /// tables only render through the settled pipeline.
 private struct AssistantTableView: View {
     let rows: [[String]]
@@ -477,7 +477,7 @@ private struct AssistantTableView: View {
     var body: some View {
         // NOT Grid, NOT a horizontal ScrollView. Both shipped smushed
         // rows (2026-08-17 field bug, verified live twice): Grid sizes
-        // rows before flexible wrapping cells resolve their heights —
+        // rows before flexible wrapping cells resolve their heights -
         // cells then draw their full wrapped height over a single-line
         // row pitch. A VStack of top-aligned HStack rows with equal
         // flexible columns cannot overlap by construction: row height
@@ -526,7 +526,7 @@ private struct AssistantTableView: View {
         // neighbour (the "pile of overlapping text"). Convert <br> variants to
         // real newlines at this single choke point so cells wrap. Comparison
         // operators ("a < b") are untouched: the pattern requires "br".
-        // Deliberately <br>-only — other raw tags (<b>, <span>) still render
+        // Deliberately <br>-only - other raw tags (<b>, <span>) still render
         // raw; strip-all would mangle "<"/">", so grow an allowlist if needed.
         let readable = text.replacingOccurrences(
             of: #"<br\s*/?>"#,
@@ -690,11 +690,11 @@ private enum AssistantCodeMetrics {
 
 /// Append-only lex-state chain for the currently OPEN fence card. The
 /// interior only grows at its tail while a fence streams, but the view
-/// used to re-lex the WHOLE interior per body evaluation — O(fence
+/// used to re-lex the WHOLE interior per body evaluation - O(fence
 /// lines) of cache-key interpolation per frame, a top term of the
 /// 2026-08-17 streaming-freeze field regression. Prefix identity is
 /// (block id, utf8 length): frozen blocks never change text, a segment
-/// merge changes both, and a document reset restarts ids — all diverge
+/// merge changes both, and a document reset restarts ids - all diverge
 /// the prefix and force a re-lex from the divergence point only.
 @MainActor
 final class StreamingFenceLexChain {
@@ -717,7 +717,7 @@ struct StreamingAssistantMarkdownView: View {
     let document: StreamingDocumentStore
     var fallbackText: String = ""
     /// Performance mode: no markdown promotion, no code card, no
-    /// syntax coloring — the pure plain-line stream.
+    /// syntax coloring - the pure plain-line stream.
     var plainTextOnly: Bool = false
 
     var body: some View {
@@ -795,7 +795,7 @@ struct StreamingAssistantMarkdownView: View {
             return derived
         }
         // Consumes the fence counts stamped on the blocks at
-        // construction — recounting text here was O(document) per frame.
+        // construction - recounting text here was O(document) per frame.
         let classification = StreamingMarkdownBlockSafety.classifyRoles(blocks)
         let base = blocks.startIndex
         let count = blocks.count
@@ -853,7 +853,7 @@ struct StreamingAssistantMarkdownView: View {
                     // prefix rows cost two Int compares each; only rows
                     // past the divergence point (in practice: none, or
                     // the just-frozen line) actually re-lex. The LAST
-                    // interior row is the growing tail — its end state
+                    // interior row is the growing tail - its end state
                     // feeds nothing this frame, so it is never lexed
                     // here; it lexes once on the frame after it freezes.
                     if let lexChain, lexChain.language != language {
@@ -1225,7 +1225,7 @@ struct StreamingAssistantMarkdownView: View {
 /// publish a bounded height ramp for the open fence (six 4-line steps to the
 /// full slot), the one fence-close handoff, and normal prose changes.
 // Internal (not private): the Host flatness tests drive this model and the
-// TextKit viewport directly — they are the O(n^2) tripwires.
+// TextKit viewport directly - they are the O(n^2) tripwires.
 @MainActor
 final class StreamingRichRenderModel: ObservableObject {
     @Published private(set) var items: [StreamingRenderItem] = []
@@ -1234,15 +1234,15 @@ final class StreamingRichRenderModel: ObservableObject {
     /// capped at the count that fills the card's 420 pt slot. This is what
     /// lets the live code card grow with its content instead of reserving
     /// the whole empty slot the moment a fence opens (2026-08-19 field
-    /// report: "huge blank space it fills up"). Publishing the BUCKET —
-    /// not the line count — bounds the SwiftUI republish cost to at most
+    /// report: "huge blank space it fills up"). Publishing the BUCKET -
+    /// not the line count - bounds the SwiftUI republish cost to at most
     /// six transcript relayouts per fence, after which the slot is fixed
     /// and the transcript sleeps again.
     @Published private(set) var openFenceLineBucket = 0
 
     /// Every revision's derivation, unfiltered. The open code card's TextKit
     /// coordinator pumps its text from this; `items` above only publishes
-    /// structural changes to SwiftUI. One derivation serves both sinks —
+    /// structural changes to SwiftUI. One derivation serves both sinks -
     /// renderItems used to run twice per revision, each pass O(blocks)
     /// (streamwar 2026-08-19).
     private(set) var latestItems: [StreamingRenderItem] = []
@@ -1255,7 +1255,7 @@ final class StreamingRichRenderModel: ObservableObject {
 
     // Incremental frozen-prefix cache: between segment merges (99.7% of
     // 120 Hz frames), earlier finalized code cards and bounded prose chunks
-    // stay completely untouched — avoiding O(blocks) re-classification and
+    // stay completely untouched - avoiding O(blocks) re-classification and
     // O(chunks^2) per-tick frozen-chunk scans.
     private var frozenItems: [StreamingRenderItem] = []
     private(set) var frozenBlockCount = 0
@@ -1474,7 +1474,7 @@ final class StreamingRichRenderModel: ObservableObject {
                 // (streamwar 2026-08-19; the old per-line height bucket
                 // forced a full-transcript relayout on each of a fence's
                 // first 24 line boundaries). The card's height ramp flows
-                // through `openFenceLineBucket` instead — a separate
+                // through `openFenceLineBucket` instead - a separate
                 // published value that changes at most six times per fence.
                 guard aID == bID, aLanguage == bLanguage else { return false }
             case let (.closedCode(aID, aLanguage, aCode),
@@ -1694,11 +1694,11 @@ private struct StreamingOpenCodeCardView: View, Equatable {
         // at most six times per fence, so the transcript relayout cost
         // stays bounded (the old per-line ramp re-laid the transcript on
         // each of the first 24 lines; the interim fixed-420 slot showed a
-        // huge blank box for the fence's first seconds — 2026-08-19 field
+        // huge blank box for the fence's first seconds - 2026-08-19 field
         // report). Same formula as the settled card's codeViewportHeight,
         // so the open -> closed handoff doesn't jump. Content top-anchors
         // inside the slot (LiveTailTextSurface.anchorsTopWhenShort), and
-        // past the cap the slot is fixed again — zero per-line transcript
+        // past the cap the slot is fixed again - zero per-line transcript
         // relayout for long fences.
         min(420, max(78, CGFloat(lineBucket) * 17 + 22))
     }
@@ -1820,11 +1820,11 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
         // 2026-08-19, restoring the ebd51228 bound that 37dbd81d deleted).
         // Without it the storage holds the ENTIRE growing fence behind the
         // fixed 420 pt viewport and every draw's tail-layout query costs
-        // O(fence) — the measured line-boundary freeze. The window is
+        // O(fence) - the measured line-boundary freeze. The window is
         // anchored on the first already-rendered fragment id, so it only
         // ever extends or front-trims at existing boundaries; it is never
         // recomputed from scratch mid-stream (recomputing each frame slid
-        // the window start every line and forced full-window repaints —
+        // the window start every line and forced full-window repaints -
         // the flicker 37dbd81d chased when it removed the bound).
         let fragments: [StreamingCodeFragment]
         if coordinator.appliedLanguage == language,
@@ -1935,7 +1935,7 @@ struct StreamingCodeTextViewport: NSViewRepresentable {
     /// segments (and fence lines) once enough lines remain. Only those are
     /// safe anchors: the store never re-merges a multiline segment and never
     /// merges a fence line, so the new head's id stays findable in every
-    /// future block list. A recent single line is NOT trimmed — a later
+    /// future block list. A recent single line is NOT trimmed - a later
     /// coalesce could absorb it mid-segment, orphan the anchor, and force a
     /// full-window repaint (the flicker this design exists to avoid). Head
     /// deletion never changes the pixels of surviving lines; the surface

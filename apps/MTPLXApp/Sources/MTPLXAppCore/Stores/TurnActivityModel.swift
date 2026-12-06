@@ -2,12 +2,12 @@ import Foundation
 
 // MARK: - TurnActivityModel
 //
-// Pure presentation model for the assistant turn's activity strip —
+// Pure presentation model for the assistant turn's activity strip -
 // the row of equal-width chips ("Thought", "Searched the web") that
 // sits above the answer, plus which detail well should be open. One
 // model serves BOTH the live streaming surface and the settled
 // transcript bubble, so the moment a turn finishes the strip doesn't
-// change shape — only its captions settle (durations, ×N counts).
+// change shape - only its captions settle (durations, ×N counts).
 //
 // Kept in AppCore (no SwiftUI) so chip composition and the
 // phase→well auto-follow rules are unit-testable.

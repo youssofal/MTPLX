@@ -143,7 +143,7 @@ final class RetrievalSettingsTests: XCTestCase {
 
 /// The settings are only useful if their effect is observable: these cover the
 /// status the dashboard renders, including the states a user most needs to tell
-/// apart — configured but never loaded, loaded but unused, and actually working.
+/// apart - configured but never loaded, loaded but unused, and actually working.
 final class RetrievalStatusTests: XCTestCase {
     private func decodeStatus(_ json: String) throws -> RetrievalStatus {
         try JSONDecoder().decode(RetrievalStatus.self, from: Data(json.utf8))

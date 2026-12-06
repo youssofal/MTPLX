@@ -12,7 +12,7 @@ import XCTest
 /// mounted under `NSHostingView`, fed from a private named pasteboard so
 /// the user's clipboard is never read or written. An image or a Finder
 /// copy must reach the attachment callbacks, and Edit ▸ Paste must
-/// validate for them — a disabled Paste swallows ⌘V before `paste(_:)`
+/// validate for them - a disabled Paste swallows ⌘V before `paste(_:)`
 /// ever runs, which is exactly how the composer used to ignore
 /// screenshots.
 final class ComposerPasteTests: XCTestCase {

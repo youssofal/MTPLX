@@ -9,7 +9,7 @@ import XCTest
 // `choices[0].finish_reason == "error"` plus a top-level OpenAI-shape
 // `error` object, then `[DONE]`. Before this fix the chunk decoder
 // dropped the error object, the finish became an ordinary `.finished`,
-// and the turn was persisted as if it had completed — no message, no
+// and the turn was persisted as if it had completed - no message, no
 // Retry, and a bubble that read "Interrupted reply" at best. These pin
 // the whole path: chunk -> event -> view-model failure -> persisted
 // message the settled bubble can label.

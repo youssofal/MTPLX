@@ -48,7 +48,7 @@ struct BenchEmptyState: View {
                     .font(.system(size: 22, weight: .heavy, design: .rounded))
                     .foregroundStyle(Brand.typeBody)
 
-                Text(tr("Watch your Mac solve all 30 AIME 2026 problems live — reasoning, decode speed, and a per-question score grid as it goes."))
+                Text(tr("Watch your Mac solve all 30 AIME 2026 problems live: reasoning, decode speed, and a per-question score grid as it goes."))
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Brand.typeSecondary)
                     .fixedSize(horizontal: false, vertical: true)

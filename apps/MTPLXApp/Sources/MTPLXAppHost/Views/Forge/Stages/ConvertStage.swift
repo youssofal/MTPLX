@@ -8,9 +8,9 @@ import MTPLXAppCore
 // checklist that flips items from spinning to checked as the
 // orchestrator's per-phase progress lands:
 //
-//   • Download source       — driven by orchestrator.downloadProgress
-//   • Convert to MLX        — driven by orchestrator.convertPhases[.convert].label == "to_mlx"
-//   • Quantise body         — driven by orchestrator.convertPhases[.convert].label == "quantize_body"
+//   • Download source       - driven by orchestrator.downloadProgress
+//   • Convert to MLX        - driven by orchestrator.convertPhases[.convert].label == "to_mlx"
+//   • Quantise body         - driven by orchestrator.convertPhases[.convert].label == "quantize_body"
 //
 // The download bar is the same shape as DownloadStep.swift's; the
 // substage checklist is the new ingredient. Both surfaces share the
@@ -22,7 +22,7 @@ struct ConvertStage: View {
     var body: some View {
         ForgeStageShell(
             title: tr("Converting to MLX"),
-            subtitle: tr("Downloading the model and converting it to run on your Mac. You can cancel anytime — your progress is saved."),
+            subtitle: tr("Downloading the model and converting it to run on your Mac. You can cancel anytime. Your progress is saved."),
             step: .convert,
             symbol: "arrow.triangle.2.circlepath",
             symbolTint: Brand.accentChrome
@@ -186,7 +186,7 @@ struct ConvertStage: View {
     }
 
     private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "—" }
+        if bytesPerSecond < 1024 { return "--" }
         let mbps = bytesPerSecond / 1_048_576.0
         return tr("%.1f MB/s", mbps)
     }

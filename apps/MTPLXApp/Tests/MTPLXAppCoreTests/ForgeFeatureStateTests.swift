@@ -57,7 +57,7 @@ final class ForgeFeatureStateTests: XCTestCase {
 
     func testSourceAlreadyMTPLXBlocksAdvance() {
         // alreadyMTPLX means "install this instead, don't rebuild"
-        // — the wizard does NOT advance to Plan. SourceStage swaps
+        // - the wizard does NOT advance to Plan. SourceStage swaps
         // its primary CTA to "Install instead" instead.
         var s = ForgeFeatureState()
         s.setSourceRepo("Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed")
@@ -66,7 +66,7 @@ final class ForgeFeatureStateTests: XCTestCase {
             hfRepo: "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed",
             sourceFormat: .mlxAffineWithMtp,
             hasMtpWeights: true,
-            message: "Already MTPLX-branded — install instead"
+            message: "Already MTPLX-branded: install instead"
         ))
         XCTAssertFalse(s.canAdvance)
     }
@@ -79,7 +79,7 @@ final class ForgeFeatureStateTests: XCTestCase {
             hfRepo: "mlx-community/Llama-3-8B-Instruct-4bit",
             sourceFormat: .mlxAffine,
             hasMtpWeights: false,
-            message: "Architecture has no MTP heads — Forge cannot build this"
+            message: "Architecture has no MTP heads: Forge cannot build this"
         ))
         XCTAssertFalse(s.canAdvance)
     }

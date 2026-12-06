@@ -980,7 +980,7 @@ public struct HermesIntegration: Sendable {
     /// installs. Bootstrap layout first (`hermes desktop` builds inside the
     /// agent checkout under ~/.hermes), LaunchServices second.
     /// `/Applications/Hermes.app` is only their Tauri *setup stub*
-    /// (`com.nousresearch.hermes.setup`) — a different bundle id, so the
+    /// (`com.nousresearch.hermes.setup`) - a different bundle id, so the
     /// LaunchServices lookup cannot match it.
     public func desktopApplicationURL(fileManager: FileManager = .default) -> URL? {
         if let override = desktopApplicationOverride {
@@ -1031,7 +1031,7 @@ public struct HermesIntegration: Sendable {
     }
 
     #if os(macOS)
-    /// Launch the built Hermes Desktop app pinned to the MTPLX profile —
+    /// Launch the built Hermes Desktop app pinned to the MTPLX profile -
     /// the OpenCode-style flow. Returns nil when no built Desktop bundle
     /// exists so the caller can fall back to the Terminal handoff.
     @MainActor
@@ -1482,13 +1482,13 @@ public struct HermesIntegration: Sendable {
         reasoningEffort: String?,
         vision: Bool
     ) -> String {
-        // SYNC PAIR: public.py _hermes_config_yaml — both writers must emit
+        // SYNC PAIR: public.py _hermes_config_yaml - both writers must emit
         // the same template shape or the shared merge sweeps each other's
         // lines. model.default_headers is the only client-side identity hook
         // hermes exposes; without x-mtplx-client every hermes-conditional
         // server branch (tool contract, managed-thinking carve-out,
         // injected-cap strip) is dead. Reasoning effort must sit under
-        // agent: — hermes reads CLI_CONFIG["agent"]["reasoning_effort"]; a
+        // agent: - hermes reads CLI_CONFIG["agent"]["reasoning_effort"]; a
         // model.reasoning_effort line is silently ignored. terminal.backend
         // is deliberately absent: it is the user's sandbox choice (hermes
         // defaults it to local) and the merge preserves a user-set value
@@ -1548,7 +1548,7 @@ public struct HermesIntegration: Sendable {
     }
 
     /// Children the app owns under a template section even when the current
-    /// template does not emit them — conditional lines must be able to
+    /// template does not emit them - conditional lines must be able to
     /// disappear instead of being resurrected as "user content".
     /// `agent.reasoning_effort` is emitted only while an effort is
     /// configured. `model` stays owned because pre-2026-08-22 writers
@@ -1562,9 +1562,9 @@ public struct HermesIntegration: Sendable {
     /// Merge the generated template over the existing profile config.
     ///
     /// The app owns the template's top-level sections and their child keys;
-    /// those are rewritten every sync. Everything else — unknown top-level
+    /// those are rewritten every sync. Everything else - unknown top-level
     /// sections (`memory:`, `providers:`, …), unknown child keys under owned
-    /// sections (`model.max_tokens`), comments, blank lines — is preserved
+    /// sections (`model.max_tokens`), comments, blank lines - is preserved
     /// byte-for-byte. Sequence-shaped owned sections (`toolsets:`) are
     /// rewritten wholly. The merge is idempotent, so an unchanged
     /// configuration produces an unchanged file and `writeIfChanged` skips

@@ -8,7 +8,7 @@ import Foundation
 // `failed` / `cancelled` are terminal.
 
 public enum DownloadEvent: Sendable {
-    /// The first event — emitted as soon as the subprocess is alive.
+    /// The first event - emitted as soon as the subprocess is alive.
     /// Carries the on-disk destination path so the view can show
     /// "Downloading into ~/.mtplx/models/Foo--Bar".
     case started(path: String)
@@ -23,9 +23,13 @@ public enum DownloadEvent: Sendable {
         etaSeconds: Double?
     )
     /// No bytes have landed for the past `seconds` while the process
-    /// is still alive — likely Hugging Face rate-limiting or network
+    /// is still alive - likely Hugging Face rate-limiting or network
     /// glitch. The view shows an amber warning but does NOT cancel.
     case stalled(seconds: Int)
+    /// A transient failure (a dropped connection, a busy server) that the
+    /// CLI is already retrying on its own. Never terminal: the transfer is
+    /// still running and resumes from the bytes it has.
+    case retrying(DownloadRetry)
     /// Subprocess exited cleanly. Final byte count from one last
     /// directory scan.
     case complete(bytesOnDisk: Int64, path: String)
@@ -35,6 +39,44 @@ public enum DownloadEvent: Sendable {
     /// Consumer explicitly cancelled the stream. Partial bytes remain
     /// on disk for resume.
     case cancelled
+}
+
+/// One automatic retry of a transfer, as the CLI announced it
+/// (`"event": "retrying"`).
+public struct DownloadRetry: Equatable, Sendable {
+    /// Which automatic retry this is, counted from 1.
+    public let attempt: Int
+    /// How many the CLI makes before it reports a failure.
+    public let maxAttempts: Int
+    /// When the CLI tries again, so a view can count down between events.
+    public let resumesAt: Date
+
+    public init(attempt: Int, maxAttempts: Int, resumesAt: Date) {
+        self.attempt = attempt
+        self.maxAttempts = max(maxAttempts, attempt)
+        self.resumesAt = resumesAt
+    }
+
+    /// Whole seconds left before the retry, never negative.
+    public func secondsRemaining(at now: Date = Date()) -> Int {
+        max(0, Int(resumesAt.timeIntervalSince(now).rounded(.up)))
+    }
+
+    /// The one line a view shows while the CLI waits and tries again: a
+    /// countdown while the wait lasts, then the reconnect.
+    public func statusLine(at now: Date = Date()) -> String {
+        let seconds = secondsRemaining(at: now)
+        if seconds > 0 {
+            return tr("Connection dropped. Trying again in %llds (retry %lld of %lld).", seconds, attempt, maxAttempts)
+        }
+        return reconnectingLine
+    }
+
+    /// The same fact without a countdown, for a line that is not redrawn
+    /// every second.
+    public var reconnectingLine: String {
+        tr("Reconnecting (retry %lld of %lld)…", attempt, maxAttempts)
+    }
 }
 
 public struct CachedModelRemovalResult: Codable, Equatable, Sendable {
@@ -119,6 +161,17 @@ public struct ModelDownloader: Sendable {
         return arguments
     }
 
+    /// `mtplx models --install-drafter <pack> --progress-json`: fetches the
+    /// optional faster drafter into the pack's own folder and nothing else.
+    /// The CLI never touches the model's weights on this path.
+    static func drafterInstallArguments(target: String, cacheRoot: URL? = nil) -> [String] {
+        var arguments = ["models", "--install-drafter", target, "--progress-json"]
+        if let cacheRoot {
+            arguments += ["--cache-dir", cacheRoot.path]
+        }
+        return arguments
+    }
+
     public func stream(
         repo: String,
         totalBytes: Int64?,
@@ -130,15 +183,60 @@ public struct ModelDownloader: Sendable {
         let operationCacheRoot = modelCacheRoot
             ?? cacheRoot
             ?? Self.defaultCacheRoot(env: processEnvironment)
-        return AsyncStream<DownloadEvent> { continuation in
-            self.streamBuildObserver?()
-            let destination = sizeProbePath.map { URL(fileURLWithPath: $0) }
-                ?? self.cachedModelPath(for: repo, cacheRoot: operationCacheRoot)
+        return progressStream(
+            arguments: Self.streamArguments(
+                repo: repo,
+                update: update,
+                destinationPath: sizeProbePath,
+                cacheRoot: operationCacheRoot
+            ),
+            destination: sizeProbePath.map { URL(fileURLWithPath: $0) }
+                ?? cachedModelPath(for: repo, cacheRoot: operationCacheRoot),
+            totalBytes: totalBytes,
+            extraEnvironment: extraEnvironment,
             // Make the destination dir up-front so the first poll returns 0
             // rather than spuriously matching "exists". Never for updates:
             // an empty canonical dir would shadow a populated legacy-layout
             // pack and turn the delta into a full re-download.
-            if !update {
+            createsDestination: !update
+        )
+    }
+
+    /// Streams the install of a pack's optional faster drafter. `target` is
+    /// the installed pack's folder (or its repo id); `drafterDirectory` is
+    /// where the drafter lands, read only to show progress. Events are the
+    /// ones a model download yields, retries included.
+    public func installDrafterStream(
+        target: String,
+        drafterDirectory: URL,
+        totalBytes: Int64?,
+        extraEnvironment: [String: String] = [:],
+        cacheRoot: URL? = nil
+    ) -> AsyncStream<DownloadEvent> {
+        progressStream(
+            arguments: Self.drafterInstallArguments(
+                target: target,
+                cacheRoot: modelCacheRoot ?? cacheRoot
+            ),
+            destination: drafterDirectory,
+            totalBytes: totalBytes,
+            extraEnvironment: extraEnvironment,
+            createsDestination: false
+        )
+    }
+
+    /// Runs one `--progress-json` CLI command and turns its NDJSON into
+    /// `DownloadEvent`s. `destination` is the folder the bytes land in.
+    private func progressStream(
+        arguments: [String],
+        destination: URL,
+        totalBytes: Int64?,
+        extraEnvironment: [String: String],
+        createsDestination: Bool
+    ) -> AsyncStream<DownloadEvent> {
+        AsyncStream<DownloadEvent> { continuation in
+            self.streamBuildObserver?()
+            if createsDestination {
                 try? FileManager.default.createDirectory(
                     at: destination,
                     withIntermediateDirectories: true
@@ -170,12 +268,7 @@ public struct ModelDownloader: Sendable {
 
             let process = Process()
             process.executableURL = executable
-            process.arguments = Self.streamArguments(
-                repo: repo,
-                update: update,
-                destinationPath: sizeProbePath,
-                cacheRoot: operationCacheRoot
-            )
+            process.arguments = arguments
             // Inherit a sensible PATH so Homebrew installs and wrappers can
             // find their helpers. Apply caller-owned download knobs first,
             // then pin Python's cache location so an override cannot send
@@ -309,12 +402,15 @@ public struct ModelDownloader: Sendable {
                         path: destination.path
                     ))
                 } else if process.terminationReason == .uncaughtSignal {
-                    // SIGINT / SIGTERM — usually a cancel.
+                    // SIGINT / SIGTERM - usually a cancel.
                     continuation.yield(.cancelled)
                 } else {
                     continuation.yield(.failed(
                         exitCode: process.terminationStatus,
-                        stderrTail: stderrBuffer.snapshot()
+                        stderrTail: Self.failureText(
+                            stderrBuffer.snapshot(),
+                            retries: progressState.retriesSeen
+                        )
                     ))
                 }
                 continuation.finish()
@@ -330,11 +426,38 @@ public struct ModelDownloader: Sendable {
         }
     }
 
-    private static func events(
+    /// What a failed transfer tells the user: the CLI's reason with secrets
+    /// removed, and how many automatic retries were spent before it gave
+    /// up, so a failure is never mistaken for a first hiccup.
+    static func failureText(_ raw: String, retries: Int) -> String {
+        let reason = scrubbedFailureText(raw)
+        guard retries > 0 else { return reason }
+        return tr("%@ (automatic retries used: %lld)", reason.isEmpty ? tr("Download failed.") : reason, retries)
+    }
+
+    /// Failure text is shown on screen and ends up in screenshots. The CLI
+    /// scrubs its own events; this covers the raw stderr tail of a crash:
+    /// signed download addresses lose their query, and credentials go.
+    static func scrubbedFailureText(_ text: String) -> String {
+        failureScrubRules.reduce(text) { cleaned, rule in
+            cleaned.replacingOccurrences(of: rule.pattern, with: rule.template, options: .regularExpression)
+        }
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let failureScrubRules: [(pattern: String, template: String)] = [
+        (#"(https?://[^\s?#"'<>]+)[?#][^\s"'<>]*"#, "$1"),
+        (#"(https?://)[^/\s@]+@"#, "$1<redacted>@"),
+        (#"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"#, "$1<redacted>"),
+        (#"hf_[A-Za-z0-9]{8,}"#, "hf_<redacted>"),
+    ]
+
+    static func events(
         fromProgressJSONLine line: String,
         destination: URL,
         fallbackTotalBytes: Int64?,
-        state: DownloadProgressJSONState
+        state: DownloadProgressJSONState,
+        now: Date = Date()
     ) -> [DownloadEvent] {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -383,6 +506,16 @@ public struct ModelDownloader: Sendable {
                 events.append(.stalled(seconds: stalled))
             }
             return events
+        case "retrying":
+            // The CLI waits `next_delay_s` and tries the same file again
+            // from the bytes it has. Nothing here ends the transfer.
+            let attempt = Int(int64(payload["attempt"]) ?? 1)
+            state.noteRetry(attempt)
+            return [.retrying(DownloadRetry(
+                attempt: attempt,
+                maxAttempts: Int(int64(payload["max_attempts"]) ?? Int64(attempt)),
+                resumesAt: now.addingTimeInterval(max(0, double(payload["next_delay_s"]) ?? 0))
+            ))]
         case "verifying":
             return [.status(message: tr("Verifying model files"), bytesOnDisk: bytes, totalBytes: total, path: path)]
         case "complete":
@@ -394,24 +527,23 @@ public struct ModelDownloader: Sendable {
             if ok {
                 return [.complete(bytesOnDisk: bytes ?? Self.recursiveSize(of: destination), path: path)]
             }
-            let message = (payload["message"] as? String)
-                ?? (payload["detail"] as? String)
-                ?? (payload["error"] as? String)
-                ?? tr("Download failed.")
-            return [.failed(exitCode: nil, stderrTail: message)]
+            return [.failed(exitCode: nil, stderrTail: failureText(failureReason(payload), retries: state.retriesSeen))]
         case "failed", "error":
             state.markTerminal()
-            let message = (payload["message"] as? String)
-                ?? (payload["detail"] as? String)
-                ?? (payload["error"] as? String)
-                ?? tr("Download failed.")
-            return [.failed(exitCode: nil, stderrTail: message)]
+            return [.failed(exitCode: nil, stderrTail: failureText(failureReason(payload), retries: state.retriesSeen))]
         case "cancelled", "interrupted":
             state.markTerminal()
             return [.cancelled]
         default:
             return []
         }
+    }
+
+    private static func failureReason(_ payload: [String: Any]) -> String {
+        (payload["message"] as? String)
+            ?? (payload["detail"] as? String)
+            ?? (payload["error"] as? String)
+            ?? tr("Download failed.")
     }
 
     private static func int64(_ value: Any?) -> Int64? {
@@ -454,6 +586,10 @@ public struct ModelDownloader: Sendable {
 
     public func cachedModelPath(for repo: String, cacheRoot: URL?) -> URL {
         let root = modelCacheRoot ?? cacheRoot ?? Self.defaultCacheRoot(env: processEnvironment)
+        // A pasted Hugging Face link names the same repo as `org/name`, and
+        // the CLI downloads into the folder of that name. Fold the link
+        // first, or its slashes become a folder nothing is written to.
+        let repo = MTPLXModelOption.normalizedHuggingFaceRepoID(repo) ?? repo
         let safeName = repo.replacingOccurrences(of: "/", with: "--")
         return root.appendingPathComponent(safeName, isDirectory: true)
     }
@@ -765,13 +901,27 @@ private final class ProgressSmoother: @unchecked Sendable {
     }
 }
 
-private final class DownloadProgressJSONState: @unchecked Sendable {
+final class DownloadProgressJSONState: @unchecked Sendable {
     private let displayBaseBytes: Int64
     private let lock = NSLock()
     private var structured = false
     private var terminal = false
     private var observedBytes: Int64?
     private var observedTotal: Int64?
+    private var retries = 0
+
+    /// The highest automatic retry the CLI announced on this stream.
+    var retriesSeen: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return retries
+    }
+
+    func noteRetry(_ attempt: Int) {
+        lock.lock()
+        retries = max(retries, attempt)
+        lock.unlock()
+    }
 
     init(displayBaseBytes: Int64) {
         self.displayBaseBytes = displayBaseBytes

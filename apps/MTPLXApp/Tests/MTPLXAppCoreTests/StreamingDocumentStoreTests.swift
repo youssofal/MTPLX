@@ -275,7 +275,7 @@ final class StreamingDocumentSegmentCoalescingTests: XCTestCase {
 
         XCTAssertEqual(store.rawText, reference.rawText)
         // recentText's contract is "roughly the last N characters for a
-        // live preview" — the exact cut position of a partial first
+        // live preview" - the exact cut position of a partial first
         // line may shift by one separator because a merged segment's
         // internal newlines count against the character budget while
         // inter-block separators do not. The trailing complete lines

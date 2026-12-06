@@ -76,9 +76,9 @@ struct AboutSheet: View {
         let health = backend.health
         sectionHeader(tr("RUNTIME"))
         VStack(alignment: .leading, spacing: 6) {
-            row(tr("Model"), value: health?.model ?? "—")
-            row(tr("Generation"), value: (health?.generationMode ?? "—").uppercased())
-            row(tr("MTP depth"), value: health.map { tr("D%lld", $0.depth) } ?? "—")
+            row(tr("Model"), value: health?.model ?? "--")
+            row(tr("Generation"), value: (health?.generationMode ?? "--").uppercased())
+            row(tr("MTP depth"), value: health.map { tr("D%lld", $0.depth) } ?? "--")
             row(tr("Context window"), value: Format.integer(health?.contextWindow))
         }
     }
@@ -88,11 +88,11 @@ struct AboutSheet: View {
         sectionHeader(tr("UPDATES"))
         VStack(alignment: .leading, spacing: 6) {
             if let snapshot = backend.runtimeUpdateSnapshot {
-                row(tr("Latest app"), value: snapshot.latestAppVersion ?? "—")
-                row(tr("CLI version"), value: snapshot.cliVersion ?? "—")
-                row(tr("CLI path"), value: snapshot.cliPath ?? "—")
+                row(tr("Latest app"), value: snapshot.latestAppVersion ?? "--")
+                row(tr("CLI version"), value: snapshot.cliVersion ?? "--")
+                row(tr("CLI path"), value: snapshot.cliPath ?? "--")
                 row(tr("CLI install"), value: snapshot.cliInstallKind.displayName)
-                row(tr("CLI latest"), value: snapshot.recommendedCLIVersion ?? "—")
+                row(tr("CLI latest"), value: snapshot.recommendedCLIVersion ?? "--")
                 row(snapshot.title, value: snapshot.detail)
                 HStack(spacing: 10) {
                     Button {
@@ -134,7 +134,7 @@ struct AboutSheet: View {
             sectionHeader(tr("MODELS"))
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(models.data) { model in
-                    row(model.id, value: model.ownedBy ?? "—")
+                    row(model.id, value: model.ownedBy ?? "--")
                 }
             }
         }

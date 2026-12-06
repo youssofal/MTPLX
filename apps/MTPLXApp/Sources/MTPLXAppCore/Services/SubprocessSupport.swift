@@ -6,11 +6,11 @@ import Foundation
 //
 // 1. Never wait on a child without a deadline. A wedged child (pip on
 //    an unreachable index, a Gatekeeper-stalled first exec, a hung
-//    LaunchServices `open`) must cost one bounded timeout window —
+//    LaunchServices `open`) must cost one bounded timeout window -
 //    never park a thread, an async flow, or the main actor forever.
 // 2. Never read a pipe only after exit. A child that fills the 64KB
 //    kernel pipe buffer before exiting blocks on write while the
-//    parent blocks waiting for exit — a mutual deadlock with no error
+//    parent blocks waiting for exit - a mutual deadlock with no error
 //    surface.
 //
 // `SubprocessWatchdog` enforces (1); `SubprocessPipeDrain` and
@@ -24,7 +24,7 @@ import Foundation
 
 /// Thread-safe rolling tail of subprocess output. Shared by every
 /// watchdogged subprocess runner in the app (runtime installs, fan
-/// commands) — pipe reads happen on readabilityHandler threads while
+/// commands) - pipe reads happen on readabilityHandler threads while
 /// the spawning thread waits on the termination semaphore.
 final class SubprocessTailBuffer: @unchecked Sendable {
     private let capacity: Int
@@ -70,7 +70,7 @@ final class SubprocessWatchdog: @unchecked Sendable {
 
     /// Waits up to `timeout` for the child to exit. On deadline:
     /// terminate, wait `terminateGrace`, SIGKILL, wait `killGrace`.
-    /// Returns false on timeout — the child was forcibly reaped (or is
+    /// Returns false on timeout - the child was forcibly reaped (or is
     /// beyond signals); `terminationStatus` is meaningless then.
     @discardableResult
     func wait(
@@ -93,7 +93,7 @@ final class SubprocessWatchdog: @unchecked Sendable {
     /// Escalating cancel for user-cancelled unbounded workers (forge
     /// build, HF publish, tune): SIGINT first so the child can clean
     /// up partial artifacts, then terminate, then SIGKILL if it
-    /// ignores both — a cancelled worker must never linger as an
+    /// ignores both - a cancelled worker must never linger as an
     /// invisible GPU/CPU hog. Returns immediately (escalation runs
     /// detached), so it is safe from a stream's onTermination. A child
     /// that honors SIGINT sees exactly the old single-interrupt
@@ -121,13 +121,13 @@ final class SubprocessWatchdog: @unchecked Sendable {
 /// that gets parsed rather than logged. A dedicated blocking reader
 /// keeps the child from ever stalling on a full pipe buffer, and
 /// `join()` waits for EOF so the final flush of a write-then-exit
-/// child is captured — a readabilityHandler tail can lose that last
+/// child is captured - a readabilityHandler tail can lose that last
 /// chunk to the termination race, which is fatal when stdout carries a
 /// JSON payload. The capacity is a memory fuse against a pathological
 /// infinite-spew child, far above any legitimate payload; on overflow
 /// the head is dropped (rolling tail) so the child still drains and
 /// the parse fails explicitly instead of the app growing without
-/// bound. Start the drain after `run()` succeeds — attaching to a pipe
+/// bound. Start the drain after `run()` succeeds - attaching to a pipe
 /// whose child never launched would park the reader forever.
 final class SubprocessPipeDrain: @unchecked Sendable {
     private let buffer: SubprocessTailBuffer
@@ -149,8 +149,8 @@ final class SubprocessPipeDrain: @unchecked Sendable {
     }
 
     /// Call after the child has exited: EOF is imminent, so a short
-    /// bound suffices. Returns false if EOF never arrived — an orphan
-    /// grandchild still holds the write end — in which case
+    /// bound suffices. Returns false if EOF never arrived - an orphan
+    /// grandchild still holds the write end - in which case
     /// `snapshot()` returns whatever was captured so far.
     @discardableResult
     func join(timeout: TimeInterval = 5) -> Bool {

@@ -74,10 +74,10 @@ public final class SettingsDraftStore: ObservableObject {
         }
     }
 
-    /// Commit an immediate-apply S-Mode selection (from the Live dashboard dial,
-    /// Model Controls popover, or S-Mode warning banner) into both halves of the
-    /// draft store so Settings reflects the live mode without false dirty state
-    /// or reverting unrelated pending edits.
+    /// Commit a compute mode applied outside the Settings page (the Live
+    /// tab's "Switch to Default") into both halves of the draft store, so
+    /// Settings shows the live mode without a false unsaved state and
+    /// without reverting unrelated pending edits.
     public func commitImmediateComputeMode(_ mode: MTPLXComputeMode) {
         let canonical = mode.rawValue
         if draft.computeMode != canonical {
@@ -99,8 +99,16 @@ public final class SettingsDraftStore: ObservableObject {
     /// limit or port never reverts a newer Fan Mode, reasoning choice, or
     /// custom-model list when Save is pressed.
     public func syncNonDraftedFields(from persisted: MTPLXAppConfiguration) {
-        let nextDraft = Self.copyingNonDraftedFields(from: persisted, into: draft)
-        let nextSynced = Self.copyingNonDraftedFields(from: persisted, into: lastSynced)
+        let nextDraft = Self.adoptingSharedFields(
+            from: persisted,
+            into: Self.copyingNonDraftedFields(from: persisted, into: draft),
+            baseline: lastSynced
+        )
+        let nextSynced = Self.adoptingSharedFields(
+            from: persisted,
+            into: Self.copyingNonDraftedFields(from: persisted, into: lastSynced),
+            baseline: lastSynced
+        )
         if nextDraft != draft {
             draft = nextDraft
         }
@@ -115,11 +123,43 @@ public final class SettingsDraftStore: ObservableObject {
     /// Model text field in Settings (e.g. they switched models in the top-bar
     /// model picker while another Settings section had an unsaved edit).
     public func mergedForSave(against persisted: MTPLXAppConfiguration) -> MTPLXAppConfiguration {
-        var merged = Self.copyingNonDraftedFields(from: persisted, into: draft)
+        var merged = Self.adoptingSharedFields(
+            from: persisted,
+            into: Self.copyingNonDraftedFields(from: persisted, into: draft),
+            baseline: lastSynced
+        )
         if draft.model == lastSynced.model {
             merged.model = persisted.model
         }
         return merged
+    }
+
+    /// Fields that are edited on the Settings page and can also change
+    /// outside it: the Model controls popover's adaptive depth switch sets
+    /// the override and puts the page in Advanced mode, which carries the
+    /// baseline generation mode with it. A change made outside is taken
+    /// unless the user has a pending edit to that same field, which wins.
+    /// (When these were copied over the draft unconditionally, an edit made
+    /// on the Settings page was dropped at Save.)
+    private static func adoptingSharedFields(
+        from persisted: MTPLXAppConfiguration,
+        into target: MTPLXAppConfiguration,
+        baseline: MTPLXAppConfiguration
+    ) -> MTPLXAppConfiguration {
+        var result = target
+        if target.adaptiveDepth == baseline.adaptiveDepth {
+            result.adaptiveDepth = persisted.adaptiveDepth
+        }
+        if target.modelControlsMode == baseline.modelControlsMode {
+            result.modelControlsMode = persisted.modelControlsMode
+        }
+        if target.generationMode == baseline.generationMode {
+            result.generationMode = persisted.generationMode
+        }
+        if target.loadMTP == baseline.loadMTP {
+            result.loadMTP = persisted.loadMTP
+        }
+        return result
     }
 
     private static func copyingNonDraftedFields(
@@ -142,7 +182,6 @@ public final class SettingsDraftStore: ObservableObject {
         result.controlClientSettings = source.controlClientSettings
         result.liveSettingsModelFamily = source.liveSettingsModelFamily
         result.prefillChunkTokens = source.prefillChunkTokens
-        result.adaptiveDepth = source.adaptiveDepth
         result.performanceLock = source.performanceLock
         result.hermesAutoApprove = source.hermesAutoApprove
         result.lastLaunchTarget = source.lastLaunchTarget

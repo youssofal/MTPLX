@@ -65,13 +65,13 @@ struct GaugeView: View {
     /// occlusion state). A gauge nobody can see draws nothing: readings
     /// wait, and the latest lands without animation once it shows again.
     @State private var windowVisible = true
-    /// Cached identity for tick spawn animation — bumping it triggers
+    /// Cached identity for tick spawn animation - bumping it triggers
     /// the spawn-in stagger again.
     @State private var tickModeKey: String = ""
 
     /// Minimum interval between visible headline digit transitions.
     /// Drives both the counter AND the arc fill so the dial and the
-    /// number always show the same value — they tick together on the
+    /// number always show the same value - they tick together on the
     /// same 0.5 s cadence rather than the arc continuously tracking
     /// the live value while the counter sits at a stale commit.
     private static let speedDisplayInterval: TimeInterval = 0.5
@@ -89,7 +89,7 @@ struct GaugeView: View {
     private static let frameInterval: TimeInterval = 1.0 / 80
     /// Continuous arc rotation. Holds the gauge's resting angle (135°)
     /// while not loading; while loading, a `Task` increments it ~4° per
-    /// frame at ~60fps. Cancelling the task is a hard stop — unlike
+    /// frame at ~60fps. Cancelling the task is a hard stop - unlike
     /// `repeatForever` which SwiftUI can't reliably cancel.
     @State private var arcRotation: Double = 135
     @State private var spinTask: Task<Void, Never>? = nil
@@ -152,7 +152,7 @@ struct GaugeView: View {
                         // animation below. That blanket drives the arc's trim
                         // morph between modes, but it also used
                         // to animate the number's *position* whenever `mode`
-                        // changed mid-window-resize — so the digits slid out of
+                        // changed mid-window-resize - so the digits slid out of
                         // the ring while the arc snapped. The digit roll and
                         // flick run on the timeline, not on `mode`.
                         .animation(nil, value: mode)
@@ -285,7 +285,7 @@ struct GaugeView: View {
     //
     // The hero outline is ONE arc. Trim morphs:
     //   .dim     → 1.00  (full circle, power-button ring)
-    //   .loading → 0.18  (snake — short arc that spins around)
+    //   .loading → 0.18  (snake - short arc that spins around)
     //   .tps     → 0.75  (270° speedometer)
     // And rotation morphs:
     //   .loading → continuously incremented +360° per 1.4s
@@ -311,7 +311,7 @@ struct GaugeView: View {
         // has unambiguous contrast against it. Previously the track
         // was `Brand.typeBody` (off-white) which was visually
         // indistinguishable from the fill `Brand.typeHi` (also
-        // off-white) — the gauge looked like a single white arc with
+        // off-white) - the gauge looked like a single white arc with
         // no obvious fill level.
         return Brand.wash.opacity(0.10)
     }
@@ -350,7 +350,7 @@ struct GaugeView: View {
         if mode.isDegraded { return Brand.danger.opacity(0.75) }
         // Prefill mode (warm) reads as the warm-steel sister tone;
         // decode (cool) reads as the polished chrome accent. Both are
-        // chrome — distinguished only by warmth, never by hue.
+        // chrome - distinguished only by warmth, never by hue.
         if mode.isWarm     { return Brand.accentWarm }
         return Brand.accentChrome
     }
@@ -377,7 +377,7 @@ struct GaugeView: View {
 
     // MARK: - Center label
 
-    /// Center stack — the three big visuals (power glyph during
+    /// Center stack - the three big visuals (power glyph during
     /// `.dim`, nothing during `.loading`, TPS number once running)
     /// share the same vertical slot so the layout doesn't jump
     /// between modes. Mode swaps are instant (no `.transition`
@@ -391,7 +391,7 @@ struct GaugeView: View {
                 if mode.isDim {
                     powerGlyph
                 } else if mode.isLoading {
-                    // Intentionally empty — the outer ring carries
+                    // Intentionally empty - the outer ring carries
                     // the loading animation.
                     Color.clear.frame(width: 1, height: 1)
                 } else {
@@ -416,7 +416,7 @@ struct GaugeView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Power button (`.dim`). Granular hover — only the glyph reacts.
+    /// Power button (`.dim`). Granular hover - only the glyph reacts.
     @ViewBuilder
     private var powerGlyph: some View {
         Image(systemName: "power")
@@ -546,7 +546,7 @@ struct GaugeView: View {
         isFillMode: Bool,
         familyChanged: Bool
     ) {
-        // Mode is dim/loading/degraded — no headline value to throttle.
+        // Mode is dim/loading/degraded - no headline value to throttle.
         guard isFillMode else {
             pendingSpeedTask?.cancel()
             pendingSpeedTask = nil

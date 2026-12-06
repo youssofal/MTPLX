@@ -67,46 +67,64 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertFalse(search.hasMatches(.performance))
     }
 
-    func testOverdriveSitsRightBelowFanModeInCooling() {
+    func testOverdriveSitsBesideTheModeAtTheTopOfTheModelPage() {
         XCTAssertTrue(SettingsItem.overdriveMode.isOffered)
-        XCTAssertEqual(SettingsItem.overdriveMode.section, .cooling)
-        XCTAssertEqual(SettingsItem.overdriveMode.group, .fans)
-        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .overdriveMode, .thermalPolling])
-        XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .overdriveMode, .thermalPolling])
-        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive Mode")
+        XCTAssertEqual(SettingsItem.overdriveMode.section, .model)
+        XCTAssertEqual(SettingsItem.overdriveMode.group, .modelMode)
+        // The faster drafter row is drawn only for a pack that offers one
+        // (S-Mode's add-on, so it sits under the mode); on every other model
+        // Overdrive is the row directly under the mode.
+        XCTAssertEqual(SettingsGroupID.modelMode.items, [.computeMode, .fasterDrafter, .overdriveMode, .ngramTable])
+        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive")
+        // Cooling keeps the fan rows and no second Overdrive control.
+        XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .thermalPolling])
+        XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .thermalPolling])
     }
 
-    func testOverdriveHelpSaysWhatItDoesAndHowItBacksOff() throws {
+    func testOverdriveHelpSaysWhatItDoesAndClaimsNoGPUClock() throws {
         let caption = try XCTUnwrap(SettingsItem.overdriveMode.caption)
-        // Per-Mac clock tiers, the thermal step-down, the return to Apple's
-        // defaults, and when the change takes effect.
-        XCTAssertTrue(caption.contains("GPU clock tier for this Mac"), caption)
-        XCTAssertTrue(caption.contains("steps it down as the Mac warms"), caption)
-        XCTAssertTrue(caption.contains("Apple's defaults return on their own"), caption)
-        XCTAssertTrue(caption.contains("temperatures rise or MTPLX stops"), caption)
+        XCTAssertTrue(caption.contains("Starts the fans early"), caption)
+        XCTAssertTrue(caption.contains("High Power Mode on AC power"), caption)
+        XCTAssertTrue(caption.contains("Works the same on Default and S-Mode"), caption)
         XCTAssertTrue(caption.contains("Applies when MTPLX restarts"), caption)
+        // Overdrive manages fans and power. It never sets, picks or raises
+        // the GPU clock, and no wording may say it does.
+        let wording = [caption] + MTPLXOverdriveMode.allCases.map(\.help)
+        for text in wording {
+            let lowered = text.lowercased()
+            for claim in ["clock", "mhz", "tier", "overclock", "gpu"] {
+                XCTAssertFalse(lowered.contains(claim), "\(claim) in: \(text)")
+            }
+        }
+        XCTAssertEqual(MTPLXOverdriveMode.off.help, "Apple's own cooling and power. Nothing is changed.")
+        XCTAssertTrue(MTPLXOverdriveMode.max.help.contains("Steps back on its own if the Mac runs hot"))
     }
 
     func testOverdriveIsFoundByTheWordsAUserWouldType() {
-        for query in ["overdrive", "Overdrive Mode", "gpu", "GPU", "clock", "thermal", "mhz", "experimental", "gpu clock"] {
+        for query in ["overdrive", "Overdrive", "fan", "fans", "thermal", "heat", "high power", "cooling"] {
             XCTAssertTrue(SettingsSearch(query: query).matches(.overdriveMode), query)
         }
+        for query in ["gpu clock", "mhz", "overclock"] {
+            XCTAssertFalse(SettingsSearch(query: query).matches(.overdriveMode), query)
+        }
         let search = SettingsSearch(query: "overdrive")
-        XCTAssertTrue(search.hasMatches(.cooling))
-        XCTAssertTrue(search.matches(SettingsGroupID.fans))
-        XCTAssertFalse(search.matches(.fanMode), "the search lands on Overdrive, not on every Cooling row")
-        for section in SettingsSection.allCases where section != .cooling {
+        XCTAssertTrue(search.hasMatches(.model))
+        XCTAssertTrue(search.matches(SettingsGroupID.modelMode))
+        XCTAssertFalse(search.matches(.computeMode), "the search lands on Overdrive, not on every row beside it")
+        for section in SettingsSection.allCases where section != .model {
             XCTAssertFalse(search.hasMatches(section), "\(section)")
         }
-        // "thermal" finds every Cooling row that is about heat.
+        // "thermal" finds every row that is about heat.
         XCTAssertTrue(SettingsSearch(query: "thermal").matches(.fanMode))
         XCTAssertTrue(SettingsSearch(query: "thermal").matches(.thermalPolling))
     }
 
-    func testOverdriveLabelIsTranslated() {
+    func testModelControlLabelsAreTranslated() {
         L10n.activate(.german)
-        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive-Modus")
-        XCTAssertTrue(SettingsSearch(query: "Overdrive-Modus").matches(.overdriveMode))
+        XCTAssertEqual(SettingsItem.overdriveMode.label, "Overdrive")
+        XCTAssertEqual(SettingsGroupID.advancedModel.title, "Erweiterte Einstellungen")
+        XCTAssertEqual(SettingsItem.ngramTable.label, "N-Gramm-Tabelle")
+        XCTAssertTrue(SettingsSearch(query: "N-Gramm-Tabelle").matches(.ngramTable))
         L10n.activate(.english)
     }
 

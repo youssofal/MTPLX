@@ -8,9 +8,9 @@ import Foundation
 // decided by comparing it with any one display string: the guard used
 // to compare with the English literal and never fired in eleven of the
 // twelve shipped languages, leaving every chat untitled. Placeholder
-// detection is therefore derived from the string tables themselves —
+// detection is therefore derived from the string tables themselves -
 // every language's translation plus the English literal that seeded
-// rows before localisation — so no stored flag (and no schema change)
+// rows before localisation - so no stored flag (and no schema change)
 // is needed, and a row created in one language is still recognised
 // after the user switches to another.
 

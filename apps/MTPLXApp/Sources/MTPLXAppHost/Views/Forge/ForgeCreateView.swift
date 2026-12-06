@@ -119,7 +119,7 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
     let subtitle: String?
     let step: ForgeStep
     /// Optional SF Symbol shown as a 44pt hero "chip" above the title.
-    /// Gives sparse stages (e.g. Source — just a text field) visual
+    /// Gives sparse stages (e.g. Source - just a text field) visual
     /// weight so the card feels intentional instead of empty. Mirrors
     /// the SettingsTab section-header chip and the EmptyStateView
     /// hero glyph rhythm.
@@ -208,7 +208,7 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
         .background(cardSurface)
     }
 
-    /// Card background — routed through the shared `PanelChrome`
+    /// Card background - routed through the shared `PanelChrome`
     /// primitive so every Forge stage shell reads with the same
     /// surface tone, hairline weight, and elevation as the
     /// BenchmarkOverlay panels and the LiveTab cards.

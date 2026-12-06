@@ -12,7 +12,7 @@ struct FlowLayout: Layout {
 
     /// Memoizes the arrangement for a given proposed width. Without this the
     /// layout re-ran `subview.sizeThatFits` for every child on every layout
-    /// pass — and for compact inline render children that measurement re-runs
+    /// pass - and for compact inline render children that measurement re-runs
     /// the (expensive) typesetting. SwiftUI calls `updateCache` whenever the
     /// subviews change (content edited / added / removed), which is exactly
     /// when the memoized result must be discarded, so a stable line's math

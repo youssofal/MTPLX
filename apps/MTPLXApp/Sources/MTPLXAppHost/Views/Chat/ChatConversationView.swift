@@ -18,7 +18,7 @@ import MTPLXAppCore
 /// Plain (non-observed) box for auto-scroll pacing state. Deliberately
 /// NOT individual `@State` vars: policy + task bookkeeping mutate on
 /// every revision/scroll tick (up to ~62 Hz while streaming), and as
-/// `@State` each write invalidated the whole conversation view — every
+/// `@State` each write invalidated the whole conversation view - every
 /// bubble's body re-ran per tick (2026-08-17 field regression). Nothing
 /// in `body` reads these; scrolling goes through the AppKit driver.
 @MainActor
@@ -64,12 +64,12 @@ struct ChatConversationView: View {
         ScrollView(.vertical, showsIndicators: false) {
             // MUST be a plain (non-lazy) VStack. LazyVStack decides
             // which rows to realize from SwiftUI's own scroll-position
-            // bookkeeping — but this transcript is scrolled by AppKit
+            // bookkeeping - but this transcript is scrolled by AppKit
             // (ChatConversationScrollDriver moves the clip view
             // directly, including synchronously inside the document's
             // frameDidChange during layout). Under 60 Hz content growth
             // the lazy container's realization window desyncs from the
-            // actual visible rect and culls rows that are on screen —
+            // actual visible rect and culls rows that are on screen -
             // intermittent flicker escalating to a fully BLANK
             // transcript mid-generation (founder screenshot,
             // 2026-08-18). Row count is already bounded without
@@ -201,7 +201,7 @@ struct ChatConversationView: View {
     // The founder's clip showed the streaming bubble's bottom edge
     // oscillating at ~6 Hz with ±34 px amplitude: content grows in the
     // flush's layout pass, but the scroll correction ran in an async
-    // Task gated to a 24/50 ms cadence — so for one-to-three frames the
+    // Task gated to a 24/50 ms cadence - so for one-to-three frames the
     // document was taller with the viewport unmoved (new line renders
     // low), then the deferred task yanked it back up. This handler runs
     // inside the document view's frameDidChange notification, i.e. in
@@ -361,7 +361,7 @@ struct ChatConversationView: View {
     }
 
     /// While the tool loop streams, the in-flight turn's already-
-    /// persisted rounds are excluded from the settled transcript — the
+    /// persisted rounds are excluded from the settled transcript - the
     /// live surface at the bottom is the turn's ONE representation.
     /// Lifts automatically the moment streaming ends (including error
     /// and cancel paths, which publish and stop streaming).
@@ -784,7 +784,7 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
             // notification block (queue .main delivers on the main
             // thread): the frameDidChange pin below runs synchronously
             // inside layout, and the old `Task { }` wrapper let the pin
-            // race a scroll the user had already started — the yank the
+            // race a scroll the user had already started - the yank the
             // founder felt as the app "grabbing the wheel back".
             liveScrollStartObserver = NotificationCenter.default.addObserver(
                 forName: NSScrollView.willStartLiveScrollNotification,
@@ -950,7 +950,7 @@ private struct ChatConversationScrollObserverView: NSViewRepresentable {
 // entirely unguarded (didEndLiveScroll fires at finger-lift); and a
 // classic non-phased wheel mouse never posts live-scroll notifications
 // at all. Meanwhile the policy's 28pt re-attach meant every yank reset
-// the user's escape distance — scrolling up mid-stream felt like the
+// the user's escape distance - scrolling up mid-stream felt like the
 // app was grabbing the wheel back. One shared state object, updated
 // synchronously, consulted by every pin path:
 // - live-scroll begin/end set the flag in the notification block itself
@@ -1037,7 +1037,7 @@ private final class ChatConversationScrollDriver {
             targetY = documentView.bounds.minY
         }
         // `constrainBoundsRect` clamps both X and Y to valid document bounds in
-        // one pass — avoids a redundant second scroll + reflectScrolledClipView.
+        // one pass - avoids a redundant second scroll + reflectScrolledClipView.
         let targetPoint = clipView.constrainBoundsRect(
             NSRect(
                 x: clipView.bounds.origin.x,

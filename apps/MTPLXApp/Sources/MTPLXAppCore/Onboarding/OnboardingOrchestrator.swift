@@ -73,7 +73,9 @@ public final class OnboardingOrchestrator: ObservableObject {
     private let autoTuner: AutoTuner
     private let runtimeSetup: RuntimeSetupService
     private let feasibility: ModelFeasibility
-    private var modelLibrary: ModelLibrary
+    /// The model folders in force: the user's own once the app has handed
+    /// them over (`configureModelLibrary`), the defaults until then.
+    public private(set) var modelLibrary: ModelLibrary
 
     // MARK: - Cancellable task handles
 
@@ -87,8 +89,8 @@ public final class OnboardingOrchestrator: ObservableObject {
 
     public func goNext() {
         if state.step == .runtimeSetup, case .local = state.pick {
-            // Local model folders skip the download step — the bytes
-            // are already on disk — but never the runtime setup that
+            // Local model folders skip the download step - the bytes
+            // are already on disk - but never the runtime setup that
             // precedes it.
             state.step = .tune
             return
@@ -115,6 +117,13 @@ public final class OnboardingOrchestrator: ObservableObject {
     }
 
     public func select(_ choice: ModelPickChoice) {
+        if choice != state.pick {
+            // A probe in flight was asked about the pick being replaced.
+            // Its answer belongs to no one now: drop it, spinner included.
+            probeTask?.cancel()
+            probeTask = nil
+            isProbingOther = false
+        }
         state.select(choice)
         downloadProgress = nil
         downloadFailure = nil
@@ -142,18 +151,22 @@ public final class OnboardingOrchestrator: ObservableObject {
 
     // MARK: - HuggingFace probe
 
+    /// Checks `repo` on Hugging Face. The answer is recorded only while
+    /// `repo` is still the pick: a newer check replaces this one, and
+    /// editing the field (`select`) cancels it, so a slow answer for an
+    /// earlier repo can never stand in for the one on screen.
     public func probeOther(repo: String) {
-        guard !isProbingOther else { return }
         isProbingOther = true
         let probe = huggingFaceProbe
         probeTask?.cancel()
         probeTask = Task { [weak self] in
             let result = await probe.probe(repo: repo)
-            await MainActor.run {
-                guard let self else { return }
-                self.state.record(result)
-                self.isProbingOther = false
+            guard !Task.isCancelled, let self else { return }
+            guard case .other(let current) = self.state.pick, result.answers(current) || current == repo else {
+                return
             }
+            self.state.record(result)
+            self.isProbingOther = false
         }
     }
 
@@ -214,7 +227,7 @@ public final class OnboardingOrchestrator: ObservableObject {
     /// local model directory (e.g. an external or shared cache) pass cleanly.
     /// A naive byte-size check would falsely fail those because
     /// `enumerator(at:)` only sums the symlink inode size (~80 B),
-    /// not the resolved target — leaving 15 GB symlinked installs
+    /// not the resolved target - leaving 15 GB symlinked installs
     /// looking like a few KB on disk.
     /// Delegates to `MTPLXModelOption.isInstalled`, which now owns the
     /// MTPLX-completeness contract (core files + MTP sidecar + every
@@ -314,7 +327,7 @@ public final class OnboardingOrchestrator: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 // Stream ended without a `.finished` (cancellation or
-                // engine failure already handled) — stop the spinner.
+                // engine failure already handled) - stop the spinner.
                 self.isRunningRuntimeSetup = false
             }
         }
@@ -352,7 +365,7 @@ public final class OnboardingOrchestrator: ObservableObject {
         // Disk pre-flight before spawning the subprocess, with the rule
         // `mtplx pull` itself enforces: the bytes still to fetch + 5 GiB.
         // For `Other`, we don't know the size yet, so we skip this gate
-        // — the user accepted the risk by pasting a custom repo.
+        // - the user accepted the risk by pasting a custom repo.
         if let bytes = totalBytes, bytes > 0 {
             let freeGiB = freeDiskGiB()
             let neededGiB = ModelFeasibility.requiredFreeDiskGiB(
@@ -448,6 +461,7 @@ public final class OnboardingOrchestrator: ObservableObject {
             if let bytes { snapshot.bytesOnDisk = bytes }
             if let total { snapshot.totalBytes = total }
             snapshot.statusMessage = message
+            snapshot.retry = nil
             downloadProgress = snapshot
         case .progress(let bytes, let total, let smoothed, let eta):
             downloadFailure = nil
@@ -461,6 +475,19 @@ public final class OnboardingOrchestrator: ObservableObject {
                 isComplete: false,
                 statusMessage: "Downloading"
             )
+        case .retrying(let retry):
+            // The CLI is trying again by itself. The download is still
+            // running: no failure, no Retry button, nothing to press.
+            downloadFailure = nil
+            downloadProgress = (downloadProgress ?? DownloadProgressSnapshot(
+                destinationPath: "",
+                bytesOnDisk: 0,
+                totalBytes: state.resolvedModel?.sizeBytes,
+                bytesPerSecond: 0,
+                etaSeconds: nil,
+                stalledSeconds: 0,
+                isComplete: false
+            )).waiting(on: retry)
         case .stalled(let seconds):
             downloadFailure = nil
             if var snapshot = downloadProgress {
@@ -688,6 +715,9 @@ public struct DownloadProgressSnapshot: Equatable, Sendable {
     public var stalledSeconds: Int
     public var isComplete: Bool
     public var statusMessage: String?
+    /// Set while the CLI waits to retry a dropped transfer on its own, and
+    /// cleared by the next status or progress. The download is still live.
+    public var retry: DownloadRetry?
 
     public init(
         destinationPath: String,
@@ -697,7 +727,8 @@ public struct DownloadProgressSnapshot: Equatable, Sendable {
         etaSeconds: Double?,
         stalledSeconds: Int,
         isComplete: Bool,
-        statusMessage: String? = nil
+        statusMessage: String? = nil,
+        retry: DownloadRetry? = nil
     ) {
         self.destinationPath = destinationPath
         self.bytesOnDisk = bytesOnDisk
@@ -707,6 +738,19 @@ public struct DownloadProgressSnapshot: Equatable, Sendable {
         self.stalledSeconds = stalledSeconds
         self.isComplete = isComplete
         self.statusMessage = statusMessage
+        self.retry = retry
+    }
+
+    /// This snapshot while the CLI waits out `retry`: the bytes stay, the
+    /// speed and the stall warning go (nothing is stalled, a wait is
+    /// scheduled), and the retry itself is what the view reads.
+    public func waiting(on retry: DownloadRetry) -> DownloadProgressSnapshot {
+        var next = self
+        next.bytesPerSecond = 0
+        next.etaSeconds = nil
+        next.stalledSeconds = 0
+        next.retry = retry
+        return next
     }
 
     public var fraction: Double {

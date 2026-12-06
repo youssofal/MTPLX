@@ -21,15 +21,6 @@ struct MenuBarDashboard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            if backend.activeComputeMode.isSMode {
-                SModeWarningBanner(
-                    mode: backend.activeComputeMode,
-                    compact: true,
-                    onSwitchToLossless: {
-                        Task { try? await backend.setComputeMode(.lossless) }
-                    }
-                )
-            }
             MenuBarSpeedometer(reading: dialReading)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
@@ -57,6 +48,9 @@ struct MenuBarDashboard: View {
                 WordmarkView(height: 15, fallbackTracking: true)
                 if backend.health?.effectiveNativeEngineActive == true {
                     V3Badge()
+                }
+                if backend.activeComputeMode.isSMode {
+                    ChromeTag(text: MTPLXComputeMode.smodeStandard.title)
                 }
                 Spacer()
                 MenuBarStatus(daemonState: backend.daemonState, connectionState: backend.connectionState)
@@ -106,7 +100,7 @@ struct MenuBarDashboard: View {
             ? PrefillSpeedSummary(lifetime: snapshot?.lifetime) ?? PrefillSpeedSummary(recent: snapshot?.recent ?? [])
             : nil
         let context: String = {
-            guard let window = backend.health?.contextWindow, window > 0 else { return "—" }
+            guard let window = backend.health?.contextWindow, window > 0 else { return "--" }
             let used = backend.inFlight.lazy.compactMap(\.contextTokens).max()
                 ?? backend.sessions?.sessions.map(\.prefixLen).max()
                 ?? 0
@@ -117,10 +111,10 @@ struct MenuBarDashboard: View {
                 return "\(Format.gigabytes(engine.usedBytes)) / \(Format.gigabytes(engine.limitBytes))"
             }
             let used = (backend.mem?.activeMemoryBytes ?? 0) + (backend.mem?.cacheMemoryBytes ?? 0)
-            return used > 0 ? Format.gigabytes(used) : "—"
+            return used > 0 ? Format.gigabytes(used) : "--"
         }()
         let reuse: String = {
-            guard let lastTurn, let prompt = lastTurn.values["prompt_tokens"]?.intValue, prompt > 0 else { return "—" }
+            guard let lastTurn, let prompt = lastTurn.values["prompt_tokens"]?.intValue, prompt > 0 else { return "--" }
             let cached = lastTurn.values["cached_tokens"]?.intValue ?? 0
             return Format.percent(Double(cached) / Double(prompt), fractionDigits: 0)
         }()
@@ -128,9 +122,9 @@ struct MenuBarDashboard: View {
             GridRow {
                 MenuBarTile(
                     label: tr("Avg Prefill"),
-                    value: prefill.map { tr("%@ tok/s", Format.tps($0.averageTokS)) } ?? "—"
+                    value: prefill.map { tr("%@ tok/s", Format.tps($0.averageTokS)) } ?? "--"
                 )
-                MenuBarTile(label: tr("TTFT"), value: lastTurn?.ttftS.map { Format.duration($0) } ?? "—")
+                MenuBarTile(label: tr("TTFT"), value: lastTurn?.ttftS.map { Format.duration($0) } ?? "--")
             }
             GridRow {
                 MenuBarTile(label: tr("Context"), value: context)
@@ -140,22 +134,22 @@ struct MenuBarDashboard: View {
                 MenuBarTile(label: tr("Cached"), value: reuse)
                 MenuBarTile(
                     label: tr("ACCEPTANCE"),
-                    value: hasRealRequest ? Format.percent(backend.smoothedMetrics.meanAcceptance) : "—"
+                    value: hasRealRequest ? Format.percent(backend.smoothedMetrics.meanAcceptance) : "--"
                 )
             }
             if let health = backend.health {
+                // No round yet means no percentage: "--", never 100.
                 GridRow {
                     MenuBarTile(
                         label: tr("Native Rounds"),
-                        value: health.effectiveNativeRoundPct.map { String(format: "%.0f%%", $0) }
-                            ?? (health.effectiveNativeEngineActive ? "100%" : "0%")
+                        value: health.effectiveNativeRoundPct.map { String(format: "%.0f%%", $0) } ?? "--"
                     )
-                    MenuBarTile(
-                        label: tr("GPU Energy"),
-                        value: health.effectiveEnergyJoules.map {
-                            String(format: "%.1f J", $0)
-                        } ?? tr("Unavailable")
-                    )
+                    // Energy shows only where it is measured.
+                    if let joules = health.effectiveEnergyJoules {
+                        MenuBarTile(label: tr("GPU Energy"), value: String(format: "%.1f J", joules))
+                    } else {
+                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    }
                 }
             }
         }
@@ -333,7 +327,7 @@ struct MenuBarSpeedometer: View {
             }
             .frame(height: Self.height)
             VStack(spacing: 1) {
-                Text(reading.value.map { Format.tps($0) } ?? "—")
+                Text(reading.value.map { Format.tps($0) } ?? "--")
                     .font(.system(size: 26, weight: .heavy, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -350,7 +344,7 @@ struct MenuBarSpeedometer: View {
         .frame(height: Self.height)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(reading.phase)
-        .accessibilityValue(reading.value.map { tr("%@ tok/s", Format.tps($0)) } ?? "—")
+        .accessibilityValue(reading.value.map { tr("%@ tok/s", Format.tps($0)) } ?? "--")
     }
 }
 

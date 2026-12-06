@@ -314,7 +314,7 @@ public struct ChatStreamStats: Sendable {
 // and emits typed events. Identifies as `X-MTPLX-Client: mtplx_app` and
 // stamps `X-MTPLX-Session-Id` so each conversation gets its own
 // SessionBank slot. Reuses the existing `MTPLXAPIClient` for base URL,
-// auth, and cancel — never duplicates that wiring.
+// auth, and cancel - never duplicates that wiring.
 
 public struct MTPLXChatClient: Sendable {
     public var apiClient: MTPLXAPIClient
@@ -408,7 +408,7 @@ public struct MTPLXChatClient: Sendable {
 
         // Byte-buffer SSE parser. Reads bytes from the URLSession byte
         // stream and only checks the TRAILING 4 bytes for the SSE
-        // block delimiter (\n\n or \r\n\r\n) — O(1) per byte instead
+        // block delimiter (\n\n or \r\n\r\n) - O(1) per byte instead
         // of the O(N) full-buffer rescan the first cut did. We do
         // this instead of `bytes.lines` because the latter has a
         // long-standing macOS buffering issue where it can hold
@@ -591,7 +591,7 @@ public struct MTPLXChatClient: Sendable {
                 // The daemon's failure frame: the top-level `error`
                 // object carries the message users need to read. A
                 // frame that claims failure without one still fails
-                // the turn — a missing message must not turn a failed
+                // the turn - a missing message must not turn a failed
                 // reply into a completed one.
                 let message = chunk.error?.message?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

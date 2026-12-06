@@ -11,24 +11,27 @@ import Foundation
 //
 // Generation buckets (verified against daemon):
 //   - M1, M2 (incl. Pro/Max/Ultra) → `.legacyApple` → FP16 variant
-//   - M3, M4, M5 (incl. Pro/Max/Ultra) → `.modernApple` → Q4 variant
+//   - M3 and every later generation (M4, M5, M6, incl. Pro/Max/Ultra)
+//     → `.modernApple` → Q4 variant. A chip newer than this build knows
+//     takes the newest path, as the daemon's
+//     `classify_apple_silicon_generation` does.
 //   - Intel x86 → `.intel` (unsupported but not blocked)
 //   - anything we can't classify → `.unknown` (treat as modernApple)
 
 public enum ChipTier: String, Codable, Equatable, Sendable {
     /// Apple Silicon M1/M2 families and their Pro/Max/Ultra variants.
     /// These chips' MLX kernels handle FP16 floats more predictably
-    /// than the Q4 trunk path on the same model — the daemon's
+    /// than the Q4 trunk path on the same model - the daemon's
     /// `select_default_model` routes them to the FP16 artifact.
     case legacyApple = "legacy_apple"
 
-    /// Apple Silicon M3/M4/M5 families and their Pro/Max/Ultra
-    /// variants. Default routing target — Q4 trunk + Q4 MTP sidecar
-    /// is the proven fast path on these.
+    /// Apple Silicon M3 and later (M4, M5, M6) families and their
+    /// Pro/Max/Ultra variants. Default routing target - Q4 trunk + Q4 MTP
+    /// sidecar is the proven fast path on these.
     case modernApple = "modern_apple"
 
     /// Intel Mac. The daemon technically still loads MLX-CPU but
-    /// performance is degraded enough that no model is "recommended" —
+    /// performance is degraded enough that no model is "recommended" -
     /// the picker still lets the user try, but every card shows a
     /// `tightFit` verdict at best.
     case intel = "intel"
@@ -44,7 +47,7 @@ public enum ChipTier: String, Codable, Equatable, Sendable {
 // Snapshot of what we know about the user's Mac at the moment of the
 // hardware scan. All fields are nullable except the two that are
 // reliably present from `ProcessInfo` even when the daemon CLI is
-// missing — chip name (via sysctl) and unified memory bytes. The
+// missing - chip name (via sysctl) and unified memory bytes. The
 // optional GPU / CPU / model-identifier fields are populated only when
 // `mtplx hardware inspect --json` succeeds; the sysctl fallback path
 // fills the minimum needed for tier classification and feasibility
@@ -110,27 +113,37 @@ public struct DetectedHardware: Equatable, Sendable {
     /// `_NEWER_APPLE_SPEED_GENERATIONS` sets exactly.
     public var tier: ChipTier {
         if let gen = appleSiliconGeneration?.lowercased() {
-            switch gen {
-            case "m1", "m2": return .legacyApple
-            case "m3", "m4", "m5": return .modernApple
             // `mtplx hardware inspect` reports Intel Macs as the literal
             // generation string "intel" (classify_apple_silicon_generation,
             // mtplx/hardware.py). Without this case they landed in
-            // `.unknown` — treated as modernApple — and were recommended
+            // `.unknown` - treated as modernApple - and were recommended
             // Q4 models the tier gating exists to warn about.
-            case "intel": return .intel
-            default: return .unknown
+            if gen == "intel" { return .intel }
+            if let number = Self.generationNumber(in: gen) {
+                return Self.tier(forGeneration: number)
             }
+            return .unknown
         }
         let lower = chipName.lowercased()
         if lower.contains("intel") { return .intel }
-        if lower.range(of: #"\bm[12]\b"#, options: .regularExpression) != nil {
-            return .legacyApple
-        }
-        if lower.range(of: #"\bm[3-5]\b"#, options: .regularExpression) != nil {
-            return .modernApple
+        if let number = Self.generationNumber(in: lower) {
+            return Self.tier(forGeneration: number)
         }
         return .unknown
+    }
+
+    /// The M-series generation named in `text` ("m6", "Apple M6 Max"): 6.
+    /// Nil when it names none.
+    public static func generationNumber(in text: String) -> Int? {
+        guard let match = text.lowercased().range(of: #"\bm[1-9][0-9]?\b"#, options: .regularExpression)
+        else { return nil }
+        return Int(text.lowercased()[match].dropFirst())
+    }
+
+    /// M1 and M2 take the FP16 packs; M3 and every later generation take
+    /// the BF16 packs.
+    static func tier(forGeneration number: Int) -> ChipTier {
+        number <= 2 ? .legacyApple : .modernApple
     }
 
     /// Human-friendly tier label for non-onboarding surfaces that need

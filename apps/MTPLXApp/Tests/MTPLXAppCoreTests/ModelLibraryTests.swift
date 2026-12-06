@@ -690,7 +690,7 @@ final class ModelLibraryTests: XCTestCase {
             try Data([3]).write(to: snap.appendingPathComponent("mtp.safetensors"))
         }
 
-        // Case 1: Flash-Next Bare Speed — newer `main` snapshot has shard index, shards,
+        // Case 1: Flash-Next Bare Speed - newer `main` snapshot has shard index, shards,
         // and MTP sidecar, but is missing `mtplx_runtime.json`. Must fall back to older valid snapshot.
         let bareRepo = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
         let bareDir = hub.appendingPathComponent("models--Youssofal--Qwen3.8-Flash-Next-MTPLX-Bare-Speed", isDirectory: true)
@@ -703,7 +703,7 @@ final class ModelLibraryTests: XCTestCase {
         try writeFullFlashNext(at: bareNew)
         try FileManager.default.removeItem(at: bareNew.appendingPathComponent("mtplx_runtime.json"))
 
-        // Case 2: Flash-Next Optimized Speed — newer `main` snapshot has partial
+        // Case 2: Flash-Next Optimized Speed - newer `main` snapshot has partial
         // sharded weights (`model-00001-of-00002.safetensors`), `mtplx_runtime.json`,
         // and `mtp.safetensors`, but is missing `model.safetensors.index.json`.
         // Must fall back to older valid indexed snapshot.
@@ -738,7 +738,7 @@ final class ModelLibraryTests: XCTestCase {
             "valid single-file Qwen3 MTPLX checkpoint must be accepted"
         )
 
-        // Case 3: Flash-Next Optimized Quality — newer `main` snapshot has `model.safetensors.index.json`
+        // Case 3: Flash-Next Optimized Quality - newer `main` snapshot has `model.safetensors.index.json`
         // + `mtplx_runtime.json` + `mtp.safetensors`, but shard 2 is missing. Must fall back.
         let qualityDir = hub.appendingPathComponent("models--Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Quality", isDirectory: true)
         let qualityOld = qualityDir.appendingPathComponent("snapshots/oldcomplete", isDirectory: true)

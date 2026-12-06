@@ -8,7 +8,7 @@ import MTPLXAppCore
 // width. The previous `.adaptive(64-90)` approach collapsed into a
 // single overflowing row in narrower windows because SwiftUI's grid
 // adaptive math only wraps when the *child's intrinsic content* asks
-// for less width than the parent — when the tile itself wants to
+// for less width than the parent - when the tile itself wants to
 // stay 64pt wide, the row would extend past the panel and clip the
 // edges. Fixed `.flexible` columns shrink each tile uniformly so the
 // grid honours whatever width the panel actually gives it.
@@ -45,7 +45,7 @@ struct BenchQuestionGrid: View {
 
     /// A tile is reviewable once it has a landed result (correct /
     /// wrong / abstain). Pending and currently-solving tiles have
-    /// nothing to open — the live card already shows the active one.
+    /// nothing to open - the live card already shows the active one.
     private func isReviewable(_ result: BenchQuestionResult) -> Bool {
         result.status != .pending
     }

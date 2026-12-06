@@ -63,7 +63,7 @@ struct ComposerInputTextView: NSViewRepresentable {
         // ASCII typing; the IME publish gate below then never syncs the
         // binding, canSend stays false, and Return silently does nothing.
         // A submit-on-Return composer opts out. Real IME composition (CJK,
-        // dead-key accents) is unaffected — its marked text comes from the
+        // dead-key accents) is unaffected - its marked text comes from the
         // input method, not this trait.
         textView.inlinePredictionType = .no
         textView.font = .systemFont(ofSize: 14)
@@ -215,7 +215,7 @@ struct ComposerInputTextView: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             // While marked text is active the string is provisional IME preedit.
             // Keep the box auto-growing, but don't publish the preedit up into the
-            // binding — that round-trip races (and kills) the live composition.
+            // binding - that round-trip races (and kills) the live composition.
             guard ComposerTextSync.shouldPublishEdit(hasMarkedText: textView.hasMarkedText()) else {
                 parent.recalculateHeight(for: textView)
                 return
@@ -279,8 +279,8 @@ final class ComposerNSTextView: NSTextView {
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         // NSTextView disables Paste when the pasteboard holds nothing it
-        // can insert as text — with importsGraphics off, that is every
-        // image and every Finder copy — and a disabled Edit ▸ Paste
+        // can insert as text - with importsGraphics off, that is every
+        // image and every Finder copy - and a disabled Edit ▸ Paste
         // swallows ⌘V before paste(_:) ever runs. Attachments are
         // pasteable here, so say so; paste(_:) still falls through to
         // AppKit for anything the classifier does not claim.

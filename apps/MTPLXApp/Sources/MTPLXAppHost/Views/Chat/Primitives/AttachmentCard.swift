@@ -6,7 +6,7 @@ import MTPLXAppCore
 //
 // Composer-strip chip showing a pending or sent file attachment.
 // Inspired by Aphanes V2's `AttachmentCard` but redrawn against Brand
-// tokens — compact 136pt × 56pt card with type badge on the left
+// tokens - compact 136pt × 56pt card with type badge on the left
 // (PDFKit thumbnail for .pdf, monochrome glyph for others), filename
 // + size to the right, and an × remove affordance on hover when an
 // `onRemove` handler is provided. A red dot replaces the badge when

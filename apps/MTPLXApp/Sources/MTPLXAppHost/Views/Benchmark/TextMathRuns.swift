@@ -54,7 +54,7 @@ enum TextMathRuns {
                     index = closing.upperBound
                     continue
                 } else {
-                    // Unmatched $ — render the rest as plain text.
+                    // Unmatched $ - render the rest as plain text.
                     emitText(source[opening.lowerBound..<end])
                     index = end
                 }

@@ -1,246 +1,326 @@
 import MTPLXAppCore
 import SwiftUI
 
-/// Permanent, unmistakable warning banner displayed whenever opt-in lossy
-/// S-Mode is active (configured or live on the daemon), so a user never
-/// forgets they are in a lossy compute mode across app relaunches.
-struct SModeWarningBanner: View {
-    let mode: MTPLXComputeMode
-    var compact: Bool = false
-    var onSwitchToLossless: (() -> Void)? = nil
+// MARK: - ComputeModeStrip
+//
+// The one sign on the Live tab that S-Mode is on: a single quiet line with
+// the way back to Default. It is a statement of how the engine is running,
+// not a warning, so it wears the app's steel and never a warning color.
+// Nothing is drawn on Default.
 
-    @Environment(\.colorScheme) private var colorScheme
+struct ComputeModeStrip: View {
+    /// A restart is under way after the switch was pressed.
+    var pending: Bool = false
+    let onSwitchToDefault: () -> Void
+
+    @State private var hovering = false
 
     var body: some View {
-        let palette = SModeDialPalette.current(for: colorScheme)
-        let isExtreme = mode == .smodeExtreme
-        let accent = palette.accentColor(for: isExtreme ? .smodeExtreme : .smodeStandard)
-        let iconName = isExtreme ? "flame.fill" : "exclamationmark.triangle.fill"
-        let title = isExtreme
-            ? tr("S-Mode Extreme active (lossy)")
-            : tr("S-Mode Standard active (lossy)")
-        let fillOpacity: Double = isExtreme
-            ? (colorScheme == .dark ? 0.18 : 0.10)
-            : (colorScheme == .dark ? 0.14 : 0.08)
-        let borderOpacity: Double = isExtreme ? 0.85 : 0.65
-
-        if compact {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(accent)
-                    Text(title)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(accent)
+        HStack(alignment: .center, spacing: 10) {
+            ChromeTag(text: MTPLXComputeMode.smodeStandard.title)
+                .accessibilityHidden(true)
+            Text(tr("S-Mode is on: faster verification, with small numerical differences versus Default."))
+                .font(.system(size: 11.5))
+                .foregroundStyle(Brand.typeSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if pending {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.72)
+                    .frame(width: 14, height: 14)
+            } else {
+                Button(action: onSwitchToDefault) {
+                    Text(tr("Switch to Default"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hovering ? Brand.typeHi : Brand.accentChrome)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
+                        .fixedSize()
                 }
-                if let onSwitchToLossless {
-                    Button(tr("Switch to Lossless"), action: onSwitchToLossless)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .accessibilityIdentifier(ModelControlIdentifier.computeModeStripSwitch)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(accent.opacity(fillOpacity))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(accent.opacity(borderOpacity), lineWidth: isExtreme ? 1.25 : 1.0)
-                    )
-            )
-            .accessibilityElement(children: .contain)
-        } else {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: iconName)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(accent)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(Brand.typeHi)
-                    Text(tr("Approximate compute mode stays active across restarts. Output can differ from lossless quality."))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Brand.typeSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                if let onSwitchToLossless {
-                    Button(tr("Switch to Lossless"), action: onSwitchToLossless)
-                        .buttonStyle(.borderedProminent)
-                        .tint(accent)
-                        .controlSize(.small)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                    .fill(accent.opacity(fillOpacity))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                            .strokeBorder(accent.opacity(borderOpacity), lineWidth: isExtreme ? 1.75 : 1.25)
-                    )
-            )
-            .accessibilityElement(children: .contain)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                .fill(Brand.cardSurface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                        .strokeBorder(Brand.separatorStrong, lineWidth: Brand.hairline)
+                }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(ModelControlIdentifier.computeModeStrip)
     }
 }
 
-/// Truthful C6 Runtime Receipt HUD showing native engine status (Red V3 Badge
-/// gated strictly on `effectiveNativeEngineActive`: `native_engine_active == true`,
-/// `native_api == 2`, and non-empty active V3 routes), native round coverage,
-/// active V3 routes, immutable compute mode, and GPU energy / J-per-tok telemetry
-/// with explicit `"Unavailable"` fallback when absent.
-struct RuntimeReceiptHUD: View {
-    let health: HealthPayload
-    let activeComputeMode: MTPLXComputeMode
-    var completionTokens: Int? = nil
+// MARK: - RuntimeReceiptReadout
 
-    var body: some View {
-        let nativeActive = health.effectiveNativeEngineActive
-        let routes = health.effectiveActiveV3Routes
-        let routesText: String = {
-            if routes.isEmpty {
-                return tr("None")
-            }
-            if routes.count <= 2 {
-                return routes.joined(separator: ", ")
-            }
-            return "\(routes.prefix(2).joined(separator: ", ")) +\(routes.count - 2)"
-        }()
-        let roundPctText: String = {
-            if let pct = health.effectiveNativeRoundPct, pct.isFinite {
-                return String(format: "%.1f%%", pct)
-            }
-            return nativeActive ? "100.0%" : "0.0%"
-        }()
-        let modeText: String = {
-            switch activeComputeMode {
-            case .lossless: return tr("Off (Lossless)")
-            case .smodeStandard: return tr("S-Mode Standard")
-            case .smodeExtreme: return tr("S-Mode Extreme")
-            }
-        }()
-        let energyText: String = {
-            if let joules = health.effectiveEnergyJoules {
-                return String(format: "%.2f J (%@)", joules, health.effectiveEnergySource.uppercased())
-            }
-            return tr("Unavailable")
-        }()
-        let energyPerTokCaption: String? = health
-            .effectiveEnergyJoulesPerToken(completionTokens: completionTokens)
-            .map { String(format: "%.3f J/tok", $0) }
+/// What the runtime receipt shows, worked out from `/health`. Kept apart
+/// from the view so every figure and word can be checked without drawing.
+///
+/// A stage that has run nothing has no percentage and reads "--". It never
+/// reads 100: an engine that has served no round has proved nothing yet.
+struct RuntimeReceiptReadout: Equatable {
+    struct Stage: Equatable, Identifiable {
+        /// Stable, lowercase: the tail of the stage's accessibility identifier.
+        let id: String
+        let label: String
+        /// "98.4%" or "--".
+        let value: String
+        /// 0...1 for the bar; nil when nothing has run.
+        let fraction: Double?
+        /// Measured, and short of fully native.
+        let isShort: Bool
+    }
 
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(tr("Runtime Receipt").uppercased())
-                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                    .tracking(1.6)
-                    .foregroundStyle(Brand.typeTertiary)
-                HStack(spacing: 6) {
-                    if nativeActive {
-                        V3Badge()
-                    } else {
-                        Text(tr("MLX Fallback"))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Brand.warning)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Brand.warning.opacity(0.14))
-                            )
-                    }
-                    if let ver = health.runtimeReceipt?.engineVersion ?? health.nativeEngineVersion,
-                       !ver.isEmpty, ver != "0.0.0" {
-                        Text(verbatim: "v\(ver)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Brand.typeSecondary)
-                    }
-                }
-            }
+    struct Fallback: Equatable, Identifiable {
+        let reason: String
+        let count: String
+        var id: String { reason }
+    }
 
-            Divider().frame(height: 26)
+    struct Setting: Equatable, Identifiable {
+        let label: String
+        let value: String
+        var id: String { label }
+    }
 
-            metricCell(
-                label: tr("Native Rounds"),
-                value: roundPctText,
-                caption: health.effectiveTopDeclineReason,
-                tint: nativeActive ? Brand.typeHi : Brand.warning
-            )
+    /// Below this a measured stage is drawn as falling short.
+    static let fullyNativeFloor = 99.0
 
-            Divider().frame(height: 26)
+    let nativeEngineActive: Bool
+    let engineVersion: String?
+    /// Native rounds first, then prefill, draft and verify.
+    let stages: [Stage]
+    /// The most frequent fallbacks, at most four.
+    let fallbacks: [Fallback]
+    /// How many more reasons there are than the four shown.
+    let moreFallbacks: Int
+    /// What the daemon runs as: mode, speculation, attention, KV, n-gram.
+    let settings: [Setting]
+    /// "12.40 J (IOREPORT)", only when energy is measured.
+    let energy: String?
+    let energyPerToken: String?
 
-            metricCell(
-                label: tr("Active Routes"),
-                value: routesText,
-                caption: nil,
-                tint: routes.isEmpty ? Brand.typeSecondary : Brand.typeHi
-            )
-            .help(routes.isEmpty ? tr("None") : routes.joined(separator: ", "))
+    init(
+        health: HealthPayload,
+        activeComputeMode: MTPLXComputeMode,
+        completionTokens: Int? = nil
+    ) {
+        nativeEngineActive = health.effectiveNativeEngineActive
+        let version = health.runtimeReceipt?.engineVersion ?? health.nativeEngineVersion
+        engineVersion = (version?.isEmpty == false && version != "0.0.0") ? version : nil
 
-            Divider().frame(height: 26)
+        let coverage = health.nativeStageCoverage
+        stages = [
+            Self.stage("native-rounds", tr("Native Rounds"), health.effectiveNativeRoundPct),
+            Self.stage("prefill", tr("Prefill"), coverage.prefillNativePct),
+            Self.stage("draft", tr("Draft"), coverage.draftNativePct),
+            Self.stage("verify", tr("Verify"), coverage.verifyNativePct),
+        ]
 
-            metricCell(
-                label: tr("Compute Mode"),
-                value: modeText,
-                caption: activeComputeMode.cliFlagDisplay,
-                tint: activeComputeMode.isSMode ? Brand.nativeEngineBadge : Brand.typeHi
-            )
-
-            Divider().frame(height: 26)
-
-            metricCell(
-                label: tr("GPU Energy"),
-                value: energyText,
-                caption: energyPerTokCaption,
-                tint: health.effectiveEnergyJoules != nil ? Brand.typeHi : Brand.typeSecondary
-            )
-
-            Spacer(minLength: 0)
+        let ranked = health.effectiveDeclineCounters
+        fallbacks = ranked.prefix(4).map {
+            Fallback(reason: $0.reason, count: Format.integer($0.count))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                .fill(Brand.bgInner.opacity(0.75))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Brand.Radii.m, style: .continuous)
-                        .strokeBorder(Brand.separator, lineWidth: Brand.hairline)
-                )
+        moreFallbacks = max(0, ranked.count - 4)
+
+        let runtime = health.effectiveSModeRuntime
+        var rows = [Setting(label: tr("Mode"), value: activeComputeMode.title)]
+        func add(_ label: String, _ raw: String?) {
+            guard let raw, !raw.isEmpty else { return }
+            rows.append(Setting(label: label, value: raw))
+        }
+        add(tr("Speculation"), runtime?.speculationActive)
+        add(tr("Attention quant"), runtime?.attentionQuantActive)
+        add(tr("KV cache quant"), runtime?.kvQuantActive)
+        if let placement = runtime?.ngramTablePlacement {
+            rows.append(Setting(label: tr("N-Gram Table"), value: placement.title))
+        } else {
+            add(tr("N-Gram Table"), runtime?.ngramTableActive)
+        }
+        settings = rows
+
+        if let joules = health.effectiveEnergyJoules {
+            energy = String(format: "%.2f J (%@)", joules, health.effectiveEnergySource.uppercased())
+            energyPerToken = health
+                .effectiveEnergyJoulesPerToken(completionTokens: completionTokens)
+                .map { String(format: "%.3f J/tok", $0) }
+        } else {
+            energy = nil
+            energyPerToken = nil
+        }
+    }
+
+    private static func stage(_ id: String, _ label: String, _ pct: Double?) -> Stage {
+        let measured = pct.flatMap { $0.isFinite ? $0 : nil }
+        return Stage(
+            id: id,
+            label: label,
+            value: NativeStageCoverage.text(measured),
+            fraction: measured.map { max(0, min(1, $0 / 100)) },
+            isShort: measured.map { $0 < fullyNativeFloor } ?? false
+        )
+    }
+}
+
+// MARK: - RuntimeReceiptHUD
+
+/// The runtime receipt on the System tab: how much of each stage ran on the
+/// Metal engine, every fallback the daemon counted, and what it is actually
+/// running as. The V3 badge is gated on `effectiveNativeEngineActive`.
+struct RuntimeReceiptHUD: View {
+    let readout: RuntimeReceiptReadout
+
+    init(health: HealthPayload, activeComputeMode: MTPLXComputeMode, completionTokens: Int? = nil) {
+        readout = RuntimeReceiptReadout(
+            health: health,
+            activeComputeMode: activeComputeMode,
+            completionTokens: completionTokens
         )
     }
 
-    @ViewBuilder
-    private func metricCell(
-        label: String,
-        value: String,
-        caption: String?,
-        tint: Color
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label.uppercased())
-                .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
-                .foregroundStyle(Brand.typeTertiary)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(size: 12, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if let caption, !caption.isEmpty {
-                Text(verbatim: caption)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Brand.typeTertiary)
-                    .lineLimit(1)
+    var body: some View {
+        Card(tr("Runtime Receipt")) {
+            HStack(spacing: 8) {
+                if let version = readout.engineVersion {
+                    Text(verbatim: "v\(version)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Brand.typeTertiary)
+                }
+                if readout.nativeEngineActive {
+                    V3Badge()
+                } else {
+                    ChromeTag(text: tr("MLX Fallback"), tint: Brand.warning)
+                }
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 16) {
+                EqualColumnsLayout(spacing: 20) {
+                    ForEach(readout.stages) { stage in
+                        stageMeter(stage)
+                    }
+                }
+                if !readout.fallbacks.isEmpty {
+                    fallbackList
+                }
+                FlowLayout(spacing: 18) {
+                    ForEach(readout.settings) { setting in
+                        fact(label: setting.label, value: setting.value)
+                    }
+                    if let energy = readout.energy {
+                        fact(label: tr("GPU Energy"), value: energy)
+                    }
+                    if let perToken = readout.energyPerToken {
+                        fact(label: tr("Energy per token"), value: perToken)
+                    }
+                }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(ModelControlIdentifier.runtimeReceipt)
+    }
+
+    /// One stage: its name, its share, and a hairline bar of that share.
+    /// A stage that has run nothing shows "--" over an empty bar.
+    private func stageMeter(_ stage: RuntimeReceiptReadout.Stage) -> some View {
+        let tint = stage.fraction == nil
+            ? Brand.typeTertiary
+            : (stage.isShort ? Brand.warning : Brand.typeHi)
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(stage.label.uppercased())
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .tracking(1.4)
+                .foregroundStyle(Brand.typeTertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(verbatim: stage.value)
+                .font(.system(size: 19, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .contentTransition(.numericText())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Brand.wash.opacity(0.08))
+                    if let fraction = stage.fraction {
+                        Capsule(style: .continuous)
+                            .fill(stage.isShort ? Brand.warning : Brand.accentChrome)
+                            .frame(width: max(3, proxy.size.width * fraction))
+                    }
+                }
+            }
+            .frame(height: 3)
+            .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("\(ModelControlIdentifier.runtimeReceipt).\(stage.id)")
+        .accessibilityLabel(stage.label)
+        .accessibilityValue(stage.value == "--" ? tr("Not measured yet") : stage.value)
+    }
+
+    /// Every fallback is a defect to chase, so each is named with its count.
+    private var fallbackList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tr("Fallbacks").uppercased())
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .tracking(1.4)
+                .foregroundStyle(Brand.warning)
+            ForEach(readout.fallbacks) { fallback in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(verbatim: fallback.reason)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Brand.typeBody)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Text(verbatim: fallback.count)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Brand.warning)
+                }
+            }
+            if readout.moreFallbacks > 0 {
+                Text(tr("and %lld more", readout.moreFallbacks))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Brand.typeTertiary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                .fill(Brand.warning.opacity(0.06))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Brand.Radii.s, style: .continuous)
+                        .strokeBorder(Brand.warning.opacity(0.22), lineWidth: Brand.hairline)
+                }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("\(ModelControlIdentifier.runtimeReceipt).fallbacks")
+    }
+
+    private func fact(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label.uppercased())
+                .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                .tracking(1.2)
+                .foregroundStyle(Brand.typeTertiary)
+            Text(verbatim: value)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(Brand.typeBody)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

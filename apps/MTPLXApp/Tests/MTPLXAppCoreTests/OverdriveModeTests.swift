@@ -3,7 +3,8 @@ import XCTest
 
 @testable import MTPLXAppCore
 
-/// Experimental Overdrive (GPU clock tier and thermal governor). Off is the
+/// Overdrive (early fans, High Power Mode on AC power, and the thermal
+/// guard that steps it back). It never sets the GPU's clock. Off is the
 /// shipped default and must change nothing: no flag on the daemon's command
 /// line, and a `/health` without an `overdrive` report reads exactly as it
 /// did. These pin the setting's storage, the launch flag, and the lenient
@@ -46,15 +47,22 @@ final class OverdriveModeTests: XCTestCase {
 
     func testTitlesAndHelpArePlainEnglish() {
         XCTAssertEqual(MTPLXOverdriveMode.allCases.map(\.title), ["Off", "Balanced", "Max"])
-        XCTAssertEqual(MTPLXOverdriveMode.off.help, "Apple's default GPU clock. Nothing is changed.")
+        XCTAssertEqual(MTPLXOverdriveMode.off.help, "Apple's own cooling and power. Nothing is changed.")
         XCTAssertEqual(
             MTPLXOverdriveMode.balanced.help,
-            "The middle clock tier for this Mac, stepping down as it warms."
+            "Starts the fans early, at about 80%, so speed holds steadier on long runs."
         )
         XCTAssertEqual(
             MTPLXOverdriveMode.max.help,
-            "The highest clock tier for this Mac, stepping down as it warms."
+            "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot."
         )
+        // Fans and power only: no wording may say Overdrive sets the GPU's clock.
+        for mode in MTPLXOverdriveMode.allCases {
+            let help = mode.help.lowercased()
+            for claim in ["clock", "mhz", "tier", "gpu"] {
+                XCTAssertFalse(help.contains(claim), "\(mode.rawValue): \(claim)")
+            }
+        }
     }
 
     func testAnUnknownOrMissingValueFailsClosedToOff() {
@@ -493,6 +501,22 @@ final class OverdriveModeTests: XCTestCase {
         XCTAssertNil(OverdriveHealth().activeRung)
     }
 
+    /// The clock state shown as current comes from the sampled clock, a
+    /// reading of what macOS is doing, never from the governor's own step.
+    func testTheCurrentClockStateIsReadFromTheSample() {
+        func rung(_ mhz: Double?) -> OverdriveHealth.Rung? {
+            OverdriveHealth(
+                activeTier: "max", gpuFreqMHz: mhz, maxFreqMHz: 1610, midFreqMHz: 1070, floorFreqMHz: 880
+            ).sampledRung
+        }
+        XCTAssertEqual(rung(1608), .max)
+        XCTAssertEqual(rung(1070.4), .mid, "the governor's step does not light a clock state")
+        XCTAssertEqual(rung(900), .floor)
+        XCTAssertEqual(rung(400), .floor)
+        XCTAssertNil(rung(nil), "no sample, nothing lit")
+        XCTAssertNil(OverdriveHealth(activeTier: "max", gpuFreqMHz: 1400).sampledRung, "no states to compare with")
+    }
+
     func testTheClockIsPlacedOnTheLadderAndClamped() throws {
         func fraction(_ mhz: Double) -> Double? {
             OverdriveHealth(gpuFreqMHz: mhz, maxFreqMHz: 1610, midFreqMHz: 1070, floorFreqMHz: 880).clockFraction
@@ -541,9 +565,9 @@ final class OverdriveModeTests: XCTestCase {
 
     func testTheNewStringsAreTranslatedInEveryLanguage() {
         let keys = [
-            "Apple's default GPU clock. Nothing is changed.",
-            "The middle clock tier for this Mac, stepping down as it warms.",
-            "The highest clock tier for this Mac, stepping down as it warms.",
+            "Apple's own cooling and power. Nothing is changed.",
+            "Starts the fans early, at about 80%, so speed holds steadier on long runs.",
+            "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.",
             "Manage models",
             "Drag a row onto another to reorder, or use the arrows. Hidden models stay on disk.",
             "Show hidden models",
@@ -554,8 +578,7 @@ final class OverdriveModeTests: XCTestCase {
             "Move %@ down",
             "Show %@ in the list",
             "Hide %@ from the list",
-            "Overdrive Mode",
-            "Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts.",
+            "Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.",
             "Overdrive is not available on this Mac.",
             "GPU clock",
             "Die temperature",

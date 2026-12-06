@@ -163,7 +163,7 @@ struct ProfilePill: View {
     let model: String?
 
     var body: some View {
-        let name = profile?.profileName ?? "—"
+        let name = profile?.profileName ?? "--"
         let family = profile?.profileFamily
         return HStack(spacing: 6) {
             Image(systemName: "speedometer")
@@ -401,7 +401,7 @@ struct ThermalRuleBanner: View {
 // MARK: - MemoryGuardBanner
 
 /// Memory governor banner (issue #305). The pressure LEVEL alone only says
-/// the allocator ran close to its limit for a tick — the guard is
+/// the allocator ran close to its limit for a tick - the guard is
 /// edge-triggered, defers while busy, and protects the active session, so
 /// warning ticks during prefill spikes usually shed nothing. The banner
 /// claims shedding only when the guard's event ring shows a recent shed
@@ -416,7 +416,7 @@ struct MemoryGuardBanner: View {
     /// "allocator" = this engine's Metal footprint near its limit; nil on
     /// pre-2.10 daemons. Lets the warning copy name the actual culprit
     /// (2026-08-28 A/B receipt: an external 26 GB allocation storm dropped
-    /// decode 65→22 tok/s with the engine's guard doing nothing at all —
+    /// decode 65→22 tok/s with the engine's guard doing nothing at all -
     /// the old copy blamed the engine for weather it didn't make).
     let pressureSource: String?
     let plan: MemoryPlanStatus?
@@ -458,7 +458,7 @@ struct MemoryGuardBanner: View {
 
     private func title(critical: Bool) -> String {
         if critical { return tr("Critical memory pressure") }
-        if recentShed { return tr("Memory pressure — engine shedding caches") }
+        if recentShed { return tr("Memory pressure: engine shedding caches") }
         return externalSource ? tr("System memory pressure") : tr("Memory running high")
     }
 

@@ -4,7 +4,7 @@ import MTPLXAppCore
 
 // MARK: - AssistantBubbleView
 //
-// Left-anchored surface for one persisted assistant TURN — which may
+// Left-anchored surface for one persisted assistant TURN - which may
 // span several stored messages when web search ran (think → search →
 // think → answer). Composes (top to bottom): ONE `TurnActivityStrip`
 // (equal-width Thought / Searched chips whose detail wells expand on
@@ -14,7 +14,7 @@ import MTPLXAppCore
 // chat-UX redesign).
 //
 // Container: 576pt max width, `Brand.cardSurface` fill, `Brand.separator`
-// border, mirrored asymmetric corners (small 4pt on bottom-leading —
+// border, mirrored asymmetric corners (small 4pt on bottom-leading -
 // the tail side; large 14pt elsewhere).
 
 struct AssistantBubbleView: View {
@@ -129,8 +129,8 @@ struct AssistantBubbleView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // The turn's whole activity record — reasoning and tool
-            // work — as ONE strip of tap-to-expand chips above the
+            // The turn's whole activity record - reasoning and tool
+            // work - as ONE strip of tap-to-expand chips above the
             // answer, matching the streaming surface exactly.
             TurnActivityStrip(
                 model: activityModel,
@@ -199,7 +199,7 @@ struct AssistantBubbleView: View {
             } else if !hasReasoning && !hasTrace && !hasToolCalls {
                 noticeBubble(tr("No visible answer generated."), tint: Brand.typeSecondary)
             }
-            // Where the turn's web sources live — one quiet pill row,
+            // Where the turn's web sources live - one quiet pill row,
             // not a card per fetched page.
             SourcesFooterView(sources: sources)
                 .frame(maxWidth: 576, alignment: .leading)

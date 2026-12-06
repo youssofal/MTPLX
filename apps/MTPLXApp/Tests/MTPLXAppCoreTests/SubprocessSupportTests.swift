@@ -5,7 +5,7 @@ import XCTest
 // behind the #158 sweep: bounded waits reap wedged children, drains
 // survive payloads larger than the 64KB kernel pipe buffer without
 // losing the final flush, and escalating cancel kills a SIGINT-deaf
-// child. Every child here is a stock shell one-liner — fast,
+// child. Every child here is a stock shell one-liner - fast,
 // hermetic, no runtime install required.
 final class SubprocessSupportTests: XCTestCase {
     private func shellProcess(_ script: String) -> Process {
@@ -43,7 +43,7 @@ final class SubprocessSupportTests: XCTestCase {
     }
 
     func testPipeDrainCapturesPayloadLargerThanPipeBuffer() throws {
-        // 192KB of 'x' — three times the 64KB kernel pipe buffer. The
+        // 192KB of 'x' - three times the 64KB kernel pipe buffer. The
         // old read-after-exit pattern deadlocks on exactly this child;
         // the drain must capture every byte including the final flush.
         let byteCount = 196_608

@@ -11,7 +11,7 @@ import AppKit
 //                      (Temperature 0.05, Top K 5).
 //   - `.levelChange` → a firm, deliberate click. Used for the MTP
 //                      depth slider whose three positions (D1, D2, D3)
-//                      are each meaningful structural changes — the
+//                      are each meaningful structural changes - the
 //                      user should feel them clearly.
 //
 // Both patterns honour the user's system-wide haptic setting in
@@ -20,7 +20,7 @@ import AppKit
 
 enum Haptics {
     /// Fire a single tick using the supplied pattern. Defaults to the
-    /// micro alignment tick — call sites for big detents should pass
+    /// micro alignment tick - call sites for big detents should pass
     /// `.levelChange` explicitly so the intent is visible at the call.
     static func tick(_ pattern: NSHapticFeedbackManager.FeedbackPattern = .alignment) {
         NSHapticFeedbackManager.defaultPerformer.perform(

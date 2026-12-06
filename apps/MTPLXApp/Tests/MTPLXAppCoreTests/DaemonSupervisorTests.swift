@@ -2213,7 +2213,7 @@ extension DaemonSupervisorTests {
     }
 
     /// A health budget shorter than the ramp grace still classifies as
-    /// fanRampTimeout — the timeout taxonomy is unchanged.
+    /// fanRampTimeout - the timeout taxonomy is unchanged.
     @MainActor
     func testFanRampTimeoutStillThrownWhenBudgetShorterThanGrace() async throws {
         let payload = try Self.healthyUnverifiedRampPayload()

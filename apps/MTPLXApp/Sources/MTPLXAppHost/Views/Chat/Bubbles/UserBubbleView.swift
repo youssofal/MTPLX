@@ -5,13 +5,13 @@ import MTPLXAppCore
 //
 // Right-anchored bubble for `role == .user` turns. Brand.cardSurface
 // fill + a chrome hairline stroke + asymmetric corners (large 14pt on
-// three corners, small 4pt on bottom-trailing — the tail side).
+// three corners, small 4pt on bottom-trailing - the tail side).
 // Attachments render above the bubble via `MessageAttachmentStrip`.
 // Max bubble width 576pt keeps long pastes readable.
 //
 // Jet Chrome pass: the V0 cool-blue tint is gone. Right-alignment and
 // the asymmetric corner already differentiate user from assistant
-// visually — adding a color tint was redundant ornament that read as
+// visually - adding a color tint was redundant ornament that read as
 // "AI app blue chat bubble." Neutral cardSurface + hairlineStrong
 // chrome border reads as polished, not as branded blue.
 

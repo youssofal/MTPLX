@@ -2,14 +2,16 @@ import Combine
 import SwiftUI
 import MTPLXAppCore
 
-// MARK: - Overdrive telemetry (Settings › Cooling)
+// MARK: - Overdrive telemetry (Settings > Model)
 //
-// The live half of the experimental Overdrive setting. The control itself
-// is an ordinary row in `SettingsTab`; this file holds what the daemon
-// reports back on `/health` `overdrive`: the GPU clock against the ladder
-// it detected for this Mac, the die temperature, the fans, and what the
-// thermal guard is doing. Nothing is shown until a daemon reports it, so a
-// daemon without the governor leaves the page exactly as it was.
+// The live half of the Overdrive setting. The control itself is a row in
+// `SettingsTab`; this file holds what the daemon reports back on `/health`
+// `overdrive`: the GPU clock as macOS runs it, read against the clock
+// states this Mac has, the die temperature, the fans, and what the thermal
+// guard is doing. Overdrive manages fans and power; the clock is macOS's
+// own and is shown as a reading, never as something Overdrive sets.
+// Nothing is shown until a daemon reports it, so a daemon without the
+// governor leaves the page exactly as it was.
 
 /// What the card shows, worked out from the daemon's report. Kept apart
 /// from the view so the wording and the numbers can be checked without
@@ -19,7 +21,7 @@ struct OverdriveReadout: Equatable {
         let rung: OverdriveHealth.Rung
         /// The rung's clock, grouped: "1,610".
         let value: String
-        /// The rung the governor is holding now.
+        /// The clock state the sampled clock is in now.
         let active: Bool
 
         var id: String { rung.rawValue }
@@ -50,7 +52,7 @@ struct OverdriveReadout: Equatable {
     let guardLevel: OverdriveHealth.GuardLevel
     /// A desktop Mac, where the guard rarely has to act.
     let showsDesktopNote: Bool
-    /// The daemon cannot drive the clock on this Mac.
+    /// The daemon cannot manage cooling on this Mac.
     let unsupported: Bool
     /// The daemon's own reason, shown as written.
     let reason: String?
@@ -58,7 +60,9 @@ struct OverdriveReadout: Equatable {
     /// Nil when the daemon reports nothing, so no row is drawn.
     init?(_ health: OverdriveHealth?) {
         guard let health, health.hasTelemetry else { return nil }
-        let activeRung = health.activeRung
+        // Lit from the sample, not from the governor's step: macOS picks
+        // the clock, and the card reports where it is.
+        let activeRung = health.sampledRung
         clock = health.gpuFreqMHz.map { Format.integer($0.rounded()) }
         clockFraction = health.clockFraction
         rungs = health.ladder.map { step in
@@ -102,16 +106,16 @@ struct OverdriveReadout: Equatable {
     }
 }
 
-/// The monospaced telemetry card: the clock as the headline number with its
-/// place on the ladder, the ladder's rungs with the one in force lit, the
-/// die temperature and fans beside them, and the guard's state as a pill.
+/// The monospaced telemetry card: the sampled clock as the headline number
+/// with its place among this Mac's clock states, the state it is in lit,
+/// the die temperature and fans beside them, and the guard's state as a pill.
 struct OverdriveTelemetryCard: View {
     let readout: OverdriveReadout
     var motionEnabled: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // A Mac the daemon cannot drive has no clock and no guard to
+            // A Mac the daemon cannot manage has no clock and no guard to
             // head: it gets the plain line below and nothing else.
             if readout.clock != nil || readout.guardState != nil || !readout.rungs.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
@@ -180,8 +184,8 @@ struct OverdriveTelemetryCard: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// One reading: a small label over its value and unit. The rung in
-    /// force is drawn at full strength with a dot before its label.
+    /// One reading: a small label over its value and unit. The clock state
+    /// the sample is in is drawn at full strength with a dot before its label.
     private func stat(label: String, value: String, unit: String, lit: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {

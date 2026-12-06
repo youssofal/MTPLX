@@ -105,7 +105,7 @@ struct ChatView: View {
 // MARK: - UIPerfHUDView
 //
 // Live frontend-perf chip (MTPLX_UI_PERF_HUD=1): main-thread stalls,
-// flush cadence, last document-apply cost, and realized block count —
+// flush cadence, last document-apply cost, and realized block count -
 // the numbers behind "does streaming feel smooth", on screen while it
 // streams. Read-only; sits above the composer, ignores clicks.
 private struct UIPerfHUDView: View {

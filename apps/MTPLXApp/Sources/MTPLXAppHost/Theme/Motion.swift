@@ -125,7 +125,7 @@ enum Motion {
     // When the daemon transitions to `.running` (i.e. the model has
     // finished loading), the LiveTab tiles + panels crossfade from
     // their flat 2D treatment to the canonical chrome panel treatment
-    // — and settle back down when the daemon stops. The reveal is
+    // - and settle back down when the daemon stops. The reveal is
     // staggered left-to-right + top-to-bottom so the dashboard reads
     // as "powering on" rather than snapping all at once.
     //

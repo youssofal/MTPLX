@@ -645,7 +645,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         XCTAssertEqual(
             HuggingFaceProbe.classifySourceFormat(config: config, hasMTP: true),
             .compressedTensorsAwq,
-            "compressed-tensors is the dominant signal — those repos can't be loaded as MLX even if they ship an mtp marker"
+            "compressed-tensors is the dominant signal: those repos can't be loaded as MLX even if they ship an mtp marker"
         )
     }
 
@@ -896,7 +896,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
 
     func testProbeAcceptsRootlessPairBundle() async {
         let fake = FakeRunner()
-        // config.json 404s (FakeRunner default) — pair bundles have no
+        // config.json 404s (FakeRunner default) - pair bundles have no
         // root config by design. The metadata listing names
         // mtplx_pair.json at the bundle root and both pair files fetch
         // cleanly, exactly the shape `_inspect_hf_model` accepts.
@@ -981,7 +981,7 @@ final class HuggingFaceProbeForgeTests: XCTestCase {
         let fake = FakeRunner()
         // No mtplx_runtime.json at the bundle root, so Forge falls
         // through to the config fetch and the 404 triage recognises
-        // the pair bundle. That is a finished official artifact —
+        // the pair bundle. That is a finished official artifact -
         // SourceStage must offer "Install instead", not a failure.
         fake.install(
             url: "https://huggingface.co/api/models/Youssofal/Gemma4-MTPLX-Optimized-Speed",

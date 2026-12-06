@@ -5,12 +5,12 @@ import MTPLXAppCore
 //
 // Live progress while `mtplx forge build` is in its MTP head
 // packaging phase. Substages mirror what the reference MTP requant
-// script does internally — the pipeline the backend agent is
+// script does internally - the pipeline the backend agent is
 // generalising:
 //
-//   • Extract MTP weights  — pull mtp.fc + mtp transformer layer
-//   • Requantise MTP body  — applies bit / group-size choice
-//   • Pack sidecar         — writes mtp.safetensors + config patch
+//   • Extract MTP weights  - pull mtp.fc + mtp transformer layer
+//   • Requantise MTP body  - applies bit / group-size choice
+//   • Pack sidecar         - writes mtp.safetensors + config patch
 //
 // When the backend ships loss / PPL metrics from a real calibration
 // pass (DWQ-style refit; not in V1 reference pipeline), they surface
@@ -90,7 +90,7 @@ struct CalibrateStage: View {
         // with loss / PPL metrics, the orchestrator surfaces them via
         // a dedicated published property and this row renders them.
         // V1 reference pipeline (requant-only) doesn't, so this is a
-        // no-op for now — but the slot stays in the layout to avoid
+        // no-op for now - but the slot stays in the layout to avoid
         // re-flowing the card when it eventually appears.
         if let phase = orchestrator.convertPhases[.calibrate],
            phase.progress > 0 && phase.progress < 1

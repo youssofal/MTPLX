@@ -8,9 +8,9 @@ import SwiftUI
 //
 // The mechanism being removed: with default `sizingOptions`
 // (.standardBounds), AppKit re-derives the window's content-size
-// extrema from the SwiftUI graph on constraint invalidation —
+// extrema from the SwiftUI graph on constraint invalidation -
 // `NSHostingView.updateConstraints →
-// updateWindowContentSizeExtremaIfNecessary → minSize()` — which is a
+// updateWindowContentSizeExtremaIfNecessary → minSize()` - which is a
 // FULL `sizeThatFits` walk of every realized view. Streaming
 // invalidates constraints continuously, so that walk ran every display
 // cycle and was the length-independent ~50 ms per-flush floor (and
@@ -46,7 +46,7 @@ struct WindowSizingTuner: NSViewRepresentable {
     // Cached: this gate is consulted on every constraints pass, and
     // ProcessInfo.environment rebuilds its whole dictionary per access
     // (uncached, it alone was ~26% of the idle main thread on
-    // 2026-08-17 — the same bug class as the AIMEDiagnostics gate).
+    // 2026-08-17 - the same bug class as the AIMEDiagnostics gate).
     static let isEnabled: Bool = {
         switch ProcessInfo.processInfo.environment["MTPLX_APP_SIZING_TUNER"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -68,11 +68,11 @@ struct WindowSizingTuner: NSViewRepresentable {
         // bottom-up, and this view is a descendant of the hosting view,
         // so `updateConstraints` below neutralizes `sizingOptions`
         // BEFORE NSHostingView.updateConstraints derives window extrema
-        // in the same pass — a SwiftUI scene update re-arming the
+        // in the same pass - a SwiftUI scene update re-arming the
         // options between cycles can never buy another transcript walk.
         // (2026-08-17: the one-shot apply verifiably cleared the
         // options, yet the A/B profile still showed ~2,300 walk samples
-        // — something re-arms; per-pass neutralization is race-free.)
+        // - something re-arms; per-pass neutralization is race-free.)
         override class var requiresConstraintBasedLayout: Bool { true }
 
         override func viewDidMoveToWindow() {
@@ -87,7 +87,7 @@ struct WindowSizingTuner: NSViewRepresentable {
 
         // The one ordering that actually wins (2026-08-18): SwiftUI
         // re-arms `sizingOptions` during the RENDER phase of a display
-        // cycle — i.e. AFTER that cycle's constraints flush. Clearing
+        // cycle - i.e. AFTER that cycle's constraints flush. Clearing
         // inside `updateConstraints` therefore always ran one phase too
         // early: the next flush saw re-armed options and walked the
         // whole transcript again (~60x/s post-stream, ~28% of the main
@@ -100,7 +100,7 @@ struct WindowSizingTuner: NSViewRepresentable {
         // The mask MUST include `.beforeTimers`, not just
         // `.beforeWaiting` (founder stutter, 2026-08-18 round three):
         // CFRunLoop skips the beforeWaiting phase on any iteration that
-        // handled a source and keeps polling — which is exactly what a
+        // handled a source and keeps polling - which is exactly what a
         // human interacting with the app produces (mouse-moved / wheel
         // event storms). Under interaction the waiting-only observer
         // starved, the transcript walk returned full-size, and Core
@@ -108,7 +108,7 @@ struct WindowSizingTuner: NSViewRepresentable {
         // freeze-then-burst that ONLY reproduced with a hand on the
         // mouse, never under hands-off automation. `.beforeTimers`
         // fires on every iteration, polling included, and iteration
-        // N+1's beforeTimers still sits after iteration N's render —
+        // N+1's beforeTimers still sits after iteration N's render -
         // same ordering guarantee, no starvation window. beforeWaiting
         // stays in the mask as the idle-edge belt. Cost: one property
         // read per iteration while active; zero when idle.
@@ -171,15 +171,15 @@ struct WindowSizingTuner: NSViewRepresentable {
 
         /// Neutralizes the hosting view's sizing options and pins the
         /// window minimum. Returns true when it OBSERVED non-empty
-        /// options (i.e. something re-armed since the last clear) —
+        /// options (i.e. something re-armed since the last clear) -
         /// the signal the caller uses to decide whether to chain
         /// another constraints pass.
         @discardableResult
         func applyIfNeeded() -> Bool {
             // 2026-08-17 field regression: the original cast
             // `window.contentView as? MTPLXHostingSizingConfigurable`
-            // silently failed — the hosting view is a DESCENDANT of the
-            // content view on this window shape — so the tuner never
+            // silently failed - the hosting view is a DESCENDANT of the
+            // content view on this window shape - so the tuner never
             // applied and the min-size storm it documents shipped in
             // 2.8.x (34% of the idle main thread; worse while
             // streaming). Search the subtree, and re-assert on every

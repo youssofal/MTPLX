@@ -12,7 +12,7 @@ import XCTest
 /// draw ran far-end glyph queries over the whole storage, so per-frame cost
 /// grew with fence length and the freeze landed exactly at line boundaries.
 /// Six commits shipped green because nothing asserted flatness. These tests
-/// do — they drive the REAL apply/draw/derive pipeline with a synthetic
+/// do - they drive the REAL apply/draw/derive pipeline with a synthetic
 /// 500-line stream and fail on any cost or storage growth curve.
 final class StreamRenderFlatnessTests: XCTestCase {
 
@@ -32,7 +32,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
     }
 
     /// Grow a synthetic fence to `lineCount` lines, folding the oldest 32
-    /// single lines into one merged segment every 32 new lines — the same
+    /// single lines into one merged segment every 32 new lines - the same
     /// restructuring StreamingDocumentStore's coalesce performs.
     @MainActor
     private func growFence(
@@ -83,7 +83,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         return surface
     }
 
-    // MARK: Storage bound — the deterministic A1 tripwire
+    // MARK: Storage bound - the deterministic A1 tripwire
 
     @MainActor
     func testLiveCodeStorageStaysBoundedWhileFenceGrows() {
@@ -102,7 +102,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             worstLength,
             boundLines * lineUTF16,
-            "live-fence TextKit storage grew past the bounded window — O(fence) draw cost is back"
+            "live-fence TextKit storage grew past the bounded window: O(fence) draw cost is back"
         )
         // And the window must still end with the newest line (bottom-anchored tail).
         XCTAssertTrue(
@@ -131,7 +131,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         )
     }
 
-    // MARK: Cost flatness — line 400 vs line 40
+    // MARK: Cost flatness - line 400 vs line 40
 
     @MainActor
     func testApplyPlusDrawCostStaysFlatAcrossFenceGrowth() {
@@ -162,7 +162,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             late,
             max(early * 1.5, early + 0.5),
-            "draw cost grew with fence length (line 400: \(late) ms vs line 40: \(early) ms) — the O(n^2) curve is back"
+            "draw cost grew with fence length (line 400: \(late) ms vs line 40: \(early) ms): the O(n^2) curve is back"
         )
     }
 
@@ -199,7 +199,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         )
     }
 
-    // MARK: SwiftUI publish gate — bounded height ramp, then the transcript sleeps
+    // MARK: SwiftUI publish gate - bounded height ramp, then the transcript sleeps
 
     @MainActor
     func testRenderModelPublishesOnlyBoundedHeightRampWhileFenceGrows() {
@@ -213,26 +213,26 @@ final class StreamRenderFlatnessTests: XCTestCase {
         model.objectWillChange.sink { _ in publishes += 1 }.store(in: &cancellables)
 
         // Ramp phase: the card grows in 4-line buckets, so the model may
-        // publish — but only the bounded handful of height steps to the
+        // publish - but only the bounded handful of height steps to the
         // 420 pt cap, never per line.
         for line in 2...30 {
             store.append("\(Self.lineBody) #\(line)\n")
         }
         XCTAssertLessThanOrEqual(
             publishes, 7,
-            "SwiftUI republished \(publishes) times during the height ramp — the bucket must publish at most once per 4-line step"
+            "SwiftUI republished \(publishes) times during the height ramp: the bucket must publish at most once per 4-line step"
         )
         XCTAssertEqual(model.openFenceLineBucket, 24, "30 lines must saturate the height cap")
 
         // Past the cap the transcript must sleep: zero publishes while the
-        // fence grows from line 31 to 200 — this is the O(n^2) tripwire.
+        // fence grows from line 31 to 200 - this is the O(n^2) tripwire.
         let publishesAtCap = publishes
         for line in 31...200 {
             store.append("\(Self.lineBody) #\(line)\n")
         }
         XCTAssertEqual(
             publishes, publishesAtCap,
-            "SwiftUI republished past the height cap — the live card owns growth; the transcript must stay static"
+            "SwiftUI republished past the height cap: the live card owns growth; the transcript must stay static"
         )
 
         // The fence CLOSE must still publish (open card -> settled card),
@@ -263,7 +263,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         XCTAssertEqual(previous, 24, "40 lines must saturate the cap")
     }
 
-    // MARK: Rich streaming prose — bounded SwiftUI churn & zero mid-line relayouts
+    // MARK: Rich streaming prose - bounded SwiftUI churn & zero mid-line relayouts
 
     @MainActor
     func testRichMarkdown200LinesPublishesBoundedSwiftUIItems() {
@@ -331,7 +331,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         let initialHeight = surface.measuredHeight
         let invalidationsAfterFirstChar = surface.intrinsicSizeInvalidationCount
 
-        // Append characters along the same single visual line — height does
+        // Append characters along the same single visual line - height does
         // not change, so intrinsic content size MUST NOT invalidate.
         var growing = "H"
         for ch in "ello streaming prose at 120 Hz!" {
@@ -816,7 +816,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         }
     }
 
-    // MARK: 120 Hz newline smoothness — band-tiled incremental draw, zero layout repeats, prefix lock, no implicit CA actions
+    // MARK: 120 Hz newline smoothness - band-tiled incremental draw, zero layout repeats, prefix lock, no implicit CA actions
 
     @MainActor
     func test500LinesWithNewlinesDoesIncrementalTailUpdatesWithoutBandThrashOrLayoutRepeats() {
@@ -963,7 +963,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         let coordinator = StreamingProseTextSurface.Coordinator()
 
         // 1. Heading "## " locks heading font + height BEFORE the first title
-        //    letter arrives — zero second intrinsic-size jump on "## T".
+        //    letter arrives - zero second intrinsic-size jump on "## T".
         StreamingProseTextSurface.apply(
             blocks: [StreamingDocumentBlock(id: 0, text: "## ", kind: .unfinished, finalized: false)],
             to: surface,

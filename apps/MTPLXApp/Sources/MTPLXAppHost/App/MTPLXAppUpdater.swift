@@ -46,7 +46,7 @@ final class MTPLXAppUpdater: NSObject, ObservableObject {
         guard startingUpdater else { return }
         // The toast IS the scheduled-check UX, so checks must run
         // without Sparkle's first-launch permission prompt, and a
-        // fresh check should happen on every app open — not only when
+        // fresh check should happen on every app open - not only when
         // the daily timer happens to elapse.
         let updater = controller.updater
         updater.automaticallyChecksForUpdates = true
@@ -61,7 +61,7 @@ final class MTPLXAppUpdater: NSObject, ObservableObject {
         updaterController.checkForUpdates(nil)
     }
 
-    /// Resume the paused update session in focus — Sparkle takes over
+    /// Resume the paused update session in focus - Sparkle takes over
     /// from here with its standard download/install/relaunch flow.
     func installPendingUpdate() {
         pendingUpdate = nil

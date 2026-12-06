@@ -244,47 +244,72 @@ final class LocalizationTableTests: XCTestCase {
         }
     }
 
-    func testV3BadgeSModeAndReceiptKeysAreTranslatedAcrossAllLocales() throws {
-        let v3Keys = [
+    func testModelControlAndReceiptKeysAreTranslatedAcrossAllLocales() throws {
+        let keys = [
             "MTPLX's Metal engine serves this model on this Mac.",
             "Served by the V3 Metal engine",
-            "Off (Lossless)",
-            "S-Mode Standard",
-            "S-Mode Extreme",
-            "Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX.",
-            "S-Mode Standard active (lossy)",
-            "S-Mode Extreme active (lossy)",
-            "Approximate compute mode stays active across restarts. Output can differ from lossless quality.",
-            "Switch to Lossless",
-            "S-Mode Red Dial",
-            "Lossless",
-            "Extreme",
-            "Max Danger",
-            "Exact lossless output. Default — no approximation.",
-            "Rotated INT8 KV + QSA. Faster long-context and ~2× less KV RAM, with slight approximation.",
-            "Maximum speed and lowest KV RAM. Highest approximation — verify critical output.",
-            "Default (no flag)",
-            "Restarting…",
-            "Turn clockwise for S-Mode or S-Mode Extreme. Strictly off (lossless) by default.",
+            "S-Mode",
+            "Bit-faithful, lossless verification matching the quantized model weights exactly.",
+            "Boosts decode and prefill speed with faster quantized verification. Quality stays on par with or higher than typical local engines, with small numerical differences versus exact Default mode.",
+            "S-Mode is on: faster verification, with small numerical differences versus Default.",
+            "Switch to Default",
+            "Apple's own cooling and power. Nothing is changed.",
+            "Starts the fans early, at about 80%, so speed holds steadier on long runs.",
+            "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot.",
+            "N-Gram Table",
+            "Storage",
+            "Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.",
+            "Advanced Settings",
+            "Speculation",
+            "Draft depth",
+            "Attention quant",
+            "KV cache quant",
+            "N-gram prewarm",
+            "Engine profile",
             "Runtime Receipt",
             "Native Rounds",
-            "Active Routes",
-            "Compute Mode",
             "GPU Energy",
             "MLX Fallback",
-            "Unavailable",
-            "None",
+            "Not measured yet",
+            "Other models",
         ]
         let english = try Self.table(.english)
-        for key in v3Keys {
-            XCTAssertNotNil(english[key], "V3 key missing from English: \(key)")
+        for key in keys {
+            XCTAssertNotNil(english[key], "key missing from English: \(key)")
         }
         for language in Self.languages where language != .english {
             let table = try Self.table(language)
-            for key in v3Keys {
+            for key in keys {
                 let value = try XCTUnwrap(table[key], "\(language.code): missing \(key)")
                 XCTAssertFalse(value.isEmpty, "\(language.code): empty \(key)")
                 XCTAssertNotEqual(value, key, "\(language.code): \(key) left untranslated in English")
+            }
+        }
+    }
+
+    /// The red dial, its Extreme tier and the Speed and quality dial are
+    /// gone, and so is every string they drew.
+    func testRetiredDialAndExtremeStringsAreGoneFromEveryTable() throws {
+        let retired = [
+            "S-Mode Extreme", "S-Mode Standard", "S-Mode Red Dial", "Extreme", "Max Danger",
+            "Off (Lossless)", "Switch to Lossless", "S-Mode Extreme active (lossy)",
+            "S-Mode Standard active (lossy)", "Speed and quality", "Overdrive Mode",
+        ]
+        for language in Self.languages {
+            let table = try Self.table(language)
+            for key in retired {
+                XCTAssertNil(table[key], "\(language.code) still carries \(key)")
+            }
+        }
+    }
+
+    /// No table and no key carries an em dash (U+2014).
+    func testNoTableCarriesAnEmDash() throws {
+        let emDash = "\u{2014}"
+        for language in Self.languages {
+            for (key, value) in try Self.table(language) {
+                XCTAssertFalse(key.contains(emDash), "\(language.code) key: \(key)")
+                XCTAssertFalse(value.contains(emDash), "\(language.code) value for \(key): \(value)")
             }
         }
     }

@@ -23,7 +23,7 @@ struct BenchTelemetryCell: View {
         if let value {
             self.valueText = Text(value, format: .number.precision(.fractionLength(fractionDigits)))
         } else {
-            self.valueText = Text("—")
+            self.valueText = Text("--")
         }
         self.unit = unit
         self.emphasised = emphasised

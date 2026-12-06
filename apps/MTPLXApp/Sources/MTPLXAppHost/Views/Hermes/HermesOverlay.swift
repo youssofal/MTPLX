@@ -606,7 +606,7 @@ struct HermesPanel: View {
                 Image(systemName: "terminal")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Brand.typeSecondary)
-                Text(tr("Hermes is chatting in your Terminal window — this panel shows its status and setup."))
+                Text(tr("Hermes is chatting in your Terminal window. This panel shows its status and setup."))
                     .font(.system(.callout, design: .rounded))
                     .foregroundStyle(Brand.typeSecondary)
                 Spacer(minLength: 0)

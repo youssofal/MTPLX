@@ -18,14 +18,14 @@ import XCTest
 //
 // Fake-daemon pattern mirrors MTPLXAppCoreTests: a Python SSE server
 // per test. Conversation A's stream emits a first fragment, then holds
-// until the test creates a RELEASE file — so "the user switched away
+// until the test creates a RELEASE file - so "the user switched away
 // mid-stream" is deterministic, not timing-lucky. Any hit on the
 // cancel endpoint drops a CANCEL marker file; its absence proves the
 // switch did not cancel generation server-side.
 
 final class ChatInFlightPersistenceTests: XCTestCase {
 
-    // MARK: Scenario 1 — switch away, let the stream finish in the background
+    // MARK: Scenario 1 - switch away, let the stream finish in the background
 
     @MainActor
     func testSwitchAwayMidStreamKeepsRequestAliveAndPersistsIntoOwningConversation() async throws {
@@ -50,7 +50,7 @@ final class ChatInFlightPersistenceTests: XCTestCase {
         let conversationB = viewModel.createNewConversation()
         XCTAssertEqual(viewModel.current?.id, conversationB.id)
 
-        // B's surface is idle — A's in-flight turn must not leak into it.
+        // B's surface is idle - A's in-flight turn must not leak into it.
         XCTAssertFalse(viewModel.isStreaming)
         XCTAssertFalse(viewModel.shouldRenderStreamingAssistant)
         XCTAssertFalse(viewModel.hasStreamingContent)
@@ -87,7 +87,7 @@ final class ChatInFlightPersistenceTests: XCTestCase {
         XCTAssertFalse(viewModel.shouldRenderStreamingAssistant)
     }
 
-    // MARK: Scenario 2 — switch away and back: the partial survives, then completes
+    // MARK: Scenario 2 - switch away and back: the partial survives, then completes
 
     @MainActor
     func testSwitchBackMidStreamShowsSurvivingPartialAndCompletion() async throws {
@@ -112,7 +112,7 @@ final class ChatInFlightPersistenceTests: XCTestCase {
         XCTAssertFalse(viewModel.isStreaming)
 
         // Back to A: the live surface re-attaches with the partial intact
-        // and the SAME turn identity — nothing was torn down.
+        // and the SAME turn identity - nothing was torn down.
         viewModel.select(conversationA)
         XCTAssertTrue(viewModel.isStreaming)
         XCTAssertTrue(viewModel.shouldRenderStreamingAssistant)
@@ -136,7 +136,7 @@ final class ChatInFlightPersistenceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: daemon.cancelMarkerURL.path))
     }
 
-    // MARK: Scenario 3 — a second conversation streams while the first is in flight
+    // MARK: Scenario 3 - a second conversation streams while the first is in flight
 
     @MainActor
     func testSendingInSecondConversationWhileFirstStreamsPersistsBothIntoOwnConversations() async throws {

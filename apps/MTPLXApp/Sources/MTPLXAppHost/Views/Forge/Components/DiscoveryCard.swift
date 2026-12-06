@@ -6,16 +6,16 @@ import MTPLXAppCore
 // One card on the Discover wall. Hairline-outline chip vocabulary
 // matches the rest of the Forge surface (ModelPickerOverlay
 // statusBadge, ModelPickStep badge, TuneStep pillTag). Two actions:
-//   • Install — calls onInstall to spawn ModelDownloader for the
+//   • Install - calls onInstall to spawn ModelDownloader for the
 //     entry's HF repo
-//   • View on HF — opens the public repo URL in the default browser
+//   • View on HF - opens the public repo URL in the default browser
 
 struct DiscoveryCard: View {
     let entry: DiscoveryEntry
     /// `true` when the entry is published by MTPLX's verified creator
     /// (Youssofal). Drives the blue verification tick + the slightly
     /// brighter owner-text treatment in the header. NOT a per-user
-    /// flag — the badge is to MTPLX what the blue check is to a
+    /// flag - the badge is to MTPLX what the blue check is to a
     /// platform account, so every install sees the same set of
     /// verified cards.
     var isOwnedByUser: Bool = false
@@ -29,7 +29,7 @@ struct DiscoveryCard: View {
     /// Twitter-style verification blue used for the "made by you"
     /// tick. Kept as a hard-coded literal (not a Brand token)
     /// because it's a single deliberate exception to the Jet Chrome
-    /// palette — the badge needs to read as the universal
+    /// palette - the badge needs to read as the universal
     /// verified-account blue at a glance.
     private static let verifiedBlue = Color(red: 29.0 / 255.0, green: 155.0 / 255.0, blue: 240.0 / 255.0)
 

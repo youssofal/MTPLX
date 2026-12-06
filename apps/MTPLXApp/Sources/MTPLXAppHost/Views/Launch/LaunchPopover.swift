@@ -5,7 +5,7 @@ import MTPLXAppCore
 //
 // Popover body. SwiftUI's `.popover` already handles the speech-bubble
 // chrome (arrow, shadow, NSPanel hosting), so this view is just the
-// stacked list of target choices — no card background, no custom
+// stacked list of target choices - no card background, no custom
 // arrow, no shadow drawing. Width is intentionally narrow (260pt) so
 // the bubble reads as a compact menu rather than a panel.
 

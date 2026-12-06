@@ -66,7 +66,7 @@ public struct ForgeDownloadProgress: Equatable, Sendable {
 // MARK: - ForgeVerifyRow
 //
 // One row from `verify.json`. Mirrors what `mtplx tune` writes for
-// the equivalent ar.json/d1.json/d2.json/d3.json — exposed here as a
+// the equivalent ar.json/d1.json/d2.json/d3.json - exposed here as a
 // pre-aggregated array so the frontend doesn't have to know which
 // underlying file produced it.
 
@@ -215,7 +215,7 @@ public enum ForgeEvent: Sendable {
     /// Sendable; the orchestrator decodes it through
     /// `MTPLXRuntimeMetadata.parse(_:)` at the actor boundary.
     case brandStaged(brandedName: String, runtimeMetadataJSON: Data)
-    /// Final success — backend wrote `forge.json`. Same Data shape
+    /// Final success - backend wrote `forge.json`. Same Data shape
     /// as `.brandStaged` for the same reason.
     case completed(localPath: String, runtimeMetadataJSON: Data)
     /// Backend wrote build_outcome.json. Usually terminal for failed
@@ -239,7 +239,7 @@ public enum ForgeEvent: Sendable {
 // AutoTuner.swift (per-candidate files) + ModelDownloader.swift
 // (subprocess lifecycle + stderr tail). Does NOT use NDJSON
 // streaming because the backend's other long-running commands
-// (`mtplx tune`, `mtplx pull`) don't either — keeping the contract
+// (`mtplx tune`, `mtplx pull`) don't either - keeping the contract
 // uniform makes the Python agent's job smaller.
 //
 // On-disk contract (mirrors plan section 6):
@@ -302,7 +302,7 @@ public struct ForgeBuilder: Sendable {
         }
     }
 
-    /// Returns true if `mtplx forge --help` exits cleanly — i.e. the
+    /// Returns true if `mtplx forge --help` exits cleanly - i.e. the
     /// subcommand is registered. Use this from the orchestrator at
     /// app launch to disable the wizard CTA cleanly if the user is
     /// running a pre-Forge MTPLX install.
@@ -317,8 +317,8 @@ public struct ForgeBuilder: Sendable {
             process.environment = MTPLXCommandBuilder.pythonBytecodeSafeEnvironment(
                 environment: processEnvironment
             )
-            // Null-route the help text — the old unread Pipe deadlocked
-            // the child once its output crossed the 64KB pipe buffer —
+            // Null-route the help text - the old unread Pipe deadlocked
+            // the child once its output crossed the 64KB pipe buffer -
             // and bound the wait so a wedged CLI reads as "no Forge
             // backend" instead of hanging the launch-time probe (#158).
             process.standardOutput = FileHandle.nullDevice
@@ -528,7 +528,7 @@ public struct ForgeBuilder: Sendable {
         outcomeEmitted: inout Bool,
         yield: @Sendable (ForgeEvent) -> Void
     ) {
-        // download.json — bytes, total, mb_per_s, eta
+        // download.json - bytes, total, mb_per_s, eta
         if let download = readJSON(at: runDir.appendingPathComponent("download.json")) {
             let bytes = Self.intLike(download["bytes_on_disk"]) ?? 0
             let total = Self.intLike(download["total_bytes"])
@@ -556,7 +556,7 @@ public struct ForgeBuilder: Sendable {
             }
         }
 
-        // convert / calibrate / publish — generic progress fields
+        // convert / calibrate / publish - generic progress fields
         for phase in [ForgePhase.convert, .calibrate, .publish] {
             let path = runDir.appendingPathComponent(phase.rawValue + ".json")
             guard let json = readJSON(at: path) else { continue }
@@ -570,7 +570,7 @@ public struct ForgeBuilder: Sendable {
             }
         }
 
-        // verify.json — array of rows, one per (AR + each depth)
+        // verify.json - array of rows, one per (AR + each depth)
         if let verify = readJSON(at: runDir.appendingPathComponent("verify.json")),
            let rows = verify["rows"] as? [[String: Any]]
         {
@@ -593,7 +593,7 @@ public struct ForgeBuilder: Sendable {
             }
         }
 
-        // brand.json — emit exactly once
+        // brand.json - emit exactly once
         if !brandEmitted, let brand = readJSON(at: runDir.appendingPathComponent("brand.json")),
            let brandedName = brand["branded_name"] as? String,
            let runtimeMeta = brand["runtime_metadata"] as? [String: Any],
@@ -621,7 +621,7 @@ public struct ForgeBuilder: Sendable {
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
-    /// Accept both Int and Double leaves — Python `int` survives the
+    /// Accept both Int and Double leaves - Python `int` survives the
     /// JSON round-trip as either depending on writer mood.
     private static func intLike(_ value: Any?) -> Int64? {
         if let int = value as? Int64 { return int }

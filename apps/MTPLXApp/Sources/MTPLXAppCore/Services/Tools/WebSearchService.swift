@@ -3,7 +3,7 @@ import os
 
 // MARK: - Public shapes
 //
-// Port of Aphanes V2's `NativeWebSearchService` — parallel DuckDuckGo
+// Port of Aphanes V2's `NativeWebSearchService` - parallel DuckDuckGo
 // HTML + Brave HTML scrape, URL-level dedupe, interleaved-rank merge.
 // No API keys; no embedding reranker (MTPLX has no embedder, per
 // product decision). DDG's main endpoint serves CAPTCHAs more often

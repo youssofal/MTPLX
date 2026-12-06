@@ -17,7 +17,7 @@ import MTPLXAppCore
 // chassis is a `ButtonStyle` (`PremiumPuckStyle`) so press / hover
 // state rides on `ButtonStyle.Configuration.isPressed` instead of a
 // `simultaneousGesture` that would race with the Button's own tap
-// recognition — the previous View-wrapper approach silently ate the
+// recognition - the previous View-wrapper approach silently ate the
 // click on macOS. The chrome look (dual-ring, radial inner fill,
 // chromeAccent hover halo, press collapse) is identical.
 
@@ -74,8 +74,8 @@ struct LaunchButton: View {
         switch daemonState.kind {
         case .stopped, .crashed, .degraded:
             return tr("Pick how you want to use it, then start")
-        case .starting: return tr("Starting — click to cancel")
-        case .warming: return tr("Loading the model — click to cancel")
+        case .starting: return tr("Starting, click to cancel")
+        case .warming: return tr("Loading the model, click to cancel")
         case .running: return tr("Stop")
         case .stopping: return tr("Stopping…")
         }
@@ -84,8 +84,8 @@ struct LaunchButton: View {
     private var accessibilityLabel: String {
         switch daemonState.kind {
         case .stopped, .crashed, .degraded: return tr("Start MTPLX")
-        case .starting: return tr("Starting — tap to stop")
-        case .warming: return tr("Loading — tap to stop")
+        case .starting: return tr("Starting, tap to stop")
+        case .warming: return tr("Loading, tap to stop")
         case .running: return tr("Stop MTPLX")
         case .stopping: return tr("Stopping")
         }
@@ -111,7 +111,7 @@ struct LaunchButton: View {
 // `InferenceParamsButton` so the two top-strip controls read as a
 // matched pair of circular pucks. The press / hover state rides on
 // `ButtonStyle.Configuration.isPressed` + an internal @State for
-// hover — no gesture recognizers in the chrome layer, so the Button's
+// hover - no gesture recognizers in the chrome layer, so the Button's
 // tap recognition isn't fighting anything.
 
 struct PremiumPuckStyle: ButtonStyle {

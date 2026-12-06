@@ -134,7 +134,7 @@ final class StreamingPerfRegressionTests: XCTestCase {
 
     @MainActor
     func testPacedCutBoundsSingleFrameReveal() {
-        // Even a runaway budget must respect the frame ceiling — the
+        // Even a runaway budget must respect the frame ceiling - the
         // unbounded whole-drain WAS the "vomit" paste.
         let backlog = String(repeating: "x", count: 10_000)
         let (reveal, rest) = ChatViewModel.pacedCut(backlog, budget: 10_000)
@@ -191,8 +191,8 @@ final class StreamingPerfRegressionTests: XCTestCase {
     /// at 60 Hz. The stream end drains whatever is left, as finalize,
     /// cancel and the stream return do.
     ///
-    /// `frames` > 1 delivers each chunk the way the engine's wire does —
-    /// one SSE frame per committed token, `frameGap` seconds apart — so a
+    /// `frames` > 1 delivers each chunk the way the engine's wire does -
+    /// one SSE frame per committed token, `frameGap` seconds apart - so a
     /// round is a burst of small arrivals, not one big one.
     /// `bigEvery`/`bigChunk` make every `bigEvery`-th round a context-copy
     /// block of `bigChunk` characters.
@@ -298,8 +298,8 @@ final class StreamingPerfRegressionTests: XCTestCase {
         // landing as two per-token frames ~3 ms apart, ~14 characters. Fed
         // to the old estimator, the 3 ms intra-round gaps pulled the
         // expected gap to ~19 ms, so the drain deadline fell inside the
-        // next tick and each round revealed as 12, 2, 0 — a paste, an
-        // afterthought, an idle frame — at the raw round cadence. With
+        // next tick and each round revealed as 12, 2, 0 - a paste, an
+        // afterthought, an idle frame - at the raw round cadence. With
         // rounds coalesced the estimate is ~39 ms and the same round types
         // 7, 7, 7 (well, 7, 6, 6, 6 ...) on every display tick.
         let chunk = 14

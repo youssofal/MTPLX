@@ -7,7 +7,7 @@ import Foundation
 // valid bind address but not a connectable one: URLSession does not treat
 // http://0.0.0.0 as loopback, so every app-side probe (port preflight,
 // startup health wait, watchdog, chat, metrics) stalls or fails against a
-// perfectly healthy daemon (issue #109 — the app killed its own daemon
+// perfectly healthy daemon (issue #109 - the app killed its own daemon
 // after the 300 s health timeout and misreported free ports as occupied).
 //
 // SYNC PAIR: mtplx/server_urls.py (connect_host_for_bind / url_host) is the
@@ -15,7 +15,7 @@ import Foundation
 
 public enum MTPLXServerURLs {
     /// Hosts that mean "this machine, loopback reachable without an API key"
-    /// — mirrors LOCALHOST_BINDS in mtplx/commands/public.py and
+    /// - mirrors LOCALHOST_BINDS in mtplx/commands/public.py and
     /// mtplx/server/openai.py.
     public static func isLoopbackBind(_ host: String) -> Bool {
         let raw = unbracketed(host).lowercased()

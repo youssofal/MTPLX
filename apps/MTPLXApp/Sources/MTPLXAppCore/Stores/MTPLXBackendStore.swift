@@ -246,7 +246,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// level and the daemon's machine memory plan. 0 / nil until a
     /// governor-aware daemon reports.
     @Published public private(set) var memoryPressureLevel: Int = 0
-    /// "macos" or "allocator" — which signal produced the level above.
+    /// "macos" or "allocator" - which signal produced the level above.
     /// nil until a source-aware (2.10+) daemon reports.
     @Published public private(set) var memoryPressureSource: String?
     @Published public private(set) var memoryPlan: MemoryPlanStatus?
@@ -254,7 +254,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// (issue #398). nil until this app session has launched a daemon.
     @Published public private(set) var lastLaunchScheduling: DaemonLaunchScheduling?
     /// True when the guard's event ring shows caches actually shed within
-    /// the recency window — the banner's "shedding" claim keys off this,
+    /// the recency window - the banner's "shedding" claim keys off this,
     /// never off the pressure level alone (a warning-level tick during a
     /// prefill spike sheds nothing: the guard is edge-triggered, defers
     /// while busy, and protects the active session).
@@ -270,7 +270,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// did not apply it (an older engine fences fan writes while Overdrive
     /// is active). Nil once a choice is applied live.
     @Published public private(set) var fanModeApplyNotice: String? = nil
-    /// Last `/v1/mtplx/thermal/status` response — includes detection
+    /// Last `/v1/mtplx/thermal/status` response - includes detection
     /// (whether thermalforge is installed) and the underlying fan
     /// summary. UI uses `detection.available` to decide whether to
     /// show the FanModeToggle at all.
@@ -281,12 +281,12 @@ public final class MTPLXBackendStore: ObservableObject {
     /// `/v1/models` list, populated lazily for the About sheet.
     @Published public private(set) var models: ModelsResponse? = nil
     /// Number of completed user requests we've actually observed since
-    /// the current daemon started — via `.completed` SSE frames, or via
+    /// the current daemon started - via `.completed` SSE frames, or via
     /// a finished request's receipt arriving on the snapshot poller
     /// (`noteSnapshotCompletionEvidence`). The daemon's own
     /// `lifetime.requestsTotal` counts the model warm-up as a request
     /// (it does emit decode tokens), so we can't trust it to gate "is
-    /// this a real user request?" — we count our own, and warmup-marked
+    /// this a real user request?" - we count our own, and warmup-marked
     /// receipts never tick this.
     @Published public private(set) var observedCompletionCount: Int = 0
     /// Dedup key for snapshot-derived completion evidence (see
@@ -365,14 +365,14 @@ public final class MTPLXBackendStore: ObservableObject {
     /// flicker on raw SSE data because each progress frame slightly
     /// shifts the numerator/denominator. A short EMA over each value
     /// removes the flicker without lying about steady-state magnitudes
-    /// — the headline value still settles to the real number, it just
+    /// - the headline value still settles to the real number, it just
     /// gets there without strobing between two integers per frame.
     @Published public private(set) var smoothedMetrics: SmoothedMetrics = SmoothedMetrics()
     /// Monotonic per-request token. Bumped whenever a brand-new request
     /// identity is first observed, so views that keep their own
     /// per-request UI state (most notably the acceptance bars' last-good
     /// rows) can clear cleanly instead of bleeding the previous request's
-    /// values into the next request's prefill window — the "acceptance
+    /// values into the next request's prefill window - the "acceptance
     /// shows prematurely" symptom.
     @Published public private(set) var metricsRequestGeneration: Int = 0
     /// Identity (request_id ?? session_id) of the request the live
@@ -388,7 +388,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// One coherent (generated-tokens, decode-elapsed) sample for the
     /// current request, used to compute the headline decode rate the
     /// Open WebUI way (tokens ÷ time, a single converging average). Held
-    /// in the store — not recomputed per frame — because snapshot frames
+    /// in the store - not recomputed per frame - because snapshot frames
     /// routinely omit `decode_elapsed_s` while progress frames carry it,
     /// so a per-frame recompute flipped the gauge between the cumulative
     /// value and the raw `decode_tok_s` fallback (the two-value bounce).
@@ -403,7 +403,7 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     // @Published: config-only changes (model swap while stopped, settings
-    // edits without a restart) must invalidate SwiftUI projections — the
+    // edits without a restart) must invalidate SwiftUI projections - the
     // picker header label read a stale source indefinitely without this.
     @Published public private(set) var configuration: MTPLXAppConfiguration
 
@@ -500,7 +500,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// When the start ran on the caller's own task, closing the main window
     /// during a model load cancelled that task, the cancellation reached
     /// the supervisor's health wait, the supervisor stopped the loading
-    /// daemon, and the badge read "Degraded — CancellationError()".
+    /// daemon, and the badge read "Degraded: CancellationError()".
     /// Requests that arrive while it runs wait for it instead of racing it
     /// for the supervisor: the loser used to get `alreadyRunning`, publish
     /// Degraded over the daemon the winner launched, and replace the
@@ -600,6 +600,12 @@ public final class MTPLXBackendStore: ObservableObject {
             loaded.lastLaunchTarget = LaunchTarget.chat.rawValue
             try? settingsStore.save(loaded)
         }
+        if !result.migrationNotes.isEmpty {
+            // A retired value (S-Mode Extreme) was read as its replacement.
+            // Write the file once so `mtplx start`, which reads the same
+            // file, never meets the retired spelling.
+            try? settingsStore.save(loaded)
+        }
         configuration = loaded
         lastSyncedModelArrangement = PersistedModelArrangement(loaded)
         seedLiveSettingsFromConfiguration(loaded)
@@ -608,6 +614,7 @@ public final class MTPLXBackendStore: ObservableObject {
         var lines = result.degradedFields.map { issue in
             "settings: \(issue.path) could not be read (\(issue.reason)); using the default"
         }
+        lines.append(contentsOf: result.migrationNotes.map { "settings: \($0)" })
         switch result.recovery {
         case .unreadableFileKept(let preservedAt, let reason)?:
             lines.append(
@@ -650,6 +657,26 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         supervisor.setAutomaticRestartEnabled(next.automaticDaemonRestart)
         try persistConfiguration(next)
+    }
+
+    /// What saving the first-run setup came to.
+    public enum OnboardingCompletion: Equatable, Sendable {
+        case saved
+        /// The settings file could not be written; the reason, for the user.
+        case saveFailed(String)
+    }
+
+    /// Saves the setup the first-run wizard arrived at. `saveSettings`
+    /// applies the configuration before it writes, so after a failed write
+    /// the setup is still in force for this session and calling this again
+    /// is the whole retry: no model is downloaded or tuned a second time.
+    public func completeOnboarding(_ setup: MTPLXAppConfiguration) -> OnboardingCompletion {
+        do {
+            try saveSettings(setup)
+            return .saved
+        } catch {
+            return .saveFailed(error.localizedDescription)
+        }
     }
 
     /// Keep `fanMode` canonical and `pinFansAtMaxOnStart` strictly synchronized
@@ -909,7 +936,7 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         if !shouldRestart, restartIfRunning, wasDegraded {
             // Degraded chrome means the user believes MTPLX is (or should
-            // be) running, but the supervisor no longer tracks a process —
+            // be) running, but the supervisor no longer tracks a process -
             // silently persisting the new selection and returning left the
             // app wedged on "Degraded" until a manual Restart. Route the
             // swap through the full start path: its port preflight adopts
@@ -994,7 +1021,7 @@ public final class MTPLXBackendStore: ObservableObject {
             daemonState = .stopping
             // The restart's own stop() publishes a terminal snapshot for the
             // current lifecycle epoch. Claim that epoch first (mirroring
-            // stopDaemon) so passive terminal cleanup can't fire mid-swap —
+            // stopDaemon) so passive terminal cleanup can't fire mid-swap -
             // it was restoring fans to auto and stomping the Stopping chrome
             // between the old daemon's exit and the new launch.
             let restartLifecycleEpoch = supervisor.supervisionSnapshot().lifecycleEpoch
@@ -1322,7 +1349,7 @@ public final class MTPLXBackendStore: ObservableObject {
         stopGeneration generation: Int
     ) async {
         // `mtplx serve` refuses non-loopback binds without an API key
-        // (validate_server_security_args) — the process exits at argparse
+        // (validate_server_security_args) - the process exits at argparse
         // and the app used to surface only a generic "Degraded" (issue
         // #109). Fail the launch here with the actionable sentence instead.
         let bindHost = configuration.host
@@ -1656,7 +1683,7 @@ public final class MTPLXBackendStore: ObservableObject {
     ///   adopts it on the same port.
     /// - Stale app-owned daemon (ours, but a different model/config):
     ///   replace it in place. Bumping ports here would strand a model in
-    ///   memory next to the new one — the exact double-load this app
+    ///   memory next to the new one - the exact double-load this app
     ///   promises to prevent.
     /// - CLI-started MTPLX server or a foreign app: never touch someone
     ///   else's process; move to the next free port, persist it, and
@@ -1672,7 +1699,7 @@ public final class MTPLXBackendStore: ObservableObject {
     ) async {
         pendingAttach = nil
         // Issue #409: a foreign-looking occupant is re-probed over the
-        // settle window before the port is moved — a draining MTPLX
+        // settle window before the port is moved - a draining MTPLX
         // daemon (stop/start, or the predecessor of an in-app update)
         // clears on its own and must never cost the user their port.
         let occupant = await PortPreflight.classifySettled(
@@ -1978,8 +2005,8 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     /// True when the daemon process itself died before /health became
-    /// ready — the signature of a broken runtime venv (torn mlx upgrade,
-    /// foreign pip session) — as opposed to cancellations, port
+    /// ready - the signature of a broken runtime venv (torn mlx upgrade,
+    /// foreign pip session) - as opposed to cancellations, port
     /// conflicts, or slow model loads. Matches the supervisor's
     /// "daemon exited before /health became ready" and "daemon exited
     /// during launch with status N" details.
@@ -2033,7 +2060,7 @@ public final class MTPLXBackendStore: ObservableObject {
             let action = runtimeUpdateSnapshot?.action
             // The install spawns venv/pip/brew subprocesses and waits on
             // them; on the main actor that froze the whole UI for the
-            // install duration — or forever when the child wedged (#158).
+            // install duration - or forever when the child wedged (#158).
             let executable: URL = try await Task.detached(priority: .userInitiated) {
                 switch action {
                 case .updateBundledRequired:
@@ -2108,8 +2135,8 @@ public final class MTPLXBackendStore: ObservableObject {
     /// the plain page URL; with a key, a one-time ticket URL minted by the
     /// daemon (`POST /mtplx/browser-auth/ticket`, bounded to a few seconds,
     /// off the main actor) so the key never appears in a URL. If the
-    /// ticket cannot be minted for any reason — an older daemon answering
-    /// 404, a network failure, a timeout — the key-in-query URL is used so
+    /// ticket cannot be minted for any reason - an older daemon answering
+    /// 404, a network failure, a timeout - the key-in-query URL is used so
     /// the button never goes dead.
     func browserURL(nextPath: String, plain: URL) async -> URL {
         let fallback = authenticatedBrowserURL(nextPath: nextPath, fallback: plain)
@@ -2140,7 +2167,7 @@ public final class MTPLXBackendStore: ObservableObject {
 
     /// Open the React live dashboard in the user's default browser.
     /// Exposed for users who explicitly ask for the browser dashboard
-    /// (menu bar / About sheet) — no longer wired to a LaunchTarget.
+    /// (menu bar / About sheet) - no longer wired to a LaunchTarget.
     public func openBrowserDashboard() {
         Task { [weak self] in
             guard let self else { return }
@@ -2304,19 +2331,34 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Latest `mtplx models --check` rows. Refreshed on picker open (6 h
     /// throttle) and on demand; every failure degrades to "no information".
     @Published public private(set) var modelUpdates: [ModelUpdateInfo] = []
-    /// repo currently being delta-updated, or nil.
+    /// repo currently being delta-transferred (an update, a repair or a
+    /// drafter install), or nil. One transfer runs at a time.
     @Published public private(set) var modelPackUpdatingRepoID: String? = nil
-    /// Human line under the update row ("12.4 MB/s", failure text, ...).
+    /// Human line under the running transfer ("12.4 MB/s", a retry, ...).
     @Published public private(set) var modelPackUpdateStatus: String? = nil
-    /// Set when the updated pack is the one the running daemon serves —
+    /// Set when the updated pack is the one the running daemon serves -
     /// the head swap only applies after a restart.
     @Published public private(set) var modelPackUpdateNeedsRestart: ModelUpdateInfo? = nil
+    /// The transfer the app last started into an installed pack: which
+    /// pack, what for, and, once it stopped without finishing, why. The
+    /// place it was started from reads this to show progress or the reason
+    /// with a way to try again. Nil when idle or finished.
+    @Published public private(set) var modelPackTransfer: ModelPackTransfer? = nil
     private var lastModelUpdateCheckAt: Date?
     private var modelPackUpdateTask: Task<Void, Never>?
+    /// Counts transfers, so the events of one that was stopped can never be
+    /// read as the events of the next.
+    private var modelPackTransferSerial = 0
     private let modelUpdateChecker: (@Sendable () async throws -> [ModelUpdateInfo])?
 
     public var availableModelPackUpdates: [ModelUpdateInfo] {
         modelUpdates.filter { $0.isUpdateAvailable && $0.canUpdateInPlace }
+    }
+
+    /// Packs with a required file missing or the wrong size, in the folder
+    /// the app may write to. Each is fixed by fetching those files alone.
+    public var repairableModelPacks: [ModelUpdateInfo] {
+        modelUpdates.filter { $0.isRepairNeeded && $0.canUpdateInPlace }
     }
 
     public func refreshModelUpdates(force: Bool = false) async {
@@ -2348,21 +2390,95 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
-    /// One-click delta update: rides `mtplx models --update --progress-json`,
-    /// which pins to the published revision, handles legacy cache layouts,
-    /// and skips size-identical files — a re-published MTP head costs the
-    /// head, not the trunk. Serving is untouched until the user restarts.
+    /// One-click delta update or repair: rides `mtplx models --update
+    /// --progress-json`, which pins to the published revision, handles
+    /// legacy cache layouts, and skips size-identical files - a re-published
+    /// MTP head costs the head, not the trunk, and a repair costs the
+    /// missing files alone. Serving is untouched until the user restarts.
     public func updateModelPack(_ update: ModelUpdateInfo) {
-        guard update.isUpdateAvailable,
-              update.canUpdateInPlace,
-              modelPackUpdatingRepoID == nil
-        else { return }
-        modelPackUpdatingRepoID = update.repoID
-        modelPackUpdateStatus = tr("Preparing…")
-        let downloader = modelDownloader
+        guard update.isUpdateAvailable || update.isRepairNeeded else { return }
         let cacheRoot = update.path
             .map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
             ?? configuration.modelLibrary.primaryDirectory
+        startModelPackTransfer(
+            update,
+            kind: update.isRepairNeeded ? .repair : .update,
+            expectedBytes: update.updateBytes,
+            progressFolder: update.path.map { URL(fileURLWithPath: $0) }
+        ) { downloader, environment in
+            downloader.stream(
+                repo: update.repoID,
+                totalBytes: nil,
+                extraEnvironment: environment,
+                update: true,
+                sizeProbePath: update.path,
+                cacheRoot: cacheRoot
+            )
+        }
+    }
+
+    /// One-click install of a pack's optional faster drafter: rides `mtplx
+    /// models --install-drafter --progress-json`, which fetches the drafter
+    /// into the pack's own folder and never touches the model's weights.
+    /// The pack keeps serving as it is; S-Mode picks the drafter up at the
+    /// next start.
+    public func installFasterDrafter(for update: ModelUpdateInfo) {
+        guard update.isDrafterInstallable, let packPath = update.path else { return }
+        let pack = URL(fileURLWithPath: packPath)
+        let drafterFolder = update.optionalDrafter?.targetPath.map { URL(fileURLWithPath: $0) }
+            ?? pack.appendingPathComponent("drafter", isDirectory: true)
+        let expectedBytes = update.optionalDrafter?.approxBytes
+        startModelPackTransfer(
+            update,
+            kind: .drafter,
+            expectedBytes: expectedBytes,
+            progressFolder: drafterFolder
+        ) { downloader, environment in
+            downloader.installDrafterStream(
+                target: packPath,
+                drafterDirectory: drafterFolder,
+                totalBytes: expectedBytes,
+                extraEnvironment: environment,
+                cacheRoot: pack.deletingLastPathComponent()
+            )
+        }
+    }
+
+    /// Stops the running transfer. What it fetched stays on disk, so
+    /// starting it again resumes.
+    public func cancelModelPackTransfer() {
+        guard modelPackUpdatingRepoID != nil else { return }
+        modelPackTransferSerial += 1
+        modelPackUpdateTask?.cancel()
+        modelPackUpdateTask = nil
+        modelPackUpdatingRepoID = nil
+        modelPackUpdateStatus = nil
+        modelPackTransfer = nil
+    }
+
+    /// Clears the note a failed transfer left, once the user has read it.
+    public func dismissModelPackTransferFailure() {
+        guard modelPackTransfer?.isRunning == false else { return }
+        modelPackTransfer = nil
+    }
+
+    private func startModelPackTransfer(
+        _ update: ModelUpdateInfo,
+        kind: ModelPackTransferKind,
+        expectedBytes: Int64?,
+        progressFolder: URL?,
+        stream: @escaping @Sendable (ModelDownloader, [String: String]) -> AsyncStream<DownloadEvent>
+    ) {
+        guard update.canUpdateInPlace, modelPackUpdatingRepoID == nil else { return }
+        modelPackTransferSerial += 1
+        let serial = modelPackTransferSerial
+        modelPackUpdatingRepoID = update.repoID
+        modelPackUpdateStatus = tr("Preparing…")
+        modelPackTransfer = ModelPackTransfer(packID: update.id, kind: kind)
+        let downloader = modelDownloader
+        // A mirror the user set for downloads serves these too; without it
+        // an update on a network that blocks huggingface.co never starts.
+        let environment = MTPLXAppConfiguration.hfMirrorEnvironment(configuration.hfEndpoint) ?? [:]
         // Detached, like every other consumer of `stream`: the baseline
         // walk stats every file in the pack, and building the stream
         // resolves the runtime (version probe, wheel fingerprint, a
@@ -2370,47 +2486,51 @@ public final class MTPLXBackendStore: ObservableObject {
         // AsyncStream's build closure. On the main actor that froze the
         // window for the Python cold start, or for minutes when the
         // app-owned venv needed its post-update reinstall.
-        modelPackUpdateTask = Task.detached(priority: .userInitiated) { [weak self, downloader, update, cacheRoot] in
-            let startedBytes = update.path.map {
-                Self.directorySizeForUpdateProgress(URL(fileURLWithPath: $0))
-            }
-            let stream = downloader.stream(
-                repo: update.repoID,
-                totalBytes: nil,
-                update: true,
-                sizeProbePath: update.path,
-                cacheRoot: cacheRoot
-            )
-            var completed = false
-            for await event in stream {
+        modelPackUpdateTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let startedBytes = progressFolder.map(Self.directorySizeForUpdateProgress)
+            var end = ModelPackTransferEnd.interrupted
+            for await event in stream(downloader, environment) {
                 guard let self else { return }
-                switch await self.handleModelPackUpdateEvent(event, update: update, startedBytes: startedBytes) {
+                switch await self.handleModelPackTransferEvent(
+                    event,
+                    serial: serial,
+                    expectedBytes: expectedBytes,
+                    startedBytes: startedBytes
+                ) {
                 case .proceed:
                     break
-                case .completed:
-                    completed = true
+                case .ended(let reached):
+                    end = reached
                 case .abandoned:
                     return
                 }
             }
-            await self?.finishModelPackUpdate(update, completed: completed)
+            await self?.finishModelPackTransfer(update, kind: kind, serial: serial, end: end)
         }
     }
 
-    private enum ModelPackUpdateEventOutcome {
-        case proceed
+    private enum ModelPackTransferEnd {
         case completed
-        /// The update was cancelled or replaced while the stream was live;
+        case failed(String)
+        /// The stream closed with no verdict: the user stopped it.
+        case interrupted
+    }
+
+    private enum ModelPackTransferEventOutcome {
+        case proceed
+        case ended(ModelPackTransferEnd)
+        /// The transfer was cancelled or replaced while the stream was live;
         /// its state is no longer this task's to touch.
         case abandoned
     }
 
-    private func handleModelPackUpdateEvent(
+    private func handleModelPackTransferEvent(
         _ event: DownloadEvent,
-        update: ModelUpdateInfo,
+        serial: Int,
+        expectedBytes: Int64?,
         startedBytes: Int64?
-    ) -> ModelPackUpdateEventOutcome {
-        guard modelPackUpdatingRepoID == update.repoID else { return .abandoned }
+    ) -> ModelPackTransferEventOutcome {
+        guard modelPackTransferSerial == serial, modelPackUpdatingRepoID != nil else { return .abandoned }
         switch event {
         case .started, .status:
             break
@@ -2418,38 +2538,66 @@ public final class MTPLXBackendStore: ObservableObject {
             var line = speed > 1024
                 ? "\(Self.formatUpdateBytes(Int64(speed)))/s"
                 : "Syncing…"
-            if let startedBytes, let total = update.updateBytes, total > 0 {
+            if let startedBytes, let total = expectedBytes, total > 0 {
                 let done = max(0, bytesOnDisk - startedBytes)
                 let pct = min(100, Int((Double(done) / Double(total)) * 100))
                 line = tr("%lld%% · %@", pct, line)
             }
             modelPackUpdateStatus = line
         case .stalled(let seconds):
-            modelPackUpdateStatus = tr("Stalled for %llds — still trying", Int(seconds))
+            modelPackUpdateStatus = tr("Stalled for %llds, still trying", Int(seconds))
+        case .retrying(let retry):
+            // The CLI is trying again by itself: a status, never a failure.
+            modelPackUpdateStatus = retry.reconnectingLine
         case .complete:
-            return .completed
+            return .ended(.completed)
         case .failed(_, let stderrTail):
-            let tail = stderrTail.split(separator: "\n").last.map(String.init)
-            modelPackUpdateStatus = tail ?? tr("Update failed")
+            // The CLI spent its own retries before it said this.
+            let reason = stderrTail.split(separator: "\n").last.map(String.init) ?? ""
+            return .ended(.failed(friendlyDownloadFailure(reason)))
         case .cancelled:
-            modelPackUpdateStatus = nil
+            return .ended(.interrupted)
         }
         return .proceed
     }
 
-    private func finishModelPackUpdate(_ update: ModelUpdateInfo, completed: Bool) async {
+    private func finishModelPackTransfer(
+        _ update: ModelUpdateInfo,
+        kind: ModelPackTransferKind,
+        serial: Int,
+        end: ModelPackTransferEnd
+    ) async {
+        guard modelPackTransferSerial == serial else { return }
         modelPackUpdatingRepoID = nil
-        guard completed else { return }
         modelPackUpdateStatus = nil
+        modelPackUpdateTask = nil
+        switch end {
+        case .failed(let reason):
+            modelPackTransfer?.failure = reason
+            return
+        case .interrupted:
+            modelPackTransfer = nil
+            return
+        case .completed:
+            modelPackTransfer = nil
+        }
+        if kind == .drafter,
+           let index = modelUpdates.firstIndex(where: { $0.id == update.id }) {
+            // Shown as installed at once. The check below confirms it from
+            // disk, and a check that cannot run leaves this in place.
+            modelUpdates[index].optionalDrafter?.installed = true
+        }
         // The running daemon has the old tensors mapped; flag the
-        // restart affordance when the updated pack is the one it
-        // serves (matched on the served model path).
+        // restart affordance when the pack is the one it serves (matched
+        // on the served model path). A drafter is loaded by S-Mode only,
+        // so a Default server has nothing to restart for.
         let daemonIsLive: Bool
         switch daemonState {
         case .running, .warming: daemonIsLive = true
         default: daemonIsLive = false
         }
         if daemonIsLive,
+           kind != .drafter || activeComputeMode.isSMode,
            let servedPath = health?.modelPath,
            let updatedPath = update.path,
            servedPath == updatedPath || servedPath.hasPrefix(updatedPath + "/") {
@@ -4077,7 +4225,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     // daemon stuck unhealthy still gets reaped eventually.
                     break
                 case .aliveUndecodable(let detail):
-                    // The daemon answered 2xx — it is alive. A payload the
+                    // The daemon answered 2xx - it is alive. A payload the
                     // app cannot decode is an app-schema bug, never grounds
                     // to kill a serving process (2026-07-06: the watchdog
                     // reaped a healthy daemon 95 s after an OpenCode run
@@ -4337,6 +4485,7 @@ public final class MTPLXBackendStore: ObservableObject {
             if let bytes { snapshot.bytesOnDisk = bytes }
             if let total { snapshot.totalBytes = total }
             snapshot.statusMessage = message
+            snapshot.retry = nil
             modelDownloadProgress = snapshot
         case .progress(let bytes, let total, let smoothed, let eta):
             modelDownloadFailure = nil
@@ -4350,6 +4499,19 @@ public final class MTPLXBackendStore: ObservableObject {
                 isComplete: false,
                 statusMessage: "Downloading"
             )
+        case .retrying(let retry):
+            // The CLI is trying again by itself. The download is still
+            // running: no failure, no Resume button, nothing to press.
+            modelDownloadFailure = nil
+            modelDownloadProgress = (modelDownloadProgress ?? DownloadProgressSnapshot(
+                destinationPath: request.destinationPath,
+                bytesOnDisk: 0,
+                totalBytes: request.totalBytes,
+                bytesPerSecond: 0,
+                etaSeconds: nil,
+                stalledSeconds: 0,
+                isComplete: false
+            )).waiting(on: retry)
         case .stalled(let seconds):
             modelDownloadFailure = nil
             if var snapshot = modelDownloadProgress {
@@ -4628,7 +4790,7 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         if lower.contains("timed out") || lower.contains("network") || lower.contains("connection") {
             if MTPLXAppConfiguration.hfMirrorEnvironment(configuration.hfEndpoint) == nil {
-                return tr("The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Advanced, for example https://hf-mirror.com.")
+                return tr("The download could not reach Hugging Face. Check the network connection and try again. If huggingface.co is blocked on your network, set an HF download mirror in Settings under Model > Downloads, for example https://hf-mirror.com.")
             }
             return tr("The download could not reach Hugging Face. Check the network connection and try again.")
         }
@@ -4959,7 +5121,7 @@ public final class MTPLXBackendStore: ObservableObject {
         // Same contract as the runtime installer's watchdogged run() (#158):
         // drain pipes as data arrives (a child that fills the 64KB pipe
         // buffer before exit deadlocks a read-after-wait), and never wait
-        // on a child without a deadline — a wedged thermalforge/sudo must
+        // on a child without a deadline - a wedged thermalforge/sudo must
         // cost one timeout window, not park the restore loop forever. A
         // timeout returns a nonzero exit code, which the retry loops
         // already treat as "try the next invocation".
@@ -5813,7 +5975,7 @@ public final class MTPLXBackendStore: ObservableObject {
 
     /// Connectable daemon base URL. The configured host is a BIND address;
     /// wildcard binds (0.0.0.0 / ::) resolve to 127.0.0.1 for the app's own
-    /// connections — probing http://0.0.0.0 made the port preflight, the
+    /// connections - probing http://0.0.0.0 made the port preflight, the
     /// startup health wait, and the watchdog all fail against a healthy LAN
     /// daemon (issue #109). The verbatim bind host still flows to `--host`
     /// via MTPLXCommandBuilder.
@@ -5842,7 +6004,7 @@ public final class MTPLXBackendStore: ObservableObject {
         // reaps the wrapper (nulling the supervisor's process handles)
         // BEFORE the error reaches the caller that schedules this recovery,
         // so that guard was false on every scheduling and the whole recovery
-        // was dead code — "Degraded" became terminal. The daemon (or its
+        // was dead code - "Degraded" became terminal. The daemon (or its
         // orphaned model-server child, which inherits --app-launch-id) can
         // still come up healthy on the configured port; the wait below is
         // identity-checked against this launch, so adopting is safe and
@@ -5891,7 +6053,7 @@ public final class MTPLXBackendStore: ObservableObject {
         // Merge the snapshot's `latest` into the existing one rather than
         // replacing it wholesale. Snapshot frames interleave with the SSE
         // `.progress`/`.completed` frames, and a snapshot's in-flight
-        // `latest` routinely omits fields the stream already populated —
+        // `latest` routinely omits fields the stream already populated -
         // most visibly `accepted_by_depth`. The old wholesale replace
         // nulled those fields on every poll, so any view that keys off a
         // field's presence (the per-depth acceptance bars above all)
@@ -6213,7 +6375,7 @@ public final class MTPLXBackendStore: ObservableObject {
         guard let key, !key.isEmpty, key != trackedRequestKey else { return }
         trackedRequestKey = key
         // New request: reset the per-request scalars (cached tokens,
-        // verify count, decode-rate sample) and unfreeze — but KEEP the
+        // verify count, decode-rate sample) and unfreeze - but KEEP the
         // acceptance arrays. The bars should keep showing the previous
         // request's values and smoothly EMA-transition into the new ones
         // once they arrive, instead of blanking/flickering on every send.
@@ -6228,7 +6390,7 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Update `smoothedMetrics` from the latest payload. Resets on a new
     /// request identity (via `noteRequestIdentity`), freezes after the
     /// request completes (so idle polls can't keep nudging the EMA), and
-    /// — when `snapToFinal` is set, on the `.completed` envelope — writes
+    /// - when `snapToFinal` is set, on the `.completed` envelope - writes
     /// the exact final values rather than an EMA step.
     private func updateSmoothedMetrics(_ latest: MetricsLatest, snapToFinal: Bool = false) {
         // Track identity by request_id ONLY. Falling back to session_id
@@ -6256,7 +6418,7 @@ public final class MTPLXBackendStore: ObservableObject {
             // noisy rate. EMA-ing it made it strobe between two values
             // whenever a snapshot and a progress frame disagreed (one
             // carries the count, the other carries 0). Hold the
-            // per-request max instead — monotonic and flicker-proof.
+            // per-request max instead - monotonic and flicker-proof.
             next.cachedTokens = max(next.cachedTokens ?? 0, cachedTokens)
         }
 
@@ -6380,8 +6542,8 @@ public final class MTPLXBackendStore: ObservableObject {
     /// historically ticked only on `.completed` SSE frames, but the stream
     /// has no replay: a frame missed during a reconnect (long generations)
     /// or finished before we attached left the Live tab's gates at zero
-    /// forever — "engine finished decoding but acceptance still shows the
-    /// placeholder" — even though every snapshot poll was already carrying
+    /// forever - "engine finished decoding but acceptance still shows the
+    /// placeholder" - even though every snapshot poll was already carrying
     /// the finished request's counters. Snapshot `latest` is the daemon's
     /// most recent completed request, so a non-warmup completed row observed
     /// while nothing is in flight is completion evidence of the same rank as

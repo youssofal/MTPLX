@@ -50,7 +50,7 @@ struct BenchmarkOverlay: View {
     private let edgeInset: CGFloat = 16
     /// Extra top inset so the panel sits clear of the macOS traffic
     /// lights. The window is `.hiddenTitleBar`, so the red/yellow/green
-    /// dots float over the top-left of whatever is on screen — with a
+    /// dots float over the top-left of whatever is on screen - with a
     /// flush panel they collided with the overlay's own close button.
     /// Pushing the panel down drops the whole top-left zone (wordmark +
     /// controls) below the OS dots.
@@ -162,7 +162,7 @@ struct BenchmarkOverlay: View {
 
             Divider().overlay(Brand.separator)
 
-            // A live run FILLS the panel — the question grid takes its
+            // A live run FILLS the panel - the question grid takes its
             // natural height and the live card consumes the rest, so the
             // whole benchmark fits on one screen with NO outer scroll (the
             // reasoning trace scrolls inside its own box). Static states

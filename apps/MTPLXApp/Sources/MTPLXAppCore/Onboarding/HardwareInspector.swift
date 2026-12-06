@@ -13,7 +13,7 @@ import Foundation
 // schema documented at `mtplx/hardware.py:186-215`. That subprocess
 // already does the heavy lifting (sysctl + system_profiler + Apple-
 // silicon-generation classification) and is the daemon's own source
-// of truth — using it keeps the app's view of the hardware identical
+// of truth - using it keeps the app's view of the hardware identical
 // to what `mtplx serve` will see at runtime.
 //
 // Fallback: if the CLI is missing or fails, derive `chipName` and
@@ -46,7 +46,7 @@ public struct HardwareInspector: Sendable {
         case decodeFailed(String)
     }
 
-    /// Returns the user's hardware. Never throws — falls back to a
+    /// Returns the user's hardware. Never throws - falls back to a
     /// sysctl-derived best effort and logs the original CLI error
     /// silently. The reason is product-driven: onboarding must not
     /// fail closed on an `mtplx hardware inspect` regression because
@@ -85,7 +85,9 @@ public struct HardwareInspector: Sendable {
             ?? raw["physical_cpu_cores"] as? Int
         let nativeEngine = raw["native_engine"] as? [String: Any]
         let nativeAPI = nativeEngine?["api"] as? Int
-        let nativeServes = nativeEngine?["serves"] as? [String] ?? []
+        let nativeServes = nativeEngine?["serves"] as? [String]
+            ?? nativeEngine?["served_backends"] as? [String]
+            ?? []
         let nativeActive: Bool = {
             guard nativeAPI == HealthPayload.requiredV3NativeAPI, !nativeServes.isEmpty else {
                 return false
@@ -140,14 +142,10 @@ public struct HardwareInspector: Sendable {
         return generation == "m1" || generation == "m2"
     }
 
+    /// "m1" through "m6" and whatever comes after, read from the chip's
+    /// name, so a chip newer than this build is still a named generation.
     private static func parseAppleSiliconGeneration(from chip: String) -> String? {
-        let lower = chip.lowercased()
-        if lower.range(of: #"\bm1\b"#, options: .regularExpression) != nil { return "m1" }
-        if lower.range(of: #"\bm2\b"#, options: .regularExpression) != nil { return "m2" }
-        if lower.range(of: #"\bm3\b"#, options: .regularExpression) != nil { return "m3" }
-        if lower.range(of: #"\bm4\b"#, options: .regularExpression) != nil { return "m4" }
-        if lower.range(of: #"\bm5\b"#, options: .regularExpression) != nil { return "m5" }
-        return nil
+        DetectedHardware.generationNumber(in: chip).map { "m\($0)" }
     }
 
     private static func sysctlString(_ name: String) -> String? {

@@ -28,7 +28,7 @@ public enum ForgeStep: String, CaseIterable, Equatable, Sendable {
 //
 // Top-of-tab segmented selection. Independent of `ForgeStep`; the
 // user can switch sub-modes any time (mid-build the orchestrator
-// surfaces a "build in progress — stay on Create or pause" warning).
+// surfaces a "build in progress - stay on Create or pause" warning).
 
 public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
     case create
@@ -43,7 +43,7 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 // Convert stage. Cases:
 //
 // - `bf16Native`: stock HF safetensors with BF16 MTP head. Cleanest
-//   path — Forge body-quantizes + repacks the MTP sidecar untouched.
+//   path - Forge body-quantizes + repacks the MTP sidecar untouched.
 // - `mlxAffine`: already MLX-affine quantized body. Skip body
 //   conversion; may still need MTP sidecar extraction/calibration.
 // - `mlxAffineWithMtp`: full MLX-affine artifact with the MTP sidecar
@@ -53,7 +53,7 @@ public enum ForgeSubMode: String, CaseIterable, Equatable, Sendable {
 // - `compressedTensorsNvfp4`: NVFP4 / FP4 using the compressed-tensors
 //   layout. Needs the FP4 → MLX-affine converter; never routed as AWQ.
 // - `hfSafetensors`: standard Hugging Face safetensors weights. May or
-//   may not have MTP — probe reports separately.
+//   may not have MTP - probe reports separately.
 // - `unknown`: probe completed but couldn't classify; surface as a
 //   warning in PlanStage, let the user override or abort.
 
@@ -79,7 +79,7 @@ public enum ForgeSourceFormat: String, Equatable, Sendable, Codable {
 // Defaults are auto-picked by `ForgeRecipe.defaultFor(format:)` and
 // rendered read-only unless the user opens the "Advanced" disclosure.
 //
-// MTP policy default is `.keepBf16` — mlx-lm PR #990 review evidence
+// MTP policy default is `.keepBf16` - mlx-lm PR #990 review evidence
 // shows quantizing MTP weights collapses MoE acceptance to 5-11%.
 // `.requantize` is allowed but gated by the user explicitly
 // acknowledging the warning in PlanStage, which sets
@@ -157,7 +157,7 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
             return ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .affine, mtpPolicy: .keepBf16)
         case .mlxAffine:
             // Body is already quantized; only MTP work needed. Pick
-            // the bits the source artifact reports — defaulting to 4
+            // the bits the source artifact reports - defaulting to 4
             // is a safe fall-back for the schema, the Convert stage
             // will pass through unchanged when the source bits match.
             return ForgeRecipe(bodyBits: 4, bodyGroupSize: 64, bodyMode: .affine, mtpPolicy: .extractFromSidecar)
@@ -196,14 +196,14 @@ public struct ForgeRecipe: Equatable, Sendable, Codable {
 
 public struct ForgeSourceProbe: Equatable, Sendable {
     public enum Verdict: String, Equatable, Sendable {
-        /// Ready to forge — source format detected, MTP present, all
+        /// Ready to forge - source format detected, MTP present, all
         /// gates clear.
         case forgeable
-        /// Already an MTPLX-branded artifact — the user should
+        /// Already an MTPLX-branded artifact - the user should
         /// install it, not rebuild it. SourceStage offers an
         /// "Install instead" CTA that hands off to ModelDownloader.
         case alreadyMTPLX
-        /// Architecture has no MTP heads at all. Refuse to forge —
+        /// Architecture has no MTP heads at all. Refuse to forge -
         /// the resulting artifact would have nothing to speculate
         /// with.
         case noMtpHeads
@@ -248,7 +248,7 @@ public struct ForgeSourceProbe: Equatable, Sendable {
 // Recorded after VerifyStage's `mtplx tune` run completes. Drives
 // the BrandStage's runtime-metadata preview and ultimately lands in
 // the published `mtplx_runtime.json`'s existing `speed_evidence`
-// block (NOT in the new `forge_provenance` block — verification
+// block (NOT in the new `forge_provenance` block - verification
 // data already has a home in the spine).
 
 public struct ForgeVerification: Equatable, Sendable {
@@ -441,7 +441,7 @@ public struct ForgeBrandInfo: Equatable, Sendable {
 // Captured on the optional PublishStage. The repo name defaults to
 // `<user-handle>/<branded-name>` once the user has supplied (or
 // imported) an HF handle. License options are intentionally a small
-// fixed list — every "other" license forces the user to type an
+// fixed list - every "other" license forces the user to type an
 // SPDX id manually so we never accidentally publish under a fake
 // license.
 
@@ -473,7 +473,7 @@ public struct ForgePublishOptions: Equatable, Sendable {
 //
 // Pure value state machine for the Forge tab. Mirrors the shape of
 // `OnboardingFeatureState`: no `ObservableObject`, no `Combine`, no
-// service dependencies — trivial to construct, mutate from a test,
+// service dependencies - trivial to construct, mutate from a test,
 // and compare for equality.
 //
 // Live progress (download bytes, calibration loss, verify candidate
@@ -625,7 +625,7 @@ public struct ForgeFeatureState: Equatable, Sendable {
     /// Whether the primary "Next" / "Start" button should be enabled
     /// on the current step. Service-driven steps (convert, calibrate,
     /// verify, publishing) gate themselves via the orchestrator and
-    /// ignore this flag — it covers the user-input-driven cases only.
+    /// ignore this flag - it covers the user-input-driven cases only.
     public var canAdvance: Bool {
         switch step {
         case .source:
@@ -635,7 +635,7 @@ public struct ForgeFeatureState: Equatable, Sendable {
                 return true
             case .alreadyMTPLX:
                 // SourceStage swaps the primary CTA for "Install
-                // instead" — the orchestrator handles the install
+                // instead" - the orchestrator handles the install
                 // path; the wizard does not advance to Plan.
                 return false
             case .noMtpHeads, .probeFailed:
@@ -656,7 +656,7 @@ public struct ForgeFeatureState: Equatable, Sendable {
             let trimmed = brand.brandedName.trimmingCharacters(in: .whitespacesAndNewlines)
             return !trimmed.isEmpty && hasSpeedWinningVerification
         case .registered:
-            // Registered is terminal — Next exits the wizard.
+            // Registered is terminal - Next exits the wizard.
             return true
         }
     }

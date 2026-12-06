@@ -38,7 +38,14 @@ struct ModelPickStep: View {
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 12) {
                             if preparedRows.isEmpty {
-                                preparingRowsPlaceholder
+                                // A spinner only while the scan runs. A
+                                // finished scan with nothing to offer says
+                                // why, and the two rows below still work.
+                                if preparedRowsSignature == nil {
+                                    preparingRowsPlaceholder
+                                } else {
+                                    noRecommendationsNotice
+                                }
                             }
                             ForEach(preparedRows) { row in
                                 curatedCard(row)
@@ -106,15 +113,56 @@ struct ModelPickStep: View {
         )
     }
 
+    /// A finished scan with no model to offer. On an Intel Mac that is the
+    /// whole answer, said plainly; anywhere else it points at the two rows
+    /// that still work. Never a spinner: nothing is loading.
+    private var noRecommendationsNotice: some View {
+        let intel = orchestrator.state.hardware?.tier == .intel
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: intel ? "cpu" : "tray")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Brand.typeSecondary)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(intel
+                    ? tr("This Mac has an Intel processor")
+                    : tr("No recommended model fits this Mac"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Brand.typeHi)
+                Text(intel
+                    ? tr("MTPLX runs on Apple Silicon (M1 or later), so there is no model to recommend here. A model folder you already have can still be opened below.")
+                    : tr("Use a Hugging Face repo or a model folder below."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(Brand.typeSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Brand.cardSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Brand.separator, lineWidth: 0.5)
+                )
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("onboarding.model-pick.no-recommendations")
+    }
+
     private func prepareRecommendedRows(force: Bool = false) {
         let hardware = orchestrator.state.hardware
-        let signature = ModelPickPreparationSignature(hardware: hardware)
+        // The folders the user set, external drives included: a pack that
+        // is already on one of them is installed, not a download.
+        let library = orchestrator.modelLibrary
+        let signature = ModelPickPreparationSignature(hardware: hardware, library: library)
         guard force || preparedRowsSignature != signature else { return }
 
         prepareRowsTask?.cancel()
         prepareRowsTask = Task { @MainActor in
             let rows = await Task.detached(priority: .userInitiated) {
-                Self.makePreparedRows(for: hardware)
+                Self.makePreparedRows(for: hardware, library: library)
             }.value
 
             guard !Task.isCancelled else { return }
@@ -127,22 +175,41 @@ struct ModelPickStep: View {
         }
     }
 
-    private nonisolated static func makePreparedRows(for hardware: DetectedHardware?) -> [PreparedRecommendedModelRow] {
+    nonisolated static func makePreparedRows(
+        for hardware: DetectedHardware?,
+        library: ModelLibrary
+    ) -> [PreparedRecommendedModelRow] {
         let rows = RecommendedModelRow.rows(
             for: MTPLXModelOption.recommendedCatalogIDs(for: hardware)
         )
-        let prepared = rows.compactMap { prepare(row: $0, hardware: hardware) }
-        let visible = prepared.filter(\.shouldShow)
-        return visible.isEmpty ? Array(prepared.prefix(1)) : visible
+        let prepared = rows.compactMap { prepare(row: $0, hardware: hardware, library: library) }
+        var visible = prepared.filter(\.shouldShow)
+        if visible.isEmpty { visible = Array(prepared.prefix(1)) }
+        let recommended = catalogRecommendationID(in: visible.map { ($0.id, $0.verdict) })
+        for index in visible.indices {
+            visible[index].isCatalogRecommendation = visible[index].id == recommended
+        }
+        return visible
+    }
+
+    /// The row that wears "Recommended": the first one, in the catalog's
+    /// order for this Mac, that fits with room to spare. It is the catalog's
+    /// pick and stays put: selecting another card does not move it, and
+    /// having a different pack installed does not take it away.
+    nonisolated static func catalogRecommendationID(
+        in rows: [(id: String, verdict: ModelFeasibilityVerdict)]
+    ) -> String? {
+        rows.first { $0.verdict == .recommended }?.id
     }
 
     private nonisolated static func prepare(
         row: RecommendedModelRow,
-        hardware: DetectedHardware?
+        hardware: DetectedHardware?,
+        library: ModelLibrary
     ) -> PreparedRecommendedModelRow? {
         guard let model = model(for: row, hardware: hardware) else { return nil }
-        let isInstalled = model.isInstalled
-        let verdict = Self.verdict(for: model, hardware: hardware, isInstalled: isInstalled)
+        let isInstalled = model.isInstalled(in: library)
+        let verdict = Self.verdict(for: model, hardware: hardware, isInstalled: isInstalled, library: library)
         let shouldShow: Bool
         if hardware == nil || isInstalled {
             shouldShow = true
@@ -172,13 +239,22 @@ struct ModelPickStep: View {
     private nonisolated static func verdict(
         for model: MTPLXModelOption,
         hardware: DetectedHardware?,
-        isInstalled: Bool
+        isInstalled: Bool,
+        library: ModelLibrary
     ) -> ModelFeasibilityVerdict {
-        let diskFreeGiB = isInstalled ? Double.greatestFiniteMagnitude : freeDiskGiB()
+        // The download folder's own volume, not the home volume (#466).
+        let diskFreeGiB = isInstalled
+            ? Double.greatestFiniteMagnitude
+            : ModelStoreVolume.freeGiB(forStore: library.primaryDirectory)
         // A paused download only needs its remaining bytes.
         let downloadedBytes = isInstalled
             ? 0
-            : ModelDownloader.recursiveSize(of: ModelDownloader().cachedModelPath(for: model.hfModelID))
+            : ModelDownloader.recursiveSize(
+                of: ModelDownloader().cachedModelPath(
+                    for: model.hfModelID,
+                    cacheRoot: library.primaryDirectory
+                )
+            )
         return ModelFeasibility().evaluate(
             model: model,
             chipTier: hardware?.tier ?? .unknown,
@@ -186,11 +262,6 @@ struct ModelPickStep: View {
             diskFreeGiB: diskFreeGiB,
             downloadedBytes: downloadedBytes
         )
-    }
-
-    private nonisolated static func freeDiskGiB() -> Double {
-        // The model store's own volume, not the home volume (#466).
-        ModelStoreVolume.freeGiB()
     }
 
     private nonisolated static func model(for row: RecommendedModelRow, hardware: DetectedHardware?) -> MTPLXModelOption? {
@@ -252,12 +323,7 @@ struct ModelPickStep: View {
                             if row.servedByNativeEngine {
                                 V3Badge()
                             }
-                            badgeLine(
-                                model: model,
-                                selected: selected,
-                                verdict: verdict,
-                                isInstalled: row.isInstalled
-                            )
+                            badgeLine(row)
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 8) {
@@ -266,12 +332,7 @@ struct ModelPickStep: View {
                                     V3Badge()
                                 }
                             }
-                            badgeLine(
-                                model: model,
-                                selected: selected,
-                                verdict: verdict,
-                                isInstalled: row.isInstalled
-                            )
+                            badgeLine(row)
                         }
                     }
 
@@ -280,7 +341,7 @@ struct ModelPickStep: View {
                         .foregroundStyle(Brand.typeSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    verdictMessage(verdict)
+                    verdictMessage(verdict, model: model)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -325,41 +386,28 @@ struct ModelPickStep: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func badgeLine(
-        model: MTPLXModelOption?,
-        selected: Bool,
-        verdict: ModelFeasibilityVerdict?,
-        isInstalled: Bool
-    ) -> some View {
+    /// "Recommended" marks the catalog's pick for this Mac and nothing
+    /// else. It does not follow the selection, and an installed pack keeps
+    /// it: both facts are true at once, so both badges show.
+    private func badgeLine(_ row: PreparedRecommendedModelRow) -> some View {
         HStack(spacing: 8) {
-            if model != nil, isInstalled {
-                badge(tr("Installed"), color: Brand.success)
-            } else if selected, let verdict, case .recommended = verdict {
+            if row.isCatalogRecommendation {
                 badge(tr("Recommended"), color: Brand.accentChrome)
             }
-            if let model {
-                badge(Self.formatBytes(model.sizeBytes), color: Brand.typeTertiary)
+            if row.isInstalled {
+                badge(tr("Installed"), color: Brand.success)
             }
+            badge(Self.formatBytes(row.model.sizeBytes), color: Brand.typeTertiary)
         }
     }
 
     @ViewBuilder
-    private func verdictMessage(_ verdict: ModelFeasibilityVerdict) -> some View {
-        switch verdict {
-        case .tightFit:
-            Text(tr("Will run, but memory will be tight on long chats."))
+    private func verdictMessage(_ verdict: ModelFeasibilityVerdict, model: MTPLXModelOption) -> some View {
+        if let note = ModelFeasibility.note(for: verdict, model: model) {
+            Text(note)
                 .font(.caption2)
-                .foregroundStyle(Brand.warning)
-        case .insufficientMemory(let needs):
-            Text(tr("Needs at least %.0f GB of memory.", needs))
-                .font(.caption2)
-                .foregroundStyle(Brand.danger)
-        case .insufficientDisk(let needs):
-            Text(tr("Needs at least %.0f GB of free disk space.", needs))
-                .font(.caption2)
-                .foregroundStyle(Brand.danger)
-        case .recommended:
-            EmptyView()
+                .foregroundStyle(verdict == .tightFit ? Brand.warning : Brand.danger)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -728,6 +776,9 @@ struct ModelPickStep: View {
         switch verdict {
         case .ready: return ("checkmark.circle.fill", Brand.success)
         case .missingSidecar: return ("exclamationmark.triangle.fill", Brand.warning)
+        // Nothing is wrong and nothing is known yet: a neutral question,
+        // never the amber of a finding.
+        case .unverified: return ("questionmark.circle.fill", Brand.typeSecondary)
         // MTP unavailable is informational (the model still runs, AR),
         // so it wears the warning treatment, never the blocked one.
         case .noMTP: return ("info.circle.fill", Brand.warning)
@@ -783,17 +834,19 @@ private struct ModelPickPreparationSignature: Equatable {
     let memoryBytes: Int64?
     let gpuCoreCount: Int?
     let cpuCoreCount: Int?
+    let library: ModelLibrary
 
-    init(hardware: DetectedHardware?) {
+    init(hardware: DetectedHardware?, library: ModelLibrary) {
         chipName = hardware?.chipName
         appleSiliconGeneration = hardware?.appleSiliconGeneration
         memoryBytes = hardware?.unifiedMemoryBytes
         gpuCoreCount = hardware?.gpuCoreCount
         cpuCoreCount = hardware?.cpuCoreCount
+        self.library = library
     }
 }
 
-private struct PreparedRecommendedModelRow: Identifiable, Equatable, Sendable {
+struct PreparedRecommendedModelRow: Identifiable, Equatable, Sendable {
     let id: String
     let choice: ModelPickChoice
     let model: MTPLXModelOption
@@ -806,6 +859,8 @@ private struct PreparedRecommendedModelRow: Identifiable, Equatable, Sendable {
     let servedByNativeEngine: Bool
     let shouldShow: Bool
     let isUsable: Bool
+    /// The catalog's pick for this Mac: the one row that wears "Recommended".
+    var isCatalogRecommendation = false
 }
 
 struct RecommendedModelRow: Identifiable, Sendable {
@@ -949,7 +1004,7 @@ struct RecommendedModelRow: Identifiable, Sendable {
         modelID: "qwen38-27b-optimized-quality",
         logo: .qwen,
         title: "Qwen 3.8 27B Optimized Quality",
-        detailLocalizationKey: "8-bit dynamic quant. Good coding speeds and perfect quality."
+        detailLocalizationKey: "8-bit dynamic quant. Good coding speeds, closest to the original weights."
     )
 
     static let flashNextBareSpeed = RecommendedModelRow(

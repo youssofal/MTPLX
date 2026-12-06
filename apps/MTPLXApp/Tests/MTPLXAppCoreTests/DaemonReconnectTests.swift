@@ -4,7 +4,7 @@ import XCTest
 
 @testable import MTPLXAppCore
 
-// Issue #528: the header badge stuck at "Degraded — MTPLX is already
+// Issue #528: the header badge stuck at "Degraded: MTPLX is already
 // running." over a daemon that answered /health and served requests the
 // whole time, and only quitting the app cleared it. A second start request
 // against the daemon the app already ran (the window's launch task running
@@ -803,7 +803,7 @@ final class DaemonReconnectTests: XCTestCase {
         )
         let named = badge(store)
         XCTAssertEqual(named.tone, .failed)
-        XCTAssertTrue(named.label.hasPrefix("Degraded — Another MTPLX server"), named.label)
+        XCTAssertTrue(named.label.hasPrefix("Degraded: Another MTPLX server"), named.label)
         XCTAssertEqual(named.help, "Degraded: \(expectedReason)")
         XCTAssertNotEqual(
             store.health?.startup?.pid, strangerPID,
@@ -866,7 +866,7 @@ final class DaemonReconnectTests: XCTestCase {
             .degraded("Another MTPLX server holds port \(daemon.port) (pid \(strangerPID)); this app is not connected to it.")
         )
         XCTAssertNotEqual(store.health?.startup?.pid, strangerPID, "the other server's pid never becomes `health`")
-        XCTAssertTrue(badge(store).label.hasPrefix("Degraded — Another MTPLX server"), badge(store).label)
+        XCTAssertTrue(badge(store).label.hasPrefix("Degraded: Another MTPLX server"), badge(store).label)
         XCTAssertFalse(supervisor.isRunning(), "the app let go of the daemon it lost")
 
         // Stop runs whatever the checks above found.
@@ -1732,7 +1732,7 @@ final class DaemonReconnectTests: XCTestCase {
             store.daemonState == .degraded(expected)
         }
         XCTAssertEqual(store.daemonState, .degraded(expected))
-        XCTAssertTrue(badge(store).label.hasPrefix("Degraded — Another server"), badge(store).label)
+        XCTAssertTrue(badge(store).label.hasPrefix("Degraded: Another server"), badge(store).label)
         XCTAssertFalse(supervisor.isRunning(), "the app let go of the daemon it lost")
 
         await store.stopDaemon()
@@ -1853,7 +1853,7 @@ final class DaemonReconnectTests: XCTestCase {
     /// Closing the main window cancels its launch task. The start runs on a
     /// task the store owns, so the load carries on and the engine comes up.
     /// Before, the cancellation reached the supervisor's health wait, which
-    /// stopped the loading daemon: "Degraded — CancellationError()".
+    /// stopped the loading daemon: "Degraded: CancellationError()".
     @MainActor
     func testClosingTheWindowDuringALoadStillReachesRunning() async throws {
         let daemon = try ReconnectFakeDaemon.make()

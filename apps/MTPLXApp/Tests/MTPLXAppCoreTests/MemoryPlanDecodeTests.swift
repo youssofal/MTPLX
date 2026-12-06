@@ -5,7 +5,7 @@ import XCTest
 /// Pins the daemon → app contract for the machine memory plan (issue #305),
 /// including the streamed n-gram table field (2026-08-28): the Memory
 /// Detail card sources it to explain where the other ~30G of a Flash-Next
-/// pack lives. Older daemons omit the key — decode must not fail.
+/// pack lives. Older daemons omit the key - decode must not fail.
 final class MemoryPlanDecodeTests: XCTestCase {
     func testDecodesStreamedNgramTableBytes() throws {
         let json = Data("""

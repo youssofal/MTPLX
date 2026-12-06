@@ -155,7 +155,7 @@ private struct RuntimeMetadataRow: View {
     }
 
     private var displayValue: String {
-        guard let value else { return "—" }
+        guard let value else { return "--" }
         return displayScalar(value)
     }
 

@@ -7,6 +7,9 @@ public enum MTPLXRuntimeBootstrapperError: Error, LocalizedError, Sendable {
     case pythonNotFound
     case commandFailed(command: String, exitCode: Int32, output: String)
     case runtimeStillMissing(output: String)
+    /// The runtime shipped inside the app installed but cannot be used.
+    /// `detail` is the whole sentence shown to the user.
+    case bundledRuntimeUnusable(detail: String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +29,8 @@ public enum MTPLXRuntimeBootstrapperError: Error, LocalizedError, Sendable {
                 return tr("Homebrew finished, but MTPLX still was not available on PATH.")
             }
             return tr("Homebrew finished, but MTPLX still was not available on PATH: %@", detail)
+        case .bundledRuntimeUnusable(let detail):
+            return detail
         }
     }
 }
@@ -49,8 +54,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // app-owned venv. A user-managed mtplx on PATH (pip user-site,
         // old source install) that happens to satisfy the version
         // floor must never be adopted as the engine: its Python and
-        // dependency state are unknown, and on first run — before the
-        // app venv exists — it would otherwise win the PATH walk and
+        // dependency state are unknown, and on first run - before the
+        // app venv exists - it would otherwise win the PATH walk and
         // every later model load runs in an environment we never
         // installed. PATH installs remain the user's; onboarding's
         // CLI row reports them separately.
@@ -81,8 +86,17 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             }
         }
         if let wheel = bundledWheel {
-            status?("Installing MTPLX runtime")
-            return try installBundledRuntime(wheel: URL(fileURLWithPath: wheel))
+            // A venv whose last install then failed its import check never
+            // got a fingerprint, so the reuse gate above (and its rebuild)
+            // is skipped for it. Installing into it again changes nothing:
+            // pip reads the damaged dependency as satisfied and the same
+            // import fails. Retry starts that venv over instead.
+            let rebuild = Self.runtimeImportRebuildRequested(environment: environment)
+            status?(rebuild ? "Repairing MTPLX runtime" : "Installing MTPLX runtime")
+            return try installBundledRuntime(
+                wheel: URL(fileURLWithPath: wheel),
+                rebuildFromScratch: rebuild
+            )
         }
         if let existing = try? MTPLXCommandBuilder.resolveInstalledExecutable(environment: environment),
            minimumVersion == nil {
@@ -236,24 +250,83 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         )
     }
 
-    /// Exit-0 iff the venv's python can import the native stack. `-I`
-    /// (isolated mode) ignores PYTHONPATH and user site-packages, so the
-    /// probe sees exactly what the daemon's hermetic launch sees.
-    /// What a failed import check tells the user. MLX's macOS 26 wheels need
-    /// 26.2 or later, so on 26.0 and 26.1 the import fails however good the
-    /// network is.
-    static func importCheckFailureDetail(
-        os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
-    ) -> String {
-        if os.majorVersion == 26 && os.minorVersion < 2 {
-            return "The engine needs macOS 26.2 or later; its MLX libraries do not load on "
-                + "macOS 26.\(os.minorVersion). Update macOS, then press Retry."
-        }
-        return "Bundled runtime installed, but the engine failed its import check "
-            + "(mlx native libraries). Check network access to PyPI, then press Retry."
+    /// Breadcrumb left when a venv was installed and then failed its import
+    /// check: the next install must start that venv over. Beside the venv,
+    /// like the recheck request, so the rebuild itself cannot erase it
+    /// before the rebuilt venv has passed the check.
+    static func importRebuildRequestURL(environment: [String: String]) -> URL {
+        URL(fileURLWithPath: MTPLXCommandBuilder.appRuntimeDirectory(environment: environment))
+            .deletingLastPathComponent()
+            .appendingPathComponent("runtime-import-rebuild")
     }
 
-    func runtimeImportProbeSucceeds(runtimeDir: URL) -> Bool {
+    static func runtimeImportRebuildRequested(environment: [String: String]) -> Bool {
+        FileManager.default.fileExists(atPath: importRebuildRequestURL(environment: environment).path)
+    }
+
+    static func requestRuntimeImportRebuild(environment: [String: String]) {
+        let url = importRebuildRequestURL(environment: environment)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? Data("the runtime installed and then failed its import check; rebuild the venv from scratch\n".utf8)
+            .write(to: url, options: .atomic)
+    }
+
+    static func clearRuntimeImportRebuild(environment: [String: String]) {
+        try? FileManager.default.removeItem(at: importRebuildRequestURL(environment: environment))
+    }
+
+    /// MLX's macOS 26 wheels need 26.2 or later, so on 26.0 and 26.1 the
+    /// import fails however the venv was built.
+    static func importFailsOnThisMacOS(_ os: OperatingSystemVersion) -> Bool {
+        os.majorVersion == 26 && os.minorVersion < 2
+    }
+
+    /// What a failed import check tells the user: the macOS update where
+    /// that is the cause, else what the interpreter said and that Retry
+    /// rebuilds the runtime. A rebuild downloads its libraries again, so
+    /// the network is named as the one thing it needs.
+    static func importCheckFailureDetail(
+        os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        importError: String? = nil
+    ) -> String {
+        if importFailsOnThisMacOS(os) {
+            return tr(
+                "The engine needs macOS 26.2 or later; its MLX libraries do not load on macOS 26.%lld. Update macOS, then press Retry.",
+                os.minorVersion
+            )
+        }
+        guard let importError, !importError.isEmpty else {
+            return tr("The engine installed, but its MLX libraries failed to load. Press Retry to rebuild the runtime from scratch; that needs network access to PyPI.")
+        }
+        return tr(
+            "The engine installed, but its MLX libraries failed to load (%@). Press Retry to rebuild the runtime from scratch; that needs network access to PyPI.",
+            importError
+        )
+    }
+
+    /// The interpreter's own last line of a failed import, with the home
+    /// folder shortened and the length bounded, so the setup row can show
+    /// the real cause instead of a guess.
+    static func importErrorSummary(_ output: String, home: String = NSHomeDirectory()) -> String? {
+        let last = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty && !$0.hasPrefix("[timed out") }
+        guard var line = last else { return nil }
+        if !home.isEmpty, home != "/" {
+            line = line.replacingOccurrences(of: home, with: "~")
+        }
+        return line.count > 240 ? String(line.prefix(240)) + "…" : line
+    }
+
+    /// Runs the import probe. Nil when the venv's python can import the
+    /// native stack, else the interpreter's output. `-I` (isolated mode)
+    /// ignores PYTHONPATH and user site-packages, so the probe sees exactly
+    /// what the daemon's hermetic launch sees.
+    func runtimeImportProbeFailure(runtimeDir: URL) -> String? {
         let venvPython = runtimeDir
             .appendingPathComponent("bin")
             .appendingPathComponent("python")
@@ -264,10 +337,16 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 displayCommand: "runtime python -c '\(Self.importHealthProbeSource)'",
                 timeout: 120
             )
-            return true
+            return nil
+        } catch MTPLXRuntimeBootstrapperError.commandFailed(_, _, let output) {
+            return output
         } catch {
-            return false
+            return error.localizedDescription
         }
+    }
+
+    func runtimeImportProbeSucceeds(runtimeDir: URL) -> Bool {
+        runtimeImportProbeFailure(runtimeDir: runtimeDir) == nil
     }
 
     /// Reuse gate for an already-installed app-managed venv: fast-path on
@@ -454,8 +533,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
     /// there aborts every venv install with "Can not perform a
     /// '--user' install. User site-packages are not visible in this
     /// virtualenv." Pointing PIP_CONFIG_FILE at /dev/null disables
-    /// config-file loading — the same technique CPython's own
-    /// ensurepip uses — and PIP_USER=0 pins user installs off at the
+    /// config-file loading - the same technique CPython's own
+    /// ensurepip uses - and PIP_USER=0 pins user installs off at the
     /// env layer, which outranks any config file pip might still find.
     static func hermeticSubprocessEnvironment(
         from environment: [String: String]
@@ -473,8 +552,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         guard fallback.pathExtension == "whl",
               FileManager.default.fileExists(atPath: fallback.path, isDirectory: &isDirectory),
               !isDirectory.boolValue else {
-            throw MTPLXRuntimeBootstrapperError.runtimeStillMissing(
-                output: "Bundled fallback runtime wheel was not found: \(fallback.path)"
+            throw MTPLXRuntimeBootstrapperError.bundledRuntimeUnusable(
+                detail: "Bundled fallback runtime wheel was not found: \(fallback.path)"
             )
         }
         let resources = fallback.deletingLastPathComponent()
@@ -524,7 +603,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         let venvPython = runtimeDir.appendingPathComponent("bin").appendingPathComponent("python")
         // Best effort: the venv's ensurepip pip is already new enough
         // to install the bundled wheel, so a PyPI hiccup or blocked
-        // network here must not fail first-run setup — the wheel
+        // network here must not fail first-run setup - the wheel
         // install below is the step that actually gates readiness.
         _ = try? run(
             executable: venvPython,
@@ -538,7 +617,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             displayCommand: "runtime python -m pip install -U bundled MTPLX"
         )
         // pip skips a wheel whose version matches the installed one,
-        // so -U alone is a no-op for same-version rebuilds — exactly
+        // so -U alone is a no-op for same-version rebuilds - exactly
         // the case the fingerprint marker exists to catch. Force the
         // package itself back to this bundle's bytes; dependencies are
         // already satisfied by the install above, so this step needs
@@ -551,8 +630,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
 
         let executable = runtimeDir.appendingPathComponent("bin").appendingPathComponent("mtplx")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
-            throw MTPLXRuntimeBootstrapperError.runtimeStillMissing(
-                output: "Bundled runtime install finished, but \(executable.path) was not created."
+            throw MTPLXRuntimeBootstrapperError.bundledRuntimeUnusable(
+                detail: "Bundled runtime install finished, but \(executable.path) was not created."
             )
         }
         let minimumVersion = minimumRuntimeVersion()
@@ -561,17 +640,29 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 executableURL: executable,
                 environment: environment
             ) ?? "unknown"
-            throw MTPLXRuntimeBootstrapperError.runtimeStillMissing(
-                output: "Bundled runtime installed \(observed), but \(minimumVersion?.description ?? "the required version") is required."
+            throw MTPLXRuntimeBootstrapperError.bundledRuntimeUnusable(
+                detail: "Bundled runtime installed \(observed), but \(minimumVersion?.description ?? "the required version") is required."
             )
         }
         // A fresh install must also prove the native stack imports before
         // being trusted: pip can resolve an mlx whose extension and dylib
         // disagree, and surfacing that here (with a retryable error) beats
         // a daemon that dies before /health with no explanation.
-        guard runtimeImportProbeSucceeds(runtimeDir: runtimeDir) else {
-            throw MTPLXRuntimeBootstrapperError.runtimeStillMissing(
-                output: Self.importCheckFailureDetail()
+        if let failure = runtimeImportProbeFailure(runtimeDir: runtimeDir) {
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            if !Self.importFailsOnThisMacOS(os) {
+                // No rebuild fixes a macOS that cannot load MLX; everywhere
+                // else the next Retry must not reuse this venv.
+                Self.requestRuntimeImportRebuild(environment: environment)
+            }
+            throw MTPLXRuntimeBootstrapperError.bundledRuntimeUnusable(
+                detail: Self.importCheckFailureDetail(
+                    os: os,
+                    importError: Self.importErrorSummary(
+                        failure,
+                        home: environment["HOME"] ?? NSHomeDirectory()
+                    )
+                )
             )
         }
         Self.recordWheelFingerprint(for: wheel, runtimeDir: runtimeDir)
@@ -579,13 +670,14 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             Self.recordImportHealth(fingerprint: fingerprint, runtimeDir: runtimeDir)
         }
         Self.clearRuntimeImportRecheck(environment: environment)
+        Self.clearRuntimeImportRebuild(environment: environment)
         return executable
     }
 
     /// Create (or repair) the app-owned runtime venv.
     ///
     /// The venv's `bin/python3` is a symlink chain into the interpreter
-    /// it was built from — usually the one shipped inside the app
+    /// it was built from - usually the one shipped inside the app
     /// bundle. After an app update replaces the bundle, that chain can
     /// dangle, and a plain `python -m venv` over the corpse exits 1
     /// with "[Errno 2] No such file or directory: …/bin/python3"
@@ -597,9 +689,9 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
     /// updates reuse installed dependencies (fast and offline-safe).
     func createRuntimeVenv(python: URL, runtimeDir: URL, forceClear: Bool = false) throws {
         let fileManager = FileManager.default
-        // Probe bin/python — the executable the install steps below
+        // Probe bin/python - the executable the install steps below
         // actually invoke. isExecutableFile resolves symlinks, so a
-        // dangling chain reads as not-executable — exactly the broken
+        // dangling chain reads as not-executable - exactly the broken
         // state. `forceClear` is the import-health repair path: the venv
         // python runs but its site-packages are poisoned, so nothing in
         // it can be reused.

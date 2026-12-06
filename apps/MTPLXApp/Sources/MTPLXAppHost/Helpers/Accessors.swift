@@ -5,7 +5,7 @@ import MTPLXAppCore
 //
 // The backend `MetricsLatest` is intentionally untyped (mirrors the full
 // `_mtplx_dashboard_snapshot.latest` shape over time). Views shouldn't reach
-// into `values["key"]` directly — go through these accessors instead.
+// into `values["key"]` directly - go through these accessors instead.
 
 extension MetricsLatest {
     // --- volume ---
@@ -246,7 +246,7 @@ extension PrefillState {
     /// Sanity-filtered prefill TPS. The server constructs several rate
     /// fields from `tokens / elapsed` arithmetic, and on early or
     /// cached chunks those values blow up into the 10k–100k tok/s
-    /// range — they're token counts in disguise, not real throughput.
+    /// range - they're token counts in disguise, not real throughput.
     /// Each source is gated individually so a leaked chunk spike can't
     /// dribble through a fallback. When all sources are out of range,
     /// returns `nil` and the gauge falls back to the percent + tokens

@@ -44,7 +44,7 @@ public struct ChatToolFailure: Error, Equatable, Sendable {
 /// content of the `role: "tool"` message the model receives; when the
 /// call failed it says so and why, so the model reports the failure
 /// instead of answering as if a search had found nothing. `failure` is
-/// the typed reason the app records and shows — the dispatch loop used
+/// the typed reason the app records and shows - the dispatch loop used
 /// to hard-code every call as a success because the factory only ever
 /// returned a string.
 public struct ChatToolDispatchResult: Equatable, Sendable {
@@ -85,7 +85,7 @@ public struct MTPLXChatToolFactory: Sendable {
         [webSearchToolDefinition(), fetchURLToolDefinition()]
     }
 
-    /// Wakes the per-turn state machine — call once at the start of
+    /// Wakes the per-turn state machine - call once at the start of
     /// each user turn so the Jaccard guard sees a fresh slate.
     public func beginTurn() async {
         await session.reset()
@@ -174,7 +174,7 @@ public struct MTPLXChatToolFactory: Sendable {
         }
 
         // Fetch full readable text for the top 3 URLs in parallel.
-        // Limit is conservative on purpose — beyond 3 we'd inflate the
+        // Limit is conservative on purpose - beyond 3 we'd inflate the
         // tool-result body past the model's useful attention budget.
         let fetchCount = min(3, searchResults.count)
         let fetched = await withTaskGroup(of: (URL, URLFetchResult?).self) { group in
@@ -256,8 +256,8 @@ public struct MTPLXChatToolFactory: Sendable {
         ChatToolDispatchResult(resultJSON: jsonObject(dict))
     }
 
-    /// A failed call still hands the model a result — one that names the
-    /// failure and says what to do — and the app a typed reason.
+    /// A failed call still hands the model a result - one that names the
+    /// failure and says what to do - and the app a typed reason.
     private func failed(
         _ kind: ChatToolFailure.Kind,
         detail: String,

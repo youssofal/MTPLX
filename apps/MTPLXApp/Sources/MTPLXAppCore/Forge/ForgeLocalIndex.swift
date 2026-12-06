@@ -7,7 +7,7 @@ import Foundation
 // admission rules, OR'd:
 //
 //   • The model dir contains an `mtplx_runtime.json` with
-//     `forge_provenance.forged_locally == true` — the canonical
+//     `forge_provenance.forged_locally == true` - the canonical
 //     forged-locally signal stamped by the Python agent on every
 //     `mtplx forge build` artifact.
 //   • The model is registered in `customModels` via
@@ -17,7 +17,7 @@ import Foundation
 //
 // Scanner roots are configurable so tests can point at a temp dir.
 // In production we walk `~/Documents/MTPLX/models/` and the
-// `hf-staging/` sibling — both directories the existing flagships
+// `hf-staging/` sibling - both directories the existing flagships
 // already use.
 
 // FileManager is not Sendable in Swift 6, so the scanner doesn't
@@ -221,7 +221,7 @@ public struct ForgeLocalEntry: Identifiable, Equatable, @unchecked Sendable {
             && lhs.directoryName == rhs.directoryName
             && lhs.sizeOnDisk == rhs.sizeOnDisk
             && lhs.modelOption == rhs.modelOption
-        // metadata.rawJSON intentionally excluded — see
+        // metadata.rawJSON intentionally excluded - see
         // MTPLXRuntimeMetadata's Equatable note in todo 04.
     }
 }

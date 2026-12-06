@@ -82,7 +82,7 @@ public enum AIMEDiagnostics {
     /// dictionary from `environ` on every access, and this flag is
     /// checked twice per document append at up to 62 Hz × 2 documents
     /// (~250 environment rebuilds/s on the MainActor for a value that
-    /// cannot change after launch — 2026-08-17 field regression).
+    /// cannot change after launch - 2026-08-17 field regression).
     public static let isEnabled: Bool =
         isEnabled(environment: ProcessInfo.processInfo.environment)
 

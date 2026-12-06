@@ -386,7 +386,7 @@ struct CachedTileReadout: Equatable {
     let isLifetimeFallback: Bool
 
     static func formatCompactTokens(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "—" }
+        guard let value, value >= 0 else { return "--" }
         let locale = L10n.language.locale
         if value < 1_000 { return String(value) }
         if value < 9_950 {
@@ -466,7 +466,7 @@ struct CachedTileReadout: Equatable {
             self.isLifetimeFallback = true
             self.caption = tr("lifetime total")
         } else {
-            self.value = "—"
+            self.value = "--"
             self.unit = "tok"
             self.isLifetimeFallback = false
             self.caption = nil

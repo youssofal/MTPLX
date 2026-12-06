@@ -39,7 +39,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     var subtitle: String {
         switch self {
         case .general: return tr("How MTPLX looks and starts.")
-        case .model: return tr("Which model MTPLX serves, where models are kept, and how it generates.")
+        case .model: return tr("Which model MTPLX serves, how it runs, and where models are kept.")
         case .performance: return tr("How MTPLX handles several requests at once. Changes apply after a restart.")
         case .memory: return tr("How much of this Mac the engine may plan with. Restart required.")
         case .cache: return tr("Saved prompts, so the next turn starts without reading everything again.")
@@ -74,9 +74,9 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
 /// The titled groups inside each section, in page order.
 enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     case appearance, startup, info
-    case modelIdentity, speedQuality, modelFolders, downloads
+    case modelMode, modelIdentity, modelFolders, downloads, advancedModel
     case requests, batching
-    case memoryLimits, kvQuantization
+    case memoryLimits
     case ramCache, ssdCache, cacheReset
     case connection, openIn, agents
     case fans
@@ -85,9 +85,9 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     var section: SettingsSection {
         switch self {
         case .appearance, .startup, .info: return .general
-        case .modelIdentity, .speedQuality, .modelFolders, .downloads: return .model
+        case .modelMode, .modelIdentity, .modelFolders, .downloads, .advancedModel: return .model
         case .requests, .batching: return .performance
-        case .memoryLimits, .kvQuantization: return .memory
+        case .memoryLimits: return .memory
         case .ramCache, .ssdCache, .cacheReset: return .cache
         case .connection, .openIn, .agents: return .clients
         case .fans: return .cooling
@@ -100,14 +100,14 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .appearance: return tr("Interface")
         case .startup: return tr("Startup")
         case .info: return tr("Info")
+        case .modelMode: return tr("How it runs")
         case .modelIdentity: return tr("Serving")
-        case .speedQuality: return tr("Speed and quality")
         case .modelFolders: return tr("Model libraries")
         case .downloads: return tr("Downloads")
+        case .advancedModel: return tr("Advanced Settings")
         case .requests: return tr("Requests")
         case .batching: return tr("Batching")
         case .memoryLimits: return tr("Limits")
-        case .kvQuantization: return tr("KV cache")
         case .ramCache: return tr("Memory Cache (RAM)")
         case .ssdCache: return tr("Persistent Cache (SSD)")
         case .cacheReset: return tr("Reset")
@@ -133,16 +133,18 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case launchOnOpen, autoRestart
     case about
     // Model
-    case model, profile, generationMode, loadMTP, contextWindow
-    case precision, precisionParts, computeMode
+    case computeMode, fasterDrafter, overdriveMode, ngramTable
+    case model, contextWindow
     case modelFolders
     case downloadMirror
+    case advancedControls
+    case speculation, draftDepth, adaptiveDepth, attentionQuant, kvQuantization
+    case ngramPrewarm, profile
     // Performance
     case schedulingMode, concurrencyCap
     case decodeBatchMax, admissionWindow, mtpCohorts
     // Memory
     case memoryLimit, allowSwap
-    case kvQuantization
     // Cache
     case ramPolicy, ramBlockPrefix, ramMaxEntries, ramTotalCap, ramPerSessionCap
     case ssdPolicy, ssdFolder, ssdMaxSize, ssdMinPrompt
@@ -153,7 +155,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case agentWorkspace
     case hermes
     // Cooling
-    case fanMode, overdriveMode, thermalPolling
+    case fanMode, thermalPolling
     // Advanced
     case executablePath, streamCadence, stallWatchdog
     case embeddingModels, rerankerModels, retrievalIdle, retrievalResident
@@ -176,14 +178,16 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .appearance, .language, .speedRecordSound, .menuBarItem: return .appearance
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
-        case .model, .profile, .generationMode, .loadMTP, .contextWindow: return .modelIdentity
-        case .precision, .precisionParts, .computeMode: return .speedQuality
+        case .computeMode, .fasterDrafter, .overdriveMode, .ngramTable: return .modelMode
+        case .model, .contextWindow: return .modelIdentity
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
+        case .advancedControls, .speculation, .draftDepth, .adaptiveDepth, .attentionQuant,
+             .kvQuantization, .ngramPrewarm, .profile:
+            return .advancedModel
         case .schedulingMode, .concurrencyCap: return .requests
         case .decodeBatchMax, .admissionWindow, .mtpCohorts: return .batching
         case .memoryLimit, .allowSwap: return .memoryLimits
-        case .kvQuantization: return .kvQuantization
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
@@ -193,7 +197,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return .openIn
         case .agentWorkspace: return .agents
         case .hermes: return .agents
-        case .fanMode, .overdriveMode, .thermalPolling: return .fans
+        case .fanMode, .thermalPolling: return .fans
         case .executablePath, .streamCadence, .stallWatchdog: return .engine
         case .embeddingModels, .rerankerModels, .retrievalIdle, .retrievalResident: return .retrieval
         case .logs, .settingsFile: return .diagnostics
@@ -211,15 +215,21 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .launchOnOpen: return tr("Start MTPLX when the app opens")
         case .autoRestart: return tr("Restart this session's MTPLX after a crash")
         case .about: return tr("About MTPLX")
+        case .computeMode: return tr("Mode")
+        case .fasterDrafter: return tr("Faster drafter")
+        case .overdriveMode: return tr("Overdrive")
+        case .ngramTable: return tr("N-Gram Table")
         case .model: return tr("Model")
-        case .profile: return tr("Profile")
-        case .generationMode: return tr("Generation mode")
-        case .loadMTP: return tr("Load MTP head")
         case .contextWindow: return tr("Context window")
-        case .precision: return tr("Speed and quality")
-        case .precisionParts: return tr("What it sets")
-        case .computeMode: return tr("S-Mode")
         case .modelFolders: return tr("Folders")
+        case .advancedControls: return tr("Model controls")
+        case .speculation: return tr("Speculation")
+        case .draftDepth: return tr("Draft depth")
+        case .adaptiveDepth: return tr("Adaptive depth")
+        case .attentionQuant: return tr("Attention quant")
+        case .kvQuantization: return tr("KV cache quant")
+        case .ngramPrewarm: return tr("N-gram prewarm")
+        case .profile: return tr("Engine profile")
         case .downloadMirror: return tr("HF download mirror")
         case .schedulingMode: return tr("Mode")
         case .concurrencyCap: return tr("Requests at once")
@@ -228,7 +238,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .mtpCohorts: return tr("Faster parallel requests (experimental)")
         case .memoryLimit: return tr("Memory limit")
         case .allowSwap: return tr("Allow swap")
-        case .kvQuantization: return tr("KV quantization")
         case .ramPolicy: return tr("Allocation policy")
         case .ramBlockPrefix: return tr("Block-prefix restore")
         case .ramMaxEntries: return tr("Max entries")
@@ -250,7 +259,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return tr("Agent workspace")
         case .hermes: return "Hermes"
         case .fanMode: return tr("Fan Mode")
-        case .overdriveMode: return tr("Overdrive Mode")
         case .thermalPolling: return tr("Enable thermal polling")
         case .executablePath: return tr("Executable path")
         case .streamCadence: return tr("Stream cadence")
@@ -275,24 +283,31 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .launchOnOpen: return tr("Otherwise you start MTPLX from the toolbar manually.")
         case .autoRestart: return tr("Applies to daemons launched after enabling this setting. Retries up to three times with backoff; Stop cancels pending retries.")
         case .about: return tr("Version, build and licenses.")
+        case .computeMode: return tr("Default is exact. S-Mode is faster. Applies when MTPLX restarts.")
+        // The row writes its own help from the drafter's state; this is
+        // what search reads for a model that offers one.
+        case .fasterDrafter: return tr("An optional add-on that makes S-Mode draft faster on models that offer one. Downloads only the drafter; the model itself is not downloaded again.")
+        case .overdriveMode: return tr("Starts the fans early and, on Max, turns on High Power Mode on AC power, so the Mac stays cooler and holds its speed longer. Works the same on Default and S-Mode. Applies when MTPLX restarts.")
+        case .ngramTable: return tr("Where this model keeps its n-gram table. Both are fast: RAM is quickest, Storage streams it from the SSD and saves memory.")
         case .model: return tr("Path or Hugging Face id of the model MTPLX serves. The model menu in the top bar sets it for you.")
-        case .profile: return tr("Auto picks the recommended profile for the selected model — Turbo for the 27B and Flash-Next models.")
-        case .generationMode: return tr("MTP drafts several tokens per step. Baseline decodes one token at a time.")
-        case .loadMTP: return tr("Disable to fall back to baseline (no speculation).")
         case .contextWindow: return tr("Empty serves the largest window this Mac fits.")
-        case .precision: return tr("Quality is the model's full output. Balanced trades a little accuracy for memory. Applies when MTPLX restarts.")
-        case .precisionParts: return nil
-        case .computeMode: return tr("Opt-in lossy compute mode for faster long-context decoding. Strictly off (lossless) by default. Changing this restarts MTPLX.")
+        case .advancedControls: return tr("Simple uses the engine's own choices. Advanced applies the settings below.")
+        case .speculation: return tr("How the engine drafts tokens ahead of the model.")
+        case .draftDepth: return tr("How many tokens are drafted per step. Auto keeps the depth measured for this model.")
+        case .adaptiveDepth: return tr("Stops a draft early when the next token is unlikely to be accepted. Off drafts to the full depth every cycle.")
+        case .attentionQuant: return tr("The width attention verification runs at. Auto is exact on Default.")
+        case .kvQuantization: return nil
+        case .ngramPrewarm: return tr("How much of the n-gram table is read ahead when the model loads.")
+        case .profile: return tr("Auto picks the recommended profile for the selected model.")
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
         case .schedulingMode: return tr("Auto picks the best mode for what you're using. Pick a mode below to use it everywhere. Saved as soon as you pick it. Benchmark runs keep their own single-stream setup.")
-        case .concurrencyCap: return tr("How many requests run together; the rest wait their turn. Used when MTPLX runs requests side by side: the modes “Handle multiple at once” and “Long agent tasks”, and Auto for a custom client. Flash-Next answers one request at a time whatever this says.")
+        case .concurrencyCap: return tr("The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time.")
         case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
         case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
         case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
         case .memoryLimit: return tr("Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom.")
         case .allowSwap: return tr("Serve contexts larger than what fits in memory. macOS pages to SSD, so speed drops sharply, but long sessions stop being refused.")
-        case .kvQuantization: return nil
         case .ramPolicy: return tr("Target default budgets half the RAM left after the model loads; bounded uses the limits below.")
         case .ramBlockPrefix: return tr("Restore a shared prompt prefix and prefill only the changed suffix.")
         case .ramMaxEntries: return tr("Number of warm prefixes allowed to stay in RAM.")
@@ -314,12 +329,11 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return tr("Pi and Hermes terminal tools start in this folder.")
         case .hermes: return tr("Agent handoff, tools, and gateway state.")
         case .fanMode: return tr("Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.")
-        case .overdriveMode: return tr("Picks a GPU clock tier for this Mac and steps it down as the Mac warms. Apple's defaults return on their own if temperatures rise or MTPLX stops. Applies when MTPLX restarts.")
         case .thermalPolling: return tr("Required to verify fan ramp before benchmarks.")
         case .executablePath: return tr("Defaults to mtplx in PATH if blank.")
         case .streamCadence: return nil
         case .stallWatchdog: return tr("Seconds a response may wait on a model that is making no progress before it is cancelled. 0 turns the watchdog off; long prompts and deep reasoning keep reporting progress and are never cut short by this.")
-        case .embeddingModels: return tr("One per line — a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.")
+        case .embeddingModels: return tr("One per line: a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.")
         case .rerankerModels: return tr("Serves /v1/rerank. Listing the same reference here and above loads one copy of the weights for both roles.")
         case .retrievalIdle: return tr("Minutes of inactivity before retrieval weights are unloaded. 0 keeps them resident; they reload on the next request.")
         case .retrievalResident: return tr("Retrieval models load on first request. Beyond this count the least recently used one is unloaded.")
@@ -339,13 +353,20 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .launchOnOpen: return ["auto", "launch", "open"]
         case .autoRestart: return ["crash", "recover"]
         case .about: return ["version"]
+        case .computeMode: return ["s-mode", "smode", "default", "compute", "lossless", "exact", "speed", "quality", "faster"]
+        case .fasterDrafter: return ["drafter", "dflash", "block drafter", "s-mode", "smode", "download", "upgrade", "speed", "faster"]
+        case .overdriveMode: return ["overdrive", "fan", "fans", "cooling", "thermal", "high power", "power mode", "heat"]
+        case .ngramTable: return ["ngram", "n-gram", "table", "ram", "storage", "ssd", "memory", "35b"]
         case .model: return ["path", "huggingface", "hf"]
-        case .profile: return ["turbo", "sustained"]
-        case .generationMode: return ["mtp", "ar", "speculative"]
-        case .loadMTP: return ["mtp", "speculation", "draft"]
         case .contextWindow: return ["context", "tokens", "length"]
-        case .precision, .precisionParts: return ["precision", "quality", "balanced", "speed", "quant", "kv", "fp8", "bf16"]
-        case .computeMode: return ["s-mode", "smode", "compute", "lossless", "standard", "extreme", "lossy", "red", "dial", "turbo", "int8", "qsa"]
+        case .advancedControls: return ["advanced", "simple", "overrides", "expert"]
+        case .speculation: return ["mtp", "draft", "block drafter", "speculative", "baseline", "ar"]
+        case .draftDepth: return ["depth", "draft", "mtp", "heads"]
+        case .adaptiveDepth: return ["adaptive", "depth", "expected value", "policy"]
+        case .attentionQuant: return ["attention", "quant", "hc", "q8", "q4", "exact"]
+        case .kvQuantization: return ["kv", "q8", "q4", "int8", "cache", "quantization"]
+        case .ngramPrewarm: return ["ngram", "n-gram", "prewarm", "warm", "load"]
+        case .profile: return ["profile", "turbo", "sustained", "burst"]
         case .modelFolders: return ["folder", "ssd", "drive", "external", "directory", "library"]
         case .downloadMirror: return ["hf", "huggingface", "endpoint", "mirror"]
         case .schedulingMode: return ["scheduler", "latency", "throughput", "agent"]
@@ -355,7 +376,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .mtpCohorts: return ["mtp", "batch", "experimental", "cohorts"]
         case .memoryLimit: return ["ram", "gb", "limit"]
         case .allowSwap: return ["swap", "ssd", "pager"]
-        case .kvQuantization: return ["kv", "q8", "q4", "int8"]
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap:
             return ["ram", "sessionbank", "cache", "prefix"]
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt:
@@ -370,7 +390,6 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .agentWorkspace: return ["pi", "hermes", "folder", "project"]
         case .hermes: return ["gateway", "agent", "tools"]
         case .fanMode: return ["fan", "max", "smart", "thermal"]
-        case .overdriveMode: return ["overdrive", "gpu", "clock", "thermal", "mhz", "frequency", "governor", "tier", "experimental"]
         case .thermalPolling: return ["fan", "rpm", "thermal", "monitor"]
         case .executablePath: return ["cli", "binary", "path"]
         case .streamCadence: return ["refresh", "interval", "ms", "dashboard"]
@@ -391,6 +410,11 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .ramPolicy: return [.ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap]
         case .ssdPolicy: return [.ssdFolder, .ssdMaxSize, .ssdMinPrompt]
+        // The switch that opens Advanced Settings shows for a search that
+        // matches any row behind it.
+        case .advancedControls:
+            return [.speculation, .draftDepth, .adaptiveDepth, .attentionQuant, .kvQuantization,
+                    .ngramPrewarm, .profile]
         default: return []
         }
     }

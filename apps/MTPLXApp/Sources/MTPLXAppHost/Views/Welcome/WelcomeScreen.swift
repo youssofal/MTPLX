@@ -118,10 +118,10 @@ struct WarmingScreen: View {
 //
 // 120pt chrome ring with a centered power glyph. The visual centerpiece
 // of the welcome state. Three states:
-// - resting (.stopped)  — solid chrome ring, glyph dim until hover
-// - hover               — chrome ring fills, glyph brightens, soft halo
-// - press               — spring scale down, optional click sound
-// - warming             — phase-animated breathing pulse, click → stop
+// - resting (.stopped)  - solid chrome ring, glyph dim until hover
+// - hover               - chrome ring fills, glyph brightens, soft halo
+// - press               - spring scale down, optional click sound
+// - warming             - phase-animated breathing pulse, click → stop
 
 struct StartButton: View {
     let daemonState: DaemonStateKind

@@ -6,7 +6,7 @@ import MTPLXAppCore
 //
 // The mid-run card: problem statement, status pill, reasoning stream,
 // answer hero, and the 4-cell telemetry strip. Sits on a PanelChrome
-// surface (was a duplicated inline chrome ZStack — now routed
+// surface (was a duplicated inline chrome ZStack - now routed
 // through the shared primitive so all benchmark panels read with the
 // same surface tone and elevation).
 //
@@ -28,7 +28,7 @@ struct BenchLiveCard: View {
     let verificationState: BenchAnswerVerificationState?
     /// Hard pixel width the card must render inside. Threaded through
     /// to MathProblemRender and ReasoningStreamView so the FlowLayout
-    /// + Text wrapping receive an explicit, finite proposal — without
+    /// + Text wrapping receive an explicit, finite proposal - without
     /// this the inner layouts inherit `.frame(maxWidth: .infinity)`
     /// from the chain and expand to their intrinsic widest layout,
     /// which clips the problem text on both sides of the panel.
@@ -37,8 +37,8 @@ struct BenchLiveCard: View {
 
     // NOTE: this card deliberately does NOT observe `MTPLXBackendStore`.
     // It used to hold `@EnvironmentObject backend` to read live decode /
-    // prefill TPS, which meant the WHOLE card — including the expensive
-    // LaTeX problem + reasoning renders — re-rendered on every metrics
+    // prefill TPS, which meant the WHOLE card - including the expensive
+    // LaTeX problem + reasoning renders - re-rendered on every metrics
     // tick (tens of times a second during decode), not just when the text
     // changed. The live telemetry now lives in `BenchLiveTelemetry`, the
     // only piece that needs the backend, so it re-renders alone while the
@@ -246,7 +246,7 @@ struct BenchLiveCard: View {
 
     private var answerHero: some View {
         // The label sits ABOVE the surface, exactly like the REASONING
-        // panel — it is a section header, not part of the answer card.
+        // panel - it is a section header, not part of the answer card.
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("FINAL ANSWER"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
@@ -315,7 +315,7 @@ struct BenchLiveCard: View {
 
     private var displayAnswer: String {
         if let extractedAnswer { return String(extractedAnswer) }
-        return "—"
+        return "--"
     }
 
     private var currentResultIsGraded: Bool {
@@ -377,7 +377,7 @@ private extension BenchAnswerVerificationState {
 //
 // The decode / prefill / token-count strip. Split out of BenchLiveCard so
 // that observing the backend's fast-ticking metrics only invalidates this
-// tiny number row — NOT the LaTeX-heavy problem + reasoning renders, which
+// tiny number row - NOT the LaTeX-heavy problem + reasoning renders, which
 // previously re-typeset on every metrics tick because the parent card held
 // the `@EnvironmentObject`.
 

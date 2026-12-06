@@ -97,7 +97,7 @@ struct NewMaxToast: View {
             current = info
         }
         if themeStore.soundEnabled {
-            // Quieter than NSSound.beep() — "Tink" is short and pleasant.
+            // Quieter than NSSound.beep() - "Tink" is short and pleasant.
             NSSound(named: NSSound.Name("Tink"))?.play()
         }
         dismissTask?.cancel()

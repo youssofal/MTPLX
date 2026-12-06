@@ -14,12 +14,12 @@ import os
 //      APPLIED to the streaming document? (network vs UI attribution)
 //   2. How often was the main thread too busy to run at all, and for
 //      how long? (the stall census behind "freeze then vomit")
-//   3. What did one turn cost end to end? (`ui_turn_render_summary` —
+//   3. What did one turn cost end to end? (`ui_turn_render_summary` -
 //      joinable against the engine's /metrics + persisted ZSTATSJSON
 //      via request id.)
 //
-// Enablement: `MTPLX_UI_PERF=1` (or any AIME diagnostics run —
-// `MTPLX_AIME_DIAGNOSTICS=1` — since the JSONL rides the same writer).
+// Enablement: `MTPLX_UI_PERF=1` (or any AIME diagnostics run -
+// `MTPLX_AIME_DIAGNOSTICS=1` - since the JSONL rides the same writer).
 // `MTPLX_UI_PERF_HUD=1` additionally shows the live overlay chip.
 // Fully inert when disabled: every hook early-returns on a stored Bool.
 //
@@ -308,7 +308,7 @@ public final class UIStreamPerfProbe: ObservableObject {
                 force: true
             )
         }
-        // Segment merges restructure the block list — if merge flushes
+        // Segment merges restructure the block list - if merge flushes
         // spike apply cost, this record pins it directly.
         if mergeDelta > 0 {
             AIMEDiagnostics.record(
@@ -321,7 +321,7 @@ public final class UIStreamPerfProbe: ObservableObject {
                 force: true
             )
         }
-        // Slow applies are the streaming-jank signal — record each one.
+        // Slow applies are the streaming-jank signal - record each one.
         if applyMs >= 8 {
             AIMEDiagnostics.record(
                 "ui_flush_slow_apply",
@@ -368,13 +368,13 @@ public final class UIStreamPerfProbe: ObservableObject {
     // MTPLX_UI_PERF=1, early-return on a stored Bool.
 
     public enum RenderSite: String, CaseIterable, Sendable {
-        /// `StreamingAssistantMarkdownView.renderItems` — block list ->
+        /// `StreamingAssistantMarkdownView.renderItems` - block list ->
         /// render items derivation (runs per document revision).
         case renderItems = "render_items"
-        /// `StreamingCodeTextViewport.apply` — fragment diff + attributed
+        /// `StreamingCodeTextViewport.apply` - fragment diff + attributed
         /// string build + NSTextStorage mutation for the live code card.
         case applyRender = "apply_render"
-        /// `LiveTailTextSurface.draw` — TextKit tail layout + glyph draw.
+        /// `LiveTailTextSurface.draw` - TextKit tail layout + glyph draw.
         case draw = "draw"
     }
 
@@ -390,7 +390,7 @@ public final class UIStreamPerfProbe: ObservableObject {
     /// when enabled, emits an os_signpost interval (Instruments) and an
     /// in-memory sample (JSONL percentiles + slow-event records).
     /// `size` is the site's work-size proxy (blocks, fragments, or
-    /// storage UTF-16 length) — the O(n) vs O(1) conviction evidence.
+    /// storage UTF-16 length) - the O(n) vs O(1) conviction evidence.
     @MainActor
     public static func renderTimed<T>(
         _ site: RenderSite,
@@ -469,7 +469,7 @@ public final class UIStreamPerfProbe: ObservableObject {
     // A CADisplayLink on the main run loop. Unlike the 12 ms heartbeat
     // above (scheduling gaps), this measures the display-frame cadence
     // the user's eye sees: a late tick means the main thread could not
-    // service a vsync callback — a dropped paint. The frame-rate floor
+    // service a vsync callback - a dropped paint. The frame-rate floor
     // keeps ProMotion from idling the link so gap math stays trivial.
 
     private var paintLink: CADisplayLink?

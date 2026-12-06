@@ -126,7 +126,7 @@ public struct HFPublisher: Sendable {
                 return
             }
 
-            // Write the token to stdin then close — the backend reads
+            // Write the token to stdin then close - the backend reads
             // exactly one line as the token value. Never logged.
             let tokenLine = (token + "\n").data(using: .utf8) ?? Data()
             do {

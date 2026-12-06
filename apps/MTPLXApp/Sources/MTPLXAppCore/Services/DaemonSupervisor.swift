@@ -210,7 +210,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
     private var recentCrashDates: [Date] = []
     private var automaticRestartEnabled = false
     /// Bounded wait for fan-ramp verification once /health is already ok.
-    /// A healthy daemon proceeds to ready when this expires — it is never
+    /// A healthy daemon proceeds to ready when this expires - it is never
     /// reaped over a fan receipt. Overridable for tests.
     public var fanRampGraceSeconds: TimeInterval = 30
     private var automaticRestartEligible = false
@@ -1866,7 +1866,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
                     // loads; inheriting it here wedged model swaps for the
                     // whole budget when ramp verification couldn't complete,
                     // then reaped a serving daemon. Give the ramp a bounded
-                    // grace window and proceed — the live thermal UI shows
+                    // grace window and proceed - the live thermal UI shows
                     // the real fan state either way.
                     let since = healthyUnverifiedFanSince ?? Date()
                     healthyUnverifiedFanSince = since

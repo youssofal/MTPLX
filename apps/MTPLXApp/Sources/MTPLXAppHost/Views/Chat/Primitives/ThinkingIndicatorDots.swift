@@ -12,13 +12,13 @@ import MTPLXAppCore
 // (the benchmark live card flushes streamed reasoning every 80ms)
 // recreated the publisher and re-subscribed before it ever fired, so
 // the dots froze on screen. The second version self-animated via a
-// `.repeatForever` kicked off in `.onAppear` — and leaked: SwiftUI
+// `.repeatForever` kicked off in `.onAppear` - and leaked: SwiftUI
 // cannot reliably cancel repeatForever when the view unmounts (the
 // documented GaugeView pathology), so every settled turn left an
 // invisible 60 Hz animation driving display cycles forever. Post-
 // stream the app burned 25-50% CPU at "rest", compounding per
 // completed turn (2026-08-18 sampling). This version derives the
-// pulse phase from `TimelineView(.animation)` — frame scheduling is
+// pulse phase from `TimelineView(.animation)` - frame scheduling is
 // owned by the mounted view, so unmounting is a hard stop by
 // construction. Reduce Motion pauses the schedule outright.
 
@@ -51,7 +51,7 @@ struct ThinkingIndicatorDots: View {
         .accessibilityLabel(tr("Working"))
     }
 
-    /// 0→1→0 ease-in-out pulse, staggered per dot — same visual as the
+    /// 0→1→0 ease-in-out pulse, staggered per dot - same visual as the
     /// old autoreversing 0.5 s repeatForever.
     private static func phase(at time: Double, index: Int) -> Double {
         let shifted = time - Double(index) * dotDelay

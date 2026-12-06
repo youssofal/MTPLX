@@ -5,7 +5,7 @@ import MTPLXAppCore
 /// `acceptanceColor`-style banding (90%+ success, 70%+ chrome,
 /// 50%+ warning, else danger) so the eye picks up wins and losses
 /// without parsing the percentage. The 70% band swaps from cool-blue
-/// to chromeAccent — Jet Chrome by default; only the failing bands
+/// to chromeAccent - Jet Chrome by default; only the failing bands
 /// keep the loud semantic colors.
 struct BenchHistoryRow: View {
     let run: BenchRunSummary
@@ -72,8 +72,8 @@ struct BenchHistoryRow: View {
     }
 
     private var accuracyLabel: String {
-        guard let acc = run.accuracy else { return "—" }
-        return Self.percentFormatter.string(from: NSNumber(value: acc)) ?? "—"
+        guard let acc = run.accuracy else { return "--" }
+        return Self.percentFormatter.string(from: NSNumber(value: acc)) ?? "--"
     }
 
     private static let percentFormatter: NumberFormatter = {

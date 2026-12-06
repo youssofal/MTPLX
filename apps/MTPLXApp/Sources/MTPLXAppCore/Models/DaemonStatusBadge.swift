@@ -60,7 +60,7 @@ public struct DaemonStatusBadge: Equatable, Sendable {
                     ? String(trimmed.prefix(Self.inlineReasonLimit))
                         .trimmingCharacters(in: .whitespaces) + "…"
                     : trimmed
-                label = tr("Degraded — %@", capped)
+                label = tr("Degraded: %@", capped)
             }
             help = tr("Degraded: %@", reason)
             tone = .failed

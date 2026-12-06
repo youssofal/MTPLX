@@ -3,22 +3,51 @@ import MTPLXAppCore
 
 // MARK: - AcceptanceSection
 //
-// Per-depth acceptance bars (D1/D2/D3…) — folded out of the old V0
+// Per-depth acceptance bars (D1/D2/D3…) - folded out of the old V0
 // SpeculativeTab and onto the LiveTab so the metric MTPLX competes on
 // (acceptance probability) shares a screen with the rate the user feels
 // (TPS). Reads smoothed acceptance values from the store so the bars
 // glide rather than strobe between integers per progress frame.
 
 struct AcceptanceSection: View {
-    @EnvironmentObject private var backend: MTPLXBackendStore
+    /// Read when the section draws, never observed (`changes` says when).
+    private let backend: MTPLXBackendStore
+    @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
+
+    /// Everything the section reads from the store.
+    private struct Shown: Equatable {
+        let performanceLock: Bool
+        let daemonState: DaemonState
+        let healthGenerationMode: String?
+        let latest: MetricsLatest?
+        let observedCompletionCount: Int
+        let settingsGenerationMode: String?
+        let smoothedMetrics: SmoothedMetrics
+    }
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        self.backend = backend
+        _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
+            Shown(
+                performanceLock: backend.configuration.performanceLock,
+                daemonState: backend.daemonState,
+                healthGenerationMode: backend.health?.generationMode,
+                latest: backend.latest,
+                observedCompletionCount: backend.observedCompletionCount,
+                settingsGenerationMode: backend.settings?.generationMode,
+                smoothedMetrics: backend.smoothedMetrics
+            )
+        })
+    }
 
     /// Last non-empty acceptance rows for the current run. The live
     /// `accepted_by_depth` payload occasionally arrives empty for a
     /// frame (a snapshot poll that omits it, or the gap between one
     /// request finishing and the next starting). Holding the last good
     /// rows and only animating their widths keeps the bars steady
-    /// instead of collapsing to the empty state and snapping back — the
+    /// instead of collapsing to the empty state and snapping back - the
     /// "appear / disappear / appear" strobe. Cleared when the daemon
     /// stops so a fresh session starts clean.
     @State private var heldRows: [AcceptanceRow] = []
@@ -26,7 +55,7 @@ struct AcceptanceSection: View {
     /// Tail of the row-lift stagger. The five `TileRow` tiles consume
     /// indices 0…4, so the Acceptance panel picks up at index 5 and
     /// the chain continues through `DecodeChart` and the verify
-    /// waterfall — keeping the powering-on read on a single visual
+    /// waterfall - keeping the powering-on read on a single visual
     /// beat rather than three independent reveals.
     static let liftStaggerIndex: Int = 5
 
@@ -38,7 +67,7 @@ struct AcceptanceSection: View {
         let smoothed = backend.smoothedMetrics
         let liveRows = acceptanceRows(latest: backend.latest, smoothed: smoothed)
         // Render the live rows when present, otherwise the last good
-        // rows we held — never an empty collapse mid-run.
+        // rows we held - never an empty collapse mid-run.
         let rows = liveRows.isEmpty ? heldRows : liveRows
         let isRunning = backend.daemonState.kind == .running
         let liftAnimation: Animation? = themeStore.reduceMotionPreference
@@ -79,7 +108,7 @@ struct AcceptanceSection: View {
         .onChange(of: liveRows) { _, newRows in
             // Hold the last non-empty rows so the bars keep showing the
             // current/previous request's acceptance and re-render in place
-            // when new rows arrive — never blanking on a new send. Only a
+            // when new rows arrive - never blanking on a new send. Only a
             // daemon stop clears them (below).
             if !newRows.isEmpty { heldRows = newRows }
         }
@@ -146,7 +175,7 @@ struct AcceptanceSection: View {
         .frame(minHeight: 47, alignment: .top)
     }
 
-    /// Acceptance bar palette — tonal chrome instead of the V0 "blue
+    /// Acceptance bar palette - tonal chrome instead of the V0 "blue
     /// vs warm" split. The high band reads as polished chrome, the
     /// upper-mid as warm steel, then the warning amber + danger red
     /// for the failing bands. Distinguished by warmth, not hue.

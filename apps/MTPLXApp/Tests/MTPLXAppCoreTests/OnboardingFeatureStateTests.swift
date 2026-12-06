@@ -498,7 +498,7 @@ final class OnboardingFeatureStateTests: XCTestCase {
         orchestrator.goNext()
         XCTAssertEqual(
             orchestrator.state.step, .tune,
-            "The download step is skipped — the bytes are already on disk"
+            "The download step is skipped: the bytes are already on disk"
         )
         orchestrator.goBack()
         XCTAssertEqual(

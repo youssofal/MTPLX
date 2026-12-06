@@ -244,11 +244,11 @@ struct PlanStage: View {
         case .recommended:
             text = tr("Recommended for this Mac"); color = Brand.success; icon = "checkmark.circle.fill"
         case .tightFit:
-            text = tr("Tight fit — may swap under long context"); color = Brand.warning; icon = "exclamationmark.triangle.fill"
+            text = tr("Tight fit: may swap under long context"); color = Brand.warning; icon = "exclamationmark.triangle.fill"
         case .insufficientMemory(let needs):
-            text = tr("Insufficient memory — needs ~%.0f GB safely", needs); color = Brand.danger; icon = "xmark.octagon.fill"
+            text = tr("Insufficient memory: needs ~%.0f GB safely", needs); color = Brand.danger; icon = "xmark.octagon.fill"
         case .insufficientDisk(let needs):
-            text = tr("Insufficient disk — needs ~%.0f GB free", needs); color = Brand.danger; icon = "internaldrive"
+            text = tr("Insufficient disk: needs ~%.0f GB free", needs); color = Brand.danger; icon = "internaldrive"
         }
         return HStack(spacing: 5) {
             Image(systemName: icon)
@@ -284,7 +284,7 @@ struct PlanStage: View {
                 bannerCard(
                     icon: "internaldrive",
                     tint: Brand.warning,
-                    headline: tr("Need ~%.0f GB free — you have %.0f GB", neededGiB, freeGiB),
+                    headline: tr("Need ~%.0f GB free, you have %.0f GB", neededGiB, freeGiB),
                     detail: tr("The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model.")
                 )
             }
@@ -415,7 +415,7 @@ struct PlanStage: View {
                     .foregroundStyle(Brand.typeSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Toggle(isOn: ackBinding) {
-                    Text(tr("I understand — build it anyway"))
+                    Text(tr("I understand, build it anyway"))
                         .font(.caption)
                         .foregroundStyle(Brand.typeSecondary)
                 }

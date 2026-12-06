@@ -12,7 +12,7 @@ import AppKit
 // read everything off this single object so SwiftUI invalidation is
 // scoped per @Published property, not the whole state tree.
 //
-// Mirrors the shape of `OnboardingOrchestrator` deliberately —
+// Mirrors the shape of `OnboardingOrchestrator` deliberately -
 // service tasks are stored on the orchestrator so `cancelAll()` can
 // TERM the subprocesses on view-disappear, and the wizard's stage
 // views can be stateless ("read these published properties; never
@@ -398,7 +398,7 @@ public final class ForgeOrchestrator: ObservableObject {
     /// Extracts a ForgeVerification view from the staged
     /// `runtime_metadata`. The Python agent writes the verification
     /// numbers into the existing `speed_evidence` block (per the
-    /// contract — it has a home in the spine, not in the new
+    /// contract - it has a home in the spine, not in the new
     /// `forge_provenance`). We're tolerant of missing fields.
     private static func extractForgeVerification(from runtimeMeta: [String: Any]) -> ForgeVerification? {
         ForgeVerification.fromRuntimeMetadata(runtimeMeta)
@@ -436,7 +436,7 @@ public final class ForgeOrchestrator: ObservableObject {
 
     /// Seed the wizard from an existing local entry (used by the
     /// My Models browser's "Publish to HF" action) and jump straight
-    /// into the publish form. Idempotent — repeated invocations are
+    /// into the publish form. Idempotent - repeated invocations are
     /// safe because resetWizard cancels any in-flight tasks. Existing
     /// local models must hydrate verification from mtplx_runtime.json;
     /// otherwise the publish screen would render D0 / 1.00x and reject
@@ -547,7 +547,7 @@ public final class ForgeOrchestrator: ObservableObject {
             // server-side creation worked even before the first byte
             // of the upload completes.
             if var current = publishProgress {
-                current.label = tr("repo created — uploading")
+                current.label = tr("repo created, uploading")
                 publishProgress = current
             }
         case .completed(_, _):
@@ -596,7 +596,7 @@ public final class ForgeOrchestrator: ObservableObject {
     // MARK: - Orphan-run detection (resilience step 20)
 
     /// Scans the canonical forge tmp roots for run dirs that lack a
-    /// final `forge.json` — i.e. builds the user (or a crash) abandoned
+    /// final `forge.json` - i.e. builds the user (or a crash) abandoned
     /// mid-way. Populates `orphanRuns` so the Forge tab can show a
     /// Resume / Discard banner.
     public func scanForOrphanRuns() {
@@ -652,7 +652,7 @@ public final class ForgeOrchestrator: ObservableObject {
 
     /// Reveals an orphan's run directory in Finder so the user can
     /// inspect the partial artifact (useful while the backend doesn't
-    /// support resume — they can at least see what's there).
+    /// support resume - they can at least see what's there).
     public func revealOrphanRun(_ run: ForgeOrphanRun) {
         #if canImport(AppKit)
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: run.runDir)])

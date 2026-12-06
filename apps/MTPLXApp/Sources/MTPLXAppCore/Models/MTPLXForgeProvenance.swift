@@ -140,14 +140,14 @@ public struct MTPLXForgeProvenance: Codable, Equatable, Sendable {
 // RuntimeMetadataTable component.
 //
 // We deliberately do NOT model `exactness_baseline` or
-// `speed_evidence` as Swift structs — both have shapes that drift
+// `speed_evidence` as Swift structs - both have shapes that drift
 // across model variants (see Qwen3.6-27B-MTPLX-Flat4-CyanKiwiMTP vs
 // Qwen3.6-27B-MTPLX-GDN8-Speed4-CyanKiwiMTP) and the frontend's job
 // is to display them, not to interpret them.
 
 // Sendability note: `rawJSON` is `[String: Any]` because that's what
 // `JSONSerialization` returns and the table renderer wants to walk
-// it directly. We never mutate it after `parse(_:)` — it's display
+// it directly. We never mutate it after `parse(_:)` - it's display
 // payload only. `@unchecked Sendable` is the honest annotation for
 // that pattern (Swift's type system can't prove the dict's deep
 // immutability through `Any`, but the parser owns and freezes it).
@@ -243,7 +243,7 @@ public struct MTPLXRuntimeMetadata: Equatable, @unchecked Sendable {
             && lhs.baseTrunk == rhs.baseTrunk
             && lhs.mtpSidecar == rhs.mtpSidecar
             && lhs.forgeProvenance == rhs.forgeProvenance
-        // rawJSON is intentionally excluded from equality — it's
+        // rawJSON is intentionally excluded from equality - it's
         // a display payload, not part of the model identity.
     }
 

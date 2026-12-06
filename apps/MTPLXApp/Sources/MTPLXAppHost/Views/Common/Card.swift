@@ -7,7 +7,7 @@ import SwiftUI
 // every dashboard tab. `trailing` is intentionally type-erased to
 // AnyView so the call site can supply any view in the secondary slot
 // without forcing the Card itself to be generic over two View types
-// (the alternative — `Card<Content, Trailing>` — complicated 30+ call
+// (the alternative - `Card<Content, Trailing>` - complicated 30+ call
 // sites for marginal compile-time benefit).
 
 struct Card<Content: View>: View {

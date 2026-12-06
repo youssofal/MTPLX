@@ -17,7 +17,7 @@ public enum PortOccupantKind: Equatable, Sendable {
     /// A healthy MTPLX daemon answered `/health`. The supervisor decides
     /// separately whether it is adoptable (app-owned, same model).
     case mtplxServer(HealthPayload)
-    /// A live listener rejected the probe with 401/403 — an auth-protected
+    /// A live listener rejected the probe with 401/403 - an auth-protected
     /// server (often an MTPLX daemon with a different API key). Provably
     /// alive, never adoptable with the current credentials.
     case unauthorized
@@ -71,7 +71,7 @@ public enum PortPreflight {
     /// Issue #409 (app path): a stopping MTPLX daemon keeps its listener
     /// while it drains, but its `/health` stops answering first, so a plain
     /// probe reads our own draining server as `.foreign` for those few
-    /// seconds — every stop/start (and the first launch after an in-app
+    /// seconds - every stop/start (and the first launch after an in-app
     /// update, whose predecessor is still draining) then moved the
     /// configured port to +1. Long enough to cover a normal drain, short
     /// enough that a genuinely foreign listener does not stall a launch.

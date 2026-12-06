@@ -14,9 +14,11 @@ import Foundation
 //   .ready          arch supports MTP AND mtp.safetensors is published,
 //                    OR the repo is a rootless assistant-pair bundle
 //                    (mtplx_pair.json + target/config.json, the official
-//                    Gemma 4 layout — mirrors `_inspect_hf_model` in
+//                    Gemma 4 layout - mirrors `_inspect_hf_model` in
 //                    `mtplx/artifacts.py`)
 //   .missingSidecar arch supports MTP but no sidecar weights in tree
+//   .unverified     arch supports MTP but the tree listing did not come
+//                    back, so nothing is claimed about the weights
 //   .noMTP          architecture does not declare MTP at all
 //   .probeFailed    network / 404 / private-or-gated / malformed config
 
@@ -67,23 +69,33 @@ public struct HuggingFaceProbe: Sendable {
             return OtherModelProbe(
                 verdict: .noMTP,
                 hfRepo: repo,
-                message: tr("MTP unavailable — runs autoregressive (no speculative speed boost, ~2-3× slower than an MTP build).")
+                message: tr("MTP unavailable: runs autoregressive (no speculative speed boost, ~2-3× slower than an MTP build).")
             )
         }
 
-        let hasSidecar = await checkSidecarPublished(repo: repo)
-        if hasSidecar {
+        switch await publishedMTPWeights(repo: repo, config: config) {
+        case .published:
             return OtherModelProbe(
                 verdict: .ready,
                 hfRepo: repo,
                 message: tr("MTP heads detected. Ready to download.")
             )
+        case .absent:
+            return OtherModelProbe(
+                verdict: .missingSidecar,
+                hfRepo: repo,
+                message: tr("Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding.")
+            )
+        case .unknown:
+            // The file list did not come back (offline, rate limit, a slow
+            // Hub). That says nothing about the model, so say only that.
+            return OtherModelProbe(
+                verdict: .unverified,
+                hfRepo: repo,
+                message: tr("Couldn't verify yet. Hugging Face didn't return this repo's file list, so its speed features are unknown. Check again in a moment; the download itself is not affected."),
+                diagnostic: "tree_unavailable"
+            )
         }
-        return OtherModelProbe(
-            verdict: .missingSidecar,
-            hfRepo: repo,
-            message: tr("Model declares MTP but mtp.safetensors isn't published. Speed will drop to standard decoding.")
-        )
     }
 
     // MARK: - Forge flow
@@ -98,7 +110,7 @@ public struct HuggingFaceProbe: Sendable {
     //   .forgeable      ready to forge, with the detected source
     //                    format threaded through so PlanStage can
     //                    auto-pick the right recipe
-    //   .noMtpHeads     refuse — Forge cannot synthesize MTP heads
+    //   .noMtpHeads     refuse - Forge cannot synthesize MTP heads
     //                    from nothing
     //   .probeFailed    network/404/private/malformed
     //
@@ -108,7 +120,7 @@ public struct HuggingFaceProbe: Sendable {
     // mtplx_runtime.json marker and source-format classification
     // against `quantization_config` + `mlx_lm_extra_tensors` hints.
     // We deliberately do NOT pollute OtherModelProbe with Forge-
-    // specific verdict cases — onboarding's switch statements stay
+    // specific verdict cases - onboarding's switch statements stay
     // untouched and the two flows evolve independently.
 
     public func forgeProbe(repo rawRepo: String) async -> ForgeSourceProbe {
@@ -136,7 +148,7 @@ public struct HuggingFaceProbe: Sendable {
                 hfRepo: repo,
                 sourceFormat: format,
                 hasMtpWeights: true,
-                message: tr("Already MTPLX-branded — depth %lld verified. Install instead of rebuilding.", depth),
+                message: tr("Already MTPLX-branded (depth %lld verified). Install instead of rebuilding.", depth),
                 diagnostic: nil
             )
         }
@@ -146,7 +158,7 @@ public struct HuggingFaceProbe: Sendable {
         switch configOutcome {
         case .failed(let probe):
             if probe.verdict == .ready {
-                // The 404 triage recognised a rootless pair bundle —
+                // The 404 triage recognised a rootless pair bundle -
                 // an already-finished official MTPLX artifact whose
                 // speculation comes from the draft model, not an MTP
                 // sidecar. Forge routes it to install, same as the
@@ -185,7 +197,7 @@ public struct HuggingFaceProbe: Sendable {
                     files: treePaths ?? []
                 ),
                 hasMtpWeights: false,
-                message: tr("Architecture has no MTP heads. Forge cannot synthesize them — pick a model with `mtp_num_hidden_layers > 0` in config.json.")
+                message: tr("Architecture has no MTP heads. Forge cannot synthesize them. Pick a model with `mtp_num_hidden_layers > 0` in config.json.")
             )
         }
 
@@ -208,7 +220,7 @@ public struct HuggingFaceProbe: Sendable {
                 hfRepo: repo,
                 sourceFormat: format,
                 hasMtpWeights: false,
-                message: tr("Source is config-only — no model weights (*.safetensors) are present, so there is nothing to forge."),
+                message: tr("Source is config-only: no model weights (*.safetensors) are present, so there is nothing to forge."),
                 diagnostic: "missing_weights"
             )
         }
@@ -271,7 +283,7 @@ public struct HuggingFaceProbe: Sendable {
     }
 
     /// GET `<endpoint>/<repo>/resolve/main/<path>` and decode a JSON
-    /// object. `nil` on any failure — callers treat these fetches as
+    /// object. `nil` on any failure - callers treat these fetches as
     /// best-effort signals, never hard errors.
     private func fetchRepoJSON(repo: String, path: String) async -> [String: Any]? {
         await fetchRepoJSON(repo: repo, revision: "main", path: path)
@@ -864,31 +876,37 @@ public struct HuggingFaceProbe: Sendable {
         return 0
     }
 
-    private func checkSidecarPublished(repo: String) async -> Bool {
-        guard let paths = await fetchRepoTreePaths(repo: repo) else {
-            // On any tree-listing failure we conservatively assume the
-            // sidecar is missing — the user-visible verdict drops to
-            // amber `.missingSidecar` rather than crashing the probe.
-            return false
-        }
-        return Self.treeHasMTPSidecar(paths)
+    /// What the published files say about a repo's MTP weights. `unknown`
+    /// is a listing that could not be read: never evidence of absence.
+    private enum PublishedMTPWeights {
+        case published
+        case absent
+        case unknown
+    }
+
+    /// Looks for the MTP weights where a pack keeps them: the sidecar file
+    /// (its configured name included), or inside the main shards as the
+    /// safetensors index lists them.
+    private func publishedMTPWeights(repo: String, config: [String: Any]) async -> PublishedMTPWeights {
+        guard let paths = await fetchRepoTreePaths(repo: repo) else { return .unknown }
+        if Self.treeHasMTPSidecar(paths, config: config) { return .published }
+        guard let indexPath = Self.safetensorsIndexPath(in: paths) else { return .absent }
+        guard let index = await fetchRepoJSON(repo: repo, path: indexPath) else { return .unknown }
+        return Self.indexHasPublishedMTPWeights(
+            index,
+            indexPath: indexPath,
+            config: config,
+            publishedPaths: paths
+        ) ? .published : .absent
     }
 
     // MARK: - Architecture detection (config-only, no weight inspection)
 
+    /// One count for every caller, the engine's own (`mtplx/artifacts.py`):
+    /// Qwen declares its MTP heads under `text_config`, Inkling 2 Mini
+    /// under `mtp_config`, older conversions at the root.
     static func configDeclaresMTP(_ config: [String: Any]) -> Bool {
-        // Three indicator fields the daemon recognises, in priority
-        // order. Each is an Int > 0 on MTP-capable model configs.
-        if let n = configInt(config, ["text_config", "mtp_num_hidden_layers"]), n > 0 {
-            return true
-        }
-        if let n = configInt(config, ["num_nextn_predict_layers"]), n > 0 {
-            return true
-        }
-        if let n = configInt(config, ["num_mtp_modules"]), n > 0 {
-            return true
-        }
-        return false
+        declaredMTPLayerCount(config) > 0
     }
 
     /// Walks a key path inside a JSON dict and coerces the leaf to Int.

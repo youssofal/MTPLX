@@ -93,7 +93,7 @@ final class DaemonAPIKeyFileTests: XCTestCase {
 
         // A file somebody loosened (or an older build left world-readable)
         // is tightened again on the next launch, and the new key replaces
-        // the old one in full — no stale tail from a longer previous key.
+        // the old one in full - no stale tail from a longer previous key.
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: keyFile.path)
         _ = try builder.buildServeCommand(configuration: configuration(apiKey: "second"))
 

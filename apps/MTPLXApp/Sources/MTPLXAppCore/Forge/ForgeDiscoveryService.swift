@@ -85,9 +85,9 @@ public enum ForgeDiscoveryError: Error, Equatable, Sendable {
 // Wraps `mtplx forge discover --json [--query …] [--limit N]
 // [--offset N]`. Backend queries HF's list_models endpoint sorted by
 // `downloads` descending and keeps every repo whose NAME contains
-// "MTPLX" (any case, any position — Forge brands `<base>-MTPLX`, and
+// "MTPLX" (any case, any position - Forge brands `<base>-MTPLX`, and
 // community naming varies placement and case freely). NO curated
-// allow-list and no architecture gate — the brand name is the
+// allow-list and no architecture gate - the brand name is the
 // discovery signal; compatibility is still checked where it always
 // was, at install/load time.
 //

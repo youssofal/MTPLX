@@ -6,9 +6,9 @@ import SwiftUI
 // the duplicated ModelDownloadPrimaryButtonStyle, and several inline
 // capsule-fill buttons sprinkled around the app. Two variants:
 //
-//   .primary  — off-white capsule + jet-black text. The main action on
+//   .primary  - off-white capsule + jet-black text. The main action on
 //               each surface (Run AIME 2026, Run again, Start serving).
-//   .danger   — warm-red capsule + white text. Destructive actions
+//   .danger   - warm-red capsule + white text. Destructive actions
 //               (Cancel run, Stop).
 //
 // Press collapses to scale 0.96 on a quiet spring; hover lights a

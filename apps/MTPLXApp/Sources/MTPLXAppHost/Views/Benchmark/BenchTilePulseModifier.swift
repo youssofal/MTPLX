@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Soft outer chrome glow that fades 0 → 1 → 0 on a 1.6s cycle while
 /// the tile is `.running`. Mirrors the gauge's "new max" pulse
-/// pattern — the trick that makes a running surface read as "alive"
+/// pattern - the trick that makes a running surface read as "alive"
 /// without burning real energy.
 struct BenchTilePulseModifier: ViewModifier {
     let active: Bool

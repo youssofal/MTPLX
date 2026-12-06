@@ -12,7 +12,7 @@ import Foundation
 //
 // `runtimeSetup` sits before download on purpose: the download and
 // tune steps both shell the `mtplx` CLI, so the runtime (plus fan
-// control and any global-CLI sync) must be in place before either —
+// control and any global-CLI sync) must be in place before either -
 // previously the install hid inside the download/tune fallbacks and
 // "Skip tune" could finish onboarding with no runtime installed.
 
@@ -84,6 +84,11 @@ public struct OtherModelProbe: Equatable, Sendable {
         /// not in the published file tree. Speed will drop to
         /// standard autoregressive decoding.
         case missingSidecar
+        /// Architecture declares MTP, and the repo's file list could
+        /// not be read (offline, rate limit, a slow Hub). Nothing is
+        /// known about the weights, so nothing is claimed; checking
+        /// again answers it.
+        case unverified
         /// Architecture has no MTP heads. Loses speculative
         /// decoding entirely; requires user confirmation.
         case noMTP
@@ -108,6 +113,13 @@ public struct OtherModelProbe: Equatable, Sendable {
         self.hfRepo = hfRepo
         self.message = message
         self.diagnostic = diagnostic
+    }
+
+    /// Whether this verdict was produced for `input`, a repo id or a
+    /// Hugging Face link. A probe takes seconds and the field can change
+    /// under it; a verdict for another repo must never pass for this one.
+    public func answers(_ input: String) -> Bool {
+        MTPLXModelOption.normalizedHuggingFaceRepoID(input) == hfRepo
     }
 }
 
@@ -146,7 +158,7 @@ public struct LocalModelProbe: Equatable, Sendable {
 // MARK: - OnboardingFeatureState
 //
 // Pure value state machine for the onboarding flow. No `ObservableObject`,
-// no `Combine`, no service dependencies — trivial to construct, mutate
+// no `Combine`, no service dependencies - trivial to construct, mutate
 // from a test, and compare for equality.
 //
 // Live progress (download bytes, tune candidate landings) is intentionally
@@ -218,7 +230,7 @@ public struct OnboardingFeatureState: Equatable, Sendable {
             return catalog.first { $0.id == id }
         case .curatedFlashNextBareSpeed:
             // Flash-Next is modern-tier only with no FP16 sibling, so
-            // there is no legacy swap — the pair passes through unchanged.
+            // there is no legacy swap - the pair passes through unchanged.
             return catalog.first { $0.id == "flash-next-bare-speed" }
         case .curatedFlashNextOptimizedSpeed:
             return catalog.first { $0.id == "flash-next-optimized-speed" }
@@ -294,8 +306,12 @@ public struct OnboardingFeatureState: Equatable, Sendable {
              .curatedStepFlash:
             return resolvedModel?.hfModelID
         case .other(let repo):
+            // A pasted link and `org/name` are one repo. The CLI folds the
+            // link the same way, so the id saved here, the folder watched
+            // during the download and the folder written to all agree.
             let trimmed = repo.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            guard !trimmed.isEmpty else { return nil }
+            return MTPLXModelOption.normalizedHuggingFaceRepoID(trimmed) ?? trimmed
         case .local(let path):
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
@@ -350,7 +366,7 @@ public struct OnboardingFeatureState: Equatable, Sendable {
     /// Whether the `Next` (or step-specific primary) button should be
     /// enabled on the current step. Service-driven steps (download,
     /// tune) gate themselves via orchestrator state and ignore this
-    /// flag — it covers the user-input-driven cases only.
+    /// flag - it covers the user-input-driven cases only.
     public var canAdvance: Bool {
         switch step {
         case .language, .welcome:
@@ -383,14 +399,17 @@ public struct OnboardingFeatureState: Equatable, Sendable {
                  .curatedInklingOptimizedQuality,
                  .curatedStepFlash:
                 return resolvedModel != nil
-            case .other:
-                guard let probe = otherProbe else { return false }
+            case .other(let repo):
+                // The verdict counts only for the repo in the field now.
+                guard let probe = otherProbe, probe.answers(repo) else { return false }
                 switch probe.verdict {
-                case .ready, .missingSidecar, .noMTP:
+                case .ready, .missingSidecar, .unverified, .noMTP:
                     // MTP unavailable is informational, never a gate
                     // (founder directive 2026-08-26): the engine serves
                     // MTP-less checkpoints autoregressive, so the app
-                    // advances the same way the CLI does.
+                    // advances the same way the CLI does. An unread file
+                    // list is no gate either: the download checks every
+                    // file it fetches.
                     return true
                 case .probeFailed:
                     return false

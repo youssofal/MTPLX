@@ -6,12 +6,33 @@ import MTPLXAppCore
 // Folded over from the old V0 SpeculativeTab. A collapsed disclosure
 // under the acceptance bars; tap to expand the stacked-bar breakdown of
 // per-verify-call wall time. Stays out of the way until the user wants
-// it — keeps the LiveTab visually quiet.
+// it - keeps the LiveTab visually quiet.
 
 struct VerifyWaterfallExpander: View {
-    @EnvironmentObject private var backend: MTPLXBackendStore
+    /// Read when the expander draws, never observed (`changes` says when).
+    private let backend: MTPLXBackendStore
+    @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
     @State private var expanded: Bool = false
+
+    /// Everything the expander reads from the store.
+    private struct Shown: Equatable {
+        let daemonState: DaemonState
+        let hasObservedCurrentRunMetrics: Bool
+        let latest: MetricsLatest?
+    }
+
+    @MainActor
+    init(backend: MTPLXBackendStore) {
+        self.backend = backend
+        _changes = StateObject(wrappedValue: BackendProjection(backend: backend) { backend in
+            Shown(
+                daemonState: backend.daemonState,
+                hasObservedCurrentRunMetrics: backend.hasObservedCurrentRunMetrics,
+                latest: backend.latest
+            )
+        })
+    }
 
     /// Last link in the LiveTab lift chain (TileRow 0…4,
     /// AcceptanceSection 5, DecodeChart 6, waterfall here at 7). The

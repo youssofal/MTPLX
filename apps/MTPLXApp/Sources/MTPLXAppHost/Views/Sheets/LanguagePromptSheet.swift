@@ -12,7 +12,7 @@ import MTPLXAppCore
 // onboarding and never see this sheet.
 //
 // The picker applies each pick live, so this very sheet re-renders in
-// the language just chosen — that is the point: people learn the app
+// the language just chosen - that is the point: people learn the app
 // speaks theirs, and the subtitle tells them where to change it later.
 
 struct LanguagePromptSheet: View {

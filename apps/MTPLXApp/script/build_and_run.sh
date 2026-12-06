@@ -489,9 +489,9 @@ if [[ "$PUBLIC_RELEASE" == "1" ]]; then
     exit 1
   fi
   # A public bundle without these resources installs fine and then cannot
-  # self-heal its runtime on user Macs — the failure only surfaces on
+  # self-heal its runtime on user Macs - the failure only surfaces on
   # first engine start, far from the build. Fail here instead. (The wheel
-  # copy above silently skips when MTPLX_RUNTIME_WHEEL doesn't resolve —
+  # copy above silently skips when MTPLX_RUNTIME_WHEEL doesn't resolve -
   # this script cd's to apps/MTPLXApp, so relative repo-root paths dangle;
   # pass an absolute path.)
   if ! /bin/ls "$BUNDLE_DIR/Contents/Resources/Runtime/"*.whl >/dev/null 2>&1; then
@@ -535,7 +535,7 @@ if [[ -n "${MTPLX_CODESIGN_IDENTITY:-${MTPLX_DEVELOPER_ID_APPLICATION:-}}" ]]; t
   # wheels ship ad-hoc linker-signed extensions. Under our hardened
   # team signature, library validation rejects those with "different
   # Team IDs" on macOS 15 and earlier (macOS 26 relaxed the rule,
-  # which is why dev machines never reproduced it) — the engine then
+  # which is why dev machines never reproduced it) - the engine then
   # dies on its first numpy import on every customer Mac. Hardened
   # runtime stays on; notarization accepts this entitlement.
   PYTHON_ENTITLEMENTS="$(/usr/bin/mktemp -t python-runtime-entitlements)"
@@ -576,7 +576,7 @@ PLIST
   # The bundled Python runtime carries its own Mach-O executables and
   # shared objects; every one must be signed for notarization. The
   # interpreter executables under bin/ additionally need the
-  # library-validation entitlement (see above) — entitlements only
+  # library-validation entitlement (see above) - entitlements only
   # take effect on main executables, so libraries keep plain signing.
   if [[ -d "$BUNDLE_DIR/Contents/Resources/PythonRuntime" ]]; then
     while IFS= read -r python_macho; do
