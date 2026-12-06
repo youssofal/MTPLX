@@ -17043,6 +17043,10 @@ def generate_mtpk(
     if (
         qwen4_fixed_m4_compiled_verify
         and compiled_verify_bank is not None
+        # max_tokens <= 1 emits only the primary prefill token (0 verify rounds);
+        # skip fixed-M4 verify setup so 1-token /v1/completions probes on tiny prompts
+        # never fail before returning token 0.
+        and max_tokens > 1
         # "on", or "parity2": the installed lane's own instrument, every round
         # compared against the eager verifier. The admission refuses "parity".
         and _compiled_verify_mode in ("on", "parity2")
