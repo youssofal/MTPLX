@@ -573,6 +573,8 @@ def persistent_moe_supported(
     rows: int = 1,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     shared_bits: int = 4,
     shared_group: int = 64,
     shared_inter: Optional[int] = None,
@@ -588,6 +590,8 @@ def persistent_moe_supported(
 
     h, ni, e, k, m = int(hidden), int(intermediate), int(num_experts), int(top_k), int(rows)
     rb, rg = int(routed_bits), int(routed_group)
+    rdb = rb if routed_down_bits is None else int(routed_down_bits)
+    rdg = rg if routed_down_group is None else int(routed_down_group)
     rtb, rtg = int(router_bits), int(router_group)
     hc = int(hc_count)
     if dtype not in SUPPORTED_STREAM_DTYPES:
@@ -604,9 +608,11 @@ def persistent_moe_supported(
         return False
     if rb not in SUPPORTED_BITS or rg not in SUPPORTED_GROUPS:
         return False
+    if rdb not in SUPPORTED_BITS or rdg not in SUPPORTED_GROUPS:
+        return False
     if rtb not in SUPPORTED_BITS or rtg not in SUPPORTED_GROUPS:
         return False
-    if h % rg != 0 or h % rtg != 0 or ni % rg != 0:
+    if h % rg != 0 or h % rtg != 0 or ni % rdg != 0:
         return False
     if hc < 1:
         return False
@@ -635,6 +641,8 @@ def persistent_moe_available(
     rows: int = 1,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     shared_bits: int = 4,
     shared_group: int = 64,
     shared_inter: Optional[int] = None,
@@ -742,6 +750,8 @@ def persistent_moe_available(
         rows=rows,
         routed_bits=routed_bits,
         routed_group=routed_group,
+        routed_down_bits=routed_down_bits,
+        routed_down_group=routed_down_group,
         shared_bits=shared_bits,
         shared_group=shared_group,
         shared_inter=shared_inter,
@@ -1158,6 +1168,8 @@ def build_persistent_moe_header(
     workers: int,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     router_bits: int = 8,
     router_group: int = 64,
     has_shared: bool = True,
@@ -1172,18 +1184,20 @@ def build_persistent_moe_header(
 
     m, h, ni, e, tk = int(rows), int(hidden), int(inter), int(num_experts), int(top_k)
     rb, rg = int(routed_bits), int(routed_group)
+    rdb = rb if routed_down_bits is None else int(routed_down_bits)
+    _ = rg if routed_down_group is None else int(routed_down_group)
     rtb, rtg = int(router_bits), int(router_group)
     si = int(shared_inter) if has_shared else 0
     sb, sg = int(shared_bits), int(shared_group)
     sgb = int(shared_gate_bits)
 
     rgu_fast = _uses_fast_qmv(h, 2 * ni, rb)
-    rdn_fast = _uses_fast_qmv(ni, h, rb)
+    rdn_fast = _uses_fast_qmv(ni, h, rdb)
     rt_fast = _uses_fast_qmv(h, e, rtb)
 
     helpers = [
         _qdot_quad_helper(rb, rgu_fast, "rgu_"),
-        _qdot_quad_helper(rb, rdn_fast, "rdn_"),
+        _qdot_quad_helper(rdb, rdn_fast, "rdn_"),
     ]
     if m == 1:
         helpers.append(_qdot_quad_helper(rtb, rt_fast, "rt_"))
@@ -1357,6 +1371,8 @@ def build_persistent_moe_source(
     norm_topk: bool = True,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     router_bits: int = 8,
     router_group: int = 64,
     has_shared: bool = True,
@@ -1374,6 +1390,8 @@ def build_persistent_moe_source(
     m, h, ni, e, tk = int(rows), int(hidden), int(inter), int(num_experts), int(top_k)
     w_cnt = int(workers)
     rb, rg = int(routed_bits), int(routed_group)
+    rdb = rb if routed_down_bits is None else int(routed_down_bits)
+    rdg = rg if routed_down_group is None else int(routed_down_group)
     rtb, rtg = int(router_bits), int(router_group)
     si = int(shared_inter) if has_shared else 0
     sb, sg = int(shared_bits), int(shared_group)
@@ -1808,13 +1826,13 @@ def build_persistent_moe_source(
                 }}"""
 
     # --- Phase 4: Barrier-free per-simdgroup down + inline shared down + residual ---
-    rdn_fast = _uses_fast_qmv(ni, h, rb)
-    dn_vpt = (16 if rdn_fast else 8) if rb == 4 else (8 if rdn_fast else 4)
+    rdn_fast = _uses_fast_qmv(ni, h, rdb)
+    dn_vpt = (16 if rdn_fast else 8) if rdb == 4 else (8 if rdn_fast else 4)
     dn_blk = dn_vpt * 32
-    dn_wb = ni * rb // 8
-    dn_gp = ni // rg
-    dn_bpt = dn_vpt * rb // 8
-    dn_sdiv = rg // dn_vpt
+    dn_wb = ni * rdb // 8
+    dn_gp = ni // rdg
+    dn_bpt = dn_vpt * rdb // 8
+    dn_sdiv = rdg // dn_vpt
     dn_wt = "uint2" if rdn_fast else "uint"
     dn_col_tiles = h // 4
 
@@ -1826,9 +1844,9 @@ def build_persistent_moe_source(
                     const {dn_wt} wc = mtplx_stream_load((const device {dn_wt}*)(dw_p + 2u * {dn_wb}u));
                     const {dn_wt} wd = mtplx_stream_load((const device {dn_wt}*)(dw_p + 3u * {dn_wb}u));
                     rdn_qdot_quad(dx_p + k, wa, float(*ds_p), float(*db_p), da, wb, float(ds_p[{dn_gp}u]), float(db_p[{dn_gp}u]), db, wc, float(ds_p[2u * {dn_gp}u]), float(db_p[2u * {dn_gp}u]), dc, wd, float(ds_p[3u * {dn_gp}u]), float(db_p[3u * {dn_gp}u]), dd);
-                    dw_p += {dn_blk * rb // 8}u;
-                    ds_p += {dn_blk // rg}u;
-                    db_p += {dn_blk // rg}u;
+                    dw_p += {dn_blk * rdb // 8}u;
+                    ds_p += {dn_blk // rdg}u;
+                    db_p += {dn_blk // rdg}u;
                 }}"""
     else:
         dn_loop = f"""
@@ -1839,9 +1857,9 @@ def build_persistent_moe_source(
                     const {dn_wt} wc = mtplx_stream_load((const device {dn_wt}*)(dw_p + 2u * {dn_wb}u));
                     const {dn_wt} wd = mtplx_stream_load((const device {dn_wt}*)(dw_p + 3u * {dn_wb}u));
                     rdn_qdot_quad(dx_p + k, wa, float(*ds_p), float(*db_p), da, wb, float(ds_p[{dn_gp}u]), float(db_p[{dn_gp}u]), db, wc, float(ds_p[2u * {dn_gp}u]), float(db_p[2u * {dn_gp}u]), dc, wd, float(ds_p[3u * {dn_gp}u]), float(db_p[3u * {dn_gp}u]), dd);
-                    dw_p += {dn_blk * rb // 8}u;
-                    ds_p += {dn_blk // rg}u;
-                    db_p += {dn_blk // rg}u;
+                    dw_p += {dn_blk * rdb // 8}u;
+                    ds_p += {dn_blk // rdg}u;
+                    db_p += {dn_blk // rdg}u;
                 }}
                 const int drem = clamp({ni} - k - int(lane * {dn_vpt}u), 0, {dn_vpt});
                 if (drem > 0) {{
@@ -2351,6 +2369,8 @@ def persistent_moe_standalone_metal(
     norm_topk: bool = True,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     router_bits: int = 8,
     router_group: int = 64,
     has_shared: bool = True,
@@ -2377,6 +2397,8 @@ def persistent_moe_standalone_metal(
         workers=workers,
         routed_bits=routed_bits,
         routed_group=routed_group,
+        routed_down_bits=routed_down_bits,
+        routed_down_group=routed_down_group,
         router_bits=router_bits,
         router_group=router_group,
         has_shared=has_shared,
@@ -2397,6 +2419,8 @@ def persistent_moe_standalone_metal(
         norm_topk=norm_topk,
         routed_bits=routed_bits,
         routed_group=routed_group,
+        routed_down_bits=routed_down_bits,
+        routed_down_group=routed_down_group,
         router_bits=router_bits,
         router_group=router_group,
         has_shared=has_shared,
@@ -2467,8 +2491,13 @@ def _persistent_moe_kernel(
     has_residual: bool,
     stream_hint: bool,
     dtype: Any,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
 ):
     dtype = check_stream_dtype(dtype, "moe_persistent_m27")
+    rb, rg = int(routed_bits), int(routed_group)
+    rdb = rb if routed_down_bits is None else int(routed_down_bits)
+    rdg = rg if routed_down_group is None else int(routed_down_group)
     hdr = build_persistent_moe_header(
         rows=rows,
         hidden=hidden,
@@ -2476,8 +2505,10 @@ def _persistent_moe_kernel(
         num_experts=num_experts,
         top_k=top_k,
         workers=workers,
-        routed_bits=routed_bits,
-        routed_group=routed_group,
+        routed_bits=rb,
+        routed_group=rg,
+        routed_down_bits=rdb,
+        routed_down_group=rdg,
         router_bits=router_bits,
         router_group=router_group,
         has_shared=has_shared,
@@ -2496,8 +2527,10 @@ def _persistent_moe_kernel(
         top_k=top_k,
         workers=workers,
         norm_topk=norm_topk,
-        routed_bits=routed_bits,
-        routed_group=routed_group,
+        routed_bits=rb,
+        routed_group=rg,
+        routed_down_bits=rdb,
+        routed_down_group=rdg,
         router_bits=router_bits,
         router_group=router_group,
         has_shared=has_shared,
@@ -2518,9 +2551,10 @@ def _persistent_moe_kernel(
     )
     res_tag = f"_res{hc_count}" if has_residual else "_blk"
     st_tag = "" if stream_hint else "_nostream"
+    rdn_tag = "" if (rdb, rdg) == (rb, rg) else f"_rd{rdb}g{rdg}"
     name = (
         f"{KERNEL_NAME_PREFIX}m{rows}_h{hidden}_i{inter}_e{num_experts}_k{top_k}"
-        f"_n{int(norm_topk)}_rb{routed_bits}g{routed_group}_rt{router_bits}g{router_group}"
+        f"_n{int(norm_topk)}_rb{rb}g{rg}{rdn_tag}_rt{router_bits}g{router_group}"
         f"{sh_tag}{res_tag}_w{workers}{st_tag}{kernel_suffix(dtype)}"
     )
     return mx.fast.metal_kernel(
@@ -2546,6 +2580,8 @@ def forward_tensors(
     norm_topk: bool = True,
     routed_bits: int = 4,
     routed_group: int = 64,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     router_bits: int = 8,
     router_group: int = 64,
     sgate_pack: Optional[tuple[mx.array, mx.array, mx.array]] = None,
@@ -2624,6 +2660,9 @@ def forward_tensors(
     layout = persistent_sync_layout(rows, top_k, num_experts, inter, si, has_shared=has_shared)
     sync_buf = _alloc_sync_buffer(layout.sync_total_u32)
 
+    rb_i, rg_i = int(routed_bits), int(routed_group)
+    rdb_i = rb_i if routed_down_bits is None else int(routed_down_bits)
+    rdg_i = rg_i if routed_down_group is None else int(routed_down_group)
     kernel = _persistent_moe_kernel(
         rows,
         hidden,
@@ -2632,8 +2671,8 @@ def forward_tensors(
         int(top_k),
         w_cnt,
         bool(norm_topk),
-        int(routed_bits),
-        int(routed_group),
+        rb_i,
+        rg_i,
         int(router_bits),
         int(router_group),
         has_shared,
@@ -2646,6 +2685,8 @@ def forward_tensors(
         has_residual,
         use_stream,
         dtype,
+        None if rdb_i == rb_i else rdb_i,
+        None if rdg_i == rg_i else rdg_i,
     )
     inputs: list[mx.array] = [
         flat_x,

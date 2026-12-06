@@ -126,6 +126,8 @@ class GroupedMoePacking(NamedTuple):
     shared_gate_bits: int = 0
     shared_gate_group: int = 0
     has_shared: bool = True
+    routed_down_bits: Optional[int] = None
+    routed_down_group: Optional[int] = None
 
     @property
     def eff_shared_gate_bits(self) -> int:
@@ -134,6 +136,14 @@ class GroupedMoePacking(NamedTuple):
     @property
     def eff_shared_gate_group(self) -> int:
         return int(self.shared_gate_group) if int(self.shared_gate_group) else int(self.shared_group)
+
+    @property
+    def eff_routed_down_bits(self) -> int:
+        return int(self.routed_bits) if self.routed_down_bits is None else int(self.routed_down_bits)
+
+    @property
+    def eff_routed_down_group(self) -> int:
+        return int(self.routed_group) if self.routed_down_group is None else int(self.routed_down_group)
 
 
 BARE_SPEED = GroupedMoePacking(
@@ -317,6 +327,8 @@ def supported(
     rows: int = 4,
     routed_bits: int = 4,
     routed_group: int = 32,
+    routed_down_bits: Optional[int] = None,
+    routed_down_group: Optional[int] = None,
     shared_bits: int = 8,
     shared_group: int = 64,
     shared_inter: Optional[int] = None,
@@ -336,6 +348,8 @@ def supported(
     k = int(top_k)
     m = int(rows)
     rb, rg = int(routed_bits), int(routed_group)
+    rdb = rb if routed_down_bits is None else int(routed_down_bits)
+    rdg = rg if routed_down_group is None else int(routed_down_group)
     rtb, rtg = int(router_bits), int(router_group)
     hc = int(hc_count)
 
@@ -355,9 +369,11 @@ def supported(
         return False
     if rb not in SUPPORTED_BITS or rg not in SUPPORTED_GROUPS:
         return False
+    if rdb not in SUPPORTED_BITS or rdg not in SUPPORTED_GROUPS:
+        return False
     if rtb not in SUPPORTED_BITS or rtg not in SUPPORTED_GROUPS:
         return False
-    if h % rg != 0 or inter % rg != 0:
+    if h % rg != 0 or inter % rdg != 0:
         return False
     if h % rtg != 0:
         return False
@@ -457,24 +473,27 @@ def packing_of(block: Any) -> GroupedMoePacking:
     router = getattr(block, "gate", None)
     if routed is None or router is None:
         raise ValueError("moe_grouped_verify: block is missing switch_mlp or gate")
-    routed_bits = int(getattr(routed, "bits", 0))
-    routed_group = int(getattr(routed, "group_size", 0))
+    routed_bits = int(getattr(routed, "bits", 0) or 0)
+    routed_group = int(getattr(routed, "group_size", 0) or 0)
     down_proj = getattr(routed, "down_proj", None)
     if down_proj is None:
         raise ValueError("moe_grouped_verify: switch_mlp has no down_proj")
-    if int(getattr(down_proj, "bits", 0)) != routed_bits or int(getattr(down_proj, "group_size", 0)) != routed_group:
-        raise ValueError("moe_grouped_verify: routed gate/up and down_proj packings differ")
-    router_bits = int(getattr(router, "bits", 0))
-    router_group = int(getattr(router, "group_size", 0))
+    down_bits = int(getattr(down_proj, "bits", 0) or 0)
+    down_group = int(getattr(down_proj, "group_size", 0) or 0)
+    router_bits = int(getattr(router, "bits", 0) or 0)
+    router_group = int(getattr(router, "group_size", 0) or 0)
     if (
         routed_bits not in SUPPORTED_BITS
         or routed_group not in SUPPORTED_GROUPS
+        or down_bits not in SUPPORTED_BITS
+        or down_group not in SUPPORTED_GROUPS
         or router_bits not in SUPPORTED_BITS
         or router_group not in SUPPORTED_GROUPS
     ):
         raise ValueError(
-            f"moe_grouped_verify: unsupported routed/router packing "
-            f"({routed_bits}b/g{routed_group}, router {router_bits}b/g{router_group})"
+            f"moe_grouped_verify: unsupported routed/down/router packing "
+            f"(gate_up {routed_bits}b/g{routed_group}, down {down_bits}b/g{down_group}, "
+            f"router {router_bits}b/g{router_group})"
         )
 
     rgu_w = getattr(routed, "gu_weight", None)
@@ -493,6 +512,8 @@ def packing_of(block: Any) -> GroupedMoePacking:
         shared_gate_bits=sgb,
         shared_gate_group=sgg,
         has_shared=has_shared,
+        routed_down_bits=None if down_bits == routed_bits else down_bits,
+        routed_down_group=None if down_group == routed_group else down_group,
     )
 
 
@@ -566,6 +587,8 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         rows=rows,
         routed_bits=packing.routed_bits,
         routed_group=packing.routed_group,
+        routed_down_bits=packing.eff_routed_down_bits,
+        routed_down_group=packing.eff_routed_down_group,
         shared_bits=packing.shared_bits,
         shared_group=packing.shared_group,
         shared_inter=geom.shared_inter if packing.has_shared else None,
@@ -600,9 +623,9 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         ("routed.gu_weight", routed.gu_weight, (e, 2 * inter, h * packing.routed_bits // 32), mx.uint32),
         ("routed.gu_scales", routed.gu_scales, (e, 2 * inter, h // packing.routed_group), dtype),
         ("routed.gu_biases", routed.gu_biases, (e, 2 * inter, h // packing.routed_group), dtype),
-        ("routed.down.weight", routed.down_proj.weight, (e, h, inter * packing.routed_bits // 32), mx.uint32),
-        ("routed.down.scales", routed.down_proj.scales, (e, h, inter // packing.routed_group), dtype),
-        ("routed.down.biases", routed.down_proj.biases, (e, h, inter // packing.routed_group), dtype),
+        ("routed.down.weight", routed.down_proj.weight, (e, h, inter * packing.eff_routed_down_bits // 32), mx.uint32),
+        ("routed.down.scales", routed.down_proj.scales, (e, h, inter // packing.eff_routed_down_group), dtype),
+        ("routed.down.biases", routed.down_proj.biases, (e, h, inter // packing.eff_routed_down_group), dtype),
     ]
     for field, arr, want_shape, want_dtype in checks:
         if tuple(arr.shape) != want_shape or arr.dtype != want_dtype:
@@ -4794,6 +4817,8 @@ def forward(
             rows=rows,
             routed_bits=packing.routed_bits,
             routed_group=packing.routed_group,
+            routed_down_bits=packing.eff_routed_down_bits,
+            routed_down_group=packing.eff_routed_down_group,
             shared_bits=packing.shared_bits,
             shared_group=packing.shared_group,
             shared_inter=geom.shared_inter,
@@ -4818,6 +4843,8 @@ def forward(
             norm_topk=geom.norm_topk_prob,
             routed_bits=packing.routed_bits,
             routed_group=packing.routed_group,
+            routed_down_bits=packing.eff_routed_down_bits,
+            routed_down_group=packing.eff_routed_down_group,
             router_bits=packing.router_bits,
             router_group=packing.router_group,
             sgate_pack=sgate_pack if has_shared else None,
@@ -4902,8 +4929,8 @@ def forward(
             shared_factor if has_shared else None,
             hyper if fuse_res_in_down else None,
             inject if fuse_res_in_down else None,
-            routed_bits=packing.routed_bits,
-            routed_group=packing.routed_group,
+            routed_bits=packing.eff_routed_down_bits,
+            routed_group=packing.eff_routed_down_group,
             shared_bits=packing.shared_bits,
             shared_group=packing.shared_group,
             use_one_expert_view=False,  # already viewed via _cached_routed_views
@@ -4914,8 +4941,8 @@ def forward(
             routed_h,
             *rdown_pack,
             groups,
-            bits=packing.routed_bits,
-            group_size=packing.routed_group,
+            bits=packing.eff_routed_down_bits,
+            group_size=packing.eff_routed_down_group,
             use_one_expert_view=False,
         )
         out = reduce_shared_residual(

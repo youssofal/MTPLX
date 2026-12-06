@@ -179,7 +179,7 @@ def resolved_moe_grouped_down_mode(
             return "grouped"
         inter_i = int(geom.inter)
         hidden_i = int(geom.hidden)
-        bits_i = int(packing.routed_bits)
+        bits_i = int(packing.eff_routed_down_bits)
     return "hybrid" if moe_grouped_verify.routed_uses_fast(inter_i, hidden_i, bits_i) else "grouped"
 
 
@@ -216,6 +216,8 @@ def moe_grouped_verify_compatible(
         shared_inter=geom.shared_inter,
         routed_bits=packing.routed_bits,
         routed_group=packing.routed_group,
+        routed_down_bits=packing.eff_routed_down_bits,
+        routed_down_group=packing.eff_routed_down_group,
         shared_bits=packing.shared_bits,
         shared_group=packing.shared_group,
         router_bits=packing.router_bits,
