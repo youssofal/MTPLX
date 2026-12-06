@@ -196,6 +196,58 @@ final class ModelPickerOverlayTests: XCTestCase {
         XCTAssertTrue(config.pinFansAtMaxOnStart)
     }
 
+    /// A switch to another family puts drafting back on. Speculation Off is
+    /// that same baseline lane, so it goes too: left behind, Settings read
+    /// Auto while the launch still sent `--speculation off`.
+    func testSwitchingFamiliesClearsAStoredSpeculationOffWithTheGenerationMode() throws {
+        let qwen36 = "Youssofal/Qwen3.6-35B-A3B-MTPLX-Speed"
+        let qwen4 = "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
+        let builder = MTPLXCommandBuilder(environment: [:])
+        var config = MTPLXAppConfiguration(
+            executablePath: "/usr/bin/env",
+            model: qwen36,
+            modelControlsMode: "advanced"
+        )
+        config.liveSettingsModelFamily = "qwen3_6"
+        config.temperature = 0.6
+        config.selectSpeculation(.off)
+        // Off on the model it was picked for is sent.
+        let before = try builder.buildServeCommand(configuration: config, target: .chat, launchID: "before")
+        XCTAssertEqual(MTPLXCommandBuilder.flagValue("--speculation", in: before.arguments), "off")
+
+        config.model = qwen4
+        ModelPickerOverlay.normalizeModelScopedDefaults(&config, previousModel: qwen36)
+
+        XCTAssertNil(config.temperature, "the families differ, so the model-scoped settings were reset")
+        XCTAssertEqual(config.generationMode, "mtp")
+        XCTAssertTrue(config.loadMTP)
+        XCTAssertEqual(config.speculationMode, "auto")
+        XCTAssertEqual(config.speculationSelection, .auto, "what Settings shows")
+        XCTAssertEqual(config.effectiveSpeculationMode, .auto, "is what the launch sends")
+        let after = try builder.buildServeCommand(configuration: config, target: .chat, launchID: "after")
+        XCTAssertFalse(after.arguments.contains("--speculation"))
+
+        // A drafter the user picked is not the baseline lane and is kept.
+        var picked = MTPLXAppConfiguration(
+            model: qwen36,
+            modelControlsMode: "advanced",
+            speculationMode: "block-drafter"
+        )
+        picked.liveSettingsModelFamily = "qwen3_6"
+        picked.model = qwen4
+        ModelPickerOverlay.normalizeModelScopedDefaults(&picked, previousModel: qwen36)
+        XCTAssertEqual(picked.speculationMode, "block-drafter")
+
+        // Within one family nothing about the lane is reset, Off included.
+        var sameFamily = MTPLXAppConfiguration(model: "inkling2-mini-bare-speed", modelControlsMode: "advanced")
+        sameFamily.liveSettingsModelFamily = "inkling2"
+        sameFamily.selectSpeculation(.off)
+        sameFamily.model = "inkling2-mini-optimized-speed"
+        ModelPickerOverlay.normalizeModelScopedDefaults(&sameFamily, previousModel: "inkling2-mini-bare-speed")
+        XCTAssertEqual(sameFamily.speculationSelection, .off)
+        XCTAssertEqual(sameFamily.generationMode, "ar")
+    }
+
     func testLocalInklingRuntimeMetadataResolvesToInkling2Family() throws {
         let folder = temporaryDirectory().appendingPathComponent("custom-local-pack", isDirectory: true)
         try makeCompleteModelFolder(at: folder)

@@ -327,8 +327,12 @@ public struct MTPLXCommandBuilder: Sendable {
         // reads the way `mtplx serve` would be typed. Every one is absent
         // at its default: a Simple launch adds no flag here.
         arguments.append(contentsOf: resolved.attentionQuant.cliArguments)
-        if resolved.pagedKVQuantization != "off" {
-            arguments.append(contentsOf: ["--kv-quant", resolved.pagedKVQuantization])
+        // The exception is the KV cache width in Advanced mode, which is
+        // stated even at Off. With the flag left out the engine reads
+        // `paged_kv_quantization` from the user's own config file, and a
+        // q4 there would run under a page that says Off.
+        if let kvQuant = resolved.pagedKVQuantization {
+            arguments.append(contentsOf: ["--kv-quant", kvQuant])
         }
         arguments.append(contentsOf: resolved.ngramTableMode.cliArguments)
         arguments.append(contentsOf: resolved.ngramPrewarm.cliArguments)
@@ -952,7 +956,9 @@ struct ResolvedDaemonArgs {
     /// The adaptive depth switch as this launch reads it (nil in Simple
     /// mode: the target's own preset).
     let adaptiveDepth: Bool?
-    let pagedKVQuantization: String
+    /// The KV cache width this launch states, Off included; nil when it
+    /// says nothing (Simple mode, or a model without the lane).
+    let pagedKVQuantization: String?
     let speculationMode: MTPLXSpeculationMode
     let attentionQuant: MTPLXAttentionQuant
     let ngramTableMode: MTPLXNgramTableMode

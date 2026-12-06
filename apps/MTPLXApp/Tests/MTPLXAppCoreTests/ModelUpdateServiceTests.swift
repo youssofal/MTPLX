@@ -128,6 +128,64 @@ final class ModelUpdateServiceTests: XCTestCase {
         XCTAssertEqual(afterForce, 2)
     }
 
+    /// A pack that finishes downloading is not in the last check's rows.
+    /// The 6 h throttle once held those rows, so a fresh install showed no
+    /// drafter or update action until it ran out: the picker had been
+    /// opened (and the check made) before the download.
+    @MainActor
+    func testAFinishedModelDownloadLetsTheNextLookCheckAgain() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-update-service-tests-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let pack = root.appendingPathComponent("Example--Qwen3.6-Downloaded", isDirectory: true)
+        try FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
+        for (name, contents) in [
+            ("config.json", #"{"arch_id":"qwen3_next"}"#), ("tokenizer.json", "{}"), ("mtplx_runtime.json", "{}"),
+            ("mtp.safetensors", "0"), ("model.safetensors", "0"),
+        ] {
+            try contents.write(to: pack.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: pack.path))
+
+        let calls = Counter()
+        let installed = ModelUpdateInfo(repoID: "Example/Qwen3.6-Downloaded", path: pack.path, state: "current")
+        let store = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(model: "Example/Other"),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+            modelUpdateChecker: {
+                await calls.increment()
+                // The check answers from disk: nothing before the download.
+                return await calls.value == 1 ? [] : [installed]
+            }
+        )
+        // The picker is opened before the download: an empty list is cached.
+        await store.refreshModelUpdates()
+        await store.refreshModelUpdates()
+        let beforeDownload = await calls.value
+        XCTAssertEqual(beforeDownload, 1)
+        XCTAssertEqual(store.modelUpdates, [])
+
+        await store.handleModelDownloadEvent(
+            .complete(bytesOnDisk: 10, path: pack.path),
+            request: PendingModelDownload(
+                repoID: "Example/Qwen3.6-Downloaded",
+                displayName: "Qwen 3.6 Downloaded",
+                shortName: "Qwen Downloaded",
+                target: .chat,
+                launchAction: .restart,
+                totalBytes: 10,
+                destinationPath: pack.path
+            )
+        )
+
+        // The picker is opened again, well inside the 6 hours.
+        await store.refreshModelUpdates()
+        let afterDownload = await calls.value
+        XCTAssertEqual(afterDownload, 2)
+        XCTAssertEqual(store.modelUpdates, [installed])
+        store.cancelPendingModelTune()
+    }
+
     @MainActor
     func testRefreshFailureKeepsPriorRowsAndStaysQuiet() async {
         struct Boom: Error {}

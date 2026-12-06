@@ -72,6 +72,12 @@ final class FasterDrafterAndPickerPolishTests: XCTestCase {
         XCTAssertTrue(failed.hasPrefix("The drafter download stopped. The server answered 503."), failed)
         XCTAssertTrue(failed.contains("trying again resumes"), failed)
 
+        // Stop was pressed and the download is still ending: no failure, the same promise.
+        XCTAssertEqual(
+            FasterDrafterSettingsWording.caption(.stopping),
+            "What it fetched is kept, so trying again resumes."
+        )
+
         let installed = FasterDrafterSettingsWording.caption(.installed)
         XCTAssertTrue(installed.hasPrefix("Installed."), installed)
         XCTAssertTrue(installed.contains("Default mode stays exact"), installed)
@@ -132,6 +138,7 @@ final class FasterDrafterAndPickerPolishTests: XCTestCase {
             .available(size: "990 MB"),
             .installing(status: "42% · 12.4 MB/s"),
             .installing(status: "Reconnecting (retry 2 of 8)…"),
+            .stopping,
             .failed(reason: "The download could not reach Hugging Face. Check the network connection and try again."),
             .installed,
             .readOnly(command: "mtplx models --install-drafter '/Volumes/Models/Youssofal--Inkling'"),

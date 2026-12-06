@@ -45,14 +45,14 @@ private struct SettingsBackendSnapshot: Equatable {
         backend: MTPLXBackendStore,
         configuredModelFamily: String,
         configuredModelPackBytes: Int64,
-        configuredModelRepoID: String
+        configuredModelRepoID: String,
+        configuredModelFolder: String?
     ) {
         configuration = backend.configuration
         self.configuredModelFamily = configuredModelFamily
         self.configuredModelPackBytes = configuredModelPackBytes
-        let model = backend.configuration.model
         configuredModelCheck = backend.modelUpdates.checkRow(
-            installedPath: model.hasPrefix("/") ? model : nil,
+            installedPath: configuredModelFolder,
             repoID: configuredModelRepoID
         )
         fasterDrafter = configuredModelCheck.flatMap {
@@ -95,6 +95,10 @@ private final class SettingsBackendProjection: ObservableObject {
     /// The configured model's Hugging Face repo, looked up once per model:
     /// the name the engine's check rows are matched by.
     private var configuredModelRepoID: String
+    /// The configured model's folder when it is one, resolved once per
+    /// model the way the engine lists its packs; nil for a model named by
+    /// its repo. A folder is matched to its own check row and no other.
+    private var configuredModelFolder: String?
 
     init(backend: MTPLXBackendStore) {
         let model = backend.configuration.model
@@ -102,16 +106,19 @@ private final class SettingsBackendProjection: ObservableObject {
         let option = MTPLXModelOption.option(matching: model)
         let packBytes = option?.sizeBytes ?? 0
         let repoID = option?.hfModelID ?? model
+        let folder = Self.resolvedFolder(model)
         self.backend = backend
         familyModel = model
         configuredModelFamily = family
         configuredModelPackBytes = packBytes
         configuredModelRepoID = repoID
+        configuredModelFolder = folder
         snapshot = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: family,
             configuredModelPackBytes: packBytes,
-            configuredModelRepoID: repoID
+            configuredModelRepoID: repoID,
+            configuredModelFolder: folder
         )
         backendCancellable = backend.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh()
@@ -128,16 +135,22 @@ private final class SettingsBackendProjection: ObservableObject {
             let option = MTPLXModelOption.option(matching: model)
             configuredModelPackBytes = option?.sizeBytes ?? 0
             configuredModelRepoID = option?.hfModelID ?? model
+            configuredModelFolder = Self.resolvedFolder(model)
         }
         let next = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: configuredModelFamily,
             configuredModelPackBytes: configuredModelPackBytes,
-            configuredModelRepoID: configuredModelRepoID
+            configuredModelRepoID: configuredModelRepoID,
+            configuredModelFolder: configuredModelFolder
         )
         if next != snapshot {
             snapshot = next
         }
+    }
+
+    private static func resolvedFolder(_ model: String) -> String? {
+        model.hasPrefix("/") ? ModelLibrary.canonicalURL(for: model).path : nil
     }
 
     private func scheduleRefresh() {

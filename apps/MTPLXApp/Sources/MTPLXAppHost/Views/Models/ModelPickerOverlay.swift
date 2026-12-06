@@ -614,6 +614,8 @@ struct ModelPickerOverlay: View, Equatable {
         // This pack's own transfer, when the last one started was for it.
         let transfer = modelPackTransfer.flatMap { $0.packID == check.id && $0.kind != .drafter ? $0 : nil }
         let running = transfer?.isRunning == true
+        // Stop was pressed; the transfer is the running one until it ends.
+        let stopping = transfer?.isStopping == true
         HStack(spacing: 8) {
             Image(systemName: check.isRepairNeeded ? "wrench.and.screwdriver" : "arrow.down.circle")
                 .font(.system(size: 12, weight: .semibold))
@@ -630,7 +632,7 @@ struct ModelPickerOverlay: View, Equatable {
                         .foregroundStyle(Brand.warning)
                         .lineLimit(2)
                         .help(failure)
-                } else if running, let status = modelPackUpdateStatus {
+                } else if running, let status = stopping ? tr("Stopping…") : modelPackUpdateStatus {
                     Text(status)
                         .font(.caption2)
                         .foregroundStyle(Brand.typeTertiary)
@@ -648,8 +650,10 @@ struct ModelPickerOverlay: View, Equatable {
                     .controlSize(.small)
                 // A repair or update can be tens of gigabytes: it can be
                 // stopped, and what it fetched is kept for the next try.
-                PackTransferStopButton(identifier: "model-picker.transfer.stop.\(check.shortName)") {
-                    backend.cancelModelPackTransfer()
+                if !stopping {
+                    PackTransferStopButton(identifier: "model-picker.transfer.stop.\(check.shortName)") {
+                        backend.cancelModelPackTransfer()
+                    }
                 }
             } else {
                 Button(packCheckActionTitle(check, failed: transfer?.failure != nil)) {
@@ -1249,6 +1253,12 @@ struct ModelPickerOverlay: View, Equatable {
 
         config.generationMode = "mtp"
         config.loadMTP = true
+        // Speculation Off is that same baseline lane, so it goes with it.
+        // Left behind, Settings read Auto (the launch drafts again) while
+        // Advanced mode still sent `--speculation off`.
+        if MTPLXSpeculationMode.normalized(config.speculationMode) == .off {
+            config.speculationMode = MTPLXSpeculationMode.auto.rawValue
+        }
         config.liveSettingsModelFamily = canonicalFamily
     }
 

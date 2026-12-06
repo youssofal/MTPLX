@@ -158,14 +158,29 @@ final class ModelPackTransferTests: XCTestCase {
         )
     }
 
-    func testCheckRowLookupPrefersTheExactFolderThenTheWritableCopy() {
+    /// A model that is a folder on disk has the row of that folder or none.
+    /// The lookup once fell back to another copy of the same repo, and
+    /// "Download faster drafter" on one folder wrote into the other.
+    func testCheckRowLookupNeverAnswersAFolderWithAnotherCopyOfItsRepo() {
         let primary = ModelUpdateInfo(repoID: "Org/Pack", path: "/a/Org--Pack", state: "current", isPrimary: true)
         let archive = ModelUpdateInfo(repoID: "Org/Pack", path: "/b/Org--Pack", state: "current", isPrimary: false)
         let rows = [archive, primary]
         XCTAssertEqual(rows.checkRow(installedPath: "/b/Org--Pack", repoID: "Org/Pack"), archive)
+        XCTAssertEqual(rows.checkRow(installedPath: "/a/Org--Pack", repoID: "Org/Pack"), primary)
+        XCTAssertNil(rows.checkRow(installedPath: "/elsewhere/Org--Pack", repoID: "Org/Pack"))
+        // Only a model known by its repo alone takes the repo's pack, the writable copy first.
         XCTAssertEqual(rows.checkRow(installedPath: nil, repoID: "org/pack"), primary)
-        XCTAssertEqual(rows.checkRow(installedPath: "/elsewhere", repoID: "Org/Pack"), primary)
         XCTAssertNil(rows.checkRow(installedPath: nil, repoID: "Other/Pack"))
+
+        // Through to the action: the drafter the engine listed for one
+        // folder is offered on that folder and on no other copy.
+        let listed = URL(fileURLWithPath: "/library/Youssofal--Inkling", isDirectory: true)
+        let drafterRows = [Self.inklingRow(pack: listed)]
+        XCTAssertEqual(
+            drafterRows.checkRow(installedPath: listed.path, repoID: Self.inklingRepo)?.optionalDrafter?.targetPath,
+            listed.appendingPathComponent("drafter").path
+        )
+        XCTAssertNil(drafterRows.checkRow(installedPath: "/elsewhere/Youssofal--Inkling", repoID: Self.inklingRepo))
     }
 
     // MARK: One state for both surfaces
@@ -364,14 +379,25 @@ final class ModelPackTransferTests: XCTestCase {
         XCTAssertNil(store.modelPackTransfer)
     }
 
+    /// Stop holds the transfer as the running one until its CLI has exited.
+    /// The CLI is still writing the pack's staging folder on its way out;
+    /// the busy state once cleared at the press, and an immediate Try again
+    /// put a second writer into that folder beside it.
     @MainActor
-    func testStoppingADrafterInstallLeavesNoFailureBehind() async throws {
+    func testStoppingADrafterInstallStaysBusyUntilTheCLIHasExited() async throws {
         let root = temporaryDirectory()
         let pack = root.appendingPathComponent("Youssofal--Inkling", isDirectory: true)
         try FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
-        let cli = try makeCLI(argvLog: root.appendingPathComponent("argv.log"), body: """
+        let argvLog = root.appendingPathComponent("argv.log")
+        let exited = root.appendingPathComponent("exited")
+        // A CLI that takes a while to leave once interrupted, as the real
+        // one does while it closes its files. It ends by itself in any case.
+        let cli = try makeCLI(argvLog: argvLog, body: """
+        trap 'exit 130' INT
+        trap '/bin/sleep 0.4; : > "\(exited.path)"' EXIT
         echo '{"event":"start","total_bytes":1000}'
-        exec /bin/sleep 30
+        i=0
+        while [ $i -lt 100 ]; do /bin/sleep 0.05; i=$((i+1)); done
         """)
         let row = Self.inklingRow(pack: pack)
         let store = MTPLXBackendStore(
@@ -380,17 +406,48 @@ final class ModelPackTransferTests: XCTestCase {
             modelDownloader: downloader(cli: cli, home: root),
             modelUpdateChecker: { [row] }
         )
+        func launches() -> Int {
+            ((try? String(contentsOf: argvLog, encoding: .utf8)) ?? "").split(separator: "\n").count
+        }
+        func waitForLaunch(_ count: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while launches() < count, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(launches(), count, "the CLI is running")
+        }
         store.installFasterDrafter(for: row)
-        XCTAssertNotNil(store.modelPackUpdatingRepoID)
+        try await waitForLaunch(1)
 
         store.cancelModelPackTransfer()
 
-        XCTAssertNil(store.modelPackUpdatingRepoID)
-        XCTAssertNil(store.modelPackTransfer)
+        // The CLI has not exited: the transfer is still the running one.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exited.path))
+        XCTAssertEqual(store.modelPackUpdatingRepoID, Self.inklingRepo)
+        XCTAssertEqual(store.modelPackTransfer?.isStopping, true)
+        XCTAssertEqual(
+            FasterDrafterState.resolve(
+                check: row, transfer: store.modelPackTransfer, status: store.modelPackUpdateStatus
+            ),
+            .stopping
+        )
+        // Neither a second Stop nor an immediate retry does anything.
+        store.cancelModelPackTransfer()
+        store.installFasterDrafter(for: row)
+
+        try await waitUntilIdle(store)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exited.path), "idle only once the CLI is gone")
+        XCTAssertEqual(launches(), 1, "no second writer was started beside the one on its way out")
+        XCTAssertNil(store.modelPackTransfer, "stopping leaves no failure behind")
         XCTAssertNil(store.modelPackUpdateStatus)
-        // The stopped stream's late events belong to no transfer.
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertNil(store.modelPackTransfer)
+
+        // With the CLI gone the same button starts it again.
+        store.installFasterDrafter(for: row)
+        XCTAssertEqual(store.modelPackTransfer, ModelPackTransfer(packID: row.id, kind: .drafter))
+        try await waitForLaunch(2)
+        store.cancelModelPackTransfer()
+        try await waitUntilIdle(store)
     }
 
     @MainActor

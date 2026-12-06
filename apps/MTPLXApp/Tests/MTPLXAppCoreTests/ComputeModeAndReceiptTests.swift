@@ -203,11 +203,16 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(fallback.formattedEnergyPerTokenReadout(completionTokens: 100), "Unavailable")
     }
 
-    private func health(_ extra: String) throws -> HealthPayload {
+    /// A drafting daemon unless told otherwise, as the default launch is.
+    private func health(
+        _ extra: String,
+        generationMode: String = "mtp",
+        mtpEnabled: Bool = true
+    ) throws -> HealthPayload {
         let json = """
         {
-          "ok": true, "model": "m", "model_path": "/m", "generation_mode": "mtp",
-          "load_mtp": true, "mtp_enabled": true, "depth": 3, "profile": {},
+          "ok": true, "model": "m", "model_path": "/m", "generation_mode": "\(generationMode)",
+          "load_mtp": \(mtpEnabled), "mtp_enabled": \(mtpEnabled), "depth": 3, "profile": {},
           "context_window": 262144, "active_requests": 0, "reasoning_parser": "qwen3"
           \(extra.isEmpty ? "" : ", " + extra)
         }
@@ -266,11 +271,11 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(both.nativeStageCoverage.draftNativePct, 90.0)
         XCTAssertEqual(both.nativeStageCoverage.verifyNativePct, 99.0)
 
-        // A model that does not draft: verify alone.
+        // A lane that does not draft: verify alone.
         let verifyOnly = try health("""
           "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": null,
           "verify_native_rounds": 197, "verify_total_rounds": 200, "verify_native_pct": 98.5
-        """)
+        """, generationMode: "ar")
         XCTAssertEqual(verifyOnly.effectiveNativeRoundPct, 98.5)
         XCTAssertNil(verifyOnly.nativeStageCoverage.draftNativePct)
 
@@ -291,6 +296,55 @@ final class ComputeModeAndReceiptTests: XCTestCase {
           }
         """)
         XCTAssertEqual(receipt.effectiveNativeRoundPct, 70.0)
+    }
+
+    /// On a drafting lane, verify rounds with no draft round measured say
+    /// nothing about the round: the app once showed 100% native for ten
+    /// native verifies and a draft stage nobody had counted. The server's
+    /// rule for the same counts, case by case.
+    func testADraftingLaneWithNoDraftRoundMeasuredClaimsNoNativeRoundShare() throws {
+        let unmeasuredDraft = """
+          "draft_native_rounds": 0, "draft_total_rounds": 0, "draft_native_pct": null,
+          "verify_native_rounds": 10, "verify_total_rounds": 10, "verify_native_pct": 100.0,
+          "native_round_pct": 100.0
+        """
+        let drafting = try health(unmeasuredDraft)
+        XCTAssertTrue(drafting.draftsTokens)
+        XCTAssertNil(drafting.effectiveNativeRoundPct)
+        XCTAssertEqual(NativeStageCoverage.text(drafting.effectiveNativeRoundPct), "--")
+        XCTAssertEqual(drafting.nativeStageCoverage.verifyNativePct, 100.0, "the verify stage keeps its own figure")
+
+        // The daemon's own word on what it runs comes first.
+        let blockDrafter = try health(
+            unmeasuredDraft + #", "smode_runtime": {"speculation_active": "block-drafter"}"#,
+            generationMode: "ar"
+        )
+        XCTAssertTrue(blockDrafter.draftsTokens)
+        XCTAssertNil(blockDrafter.effectiveNativeRoundPct)
+
+        // No figure at either end: the engine answers null for a verify
+        // share of zero as well.
+        let nothingNative = try health("""
+          "draft_total_rounds": 0, "draft_native_pct": null,
+          "verify_native_rounds": 0, "verify_total_rounds": 10, "verify_native_pct": 0.0
+        """)
+        XCTAssertNil(nothingNative.effectiveNativeRoundPct)
+
+        // One token at a time, however the daemon says so: verify is the round.
+        let lanes: [(String, HealthPayload)] = [
+            ("generation mode", try health(unmeasuredDraft, generationMode: "ar")),
+            ("no MTP head", try health(unmeasuredDraft, mtpEnabled: false)),
+            ("speculation off", try health(
+                unmeasuredDraft + #", "smode_runtime": {"speculation_active": "off"}"#
+            )),
+            ("in the receipt", try health(
+                unmeasuredDraft + #", "runtime_receipt": {"smode_runtime": {"speculation_active": "off"}}"#
+            )),
+        ]
+        for (name, baseline) in lanes {
+            XCTAssertFalse(baseline.draftsTokens, name)
+            XCTAssertEqual(baseline.effectiveNativeRoundPct, 100.0, name)
+        }
     }
 
     func testFallbackCountersAreRankedAndAWrongTypedEntryDropsOnlyItself() throws {

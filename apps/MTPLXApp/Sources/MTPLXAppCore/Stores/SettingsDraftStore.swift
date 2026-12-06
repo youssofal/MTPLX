@@ -135,30 +135,36 @@ public final class SettingsDraftStore: ObservableObject {
     }
 
     /// Fields that are edited on the Settings page and can also change
-    /// outside it: the Model controls popover's adaptive depth switch sets
-    /// the override and puts the page in Advanced mode, which carries the
-    /// baseline generation mode with it. A change made outside is taken
+    /// outside it. The Model controls popover's adaptive depth switch sets
+    /// the override and puts the page in Advanced mode; coming from Simple
+    /// it also puts the other stored overrides back on the engine's
+    /// choice. A model switch across families puts drafting back on, and
+    /// a stored Speculation Off with it. A change made outside is taken
     /// unless the user has a pending edit to that same field, which wins.
     /// (When these were copied over the draft unconditionally, an edit made
-    /// on the Settings page was dropped at Save.)
+    /// on the Settings page was dropped at Save. An override left out of
+    /// this list comes back from the draft at the next Save.)
     private static func adoptingSharedFields(
         from persisted: MTPLXAppConfiguration,
         into target: MTPLXAppConfiguration,
         baseline: MTPLXAppConfiguration
     ) -> MTPLXAppConfiguration {
         var result = target
-        if target.adaptiveDepth == baseline.adaptiveDepth {
-            result.adaptiveDepth = persisted.adaptiveDepth
+        func adopt<Value: Equatable>(_ field: WritableKeyPath<MTPLXAppConfiguration, Value>) {
+            if target[keyPath: field] == baseline[keyPath: field] {
+                result[keyPath: field] = persisted[keyPath: field]
+            }
         }
-        if target.modelControlsMode == baseline.modelControlsMode {
-            result.modelControlsMode = persisted.modelControlsMode
-        }
-        if target.generationMode == baseline.generationMode {
-            result.generationMode = persisted.generationMode
-        }
-        if target.loadMTP == baseline.loadMTP {
-            result.loadMTP = persisted.loadMTP
-        }
+        adopt(\.modelControlsMode)
+        adopt(\.generationMode)
+        adopt(\.loadMTP)
+        adopt(\.speculationMode)
+        adopt(\.draftDepth)
+        adopt(\.adaptiveDepth)
+        adopt(\.attentionQuant)
+        adopt(\.pagedKVQuantization)
+        adopt(\.ngramPrewarm)
+        adopt(\.profile)
         return result
     }
 

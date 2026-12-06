@@ -205,6 +205,10 @@ public struct ModelPackTransfer: Equatable, Sendable {
     /// for the user. The CLI retries on its own first, so this is only
     /// ever set after those retries were spent.
     public var failure: String?
+    /// Stop was pressed and the CLI has not exited yet. It still holds the
+    /// pack's staging folder, so the transfer stays the running one, and
+    /// nothing else can start, until it is gone.
+    public var isStopping = false
 
     public var isRunning: Bool { failure == nil }
 
@@ -227,6 +231,9 @@ public enum FasterDrafterState: Equatable, Sendable {
     case available(size: String?)
     /// The download is running; `status` is its progress line.
     case installing(status: String)
+    /// Stop was pressed and the download is still ending. There is nothing
+    /// to press until it has.
+    case stopping
     /// The download stopped after the CLI's own retries. Trying again
     /// resumes from the bytes on disk.
     case failed(reason: String)
@@ -245,6 +252,7 @@ public enum FasterDrafterState: Equatable, Sendable {
         guard let drafter = check.optionalDrafter, drafter.available else { return nil }
         if let transfer, transfer.packID == check.id, transfer.kind == .drafter {
             if let failure = transfer.failure { return .failed(reason: failure) }
+            if transfer.isStopping { return .stopping }
             return .installing(status: status ?? tr("Preparing…"))
         }
         if drafter.installed { return .installed }
@@ -279,13 +287,17 @@ public enum FasterDrafterState: Equatable, Sendable {
 }
 
 extension Array where Element == ModelUpdateInfo {
-    /// The check row for one model: the pack at `installedPath` when the
-    /// engine listed that exact folder, else the pack of the same repo
-    /// (the writable copy first). Plain string comparisons, so a view may
-    /// call it while it draws.
+    /// The check row for one model. A model that is a folder on disk has
+    /// the row of that exact folder or none: the row is where an update, a
+    /// repair or a drafter is written, and another copy of the same repo
+    /// is a folder the user did not pick. Only a model known by its repo
+    /// alone takes the pack of that repo (the writable copy first). Plain
+    /// string comparisons, so a view may call it while it draws; both
+    /// sides carry the resolved folder (`ModelLibrary.canonicalURL` here,
+    /// the engine's resolved library roots there).
     public func checkRow(installedPath: String?, repoID: String) -> ModelUpdateInfo? {
-        if let installedPath, let exact = first(where: { $0.path == installedPath }) {
-            return exact
+        if let installedPath {
+            return first { $0.path == installedPath }
         }
         let sameRepo = filter { $0.repoID.caseInsensitiveCompare(repoID) == .orderedSame }
         return sameRepo.first(where: \.canUpdateInPlace) ?? sameRepo.first

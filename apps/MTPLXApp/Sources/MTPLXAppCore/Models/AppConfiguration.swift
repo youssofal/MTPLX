@@ -1177,11 +1177,20 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// An Advanced override set from outside the Settings page (the Model
     /// controls popover's adaptive depth switch) puts the page in Advanced
     /// mode, so what was just picked is what the next launch runs.
+    ///
+    /// Coming from Simple, the other stored overrides were not in force.
+    /// They go back to the engine's choice first, so the next launch
+    /// differs from the last one by the depth policy alone: a stored Q4
+    /// KV cache once came back on with this switch. The generation mode
+    /// is sent in both modes and stays as it is.
     public mutating func setAdaptiveDepthOverride(_ value: Bool?) {
-        adaptiveDepth = value
-        if value != nil {
+        if value != nil, !advancedControlsActive {
+            let (mode, mtp) = (generationMode, loadMTP)
+            resetAdvancedOverrides()
+            (generationMode, loadMTP) = (mode, mtp)
             setModelControlsMode(.advanced)
         }
+        adaptiveDepth = value
     }
 
     /// The adaptive depth switch as the launch reads it: the stored value
@@ -1202,10 +1211,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         return MTPLXAttentionQuant.normalized(attentionQuant)
     }
 
-    /// The KV cache width as the launch reads it: "off" in Simple mode and
-    /// on a model without a quantized KV lane.
-    public func effectiveKVQuant(modelFamily family: String) -> String {
-        guard advancedControlsActive, MTPLXKVQuant.isOffered(forFamily: family) else { return "off" }
+    /// The KV cache width the launch states, Off included: nil in Simple
+    /// mode and on a model without a quantized KV lane, where the launch
+    /// says nothing and the engine keeps its own.
+    public func effectiveKVQuant(modelFamily family: String) -> String? {
+        guard advancedControlsActive, MTPLXKVQuant.isOffered(forFamily: family) else { return nil }
         return MTPLXKVQuant.normalized(pagedKVQuantization)
     }
 

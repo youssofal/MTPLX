@@ -178,7 +178,8 @@ public struct ModelDownloader: Sendable {
         extraEnvironment: [String: String] = [:],
         update: Bool = false,
         sizeProbePath: String? = nil,
-        cacheRoot: URL? = nil
+        cacheRoot: URL? = nil,
+        exit: ProcessExitSignal? = nil
     ) -> AsyncStream<DownloadEvent> {
         let operationCacheRoot = modelCacheRoot
             ?? cacheRoot
@@ -198,7 +199,8 @@ public struct ModelDownloader: Sendable {
             // rather than spuriously matching "exists". Never for updates:
             // an empty canonical dir would shadow a populated legacy-layout
             // pack and turn the delta into a full re-download.
-            createsDestination: !update
+            createsDestination: !update,
+            exit: exit
         )
     }
 
@@ -211,7 +213,8 @@ public struct ModelDownloader: Sendable {
         drafterDirectory: URL,
         totalBytes: Int64?,
         extraEnvironment: [String: String] = [:],
-        cacheRoot: URL? = nil
+        cacheRoot: URL? = nil,
+        exit: ProcessExitSignal? = nil
     ) -> AsyncStream<DownloadEvent> {
         progressStream(
             arguments: Self.drafterInstallArguments(
@@ -221,18 +224,25 @@ public struct ModelDownloader: Sendable {
             destination: drafterDirectory,
             totalBytes: totalBytes,
             extraEnvironment: extraEnvironment,
-            createsDestination: false
+            createsDestination: false,
+            exit: exit
         )
     }
 
     /// Runs one `--progress-json` CLI command and turns its NDJSON into
     /// `DownloadEvent`s. `destination` is the folder the bytes land in.
+    ///
+    /// A consumer that stops reading closes the stream at once, and the
+    /// CLI, interrupted then, exits a moment later. `exit` is signalled
+    /// when the CLI is gone (or was never started), for a caller that must
+    /// not start another writer into the same folder before that.
     private func progressStream(
         arguments: [String],
         destination: URL,
         totalBytes: Int64?,
         extraEnvironment: [String: String],
-        createsDestination: Bool
+        createsDestination: Bool,
+        exit: ProcessExitSignal?
     ) -> AsyncStream<DownloadEvent> {
         AsyncStream<DownloadEvent> { continuation in
             self.streamBuildObserver?()
@@ -263,6 +273,7 @@ public struct ModelDownloader: Sendable {
                     ?? error.localizedDescription
                 continuation.yield(.failed(exitCode: nil, stderrTail: message))
                 continuation.finish()
+                exit?.signal()
                 return
             }
 
@@ -293,6 +304,8 @@ public struct ModelDownloader: Sendable {
                 displayBaseBytes: Self.recursiveSize(of: destination)
             )
             let stdoutLines = LineBuffer()
+            // Signalled once the CLI's output has been read to its end.
+            let stdoutRead = DispatchSemaphore(value: 0)
             errPipe.fileHandleForReading.readabilityHandler = { handle in
                 let chunk = handle.availableData
                 if !chunk.isEmpty {
@@ -301,7 +314,11 @@ public struct ModelDownloader: Sendable {
             }
             outPipe.fileHandleForReading.readabilityHandler = { handle in
                 let chunk = handle.availableData
-                guard !chunk.isEmpty else { return }
+                guard !chunk.isEmpty else {
+                    handle.readabilityHandler = nil
+                    stdoutRead.signal()
+                    return
+                }
                 for line in stdoutLines.append(chunk) {
                     for event in Self.events(
                         fromProgressJSONLine: line,
@@ -319,6 +336,7 @@ public struct ModelDownloader: Sendable {
             } catch {
                 continuation.yield(.failed(exitCode: nil, stderrTail: error.localizedDescription))
                 continuation.finish()
+                exit?.signal()
                 return
             }
             continuation.yield(.status(
@@ -377,7 +395,14 @@ public struct ModelDownloader: Sendable {
             let finishGate = OneShotGate()
             let finishProcess: @Sendable (Process) -> Void = { completedProcess in
                 guard finishGate.claim() else { return }
+                defer { exit?.signal() }
                 completedProcess.terminationHandler = nil
+                // The CLI's last line is its verdict, and it can still be
+                // in the pipe, or half read, when the exit is reported:
+                // the stream then closed without it and a failure read as
+                // a stop. The output is read out first. A child of the CLI
+                // that keeps the pipe open is not waited for past 2 s.
+                _ = stdoutRead.wait(timeout: .now() + 2)
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 for line in stdoutLines.flush() {
@@ -416,6 +441,12 @@ public struct ModelDownloader: Sendable {
                 continuation.finish()
             }
             process.terminationHandler = finishProcess
+            // A CLI that exited before the handler was in place never
+            // calls it. Its exit is still said, so nobody waits for it
+            // forever.
+            if !process.isRunning {
+                exit?.signal()
+            }
 
             continuation.onTermination = { @Sendable _ in
                 if process.isRunning {
@@ -980,7 +1011,7 @@ final class DownloadProgressJSONState: @unchecked Sendable {
 /// watchdog only terminates a child that is still running. The termination
 /// handler is installed before `run()`, so the exit cannot be missed, and
 /// the waiter suspends instead of holding a thread.
-final class ProcessExitSignal: @unchecked Sendable {
+public final class ProcessExitSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var exited = false
     private var waiter: CheckedContinuation<Void, Never>?

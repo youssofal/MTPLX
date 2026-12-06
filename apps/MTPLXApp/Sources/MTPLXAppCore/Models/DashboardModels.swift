@@ -1757,6 +1757,17 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return !effectiveActiveV3Routes.isEmpty
     }
 
+    /// True when the daemon drafts (MTP or a block drafter), false on a
+    /// one-token-at-a-time lane. Its own statement of what it runs comes
+    /// first; a daemon that does not say is read from its generation mode
+    /// and MTP head, the same three inputs the server's rule reads.
+    public var draftsTokens: Bool {
+        if let active = effectiveSModeRuntime?.speculationActive {
+            return active.lowercased() != "off"
+        }
+        return generationMode.lowercased() != "ar" && mtpEnabled
+    }
+
     /// Stage coverage as the daemon reports it, `runtime_receipt` first.
     public var nativeStageCoverage: NativeStageCoverage {
         let receipt = runtimeReceipt
@@ -1766,7 +1777,8 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             draftTotalRounds: receipt?.draftTotalRounds?.value ?? draftTotalRounds?.value,
             draftNativePct: receipt?.draftNativePct?.value ?? draftNativePct?.value,
             verifyTotalRounds: receipt?.verifyTotalRounds?.value ?? verifyTotalRounds?.value,
-            verifyNativePct: receipt?.verifyNativePct?.value ?? verifyNativePct?.value
+            verifyNativePct: receipt?.verifyNativePct?.value ?? verifyNativePct?.value,
+            draftStageApplies: draftsTokens
         )
     }
 
@@ -2066,8 +2078,11 @@ public struct NativeStageCoverage: Equatable, Sendable {
     public let verifyNativePct: Double?
     /// True when the daemon sends the draft or verify round counts.
     public let reportsRounds: Bool
-    /// The smaller of draft and verify; verify alone for a model that does
-    /// not draft; nil before the first round.
+    /// The smaller of draft and verify; verify alone on a lane that does
+    /// not draft; nil before the first round. On a drafting lane a verify
+    /// share with no draft round measured says nothing about the round
+    /// and is nil too. The engine's rule (`compute_native_round_pct`), so
+    /// the app and `/health` read the same.
     public let nativeRoundPct: Double?
 
     public init(
@@ -2076,7 +2091,8 @@ public struct NativeStageCoverage: Equatable, Sendable {
         draftTotalRounds: Int?,
         draftNativePct: Double?,
         verifyTotalRounds: Int?,
-        verifyNativePct: Double?
+        verifyNativePct: Double?,
+        draftStageApplies: Bool
     ) {
         func measured(_ pct: Double?, total: Int?) -> Double? {
             guard let pct, pct.isFinite, let total, total > 0 else { return nil }
@@ -2092,7 +2108,7 @@ public struct NativeStageCoverage: Equatable, Sendable {
         if (draftTotalRounds ?? 0) > 0, (verifyTotalRounds ?? 0) > 0 {
             nativeRoundPct = draft.flatMap { draft in verify.map { min(draft, $0) } }
         } else {
-            nativeRoundPct = verify
+            nativeRoundPct = draftStageApplies ? nil : verify
         }
     }
 

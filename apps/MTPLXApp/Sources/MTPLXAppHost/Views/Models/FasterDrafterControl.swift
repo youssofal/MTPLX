@@ -111,12 +111,13 @@ struct PackTransferStopButton: View {
 
 /// The running download: a small spinner, the progress line and Stop.
 /// The line is the store's own, retries included, so a dropped connection
-/// reads as "Reconnecting" here and never as a failure.
+/// reads as "Reconnecting" here and never as a failure. Once Stop has been
+/// pressed there is no Stop (`stop` is nil) until the download has ended.
 struct FasterDrafterProgress: View {
     let status: String
     let statusIdentifier: String
     let stopIdentifier: String
-    let stop: () -> Void
+    let stop: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -129,7 +130,9 @@ struct FasterDrafterProgress: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .accessibilityIdentifier(statusIdentifier)
-            PackTransferStopButton(identifier: stopIdentifier, action: stop)
+            if let stop {
+                PackTransferStopButton(identifier: stopIdentifier, action: stop)
+            }
         }
     }
 }
@@ -191,6 +194,13 @@ struct ModelRowDrafterLine: View {
                     stopIdentifier: FasterDrafterIdentifier.stop(FasterDrafterIdentifier.picker(rowID)),
                     stop: stop
                 )
+            case .stopping:
+                FasterDrafterProgress(
+                    status: tr("Stopping…"),
+                    statusIdentifier: FasterDrafterIdentifier.pickerStatus(rowID),
+                    stopIdentifier: FasterDrafterIdentifier.stop(FasterDrafterIdentifier.picker(rowID)),
+                    stop: nil
+                )
             case .failed(let reason):
                 Image(systemName: "exclamationmark.circle")
                     .font(.system(size: 11, weight: .semibold))
@@ -236,6 +246,8 @@ enum FasterDrafterSettingsWording {
             return tr("An optional add-on that makes S-Mode draft faster on this model. %@ Default mode stays exact and does not use it.", FasterDrafterState.reassurance(size: size))
         case .installing:
             return tr("Downloading the drafter. The model keeps running as it is and is not downloaded again.")
+        case .stopping:
+            return tr("What it fetched is kept, so trying again resumes.")
         case .failed(let reason):
             // The reason is the CLI's own sentence; the promise goes on
             // its own line so it reads right whatever that sentence ends on.
@@ -273,6 +285,13 @@ struct FasterDrafterSettingsControl: View {
                 statusIdentifier: FasterDrafterIdentifier.settingsStatus,
                 stopIdentifier: FasterDrafterIdentifier.stop(FasterDrafterIdentifier.settings),
                 stop: stop
+            )
+        case .stopping:
+            FasterDrafterProgress(
+                status: tr("Stopping…"),
+                statusIdentifier: FasterDrafterIdentifier.settingsStatus,
+                stopIdentifier: FasterDrafterIdentifier.stop(FasterDrafterIdentifier.settings),
+                stop: nil
             )
         case .failed:
             FasterDrafterInstallButton(

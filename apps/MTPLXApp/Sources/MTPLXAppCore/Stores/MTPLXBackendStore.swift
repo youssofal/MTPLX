@@ -2405,14 +2405,15 @@ public final class MTPLXBackendStore: ObservableObject {
             kind: update.isRepairNeeded ? .repair : .update,
             expectedBytes: update.updateBytes,
             progressFolder: update.path.map { URL(fileURLWithPath: $0) }
-        ) { downloader, environment in
+        ) { downloader, environment, exit in
             downloader.stream(
                 repo: update.repoID,
                 totalBytes: nil,
                 extraEnvironment: environment,
                 update: true,
                 sizeProbePath: update.path,
-                cacheRoot: cacheRoot
+                cacheRoot: cacheRoot,
+                exit: exit
             )
         }
     }
@@ -2433,27 +2434,29 @@ public final class MTPLXBackendStore: ObservableObject {
             kind: .drafter,
             expectedBytes: expectedBytes,
             progressFolder: drafterFolder
-        ) { downloader, environment in
+        ) { downloader, environment, exit in
             downloader.installDrafterStream(
                 target: packPath,
                 drafterDirectory: drafterFolder,
                 totalBytes: expectedBytes,
                 extraEnvironment: environment,
-                cacheRoot: pack.deletingLastPathComponent()
+                cacheRoot: pack.deletingLastPathComponent(),
+                exit: exit
             )
         }
     }
 
     /// Stops the running transfer. What it fetched stays on disk, so
     /// starting it again resumes.
+    ///
+    /// The transfer stays the running one until its CLI has exited: the
+    /// CLI is still writing the pack's staging folder on its way out, and
+    /// a transfer started in that window (an immediate Try again) put a
+    /// second writer into the same folder.
     public func cancelModelPackTransfer() {
-        guard modelPackUpdatingRepoID != nil else { return }
-        modelPackTransferSerial += 1
+        guard modelPackUpdatingRepoID != nil, modelPackTransfer?.isStopping != true else { return }
+        modelPackTransfer?.isStopping = true
         modelPackUpdateTask?.cancel()
-        modelPackUpdateTask = nil
-        modelPackUpdatingRepoID = nil
-        modelPackUpdateStatus = nil
-        modelPackTransfer = nil
     }
 
     /// Clears the note a failed transfer left, once the user has read it.
@@ -2467,7 +2470,7 @@ public final class MTPLXBackendStore: ObservableObject {
         kind: ModelPackTransferKind,
         expectedBytes: Int64?,
         progressFolder: URL?,
-        stream: @escaping @Sendable (ModelDownloader, [String: String]) -> AsyncStream<DownloadEvent>
+        stream: @escaping @Sendable (ModelDownloader, [String: String], ProcessExitSignal) -> AsyncStream<DownloadEvent>
     ) {
         guard update.canUpdateInPlace, modelPackUpdatingRepoID == nil else { return }
         modelPackTransferSerial += 1
@@ -2488,8 +2491,9 @@ public final class MTPLXBackendStore: ObservableObject {
         // app-owned venv needed its post-update reinstall.
         modelPackUpdateTask = Task.detached(priority: .userInitiated) { [weak self] in
             let startedBytes = progressFolder.map(Self.directorySizeForUpdateProgress)
+            let exited = ProcessExitSignal()
             var end = ModelPackTransferEnd.interrupted
-            for await event in stream(downloader, environment) {
+            for await event in stream(downloader, environment, exited) {
                 guard let self else { return }
                 switch await self.handleModelPackTransferEvent(
                     event,
@@ -2505,6 +2509,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     return
                 }
             }
+            // Stop closes the stream at once; the CLI exits a moment later.
+            await exited.wait()
             await self?.finishModelPackTransfer(update, kind: kind, serial: serial, end: end)
         }
     }
@@ -2519,8 +2525,8 @@ public final class MTPLXBackendStore: ObservableObject {
     private enum ModelPackTransferEventOutcome {
         case proceed
         case ended(ModelPackTransferEnd)
-        /// The transfer was cancelled or replaced while the stream was live;
-        /// its state is no longer this task's to touch.
+        /// Another transfer took this one's place while the stream was
+        /// live; its state is no longer this task's to touch.
         case abandoned
     }
 
@@ -4551,6 +4557,10 @@ public final class MTPLXBackendStore: ObservableObject {
             )
             isModelDownloading = false
             modelDownloadTask = nil
+            // The last pack check has no row for a pack that just landed.
+            // Held for its 6 hours it kept the new pack's drafter and
+            // update actions out of the picker; the next look checks again.
+            lastModelUpdateCheckAt = nil
             if beginPostDownloadTuneIfSupported(request: request, installedPath: path) {
                 return
             }

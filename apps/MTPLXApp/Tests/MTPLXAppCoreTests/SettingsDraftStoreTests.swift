@@ -214,6 +214,81 @@ final class SettingsDraftStoreTests: XCTestCase {
         XCTAssertEqual(drafts.draft, onlyPort)
     }
 
+    /// Thrown in Simple mode, the popover's switch puts the stored overrides
+    /// back on the engine's choice. The draft follows: a stored KV width
+    /// left in it came back, in force, at the next Save.
+    func testOverridesTheDepthSwitchPutBackAreNotBroughtBackByALaterSave() {
+        let drafts = SettingsDraftStore()
+        var initial = persisted()
+        initial.pagedKVQuantization = "q4"
+        initial.draftDepth = 2
+        initial.modelControlsMode = "simple"
+        TabScoped(drafts: drafts).appear(with: initial)
+        drafts.draft.port = 9002
+
+        var external = initial
+        external.setAdaptiveDepthOverride(true)
+        XCTAssertEqual(external.pagedKVQuantization, "off")
+
+        // Settings was not on screen, so nothing synced before Save.
+        let unsynced = drafts.mergedForSave(against: external)
+        XCTAssertEqual(unsynced.modelControlsMode, "advanced")
+        XCTAssertEqual(unsynced.pagedKVQuantization, "off")
+        XCTAssertNil(unsynced.draftDepth)
+        XCTAssertEqual(unsynced.profile, "auto")
+        XCTAssertEqual(unsynced.adaptiveDepth, true)
+        XCTAssertEqual(unsynced.advancedOverrideCount, 1)
+        XCTAssertEqual(unsynced.port, 9002)
+
+        // Settings on screen: the draft follows, and only the port stays pending.
+        drafts.syncNonDraftedFields(from: external)
+        var onlyPort = drafts.lastSynced
+        onlyPort.port = 9002
+        XCTAssertEqual(drafts.draft, onlyPort)
+        XCTAssertEqual(drafts.lastSynced.pagedKVQuantization, "off")
+    }
+
+    /// A width the user is editing on the page is theirs to save.
+    func testAPendingOverrideEditWinsOverTheDepthSwitchPuttingItBack() {
+        let drafts = SettingsDraftStore()
+        var initial = persisted()
+        initial.modelControlsMode = "simple"
+        TabScoped(drafts: drafts).appear(with: initial)
+        drafts.draft.pagedKVQuantization = "q8"
+
+        var external = initial
+        external.setAdaptiveDepthOverride(false)
+        drafts.syncNonDraftedFields(from: external)
+
+        XCTAssertEqual(drafts.draft.pagedKVQuantization, "q8")
+        let merged = drafts.mergedForSave(against: external)
+        XCTAssertEqual(merged.pagedKVQuantization, "q8")
+        XCTAssertEqual(merged.adaptiveDepth, false)
+        XCTAssertEqual(merged.modelControlsMode, "advanced")
+    }
+
+    /// A model switch across families puts drafting back on and takes a
+    /// stored Speculation Off with it. The draft follows: the Off left in
+    /// it was saved back under a page that read Auto.
+    func testASpeculationOffClearedByAModelSwitchIsNotBroughtBackByALaterSave() {
+        let drafts = SettingsDraftStore()
+        var initial = persisted()
+        initial.modelControlsMode = "advanced"
+        initial.selectSpeculation(.off)
+        TabScoped(drafts: drafts).appear(with: initial)
+        drafts.draft.port = 9002
+
+        // What the model picker saves when the family changes.
+        var external = initial
+        external.selectSpeculation(.auto)
+
+        let merged = drafts.mergedForSave(against: external)
+        XCTAssertEqual(merged.speculationMode, "auto")
+        XCTAssertEqual(merged.effectiveSpeculationMode, .auto)
+        XCTAssertEqual(merged.speculationSelection, .auto)
+        XCTAssertEqual(merged.port, 9002)
+    }
+
     /// Both changed: the edit the user has pending on the page wins.
     func testAPendingAdaptiveDepthEditWinsOverAChangeMadeElsewhere() {
         let drafts = SettingsDraftStore()

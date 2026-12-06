@@ -1129,6 +1129,8 @@ final class MTPLXAppCoreTests: XCTestCase {
                 "--ssd-session-cache", "on",
                 "--ssd-session-cache-max-size", "auto",
                 "--ssd-session-cache-min-prefix-tokens", "512",
+                // Advanced mode states the KV cache width, Off included.
+                "--kv-quant", "off",
                 "--api-key-file",
                 home.appendingPathComponent("Library/Application Support/MTPLX/daemon-api-key").path,
                 "--enable-thermal-poll",
@@ -3742,16 +3744,17 @@ final class MTPLXAppCoreTests: XCTestCase {
         }
     }
 
-    /// Off is the engine's own default and sends nothing. In Simple mode a
-    /// stored width is kept in the file and not sent. A model without a
-    /// quantized KV lane never gets the flag.
-    func testCommandBuilderSendsNoKVQuantAtOffInSimpleModeOrOnAModelWithoutTheLane() throws {
+    /// In Simple mode a stored width is kept in the file and not sent: the
+    /// engine keeps its own. A model without a quantized KV lane never gets
+    /// the flag. (Off picked in Advanced is stated outright; see
+    /// `testKVQuantOffIsStatedInAdvancedModeAndLeftToTheEngineInSimple`.)
+    func testCommandBuilderSendsNoKVQuantInSimpleModeOrOnAModelWithoutTheLane() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
         let qwen38 = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
         let cases: [(String, MTPLXAppConfiguration)] = [
-            ("off in Advanced", MTPLXAppConfiguration(
-                executablePath: fake.path, model: qwen38, pagedKVQuantization: "off", modelControlsMode: "advanced"
+            ("off stored, Simple mode", MTPLXAppConfiguration(
+                executablePath: fake.path, model: qwen38, pagedKVQuantization: "off", modelControlsMode: "simple"
             )),
             ("q8 stored, Simple mode", MTPLXAppConfiguration(
                 executablePath: fake.path, model: qwen38, pagedKVQuantization: "q8", modelControlsMode: "simple"

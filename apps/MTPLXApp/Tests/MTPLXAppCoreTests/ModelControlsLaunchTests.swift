@@ -232,6 +232,142 @@ final class ModelControlsLaunchTests: XCTestCase {
         XCTAssertNotEqual(value("--adaptive-policy", in: off.arguments), "expected_value")
     }
 
+    /// `arguments` without the named flags and the value each one takes.
+    private func dropping(_ flags: Set<String>, from arguments: [String]) -> [String] {
+        var kept: [String] = []
+        var index = arguments.startIndex
+        while index < arguments.endIndex {
+            if flags.contains(arguments[index]) {
+                index += 2
+            } else {
+                kept.append(arguments[index])
+                index += 1
+            }
+        }
+        return kept
+    }
+
+    /// The popover's switch, thrown in Simple mode, changes the depth policy
+    /// and nothing else. The overrides the file kept were not in force and
+    /// do not come back with it: a Q4 KV cache saved in Advanced once ran
+    /// at the next launch.
+    func testTheDepthSwitchFromSimpleModeBringsNoStoredOverrideBackOn() throws {
+        let fake = try makeExecutable()
+        var configuration = MTPLXAppConfiguration(
+            executablePath: fake.path,
+            model: Self.qwen38,
+            profile: "sustained",
+            pagedKVQuantization: "q4",
+            modelControlsMode: "advanced",
+            speculationMode: "mtp",
+            ngramPrewarm: "all",
+            draftDepth: 2
+        )
+        configuration.setModelControlsMode(.simple)
+        XCTAssertEqual(configuration.advancedOverrideCount, 5)
+        let simple = try builder(fake).buildServeCommand(configuration: configuration, target: .pi)
+        XCTAssertFalse(simple.arguments.contains("--kv-quant"))
+
+        configuration.setAdaptiveDepthOverride(false)
+
+        XCTAssertTrue(configuration.advancedControlsActive)
+        XCTAssertEqual(configuration.adaptiveDepth, false)
+        XCTAssertEqual(configuration.advancedOverrideCount, 1, "the depth switch is the only override")
+        let next = try builder(fake).buildServeCommand(configuration: configuration, target: .pi)
+        XCTAssertEqual(value("--adaptive-policy", in: next.arguments), "none")
+        XCTAssertEqual(value("--kv-quant", in: next.arguments), "off", "never the stored q4")
+        // The rest of the launch is the Simple launch, flag for flag.
+        let depthPolicy: Set<String> = [
+            "--adaptive-policy", "--adaptive-min-depth", "--adaptive-ev-base-depth",
+            "--adaptive-ev-warmup-full-depth-cycles", "--adaptive-ev-exploration-interval", "--kv-quant",
+        ]
+        XCTAssertEqual(
+            dropping(depthPolicy, from: next.arguments),
+            dropping(depthPolicy, from: simple.arguments)
+        )
+
+        // Already in Advanced, the switch leaves a width picked there alone.
+        configuration.pagedKVQuantization = "q8"
+        configuration.setAdaptiveDepthOverride(true)
+        XCTAssertEqual(configuration.pagedKVQuantization, "q8")
+        let advanced = try builder(fake).buildServeCommand(configuration: configuration, target: .pi)
+        XCTAssertEqual(value("--kv-quant", in: advanced.arguments), "q8")
+        XCTAssertEqual(value("--adaptive-policy", in: advanced.arguments), "expected_value")
+    }
+
+    /// The generation mode is sent in both modes, so the switch leaves it
+    /// where Simple had it: a stored Speculation Off stays handed back, and
+    /// a baseline launch stays a baseline launch.
+    func testTheDepthSwitchFromSimpleModeLeavesTheGenerationModeAlone() {
+        var handedBack = MTPLXAppConfiguration(modelControlsMode: "advanced")
+        handedBack.selectSpeculation(.off)
+        handedBack.setModelControlsMode(.simple)
+        handedBack.setAdaptiveDepthOverride(true)
+        XCTAssertEqual(handedBack.generationMode, "mtp")
+        XCTAssertTrue(handedBack.loadMTP)
+        XCTAssertEqual(handedBack.speculationSelection, .auto, "the page reads what the launch sends")
+        XCTAssertEqual(handedBack.effectiveSpeculationMode, .auto)
+
+        var baseline = MTPLXAppConfiguration(generationMode: "ar", loadMTP: false, modelControlsMode: "simple")
+        baseline.setAdaptiveDepthOverride(true)
+        XCTAssertEqual(baseline.generationMode, "ar")
+        XCTAssertFalse(baseline.loadMTP)
+        XCTAssertEqual(baseline.speculationSelection, .off)
+    }
+
+    // MARK: KV cache width
+
+    /// Off picked in Advanced is said outright. With the flag left out the
+    /// engine reads `paged_kv_quantization` from the user's own config
+    /// file, and a q4 there ran under a page that said Off.
+    func testKVQuantOffIsStatedInAdvancedModeAndLeftToTheEngineInSimple() throws {
+        let fake = try makeExecutable()
+        for target in Self.harnesses {
+            let advanced = try builder(fake).buildServeCommand(
+                configuration: MTPLXAppConfiguration(
+                    executablePath: fake.path,
+                    model: Self.qwen38,
+                    pagedKVQuantization: "off",
+                    modelControlsMode: "advanced"
+                ),
+                target: target
+            )
+            XCTAssertEqual(value("--kv-quant", in: advanced.arguments), "off", target.rawValue)
+            XCTAssertNil(advanced.environment["MTPLX_VLLM_METAL_PAGED_KV_QUANT"], target.rawValue)
+
+            // Simple is the engine's own choice, the user's config file included.
+            let simple = try builder(fake).buildServeCommand(
+                configuration: MTPLXAppConfiguration(
+                    executablePath: fake.path,
+                    model: Self.qwen38,
+                    pagedKVQuantization: "off",
+                    modelControlsMode: "simple"
+                ),
+                target: target
+            )
+            XCTAssertFalse(simple.arguments.contains("--kv-quant"), target.rawValue)
+        }
+        // A model without the lane has nothing to state.
+        for model in [Self.qwen4MoE, Self.qwen4Dense, Self.flashNext] {
+            let command = try builder(fake).buildServeCommand(
+                configuration: MTPLXAppConfiguration(
+                    executablePath: fake.path,
+                    model: model,
+                    pagedKVQuantization: "off",
+                    modelControlsMode: "advanced"
+                ),
+                target: .chat
+            )
+            XCTAssertFalse(command.arguments.contains("--kv-quant"), model)
+        }
+        XCTAssertNil(MTPLXAppConfiguration(modelControlsMode: "simple").effectiveKVQuant(modelFamily: "qwen3_8"))
+        XCTAssertNil(MTPLXAppConfiguration(modelControlsMode: "advanced").effectiveKVQuant(modelFamily: "gemma4"))
+        XCTAssertEqual(
+            MTPLXAppConfiguration(modelControlsMode: "advanced").effectiveKVQuant(modelFamily: "qwen3_8"),
+            "off"
+        )
+    }
+
     // MARK: Sampler
 
     /// Qwen 4 and Qwen 3.8 sample at 1.0 / 0.95 / 20 from every harness.
